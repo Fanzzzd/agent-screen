@@ -10,7 +10,7 @@ use crate::i18n::t;
 use crate::mac::aerospace::AeroSpace;
 use crate::mac::{ax, cg, claims, windows};
 use crate::model::{Display, Disposition, Fate, Home, Origin, Rect, WindowTarget, default_fate};
-use agent_screen_model::stranding::{Placement, Return};
+use agent_screen_model::stranding::{Placement, Return, home_display, unheld_home};
 use std::collections::HashSet;
 
 #[derive(Clone, Debug)]
@@ -206,7 +206,7 @@ pub(crate) fn give_back(
     home: Option<&Home>,
     main_name: Option<&str>,
 ) -> bool {
-    if let Some((stage, home)) = user_stage_home(home) {
+    if let Some((stage, frame)) = user_stage_home(home) {
         // Debug builds: the claim stays the whole way, and a window that
         // can't go home claimed stays where it is rather than going
         // anywhere AeroSpace or the user's screen could have it.
@@ -217,7 +217,7 @@ pub(crate) fn give_back(
             );
             return false;
         }
-        if let Err(error) = ax::set_frame(target, home.frame) {
+        if let Err(error) = ax::set_frame(target, frame) {
             tracing::warn!(
                 "could not return window {} to the user stand-in stage: {error:?}",
                 target.window_id
@@ -231,10 +231,15 @@ pub(crate) fn give_back(
     // the user put it there (ADR 0017). Claimed for that display, AeroSpace
     // leaves it there.
     if let Some(home) = home.filter(|h| !h.minimized)
-        && let Some(display_id) = unheld_home(home)
+        && let Some((display_id, frame)) = unheld_home(
+            home.display,
+            home.frame,
+            &cg::screens(),
+            windows::unheld_lifetime,
+        )
     {
         claims::claim(target.window_id, display_id);
-        if ax::set_frame(target, home.frame).is_ok()
+        if ax::set_frame(target, frame).is_ok()
             && windows::physically_on_display(display_id, target)
         {
             tracing::info!(
@@ -256,7 +261,11 @@ pub(crate) fn give_back(
     let window = target.window_id;
     // One the user had minimized goes back to the Dock (#221).
     if let Some(home) = home.filter(|h| h.minimized) {
-        match windows::put_back(target, home.frame) {
+        let frame = match cg::return_to(home.placement()) {
+            Return::Home { frame, .. } | Return::Placed { frame, .. } => frame,
+            Return::Stay => return false,
+        };
+        match windows::put_back(target, frame) {
             // Back in the Dock, put_back released its claim.
             Ok(())
                 if claims::display_of(window).is_none()
@@ -307,7 +316,7 @@ pub(crate) fn give_back(
         }
         // Its screen may have gone since, as when a monitor is unplugged,
         // and an Agent Display may sit where it was, as when the lid closed.
-        let back = cg::return_to(Placement::Restore(home.frame));
+        let back = cg::return_to(home.placement());
         // One an agent recovered from another macOS Space, and not
         // AeroSpace's to file, goes back to that Space with its frame
         // (#413), while it is still one of the user's desktops.
@@ -422,34 +431,17 @@ fn to_space(target: WindowTarget, frame: Rect, space: u64) -> bool {
 /// real screen; a window going home there stays claimed, as a window on a
 /// real screen of the user's stays where it is.
 #[cfg(debug_assertions)]
-fn user_stage_home(home: Option<&Home>) -> Option<(crate::model::DisplayId, &Home)> {
+fn user_stage_home(home: Option<&Home>) -> Option<(crate::model::DisplayId, Rect)> {
     let stage = cg::user_stage()?;
     let home = home?;
-    stage_home(Some((stage, cg::display_bounds(stage))), Some(home)).map(|stage| (stage, home))
+    home.display?
+        .agent_frame(home.frame, &cg::screens())
+        .filter(|&(id, _)| id == stage)
 }
 
 #[cfg(not(debug_assertions))]
-fn user_stage_home(_: Option<&Home>) -> Option<(crate::model::DisplayId, &Home)> {
+fn user_stage_home(_: Option<&Home>) -> Option<(crate::model::DisplayId, Rect)> {
     None
-}
-
-/// The live Agent Display no session holds that the home's middle is on.
-/// Blocking.
-fn unheld_home(home: &Home) -> Option<crate::model::DisplayId> {
-    let mid = home.frame.mid();
-    cg::active_displays()
-        .into_iter()
-        .find(|&d| windows::is_unheld_display(d) && cg::display_bounds(d).contains(mid))
-}
-
-/// The stage, when the home's middle is on it.
-#[cfg_attr(not(any(debug_assertions, test)), allow(dead_code))]
-fn stage_home(
-    stage: Option<(crate::model::DisplayId, Rect)>,
-    home: Option<&Home>,
-) -> Option<crate::model::DisplayId> {
-    let (id, bounds) = stage?;
-    home.filter(|h| bounds.contains(h.frame.mid())).map(|_| id)
 }
 
 /// Where a window is now, for a Handover: its frame and AeroSpace
@@ -458,11 +450,13 @@ fn stage_home(
 /// Blocking.
 pub(crate) fn home_of(target: WindowTarget, frame: Option<Rect>) -> Option<Home> {
     let frame = frame.or_else(|| windows::find_any(target.window_id).map(|w| w.bounds))?;
+    let display = home_display(frame, &cg::screens(), windows::unheld_lifetime);
     let workspace =
         AeroSpace::current().and_then(|a| a.workspace_of(target.window_id).ok().flatten());
     let minimized = !cg::on_screen_ids().contains(&target.window_id)
         && ax::window_element(target).is_some_and(|w| ax::is_minimized(&w));
     Some(Home {
+        display,
         frame,
         workspace,
         minimized,
@@ -474,22 +468,22 @@ pub(crate) fn home_of(target: WindowTarget, frame: Option<Rect>) -> Option<Home>
 mod stage_tests {
     use super::*;
 
-    fn home(x: f64, y: f64) -> Home {
-        Home {
-            frame: Rect::new(x, y, 600.0, 332.0),
-            workspace: Some("2".into()),
-            minimized: false,
-            space: None,
-        }
-    }
-
     #[test]
-    fn a_home_on_the_user_stage_returns_there_claimed() {
-        let stage = Some((216, Rect::new(4772.0, -1884.0, 1728.0, 1117.0)));
-        assert_eq!(stage_home(stage, Some(&home(6132.0, -1804.0))), Some(216));
-        // A home on a real screen, none at all, or no stage: the normal way.
-        assert_eq!(stage_home(stage, Some(&home(868.0, 38.0))), None);
-        assert_eq!(stage_home(stage, None), None);
-        assert_eq!(stage_home(None, Some(&home(6132.0, -1804.0))), None);
+    fn a_home_on_the_user_stage_returns_only_to_that_stage() {
+        use agent_screen_model::stranding::Screen;
+        let stage = Screen {
+            id: 216,
+            serial: 11,
+            bounds: Rect::new(4772.0, -1884.0, 1728.0, 1117.0),
+            role: crate::model::DisplayRole::Agent,
+        };
+        let frame = Rect::new(6132.0, -1804.0, 600.0, 332.0);
+        let home = home_display(frame, &[stage], |_| None).unwrap();
+        assert_eq!(home.agent_frame(frame, &[stage]), Some((216, frame)));
+        assert_eq!(
+            home.agent_frame(frame, &[Screen { id: 217, ..stage }]),
+            None
+        );
+        assert_eq!(home.agent_frame(frame, &[]), None);
     }
 }

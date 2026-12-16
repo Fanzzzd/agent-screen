@@ -27,7 +27,7 @@ pub(crate) use presence::{
     record_serials_handle, recorded_owner, recorded_owners_handle, recorded_owners_snapshot,
     seen_on, space_eligible_handle, space_eligible_owner, window_presence,
 };
-pub(crate) use presence::{is_unheld_display, unheld_handle};
+pub(crate) use presence::{unheld_handle, unheld_lifetime};
 pub(crate) use recovery::{Recovered, app_state, recover_if};
 pub(crate) use restore::{PutBackError, put_back};
 

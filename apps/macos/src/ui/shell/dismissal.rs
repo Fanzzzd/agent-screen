@@ -383,7 +383,7 @@ impl Shell {
                             size: agent_screen_model::stranding::DEFAULT_SIZE,
                             near: None,
                         },
-                        |h| Placement::Restore(h.frame),
+                        crate::model::Home::placement,
                     );
                     let screen = match crate::mac::cg::return_to(placement) {
                         Return::Home { screen, .. } | Return::Placed { screen, .. } => {

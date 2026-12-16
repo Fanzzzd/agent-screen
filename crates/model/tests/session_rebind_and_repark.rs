@@ -223,6 +223,7 @@ fn recorded_owners_sink_syncs_automatically_on_return_handover_and_all_mutations
         window_id: 91,
     };
     let home = Home {
+        display: None,
         frame: Rect::new(100.0, 100.0, 600.0, 400.0),
         workspace: None,
         minimized: false,

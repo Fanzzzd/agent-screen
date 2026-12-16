@@ -15,6 +15,9 @@ pub type SpaceEligibleMap = BTreeMap<WindowId, (DisplayId, i32)>;
 /// stale ownership or newer Hand Overs atomically (#413).
 pub type RecordSerialsMap = BTreeMap<(DisplayId, WindowId), (u64, u64, Option<u64>)>;
 
+/// Live unheld Agent Displays and their creation lifetimes.
+pub type UnheldMap = BTreeMap<DisplayId, u64>;
+
 pub struct Displays<H> {
     pub list: Vec<Display<H>>,
     pub(super) next_lifetime: u64,
@@ -39,7 +42,7 @@ pub struct Displays<H> {
     pub(super) record_serials_sink: Option<alloc::sync::Arc<crate::host::RwLock<RecordSerialsMap>>>,
     /// Optional shared snapshot of `unheld_ids`, for code off the main
     /// thread that returns a window to one of them.
-    pub(super) unheld_sink: Option<alloc::sync::Arc<crate::host::RwLock<Vec<DisplayId>>>>,
+    pub(super) unheld_sink: Option<alloc::sync::Arc<crate::host::RwLock<UnheldMap>>>,
     /// Every window's Window Turn: its holder's state, the session it goes
     /// back to and the sessions in line for it (ADR 0030).
     pub turns: Turns,

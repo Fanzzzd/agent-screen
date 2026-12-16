@@ -177,7 +177,10 @@ impl<H> Displays<H> {
             .get_mut(id)
             .and_then(|d| d.records.get_mut(&ticket.target.window_id))
         {
-            r.home = Some(Home::from_dock(frame));
+            r.home = Some(Home {
+                display: r.home.as_ref().and_then(|h| h.display),
+                ..Home::from_dock(frame)
+            });
         }
     }
 

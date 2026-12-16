@@ -18,8 +18,82 @@ use core::time::Duration;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Screen {
     pub id: u32,
+    pub serial: u32,
     pub bounds: Rect,
     pub role: DisplayRole,
+}
+
+/// The source screen at Handover. An Agent Display can reuse both the
+/// hardware id and serial of an earlier one, so keep its lifetime too.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HomeDisplay {
+    screen: Screen,
+    unheld_lifetime: Option<u64>,
+}
+
+/// Only the initial Handover can identify the source by position. An
+/// overlap during a display change gives no reliable identity.
+pub fn home_display(
+    frame: Rect,
+    screens: &[Screen],
+    unheld: impl Fn(u32) -> Option<u64>,
+) -> Option<HomeDisplay> {
+    let mid = usable_frame(frame)?.mid();
+    let mut at = screens.iter().filter(|s| s.bounds.contains(mid));
+    let screen = *at.next()?;
+    if at.next().is_some() || screen.role == DisplayRole::Closet {
+        return None;
+    }
+    Some(HomeDisplay {
+        screen,
+        unheld_lifetime: if screen.role == DisplayRole::Agent {
+            unheld(screen.id)
+        } else {
+            None
+        },
+    })
+}
+
+impl HomeDisplay {
+    fn current(self, screens: &[Screen]) -> Option<&Screen> {
+        screens.iter().find(|s| {
+            s.id == self.screen.id && s.serial == self.screen.serial && s.role == self.screen.role
+        })
+    }
+
+    fn translated(self, frame: Rect, screen: &Screen) -> Rect {
+        frame.offset(
+            screen.bounds.x - self.screen.bounds.x,
+            screen.bounds.y - self.screen.bounds.y,
+        )
+    }
+
+    /// The saved position on the same Agent Display after reconfiguration.
+    /// An overlapping display must never receive the window by accident.
+    pub fn agent_frame(self, frame: Rect, screens: &[Screen]) -> Option<(u32, Rect)> {
+        let screen = self.current(screens)?;
+        let frame = self.translated(frame, screen);
+        let mid = frame.mid();
+        (screen.role == DisplayRole::Agent
+            && screen.bounds.contains(mid)
+            && !screens
+                .iter()
+                .any(|s| s.id != screen.id && s.bounds.contains(mid)))
+        .then_some((screen.id, frame))
+    }
+}
+
+/// ADR 0017 permits a claim only for the same still-unheld Agent Display.
+pub fn unheld_home(
+    display: Option<HomeDisplay>,
+    frame: Rect,
+    screens: &[Screen],
+    unheld: impl Fn(u32) -> Option<u64>,
+) -> Option<(u32, Rect)> {
+    let display = display?;
+    let lifetime = display.unheld_lifetime?;
+    let (id, frame) = display.agent_frame(frame, screens)?;
+    (unheld(id) == Some(lifetime)).then_some((id, frame))
 }
 
 /// A frame the window list gave, when it is one. An entry without bounds,
@@ -99,9 +173,12 @@ pub fn stranded(
 /// How a window going back to the user is laid on a display.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Placement {
-    /// Back to this exact frame while its middle is clear, otherwise
-    /// centered at its size, on the display it was on first.
-    Restore(Rect),
+    /// Restore the position relative to the original User Display while
+    /// clear. Otherwise center it, preferring that display if still here.
+    Restore {
+        frame: Rect,
+        display: Option<HomeDisplay>,
+    },
     /// Centered and shrunk to fit inside a 40-point margin, as
     /// `ax::move_into` lays a window, on the display at `near` first.
     Centered {
@@ -152,20 +229,28 @@ pub enum Return {
 /// on a user display and on no Agent Display or closet.
 pub fn return_to(placement: Placement, main: u32, screens: &[Screen]) -> Return {
     let users = || screens.iter().filter(|s| s.role == DisplayRole::User);
-    let (near, size) = match placement {
-        Placement::Restore(frame) => (Some(frame.mid()), (frame.width, frame.height)),
-        Placement::Centered { size, near } => (near, size),
+    let (came_from, size) = match placement {
+        Placement::Restore { frame, display } => {
+            let source = display
+                .and_then(|d| d.current(screens))
+                .filter(|s| s.role == DisplayRole::User);
+            if let (Some(display), Some(screen)) = (display, source) {
+                let frame = display.translated(frame, screen);
+                if screen.bounds.contains(frame.mid()) && users_only_at(frame.mid(), screens) {
+                    return Return::Home {
+                        frame,
+                        screen: *screen,
+                    };
+                }
+            }
+            (source, (frame.width, frame.height))
+        }
+        Placement::Centered { size, near } => (
+            near.and_then(|point| users().find(|s| s.bounds.contains(point))),
+            size,
+        ),
         Placement::BelowTop { size, .. } => (None, size),
     };
-    let came_from = near.and_then(|point| users().find(|s| s.bounds.contains(point)));
-    if let (Placement::Restore(frame), Some(screen)) = (placement, came_from)
-        && users_only_at(frame.mid(), screens)
-    {
-        return Return::Home {
-            frame,
-            screen: *screen,
-        };
-    }
     let laid = |screen: &Screen| {
         let frame = lay(placement, size, screen.bounds);
         users_only_at(frame.mid(), screens).then_some(Return::Placed {
@@ -190,7 +275,7 @@ fn lay(placement: Placement, (width, height): (f64, f64), bounds: Rect) -> Rect 
             width,
             height,
         ),
-        Placement::Restore(_) | Placement::Centered { .. } => {
+        Placement::Restore { .. } | Placement::Centered { .. } => {
             let area = bounds.inset(CENTERED_MARGIN, CENTERED_MARGIN);
             let (width, height) = (width.min(area.width), height.min(area.height));
             Rect::new(mid_x - width / 2.0, mid_y - height / 2.0, width, height)
