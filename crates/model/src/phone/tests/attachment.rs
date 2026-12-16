@@ -18,6 +18,40 @@ fn usb_attach_rechecks_readiness_after_approval() {
 }
 
 #[test]
+fn usb_attach_failure_leaves_the_owner_for_core_disconnect() {
+    let usb = session("ios-usb:a", "iPhone", PhonePlatform::IosUsb, true);
+    let id = &usb.info.id;
+    let mut phones = registry(&[&usb]);
+    let attempt = phones.attach(id, owner("s", "Codex", 1), None).unwrap();
+    let failure = phones.finish_usb_attach(id, attempt, Some("lost"));
+    assert_eq!(failure, Err(UsbAttachError::Disconnect("lost".into())));
+    assert!(
+        phones.detach(id, false),
+        "Core must still own the disconnect"
+    );
+}
+
+#[test]
+fn usb_attach_late_failure_preserves_a_newer_same_session_success() {
+    let usb = session("ios-usb:a", "iPhone", PhonePlatform::IosUsb, true);
+    let id = &usb.info.id;
+    let mut phones = registry(&[&usb]);
+    let a = phones.attach(id, owner("s", "Codex", 1), None).unwrap();
+    let b = phones.attach(id, owner("s", "Codex", 1), None).unwrap();
+    assert_eq!(a.generation, b.generation);
+    assert_ne!(a, b);
+    phones.finish_usb_attach(id, b, None).unwrap();
+    assert_eq!(
+        phones.finish_usb_attach(id, a, Some("lost")),
+        Err(UsbAttachError::Keep("lost".into()))
+    );
+    let phone = phones.get(id).unwrap();
+    assert!(phone.is_live());
+    assert!(phone.info.available);
+    assert_eq!(phone.info.status_note, None);
+}
+
+#[test]
 fn usb_attach_rolls_back_only_the_new_owner_on_first_shot_disconnect() {
     let usb = session("ios-usb:a", "iPhone", PhonePlatform::IosUsb, true);
     let id = &usb.info.id;
@@ -25,18 +59,24 @@ fn usb_attach_rolls_back_only_the_new_owner_on_first_shot_disconnect() {
     let handle = phones.handle(id);
     for reused in [false, true] {
         phones.sync(vec![usb.info.clone()]);
-        let generation = phones.attach(id, owner("s", "Codex", 1), None).unwrap();
-        if reused {
-            assert_eq!(
-                phones.attach(id, owner("s", "Codex", 1), None),
-                Ok(generation)
-            );
-        }
+        let first = phones.attach(id, owner("s", "Codex", 1), None).unwrap();
+        let attempt = if reused {
+            phones.finish_usb_attach(id, first, None).unwrap();
+            phones.attach(id, owner("s", "Codex", 1), None).unwrap()
+        } else {
+            first
+        };
+        assert_eq!(attempt.reused(), reused);
         let reason = "USB connection lost";
-        assert_eq!(
-            phones.finish_usb_attach(id, generation, reused, Some(reason)),
-            Err(reason.into())
-        );
+        let failure = phones
+            .finish_usb_attach(id, attempt, Some(reason))
+            .unwrap_err();
+        if reused {
+            assert_eq!(failure, UsbAttachError::Keep(reason.into()));
+        } else {
+            assert_eq!(failure, UsbAttachError::Disconnect(reason.into()));
+            assert!(phones.detach(id, false));
+        }
         let phone = phones.get(id).unwrap();
         assert!(!phone.info.available);
         assert_eq!(phone.info.status_note.as_deref(), Some(reason));
@@ -54,22 +94,18 @@ fn usb_attach_ignores_a_stale_first_shot_and_honors_new_discovery() {
     let old = phones.attach(id, owner("s", "Codex", 1), None).unwrap();
     phones.detach(id, false);
     let current = phones.attach(id, owner("s", "Codex", 1), None).unwrap();
-    assert!(
-        phones
-            .finish_usb_attach(id, old, false, Some("lost"))
-            .is_err()
-    );
+    assert!(phones.finish_usb_attach(id, old, Some("lost")).is_err());
     assert!(phones.get(id).unwrap().info.available);
-    assert_eq!(phones.finish_usb_attach(id, current, false, None), Ok(()));
+    assert_eq!(phones.get(id).unwrap().attachment_id, current.generation);
 
     usb.info.available = false;
     usb.info.status_note = Some("USB connection lost".into());
     phones.sync(vec![usb.info.clone()]);
     assert_eq!(
-        phones.finish_usb_attach(id, current, false, None),
-        Err("USB connection lost".into())
+        phones.finish_usb_attach(id, current, None),
+        Err(UsbAttachError::Disconnect("USB connection lost".into()))
     );
-    assert!(phones.get(id).unwrap().owner.is_none());
+    assert!(phones.detach(id, false));
 }
 
 #[test]

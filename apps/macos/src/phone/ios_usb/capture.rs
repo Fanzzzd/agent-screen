@@ -1,10 +1,11 @@
 //! Use the same WebDriverAgent route for the first screenshot and its liveness check.
-use super::{
-    HTTP_TIMEOUT, PROBE_TIMEOUT, ResolvedPort, require_wda_port, scale_for, state, wda_get_for,
-};
+use super::{HTTP_TIMEOUT, ResolvedPort, require_wda_port, scale_for, state, wda_get_for};
 use crate::phone::{PhoneShot, frame};
 use base64::Engine;
 use serde_json::Value;
+use std::time::Duration;
+
+pub(super) const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) enum FirstShotError {
     Screenshot(String),
@@ -29,7 +30,7 @@ pub(crate) fn capture_for_attach(udid: &str) -> Result<PhoneShot, FirstShotError
 fn first_shot(udid: &str, route: ResolvedPort) -> Result<PhoneShot, FirstShotError> {
     capture_on(udid, route).map_err(|error| {
         // A screenshot error alone (e.g. a malformed PNG) says nothing about input.
-        match wda_get_for(udid, route, "/status", PROBE_TIMEOUT) {
+        match wda_get_for(udid, route, "/status", STATUS_TIMEOUT) {
             Ok(_) => FirstShotError::Screenshot(error),
             Err(reason) => FirstShotError::Unavailable(format!(
                 "WebDriverAgent lost the USB connection during attachment: {reason}"
@@ -64,7 +65,7 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
-    fn usb_attach_distinguishes_a_lost_route_from_a_bad_screenshot() {
+    fn usb_attach_distinguishes_a_lost_route_from_a_slow_status_after_a_bad_screenshot() {
         for connected in [false, true] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let route = ResolvedPort {
@@ -83,6 +84,9 @@ mod tests {
                     while !lines.next().unwrap().unwrap().is_empty() {}
                     if !connected {
                         break;
+                    }
+                    if path == "/status" {
+                        std::thread::sleep(Duration::from_millis(800));
                     }
                     // Valid status response, but no screenshot image.
                     stream

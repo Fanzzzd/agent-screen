@@ -1003,7 +1003,7 @@ fn require_wda_port(udid: &str) -> Result<ResolvedPort, String> {
     let route = resolve_wda_port(udid).ok_or_else(|| {
         "WebDriverAgent is not reachable; start WDA on port 8100 or install iproxy (libimobiledevice).".to_string()
     })?;
-    wda_get_for(udid, route, "/status", Duration::from_secs(2)).map_err(|e| {
+    wda_get_for(udid, route, "/status", capture::STATUS_TIMEOUT).map_err(|e| {
         format!(
             "WebDriverAgent not responding on 127.0.0.1:{} ({e}). Run WebDriverAgentRunner on the iPhone via Xcode or set AGENTSCREEN_WDA_URL.",
             route.port

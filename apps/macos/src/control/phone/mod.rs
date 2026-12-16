@@ -24,7 +24,9 @@ use crate::phone::ios_usb::FirstShotError;
 use crate::phone::{self, ActionKind, ActionOutput, ActionRequest};
 use agent_screen_mcp::protocol::ControlMethod;
 use agent_screen_model::display_policy::{ControlOp, admit};
-use agent_screen_model::phone::{AccessDecision, PhoneId, PhoneInfo, PhonePlatform, decide_access};
+use agent_screen_model::phone::{
+    AccessDecision, AttachAttempt, PhoneId, PhoneInfo, PhonePlatform, UsbAttachError, decide_access,
+};
 use base64::Engine;
 use futures::FutureExt;
 use gpui::{AsyncApp, Entity};
@@ -262,8 +264,7 @@ async fn await_phone_approval(
 
 struct Attachment {
     handle: DisplayId,
-    id: u64,
-    reused: bool,
+    attempt: AttachAttempt,
 }
 
 async fn attach_phone(
@@ -366,8 +367,6 @@ async fn attach_phone(
                     return Err(());
                 }
             }
-            // Another call may have attached the same session during approval.
-            let previous = c.phones.get(&target.id).map(|p| p.attachment_id);
             let r = c
                 .phones
                 .attach(&target.id, owner.clone(), params.user_instruction.clone());
@@ -376,10 +375,9 @@ async fn attach_phone(
                     .set_intent(&target.id, params.purpose.clone(), params.expect_secs);
             }
             cx.notify();
-            Ok(r.map(|id| Attachment {
+            Ok(r.map(|attempt| Attachment {
                 handle: c.phones.handle(&target.id),
-                id,
-                reused: previous == Some(id),
+                attempt,
             }))
         });
         if let Ok(res) = attached {
@@ -426,7 +424,7 @@ fn verify_attachment(
                 phone.expect_secs,
             ));
         }
-        if phone.attachment_id != attachment.id {
+        if phone.attachment_id != attachment.attempt.generation {
             return Err(ended(handle, EndReason::Finished, true));
         }
         if target.platform == PhonePlatform::IosUsb {
@@ -434,12 +432,20 @@ fn verify_attachment(
                 Some(FirstShotError::Unavailable(reason)) => Some(reason.as_str()),
                 _ => None,
             };
-            c.phones
-                .finish_usb_attach(phone_id, attachment.id, attachment.reused, unavailable)
-                .map_err(|reason| {
+            match c
+                .phones
+                .finish_usb_attach(phone_id, attachment.attempt, unavailable)
+            {
+                Ok(()) => {}
+                Err(UsbAttachError::Disconnect(reason)) => {
+                    c.disconnect_phone(phone_id, false, cx);
+                    return Err(ControlError::failed(reason));
+                }
+                Err(UsbAttachError::Keep(reason)) => {
                     cx.notify();
-                    ControlError::failed(reason)
-                })?;
+                    return Err(ControlError::failed(reason));
+                }
+            }
         }
         Ok(())
     })
@@ -545,7 +551,7 @@ pub(super) async fn use_phone(
         "width": width,
         "height": height,
         "scale": 1.0,
-        "reused": attachment.reused,
+        "reused": attachment.attempt.reused(),
         "autonomyMode": crate::autonomy::mode().as_str(),
         "phones": phones_json(core, cx),
         "note": "Attached to a connected phone. Coordinates are screenshot pixels. computer's left_click taps, double_click double-taps, right_click long-presses, left_click_drag swipes, scroll swipes the content, type enters text, and key presses phone keys (home, back, recents, power, lock, volume_up, volume_down, mute, enter, backspace). get_window_state with window_id 1 reads the screen's numbered element tree; act_on_element presses, long-presses (show_menu), sets text or reads an element. launch_app opens an app by package or bundle id, or a URL with open. list_windows lists the phone's apps. Input goes straight to the phone and never touches the Mac's pointer or keyboard. If the user takes the phone over in the Viewer, input fails with a takeover error: call wait_for_control. Call end_display to detach.",

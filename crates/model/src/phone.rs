@@ -7,6 +7,9 @@ use crate::{autonomy::Mode, model::Owner};
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use serde_json::{Value, json};
 
+mod attachment;
+pub use attachment::{AttachAttempt, UsbAttachError};
+
 /// Canonical identifier for a connected phone or mobile simulator.
 pub type PhoneId = String;
 
@@ -164,6 +167,9 @@ pub struct PhoneSession {
     /// detached or from another session) and cleared on `detach`, so an
     /// in-flight call can detect a detach+reattach even by the same session.
     pub attachment_id: u64,
+    /// Calls sharing this generation can finish their first shots out of order.
+    attach_attempt: u64,
+    confirmed_attempt: u64,
 }
 
 impl PhoneSession {
@@ -181,6 +187,8 @@ impl PhoneSession {
             purpose: None,
             expect_secs: None,
             attachment_id: 0,
+            attach_attempt: 0,
+            confirmed_attempt: 0,
         }
     }
 
@@ -1212,15 +1220,14 @@ impl Phones {
             .is_some_and(|(key, conn)| owner_matches(key, *conn, session_key, connection))
     }
 
-    /// Attach `owner` to `phone_id`, clearing any prior Kept mark. Returns the
-    /// phone's `attachment_id` (bumped whenever transitioning from detached or
-    /// another session).
+    /// Attach `owner`, clearing Kept. Same-session retries share a generation
+    /// but get distinct attempts so a late failure cannot undo a success.
     pub fn attach(
         &mut self,
         phone_id: &str,
         owner: Owner,
         user_instruction: Option<String>,
-    ) -> Result<u64, String> {
+    ) -> Result<AttachAttempt, String> {
         if self.is_dismissed(phone_id) {
             return Err("phone has been removed".into());
         }
@@ -1246,6 +1253,8 @@ impl Phones {
         if !same_session || phone.attachment_id == 0 {
             self.next_attachment_id += 1;
             phone.attachment_id = self.next_attachment_id;
+            phone.attach_attempt = 0;
+            phone.confirmed_attempt = 0;
         }
         if !same_session {
             phone.takeover = false;
@@ -1262,39 +1271,11 @@ impl Phones {
             phone.user_instruction = user_instruction;
         }
         self.kept.remove(phone_id);
-        Ok(phone.attachment_id)
-    }
-
-    /// Commit a USB attachment only while the phone is still reachable.
-    /// Discovery may also have marked it unavailable during the capture.
-    pub fn finish_usb_attach(
-        &mut self,
-        phone_id: &str,
-        attachment_id: u64,
-        reused: bool,
-        unavailable: Option<&str>,
-    ) -> Result<(), String> {
-        let phone = self
-            .devices
-            .get_mut(phone_id)
-            .filter(|p| p.attachment_id == attachment_id && p.owner.is_some())
-            .ok_or("phone attachment ended")?;
-        if let Some(reason) = unavailable {
-            phone.info.available = false;
-            phone.info.status_note = Some(reason.into());
-        }
-        if phone.info.available {
-            return Ok(());
-        }
-        let reason = phone
-            .info
-            .status_note
-            .clone()
-            .unwrap_or_else(|| "USB phone is unavailable".into());
-        if !reused {
-            self.detach(phone_id, false);
-        }
-        Err(reason)
+        phone.attach_attempt += 1;
+        Ok(AttachAttempt {
+            generation: phone.attachment_id,
+            sequence: phone.attach_attempt,
+        })
     }
 
     /// Update structured negotiation intent declared on `use_display` (#412).
@@ -3867,16 +3848,16 @@ mod tests {
             connection: 42,
         };
         let first = phones.attach(&id, owner_t.clone(), None).unwrap();
-        assert!(first > 0);
+        assert!(first.generation > 0);
         // Re-attaching the same already-attached session keeps its generation.
         let reused = phones.attach(&id, owner_t.clone(), None).unwrap();
-        assert_eq!(reused, first);
+        assert_eq!(reused.generation, first.generation);
         // Detaching clears attachment_id; re-attaching even the SAME session
         // gets a strictly newer generation so stale in-flight captures fail.
         assert!(phones.detach(&id, false));
         assert_eq!(phones.get(&id).unwrap().attachment_id, 0);
         let second = phones.attach(&id, owner_t, None).unwrap();
-        assert!(second > first);
+        assert!(second.generation > first.generation);
     }
 
     #[test]
