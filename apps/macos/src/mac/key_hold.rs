@@ -46,7 +46,7 @@ pub(crate) fn is_replay(mark: i64) -> bool {
 /// Backstop if the tap misses an event, as when mouse drags coalesce.
 const DRAIN: Duration = Duration::from_millis(300);
 
-use super::real_input::clock::{Capture, Held};
+use super::clock::{Capture, Held};
 
 enum State {
     Idle,

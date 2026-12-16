@@ -22,7 +22,7 @@ mod tests;
 
 use self::delivery::{finish_matching_with_hooks, is_release};
 use self::tap::{TAP, install, seen, tap_still_enabled};
-use super::real_input::clock::Held;
+use super::clock::Held;
 use agent_screen_model::autonomy::Mode;
 use agent_screen_model::key_hold::{Armed, Kind};
 use objc2_core_graphics::{CGEvent, CGEventTapLocation, CGEventType};

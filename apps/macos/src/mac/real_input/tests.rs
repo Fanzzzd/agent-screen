@@ -243,7 +243,11 @@ fn observer_ignores_agent_screen_and_hold_replay_tags() {
 
 #[test]
 fn timestamped_user_buttons_ignore_older_out_of_order_events() {
-    let t = |ns| Some(super::clock::Stamp(std::time::Duration::from_nanos(ns)));
+    let t = |ns| {
+        Some(crate::mac::clock::Stamp(std::time::Duration::from_nanos(
+            ns,
+        )))
+    };
     let state = UserButtonState::new();
     // Newer swallowed LeftDown (slot 0, ts = 200) runs before an older
     // passed LeftUp (slot 0, ts = 100) delivered asynchronously on the

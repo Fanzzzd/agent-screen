@@ -1,7 +1,7 @@
 use super::delivery::{draining_expired, is_release, prune_non_releases};
 use super::tap::TAP;
 use super::{Held, Queued, State, TAG, state};
-use crate::mac::real_input::clock::Stamp;
+use crate::mac::clock::Stamp;
 use agent_screen_model::key_hold::{Kind, sent_on_discard};
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEvent, CGEventField};

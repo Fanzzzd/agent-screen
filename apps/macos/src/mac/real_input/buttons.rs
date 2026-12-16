@@ -1,4 +1,4 @@
-use super::clock::{Stamp, ns};
+use crate::mac::clock::{Stamp, ns};
 use agent_screen_model::key_hold::UserButtons;
 use objc2_core_graphics::{CGEvent, CGEventField, CGEventType};
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -1,6 +1,6 @@
 //! Bounded, e2e-only timing samples. Join tap and worker by gesture, and
 //! the return callback by placement. Only timestamps and refusal reasons leave the process.
-use super::clock::{Capture, Stamp, ns};
+use crate::mac::clock::{Capture, Stamp, ns};
 use agent_screen_model::{pointer_turn::ReleasePointer, viewer_gesture::Token};
 use parking_lot::Mutex;
 use std::collections::VecDeque;

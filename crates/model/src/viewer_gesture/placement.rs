@@ -11,7 +11,7 @@ pub const STALE: Duration = Duration::from_millis(500);
 pub struct Stamp(pub Duration);
 
 impl Stamp {
-    pub fn fresh_at(self, now: Self) -> Result<(), &'static str> {
+    fn fresh_at(self, now: Self) -> Result<(), &'static str> {
         if self.0.is_zero() {
             return Err("missing_hid_time");
         }
@@ -21,7 +21,20 @@ impl Stamp {
 
     /// Only one distinct interpretation may be inside the capture window.
     pub fn resolve(now: Self, nanos: Self, ticks: Self) -> Result<Self, &'static str> {
-        match (nanos.fresh_at(now), ticks.fresh_at(now)) {
+        // Keep the ordering key for delayed events. Only placement needs
+        // the tighter worker deadline and forbids any remaining clock skew.
+        let plausible = |stamp: Self| {
+            if stamp.0.is_zero() {
+                Err("missing_hid_time")
+            } else if stamp.0 > now.0.saturating_add(Duration::from_millis(1)) {
+                Err("future")
+            } else if now.0.saturating_sub(stamp.0) > Duration::from_secs(10) {
+                Err("expired")
+            } else {
+                Ok(())
+            }
+        };
+        match (plausible(nanos), plausible(ticks)) {
             (Ok(()), Ok(())) if nanos != ticks => Err("ambiguous_time"),
             (Ok(()), _) => Ok(nanos),
             (_, Ok(())) => Ok(ticks),
@@ -129,15 +142,15 @@ mod tests {
 
     #[test]
     fn only_one_fresh_clock_interpretation_is_accepted() {
-        let now = t(900_000_000);
+        let now = t(20_000_000_000);
+        let ahead = t(20_001_000_000);
+        let delayed = t(10_000_000_000);
         assert_eq!(Stamp::resolve(now, now, now), Ok(now));
-        assert_eq!(Stamp::resolve(now, now, t(1)), Ok(now));
-        assert_eq!(
-            Stamp::resolve(now, now, t(899_999_999)),
-            Err("ambiguous_time")
-        );
-        assert_eq!(Stamp::resolve(now, t(1), t(900_000_001)), Err("future"));
-        assert_eq!(Stamp::resolve(now, t(1), t(400_000_000)), Err("expired"));
+        assert_eq!(Stamp::resolve(now, ahead, t(1)), Ok(ahead));
+        assert_eq!(ahead.fresh_at(now), Err("future"));
+        assert_eq!(Stamp::resolve(now, delayed, t(1)), Ok(delayed));
+        assert_eq!(delayed.fresh_at(now), Err("expired"));
+        assert_eq!(Stamp::resolve(now, now, delayed), Err("ambiguous_time"));
         assert_eq!(Stamp::resolve(now, t(0), t(0)), Err("missing_hid_time"));
     }
 

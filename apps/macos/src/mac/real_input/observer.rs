@@ -1,8 +1,8 @@
 #[cfg(test)]
 use super::buttons::default_button_number;
 use super::buttons::user_buttons_at;
-use super::clock::{Capture, Stamp};
 use super::is_agent_screen_tag;
+use crate::mac::clock::{Capture, Stamp};
 use crate::mac::native;
 use crate::mac::native::Native;
 use agent_screen_model::tap_health;

@@ -3,8 +3,8 @@
 use super::turn::{TURN, warp};
 use crate::mac::{
     activity, cg,
+    clock::{Stamp, now},
     cursor_guard::with_user_displays,
-    real_input::clock::{Stamp, now},
     viewer_input::{GESTURE, private_press},
     windows,
 };

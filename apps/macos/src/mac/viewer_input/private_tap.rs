@@ -5,8 +5,9 @@ use super::{State, window_at, window_number};
 use agent_screen_model::viewer_gesture::{Admission, Picture};
 
 use crate::mac::{
-    cg, native,
-    real_input::clock::{Capture, Stamp},
+    cg,
+    clock::{Capture, Stamp},
+    native,
 };
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message};
