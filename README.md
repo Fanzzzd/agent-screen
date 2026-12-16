@@ -85,7 +85,7 @@ With foreground computer use, your real mouse and keyboard are driven while an a
    "/Applications/Agent Screen.app/Contents/MacOS/AgentScreen" mcp install
    ```
 
-   This configures Claude Code, Codex, Cursor, Claude Desktop, Gemini CLI, OpenCode, VS Code, Zed and 6 other supported clients, and it also sets up the bundled skill ([docs/clients.md](docs/clients.md)).
+   This configures the [supported clients](docs/clients.md) it finds, including Claude Code, Codex, Cursor, Claude Desktop, Gemini CLI, OpenCode, VS Code, Zed, Kiro and LM Studio. It also sets up the bundled skill.
 
 4. **Standalone skill (optional).** You can track it from GitHub, with `claude plugin install agent-screen --marketplace Fanzzzd/agent-screen` in Claude Code or `npx skills add Fanzzzd/agent-screen -g`, or you can paste [docs/agents/AGENTS.md](docs/agents/AGENTS.md) into `AGENTS.md` or `CLAUDE.md`.
 
