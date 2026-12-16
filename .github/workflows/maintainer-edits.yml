@@ -63,16 +63,21 @@ jobs:
             echo "Asked @$AUTHOR on #$PR_NUMBER."
           }
 
-          # workflow_run.pull_requests can be empty for forks. Look up the
-          # open pull requests and read maintainer_can_modify on each one.
-          numbers="$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f head="$HEAD" -f state=open \
-            --paginate --jq '.[].number')"
-          for PR_NUMBER in $numbers; do
-            AUTHOR="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" |
-              jq -r --argjson fork "$FORK_ID" --arg sha "$SHA" '
-                select(.state == "open" and .head.repo.id == $fork and .head.sha == $sha
-                  and .maintainer_can_modify == false and (.user.login | endswith("[bot]") | not))
-                | .user.login')"
-            [[ -n "$AUTHOR" ]] || continue
-            ask
-          done
+          # Fork runs can omit the association. A single head may target
+          # several base branches, so never guess which one requested CI.
+          PR_NUMBER="$(jq -r '.workflow_run.pull_requests[]?.number' "$GITHUB_EVENT_PATH")"
+          if [[ -z "$PR_NUMBER" ]]; then
+            PR_NUMBER="$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f head="$HEAD" -f state=open \
+              --paginate --jq '.[].number')"
+          fi
+          if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "No unique pull request for this CI run. Skipping the reminder."
+            exit 0
+          fi
+          AUTHOR="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" |
+            jq -r --argjson fork "$FORK_ID" --arg sha "$SHA" '
+              select(.state == "open" and .head.repo.id == $fork and .head.sha == $sha
+                and .maintainer_can_modify == false and (.user.login | endswith("[bot]") | not))
+              | .user.login')"
+          [[ -n "$AUTHOR" ]] || exit 0
+          ask
