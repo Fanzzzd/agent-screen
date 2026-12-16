@@ -6,50 +6,50 @@
 # Commits and pull requests, says what to do from an organization's fork.
 name: Maintainer edits
 
-# pull_request_target runs this file from the base branch with a token
-# that can write. The job reads only the event's fields and posts a
-# comment through gh: it never checks out or runs the pull request's code.
-on:  # zizmor: ignore[dangerous-triggers] comments through gh; never checks out or runs the pull request's code
-  pull_request_target:
-    types: [opened, reopened]
+# GitHub blocks pull_request_target by default on public repositories,
+# before it evaluates the job condition. Use the default branch's workflow
+# when CI is requested. Read only GitHub metadata, never code or artifacts.
+on:  # zizmor: ignore[dangerous-triggers] comments through gh without checking out or running pull request code
+  workflow_run:
+    workflows: [CI]
+    types: [requested]
 
 permissions:
   pull-requests: write
 
-# One run at a time per pull request, so a quick close and reopen can't
-# post the comment twice. Neither run is cancelled: the second sees the
-# first one's comment.
-concurrency:
-  group: maintainer-edits-${{ github.event.pull_request.number }}
-  cancel-in-progress: false
-
 jobs:
   ask:
     if: >-
-      github.event.pull_request.head.repo.full_name != github.repository &&
-      github.event.pull_request.maintainer_can_modify == false &&
-      !endsWith(github.event.pull_request.user.login, '[bot]')
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.id &&
+      github.event.workflow_run.head_repository.id != github.event.repository.id
+    # A push or reopen must see any comment the previous run posted.
+    concurrency:
+      group: maintainer-edits-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Ask the author to allow edits by maintainers
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          AUTHOR: ${{ github.event.pull_request.user.login }}
+          FORK_ID: ${{ github.event.workflow_run.head_repository.id }}
+          HEAD: ${{ github.event.workflow_run.head_repository.owner.login }}:${{ github.event.workflow_run.head_branch }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
-          marker='<!-- maintainer-edits -->'
-          # A reopened pull request keeps its comments: ask only once.
-          asked="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate \
-            --jq "[.[] | select(.user.login == \"github-actions[bot]\" and (.body | contains(\"$marker\")))] | length" \
-            | awk '{ n += $1 } END { print n + 0 }')"
-          if ((asked > 0)); then
-            echo "Already asked on #$PR_NUMBER."
-            exit 0
-          fi
-          body="$(mktemp)"
-          cat > "$body" <<MSG
+          ask() {
+            marker='<!-- maintainer-edits -->'
+            # A reopened pull request keeps its comments: ask only once.
+            asked="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate \
+              --jq "[.[] | select(.user.login == \"github-actions[bot]\" and (.body | contains(\"$marker\")))] | length" \
+              | awk '{ n += $1 } END { print n + 0 }')"
+            if ((asked > 0)); then
+              echo "Already asked on #$PR_NUMBER."
+              return
+            fi
+            body="$(mktemp)"
+            cat > "$body" <<MSG
           $marker
           Thanks for the pull request, @$AUTHOR!
 
@@ -59,5 +59,27 @@ jobs:
 
           How to tick it: [Allowing changes to a pull request branch created from a fork](https://docs.github.com/en/pull-requests/how-tos/work-with-forks/allowing-changes-to-a-pull-request-branch-created-from-a-fork).
           MSG
-          gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" -F body=@"$body" > /dev/null
-          echo "Asked @$AUTHOR on #$PR_NUMBER."
+            gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" -F body=@"$body" > /dev/null
+            echo "Asked @$AUTHOR on #$PR_NUMBER."
+          }
+
+          # Fork runs can omit the association. A single head may target
+          # several base branches, so never guess which one requested CI.
+          PR_NUMBER="$(jq -r '.workflow_run.pull_requests[]?.number' "$GITHUB_EVENT_PATH")"
+          if [[ -z "$PR_NUMBER" ]]; then
+            # The PR that requested CI may already have closed.
+            PR_NUMBER="$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f head="$HEAD" -f state=all --paginate |
+              jq -r --argjson fork "$FORK_ID" --arg branch "${HEAD#*:}" --arg sha "$SHA" '
+                .[] | select(.head.repo.id == $fork and .head.ref == $branch and .head.sha == $sha) | .number')"
+          fi
+          if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "No unique pull request for this CI run. Skipping the reminder."
+            exit 0
+          fi
+          AUTHOR="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" |
+            jq -r --argjson fork "$FORK_ID" --arg sha "$SHA" '
+              select(.state == "open" and .head.repo.id == $fork and .head.sha == $sha
+                and .maintainer_can_modify == false and (.user.login | endswith("[bot]") | not))
+              | .user.login')"
+          [[ -n "$AUTHOR" ]] || exit 0
+          ask
