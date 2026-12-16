@@ -10,7 +10,7 @@ use crate::i18n::t;
 use crate::mac::aerospace::AeroSpace;
 use crate::mac::{ax, cg, claims, windows};
 use crate::model::{Display, Disposition, Fate, Home, Origin, Rect, WindowTarget, default_fate};
-use agent_screen_model::stranding::{HomePosition, Placement, Return, SpaceFrame, unheld_home};
+use agent_screen_model::stranding::{HomePosition, Placement, Return, ReturnFrame, unheld_home};
 use std::collections::HashSet;
 
 #[derive(Clone, Debug)]
@@ -261,9 +261,8 @@ pub(crate) fn give_back(
     let window = target.window_id;
     // One the user had minimized goes back to the Dock (#221).
     if let Some(home) = home.filter(|h| h.minimized) {
-        let frame = match cg::return_to(home.placement()) {
-            Return::Home { frame, .. } | Return::Placed { frame, .. } => frame,
-            Return::Stay => return false,
+        let Some(frame) = cg::return_to(home.placement()).return_frame() else {
+            return false;
         };
         match windows::put_back(target, frame) {
             // Back in the Dock, put_back released its claim.
@@ -274,7 +273,9 @@ pub(crate) fn give_back(
                 return true;
             }
             Ok(()) => tracing::warn!("window {window} went back to the Dock but stays claimed"),
-            Err(windows::PutBackError::FrameNotRestored) => {
+            Err(windows::PutBackError::FrameNotRestored)
+                if matches!(frame, ReturnFrame::Home(_)) =>
+            {
                 tracing::warn!(
                     "window {window} went back to the Dock, but its old frame couldn't be restored"
                 );
@@ -382,7 +383,7 @@ fn to_user_screen(target: WindowTarget, main_name: Option<&str>, back: Return) -
 /// where Accessibility reaches it; the claim goes only once the window list
 /// shows it on `space` and on a clear user screen. A failed return goes
 /// back to its previous frame, still claimed, to try again. Blocking.
-fn to_space(target: WindowTarget, destination: SpaceFrame, space: u64) -> bool {
+fn to_space(target: WindowTarget, destination: ReturnFrame, space: u64) -> bool {
     let window = target.window_id;
     let _moving = claims::moving(window);
     let before = cg::window_bounds(window);
@@ -393,17 +394,17 @@ fn to_space(target: WindowTarget, destination: SpaceFrame, space: u64) -> bool {
     // Keep the claim across both moves. The normal placement helper
     // releases it as soon as the frame leaves the Agent Display.
     let written = match destination {
-        SpaceFrame::Home(frame) => ax::set_frame(target, frame),
-        SpaceFrame::Placed(frame) => {
+        ReturnFrame::Home(frame) => ax::set_frame(target, frame),
+        ReturnFrame::Placed(frame) => {
             ax::set_frame_asked_if(target, frame, || destination.may_write(cg::still_clear))
         }
     };
-    if let Err(error) = written {
+    if !destination.ready_for_space(written.is_ok(), || cg::landed_settled(window)) {
         if gone() {
             claims::release(window);
             return true;
         }
-        tracing::warn!("could not return window {window}: its frame wasn't set: {error:?}");
+        tracing::warn!("could not return window {window}: its frame wasn't set: {written:?}");
         return false;
     }
     let moved = cg::move_window_to_space(window, space);

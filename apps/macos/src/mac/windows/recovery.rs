@@ -5,6 +5,7 @@ use crate::mac::{ax, cg};
 use crate::model::{DisplayId, Rect, WindowTarget};
 use agent_screen_model::bring_out;
 use agent_screen_model::bring_out::{AppState, OtherWindow, Plan, Refusal, Step, Undo};
+use agent_screen_model::stranding::ReturnFrame;
 use objc2_application_services::AXUIElement;
 
 /// The app of `target` as the rules for bringing a window out read it
@@ -123,7 +124,13 @@ pub(crate) fn bring_out_if(
                 // Once shown, it is on the display.
                 let leaving = (reached == Some(Step::Shown)).then_some(bounds);
                 let undo = bring_out::undo(reached, &app_state(target, leaving));
-                run_undo(target, &window, home, &undo, Some(bounds));
+                run_undo(
+                    target,
+                    &window,
+                    ReturnFrame::Home(home),
+                    &undo,
+                    Some(bounds),
+                );
             }
             out.map(|()| Some(home))
         }
@@ -137,7 +144,13 @@ pub(crate) fn bring_out_if(
                     target.window_id
                 );
                 let undo = bring_out::undo_while_hidden(minimized, shown);
-                run_undo(target, &window, home, &undo, Some(bounds));
+                run_undo(
+                    target,
+                    &window,
+                    ReturnFrame::Home(home),
+                    &undo,
+                    Some(bounds),
+                );
             }
             out.map(|()| minimized.then_some(home))
         }
@@ -151,7 +164,7 @@ pub(crate) fn bring_out_if(
                 run_undo(
                     target,
                     &window,
-                    home,
+                    ReturnFrame::Home(home),
                     &[Undo::Minimize, Undo::RestoreFrame],
                     Some(bounds),
                 );
@@ -413,7 +426,7 @@ impl Recovered {
     /// onto the Space it came from. Blocking.
     pub(crate) fn undo(self, target: WindowTarget) {
         if let Some(home) = self.docked
-            && let Err(e) = put_back(target, home)
+            && let Err(e) = put_back(target, ReturnFrame::Home(home))
         {
             tracing::warn!("window {}: {e}", target.window_id);
         }

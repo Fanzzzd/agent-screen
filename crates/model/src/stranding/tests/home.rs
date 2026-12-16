@@ -1,6 +1,62 @@
 use super::*;
 
 #[test]
+fn a_rejected_size_after_a_position_write_can_still_return_to_the_space() {
+    let main = screen(1, rect(0.0, 0.0, 1500.0, 980.0), User);
+    let (target, _) = return_to(centered(), 1, &[main])
+        .space_target(Some(42))
+        .unwrap();
+    let ReturnFrame::Placed(requested) = target else {
+        panic!("expected a fallback for the missing screen");
+    };
+    // Chromium accepted the position but rejected the requested size (#167).
+    let actual = rect(requested.x, requested.y, 900.0, 650.0);
+    let written = actual == requested;
+    assert!(!written);
+    assert!(target.ready_for_space(written, || landed(Some(actual), &[main])));
+    let hidden = screen(20, main.bounds, Agent);
+    assert!(!target.ready_for_space(written, || landed(Some(actual), &[hidden])));
+    assert!(!target.ready_for_space(written, || landed(None, &[main])));
+}
+
+#[test]
+fn minimizing_does_not_authorize_a_stale_dock_fallback_or_its_retry() {
+    let main = screen(1, rect(0.0, 0.0, 1500.0, 980.0), User);
+    let external = screen(2, main.bounds.offset(1500.0, 0.0), User);
+    let back = return_to(restore_at(external, 1750.0, 350.0), 1, &[main]);
+    let destination = back.return_frame().unwrap();
+    let clear = |frame: Rect| users_only_at(frame.mid(), &[main]);
+    let hidden = screen(20, main.bounds, Agent);
+    let occupied = |frame: Rect| users_only_at(frame.mid(), &[hidden]);
+    assert!(destination.may_write(clear));
+    // An Agent Display took the chosen spot during minimization.
+    let mut attempts = 0;
+    assert!(!destination.restore_docked(occupied, |_, allowed| {
+        attempts += 1;
+        allowed()
+    }));
+    assert_eq!(attempts, 2);
+    // The position passed, but the size and the retry see the new layout.
+    let checks = core::cell::Cell::new(0);
+    assert!(!destination.restore_docked(
+        |frame| {
+            let n = checks.get();
+            checks.set(n + 1);
+            if n == 0 {
+                clear(frame)
+            } else {
+                occupied(frame)
+            }
+        },
+        |_, allowed| allowed() && allowed()
+    ));
+    assert_eq!(checks.get(), 3);
+    assert!(!destination.may_release_docked(false, clear));
+    assert!(!destination.may_release_docked(true, occupied));
+    assert!(destination.may_release_docked(true, clear));
+}
+
+#[test]
 fn a_launcher_window_keeps_its_source_across_the_move_before_handover() {
     let user = screen(1, rect(0.0, 0.0, 1500.0, 980.0), User);
     let frame = rect(100.0, 80.0, 800.0, 600.0);
@@ -25,7 +81,7 @@ fn a_space_fallback_rechecks_the_layout_before_writes_and_release() {
     let external = screen(2, main.bounds.offset(1500.0, 0.0), User);
     let back = return_to(restore_at(external, 1750.0, 350.0), 1, &[main]);
     let (target, _) = back.space_target(Some(42)).unwrap();
-    let SpaceFrame::Placed(frame) = target else {
+    let ReturnFrame::Placed(frame) = target else {
         panic!("an unplugged source requires a guarded fallback");
     };
     let hidden = screen(20, main.bounds, Agent);
@@ -79,13 +135,13 @@ fn unplugging_a_display_preserves_a_surviving_space_at_a_safe_frame() {
     let space = home.space_to_restore(&[41, 42]);
     assert_eq!(
         back.space_target(space),
-        Some((SpaceFrame::Placed(rect(350.0, 190.0, 800.0, 600.0)), 42))
+        Some((ReturnFrame::Placed(rect(350.0, 190.0, 800.0, 600.0)), 42))
     );
     assert_eq!(back.space_target(home.space_to_restore(&[41])), None);
     assert_eq!(Return::Stay.space_target(space), None);
     assert_eq!(
         return_to(home.placement(), 2, &[external]).space_target(space),
-        Some((SpaceFrame::Home(frame), 42))
+        Some((ReturnFrame::Home(frame), 42))
     );
 }
 

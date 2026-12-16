@@ -249,14 +249,42 @@ pub enum Return {
     Stay,
 }
 
-/// A return to another Space keeps the placement's write policy (ADR 0018).
+/// A return to the Dock or another Space keeps the placement's write
+/// policy (ADR 0018).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum SpaceFrame {
+pub enum ReturnFrame {
     Home(Rect),
     Placed(Rect),
 }
 
-impl SpaceFrame {
+impl ReturnFrame {
+    /// A fallback can land even when the app rejects a later size write
+    /// (#167). Check the window list before giving up on its Space.
+    pub fn ready_for_space(self, written: bool, landed: impl FnOnce() -> bool) -> bool {
+        written || (matches!(self, Self::Placed(_)) && landed())
+    }
+
+    /// Restore the minimized window's frame, retrying once. Both attempts
+    /// must consult the live layout inside each App Turn.
+    pub fn restore_docked(
+        self,
+        clear: impl Fn(Rect) -> bool,
+        mut restore: impl FnMut(Rect, &dyn Fn() -> bool) -> bool,
+    ) -> bool {
+        let (Self::Home(frame) | Self::Placed(frame)) = self;
+        let allowed = || self.may_write(&clear);
+        restore(frame, &allowed) || restore(frame, &allowed)
+    }
+
+    /// A minimized window has no listed frame. A fallback must have
+    /// completed and still be clear before its claim can go.
+    pub fn may_release_docked(self, restored: bool, clear: impl FnOnce(Rect) -> bool) -> bool {
+        match self {
+            Self::Home(_) => true,
+            Self::Placed(frame) => restored && clear(frame),
+        }
+    }
+
     /// An exact restore was checked when picked. Each fallback write
     /// checks again after it acquires the App Turn.
     pub fn may_write(self, still_clear: impl FnOnce(Rect) -> bool) -> bool {
@@ -268,13 +296,17 @@ impl SpaceFrame {
 }
 
 impl Return {
-    /// Where to put a window recovered from a still-valid macOS Space.
-    pub fn space_target(self, space: Option<u64>) -> Option<(SpaceFrame, u64)> {
+    pub fn return_frame(self) -> Option<ReturnFrame> {
         match self {
-            Self::Home { frame, .. } => Some((SpaceFrame::Home(frame), space?)),
-            Self::Placed { frame, .. } => Some((SpaceFrame::Placed(frame), space?)),
+            Self::Home { frame, .. } => Some(ReturnFrame::Home(frame)),
+            Self::Placed { frame, .. } => Some(ReturnFrame::Placed(frame)),
             Self::Stay => None,
         }
+    }
+
+    /// Where to put a window recovered from a still-valid macOS Space.
+    pub fn space_target(self, space: Option<u64>) -> Option<(ReturnFrame, u64)> {
+        Some((self.return_frame()?, space?))
     }
 }
 
