@@ -1,6 +1,7 @@
 //! Executes Accessibility and pointer actions on a resolved element.
 
 use super::super::input::keyboard::app_busy;
+use super::super::input::mouse::prepare_error;
 use super::super::input::{show_pointer, stopped_input};
 use super::insert_text;
 use super::values_adapter::AxValues;
@@ -8,12 +9,77 @@ use super::{element_center, unreachable_center};
 use crate::control::server::ControlError;
 use crate::control::{off, shared_app};
 use crate::core::Core;
-use crate::mac::input::Button;
+use crate::mac::input::{Button, Forwarder, PrepareError};
 use crate::mac::{ax, cg};
 use crate::model::{DisplayId, WindowTarget};
 use agent_screen_model::shared_app::{Center, ClickEnd, ElementPress, Front, element_press};
 use gpui::{AsyncApp, Entity};
 use std::time::Instant;
+
+#[test]
+fn a_covering_window_during_release_blocks_the_element_click() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    futures::executor::block_on(async {
+        let forwarder = Forwarder::for_display(81);
+        let host = Arc::new(AtomicU32::new(7));
+        let changed = host.clone();
+        let (resume, wait) = std::sync::mpsc::channel();
+        forwarder.after(move || {
+            wait.recv().unwrap();
+            changed.store(12, Ordering::Release);
+        });
+        let mut click = std::pin::pin!(resolve_click(&forwarder, async {
+            let at = Center::of(true, Some(host.load(Ordering::Acquire)), &[7]);
+            (at, Some(()))
+        }));
+        assert!(futures::poll!(&mut click).is_pending());
+        resume.send(()).unwrap();
+        assert!(matches!(click.await, Err(PrepareError::Guard(_))));
+    });
+}
+
+#[test]
+fn handback_during_release_cancels_element_lookup() {
+    use agent_screen_model::takeover_end::Takeover;
+
+    futures::executor::block_on(async {
+        let forwarder = Forwarder::for_display(82);
+        let (resume, wait) = std::sync::mpsc::channel();
+        forwarder.after(move || wait.recv().unwrap());
+        let mut click = std::pin::pin!(resolve_click::<()>(&forwarder, async {
+            panic!("a cancelled click must not resolve the element")
+        }));
+        assert!(futures::poll!(&mut click).is_pending());
+        forwarder.takeover(Takeover { on: true, epoch: 1 });
+        forwarder.takeover(Takeover {
+            on: false,
+            epoch: 2,
+        });
+        resume.send(()).unwrap();
+        assert!(matches!(click.await, Err(PrepareError::Takeover)));
+    });
+}
+
+/// Wait for the previous up before reading the element's live frame and host.
+async fn resolve_click<T>(
+    forwarder: &Forwarder,
+    resolve: impl Future<Output = (Center, Option<T>)>,
+) -> Result<T, PrepareError<ControlError>> {
+    let epoch = forwarder.takeover_epoch();
+    forwarder.prepare_click(false).await?;
+    let (at, target) = resolve.await;
+    if forwarder.agent_stopped() || forwarder.takeover_epoch() != epoch {
+        return Err(PrepareError::Takeover);
+    }
+    match (at, target) {
+        (Center::Window, Some(target)) => Ok(target),
+        _ => Err(PrepareError::Guard(ControlError::failed(
+            unreachable_center(at),
+        ))),
+    }
+}
 
 /// One action on an accessibility element. AX actions reach background apps
 /// without focusing them; clicks go through the input forwarder at the
@@ -30,7 +96,7 @@ pub(in crate::control::agent) async fn act(
     opens_menu: bool,
     element: &ax::Element,
     value: Option<String>,
-    forwarder: crate::mac::input::Forwarder,
+    forwarder: Forwarder,
     cx: &mut AsyncApp,
 ) -> Result<Option<String>, ControlError> {
     let bounds = cg::display_bounds(id);
@@ -47,25 +113,28 @@ pub(in crate::control::agent) async fn act(
     if act.forwarder.agent_stopped() {
         return Err(act.stopped_before());
     }
-    let frame = {
+    // AX actions may show the pointer before a fallback click. A posted
+    // click always resolves its own center after waiting for release.
+    if !matches!(action, "click" | "double_click" | "right_click") {
         let element = ax::Sendable(element.clone());
-        cx.background_executor()
+        let frame = cx
+            .background_executor()
             .spawn(async move { ax::frame(element.get()) })
-            .await
-    };
+            .await;
+        act.center = frame.map(|f| f.mid()).filter(|c| bounds.contains(*c));
+    }
     if act.forwarder.agent_stopped() {
         return Err(act.stopped_before());
     }
-    act.center = frame.map(|f| f.mid()).filter(|c| bounds.contains(*c));
     let mut note = None;
     match action {
         "press" => note = act.press(cx).await?,
-        "click" => _ = act.click(Button::Left, 1, None, cx).await?,
-        "double_click" => _ = act.click(Button::Left, 2, None, cx).await?,
-        "right_click" => _ = act.click(Button::Right, 1, None, cx).await?,
+        "click" => act.click(Button::Left, 1, cx).await?,
+        "double_click" => act.click(Button::Left, 2, cx).await?,
+        "right_click" => act.click(Button::Right, 1, cx).await?,
         "show_menu" => {
             if !act.perform("AXShowMenu", cx).await? {
-                act.click(Button::Right, 1, None, cx).await?;
+                act.click(Button::Right, 1, cx).await?;
             }
         }
         "focus" => act.focus(cx).await?,
@@ -116,7 +185,7 @@ struct Act<'a> {
     action: &'a str,
     opens_menu: bool,
     element: &'a ax::Element,
-    forwarder: crate::mac::input::Forwarder,
+    forwarder: Forwarder,
     /// The element's center, when it is on the display.
     center: Option<(f64, f64)>,
 }
@@ -174,18 +243,32 @@ impl Act<'_> {
         &self,
         button: Button,
         count: i64,
-        own: Option<Vec<u32>>,
         cx: &mut AsyncApp,
-    ) -> Result<Option<WindowTarget>, ControlError> {
+    ) -> Result<(), ControlError> {
         let (id, forwarder) = (self.id, &self.forwarder);
         if forwarder.agent_stopped() {
             return Err(stopped_input(id, "the click", false));
         }
-        let c = self.center.ok_or_else(|| {
-            ControlError::failed("the element has no visible frame on the display")
-        })?;
+        let epoch = forwarder.takeover_epoch();
+        let (c, own) = resolve_click(forwarder, async {
+            let item = ax::Sendable(self.element.clone());
+            let window = self.window;
+            let frame = off(cx, move || {
+                if !ax::in_window(item.get(), window, true) {
+                    return None;
+                }
+                ax::frame(item.get())
+            })
+            .await;
+            let bounds = cg::display_bounds(id);
+            let center = frame.map(|f| f.mid()).filter(|c| bounds.contains(*c));
+            let (at, own) = element_center(self.element, window, center, cx).await;
+            (at, center.map(|point| (point, own)))
+        })
+        .await
+        .map_err(|error| prepare_error(self.core, error, cx))?;
         shared_app::posted_press_allowed(c, "click", cx).await?;
-        if forwarder.agent_stopped() {
+        if forwarder.agent_stopped() || forwarder.takeover_epoch() != epoch {
             return Err(stopped_input(id, "the click", false));
         }
         show_pointer(self.core, id, c, true, cx);
@@ -195,7 +278,7 @@ impl Act<'_> {
                 button,
                 count,
                 crate::keychord::Modifiers::default(),
-                own,
+                Some(own),
                 true,
                 None,
             )
@@ -218,18 +301,11 @@ impl Act<'_> {
             // A double click cut after its first press: final, never
             // queued, so it is never pressed more times than asked.
             ClickEnd::Partial => Err(shared_app::partial_click(count)),
-            ClickEnd::Sent | ClickEnd::Nothing => Ok(clicked.hit),
+            ClickEnd::Sent => Ok(()),
+            ClickEnd::Nothing => Err(ControlError::failed(
+                "the click did not reach the element's window. Take a screenshot and get_window_state before you retry",
+            )),
         }
-    }
-
-    async fn press_click(&self, cx: &mut AsyncApp) -> Result<(), ControlError> {
-        let (_, own) = element_center(self.element, self.window, self.center, cx).await;
-        if self.click(Button::Left, 1, Some(own), cx).await?.is_none() {
-            return Err(ControlError::failed(
-                "as the click went out, the window at the element's center was not the element's own, or there was none, so nothing was sent and the element was not pressed. Take a screenshot and get_window_state before you retry",
-            ));
-        }
-        Ok(())
     }
 
     async fn press(&self, cx: &mut AsyncApp) -> Result<Option<String>, ControlError> {
@@ -255,12 +331,12 @@ impl Act<'_> {
         match element_press(listed, front, user_window, at) {
             ElementPress::Ax => {
                 if !self.perform("AXPress", cx).await? {
-                    self.press_click(cx).await?;
+                    self.click(Button::Left, 1, cx).await?;
                 }
                 Ok(None)
             }
             ElementPress::PostedClick => {
-                self.press_click(cx).await?;
+                self.click(Button::Left, 1, cx).await?;
                 Ok(Some(UNLISTED_PRESS_NOTE.to_string()))
             }
             ElementPress::WaitForFront => Err(shared_app::unlisted_press(window, cx).await),

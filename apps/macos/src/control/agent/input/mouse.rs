@@ -98,7 +98,7 @@ async fn prepare_press(
     Ok(())
 }
 
-pub(super) fn prepare_error(
+pub(in crate::control::agent) fn prepare_error(
     core: &Entity<Core>,
     error: PrepareError<ControlError>,
     cx: &AsyncApp,
