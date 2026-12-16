@@ -54,13 +54,34 @@ gpui_apple = { path = "vendor/gpui_apple" }
 
 # Skip full variable debuginfo for faster local incremental builds while keeping
 # file names and line numbers in backtraces (same strategy as astral-sh/uv#21546).
+# Keep unpacked split-debuginfo and mirror build-override so build-script and
+# proc-macro dependencies do not compile twice (same strategy as zed-industries/zed).
 [profile.dev]
 debug = "line-tables-only"
+split-debuginfo = "unpacked"
 
-# The test builds draw and lay out at about the speed users get: GPUI
-# unoptimized takes tens of ms a frame, which hides what animations do.
+[profile.dev.build-override]
+debug = 0
+split-debuginfo = "unpacked"
+
+# Third-party crates do not need debuginfo in dev builds; dropping it shrinks
+# per-worktree target/ size (same strategy as agent-of-empires).
 [profile.dev.package."*"]
-opt-level = 2
+debug = 0
+
+# Keep GPUI and its rendering/layout hot path optimized so dev and test frames
+# draw at near-release speed without forcing opt-level = 2 on unrelated crates.
+[profile.dev.package]
+gpui = { opt-level = 2, debug = 0 }
+gpui_apple = { opt-level = 2, debug = 0 }
+gpui_macos = { opt-level = 2, debug = 0 }
+gpui_platform = { opt-level = 2, debug = 0 }
+taffy = { opt-level = 2, debug = 0 }
+etagere = { opt-level = 2, debug = 0 }
+image = { opt-level = 2, debug = 0 }
+resvg = { opt-level = 2, debug = 0 }
+tiny-skia = { opt-level = 2, debug = 0 }
+usvg = { opt-level = 2, debug = 0 }
 
 # Parallel ThinLTO for smaller, faster release builds without stripping symbols
 # needed by `crash.rs` panic backtraces (same strategy as zed-industries/zed).
