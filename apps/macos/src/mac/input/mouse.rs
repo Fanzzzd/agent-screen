@@ -1,7 +1,7 @@
 use super::focus::display_of;
 use super::routing::{Hit, hits, is_list, menu_pids_for, topmost_hit_in};
 use super::stamping::{deliver_if, post_now, post_now_if, scroll_event, stamp_routing};
-use super::worker::{PostedDown, Worker};
+use super::worker::{PostedDown, Press, Worker};
 use super::{Button, SSEventSetWindowLocation, activations, is_front};
 use crate::mac::click_diagnostics::Event as ClickEvent;
 use crate::mac::viewer_input::GESTURE;
@@ -252,11 +252,10 @@ impl Worker {
         self.posted = Some(PostedDown {
             target,
             group,
-            viewer: match source {
-                PointerSource::Press(t) | PointerSource::Release(t) => Some(t),
-                _ => None,
+            press: match source {
+                PointerSource::Press(t) | PointerSource::Release(t) => Press::Viewer(t),
+                _ => Press::SingleCall,
             },
-            agent: false,
             at,
             moved: false,
         });
@@ -306,7 +305,7 @@ impl Worker {
     pub(super) fn posted_for(&self, token: Token) -> bool {
         self.posted
             .as_ref()
-            .is_some_and(|p| p.viewer == Some(token))
+            .is_some_and(|p| p.press == Press::Viewer(token))
     }
 
     /// Hold the window whose title bar the user pressed in the Viewer, to
@@ -358,13 +357,13 @@ impl Worker {
     /// A new press must not overwrite an agent's still-pending release.
     pub(super) fn ready_for_press(&mut self) -> bool {
         self.release_agent_button();
-        !self.posted.as_ref().is_some_and(|g| g.agent)
+        !self.posted.as_ref().is_some_and(|g| g.press.split())
     }
 
     /// Let go of a button an agent left held, where its pointer was, not
     /// where the user now presses: an agent's drag drops where it was.
     pub(super) fn release_agent_button(&mut self) {
-        if let Some(g) = self.posted.as_ref().filter(|g| g.agent) {
+        if let Some(g) = self.posted.as_ref().filter(|g| g.press.split()) {
             self.mouse_up(g.at, Button::Left, 1, CGEventFlags::empty());
         }
     }
@@ -466,12 +465,15 @@ impl Worker {
         let event = self.mouse_event(button.up(), at, g.target, button, clicks, g.group, flags);
         // Only a split agent press has a retry path. The Viewer has
         // already ended its gesture and must be free to hover again.
-        let retryable = g.agent;
+        let retryable = g.press.split();
         let sent = release_button(&mut self.posted, |press| {
             event.is_some_and(|event| deliver_if(&event, press.target.pid, false, || true))
         });
         if !retryable {
             self.posted = None;
+        } else if let Some(press) = &mut self.posted {
+            // A refused release still owes an up, never another drag step.
+            press.press = Press::ReleaseOnly;
         }
         sent
     }

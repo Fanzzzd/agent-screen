@@ -1,6 +1,6 @@
 use super::super::Button;
 use super::super::mouse::PointerSource;
-use super::super::worker::{PostedDown, Worker};
+use super::super::worker::{PostedDown, Press, Worker};
 use crate::mac::app_turn;
 use crate::model::WindowTarget;
 use objc2_core_graphics::CGEventFlags;
@@ -17,8 +17,7 @@ fn dragging(pid: i32, moved: bool) -> Worker {
             window_id: u32::MAX - 1,
         },
         group: 1,
-        agent: true,
-        viewer: None,
+        press: Press::AgentHeld,
         at: PREVIOUS,
         moved,
     });
@@ -58,8 +57,7 @@ fn viewer_up_timeout_does_not_block_the_next_hover() {
         .admit(gesture.snapshot().unwrap(), 0, PREVIOUS)
         .unwrap();
     let press = worker.posted.as_mut().unwrap();
-    press.agent = false;
-    press.viewer = Some(admission.token);
+    press.press = Press::Viewer(admission.token);
     app_turn::bind(94);
     let refusal = timeout(pid);
     app_turn::note(refusal);
@@ -113,13 +111,10 @@ fn complete_drag_routes_start_only_after_the_old_press_is_released() {
             assert_eq!(forwarder.take_busy(), Some(refusal));
 
             // Both routes finish without posting another down or up.
-            let result = forwarder
-                .start_agent_drag(async {
-                    assert_eq!(forwarder.run(|w| w.posted.is_none()).await, Some(true));
-                    route
-                })
+            let ready = forwarder
+                .prepare_agent_points(&[PREVIOUS, (50., 60.)], async |_| Ok::<_, ()>(()))
                 .await;
-            assert_eq!(result, Some(route));
+            assert_eq!(ready, Ok(true), "{route}");
             assert_eq!(forwarder.run(|w| w.posted.is_none()).await, Some(true));
         }
     });
@@ -154,6 +149,74 @@ fn real_input_and_shared_app_clicks_end_a_timed_out_drag_before_routing() {
             assert!(forwarder.move_to((-1e9, -1e9)).await.is_ok());
             // Hover hit-tests the point. A drag would reuse the old target.
             assert_eq!(forwarder.run(|w| w.cache.is_some()).await, Some(true));
+        }
+    });
+}
+
+#[test]
+fn takeover_timeout_cannot_resume_a_drag_after_handback() {
+    futures::executor::block_on(async {
+        let forwarder = super::super::Forwarder::for_display(88);
+        let refusal = timeout(i32::MAX - 7);
+        let result = forwarder
+            .run(move |w| {
+                w.posted = dragging(refusal.pid(), true).posted;
+                app_turn::note(refusal);
+                w.mouse_up(PREVIOUS, Button::Left, 1, CGEventFlags::empty())
+            })
+            .await;
+        assert_eq!(result, Some(false));
+        assert_eq!(forwarder.take_busy(), Some(refusal));
+        // The next job is the cleanup queued by Takeover, also refused.
+        forwarder
+            .stopped
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let pending = forwarder
+            .run(move |w| {
+                app_turn::note(refusal);
+                w.release_agent_button();
+                w.posted.as_ref().map(|g| g.at)
+            })
+            .await;
+        assert_eq!(pending, Some(Some(PREVIOUS)));
+        assert_eq!(forwarder.take_busy(), Some(refusal));
+        forwarder.stop_agent(false);
+        assert!(forwarder.move_to((-1e9, -1e9)).await.is_ok());
+        assert_eq!(
+            forwarder
+                .run(|w| (w.posted.is_none(), w.cache.is_some()))
+                .await,
+            Some((true, true))
+        );
+    });
+}
+
+#[test]
+fn a_changed_press_or_drag_endpoint_is_refused_after_release() {
+    futures::executor::block_on(async {
+        let forwarder = super::super::Forwarder::for_display(87);
+        let to = (50., 60.);
+        for (points, changed) in [
+            (&[PREVIOUS][..], PREVIOUS),
+            (&[PREVIOUS, to][..], PREVIOUS),
+            (&[PREVIOUS, to][..], to),
+        ] {
+            let seeded = forwarder
+                .run(|w| {
+                    w.posted = dragging(i32::MAX - 8, true).posted;
+                })
+                .await;
+            assert_eq!(seeded, Some(()));
+            // The point becomes unavailable when the old up gets through.
+            let result = forwarder
+                .prepare_agent_points(points, async |at| {
+                    if at == changed && forwarder.run(|w| w.posted.is_none()).await == Some(true) {
+                        return Err(at);
+                    }
+                    Ok(())
+                })
+                .await;
+            assert_eq!(result, Err(changed));
         }
     });
 }

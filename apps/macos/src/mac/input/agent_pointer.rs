@@ -1,6 +1,7 @@
 use super::forwarder::Forwarder;
 use super::mouse::PointerSource;
 use super::stamping::WHEEL_GAP;
+use super::worker::Press;
 use super::{Button, Clicked, PRESS_DELAY_MS, PopupClosed, Sent, flags};
 use crate::keychord::Modifiers;
 use crate::model::WindowTarget;
@@ -186,13 +187,23 @@ impl Forwarder {
             .unwrap_or(false)
     }
 
-    /// A complete drag can finish entirely outside the input worker.
-    /// Don't poll its routing future until the previous press is up.
-    pub(crate) async fn start_agent_drag<T>(&self, route: impl Future<Output = T>) -> Option<T> {
-        if !self.prepare_agent_press().await {
-            return None;
+    /// A prompt or another display's window can cover either endpoint
+    /// during the wait for the previous release.
+    pub(crate) async fn prepare_agent_points<E>(
+        &self,
+        points: &[(f64, f64)],
+        mut guard: impl AsyncFnMut((f64, f64)) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        for &at in points {
+            guard(at).await?;
         }
-        Some(route.await)
+        if !self.prepare_agent_press().await {
+            return Ok(false);
+        }
+        for &at in points {
+            guard(at).await?;
+        }
+        Ok(true)
     }
 
     /// Half a click, for drags an agent drives step by step. The window hit
@@ -232,11 +243,15 @@ impl Forwarder {
                 if hit.is_some()
                     && let Some(g) = &mut w.posted
                 {
-                    g.agent = true;
+                    g.press = Press::AgentHeld;
                 }
                 Ok(hit)
             } else {
-                let target = w.posted.as_ref().filter(|g| g.agent).map(|g| g.target);
+                let target = w
+                    .posted
+                    .as_ref()
+                    .filter(|g| g.press.split())
+                    .map(|g| g.target);
                 Ok(target.filter(|_| w.mouse_up(at, Button::Left, 1, flags(m))))
             }
         })
@@ -252,9 +267,14 @@ impl Forwarder {
             if !source.allowed() {
                 return Err(Interrupted { sent: false });
             }
-            let sent = if w.posted.as_ref().is_some_and(|g| g.agent) {
+            let sent = if w
+                .posted
+                .as_ref()
+                .is_some_and(|g| g.press == Press::AgentHeld)
+            {
                 w.mouse_dragged_while(to, Button::Left, CGEventFlags::empty(), || source.allowed())
             } else {
+                w.release_agent_button();
                 w.mouse_moved(to, CGEventFlags::empty(), source)
             };
             if !source.allowed() {

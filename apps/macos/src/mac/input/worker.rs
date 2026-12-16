@@ -13,12 +13,24 @@ use objc2_core_graphics::{
 };
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Press {
+    SingleCall,
+    Viewer(agent_screen_model::viewer_gesture::Token),
+    AgentHeld,
+    ReleaseOnly,
+}
+
+impl Press {
+    pub(super) fn split(self) -> bool {
+        matches!(self, Self::AgentHeld | Self::ReleaseOnly)
+    }
+}
+
 pub(super) struct PostedDown {
     pub(super) target: WindowTarget,
     pub(super) group: i64,
-    pub(super) viewer: Option<agent_screen_model::viewer_gesture::Token>,
-    /// Pressed by an agent's `left_mouse_down`, which holds it across calls.
-    pub(super) agent: bool,
+    pub(super) press: Press,
     /// Where the pointer last was in this gesture.
     pub(super) at: (f64, f64),
     /// Whether the button moved since the press.
