@@ -4,7 +4,7 @@ use super::turn::{TURN, warp};
 use crate::mac::{
     activity, cg,
     clock::{Stamp, now},
-    cursor_guard::with_user_displays,
+    cursor_guard::{with_pointer_layout, with_user_displays},
     viewer_input::{GESTURE, private_press},
     windows,
 };
@@ -82,6 +82,7 @@ pub(crate) fn post_viewer(
     send: impl FnOnce(),
 ) -> bool {
     let up = post.phase == Phase::Up;
+    let change = cg::display_change_state();
     let bounds = cg::display_bounds(post.display);
     let check = GESTURE.lock().check_placement(post, bounds, now());
     if let Err(reason) = check {
@@ -96,7 +97,6 @@ pub(crate) fn post_viewer(
         }
         return plain(post, send, reason);
     }
-    let bounds = cg::display_bounds(post.display);
     let at = (point.x, point.y);
     let mut gesture = GESTURE.lock();
     let mut turn = TURN.lock();
@@ -104,9 +104,6 @@ pub(crate) fn post_viewer(
     let check = gesture.check_placement(post, bounds, now).and_then(|()| {
         if !bounds.contains(at) || (up && global(post.at, bounds) != Some(at)) {
             return Err("target_mismatch");
-        }
-        if continuing && !with_user_displays(|users| !users.is_empty()) {
-            return Err("layout_unavailable");
         }
         Ok(())
     });
@@ -117,8 +114,13 @@ pub(crate) fn post_viewer(
             if saved != current {
                 return Err("cursor_moved");
             }
-            with_user_displays(|users| turn.place(bounds, saved, now, users))
-                .ok_or("placement_unavailable")
+            with_pointer_layout(|layout| {
+                if change.reconfiguring || change.generation != layout.generation {
+                    return Err("layout_changed");
+                }
+                turn.place(bounds, saved, now, layout)
+                    .ok_or("placement_unavailable")
+            })
         } else {
             turn.placement()
                 .filter(|_| turn.held() == Some(post.token))
@@ -129,7 +131,8 @@ pub(crate) fn post_viewer(
         Err(reason) => reason,
         Ok(serial) => {
             let tracked = turn.track(serial, post.token, now, up);
-            if tracked && warp(at) {
+            let valid = tracked && target_current(&turn, serial, post.display, at, change);
+            if valid && warp(at) {
                 send();
                 if up {
                     gesture.stop_tracking(post.token);
@@ -149,10 +152,12 @@ pub(crate) fn post_viewer(
             } else {
                 turn.released(serial, None);
             }
-            if tracked {
-                "warp_failed"
-            } else {
+            if !tracked {
                 "tracking_refused"
+            } else if !valid {
+                "layout_changed"
+            } else {
+                "warp_failed"
             }
         }
     };
@@ -165,6 +170,22 @@ pub(crate) fn post_viewer(
         cursor::hide();
     }
     plain(post, send, reason)
+}
+
+/// Re-read the original display under both locks. Check the change counter
+/// last so a rearrangement during either lookup also cancels this warp.
+fn target_current(
+    turn: &PointerTurn,
+    serial: ReleasePointer,
+    display: u32,
+    at: Point,
+    change: cg::DisplayChangeState,
+) -> bool {
+    let bounds = cg::display_bounds(display);
+    let role = cg::window_display_role(display);
+    with_pointer_layout(|layout| turn.can_warp(serial, bounds, role, at, layout))
+        && !change.reconfiguring
+        && cg::display_change_state() == change
 }
 
 enum Timer {
@@ -301,7 +322,7 @@ pub(crate) fn interrupt_viewer(input: PointerInput, timestamp: Stamp, at: Point)
     let mut gesture = GESTURE.lock();
     gesture.sample(input, timestamp);
     let mut turn = TURN.lock();
-    match with_user_displays(|users| turn.pointer_input(input, timestamp, at, users))? {
+    match with_pointer_layout(|layout| turn.pointer_input(input, timestamp, at, layout))? {
         PointerAction::Follow(home) => {
             cursor::follow();
             Some(home)

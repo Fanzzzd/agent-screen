@@ -109,8 +109,16 @@ mod tests {
         Stamp(Duration::from_nanos(ns))
     }
     use super::*;
-    use crate::pointer_turn::{Pause, PointerAction, PointerTurn};
+    use crate::pointer_turn::{Pause, PointerAction, PointerLayout, PointerTurn};
     const USERS: &[Rect] = &[Rect::new(0., 0., 500., 500.)];
+    const LAYOUT: PointerLayout<'static> = PointerLayout {
+        generation: 1,
+        users: USERS,
+    };
+    const EMPTY: PointerLayout<'static> = PointerLayout {
+        users: &[],
+        ..LAYOUT
+    };
     use crate::viewer_gesture::{
         PointerInput::{Down, LeftDrag, LeftUp, Motion, Scroll},
         tests::captured,
@@ -228,6 +236,52 @@ mod tests {
     }
 
     #[test]
+    fn display_change_before_refresh_does_not_retarget_a_user_click() {
+        let (_, a) = captured();
+        let mut turn = PointerTurn::default();
+        let old = a.picture.bounds;
+        let id = turn.place(old, (10., 10.), t(10), LAYOUT).unwrap();
+        let pending = PointerLayout {
+            generation: 2,
+            users: &[],
+        };
+        // A User Display now covers the old Agent Display. Its bounds
+        // have not reached the guard yet.
+        assert_eq!(
+            turn.pointer_input(Down, t(11), old.mid(), pending),
+            Some(PointerAction::Interrupt(None))
+        );
+        assert!(turn.recovery(id, true));
+        assert_eq!(turn.pointer_input(Down, t(12), old.mid(), pending), None);
+        turn.released(id, Some(t(14)));
+        assert_eq!(turn.pointer_input(LeftUp, t(13), old.mid(), pending), None);
+    }
+
+    #[test]
+    fn display_change_while_waiting_for_the_turn_refuses_the_warp() {
+        use crate::model::DisplayRole::{Agent, User};
+        let (_, a) = captured();
+        let mut turn = PointerTurn::default();
+        let old = a.picture.bounds;
+        let id = turn.place(old, (10., 10.), t(10), LAYOUT).unwrap();
+        let at = old.mid();
+        let changed = PointerLayout {
+            generation: 2,
+            ..LAYOUT
+        };
+        assert!(turn.can_warp(id, old, Agent, at, LAYOUT));
+        assert!(!turn.can_warp(id, old, Agent, at, changed));
+        assert!(!turn.can_warp(id, old.offset(1., 0.), Agent, at, LAYOUT));
+        assert!(!turn.can_warp(id, old, User, at, LAYOUT));
+        assert!(!turn.can_warp(id, old, Agent, (10., 10.), LAYOUT));
+        let overlap = PointerLayout {
+            users: &[old],
+            ..LAYOUT
+        };
+        assert!(!turn.can_warp(id, old, Agent, at, overlap));
+    }
+
+    #[test]
     fn user_display_motion_never_changes_the_viewer_return_point() {
         let (_, a) = captured();
         let home = (11., 12.);
@@ -236,16 +290,16 @@ mod tests {
         for input in [Down, LeftDrag((9., -6.)), LeftUp, Motion((4., 1.)), Scroll] {
             for held in [false, true] {
                 let mut turn = PointerTurn::default();
-                let id = turn.place(a.picture.bounds, home, t(10), USERS).unwrap();
+                let id = turn.place(a.picture.bounds, home, t(10), LAYOUT).unwrap();
                 assert!(turn.track(id, a.token, t(11), !held));
                 assert_eq!(
-                    turn.pointer_input(input, t(12), outside, USERS),
+                    turn.pointer_input(input, t(12), outside, LAYOUT),
                     Some(PointerAction::Interrupt(None)),
                     "{input:?}, held={held}"
                 );
                 assert_eq!(turn.return_point(id, USERS), Some(home));
                 assert!(turn.recovery(id, true));
-                assert_eq!(turn.pointer_input(input, t(13), outside, USERS), None);
+                assert_eq!(turn.pointer_input(input, t(13), outside, LAYOUT), None);
                 assert_eq!(turn.return_point(id, USERS), Some(home));
             }
         }
@@ -256,19 +310,19 @@ mod tests {
         let (_, a) = captured();
         let mut turn = PointerTurn::default();
         let id = turn
-            .place(a.picture.bounds, (11., 12.), t(10), USERS)
+            .place(a.picture.bounds, (11., 12.), t(10), LAYOUT)
             .unwrap();
         assert!(turn.track(id, a.token, t(10), false));
         let at = (510., 112.);
         assert_eq!(
-            turn.pointer_input(LeftDrag((2., -4.)), t(12), at, USERS),
+            turn.pointer_input(LeftDrag((2., -4.)), t(12), at, LAYOUT),
             Some(PointerAction::Follow((13., 8.)))
         );
         assert!(turn.track(id, a.token, t(14), false));
         assert_eq!(turn.drawn(USERS), Some((13., 8.)));
         assert_eq!(turn.expiry(id), Some(Stamp(t(14).0 + STALE)));
         assert_eq!(
-            turn.pointer_input(LeftUp, t(15), at, USERS),
+            turn.pointer_input(LeftUp, t(15), at, LAYOUT),
             Some(PointerAction::Follow((13., 8.)))
         );
         assert!(turn.track(id, a.token, t(16), true));
@@ -287,22 +341,26 @@ mod tests {
             Rect::new(-200., 0., 200., 100.),
         ];
         let hidden = a.picture.bounds;
+        let layout = PointerLayout {
+            users: &users,
+            ..LAYOUT
+        };
         assert!(hidden.contains((510., 110.)));
-        assert!(turn.place(hidden, (510., 110.), t(1), &users).is_none());
-        let id = turn.place(hidden, (490., 90.), t(10), &users).unwrap();
+        assert!(turn.place(hidden, (510., 110.), t(1), layout).is_none());
+        let id = turn.place(hidden, (490., 90.), t(10), layout).unwrap();
         assert!(turn.track(id, a.token, t(11), false));
         let follow = |point| Some(PointerAction::Follow(point));
         assert_eq!(
-            turn.pointer_input(LeftDrag((20., 20.)), t(12), hidden.mid(), &users),
+            turn.pointer_input(LeftDrag((20., 20.)), t(12), hidden.mid(), layout),
             follow((499., 99.))
         );
         assert_eq!(turn.drawn(&users), Some((499., 99.)));
         assert_eq!(
-            turn.pointer_input(LeftDrag((-505., 0.)), t(13), hidden.mid(), &users),
+            turn.pointer_input(LeftDrag((-505., 0.)), t(13), hidden.mid(), layout),
             follow((5., 99.))
         );
         assert_eq!(
-            turn.pointer_input(LeftDrag((-11., 0.)), t(14), hidden.mid(), &users),
+            turn.pointer_input(LeftDrag((-11., 0.)), t(14), hidden.mid(), layout),
             follow((-6., 99.))
         );
         assert!(turn.track(id, a.token, t(15), true));
@@ -317,11 +375,11 @@ mod tests {
         let (_, a) = captured();
         let mut turn = PointerTurn::default();
         let id = turn
-            .place(a.picture.bounds, (30., 40.), t(10), USERS)
+            .place(a.picture.bounds, (30., 40.), t(10), LAYOUT)
             .unwrap();
         assert!(turn.track(id, a.token, t(11), false));
         let at = a.picture.bounds.mid();
-        turn.pointer_input(LeftDrag((5., -8.)), t(12), at, USERS);
+        turn.pointer_input(LeftDrag((5., -8.)), t(12), at, LAYOUT);
         let transient = [Rect::new(-500., 0., 500., 500.)];
         // The display generation changed before this candidate could be used.
         assert_eq!(turn.return_point(id, &transient), Some((-1., 32.)));
@@ -334,19 +392,27 @@ mod tests {
         let (_, a) = captured();
         let mut turn = PointerTurn::default();
         let id = turn
-            .place(a.picture.bounds, (30., 40.), t(10), USERS)
+            .place(a.picture.bounds, (30., 40.), t(10), LAYOUT)
             .unwrap();
         assert!(turn.track(id, a.token, t(11), false));
         let at = a.picture.bounds.mid();
         let latest = [Rect::new(0., 0., 50., 100.)];
-        turn.pointer_input(LeftDrag((10., 2.)), t(12), at, &latest);
+        turn.pointer_input(
+            LeftDrag((10., 2.)),
+            t(12),
+            at,
+            PointerLayout {
+                users: &latest,
+                ..LAYOUT
+            },
+        );
         let release = (49., 45.);
         assert_eq!(
-            turn.pointer_input(LeftDrag((20., 3.)), t(13), at, &[]),
+            turn.pointer_input(LeftDrag((20., 3.)), t(13), at, EMPTY),
             Some(PointerAction::Follow(release))
         );
         assert_eq!(
-            turn.pointer_input(LeftUp, t(14), at, &[]),
+            turn.pointer_input(LeftUp, t(14), at, EMPTY),
             Some(PointerAction::Follow(release))
         );
         assert_eq!(turn.drawn(&[]), None);
@@ -360,15 +426,15 @@ mod tests {
         let (_, a) = captured();
         let mut turn = PointerTurn::default();
         let id = turn
-            .place(a.picture.bounds, (30., 40.), t(10), USERS)
+            .place(a.picture.bounds, (30., 40.), t(10), LAYOUT)
             .unwrap();
         assert!(turn.track(id, a.token, t(11), false));
         let at = a.picture.bounds.mid();
-        turn.pointer_input(LeftDrag((5., -8.)), t(12), at, &[]);
+        turn.pointer_input(LeftDrag((5., -8.)), t(12), at, EMPTY);
         assert_eq!(turn.drawn(&[]), None);
         assert!(turn.recovery(id, true));
         assert_eq!(turn.return_point(id, &[]), None);
-        turn.pointer_input(Motion((-2., 3.)), t(13), at, &[]);
+        turn.pointer_input(Motion((-2., 3.)), t(13), at, EMPTY);
         assert!(turn.recovery(id, false));
         assert_eq!(turn.drawn(USERS), Some((33., 35.)));
         assert_eq!(turn.return_point(id, USERS), Some((33., 35.)));
@@ -382,7 +448,7 @@ mod tests {
         for reason in [Pause::Sleep, Pause::SwitchedOut, Pause::Lock] {
             let mut turn = PointerTurn::default();
             let id = turn
-                .place(a.picture.bounds, (20., 30.), t(1), USERS)
+                .place(a.picture.bounds, (20., 30.), t(1), LAYOUT)
                 .unwrap();
             assert!(turn.track(id, a.token, t(2), false));
             turn.pause(reason, true);
@@ -398,11 +464,11 @@ mod tests {
         let (_, a) = captured();
         let mut turn = PointerTurn::default();
         let id = turn
-            .place(a.picture.bounds, (0., 0.), t(10), USERS)
+            .place(a.picture.bounds, (0., 0.), t(10), LAYOUT)
             .unwrap();
         assert!(turn.track(id, a.token, t(10), false));
         assert_eq!(
-            turn.pointer_input(LeftUp, Stamp(t(10).0 + STALE), (510., 112.), USERS),
+            turn.pointer_input(LeftUp, Stamp(t(10).0 + STALE), (510., 112.), LAYOUT),
             Some(PointerAction::Interrupt(Some((0., 0.))))
         );
         assert!(!turn.track(id, a.token, Stamp(t(10).0 + STALE), false));
