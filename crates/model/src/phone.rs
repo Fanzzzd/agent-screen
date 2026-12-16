@@ -1232,13 +1232,8 @@ impl Phones {
         let Some(phone) = self.devices.get_mut(phone_id) else {
             return Err("phone not found".into());
         };
-        if phone.info.platform == PhonePlatform::IosUsb && !phone.info.available {
-            return Err(phone
-                .info
-                .status_note
-                .clone()
-                .unwrap_or_else(|| "USB phone is unavailable".into()));
-        }
+        // Discovery can time out while the approval card is open. For a USB
+        // phone still listed, finish_usb_attach checks the live route.
         let same_session = phone
             .owner
             .as_ref()

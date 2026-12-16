@@ -1,6 +1,68 @@
 use super::*;
 
 #[test]
+fn usb_attach_checks_the_live_route_after_a_probe_timeout_during_approval() {
+    let mut usb = session("ios-usb:a", "iPhone", PhonePlatform::IosUsb, true);
+    let mut phones = registry(&[&usb]);
+    let id = &usb.info.id;
+    usb.info.available = false;
+    usb.info.status_note = Some("Discovery timed out".into());
+    phones.sync(vec![usb.info.clone()]);
+
+    let attempt = phones.attach(id, owner("s", "Codex", 1), None).unwrap();
+    assert!(!phones.get(id).unwrap().info.available);
+    phones.finish_usb_attach(id, attempt, None).unwrap();
+    let phone = phones.get(id).unwrap();
+    assert!(phone.is_live() && phone.info.available);
+    assert_eq!(phone.info.status_note, None);
+}
+
+#[test]
+fn usb_attach_late_success_cannot_revive_a_newer_confirmed_loss() {
+    let usb = session("ios-usb:a", "iPhone", PhonePlatform::IosUsb, true);
+    let mut phones = registry(&[&usb]);
+    let id = &usb.info.id;
+    let a = phones.attach(id, owner("s", "Codex", 1), None).unwrap();
+    let b = phones.attach(id, owner("s", "Codex", 1), None).unwrap();
+    assert_eq!(
+        phones.finish_usb_attach(id, b, Some("lost")),
+        Err(UsbAttachError::Keep("lost".into()))
+    );
+    assert_eq!(
+        phones.finish_usb_attach(id, a, None),
+        Err(UsbAttachError::Disconnect("lost".into()))
+    );
+    assert!(phones.detach(id, false));
+    let phone = phones.get(id).unwrap();
+    assert!(!phone.is_live() && !phone.info.available);
+    assert_eq!(phone.info.status_note.as_deref(), Some("lost"));
+}
+
+#[test]
+fn usb_attach_late_success_preserves_a_confirmed_owner_and_the_newer_loss() {
+    let usb = session("ios-usb:a", "iPhone", PhonePlatform::IosUsb, true);
+    let mut phones = registry(&[&usb]);
+    let id = &usb.info.id;
+    let first = phones.attach(id, owner("s", "Codex", 1), None).unwrap();
+    phones.finish_usb_attach(id, first, None).unwrap();
+    let a = phones.attach(id, owner("s", "Codex", 1), None).unwrap();
+    let b = phones.attach(id, owner("s", "Codex", 1), None).unwrap();
+    assert_eq!(
+        phones.finish_usb_attach(id, b, Some("lost")),
+        Err(UsbAttachError::Keep("lost".into()))
+    );
+    // A discovery snapshot cannot turn the earlier shot into a live check.
+    phones.sync(vec![usb.info.clone()]);
+    assert_eq!(
+        phones.finish_usb_attach(id, a, None),
+        Err(UsbAttachError::Keep("lost".into()))
+    );
+    let phone = phones.get(id).unwrap();
+    assert!(phone.is_live() && !phone.info.available);
+    assert_eq!(phone.info.status_note.as_deref(), Some("lost"));
+}
+
+#[test]
 fn usb_attach_rechecks_readiness_after_approval() {
     let mut usb = session("ios-usb:a", "iPhone", PhonePlatform::IosUsb, true);
     let mut phones = registry(&[&usb]);
@@ -9,12 +71,25 @@ fn usb_attach_rechecks_readiness_after_approval() {
     usb.info.status_note = Some("USB connection lost".into());
     phones.sync(vec![usb.info.clone()]);
 
-    let result = phones.attach(&usb.info.id, owner("s", "Codex", 1), None);
-    assert!(
-        result.is_err(),
-        "attached an unavailable iPhone: {result:?}"
+    let id = &usb.info.id;
+    let attempt = phones.attach(id, owner("s", "Codex", 1), None).unwrap();
+    assert_eq!(
+        phones.finish_usb_attach(id, attempt, Some("USB connection lost")),
+        Err(UsbAttachError::Disconnect("USB connection lost".into()))
     );
-    assert!(phones.get(&usb.info.id).unwrap().owner.is_none());
+    assert!(phones.detach(id, false));
+    assert!(phones.get(id).unwrap().owner.is_none());
+}
+
+#[test]
+fn usb_attach_refuses_a_phone_removed_during_approval() {
+    let usb = session("ios-usb:a", "iPhone", PhonePlatform::IosUsb, true);
+    let mut phones = registry(&[&usb]);
+    phones.sync(vec![]);
+    assert_eq!(
+        phones.attach(&usb.info.id, owner("s", "Codex", 1), None),
+        Err("phone not found".into())
+    );
 }
 
 #[test]

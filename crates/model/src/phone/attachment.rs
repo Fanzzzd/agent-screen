@@ -6,6 +6,8 @@ use alloc::string::String;
 pub(super) struct Attempts {
     sequence: u64,
     confirmed: u64,
+    // Discovery can overwrite the phone's status while an older shot is decoding.
+    latest_loss: Option<(u64, String)>,
     pending_usb: BTreeSet<u64>,
 }
 
@@ -62,22 +64,38 @@ impl Phones {
                 "phone attachment attempt ended".into(),
             ));
         }
-        let Some(reason) = unavailable else {
-            attempts.confirmed = attempts.confirmed.max(attempt.sequence);
-            phone.info.available = true;
-            phone.info.status_note = None;
-            return Ok(());
-        };
-        // A late failure must not invalidate a newer confirmed connection.
-        if attempt.sequence < attempts.confirmed {
-            return Err(UsbAttachError::Keep(reason.into()));
+        if let Some(reason) = unavailable {
+            if attempt.sequence < attempts.confirmed {
+                return Err(UsbAttachError::Keep(reason.into()));
+            }
+            if attempts
+                .latest_loss
+                .as_ref()
+                .is_none_or(|(seq, _)| attempt.sequence > *seq)
+            {
+                attempts.latest_loss = Some((attempt.sequence, reason.into()));
+            }
         }
-        phone.info.available = false;
-        phone.info.status_note = Some(reason.into());
-        if attempts.confirmed == 0 && attempts.pending_usb.is_empty() {
-            Err(UsbAttachError::Disconnect(reason.into()))
-        } else {
-            Err(UsbAttachError::Keep(reason.into()))
+        // A screenshot taken before a later loss cannot confirm the attachment.
+        if let Some((lost, reason)) = &attempts.latest_loss
+            && attempt.sequence <= *lost
+        {
+            if *lost > attempts.confirmed {
+                phone.info.available = false;
+                phone.info.status_note = Some(reason.clone());
+            }
+            let error = unavailable.unwrap_or(reason).into();
+            return Err(
+                if attempts.confirmed == 0 && attempts.pending_usb.is_empty() {
+                    UsbAttachError::Disconnect(error)
+                } else {
+                    UsbAttachError::Keep(error)
+                },
+            );
         }
+        attempts.confirmed = attempts.confirmed.max(attempt.sequence);
+        phone.info.available = true;
+        phone.info.status_note = None;
+        Ok(())
     }
 }
