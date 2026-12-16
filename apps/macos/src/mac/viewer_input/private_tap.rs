@@ -2,7 +2,7 @@ use super::events::handle_admitted;
 use super::release::{release_lost_press_after_disable, release_lost_press_matching};
 use super::{GESTURE, KEY_AT_PRESS, STATE};
 use super::{State, window_at, window_number};
-use agent_screen_model::viewer_gesture::{Admission, Picture};
+use agent_screen_model::viewer_gesture::{Admission, Picture, TapPoint};
 
 use crate::mac::{
     cg,
@@ -266,12 +266,11 @@ unsafe extern "C-unwind" fn private_press_seen(
     }
     let capture = Capture::read(cg);
     let timestamp = capture.decoded.unwrap_or(Stamp(std::time::Duration::ZERO));
-    restore_before_input(kind, cg, timestamp);
+    let point = restore_before_input(kind, cg, timestamp);
     let Some(press) = private_kind(kind, cg) else {
         return event.as_ptr();
     };
-    let location = CGEvent::location(Some(cg));
-    let at = (location.x, location.y);
+    let at = point.location();
     let number = press.button;
     let hit = if press.down {
         let snapshot = GESTURE.lock().snapshot();
@@ -294,7 +293,7 @@ unsafe extern "C-unwind" fn private_press_seen(
         let Some(admission) = receipt else {
             return event.as_ptr();
         };
-        let at = with_pointer_layout(|layout| gesture.captured_point(admission, at, layout));
+        let at = with_pointer_layout(|layout| gesture.captured_point(admission, point, layout));
         (admission, at)
     };
     if capture.decoded.is_err() {
@@ -333,9 +332,11 @@ fn restore_before_input(
     kind: objc2_core_graphics::CGEventType,
     event: &objc2_core_graphics::CGEvent,
     timestamp: Stamp,
-) {
+) -> TapPoint {
     use agent_screen_model::viewer_gesture::PointerInput;
     use objc2_core_graphics::{CGEvent, CGEventField as F, CGEventType as T};
+    let location = CGEvent::location(Some(event));
+    let at = (location.x, location.y);
     let input = match kind {
         T::MouseMoved | T::LeftMouseDragged | T::RightMouseDragged | T::OtherMouseDragged => {
             let delta = (
@@ -352,11 +353,13 @@ fn restore_before_input(
         T::ScrollWheel => PointerInput::Scroll,
         T::LeftMouseUp => PointerInput::LeftUp,
         T::RightMouseUp | T::OtherMouseUp => PointerInput::Up,
-        _ => return,
+        _ => return TapPoint::Raw(at),
     };
-    let at = CGEvent::location(Some(event));
-    if let Some((x, y)) = crate::mac::real_input::interrupt_viewer(input, timestamp, (at.x, at.y)) {
+    if let Some((x, y)) = crate::mac::real_input::interrupt_viewer(input, timestamp, at) {
         CGEvent::set_location(Some(event), objc2_core_foundation::CGPoint::new(x, y));
+        TapPoint::Remapped((x, y))
+    } else {
+        TapPoint::Raw(at)
     }
 }
 

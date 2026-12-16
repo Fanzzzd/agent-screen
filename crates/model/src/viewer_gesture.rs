@@ -16,6 +16,20 @@ struct SampleId(u64);
 
 type Point = (f64, f64);
 
+#[derive(Clone, Copy)]
+pub enum TapPoint {
+    Raw(Point),
+    Remapped(Point),
+}
+
+impl TapPoint {
+    pub fn location(self) -> Point {
+        match self {
+            Self::Raw(at) | Self::Remapped(at) => at,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Picture {
     pub window: u32,
@@ -174,7 +188,7 @@ pub struct ViewerGesture {
     // dismissal. Only an admitted, forwarded down creates a Press.
     captured: [Option<Admission>; 3],
     // Last global Viewer position for the private left press, before main dispatch.
-    last_left: Option<(Token, u64, Point)>,
+    last_left: Option<(Token, Point)>,
     // The tap can see the up before main even admits its down.
     early_ups: Vec<Token>,
     // Receipts whose up was lost, until the main queue reaches recovery.

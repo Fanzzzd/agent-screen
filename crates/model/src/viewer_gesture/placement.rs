@@ -1,4 +1,4 @@
-use super::{Admission, Phase, Point, PointerInput, Post, Token, ViewerGesture};
+use super::{Admission, Phase, Point, PointerInput, Post, TapPoint, Token, ViewerGesture};
 use crate::model::Rect;
 use crate::pointer_turn::{PointerLayout, PointerTurn, ReleasePointer};
 
@@ -59,20 +59,27 @@ impl ViewerGesture {
     pub fn captured_point(
         &mut self,
         receipt: Admission,
-        at: Point,
+        point: TapPoint,
         layout: PointerLayout<'_>,
     ) -> Point {
+        let at = point.location();
         if receipt.button != 0 {
             return at;
         }
-        if let Some((token, generation, last)) = self.last_left
+        // An empty guard snapshot cannot vouch for raw coordinates. Pointer
+        // Turn can still map a delta using the placement's last valid layout.
+        let valid = if layout.users.is_empty() {
+            matches!(point, TapPoint::Remapped(_))
+        } else {
+            layout.users.iter().any(|screen| screen.contains(at))
+        };
+        if let Some((token, last)) = self.last_left
             && token == receipt.token
-            && (!layout.users.is_empty() || generation != layout.generation)
-            && !layout.users.iter().any(|screen| screen.contains(at))
+            && !valid
         {
             return last;
         }
-        self.last_left = Some((receipt.token, layout.generation, at));
+        self.last_left = Some((receipt.token, at));
         at
     }
 
@@ -146,6 +153,7 @@ mod tests {
     fn t(ns: u64) -> Stamp {
         Stamp(Duration::from_nanos(ns))
     }
+    use super::TapPoint::{Raw, Remapped};
     use super::*;
     use crate::pointer_turn::{Pause, PointerAction};
     const USERS: &[Rect] = &[Rect::new(0., 0., 500., 500.)];
@@ -274,15 +282,48 @@ mod tests {
     }
 
     #[test]
+    fn empty_layout_keeps_remapped_motion_but_rejects_adjacent_drag_and_up() {
+        let (mut g, a) = captured();
+        let bounds = a.picture.bounds;
+        let adjacent = bounds.offset(bounds.width, 0.).mid();
+        let home = (75., 80.);
+        g.captured_point(a, Raw(home), LAYOUT);
+        let mut turn = PointerTurn::default();
+        let id = turn.place(bounds, home, t(10), LAYOUT).unwrap();
+        assert!(turn.track(id, a.token, t(11), false));
+        let drag = LeftDrag((2., -3.));
+        let Some(PointerAction::Follow(mapped)) =
+            turn.pointer_input(drag, t(12), bounds.mid(), EMPTY)
+        else {
+            panic!("expected remapped motion");
+        };
+        let receipt = g.follow(0, false).unwrap();
+        assert_eq!(
+            g.captured_point(receipt, Remapped(mapped), EMPTY),
+            (77., 77.)
+        );
+        assert_eq!(
+            turn.pointer_input(drag, t(13), adjacent, EMPTY),
+            Some(PointerAction::Interrupt(None))
+        );
+        turn.released(id, Some(t(15)));
+        assert_eq!(turn.pointer_input(LeftUp, t(14), adjacent, EMPTY), None);
+        for up in [false, true] {
+            let receipt = g.follow(0, up).unwrap();
+            assert_eq!(g.captured_point(receipt, Raw(adjacent), EMPTY), mapped);
+        }
+    }
+
+    #[test]
     fn adjacent_hidden_display_keeps_the_last_viewer_point_for_drag_and_up() {
         let (mut g, a) = captured();
         let mut turn = PointerTurn::default();
         let bounds = a.picture.bounds;
         let adjacent = bounds.offset(bounds.width, 0.).mid();
         let last = (75., 80.);
-        g.captured_point(a, (10., 20.), LAYOUT);
+        g.captured_point(a, Raw((10., 20.)), LAYOUT);
         let drag = g.follow(0, false).unwrap();
-        assert_eq!(g.captured_point(drag, last, LAYOUT), last);
+        assert_eq!(g.captured_point(drag, Raw(last), LAYOUT), last);
         let id = turn.place(bounds, last, t(10), LAYOUT).unwrap();
         assert!(turn.track(id, a.token, t(11), false));
         assert_eq!(
@@ -293,7 +334,7 @@ mod tests {
         assert_eq!(turn.pointer_input(LeftUp, t(13), adjacent, LAYOUT), None);
         for up in [false, true] {
             let receipt = g.follow(0, up).unwrap();
-            assert_eq!(g.captured_point(receipt, adjacent, LAYOUT), last);
+            assert_eq!(g.captured_point(receipt, Raw(adjacent), LAYOUT), last);
         }
     }
 
@@ -306,17 +347,17 @@ mod tests {
             generation: 2,
             users: &[],
         };
-        g.captured_point(a, (10., 20.), LAYOUT);
+        g.captured_point(a, Raw((10., 20.)), LAYOUT);
         let drag = g.follow(0, false).unwrap();
-        assert_eq!(g.captured_point(drag, last, LAYOUT), last);
+        assert_eq!(g.captured_point(drag, Raw(last), LAYOUT), last);
         for up in [false, true] {
             let receipt = g.follow(0, up).unwrap();
-            assert_eq!(g.captured_point(receipt, hidden, pending), last);
+            assert_eq!(g.captured_point(receipt, Raw(hidden), pending), last);
         }
         let next = g
             .capture(0, Some((g.snapshot().unwrap(), (0., 0.))))
             .unwrap();
-        assert_eq!(g.captured_point(next, (42., 45.), pending), (42., 45.));
+        assert_eq!(g.captured_point(next, Raw((42., 45.)), pending), (42., 45.));
     }
 
     #[test]
