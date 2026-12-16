@@ -40,6 +40,25 @@ fn the_timeout_beats_a_protected_app() {
 }
 
 #[test]
+fn the_commit_time_decides_whether_a_landing_met_the_deadline() {
+    let mut d = sessions();
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
+    let moved = transfer(&mut d, 7, 8, wecom(), "WeCom", 100).unwrap();
+    assert!(d.turn_moved_if(123, 8, Why::Done, None, 2100, moved.move_token, None));
+    d.finish_transfer(&moved);
+    let check = |deadline| {
+        wake(Seen {
+            due: true,
+            arrived: d.turn_landed_by(123, 8, deadline),
+            ..in_line()
+        })
+    };
+    assert_eq!(check(2000), Wake::Pending);
+    assert_eq!(check(2100), Wake::Arrived);
+    assert_eq!(check(2200), Wake::Arrived);
+}
+
+#[test]
 fn a_window_that_landed_is_a_success_even_at_the_timeout() {
     let seen = Seen {
         arrived: true,

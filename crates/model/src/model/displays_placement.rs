@@ -3,6 +3,13 @@ use super::{DisplayId, DisplayRole, Displays, Moved, Origin, Record, WindowId, W
 use crate::prelude::*;
 
 impl<H> Displays<H> {
+    /// Claim a stray and protect its turn until placement finishes. Returns
+    /// the record serial for rollback and the token for `Turns::placed`.
+    pub fn claim_stray(&mut self, id: DisplayId, target: WindowTarget) -> Option<(u64, u64)> {
+        let serial = self.claim_on(id, target, Origin::Placed, None)?;
+        Some((serial, self.turns.placing(target.window_id)))
+    }
+
     /// Whether a window off every Agent Display is display `id`'s to place:
     /// a stray of it or of another live display of its session, so a
     /// window an app the session started on one display opened on the

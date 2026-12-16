@@ -25,6 +25,26 @@ pub(super) use delivery::{
     take_failed_move, take_turn, user_move,
 };
 
+/// A repeat by id can see the destination record while the mover is still
+/// checking the placement. Give it the same retry instructions as the
+/// original call, without joining the line or replacing that call (#508).
+pub(super) fn check_existing<T>(
+    displays: &mut agent_screen_model::model::Displays<T>,
+    id: DisplayId,
+    window: u32,
+    now_ms: u64,
+) -> Result<(), ControlError> {
+    if displays.turns.moving_to(window, id)
+        && let Some(slot) = displays.turns.slot(window)
+    {
+        let app = slot.app.clone();
+        return Err(delivery::timeout_error(
+            displays, &app, window, id, false, now_ms,
+        ));
+    }
+    Ok(())
+}
+
 /// A call dropped before [`CallTurn::end`]: its display, window, kind and
 /// when.
 type Dropped = (DisplayId, Option<u32>, Call, Instant);

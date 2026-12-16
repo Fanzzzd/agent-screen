@@ -347,6 +347,9 @@ pub struct Slot {
     /// spans a move can miss a window that was off screen for it (#501,
     /// #502).
     moves: u64,
+    /// Commit time of the most recent Window Turn transfer, on the same
+    /// clock as the waiting call's deadline (#526).
+    landed_ms: u64,
     /// After a restart, the session key of the session it goes back to,
     /// until that session has a live display again.
     pub from_key: Option<String>,
@@ -374,6 +377,7 @@ impl Slot {
             moving_short_visit: false,
             move_token: None,
             moves: 0,
+            landed_ms: 0,
             from_key: None,
             replaced: Vec::new(),
         }
@@ -387,6 +391,7 @@ impl Slot {
             && self.away.is_none()
             && self.from_key.is_none()
             && self.waiters.is_empty()
+            && self.replaced.is_empty()
             && !self.moving
     }
 

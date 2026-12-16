@@ -155,7 +155,9 @@ async fn lost_window(
     // its turn stays put, and count a miss only if it still does (#501,
     // #502).
     let look = core.read_with(cx, |c, _| c.displays.turns.look_start(w))?;
-    let gone = off(cx, move || windows::find(w).is_none()).await;
+    // Look up this id directly. The on-screen list omits hidden and
+    // minimized windows, which still have a place in line (#521).
+    let pid = off(cx, move || crate::mac::cg::listed(w).map(|info| info.pid)).await;
     let live = core.read_with(cx, |c, _| {
         initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
     });
@@ -164,7 +166,7 @@ async fn lost_window(
             core, id, initial, cx,
         ));
     }
-    if !gone || !core.update(cx, |c, _| c.displays.turns.forget_unseen(w, look)) {
+    if !core.update(cx, |c, _| c.displays.turns.forget_if_missing(w, look, pid)) {
         return None;
     }
     Some(ControlError::not_found(format!(
@@ -194,11 +196,13 @@ impl Waiter {
     fn seen(self, c: &Core, bundle: Option<&str>) -> Seen {
         let (id, w) = (self.id, self.w);
         let slot = c.displays.turns.slot(w);
+        let deadline =
+            crate::num::millis(self.until.saturating_duration_since(c.started_at_instant()));
         Seen {
             live: self
                 .initial
                 .is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime)),
-            arrived: c.displays.turn_landed(w, id),
+            arrived: c.displays.turn_landed_by(w, id, deadline),
             failed: self
                 .key()
                 .is_some_and(|k| FAILED.with(|f| f.borrow().contains_key(&k))),
@@ -304,15 +308,10 @@ fn leave_line(
     }
 }
 
-/// The `window_pending` text display `id`'s call for window `w` answers at
-/// its queue timeout. A window moving to the display then is arriving: the
-/// call applies no frame, and the repeat by `window_id` does. A window that
-/// landed by the call's last check is no timeout: the call has it. The text
-/// carries the turn news it reads for this session, any window's.
 /// The `window_pending` error with [`timeout_message`]'s text, carrying the
 /// entries it read as fields too: they were this session's news once, and
 /// a later read on the reply no longer has them (#542).
-fn timeout_error<T>(
+pub(super) fn timeout_error<T>(
     displays: &mut agent_screen_model::model::Displays<T>,
     app: &str,
     w: u32,
@@ -334,7 +333,11 @@ fn timeout_message<T>(
     protected: bool,
     now_ms: u64,
 ) -> (String, Vec<window_turn::Entry>) {
-    let mut message = if displays.turns.arriving(w, id) {
+    let mut message = if displays.turn_landed(w, id) {
+        format!(
+            "the {app} window (window_id {w}) arrived after the timeout. To apply its frame, call place_window again with window_id {w} and your other arguments (display_id, x, y, width, height)"
+        )
+    } else if displays.turns.arriving(w, id) {
         format!(
             "the {app} window (window_id {w}) is moving to your display. In about 3 s, call place_window again with window_id {w} and your other arguments (display_id, x, y, width, height), not the app name: it returns once the window is yours and applies any x, y, width and height, or puts you back in line if the move failed"
         )
@@ -694,6 +697,23 @@ mod tests {
         window_id: 456,
     };
 
+    #[test]
+    fn regression_529_a_repeat_cannot_frame_a_provisional_record() {
+        let mut d = holder_and_asker();
+        let moved = d
+            .turn_transfer_on_review(7, 8, WECOM, "WeCom", 10, false)
+            .unwrap();
+        let token = moved.move_token.unwrap();
+        assert!(d.get(8).unwrap().records.contains_key(&123));
+        let err = super::super::check_existing(&mut d, 8, 123, 20).unwrap_err();
+        assert_eq!(err.code, "window_pending");
+        assert_eq!(repeat_id(&err.message), 123);
+        d.undo_transfer(moved);
+        d.turns.stop_moving(123, token);
+        assert!(!d.get(8).unwrap().records.contains_key(&123));
+        super::super::check_existing(&mut d, 7, 123, 30).unwrap();
+    }
+
     /// The repeat call's `window_id`, read from the arriving answer.
     fn repeat_id(message: &str) -> i64 {
         message
@@ -710,7 +730,8 @@ mod tests {
     #[test]
     fn the_arriving_answer_keeps_the_window_id_and_other_windows_news() {
         let mut d = holder_and_asker();
-        d.turn_transfer_on_review(7, 8, WECOM, "WeCom", 30, false)
+        let moved = d
+            .turn_transfer_on_review(7, 8, WECOM, "WeCom", 30, false)
             .unwrap();
         let (message, _) = timeout_message(&mut d, "WeCom", 123, 8, false, 40);
         assert_eq!(repeat_id(&message), 123, "{message}");
@@ -724,6 +745,11 @@ mod tests {
                 .iter()
                 .all(|e| e.ev.is_none())
         );
+        assert!(d.turn_moved_if(123, 8, Why::Done, None, 55, moved.move_token, None));
+        d.finish_transfer(&moved);
+        let (late, _) = timeout_message(&mut d, "WeCom", 123, 8, false, 60);
+        assert!(late.contains("arrived after the timeout"), "{late}");
+        assert_eq!(repeat_id(&late), 123);
     }
 
     /// The timeout reads Notes' news for display 8, and the reply's later

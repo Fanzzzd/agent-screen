@@ -32,8 +32,8 @@ pub fn left_secs(timeout: Option<f64>, elapsed_secs: f64) -> Option<f64> {
 pub struct Seen {
     /// The asking display is still the one that asked.
     pub live: bool,
-    /// The window is the asking display's by its turn
-    /// ([`crate::model::Displays::turn_landed`]).
+    /// The window became the asking display's by the deadline
+    /// ([`crate::model::Displays::turn_landed_by`]).
     pub arrived: bool,
     /// The mover recorded a failed move to this call.
     pub failed: bool,

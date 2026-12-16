@@ -316,6 +316,20 @@ fn with_second_asker_display(d: &mut Displays<()>) {
 }
 
 #[test]
+fn pruning_keeps_the_replacement_until_the_first_call_reads_it() {
+    let mut d = sessions();
+    with_second_asker_display(&mut d);
+    let first = d.turn_join(123, 7, 30, "WeCom", 8, 0);
+    d.turn_join(123, 7, 30, "WeCom", 10, 100);
+    d.turns.display_ended(10);
+    d.turns.prune(200);
+    assert_eq!(d.turns.replaced_by(123, first), Some(10));
+    d.turns.call_done(123, first);
+    d.turns.prune(300);
+    assert!(d.turns.slot(123).is_none());
+}
+
+#[test]
 fn a_second_display_of_the_session_replaces_the_running_call() {
     let mut d = sessions();
     with_second_asker_display(&mut d);

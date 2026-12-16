@@ -228,23 +228,57 @@ pub(super) async fn debug_viewer_input(
     Ok(json!({ "route": routed, "secrecy": secrecy }))
 }
 
-pub(super) fn debug_input_observer(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Value, ControlError> {
+fn tap_probe(
+    timeout: bool,
+    disable: impl FnOnce() + Send,
+    enabled: impl FnOnce() -> bool + Send,
+) -> impl FnOnce() -> bool + Send {
+    move || {
+        if timeout {
+            disable();
+        }
+        enabled()
+    }
+}
+
+#[test]
+fn regression_529_tap_calls_wait_for_the_background_job() {
+    use std::thread;
+    for timeout in [false, true] {
+        let caller = thread::current().id();
+        let job = tap_probe(
+            timeout,
+            move || assert_ne!(thread::current().id(), caller),
+            move || thread::current().id() != caller,
+        );
+        assert!(thread::spawn(job).join().unwrap());
+    }
+}
+
+pub(super) async fn debug_input_observer(
+    p: &Args<'_>,
+    cx: &mut AsyncApp,
+) -> Result<Value, ControlError> {
     let timeout = match p.string("action").as_deref().unwrap_or("status") {
         "status" => false,
         "timeout" => true,
         _ => return Err(ControlError::invalid("action must be status or timeout")),
     };
-    Ok(cx.update(|_| {
-        if timeout {
-            crate::mac::real_input::debug_observer_timeout();
-        }
-        json!({
-            "watching": crate::mac::real_input::watching(),
-            "enabled": crate::mac::real_input::observer_enabled(),
-            // Live checks of the tap so far: the tidy makes one before it
-            // and one after its probe, a Keyboard Borrow its own (#505).
-            "tapChecks": crate::mac::real_input::tap_checks(),
-        })
+    let enabled = off(
+        cx,
+        tap_probe(
+            timeout,
+            crate::mac::real_input::debug_observer_timeout,
+            crate::mac::real_input::observer_enabled,
+        ),
+    )
+    .await;
+    Ok(json!({
+        "watching": crate::mac::real_input::watching(),
+        "enabled": enabled,
+        // Live checks of the tap so far: the tidy makes one before it
+        // and one after its probe, a Keyboard Borrow its own (#505).
+        "tapChecks": crate::mac::real_input::tap_checks(),
     }))
 }
 

@@ -365,6 +365,7 @@ impl Core {
                         crate::num::trunc_u32(size.1),
                         serial,
                         others,
+                        || crate::mac::ime::tidy_user_idle() >= idle().as_secs_f64(),
                     )
                     .await
                     .ok()

@@ -446,20 +446,35 @@ pub(crate) async fn create_parked(
     serial: Serial,
     others: Vec<u32>,
 ) -> Result<VirtualDisplay, Option<String>> {
-    create_parked_inner(name, width, height, serial, others, false).await
+    create_parked_inner(name, width, height, serial, others, None).await
 }
 
 /// Like [`create_parked`], for background warm spares: aborts cleanly on the
 /// display worker without creating or recording a failure if the user's
-/// displays went to sleep or the screen locked while the job waited (#423).
+/// displays went to sleep, the screen locked or the user came back while
+/// the job waited (#423, #524).
 pub(crate) async fn create_spare_parked(
     name: String,
     width: u32,
     height: u32,
     serial: Serial,
     others: Vec<u32>,
+    still_idle: fn() -> bool,
 ) -> Result<VirtualDisplay, Option<String>> {
-    create_parked_inner(name, width, height, serial, others, true).await
+    create_parked_inner(name, width, height, serial, others, Some(still_idle)).await
+}
+
+fn create_if_idle<T>(still_idle: Option<fn() -> bool>, create: impl FnOnce() -> T) -> Option<T> {
+    still_idle.is_none_or(|check| check()).then(create)
+}
+
+#[test]
+fn regression_529_user_activity_while_queued_skips_spare_creation() {
+    let made =
+        futures::executor::block_on(configure(|| create_if_idle(Some(|| false), || "spare")));
+    assert_eq!(made, None);
+    assert_eq!(create_if_idle(Some(|| true), || "spare"), Some("spare"));
+    assert_eq!(create_if_idle(None, || "requested"), Some("requested"));
 }
 
 async fn create_parked_inner(
@@ -468,12 +483,12 @@ async fn create_parked_inner(
     height: u32,
     serial: Serial,
     others: Vec<u32>,
-    require_unlocked: bool,
+    still_idle: Option<fn() -> bool>,
 ) -> Result<VirtualDisplay, Option<String>> {
     // Creation and parking share the display worker. Otherwise two new
     // displays can choose positions from an incomplete set of origins.
     configure(move || {
-        if require_unlocked && (!cg::users_awake() || cg::screen_locked()) {
+        if still_idle.is_some() && (!cg::users_awake() || cg::screen_locked()) {
             return Err(None);
         }
         if let Some(why) = creation_refusal() {
@@ -485,7 +500,10 @@ async fn create_parked_inner(
         snapshot_users(&before_screens);
         let online = cg::online().len();
         let previous_fillers = filler_ids();
-        let made = VirtualDisplay::create(&name, width, height, serial, &others, &before_screens);
+        let made = create_if_idle(still_idle, || {
+            VirtualDisplay::create(&name, width, height, serial, &others, &before_screens)
+        })
+        .ok_or(None)?;
         let parked = made.and_then(|made| park_owned(made, others, &before, &before_screens, true));
         match &parked {
             Ok(_) => record(Outcome::Parked),

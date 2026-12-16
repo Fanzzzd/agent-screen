@@ -20,7 +20,7 @@ use crate::control::off;
 use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
 use crate::mac::{app, ax, cg, windows};
-use crate::model::{DisplayId, FrameRequest, Moved, Origin, WindowTarget};
+use crate::model::{DisplayId, FrameRequest, Moved, WindowTarget};
 use agent_screen_model::access::{self, Authority, Refusal};
 use agent_screen_model::held::Held;
 use agent_screen_model::placement::{NamedApp, frame_in_place};
@@ -28,6 +28,20 @@ use gpui::{AsyncApp, Entity};
 use serde_json::{Map, Value};
 
 type Placed = Map<String, Value>;
+
+enum StrayClaim {
+    Moved(Box<Moved>),
+    Claimed { serial: u64, token: u64 },
+}
+
+impl StrayClaim {
+    fn finish(&self, c: &mut Core, window: u32) {
+        match self {
+            Self::Moved(moved) => c.displays.placed(moved),
+            Self::Claimed { token, .. } => c.displays.turns.placed(window, *token),
+        }
+    }
+}
 
 pub(in crate::control::agent) async fn place_window_action(
     core: &Entity<Core>,
@@ -114,10 +128,21 @@ impl Place<'_> {
         Ok(reply)
     }
 
+    fn check_existing(&self, window: u32, cx: &mut AsyncApp) -> Result<(), ControlError> {
+        self.ensure_same_live(cx)?;
+        self.core.update(cx, |c, _| {
+            let now = c.elapsed_ms();
+            crate::control::turn::check_existing(&mut c.displays, self.id, window, now)
+        })
+    }
+
     async fn own_window(&mut self, cx: &mut AsyncApp) -> Result<Option<Placed>, ControlError> {
         let (id, Some(wanted)) = (self.id, self.wanted) else {
             return Ok(None);
         };
+        if let Ok(w) = u32::try_from(wanted) {
+            self.check_existing(w, cx)?;
+        }
         let here = off(cx, move || {
             let on = windows::on_display(id);
             let framed = frame_in_place(Some(wanted), on.iter().map(|w| w.target.window_id))?;
@@ -125,7 +150,7 @@ impl Place<'_> {
         })
         .await;
         if let Some(window) = here {
-            self.ensure_same_live(cx)?;
+            self.check_existing(window.target.window_id, cx)?;
             return self.framed(window.target, cx).await.map(Some);
         }
         // The display's own window, out of sight: minimized, its app hidden,
@@ -150,7 +175,7 @@ impl Place<'_> {
         cx: &mut AsyncApp,
     ) -> Result<Option<Placed>, ControlError> {
         let (id, initial, wanted) = (self.id, self.initial, self.wanted.unwrap_or_default());
-        self.ensure_same_live(cx)?;
+        self.check_existing(window.target.window_id, cx)?;
         let target = window.target;
         let wid = target.window_id;
         // Still this display's, not taken back, and no Takeover: read
@@ -622,17 +647,21 @@ impl Place<'_> {
                 .get(id)
                 .and_then(|d| d.records.get(&target.window_id).cloned())
         });
-        let (moved, claim_serial) = self.claim_stray(target, cx)?;
-        let expected_serial = moved.as_ref().map(|m| m.to_serial).or(claim_serial);
-        let place_reopen = match moved.as_ref() {
-            Some(m) => reopened_token(target)
-                .map(|token| ReopenCheck::TokenFrom {
-                    token,
-                    from: m.from,
-                    allow_from_source: true,
-                })
-                .unwrap_or(ReopenCheck::None),
-            None => ReopenCheck::IfReopened.resolve_initial(target),
+        let claim = self.claim_stray(target, cx)?;
+        let (expected_serial, place_reopen) = match &claim {
+            StrayClaim::Moved(m) => (
+                m.to_serial,
+                reopened_token(target)
+                    .map(|token| ReopenCheck::TokenFrom {
+                        token,
+                        from: m.from,
+                        allow_from_source: true,
+                    })
+                    .unwrap_or(ReopenCheck::None),
+            ),
+            StrayClaim::Claimed { serial, .. } => {
+                (*serial, ReopenCheck::IfReopened.resolve_initial(target))
+            }
         };
         if let Err(e) = place_and_hold_for_lifetime_with(
             core,
@@ -642,20 +671,16 @@ impl Place<'_> {
             None,
             None,
             None,
-            expected_serial,
+            Some(expected_serial),
             None,
             place_reopen,
             cx,
         )
         .await
         {
-            return Err(self
-                .undo_failed_place(target, (moved, claim_serial, before), e, cx)
-                .await);
+            return Err(self.undo_failed_place(target, claim, before, e, cx).await);
         }
-        if let Some(moved) = moved.as_ref() {
-            core.update(cx, |c, _| c.displays.placed(moved));
-        }
+        core.update(cx, |c, _| claim.finish(c, target.window_id));
         self.ensure_same_live(cx)?;
         self.framed(target, cx).await
     }
@@ -666,7 +691,7 @@ impl Place<'_> {
         &self,
         target: WindowTarget,
         cx: &mut AsyncApp,
-    ) -> Result<(Option<Moved>, Option<u64>), ControlError> {
+    ) -> Result<StrayClaim, ControlError> {
         let (core, id, initial) = (self.core, self.id, self.initial);
         let recorded_by = core.read_with(cx, |c, _| {
             c.displays
@@ -689,23 +714,26 @@ impl Place<'_> {
                     .move_between(from, id, target, false)
                     .map_err(ControlError::failed)
             })?;
-            return Ok((Some(moved), None));
+            return Ok(StrayClaim::Moved(Box::new(moved)));
         }
-        let serial = core.update(cx, |c, cx| {
+        core.update(cx, |c, cx| {
             if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
                 return Err(ended_during_lifetime_in(c, id, initial));
             }
-            let serial = c.displays.claim_on(id, target, Origin::Placed, None);
+            let (serial, token) = c
+                .displays
+                .claim_stray(id, target)
+                .ok_or_else(|| ended_during_lifetime_in(c, id, initial))?;
             cx.notify();
-            Ok(serial)
-        })?;
-        Ok((None, serial))
+            Ok(StrayClaim::Claimed { serial, token })
+        })
     }
 
     async fn undo_failed_place(
         &self,
         target: WindowTarget,
-        (moved, claim_serial, before): (Option<Moved>, Option<u64>, Option<crate::model::Record>),
+        claim: StrayClaim,
+        before: Option<crate::model::Record>,
         e: String,
         cx: &mut AsyncApp,
     ) -> ControlError {
@@ -720,15 +748,13 @@ impl Place<'_> {
         let ended_err = core.update(cx, |c, cx| {
             let same_lt = same_lifetime_in(c, id, initial);
             let same_live = initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt));
-            if let Some(moved) = moved.as_ref() {
-                c.displays.placed(moved);
-            }
+            claim.finish(c, target.window_id);
             if same_lt && !physically_on_id {
-                match moved {
-                    Some(moved) => c.displays.undo_move(moved),
-                    None => {
+                match claim {
+                    StrayClaim::Moved(moved) => c.displays.undo_move(*moved),
+                    StrayClaim::Claimed { serial, .. } => {
                         c.displays
-                            .restore_record_on_if(id, target.window_id, claim_serial, before);
+                            .restore_record_on_if(id, target.window_id, Some(serial), before);
                     }
                 }
                 cx.notify();
