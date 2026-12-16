@@ -34,6 +34,18 @@ use crate::viewer_press::LIST_SHARE;
 /// The level of a pop-up menu window (kCGPopUpMenuWindowLevel).
 pub const MENU_LAYER: i64 = 101;
 
+/// Preserve the app's anchor only when the whole pop-up fits on the
+/// target display. Use the display edges, before the usual placement inset.
+pub fn keep_popup_frame(
+    display: Rect,
+    frame: Option<Rect>,
+    subrole: Option<&str>,
+    layer: Option<i64>,
+) -> bool {
+    (subrole == Some("AXSystemDialog") || layer == Some(MENU_LAYER))
+        && frame.is_some_and(|f| f.width > 0.0 && f.height > 0.0 && f.kept_inside(&display) == f)
+}
+
 /// The levels of document windows, floating panels and modal panels: where
 /// an app puts a pop-up it draws itself. Above them are the menu bar, the
 /// Dock and tooltips.
@@ -293,6 +305,29 @@ mod tests {
     /// A chat app's profile card over its main window.
     fn card(id: u32) -> Listed {
         window(id, 7, 0, Rect::new(2300.0, 150.0, 240.0, 180.0))
+    }
+
+    #[test]
+    fn keep_popup_frame_at_the_click_or_below_the_search_field() {
+        let display = Rect::new(1280.0, -800.0, 1280.0, 800.0);
+        let menu = Some(Rect::new(1710.0, -534.0, 180.0, 90.0));
+        let results = Some(Rect::new(1300.0, -266.0, 300.0, 96.0));
+        let dialog = Some("AXSystemDialog");
+        assert!(keep_popup_frame(display, menu, None, Some(MENU_LAYER)));
+        assert!(keep_popup_frame(display, results, dialog, Some(0)));
+        assert!(!keep_popup_frame(display, results, None, Some(0)));
+        let moved = display.offset(1280.0, 0.0);
+        assert!(!keep_popup_frame(moved, results, dialog, Some(0)));
+    }
+
+    #[test]
+    fn keep_popup_frame_requires_a_wholly_visible_panel() {
+        let edge = Rect::new(DISPLAY.x, DISPLAY.y, 180.0, 90.0);
+        let keep = |frame| keep_popup_frame(DISPLAY, frame, None, Some(MENU_LAYER));
+        assert!(keep(Some(edge)));
+        assert!(!keep(Some(edge.offset(-1.0, 0.0))));
+        assert!(!keep(Some(Rect { width: 0.0, ..edge })));
+        assert!(!keep(None));
     }
 
     #[test]
