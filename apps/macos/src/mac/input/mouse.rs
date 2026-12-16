@@ -368,12 +368,20 @@ impl Worker {
         }
     }
 
+    /// Only a Takeover hands recovery of the agent's release to the Viewer.
+    pub(super) fn release_for_takeover(&mut self) {
+        self.release_agent_button();
+        if let Some(g) = self.posted.as_mut().filter(|g| g.press.split()) {
+            g.press = Press::TakeoverRelease;
+        }
+    }
+
     /// Movement can retry an outstanding up, but must not end a live drag.
     pub(super) fn ready_for_move(&mut self) -> bool {
         if self
             .posted
             .as_ref()
-            .is_some_and(|g| g.press == Press::ReleaseOnly)
+            .is_some_and(|g| matches!(g.press, Press::ReleaseOnly | Press::TakeoverRelease))
         {
             self.release_agent_button();
             return self.posted.is_none();
@@ -484,7 +492,9 @@ impl Worker {
         });
         if !retryable {
             self.posted = None;
-        } else if let Some(press) = &mut self.posted {
+        } else if let Some(press) = &mut self.posted
+            && press.press == Press::AgentHeld
+        {
             // A refused release still owes an up, never another drag step.
             press.press = Press::ReleaseOnly;
         }
@@ -497,10 +507,15 @@ impl Worker {
         flags: CGEventFlags,
         source: PointerSource<'_>,
     ) -> bool {
-        // A Viewer hover can be the first input after Takeover. Agent
-        // moves must finish this wait before checking the target instead.
-        if matches!(source, PointerSource::Viewer) && !self.ready_for_move() {
-            return false;
+        // Hover alone is not Takeover (ADR 0004). Leave an agent's
+        // refused up for its own retry unless Takeover cleanup failed.
+        if matches!(source, PointerSource::Viewer)
+            && self
+                .posted
+                .as_ref()
+                .is_some_and(|g| g.press == Press::TakeoverRelease)
+        {
+            self.release_agent_button();
         }
         if self.posted.is_some() {
             return false;

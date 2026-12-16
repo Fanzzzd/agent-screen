@@ -19,11 +19,15 @@ pub(super) enum Press {
     Viewer(agent_screen_model::viewer_gesture::Token),
     AgentHeld,
     ReleaseOnly,
+    TakeoverRelease,
 }
 
 impl Press {
     pub(super) fn split(self) -> bool {
-        matches!(self, Self::AgentHeld | Self::ReleaseOnly)
+        matches!(
+            self,
+            Self::AgentHeld | Self::ReleaseOnly | Self::TakeoverRelease
+        )
     }
 }
 

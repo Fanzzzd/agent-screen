@@ -12,8 +12,8 @@ use super::drag_route::modifier_bits;
 use super::keyboard::app_busy;
 use super::popups::{Aimed, aimed_at, aimed_popup, forget_shown, popup_closed};
 use super::{
-    Arm, foreign_point_error, guard_agent_point, guard_prompt_point, outside_menu_bar,
-    show_pointer, stopped_input, target,
+    Arm, check_pointer_bounds, foreign_point_error, guard_agent_point, guard_prompt_point,
+    outside_menu_bar, show_pointer, stopped_input, target_with_bounds,
 };
 use crate::control::server::ControlError;
 use crate::control::shared_app::Beside;
@@ -32,7 +32,7 @@ pub(in crate::control::agent) async fn click_action(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Arm, ControlError> {
-    let (id, point) = target(core, p, cx).await?;
+    let (id, point, bounds) = target_with_bounds(core, p, cx).await?;
     let initial = core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime)));
     let super::super::wire::ClickParams {
         button,
@@ -66,6 +66,7 @@ pub(in crate::control::agent) async fn click_action(
     };
     // Waiting for the previous release can outlast this display or a Takeover.
     call.still_acting(cx)?;
+    check_pointer_bounds(bounds, cg::display_bounds(id), point)?;
     // The pop-up the agent's screenshot showed at the point, if the click
     // is aimed at one: no press goes anywhere else (#348).
     let aim = aimed_popup(p);

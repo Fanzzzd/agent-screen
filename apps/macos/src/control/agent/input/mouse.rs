@@ -11,8 +11,9 @@ use super::drag_route::{modifier_bits, pipe_drag, unmapped, web_route};
 use super::keyboard::{app_busy, forwarder_stopped};
 use super::popups::{Aimed, aimed_at, aimed_popup, forget_shown, pointer_point, popup_closed};
 use super::{
-    Arm, GRAB, HOLDS, drag_to, ensure_still_acting, global, guard_agent_point, live_generation,
-    outside_menu_bar, show_pointer, stopped_input, title_bar_for,
+    Arm, GRAB, HOLDS, check_pointer_bounds, drag_to, ensure_still_acting, global_in,
+    guard_agent_point, live_generation, outside_menu_bar, show_pointer, stopped_input,
+    title_bar_for,
 };
 use crate::control::server::{ControlError, Reply};
 use crate::control::{off, shared_app};
@@ -40,8 +41,9 @@ pub(in crate::control::agent) async fn drag_action(
         modifiers,
         real_input,
     } = super::super::wire::drag_params(p)?;
-    let from = global(core, id, from_x, from_y, cx)?;
-    let to = global(core, id, to_x, to_y, cx)?;
+    let bounds = cg::display_bounds(id);
+    let from = global_in(core, id, from_x, from_y, bounds, cx)?;
+    let to = global_in(core, id, to_x, to_y, bounds, cx)?;
     let call = DragCall {
         core,
         connection,
@@ -58,7 +60,7 @@ pub(in crate::control::agent) async fn drag_action(
     }
     let generation = live_generation(core, id, cx);
     outside_menu_bar(id, from)?;
-    prepare_press(core, id, &[from, to], cx).await?;
+    prepare_press(core, id, bounds, &[from, to], cx).await?;
     ensure_still_acting(core, id, generation, "before the drag started", cx)?;
     // The pop-up the agent's screenshot showed at the drag's start, if it
     // is aimed at one: no route presses anything else (#348).
@@ -77,15 +79,23 @@ pub(in crate::control::agent) async fn drag_action(
 async fn prepare_press(
     core: &Entity<Core>,
     id: crate::model::DisplayId,
+    bounds: crate::model::Rect,
     points: &[(f64, f64)],
     cx: &mut AsyncApp,
 ) -> Result<(), ControlError> {
     let forwarder = core.update(cx, |c, _| c.forwarder(id));
     if !forwarder
-        .prepare_agent_points(points, async |at| guard_agent_point(core, id, at, cx).await)
+        .prepare_agent_points(points, async |at| {
+            check_pointer_bounds(bounds, cg::display_bounds(id), at)?;
+            guard_agent_point(core, id, at, cx).await
+        })
         .await?
     {
         return Err(release_error(core, &forwarder, cx).await);
+    }
+    let now = cg::display_bounds(id);
+    for &at in points {
+        check_pointer_bounds(bounds, now, at)?;
     }
     Ok(())
 }
@@ -327,15 +337,16 @@ pub(in crate::control::agent) async fn mouse_button_action(
     let aimed = (aim, p);
     // Without a point the button acts where the Agent Pointer is. A press
     // aimed at a pop-up goes where `handle` looked for it.
+    let bounds = cg::display_bounds(id);
     let point = match (aim, asked_point) {
         (Some(aim), _) => aim.at,
-        (None, Some((x, y))) => global(core, id, x, y, cx)?,
+        (None, Some((x, y))) => global_in(core, id, x, y, bounds, cx)?,
         _ => pointer_point(core, id, cx)
             .ok_or_else(|| ControlError::invalid("no pointer position yet; give a coordinate"))?,
     };
     if down {
         outside_menu_bar(id, point)?;
-        prepare_press(core, id, &[point], cx).await?;
+        prepare_press(core, id, bounds, &[point], cx).await?;
         ensure_still_acting(core, id, generation, "before the press started", cx)?;
     }
     let grabbed = GRAB.with(|g| g.borrow_mut().remove(&id));

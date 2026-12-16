@@ -189,7 +189,7 @@ impl Forwarder {
     pub(crate) fn takeover(&self, takeover: agent_screen_model::takeover_end::Takeover) {
         self.takeover_epoch
             .store(takeover.epoch, std::sync::atomic::Ordering::Relaxed);
-        self.stop_agent(takeover.on);
+        self.set_stopped(takeover.on, Worker::release_for_takeover);
     }
 
     pub(crate) fn takeover_epoch(&self) -> u64 {
@@ -200,12 +200,14 @@ impl Forwarder {
     /// Stop the agent's long input at its next step, while the user is in
     /// control.
     pub(crate) fn stop_agent(&self, stop: bool) {
+        self.set_stopped(stop, Worker::release_agent_button);
+    }
+
+    fn set_stopped(&self, stop: bool, cleanup: fn(&mut Worker)) {
         self.stopped
             .store(stop, std::sync::atomic::Ordering::Relaxed);
-        // A takeover lets go of the agent's held button at once, so the
-        // user's pointer reaches apps again.
         if stop {
-            self.send(Worker::release_agent_button);
+            self.send(cleanup);
         }
     }
 

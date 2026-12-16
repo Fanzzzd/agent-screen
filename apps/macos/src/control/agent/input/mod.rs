@@ -295,9 +295,19 @@ pub(in crate::control) async fn target(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<(DisplayId, (f64, f64)), ControlError> {
+    let (id, point, _) = target_with_bounds(core, p, cx).await?;
+    Ok((id, point))
+}
+
+async fn target_with_bounds(
+    core: &Entity<Core>,
+    p: &Args<'_>,
+    cx: &mut AsyncApp,
+) -> Result<(DisplayId, (f64, f64), Rect), ControlError> {
     let id = input_display(core, p, cx).await?;
     let (x, y) = super::wire::point_xy(p)?;
-    Ok((id, global(core, id, x, y, cx)?))
+    let bounds = cg::display_bounds(id);
+    Ok((id, global_in(core, id, x, y, bounds, cx)?, bounds))
 }
 
 /// Screenshot pixel → global point. Agents aim in the screenshot, which is
@@ -307,6 +317,17 @@ pub(super) fn global(
     id: DisplayId,
     x: f64,
     y: f64,
+    cx: &mut AsyncApp,
+) -> Result<(f64, f64), ControlError> {
+    global_in(core, id, x, y, cg::display_bounds(id), cx)
+}
+
+fn global_in(
+    core: &Entity<Core>,
+    id: DisplayId,
+    x: f64,
+    y: f64,
+    bounds: Rect,
     cx: &mut AsyncApp,
 ) -> Result<(f64, f64), ControlError> {
     let size = display_size(core, id, cx);
@@ -322,8 +343,30 @@ pub(super) fn global(
             crate::num::round_i64(h)
         )));
     }
-    let bounds: Rect = cg::display_bounds(id);
     Ok((bounds.x + x / scale, bounds.y + y / scale))
+}
+
+/// A display can move without changing its lifetime. A global point
+/// computed before the release wait then names a different location.
+fn check_pointer_bounds(before: Rect, now: Rect, point: (f64, f64)) -> Result<(), ControlError> {
+    if before != now || !now.contains(point) {
+        return Err(ControlError::failed(
+            "the display bounds changed or the point left the display. Take a new screenshot before retrying",
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_moved_display_invalidates_points_even_where_the_frames_overlap() {
+    let before = Rect::new(1200., 100., 800., 600.);
+    let point = (1400., 200.);
+    assert!(check_pointer_bounds(before, before, point).is_ok());
+    // The same display and lifetime moved while the release waited.
+    let after = before.offset(100., 0.);
+    assert!(after.contains(point));
+    assert!(check_pointer_bounds(before, after, point).is_err());
+    assert!(check_pointer_bounds(before, before.offset(-1000., 0.), point).is_err());
 }
 
 /// The strip at the top of the display holds the user's menu bar, left out
@@ -395,7 +438,7 @@ pub(super) async fn move_pointer(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Arm, ControlError> {
-    let (id, point) = target(core, p, cx).await?;
+    let (id, point, bounds) = target_with_bounds(core, p, cx).await?;
     let binding = display_binding(core, id, cx);
     if binding.kind == crate::model::DisplayKind::User {
         live_user_display_guard(core, &binding, cx)?;
@@ -462,12 +505,16 @@ pub(super) async fn move_pointer(
     let generation = live_generation(core, id, cx);
     let forwarder = core.update(cx, |c, _| c.forwarder(id));
     if !forwarder
-        .prepare_agent_move(guard_agent_point(core, id, point, cx))
+        .prepare_agent_move(async {
+            check_pointer_bounds(bounds, cg::display_bounds(id), point)?;
+            guard_agent_point(core, id, point, cx).await
+        })
         .await?
     {
         return Err(mouse::release_error(core, &forwarder, cx).await);
     }
     ensure_still_acting(core, id, generation, "before the pointer move", cx)?;
+    check_pointer_bounds(bounds, cg::display_bounds(id), point)?;
     show_pointer(core, id, point, false, cx);
     forwarder
         .move_to(point)

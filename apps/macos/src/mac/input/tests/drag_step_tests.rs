@@ -174,7 +174,7 @@ fn takeover_timeout_cannot_resume_a_drag_after_handback() {
         let pending = forwarder
             .run(move |w| {
                 app_turn::note(refusal);
-                w.release_agent_button();
+                w.release_for_takeover();
                 w.posted.as_ref().map(|g| g.at)
             })
             .await;
@@ -198,6 +198,29 @@ fn takeover_timeout_cannot_resume_a_drag_after_handback() {
 }
 
 #[test]
+fn viewer_hover_without_takeover_leaves_the_agents_release_for_retry() {
+    futures::executor::block_on(async {
+        let forwarder = super::super::Forwarder::for_display(84);
+        let refusal = timeout(i32::MAX - 11);
+        let released = forwarder
+            .run(move |w| {
+                w.posted = dragging(refusal.pid(), true).posted;
+                app_turn::note(refusal);
+                w.mouse_up(PREVIOUS, Button::Left, 1, CGEventFlags::empty())
+            })
+            .await;
+        assert_eq!(released, Some(false));
+        assert_eq!(forwarder.take_busy(), Some(refusal));
+        forwarder.mouse_moved((-1e9, -1e9), CGEventFlags::empty());
+        let retry = forwarder
+            .button(PREVIOUS, false, crate::keychord::Modifiers::default(), None)
+            .await;
+        assert!(matches!(retry, Ok(Some(target)) if target.pid == refusal.pid()));
+        assert_eq!(forwarder.run(|w| w.posted.is_none()).await, Some(true));
+    });
+}
+
+#[test]
 fn viewer_hover_retries_a_timed_out_takeover_release_without_a_press() {
     futures::executor::block_on(async {
         let forwarder = super::super::Forwarder::for_display(86);
@@ -209,10 +232,10 @@ fn viewer_hover_retries_a_timed_out_takeover_release_without_a_press() {
             .run(move |w| {
                 w.posted = dragging(refusal.pid(), true).posted;
                 app_turn::note(refusal);
-                w.release_agent_button();
+                w.release_for_takeover();
                 w.posted
                     .as_ref()
-                    .is_some_and(|g| g.press == Press::ReleaseOnly)
+                    .is_some_and(|g| g.press == Press::TakeoverRelease)
             })
             .await;
         assert_eq!(pending, Some(true));
