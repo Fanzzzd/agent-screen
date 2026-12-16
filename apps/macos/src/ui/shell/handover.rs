@@ -8,10 +8,25 @@ use crate::ui::peek;
 use agent_screen_model::access::Authority;
 use agent_screen_model::peek as peek_intent;
 use agent_screen_model::request::NamedWindow;
+use agent_screen_model::stranding::HomePosition;
 use gpui::{App, AppContext, Context};
 use objc2::MainThreadMarker;
 use objc2_foundation::NSRect;
 use std::time::{Duration, Instant};
+
+enum Source {
+    Window(Option<Rect>),
+    Drag(HomePosition),
+}
+
+impl Source {
+    fn home(self, target: WindowTarget) -> Option<crate::model::Home> {
+        match self {
+            Self::Window(frame) => dismissal::home_of(target, frame),
+            Self::Drag(start) => Some(dismissal::home_at(target, start)),
+        }
+    }
+}
 
 impl Shell {
     /// The user typed in a launcher such as Raycast while working in the
@@ -264,6 +279,17 @@ impl Shell {
         request_seq: Option<u64>,
         cx: &mut Context<Self>,
     ) {
+        Self::hand_over_from(target, Source::Window(frame), id, gave, request_seq, cx);
+    }
+
+    fn hand_over_from(
+        target: WindowTarget,
+        source: Source,
+        id: DisplayId,
+        gave: bool,
+        request_seq: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
         let mtm = MainThreadMarker::new().expect("main thread");
         let screen = app::screen_name(id, mtm);
         cx.spawn(async move |this, cx| {
@@ -279,7 +305,7 @@ impl Shell {
                             title: found.map(|w| w.title).unwrap_or_default(),
                         }
                     });
-                    (dismissal::home_of(target, frame), named)
+                    (source.home(target), named)
                 })
                 .await;
             let claimed = this
@@ -447,18 +473,21 @@ impl Shell {
         cx.spawn(async move |shell, cx| {
             let hit = cx
                 .background_spawn(async move {
-                    windows::all()
+                    let hit = windows::all()
                         .into_iter()
-                        .find(|w| w.bounds.contains(point) && w.target.pid != own)
+                        .find(|w| w.bounds.contains(point) && w.target.pid != own)?;
+                    // A screen can move before the drop. Save the display
+                    // with the frame while both describe the drag's start.
+                    Some(Drag {
+                        target: hit.target,
+                        start: dismissal::home_position(hit.bounds),
+                        last_check: Instant::now(),
+                    })
                 })
                 .await;
             shell
                 .update(cx, |shell, _| {
-                    shell.drag = hit.map(|hit| Drag {
-                        target: hit.target,
-                        frame: hit.bounds,
-                        last_check: Instant::now(),
-                    });
+                    shell.drag = hit;
                 })
                 .ok();
         })
@@ -487,7 +516,7 @@ impl Shell {
             return;
         }
         drag.last_check = Instant::now();
-        let (target, frame) = (drag.target, drag.frame);
+        let (target, frame) = (drag.target, drag.start.frame);
         if !self.drop_rect(cx).is_some_and(|r| contains(r, at)) {
             self.set_drop_hover(false, cx);
             return;
@@ -517,7 +546,7 @@ impl Shell {
             return;
         };
         cx.spawn(async move |shell, cx| {
-            let (target, frame) = (drag.target, drag.frame);
+            let (target, frame) = (drag.target, drag.start.frame);
             let dropped = cx
                 .background_spawn(async move { Self::dragged(target, frame) })
                 .await;
@@ -531,7 +560,7 @@ impl Shell {
                 .await;
             shell
                 .update(cx, |_, cx| {
-                    Self::hand_over(drag.target, Some(drag.frame), id, false, cx);
+                    Self::hand_over_from(target, Source::Drag(drag.start), id, false, None, cx);
                 })
                 .ok();
         })

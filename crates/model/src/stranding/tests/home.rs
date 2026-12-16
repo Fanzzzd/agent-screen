@@ -1,6 +1,57 @@
 use super::*;
 
 #[test]
+fn a_drag_keeps_its_user_display_when_an_agent_display_takes_its_place_before_drop() {
+    let user = screen(1, rect(0.0, 0.0, 1500.0, 980.0), User);
+    let frame = rect(100.0, 80.0, 800.0, 600.0);
+    let start = HomePosition::capture(frame, &[user], |_| None);
+    let moved = Screen {
+        bounds: user.bounds.offset(1500.0, 0.0),
+        ..user
+    };
+    let agent = screen(20, user.bounds, Agent);
+    let drop_layout = [agent, moved];
+    let home = start.home(None, false);
+    assert_eq!(
+        unheld_home(home.display, home.frame, &drop_layout, |_| Some(7)),
+        None
+    );
+    assert_eq!(
+        return_to(home.placement(), 1, &drop_layout),
+        Return::Home {
+            frame: frame.offset(1500.0, 0.0),
+            screen: moved
+        }
+    );
+}
+
+#[test]
+fn unplugging_a_display_preserves_a_surviving_space_at_a_safe_frame() {
+    let external = screen(2, rect(0.0, 0.0, 1920.0, 1080.0), User);
+    let frame = rect(100.0, 80.0, 800.0, 600.0);
+    let home = crate::model::Home {
+        display: home_display(frame, &[external], |_| None),
+        frame,
+        workspace: None,
+        minimized: false,
+        space: Some(42),
+    };
+    let main = screen(1, rect(0.0, 0.0, 1500.0, 980.0), User);
+    let back = return_to(home.placement(), 1, &[main]);
+    let space = home.space_to_restore(&[41, 42]);
+    assert_eq!(
+        back.space_target(space),
+        Some((rect(350.0, 190.0, 800.0, 600.0), 42))
+    );
+    assert_eq!(back.space_target(home.space_to_restore(&[41])), None);
+    assert_eq!(Return::Stay.space_target(space), None);
+    assert_eq!(
+        return_to(home.placement(), 2, &[external]).space_target(space),
+        Some((frame, 42))
+    );
+}
+
+#[test]
 fn a_spare_at_the_closed_lids_origin_cannot_claim_a_user_window() {
     let bounds = rect(0.0, 0.0, 1512.0, 982.0);
     let frame = rect(100.0, 80.0, 800.0, 600.0);

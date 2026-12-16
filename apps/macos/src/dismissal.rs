@@ -10,7 +10,7 @@ use crate::i18n::t;
 use crate::mac::aerospace::AeroSpace;
 use crate::mac::{ax, cg, claims, windows};
 use crate::model::{Display, Disposition, Fate, Home, Origin, Rect, WindowTarget, default_fate};
-use agent_screen_model::stranding::{Placement, Return, home_display, unheld_home};
+use agent_screen_model::stranding::{HomePosition, Placement, Return, unheld_home};
 use std::collections::HashSet;
 
 #[derive(Clone, Debug)]
@@ -327,10 +327,10 @@ pub(crate) fn give_back(
                 .collect();
             home.space_to_restore(&user)
         });
+        if let Some((frame, space)) = back.space_target(space) {
+            return to_space(target, frame, space);
+        }
         if let Return::Home { frame, .. } = back {
-            if let Some(space) = space {
-                return to_space(target, frame, space);
-            }
             let moved = ax::set_frame(target, frame).is_ok();
             if claims::release_once_off(window, moved) {
                 return true;
@@ -450,18 +450,21 @@ fn user_stage_home(_: Option<&Home>) -> Option<(crate::model::DisplayId, Rect)> 
 /// Blocking.
 pub(crate) fn home_of(target: WindowTarget, frame: Option<Rect>) -> Option<Home> {
     let frame = frame.or_else(|| windows::find_any(target.window_id).map(|w| w.bounds))?;
-    let display = home_display(frame, &cg::screens(), windows::unheld_lifetime);
+    Some(home_at(target, home_position(frame)))
+}
+
+pub(crate) fn home_position(frame: Rect) -> HomePosition {
+    HomePosition::capture(frame, &cg::screens(), windows::unheld_lifetime)
+}
+
+/// Read the remaining metadata at Handover without looking the saved
+/// position up in a layout that may have changed since the drag began.
+pub(crate) fn home_at(target: WindowTarget, position: HomePosition) -> Home {
     let workspace =
         AeroSpace::current().and_then(|a| a.workspace_of(target.window_id).ok().flatten());
     let minimized = !cg::on_screen_ids().contains(&target.window_id)
         && ax::window_element(target).is_some_and(|w| ax::is_minimized(&w));
-    Some(Home {
-        display,
-        frame,
-        workspace,
-        minimized,
-        space: None,
-    })
+    position.home(workspace, minimized)
 }
 
 #[cfg(test)]
@@ -470,7 +473,7 @@ mod stage_tests {
 
     #[test]
     fn a_home_on_the_user_stage_returns_only_to_that_stage() {
-        use agent_screen_model::stranding::Screen;
+        use agent_screen_model::stranding::{Screen, home_display};
         let stage = Screen {
             id: 216,
             serial: 11,

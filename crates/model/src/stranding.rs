@@ -31,8 +31,34 @@ pub struct HomeDisplay {
     unheld_lifetime: Option<u64>,
 }
 
-/// Only the initial Handover can identify the source by position. An
-/// overlap during a display change gives no reliable identity.
+/// A drag's starting frame and display belong to the same layout.
+/// The workspace and Dock state are read later, at Handover.
+pub struct HomePosition {
+    pub frame: Rect,
+    display: Option<HomeDisplay>,
+}
+
+impl HomePosition {
+    pub fn capture(frame: Rect, screens: &[Screen], unheld: impl Fn(u32) -> Option<u64>) -> Self {
+        Self {
+            frame,
+            display: home_display(frame, screens, unheld),
+        }
+    }
+
+    pub fn home(self, workspace: Option<String>, minimized: bool) -> crate::model::Home {
+        crate::model::Home {
+            frame: self.frame,
+            display: self.display,
+            workspace,
+            minimized,
+            space: None,
+        }
+    }
+}
+
+/// Identify the display when the frame is captured. An overlap during a
+/// display change gives no reliable identity.
 pub fn home_display(
     frame: Rect,
     screens: &[Screen],
@@ -221,6 +247,16 @@ pub enum Return {
     /// Display made main: the window waits where it is. A window sent onto
     /// an Agent Display would be claimed there.
     Stay,
+}
+
+impl Return {
+    /// Where to put a window recovered from a still-valid macOS Space.
+    pub fn space_target(self, space: Option<u64>) -> Option<(Rect, u64)> {
+        match self {
+            Self::Home { frame, .. } | Self::Placed { frame, .. } => Some((frame, space?)),
+            Self::Stay => None,
+        }
+    }
 }
 
 /// The first of: the restored frame itself, then the frame laid on the
