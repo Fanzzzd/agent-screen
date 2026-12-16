@@ -1,10 +1,31 @@
-use super::Phones;
+use super::{PhonePlatform, Phones};
+use alloc::collections::BTreeSet;
 use alloc::string::String;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Attempts {
+    sequence: u64,
+    confirmed: u64,
+    pending_usb: BTreeSet<u64>,
+}
+
+impl Attempts {
+    pub(super) fn start(&mut self, generation: u64, platform: PhonePlatform) -> AttachAttempt {
+        self.sequence += 1;
+        if platform == PhonePlatform::IosUsb {
+            self.pending_usb.insert(self.sequence);
+        }
+        AttachAttempt {
+            generation,
+            sequence: self.sequence,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AttachAttempt {
     pub generation: u64,
-    pub(super) sequence: u64,
+    sequence: u64,
 }
 
 impl AttachAttempt {
@@ -22,7 +43,8 @@ pub enum UsbAttachError {
 }
 
 impl Phones {
-    /// Decide rollback while Core still owns the resources for this generation.
+    /// A successful first shot or live status check supersedes a discovery
+    /// timeout. A removed phone or replacement generation cannot be revived.
     pub fn finish_usb_attach(
         &mut self,
         phone_id: &str,
@@ -34,27 +56,28 @@ impl Phones {
             .get_mut(phone_id)
             .filter(|p| p.attachment_id == attempt.generation && p.owner.is_some())
             .ok_or_else(|| UsbAttachError::Keep("phone attachment ended".into()))?;
-        if let Some(reason) = unavailable {
-            // A later call has already proved this same connection usable.
-            if attempt.sequence < phone.confirmed_attempt {
-                return Err(UsbAttachError::Keep(reason.into()));
-            }
-            phone.info.available = false;
-            phone.info.status_note = Some(reason.into());
+        let attempts = &mut phone.attempts;
+        if !attempts.pending_usb.remove(&attempt.sequence) {
+            return Err(UsbAttachError::Keep(
+                "phone attachment attempt ended".into(),
+            ));
         }
-        if phone.info.available {
-            phone.confirmed_attempt = phone.confirmed_attempt.max(attempt.sequence);
+        let Some(reason) = unavailable else {
+            attempts.confirmed = attempts.confirmed.max(attempt.sequence);
+            phone.info.available = true;
+            phone.info.status_note = None;
             return Ok(());
+        };
+        // A late failure must not invalidate a newer confirmed connection.
+        if attempt.sequence < attempts.confirmed {
+            return Err(UsbAttachError::Keep(reason.into()));
         }
-        let reason = phone
-            .info
-            .status_note
-            .clone()
-            .unwrap_or_else(|| "USB phone is unavailable".into());
-        if attempt.reused() || phone.confirmed_attempt != 0 {
-            Err(UsbAttachError::Keep(reason))
+        phone.info.available = false;
+        phone.info.status_note = Some(reason.into());
+        if attempts.confirmed == 0 && attempts.pending_usb.is_empty() {
+            Err(UsbAttachError::Disconnect(reason.into()))
         } else {
-            Err(UsbAttachError::Disconnect(reason))
+            Err(UsbAttachError::Keep(reason.into()))
         }
     }
 }

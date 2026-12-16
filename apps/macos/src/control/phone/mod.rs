@@ -436,7 +436,7 @@ fn verify_attachment(
                 .phones
                 .finish_usb_attach(phone_id, attachment.attempt, unavailable)
             {
-                Ok(()) => {}
+                Ok(()) => cx.notify(),
                 Err(UsbAttachError::Disconnect(reason)) => {
                     c.disconnect_phone(phone_id, false, cx);
                     return Err(ControlError::failed(reason));

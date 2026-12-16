@@ -52,6 +52,61 @@ fn usb_attach_late_failure_preserves_a_newer_same_session_success() {
 }
 
 #[test]
+fn usb_attach_live_result_supersedes_a_background_probe_timeout() {
+    let mut usb = session("ios-usb:a", "iPhone", PhonePlatform::IosUsb, true);
+    let mut phones = registry(&[&usb]);
+    let id = &usb.info.id;
+    let attempt = phones.attach(id, owner("s", "Codex", 1), None).unwrap();
+    usb.info.available = false;
+    usb.info.status_note = Some("WebDriverAgent did not answer the discovery probe".into());
+    phones.sync(vec![usb.info.clone()]);
+    assert!(!phones.get(id).unwrap().info.available);
+    phones.finish_usb_attach(id, attempt, None).unwrap();
+    let phone = phones.get(id).unwrap();
+    assert!(phone.is_live() && phone.info.available);
+    assert_eq!(phone.info.status_note, None);
+}
+
+#[test]
+fn usb_attach_early_failure_keeps_a_pending_same_session_attempt_alive() {
+    let usb = session("ios-usb:a", "iPhone", PhonePlatform::IosUsb, true);
+    let mut phones = registry(&[&usb]);
+    let id = &usb.info.id;
+    let a = phones.attach(id, owner("s", "Codex", 1), None).unwrap();
+    let b = phones.attach(id, owner("s", "Codex", 1), None).unwrap();
+    assert_eq!(
+        phones.finish_usb_attach(id, a, Some("lost")),
+        Err(UsbAttachError::Keep("lost".into()))
+    );
+    phones.finish_usb_attach(id, b, None).unwrap();
+    let phone = phones.get(id).unwrap();
+    assert!(phone.is_live() && phone.info.available);
+    assert_eq!(phone.info.status_note, None);
+}
+
+#[test]
+fn usb_attach_disconnects_only_after_both_attempts_fail_in_either_order() {
+    let usb = session("ios-usb:a", "iPhone", PhonePlatform::IosUsb, true);
+    let id = &usb.info.id;
+    for reverse in [false, true] {
+        let mut phones = registry(&[&usb]);
+        let a = phones.attach(id, owner("s", "Codex", 1), None).unwrap();
+        let b = phones.attach(id, owner("s", "Codex", 1), None).unwrap();
+        let (first, last) = if reverse { (b, a) } else { (a, b) };
+        assert_eq!(
+            phones.finish_usb_attach(id, first, Some("first")),
+            Err(UsbAttachError::Keep("first".into()))
+        );
+        assert_eq!(
+            phones.finish_usb_attach(id, last, Some("last")),
+            Err(UsbAttachError::Disconnect("last".into()))
+        );
+        assert!(phones.detach(id, false));
+        assert!(!phones.get(id).unwrap().info.available);
+    }
+}
+
+#[test]
 fn usb_attach_rolls_back_only_the_new_owner_on_first_shot_disconnect() {
     let usb = session("ios-usb:a", "iPhone", PhonePlatform::IosUsb, true);
     let id = &usb.info.id;
@@ -87,7 +142,7 @@ fn usb_attach_rolls_back_only_the_new_owner_on_first_shot_disconnect() {
 }
 
 #[test]
-fn usb_attach_ignores_a_stale_first_shot_and_honors_new_discovery() {
+fn usb_attach_ignores_a_stale_first_shot_and_honors_confirmed_loss() {
     let mut usb = session("ios-usb:a", "iPhone", PhonePlatform::IosUsb, true);
     let id = &usb.info.id;
     let mut phones = registry(&[&usb]);
@@ -99,13 +154,28 @@ fn usb_attach_ignores_a_stale_first_shot_and_honors_new_discovery() {
     assert_eq!(phones.get(id).unwrap().attachment_id, current.generation);
 
     usb.info.available = false;
-    usb.info.status_note = Some("USB connection lost".into());
+    usb.info.status_note = Some("Discovery timed out".into());
     phones.sync(vec![usb.info.clone()]);
     assert_eq!(
-        phones.finish_usb_attach(id, current, None),
+        phones.finish_usb_attach(id, current, Some("USB connection lost")),
         Err(UsbAttachError::Disconnect("USB connection lost".into()))
     );
+    assert_eq!(
+        phones.get(id).unwrap().info.status_note.as_deref(),
+        Some("USB connection lost")
+    );
     assert!(phones.detach(id, false));
+}
+
+#[test]
+fn usb_attach_success_cannot_revive_a_removed_phone() {
+    let usb = session("ios-usb:a", "iPhone", PhonePlatform::IosUsb, true);
+    let mut phones = registry(&[&usb]);
+    let id = &usb.info.id;
+    let attempt = phones.attach(id, owner("s", "Codex", 1), None).unwrap();
+    phones.sync(vec![]);
+    assert!(phones.finish_usb_attach(id, attempt, None).is_err());
+    assert!(phones.get(id).is_none());
 }
 
 #[test]

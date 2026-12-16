@@ -716,23 +716,8 @@ fn resolve_or_spawn_tunnel(
     })
 }
 
-/// Resolve a localhost port reaching WDA for `udid` while a session uses the
-/// phone, starting a verified per-UDID `iproxy` tunnel that lasts until
-/// [`stop_tunnels`].
-fn resolve_wda_port(udid: &str) -> Option<ResolvedPort> {
-    let env_port = std::env::var("AGENTSCREEN_WDA_URL")
-        .ok()
-        .and_then(|url| parse_local_port(&url));
-    resolve_or_spawn_tunnel(
-        state(),
-        udid,
-        false,
-        env_port,
-        true,
-        |route| wda_get_for(udid, route, "/status", PROBE_TIMEOUT).is_ok(),
-        || spawn_verified_tunnel(state(), udid, false),
-    )
-}
+mod route;
+use route::resolve_wda_port;
 
 /// How long discovery trusts a probe made through a tunnel of its own.
 const PROBE_TTL: Duration = Duration::from_secs(30);

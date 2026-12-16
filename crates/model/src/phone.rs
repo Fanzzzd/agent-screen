@@ -168,8 +168,7 @@ pub struct PhoneSession {
     /// in-flight call can detect a detach+reattach even by the same session.
     pub attachment_id: u64,
     /// Calls sharing this generation can finish their first shots out of order.
-    attach_attempt: u64,
-    confirmed_attempt: u64,
+    attempts: attachment::Attempts,
 }
 
 impl PhoneSession {
@@ -187,8 +186,7 @@ impl PhoneSession {
             purpose: None,
             expect_secs: None,
             attachment_id: 0,
-            attach_attempt: 0,
-            confirmed_attempt: 0,
+            attempts: attachment::Attempts::default(),
         }
     }
 
@@ -1253,8 +1251,7 @@ impl Phones {
         if !same_session || phone.attachment_id == 0 {
             self.next_attachment_id += 1;
             phone.attachment_id = self.next_attachment_id;
-            phone.attach_attempt = 0;
-            phone.confirmed_attempt = 0;
+            phone.attempts = attachment::Attempts::default();
         }
         if !same_session {
             phone.takeover = false;
@@ -1271,11 +1268,9 @@ impl Phones {
             phone.user_instruction = user_instruction;
         }
         self.kept.remove(phone_id);
-        phone.attach_attempt += 1;
-        Ok(AttachAttempt {
-            generation: phone.attachment_id,
-            sequence: phone.attach_attempt,
-        })
+        Ok(phone
+            .attempts
+            .start(phone.attachment_id, phone.info.platform))
     }
 
     /// Update structured negotiation intent declared on `use_display` (#412).
@@ -1304,6 +1299,7 @@ impl Phones {
         };
         let had = phone.owner.take().is_some();
         phone.attachment_id = 0;
+        phone.attempts = attachment::Attempts::default();
         phone.takeover = false;
         phone.help_reason = None;
         phone.help_steps.clear();
