@@ -259,12 +259,15 @@ impl Streams {
                         }
                     }
                     (Some(stream), Err(error)) => {
+                        stream.starting = false;
+                        if stream.latest.user_stopped() {
+                            return;
+                        }
                         if stream.failures == 0 {
                             tracing::warn!("capture for display {id} failed: {error}");
                         } else {
                             tracing::debug!("capture for display {id} failed again: {error}");
                         }
-                        stream.starting = false;
                         // A display macOS mixes up with another, or a stream
                         // that keeps failing to start, drops any old cached
                         // frame so the surfaces say they wait for a picture
@@ -340,8 +343,10 @@ impl Streams {
             if let Some(capture) = stream.capture.take() {
                 cx.background_spawn(async move { drop(capture) }).detach();
             }
-            stream.wants.clear();
-            stream.running = (0, (0, 0));
+            stream.stop_sharing();
+            // A feed can serve a cached JPEG or take its own first
+            // screenshot even when the shared stream has no frame.
+            crate::web::expire_display(id);
             self.frames.remove(&id);
             cx.emit(NewFrame(id));
             cx.notify();

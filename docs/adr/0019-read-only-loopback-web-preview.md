@@ -2,6 +2,8 @@
 
 Accepted, 2026-11-15.
 
+Amended 2026-12-16 (#618). Choosing Stop Sharing in the macOS menu bar also expires the display's token and disconnects its feed. Otherwise a new request could still return a cached JPEG or take a screenshot while waiting for the first frame. Only a new Agent Display gets a fresh link.
+
 Users chatting with an agent in a terminal or desktop client want to watch the agent's Agent Display in a local browser without opening the Viewer. A handed-over window on an Agent Display can show sensitive content such as a sign-in page, and macOS Screen Sharing exposes the user's own screens rather than one Agent Display.
 
 Agent Screen runs an HTTP/1.1 GET server bound to `127.0.0.1:0` on a background runtime (`apps/macos/src/web`). The operating system picks a free loopback port, and the app writes `{"port": <n>}` with mode `0600` under `~/Library/Application Support/Agent Screen/` (`web.json`, or `web-<instance>.json` when `AGENTSCREEN_INSTANCE` is set) and removes the file on exit. No network interface outside this Mac can connect.

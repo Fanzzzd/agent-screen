@@ -83,6 +83,16 @@ impl Stream {
         }
     }
 
+    /// Cancel demand, including reconfigurations waiting off the UI thread.
+    pub(super) fn stop_sharing(&mut self) {
+        self.wants.clear();
+        self.running = (0, (0, 0));
+        *self.target.lock() = self.running;
+        self.retry_at = None;
+        self.latest.count_changes(false);
+        self.ui_min_interval_ns.store(u64::MAX, Ordering::Relaxed);
+    }
+
     /// The stream should run, yet no capture runs or is starting.
     pub(super) fn idle(&self) -> bool {
         !self.latest.user_stopped()

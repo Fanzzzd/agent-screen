@@ -440,8 +440,11 @@ async fn run_feed(
     let mut seq = 0u64;
     let mut last_delivered;
 
+    // The stop callback can precede token expiry on the main thread.
+    // Never substitute a fresh screenshot for an explicitly stopped stream.
+    let stopped = || feed.stopped() || latest.user_stopped();
     let initial_frame = wait_for_initial_buffer(&feed, &latest).await;
-    if feed.stopped() {
+    if stopped() {
         return;
     }
 
@@ -453,10 +456,14 @@ async fn run_feed(
         let source = Source::Display {
             display: feed.display,
             pixels: feed.target_pixels,
+            latest: latest.clone(),
         };
         encode_off_main(source).await
     };
 
+    if stopped() {
+        return;
+    }
     let bytes = match first_jpeg {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -468,9 +475,6 @@ async fn run_feed(
             return;
         }
     };
-    if feed.stopped() {
-        return;
-    }
     seq += 1;
     frames_tx
         .send(Some(EncodedFrame {
@@ -491,7 +495,7 @@ async fn run_feed(
         {
             return;
         }
-        if feed.stopped() {
+        if stopped() {
             return;
         }
 
@@ -501,7 +505,7 @@ async fn run_feed(
             continue;
         }
         let encoded = encode_off_main(Source::Buffer(frame)).await;
-        if feed.stopped() {
+        if stopped() {
             return;
         }
         last_encoded_at = Instant::now();

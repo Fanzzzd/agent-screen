@@ -1,9 +1,10 @@
 //! Off-main-thread JPEG encoding for Web Preview frames (ADR 0019).
 
-use crate::mac::capture::Frame;
+use crate::mac::capture::{Frame, Latest};
 use crate::mac::screenshot::{self, Format};
 use crate::model::DisplayId;
 use agent_screen_model::web_preview::MAX_PREVIEW_WIDTH;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static ENCODED_FRAMES: AtomicU64 = AtomicU64::new(0);
@@ -21,6 +22,7 @@ pub(super) enum Source {
     Display {
         display: DisplayId,
         pixels: (u32, u32),
+        latest: Arc<Latest>,
     },
 }
 
@@ -36,12 +38,22 @@ pub(super) async fn encode_off_main(source: Source) -> Result<Vec<u8>, String> {
             Source::Buffer(frame) => {
                 screenshot::encode_pixel_buffer(&frame.0, MAX_PREVIEW_WIDTH as usize, Format::Jpeg)?
             }
-            Source::Display { display, pixels } => screenshot::display(
+            Source::Display {
                 display,
-                (f64::from(pixels.0), f64::from(pixels.1)),
-                Format::Jpeg,
-                None,
-            )?,
+                pixels,
+                latest,
+            } => {
+                // The user can stop sharing while this worker is queued.
+                if latest.user_stopped() {
+                    return Err("user stopped sharing".to_owned());
+                }
+                screenshot::display(
+                    display,
+                    (f64::from(pixels.0), f64::from(pixels.1)),
+                    Format::Jpeg,
+                    None,
+                )?
+            }
         };
         ENCODED_FRAMES.fetch_add(1, Ordering::Relaxed);
         Ok(shot.data)

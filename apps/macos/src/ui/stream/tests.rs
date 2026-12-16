@@ -271,6 +271,9 @@ fn stop_sharing_survives_wake_resize_and_subscriber_changes_for_this_display() {
         .latest
         .note_stop(&SCStreamErrorCode::SystemStoppedStream.into());
     assert!(!stream.idle());
+    stream.stop_sharing();
+    assert_eq!(*stream.target.lock(), (0, (0, 0)));
+    assert!(stream.wants.is_empty());
     for (who, fps) in [
         ("warm", 0),
         ("peek", 12),
