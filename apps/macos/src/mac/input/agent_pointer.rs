@@ -166,6 +166,15 @@ impl Forwarder {
             .unwrap_or(false)
     }
 
+    /// A complete drag can finish entirely outside the input worker.
+    /// Don't poll its routing future until the previous press is up.
+    pub(crate) async fn start_agent_drag<T>(&self, route: impl Future<Output = T>) -> Option<T> {
+        if !self.prepare_agent_press().await {
+            return None;
+        }
+        Some(route.await)
+    }
+
     /// Half a click, for drags an agent drives step by step. The window hit
     /// by the press, or None when there is nothing under the point.
     ///

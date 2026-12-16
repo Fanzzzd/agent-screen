@@ -56,21 +56,42 @@ pub(in crate::control::agent) async fn drag_action(
     if binding.kind == crate::model::DisplayKind::User {
         return call.on_user_display(&binding, cx).await;
     }
+    let generation = live_generation(core, id, cx);
     outside_menu_bar(id, from)?;
     guard_agent_point(core, id, from, cx).await?;
     guard_agent_point(core, id, to, cx).await?;
     // The pop-up the agent's screenshot showed at the drag's start, if it
     // is aimed at one: no route presses anything else (#348).
     let aim = aimed_popup(p);
-    if real_input {
-        return Ok(Arm::Early(
-            call.queue("Requested real-input retry", aim, cx).await,
-        ));
+    let forwarder = core.update(cx, |c, _| c.forwarder(id));
+    let result = forwarder
+        .start_agent_drag(async {
+            ensure_still_acting(core, id, generation, "before the drag started", cx)?;
+            if real_input {
+                return Ok(Arm::Early(
+                    call.queue("Requested real-input retry", aim, cx).await,
+                ));
+            }
+            if let Some(arm) = call.routed(aim, cx).await? {
+                return Ok(arm);
+            }
+            call.post(aim, cx).await
+        })
+        .await;
+    match result {
+        Some(result) => result,
+        None => Err(release_error(core, &forwarder, cx).await),
     }
-    if let Some(arm) = call.routed(aim, cx).await? {
-        return Ok(arm);
-    }
-    call.post(aim, cx).await
+}
+
+async fn release_error(
+    core: &Entity<Core>,
+    forwarder: &crate::mac::input::Forwarder,
+    cx: &mut AsyncApp,
+) -> ControlError {
+    app_busy(core, forwarder, cx).await.unwrap_or_else(|| {
+        ControlError::failed("could not release the previous press; no new press was sent")
+    })
 }
 
 struct DragCall<'a> {
@@ -311,9 +332,7 @@ pub(in crate::control::agent) async fn mouse_button_action(
         guard_agent_point(core, id, point, cx).await?;
         let forwarder = core.update(cx, |c, _| c.forwarder(id));
         if !forwarder.prepare_agent_press().await {
-            return Err(app_busy(core, &forwarder, cx).await.unwrap_or_else(|| {
-                ControlError::failed("could not release the previous press; no new press was sent")
-            }));
+            return Err(release_error(core, &forwarder, cx).await);
         }
         ensure_still_acting(core, id, generation, "before the press started", cx)?;
     }

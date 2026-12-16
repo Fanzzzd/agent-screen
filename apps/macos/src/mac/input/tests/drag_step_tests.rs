@@ -97,6 +97,35 @@ fn a_timed_out_drag_must_release_before_title_bar_or_devtools_routing() {
 }
 
 #[test]
+fn complete_drag_routes_start_only_after_the_old_press_is_released() {
+    futures::executor::block_on(async {
+        let forwarder = super::super::Forwarder::for_display(90);
+        for route in ["placement", "devtools"] {
+            let refusal = timeout(i32::MAX - 5);
+            let released = forwarder
+                .run(move |worker| {
+                    worker.posted = dragging(refusal.pid(), true).posted;
+                    app_turn::note(refusal);
+                    worker.mouse_up(PREVIOUS, Button::Left, 1, CGEventFlags::empty())
+                })
+                .await;
+            assert_eq!(released, Some(false));
+            assert_eq!(forwarder.take_busy(), Some(refusal));
+
+            // Both routes finish without posting another down or up.
+            let result = forwarder
+                .start_agent_drag(async {
+                    assert_eq!(forwarder.run(|w| w.posted.is_none()).await, Some(true));
+                    route
+                })
+                .await;
+            assert_eq!(result, Some(route));
+            assert_eq!(forwarder.run(|w| w.posted.is_none()).await, Some(true));
+        }
+    });
+}
+
+#[test]
 fn agent_up_survives_a_refused_turn_and_takeover_cleanup() {
     let pid = i32::MAX - 2;
     let mut worker = dragging(pid, true);
