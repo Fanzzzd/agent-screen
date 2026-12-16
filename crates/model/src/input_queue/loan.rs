@@ -2,6 +2,26 @@ use super::{Owner, PopupHold, Queue, Request, RequestId, Status, Stop};
 use crate::popup_hold::{self, Held, Input, Next};
 
 impl Queue {
+    /// Fail waiting requests covered by this grant before a revocation
+    /// can carry them into another grant. No loan has started for them.
+    pub(super) fn refuse_admitted(&mut self, now: u64, mut refuse: impl FnMut(RequestId) -> bool) {
+        let Some(grant) = &self.grant else {
+            return;
+        };
+        self.waiting.retain(|id| {
+            let Some(r) = self.requests.get_mut(id) else {
+                return false;
+            };
+            if grant.admits(&r.owner) && refuse(*id) {
+                r.status = Status::Stopped(Stop::Failed);
+                r.times.ended = Some(now);
+                return false;
+            }
+            true
+        });
+        self.refresh_idle(now);
+    }
+
     /// FIFO among eligible requests. A Takeover cannot block other sessions.
     pub fn start(&mut self, now: u64) -> Option<RequestId> {
         self.start_if(now, |_| true)

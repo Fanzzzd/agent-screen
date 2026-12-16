@@ -222,6 +222,70 @@ fn allow_before_or_after_a_real_right_click_queues_never_runs_it() {
 }
 
 #[test]
+fn revoked_allow_cannot_revive_a_waiting_right_click_in_a_later_mode_grant() {
+    for mode in [Mode::Auto, Mode::Yolo] {
+        set_mode(mode);
+        let (mut input, a, b) = two();
+        let first = submit(&mut input, &a, "first", "Drag", Some(drag(1.0)));
+        let open = submit(&mut input, &b, "open", "Menu", Some(right_click()));
+        approve(&mut input);
+        assert_eq!(start_id(&mut input), Some(first));
+        input.revoke();
+        input.finish_loan(first, None, false);
+        settle(&mut input);
+        let fresh = submit(&mut input, &a, "fresh", "Drag", Some(drag(2.0)));
+        assert!(input.open_by_mode(mode));
+        assert_eq!(start_id(&mut input), Some(fresh));
+        assert_eq!(
+            req_status(&input, &b, open)["failure"],
+            crate::real_click::NO_MENU_CLICK
+        );
+        assert!(input.queue.request(open).unwrap().times.started.is_none());
+    }
+}
+
+#[test]
+fn converting_a_mode_grant_stops_a_right_click_behind_the_running_loan() {
+    set_mode(Mode::Auto);
+    protect(&[99]);
+    let (mut input, a, b) = two();
+    let c = reg(&mut input, 3, 3);
+    let first = submit(&mut input, &a, "first", "Drag", Some(drag(1.0)));
+    assert!(input.open_by_mode(Mode::Auto));
+    assert_eq!(start_id(&mut input), Some(first));
+    let open = submit(&mut input, &b, "open", "Menu", Some(right_click()));
+    let protected = click_plan(99, None, 99, "left_click", "Protected");
+    submit(&mut input, &c, "protected", "Click", Some(protected));
+    approve(&mut input);
+    assert_eq!(
+        req_status(&input, &b, open)["failure"],
+        crate::real_click::NO_MENU_CLICK
+    );
+    assert!(input.loan_ok.load(Ordering::Relaxed));
+    input.revoke();
+    input.finish_loan(first, None, false);
+    settle(&mut input);
+    assert!(!input.open_by_mode(Mode::Auto));
+}
+
+#[test]
+fn hands_approval_stops_only_right_clicks_on_its_display_even_before_dispatch() {
+    set_mode(Mode::Auto);
+    let (mut input, a, b) = two();
+    let here = submit(&mut input, &a, "here", "Menu", Some(right_click()));
+    let there = submit(&mut input, &b, "there", "Menu", Some(right_click()));
+    assert!(input.approve_hands(a.display, input.queue.approval()));
+    input.revoke();
+    settle(&mut input);
+    assert!(input.open_by_mode(Mode::Auto));
+    assert_eq!(start_id(&mut input), Some(there));
+    assert_eq!(
+        req_status(&input, &a, here)["failure"],
+        crate::real_click::NO_MENU_CLICK
+    );
+}
+
+#[test]
 fn converting_a_running_right_click_to_allow_stops_further_events() {
     set_mode(Mode::Yolo);
     protect(&[1]);

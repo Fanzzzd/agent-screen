@@ -213,14 +213,29 @@ impl InputQueue {
         let changed = self
             .queue
             .allow_matching(approval, self.now(), |id| !approved.contains(&id));
-        self.tick();
-        changed
+        self.after_allow(changed)
     }
 
     /// "Let the agent continue" on `display`'s "Waiting for your mouse" line:
     /// opens a user grant only for `display`'s non-protected waiting requests.
     pub fn approve_hands(&mut self, display: DisplayId, approval: u64) -> bool {
         let changed = self.queue.allow_hands(display, approval, self.now());
+        self.after_allow(changed)
+    }
+
+    fn after_allow(&mut self, changed: bool) -> bool {
+        if changed {
+            // Manual Allow cannot hold a pop-up. Stop every affected
+            // right click now, even while a different loan is running.
+            self.queue.refuse_admitted(self.now(), |id| {
+                if !self.plans.get(&id).is_some_and(Plan::needs_popup_hold) {
+                    return false;
+                }
+                self.failures
+                    .insert(id, crate::real_click::NO_MENU_CLICK.into());
+                true
+            });
+        }
         self.tick();
         changed
     }

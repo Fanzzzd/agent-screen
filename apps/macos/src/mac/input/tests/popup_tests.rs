@@ -70,27 +70,44 @@ fn only_right_up_accepts_a_new_menu_covering_the_original_hit() {
         alpha: 1.0,
         bounds: area,
     }];
-    let now = [menu, host];
     let release = Some((before.as_slice(), area));
-    assert_eq!(
-        checked_click_hit(&now, at, owner, None, Some(1), release),
-        Ok(7)
-    );
-    assert!(checked_click_hit(&now, at, owner, None, None, None).is_err());
-    let already_open = [
-        before[0],
-        Listed {
-            window: 2,
-            layer: MENU_LAYER,
-            bounds: panel,
-            ..before[0]
-        },
-    ];
-    assert!(checked_click_hit(&now, at, owner, None, None, Some((&already_open, area))).is_err());
+    for layer in [MENU_LAYER, 0] {
+        let now = [Hit { layer, ..menu }, host];
+        assert_eq!(
+            checked_click_hit(&now, at, owner, None, Some(1), release),
+            Ok(7),
+            "menu opened on rightMouseDown at level {layer}"
+        );
+        assert!(checked_click_hit(&now, at, owner, None, None, None).is_err());
+        let already_open = [
+            before[0],
+            Listed {
+                window: 2,
+                layer,
+                bounds: panel,
+                ..before[0]
+            },
+        ];
+        assert!(
+            checked_click_hit(&now, at, owner, None, None, Some((&already_open, area))).is_err()
+        );
+    }
     for cover in [
         hit(win(8, 2), win(8, 2), panel, MENU_LAYER),
         hit(win(7, 2), win(8, 3), panel, MENU_LAYER),
-        hit(win(7, 2), win(7, 2), panel, 0),
+        hit(win(7, 2), win(7, 2), area, 0),
+        hit(
+            win(7, 2),
+            win(7, 2),
+            Rect {
+                height: 30.0,
+                ..panel
+            },
+            0,
+        ),
+        hit(win(8, 2), win(8, 2), panel, 0),
+        hit(win(7, 2), win(8, 3), panel, 0),
+        hit(win(7, 2), win(7, 2), panel.offset(-60.0, 0.0), 0),
         hit(win(7, 2), win(7, 2), panel.offset(-60.0, 0.0), MENU_LAYER),
     ] {
         assert!(checked_click_hit(&[cover, host], at, owner, None, None, release).is_err());
