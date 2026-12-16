@@ -306,6 +306,28 @@ pub static CLIENTS: &[Client] = &[
         clis: &["goose"],
         marks: |env| vec![env.config_home().join("goose")],
     },
+    Client {
+        id: "kiro",
+        aliases: &[],
+        name: "Kiro",
+        restart: false,
+        format: Format::Json(&json::MCP_SERVERS),
+        config: |env| env.home.join(".kiro/settings/mcp.json"),
+        apps: &["Kiro.app"],
+        clis: &["kiro-cli"],
+        marks: |env| vec![env.home.join(".kiro")],
+    },
+    Client {
+        id: "lm-studio",
+        aliases: &[],
+        name: "LM Studio",
+        restart: false,
+        format: Format::Json(&json::MCP_SERVERS),
+        config: |env| env.home.join(".lmstudio/mcp.json"),
+        apps: &["LM Studio.app"],
+        clis: &["lms"],
+        marks: |env| vec![env.home.join(".lmstudio")],
+    },
 ];
 
 /// The client `--client` names, by id or alias.
@@ -335,6 +357,10 @@ pub fn client_for_info(info: &str) -> Option<&'static Client> {
         "codex"
     } else if has("cursor") {
         "cursor"
+    } else if has("kiro") {
+        "kiro"
+    } else if has("lmstudio") {
+        "lm-studio"
     } else if has("antigravity") || squashed == "agy" {
         "antigravity"
     } else if has("gemini") {

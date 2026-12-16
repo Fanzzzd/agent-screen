@@ -220,10 +220,13 @@ fn the_expected_entry_for_each_json_client() {
         entry("claude-code", "/mcpServers/agent-screen"),
         json!({"type": "stdio", "command": EXE, "args": ["mcp"]})
     );
-    assert_eq!(
-        entry("cursor", "/mcpServers/agent-screen"),
-        json!({"command": EXE, "args": ["mcp"]})
-    );
+    for id in ["cursor", "kiro", "lm-studio"] {
+        assert_eq!(
+            entry(id, "/mcpServers/agent-screen"),
+            json!({"command": EXE, "args": ["mcp"]}),
+            "{id}"
+        );
+    }
     assert_eq!(
         entry("gemini-cli", "/mcpServers/agent-screen/timeout"),
         json!(700_000)
@@ -268,6 +271,14 @@ fn config_paths_follow_the_clients_variables() {
     assert_eq!(
         client("codex").unwrap().config(&env),
         h.join("cx/config.toml")
+    );
+    assert_eq!(
+        client("kiro").unwrap().config(&env),
+        h.join(".kiro/settings/mcp.json")
+    );
+    assert_eq!(
+        client("lm-studio").unwrap().config(&env),
+        h.join(".lmstudio/mcp.json")
     );
     assert_eq!(
         client("opencode").unwrap().config(&env),
@@ -350,6 +361,26 @@ fn detects_by_app_command_line_or_folder() {
     let ids: Vec<&str> = report.outcomes.iter().map(|o| o.client.id).collect();
     assert_eq!(ids, ["cursor", "roo-code", "goose"]);
     assert_eq!(report.missing.len(), CLIENTS.len() - 3);
+}
+
+#[test]
+fn kiro_and_lm_studio_are_detected_before_their_first_config() {
+    for (id, app, cli, folder) in [
+        ("kiro", "Kiro.app", "kiro-cli", ".kiro"),
+        ("lm-studio", "LM Studio.app", "lms", ".lmstudio"),
+    ] {
+        let client = client(id).unwrap();
+        for marker in [format!("Applications/{app}"), folder.to_owned()] {
+            let home = Home::new(id);
+            fs_err::create_dir_all(home.0.home.join(&marker)).unwrap();
+            assert!(client.detected(&home.0), "{marker}");
+        }
+        let home = Home::new(id);
+        let bin = home.0.home.join(".local/bin");
+        fs_err::create_dir_all(&bin).unwrap();
+        fs_err::write(bin.join(cli), "").unwrap();
+        assert!(client.detected(&home.0), "{cli}");
+    }
 }
 
 #[test]
@@ -569,6 +600,10 @@ fn sessions_are_matched_to_their_client_by_name() {
         ("codex-mcp-client", "codex"),
         ("cursor-vscode", "cursor"),
         ("Cursor", "cursor"),
+        ("kiro-cli", "kiro"),
+        ("Kiro IDE", "kiro"),
+        ("lm-studio-client", "lm-studio"),
+        ("LM Studio", "lm-studio"),
         ("antigravity-client", "antigravity"),
         ("gemini-cli-mcp-client", "gemini-cli"),
         ("opencode", "opencode"),

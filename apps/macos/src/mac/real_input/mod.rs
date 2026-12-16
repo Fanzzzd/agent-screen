@@ -95,14 +95,7 @@ impl Outcome {
     }
 
     fn interrupted(started: bool) -> Self {
-        Self::fail(
-            started,
-            if touched() {
-                "the user moved the mouse or pressed a key"
-            } else {
-                "the approval ended"
-            },
-        )
+        Self::fail(started, interruption().unwrap_or("the approval ended"))
     }
 }
 

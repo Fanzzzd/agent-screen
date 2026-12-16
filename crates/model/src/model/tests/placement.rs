@@ -221,6 +221,20 @@ fn a_display_no_session_holds_gives_its_windows_like_the_users_screen() {
 }
 
 #[test]
+fn an_unheld_display_reusing_a_spare_gets_a_new_lifetime() {
+    let mut d = displays();
+    let snapshot = std::sync::Arc::new(std::sync::RwLock::new(UnheldMap::new()));
+    d.bind_unheld(snapshot.clone());
+    let lifetime = || snapshot.read().unwrap().get(&20).copied();
+    d.add(20, "Peek".into(), DEFAULT_SIZE, None, ());
+    let first = lifetime().unwrap();
+    d.remove(20);
+    assert_eq!(lifetime(), None);
+    d.add(20, "Peek".into(), DEFAULT_SIZE, None, ());
+    assert_ne!(lifetime().unwrap(), first);
+}
+
+#[test]
 fn the_session_own_other_display_is_mine() {
     use crate::placement::Holder;
     let mut d = two_of_one_session();
@@ -372,6 +386,7 @@ fn review_display_take_back_and_third_sibling_return_cover_whole_session() {
 fn a_window_moves_between_the_session_displays_with_its_record() {
     let mut d = two_of_one_session();
     let home = Home {
+        display: None,
         frame: Rect::new(1.0, 2.0, 300.0, 200.0),
         workspace: None,
         minimized: false,

@@ -5,9 +5,23 @@
 //! screenshot and asks again with `real_input: true`. That click goes
 //! through the Input Queue like a drag, and only once the user allows it.
 
-use crate::model::Rect;
+use crate::model::{Rect, WindowTarget};
 #[cfg(not(test))]
 use crate::prelude::*;
+
+/// The host under the pointer must still be the exact window the agent
+/// aimed at. A second window of that app can be a transient search result.
+pub fn check_host(expected: WindowTarget, live: WindowTarget) -> Result<(), &'static str> {
+    if live == expected {
+        Ok(())
+    } else if live.pid == expected.pid {
+        Err(
+            "another window of the same app covered the click point. Close any pop-up or clear the search field, then take a screenshot and verify the target before retrying",
+        )
+    } else {
+        Err("another app's window covered the click point")
+    }
+}
 
 /// How long a loan holds each press, and waits after each release, in ms.
 pub const HOLD_MS: u64 = 50;

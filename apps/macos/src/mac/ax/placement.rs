@@ -319,10 +319,14 @@ pub(crate) fn set_frame(target: WindowTarget, frame: Rect) -> Result<(), MoveErr
 
 /// Restore a window's exact origin and size, returning true only when
 /// Accessibility accepts both `AXPosition` and `AXSize`.
-pub(crate) fn restore_frame(window: &AXUIElement, frame: Rect) -> bool {
-    with_moves_direct(window, None, || {
-        let pos_ok = set_position(window, frame.x, frame.y);
-        let size_ok = set_size(window, frame.width, frame.height);
+pub(crate) fn restore_frame(window: &AXUIElement, frame: Rect, allowed: &dyn Fn() -> bool) -> bool {
+    // Hiding or minimizing may have taken long enough for the display
+    // layout to change. Check inside each App Turn, including on retry.
+    with_moves_direct_if(window, None, allowed, || {
+        let pos_ok =
+            set_position_if(window, frame.x, frame.y, allowed).ok_or(MoveError::Cancelled)?;
+        let size_ok =
+            set_size_if(window, frame.width, frame.height, allowed).ok_or(MoveError::Cancelled)?;
         if pos_ok && size_ok {
             Ok(())
         } else {

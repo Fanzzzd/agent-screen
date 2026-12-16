@@ -497,7 +497,11 @@ impl Shell {
                     Outcome::Stopped(why) => (Some(why.to_string()), true),
                     Outcome::Refused(why) => (Some(why.to_string()), false),
                 };
-                tracing::info!("input queue: request {id} ended: {outcome:?}");
+                if failure.is_some() {
+                    tracing::warn!("input queue: request {id} ended: {outcome:?}");
+                } else {
+                    tracing::info!("input queue: request {id} completed");
+                }
                 let held = shell.core.update(cx, |core, cx| {
                     if real_input::touched() && core.input_queue.queue.grant().is_some() {
                         core.input_queue.revoke();

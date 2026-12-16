@@ -383,7 +383,7 @@ impl Shell {
                             size: agent_screen_model::stranding::DEFAULT_SIZE,
                             near: None,
                         },
-                        |h| Placement::Restore(h.frame),
+                        crate::model::Home::placement,
                     );
                     let screen = match crate::mac::cg::return_to(placement) {
                         Return::Home { screen, .. } | Return::Placed { screen, .. } => {
@@ -409,11 +409,8 @@ impl Shell {
                     let left = windows::return_home(target.window_id, || {
                         dismissal::give_back(target, home.as_ref(), main_name.as_deref())
                     });
-                    // A window that closed meanwhile has left too: nothing
-                    // to show again. Minimized and hidden windows are off
-                    // the on-screen list, so ask for this one by id.
-                    let left =
-                        left || crate::mac::cg::window_bounds(target.window_id).is_none();
+                    // A live window on a hidden Space may have no bounds.
+                    let left = left || dismissal::window_gone(target);
                     (left, screen)
                 })
                 .await;

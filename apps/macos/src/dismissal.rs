@@ -10,7 +10,7 @@ use crate::i18n::t;
 use crate::mac::aerospace::AeroSpace;
 use crate::mac::{ax, cg, claims, windows};
 use crate::model::{Display, Disposition, Fate, Home, Origin, Rect, WindowTarget, default_fate};
-use agent_screen_model::stranding::{Placement, Return};
+use agent_screen_model::stranding::{HomePosition, Placement, Return, ReturnFrame, unheld_home};
 use std::collections::HashSet;
 
 #[derive(Clone, Debug)]
@@ -206,7 +206,7 @@ pub(crate) fn give_back(
     home: Option<&Home>,
     main_name: Option<&str>,
 ) -> bool {
-    if let Some((stage, home)) = user_stage_home(home) {
+    if let Some((stage, frame)) = user_stage_home(home) {
         // Debug builds: the claim stays the whole way, and a window that
         // can't go home claimed stays where it is rather than going
         // anywhere AeroSpace or the user's screen could have it.
@@ -217,7 +217,7 @@ pub(crate) fn give_back(
             );
             return false;
         }
-        if let Err(error) = ax::set_frame(target, home.frame) {
+        if let Err(error) = ax::set_frame(target, frame) {
             tracing::warn!(
                 "could not return window {} to the user stand-in stage: {error:?}",
                 target.window_id
@@ -231,10 +231,15 @@ pub(crate) fn give_back(
     // the user put it there (ADR 0017). Claimed for that display, AeroSpace
     // leaves it there.
     if let Some(home) = home.filter(|h| !h.minimized)
-        && let Some(display_id) = unheld_home(home)
+        && let Some((display_id, frame)) = unheld_home(
+            home.display,
+            home.frame,
+            &cg::screens(),
+            windows::unheld_lifetime,
+        )
     {
         claims::claim(target.window_id, display_id);
-        if ax::set_frame(target, home.frame).is_ok()
+        if ax::set_frame(target, frame).is_ok()
             && windows::physically_on_display(display_id, target)
         {
             tracing::info!(
@@ -256,7 +261,10 @@ pub(crate) fn give_back(
     let window = target.window_id;
     // One the user had minimized goes back to the Dock (#221).
     if let Some(home) = home.filter(|h| h.minimized) {
-        match windows::put_back(target, home.frame) {
+        let Some(frame) = cg::return_to(home.placement()).return_frame() else {
+            return false;
+        };
+        match windows::put_back(target, frame) {
             // Back in the Dock, put_back released its claim.
             Ok(())
                 if claims::display_of(window).is_none()
@@ -265,7 +273,9 @@ pub(crate) fn give_back(
                 return true;
             }
             Ok(()) => tracing::warn!("window {window} went back to the Dock but stays claimed"),
-            Err(windows::PutBackError::FrameNotRestored) => {
+            Err(windows::PutBackError::FrameNotRestored)
+                if matches!(frame, ReturnFrame::Home(_)) =>
+            {
                 tracing::warn!(
                     "window {window} went back to the Dock, but its old frame couldn't be restored"
                 );
@@ -307,21 +317,17 @@ pub(crate) fn give_back(
         }
         // Its screen may have gone since, as when a monitor is unplugged,
         // and an Agent Display may sit where it was, as when the lid closed.
-        let back = cg::return_to(Placement::Restore(home.frame));
+        let back = cg::return_to(home.placement());
         // One an agent recovered from another macOS Space, and not
         // AeroSpace's to file, goes back to that Space with its frame
         // (#413), while it is still one of the user's desktops.
-        let space = cg::display_spaces().and_then(|all| {
-            let user: Vec<u64> = all
-                .iter()
-                .flat_map(|d| d.user_spaces.iter().copied())
-                .collect();
-            home.space_to_restore(&user)
-        });
+        let space = home
+            .space
+            .and_then(|_| home.space_to_restore(&user_desktops()));
+        if let Some((frame, space)) = back.space_target(space) {
+            return to_space(target, frame, space);
+        }
         if let Return::Home { frame, .. } = back {
-            if let Some(space) = space {
-                return to_space(target, frame, space);
-            }
             let moved = ax::set_frame(target, frame).is_ok();
             if claims::release_once_off(window, moved) {
                 return true;
@@ -368,26 +374,67 @@ fn to_user_screen(target: WindowTarget, main_name: Option<&str>, back: Return) -
     }
 }
 
-/// Send a window recovered from another macOS Space back there with its
-/// frame. The frame goes first, while the window is on the display's Space
-/// where Accessibility reaches it; the claim goes only once the window list
-/// shows it on `space`. A window that didn't land there goes back to the
-/// frame it had, still claimed, to try again; one that closed meanwhile is
-/// gone. Blocking.
-fn to_space(target: WindowTarget, frame: Rect, space: u64) -> bool {
+/// The desktops on the user's active screens, excluding Agent Displays
+/// even when they inherited a disconnected monitor's Spaces.
+fn user_desktops() -> Vec<u64> {
+    let Some(all) = cg::display_spaces() else {
+        return Vec::new();
+    };
+    let active: Vec<_> = cg::physical_displays()
+        .into_iter()
+        .filter_map(cg::display_uuid)
+        .collect();
+    agent_screen_model::spaces::user_desktops(&all, &active)
+}
+
+/// A window on a hidden Space can have no listed frame. Only a confirmed
+/// empty Space list also tells us it has gone. Blocking.
+pub(crate) fn window_gone(target: WindowTarget) -> bool {
+    agent_screen_model::stranding::window_gone(cg::routing_window_bounds(target), || {
+        cg::window_spaces(target.window_id)
+    })
+}
+
+/// Verify the frame on a user screen before moving to a Space that may
+/// hide it. Keep the claim until the Space move is confirmed. Blocking.
+fn to_space(target: WindowTarget, destination: ReturnFrame, space: u64) -> bool {
     let window = target.window_id;
+    let _moving = claims::moving(window);
     let before = cg::window_bounds(window);
-    let gone = || cg::window_bounds(window).is_none();
-    if let Err(error) = ax::set_frame(target, frame) {
-        if gone() {
+    // Keep the claim across both moves. The normal placement helper
+    // releases it as soon as the frame leaves the Agent Display.
+    let written = match destination {
+        ReturnFrame::Home(frame) => ax::set_frame(target, frame),
+        ReturnFrame::Placed(frame) => {
+            ax::set_frame_asked_if(target, frame, || destination.may_write(cg::still_clear))
+        }
+    };
+    let layout = cg::display_change_state();
+    let unchanged = || !layout.reconfiguring && cg::display_change_state() == layout;
+    if !destination.ready_for_space(written.is_ok(), || cg::landed_settled(window)) {
+        if window_gone(target) {
             claims::release(window);
             return true;
         }
-        tracing::warn!("could not return window {window}: its frame wasn't set: {error:?}");
+        tracing::warn!("could not return window {window}: its frame wasn't set: {written:?}");
         return false;
     }
-    let moved = cg::move_window_to_space(window, space);
-    let on_space = || cg::window_spaces(window).is_some_and(|s| s.contains(&space));
+    // The Space may have migrated while waiting for the AX writes.
+    let moved =
+        user_desktops().contains(&space) && unchanged() && cg::move_window_to_space(window, space);
+    let on_space = || {
+        let Some(membership) = cg::window_spaces(window) else {
+            return false;
+        };
+        agent_screen_model::stranding::landed_on_space(
+            space,
+            &membership,
+            &user_desktops(),
+            cg::routing_window_bounds(target),
+            &cg::screens(),
+            unchanged(),
+        )
+    };
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
     let mut landed = moved && on_space();
     while moved && !landed && std::time::Instant::now() < deadline {
@@ -401,11 +448,11 @@ fn to_space(target: WindowTarget, frame: Rect, space: u64) -> bool {
         claims::release(window);
         return true;
     }
-    if gone() {
+    if window_gone(target) {
         claims::release(window);
         return true;
     }
-    // Not on its Space: back where it was on the Agent Display, claimed.
+    // Not safely home: back where it was on the Agent Display, claimed.
     if let Some(before) = before
         && let Err(error) = ax::set_frame(target, before)
     {
@@ -422,34 +469,17 @@ fn to_space(target: WindowTarget, frame: Rect, space: u64) -> bool {
 /// real screen; a window going home there stays claimed, as a window on a
 /// real screen of the user's stays where it is.
 #[cfg(debug_assertions)]
-fn user_stage_home(home: Option<&Home>) -> Option<(crate::model::DisplayId, &Home)> {
+fn user_stage_home(home: Option<&Home>) -> Option<(crate::model::DisplayId, Rect)> {
     let stage = cg::user_stage()?;
     let home = home?;
-    stage_home(Some((stage, cg::display_bounds(stage))), Some(home)).map(|stage| (stage, home))
+    home.display?
+        .agent_frame(home.frame, &cg::screens())
+        .filter(|&(id, _)| id == stage)
 }
 
 #[cfg(not(debug_assertions))]
-fn user_stage_home(_: Option<&Home>) -> Option<(crate::model::DisplayId, &Home)> {
+fn user_stage_home(_: Option<&Home>) -> Option<(crate::model::DisplayId, Rect)> {
     None
-}
-
-/// The live Agent Display no session holds that the home's middle is on.
-/// Blocking.
-fn unheld_home(home: &Home) -> Option<crate::model::DisplayId> {
-    let mid = home.frame.mid();
-    cg::active_displays()
-        .into_iter()
-        .find(|&d| windows::is_unheld_display(d) && cg::display_bounds(d).contains(mid))
-}
-
-/// The stage, when the home's middle is on it.
-#[cfg_attr(not(any(debug_assertions, test)), allow(dead_code))]
-fn stage_home(
-    stage: Option<(crate::model::DisplayId, Rect)>,
-    home: Option<&Home>,
-) -> Option<crate::model::DisplayId> {
-    let (id, bounds) = stage?;
-    home.filter(|h| bounds.contains(h.frame.mid())).map(|_| id)
 }
 
 /// Where a window is now, for a Handover: its frame and AeroSpace
@@ -458,38 +488,43 @@ fn stage_home(
 /// Blocking.
 pub(crate) fn home_of(target: WindowTarget, frame: Option<Rect>) -> Option<Home> {
     let frame = frame.or_else(|| windows::find_any(target.window_id).map(|w| w.bounds))?;
+    Some(home_at(target, home_position(frame)))
+}
+
+pub(crate) fn home_position(frame: Rect) -> HomePosition {
+    HomePosition::capture(frame, &cg::screens(), windows::unheld_lifetime)
+}
+
+/// Read the remaining metadata at Handover without looking the saved
+/// position up in a layout that may have changed since the window moved.
+pub(crate) fn home_at(target: WindowTarget, position: HomePosition) -> Home {
     let workspace =
         AeroSpace::current().and_then(|a| a.workspace_of(target.window_id).ok().flatten());
     let minimized = !cg::on_screen_ids().contains(&target.window_id)
         && ax::window_element(target).is_some_and(|w| ax::is_minimized(&w));
-    Some(Home {
-        frame,
-        workspace,
-        minimized,
-        space: None,
-    })
+    position.home(workspace, minimized)
 }
 
 #[cfg(test)]
 mod stage_tests {
     use super::*;
 
-    fn home(x: f64, y: f64) -> Home {
-        Home {
-            frame: Rect::new(x, y, 600.0, 332.0),
-            workspace: Some("2".into()),
-            minimized: false,
-            space: None,
-        }
-    }
-
     #[test]
-    fn a_home_on_the_user_stage_returns_there_claimed() {
-        let stage = Some((216, Rect::new(4772.0, -1884.0, 1728.0, 1117.0)));
-        assert_eq!(stage_home(stage, Some(&home(6132.0, -1804.0))), Some(216));
-        // A home on a real screen, none at all, or no stage: the normal way.
-        assert_eq!(stage_home(stage, Some(&home(868.0, 38.0))), None);
-        assert_eq!(stage_home(stage, None), None);
-        assert_eq!(stage_home(None, Some(&home(6132.0, -1804.0))), None);
+    fn a_home_on_the_user_stage_returns_only_to_that_stage() {
+        use agent_screen_model::stranding::{Screen, home_display};
+        let stage = Screen {
+            id: 216,
+            serial: 11,
+            bounds: Rect::new(4772.0, -1884.0, 1728.0, 1117.0),
+            role: crate::model::DisplayRole::Agent,
+        };
+        let frame = Rect::new(6132.0, -1804.0, 600.0, 332.0);
+        let home = home_display(frame, &[stage], |_| None).unwrap();
+        assert_eq!(home.agent_frame(frame, &[stage]), Some((216, frame)));
+        assert_eq!(
+            home.agent_frame(frame, &[Screen { id: 217, ..stage }]),
+            None
+        );
+        assert_eq!(home.agent_frame(frame, &[]), None);
     }
 }

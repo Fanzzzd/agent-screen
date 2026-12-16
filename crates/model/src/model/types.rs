@@ -123,6 +123,8 @@ impl Disposition {
 /// Where a handed-over window lived before, so it can go back there.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Home {
+    /// The display at Handover, if the frame identified one unambiguously.
+    pub display: Option<crate::stranding::HomeDisplay>,
     /// Global frame, top-left origin.
     pub frame: Rect,
     /// The `AeroSpace` workspace, when `AeroSpace` manages the window.
@@ -135,10 +137,18 @@ pub struct Home {
 }
 
 impl Home {
+    pub fn placement(&self) -> crate::stranding::Placement {
+        crate::stranding::Placement::Restore {
+            frame: self.frame,
+            display: self.display,
+        }
+    }
+
     /// The home of a window brought out of the Dock, at `frame`, its frame
     /// there: back in the Dock, whatever Accessibility said of it before.
     pub fn from_dock(frame: Rect) -> Self {
         Self {
+            display: None,
             frame,
             workspace: None,
             minimized: true,

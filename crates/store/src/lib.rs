@@ -8,9 +8,8 @@
 //! through the write, across processes, so two instances never write back
 //! what the other replaced.
 //!
-//! The store never fails its caller: a record it can't read is `None`, a
-//! write it can't make returns false, and an `update` it can't run gets
-//! the record's default and drops the write. A database that is corrupt is
+//! A record the store can't read is `None`, a failed `put` returns false,
+//! and a failed `update` returns an error. A database that is corrupt is
 //! set aside as `*.corrupt-<unix>` and made anew from the JSON files the
 //! app kept before, except the records that grant agents permissions; one
 //! that can't be made at all lives in memory for this launch
@@ -104,6 +103,15 @@ impl Health {
 /// A record `try_get` couldn't read or decode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unreadable;
+
+/// An update that couldn't be saved for the next launch.
+#[derive(Debug, thiserror::Error)]
+pub enum UpdateError {
+    #[error("update transaction failed: {0}")]
+    Transaction(#[from] rusqlite::Error),
+    #[error("update saved in memory only")]
+    Volatile,
+}
 
 /// The app's state, in two SQLite databases opened on first use.
 pub struct Store {
@@ -377,36 +385,34 @@ impl Store {
     /// Run `job` on the record, its default without one, holding the
     /// database's write lock, across processes, until the record `job`
     /// returns is written. None writes nothing. `job` must not use the
-    /// store. When the store can't be used, `job` gets the default and
-    /// what it returns is not written.
-    pub fn update<R: Record + Default, T>(&self, job: impl FnOnce(R) -> (T, Option<R>)) -> T {
+    /// store. Return its answer only after commit. A write to a volatile
+    /// database takes effect for this launch but returns `UpdateError::Volatile`.
+    pub fn update<R: Record + Default, T>(
+        &self,
+        job: impl FnOnce(R) -> (T, Option<R>),
+    ) -> Result<T, UpdateError> {
         not_in_job();
         debug_assert!(valid_key(R::KEY), "bad key {}", R::KEY);
-        let mut job = Some(job);
-        let mut out = None;
-        self.part(R::SCOPE).with(R::KEY, |conn| {
+        let ((value, wrote), health) = self.part(R::SCOPE).with(R::KEY, |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let record = read(&tx, R::KEY)?
                 .and_then(|text| R::decode(&text))
                 .unwrap_or_default();
             let (value, record) = {
                 let _in_job = InJob::enter();
-                (job.take().expect("runs once"))(record)
+                job(record)
             };
-            out = Some(value);
+            let wrote = record.is_some();
             if let Some(record) = record {
                 write(&tx, R::KEY, &record.encode(), None)?;
             }
-            tx.commit()
-        });
-        match (out, job) {
-            (Some(out), _) => out,
-            (None, Some(job)) => {
-                let _in_job = InJob::enter();
-                job(R::default()).0
-            }
-            (None, None) => unreachable!("the job ran without an answer"),
+            tx.commit()?;
+            Ok((value, wrote))
+        })?;
+        if wrote && health == Health::Volatile {
+            return Err(UpdateError::Volatile);
         }
+        Ok(value)
     }
 
     /// `update`, on the store's own thread, after every write queued
@@ -419,8 +425,11 @@ impl Store {
         job: impl FnOnce(R) -> Option<R> + Send + 'static,
     ) {
         not_in_job();
-        self.later
-            .push(Box::new(move || self.update(|record| ((), job(record)))));
+        self.later.push(Box::new(move || {
+            if let Err(error) = self.update(|record| ((), job(record))) {
+                tracing::warn!("store: queued {}: {error}", R::KEY);
+            }
+        }));
     }
 
     /// Wait until every write `update_later` queued so far is done, at

@@ -11,6 +11,7 @@ use std::sync::LazyLock;
 )]
 mod model_sinks {
     use crate::model::DisplayId;
+    use agent_screen_model::model::UnheldMap;
     use std::collections::BTreeMap;
     use std::sync::{Arc, LazyLock, RwLock};
 
@@ -31,10 +32,10 @@ mod model_sinks {
 
     /// Live Agent Displays no Agent Session holds (`Displays::unheld_ids`), bound
     /// to `Core::displays`, for a give-back off the main thread.
-    pub(super) static UNHELD: LazyLock<Arc<RwLock<Vec<DisplayId>>>> =
-        LazyLock::new(|| Arc::new(RwLock::new(Vec::new())));
+    pub(super) static UNHELD: LazyLock<Arc<RwLock<UnheldMap>>> =
+        LazyLock::new(|| Arc::new(RwLock::new(UnheldMap::new())));
 
-    pub(crate) fn unheld_handle() -> Arc<RwLock<Vec<DisplayId>>> {
+    pub(crate) fn unheld_handle() -> Arc<RwLock<UnheldMap>> {
         UNHELD.clone()
     }
 
@@ -58,10 +59,10 @@ pub(crate) use model_sinks::{
     record_serials_handle, recorded_owners_handle, space_eligible_handle, unheld_handle,
 };
 
-/// Whether display `id` is a live Agent Display no Agent Session holds,
+/// The lifetime of live Agent Display `id` if no Agent Session holds it,
 /// such as one the user made with Peek's +.
-pub(crate) fn is_unheld_display(id: DisplayId) -> bool {
-    UNHELD.read().is_ok_and(|g| g.contains(&id))
+pub(crate) fn unheld_lifetime(id: DisplayId) -> Option<u64> {
+    UNHELD.read().ok()?.get(&id).copied()
 }
 
 /// Whether `(display, window_id)` still holds an active (not returned, not

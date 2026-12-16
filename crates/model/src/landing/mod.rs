@@ -463,10 +463,20 @@ pub enum OnLanding {
     /// `WindowServer` applies a stored arrangement that fits instead of its
     /// default, so the same set at the same size lands parked next time.
     Unmirror,
-    /// Release it at once and refuse new displays (`BadUnits`): Agent
-    /// Screen stored this very arrangement less than `FRESH_STORE_SECS`
-    /// ago, and macOS mirrored it anyway.
+    /// Release it at once and refuse new displays (`BadUnits`).
     Release,
+}
+
+impl OnLanding {
+    /// Each landing flashes the user's screen. Only unmirror when both
+    /// the arrangement and the saved instance history allow another try.
+    /// A failed check or a write that lasts only this launch is an error.
+    pub fn after_checks<E>(arrangement: Result<Self, E>, history: Result<Self, E>) -> Self {
+        match (arrangement, history) {
+            (Ok(Self::Unmirror), Ok(Self::Unmirror)) => Self::Unmirror,
+            _ => Self::Release,
+        }
+    }
 }
 
 /// Most sets `StoredSets` remembers; the oldest go first.
@@ -505,9 +515,9 @@ impl RecentMirrors {
         Self { times: Vec::new() }
     }
 
-    /// The set's decision `set` for a landing at `now`, made a release when
-    /// this landing is the instance's `MIRRORS_PER_INSTANCE`th in the window.
-    pub fn on_landing(&self, set: OnLanding, now: u64) -> OnLanding {
+    /// Release when this is the instance's `MIRRORS_PER_INSTANCE`th landing
+    /// in the window, independently of the arrangement check.
+    pub fn on_landing(&self, now: u64) -> OnLanding {
         let recent = self
             .times
             .iter()
@@ -516,7 +526,7 @@ impl RecentMirrors {
         if recent + 1 >= MIRRORS_PER_INSTANCE {
             OnLanding::Release
         } else {
-            set
+            OnLanding::Unmirror
         }
     }
 

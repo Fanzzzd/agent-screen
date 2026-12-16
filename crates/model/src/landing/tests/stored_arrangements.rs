@@ -1,5 +1,50 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+enum CheckFailure {
+    Failed,
+    Volatile,
+}
+
+#[test]
+fn landing_releases_when_the_arrangement_check_fails() {
+    assert_eq!(
+        OnLanding::after_checks(Err(CheckFailure::Failed), Ok(OnLanding::Unmirror)),
+        OnLanding::Release
+    );
+}
+
+#[test]
+fn landing_releases_when_the_history_write_fails() {
+    assert_eq!(
+        OnLanding::after_checks(Ok(OnLanding::Unmirror), Err(CheckFailure::Failed)),
+        OnLanding::Release
+    );
+}
+
+#[test]
+fn landing_releases_when_either_write_is_volatile() {
+    let volatile = Err(CheckFailure::Volatile);
+    let allowed = Ok(OnLanding::Unmirror);
+    assert_eq!(
+        OnLanding::after_checks(volatile, allowed),
+        OnLanding::Release
+    );
+    assert_eq!(
+        OnLanding::after_checks(allowed, volatile),
+        OnLanding::Release
+    );
+}
+
+#[test]
+fn landing_unmirrors_when_both_checks_allow_it() {
+    let allowed = Ok::<_, CheckFailure>(OnLanding::Unmirror);
+    assert_eq!(
+        OnLanding::after_checks(allowed, allowed),
+        OnLanding::Unmirror
+    );
+}
+
 const STORED_LOG: &str = include_str!("../../../testdata/issue-220-stored.log");
 const STORED_ARRANGEMENTS: &str =
     include_str!("../../../testdata/issue-220-stored-arrangements.txt");
@@ -123,7 +168,7 @@ impl Replay {
         if mirrors {
             self.flashes.push(key.clone());
             let set = self.stored.on_landing(&key, at);
-            let decision = self.mirrors.on_landing(set, at);
+            let decision = OnLanding::after_checks::<()>(Ok(set), Ok(self.mirrors.on_landing(at)));
             self.mirrors.landed(at);
             if decision == OnLanding::Release {
                 self.releases.push(key.clone());
@@ -326,7 +371,7 @@ fn forgetting_a_set_keeps_the_instances_count() {
     let mut mirrors = RecentMirrors::new();
     let mut land = |stored: &mut StoredSets, key: &str, at: u64| {
         let set = stored.on_landing(key, at);
-        let decision = mirrors.on_landing(set, at);
+        let decision = OnLanding::after_checks::<()>(Ok(set), Ok(mirrors.on_landing(at)));
         mirrors.landed(at);
         match (set, decision) {
             (OnLanding::Release, _) => stored.forget(key),

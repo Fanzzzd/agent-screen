@@ -46,7 +46,7 @@ struct Glide<'a, F> {
     allowed: &'a F,
 }
 
-impl<F: Fn((f64, f64)) -> bool> Glide<'_, F> {
+impl<F: Fn((f64, f64)) -> Result<(), &'static str>> Glide<'_, F> {
     fn run(&self, release: &mut Release, from: (f64, f64)) -> Travel {
         let mut over: Option<std::time::Instant> = None;
         let mut session: Option<Duration> = None;
@@ -57,12 +57,8 @@ impl<F: Fn((f64, f64)) -> bool> Glide<'_, F> {
                 stopped = Some("the foreground app changed");
                 break;
             }
-            if !(self.allowed)(next) {
-                stopped = Some(if touched() {
-                    "the user moved the mouse or pressed a key"
-                } else {
-                    "the approval or target geometry changed"
-                });
+            if let Err(why) = (self.allowed)(next) {
+                stopped = Some(why);
                 break;
             }
             if !self.poster.post(CGEventType::LeftMouseDragged, next) {
@@ -147,7 +143,24 @@ fn abort_release(
     );
 }
 
-const BEFORE_PRESS: &str = "nothing was pressed: before the press, the approval ended, the user used their pointer or keyboard, secure input came on, or a window moved or now covers the drag's start or end";
+pub(super) fn check_input(containment: Result<(), &'static str>) -> Result<(), &'static str> {
+    if let Some(why) = super::interruption() {
+        return Err(why);
+    }
+    containment?;
+    if secure_blocked() {
+        return Err("Secure Input is active");
+    }
+    Ok(())
+}
+
+pub(super) fn check_front(pid: i32) -> Result<(), &'static str> {
+    if crate::mac::app::frontmost_pid() == Some(pid) {
+        Ok(())
+    } else {
+        Err("the foreground app changed")
+    }
+}
 
 /// Drag from `from` to `to`, global points, with the user's pointer, from
 /// `target`'s window to `drop`, framed `drop_frame`, which may be a window
@@ -169,7 +182,7 @@ pub(crate) fn drag(
     from: (f64, f64),
     to: (f64, f64),
     flags: CGEventFlags,
-    go: impl Fn((f64, f64)) -> bool,
+    go: impl Fn((f64, f64)) -> Result<(), &'static str>,
     can_escape: impl Fn() -> bool,
     find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
 ) -> Outcome {
@@ -181,13 +194,13 @@ pub(crate) fn drag(
     let checks = std::cell::Cell::new((0u32, Duration::ZERO));
     let allowed = |at| {
         let t = std::time::Instant::now();
-        let ok = go(at) && !touched() && !secure_blocked();
+        let ok = check_input(go(at));
         let (n, spent) = checks.get();
         checks.set((n + 1, spent + t.elapsed()));
         ok
     };
-    if !allowed(from) {
-        return Outcome::Refused(BEFORE_PRESS);
+    if let Err(why) = allowed(from) {
+        return Outcome::Refused(why);
     }
     // A click on an app in the background only brings it forward, and the
     // page never sees the press: the app comes to the front first. The
@@ -200,9 +213,6 @@ pub(crate) fn drag(
         return Outcome::Refused("the mouse event could not be created");
     }
     thread::sleep(HOVER);
-    if !allowed(from) || crate::mac::app::frontmost_pid() != Some(target.pid) {
-        return Outcome::Refused(BEFORE_PRESS);
-    }
     let Some(up) = poster.event(CGEventType::LeftMouseUp, from) else {
         return Outcome::Refused("the release event could not be created before pressing");
     };
@@ -215,6 +225,9 @@ pub(crate) fn drag(
     // Only a drag between windows needs a system drag session.
     let between = drop != target;
     let board = between.then(drag_board);
+    if let Err(why) = allowed(from).and_then(|()| check_front(target.pid)) {
+        return Outcome::Refused(why);
+    }
     if !poster.post(CGEventType::LeftMouseDown, from) {
         return Outcome::Refused("the press could not be created");
     }
@@ -248,8 +261,8 @@ pub(crate) fn drag(
         let rest = agent_screen_model::real_drag::rest_before_release(so_far);
         thread::sleep(Duration::from_millis(rest));
     }
-    if stopped.is_none() && (!allowed(at) || crate::mac::app::frontmost_pid() != Some(target.pid)) {
-        stopped = Some("the approval ended before release");
+    if stopped.is_none() {
+        stopped = allowed(at).and_then(|()| check_front(target.pid)).err();
     }
     // If the drag aborted, cancel any active drag session with Escape directed
     // ONLY to `target.pid` via `CGEvent::post_to_pid` while `!touched()`,
@@ -346,7 +359,7 @@ pub(crate) fn click_at(
     at: (f64, f64),
     click: real_click::Click,
     flags: CGEventFlags,
-    go: impl Fn((f64, f64)) -> bool,
+    go: impl Fn((f64, f64)) -> Result<(), &'static str>,
     still: impl Fn() -> bool,
     find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
     can_post_to_target: impl Fn() -> bool,
@@ -357,10 +370,9 @@ pub(crate) fn click_at(
     };
     let (button, bit, down, up, dragged) = super::direct::direct_button(click.button);
     let pid = target.pid;
-    let front = || crate::mac::app::frontmost_pid() == Some(pid);
-    let allowed = |at| go(at) && !touched() && !secure_blocked();
-    if !allowed(at) {
-        return Outcome::Refused("the approval ended before the click");
+    let allowed = |at| check_input(go(at));
+    if let Err(why) = allowed(at) {
+        return Outcome::Refused(why);
     }
     // An app in the background takes a click as a click on its window to
     // bring it forward: the app comes to the front first. The grant's end
@@ -376,14 +388,7 @@ pub(crate) fn click_at(
     let mut release: Option<Release> = None;
     let mut pressed = false;
     for event in click.events() {
-        if !allowed(at) || !front() {
-            let why = if touched() {
-                "the user moved the mouse or pressed a key"
-            } else if !front() {
-                "the foreground app changed"
-            } else {
-                "the approval or target geometry changed"
-            };
+        if let Err(why) = allowed(at).and_then(|()| check_front(pid)) {
             if let Some(held) = release.as_mut().filter(|held| held.pressed) {
                 abort_click(
                     &poster,
@@ -395,11 +400,7 @@ pub(crate) fn click_at(
                 );
             }
             drop(release.take());
-            return if pressed {
-                Outcome::Stopped(why)
-            } else {
-                Outcome::Refused(why)
-            };
+            return Outcome::fail(pressed, why);
         }
         match event {
             Event::Move => {
@@ -411,11 +412,7 @@ pub(crate) fn click_at(
             Event::Down(state) => {
                 let Some(event) = poster.mouse(up, at, button, state) else {
                     let why = "the release event could not be created before pressing";
-                    return if pressed {
-                        Outcome::Stopped(why)
-                    } else {
-                        Outcome::Refused(why)
-                    };
+                    return Outcome::fail(pressed, why);
                 };
                 let held = release.insert(Release {
                     event,
@@ -424,11 +421,7 @@ pub(crate) fn click_at(
                     button: bit,
                 });
                 if !Poster::send(poster.mouse(down, at, button, state)) {
-                    return if pressed {
-                        Outcome::Stopped("the press could not be created")
-                    } else {
-                        Outcome::Refused("the press could not be created")
-                    };
+                    return Outcome::fail(pressed, "the press could not be created");
                 }
                 held.pressed = true;
                 pressed = true;
@@ -457,20 +450,10 @@ pub(super) struct Abort<'a> {
 pub(super) fn click(
     poster: &Poster,
     at: (f64, f64),
-    allowed: &dyn Fn((f64, f64)) -> bool,
-    front: &dyn Fn() -> bool,
+    allowed: &dyn Fn((f64, f64)) -> Result<(), &'static str>,
     abort: &Abort,
 ) -> Result<(), &'static str> {
-    let why = || {
-        if touched() {
-            "the user moved the mouse or pressed a key"
-        } else {
-            "the approval, the display or the front app changed"
-        }
-    };
-    if !allowed(at) || !front() {
-        return Err(why());
-    }
+    allowed(at)?;
     let Some(up) = poster.event(CGEventType::LeftMouseUp, at) else {
         return Err("the release event could not be created before pressing");
     };
@@ -487,8 +470,7 @@ pub(super) fn click(
     thread::sleep(Duration::from_millis(50));
     // The point may have gone under Agent Screen's own window or a
     // Protected App, or the approval ended, while the button was down.
-    if !allowed(at) || !front() {
-        let stopped = why();
+    if let Err(stopped) = allowed(at) {
         (abort.close)();
         let live_at = if touched() {
             cursor_location().unwrap_or(at)

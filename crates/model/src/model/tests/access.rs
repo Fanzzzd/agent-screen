@@ -289,6 +289,7 @@ fn a_modes_take_is_refused_in_a_takeover_and_elsewhere_and_is_a_handover() {
             Err(Refusal::Elsewhere)
         );
         let home = Home {
+            display: None,
             frame: Rect::new(10.0, 20.0, 300.0, 200.0),
             workspace: None,
             minimized: false,

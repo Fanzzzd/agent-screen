@@ -1,4 +1,4 @@
-use super::containment_ok;
+use super::check_containment;
 use crate::mac::real_input::{self, Outcome};
 use crate::mac::{ax, cg, input, screenshot, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
@@ -59,8 +59,8 @@ fn click_veto(click: &Click, user_allowed: bool, at: (f64, f64)) -> Option<&'sta
     }
     let menu_target = click.menu.map(|(m, _)| m);
     match input::real_click_hit_pid(at, click.target, menu_target) {
-        None => Some("the window was covered or left the screen"),
-        Some(live_pid) => hosted_veto(click, user_allowed, live_pid),
+        Err(why) => Some(why),
+        Ok(live_pid) => hosted_veto(click, user_allowed, live_pid),
     }
 }
 
@@ -159,7 +159,7 @@ pub(super) fn execute_click(
         objc2_core_graphics::CGEventFlags(click.flags),
         |at| {
             // As for a drag: a moved or covered window must not get the click.
-            containment_ok(display, area, ok, || click_veto(click, user_allowed, at))
+            check_containment(display, area, ok, || click_veto(click, user_allowed, at))
         },
         || element_kept("as its window came forward"),
         |current_at| {
@@ -199,7 +199,7 @@ pub(super) fn execute_menu_item(
         area,
         &item.path,
         |at| {
-            containment_ok(display, area, ok, || {
+            check_containment(display, area, ok, || {
                 if !area.contains(at) {
                     Some("the display geometry changed")
                 } else if protected(item.target.pid) {
@@ -311,7 +311,7 @@ pub(super) fn execute_drag(
             // old coordinates. One read of the on-screen windows gives both
             // frames and what lies under every point the check looks at.
             let scene = sight.look(plan.target, plan.drop, area);
-            containment_ok(display, area, ok, || {
+            check_containment(display, area, ok, || {
                 if at == plan.from && !input::aimed_press_reaches(plan.aim, at) {
                     Some(AIM_GONE)
                 } else if cg::own_ui_at(at)

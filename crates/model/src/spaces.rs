@@ -50,6 +50,26 @@ pub struct DisplaySpaces {
     pub user_spaces: Vec<u64>,
 }
 
+/// Desktop Spaces eligible for a return. macOS can move an unplugged
+/// monitor's desktops onto an Agent Display. Only a lone "Main" entry
+/// represents a shared desktop across all displays.
+pub fn user_desktops(displays: &[DisplaySpaces], active_users: &[String]) -> Vec<u64> {
+    if let [only] = displays
+        && only.uuid.eq_ignore_ascii_case("main")
+    {
+        return only.user_spaces.clone();
+    }
+    displays
+        .iter()
+        .filter(|d| {
+            active_users
+                .iter()
+                .any(|uuid| uuid.eq_ignore_ascii_case(&d.uuid))
+        })
+        .flat_map(|d| d.user_spaces.iter().copied())
+        .collect()
+}
+
 /// A window recorded on a live Agent Display: the display's UUID and the
 /// Spaces that hold the window now.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,6 +183,21 @@ mod tests {
             display("BUILTIN-UUID", 1, &[1, 2]),
             display("AGENT-UUID", 10, &[10, 11]),
         ]
+    }
+
+    #[test]
+    fn a_return_skips_a_desktop_migrated_to_an_agent_display() {
+        let users = ["builtin-uuid".into()];
+        let migrated = [
+            display("BUILTIN-UUID", 1, &[1, 2]),
+            display("AGENT-UUID", 10, &[10, 42]),
+            display("OFFLINE-UUID", 9, &[9]),
+        ];
+        assert_eq!(user_desktops(&migrated, &users), vec![1, 2]);
+        let shared = [display("Main", 1, &[1, 42])];
+        assert_eq!(user_desktops(&shared, &users), vec![1, 42]);
+        let mixed = [display("Main", 42, &[42]), migrated[0].clone()];
+        assert_eq!(user_desktops(&mixed, &users), vec![1, 2]);
     }
 
     #[test]

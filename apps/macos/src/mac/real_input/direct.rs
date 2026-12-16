@@ -224,11 +224,7 @@ pub(crate) fn direct_drag(
             DragPhase::Step
         };
         if !allowed(next, phase) {
-            stopped = Some(if touched() {
-                "the user moved the mouse or pressed a key"
-            } else {
-                "the approval ended"
-            });
+            stopped = Some(super::interruption().unwrap_or("the approval ended"));
             break;
         }
         if !Poster::send(poster.mouse(dragged, next, cg_button, 1)) {
@@ -239,11 +235,7 @@ pub(crate) fn direct_drag(
         thread::sleep(STEP_GAP);
     }
     if stopped.is_none() && !allowed(release.at, DragPhase::Release) {
-        stopped = Some(if touched() {
-            "the user moved the mouse or pressed a key"
-        } else {
-            "the approval ended before release"
-        });
+        stopped = Some(super::interruption().unwrap_or("the approval ended before release"));
     }
     if stopped.is_some() {
         if let Some(src_pid) = source_pid {
@@ -431,11 +423,7 @@ pub(crate) fn direct_hold_key(
     let mut stopped = None;
     while std::time::Instant::now() < deadline {
         if !allowed() {
-            stopped = Some(if touched() {
-                "the user moved the mouse or pressed a key"
-            } else {
-                "the approval ended"
-            });
+            stopped = Some(super::interruption().unwrap_or("the approval ended"));
             break;
         }
         let step = Duration::from_millis(16)

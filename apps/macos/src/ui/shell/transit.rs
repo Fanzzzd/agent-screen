@@ -1,7 +1,9 @@
 use super::Shell;
+use super::handover::Source;
 use crate::core::Core;
 use crate::mac::{app, ax, cg, windows};
 use crate::model::{DisplayId, WindowTarget};
+use agent_screen_model::stranding::HomePosition;
 use gpui::{App, Context};
 use std::time::Duration;
 
@@ -266,27 +268,37 @@ impl Shell {
                     return;
                 }
                 let seen = known.clone();
-                let fresh: Vec<windows::Window> = cx
+                let fresh: Vec<_> = cx
                     .background_executor()
                     .spawn(async move {
+                        let mut layout = None;
                         windows::all()
                             .into_iter()
-                            .filter(|w| {
-                                w.layer == 0
-                                    && !seen.contains(&w.target.window_id)
-                                    && !windows::on_virtual_display(w.target.window_id)
-                                    && !app::is_launcher(w.target.pid)
+                            .filter(|w| w.layer == 0 && !seen.contains(&w.target.window_id))
+                            // Capture the initial layout before any blocking
+                            // lookups or AX moves for this batch of windows.
+                            .map(|w| {
+                                let start = HomePosition::capture(
+                                    w.bounds,
+                                    layout.get_or_insert_with(cg::screens),
+                                    windows::unheld_lifetime,
+                                );
+                                (w.target, w.app, start)
+                            })
+                            .filter(|(target, _, _)| {
+                                !windows::on_virtual_display(target.window_id)
+                                    && !app::is_launcher(target.pid)
                             })
                             .collect()
                     })
                     .await;
-                for window in fresh {
-                    known.insert(window.target.window_id);
-                    if opened.is_some_and(|pid| pid != window.target.pid) {
+                for (target, app, start) in fresh {
+                    known.insert(target.window_id);
+                    if opened.is_some_and(|pid| pid != target.pid) {
                         continue;
                     }
                     if opened.is_none() {
-                        opened = Some(window.target.pid);
+                        opened = Some(target.pid);
                         this.update(cx, |shell, _| {
                             shell.launch_here =
                                 Some((display, std::time::Instant::now() + Duration::from_secs(2)));
@@ -294,14 +306,12 @@ impl Shell {
                         .ok();
                     }
                     tracing::info!(
-                        "window {} of {} opened from the launcher: to display {display_id}",
-                        window.target.window_id,
-                        window.app
+                        "window {} of {app} opened from the launcher: to display {display_id}",
+                        target.window_id
                     );
                     // Off the user's screen first: the Handover below asks
                     // AeroSpace where the window was before it moves it,
                     // and each question to AeroSpace takes a while.
-                    let target = window.target;
                     cx.background_executor()
                         .spawn(async move {
                             if let Err(error) = ax::move_into(target, cg::display_bounds(display)) {
@@ -310,7 +320,14 @@ impl Shell {
                         })
                         .await;
                     this.update(cx, |_, cx| {
-                        Self::hand_over(window.target, Some(window.bounds), display, false, cx);
+                        Self::hand_over_from(
+                            target,
+                            Source::Captured(start),
+                            display,
+                            false,
+                            None,
+                            cx,
+                        );
                     })
                     .ok();
                 }
