@@ -17,6 +17,13 @@ pub(crate) struct Interrupted {
 
 const DRAG_STEPS: i32 = 20;
 
+/// The background route can finish with a shared app's accessibility press.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AgentClickRoute {
+    RealInput,
+    Background,
+}
+
 impl Forwarder {
     // MARK: Whole gestures for Agent Sessions. Each returns once every event
     // is posted, so a tool call can take a screenshot straight after.
@@ -156,6 +163,19 @@ impl Forwarder {
         })
         .await
         .unwrap_or(Ok(Sent::Nowhere))
+    }
+
+    /// A queued click and an accessibility press both bypass `mouse_down`.
+    /// Neither can start while the worker still owes a release.
+    pub(crate) async fn prepare_click(&self, real_input: bool) -> Option<AgentClickRoute> {
+        if !self.prepare_agent_press().await {
+            return None;
+        }
+        Some(if real_input {
+            AgentClickRoute::RealInput
+        } else {
+            AgentClickRoute::Background
+        })
     }
 
     /// Title bar and DevTools presses bypass the worker's `mouse_down`.

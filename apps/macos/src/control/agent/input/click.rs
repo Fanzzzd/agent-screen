@@ -20,7 +20,7 @@ use crate::control::shared_app::Beside;
 use crate::control::{off, shared_app};
 use crate::core::Core;
 use crate::mac::cg;
-use crate::mac::input::Button;
+use crate::mac::input::{AgentClickRoute, Button};
 use agent_screen_model::real_click;
 use agent_screen_model::shared_app::{ClickEnd, Front, bound_click_reaches};
 use gpui::{AsyncApp, Entity};
@@ -60,13 +60,19 @@ pub(in crate::control::agent) async fn click_action(
     // A User Display's click goes through the Input Queue: only an Agent
     // Display's needs the forwarder and its threads.
     call.forwarder = Some(core.update(cx, |c, _| c.forwarder(id)));
+    let forwarder = call.forwarder()?;
+    let Some(route) = forwarder.prepare_click(real_input).await else {
+        return Err(super::mouse::release_error(core, forwarder, cx).await);
+    };
+    // Waiting for the previous release can outlast this display or a Takeover.
+    call.still_acting(cx)?;
     // The pop-up the agent's screenshot showed at the point, if the click
     // is aimed at one: no press goes anywhere else (#348).
     let aim = aimed_popup(p);
     // The agent saw a background click have no effect and asks for
     // the user's pointer (ADR 0013, "Clicks"). Nothing goes out on
     // the background route meanwhile.
-    if real_input {
+    if route == AgentClickRoute::RealInput {
         return call.queue_real(aim, cx).await;
     }
     // Check foreign-display ownership and find the top window in one

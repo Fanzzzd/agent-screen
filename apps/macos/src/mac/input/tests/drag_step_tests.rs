@@ -126,6 +126,39 @@ fn complete_drag_routes_start_only_after_the_old_press_is_released() {
 }
 
 #[test]
+fn real_input_and_shared_app_clicks_end_a_timed_out_drag_before_routing() {
+    use super::super::AgentClickRoute;
+
+    futures::executor::block_on(async {
+        let forwarder = super::super::Forwarder::for_display(89);
+        for (real_input, expected) in [
+            (true, AgentClickRoute::RealInput),
+            (false, AgentClickRoute::Background),
+        ] {
+            let refusal = timeout(i32::MAX - 6);
+            let released = forwarder
+                .run(move |worker| {
+                    worker.cache = None;
+                    worker.posted = dragging(refusal.pid(), true).posted;
+                    app_turn::note(refusal);
+                    worker.mouse_up(PREVIOUS, Button::Left, 1, CGEventFlags::empty())
+                })
+                .await;
+            assert_eq!(released, Some(false));
+            assert_eq!(forwarder.take_busy(), Some(refusal));
+
+            // A queued real click and a shared app's accessibility press
+            // both finish without a posted click on the worker.
+            assert_eq!(forwarder.prepare_click(real_input).await, Some(expected));
+            assert_eq!(forwarder.run(|w| w.posted.is_none()).await, Some(true));
+            assert!(forwarder.move_to((-1e9, -1e9)).await.is_ok());
+            // Hover hit-tests the point. A drag would reuse the old target.
+            assert_eq!(forwarder.run(|w| w.cache.is_some()).await, Some(true));
+        }
+    });
+}
+
+#[test]
 fn agent_up_survives_a_refused_turn_and_takeover_cleanup() {
     let pid = i32::MAX - 2;
     let mut worker = dragging(pid, true);

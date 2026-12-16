@@ -84,7 +84,7 @@ pub(in crate::control::agent) async fn drag_action(
     }
 }
 
-async fn release_error(
+pub(super) async fn release_error(
     core: &Entity<Core>,
     forwarder: &crate::mac::input::Forwarder,
     cx: &mut AsyncApp,

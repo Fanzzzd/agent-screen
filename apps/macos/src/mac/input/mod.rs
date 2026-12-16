@@ -18,6 +18,7 @@ mod probe;
 mod routing;
 mod stamping;
 mod worker;
+pub(crate) use agent_pointer::AgentClickRoute;
 pub(crate) use click_target::{
     host_at, real_click_at, real_click_hit_pid, real_drag_window_at, remote_panel_pid_at, window_at,
 };
