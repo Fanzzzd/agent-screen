@@ -1,0 +1,153 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/logo-dark.svg">
+  <img src="docs/media/logo.svg" alt="" width="72">
+</picture>
+
+<h1>Agent Screen</h1>
+
+<p><a href="README.md">English</a> · <strong>简体中文</strong></p>
+
+<p><strong>给每个 AI agent 配一块专属屏幕。</strong><br>
+agent 在独立的虚拟显示器里操作你本机的真实 app，你照常使用自己的桌面。可在一旁实时查看，随时点进去接手。</p>
+
+<p>
+<a href="https://agentscreen.app">官网</a> ·
+<a href="#安装">安装</a> ·
+<a href="https://agentscreen.app/download">下载</a> ·
+<a href="docs/clients.md">MCP 客户端</a> ·
+<a href="https://glama.ai/mcp/servers/Fanzzzd/agent-screen">Glama MCP</a> ·
+<a href="docs/DEVELOPMENT.md">开发指南</a>
+</p>
+
+[![Latest release](https://img.shields.io/github/v/release/Fanzzzd/agent-screen?label=release)](https://github.com/Fanzzzd/agent-screen/releases/latest)
+[![CI](https://github.com/Fanzzzd/agent-screen/actions/workflows/ci.yml/badge.svg)](https://github.com/Fanzzzd/agent-screen/actions/workflows/ci.yml)
+[![macOS 15 or later](https://img.shields.io/badge/macOS-15%2B-lightgrey)](#安装)
+[![MIT license](https://img.shields.io/github/license/Fanzzzd/agent-screen)](LICENSE)
+
+</div>
+
+```sh
+brew tap fanzzzd/agent-screen
+brew trust fanzzzd/agent-screen
+brew install --cask agent-screen
+```
+
+支持 macOS 15（Sequoia）及以上 · 也可[下载经公证的 DMG](https://agentscreen.app/download) · 打开 Agent Screen，在设置里点击 **一键接入全部（Connect All Detected）**（详见[安装](#安装)）。
+
+![你在编辑器和电子表格里照常工作，而传统 agent 会抢走你的指针。Agent Screen 把每个 agent 放到各自独立的显示器上，你的指针纹丝不动。当某个 agent 需要登录求助时，你点进去接手、完成登录再交还给它。](docs/media/demo.gif)
+
+<sub>Agent Screen 行为演示动画，基于真实界面与仓库测试会话录制制作。更多信息见 [agentscreen.app](https://agentscreen.app)。</sub>
+
+使用前台电脑操控（computer use）时，agent 点击的同时会驱动你的真实鼠标和键盘，你只能停下手头工作等它跑完。Agent Screen 为每个 agent 会话分配独立的虚拟显示器，并通过 SkyLight 与辅助功能（Accessibility）在后台投递输入，你可以从菜单栏随时实时观看。
+
+**早期开发阶段（`0.1.x`）。** GitHub Releases、Homebrew 和 Sparkle 更新较频繁，`main` 分支可能领先于最新 DMG。另见 [CHANGELOG.md](CHANGELOG.md) 与[已知限制](#已知限制)。
+
+| | Agent Screen | 前台电脑操控（如 Claude） | 宿主机后台驱动（`cua-driver`、Codex App） | 虚拟机（`Cua Spaces`、UTM、Tart） |
+| --- | --- | --- | --- | --- |
+| 保留你的鼠标和键盘 | 支持（后台优先；需要指针的 app 会先询问） | 不支持 | 支持（已适配的 app） | 支持 |
+| 使用本机真实 app、登录态、VPN 与本地构建 | 支持 | 支持 | 支持 | 需另行配置或迁移 |
+| 每个会话独立离屏显示器 | 支持（单会话最多 4 块） | 不支持 | 不支持（宿主机桌面窗口） | 每个会话一台虚拟机 |
+| 兼容任意 MCP agent | 支持 | 仅限 Claude | `cua-driver`：支持；Codex App：仅限 Codex | 取决于运行时 |
+| 实时查看与接手 | 菜单栏 Peek、求助卡片、接手 | 直接看主屏 | 浮层 / CLI | 虚拟机窗口 |
+| 操作系统级安全沙盒 | 不提供（以当前用户身份运行） | 不提供 | 不提供 | 提供 |
+
+<sub>后台输入方案移植自 [trycua/cua](https://github.com/trycua/cua)（MIT）。详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。</sub>
+
+## 核心能力
+
+- **每个会话独立虚拟显示器。** 支持多个 agent 同时操作不同 app，单会话最多开 4 块显示器（共享同一个 app 的会话自动轮流操作）。子 agent 共享父会话的显示器。Agent 显示器自动停放在屏幕顶部一角之外，避开你的光标（[ADR 0026](docs/adr/0026-agent-displays-park-on-a-side.md)）。Google Chrome 会自动使用独立的 agent 配置档，不影响你日常用的浏览器（[ADR 0022](docs/adr/0022-agents-get-their-own-browser-instance.md)）。
+
+- **Peek 与网页预览。** 悬停或点击菜单栏图标，Peek 会实时展示所有显示器画面；你也可以在浏览器里打开只读的本地 `127.0.0.1` `preview_url`（[ADR 0019](docs/adr/0019-read-only-loopback-web-preview.md)）。在 macOS 菜单栏选择“停止共享”后，Peek 和 Viewer 会停止显示实时画面，该显示器的网页预览链接也会失效。要重新共享，请关闭这块显示器并新建一块。Agent 可将显示器画面录制为 MP4，保存在 `~/Movies/Agent Screen`，包含应用音频与指针回放。
+
+- **接手与求助。** 在 Viewer 里点击画面，agent 就会暂停等待。当你点击 **让 … 继续（Let … Continue）**、在对话里明确告知，或 agent 确认你已完成这一步后，它会自动恢复（[ADR 0027](docs/adr/0027-takeover-ends-on-a-checked-done-signal.md)）。当 agent 遇到卡点或需要确认时，会在菜单栏下方弹出求助卡片（[ADR 0015](docs/adr/0015-help-request-answers.md)）。
+
+- **辅助功能控件直控。** agent 可以直接按按钮、选菜单、调节滑块，还能按名称选择受支持的折叠下拉菜单或网页选择框。遇到不支持的控件或跨窗口拖拽，会自动回退到后台点击或经用户批准的输入队列（[ADR 0001](docs/adr/0001-background-input-through-skylight.md)、[ADR 0010](docs/adr/0010-chromium-apps-get-a-private-devtools-pipe.md)、[ADR 0013](docs/adr/0013-user-approved-input-queue.md)）。
+
+- **窗口移交与轮用。** 你可以直接把窗口拖进 Agent 显示器，或给会话授予可随时撤销的窗口授权（[ADR 0011](docs/adr/0011-conversation-window-authorization.md)）。你移交出去的窗口会在显示器结束时自动还回原处（[ADR 0004](docs/adr/0004-display-lifecycle.md)）。如果原显示器已断开，窗口会回到你其他可用的屏幕上。你在 Peek 中自行创建的 Agent 显示器上的窗口仍算作你的窗口。Agent 会通过卡片请求或按你的自主模式取用。只有原显示器仍开着且没有会话占用，窗口才会回到那里（[ADR 0017](docs/adr/0017-another-sessions-window.md)）。多个会话共享同一 app 或窗口时，会通过轮用（Window Turn）和轮流输入（App Turn）自动排队协调（[ADR 0030](docs/adr/0030-sessions-take-turns-at-a-window.md)）。
+
+- **连接手机屏幕。** agent 可通过 `use_display` 操控 Android 真机与模拟器（ADB）、USB 连接的 iPhone（WebDriverAgent）、iPhone 镜像以及已启动的 iOS 模拟器（[ADR 0033](docs/adr/0033-connected-phone-screens.md)）。Android 端通过内置的 `scrcpy-server` 借助 Mac GPU 以最高 60 fps 串流（支持自动回退截屏），Peek 与 Viewer 均支持直接触控与实体按键。
+
+- **应用笔记。** agent 会按 bundle id 为每个 app 记录简短的操作笔记：哪些控件支持后台点击、常用快捷键和避坑做法。下一次会话首次查看该 app 窗口时会直接拿到笔记，省去盲点试错。内置笔记已覆盖微信与企业微信。你可以在“设置 > 应用笔记”中随时查看、删除或重置，笔记绝不保存聊天内容、个人数据或凭证（[ADR 0037](docs/adr/0037-app-memory.md)）。
+
+- **自主模式。** 设置提供三档模式：**询问（Ask）** 为默认模式。**自动（Auto）** 模式下，agent 取用窗口前要等窗口闲置满 2 分钟，借用键鼠前要等键鼠空闲满 5 秒。你一动鼠标或打字，agent 就会停下。**YOLO** 会立即执行并在屏幕边缘亮起红光，按 `⌃⌥⌘.` 可立刻紧急停止并切回询问模式（[ADR 0025](docs/adr/0025-autonomy-modes.md)）。若 macOS 拒绝分离物理鼠标与光标，Agent Screen 会跳过该次 YOLO 操作并告知 agent 原因。
+
+- **独立开关与钥匙串封签。** 设置中为用户物理屏幕和受保护的 app 提供独立启用开关（[ADR 0032](docs/adr/0032-user-displays-and-unrestricted-mode.md)）。在签名发布版中，保存自主模式设置的 SQLite 数据库由你的登录钥匙串密钥封签保护，外部 shell 脚本无法擅自提权（[ADR 0036](docs/adr/0036-seal-autonomy-settings.md)）。
+
+## 安装
+
+1. **安装应用。** 使用开头的 Homebrew 命令安装（`brew trust` 用于信任第三方 tap），或[下载经公证的 DMG](https://agentscreen.app/download)，打开后将 Agent Screen 拖入 `/Applications`。应用空闲时会通过 Sparkle 自动更新。如果在“设置（更新）”中切换到 **Nightly**，应用会在 `main` 变更后几小时内获取最新构建（正式版即由这些构建晋升）；切回 **Stable** 则会在下个正式版发布时回到稳定通道。
+
+2. **授予权限。** 打开 Agent Screen，允许 **辅助功能（Accessibility）** 与 **录屏与系统录音（Screen & System Audio Recording）** 权限。
+
+3. **连接客户端。** 在“设置 > Agent”里点击 **一键接入全部（Connect All Detected）**，或运行以下命令：
+
+   ```sh
+   "/Applications/Agent Screen.app/Contents/MacOS/AgentScreen" mcp install
+   ```
+
+   该命令会自动配置本机检测到的[受支持客户端](docs/clients.md)，包括 Claude Code、Codex、Cursor、Claude Desktop、Gemini CLI、OpenCode、VS Code、Zed、Kiro 和 LM Studio，并安装内置 skill。
+
+4. **独立安装 skill（可选）。** 可直接跟踪 GitHub 上的最新版本：在 Claude Code 中运行 `claude plugin install agent-screen --marketplace Fanzzzd/agent-screen`，或运行 `npx skills add Fanzzzd/agent-screen -g`；也可以把 [docs/agents/AGENTS.md](docs/agents/AGENTS.md) 粘贴到自己的 `AGENTS.md` 或 `CLAUDE.md` 中。
+
+**试一试。** 开启一个新会话，输入：“用 Agent Screen 在你自己的显示器上打开计算器，算出 12 × 34。”
+
+## MCP 工具
+
+| 分类 | 工具 | 用途 |
+| --- | --- | --- |
+| 显示器 | `create_display`、`use_display`、`end_display` | 创建最多 4 块显示器（返回 `preview_url`）、挂载物理屏或手机、结束显示器 |
+| 窗口 | `launch_app`、`place_window`、`list_windows`、`set_disposition`、`window_access` | 启动 app、放置或调整窗口、声明轮用让出、窗口授权 |
+| 画面与界面 | `computer`、`get_window_state`、`act_on_element`、`wait_for_change` | 显示器操作、带编号的辅助功能控件树、控件动作、等待变化 |
+| 控制协作 | `request_help`、`wait_for_control`、`request_control`、`input_queue` | 发起求助、协调接手归还、查看待批准的输入队列 |
+| 录制与诊断 | `record_display`、`get_diagnostics`、`report_issue` | 录制带音频的 MP4、读取构建诊断信息、生成脱敏问题报告草稿 |
+| 记忆 | `app_notes` | 按 bundle id 读写单个 app 的操作笔记 |
+
+每个会话只能操作自己的显示器。内置的 [skill](skills/agent-screen/SKILL.md) 会指导 agent 正确使用这些工具。
+
+## 已知限制
+
+- **显示器镜像。** 如果 macOS 将新建的 Agent 显示器设为镜像，而 Agent Screen 无法核对已保存的显示器排列或无法保存镜像记录，就会释放这块新显示器。
+
+- **依赖 macOS 私有 API。** 底层使用 SkyLight 与 `CGVirtualDisplay`，因此无法上架 Mac App Store，且未来的 macOS 版本可能需要适配补丁。
+
+- **非安全沙盒。** agent 以你的 macOS 用户身份直接操作本机真实 app 和登录态。如果需要操作系统级隔离，请改用 UTM 或 Tart 等虚拟机。
+
+- **复制、粘贴与撤销。** macOS 上没有键盘焦点的窗口不会响应 `⌘C`、`⌘V` 和 `⌘Z`，因此它们在 Agent 显示器里无效；`⌘A` 仍可全选。后台没有撤销快捷键，支持控件读写的输入框会由 agent 通过 `act_on_element`（`read_text`、`insert_text`）完成读写。
+
+- **输入与窗口。** 对非活跃窗口的第一次点击只会激活该窗口。会过滤定向进程事件的纯画布 app 和游戏可能忽略后台输入。已在运行的 app 新弹出的窗口会在你的屏幕上闪现约 30 ms 后被移走（测试中最长约 140 ms）。锁屏期间输入与截屏均会被系统拦截。
+
+- **agent 打开菜单时你正在打字。** macOS 可能会把你的按键路由到另一块显示器上打开的菜单里。Agent Screen 会在关闭该菜单期间短暂暂存你的按键；若该 app 长时间无响应，暂存的按键可能会被丢弃，以防误触菜单命令。
+
+- **指针操作被拦截。** Agent Screen 拦截点击、拖拽或菜单选择时，会告诉 agent 哪项检查未通过。如果同一 app 的另一个窗口挡住了点击位置，Agent Screen 会提醒 agent 先关掉弹窗，查看新截图后再试。
+
+- **拖拽与共享浏览器。** 跨窗口拖拽以及不受支持的网页拖拽会进入输入队列等待批准（[ADR 0013](docs/adr/0013-user-approved-input-queue.md)）。如果你正在非 Chrome 浏览器里打字，冲突的后台点击和按键会延后到你切走后再发。
+
+- **调度中心、窗口管理器与异常修复。** 关闭“显示器具有单独的空间”后，切换桌面会把 agent 窗口带到当前空间。AeroSpace 适配见 [docs/aerospace.md](docs/aerospace.md)（yabai 尚未测试）。显示器变动后若出现卡顿，可运行 `AgentScreen colorsync setup` 修复（[ADR 0009](docs/adr/0009-colorsync-registry-reclaim.md)）。更新后若遇权限报错，可运行 `AgentScreen permissions reset` 重置权限。
+
+## 隐私
+
+- 无遥测。应用完全运行在你的 Mac 本机，仅 Sparkle 会在启动时及每 4 小时检查一次 GitHub 更新。
+
+- Agent Screen 将录屏和系统录音保存在你的 Mac 上。MCP 客户端与 Agent Screen 通信使用的本地 socket 仅限你当前的用户账号打开。
+
+- `get_window_state` 会将辅助功能文本返回给 MCP 客户端，默认还会附上可用的窗口截图。根据客户端的配置，这些工具结果可能会发送给模型提供商。
+
+- `report_issue` 会自动剔除已知的隐私信息模式，且会先等你审阅草稿，未经你确认绝不会在 GitHub 打开任何页面。
+
+## 平台与路线图
+
+- **macOS（现已可用）。** 目前支持 macOS 15 及以上版本。
+
+- **Linux（下一阶段）。** 为每个 agent 运行独立的无头合成器，在 GNOME、KDE、Sway 或 Hyprland 上实现输入隔离。可行性笔记与技术验证见 [docs/feasibility/linux.md](docs/feasibility/linux.md)。
+
+- **Windows（探索中）。** 通过 IddCx 虚拟显示器与 UI Automation 实现。当前后台输入的限制记录在 [docs/feasibility/windows.md](docs/feasibility/windows.md)。
+
+## 文档与开发
+
+[CONTEXT.md](CONTEXT.md)（领域概念） · [docs/adr/](docs/adr/)（架构决策记录） · [docs/clients.md](docs/clients.md)（MCP 客户端） · [docs/aerospace.md](docs/aerospace.md)（AeroSpace） · [docs/REPORTING_BUGS.md](docs/REPORTING_BUGS.md)（问题排查） · [CHANGELOG.md](CHANGELOG.md)（更新日志）
+
+如需从源码构建，请先安装 Rust，然后运行 `apps/macos/scripts/install.sh`。详见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) 与 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+本项目采用 MIT 协议开源（[LICENSE](LICENSE)）。后台输入方案移植自 [trycua/cua](https://github.com/trycua/cua)（MIT）。Android 串流内置了未修改的 `scrcpy-server`（Apache 2.0）。完整声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

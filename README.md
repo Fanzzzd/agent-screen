@@ -7,6 +7,8 @@
 
 <h1>Agent Screen</h1>
 
+<p><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
+
 <p><strong>Give every AI agent its own screen.</strong><br>
 Agents run your real apps on separate virtual displays while you keep using your desktop. Watch from the side, or click straight in to take over.</p>
 
@@ -57,7 +59,7 @@ With foreground computer use, your real mouse and keyboard are driven while an a
 
 - **Virtual display per session.** Run agents across separate apps at the same time, up to four displays per session (sessions sharing one app take turns). Subagents share the display of their parent. Displays park off a top corner, away from your cursor ([ADR 0026](docs/adr/0026-agent-displays-park-on-a-side.md)). Google Chrome has a separate agent profile of its own, so your own browser stays untouched ([ADR 0022](docs/adr/0022-agents-get-their-own-browser-instance.md)).
 
-- **Peek and Web Preview.** Hover over or click the menu bar icon and Peek shows every display live, or you can open the read-only `127.0.0.1` `preview_url` in a browser ([ADR 0019](docs/adr/0019-read-only-loopback-web-preview.md)). Choosing **Stop Sharing** in the macOS menu bar stops the live picture in Peek and the Viewer and expires that display's Web Preview link. Close the display and create a new one to share again. Each display is recorded to MP4 in `~/Movies/Agent Screen`, with app audio and pointer playback.
+- **Peek and Web Preview.** Hover over or click the menu bar icon and Peek shows every display live, or you can open the read-only `127.0.0.1` `preview_url` in a browser ([ADR 0019](docs/adr/0019-read-only-loopback-web-preview.md)). Choosing **Stop Sharing** in the macOS menu bar stops the live picture in Peek and the Viewer and expires that display's Web Preview link. Close the display and create a new one to share again. Agents can record a display to MP4 in `~/Movies/Agent Screen`, with app audio and pointer playback.
 
 - **Takeover and Help Requests.** Click into the Viewer and the agent waits. It resumes when you click **Let … Continue**, when you tell it in chat, or when it sees you finished its step ([ADR 0027](docs/adr/0027-takeover-ends-on-a-checked-done-signal.md)). When an agent runs into trouble or needs confirmation, it drops a Help Request card under the menu bar ([ADR 0015](docs/adr/0015-help-request-answers.md)).
 
@@ -127,7 +129,9 @@ Each session only drives its own display. Agents are guided in their use of the 
 
 - No telemetry. The app runs on your Mac, and Sparkle checks GitHub for updates at launch and every 4 hours.
 
-- Screen & System Audio Recording and Accessibility stay on your Mac. The local socket that MCP uses to talk to the app can only be opened by your user account.
+- Agent Screen saves screen recordings and system audio on your Mac. Only your user account can open the local socket that connects your MCP client to Agent Screen.
+
+- `get_window_state` returns accessibility text to your MCP client and, by default, a window image when available. Depending on its configuration, the client may send tool results to its model provider.
 
 - `report_issue` removes known private patterns from the report. It also waits for you to review the draft, and nothing opens on GitHub until you do.
 
