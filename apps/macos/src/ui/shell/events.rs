@@ -167,6 +167,7 @@ impl Shell {
     }
 
     fn screens_changed(&mut self, cx: &mut Context<Self>) {
+        self.refit_viewer(cx);
         self.space_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let shown = self.sync_glow_result(cx);
