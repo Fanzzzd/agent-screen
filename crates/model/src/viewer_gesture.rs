@@ -120,11 +120,18 @@ pub enum PointerInput {
 }
 
 impl PointerInput {
-    pub fn return_delta(self) -> Option<Point> {
+    pub(crate) fn delta(self) -> Point {
         match self {
-            Self::Motion(delta) | Self::LeftDrag(delta) if delta != (0., 0.) => Some(delta),
-            Self::Down | Self::Scroll => Some((0., 0.)),
-            Self::Motion(_) | Self::LeftDrag(_) | Self::LeftUp | Self::Up => None,
+            Self::Motion(delta) | Self::LeftDrag(delta) => delta,
+            _ => (0., 0.),
+        }
+    }
+
+    pub(crate) fn interrupts(self, from: Point, to: Point) -> bool {
+        match self {
+            Self::Motion(_) | Self::LeftDrag(_) => !within_click_slop(from, to),
+            Self::Down | Self::Scroll => true,
+            Self::LeftUp | Self::Up => false,
         }
     }
 }
@@ -163,6 +170,7 @@ pub struct ViewerGesture {
     last_down: u64,
     // The last physical sample can overtake both dispatch queues.
     tracking: Option<Admission>,
+    pending_motion: Point,
     picture: Option<Picture>,
     // Routing receipts for swallowed hardware events, including a menu
     // dismissal. Only an admitted, forwarded down creates a Press.
@@ -277,6 +285,7 @@ impl ViewerGesture {
         *self.captured.get_mut(index)? = receipt;
         if index == 0 {
             self.tracking = receipt;
+            self.pending_motion = (0., 0.);
         }
         receipt
     }

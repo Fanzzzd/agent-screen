@@ -35,8 +35,14 @@ impl ViewerGesture {
         {
             a.sample = ns;
             self.tracking = Some(*a);
-        } else if input.return_delta().is_some() {
-            self.interrupt_release();
+            self.pending_motion = (0., 0.);
+        } else if self.tracking.is_some() {
+            let (dx, dy) = input.delta();
+            self.pending_motion.0 += dx;
+            self.pending_motion.1 += dy;
+            if input.interrupts((0., 0.), self.pending_motion) {
+                self.interrupt_release();
+            }
         }
     }
 
@@ -98,12 +104,40 @@ mod tests {
         g.sample(LeftUp, up_ns);
         let receipt = g.follow(0, true).unwrap();
         let post = g.motion(receipt, (10.75, 20.625), true).unwrap();
+        let jitter = (0.25, -0.125);
         assert!(g.can_place(post, a.picture.bounds, post_ns));
-        assert!(within_click_slop(post.at, post.from));
+        let mapped = super::super::global(post.at, a.picture.bounds).unwrap();
+        assert!(within_click_slop(
+            mapped,
+            (mapped.0 + jitter.0, mapped.1 + jitter.1)
+        ));
+        let saved = (802.5, 585.875);
+        assert!(within_click_slop(
+            saved,
+            (saved.0 + jitter.0, saved.1 + jitter.1)
+        ));
         assert!(!within_click_slop(post.at, (post.at.0 + 3., post.at.1)));
         assert_eq!(
             g.check_placement(post, a.picture.bounds, up_ns + STALE_NS),
             Err("expired")
+        );
+        let mut turn = PointerTurn::default();
+        turn.place(a.picture.bounds, (10., 10.), post_ns, USERS)
+            .unwrap();
+        // The same motion can arrive while the up is queued or after the post.
+        for i in 1..=10 {
+            g.sample(Motion(jitter), up_ns + i);
+            assert!(g.can_place(post, a.picture.bounds, post_ns));
+            assert!(matches!(
+                turn.pointer_input(Motion(jitter), post_ns + i, mapped, USERS),
+                Some(PointerAction::Remap(_))
+            ));
+        }
+        g.sample(Motion(jitter), up_ns + 11);
+        assert!(!g.can_place(post, a.picture.bounds, post_ns));
+        assert_eq!(
+            turn.pointer_input(Motion(jitter), post_ns + 11, mapped, USERS),
+            Some(PointerAction::Interrupt((12.75, 8.625)))
         );
     }
 

@@ -66,6 +66,7 @@ struct Placement {
     display: Rect,
     origin: Point,
     delta: Point,
+    posted_delta: Point,
     event_layout: Vec<Rect>,
     serial: ReleasePointer,
 }
@@ -174,6 +175,7 @@ impl PointerTurn {
             display,
             origin: home,
             delta: (0., 0.),
+            posted_delta: (0., 0.),
             event_layout: users.to_vec(),
             serial,
         });
@@ -221,6 +223,7 @@ impl PointerTurn {
         {
             return false;
         }
+        p.posted_delta = p.delta;
         p.held = (!up).then_some(Held {
             token,
             expires: now.saturating_add(STALE_NS),
@@ -273,8 +276,9 @@ impl PointerTurn {
             Some((p, _)) => (p, true),
             None => (self.viewer.as_mut()?, false),
         };
-        let delta = input.return_delta();
-        let (dx, dy) = delta.unwrap_or_default();
+        // Every delta moves the drawn point, including subpixel motion.
+        // Only the accumulated displacement decides when to give it back.
+        let (dx, dy) = input.delta();
         p.delta.0 += dx;
         p.delta.1 += dy;
         let home = p.event_point(users)?;
@@ -290,7 +294,7 @@ impl PointerTurn {
             } else {
                 PointerAction::Interrupt(home)
             }
-        } else if delta.is_some() {
+        } else if input.interrupts(p.posted_delta, p.delta) {
             PointerAction::Interrupt(home)
         } else {
             PointerAction::Remap(home)
@@ -478,9 +482,11 @@ mod tests {
                     (Up, Remap(HOME), HOME),
                     (Down, Interrupt(HOME), HOME),
                     (LeftDrag((0., 0.)), Remap(HOME), HOME),
-                    (LeftDrag((2., -1.)), Interrupt((3., 1.)), (3., 1.)),
+                    (LeftDrag((2., -1.)), Remap((3., 1.)), (3., 1.)),
+                    (LeftDrag((3., 0.)), Interrupt((4., 2.)), (4., 2.)),
                     (Motion((0., 0.)), Remap(HOME), HOME),
-                    (Motion((2., -1.)), Interrupt((3., 1.)), (3., 1.)),
+                    (Motion((2., -1.)), Remap((3., 1.)), (3., 1.)),
+                    (Motion((3., 0.)), Interrupt((4., 2.)), (4., 2.)),
                     (Scroll, Interrupt(HOME), HOME),
                 ] {
                     let mut turn = PointerTurn::default();
