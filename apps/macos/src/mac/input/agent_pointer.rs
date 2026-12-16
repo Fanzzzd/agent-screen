@@ -158,6 +158,14 @@ impl Forwarder {
         .unwrap_or(Ok(Sent::Nowhere))
     }
 
+    /// Title bar and DevTools presses bypass the worker's `mouse_down`.
+    /// Finish any previous split press before choosing a route.
+    pub(crate) async fn prepare_agent_press(&self) -> bool {
+        self.run(super::worker::Worker::ready_for_press)
+            .await
+            .unwrap_or(false)
+    }
+
     /// Half a click, for drags an agent drives step by step. The window hit
     /// by the press, or None when there is nothing under the point.
     ///

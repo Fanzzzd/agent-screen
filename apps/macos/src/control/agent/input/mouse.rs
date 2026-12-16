@@ -309,6 +309,12 @@ pub(in crate::control::agent) async fn mouse_button_action(
     if down {
         outside_menu_bar(id, point)?;
         guard_agent_point(core, id, point, cx).await?;
+        let forwarder = core.update(cx, |c, _| c.forwarder(id));
+        if !forwarder.prepare_agent_press().await {
+            return Err(app_busy(core, &forwarder, cx).await.unwrap_or_else(|| {
+                ControlError::failed("could not release the previous press; no new press was sent")
+            }));
+        }
         ensure_still_acting(core, id, generation, "before the press started", cx)?;
     }
     let grabbed = GRAB.with(|g| g.borrow_mut().remove(&id));

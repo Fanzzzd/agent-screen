@@ -356,7 +356,7 @@ impl Worker {
     }
 
     /// A new press must not overwrite an agent's still-pending release.
-    fn ready_for_press(&mut self) -> bool {
+    pub(super) fn ready_for_press(&mut self) -> bool {
         self.release_agent_button();
         !self.posted.as_ref().is_some_and(|g| g.agent)
     }
@@ -463,14 +463,17 @@ impl Worker {
         flags: CGEventFlags,
     ) -> bool {
         let Some(g) = &self.posted else { return false };
-        let Some(event) =
-            self.mouse_event(button.up(), at, g.target, button, clicks, g.group, flags)
-        else {
-            return false;
-        };
-        release_button(&mut self.posted, |press| {
-            deliver_if(&event, press.target.pid, false, || true)
-        })
+        let event = self.mouse_event(button.up(), at, g.target, button, clicks, g.group, flags);
+        // Only a split agent press has a retry path. The Viewer has
+        // already ended its gesture and must be free to hover again.
+        let retryable = g.agent;
+        let sent = release_button(&mut self.posted, |press| {
+            event.is_some_and(|event| deliver_if(&event, press.target.pid, false, || true))
+        });
+        if !retryable {
+            self.posted = None;
+        }
+        sent
     }
 
     pub(super) fn mouse_moved(
