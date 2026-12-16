@@ -42,7 +42,8 @@ if [[ -z "${AGENTSCREEN_SIGN_IDENTITY:-}" ]]; then
   if [[ -d "$installed" ]] && identity="$(installed_identity)" && [[ -n "$identity" ]]; then
     export AGENTSCREEN_SIGN_IDENTITY="$identity"
   else
-    echo "warning: no installed app or matching signing identity. Using default signing. macOS will ask for Accessibility and Screen Recording access again." >&2
+    echo "warning: no installed app or matching signing identity. Using default signing." >&2
+    echo "macOS will ask for Accessibility and Screen Recording access. Switching signing identities resets Autonomy Mode to Ask." >&2
   fi
 fi
 

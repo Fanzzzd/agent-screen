@@ -881,7 +881,9 @@ The preview generator parses the production Rust control points and stroke const
 
 ## Install a local build
 
-To keep Accessibility and Screen Recording grants, `install.sh` looks for a valid signing identity with the installed app's exact leaf certificate. If there's no installed app or no match, it warns that macOS will ask for access again and tries Apple Development, then Developer ID Application, then ad-hoc signing. Set `AGENTSCREEN_SIGN_IDENTITY` to override this choice (`-` for ad-hoc).
+`install.sh` looks for a valid signing identity with the installed app's exact leaf certificate. If there's no installed app or no match, it warns and tries Apple Development, then Developer ID Application, then ad-hoc signing. Set `AGENTSCREEN_SIGN_IDENTITY` to override this choice (`-` for ad-hoc).
+
+Switching signing identities can make macOS ask for Accessibility and Screen Recording access again and reset Autonomy Mode to Ask. The keychain item that seals Autonomy Mode trusts only the signed app that created it. If the replacement can't read that key, Agent Screen creates a new one and rejects the previous seal ([ADR 0036](adr/0036-seal-autonomy-settings.md)).
 
 `apps/macos/scripts/install.sh` builds a release app, quits any running Agent Screen, installs it as `/Applications/Agent Screen.app` and opens it. Debug builds in `target` don't touch the installed copy. An app started from a terminal borrows the terminal's privacy grants, so a build that works from the shell can still lack its own.
 
