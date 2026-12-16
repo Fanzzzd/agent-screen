@@ -1,7 +1,7 @@
 use super::{By, Shell, contains, fit_into, keep_inside, pixels, rect};
 use crate::mac::native;
 use crate::mac::viewer_input;
-use crate::model::DisplayId;
+use crate::model::{DisplayId, Rect};
 use crate::ui::viewer::Viewer;
 use gpui::{App, Context};
 use objc2::rc::Retained;
@@ -17,6 +17,44 @@ impl Shell {
 
     pub(crate) fn open_viewer(&mut self, id: DisplayId, by: By, cx: &mut Context<Self>) {
         self.open_viewer_from(id, None, by, cx);
+    }
+
+    /// macOS can move an open Viewer when a display connects. Review
+    /// reuses that same window, so it won't run the opening layout again.
+    pub(super) fn refit_viewer(&self, cx: &mut Context<Self>) {
+        if !self.viewer_open {
+            return;
+        }
+        let generation = self.viewer_generation;
+        // Read the live card after AppKit handles the screen change and
+        // any opening animation has landed. A close or switch supersedes it.
+        let wait = self
+            .viewer_settled_at
+            .saturating_duration_since(Instant::now());
+        self.after(wait, cx, move |shell, _| {
+            if !shell.viewer_open || shell.viewer_generation != generation {
+                return;
+            }
+            let Some((_, window)) = &shell.viewer else {
+                return;
+            };
+            let bounds = |r: NSRect| Rect::new(r.origin.x, r.origin.y, r.size.width, r.size.height);
+            let card = bounds(native::frame(window));
+            // A new Agent Display or Spare may not be in shell.known yet.
+            let visible = native::screens().into_iter().filter_map(|(id, _, area)| {
+                let user = match shell.stage {
+                    Some(stage) => id == stage,
+                    None => !crate::mac::cg::is_agent_screen(id),
+                };
+                user.then(|| bounds(area))
+            });
+            if let Some(fit) = agent_screen_model::viewer_frame::after_screen_change(card, visible)
+            {
+                let frame = rect(fit.x, fit.y, fit.width, fit.height);
+                shell.resting = Some(frame);
+                native::set_frame_later(window, frame);
+            }
+        });
     }
 
     fn viewer_card_frame(&self, w: f64, h: f64, visible: NSRect) -> NSRect {
