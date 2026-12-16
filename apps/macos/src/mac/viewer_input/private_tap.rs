@@ -355,12 +355,11 @@ fn restore_before_input(
         T::RightMouseUp | T::OtherMouseUp => PointerInput::Up,
         _ => return TapPoint::Raw(at),
     };
-    if let Some((x, y)) = crate::mac::real_input::interrupt_viewer(input, timestamp, at) {
+    let point = crate::mac::real_input::interrupt_viewer(input, timestamp, at);
+    if let TapPoint::Remapped((x, y)) = point {
         CGEvent::set_location(Some(event), objc2_core_foundation::CGPoint::new(x, y));
-        TapPoint::Remapped((x, y))
-    } else {
-        TapPoint::Raw(at)
     }
+    point
 }
 
 pub(super) fn is_release(kind: NSEventType) -> bool {

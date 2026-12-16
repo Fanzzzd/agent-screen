@@ -299,6 +299,7 @@ mod held_release_tests {
             g.sample(
                 agent_screen_model::viewer_gesture::PointerInput::LeftDrag((5., 0.)),
                 t(10),
+                agent_screen_model::viewer_gesture::TapPoint::Raw((80., 90.)),
             );
             let a = g.follow(0, false).unwrap();
             let drag = g.motion(a, a.local((80., 90.)), false).unwrap();

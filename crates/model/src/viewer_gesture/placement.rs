@@ -100,7 +100,14 @@ impl ViewerGesture {
 
     /// Called before the tap queues this event. Samples keep their HID
     /// time through main dispatch and every interpolated worker post.
-    pub fn sample(&mut self, input: PointerInput, stamp: Stamp) {
+    pub fn sample(&mut self, input: PointerInput, stamp: Stamp, point: TapPoint) {
+        // Absolute input can report zero delta. Only compare raw positions
+        // from this press, so a placement's own remap cannot cancel it.
+        let displaced = matches!(
+            (input, point, self.last_left, self.tracking),
+            (PointerInput::Motion(_), TapPoint::Raw(at), Some((token, last)), Some(a))
+                if token == a.token && at != last
+        );
         if matches!(input, PointerInput::LeftDrag(_) | PointerInput::LeftUp)
             && let Some(a) = &mut self.captured[0]
             && self.tracking.is_some_and(|t| t.token == a.token)
@@ -109,7 +116,7 @@ impl ViewerGesture {
             a.sample = self.sample_id;
             self.sampled_at = Some(stamp);
             self.tracking = Some(*a);
-        } else if input.return_delta().is_some() {
+        } else if displaced || input.return_delta().is_some() {
             self.interrupt_release();
         }
     }
@@ -183,7 +190,7 @@ mod tests {
             let up = Stamp::resolve(now, t(raw), t(raw * 125 / 3)).unwrap();
             let (mut g, a) = captured();
             g.down(a, (10., 20.)).unwrap();
-            g.sample(LeftUp, up);
+            g.sample(LeftUp, up, Raw((10., 20.)));
             let receipt = g.follow(0, true).unwrap();
             let post = g.motion(receipt, (10., 20.), true).unwrap();
             assert_eq!(
@@ -215,7 +222,7 @@ mod tests {
         let down = g.down(a, (10., 10.)).unwrap();
         assert!(g.dispatch(down));
         let mut drag = |ns, x| {
-            g.sample(LeftDrag((1., 0.)), t(ns));
+            g.sample(LeftDrag((1., 0.)), t(ns), Raw((x, 10.)));
             let receipt = g.follow(0, false).unwrap();
             let p = g.motion(receipt, (x, 10.), false).unwrap();
             assert!(g.dispatch(p));
@@ -229,7 +236,7 @@ mod tests {
         assert!(!g.can_place(first, b, t(3)));
         assert!(!g.can_place(back, b, Stamp(t(3).0 + STALE)));
         assert!(!g.can_place(back, b.offset(1., 0.), t(3)));
-        g.sample(LeftUp, t(4));
+        g.sample(LeftUp, t(4), Raw((10., 10.)));
         let up = g.follow(0, true).unwrap();
         assert!(!g.can_place(back, b, t(4)));
         let up = g.motion(up, (10., 10.), true).unwrap();
@@ -239,15 +246,34 @@ mod tests {
     }
 
     #[test]
+    fn zero_delta_motion_after_up_only_cancels_a_displaced_click() {
+        let (mut g, a) = captured();
+        let at = (75., 80.);
+        g.captured_point(a, Raw(at), LAYOUT);
+        g.down(a, a.local(at)).unwrap();
+        g.sample(LeftUp, t(1), Raw(at));
+        let up = g.follow(0, true).unwrap();
+        let point = g.captured_point(up, Raw(at), LAYOUT);
+        let post = g.motion(up, up.local(point), true).unwrap();
+        let motion = Motion((0., 0.));
+        g.sample(motion, t(2), Raw(at));
+        assert!(g.can_place(post, a.picture.bounds, t(3)));
+        g.sample(motion, t(3), Remapped((76., 81.)));
+        assert!(g.can_place(post, a.picture.bounds, t(4)));
+        g.sample(motion, t(4), Raw((200., 180.)));
+        assert!(!g.can_place(post, a.picture.bounds, t(5)));
+    }
+
+    #[test]
     fn private_click_requires_a_fresh_up_and_unchanged_picture() {
         for input in [Down, Motion((2., -4.)), Scroll] {
             let (mut g, a) = captured();
             g.down(a, (10., 10.)).unwrap();
-            g.sample(LeftUp, t(1));
+            g.sample(LeftUp, t(1), Raw((11., 10.)));
             let up = g.follow(0, true).unwrap();
             let p = g.motion(up, (11., 10.), true).unwrap();
             assert!(g.can_place(p, a.picture.bounds, t(2)));
-            g.sample(input, t(3));
+            g.sample(input, t(3), Raw((11., 10.)));
             assert!(!g.can_place(p, a.picture.bounds, t(3)));
         }
         let (mut g, a) = captured();
@@ -262,7 +288,7 @@ mod tests {
             let (mut g, a) = captured();
             let down = g.down(a, (10., 10.)).unwrap();
             assert!(g.dispatch(down));
-            g.sample(LeftDrag((5., 0.)), t(1));
+            g.sample(LeftDrag((5., 0.)), t(1), Raw((15., 10.)));
             let drag = g.follow(0, false).unwrap();
             let p = g.motion(drag, (15., 10.), false).unwrap();
             assert!(g.can_place(p, a.picture.bounds, t(1)));
@@ -272,7 +298,7 @@ mod tests {
                 g.layout(None, false);
                 g.layout(Some(a.picture), false);
             }
-            g.sample(LeftDrag((3., 0.)), t(2));
+            g.sample(LeftDrag((3., 0.)), t(2), Raw((18., 10.)));
             assert!(!g.can_place(p, a.picture.bounds, t(2)));
             if let Some(drag) = g.follow(0, false) {
                 let p = g.motion(drag, (18., 10.), false).unwrap();
@@ -372,7 +398,11 @@ mod tests {
             if held {
                 assert!(turn.track(id, a.token, t(1), false));
             }
-            g.sample(LeftDrag((5., 0.)), t(if held { 10 } else { 1 }));
+            g.sample(
+                LeftDrag((5., 0.)),
+                t(if held { 10 } else { 1 }),
+                Raw((15., 10.)),
+            );
             let receipt = g.follow(0, false).unwrap();
             let post = g.motion(receipt, (15., 10.), false).unwrap();
             assert!(g.dispatch(post));

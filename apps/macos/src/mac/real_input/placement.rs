@@ -11,7 +11,7 @@ use crate::mac::{
 use agent_screen_model::{
     model::{DisplayRole, Rect, WindowTarget},
     pointer_turn::{Pause, PointerAction, PointerTurn, ReleasePointer},
-    viewer_gesture::{PointerInput, Post, STALE, Token, global},
+    viewer_gesture::{PointerInput, Post, STALE, TapPoint, Token, global},
     viewer_press::Phase,
 };
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, DispatchTime, GlobalQueueIdentifier};
@@ -327,22 +327,27 @@ pub(super) fn preempt(turn: &mut PointerTurn) -> Option<Point> {
 }
 
 /// Invalidate even a queued up before the tap tests the next press.
-pub(crate) fn interrupt_viewer(input: PointerInput, timestamp: Stamp, at: Point) -> Option<Point> {
+pub(crate) fn interrupt_viewer(input: PointerInput, timestamp: Stamp, at: Point) -> TapPoint {
     let mut gesture = GESTURE.lock();
-    gesture.sample(input, timestamp);
     let mut turn = TURN.lock();
-    match with_pointer_layout(|layout| turn.pointer_input(input, timestamp, at, layout))? {
-        PointerAction::Follow(home) => {
+    let point = match with_pointer_layout(|layout| turn.pointer_input(input, timestamp, at, layout))
+    {
+        None => TapPoint::Raw(at),
+        Some(PointerAction::Follow(home)) => {
             cursor::follow();
-            Some(home)
+            TapPoint::Remapped(home)
         }
-        PointerAction::Remap(home) => Some(home),
-        PointerAction::Interrupt(home) => {
+        Some(PointerAction::Remap(home)) => TapPoint::Remapped(home),
+        Some(PointerAction::Interrupt(home)) => {
             if let Some(token) = turn.held() {
                 gesture.stop_tracking(token);
             }
             let restored = preempt(&mut turn);
-            home.map(|fallback| restored.unwrap_or(fallback))
+            home.map_or(TapPoint::Raw(at), |fallback| {
+                TapPoint::Remapped(restored.unwrap_or(fallback))
+            })
         }
-    }
+    };
+    gesture.sample(input, timestamp, point);
+    point
 }
