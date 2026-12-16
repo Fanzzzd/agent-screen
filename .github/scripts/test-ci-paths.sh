@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests ci-paths.sh, which lets a documentation-only PR or main push skip the
+# Tests ci-paths.sh, which lets a documentation-only pull request skip the
 # macOS build, and checks that no Rust test reads a file it would skip.
 set -euo pipefail
 
@@ -81,14 +81,6 @@ fake="$(mktemp -d)"
 trap 'rm -f "$tmp"; rm -rf "$fake"' EXIT
 cat >"$fake/git" <<'GIT'
 #!/usr/bin/env bash
-if [[ "$1" == cat-file ]]; then
-  [[ "$3" != 'missing^{commit}' ]]
-  exit
-fi
-if [[ -n "${WANT_RANGE:-}" && "$*" != "diff --name-only --no-renames $WANT_RANGE" ]]; then
-  echo "Unexpected diff: $*" >&2
-  exit 1
-fi
 printf '%b' "$FAKE_DIFF"
 exit "${FAKE_EXIT:-0}"
 GIT
@@ -106,22 +98,6 @@ diff_case() { # <name> <want stdout> <want exit 0|fail> <git output> <git exit>
 diff_case "a docs-only diff" macos=false 0 'docs/a.md\nCONTEXT.md\n' 0
 diff_case "a code diff" macos=true 0 'docs/a.md\ncrates/model/src/lib.rs\n' 0
 diff_case "git fails after listing docs" "" fail 'docs/a.md\n' 128
-
-event_case() {
-  local out
-  out="$(PATH="$fake:$PATH" GITHUB_EVENT_NAME="$1" GITHUB_REF="refs/heads/$2" \
-    BEFORE="$3" AFTER=tip WANT_RANGE="$4" FAKE_DIFF="$5" "$check" --event 2>/dev/null)"
-  if [[ "$out" != "macos=$6" ]]; then
-    echo "FAIL $1 $2 $3: expected macos=$6, got $out"
-    failed=1
-  fi
-}
-event_case pull_request main '' 'HEAD^1 HEAD' docs/page.md false
-event_case push main before 'before tip' docs/page.md false
-event_case push main before 'before tip' 'crates/model/src/lib.rs\ndocs/page.md' true
-event_case push main missing '' docs/page.md true
-event_case push release before '' docs/page.md true
-event_case workflow_dispatch main '' '' docs/page.md true
 
 # A Rust test that reads a repository file outside its crate joins
 # CARGO_MANIFEST_DIR with ../.., or calls the e2e crate's root(), and names

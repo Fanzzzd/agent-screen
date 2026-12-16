@@ -145,7 +145,7 @@ jobs:
         run: .github/scripts/test-visual-evidence.sh
       - name: Do the changeset rules hold?
         run: .github/scripts/test-changeset.sh
-      # The paths that let a pull request or main push skip the macOS build.
+      # The paths that let a pull request skip the macOS build, below.
       - name: Do the CI path rules hold?
         run: .github/scripts/test-ci-paths.sh
       - name: Do the rules for rerunning unassigned jobs hold?
@@ -191,8 +191,9 @@ jobs:
       - run: cargo nextest run --profile ci -p agent-screen-model -p agent-screen-store --locked
       - run: cargo test --doc -p agent-screen-model -p agent-screen-store --locked
 
-  # Release pushes and manual runs always build. On main compare both
-  # ends of the push, which can span more than one commit.
+  # Whether a pull request needs the macOS build. A pull request that
+  # changes only documentation, the website or the issue forms skips it
+  # (ci-paths.sh says which paths). Pushes and manual runs always build.
   changes:
     name: Changed paths
     runs-on: ubuntu-latest
@@ -205,18 +206,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '0' || '2' }}
+          fetch-depth: 2
           sparse-checkout: .github/scripts
       - id: paths
         name: Does the change need the macOS build?
         env:
-          BEFORE: ${{ github.event.before }}
-          AFTER: ${{ github.event.after }}
+          EVENT: ${{ github.event_name }}
         run: |
           set -euo pipefail
+          if [[ "$EVENT" != pull_request ]]; then
+            echo "A $EVENT run always builds on macOS."
+            echo macos=true >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           # Write only a whole answer: a failed diff leaves no output, and
           # the build runs.
-          decision="$(.github/scripts/ci-paths.sh --event)"
+          decision="$(.github/scripts/ci-paths.sh HEAD^1 HEAD)"
           echo "$decision" >> "$GITHUB_OUTPUT"
 
   # One macOS job per pull request: each extra one is another chance that
@@ -294,10 +299,11 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Start every push or manual build on 15. A symbol it lacks fails at load.
+  # A symbol macOS 15 lacks fails at load. Pushes to main and release run
+  # it, so it still gates the release pull request.
   starts-on-macos-15:
     needs: rust
-    if: github.event_name != 'pull_request' && needs.rust.result == 'success'
+    if: github.event_name != 'pull_request'
     runs-on: macos-15
     timeout-minutes: 10
     steps:
