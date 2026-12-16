@@ -31,7 +31,7 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-use agent_screen_model::open_menu::{Listed, Menu, ReportedPopup};
+use agent_screen_model::open_menu::{Aim, Listed, Menu, ReportedPopup};
 
 /// What was on a display as its screenshot was taken: its pop-ups, and the
 /// windows a press can reach, front to back.
@@ -56,6 +56,14 @@ pub(in crate::control::agent) struct Aimed {
 impl Aimed {
     pub(in crate::control::agent) fn to_json(self) -> Value {
         json!({ "window": self.window, "x": self.at.0, "y": self.at.1 })
+    }
+
+    /// A refusal based only on a reported frame says nothing about
+    /// pop-ups elsewhere in the screenshot.
+    pub(in crate::control::agent) fn forget_if_shown(self, id: DisplayId) {
+        if shown_aim(id, self.at).is_some_and(|shown| shown.window == self.window) {
+            forget_shown(id);
+        }
     }
 }
 
@@ -149,7 +157,7 @@ pub(in crate::control::agent) async fn aimed_at(
         "input: a press at {at:?} now finds {hit:?} there, not the pop-up {} it is aimed at; nothing sent",
         aim.window
     );
-    forget_shown(id);
+    aim.forget_if_shown(id);
     Err(popup_closed(id, p))
 }
 
@@ -241,11 +249,7 @@ pub(in crate::control::agent) async fn popup_still_open(
     let Some(at) = press_point(core, id, method, p, cx) else {
         return Ok(None);
     };
-    let mut aim = SHOWN.with(|m| {
-        m.borrow()
-            .get(&id)
-            .and_then(|shown| agent_screen_model::open_menu::aimed_popup(shown, at))
-    });
+    let mut aim = shown_aim(id, at);
     if method == ControlMethod::Click
         && let Some(popup) = core.read_with(cx, |c, _| c.displays.get(id)?.reported_popup)
         && super::super::wire::click_params(p)?.real_input
@@ -262,17 +266,36 @@ pub(in crate::control::agent) async fn popup_still_open(
         return Ok(None);
     };
     let now = off(cx, crate::mac::input::reachable_listed).await;
-    if agent_screen_model::open_menu::aim_holds(&aim, at, &now) {
-        return Ok(Some(Aimed {
-            window: aim.window,
-            at,
-        }));
+    check_aim(id, p, aim, at, &now).map(Some)
+}
+
+fn shown_aim(id: DisplayId, at: (f64, f64)) -> Option<Aim> {
+    SHOWN.with(|m| {
+        m.borrow()
+            .get(&id)
+            .and_then(|shown| agent_screen_model::open_menu::aimed_popup(shown, at))
+    })
+}
+
+fn check_aim(
+    id: DisplayId,
+    p: &Args<'_>,
+    aim: Aim,
+    at: (f64, f64),
+    now: &[Listed],
+) -> Result<Aimed, ControlError> {
+    let target = Aimed {
+        window: aim.window,
+        at,
+    };
+    if agent_screen_model::open_menu::aim_holds(&aim, at, now) {
+        return Ok(target);
     }
-    forget_shown(id);
+    target.forget_if_shown(id);
     Err(popup_closed(id, p))
 }
 
-/// Forget the screenshot after a refusal. A reported frame still guards
+/// Forget the screenshot after a shown pop-up closes. A reported frame still guards
 /// real clicks until the next successful input.
 pub(in crate::control::agent) fn forget_shown(id: DisplayId) {
     SHOWN.with(|m| m.borrow_mut().remove(&id));
@@ -386,4 +409,34 @@ pub(in crate::control::agent) async fn update_menus(
         CLOSED.with(|m| m.borrow_mut().insert(id, closed));
     }
     MENUS.with(|m| m.borrow_mut().insert(id, menus));
+}
+
+#[test]
+fn refusing_a_reported_panel_keeps_the_screenshot_guard_for_another_panel() {
+    let id = 42;
+    let main = Listed {
+        window: 1,
+        pid: 7,
+        layer: 0,
+        alpha: 1.0,
+        bounds: Rect::new(0.0, 0.0, 800.0, 600.0),
+    };
+    let reported = ReportedPopup {
+        window: 2,
+        frame: Rect::new(100.0, 100.0, 200.0, 100.0),
+    };
+    let other = Listed {
+        window: 3,
+        bounds: Rect::new(400.0, 100.0, 200.0, 100.0),
+        ..main
+    };
+    SHOWN.with(|m| m.borrow_mut().insert(id, vec![other, main]));
+    let click = |at: (f64, f64), button: &str, now: &[Listed]| {
+        let params = json!({"x": at.0, "y": at.1, "button": button, "realInput": true});
+        let p = Args::new(params.as_object().unwrap());
+        let aim = reported.real_click_aim(at, shown_aim(id, at)).unwrap();
+        aim.map(|a| check_aim(id, &p, a, at, now)).transpose()
+    };
+    assert!(click((150.0, 150.0), "right", &[other, main]).is_err());
+    assert!(click((450.0, 150.0), "left", &[main]).is_err());
 }
