@@ -22,7 +22,7 @@ agent 在独立的虚拟显示器里操作你本机的真实 app，你照常使�
 </p>
 
 [![Latest release](https://img.shields.io/github/v/release/Fanzzzd/agent-screen?label=release)](https://github.com/Fanzzzd/agent-screen/releases/latest)
-[![CI](https://img.shields.io/github/actions/workflows/ci.yml/badge.svg)](https://github.com/Fanzzzd/agent-screen/actions/workflows/ci.yml)
+[![CI](https://github.com/Fanzzzd/agent-screen/actions/workflows/ci.yml/badge.svg)](https://github.com/Fanzzzd/agent-screen/actions/workflows/ci.yml)
 [![macOS 15 or later](https://img.shields.io/badge/macOS-15%2B-lightgrey)](#安装)
 [![MIT license](https://img.shields.io/github/license/Fanzzzd/agent-screen)](LICENSE)
 
