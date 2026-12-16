@@ -495,7 +495,8 @@ extern "C" fn created(
         return;
     }
     *target.taken.lock() = ax::window_id(window);
-    let moved = ax::move_element_into(window, target.bounds).is_ok();
+    let bounds = crate::mac::cg::display_bounds(target.display);
+    let moved = ax::move_element_into(window, bounds).is_ok();
     tracing::debug!("catch: a new window, moved onto the display: {moved}");
     // AeroSpace registers the window a moment later, in the user's focused
     // workspace, and lays it out there. Move it to the display's workspace

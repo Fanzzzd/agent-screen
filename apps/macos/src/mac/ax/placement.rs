@@ -111,7 +111,8 @@ pub(crate) fn move_all_into(pid: i32, bounds: Rect) -> usize {
         .count()
 }
 
-/// Center a window element inside `bounds`, shrunk to fit. A window going
+/// Center a window element inside `bounds`, shrunk to fit, unless a pop-up
+/// already fits where the app opened it. A window going
 /// onto a claimed display for an agent is claimed first; one going back to
 /// the user there isn't moved (`claims::returning`). A claimed window going anywhere
 /// else keeps its claim until it is off every claimed display, and keeps it
@@ -261,6 +262,16 @@ fn fit_into_if(
     bounds: Rect,
     still_valid: &dyn Fn() -> bool,
 ) -> Result<(), MoveError> {
+    let listed = window_id(window).and_then(crate::mac::cg::listed);
+    let frame = listed.map(|w| w.bounds).or_else(|| super::frame(window));
+    if agent_screen_model::open_menu::keep_popup_frame(
+        bounds,
+        frame,
+        string_attribute(window, "AXSubrole").as_deref(),
+        listed.map(|w| w.layer),
+    ) {
+        return still_valid().then_some(()).ok_or(MoveError::Cancelled);
+    }
     let area = bounds.inset(40.0, 40.0);
     let size = attribute(window, "AXSize")
         .and_then(|v| size_value(&v))
