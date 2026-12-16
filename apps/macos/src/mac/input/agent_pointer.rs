@@ -200,11 +200,7 @@ impl Forwarder {
                 Ok(hit)
             } else {
                 let target = w.posted.as_ref().filter(|g| g.agent).map(|g| g.target);
-                if target.is_none() {
-                    return Ok(None);
-                }
-                w.mouse_up(at, Button::Left, 1, flags(m));
-                Ok(target)
+                Ok(target.filter(|_| w.mouse_up(at, Button::Left, 1, flags(m))))
             }
         })
         .await

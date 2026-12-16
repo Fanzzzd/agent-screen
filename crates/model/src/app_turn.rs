@@ -79,6 +79,12 @@ pub fn enter(held: Option<Turn>, by: DisplayId, what: What, waited_ms: u64) -> E
     }
 }
 
+/// A posted press owes one release. A refused App Turn leaves that same
+/// press available to a later call or Takeover cleanup.
+pub fn release_button<T>(posted: &mut Option<T>, deliver: impl FnOnce(&T) -> bool) -> bool {
+    posted.take_if(|press| deliver(press)).is_some()
+}
+
 /// The turns held now, by process id. A display that enters again while it
 /// holds the turn adds to it; the turn ends when every entry has left.
 #[derive(Debug, Default)]
@@ -166,6 +172,29 @@ mod tests {
     const A: DisplayId = 1;
     const B: DisplayId = 2;
     const WECOM: i32 = 500;
+
+    #[test]
+    fn a_timed_out_release_can_be_retried_only_until_it_posts() {
+        let mut turns = Turns::new();
+        assert_eq!(turns.enter(WECOM, A, What::Keys, 0, 0), Enter::Go);
+        let mut posted = Some(WECOM);
+        let mut ups = Vec::new();
+        let mut release = |turns: &mut Turns| {
+            release_button(&mut posted, |&pid| {
+                if turns.enter(pid, B, What::Pointer, WAIT_MS, WAIT_MS) != Enter::Go {
+                    return false;
+                }
+                ups.push(pid);
+                turns.leave(pid, B);
+                true
+            })
+        };
+        assert!(!release(&mut turns));
+        turns.leave(WECOM, A);
+        assert!(release(&mut turns));
+        assert!(!release(&mut turns));
+        assert_eq!(ups, [WECOM]);
+    }
 
     // Rule 1: one display holds a process's turn for one call's delivery.
     #[test]

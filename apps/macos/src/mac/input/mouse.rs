@@ -8,7 +8,7 @@ use crate::mac::viewer_input::GESTURE;
 use crate::mac::windows::Grab;
 use crate::mac::{cg, click_diagnostics as diagnostics};
 use crate::model::{Rect, WindowTarget};
-use agent_screen_model::app_turn::What;
+use agent_screen_model::app_turn::{What, release_button};
 use agent_screen_model::open_menu::press_reaches;
 use agent_screen_model::shared_app::{bound_click_reaches, press_still_bound};
 use agent_screen_model::viewer_gesture::{GrabProgress, Token};
@@ -97,7 +97,9 @@ impl Worker {
     ) -> Option<WindowTarget> {
         // A button an agent left held is released before anyone presses
         // again, such as the user taking over.
-        self.release_agent_button();
+        if !self.ready_for_press() {
+            return None;
+        }
         let hit = self.hit(at, true).or_else(|| self.edge_hit(at));
         record_hit(hit);
         // A click for an element's press goes only to the element's own
@@ -321,7 +323,9 @@ impl Worker {
         if button != Button::Left {
             return false;
         }
-        self.release_agent_button();
+        if !self.ready_for_press() {
+            return false;
+        }
         let hit = self.hit(at, true);
         record_hit(hit);
         let Some(hit) = hit else {
@@ -351,19 +355,17 @@ impl Worker {
         true
     }
 
+    /// A new press must not overwrite an agent's still-pending release.
+    fn ready_for_press(&mut self) -> bool {
+        self.release_agent_button();
+        !self.posted.as_ref().is_some_and(|g| g.agent)
+    }
+
     /// Let go of a button an agent left held, where its pointer was, not
     /// where the user now presses: an agent's drag drops where it was.
     pub(super) fn release_agent_button(&mut self) {
-        if let Some(g) = self.posted.take_if(|g| g.agent) {
-            self.post(
-                Button::Left.up(),
-                g.at,
-                g.target,
-                Button::Left,
-                1,
-                g.group,
-                CGEventFlags::empty(),
-            );
+        if let Some(g) = self.posted.as_ref().filter(|g| g.agent) {
+            self.mouse_up(g.at, Button::Left, 1, CGEventFlags::empty());
         }
     }
 
@@ -459,9 +461,16 @@ impl Worker {
         button: Button,
         clicks: i64,
         flags: CGEventFlags,
-    ) {
-        let Some(g) = self.posted.take() else { return };
-        self.post(button.up(), at, g.target, button, clicks, g.group, flags);
+    ) -> bool {
+        let Some(g) = &self.posted else { return false };
+        let Some(event) =
+            self.mouse_event(button.up(), at, g.target, button, clicks, g.group, flags)
+        else {
+            return false;
+        };
+        release_button(&mut self.posted, |press| {
+            deliver_if(&event, press.target.pid, false, || true)
+        })
     }
 
     pub(super) fn mouse_moved(
