@@ -5,6 +5,7 @@ use super::{
 };
 use super::{come_forward, cursor_location};
 use crate::model::{Rect, WindowTarget};
+use agent_screen_model::open_menu::Listed;
 use agent_screen_model::real_click;
 use agent_screen_model::real_click::Event;
 use objc2_core_foundation::CGPoint;
@@ -359,7 +360,7 @@ pub(crate) fn click_at(
     at: (f64, f64),
     click: real_click::Click,
     flags: CGEventFlags,
-    go: impl Fn((f64, f64)) -> Result<(), &'static str>,
+    go: impl Fn(Option<&[Listed]>) -> Result<(), &'static str>,
     still: impl Fn() -> bool,
     find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
     can_post_to_target: impl Fn() -> bool,
@@ -370,14 +371,14 @@ pub(crate) fn click_at(
     };
     let (button, bit, down, up, dragged) = super::direct::direct_button(click.button);
     let pid = target.pid;
-    let allowed = |at| check_input(go(at));
-    if let Err(why) = allowed(at) {
+    let allowed = |before: Option<&[Listed]>| check_input(go(before));
+    if let Err(why) = allowed(None) {
         return Outcome::Refused(why);
     }
     // An app in the background takes a click as a click on its window to
     // bring it forward: the app comes to the front first. The grant's end
     // puts the user's app back.
-    if let Err(why) = come_forward(target, || allowed(at)) {
+    if let Err(why) = come_forward(target, || allowed(None)) {
         return Outcome::Refused(why);
     }
     // Under AeroSpace the window takes a second to settle: a list could
@@ -387,8 +388,19 @@ pub(crate) fn click_at(
     }
     let mut release: Option<Release> = None;
     let mut pressed = false;
+    let mut before_right_down = None;
     for event in click.events() {
-        if let Err(why) = allowed(at).and_then(|()| check_front(pid)) {
+        // A menu may open over the point on rightMouseDown. Only the
+        // matching up may see it in place of the original hit.
+        let before = match event {
+            Event::Down(_) if click.button == real_click::Button::Right => {
+                before_right_down = Some(crate::mac::popups::before());
+                None
+            }
+            Event::Up(_) => before_right_down.take(),
+            _ => None,
+        };
+        if let Err(why) = allowed(before.as_deref()).and_then(|()| check_front(pid)) {
             if let Some(held) = release.as_mut().filter(|held| held.pressed) {
                 abort_click(
                     &poster,

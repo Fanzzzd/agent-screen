@@ -85,10 +85,17 @@ final class Pressed: NSView {
   override func mouseUp(with event: NSEvent) { onRelease?() }
   override func rightMouseDown(with event: NSEvent) {
     note("right down front=\(frontmost() ? 1 : 0)")
+    if frontmost() && avatarRect.contains(convert(event.locationInWindow, from: nil)) {
+      note("open context on down")
+      onContext?()
+    }
   }
   override func rightMouseUp(with event: NSEvent) {
     note("right up front=\(frontmost() ? 1 : 0)")
-    if frontmost() { onContext?() }
+    if frontmost() && !avatarRect.contains(convert(event.locationInWindow, from: nil)) {
+      note("open context on up")
+      onContext?()
+    }
   }
   override func keyDown(with event: NSEvent) { onKey(event) }
 }
@@ -316,7 +323,12 @@ final class App: NSObject, NSApplicationDelegate {
   func openMenu(context: Bool = false) {
     closeMenu(why: "reopen")
     var frame: NSRect
-    if anchor == "cursor" {
+    if context {
+      // Cover the press point, including when the menu opens before up.
+      let at = NSEvent.mouseLocation
+      frame = NSRect(x: at.x - 10, y: at.y - menuSize.height + 10,
+                     width: menuSize.width, height: menuSize.height)
+    } else if anchor == "cursor" {
       let at = NSEvent.mouseLocation
       frame = NSRect(x: at.x, y: at.y - menuSize.height, width: menuSize.width, height: menuSize.height)
     } else {

@@ -215,6 +215,10 @@ fn allow_before_or_after_a_real_right_click_queues_never_runs_it() {
         req_status(&input, &owner, open)["failure"],
         crate::real_click::NO_MENU_CLICK
     );
+    input.loan_done(&owner, open);
+    let end = input.ending().expect("no other request needs the grant");
+    assert!(!end.restore, "a refused right click never took the pointer");
+    assert!(!end.loaned);
 }
 
 #[test]

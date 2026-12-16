@@ -248,10 +248,10 @@ async fn a_real_element_right_click_shows_the_display_including_the_context_menu
     .await;
     assert_eq!(
         methods(&calls),
-        ["elementAction", "screenshot", "windowState"]
+        ["elementAction", "windowState", "screenshot"]
     );
-    assert_eq!(calls[1]["params"]["settle"], true);
-    assert_eq!(calls[2]["params"]["image"], false);
+    assert_eq!(calls[1]["params"]["image"], false);
+    assert_eq!(calls[2]["params"]["settle"], true);
 }
 
 /// A menu press that waits for a real click and comes back `input_pending`

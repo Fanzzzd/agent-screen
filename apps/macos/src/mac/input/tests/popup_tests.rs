@@ -1,6 +1,6 @@
 use super::super::RealClickHit;
 use super::super::agent_keys::wait_typeahead;
-use super::super::click_target::resolve_real_click;
+use super::super::click_target::{checked_click_hit, resolve_real_click};
 use super::super::drag::{
     VIEWER_DRAG_GUARD_TTL, ViewerDragGuard, foreign_recorded_top_window_in, resolve_drag_under,
     viewer_watching_window, viewer_watching_window_at,
@@ -51,6 +51,57 @@ fn hit(host: WindowTarget, target: WindowTarget, bounds: Rect, layer: i64) -> Hi
         layer,
         content: None,
     }
+}
+
+#[test]
+fn only_right_up_accepts_a_new_menu_covering_the_original_hit() {
+    use agent_screen_model::open_menu::{AIM_GONE, Listed, MENU_LAYER};
+
+    let area = Rect::new(1000.0, 0.0, 800.0, 600.0);
+    let at = (1050.0, 50.0);
+    let owner = win(7, 1);
+    let host = hit(owner, owner, area, 0);
+    let panel = Rect::new(1040.0, 40.0, 180.0, 90.0);
+    let menu = hit(win(7, 2), win(7, 2), panel, MENU_LAYER);
+    let before = [Listed {
+        window: 1,
+        pid: 7,
+        layer: 0,
+        alpha: 1.0,
+        bounds: area,
+    }];
+    let now = [menu, host];
+    let release = Some((before.as_slice(), area));
+    assert_eq!(
+        checked_click_hit(&now, at, owner, None, Some(1), release),
+        Ok(7)
+    );
+    assert!(checked_click_hit(&now, at, owner, None, None, None).is_err());
+    let already_open = [
+        before[0],
+        Listed {
+            window: 2,
+            layer: MENU_LAYER,
+            bounds: panel,
+            ..before[0]
+        },
+    ];
+    assert!(checked_click_hit(&now, at, owner, None, None, Some((&already_open, area))).is_err());
+    for cover in [
+        hit(win(8, 2), win(8, 2), panel, MENU_LAYER),
+        hit(win(7, 2), win(8, 3), panel, MENU_LAYER),
+        hit(win(7, 2), win(7, 2), panel, 0),
+        hit(win(7, 2), win(7, 2), panel.offset(-60.0, 0.0), MENU_LAYER),
+    ] {
+        assert!(checked_click_hit(&[cover, host], at, owner, None, None, release).is_err());
+    }
+    // Even a valid new menu cannot hide a changed or missing target.
+    let replacement = hit(win(7, 3), win(7, 3), area, 0);
+    assert!(checked_click_hit(&[menu, replacement], at, owner, None, None, release).is_err());
+    assert_eq!(
+        checked_click_hit(&[menu], at, owner, None, Some(1), release),
+        Err(AIM_GONE)
+    );
 }
 
 #[test]

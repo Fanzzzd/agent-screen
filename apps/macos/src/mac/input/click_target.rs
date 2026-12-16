@@ -2,6 +2,7 @@ use super::RealClickHit;
 use super::routing::{Hit, hits, hits_fresh, topmost_hit_in};
 use crate::mac::cg;
 use crate::model::{Rect, WindowTarget};
+use agent_screen_model::open_menu::{AIM_GONE, Listed, MENU_LAYER, press_reaches};
 use objc2_core_graphics::{CGWindowLevelForKey, CGWindowLevelKey};
 
 /// The app window at a global point, as a press there would hit it, and
@@ -67,8 +68,46 @@ pub(crate) fn real_click_hit_pid(
     at: (f64, f64),
     window: WindowTarget,
     menu: Option<WindowTarget>,
+    aim: Option<u32>,
+    right_release: Option<(&[Listed], Rect)>,
 ) -> Result<i32, &'static str> {
-    let hit = topmost_hit_in(&hits_fresh(), at).ok_or("no window was found at the click point")?;
+    checked_click_hit(&hits_fresh(), at, window, menu, aim, right_release)
+}
+
+pub(super) fn checked_click_hit(
+    hits: &[Hit],
+    at: (f64, f64),
+    window: WindowTarget,
+    menu: Option<WindowTarget>,
+    aim: Option<u32>,
+    right_release: Option<(&[Listed], Rect)>,
+) -> Result<i32, &'static str> {
+    let mut under = hits
+        .iter()
+        .filter(|h| h.bounds.contains(at))
+        .map(|h| h.at(at));
+    let mut hit = under.next();
+    // Only a new, local menu of the clicked app can cover the right
+    // button's release. Check the original hit immediately beneath it in
+    // the same fresh window list, including its hosted view and aim.
+    if let (Some(top), Some((before, area))) = (hit, right_release)
+        && top.layer == MENU_LAYER
+        && top.target == top.host
+        && top.host.pid == window.pid
+        && top.bounds.kept_inside(&area) == top.bounds
+        && before
+            .iter()
+            .any(|w| w.window == window.window_id && w.pid == window.pid)
+        && !before.iter().any(|w| w.window == top.host.window_id)
+    {
+        hit = under.next();
+    }
+    if let Some(aim) = aim
+        && !press_reaches(aim, hit.map(|h| (h.target.window_id, h.host.window_id)))
+    {
+        return Err(AIM_GONE);
+    }
+    let hit = hit.ok_or("no window was found at the click point")?;
     agent_screen_model::real_click::check_host(menu.unwrap_or(window), hit.host)?;
     let level_ok = if menu.is_some() {
         hit.layer

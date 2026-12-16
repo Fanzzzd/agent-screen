@@ -172,12 +172,14 @@ pub(super) async fn act_on_element(
         }
         (output, _) => output,
     };
-    // A context menu is a separate window. Capture the display so the
-    // next click can aim at the menu the agent actually saw (ADR 0028).
+    // Read the tree first. Capture the display last so the menu snapshot
+    // used for the next click matches the image the agent saw (ADR 0028).
     if p.action == ElementActionParam::RightClick
         && p.real_input == Some(true)
         && result != ElementResultParam::None
     {
+        let mut output =
+            noted(read_after_action(control, display, window, scope, result, false).await)?;
         let shot = control
             .call(
                 ControlMethod::Screenshot,
@@ -188,8 +190,6 @@ pub(super) async fn act_on_element(
                 },
             )
             .await;
-        let mut output =
-            noted(read_after_action(control, display, window, scope, result, false).await)?;
         if let Output::Content(content) = &mut output {
             if let Some(image) = shot.ok().as_ref().and_then(reply_image) {
                 content.push(text(format!("Screenshot of display {display}.")));

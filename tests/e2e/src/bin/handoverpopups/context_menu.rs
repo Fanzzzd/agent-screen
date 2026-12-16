@@ -36,9 +36,9 @@ pub(super) fn choose(
         stage.call("debugActivity", json!({ "idleMs": 9000 }))?;
         sleep_ms(1200);
         let mut args = json!({"display_id":id, "action":"right_click", "real_input":true});
-        let (y, expected) = if tool == "computer" {
+        let (y, expected, phase) = if tool == "computer" {
             args["coordinate"] = json!(avatar);
-            (15.0, "got=item1")
+            (15.0, "got=item1", "open context on down")
         } else {
             let tree = client.call(
                 "get_window_state",
@@ -49,7 +49,7 @@ pub(super) fn choose(
                 .context("fixture window missing from the tree")?;
             args["window_id"] = json!(app.window);
             args["element"] = json!(window[1].parse::<u64>()?);
-            (75.0, "got=item3")
+            (75.0, "got=item3", "open context on up")
         };
         let opened = client.call(tool, args)?;
         ensure!(
@@ -57,6 +57,7 @@ pub(super) fn choose(
                 && opened.image().is_some()
                 && opened.text().contains("real_input")
                 && app.state()["menuOpen"] == true
+                && app.log().contains(phase)
                 && app.log().contains("right up front=1"),
             "{tool} opened no held context menu: {} / {}",
             opened.first_text(),
