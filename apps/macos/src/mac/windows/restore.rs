@@ -125,16 +125,20 @@ pub(super) fn run_undo(
         plan = bring_out::after_failed(&plan, at, on_agent_display);
         at = 0;
     }
-    // The window list gives a minimized window no frame. A fallback
-    // invalidated during the move or unhide keeps its claim for retry.
+    // The window list gives a minimized window no frame. Read back the
+    // actual AX frame after a failed fallback, once the undo has settled.
     let minimized = ax::is_minimized(window);
-    let release = minimized && home.may_release_docked(frame_restored, cg::still_clear);
+    let release =
+        minimized && home.may_release_docked(frame_restored, || ax::frame(window), cg::still_clear);
     if release && crate::mac::claims::display_of(target.window_id).is_some() {
         crate::mac::claims::release(target.window_id);
     }
     UndoOutcome {
         minimized,
-        frame_restored: frame_restored && release,
+        frame_restored: match home {
+            ReturnFrame::Home(_) => frame_restored,
+            ReturnFrame::Placed(_) => release,
+        },
     }
 }
 

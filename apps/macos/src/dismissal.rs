@@ -321,13 +321,9 @@ pub(crate) fn give_back(
         // One an agent recovered from another macOS Space, and not
         // AeroSpace's to file, goes back to that Space with its frame
         // (#413), while it is still one of the user's desktops.
-        let space = cg::display_spaces().and_then(|all| {
-            let user: Vec<u64> = all
-                .iter()
-                .flat_map(|d| d.user_spaces.iter().copied())
-                .collect();
-            home.space_to_restore(&user)
-        });
+        let space = home
+            .space
+            .and_then(|_| home.space_to_restore(&user_desktops()));
         if let Some((frame, space)) = back.space_target(space) {
             return to_space(target, frame, space);
         }
@@ -378,6 +374,19 @@ fn to_user_screen(target: WindowTarget, main_name: Option<&str>, back: Return) -
     }
 }
 
+/// The desktops on the user's active screens, excluding Agent Displays
+/// even when they inherited a disconnected monitor's Spaces.
+fn user_desktops() -> Vec<u64> {
+    let Some(all) = cg::display_spaces() else {
+        return Vec::new();
+    };
+    let active: Vec<_> = cg::physical_displays()
+        .into_iter()
+        .filter_map(cg::display_uuid)
+        .collect();
+    agent_screen_model::spaces::user_desktops(&all, &active)
+}
+
 /// Send a window recovered from another macOS Space back there with its
 /// frame. The frame goes first, while the window is on the display's Space
 /// where Accessibility reaches it; the claim goes only once the window list
@@ -407,9 +416,13 @@ fn to_space(target: WindowTarget, destination: ReturnFrame, space: u64) -> bool 
         tracing::warn!("could not return window {window}: its frame wasn't set: {written:?}");
         return false;
     }
-    let moved = cg::move_window_to_space(window, space);
-    let on_space =
-        || cg::window_spaces(window).is_some_and(|s| s.contains(&space)) && cg::landed(window);
+    // The Space may have migrated while waiting for the AX writes.
+    let moved = user_desktops().contains(&space) && cg::move_window_to_space(window, space);
+    let on_space = || {
+        cg::window_spaces(window).is_some_and(|s| s.contains(&space))
+            && user_desktops().contains(&space)
+            && cg::landed(window)
+    };
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
     let mut landed = moved && on_space();
     while moved && !landed && std::time::Instant::now() < deadline {

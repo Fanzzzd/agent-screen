@@ -1,6 +1,29 @@
 use super::*;
 
 #[test]
+fn a_return_to_the_dock_accepts_a_safe_position_after_a_rejected_resize() {
+    let main = screen(1, rect(0.0, 0.0, 1500.0, 980.0), User);
+    let destination = return_to(centered(), 1, &[main]).return_frame().unwrap();
+    let mut actual = rect(2100.0, 50.0, 900.0, 650.0);
+    let clear = |frame: Rect| users_only_at(frame.mid(), &[main]);
+    let restored = destination.restore_docked(clear, |frame, allowed| {
+        assert!(allowed());
+        actual.x = frame.x;
+        actual.y = frame.y;
+        false // AXPosition succeeded, AXSize was rejected.
+    });
+    assert!(!restored);
+    assert!(destination.may_release_docked(restored, || Some(actual), clear));
+    let hidden = screen(20, rect(795.0, 500.0, 1200.0, 800.0), Agent);
+    assert!(!destination.may_release_docked(
+        restored,
+        || Some(actual),
+        |f| users_only_at(f.mid(), &[main, hidden])
+    ));
+    assert!(!destination.may_release_docked(restored, || Some(Rect::default()), clear));
+}
+
+#[test]
 fn a_rejected_size_after_a_position_write_can_still_return_to_the_space() {
     let main = screen(1, rect(0.0, 0.0, 1500.0, 980.0), User);
     let (target, _) = return_to(centered(), 1, &[main])
@@ -51,9 +74,9 @@ fn minimizing_does_not_authorize_a_stale_dock_fallback_or_its_retry() {
         |_, allowed| allowed() && allowed()
     ));
     assert_eq!(checks.get(), 3);
-    assert!(!destination.may_release_docked(false, clear));
-    assert!(!destination.may_release_docked(true, occupied));
-    assert!(destination.may_release_docked(true, clear));
+    assert!(!destination.may_release_docked(false, || None, clear));
+    assert!(!destination.may_release_docked(true, || None, occupied));
+    assert!(destination.may_release_docked(true, || None, clear));
 }
 
 #[test]

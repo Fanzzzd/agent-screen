@@ -276,12 +276,19 @@ impl ReturnFrame {
         restore(frame, &allowed) || restore(frame, &allowed)
     }
 
-    /// A minimized window has no listed frame. A fallback must have
-    /// completed and still be clear before its claim can go.
-    pub fn may_release_docked(self, restored: bool, clear: impl FnOnce(Rect) -> bool) -> bool {
+    /// A minimized window has no listed frame. If a fallback write failed,
+    /// check its actual Accessibility frame: a rejected resize can leave
+    /// the window safely positioned at a different size.
+    pub fn may_release_docked(
+        self,
+        restored: bool,
+        read_back: impl FnOnce() -> Option<Rect>,
+        clear: impl FnOnce(Rect) -> bool,
+    ) -> bool {
         match self {
             Self::Home(_) => true,
-            Self::Placed(frame) => restored && clear(frame),
+            Self::Placed(frame) if restored => clear(frame),
+            Self::Placed(_) => read_back().and_then(usable_frame).is_some_and(clear),
         }
     }
 
