@@ -67,7 +67,7 @@ impl ViewerGesture {
         }
         if let Some((token, generation, last)) = self.last_left
             && token == receipt.token
-            && generation != layout.generation
+            && (!layout.users.is_empty() || generation != layout.generation)
             && !layout.users.iter().any(|screen| screen.contains(at))
         {
             return last;
@@ -270,6 +270,30 @@ mod tests {
                 let p = g.motion(drag, (18., 10.), false).unwrap();
                 assert!(!g.can_place(p, a.picture.bounds, t(2)));
             }
+        }
+    }
+
+    #[test]
+    fn adjacent_hidden_display_keeps_the_last_viewer_point_for_drag_and_up() {
+        let (mut g, a) = captured();
+        let mut turn = PointerTurn::default();
+        let bounds = a.picture.bounds;
+        let adjacent = bounds.offset(bounds.width, 0.).mid();
+        let last = (75., 80.);
+        g.captured_point(a, (10., 20.), LAYOUT);
+        let drag = g.follow(0, false).unwrap();
+        assert_eq!(g.captured_point(drag, last, LAYOUT), last);
+        let id = turn.place(bounds, last, t(10), LAYOUT).unwrap();
+        assert!(turn.track(id, a.token, t(11), false));
+        assert_eq!(
+            turn.pointer_input(LeftDrag((2., 0.)), t(12), adjacent, LAYOUT),
+            Some(PointerAction::Interrupt(None))
+        );
+        turn.released(id, Some(t(14)));
+        assert_eq!(turn.pointer_input(LeftUp, t(13), adjacent, LAYOUT), None);
+        for up in [false, true] {
+            let receipt = g.follow(0, up).unwrap();
+            assert_eq!(g.captured_point(receipt, adjacent, LAYOUT), last);
         }
     }
 
