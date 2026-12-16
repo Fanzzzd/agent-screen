@@ -57,7 +57,7 @@ fn observer_loss_during_activation_is_not_reported_as_user_input() {
     let observer = ObserverState::new();
     assert!(observer.publish_enabled(observer.begin_enable(), true, 1_000_000));
     let mut turn = PointerTurn::default();
-    let (grant, _) = turn.save((0.0, 0.0)).expect("available pointer");
+    let grant = turn.save((0.0, 0.0)).expect("available pointer");
     turn.arm(grant);
     assert_eq!(interruption_for(&turn, observer.watching()), None);
 
@@ -242,31 +242,60 @@ fn observer_ignores_agent_screen_and_hold_replay_tags() {
 }
 
 #[test]
+fn physical_release_after_a_posted_press_uses_decoded_button_order() {
+    use crate::mac::clock::{Stamp, event_uptime_ns};
+    let now = Stamp(std::time::Duration::from_secs(101));
+    let stamp = |raw| Some(event_uptime_ns(raw, now, (125, 3)).unwrap());
+    let buttons = UserButtonState::new();
+    let posted = stamp(99_990_000_000);
+    let physical = stamp(2_400_000_000);
+    buttons.on_delivered_at(0, true, posted);
+    assert_eq!(buttons.snapshot().delivered, LEFT);
+    buttons.on_delivered_at(0, false, physical);
+    assert_eq!(buttons.snapshot().delivered, 0);
+    buttons.on_replayed(0, true, posted);
+    assert_eq!(buttons.snapshot().delivered, 0);
+    buttons.on_delivered_at(0, true, stamp(100_010_000_000));
+    buttons.on_replayed(0, false, physical);
+    assert_eq!(buttons.snapshot().delivered, LEFT);
+    buttons.on_delivered_at(0, false, stamp(2_400_480_000));
+    assert_eq!(buttons.snapshot().delivered, 0);
+}
+
+#[test]
 fn timestamped_user_buttons_ignore_older_out_of_order_events() {
+    let t = |ns| {
+        Some(crate::mac::clock::Stamp(std::time::Duration::from_nanos(
+            ns,
+        )))
+    };
     let state = UserButtonState::new();
     // Newer swallowed LeftDown (slot 0, ts = 200) runs before an older
     // passed LeftUp (slot 0, ts = 100) delivered asynchronously on the
     // ListenOnly thread: the older Up must NOT clear the held Left bit.
-    state.on_delivered_at(0, true, 200);
+    state.on_delivered_at(0, true, t(200));
     assert_eq!(state.snapshot().delivered, LEFT);
-    state.on_delivered_at(0, false, 100);
+    state.on_delivered_at(0, false, t(100));
+    assert_eq!(state.snapshot().delivered, LEFT);
+
+    state.on_replayed(0, false, t(150));
     assert_eq!(state.snapshot().delivered, LEFT);
 
     // A newer LeftUp (ts = 300) clears it, and an older LeftDown (ts = 250)
     // cannot re-set it.
-    state.on_delivered_at(0, false, 300);
+    state.on_delivered_at(0, false, t(300));
     assert_eq!(state.snapshot().delivered, 0);
-    state.on_delivered_at(0, true, 250);
+    state.on_delivered_at(0, true, t(250));
     assert_eq!(state.snapshot().delivered, 0);
 
     // Middle (slot 2) and auxiliary button 4 (slot 3) track independently:
     // releasing button 4 cannot clear a held middle press, and button 4's
     // newer timestamp cannot discard a delayed middle transition.
-    state.on_delivered_at(2, true, 400);
-    state.on_delivered_at(3, true, 410);
-    state.on_delivered_at(3, false, 420);
+    state.on_delivered_at(2, true, t(400));
+    state.on_delivered_at(3, true, t(410));
+    state.on_delivered_at(3, false, t(420));
     assert_eq!(state.snapshot().delivered, OTHER);
-    state.on_delivered_at(2, false, 405);
+    state.on_delivered_at(2, false, t(405));
     assert_eq!(state.snapshot().delivered, 0);
 
     // Held/replayed/clear_held + CGEvent button-number extraction operate
@@ -297,10 +326,10 @@ fn timestamped_user_buttons_ignore_older_out_of_order_events() {
     assert_eq!((down4, up4, slot4, slot4_up), (true, false, 4, 4));
     state.on_held(slot4, down4);
     assert_eq!(state.snapshot().held, OTHER);
-    state.on_replayed(slot4, down4);
+    state.on_replayed(slot4, down4, t(450));
     assert_eq!(state.snapshot().held, 0);
     assert_eq!(state.snapshot().delivered, OTHER);
-    state.on_delivered_at(slot4_up, up4, 500);
+    state.on_delivered_at(slot4_up, up4, t(500));
     assert_eq!(state.snapshot().delivered, 0);
     assert_eq!(state.snapshot().held, 0);
 }

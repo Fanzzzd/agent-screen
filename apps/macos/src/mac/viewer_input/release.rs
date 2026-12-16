@@ -32,6 +32,8 @@ pub(super) fn release_after_takeover(display: u32) {
         native::main_async(move || release_after_takeover(display));
         return;
     };
+    let Some(plan) = plan else { return };
+    crate::mac::real_input::cancel_release();
     if plan.sent_keys {
         tracing::debug!("viewer: keys released as the Takeover ended");
     }
@@ -230,6 +232,7 @@ pub(super) fn execute_release_plan(plan: ReleasePlan<Forwarder>, reason: &str) {
         send_input(&forwarder, display, false, held);
     }
     if let Some((forwarder, post, click)) = plan.release {
+        crate::mac::real_input::stop_tracking(post.token);
         tracing::debug!("viewer: released held mouse press ({reason})");
         forwarder.viewer_post(post, 1, CGEventFlags::empty(), click);
     }
@@ -250,15 +253,15 @@ pub(super) fn execute_release_plan(plan: ReleasePlan<Forwarder>, reason: &str) {
 pub(super) fn plan_release_after_takeover<F: Clone>(
     s: &mut State<F>,
     display: u32,
-) -> ReleasePlan<F> {
-    let mut plan = ReleasePlan::default();
+) -> Option<ReleasePlan<F>> {
     if s.display.as_ref().map(|(d, _)| *d) != Some(display) {
-        return plan;
+        return None;
     }
+    let mut plan = ReleasePlan::default();
     s.gesture.lock().invalidate();
     plan_release_mouse(s, true, &mut plan);
     plan_release_downs(s, &mut plan);
-    plan
+    Some(plan)
 }
 
 /// The display changes or a modal sheet blocks the Viewer: any held mouse

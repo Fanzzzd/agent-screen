@@ -37,7 +37,7 @@ fn reconnecting_mouse_replays_the_press_at_the_saved_user_point() {
     let _serial = serial();
     let mut turn = agent_screen_model::pointer_turn::PointerTurn::default();
     let home = (10., 20.);
-    let (grant, _) = turn.save(home).unwrap();
+    let grant = turn.save(home).unwrap();
     turn.arm(grant);
     turn.try_detach(|_| true).unwrap();
     let (kind, event) = held_mouse_down();

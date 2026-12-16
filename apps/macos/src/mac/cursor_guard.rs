@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use agent_screen_model::cursor_guard::{Decision, GuardDisplay, GuardLayout, classify_display};
 use agent_screen_model::model::DisplayId;
+use agent_screen_model::pointer_turn::PointerLayout;
 use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, CGPoint, kCFRunLoopDefaultMode};
 use objc2_core_graphics::{
     CGAssociateMouseAndMouseCursorPosition, CGEvent, CGEventField, CGEventTapLocation,
@@ -285,6 +286,25 @@ pub(crate) fn notify_displays_changed(change: DisplayChangeState) {
     state.on_displays_changed(change, Instant::now());
     drop(state);
     SHARED.wake.notify_one();
+}
+
+/// The private tap uses this snapshot without querying WindowServer on
+/// every motion. Callers already holding Pointer Turn take this lock last.
+pub(super) fn with_user_displays<R>(read: impl FnOnce(&[crate::model::Rect]) -> R) -> R {
+    with_pointer_layout(|layout| read(layout.users))
+}
+
+pub(super) fn with_pointer_layout<R>(read: impl FnOnce(PointerLayout<'_>) -> R) -> R {
+    let state = SHARED.state.lock();
+    let current = cg::display_change_state();
+    read(PointerLayout {
+        generation: current.generation,
+        users: if state.tap_ready(current) {
+            &state.layout.users
+        } else {
+            &[]
+        },
+    })
 }
 
 /// Build the current guard layout outside `SHARED.state`.

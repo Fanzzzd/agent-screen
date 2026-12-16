@@ -46,10 +46,7 @@ pub(crate) fn is_replay(mark: i64) -> bool {
 /// Backstop if the tap misses an event, as when mouse drags coalesce.
 const DRAIN: Duration = Duration::from_millis(300);
 
-struct Held(CFRetained<CGEvent>);
-// SAFETY: a CGEvent is a CoreFoundation object. Each `Held` is owned by one holder at a time, and is only moved between
-// the tap and release threads under `STATE`.
-unsafe impl Send for Held {}
+use super::clock::{Capture, Held};
 
 enum State {
     Idle,
@@ -491,11 +488,11 @@ fn send_on(held: &[(Kind, Held)], why: End, started: Instant, to: Destination, m
         sent,
         discarded: if sent { 0 } else { key_downs },
     };
-    for (kind, Held(event)) in held {
+    for (kind, Held(event, stamp)) in held {
         if sent || sent_on_discard(*kind) {
             CGEvent::set_integer_value_field(Some(event), CGEventField::EventSourceUserData, mark);
             if matches!(kind, Kind::MouseDown | Kind::MouseUp) {
-                super::real_input::user_buttons_event(event);
+                super::real_input::user_buttons_event(event, *stamp);
             }
             super::ime::note_posted();
             CGEvent::post(CGEventTapLocation::HIDEventTap, Some(event));
@@ -630,7 +627,7 @@ unsafe extern "C-unwind" fn seen(
             };
             let button_number =
                 CGEvent::integer_value_field(Some(cg), CGEventField::MouseEventButtonNumber);
-            let timestamp = CGEvent::timestamp(Some(cg));
+            let timestamp = Capture::read(cg).decoded.ok();
             super::real_input::user_event_at(kind, button_number, timestamp);
             CGEvent::set_integer_value_field(
                 Some(&copy),
@@ -681,7 +678,7 @@ unsafe extern "C-unwind" fn seen(
                 code,
                 ours,
             };
-            let verdict = hold.see(seen, Held(copy)).0;
+            let verdict = hold.see(seen, Held::new(copy)).0;
             if verdict != Verdict::Pass && hold_takeover::is_user_input(kind) {
                 USER_INPUT.fetch_add(1, Ordering::SeqCst);
                 // Bound the user's keys without the menu guard's thread.

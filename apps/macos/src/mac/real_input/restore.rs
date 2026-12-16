@@ -1,4 +1,4 @@
-use super::turn::{TURN, return_pointer};
+use super::turn::TURN;
 use super::{CGWarpMouseCursorPosition, touched};
 use crate::model::WindowTarget;
 use agent_screen_model::app_turn::What;
@@ -41,12 +41,9 @@ impl Saved {
 
 pub(crate) fn save() -> Option<Saved> {
     let grant = {
-        let mut turn = TURN.lock();
-        let (grant, home) = turn.save(cursor_location()?)?;
-        if let Some(home) = home {
-            return_pointer(home);
-        }
-        grant
+        let mut turn = super::placement::for_loan();
+        let home = super::placement::preempt(&mut turn).or_else(cursor_location)?;
+        turn.save(home)?
     };
     let front = crate::mac::app::frontmost_pid();
     let theirs = front.filter(|&p| p != crate::num::own_pid());

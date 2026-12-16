@@ -7,7 +7,28 @@ use crate::viewer_press::{MenuPress, MenuTake, Phase, map_viewer_point, normaliz
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
+mod placement;
+use placement::within_click_slop;
+pub use placement::{STALE, Stamp};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SampleId(u64);
+
 type Point = (f64, f64);
+
+#[derive(Clone, Copy)]
+pub enum TapPoint {
+    Raw(Point),
+    Remapped(Point),
+}
+
+impl TapPoint {
+    pub fn location(self) -> Point {
+        match self {
+            Self::Raw(at) | Self::Remapped(at) => at,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Picture {
@@ -45,6 +66,7 @@ pub struct Admission {
     pub button: i64,
     // Origin for the tap's global top-left coordinates.
     origin: Point,
+    sample: SampleId,
 }
 
 impl Admission {
@@ -66,6 +88,7 @@ pub struct Post {
     pub at: Point,
     pub phase: Phase,
     pub moved: bool,
+    sample: SampleId,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +127,26 @@ impl GrabProgress {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum PointerInput {
+    Motion(Point),
+    LeftDrag(Point),
+    LeftUp,
+    Down,
+    Scroll,
+    Up,
+}
+
+impl PointerInput {
+    pub fn return_delta(self) -> Option<Point> {
+        match self {
+            Self::Motion(delta) | Self::LeftDrag(delta) if delta != (0., 0.) => Some(delta),
+            Self::Down | Self::Scroll => Some((0., 0.)),
+            Self::Motion(_) | Self::LeftDrag(_) | Self::LeftUp | Self::Up => None,
+        }
+    }
+}
+
 struct Press {
     admission: Admission,
     last: Post,
@@ -136,10 +179,16 @@ pub struct ViewerGesture {
     epoch: u64,
     serial: u64,
     last_down: u64,
+    // The last physical sample can overtake both dispatch queues.
+    tracking: Option<Admission>,
+    sample_id: SampleId,
+    sampled_at: Option<Stamp>,
     picture: Option<Picture>,
     // Routing receipts for swallowed hardware events, including a menu
     // dismissal. Only an admitted, forwarded down creates a Press.
     captured: [Option<Admission>; 3],
+    // Last global Viewer position for the private left press, before main dispatch.
+    last_left: Option<(Token, Point)>,
     // The tap can see the up before main even admits its down.
     early_ups: Vec<Token>,
     // Receipts whose up was lost, until the main queue reaches recovery.
@@ -160,14 +209,24 @@ impl ViewerGesture {
         self.press.as_ref().map(|p| p.last.button)
     }
 
-    pub fn layout(&mut self, picture: Option<Picture>, invalidate: bool) {
+    pub fn layout(&mut self, picture: Option<Picture>, invalidate: bool) -> bool {
+        let changed = self.picture != picture;
+        if changed {
+            self.interrupt_release();
+        }
         if invalidate {
             self.invalidate();
         }
         self.picture = picture;
+        changed || invalidate
+    }
+
+    pub fn interrupt_release(&mut self) {
+        self.tracking = None;
     }
 
     pub fn invalidate(&mut self) {
+        self.interrupt_release();
         self.epoch = self.epoch.wrapping_add(1);
         self.captured.fill(None);
         self.early_ups.clear();
@@ -179,6 +238,7 @@ impl ViewerGesture {
     }
 
     pub fn disable(&mut self) -> Option<u64> {
+        self.interrupt_release();
         if self.captured.iter().all(Option::is_none) {
             return None;
         }
@@ -224,6 +284,7 @@ impl ViewerGesture {
                 serial: self.serial,
             },
             button,
+            sample: SampleId::default(),
             origin,
         })
     }
@@ -236,6 +297,10 @@ impl ViewerGesture {
         let index = usize::try_from(button).ok()?;
         let receipt = hit.and_then(|(snapshot, origin)| self.admit(snapshot, button, origin));
         *self.captured.get_mut(index)? = receipt;
+        if index == 0 {
+            self.tracking = receipt;
+            self.sampled_at = None;
+        }
         receipt
     }
 
@@ -289,6 +354,7 @@ impl ViewerGesture {
             at,
             phase: Phase::Down,
             moved: false,
+            sample: SampleId::default(),
         };
         let press = Press {
             admission: receipt,
@@ -314,7 +380,8 @@ impl ViewerGesture {
         (a.button == button && self.current(a.token)).then_some(a)
     }
 
-    pub fn motion(&mut self, token: Token, local: Point, up: bool) -> Option<Post> {
+    pub fn motion(&mut self, receipt: Admission, local: Point, up: bool) -> Option<Post> {
+        let token = receipt.token;
         if !self.current(token) {
             return None;
         }
@@ -327,8 +394,12 @@ impl ViewerGesture {
             .picture
             .map_local(local, true)
             .unwrap_or(press.last.at);
-        let (dx, dy) = (at.0 - press.last.from.0, at.1 - press.last.from.1);
-        press.last.moved |= !up && dx * dx + dy * dy >= 9.;
+        let outside = !within_click_slop(at, press.last.from);
+        press.last.moved |= !up && outside;
+        if up && outside && !press.last.moved && self.tracking.is_some_and(|a| a.token == token) {
+            self.tracking = None;
+        }
+        press.last.sample = receipt.sample;
         press.last.at = at;
         press.last.phase = if up { Phase::Up } else { Phase::Drag };
         let post = press.last;
@@ -375,6 +446,7 @@ impl ViewerGesture {
         }
         let press = self.press.take()?;
         let mut up = press.last;
+        self.stop_tracking(up.token);
         if !press.release_captured
             && let Some(job) = self.jobs.iter_mut().find(|j| j.token == up.token)
         {
@@ -421,7 +493,7 @@ mod tests {
         bounds: Rect::new(500., 100., 101., 101.),
     };
 
-    fn captured() -> (ViewerGesture, Admission) {
+    pub(super) fn captured() -> (ViewerGesture, Admission) {
         let mut g = ViewerGesture::default();
         g.layout(Some(PICTURE), false);
         let a = g
@@ -456,10 +528,10 @@ mod tests {
         );
         let down = g.down(a, a.local((30., 50.))).unwrap();
         assert_eq!(down.at, (10., 20.));
-        let drag = g.motion(a.token, (130., 170.), false).unwrap();
+        let drag = g.motion(a, (130., 170.), false).unwrap();
         assert_eq!(drag.at, (100., 0.));
-        assert!(g.motion(a.token, (10., 80.), false).unwrap().moved);
-        let up = g.motion(a.token, (10., 80.), true).unwrap();
+        assert!(g.motion(a, (10., 80.), false).unwrap().moved);
+        let up = g.motion(a, (10., 80.), true).unwrap();
         assert!(g.cancel(Cancel::Reset).is_none());
         assert!(g.dispatch(down));
         assert!(g.dispatch(drag));
@@ -473,7 +545,7 @@ mod tests {
         let (mut g, a) = captured();
         let down = g.down(a, (10., 80.)).unwrap();
         assert_eq!(global(down.at, PICTURE.bounds), Some((510., 120.)));
-        let drag = g.motion(a.token, (11., 80.), false).unwrap();
+        let drag = g.motion(a, (11., 80.), false).unwrap();
         let shifted = Rect::new(-800., 300., 201., 201.);
         g.layout(
             Some(Picture {
@@ -484,7 +556,7 @@ mod tests {
         );
         assert_eq!(global(drag.from, shifted), Some((-790., 320.)));
         assert_eq!(global(drag.at, shifted), Some((-789., 320.)));
-        let up = g.motion(a.token, (12., 80.), true).unwrap();
+        let up = g.motion(a, (12., 80.), true).unwrap();
         assert!(!up.moved);
         assert_eq!(global(up.at, shifted), Some((-788., 320.)));
         assert_eq!(global(up.at, Rect::default()), None);
@@ -519,7 +591,7 @@ mod tests {
         g.disable().unwrap();
         assert!(g.cancel(Cancel::TapDisabled).is_none());
         assert!(g.live(right.token));
-        g.motion(right.token, (1., 1.), true).unwrap();
+        g.motion(right, (1., 1.), true).unwrap();
         g.capture(0, Some((g.snapshot().unwrap(), (0., 0.))))
             .unwrap();
         g.disable().unwrap();
@@ -534,7 +606,7 @@ mod tests {
         let (mut g, a) = captured();
         let first = g.down(a, (1., 1.)).unwrap();
         g.follow(0, true).unwrap();
-        let up = g.motion(a.token, (1., 1.), true).unwrap();
+        let up = g.motion(a, (1., 1.), true).unwrap();
         let b = g
             .capture(0, Some((g.snapshot().unwrap(), (20., 30.))))
             .unwrap();
@@ -563,7 +635,7 @@ mod tests {
         g.disable().unwrap();
         assert!(g.cancel(Cancel::TapDisabled).is_none());
         let down = g.down(middle, (1., 1.)).unwrap();
-        let up = g.motion(middle.token, (1., 1.), true).unwrap();
+        let up = g.motion(middle, (1., 1.), true).unwrap();
         assert!(g.down(last, (1., 1.)).is_none());
         assert!(g.cancel(Cancel::TapDisabled).is_none());
         assert!(g.dispatch(down));
@@ -575,7 +647,7 @@ mod tests {
         let (mut g, a) = captured();
         let down = g.down(a, (1., 1.)).unwrap();
         assert!(g.dispatch(down));
-        let drag = g.motion(a.token, (4., 7.), false).unwrap();
+        let drag = g.motion(a, (4., 7.), false).unwrap();
         assert!(g.disable().is_some());
         assert!(g.disable().is_none());
         assert!(!g.live(a.token));
@@ -588,7 +660,7 @@ mod tests {
         let b = g.admit(g.snapshot().unwrap(), 0, (0., 0.)).unwrap();
         assert!(g.down(b, (10., 10.)).is_some());
         assert!(g.cancel(Cancel::TapDisabled).is_none());
-        assert!(g.motion(a.token, (10., 10.), true).is_none());
+        assert!(g.motion(a, (10., 10.), true).is_none());
         assert_eq!(g.held(), Some(0));
     }
 
@@ -620,9 +692,9 @@ mod tests {
         assert_eq!(release.token, first.token);
         let next = g.down(second, (2., 2.)).unwrap();
         assert!(g.cancel(replacement).is_none());
-        assert!(g.motion(first.token, (1., 1.), true).is_none());
+        assert!(g.motion(first, (1., 1.), true).is_none());
         let receipt = g.follow(0, true).unwrap();
-        let up = g.motion(receipt.token, (3., 3.), true).unwrap();
+        let up = g.motion(receipt, (3., 3.), true).unwrap();
         assert!(g.dispatch(release));
         assert!(!g.dispatch(release));
         assert!(g.dispatch(next));
@@ -635,7 +707,7 @@ mod tests {
         let (mut g, a) = captured();
         let down = g.down(a, (1., 1.)).unwrap();
         assert!(g.dispatch(down));
-        let drag = g.motion(a.token, (40., 50.), false).unwrap();
+        let drag = g.motion(a, (40., 50.), false).unwrap();
         let up = g.cancel(Cancel::Reset).unwrap();
         assert!(up.moved);
         assert!(!g.dispatch(drag));
@@ -653,7 +725,7 @@ mod tests {
     fn a_quick_second_click_cannot_replay_the_first_or_steal_its_up() {
         let (mut g, a) = captured();
         let first = g.down(a, (10., 10.)).unwrap();
-        let up = g.motion(a.token, (10., 10.), true).unwrap();
+        let up = g.motion(a, (10., 10.), true).unwrap();
         assert!(g.down(a, (10., 10.)).is_none());
         let b = g.admit(g.snapshot().unwrap(), 0, (0., 0.)).unwrap();
         let second = g.down(b, (10., 10.)).unwrap();

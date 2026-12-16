@@ -414,6 +414,7 @@ pub const SCRIPTS: &[Script] = &[
     script("panelfront", &[Windows, AgentInput], Full, Agent, 1).hands_off(),
     script("panelshadow", &[Peek, Viewer, Settings], Core, Hook, 0).hands_off(),
     script("userscreens", &[Autonomy, Settings, Displays], Full, Hook, 0).hands_off(),
+    script("viewerchatlist", &[ViewerInput], Full, Real, 1).hands_off().manual(MEASURES),
     script("viewerdrag", &[ViewerInput], Full, Hook, 2),
     script("viewerheader", &[Viewer, Takeover], Full, Hook, 1).hands_off(),
     script("viewerime", &[InputMethod, ViewerInput], Core, Hook, 2).hands_off(),
@@ -444,6 +445,9 @@ pub fn hands_off(name: &str) -> bool {
 
 /// What the script's sign asks the user to do during the run, if anything.
 pub fn user_acts(name: &str) -> Option<&'static str> {
+    if name == "viewerchatlist" && std::env::args().nth(1).as_deref() == Some("hand") {
+        return Some("click a row when prompted / 按提示点击列表行");
+    }
     find(name).map(|s| s.user_acts).filter(|t| !t.is_empty())
 }
 

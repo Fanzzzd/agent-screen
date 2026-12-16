@@ -33,6 +33,8 @@ extend-ignore-re = [
 
 [default.extend-words]
 # Apple / macOS / Linux / OpenSSL domain terms.
+# Numerator field of Apple's mach_timebase_info.
+numer = "numer"
 udid = "udid"
 UDID = "UDID"
 replayd = "replayd"

@@ -152,18 +152,23 @@ mod held_release_tests {
 
     type FakeForwarder = u32;
     fn held(button: i64, at: (f64, f64)) -> Arc<Mutex<ViewerGesture>> {
+        held_on(10, button, at)
+    }
+    fn held_on(display: u32, button: i64, at: (f64, f64)) -> Arc<Mutex<ViewerGesture>> {
         let mut g = ViewerGesture::default();
         g.layout(
             Some(Picture {
                 window: 7,
-                display: 10,
+                display,
                 height: 500.,
                 content: [0., 0., 500., 500.],
                 bounds: crate::model::Rect::new(0., 0., 501., 501.),
             }),
             false,
         );
-        let a = g.admit(g.snapshot().unwrap(), button, (0., 0.)).unwrap();
+        let a = g
+            .capture(button, Some((g.snapshot().unwrap(), (0., 0.))))
+            .unwrap();
         g.down(a, (at.0, 500. - at.1)).unwrap();
         Arc::new(Mutex::new(g))
     }
@@ -282,21 +287,32 @@ mod held_release_tests {
     fn takeover_end_cleanup_checks_display_id_and_releases_mouse_and_keys() {
         let mut s: State<FakeForwarder> = State {
             display: Some((20, 200)),
-            gesture: held(0, (80.0, 90.0)),
+            gesture: held_on(20, 0, (75., 90.)),
             reported: Some((20, true)),
             ..Default::default()
         };
         s.downs.insert(36, Down::Raw);
 
-        // Retry for a previous display 10 must NOT touch display 20.
-        let stale = plan_release_after_takeover(&mut s, 10);
-
-        assert!(stale.release.is_none());
-        assert!(stale.key_ups.is_empty());
+        let t = |ns| agent_screen_model::viewer_gesture::Stamp(std::time::Duration::from_nanos(ns));
+        let (drag, bounds) = {
+            let mut g = s.gesture.lock();
+            g.sample(
+                agent_screen_model::viewer_gesture::PointerInput::LeftDrag((5., 0.)),
+                t(10),
+                agent_screen_model::viewer_gesture::TapPoint::Raw((80., 90.)),
+            );
+            let a = g.follow(0, false).unwrap();
+            let drag = g.motion(a, a.local((80., 90.)), false).unwrap();
+            (drag, a.picture.bounds)
+        };
+        // A stale retry must not schedule even a pointer cancellation.
+        assert!(plan_release_after_takeover(&mut s, 10).is_none());
+        assert!(s.gesture.lock().can_place(drag, bounds, t(11)));
         assert_eq!(s.gesture.lock().held(), Some(0));
 
         // Matching display 20 releases both mouse and keys and clears held watch.
-        let plan = plan_release_after_takeover(&mut s, 20);
+        let plan = plan_release_after_takeover(&mut s, 20).unwrap();
+        assert!(!s.gesture.lock().can_place(drag, bounds, t(12)));
         assert!(plan.release.is_some());
         let (forwarder, up, _) = plan.release.expect("planned mouse_up");
         assert_eq!((forwarder, up.button, up.at), (200, 0, (80.0, 90.0)));

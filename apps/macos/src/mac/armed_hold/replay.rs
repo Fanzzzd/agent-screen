@@ -1,6 +1,7 @@
 use super::delivery::{draining_expired, is_release, prune_non_releases};
 use super::tap::TAP;
 use super::{Held, Queued, State, TAG, state};
+use crate::mac::clock::Stamp;
 use agent_screen_model::key_hold::{Kind, sent_on_discard};
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEvent, CGEventField};
@@ -48,7 +49,7 @@ pub(super) fn send_with(
     };
     for Queued {
         kind,
-        event: Held(event),
+        event: Held(event, stamp),
         post_expiry_live,
     } in held
     {
@@ -63,14 +64,14 @@ pub(super) fn send_with(
         CGEvent::set_integer_value_field(Some(event), CGEventField::EventSourceUserData, TAG);
 
         let posted = if *post_expiry_live {
-            drain.post_expiry_live(*kind, event)
+            drain.post_expiry_live(*kind, event, *stamp)
         } else if !sent_on_discard(*kind) {
             let pre_ok = drain.pre_ok(allow_key_down);
             drain.pre_expiry_input(event, pre_ok)
         } else if matches!(kind, Kind::MouseDown | Kind::MouseDragged) {
-            drain.press(*kind, event)
+            drain.press(*kind, event, *stamp)
         } else if is_release(*kind) {
-            drain.release(*kind, event)
+            drain.release(*kind, event, *stamp)
         } else {
             false
         };
@@ -130,7 +131,7 @@ where
     T: FnMut() -> bool,
     P: FnMut(&CGEvent),
 {
-    fn post_expiry_live(&mut self, kind: Kind, event: &CGEvent) -> bool {
+    fn post_expiry_live(&mut self, kind: Kind, event: &CGEvent, stamp: Option<Stamp>) -> bool {
         let mut s = state();
         let State::Draining {
             id,
@@ -171,7 +172,7 @@ where
             *self.saw_mouse_down = true;
         }
         if matches!(kind, Kind::MouseDown | Kind::MouseUp) {
-            crate::mac::real_input::replayed_user_buttons(event);
+            crate::mac::real_input::replayed_user_buttons(event, stamp);
         }
         (self.post_locked)(event);
         *pending_tail = pending_tail.saturating_sub(1);
@@ -230,7 +231,7 @@ where
         true
     }
 
-    fn press(&mut self, kind: Kind, event: &CGEvent) -> bool {
+    fn press(&mut self, kind: Kind, event: &CGEvent, stamp: Option<Stamp>) -> bool {
         let mut s = state();
         let State::Draining {
             id,
@@ -260,13 +261,13 @@ where
         }
         if kind == Kind::MouseDown {
             *self.saw_mouse_down = true;
-            crate::mac::real_input::replayed_user_buttons(event);
+            crate::mac::real_input::replayed_user_buttons(event, stamp);
         }
         (self.post_locked)(event);
         true
     }
 
-    fn release(&mut self, kind: Kind, event: &CGEvent) -> bool {
+    fn release(&mut self, kind: Kind, event: &CGEvent, stamp: Option<Stamp>) -> bool {
         let mut s = state();
         let State::Draining {
             id,
@@ -281,7 +282,7 @@ where
             return false;
         }
         if kind == Kind::MouseUp {
-            crate::mac::real_input::replayed_user_buttons(event);
+            crate::mac::real_input::replayed_user_buttons(event, stamp);
         }
         (self.post_locked)(event);
         *pending_tail = pending_tail.saturating_sub(1);

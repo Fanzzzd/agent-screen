@@ -3,8 +3,8 @@ use super::*;
 use super::super::Typed;
 use super::super::borrow::{
     FocusWait, HOLD_UNAVAILABLE, OBSERVER_UNAVAILABLE, SetupStop, SourceWait,
-    acquire_target_focus_with, capture_baseline_and_admit, may_borrow, may_borrow_with,
-    start_hold_for_borrow, wait_for_focus_with, wait_for_source_with,
+    acquire_target_focus_with, capture_baseline_and_admit, may_borrow_with, start_hold_for_borrow,
+    wait_for_focus_with, wait_for_source_with,
 };
 use super::super::desk::check_setup_stop;
 use super::super::handback::unconfirmed_handback_suffix;
@@ -229,7 +229,8 @@ fn source_wait_reports_timeout_or_stop_instead_of_falling_through() {
 
 #[test]
 fn may_borrow_refuses_more_than_250_keys() {
-    let refused = may_borrow(MAX_BORROW_KEYS + 1, Mode::Ask).unwrap_err();
+    let refused =
+        may_borrow_with(MAX_BORROW_KEYS + 1, Mode::Ask, false, false, true, 2.5).unwrap_err();
     assert_eq!(
         refused,
         "at most 250 keys go through the input method in one call; split the text"

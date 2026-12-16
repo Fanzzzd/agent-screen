@@ -55,8 +55,8 @@ pub(super) fn stamp_routing_using(
 
 /// Post an event to `pid` in this display's turn at it (ADR 0030): an
 /// event refused the turn is dropped.
-pub(super) fn deliver(event: &CGEvent, pid: i32, authenticate: bool) {
-    deliver_if(event, pid, authenticate, || true);
+pub(super) fn deliver(event: &CGEvent, pid: i32, authenticate: bool) -> bool {
+    deliver_if(event, pid, authenticate, || true)
 }
 
 /// The permission check also runs during a wait for another display.
@@ -97,6 +97,15 @@ pub(super) fn post_now_if(
     authenticate: bool,
     allowed: impl FnOnce() -> bool,
 ) -> bool {
+    prepare_post(event, pid);
+    if !allowed() {
+        return false;
+    }
+    send_event(event, pid, authenticate);
+    true
+}
+
+fn prepare_post(event: &CGEvent, pid: i32) {
     crate::mac::ime::note_posted();
     // A key or click may make the app activate itself (#466); a hover
     // doesn't.
@@ -112,16 +121,34 @@ pub(super) fn post_now_if(
     ) {
         crate::mac::menu_guard::after_input(pid);
     }
-    if !allowed() {
+}
+
+/// Wait for the App Turn and do all window lookups before taking Pointer Turn.
+pub(super) fn viewer_post(
+    event: &CGEvent,
+    target: WindowTarget,
+    post: agent_screen_model::viewer_gesture::Post,
+) -> bool {
+    // A drag step already has the turn for the whole interpolation.
+    if post.phase == agent_screen_model::viewer_press::Phase::Up
+        && !crate::mac::app_turn::take(target.pid, What::Pointer)
+    {
+        crate::mac::real_input::release_log::refused(post.token, "app_turn_denied");
         return false;
     }
+    prepare_post(event, target.pid);
+    crate::mac::real_input::post_viewer(post, target, CGEvent::location(Some(event)), || {
+        send_event(event, target.pid, false);
+    })
+}
+
+fn send_event(event: &CGEvent, pid: i32, authenticate: bool) {
     stamp_time(event);
     // SAFETY: `event` is a live CGEvent borrowed for the call; the pid and flag are
     // plain values, and the native side checks SkyLight's symbols and the process.
     if !unsafe { SSPostEventToPid(pid, event, authenticate) } {
         CGEvent::post_to_pid(pid, Some(event));
     }
-    true
 }
 
 /// Give an event the time it is sent, as hardware input has. A new event's

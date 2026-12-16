@@ -2,6 +2,7 @@
 use super::buttons::default_button_number;
 use super::buttons::user_buttons_at;
 use super::is_agent_screen_tag;
+use crate::mac::clock::{Capture, Stamp};
 use crate::mac::native;
 use crate::mac::native::Native;
 use agent_screen_model::tap_health;
@@ -475,13 +476,13 @@ pub(crate) fn debug_observer_timeout() {
 /// Test helper for noting one user event without a live `CGEvent`.
 #[cfg(test)]
 pub(crate) fn user_event(kind: CGEventType) {
-    user_event_at(kind, default_button_number(kind), 0);
+    user_event_at(kind, default_button_number(kind), None);
 }
 
 /// Note one event of the user's: that it came, the buttons they hold (tracked
-/// per physical `button_number` and ordered by HID `timestamp`, `0` applying
+/// per physical `button_number` and ordered by HID `timestamp`, `None` applying
 /// unconditionally), and that they took input while a grant is armed.
-pub(crate) fn user_event_at(kind: CGEventType, button_number: i64, timestamp: u64) {
+pub(crate) fn user_event_at(kind: CGEventType, button_number: i64, timestamp: Option<Stamp>) {
     note_user_input();
     user_buttons_at(kind, button_number, timestamp);
     note_user_touch(kind);
@@ -512,7 +513,12 @@ pub(crate) fn note_user_touch(kind: CGEventType) {
 /// Process one non-disable event seen by the HID observer tap. Ignores all
 /// Agent Screen tags (synthetic posts and key/armed-hold replays) so delayed
 /// replays never count as fresh user input.
-fn observe_tap_event_at(kind: CGEventType, mark: i64, button_number: i64, timestamp: u64) {
+fn observe_tap_event_at(
+    kind: CGEventType,
+    mark: i64,
+    button_number: i64,
+    timestamp: Option<Stamp>,
+) {
     if !is_agent_screen_tag(mark) {
         user_event_at(kind, button_number, timestamp);
     }
@@ -520,7 +526,7 @@ fn observe_tap_event_at(kind: CGEventType, mark: i64, button_number: i64, timest
 
 #[cfg(test)]
 pub(super) fn observe_tap_event(kind: CGEventType, mark: i64) {
-    observe_tap_event_at(kind, mark, default_button_number(kind), 0);
+    observe_tap_event_at(kind, mark, default_button_number(kind), None);
 }
 
 static INSTALL: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
@@ -551,7 +557,7 @@ unsafe extern "C-unwind" fn seen(
     let mark = CGEvent::integer_value_field(Some(cg), CGEventField::EventSourceUserData);
     let button_number =
         CGEvent::integer_value_field(Some(cg), CGEventField::MouseEventButtonNumber);
-    let timestamp = CGEvent::timestamp(Some(cg));
+    let timestamp = Capture::read(cg).decoded.ok();
     observe_tap_event_at(kind, mark, button_number, timestamp);
     // A listen-only callback never replaces the original event.
     event.as_ptr()

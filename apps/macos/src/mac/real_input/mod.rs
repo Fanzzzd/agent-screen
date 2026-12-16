@@ -10,6 +10,8 @@ mod direct;
 mod gestures;
 mod menu;
 mod observer;
+mod placement;
+pub(crate) mod release_log;
 mod restore;
 pub(crate) use menu::pick_menu_item;
 pub(crate) use observer::{
@@ -18,6 +20,9 @@ pub(crate) use observer::{
     recover_observer, user_event_at, user_input_seq, watch, watching,
 };
 pub(crate) use observer::{check_tap_health, last_seen_idle, tap_checks, tidy_tapped_idle};
+pub(crate) use placement::{
+    cancel_release, interrupt_viewer, post_viewer, session_pause, set_release_cap, stop_tracking,
+};
 
 pub(crate) use buttons::{
     clear_held_user_buttons, held_user_buttons, replayed_user_buttons, user_button_down,

@@ -281,6 +281,7 @@ Each script is listed under its first area. The lines with `AGENTSCREEN_INSTANCE
 
 ```sh
 # viewer-input: the user's clicks, keys, drags and scrolls in the Viewer
+AGENTSCREEN_INSTANCE=e2e cargo e2e viewerchatlist -- sweep # moves your pointer for 640 clicks on one display. Each of eight caps gets 40 clicks idle and 40 with a 40 ms delay per button event. Reports p50, p95 and maximum read and post intervals. Use hand <ms> instead for 20 s of double and triple clicks by hand.
 cargo e2e run                 # the user's side: scrolling, the menu bar strip, focus, permission setup
 AGENTSCREEN_INSTANCE=e2e cargo e2e viewerdrag  # a title-bar drag in the Viewer stays on the display for native, tall and sheet-bearing windows, including drags ending outside the Viewer image; the first press on a background resizable window's own drag view reaches it and moves the window without resizing it; and Takeover clicks in the Viewer select and dismiss .appex pop-up menus
 AGENTSCREEN_INSTANCE=e2e cargo e2e reviewtyping  # on a Disconnected display, a real click and real keys in the Viewer, and text an input method commits, reach the user's window, and nothing takes the display over
@@ -721,6 +722,7 @@ The control socket accepts these methods in debug builds. `crates/model/src/debu
 
 | Method | Arguments and result |
 | --- | --- |
+| `debugReleasePointer` | Debug e2e only. Override the provisional 120 ms hold with `ms` from 0 to 120. Zero returns immediately after posting. Each call returns and clears the last 128 private left clicks in `samples`. HID down and up, post, placement and return share one uptime clock in nanoseconds. `downClock` and `upClock` include the raw event timestamp (`raw`), capture uptime (`tapNow`), `decoded` nanoseconds and any clock refusal. `refusal` records why the up went without placement, or is null on placement. |
 | `debugTakeover` | `displayId` and `active` begin or end a Takeover. |
 | `debugDoneSignal` | The user's input on `displayId` during a Takeover, as the Viewer reports it to the Done Signal watch (ADR 0027): `signal` `input` notes input `agoMs` ago, and `press` and `release` note a press going down or up then. Returns the signal that stands now in `current`, its `signalId`, and whether a press is `held`. The Viewer leaving or coming back goes through `debugShow` `viewer` and `collapse`. |
 | `debugShow` | `surface` selects an action from the list below. Supply `displayId` where the action needs one. |

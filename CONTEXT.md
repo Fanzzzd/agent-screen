@@ -57,11 +57,11 @@ The floating panel that shows one Agent Display live and lets the user operate i
 _Avoid_: control panel, popup, window
 
 **Release Pointer**:
-Planned (ADR 0029), not built yet. When the user clicks in the Viewer's picture without moving past the click slop, the user's real pointer, still attached to the mouse, is placed at the matching Agent Display point just before the Viewer posts the up, so an app that reads the pointer at mouse up sees the click where it happened. After a short hold, measured with a fixture, it goes back to the Viewer point where the user released, or at once on the user's next motion, press or scroll. The input itself still goes through the Viewer as synthetic events. It covers only the user's input; Agent Sessions still work in the background.
+On a private left click in the Viewer, Agent Screen places the attached pointer at the mapped Agent Display point just before posting the up. It returns to the Viewer after a short hold or immediately on new input (ADR 0029). Agent Sessions still work in the background.
 _Avoid_: Viewer Passthrough (the dropped native-input design), warp click
 
 **Held**:
-Release Pointer's state for a drag: once a Viewer press goes past the click slop, the real pointer is placed at each synthetic drag event's point, and at the up's, and returns the same way after the up. The Viewer draws the cursor at the user's point meanwhile.
+Release Pointer's drag state (ADR 0029). Once a private left press crosses the click slop, the latest drag sample can place the attached pointer at each posted step. Physical motion moves the cursor drawn in the Viewer. The up ends with the same short hold as a click.
 _Avoid_: drag passthrough
 
 **Peek**:

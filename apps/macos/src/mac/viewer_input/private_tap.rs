@@ -2,9 +2,14 @@ use super::events::handle_admitted;
 use super::release::{release_lost_press_after_disable, release_lost_press_matching};
 use super::{GESTURE, KEY_AT_PRESS, STATE};
 use super::{State, window_at, window_number};
-use agent_screen_model::viewer_gesture::{Admission, Picture};
+use agent_screen_model::viewer_gesture::{Admission, Picture, TapPoint};
 
-use crate::mac::{cg, native};
+use crate::mac::{
+    cg,
+    clock::{Capture, Stamp},
+    cursor_guard::with_pointer_layout,
+    native,
+};
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message};
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSWindow};
@@ -48,7 +53,10 @@ pub(super) fn publish_picture_and_bump(s: &State, bump: bool) {
             })
         })
         .flatten();
-    s.gesture.lock().layout(picture, bump);
+    let changed = s.gesture.lock().layout(picture, bump);
+    if changed {
+        crate::mac::real_input::cancel_release();
+    }
 }
 
 /// Whether the private press's tap is installed and enabled.
@@ -83,6 +91,8 @@ pub(crate) fn install_private_press() {
         return;
     }
     let kinds = [
+        CGEventType::MouseMoved,
+        CGEventType::ScrollWheel,
         CGEventType::LeftMouseDown,
         CGEventType::LeftMouseUp,
         CGEventType::LeftMouseDragged,
@@ -144,6 +154,9 @@ pub(crate) fn install_private_press() {
 /// meanwhile, and goes nowhere.
 pub(crate) fn set_menu_open(open: bool) {
     GESTURE.lock().set_menu(open);
+    if open {
+        crate::mac::real_input::cancel_release();
+    }
 }
 
 /// Whether the Viewer was key right before the latest press on it, once.
@@ -202,7 +215,7 @@ struct Taken {
     clicks: i64,
     pub(super) flags: u64,
     /// Nanoseconds since startup.
-    timestamp: u64,
+    timestamp: Stamp,
     admission: Admission,
 }
 
@@ -226,6 +239,7 @@ unsafe extern "C-unwind" fn private_press_seen(
         // its release: the main thread ends it, or the target keeps its
         // button down and every key waits behind a list's press (#287).
         let lost_epoch = GESTURE.lock().disable();
+        crate::mac::real_input::cancel_release();
         if let Some(epoch) = lost_epoch {
             dispatch2::DispatchQueue::main()
                 .exec_async(move || release_lost_press_after_disable(epoch));
@@ -250,30 +264,49 @@ unsafe extern "C-unwind" fn private_press_seen(
         wait_for_presses();
         return event.as_ptr();
     }
+    let capture = Capture::read(cg);
+    let timestamp = capture.decoded.unwrap_or(Stamp(std::time::Duration::ZERO));
+    let point = restore_before_input(kind, cg, timestamp);
     let Some(press) = private_kind(kind, cg) else {
         return event.as_ptr();
     };
-    let location = CGEvent::location(Some(cg));
-    let at = (location.x, location.y);
+    let at = point.location();
     let number = press.button;
-    let receipt = if press.down {
+    let hit = if press.down {
         let snapshot = GESTURE.lock().snapshot();
-        let hit = snapshot.and_then(|snapshot| {
+        snapshot.and_then(|snapshot| {
             let (picture, _) = snapshot;
             point_on_picture(picture.window, picture.content, at).map(|origin| (snapshot, origin))
-        });
-        GESTURE.lock().capture(number, hit)
+        })
     } else {
-        GESTURE.lock().follow(number, is_release(press.kind))
+        None
     };
-    let Some(admission) = receipt else {
-        return event.as_ptr();
+    // Only a swallowed event may use the gesture's fallback coordinates.
+    // Leave the CGEvent seen by other applications untouched.
+    let (admission, at) = {
+        let mut gesture = GESTURE.lock();
+        let receipt = if press.down {
+            gesture.capture(number, hit)
+        } else {
+            gesture.follow(number, is_release(press.kind))
+        };
+        let Some(admission) = receipt else {
+            return event.as_ptr();
+        };
+        let at = with_pointer_layout(|layout| gesture.captured_point(admission, point, layout));
+        (admission, at)
     };
-    let timestamp = CGEvent::timestamp(Some(cg));
+    if capture.decoded.is_err() {
+        crate::mac::real_input::stop_tracking(admission.token);
+    }
+    if matches!(kind, CGEventType::LeftMouseDown | CGEventType::LeftMouseUp) {
+        crate::mac::real_input::release_log::hid(admission.token, press.down, capture);
+    }
     // Inform `real_input` right here with the button number and HID timestamp
     // before swallowing, so stale drops never hide a release and older passed
     // events on the passive observer thread never clobber newer presses.
-    crate::mac::real_input::user_event_at(kind, press.button, timestamp);
+    // Keep the same ordering key as the passive observer.
+    crate::mac::real_input::user_event_at(kind, press.button, capture.decoded.ok());
     let taken = Taken {
         kind: press.kind,
         button: press.button,
@@ -293,6 +326,40 @@ unsafe extern "C-unwind" fn private_press_seen(
         drop(hold);
     });
     std::ptr::null_mut()
+}
+
+fn restore_before_input(
+    kind: objc2_core_graphics::CGEventType,
+    event: &objc2_core_graphics::CGEvent,
+    timestamp: Stamp,
+) -> TapPoint {
+    use agent_screen_model::viewer_gesture::PointerInput;
+    use objc2_core_graphics::{CGEvent, CGEventField as F, CGEventType as T};
+    let location = CGEvent::location(Some(event));
+    let at = (location.x, location.y);
+    let input = match kind {
+        T::MouseMoved | T::LeftMouseDragged | T::RightMouseDragged | T::OtherMouseDragged => {
+            let delta = (
+                CGEvent::double_value_field(Some(event), F::MouseEventDeltaX),
+                CGEvent::double_value_field(Some(event), F::MouseEventDeltaY),
+            );
+            if kind == T::LeftMouseDragged {
+                PointerInput::LeftDrag(delta)
+            } else {
+                PointerInput::Motion(delta)
+            }
+        }
+        T::LeftMouseDown | T::RightMouseDown | T::OtherMouseDown => PointerInput::Down,
+        T::ScrollWheel => PointerInput::Scroll,
+        T::LeftMouseUp => PointerInput::LeftUp,
+        T::RightMouseUp | T::OtherMouseUp => PointerInput::Up,
+        _ => return TapPoint::Raw(at),
+    };
+    let point = crate::mac::real_input::interrupt_viewer(input, timestamp, at);
+    if let TapPoint::Remapped((x, y)) = point {
+        CGEvent::set_location(Some(event), objc2_core_foundation::CGPoint::new(x, y));
+    }
+    point
 }
 
 pub(super) fn is_release(kind: NSEventType) -> bool {
@@ -433,15 +500,6 @@ fn private_kind(
     Some(PrivateKind { kind, button, down })
 }
 
-/// Nanoseconds as the seconds `NSEvent` timestamps use.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "an event timestamp in ns since startup stays far below 2^53"
-)]
-fn nanos_to_secs(nanos: u64) -> f64 {
-    nanos as f64 / 1e9
-}
-
 /// The taken event as the `NSEvent` AppKit would have made of it for the
 /// Viewer's window, with that window. None once the Viewer shows no display.
 fn viewer_event(taken: &Taken) -> Option<(Retained<NSWindow>, Retained<NSEvent>)> {
@@ -463,7 +521,7 @@ fn viewer_event(taken: &Taken) -> Option<(Retained<NSWindow>, Retained<NSEvent>)
         taken.kind,
         at,
         flags,
-        nanos_to_secs(taken.timestamp),
+        taken.timestamp.0.as_secs_f64(),
         window.windowNumber(),
         None,
         0,

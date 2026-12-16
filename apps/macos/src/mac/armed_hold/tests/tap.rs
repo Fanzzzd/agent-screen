@@ -82,7 +82,7 @@ fn draining_held_button_accounting_runs_under_state_lock() {
         deadline: None,
         held: vec![Queued::pre_expiry(
             Kind::KeyDown,
-            Held(synthetic_event(CGEventType::KeyDown)),
+            Held::new(synthetic_event(CGEventType::KeyDown)),
         )],
         tap_failed: false,
         tap_broken: false,
@@ -253,7 +253,10 @@ fn hold_active_and_tap_disabled_reject_draining_hold() {
     let id = arm(
         Mode::Yolo,
         Armed::new(),
-        vec![(Kind::KeyDown, Held(synthetic_event(CGEventType::KeyDown)))],
+        vec![(
+            Kind::KeyDown,
+            Held::new(synthetic_event(CGEventType::KeyDown)),
+        )],
     );
 
     let mut active_while_draining = true;
