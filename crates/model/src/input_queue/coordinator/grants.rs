@@ -65,6 +65,13 @@ impl InputQueue {
     pub fn finish_loan(&mut self, id: RequestId, failure: Option<String>, sent: bool) {
         if let Some(why) = failure {
             self.queue.fail(id);
+            // AIM_GONE tells the caller that nothing was sent. A pop-up
+            // can also disappear between clicks of a double-click.
+            let why = if sent && why == crate::open_menu::AIM_GONE {
+                crate::open_menu::AIM_GONE_AFTER_PRESS.into()
+            } else {
+                why
+            };
             self.failures.insert(id, why);
         }
         let now = self.now();

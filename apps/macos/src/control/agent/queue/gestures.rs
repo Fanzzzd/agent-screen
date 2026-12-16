@@ -22,6 +22,7 @@ use crate::core::Core;
 use crate::mac::input::Button;
 use crate::mac::{app, cg, windows};
 use crate::model::{DEFAULT_SIZE, DisplayId, Rect, WindowTarget, shot_scale};
+use agent_screen_model::open_menu::{AIM_GONE, AIM_GONE_AFTER_PRESS};
 use agent_screen_model::real_click;
 use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
@@ -125,13 +126,14 @@ pub(in crate::control::agent) async fn queued_drag(
         }
         // The pop-up at its start closed while the drag waited: nothing
         // was pressed.
-        Some("stopped")
-            if r["failure"].as_str() == Some(agent_screen_model::open_menu::AIM_GONE) =>
-        {
+        Some("stopped") if r["failure"].as_str() == Some(AIM_GONE) => {
             forget_shown(id);
             Err(popup_closed(id, p))
         }
         Some("stopped") if r["stopReason"] != "Replaced" && r["stopReason"] != "Withdrawn" => {
+            if r["failure"].as_str() == Some(AIM_GONE_AFTER_PRESS) {
+                forget_shown(id);
+            }
             Err(ControlError::failed(format!(
                 "The drag with the user's pointer stopped partway ({}{}); the button was let go. Take a screenshot before retrying.{} Input queue status: {state}",
                 r["stopReason"].as_str().unwrap_or("stopped"),
@@ -268,10 +270,13 @@ pub(in crate::control::agent) async fn queued_click(
             "Nothing was clicked: what is under ({x}, {y}) changed again while the request waited, {waited} s this time, so that area keeps changing, as a video or an animation does. Asking again would likely end the same way, and asks the user again. Use act_on_element on the element there instead, or call request_help."
         )));
     }
-    // The pop-up closed while the click waited: nothing was pressed.
-    if r["failure"].as_str() == Some(agent_screen_model::open_menu::AIM_GONE) {
-        forget_shown(id);
-        return Err(popup_closed(id, p));
+    match r["failure"].as_str() {
+        Some(AIM_GONE) => {
+            forget_shown(id);
+            return Err(popup_closed(id, p));
+        }
+        Some(AIM_GONE_AFTER_PRESS) => forget_shown(id),
+        _ => {}
     }
     if changed {
         return Err(ControlError::failed(format!(

@@ -169,6 +169,9 @@ pub(crate) fn pick_menu_item(
     };
     // The menu bar shows the app in front. It may also hide until the
     // pointer reaches the top of the screen: wait for the title to show.
+    if let Err(why) = allowed(at) {
+        return Outcome::Refused(why);
+    }
     if !poster.post(CGEventType::MouseMoved, at) {
         return Outcome::Refused("the mouse event could not be created");
     }
