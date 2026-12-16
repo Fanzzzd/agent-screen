@@ -5,7 +5,7 @@ use crate::mac::{ax, cg};
 use crate::model::{DisplayId, Rect, WindowTarget};
 use agent_screen_model::bring_out;
 use agent_screen_model::bring_out::{AppState, OtherWindow, Plan, Refusal, Step, Undo};
-use agent_screen_model::stranding::ReturnFrame;
+use agent_screen_model::stranding::{HomePosition, ReturnFrame};
 use objc2_application_services::AXUIElement;
 
 /// The app of `target` as the rules for bringing a window out read it
@@ -74,7 +74,7 @@ pub(crate) fn bring_out_if(
     display: DisplayId,
     require_off_screen: bool,
     still_valid: &dyn Fn() -> bool,
-) -> Result<Option<Rect>, String> {
+) -> Result<Option<HomePosition>, String> {
     if !still_valid() {
         return Err("the display ended".into());
     }
@@ -97,6 +97,8 @@ pub(crate) fn bring_out_if(
     );
     let plan = bring_out::plan(minimized, &state).map_err(|r| r.reason().to_string())?;
     let home = ax::frame(&window).ok_or("Accessibility doesn't give its frame")?;
+    let docked =
+        minimized.then(|| HomePosition::capture(home, &cg::screens(), super::unheld_lifetime));
     // The last read before the first step: the user may have switched to
     // it, or the display may have ended / entered Takeover.
     if !still_valid() {
@@ -132,7 +134,7 @@ pub(crate) fn bring_out_if(
                     Some(bounds),
                 );
             }
-            out.map(|()| Some(home))
+            out.map(|()| docked)
         }
         Plan::WhileHidden { minimized } => {
             let mut shown = false;
@@ -152,7 +154,7 @@ pub(crate) fn bring_out_if(
                     Some(bounds),
                 );
             }
-            out.map(|()| minimized.then_some(home))
+            out.map(|()| docked)
         }
         Plan::InPlace => {
             let out = in_place_steps_if(target, &window, bounds, still_valid);
@@ -169,7 +171,7 @@ pub(crate) fn bring_out_if(
                     Some(bounds),
                 );
             }
-            out.map(|()| Some(home))
+            out.map(|()| docked)
         }
     }
 }
@@ -413,8 +415,8 @@ pub(crate) fn from_other_space_if(
 /// be undone, or remembered for the window's way home.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Recovered {
-    /// The frame it had in the Dock, when it came from there.
-    pub docked: Option<Rect>,
+    /// The frame and display it had in the Dock, when it came from there.
+    pub docked: Option<HomePosition>,
     /// The macOS Space it came from, when it moved from another one.
     pub space: Option<u64>,
     /// The frame it had on that Space.
@@ -426,7 +428,7 @@ impl Recovered {
     /// onto the Space it came from. Blocking.
     pub(crate) fn undo(self, target: WindowTarget) {
         if let Some(home) = self.docked
-            && let Err(e) = put_back(target, ReturnFrame::Home(home))
+            && let Err(e) = put_back(target, ReturnFrame::Home(home.frame))
         {
             tracing::warn!("window {}: {e}", target.window_id);
         }

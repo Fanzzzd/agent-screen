@@ -1,6 +1,30 @@
 use super::*;
 
 #[test]
+fn a_hidden_space_return_can_lose_its_bounds_after_a_verified_move() {
+    let main = screen(1, rect(0.0, 0.0, 1500.0, 980.0), User);
+    let (target, space) = return_to(centered(), 1, &[main])
+        .space_target(Some(42))
+        .unwrap();
+    let actual = rect(350.0, 190.0, 800.0, 600.0);
+    assert!(target.ready_for_space(true, || landed(Some(actual), &[main])));
+    assert!(landed_on_space(space, &[42], &[42], None, &[main], true));
+    assert!(!landed_on_space(space, &[42], &[42], None, &[main], false));
+    assert!(!landed_on_space(space, &[42], &[41], None, &[main], true));
+    assert!(!landed_on_space(space, &[41], &[42], None, &[main], true));
+    let hidden = screen(20, main.bounds, Agent);
+    assert!(!landed_on_space(
+        space,
+        &[42],
+        &[42],
+        Some(actual),
+        &[hidden],
+        true
+    ));
+    assert!(!target.ready_for_space(true, || landed(None, &[main])));
+}
+
+#[test]
 fn a_return_to_the_dock_accepts_a_safe_position_after_a_rejected_resize() {
     let main = screen(1, rect(0.0, 0.0, 1500.0, 980.0), User);
     let destination = return_to(centered(), 1, &[main]).return_frame().unwrap();

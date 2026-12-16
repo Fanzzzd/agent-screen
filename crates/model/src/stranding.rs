@@ -31,8 +31,9 @@ pub struct HomeDisplay {
     unheld_lifetime: Option<u64>,
 }
 
-/// A drag or launcher window's initial frame and display share a layout.
-/// The workspace and Dock state are read later, at Handover.
+/// A frame and the display observed with it, before a Handover or when
+/// recovering a minimized window.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HomePosition {
     pub frame: Rect,
     display: Option<HomeDisplay>,
@@ -258,10 +259,10 @@ pub enum ReturnFrame {
 }
 
 impl ReturnFrame {
-    /// A fallback can land even when the app rejects a later size write
-    /// (#167). Check the window list before giving up on its Space.
+    /// Verify the frame before a Space move can hide it. A fallback can
+    /// land even when the app rejects a later size write (#167).
     pub fn ready_for_space(self, written: bool, landed: impl FnOnce() -> bool) -> bool {
-        written || (matches!(self, Self::Placed(_)) && landed())
+        (written || matches!(self, Self::Placed(_))) && landed()
     }
 
     /// Restore the minimized window's frame, retrying once. Both attempts
@@ -385,6 +386,22 @@ pub fn landed(frame: Option<Rect>, screens: &[Screen]) -> bool {
     frame
         .and_then(usable_frame)
         .is_some_and(|frame| users_only_at(frame.mid(), screens))
+}
+
+/// After a verified landing and a move to another Space, the window list
+/// can omit the frame. Trust the earlier check only in the same layout.
+/// A frame we can still read must itself be safe.
+pub fn landed_on_space(
+    space: u64,
+    membership: &[u64],
+    eligible: &[u64],
+    frame: Option<Rect>,
+    screens: &[Screen],
+    unchanged: bool,
+) -> bool {
+    membership.contains(&space)
+        && eligible.contains(&space)
+        && (landed(frame, screens) || (frame.is_none() && unchanged))
 }
 
 /// Whether an interrupted return landed (`landed`), asked again after each

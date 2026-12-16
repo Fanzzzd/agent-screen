@@ -387,19 +387,19 @@ fn user_desktops() -> Vec<u64> {
     agent_screen_model::spaces::user_desktops(&all, &active)
 }
 
-/// Send a window recovered from another macOS Space back there with its
-/// frame. The frame goes first, while the window is on the display's Space
-/// where Accessibility reaches it; the claim goes only once the window list
-/// shows it on `space` and on a clear user screen. A failed return goes
-/// back to its previous frame, still claimed, to try again. Blocking.
+/// A window on a hidden Space can have no listed frame. Only a confirmed
+/// empty Space list also tells us it has gone. Blocking.
+pub(crate) fn window_gone(target: WindowTarget) -> bool {
+    cg::routing_window_bounds(target).is_none()
+        && cg::window_spaces(target.window_id).is_some_and(|spaces| spaces.is_empty())
+}
+
+/// Verify the frame on a user screen before moving to a Space that may
+/// hide it. Keep the claim until the Space move is confirmed. Blocking.
 fn to_space(target: WindowTarget, destination: ReturnFrame, space: u64) -> bool {
     let window = target.window_id;
     let _moving = claims::moving(window);
     let before = cg::window_bounds(window);
-    let gone = || {
-        cg::routing_window_bounds(target).is_none()
-            && cg::window_spaces(window).is_some_and(|spaces| spaces.is_empty())
-    };
     // Keep the claim across both moves. The normal placement helper
     // releases it as soon as the frame leaves the Agent Display.
     let written = match destination {
@@ -408,8 +408,10 @@ fn to_space(target: WindowTarget, destination: ReturnFrame, space: u64) -> bool 
             ax::set_frame_asked_if(target, frame, || destination.may_write(cg::still_clear))
         }
     };
+    let layout = cg::display_change_state();
+    let unchanged = || !layout.reconfiguring && cg::display_change_state() == layout;
     if !destination.ready_for_space(written.is_ok(), || cg::landed_settled(window)) {
-        if gone() {
+        if window_gone(target) {
             claims::release(window);
             return true;
         }
@@ -417,11 +419,20 @@ fn to_space(target: WindowTarget, destination: ReturnFrame, space: u64) -> bool 
         return false;
     }
     // The Space may have migrated while waiting for the AX writes.
-    let moved = user_desktops().contains(&space) && cg::move_window_to_space(window, space);
+    let moved =
+        user_desktops().contains(&space) && unchanged() && cg::move_window_to_space(window, space);
     let on_space = || {
-        cg::window_spaces(window).is_some_and(|s| s.contains(&space))
-            && user_desktops().contains(&space)
-            && cg::landed(window)
+        let Some(membership) = cg::window_spaces(window) else {
+            return false;
+        };
+        agent_screen_model::stranding::landed_on_space(
+            space,
+            &membership,
+            &user_desktops(),
+            cg::routing_window_bounds(target),
+            &cg::screens(),
+            unchanged(),
+        )
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
     let mut landed = moved && on_space();
@@ -436,7 +447,7 @@ fn to_space(target: WindowTarget, destination: ReturnFrame, space: u64) -> bool 
         claims::release(window);
         return true;
     }
-    if gone() {
+    if window_gone(target) {
         claims::release(window);
         return true;
     }

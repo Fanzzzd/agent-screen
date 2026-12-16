@@ -1,13 +1,16 @@
 use super::*;
 
-fn user_display(frame: Rect) -> crate::stranding::HomeDisplay {
-    let screen = crate::stranding::Screen {
+fn user_screen() -> crate::stranding::Screen {
+    crate::stranding::Screen {
         id: 1,
         serial: 123,
         role: DisplayRole::User,
         bounds: Rect::new(0.0, 0.0, 1512.0, 982.0),
-    };
-    crate::stranding::home_display(frame, &[screen], |_| None).unwrap()
+    }
+}
+
+fn user_display(frame: Rect) -> crate::stranding::HomeDisplay {
+    crate::stranding::home_display(frame, &[user_screen()], |_| None).unwrap()
 }
 
 /// ADR 0031: a window on the Transit Display is the user's for
@@ -525,6 +528,37 @@ fn only_a_hand_over_that_landed_commits() {
 }
 
 #[test]
+fn a_dock_return_applies_a_display_shift_during_recovery_only_once() {
+    use crate::stranding::{HomePosition, Return, Screen, return_to};
+    let mut d = displays();
+    let original = user_screen();
+    let frame = Rect::new(100.0, 50.0, 600.0, 400.0);
+    let claimed = HomePosition::capture(frame, &[original], |_| None).home(None, true);
+    let ticket = d
+        .hand_over(7, users(1), &Authority::Once, Some(claimed))
+        .unwrap();
+    let shifted = Screen {
+        bounds: original.bounds.offset(100.0, 0.0),
+        ..original
+    };
+    let recovered = frame.offset(100.0, 0.0);
+    d.note_docked(
+        7,
+        &ticket,
+        HomePosition::capture(recovered, &[shifted], |_| None),
+    );
+    assert!(d.commit_hand_over(7, &ticket, None));
+    let home = d.get(7).unwrap().records[&1].home.as_ref().unwrap();
+    assert_eq!(
+        return_to(home.placement(), 1, &[shifted]),
+        Return::Home {
+            frame: recovered,
+            screen: shifted
+        }
+    );
+}
+
+#[test]
 fn a_window_brought_out_of_the_dock_goes_back_to_it_whatever_was_read() {
     let frame = Rect::new(40.0, 50.0, 600.0, 400.0);
     let dock = Home {
@@ -546,7 +580,11 @@ fn a_window_brought_out_of_the_dock_goes_back_to_it_whatever_was_read() {
     let ticket = d
         .hand_over(7, users(1), &Authority::Once, Some(read))
         .unwrap();
-    d.note_docked(7, &ticket, frame);
+    d.note_docked(
+        7,
+        &ticket,
+        crate::stranding::HomePosition::capture(frame, &[user_screen()], |_| None),
+    );
     assert!(d.commit_hand_over(7, &ticket, None));
     let home = d.get(7).unwrap().records[&1].home.clone();
     assert_eq!(home, Some(dock));
