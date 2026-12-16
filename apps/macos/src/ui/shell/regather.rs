@@ -6,6 +6,15 @@ use window::{Flow, Subject};
 
 mod window;
 
+#[derive(Default)]
+pub(super) struct RegatherState {
+    /// A newer regather supersedes window moves but keeps pending observations.
+    generation: u64,
+    running: Option<u64>,
+    claim_checks: agent_screen_model::regather::ClaimChecks,
+    claim_timer: Option<gpui::Task<()>>,
+}
+
 enum RegatherRecord {
     /// A newer regather started: this one stops.
     Superseded,
@@ -41,26 +50,11 @@ impl Shell {
     /// placement that drops the mark meanwhile is heeded at the next look.
     pub(super) fn schedule_regather(&mut self, cx: &mut Context<Self>) {
         use agent_screen_model::regather::{self, Regather, Step};
-        let checks = regather::claim_observations(Instant::now(), Instant::now);
-        self.regather_generation += 1;
-        let generation = self.regather_generation;
-        self.regather_running = Some(generation);
+        self.schedule_claim_checks(cx);
+        self.regather.generation += 1;
+        let generation = self.regather.generation;
+        self.regather.running = Some(generation);
         self.gather_stray_spaces(cx);
-        // Keep the observations scoped to this regather, but don't let a
-        // slow AX call for another window delay either frame read.
-        let observations = cx.spawn(async move |this, cx| {
-            for deadline in checks {
-                cx.background_executor()
-                    .timer(deadline.saturating_duration_since(Instant::now()))
-                    .await;
-                let Ok(Some(core)) = this.update(cx, |shell, _| {
-                    (shell.regather_generation == generation).then(|| shell.core.clone())
-                }) else {
-                    return;
-                };
-                crate::core::heal_claims(&core, cx).await;
-            }
-        });
         cx.spawn(async move |this, cx| {
             let mut state = Regather::new();
             let mut pass = 0;
@@ -70,7 +64,7 @@ impl Shell {
                     .await;
                 pass += 1;
                 let Ok(Some(windows)) = this.update(cx, |shell, cx| {
-                    let latest = shell.regather_generation == generation;
+                    let latest = shell.regather.generation == generation;
                     if latest {
                         // A window on a Space its display doesn't show is in
                         // no list of what shows: move it back first.
@@ -135,15 +129,40 @@ impl Shell {
                     }
                 }
             }
-            observations.await;
             this.update(cx, |shell, _| {
-                if shell.regather_running == Some(generation) {
-                    shell.regather_running = None;
+                if shell.regather.running == Some(generation) {
+                    shell.regather.running = None;
                 }
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Only the frame checks share this timer. Window moves still stop
+    /// when superseded, and their AX calls never block the timer.
+    fn schedule_claim_checks(&mut self, cx: &mut Context<Self>) {
+        if !self.regather.claim_checks.schedule(Instant::now()) {
+            return;
+        }
+        let core = self.core.clone();
+        self.regather.claim_timer = Some(cx.spawn(async move |this, cx| {
+            while let Ok(Some(deadline)) =
+                this.update(cx, |shell, _| shell.regather.claim_checks.next_deadline())
+            {
+                cx.background_executor()
+                    .timer(deadline.saturating_duration_since(Instant::now()))
+                    .await;
+                crate::core::heal_claims(&core, cx).await;
+                this.update(cx, |shell, _| {
+                    shell
+                        .regather
+                        .claim_checks
+                        .completed(deadline, Instant::now());
+                })
+                .ok();
+            }
+        }));
     }
 
     /// The windows recorded on live Agent Displays.
@@ -180,7 +199,7 @@ impl Shell {
         target: WindowTarget,
         cx: &App,
     ) -> RegatherRecord {
-        if self.regather_generation != generation {
+        if self.regather.generation != generation {
             return RegatherRecord::Superseded;
         }
         self.core
@@ -222,6 +241,6 @@ impl Shell {
     /// For `debugRegather`: the latest display change's regather and
     /// whether it still runs.
     pub(crate) fn regather_status(&self) -> (u64, bool) {
-        (self.regather_generation, self.regather_running.is_some())
+        (self.regather.generation, self.regather.running.is_some())
     }
 }

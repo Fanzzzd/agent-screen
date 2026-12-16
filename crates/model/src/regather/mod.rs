@@ -63,19 +63,45 @@ use crate::host::Instant;
 use crate::model::{DisplayId, Rect, WindowId};
 #[cfg(not(test))]
 use crate::prelude::*;
+use alloc::collections::BTreeMap;
 use core::time::Duration;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-/// Check at 3 and 7 seconds after a layout change. Read the clock when
-/// the caller requests the second check, after the first frame read has
-/// finished, so even a slow read leaves a full grace period.
-pub fn claim_observations(
-    start: Instant,
-    now: impl FnOnce() -> Instant,
-) -> impl Iterator<Item = Instant> {
-    core::iter::once(start + Duration::from_secs(3)).chain(core::iter::once_with(move || {
-        (start + Duration::from_secs(7)).max(now() + crate::claims::STRANDED_GRACE)
-    }))
+/// Wake and unlock each start a regather, even on the same layout. Keep
+/// both sets of checks. Publication decides which sightings still count.
+#[derive(Default)]
+pub struct ClaimChecks {
+    pending: BTreeMap<Instant, ClaimCheck>,
+}
+
+enum ClaimCheck {
+    First,
+    FollowUp,
+}
+
+impl ClaimChecks {
+    /// True when the shared timer needs to start or wake earlier.
+    pub fn schedule(&mut self, start: Instant) -> bool {
+        let deadline = start + Duration::from_secs(3);
+        let earlier = self.next_deadline().is_none_or(|next| deadline < next);
+        // One read can finish an earlier pair and start a new one.
+        self.pending.insert(deadline, ClaimCheck::First);
+        earlier
+    }
+
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.pending.keys().next().copied()
+    }
+
+    /// Aim for 7 s from the notification, allowing the full grace after
+    /// the first frame read even when it finished late.
+    pub fn completed(&mut self, deadline: Instant, finished: Instant) {
+        if let Some(ClaimCheck::First) = self.pending.remove(&deadline) {
+            let next =
+                (deadline + Duration::from_secs(4)).max(finished + crate::claims::STRANDED_GRACE);
+            self.pending.entry(next).or_insert(ClaimCheck::FollowUp);
+        }
+    }
 }
 
 /// When the first passes run, in milliseconds after the one before; the
