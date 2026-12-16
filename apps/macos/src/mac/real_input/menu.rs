@@ -218,7 +218,8 @@ pub(crate) fn pick_menu_item(
         for leg in [corner, to] {
             if let Err(why) = glide(&poster, pointer, leg, |at| {
                 allowed(at)?;
-                open_on(&menu, area).map(|_| ()).ok_or("the menu closed")
+                open_on(&menu, area).ok_or("the menu closed")?;
+                allowed(at)
             }) {
                 return stop(why);
             }

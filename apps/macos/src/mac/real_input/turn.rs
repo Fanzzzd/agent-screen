@@ -17,6 +17,24 @@ pub(crate) fn armed() -> bool {
 pub(crate) fn touched() -> bool {
     TURN.lock().touched() || !watching()
 }
+
+/// A timeout disables the observer and marks the turn touched to revoke
+/// the grant. Read both under the turn lock before attributing a touch.
+pub(super) fn interruption() -> Option<&'static str> {
+    let turn = TURN.lock();
+    interruption_for(&turn, watching())
+}
+
+pub(super) fn interruption_for(turn: &PointerTurn, observing: bool) -> Option<&'static str> {
+    if !observing {
+        Some("the input observer stopped watching")
+    } else if turn.touched() {
+        Some("the user moved the mouse or pressed a key")
+    } else {
+        None
+    }
+}
+
 pub(super) fn touch() -> bool {
     TURN.lock().touch()
 }

@@ -144,8 +144,8 @@ fn abort_release(
 }
 
 pub(super) fn check_input(containment: Result<(), &'static str>) -> Result<(), &'static str> {
-    if touched() {
-        return Err("the user moved the mouse or pressed a key");
+    if let Some(why) = super::interruption() {
+        return Err(why);
     }
     containment?;
     if secure_blocked() {
@@ -213,9 +213,6 @@ pub(crate) fn drag(
         return Outcome::Refused("the mouse event could not be created");
     }
     thread::sleep(HOVER);
-    if let Err(why) = allowed(from).and_then(|()| check_front(target.pid)) {
-        return Outcome::Refused(why);
-    }
     let Some(up) = poster.event(CGEventType::LeftMouseUp, from) else {
         return Outcome::Refused("the release event could not be created before pressing");
     };
@@ -228,6 +225,9 @@ pub(crate) fn drag(
     // Only a drag between windows needs a system drag session.
     let between = drop != target;
     let board = between.then(drag_board);
+    if let Err(why) = allowed(from).and_then(|()| check_front(target.pid)) {
+        return Outcome::Refused(why);
+    }
     if !poster.post(CGEventType::LeftMouseDown, from) {
         return Outcome::Refused("the press could not be created");
     }
