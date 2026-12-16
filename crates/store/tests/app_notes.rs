@@ -18,7 +18,7 @@ fn app_notes_round_trip_unsealed_per_instance() {
         let deleted = notes.delete("com.tencent.xinWeChat");
         ((note.is_ok(), deleted), Some(notes))
     });
-    assert_eq!(changed, (true, true));
+    assert_eq!(changed.unwrap(), (true, true));
 
     // The next launch reads the same notes.
     let again = Store::open(dir, Some("t"));

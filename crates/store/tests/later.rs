@@ -27,10 +27,12 @@ impl Record for Log {
 
 fn remember(store: &Store, serial: &str, uuid: &str) {
     let (serial, uuid) = (serial.to_string(), uuid.to_string());
-    store.update(|Identities(mut all)| {
-        all.insert(serial, uuid);
-        ((), Some(Identities(all)))
-    });
+    store
+        .update(|Identities(mut all)| {
+            all.insert(serial, uuid);
+            ((), Some(Identities(all)))
+        })
+        .expect("the identity update commits");
 }
 
 /// The hang: another process (the e2e instance, a second app) holds
