@@ -50,6 +50,38 @@ fn the_observer_reports_idle_only_while_it_watches() {
 }
 
 #[test]
+fn observer_loss_during_activation_is_not_reported_as_user_input() {
+    use super::turn::interruption_for;
+    use agent_screen_model::pointer_turn::PointerTurn;
+
+    let observer = ObserverState::new();
+    assert!(observer.publish_enabled(observer.begin_enable(), true, 1_000_000));
+    let mut turn = PointerTurn::default();
+    let (grant, _) = turn.save((0.0, 0.0)).expect("available pointer");
+    turn.arm(grant);
+    assert_eq!(interruption_for(&turn, observer.watching()), None);
+
+    // Between the focus writes, observer_disabled first disables the tap
+    // and then marks the turn touched. Neither step proves a user event.
+    observer.disable();
+    let lost = Some("the input observer stopped watching");
+    assert_eq!(interruption_for(&turn, observer.watching()), lost);
+    assert!(turn.touch());
+    assert_eq!(interruption_for(&turn, observer.watching()), lost);
+    assert_eq!(
+        interruption_for(&turn, true),
+        Some("the user moved the mouse or pressed a key")
+    );
+
+    // The unit test process has no live observer. Exercise the same guard
+    // come_forward runs even when grant cancellation has already arrived.
+    assert_eq!(
+        super::gestures::check_input(Err("the loan was cancelled")).err(),
+        lost
+    );
+}
+
+#[test]
 fn a_new_observer_vouches_for_nothing_until_it_sees_an_event() {
     assert_eq!(observed_idle(true, 0, 9_000_000), None);
     assert_eq!(observed_idle(true, 8_999_000, 9_000_000), Some(0.001));

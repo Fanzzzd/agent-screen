@@ -198,6 +198,73 @@ fn a_click_loan_runs_only_when_allowed_and_ends_its_grant() {
     input.ended(end);
 }
 
+#[test]
+fn an_unsent_click_reports_the_covering_window_and_recovery_advice() {
+    let (mut input, owner) = one();
+    let click = click_plan(1, None, 1, "left_click", "WeCom");
+    let id = submit(&mut input, &owner, "click", "Click", Some(click));
+    approve(&mut input);
+    let Some((_, Plan::Click(plan))) = input.start_loan() else {
+        panic!("expected an approved click")
+    };
+    let popup = WindowTarget {
+        window_id: 8,
+        ..plan.target
+    };
+    let failure = crate::real_click::check_host(plan.target, popup)
+        .err()
+        .map(str::to_owned);
+    input.finish_loan(id, failure, false);
+    let status = req_status(&input, &owner, id);
+    assert_eq!(status["state"], "stopped");
+    let why = status["failure"].as_str().expect("click refusal");
+    assert!(why.contains("same app") && why.contains("screenshot"));
+}
+
+#[test]
+fn a_popup_veto_after_the_first_click_does_not_report_nothing_sent() {
+    use crate::open_menu::{AIM_GONE, AIM_GONE_AFTER_PRESS, press_reaches};
+    use crate::real_click::Event::{Down, Move, Up};
+
+    for (veto_at, expected) in [(1, AIM_GONE), (2, AIM_GONE_AFTER_PRESS)] {
+        let (mut input, owner) = one();
+        let Plan::Click(mut click) = click_plan(1, Some(1), 1, "double_click", "App") else {
+            panic!("expected a click")
+        };
+        click.aim = Some(8);
+        let id = submit(
+            &mut input,
+            &owner,
+            "double",
+            "Click",
+            Some(Plan::Click(click)),
+        );
+        approve(&mut input);
+        let Some((_, Plan::Click(plan))) = input.start_loan() else {
+            panic!("expected an approved click")
+        };
+        let mut sent = Vec::new();
+        for event in plan.click.events() {
+            let hit = if event == Down(veto_at) {
+                (7, 7)
+            } else {
+                (8, 8)
+            };
+            if !press_reaches(plan.aim.unwrap(), Some(hit)) {
+                input.finish_loan(id, Some(AIM_GONE.into()), sent.contains(&Down(1)));
+                break;
+            }
+            sent.push(event);
+        }
+        if veto_at == 2 {
+            assert_eq!(sent, [Move, Down(1), Up(1)]);
+        }
+        let status = req_status(&input, &owner, id);
+        assert_eq!(status["state"], "stopped");
+        assert_eq!(status["failure"], expected);
+    }
+}
+
 /// A click refused twice in a row because what was under its point
 /// changed is counted, so the agent hears that the area keeps changing.
 #[test]

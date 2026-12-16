@@ -1,6 +1,6 @@
 use super::come_forward;
-use super::gestures::{Abort, click};
-use super::{Outcome, Poster, begin_poster, secure_blocked, touched};
+use super::gestures::{Abort, check_front, check_input, click};
+use super::{Outcome, Poster, begin_poster};
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::menu_press;
 use objc2_core_graphics::{CGEventFlags, CGEventType};
@@ -83,15 +83,11 @@ fn wait_for_title(
     pid: i32,
     name: &str,
     at: (f64, f64),
-    allowed: &impl Fn((f64, f64)) -> bool,
-    front: &impl Fn() -> bool,
-    why_not: &impl Fn((f64, f64)) -> &'static str,
+    allowed: &impl Fn((f64, f64)) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     let asked = std::time::Instant::now();
     loop {
-        if !allowed(at) || !front() {
-            return Err(why_not(at));
-        }
+        allowed(at)?;
         if title_there(pid, name, at) {
             return Ok(());
         }
@@ -109,15 +105,11 @@ fn wait_for_menu(
     area: Rect,
     depth: usize,
     pointer: (f64, f64),
-    allowed: &impl Fn((f64, f64)) -> bool,
-    front: &impl Fn() -> bool,
-    why_not: &impl Fn((f64, f64)) -> &'static str,
+    allowed: &impl Fn((f64, f64)) -> Result<(), &'static str>,
 ) -> Result<Rect, &'static str> {
     let opened = std::time::Instant::now();
     loop {
-        if !allowed(pointer) || !front() {
-            return Err(why_not(pointer));
-        }
+        allowed(pointer)?;
         if let Some(frame) = open_on(menu, area) {
             return Ok(frame);
         }
@@ -151,7 +143,7 @@ pub(crate) fn pick_menu_item(
     target: WindowTarget,
     area: Rect,
     path: &[(usize, String)],
-    go: impl Fn((f64, f64)) -> bool,
+    go: impl Fn((f64, f64)) -> Result<(), &'static str>,
     find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
     can_post_to_target: impl Fn() -> bool,
 ) -> Outcome {
@@ -163,25 +155,11 @@ pub(crate) fn pick_menu_item(
         return Outcome::Refused("the item is not in a menu of the app's menu bar");
     }
     let pid = target.pid;
-    let front = || crate::mac::app::frontmost_pid() == Some(pid);
-    let allowed = |at| go(at) && !touched() && !secure_blocked();
-    let why_not = |at| {
-        if touched() {
-            "the user moved the mouse or pressed a key"
-        } else if !front() {
-            "the foreground app changed"
-        } else if !allowed(at) {
-            "the approval or the display changed"
-        } else {
-            "the menu closed"
-        }
-    };
-    if !allowed(area.mid()) {
-        return Outcome::Refused("the approval ended before the click");
-    }
-    if let Err(why) = come_forward(target, || allowed(area.mid())) {
+    let check = |at| check_input(go(at));
+    if let Err(why) = check(area.mid()).and_then(|()| come_forward(target, || check(area.mid()))) {
         return Outcome::Refused(why);
     }
+    let allowed = |at| check(at).and_then(|()| check_front(pid));
     let Some(items) = crate::mac::ax::menu_bar_elements(pid, path) else {
         return Outcome::Refused("the menu item is no longer where it was in the app's menu bar");
     };
@@ -191,10 +169,13 @@ pub(crate) fn pick_menu_item(
     };
     // The menu bar shows the app in front. It may also hide until the
     // pointer reaches the top of the screen: wait for the title to show.
+    if let Err(why) = allowed(at) {
+        return Outcome::Refused(why);
+    }
     if !poster.post(CGEventType::MouseMoved, at) {
         return Outcome::Refused("the mouse event could not be created");
     }
-    if let Err(why) = wait_for_title(pid, &path[0].1, at, &allowed, &front, &why_not) {
+    if let Err(why) = wait_for_title(pid, &path[0].1, at, &allowed) {
         return Outcome::Refused(why);
     }
     let mut pointer = at;
@@ -208,7 +189,7 @@ pub(crate) fn pick_menu_item(
         find_safe_release: &find_safe_release,
         can_post_to_target: &can_post_to_target,
     };
-    if let Err(why) = click(&poster, at, &allowed, &front, &abort) {
+    if let Err(why) = click(&poster, at, &allowed, &abort) {
         return stop(why);
     }
     // Each level: the menu opens on the display, then the pointer goes to
@@ -219,7 +200,7 @@ pub(crate) fn pick_menu_item(
         let Some(menu) = crate::mac::ax::submenu(&menu_of) else {
             return stop("the menu has no items");
         };
-        let frame = match wait_for_menu(&menu, area, depth, pointer, &allowed, &front, &why_not) {
+        let frame = match wait_for_menu(&menu, area, depth, pointer, &allowed) {
             Ok(frame) => frame,
             Err(why) => return stop(why),
         };
@@ -236,13 +217,11 @@ pub(crate) fn pick_menu_item(
         };
         for leg in [corner, to] {
             if let Err(why) = glide(&poster, pointer, leg, |at| {
-                allowed(at) && front() && open_on(&menu, area).is_some()
+                allowed(at)?;
+                open_on(&menu, area).ok_or("the menu closed")?;
+                allowed(at)
             }) {
-                return stop(if why {
-                    why_not(pointer)
-                } else {
-                    "a mouse event could not be created"
-                });
+                return stop(why);
             }
             pointer = leg;
         }
@@ -253,7 +232,7 @@ pub(crate) fn pick_menu_item(
         if open_on(&menu, area).is_none() {
             return stop("the menu closed");
         }
-        if let Err(why) = click(&poster, to, &allowed, &front, &abort) {
+        if let Err(why) = click(&poster, to, &allowed, &abort) {
             return stop(why);
         }
     }
@@ -269,24 +248,21 @@ pub(crate) fn pick_menu_item(
 }
 
 /// Move the pointer from `from` to `to` in small steps, checking `ok`
-/// before each. Err(true) when `ok` stopped it, Err(false) when an event
-/// could not be made.
+/// before each.
 fn glide(
     poster: &Poster,
     from: (f64, f64),
     to: (f64, f64),
-    ok: impl Fn((f64, f64)) -> bool,
-) -> Result<(), bool> {
+    ok: impl Fn((f64, f64)) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
     let (dx, dy) = (to.0 - from.0, to.1 - from.1);
     let steps = super::step_count(dx.hypot(dy), STEP * 2.0, 1, 200);
     for i in 1..=steps {
         let t = f64::from(i) / f64::from(steps);
         let at = (from.0 + dx * t, from.1 + dy * t);
-        if !ok(at) {
-            return Err(true);
-        }
+        ok(at)?;
         if !poster.post(CGEventType::MouseMoved, at) {
-            return Err(false);
+            return Err("a mouse event could not be created");
         }
         thread::sleep(Duration::from_millis(8));
     }

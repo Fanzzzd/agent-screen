@@ -1,6 +1,6 @@
 mod element;
 
-use super::{containment_ok, resolve_user_display_target, take_direct_element};
+use super::{check_containment, resolve_user_display_target, take_direct_element};
 use crate::mac::real_input::{self, Outcome};
 use crate::mac::{ax, cg, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
@@ -113,7 +113,7 @@ fn direct_containment_ok(
     ok: &AtomicBool,
     check: impl FnOnce() -> Option<&'static str>,
 ) -> bool {
-    containment_ok(display, area, ok, || {
+    check_containment(display, area, ok, || {
         if !crate::autonomy::user_displays() {
             return Some("access to the user's screens was turned off");
         }
@@ -144,6 +144,8 @@ fn direct_containment_ok(
         }
         None
     })
+    .inspect_err(|why| tracing::warn!("input queue containment: {why}"))
+    .is_ok()
 }
 
 #[expect(

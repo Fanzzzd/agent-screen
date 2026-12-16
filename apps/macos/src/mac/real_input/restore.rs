@@ -219,21 +219,32 @@ fn already_forward(target: WindowTarget) -> bool {
             .is_some_and(|host_id| host_id == main_id)
 }
 
-fn write_main(target: WindowTarget) {
+fn write_main(
+    target: WindowTarget,
+    go: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
     let key = objc2_core_foundation::CFString::from_static_str("AXMain");
     let yes = objc2_core_foundation::CFBoolean::new(true);
     if let Some(window) = crate::mac::ax::host_window_element(target) {
+        go()?;
         // SAFETY: `window` is a live AXUIElement, and the key and value are live CoreFoundation objects borrowed for the call.
         unsafe { window.set_attribute_value(&key, yes) };
     }
+    Ok(())
 }
 
-fn write_front(pid: i32) {
-    crate::mac::catch::note_ours(pid);
+fn write_front(
+    pid: i32,
+    go: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
     let key = objc2_core_foundation::CFString::from_static_str("AXFrontmost");
     let yes = objc2_core_foundation::CFBoolean::new(true);
-    // SAFETY: the application element lives for the statement, and the key and value are live CoreFoundation objects borrowed for the call.
-    unsafe { crate::mac::ax::application(pid).set_attribute_value(&key, yes) };
+    let app = crate::mac::ax::application(pid);
+    go()?;
+    crate::mac::catch::note_ours(pid);
+    // SAFETY: the application element, key and value are live CoreFoundation objects borrowed for the call.
+    unsafe { app.set_attribute_value(&key, yes) };
+    Ok(())
 }
 
 /// Make the loan's window main and its app frontmost, and keep the window
@@ -262,21 +273,17 @@ fn write_front(pid: i32) {
 /// manager lays anything out.
 pub(crate) fn come_forward(
     target: WindowTarget,
-    go: impl Fn() -> bool,
+    go: impl Fn() -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     use agent_screen_model::real_click::{ForwardStep, forward_step};
     if already_forward(target) {
-        return if go() {
-            Ok(())
-        } else {
-            Err("the approval ended before anything was pressed")
-        };
+        return go();
     }
     let home = crate::mac::cg::window_bounds(target.window_id);
     let aerospace = crate::mac::app::is_running("bobko.aerospace");
     let element = crate::mac::ax::window_element(target);
-    write_main(target);
-    write_front(target.pid);
+    write_main(target, &go)?;
+    write_front(target.pid, &go)?;
     let asked = std::time::Instant::now();
     let mut still = asked;
     // From the last request to come forward: the AX write, then an
@@ -284,9 +291,7 @@ pub(crate) fn come_forward(
     let mut since = asked;
     let mut activated = false;
     loop {
-        if !go() {
-            return Err("the approval ended before anything was pressed");
-        }
+        go()?;
         if aerospace && since.elapsed() < TOUCHING {
             crate::mac::claims::touch();
         }
@@ -376,7 +381,7 @@ pub(crate) fn debug_forward(
                 thread::sleep(Duration::from_millis(2));
             }
         });
-        let came = come_forward(target, || true);
+        let came = come_forward(target, || Ok(()));
         let ready_at = crate::num::elapsed_ms(start);
         let mut moved_after = None;
         while start.elapsed() < watch {
@@ -396,7 +401,7 @@ pub(crate) fn debug_forward(
         .map(|(id, _)| *id)
         .collect();
     if let Some(front) = front.filter(|&p| p != target.pid) {
-        write_front(front);
+        write_front(front, || Ok(()))?;
     }
     let (moved_at, trips) = *moved.lock();
     Ok(serde_json::json!({
