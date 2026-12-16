@@ -7,6 +7,8 @@
 
 <h1>Agent Screen</h1>
 
+<p><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
+
 <p><strong>Give every AI agent its own screen.</strong><br>
 Agents run your real apps on separate virtual displays while you keep using your desktop. Watch from the side, or click straight in to take over.</p>
 
