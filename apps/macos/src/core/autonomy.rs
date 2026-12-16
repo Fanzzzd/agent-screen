@@ -89,10 +89,14 @@ impl Core {
     fn autonomy_changed(&mut self, cx: &mut Context<Self>) {
         let mode = self.autonomy.mode();
         crate::autonomy::sync_monitor(mode);
-        // To Ask: a grant the mode opened ends, with restoration; waiting
-        // requests show the approval card again (ADR 0025).
-        if !mode.acts() && self.input_queue.queue.mode_grant().is_some() {
-            self.input_queue.revoke();
+        // Stop mode-only requests before the approval card is drawn, even
+        // if the user's hands were busy and no grant opened (ADR 0025).
+        if !mode.acts() {
+            if self.input_queue.queue.mode_grant().is_some() {
+                self.input_queue.revoke();
+            } else {
+                self.input_queue.tick();
+            }
         }
         self.wake_autonomy_waiters();
         cx.notify();

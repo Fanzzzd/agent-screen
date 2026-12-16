@@ -213,31 +213,35 @@ impl InputQueue {
         let changed = self
             .queue
             .allow_matching(approval, self.now(), |id| !approved.contains(&id));
-        self.after_allow(changed)
+        self.tick();
+        changed
     }
 
     /// "Let the agent continue" on `display`'s "Waiting for your mouse" line:
     /// opens a user grant only for `display`'s non-protected waiting requests.
     pub fn approve_hands(&mut self, display: DisplayId, approval: u64) -> bool {
         let changed = self.queue.allow_hands(display, approval, self.now());
-        self.after_allow(changed)
-    }
-
-    fn after_allow(&mut self, changed: bool) -> bool {
-        if changed {
-            // Manual Allow cannot hold a pop-up. Stop every affected
-            // right click now, even while a different loan is running.
-            self.queue.refuse_admitted(self.now(), |id| {
-                if !self.plans.get(&id).is_some_and(Plan::needs_popup_hold) {
-                    return false;
-                }
-                self.failures
-                    .insert(id, crate::real_click::NO_MENU_CLICK.into());
-                true
-            });
-        }
         self.tick();
         changed
+    }
+
+    /// Ask rules out a hold for every waiting click, even before a grant
+    /// opens. In Auto or YOLO a manual Allow rules it out only for the
+    /// requests it admits. Neither case can wait for dispatch: a later
+    /// mode grant must not revive the click.
+    fn stop_clicks_without_popup_hold(&mut self) -> bool {
+        let ask = !(self.gate.mode)().acts();
+        if !ask && (self.queue.grant().is_none() || self.queue.mode_grant().is_some()) {
+            return false;
+        }
+        self.queue.refuse_waiting(self.now(), |id, admitted| {
+            if (ask || admitted) && self.plans.get(&id).is_some_and(Plan::needs_popup_hold) {
+                self.failures
+                    .insert(id, crate::real_click::NO_MENU_CLICK.into());
+                return true;
+            }
+            false
+        })
     }
 
     pub fn decline(&mut self, approval: u64) {
@@ -312,6 +316,7 @@ impl InputQueue {
     /// open the once-a-second shell tick updates elapsed time too.
     pub fn tick(&mut self) -> bool {
         let was = self.queue.grant().map(|grant| grant.id);
+        let stopped = self.stop_clicks_without_popup_hold();
         let admitted: Vec<_> = self
             .queue
             .waiting()
@@ -383,7 +388,7 @@ impl InputQueue {
         });
         self.loan_ok.store(ok, Ordering::Relaxed);
         self.follow_grant();
-        was.is_some() || self.queue.grant().is_some()
+        stopped || was.is_some() || self.queue.grant().is_some()
     }
 
     /// Recheck on each grant change, even after the executor took the loan.

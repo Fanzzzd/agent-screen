@@ -269,6 +269,33 @@ fn converting_a_mode_grant_stops_a_right_click_behind_the_running_loan() {
 }
 
 #[test]
+fn switching_to_ask_before_a_grant_stops_only_the_waiting_right_click() {
+    set_mode(Mode::Auto);
+    let (mut input, a, b) = two();
+    input.waiting_on = Some(crate::autonomy::ModeWait::Hands(
+        crate::autonomy::Busy::Active,
+    ));
+    let open = submit(&mut input, &a, "open", "Menu", Some(right_click()));
+    let ordinary = submit(&mut input, &b, "drag", "Drag", Some(drag(1.0)));
+    assert_eq!(req_status(&input, &a, open)["waitingOn"], "userActive");
+    assert!(input.queue.grant().is_none());
+
+    set_mode(Mode::Ask);
+    assert!(!input.asks(open));
+    assert!(input.tick());
+    assert_eq!(state(&input, &a, open), "stopped");
+    assert_eq!(
+        req_status(&input, &a, open)["failure"],
+        crate::real_click::NO_MENU_CLICK
+    );
+    assert!(input.queue.request(open).unwrap().times.started.is_none());
+    assert_eq!(input.approval_count(), 1);
+    assert!(input.asks(ordinary));
+    approve(&mut input);
+    run_loan(&mut input, ordinary);
+}
+
+#[test]
 fn hands_line_offers_allow_only_for_work_that_can_run_without_a_popup_hold() {
     set_mode(Mode::Auto);
     let (mut input, a, b) = two();

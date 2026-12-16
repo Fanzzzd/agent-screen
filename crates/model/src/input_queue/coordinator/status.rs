@@ -27,6 +27,7 @@ impl InputQueue {
         let mode_grant = self.queue.mode_grant().is_some();
         (self.queue.grant().is_none() || mode_grant)
             && !self.approved.contains(&id)
+            && !self.plans.get(&id).is_some_and(Plan::needs_popup_hold)
             && self.queue.request(id).is_some_and(|r| {
                 r.status == Status::Queued
                     && !self.queue.grant_covers(r)
