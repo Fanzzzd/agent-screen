@@ -16,6 +16,29 @@ const KEY: &str = "viewerchatlist";
 const CAPS: [u64; 8] = [0, 8, 16, 32, 48, 64, 80, 120];
 const N: usize = 40;
 
+fn passing_cap(both: [bool; CAPS.len()]) -> Result<u64> {
+    let mut passed = CAPS
+        .into_iter()
+        .zip(both)
+        .filter_map(|(ms, ok)| ok.then_some(ms));
+    let winner = passed.next().context("no cap passed both loads")?;
+    ensure!(
+        winner == 120 || passed.any(|ms| ms == 120),
+        "default 120 ms cap failed at least one load"
+    );
+    Ok(winner)
+}
+
+#[test]
+fn sweep_requires_a_winner_and_a_passing_default() {
+    let mut both = [false; CAPS.len()];
+    assert!(passing_cap(both).is_err());
+    both[1] = true;
+    assert!(passing_cap(both).is_err());
+    both[CAPS.len() - 1] = true;
+    assert_eq!(passing_cap(both).unwrap(), 8);
+}
+
 fn post_gap_ms(down: &Value, up: &Value) -> Result<f64> {
     let start = down["postNs"].as_u64().context("missing down post")?;
     let end = up["postNs"].as_u64().context("missing up post")?;
@@ -245,11 +268,8 @@ impl List {
             }
             e2e_println!("load={load}: smallest cap with {N}/{N} (ms) {first:?}");
         }
-        let winner = CAPS
-            .into_iter()
-            .zip(both)
-            .find_map(|(ms, ok)| ok.then_some(ms));
-        e2e_println!("smallest cap passing both loads (ms) {winner:?}");
+        let winner = passing_cap(both)?;
+        e2e_println!("smallest cap passing both loads (ms) {winner}");
         Ok(())
     }
 

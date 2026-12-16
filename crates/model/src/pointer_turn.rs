@@ -276,7 +276,7 @@ impl PointerTurn {
         // An absolute event elsewhere already has its intended location.
         // It ends a live hold without contributing motion to the Viewer.
         let live = !completed && !p.recovering;
-        if !p.display.contains(at) {
+        if users.iter().any(|screen| screen.contains(at)) || !p.display.contains(at) {
             return live.then_some(PointerAction::Interrupt(None));
         }
         let delta = input.return_delta();
@@ -469,6 +469,24 @@ mod tests {
         );
         assert_eq!(turn.pointer_input(Up, t(21), target, USERS), None);
         assert_eq!(turn.placement(), None);
+    }
+
+    #[test]
+    fn current_user_display_wins_over_an_old_agent_display_boundary() {
+        let mut turn = PointerTurn::default();
+        let id = turn.place(SCREEN, HOME, t(10), USERS).unwrap();
+        let moved = [USERS[0], SCREEN];
+        let input = PointerInput::Motion((4., 2.));
+        let at = SCREEN.mid();
+        assert_eq!(
+            turn.pointer_input(input, t(11), at, &moved),
+            Some(PointerAction::Interrupt(None))
+        );
+        assert!(turn.recovery(id, true));
+        assert_eq!(turn.pointer_input(input, t(12), at, &moved), None);
+        assert_eq!(turn.return_point(id, &moved), Some(HOME));
+        turn.released(id, Some(t(15)));
+        assert_eq!(turn.pointer_input(input, t(14), at, &moved), None);
     }
 
     #[test]

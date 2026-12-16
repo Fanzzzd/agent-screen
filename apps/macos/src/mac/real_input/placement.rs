@@ -9,7 +9,7 @@ use crate::mac::{
     windows,
 };
 use agent_screen_model::{
-    model::{DisplayRole, WindowTarget},
+    model::{DisplayRole, Rect, WindowTarget},
     pointer_turn::{Pause, PointerAction, PointerTurn, ReleasePointer},
     viewer_gesture::{PointerInput, Post, STALE, Token, global},
     viewer_press::Phase,
@@ -212,6 +212,32 @@ pub(crate) fn stop_tracking(token: Token) {
     }
 }
 
+fn restore_position(
+    users: &[Rect],
+    current: Option<Point>,
+    home: Point,
+    move_to: impl FnOnce(Point) -> bool,
+) -> Option<Point> {
+    current
+        .filter(|at| users.iter().any(|screen| screen.contains(*at)))
+        .or_else(|| move_to(home).then_some(home))
+}
+
+#[test]
+fn a_pointer_already_on_a_user_display_never_warps_back_to_the_viewer() {
+    let users = [Rect::new(0., 0., 500., 500.)];
+    let current = Some((450., 400.));
+    let home = (10., 10.);
+    assert_eq!(
+        restore_position(&users, current, home, |_| panic!("unexpected warp")),
+        current
+    );
+    assert_eq!(
+        restore_position(&users, Some((520., 400.)), home, |point| point == home),
+        Some(home)
+    );
+}
+
 fn restore(turn: &mut PointerTurn, serial: ReleasePointer) -> Option<Point> {
     if !turn.recovery(serial, true) {
         return None;
@@ -219,19 +245,19 @@ fn restore(turn: &mut PointerTurn, serial: ReleasePointer) -> Option<Point> {
     // Display geometry may have changed since the last tap sample. Keep
     // the reservation and retry if no stable User Display is available.
     let before = cg::display_change_state();
-    let home = if before.reconfiguring {
+    let restored = if before.reconfiguring {
         None
     } else {
         let users: Vec<_> = cg::physical_displays()
             .into_iter()
             .map(cg::display_bounds)
             .collect();
+        let current = super::cursor_location();
         turn.return_point(serial, &users)
+            .filter(|_| cg::display_change_state() == before)
+            .and_then(|home| restore_position(&users, current, home, warp))
     };
-    if let Some(point) = home
-        && cg::display_change_state() == before
-        && warp(point)
-    {
+    if let Some(point) = restored {
         let end = now();
         turn.released(serial, Some(end));
         super::release_log::returned(serial, end);
