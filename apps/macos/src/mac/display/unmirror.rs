@@ -230,29 +230,24 @@ fn must_release(new: &[u32], key: &str) -> bool {
             "displays {new:?} landed on the user's screen although Agent Screen stored this arrangement less than 30 min ago, or unmirrored this set twice in 30 min; releasing"
         ));
     }
-    let set = set.unwrap_or_else(|error| {
+    if let Err(error) = &set {
         tracing::warn!("displays {new:?}: cannot check arrangement: {error}; releasing");
-        OnLanding::Release
-    });
+    }
     // Every landing counts, a released one too: each flashed the screen.
     // The instance's `mirrors`: when its displays landed lately.
-    let Ok(decision) = crate::state::store().update(|mut mirrors: RecentMirrors| {
-        let decision = mirrors.on_landing(set, now);
+    let history = crate::state::store().update(|mut mirrors: RecentMirrors| {
+        let decision = mirrors.on_landing(now);
         mirrors.landed(now);
         (decision, Some(mirrors))
-    }) else {
-        tracing::warn!("displays {new:?}: cannot save mirror history; releasing");
-        return true;
-    };
-    if decision == OnLanding::Release {
-        if set == OnLanding::Unmirror {
-            crate::lifecycle::line(&format!(
-                "displays {new:?} landed on the user's screen, the third of this instance's in 30 min; releasing"
-            ));
-        }
-        return true;
+    });
+    if let Err(error) = &history {
+        tracing::warn!("displays {new:?}: cannot save mirror history: {error}; releasing");
+    } else if matches!(set, Ok(OnLanding::Unmirror)) && matches!(history, Ok(OnLanding::Release)) {
+        crate::lifecycle::line(&format!(
+            "displays {new:?} landed on the user's screen, the third of this instance's in 30 min; releasing"
+        ));
     }
-    false
+    OnLanding::after_checks(set, history) == OnLanding::Release
 }
 
 /// The online displays but the closet, as the arrangement sees them. A
