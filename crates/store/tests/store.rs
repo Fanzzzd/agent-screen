@@ -5,7 +5,7 @@ mod common;
 
 use agent_screen_model::autonomy::{Mode, Setting};
 use agent_screen_store::records::{DesktopPicture, Identities, PermissionsSeen, Transit};
-use agent_screen_store::{Health, Record, Scope, Store};
+use agent_screen_store::{Health, Record, Scope, Store, UpdateError};
 use common::folder;
 use rusqlite::Connection;
 use std::path::Path;
@@ -38,20 +38,28 @@ impl Record for Shared {
     }
 }
 
+fn increment(store: &Store) -> Result<u64, UpdateError> {
+    store.update(|c: Count| (c.0, Some(Count(c.0 + 1))))
+}
+
 fn round_trip(store: &Store) {
     assert_eq!(store.get::<Count>(), None);
     assert!(store.put(&Count(3)));
     assert_eq!(store.get::<Count>(), Some(Count(3)));
-    let before = store.update(|c: Count| (c.0, Some(Count(c.0 + 1))));
+    let before = increment(store).expect("the increment commits");
     assert_eq!(before, 3);
     assert_eq!(store.get::<Count>(), Some(Count(4)));
     // None writes nothing.
-    store.update(|_: Count| ((), None));
+    store
+        .update(|_: Count| ((), None))
+        .expect("the read commits");
     assert_eq!(store.get::<Count>(), Some(Count(4)));
 
     assert_eq!(store.get::<Shared>(), None);
     assert!(store.put(&Shared("a".into())));
-    store.update(|s: Shared| ((), Some(Shared(format!("{}b", s.0)))));
+    store
+        .update(|s: Shared| ((), Some(Shared(format!("{}b", s.0)))))
+        .expect("the shared update commits");
     assert_eq!(store.get::<Shared>(), Some(Shared("ab".into())));
 
     assert!(store.put(&Removed(1)));
@@ -105,6 +113,25 @@ fn databases_are_private_to_the_user() {
 }
 
 #[test]
+fn a_failed_commit_does_not_return_the_job_result() {
+    let dir = folder("commit-error");
+    let store = Store::open(&dir, None);
+    assert!(store.put(&Count(7)));
+    // The UPDATE succeeds. Only COMMIT checks the missing parent.
+    let conn = Connection::open(dir.join("state.sqlite3")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE child(id INTEGER REFERENCES parent DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER reject_eight AFTER UPDATE ON record WHEN NEW.value = '8'
+         BEGIN INSERT INTO child VALUES(1); END;",
+    )
+    .unwrap();
+    let result = increment(&store);
+    assert_eq!(store.get::<Count>(), Some(Count(7)));
+    assert!(matches!(result, Err(UpdateError::Transaction(_))));
+}
+
+#[test]
 fn two_handles_never_lose_an_update() {
     let dir = folder("concurrent");
     let a = Store::open(&dir, Some("t"));
@@ -113,7 +140,7 @@ fn two_handles_never_lose_an_update() {
         for store in [&a, &b] {
             s.spawn(move || {
                 for _ in 0..200 {
-                    store.update(|c: Count| ((), Some(Count(c.0 + 1))));
+                    increment(store).unwrap();
                 }
             });
         }
@@ -383,7 +410,7 @@ fn a_newer_schema_is_used_as_it_is() {
     assert_eq!(store.get::<Count>(), Some(Count(7)));
     // No import into a database a newer version made.
     assert_eq!(store.get::<Transit>(), None);
-    store.update(|c: Count| ((), Some(Count(c.0 + 1))));
+    increment(&store).unwrap();
     assert_eq!(store.get::<Count>(), Some(Count(8)));
     let dump = store.dump();
     assert_eq!(dump.scopes[0].version, Some(99));
@@ -410,7 +437,7 @@ fn a_row_no_record_reads_any_more_leaves_the_store_healthy() {
     }
     let store = Store::open(&dir, Some("t"));
     assert_eq!(store.get::<Count>(), Some(Count(1)));
-    store.update(|c: Count| ((), Some(Count(c.0 + 1))));
+    increment(&store).unwrap();
     assert_eq!(store.get::<Count>(), Some(Count(2)));
     let dump = store.dump();
     assert_eq!(dump.scopes[0].health, Health::Ok);
@@ -456,7 +483,9 @@ fn a_state_folder_that_is_a_file_lives_in_memory() {
     assert_eq!(store.get::<Count>(), None);
     // In memory for this launch: writes land there, not saved.
     assert!(!store.put(&Count(2)));
-    assert_eq!(store.update(|c: Count| (c.0, None)), 2);
+    assert_eq!(store.update(|c: Count| (c.0, None)).unwrap(), 2);
+    assert!(matches!(increment(&store), Err(UpdateError::Volatile)));
+    assert_eq!(store.get::<Count>(), Some(Count(3)));
     assert_eq!(store.dump().health(), Health::Volatile);
 }
 
@@ -465,7 +494,9 @@ fn a_state_folder_that_is_a_file_lives_in_memory() {
 #[should_panic(expected = "an update job used the store")]
 fn an_update_job_must_not_use_the_store() {
     let store = Store::open_in_memory();
-    store.update(|_: Count| (store.get::<Shared>(), None));
+    store
+        .update(|_: Count| (store.get::<Shared>(), None))
+        .unwrap();
 }
 
 /// The Autonomy Mode an earlier version left in `autonomy-<i>.json`:
@@ -527,7 +558,7 @@ fn a_database_made_again_while_open_elsewhere_is_never_rebuilt_twice() {
             s.spawn(|| {
                 let store = Store::open(&dir, Some("t"));
                 barrier.wait();
-                store.update(|c: Count| ((), Some(Count(c.0 + 1))));
+                increment(&store).unwrap();
                 assert_ne!(store.dump().scopes[0].health, Health::Volatile);
             });
         }

@@ -196,10 +196,12 @@ pub(super) fn unmirror(new: &[u32], others: &[u32], before: &[arrangement::Scree
         return false;
     }
     let stored = arrangement_key(&[]).unwrap_or(key);
-    crate::state::store().update(|mut sets: StoredSets| {
+    if let Err(error) = crate::state::store().update(|mut sets: StoredSets| {
         sets.stored(&stored, wall());
         ((), Some(sets))
-    });
+    }) {
+        tracing::warn!("displays {new:?}: could not save arrangement: {error}");
+    }
     for &d in new {
         crate::lifecycle::note(
             "unmirrored",
@@ -223,18 +225,25 @@ fn must_release(new: &[u32], key: &str) -> bool {
             }
             OnLanding::Unmirror => (OnLanding::Unmirror, None),
         });
-    if set == OnLanding::Release {
+    if matches!(set, Ok(OnLanding::Release)) {
         crate::lifecycle::line(&format!(
             "displays {new:?} landed on the user's screen although Agent Screen stored this arrangement less than 30 min ago, or unmirrored this set twice in 30 min; releasing"
         ));
     }
+    let set = set.unwrap_or_else(|error| {
+        tracing::warn!("displays {new:?}: cannot check arrangement: {error}; releasing");
+        OnLanding::Release
+    });
     // Every landing counts, a released one too: each flashed the screen.
     // The instance's `mirrors`: when its displays landed lately.
-    let decision = crate::state::store().update(|mut mirrors: RecentMirrors| {
+    let Ok(decision) = crate::state::store().update(|mut mirrors: RecentMirrors| {
         let decision = mirrors.on_landing(set, now);
         mirrors.landed(now);
         (decision, Some(mirrors))
-    });
+    }) else {
+        tracing::warn!("displays {new:?}: cannot save mirror history; releasing");
+        return true;
+    };
     if decision == OnLanding::Release {
         if set == OnLanding::Unmirror {
             crate::lifecycle::line(&format!(

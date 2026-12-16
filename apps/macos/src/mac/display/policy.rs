@@ -292,14 +292,6 @@ fn end_policy_hold(me: Option<&Holder>, wait: bool) {
 /// recorded before a restart come from its file at each decision.
 static GUARD: parking_lot::Mutex<CreationGuard> = parking_lot::Mutex::new(CreationGuard::new());
 
-/// Run `job` on the instance's `bad-units` record (ADR 0035): one per
-/// instance, so a test instance's refusal doesn't refuse the user's
-/// agents. Another instance's landing is unmirrored before it could refuse
-/// anything (`unmirror`). A record `job` returns replaces it.
-fn with_bad_units<T>(job: impl FnOnce(BadUnits) -> (T, Option<BadUnits>)) -> T {
-    crate::state::store().update(job)
-}
-
 /// The login session's unique id, which a logout or restart changes along
 /// with WindowServer. Empty when CoreGraphics doesn't say: then no record
 /// matches.
@@ -340,18 +332,22 @@ pub(super) fn wall() -> u64 {
 /// screen, for the menu and the "+" button to say so.
 pub(crate) fn paused_by_mirror() -> bool {
     let now = now();
-    with_bad_units(|file| {
-        let guard = GUARD.lock();
-        (guard.paused_by_mirror(&file, &now), None)
-    })
+    crate::state::store()
+        .update(|file: BadUnits| (GUARD.lock().paused_by_mirror(&file, &now), None))
+        .unwrap_or_else(|_| GUARD.lock().paused_by_mirror(&BadUnits::new(), &now))
 }
 
 /// The user's Allow New Displays: forget where displays landed on their
 /// screen, in this instance.
 pub(crate) fn allow_new_displays() {
     GUARD.lock().clear_bad_units();
-    with_bad_units(|_| ((), Some(BadUnits::new())));
-    crate::state::store().update(|_: RecentMirrors| ((), Some(RecentMirrors::new())));
+    let store = crate::state::store();
+    let units = store.update(|_: BadUnits| ((), Some(BadUnits::new())));
+    let mirrors = store.update(|_: RecentMirrors| ((), Some(RecentMirrors::new())));
+    if let Err(error) = units.and(mirrors) {
+        tracing::warn!("could not save Allow New Displays: {error}");
+        return;
+    }
     crate::lifecycle::line("new displays allowed again by the user");
 }
 
@@ -376,10 +372,9 @@ pub(crate) fn debug_pause_new_displays() {
 /// it may.
 pub(crate) fn creation_refusal() -> Option<String> {
     let now = now();
-    with_bad_units(|file| {
-        let guard = GUARD.lock();
-        (guard.refusal(&file, &now), None)
-    })
+    crate::state::store()
+        .update(|file: BadUnits| (GUARD.lock().refusal(&file, &now), None))
+        .unwrap_or_else(|_| GUARD.lock().refusal(&BadUnits::new(), &now))
 }
 
 pub(super) fn record(outcome: Outcome) {
@@ -389,11 +384,13 @@ pub(super) fn record(outcome: Outcome) {
             "landed on the user's screen: unit {unit} with {online} displays online; no display is made while either repeats, for 30 min"
         ));
         // A test's injected landing stays in this instance.
-        if !landing_refused() {
-            with_bad_units(|mut file| {
+        if !landing_refused()
+            && let Err(error) = crate::state::store().update(|mut file: BadUnits| {
                 file.add(session(), unit, online, at);
                 ((), Some(file))
-            });
+            })
+        {
+            tracing::warn!("could not save display landing: {error}");
         }
     }
 }

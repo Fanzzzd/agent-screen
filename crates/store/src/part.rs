@@ -101,30 +101,24 @@ impl Part {
         self.open.lock()
     }
 
-    /// Run `job` on the open database, opening it first. None, logged,
-    /// when it fails.
+    /// Run the job under the writer lock and report where it committed.
     pub(super) fn with<T>(
         &self,
         key: &str,
         job: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
-    ) -> Option<T> {
+    ) -> rusqlite::Result<(T, Health)> {
         let mut open = self.lock();
         self.run(&mut open, key, job)
     }
 
-    /// `with`, Some only when the change is where the next launch reads
-    /// it: a file that fell back to memory (`Health::Volatile`) takes it for
-    /// this launch, but answers None.
+    /// A volatile database takes the write for this launch only.
     pub(super) fn with_durable<T>(
         &self,
         key: &str,
         job: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
     ) -> Option<T> {
-        let mut open = self.lock();
-        let done = self.run(&mut open, key, job)?;
-        open.as_ref()
-            .is_some_and(|o| o.health != Health::Volatile)
-            .then_some(done)
+        let (done, health) = self.with(key, job).ok()?;
+        (health != Health::Volatile).then_some(done)
     }
 
     /// `with`, on the connection `open` guards.
@@ -133,7 +127,7 @@ impl Part {
         open: &mut Option<Opened>,
         key: &str,
         job: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
-    ) -> Option<T> {
+    ) -> rusqlite::Result<(T, Health)> {
         let opened = open.get_or_insert_with(|| self.open());
         // Only the first call decides; a later one finds it set and keeps it.
         self.reads
@@ -142,13 +136,9 @@ impl Part {
                 _ => None,
             })
             .ok();
-        match job(&mut opened.conn) {
-            Ok(out) => Some(out),
-            Err(error) => {
-                tracing::warn!("store: {} {key}: {error}", self.scope.as_str());
-                None
-            }
-        }
+        job(&mut opened.conn)
+            .inspect_err(|error| tracing::warn!("store: {} {key}: {error}", self.scope.as_str()))
+            .map(|done| (done, opened.health))
     }
 
     /// The text of `key`, never waiting behind a write: on its own
@@ -206,7 +196,7 @@ impl Part {
             None => self.lock(),
         };
         self.run(&mut open, key, |conn| query(conn))
-            .map_or(Found::Unreadable, Found::from)
+            .map_or(Found::Unreadable, |(row, _)| Found::from(row))
     }
 
     fn open(&self) -> Opened {

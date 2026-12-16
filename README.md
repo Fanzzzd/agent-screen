@@ -106,6 +106,8 @@ Each session only drives its own display. Agents are guided in their use of the 
 
 ## Known limits
 
+- **Display mirroring.** If macOS mirrors a new Agent Display, Agent Screen releases it when it cannot check the saved arrangement or save the mirror history.
+
 - **Private macOS APIs.** Relies on SkyLight and `CGVirtualDisplay`, so it cannot ship on the Mac App Store and future macOS releases may require patches.
 
 - **Not a security sandbox.** Your real apps and login sessions are what the agents work against, because the agents run as your macOS user account. If you want OS isolation, use a VM, such as UTM or Tart.

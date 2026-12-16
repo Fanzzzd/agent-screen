@@ -15,7 +15,7 @@ Each holds one table, `record (key TEXT PRIMARY KEY, value TEXT NOT NULL, seal B
 
 The interface is a concrete `Store` and a `Record` trait. A record type names its key and scope and how it turns into text and back. `get` returns None for a missing or unreadable record, `put` replaces it, and `update` runs a pure closure on the record under `BEGIN IMMEDIATE`, so the write lock holds from the read to the write across processes, as the `.lock` files did. A closure that uses the store panics in a debug build. `update_later` queues an `update` on the store's own thread, which runs them in order, and `settle` waits for the queue: the main thread uses it for the writes it makes while adopting a display (the machine's `identities`, the instance's `serials`, kept in memory since only its instance writes it), since a write may wait seconds for another process's lock or a stalled disk. Reclaim settles the queue before it reads `identities`. There is no trait over `Store`: tests use a temp folder or `Store::open_in_memory`.
 
-The store never fails its caller. `get` is None, `put` is false and `update` runs on the default and drops its write, as `with_shared` did when it couldn't read.
+On failure, `get` returns None and `put` returns false. `update` returns the closure's answer only after commit. If the transaction fails, it returns `UpdateError::Transaction` without replaying the closure. A write to a volatile database takes effect for this launch and returns `UpdateError::Volatile`. Queued updates log failures.
 
 `apps/macos/src/state.rs` holds the app's one `Store`, opened on first use for the current instance. Panic hooks never use it, since a panic may come while a thread holds its lock.
 
