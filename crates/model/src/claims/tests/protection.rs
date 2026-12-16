@@ -1,6 +1,85 @@
 use super::*;
 
 #[test]
+fn regather_releases_a_window_back_at_2500_ms_by_seven_seconds() {
+    let mut state = Publication::new();
+    let write = |_: &Claims| Ok::<_, ()>(());
+    state.publish(false, |c| c.add_display(3), write).unwrap();
+    state.publish(false, |c| c.claim(7, 3), write).unwrap();
+    let seen = [(7, state.desired().generation_of(7).unwrap())];
+    let start = crate::test_instant();
+    let mut observed = Vec::new();
+    // An unrelated window's AX call spans both checks. No tidy runs.
+    state.begin_move(8);
+    for now in crate::regather::claim_observations(start) {
+        if now < start + Duration::from_millis(2500) {
+            continue;
+        }
+        observed.push(now.duration_since(start));
+        let due = state.observe(1, &seen, now);
+        if !state.reconcile(&due, &seen, write).unwrap().is_empty() {
+            break;
+        }
+    }
+    assert_eq!(observed, [Duration::from_secs(3), Duration::from_secs(7)]);
+    assert_eq!(state.published().display_of(7), None);
+    state.publish(false, |c| c.end_move(8), write).unwrap();
+}
+
+#[test]
+fn a_reserved_window_stays_in_the_file_until_the_last_move_ends() {
+    let mut state = Publication::new();
+    let file = std::cell::RefCell::new(String::new());
+    let write = |c: &Claims| {
+        *file.borrow_mut() = c.to_json();
+        Ok::<_, ()>(())
+    };
+    state.publish(false, |c| c.add_display(3), write).unwrap();
+    state.publish(false, |c| c.claim(7, 3), write).unwrap();
+    let protected = file.borrow().clone();
+    state.begin_move(7);
+    state.begin_move(7);
+    state.publish(false, |c| c.release(7), write).unwrap();
+    assert_eq!(*file.borrow(), protected);
+    state.publish(false, |c| c.end_move(7), write).unwrap();
+    assert_eq!(*file.borrow(), protected);
+    state.publish(false, |c| c.end_move(7), write).unwrap();
+    assert_eq!(
+        *file.borrow(),
+        r#"{"version":1,"displays":[3],"windows":[]}"#
+    );
+}
+
+#[test]
+fn workspace_return_waits_for_all_reservations_and_a_published_withdrawal() {
+    let mut state = Publication::new();
+    let write = |_: &Claims| Ok::<_, &str>(());
+    state.publish(false, |c| c.add_display(3), write).unwrap();
+    state.publish(false, |c| c.claim(7, 3), write).unwrap();
+    state.begin_move(7);
+    state.begin_move(7);
+    for _ in 0..2 {
+        assert_eq!(
+            state.withdraw_for_workspace(7, write),
+            Ok(WorkspaceReturn::Defer)
+        );
+        state.publish(false, |c| c.end_move(7), write).unwrap();
+        assert_eq!(state.published().display_of(7), Some(3));
+    }
+    assert_eq!(
+        state.withdraw_for_workspace(7, |_| Err("disk full")),
+        Err("disk full")
+    );
+    assert_eq!(state.desired().display_of(7), Some(3));
+    assert_eq!(state.published().display_of(7), Some(3));
+    assert_eq!(
+        state.withdraw_for_workspace(7, write),
+        Ok(WorkspaceReturn::Ready { previous: Some(3) })
+    );
+    assert_eq!(state.published().display_of(7), None);
+}
+
+#[test]
 fn a_same_display_reclaim_after_the_last_observation_survives_publication() {
     let mut state = Publication::new();
     let file = std::cell::RefCell::new(String::new());

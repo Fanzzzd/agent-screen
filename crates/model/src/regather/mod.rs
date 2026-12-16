@@ -59,10 +59,18 @@
 //!   the next display change then drops on the user's screen, stays there.
 //!   The agent can place it again.
 
+use crate::host::Instant;
 use crate::model::{DisplayId, Rect, WindowId};
 #[cfg(not(test))]
 use crate::prelude::*;
+use core::time::Duration;
 use rustc_hash::{FxHashMap, FxHashSet};
+
+/// Sample after the layout settles and again after the stranding grace.
+/// Both deadlines count from the display change, independent of AX work.
+pub fn claim_observations(start: Instant) -> [Instant; 2] {
+    [3, 7].map(|seconds| start + Duration::from_secs(seconds))
+}
 
 /// When the first passes run, in milliseconds after the one before; the
 /// first counts from the display change. A newer change starts over.

@@ -10,6 +10,7 @@ use crate::i18n::t;
 use crate::mac::aerospace::AeroSpace;
 use crate::mac::{ax, cg, claims, windows};
 use crate::model::{Display, Disposition, Fate, Home, Origin, Rect, WindowTarget, default_fate};
+use agent_screen_model::claims::WorkspaceReturn;
 use agent_screen_model::stranding::{HomePosition, Placement, Return, ReturnFrame, unheld_home};
 use std::collections::HashSet;
 
@@ -299,8 +300,9 @@ pub(crate) fn give_back(
             // its next refresh, so the claim goes for this move and comes
             // back if the window didn't leave. Filed in the workspace, it is
             // AeroSpace's to lay out there, even before its frame follows.
-            let claimed = claims::display_of(window);
-            claims::release(window);
+            let WorkspaceReturn::Ready { previous } = claims::withdraw_for_workspace(window) else {
+                return false;
+            };
             let moved = aerospace.move_window(window, workspace).is_ok();
             let filed = || {
                 aerospace.workspace_of(window).ok().flatten().as_deref() == Some(workspace.as_str())
@@ -308,7 +310,7 @@ pub(crate) fn give_back(
             if claims::is_off_or_filed(window, moved, filed) {
                 return true;
             }
-            if let Some(display) = claimed {
+            if let Some(display) = previous {
                 claims::claim(window, display);
             }
             tracing::info!(

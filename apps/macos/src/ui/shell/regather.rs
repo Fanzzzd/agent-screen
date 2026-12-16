@@ -1,7 +1,7 @@
 use super::{Shell, main_screen_name, user_screens};
 use crate::model::{DisplayId, WindowTarget};
 use gpui::{App, Context};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use window::{Flow, Subject};
 
 mod window;
@@ -41,11 +41,26 @@ impl Shell {
     /// placement that drops the mark meanwhile is heeded at the next look.
     pub(super) fn schedule_regather(&mut self, cx: &mut Context<Self>) {
         use agent_screen_model::regather::{self, Regather, Step};
-        let core = self.core.clone();
+        let checks = regather::claim_observations(Instant::now());
         self.regather_generation += 1;
         let generation = self.regather_generation;
         self.regather_running = Some(generation);
         self.gather_stray_spaces(cx);
+        // Keep the observations scoped to this regather, but don't let a
+        // slow AX call for another window delay either frame read.
+        let observations = cx.spawn(async move |this, cx| {
+            for deadline in checks {
+                cx.background_executor()
+                    .timer(deadline.saturating_duration_since(Instant::now()))
+                    .await;
+                let Ok(Some(core)) = this.update(cx, |shell, _| {
+                    (shell.regather_generation == generation).then(|| shell.core.clone())
+                }) else {
+                    return;
+                };
+                crate::core::heal_claims(&core, cx).await;
+            }
+        });
         cx.spawn(async move |this, cx| {
             let mut state = Regather::new();
             let mut pass = 0;
@@ -119,10 +134,8 @@ impl Shell {
                         return;
                     }
                 }
-                // Sample after this pass's moves. A superseded regather
-                // never schedules a separate claim release.
-                crate::core::heal_claims(&core, cx).await;
             }
+            observations.await;
             this.update(cx, |shell, _| {
                 if shell.regather_running == Some(generation) {
                     shell.regather_running = None;

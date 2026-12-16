@@ -8,7 +8,8 @@
 //! from where windows are.
 
 use agent_screen_model::claims::{
-    AfterLeaving, Claims, MoveClaim, MoveFor, Publication, after_leaving, move_claim,
+    AfterLeaving, Claims, MoveClaim, MoveFor, Publication, WorkspaceReturn, after_leaving,
+    move_claim,
 };
 use agent_screen_model::stranding::{Held, Sighting, stranded};
 use parking_lot::Mutex;
@@ -284,9 +285,19 @@ pub(crate) fn claim_confirmed(window: u32, display: u32) -> bool {
     claims.published().display_of(window) == Some(display)
 }
 
-/// A window about to leave for the user's screen through AeroSpace, which
-/// only moves a window that isn't claimed. Confirm it left with [`is_off`],
-/// and claim it again if it didn't.
+/// Check reservations and publish the withdrawal under one lock. Release
+/// the lock before asking AeroSpace to file the window.
+pub(crate) fn withdraw_for_workspace(window: u32) -> WorkspaceReturn {
+    CLAIMS
+        .lock()
+        .withdraw_for_workspace(window, write)
+        .unwrap_or_else(|error| {
+            tracing::warn!("claims: could not withdraw window {window} for AeroSpace: {error}");
+            WorkspaceReturn::Defer
+        })
+}
+
+/// A confirmed return can keep the window protected until its moves end.
 pub(crate) fn release(window: u32) {
     change(|c| c.release(window));
 }

@@ -316,6 +316,13 @@ pub fn move_claim(purpose: MoveFor, onto_claimed: bool) -> MoveClaim {
     }
 }
 
+/// Only an unclaimed window can stay in its restored `AeroSpace` workspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceReturn {
+    Defer,
+    Ready { previous: Option<u32> },
+}
+
 /// Desired claims survive a failed publication. Only `published` describes
 /// the last successful file, so even an idempotent later operation retries
 /// while desired state and that snapshot differ.
@@ -379,6 +386,27 @@ impl Publication {
     /// protected window, so that goes through `publish`.
     pub fn begin_move(&mut self, window: u32) {
         self.desired.begin_move(window);
+    }
+
+    /// A workspace filing needs an immediate withdrawal, never a release
+    /// queued behind a move. If publication fails the command won't run,
+    /// so keep protecting the window on subsequent retries too.
+    pub fn withdraw_for_workspace<E>(
+        &mut self,
+        window: u32,
+        persist: impl FnOnce(&Claims) -> Result<(), E>,
+    ) -> Result<WorkspaceReturn, E> {
+        if self.desired.is_moving(window) {
+            return Ok(WorkspaceReturn::Defer);
+        }
+        let previous = self.desired.display_of(window);
+        if let Err(error) = self.publish(false, |c| c.release(window), persist) {
+            if let Some(display) = previous {
+                self.desired.claim(window, display);
+            }
+            return Err(error);
+        }
+        Ok(WorkspaceReturn::Ready { previous })
     }
 
     /// Whether the last publication failed and the file lags behind.
@@ -608,30 +636,6 @@ mod tests {
         claims.add_display(4);
         claims.claim(7, 3);
         claims
-    }
-
-    #[test]
-    fn a_reserved_window_stays_in_the_file_until_the_last_move_ends() {
-        let mut state = Publication::new();
-        let file = std::cell::RefCell::new(String::new());
-        let write = |c: &Claims| {
-            *file.borrow_mut() = c.to_json();
-            Ok::<_, ()>(())
-        };
-        state.publish(false, |c| c.add_display(3), write).unwrap();
-        state.publish(false, |c| c.claim(7, 3), write).unwrap();
-        let protected = file.borrow().clone();
-        state.begin_move(7);
-        state.begin_move(7);
-        state.publish(false, |c| c.release(7), write).unwrap();
-        assert_eq!(*file.borrow(), protected);
-        state.publish(false, |c| c.end_move(7), write).unwrap();
-        assert_eq!(*file.borrow(), protected);
-        state.publish(false, |c| c.end_move(7), write).unwrap();
-        assert_eq!(
-            *file.borrow(),
-            r#"{"version":1,"displays":[3],"windows":[]}"#
-        );
     }
 
     #[test]
