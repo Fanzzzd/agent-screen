@@ -234,17 +234,14 @@ impl HelpCard {
             ),
             Phase::Waiting { idle, limit, popup } => (
                 if popup {
-                    t(
-                        "A pop-up is open for the agent's next step. Ends after 20 seconds.",
-                        "弹出窗口在等 agent 的下一步，20 秒后自动结束。",
-                    )
+                    popup_wait_reason()
                 } else {
                     t(
                         "Nothing running. Ends after 30 seconds idle.",
                         "当前无操作，空闲 30 秒后自动结束。",
                     )
-                }
-                .to_string(),
+                    .to_string()
+                },
                 Some(tf!(
                     "Idle {} / {}",
                     "空闲 {} / {}",
@@ -273,6 +270,14 @@ impl HelpCard {
                 ),
         )
     }
+}
+
+fn popup_wait_reason() -> String {
+    let max = agent_screen_model::popup_hold::POPUP_HOLD_MAX_MS / 1000;
+    tf!(
+        "The pop-up waits for the agent. Typing resets the timer, up to {max} s from the click.",
+        "弹窗等待 agent 操作。每次键入会重新计时，从点击起最多 {max} 秒。"
+    )
 }
 
 struct QueueParts {
@@ -408,4 +413,19 @@ fn scope_lines(
             )])))
         })
         .child(div().child(last))
+}
+
+#[test]
+fn popup_hold_copy_explains_renewal_in_both_languages() {
+    use crate::i18n::{Lang, set_for_test};
+
+    set_for_test(Lang::En);
+    let en = popup_wait_reason();
+    assert!(en.contains("Typing resets the timer"), "{en}");
+    assert!(en.contains("60 s from the click"), "{en}");
+
+    set_for_test(Lang::ZhHans);
+    let zh = popup_wait_reason();
+    assert!(zh.contains("键入会重新计时"), "{zh}");
+    assert!(zh.contains("从点击起最多 60 秒"), "{zh}");
 }
