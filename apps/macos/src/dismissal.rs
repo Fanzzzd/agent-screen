@@ -10,7 +10,7 @@ use crate::i18n::t;
 use crate::mac::aerospace::AeroSpace;
 use crate::mac::{ax, cg, claims, windows};
 use crate::model::{Display, Disposition, Fate, Home, Origin, Rect, WindowTarget, default_fate};
-use agent_screen_model::stranding::{HomePosition, Placement, Return, unheld_home};
+use agent_screen_model::stranding::{HomePosition, Placement, Return, SpaceFrame, unheld_home};
 use std::collections::HashSet;
 
 #[derive(Clone, Debug)]
@@ -380,14 +380,25 @@ fn to_user_screen(target: WindowTarget, main_name: Option<&str>, back: Return) -
 /// Send a window recovered from another macOS Space back there with its
 /// frame. The frame goes first, while the window is on the display's Space
 /// where Accessibility reaches it; the claim goes only once the window list
-/// shows it on `space`. A window that didn't land there goes back to the
-/// frame it had, still claimed, to try again; one that closed meanwhile is
-/// gone. Blocking.
-fn to_space(target: WindowTarget, frame: Rect, space: u64) -> bool {
+/// shows it on `space` and on a clear user screen. A failed return goes
+/// back to its previous frame, still claimed, to try again. Blocking.
+fn to_space(target: WindowTarget, destination: SpaceFrame, space: u64) -> bool {
     let window = target.window_id;
+    let _moving = claims::moving(window);
     let before = cg::window_bounds(window);
-    let gone = || cg::window_bounds(window).is_none();
-    if let Err(error) = ax::set_frame(target, frame) {
+    let gone = || {
+        cg::routing_window_bounds(target).is_none()
+            && cg::window_spaces(window).is_some_and(|spaces| spaces.is_empty())
+    };
+    // Keep the claim across both moves. The normal placement helper
+    // releases it as soon as the frame leaves the Agent Display.
+    let written = match destination {
+        SpaceFrame::Home(frame) => ax::set_frame(target, frame),
+        SpaceFrame::Placed(frame) => {
+            ax::set_frame_asked_if(target, frame, || destination.may_write(cg::still_clear))
+        }
+    };
+    if let Err(error) = written {
         if gone() {
             claims::release(window);
             return true;
@@ -396,7 +407,8 @@ fn to_space(target: WindowTarget, frame: Rect, space: u64) -> bool {
         return false;
     }
     let moved = cg::move_window_to_space(window, space);
-    let on_space = || cg::window_spaces(window).is_some_and(|s| s.contains(&space));
+    let on_space =
+        || cg::window_spaces(window).is_some_and(|s| s.contains(&space)) && cg::landed(window);
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
     let mut landed = moved && on_space();
     while moved && !landed && std::time::Instant::now() < deadline {
@@ -414,7 +426,7 @@ fn to_space(target: WindowTarget, frame: Rect, space: u64) -> bool {
         claims::release(window);
         return true;
     }
-    // Not on its Space: back where it was on the Agent Display, claimed.
+    // Not safely home: back where it was on the Agent Display, claimed.
     if let Some(before) = before
         && let Err(error) = ax::set_frame(target, before)
     {
@@ -458,7 +470,7 @@ pub(crate) fn home_position(frame: Rect) -> HomePosition {
 }
 
 /// Read the remaining metadata at Handover without looking the saved
-/// position up in a layout that may have changed since the drag began.
+/// position up in a layout that may have changed since the window moved.
 pub(crate) fn home_at(target: WindowTarget, position: HomePosition) -> Home {
     let workspace =
         AeroSpace::current().and_then(|a| a.workspace_of(target.window_id).ok().flatten());

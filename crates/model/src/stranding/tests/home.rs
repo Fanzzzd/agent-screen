@@ -1,6 +1,44 @@
 use super::*;
 
 #[test]
+fn a_launcher_window_keeps_its_source_across_the_move_before_handover() {
+    let user = screen(1, rect(0.0, 0.0, 1500.0, 980.0), User);
+    let frame = rect(100.0, 80.0, 800.0, 600.0);
+    let start = HomePosition::capture(frame, &[user], |_| None);
+    // The user screen disappears while Accessibility moves the new window.
+    let agent = screen(20, user.bounds, Agent);
+    let home = start.home(None, false);
+    let parked = Screen {
+        bounds: agent.bounds.offset(2000.0, 0.0),
+        ..agent
+    };
+    assert_eq!(
+        unheld_home(home.display, home.frame, &[parked], |_| Some(7)),
+        None
+    );
+    assert_eq!(return_to(home.placement(), 20, &[parked]), Return::Stay);
+}
+
+#[test]
+fn a_space_fallback_rechecks_the_layout_before_writes_and_release() {
+    let main = screen(1, rect(0.0, 0.0, 1500.0, 980.0), User);
+    let external = screen(2, main.bounds.offset(1500.0, 0.0), User);
+    let back = return_to(restore_at(external, 1750.0, 350.0), 1, &[main]);
+    let (target, _) = back.space_target(Some(42)).unwrap();
+    let SpaceFrame::Placed(frame) = target else {
+        panic!("an unplugged source requires a guarded fallback");
+    };
+    let hidden = screen(20, main.bounds, Agent);
+    let may_write = |screens: &[Screen]| target.may_write(|f| users_only_at(f.mid(), screens));
+    assert!(may_write(&[main]));
+    assert!(!may_write(&[main, hidden]));
+    assert!(!may_write(&[hidden]));
+    assert!(!landed(Some(frame), &[hidden]));
+    assert!(!landed(Some(frame), &[main, hidden]));
+    assert!(landed(Some(frame), &[main]));
+}
+
+#[test]
 fn a_drag_keeps_its_user_display_when_an_agent_display_takes_its_place_before_drop() {
     let user = screen(1, rect(0.0, 0.0, 1500.0, 980.0), User);
     let frame = rect(100.0, 80.0, 800.0, 600.0);
@@ -41,13 +79,13 @@ fn unplugging_a_display_preserves_a_surviving_space_at_a_safe_frame() {
     let space = home.space_to_restore(&[41, 42]);
     assert_eq!(
         back.space_target(space),
-        Some((rect(350.0, 190.0, 800.0, 600.0), 42))
+        Some((SpaceFrame::Placed(rect(350.0, 190.0, 800.0, 600.0)), 42))
     );
     assert_eq!(back.space_target(home.space_to_restore(&[41])), None);
     assert_eq!(Return::Stay.space_target(space), None);
     assert_eq!(
         return_to(home.placement(), 2, &[external]).space_target(space),
-        Some((frame, 42))
+        Some((SpaceFrame::Home(frame), 42))
     );
 }
 

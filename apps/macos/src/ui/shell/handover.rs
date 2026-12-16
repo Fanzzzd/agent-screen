@@ -14,16 +14,16 @@ use objc2::MainThreadMarker;
 use objc2_foundation::NSRect;
 use std::time::{Duration, Instant};
 
-enum Source {
+pub(super) enum Source {
     Window(Option<Rect>),
-    Drag(HomePosition),
+    Captured(HomePosition),
 }
 
 impl Source {
     fn home(self, target: WindowTarget) -> Option<crate::model::Home> {
         match self {
             Self::Window(frame) => dismissal::home_of(target, frame),
-            Self::Drag(start) => Some(dismissal::home_at(target, start)),
+            Self::Captured(start) => Some(dismissal::home_at(target, start)),
         }
     }
 }
@@ -282,7 +282,7 @@ impl Shell {
         Self::hand_over_from(target, Source::Window(frame), id, gave, request_seq, cx);
     }
 
-    fn hand_over_from(
+    pub(super) fn hand_over_from(
         target: WindowTarget,
         source: Source,
         id: DisplayId,
@@ -560,7 +560,7 @@ impl Shell {
                 .await;
             shell
                 .update(cx, |_, cx| {
-                    Self::hand_over_from(target, Source::Drag(drag.start), id, false, None, cx);
+                    Self::hand_over_from(target, Source::Captured(drag.start), id, false, None, cx);
                 })
                 .ok();
         })

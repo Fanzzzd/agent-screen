@@ -31,7 +31,7 @@ pub struct HomeDisplay {
     unheld_lifetime: Option<u64>,
 }
 
-/// A drag's starting frame and display belong to the same layout.
+/// A drag or launcher window's initial frame and display share a layout.
 /// The workspace and Dock state are read later, at Handover.
 pub struct HomePosition {
     pub frame: Rect,
@@ -249,11 +249,30 @@ pub enum Return {
     Stay,
 }
 
+/// A return to another Space keeps the placement's write policy (ADR 0018).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SpaceFrame {
+    Home(Rect),
+    Placed(Rect),
+}
+
+impl SpaceFrame {
+    /// An exact restore was checked when picked. Each fallback write
+    /// checks again after it acquires the App Turn.
+    pub fn may_write(self, still_clear: impl FnOnce(Rect) -> bool) -> bool {
+        match self {
+            Self::Home(_) => true,
+            Self::Placed(frame) => still_clear(frame),
+        }
+    }
+}
+
 impl Return {
     /// Where to put a window recovered from a still-valid macOS Space.
-    pub fn space_target(self, space: Option<u64>) -> Option<(Rect, u64)> {
+    pub fn space_target(self, space: Option<u64>) -> Option<(SpaceFrame, u64)> {
         match self {
-            Self::Home { frame, .. } | Self::Placed { frame, .. } => Some((frame, space?)),
+            Self::Home { frame, .. } => Some((SpaceFrame::Home(frame), space?)),
+            Self::Placed { frame, .. } => Some((SpaceFrame::Placed(frame), space?)),
             Self::Stay => None,
         }
     }
