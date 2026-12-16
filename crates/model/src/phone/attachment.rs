@@ -5,7 +5,8 @@ use alloc::string::String;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Attempts {
     sequence: u64,
-    confirmed: u64,
+    // These order WDA responses, independently of request starts and UI commits.
+    confirmed_at: u64,
     // Discovery can overwrite the phone's status while an older shot is decoding.
     latest_loss: Option<(u64, String)>,
     pending_usb: BTreeSet<u64>,
@@ -45,12 +46,31 @@ pub enum UsbAttachError {
 }
 
 impl Phones {
+    /// A loss observed while this shot was decoding calls for a fresh status
+    /// check on the original route. Never probe for an ended attachment.
+    pub fn usb_needs_recheck(
+        &self,
+        phone_id: &str,
+        attempt: AttachAttempt,
+        observed_at: u64,
+    ) -> bool {
+        self.devices.get(phone_id).is_some_and(|p| {
+            p.attachment_id == attempt.generation
+                && p.attempts.pending_usb.contains(&attempt.sequence)
+                && p.attempts
+                    .latest_loss
+                    .as_ref()
+                    .is_some_and(|(lost, _)| observed_at < *lost)
+        })
+    }
+
     /// A successful first shot or live status check supersedes a discovery
     /// timeout. A removed phone or replacement generation cannot be revived.
     pub fn finish_usb_attach(
         &mut self,
         phone_id: &str,
         attempt: AttachAttempt,
+        observed_at: u64,
         unavailable: Option<&str>,
     ) -> Result<(), UsbAttachError> {
         let phone = self
@@ -65,35 +85,35 @@ impl Phones {
             ));
         }
         if let Some(reason) = unavailable {
-            if attempt.sequence < attempts.confirmed {
+            if observed_at < attempts.confirmed_at {
                 return Err(UsbAttachError::Keep(reason.into()));
             }
             if attempts
                 .latest_loss
                 .as_ref()
-                .is_none_or(|(seq, _)| attempt.sequence > *seq)
+                .is_none_or(|(lost, _)| observed_at > *lost)
             {
-                attempts.latest_loss = Some((attempt.sequence, reason.into()));
+                attempts.latest_loss = Some((observed_at, reason.into()));
             }
         }
         // A screenshot taken before a later loss cannot confirm the attachment.
         if let Some((lost, reason)) = &attempts.latest_loss
-            && attempt.sequence <= *lost
+            && observed_at <= *lost
         {
-            if *lost > attempts.confirmed {
+            if *lost > attempts.confirmed_at {
                 phone.info.available = false;
                 phone.info.status_note = Some(reason.clone());
             }
             let error = unavailable.unwrap_or(reason).into();
             return Err(
-                if attempts.confirmed == 0 && attempts.pending_usb.is_empty() {
+                if attempts.confirmed_at == 0 && attempts.pending_usb.is_empty() {
                     UsbAttachError::Disconnect(error)
                 } else {
                     UsbAttachError::Keep(error)
                 },
             );
         }
-        attempts.confirmed = attempts.confirmed.max(attempt.sequence);
+        attempts.confirmed_at = attempts.confirmed_at.max(observed_at);
         phone.info.available = true;
         phone.info.status_note = None;
         Ok(())

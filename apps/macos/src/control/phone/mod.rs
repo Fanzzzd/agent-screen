@@ -10,6 +10,7 @@
 
 mod actions;
 mod elements;
+mod first_shot;
 mod takeover;
 #[cfg(test)]
 mod tests;
@@ -391,7 +392,7 @@ fn verify_attachment(
     caller: &Owner,
     target: &PhoneInfo,
     attachment: &Attachment,
-    error: Option<&FirstShotError>,
+    shot: &first_shot::FirstShot,
     cx: &mut AsyncApp,
 ) -> Result<(), ControlError> {
     let caller_key = &caller.session_key;
@@ -428,14 +429,16 @@ fn verify_attachment(
             return Err(ended(handle, EndReason::Finished, true));
         }
         if target.platform == PhonePlatform::IosUsb {
-            let unavailable = match error {
+            let unavailable = match shot.result.as_ref().err() {
                 Some(FirstShotError::Unavailable(reason)) => Some(reason.as_str()),
                 _ => None,
             };
-            match c
-                .phones
-                .finish_usb_attach(phone_id, attachment.attempt, unavailable)
-            {
+            match c.phones.finish_usb_attach(
+                phone_id,
+                attachment.attempt,
+                shot.check.order,
+                unavailable,
+            ) {
                 Ok(()) => cx.notify(),
                 Err(UsbAttachError::Disconnect(reason)) => {
                     c.disconnect_phone(phone_id, false, cx);
@@ -449,20 +452,6 @@ fn verify_attachment(
         }
         Ok(())
     })
-}
-
-fn first_screenshot(
-    target: &PhoneInfo,
-) -> Result<(phone::PhoneShot, Option<phone::stream::SendPixelBuffer>), FirstShotError> {
-    let shot = if target.platform == PhonePlatform::IosUsb && !phone::is_test_phone(&target.id) {
-        phone::ios_usb::capture_for_attach(&target.serial)?
-    } else {
-        phone::capture(target).map_err(FirstShotError::Screenshot)?
-    };
-    let decoded = phone::frame::decode_to_pixel_buffer(&shot.png, Some(1080))
-        .ok()
-        .map(|(pb, _, _)| phone::stream::SendPixelBuffer(pb));
-    Ok((shot, decoded))
 }
 
 /// `useDisplay` with `phone`: attach the calling Agent Session to a
@@ -530,13 +519,13 @@ pub(super) async fn use_phone(
 
     // A first screenshot, so the agent sees the screen and Peek and the
     // Viewer have a frame.
-    let target_clone = target.clone();
-    let shot = off(cx, move || first_screenshot(&target_clone)).await;
+    let shot = first_shot::capture(core, &target, attachment.attempt, cx).await;
     // Re-verify the phone is still on the exact same attachment generation
     // after the async capture; a detach (even followed by a same-session
     // reattach) or ownership change mid-capture must not return a stale
     // attachment reply or overwrite the newer attachment's screen size.
-    verify_attachment(core, &owner, &target, &attachment, shot.as_ref().err(), cx)?;
+    verify_attachment(core, &owner, &target, &attachment, &shot, cx)?;
+    let shot = shot.result;
     let (width, height) = match &shot {
         Ok((shot, _)) => (shot.width, shot.height),
         Err(_) => target.screen_size,

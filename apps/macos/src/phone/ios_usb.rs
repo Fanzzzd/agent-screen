@@ -1024,7 +1024,7 @@ fn scale_for(route: ResolvedPort, udid: &str, pixel_size: Option<(u32, u32)>) ->
 }
 
 mod capture;
-pub(crate) use capture::{FirstShotError, capture, capture_for_attach};
+pub(crate) use capture::{FirstShotError, RouteCheck, capture, capture_for_attach};
 
 /// Fetch and parse the live iOS XCUI accessibility hierarchy via WDA `/source`.
 pub fn ui_tree(udid: &str) -> Result<PhoneTree, String> {
