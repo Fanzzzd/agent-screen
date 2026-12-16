@@ -9,10 +9,16 @@ pub(super) struct Attempts {
     confirmed_at: u64,
     // Discovery can overwrite the phone's status while an older shot is decoding.
     latest_loss: Option<(u64, String)>,
+    // Only attempts already in flight when discovery missed need a status check.
+    probe_missed_through: u64,
     pending_usb: BTreeSet<u64>,
 }
 
 impl Attempts {
+    pub(super) fn note_probe_miss(&mut self) {
+        self.probe_missed_through = self.sequence;
+    }
+
     pub(super) fn start(&mut self, generation: u64, platform: PhonePlatform) -> AttachAttempt {
         self.sequence += 1;
         if platform == PhonePlatform::IosUsb {
@@ -46,8 +52,8 @@ pub enum UsbAttachError {
 }
 
 impl Phones {
-    /// A loss observed while this shot was decoding calls for a fresh status
-    /// check on the original route. Never probe for an ended attachment.
+    /// A missed discovery probe during capture or a loss after the shot
+    /// calls for a fresh status check on the original route.
     pub fn usb_needs_recheck(
         &self,
         phone_id: &str,
@@ -57,10 +63,11 @@ impl Phones {
         self.devices.get(phone_id).is_some_and(|p| {
             p.attachment_id == attempt.generation
                 && p.attempts.pending_usb.contains(&attempt.sequence)
-                && p.attempts
-                    .latest_loss
-                    .as_ref()
-                    .is_some_and(|(lost, _)| observed_at < *lost)
+                && (attempt.sequence <= p.attempts.probe_missed_through
+                    || p.attempts
+                        .latest_loss
+                        .as_ref()
+                        .is_some_and(|(lost, _)| observed_at < *lost))
         })
     }
 

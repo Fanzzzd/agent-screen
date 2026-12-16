@@ -557,22 +557,19 @@ pub struct Phones {
 impl Phones {
     /// Merge a fresh discovery snapshot into the registry without losing live
     /// ownership, Takeover, or pointer state for phones that remain connected.
-    /// Phones that disappeared are removed (unless pinned for testing? No, callers
-    /// merge synthetic test phones into `discovered` before calling `sync`).
+    /// Phones missing from the snapshot are removed.
     pub fn sync(&mut self, discovered: Vec<PhoneInfo>) -> Vec<PhoneId> {
         let mut seen = BTreeSet::new();
-        for info in discovered {
+        for mut info in discovered {
             seen.insert(info.id.clone());
             if let Some(existing) = self.devices.get_mut(&info.id) {
-                let preserved_size = if info.screen_size.0 > 0 && info.screen_size.1 > 0 {
-                    info.screen_size
-                } else {
-                    existing.info.screen_size
-                };
-                existing.info = PhoneInfo {
-                    screen_size: preserved_size,
-                    ..info
-                };
+                if info.screen_size.0 == 0 || info.screen_size.1 == 0 {
+                    info.screen_size = existing.info.screen_size;
+                }
+                if info.platform == PhonePlatform::IosUsb && !info.available {
+                    existing.attempts.note_probe_miss();
+                }
+                existing.info = info;
             } else {
                 self.devices
                     .insert(info.id.clone(), PhoneSession::new(info));

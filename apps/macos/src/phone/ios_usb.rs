@@ -998,21 +998,10 @@ fn require_wda_port(udid: &str) -> Result<ResolvedPort, String> {
 }
 
 fn scale_for(route: ResolvedPort, udid: &str, pixel_size: Option<(u32, u32)>) -> f64 {
-    if let Some((pw, ph)) = pixel_size
-        && pw > 0
-        && ph > 0
+    if let Some(size) = pixel_size
+        && let Some(measurement) = capture::measure_scale(route, udid, size)
     {
-        let (reported_scale, screen_pt) = query_wda_screen(route, udid, HTTP_TIMEOUT);
-        let logical = screen_pt.or_else(|| query_wda_window_size(route, udid, HTTP_TIMEOUT));
-        if reported_scale.is_some() || logical.is_some() {
-            let scale = wda_point_scale((pw, ph), logical, reported_scale);
-            let (lw, lh) = logical.unwrap_or((pw as f64 / scale, ph as f64 / scale));
-            state()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .record_metric(udid, route, (lw, lh, scale));
-            return scale;
-        }
+        return measurement.scale;
     }
     state()
         .lock()

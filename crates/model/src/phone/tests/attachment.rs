@@ -136,7 +136,8 @@ fn usb_attach_live_result_supersedes_a_background_probe_timeout() {
     usb.info.status_note = Some("WebDriverAgent did not answer the discovery probe".into());
     phones.sync(vec![usb.info.clone()]);
     assert!(!phones.get(id).unwrap().info.available);
-    phones.finish_usb_attach(id, attempt, 1, None).unwrap();
+    assert!(phones.usb_needs_recheck(id, attempt, 1));
+    phones.finish_usb_attach(id, attempt, 2, None).unwrap();
     let phone = phones.get(id).unwrap();
     assert!(phone.is_live() && phone.info.available);
     assert_eq!(phone.info.status_note, None);
