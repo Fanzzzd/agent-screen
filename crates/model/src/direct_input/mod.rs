@@ -8,6 +8,7 @@
 use crate::model::{DisplayId, Rect};
 #[cfg(not(test))]
 use crate::prelude::*;
+use crate::real_click::Click;
 
 /// Maximum duration accepted for `hold_key` on a User Display, matching the
 /// MCP tool schema (10 seconds).
@@ -19,11 +20,14 @@ pub const MAX_HOLD_MS: u64 = 10_000;
 pub enum ElementOpKind {
     ReadOnly,
     Mutating,
+    Click(Click),
 }
 
 pub fn classify_element_action(action: &str) -> Option<ElementOpKind> {
     match action {
         "read_text" => Some(ElementOpKind::ReadOnly),
+        "click" => Click::of_action("left_click").map(ElementOpKind::Click),
+        "double_click" | "right_click" => Click::of_action(action).map(ElementOpKind::Click),
         "press" | "show_menu" | "set_value" | "insert_text" | "focus" | "increment"
         | "decrement" | "scroll_into_view" => Some(ElementOpKind::Mutating),
         _ => None,

@@ -16,7 +16,7 @@
 //! (`Health::Volatile`).
 //!
 //! A record only the app may write, such as the Autonomy Mode, is sealed
-//! (`put_sealed`, `get_sealed`, `take_sealed`; ADR 0036): its row carries
+//! (`put_sealed`, `get_sealed`, ADR 0036): its row carries
 //! a seal a `Sealer` makes, and a row whose seal doesn't check reads as
 //! `Sealed::Rejected`.
 //!
@@ -41,7 +41,7 @@ use std::cell::Cell;
 use std::path::Path;
 
 use later::Later;
-use part::{Part, read, read_sealed, write};
+use part::{Part, read, write};
 
 /// Which database a record lives in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -289,66 +289,6 @@ impl Store {
                 tx.commit()?;
                 Ok(true)
             })
-            .unwrap_or(false)
-    }
-
-    /// Read and remove the sealed record, at most once. One `BEGIN
-    /// IMMEDIATE` transaction holds the database's write lock while the
-    /// row is read, deleted, checked and its domain retired, so no
-    /// `put_sealed` lands between them. A record whose domain couldn't be
-    /// retired, or whose removal didn't commit, never reads `Good`: the
-    /// same row put back would check again.
-    pub fn take_sealed<R: Record>(&self, sealer: &dyn Sealer) -> Sealed<R> {
-        not_in_job();
-        debug_assert!(valid_key(R::KEY), "bad key {}", R::KEY);
-        let domain = self.domain::<R>();
-        let taken = self.part(R::SCOPE).with_durable(R::KEY, |conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let Some((text, seal)) = read_sealed(&tx, R::KEY)? else {
-                return Ok(Sealed::Missing);
-            };
-            tx.execute("DELETE FROM record WHERE key = ?1", [R::KEY])?;
-            let sealed = self.judge(sealer, text.clone(), seal);
-            let retired = sealer.retire(&domain);
-            if !retired {
-                tracing::warn!("store: couldn't retire {}", R::KEY);
-            }
-            let sealed = match sealed {
-                Sealed::Good(_) if !retired => Sealed::Rejected {
-                    why: Check::NoKey,
-                    raw: text,
-                },
-                sealed => sealed,
-            };
-            tx.commit()?;
-            Ok(sealed)
-        });
-        taken.unwrap_or(Sealed::Missing)
-    }
-
-    /// Remove the sealed record and retire its domain, in one `BEGIN
-    /// IMMEDIATE` transaction, so no seal made earlier checks again, even
-    /// on a copy of the row put back, and no `put_sealed` or `take_sealed`
-    /// lands between them. False when the row couldn't be removed or the
-    /// domain couldn't be retired.
-    pub fn retire_sealed<R: Record>(&self, sealer: &dyn Sealer) -> bool {
-        not_in_job();
-        debug_assert!(valid_key(R::KEY), "bad key {}", R::KEY);
-        let domain = self.domain::<R>();
-        self.part(R::SCOPE)
-            .with_durable(R::KEY, |conn| {
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                tx.execute("DELETE FROM record WHERE key = ?1", [R::KEY])?;
-                let retired = sealer.retire(&domain);
-                if !retired {
-                    tracing::warn!("store: couldn't retire {}", R::KEY);
-                }
-                tx.commit()?;
-                Ok(retired)
-            })
-            // Never retire outside the write lock: a writer that got it
-            // meanwhile may have sealed a newer record, which a retire now
-            // would invalidate. The caller tries again.
             .unwrap_or(false)
     }
 

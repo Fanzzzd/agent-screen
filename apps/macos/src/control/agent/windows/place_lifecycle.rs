@@ -20,6 +20,7 @@ use std::time::Duration;
 
 #[derive(Clone)]
 pub(in crate::control::agent) enum MoveAuth {
+    Grant(Option<String>),
     /// Automatic Review Display transfer under YOLO (#414).
     Review(Option<String>),
     /// Post-placement retry of a Review Display transfer: also refuses to pull
@@ -38,13 +39,14 @@ impl MoveAuth {
     pub(in crate::control::agent) fn for_retry(self) -> Self {
         match self {
             Self::Review(b) | Self::ReviewRetry(b) => Self::ReviewRetry(b),
-            Self::UserWindow { bundle, in_transit } => Self::UserWindow { bundle, in_transit },
-            Self::TurnWaiter(b) => Self::TurnWaiter(b),
+            other => other,
         }
     }
 
-    fn allowed_now(&self, window: u32) -> bool {
+    pub(in crate::control::agent) fn allowed_now(&self, window: u32) -> bool {
         match self {
+            Self::Grant(b) => !crate::autonomy::window_subject(window, b.as_deref())
+                .requires_consent(crate::autonomy::unrestricted()),
             Self::Review(b) => crate::autonomy::review_window_allowed_now(window, b.as_deref()),
             Self::ReviewRetry(b) => {
                 !crate::mac::activity::pressed_on(window)

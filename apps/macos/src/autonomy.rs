@@ -306,6 +306,14 @@ pub(crate) fn is_kept_now(window: u32) -> bool {
     KEPT.lock().contains(&window)
 }
 
+pub(crate) fn window_subject(window: u32, bundle: Option<&str>) -> autonomy::Subject {
+    autonomy::Subject {
+        protected: is_protected_raw(bundle),
+        kept: is_kept_now(window),
+        ..autonomy::Subject::default()
+    }
+}
+
 /// Live off-thread check that an automatic Review Display transfer is still
 /// authorized right before native window placement (#414).
 /// Reads raw protection/kept status and lets `autonomy::decide` evaluate
@@ -314,11 +322,7 @@ pub(crate) fn review_window_allowed_now(window: u32, bundle: Option<&str>) -> bo
     let mut hands = crate::mac::activity::hands();
     let mode = mode();
     hands.unrestricted = unrestricted();
-    let subject = autonomy::Subject {
-        protected: is_protected_raw(bundle),
-        kept: is_kept_now(window),
-        ..autonomy::Subject::default()
-    };
+    let subject = window_subject(window, bundle);
     autonomy::decide(mode, autonomy::Crossing::ReviewWindow, subject, &hands)
         == autonomy::Decision::Go
 }

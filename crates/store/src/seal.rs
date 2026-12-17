@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use subtle::ConstantTimeEq;
 
-/// A sealed record as `get_sealed` and `take_sealed` read it.
+/// A sealed record as `get_sealed` reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Sealed<R> {
     /// The seal checks: the app wrote this value last.

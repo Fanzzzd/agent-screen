@@ -243,6 +243,12 @@ pub struct Subject {
     pub pressed: bool,
 }
 
+impl Subject {
+    pub fn requires_consent(self, unrestricted: bool) -> bool {
+        !unrestricted && (self.protected || self.kept)
+    }
+}
+
 /// Why the hands are not free.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Busy {
@@ -445,12 +451,9 @@ fn hands(result: Result<(), Busy>) -> Decision {
 /// The matrix of ADR 0025, and nothing else.
 pub fn decide(mode: Mode, crossing: Crossing, subject: Subject, hands_now: &Hands) -> Decision {
     let Subject {
-        protected,
-        kept,
-        in_use,
-        pressed,
+        in_use, pressed, ..
     } = subject;
-    if mode == Mode::Ask || (!hands_now.unrestricted && (protected || kept)) {
+    if mode == Mode::Ask || subject.requires_consent(hands_now.unrestricted) {
         return Decision::AskPath;
     }
     // No mode moves a window while the screen is locked: In Use reads

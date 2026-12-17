@@ -2,7 +2,9 @@ use super::{direct_containment_ok, lift, observe_direct, pointer_step_ok};
 use crate::mac::real_input::{self, Outcome};
 use crate::mac::{ax, cg};
 use crate::model::{DisplayId, Rect, WindowTarget};
-use agent_screen_model::direct_input::{EndpointPids, TargetExpectation, verify_execution};
+use agent_screen_model::direct_input::{
+    ElementOpKind, EndpointPids, TargetExpectation, classify_element_action, verify_execution,
+};
 use agent_screen_model::real_click;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -41,6 +43,17 @@ pub(super) fn execute_direct_element(
             && ok.load(Ordering::SeqCst)
             && crate::autonomy::user_displays()
     };
+    let guard = Guard {
+        display,
+        area,
+        expected_area,
+        window,
+        user_allowed,
+        ok,
+    };
+    if let Some(ElementOpKind::Click(click)) = classify_element_action(action) {
+        return guard.click_element(element, click);
+    }
     match action {
         "scroll_into_view" => settled(
             ax::try_action_if(element, "AXScrollToVisible", reverify_ax),
@@ -120,15 +133,7 @@ pub(super) fn execute_direct_element(
             } else {
                 real_click::Button::Left
             };
-            let guard = Guard {
-                display,
-                area,
-                expected_area,
-                window,
-                user_allowed,
-                ok,
-            };
-            guard.click_element(element, button)
+            guard.click_element(element, real_click::Click { button, count: 1 })
         }
         _ => Outcome::Refused("unsupported element action"),
     }
@@ -160,7 +165,7 @@ struct Guard<'a> {
 }
 
 impl Guard<'_> {
-    fn click_element(&self, element: &ax::Element, button: real_click::Button) -> Outcome {
+    fn click_element(&self, element: &ax::Element, click: real_click::Click) -> Outcome {
         let Self {
             display,
             area,
@@ -177,9 +182,7 @@ impl Guard<'_> {
             .map(|f| f.mid())
             .filter(|p| area.contains(*p))
         else {
-            return Outcome::Refused(
-                "Accessibility did not handle the action and the element has no clickable frame on this screen",
-            );
+            return Outcome::Refused("the element has no clickable frame on this screen");
         };
         let Some(hit) = cg::user_display_hit_at(at) else {
             return Outcome::Refused("the target window is no longer under the element");
@@ -205,7 +208,6 @@ impl Guard<'_> {
         ) {
             return Outcome::Refused(why);
         }
-        let click = real_click::Click::new(button, 1).expect("a single click is always valid");
         real_input::direct_click(at, click, objc2_core_graphics::CGEventFlags(0), || {
             pointer_step_ok(
                 display,

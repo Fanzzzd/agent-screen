@@ -52,6 +52,16 @@ fn element_actions_classify_reads_vs_mutations_and_gate_protected_reads() {
         );
     }
     assert_eq!(classify_element_action("unknown"), None);
+    for (action, button, count) in [
+        ("click", crate::real_click::Button::Left, 1),
+        ("double_click", crate::real_click::Button::Left, 2),
+        ("right_click", crate::real_click::Button::Right, 1),
+    ] {
+        assert_eq!(
+            classify_element_action(action),
+            Some(ElementOpKind::Click(Click { button, count }))
+        );
+    }
 
     assert!(authorize_user_display_read(true, false).is_err());
     assert!(authorize_user_display_read(true, true).is_ok());
