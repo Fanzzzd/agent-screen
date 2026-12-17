@@ -288,8 +288,9 @@ impl Forwarder {
         Ok((hit?, busy))
     }
 
-    /// A pending release can wait an entire App Turn. Check the point
-    /// only after that wait, before showing or sending the move.
+    /// A pending release can wait an entire App Turn. Runs `guard` with whether
+    /// an agent-held posted press is active and returns its value, only after
+    /// that wait and before showing or sending the move.
     pub(crate) async fn prepare_agent_move<T, E>(
         &self,
         guard: impl AsyncFnOnce(bool) -> Result<T, E>,

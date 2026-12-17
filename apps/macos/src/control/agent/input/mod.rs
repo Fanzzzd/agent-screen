@@ -7,7 +7,7 @@ pub(super) mod keyboard_borrow;
 pub(super) mod mouse;
 pub(super) mod popups;
 
-use self::drag_route::{modifier_bits, unmapped, web_route};
+use self::drag_route::{modifier_bits, web_route};
 use self::keyboard::{app_busy, forwarder_stopped, key_action, type_action};
 use self::mouse::click_action;
 use self::popups::Aimed;
@@ -543,12 +543,16 @@ async fn background_move(
                 })?;
             return Ok(Arm::Finish(Ok(json!({ "route": "devtools" }))));
         }
-        Some(Route::Unmapped(why)) => return Err(unmapped(&why)),
+        Some(Route::Unmapped(why)) => Some(format!(
+            "Sent a background move only; could not map the web page under that point ({why}), so hover may follow the system pointer."
+        )),
         Some(Route::Refused(_)) => Some(
-            "Sent a background move only. Without a DevTools pipe, hover may follow the system pointer. Try opening the page in Chrome with launch_app.",
+            "Sent a background move only. Without a DevTools pipe, hover may follow the system pointer. Start a new instance with launch_app (for a browser, with arguments such as --user-data-dir=/tmp/profile, as a browser's default profile takes no pipe)."
+                .to_string(),
         ),
         Some(Route::Posted) => Some(
-            "Sent a background move only. AppKit tracking areas and tooltips may follow the system pointer.",
+            "Sent a background move only. AppKit tracking areas and tooltips may follow the system pointer."
+                .to_string(),
         ),
         None => None,
     };
