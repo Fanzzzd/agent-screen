@@ -712,3 +712,69 @@ fn cancellation_survives_watch_expiry_before_worker_registration() {
     s.give_back_ended(ID);
     assert!(!s.user_switched(ID));
 }
+
+#[test]
+fn ending_a_hold_clears_older_watches_for_the_same_app_and_keeps_newer() {
+    let at = |ms: u64| Context {
+        now: ctx().now + Duration::from_millis(ms),
+        ..ctx()
+    };
+    for by_click in [false, true] {
+        // Without a newer watch, ending gen 2 leaves no older gen 1 watch to re-trigger.
+        let mut s = State::default();
+        let w1 = Watch {
+            id: (APP, ArmGen(1)),
+            armed_at: at(0).now,
+            ..watch()
+        };
+        let w2 = Watch {
+            id: (APP, ArmGen(2)),
+            armed_at: at(150).now,
+            ..watch()
+        };
+        assert!(s.arm(w1.clone(), at(0)));
+        assert!(s.arm(w2.clone(), at(150)));
+        assert_eq!(s.key(K, Down, APP, 1, at(150)), Drop);
+        if by_click {
+            assert_eq!(s.mouse(Mouse::Down(0, 77), USER, at(160)), Pass);
+        } else {
+            assert!(s.expire(at(150).now + MAX_HOLD));
+        }
+        assert_eq!(s.key(K, Up, APP, 2, at(200)), Drop);
+        assert_eq!(s.phase(), Phase::Idle);
+        assert_eq!(s.key(K, Down, APP, 3, at(210)), Pass);
+
+        // With a newer gen 3 watch, ending gen 2 clears gen 1 and keeps gen 3.
+        let mut s = State::default();
+        let w3 = Watch {
+            id: (APP, ArmGen(3)),
+            armed_at: at(300).now,
+            ..watch()
+        };
+        assert!(s.arm(w1, at(0)));
+        assert!(s.arm(w2, at(150)));
+        assert_eq!(s.key(K, Down, APP, 1, at(150)), Drop);
+        assert!(s.arm(w3, at(300)));
+        if by_click {
+            assert_eq!(s.mouse(Mouse::Down(0, 77), USER, at(310)), Pass);
+        } else {
+            assert!(s.expire(at(150).now + MAX_HOLD));
+        }
+        assert_eq!(s.key(K, Up, APP, 2, at(350)), Drop);
+        assert_eq!(s.phase(), Phase::Armed);
+        assert_eq!(s.key(K, Down, APP, 3, at(360)), Drop);
+        s.give_back_ended((APP, ArmGen(3)));
+        assert_eq!(s.verification().map(|(w, _)| w.id.1), Some(ArmGen(3)));
+    }
+}
+
+#[test]
+fn wait_for_return_stops_immediately_when_another_app_takes_second_activation() {
+    let mut s = holding();
+    s.give_back_ended(ID);
+    let mut stolen = returned();
+    stolen.front = Some(200);
+    assert!(!s.can_wait_for_return(stolen));
+    assert!(s.can_wait_for_return(ctx()));
+    assert!(s.can_wait_for_return(returned()));
+}

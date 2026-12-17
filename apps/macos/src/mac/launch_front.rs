@@ -416,7 +416,7 @@ fn record_arm(pid: i32, generation: ArmGen, now: Instant, armed: bool) {
     }
     let mut history = ARM_HISTORY.lock();
     history.retain(|&(_, _, at)| at + input_front::INPUT_KEPT >= now);
-    let index = history.partition_point(|&(_, _, at)| at <= now);
+    let index = history.partition_point(|&(_, g, at)| (at, g) <= (now, generation));
     history.insert(index, (pid, generation, now));
     if history.len() > 128 {
         history.pop_front();

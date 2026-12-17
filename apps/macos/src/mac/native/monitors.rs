@@ -46,10 +46,7 @@ fn clicked_owner(event: &NSEvent, window: Option<u32>) -> Option<i32> {
             .ok()
             .filter(|&pid| pid > 0)
         })
-        .or_else(|| {
-            crate::mac::cg::on_screen_window_frame(window.filter(|&id| id != 0)?)
-                .map(|(pid, _, _)| pid)
-        })
+        .or_else(|| crate::mac::cg::listed(window.filter(|&id| id != 0)?).map(|w| w.pid))
 }
 
 /// Report every mouse down anywhere, and left-button drags, for Peek's

@@ -90,18 +90,19 @@ fn install() -> Option<Tap> {
 
 static CONTROL: Mutex<()> = Mutex::new(());
 
-fn spawn(name: &str, run: fn()) {
-    std::thread::Builder::new()
-        .name(name.into())
-        .spawn(run)
-        .expect("start activation hold worker");
+fn spawn(name: &str, run: fn()) -> bool {
+    if let Err(error) = std::thread::Builder::new().name(name.into()).spawn(run) {
+        tracing::warn!(thread = name, %error, "activation hold worker failed to start");
+        return false;
+    }
+    true
 }
 
 pub(crate) fn preinstall() {
     if TAP.get().is_some() || STARTING.swap(true, Ordering::AcqRel) {
         return;
     }
-    spawn("activation-preinstall", || {
+    if !spawn("activation-preinstall", || {
         LazyLock::force(&START);
         if TAP.get_or_try(install).is_some() {
             spawn("activation-watchdog", watchdog);
@@ -109,7 +110,9 @@ pub(crate) fn preinstall() {
             spawn("activation-release", super::replay::release);
         }
         STARTING.store(false, Ordering::Release);
-    });
+    }) {
+        STARTING.store(false, Ordering::Release);
+    }
 }
 
 pub(super) fn healthy() -> bool {
@@ -264,11 +267,12 @@ fn disabled(runtime: &Mutex<Runtime>, kind: CGEventType, still_on: impl FnOnce()
     }
     // WindowServer can deliver our own disable after the next enable.
     if user_input && s.self_disable_pending > 0 {
+        let epoch = s.tap_epoch;
         drop(s);
         let on = still_on();
         s = runtime.lock();
-        if on && s.enabled && s.self_disable_pending > 0 {
-            s.self_disable_pending -= 1;
+        if !s.enabled || s.tap_epoch != epoch || (on && s.self_disable_pending > 0) {
+            s.self_disable_pending = s.self_disable_pending.saturating_sub(1);
             return;
         }
     }
@@ -462,4 +466,46 @@ fn real_outages_win_over_pending_disables() {
         assert_eq!(s.model.stats.tap_broken, 1);
         assert!(!s.enabled);
     }
+}
+
+#[test]
+fn stale_disable_ignores_concurrent_shutdown_or_rearm_epoch() {
+    // Concurrent disable_if_idle while STATE was dropped around still_on().
+    let state = Mutex::new(Runtime {
+        enabled: true,
+        tap_epoch: 3,
+        self_disable_pending: 1,
+        ..Runtime::default()
+    });
+    disabled(&state, CGEventType::TapDisabledByUserInput, || {
+        let mut s = state.lock();
+        s.enabled = false;
+        s.self_disable_pending += 1;
+        false
+    });
+    {
+        let s = state.lock();
+        assert_eq!(s.model.stats.tap_broken, 0);
+        assert_eq!(s.self_disable_pending, 1);
+        assert!(!s.enabled);
+    }
+
+    // Concurrent disable_if_idle + arm() advancing tap_epoch while STATE was dropped.
+    let state = Mutex::new(Runtime {
+        enabled: true,
+        tap_epoch: 3,
+        self_disable_pending: 1,
+        ..Runtime::default()
+    });
+    disabled(&state, CGEventType::TapDisabledByUserInput, || {
+        let mut s = state.lock();
+        s.self_disable_pending += 1;
+        s.tap_epoch = 4;
+        s.enabled = true;
+        false
+    });
+    let s = state.lock();
+    assert_eq!(s.model.stats.tap_broken, 0);
+    assert_eq!(s.self_disable_pending, 1);
+    assert!(s.enabled);
 }

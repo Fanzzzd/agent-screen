@@ -37,7 +37,7 @@ impl<E> TopState<E> {
                 && !h.saw_user_click
                 && ctx.now < h.deadline
                 && ctx.epoch == Some(h.watch.epoch)
-                && ctx.activations <= h.watch.activations + 2
+                && (ctx.activations < h.watch.activations + 2 || h.watch.returned(ctx))
                 && !self.user_switched(h.watch.id)
         })
     }
@@ -128,7 +128,8 @@ impl<E> TopState<E> {
                 .all(|(i, (b, _))| !self.suppressed_buttons[..i].iter().any(|(k, _)| k == b))
         );
         if let Some(h) = self.hold.take() {
-            self.watches.retain(|w| w.id != h.watch.id);
+            self.watches
+                .retain(|w| w.id.0 != h.watch.id.0 || w.id.1 > h.watch.id.1);
             if !h.aborted && !h.saw_user_click {
                 self.stats.last_end_reason = Some("returned");
             }

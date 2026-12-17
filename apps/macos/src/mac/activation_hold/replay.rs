@@ -4,6 +4,7 @@ use super::{
 use crate::mac::{ax, menu_guard};
 use agent_screen_model::activation_hold::{ECHO_TIMEOUT, Release, Role};
 use ime::bounded::{BoundedCheck, BoundedOp};
+use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{CGEvent, CGEventField, CGEventFlags, CGEventTapLocation, CGEventType};
 
 const AX_LIMIT: Duration = Duration::from_millis(150);
@@ -84,12 +85,58 @@ fn verify(w: &Watch) -> Result<(), &'static str> {
     )
 }
 
-// Copies from the annotated tap retain both destinations. WindowServer
-// routes the key afresh only when neither field names the previous app.
-fn prepare_replay(event: &CGEvent, mark: i64) {
-    CGEvent::set_integer_value_field(Some(event), CGEventField::EventTargetProcessSerialNumber, 0);
-    CGEvent::set_integer_value_field(Some(event), CGEventField::EventTargetUnixProcessID, 0);
-    CGEvent::set_integer_value_field(Some(event), CGEventField::EventSourceUserData, mark);
+// Copies from the annotated tap retain hidden WindowServer routing state
+// even after clearing fields 39 and 40. Rebuilding a fresh keyboard event
+// lets WindowServer route the replayed key to the restored window.
+fn fresh_replay_event(orig: &CGEvent, mark: i64) -> Option<CFRetained<CGEvent>> {
+    let kind = CGEvent::r#type(Some(orig));
+    if !matches!(
+        kind,
+        CGEventType::KeyDown | CGEventType::KeyUp | CGEventType::FlagsChanged
+    ) {
+        return None;
+    }
+    let code = u16::try_from(CGEvent::integer_value_field(
+        Some(orig),
+        CGEventField::KeyboardEventKeycode,
+    ))
+    .ok()?;
+    let fresh = CGEvent::new_keyboard_event(None, code, kind == CGEventType::KeyDown)?;
+    if kind == CGEventType::FlagsChanged {
+        CGEvent::set_type(Some(&fresh), CGEventType::FlagsChanged);
+    }
+    CGEvent::set_flags(Some(&fresh), CGEvent::flags(Some(orig)));
+    for field in [
+        CGEventField::KeyboardEventAutorepeat,
+        CGEventField::KeyboardEventKeyboardType,
+    ] {
+        let value = CGEvent::integer_value_field(Some(orig), field);
+        if value != 0 {
+            CGEvent::set_integer_value_field(Some(&fresh), field, value);
+        }
+    }
+    if matches!(kind, CGEventType::KeyDown | CGEventType::KeyUp) {
+        let mut buf = [0u16; 16];
+        let mut actual = 0;
+        // SAFETY: `buf` is a live writable buffer of `buf.len()` `UniChar` elements and `actual` is a valid out-pointer.
+        unsafe {
+            CGEvent::keyboard_get_unicode_string(
+                Some(orig),
+                buf.len() as _,
+                &raw mut actual,
+                buf.as_mut_ptr(),
+            );
+        }
+        let len = usize::try_from(actual).unwrap_or(0).min(buf.len());
+        if len > 0 {
+            // SAFETY: `buf[..len]` is initialized for this call, which copies the UTF-16 units into `fresh`.
+            unsafe {
+                CGEvent::keyboard_set_unicode_string(Some(&fresh), len as _, buf.as_ptr());
+            }
+        }
+    }
+    CGEvent::set_integer_value_field(Some(&fresh), CGEventField::EventSourceUserData, mark);
+    Some(fresh)
 }
 
 pub(super) fn drain() {
@@ -146,10 +193,15 @@ pub(super) fn drain() {
                 }
                 break;
             }
-            prepare_replay(&event, PREFIX | i64::from(seq));
+            let Some(fresh) = fresh_replay_event(&event, PREFIX | i64::from(seq)) else {
+                state = STATE.lock();
+                state.model.abort("replay build failed");
+                state.model.complete(seq, START.elapsed());
+                continue;
+            };
             // WindowServer can bypass the filter if it kills the tap in flight
             // or delivers a press after the two-second quarantine and disable.
-            CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&event));
+            CGEvent::post(CGEventTapLocation::SessionEventTap, Some(&fresh));
             state = STATE.lock();
             let mut ack = until.min(Instant::now() + ECHO_TIMEOUT);
             while state.model.pending(seq) {
@@ -174,7 +226,12 @@ pub(super) fn release() {
         drop(state);
         for release in releases {
             let (pid, event) = match release {
-                Release::Route(dest, Held(event, _)) => (dest, event),
+                Release::Route(dest, Held(event, _)) => {
+                    let Some(fresh) = fresh_replay_event(&event, PREFIX) else {
+                        continue;
+                    };
+                    (dest, fresh)
+                }
                 Release::Synthesize(dest, key) => {
                     let Some(event) = CGEvent::new_keyboard_event(None, key.code, false) else {
                         continue;
@@ -183,10 +240,14 @@ pub(super) fn release() {
                         CGEvent::set_type(Some(&event), CGEventType::FlagsChanged);
                         CGEvent::set_flags(Some(&event), CGEventFlags::empty());
                     }
+                    CGEvent::set_integer_value_field(
+                        Some(&event),
+                        CGEventField::EventSourceUserData,
+                        PREFIX,
+                    );
                     (Some(dest), event)
                 }
             };
-            prepare_replay(&event, PREFIX);
             if let Some(dest) = pid {
                 CGEvent::post_to_pid(dest, Some(&event));
             } else if matches!(
@@ -200,18 +261,46 @@ pub(super) fn release() {
 }
 
 #[test]
-fn copied_keys_lose_both_routing_fields_before_posting() {
-    let event = CGEvent::new_keyboard_event(None, 1, true).unwrap();
+fn rebuilt_keys_clear_routing_fields_and_preserve_key_metadata() {
+    let event = CGEvent::new_keyboard_event(None, 8, true).unwrap();
+    CGEvent::set_flags(Some(&event), CGEventFlags::MaskShift);
+    CGEvent::set_integer_value_field(Some(&event), CGEventField::KeyboardEventAutorepeat, 1);
+    let chars = [u16::from(b'C')];
+    // SAFETY: `chars` is a live 1-element UTF-16 slice copied into `event`.
+    unsafe { CGEvent::keyboard_set_unicode_string(Some(&event), 1, chars.as_ptr()) };
     for field in [
         CGEventField::EventTargetProcessSerialNumber,
         CGEventField::EventTargetUnixProcessID,
     ] {
         CGEvent::set_integer_value_field(Some(&event), field, 987);
     }
-    let copy = CGEvent::new_copy(Some(&event)).unwrap();
-    prepare_replay(&copy, PREFIX | 3);
-    let value = |field| CGEvent::integer_value_field(Some(&copy), field);
+    let fresh = fresh_replay_event(&event, PREFIX | 3).unwrap();
+    let value = |field| CGEvent::integer_value_field(Some(&fresh), field);
+    assert_eq!(CGEvent::r#type(Some(&fresh)), CGEventType::KeyDown);
+    assert_eq!(value(CGEventField::KeyboardEventKeycode), 8);
+    assert_eq!(CGEvent::flags(Some(&fresh)), CGEventFlags::MaskShift);
+    assert_eq!(value(CGEventField::KeyboardEventAutorepeat), 1);
     assert_eq!(value(CGEventField::EventTargetProcessSerialNumber), 0);
     assert_eq!(value(CGEventField::EventTargetUnixProcessID), 0);
     assert_eq!(value(CGEventField::EventSourceUserData), PREFIX | 3);
+    let mut out = [0u16; 4];
+    let mut len = 0;
+    // SAFETY: `out` and `len` are valid writable outputs.
+    unsafe {
+        CGEvent::keyboard_get_unicode_string(
+            Some(&fresh),
+            out.len() as _,
+            &raw mut len,
+            out.as_mut_ptr(),
+        );
+    }
+    assert_eq!(len, 1);
+    assert_eq!(out[0], u16::from(b'C'));
+
+    let modifier = CGEvent::new_keyboard_event(None, 55, false).unwrap();
+    CGEvent::set_type(Some(&modifier), CGEventType::FlagsChanged);
+    CGEvent::set_flags(Some(&modifier), CGEventFlags::MaskCommand);
+    let fresh_mod = fresh_replay_event(&modifier, PREFIX | 4).unwrap();
+    assert_eq!(CGEvent::r#type(Some(&fresh_mod)), CGEventType::FlagsChanged);
+    assert_eq!(CGEvent::flags(Some(&fresh_mod)), CGEventFlags::MaskCommand);
 }
