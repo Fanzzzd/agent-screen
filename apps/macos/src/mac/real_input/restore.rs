@@ -312,9 +312,11 @@ pub(crate) fn come_forward(
                 }
             }
         } else {
-            let moved_from = home.filter(|&frame| {
-                aerospace && crate::mac::cg::window_bounds(target.window_id) != Some(frame)
-            });
+            let moved_from = || {
+                home.filter(|&frame| {
+                    aerospace && crate::mac::cg::window_bounds(target.window_id) != Some(frame)
+                })
+            };
             match checks.settle(moved_from, since.elapsed(), still.elapsed())? {
                 SettleStep::Ready => return Ok(()),
                 SettleStep::Wait => {}

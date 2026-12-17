@@ -93,24 +93,48 @@ impl ForwardChecks<'_> {
         }
     }
 
+    /// Defer `target_ok` during `AeroSpace`'s settle window so transient
+    /// Space transitions or a move between `moved_from` and `target_ok`'s
+    /// hit-test cannot abort before `PutBack`. `loan_ok` still runs on every
+    /// tick and `target_ok` must pass before `Ready`.
     pub fn settle(
         &self,
-        moved_from: Option<Rect>,
+        moved_from: impl Fn() -> Option<Rect>,
         since_activation: Duration,
         still: Duration,
     ) -> Result<SettleStep, &'static str> {
-        if self.aerospace && moved_from.is_some() {
-            (self.loan_ok)()?;
-        } else {
-            (self.target_ok)()?;
-            if !self.aerospace || (since_activation >= TOUCHING && still >= SETTLED) {
-                return Ok(SettleStep::Ready);
+        let put_back = |frame| {
+            if since_activation > SETTLE_LIMIT {
+                Err("a window manager kept moving the window off the Agent Display")
+            } else {
+                Ok(SettleStep::PutBack(frame))
             }
+        };
+        if !self.aerospace {
+            (self.target_ok)()?;
+            return Ok(SettleStep::Ready);
         }
-        if since_activation > SETTLE_LIMIT {
-            return Err("a window manager kept moving the window off the Agent Display");
+        (self.loan_ok)()?;
+        if let Some(frame) = moved_from() {
+            return put_back(frame);
         }
-        Ok(moved_from.map_or(SettleStep::Wait, SettleStep::PutBack))
+        if since_activation < TOUCHING || still < SETTLED {
+            return if since_activation > SETTLE_LIMIT {
+                Err("a window manager kept moving the window off the Agent Display")
+            } else {
+                Ok(SettleStep::Wait)
+            };
+        }
+        match (self.target_ok)() {
+            Ok(()) => Ok(SettleStep::Ready),
+            Err(why) => match moved_from() {
+                Some(frame) => {
+                    (self.loan_ok)()?;
+                    put_back(frame)
+                }
+                None => Err(why),
+            },
+        }
     }
 }
 
