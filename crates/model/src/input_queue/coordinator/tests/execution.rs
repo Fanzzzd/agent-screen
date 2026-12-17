@@ -1,5 +1,70 @@
 use super::*;
 
+#[test]
+fn real_input_keeps_display_geometry_from_submission_through_cleanup() {
+    let (mut input, a) = one();
+    let worker = input.display_geometry();
+    let may_tidy = |input: &InputQueue| {
+        let allowed =
+            crate::spares::tidy_may_change(60.0, 60.0, false, input.holds_geometry(), || true);
+        assert_eq!(worker.begin_change().is_some(), allowed);
+        allowed
+    };
+    assert!(may_tidy(&input));
+    let id = submit(&mut input, &a, "drag", "Drag", Some(plan(1.0)));
+    assert!(!may_tidy(&input));
+    approve(&mut input);
+    assert_eq!(start_id(&mut input), Some(id));
+    assert!(!may_tidy(&input));
+    input.finish_loan(id, None, true);
+    assert!(input.queue.grant().is_some());
+    assert!(!may_tidy(&input));
+    idle_out(&mut input);
+    assert!(input.ending().is_some());
+    assert!(!may_tidy(&input));
+    settle(&mut input);
+    assert!(may_tidy(&input));
+}
+
+#[test]
+fn a_loan_waits_for_a_display_change_already_in_progress() {
+    let (mut input, a) = one();
+    let change = input.display_geometry().begin_change().unwrap();
+    let id = submit(&mut input, &a, "drag", "Drag", Some(plan(1.0)));
+    approve(&mut input);
+    assert_eq!(start_id(&mut input), None);
+    drop(change);
+    assert_eq!(start_id(&mut input), Some(id));
+    input.revoke();
+    assert!(input.holds_geometry());
+}
+
+#[test]
+fn detached_plans_pin_geometry_but_waiting_for_an_app_does_not() {
+    for plan in [
+        click_plan(1, None, 1, "left_click", "Notes"),
+        plan(1.0),
+        menu_item(1, "Notes"),
+        direct_click(1, (1.0, 1.0), false),
+    ] {
+        let (mut input, a) = one();
+        let id = submit(&mut input, &a, "op", "Input", Some(plan));
+        input.detach(id);
+        assert!(input.holds_geometry());
+        input.withdraw(&a, id).unwrap();
+        assert!(!input.holds_geometry());
+    }
+    let (mut input, a) = one();
+    submit_front(
+        &mut input,
+        &a,
+        "type",
+        "Typing",
+        front(FrontMethod::Type, serde_json::json!({}), 1, "Notes"),
+    );
+    assert!(!input.holds_geometry());
+}
+
 /// The executor gets each loan in turn, only during a grant and only while
 /// the agent's call waits; how it ended is what the agent sees.
 #[test]

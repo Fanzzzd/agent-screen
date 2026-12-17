@@ -163,11 +163,32 @@ pub(super) fn check_front(pid: i32) -> Result<(), &'static str> {
     }
 }
 
+pub(crate) struct Checks<L, V> {
+    pub loan: L,
+    pub veto: V,
+}
+
+impl<L: Fn() -> Result<(), &'static str>, V> Checks<L, V> {
+    pub(super) fn loan_ok(&self) -> Result<(), &'static str> {
+        check_input((self.loan)())
+    }
+
+    pub(super) fn target_ok<A>(&self, at: A) -> Result<(), &'static str>
+    where
+        V: Fn(A) -> Option<&'static str>,
+    {
+        check_input((self.loan)().and_then(|()| match (self.veto)(at) {
+            Some(why) => Err(why),
+            None => Ok(()),
+        }))
+    }
+}
+
 /// Drag from `from` to `to`, global points, with the user's pointer, from
 /// `target`'s window to `drop`, framed `drop_frame`, which may be a window
 /// of another app. The pointer is over the drop window for
 /// `real_drag::OVER_DROP_MS` before the release, so a web page there has
-/// heard the drag and answered. `go`
+/// heard the drag and answered. The target
 /// is checked before every event, with the user's touch: a loan the queue
 /// stopped, or a window that left the display, ends it. It gets exactly
 /// `from` at the press and exactly `to` at the release. The button goes up
@@ -183,7 +204,10 @@ pub(crate) fn drag(
     from: (f64, f64),
     to: (f64, f64),
     flags: CGEventFlags,
-    go: impl Fn((f64, f64)) -> Result<(), &'static str>,
+    guards: &Checks<
+        impl Fn() -> Result<(), &'static str>,
+        impl Fn((f64, f64)) -> Option<&'static str>,
+    >,
     can_escape: impl Fn() -> bool,
     find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
 ) -> Outcome {
@@ -195,7 +219,7 @@ pub(crate) fn drag(
     let checks = std::cell::Cell::new((0u32, Duration::ZERO));
     let allowed = |at| {
         let t = std::time::Instant::now();
-        let ok = check_input(go(at));
+        let ok = guards.target_ok(at);
         let (n, spent) = checks.get();
         checks.set((n + 1, spent + t.elapsed()));
         ok
@@ -206,7 +230,7 @@ pub(crate) fn drag(
     // A click on an app in the background only brings it forward, and the
     // page never sees the press: the app comes to the front first. The
     // grant's end puts the user's app back.
-    if let Err(why) = come_forward(target, || allowed(from)) {
+    if let Err(why) = come_forward(target, || guards.loan_ok(), || allowed(from)) {
         return Outcome::Refused(why);
     }
     let forward = began.elapsed();
@@ -344,7 +368,7 @@ fn abort_click(
 /// One complete click at `at`, global points, with the user's pointer
 /// (ADR 0013, "Clicks"): the window comes forward as for a drag, the
 /// pointer goes to the point, and each press is released before the next.
-/// `go` is checked before every event, with the user's touch, secure input
+/// The target is checked before every event, with the user's touch, secure input
 /// and the app still in front; `still`, that the element at the point is
 /// the one the agent aimed at, once the window is forward. Every button
 /// pressed goes up before this returns, however it ends. A press that has
@@ -360,7 +384,10 @@ pub(crate) fn click_at(
     at: (f64, f64),
     click: real_click::Click,
     flags: CGEventFlags,
-    go: impl Fn(Option<&[Listed]>) -> Result<(), &'static str>,
+    guards: &Checks<
+        impl Fn() -> Result<(), &'static str>,
+        impl Fn(Option<&[Listed]>) -> Option<&'static str>,
+    >,
     still: impl Fn() -> bool,
     find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
     can_post_to_target: impl Fn() -> bool,
@@ -371,14 +398,14 @@ pub(crate) fn click_at(
     };
     let (button, bit, down, up, dragged) = super::direct::direct_button(click.button);
     let pid = target.pid;
-    let allowed = |before: Option<&[Listed]>| check_input(go(before));
+    let allowed = |before: Option<&[Listed]>| guards.target_ok(before);
     if let Err(why) = allowed(None) {
         return Outcome::Refused(why);
     }
     // An app in the background takes a click as a click on its window to
     // bring it forward: the app comes to the front first. The grant's end
     // puts the user's app back.
-    if let Err(why) = come_forward(target, || allowed(None)) {
+    if let Err(why) = come_forward(target, || guards.loan_ok(), || allowed(None)) {
         return Outcome::Refused(why);
     }
     // Under AeroSpace the window takes a second to settle: a list could

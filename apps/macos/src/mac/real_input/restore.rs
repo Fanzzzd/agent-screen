@@ -186,16 +186,6 @@ fn restore_with(saved: &Saved, by_mode: bool, touched: fn() -> bool) -> bool {
     true
 }
 
-/// While AeroSpace runs: how long after a loan's AX writes it keeps
-/// touching the claim file, and how long the window must then keep its
-/// frame before anything is pressed.
-const TOUCHING: Duration = Duration::from_millis(500);
-
-const SETTLED: Duration = Duration::from_millis(300);
-
-/// How long a loan waits for all that before it gives up.
-const SETTLE_LIMIT: Duration = Duration::from_millis(1500);
-
 /// Whether `target`'s app is in front with `target` (or the host window of a
 /// modal sheet `target`) its main window.
 fn already_forward(target: WindowTarget) -> bool {
@@ -246,7 +236,7 @@ fn write_front(
 
 /// Make the loan's window main and its app frontmost, and keep the window
 /// where it was. The caller holds the process's input gate, so the writes
-/// here skip it. `go` says the loan may go on.
+/// here skip it.
 ///
 /// The AX writes focus this window only: `NSRunningApplication` activation
 /// can make a window manager bring the app onto the user's workspace. Even
@@ -270,17 +260,25 @@ fn write_front(
 /// manager lays anything out.
 pub(crate) fn come_forward(
     target: WindowTarget,
-    go: impl Fn() -> Result<(), &'static str>,
+    loan_ok: impl Fn() -> Result<(), &'static str>,
+    target_ok: impl Fn() -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
-    use agent_screen_model::real_click::{ForwardStep, forward_step};
+    use agent_screen_model::real_click::{
+        ForwardChecks, ForwardStep, SettleStep, TOUCHING, forward_step,
+    };
     if already_forward(target) {
-        return go();
+        return target_ok();
     }
     let home = crate::mac::cg::window_bounds(target.window_id);
     let aerospace = crate::mac::app::is_running("bobko.aerospace");
     let element = crate::mac::ax::window_element(target);
-    write_main(target, &go)?;
-    write_front(target.pid, &go)?;
+    let checks = ForwardChecks {
+        aerospace,
+        loan_ok: &loan_ok,
+        target_ok: &target_ok,
+    };
+    write_main(target, || checks.activation_ok())?;
+    write_front(target.pid, || checks.activation_ok())?;
     let asked = std::time::Instant::now();
     let mut still = asked;
     // From the last request to come forward: the AX write, then an
@@ -288,11 +286,11 @@ pub(crate) fn come_forward(
     let mut since = asked;
     let mut activated = false;
     loop {
-        go()?;
         if aerospace && since.elapsed() < TOUCHING {
             crate::mac::claims::touch();
         }
         if crate::mac::app::frontmost_pid() != Some(target.pid) {
+            checks.activation_ok()?;
             match forward_step(asked.elapsed(), activated) {
                 ForwardStep::Wait => {}
                 ForwardStep::Activate => {
@@ -313,27 +311,29 @@ pub(crate) fn come_forward(
                     return Err("the app didn't come to the front");
                 }
             }
-        } else if !aerospace {
-            return Ok(());
-        } else if let Some(home) = home
-            && crate::mac::cg::window_bounds(target.window_id) != Some(home)
-        {
-            tracing::info!(
-                "input queue: window {} moved as its app came forward; putting it back",
-                target.window_id
-            );
-            if !element
-                .as_ref()
-                .is_some_and(|w| crate::mac::ax::set_frame_holding_gate(w, home))
-            {
-                return Err("the window moved off the Agent Display and couldn't be put back");
+        } else {
+            let moved_from = home.filter(|&frame| {
+                aerospace && crate::mac::cg::window_bounds(target.window_id) != Some(frame)
+            });
+            match checks.settle(moved_from, since.elapsed(), still.elapsed())? {
+                SettleStep::Ready => return Ok(()),
+                SettleStep::Wait => {}
+                SettleStep::PutBack(frame) => {
+                    if !element
+                        .as_ref()
+                        .is_some_and(|w| crate::mac::ax::set_frame_holding_gate(w, frame))
+                    {
+                        return Err(
+                            "the window moved off the Agent Display and couldn't be put back",
+                        );
+                    }
+                    still = std::time::Instant::now();
+                    tracing::info!(
+                        "input queue: put window {} back after activation",
+                        target.window_id
+                    );
+                }
             }
-            still = std::time::Instant::now();
-        } else if since.elapsed() >= TOUCHING && still.elapsed() >= SETTLED {
-            return Ok(());
-        }
-        if since.elapsed() > SETTLE_LIMIT {
-            return Err("a window manager kept moving the window off the Agent Display");
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -378,7 +378,7 @@ pub(crate) fn debug_forward(
                 thread::sleep(Duration::from_millis(2));
             }
         });
-        let came = come_forward(target, || Ok(()));
+        let came = come_forward(target, || Ok(()), || Ok(()));
         let ready_at = crate::num::elapsed_ms(start);
         let mut moved_after = None;
         while start.elapsed() < watch {

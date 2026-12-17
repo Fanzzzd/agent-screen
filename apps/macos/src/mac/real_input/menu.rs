@@ -1,5 +1,5 @@
 use super::come_forward;
-use super::gestures::{Abort, check_front, check_input, click};
+use super::gestures::{Abort, Checks, check_front, click};
 use super::{Outcome, Poster, begin_poster};
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::menu_press;
@@ -131,7 +131,7 @@ fn wait_for_menu(
 /// the Agent Display's own menu bar, then on the item in the menu that
 /// opens there. Electron then sees a mouse event, not a shortcut (#39).
 /// `path` runs from the menu bar title down to the item, as
-/// `ax::menu_bar_path` gives it. `go` is checked before every event, with
+/// `ax::menu_bar_path` gives it. The target is checked before every event, with
 /// the user's touch, the app still in front and the menu still open. No
 /// key is ever sent; a menu left open on any stop closes with `AXCancel`.
 /// A press that has to stop while its button is down closes the menu
@@ -143,7 +143,10 @@ pub(crate) fn pick_menu_item(
     target: WindowTarget,
     area: Rect,
     path: &[(usize, String)],
-    go: impl Fn((f64, f64)) -> Result<(), &'static str>,
+    guards: &Checks<
+        impl Fn() -> Result<(), &'static str>,
+        impl Fn((f64, f64)) -> Option<&'static str>,
+    >,
     find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
     can_post_to_target: impl Fn() -> bool,
 ) -> Outcome {
@@ -155,8 +158,11 @@ pub(crate) fn pick_menu_item(
         return Outcome::Refused("the item is not in a menu of the app's menu bar");
     }
     let pid = target.pid;
-    let check = |at| check_input(go(at));
-    if let Err(why) = check(area.mid()).and_then(|()| come_forward(target, || check(area.mid()))) {
+    let check = |at| guards.target_ok(at);
+    let target_ok = || check(area.mid());
+    if let Err(why) =
+        target_ok().and_then(|()| come_forward(target, || guards.loan_ok(), target_ok))
+    {
         return Outcome::Refused(why);
     }
     let allowed = |at| check(at).and_then(|()| check_front(pid));

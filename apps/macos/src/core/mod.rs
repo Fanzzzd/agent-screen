@@ -313,11 +313,18 @@ impl Core {
         self.reclaim.due = true;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(RECLAIM_DELAY).await;
-            this.update(cx, |core, _| {
+            let start = this.update(cx, |core, cx| {
                 core.reclaim.due = false;
+                if core.input_queue.holds_geometry() {
+                    core.reclaim_soon(cx);
+                    return false;
+                }
                 core.reclaim.running = true;
-            })
-            .ok();
+                true
+            });
+            if !matches!(start, Ok(true)) {
+                return;
+            }
             let (helper, result) = cx
                 .background_executor()
                 .spawn(async move {

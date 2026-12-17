@@ -16,8 +16,8 @@ mod grant;
 mod loan;
 
 pub use coordinator::{
-    Click, Direct, DirectAction, Drag, Front, FrontMethod, Gate, HeldPopup, InputQueue, Look,
-    MenuItem, Plan, WAITING_LINE_MS,
+    Click, Direct, DirectAction, DisplayGeometry, Drag, Front, FrontMethod, Gate, GeometryChange,
+    HeldPopup, InputQueue, Look, MenuItem, Plan, WAITING_LINE_MS,
 };
 
 pub const IDLE_MS: u64 = 30_000;

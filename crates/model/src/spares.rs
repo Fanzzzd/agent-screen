@@ -221,9 +221,10 @@ pub fn tidy_may_change(
     idle_secs: f64,
     idle_needed_secs: f64,
     launching: bool,
+    real_input_busy: bool,
     awake_and_unlocked: impl FnOnce() -> bool,
 ) -> bool {
-    idle_secs >= idle_needed_secs && !launching && awake_and_unlocked()
+    idle_secs >= idle_needed_secs && !launching && !real_input_busy && awake_and_unlocked()
 }
 
 #[cfg(test)]
@@ -396,14 +397,15 @@ mod tests {
 
     #[test]
     fn the_tidy_changes_displays_only_while_the_user_is_away() {
-        assert!(tidy_may_change(60.0, 60.0, false, || true));
+        assert!(tidy_may_change(60.0, 60.0, false, false, || true));
         // The user came back during the probe.
-        assert!(!tidy_may_change(0.5, 60.0, false, || true));
-        assert!(!tidy_may_change(60.0, 60.0, true, || true));
-        assert!(!tidy_may_change(60.0, 60.0, false, || false));
+        assert!(!tidy_may_change(0.5, 60.0, false, false, || true));
+        assert!(!tidy_may_change(60.0, 60.0, true, false, || true));
+        assert!(!tidy_may_change(60.0, 60.0, false, true, || panic!("busy")));
+        assert!(!tidy_may_change(60.0, 60.0, false, false, || false));
         // WindowServer is asked only when nothing else stops the tidy.
         let mut asked = false;
-        assert!(!tidy_may_change(1.0, 60.0, false, || {
+        assert!(!tidy_may_change(1.0, 60.0, false, false, || {
             asked = true;
             true
         }));

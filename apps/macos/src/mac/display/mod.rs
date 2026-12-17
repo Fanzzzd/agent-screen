@@ -3,6 +3,7 @@
 
 use super::cg;
 use agent_screen_model::arrangement;
+use agent_screen_model::input_queue::DisplayGeometry;
 use agent_screen_model::landing::Outcome;
 use agent_screen_model::model::{SerialBook, SerialSizes};
 use objc2::msg_send;
@@ -459,10 +460,21 @@ pub(crate) async fn create_spare_parked(
     height: u32,
     serial: Serial,
     others: Vec<u32>,
+    geometry: DisplayGeometry,
     still_idle: fn() -> bool,
 ) -> Result<VirtualDisplay, Option<String>> {
-    create_parked_inner(name, width, height, serial, others, Some(still_idle)).await
+    create_parked_inner(
+        name,
+        width,
+        height,
+        serial,
+        others,
+        Some((geometry, still_idle)),
+    )
+    .await
 }
+
+type SpareCheck = (DisplayGeometry, fn() -> bool);
 
 fn create_if_idle<T>(still_idle: Option<fn() -> bool>, create: impl FnOnce() -> T) -> Option<T> {
     still_idle.is_none_or(|check| check()).then(create)
@@ -483,12 +495,12 @@ async fn create_parked_inner(
     height: u32,
     serial: Serial,
     others: Vec<u32>,
-    still_idle: Option<fn() -> bool>,
+    spare: Option<SpareCheck>,
 ) -> Result<VirtualDisplay, Option<String>> {
     // Creation and parking share the display worker. Otherwise two new
     // displays can choose positions from an incomplete set of origins.
     configure(move || {
-        if still_idle.is_some() && (!cg::users_awake() || cg::screen_locked()) {
+        if spare.is_some() && (!cg::users_awake() || cg::screen_locked()) {
             return Err(None);
         }
         if let Some(why) = creation_refusal() {
@@ -500,7 +512,11 @@ async fn create_parked_inner(
         snapshot_users(&before_screens);
         let online = cg::online().len();
         let previous_fillers = filler_ids();
-        let made = create_if_idle(still_idle, || {
+        let _change = match &spare {
+            Some((geometry, _)) => Some(geometry.begin_change().ok_or(None)?),
+            None => None,
+        };
+        let made = create_if_idle(spare.map(|(_, check)| check), || {
             VirtualDisplay::create(&name, width, height, serial, &others, &before_screens)
         })
         .ok_or(None)?;
