@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.57 (2026-12-17)
+
+### Fixes
+
+- Cards, controls and display previews now curve smoothly into their straight edges. Live pictures and recording playback follow the same corners as their frames.
+- In the Viewer, clicking a contact or avatar could highlight it without opening it when a transparent window covered the Viewer. These clicks now reach controls that check the pointer on release. Dragging keeps the pointer on your screen so it stays in sight.
+
 ## 0.1.56 (2026-12-17)
 
 ### Fixes
