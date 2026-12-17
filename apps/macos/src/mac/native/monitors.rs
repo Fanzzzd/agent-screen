@@ -74,6 +74,7 @@ pub(crate) fn watch_mouse() {
             }
             return;
         }
+        crate::mac::activation_hold::user_acted();
         let towards = if kind == NSEventType::KeyDown {
             // Tab and Command shortcuts such as Command-L or Command-F move
             // the focus, to a text field maybe (`launch_front`).
@@ -118,7 +119,7 @@ pub(crate) fn watch_mouse() {
     let local = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
         // SAFETY: AppKit passes the handler a non-null pointer to an `NSEvent` that outlives the call.
         let ev = unsafe { event.as_ref() };
-        if crate::mac::real_input::is_ours(ev) {
+        if crate::mac::real_input::is_ours(ev) || crate::mac::activation_hold::is_replay_event(ev) {
             return std::ptr::null_mut();
         }
         report_mouse(ev);
@@ -148,7 +149,8 @@ pub(crate) fn watch_mouse() {
         | NSEventMask::FlagsChanged;
     let self_guard = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
         // SAFETY: AppKit passes the handler a non-null pointer to an `NSEvent` that outlives the call.
-        if crate::mac::real_input::is_ours(unsafe { event.as_ref() }) {
+        let ev = unsafe { event.as_ref() };
+        if crate::mac::real_input::is_ours(ev) || crate::mac::activation_hold::is_replay_event(ev) {
             return std::ptr::null_mut();
         }
         event.as_ptr()

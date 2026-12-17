@@ -83,7 +83,7 @@ pub(crate) fn input_method_bundle() -> Option<String> {
     })
 }
 
-pub(super) fn current_source_id() -> Option<String> {
+pub(crate) fn current_source_id() -> Option<String> {
     on_main(|| {
         // SAFETY: returns a retained source or null; `Source` releases it. This runs on the main thread through `on_main`.
         let now = unsafe { TISCopyCurrentKeyboardInputSource() };

@@ -9,7 +9,7 @@ mod buttons;
 mod direct;
 mod gestures;
 mod menu;
-mod observer;
+pub(crate) mod observer;
 mod placement;
 pub(crate) mod release_log;
 mod restore;
@@ -64,7 +64,10 @@ pub(crate) const TAG: i64 = 0x4153_5121;
 /// Whether `EventSourceUserData` marks an event Agent Screen itself posted
 /// or replayed (`real_input::TAG`, `key_hold::TAG`, or `armed_hold::TAG`).
 pub(crate) fn is_agent_screen_tag(mark: i64) -> bool {
-    mark == TAG || super::key_hold::is_replay(mark) || mark == super::armed_hold::TAG
+    super::activation_hold::is_replay(mark)
+        || mark == TAG
+        || super::key_hold::is_replay(mark)
+        || mark == super::armed_hold::TAG
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]

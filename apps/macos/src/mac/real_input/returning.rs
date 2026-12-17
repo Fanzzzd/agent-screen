@@ -1,4 +1,4 @@
-use super::turn::{TURN, associate, warp};
+use super::turn::{associate, lock_turn, warp};
 use super::{cursor_location, observer_token, user_input_seq};
 use crate::mac::cg::{self, DisplayChangeState};
 use agent_screen_model::model::Rect;
@@ -57,7 +57,7 @@ pub(super) fn grant(id: Grant, by_mode: bool) -> bool {
     let token = observer_token();
     let run = |attempt, allow_touch: bool| {
         let (change, users) = user_displays();
-        let turn = TURN.lock();
+        let turn = lock_turn();
         execute(&turn, attempt, change, &users, cursor_location(), || {
             allow_touch || (token.is_some() && token == observer_token() && seq == user_input_seq())
         })

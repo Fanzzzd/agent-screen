@@ -275,14 +275,21 @@ static ACTIVATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// The front app's pid, 0 for none.
 static FRONT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
+static PREVIOUS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+pub(crate) fn previous_front() -> i32 {
+    PREVIOUS.load(std::sync::atomic::Ordering::Acquire)
+}
+
 pub(crate) fn note_activation(front: Option<i32>) {
     // Already noted at the user's press in the Viewer.
     let own = crate::num::own_pid();
     if front == Some(own) && FRONT.load(std::sync::atomic::Ordering::Relaxed) == own {
         return;
     }
-    FRONT.store(front.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
-    let n = ACTIVATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let previous = FRONT.swap(front.unwrap_or(0), std::sync::atomic::Ordering::AcqRel);
+    PREVIOUS.store(previous, std::sync::atomic::Ordering::Release);
+    let n = ACTIVATIONS.fetch_add(1, std::sync::atomic::Ordering::Release) + 1;
     tracing::debug!("input: front app changed ({n}): {front:?}");
 }
 
@@ -363,5 +370,5 @@ pub(crate) fn front() -> Option<i32> {
 
 /// How many app activations macOS has reported so far.
 pub(crate) fn activations() -> u64 {
-    ACTIVATIONS.load(std::sync::atomic::Ordering::Relaxed)
+    ACTIVATIONS.load(std::sync::atomic::Ordering::Acquire)
 }

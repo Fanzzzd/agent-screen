@@ -1,5 +1,6 @@
 //! macOS: `CGVirtualDisplay`, ScreenCaptureKit, SkyLight input, Accessibility.
 
+pub(crate) mod activation_hold;
 pub(crate) mod activity;
 pub(crate) mod aerospace;
 pub(crate) mod alerts;

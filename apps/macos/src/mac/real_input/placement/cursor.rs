@@ -1,5 +1,5 @@
 //! A click-through copy of the attached cursor at its saved hot spot.
-use super::{DispatchQueue, Duration, GESTURE, Point, Post, TURN, cg, now};
+use super::{DispatchQueue, Duration, GESTURE, Point, Post, cg, lock_turn, now};
 use crate::mac::native;
 use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained};
 use objc2_app_kit::{
@@ -26,7 +26,7 @@ pub(super) fn show(post: Post) -> Result<Point, &'static str> {
             refuse(reason);
             return;
         }
-        if !TURN.lock().can_place() {
+        if !lock_turn().can_place() {
             refuse("pointer_busy");
             return;
         }
@@ -83,7 +83,7 @@ pub(super) fn follow() {
     DispatchQueue::main().exec_async(|| {
         PENDING.store(false, Ordering::Relaxed);
         let drawn = {
-            let turn = TURN.lock();
+            let turn = lock_turn();
             super::with_user_displays(|users| turn.drawn(users))
         };
         let Some((x, y)) = drawn else {
@@ -105,7 +105,7 @@ pub(super) fn follow() {
 
 pub(super) fn hide() {
     DispatchQueue::main().exec_async(|| {
-        if TURN.lock().placement().is_none() {
+        if lock_turn().placement().is_none() {
             PANEL.with(|slot| {
                 if let Some(panel) = slot.get() {
                     panel.orderOut(None);

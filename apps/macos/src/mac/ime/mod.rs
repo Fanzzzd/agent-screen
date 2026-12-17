@@ -10,11 +10,11 @@
 //! `agent_screen_model::ime`.
 
 mod borrow;
-mod bounded;
+pub(crate) mod bounded;
 mod desk;
-mod handback;
+pub(crate) mod handback;
 mod idle;
-mod source;
+pub(crate) mod source;
 pub(crate) use borrow::{may_borrow, type_keys};
 pub(crate) use handback::return_front_unless;
 pub(crate) use idle::{note_posted, tidy_user_idle, user_idle};
@@ -59,6 +59,17 @@ unsafe extern "C" {
 
 /// The agent's app this module brought to the front, 0 for none. The guard
 /// that gives the front back to the user's app leaves it alone (issue #67).
+fn set_holding(pid: i32) {
+    use crate::mac::activation_hold::{Slot, set_slot};
+    if pid != 0 {
+        set_slot(Slot::Ime, true);
+    }
+    HOLDING.store(pid, Ordering::SeqCst);
+    if pid == 0 {
+        set_slot(Slot::Ime, false);
+    }
+}
+
 static HOLDING: AtomicI32 = AtomicI32::new(0);
 
 /// Whether a call here holds the front for `pid` now.

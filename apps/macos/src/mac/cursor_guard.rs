@@ -368,9 +368,8 @@ unsafe extern "C-unwind" fn cursor_event_seen(
     }
     // SAFETY: CoreGraphics hands the callback a non-null pointer to an event that stays alive and unaliased for the duration of the callback.
     let cg_event = unsafe { event.as_ref() };
-    if CGEvent::integer_value_field(Some(cg_event), CGEventField::EventSourceUserData)
-        == super::real_input::TAG
-    {
+    let mark = CGEvent::integer_value_field(Some(cg_event), CGEventField::EventSourceUserData);
+    if mark == crate::mac::real_input::TAG || crate::mac::activation_hold::is_replay(mark) {
         return event.as_ptr();
     }
     let loc = CGEvent::location(Some(cg_event));

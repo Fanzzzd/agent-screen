@@ -59,6 +59,10 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/mac/alerts.rs", &[Windows]),
     ("apps/macos/src/mac/app/**", &[Windows]),
     ("apps/macos/src/mac/app_turn.rs", &[AgentInput, Windows]),
+    (
+        "apps/macos/src/mac/activation_hold/**",
+        &[AgentInput, Windows, Autonomy, InputQueue],
+    ),
     ("apps/macos/src/mac/armed_hold/**", &[Autonomy, InputQueue]),
     ("apps/macos/src/mac/assist.rs", &[Settings]),
     ("apps/macos/src/mac/ax/**", &[Elements]),
@@ -202,6 +206,10 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/input_front.rs", &[Windows, AgentInput]),
     ("crates/model/src/input_queue/**", &[InputQueue]),
     ("crates/model/src/hold_takeover.rs", &[AgentInput, Windows]),
+    (
+        "crates/model/src/activation_hold/**",
+        &[AgentInput, Windows],
+    ),
     ("crates/model/src/key_hold.rs", &[AgentInput, Windows]),
     ("crates/model/src/key_window.rs", &[AgentInput]),
     ("crates/model/src/keychord.rs", &[AgentInput]),

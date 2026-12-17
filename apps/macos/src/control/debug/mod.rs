@@ -318,6 +318,7 @@ async fn space_methods(
         // Test hook: what the last hold of the user's keys during a launch
         // did (#110): how many events and key downs, how long, and why it
         // ended. Counts only, never which keys.
+        "debugActivationHold" => Ok(crate::mac::activation_hold::stats()),
         "debugKeyHold" => Ok(match crate::mac::key_hold::last() {
             Some(s) => json!({
                 "events": s.events,

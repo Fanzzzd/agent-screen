@@ -1,7 +1,7 @@
 //! Release Pointer (ADR 0029). Only the final warp and post share the
 //! turn. Neither AppKit nor the return timer waits with a lock held.
 use super::returning;
-use super::turn::{TURN, warp};
+use super::turn::{lock_turn, warp};
 use crate::mac::{
     activity, cg,
     clock::{Stamp, now},
@@ -100,7 +100,7 @@ pub(crate) fn post_viewer(
     if let Err(reason) = check {
         return plain(post, send, reason);
     }
-    let continuing = TURN.lock().held() == Some(post.token);
+    let continuing = lock_turn().held() == Some(post.token);
     let home = (!continuing).then(|| cursor::show(post));
     if let Err(reason) = still_owned(post, target) {
         stop_tracking(post.token);
@@ -111,7 +111,7 @@ pub(crate) fn post_viewer(
     }
     let at = (point.x, point.y);
     let mut gesture = GESTURE.lock();
-    let mut turn = TURN.lock();
+    let mut turn = lock_turn();
     let check = gesture.check_placement(post, bounds, now()).and_then(|()| {
         if !bounds.contains(at) || (up && global(post.at, bounds) != Some(at)) {
             return Err("target_mismatch");
@@ -130,6 +130,7 @@ pub(crate) fn post_viewer(
                     return Err("layout_changed");
                 }
                 turn.place(bounds, saved, now(), layout)
+                    .inspect(|_| turn.sync_busy())
                     .ok_or("placement_unavailable")
             })
         } else {
@@ -213,7 +214,7 @@ fn schedule(serial: ReleasePointer, delay: Duration, timer: Timer) -> bool {
     queue
         .after(when, move || {
             let mut gesture = GESTURE.lock();
-            let mut turn = TURN.lock();
+            let mut turn = lock_turn();
             match timer {
                 Timer::Drag => {
                     let Some(end) = turn.expiry(serial) else {
@@ -246,7 +247,7 @@ pub(crate) fn stop_tracking(token: Token) {
 
 fn stop_locked(gesture: &mut agent_screen_model::viewer_gesture::ViewerGesture, token: Token) {
     gesture.stop_tracking(token);
-    let mut turn = TURN.lock();
+    let mut turn = lock_turn();
     if turn.held() == Some(token) {
         preempt(&mut turn);
     }
@@ -291,7 +292,7 @@ pub(crate) fn cancel_release() {
 
 pub(crate) fn session_pause(reason: Pause, paused: bool) {
     let mut gesture = GESTURE.lock();
-    let mut turn = TURN.lock();
+    let mut turn = lock_turn();
     turn.pause(reason, paused);
     gesture.interrupt_release();
     preempt(&mut turn);
@@ -299,9 +300,9 @@ pub(crate) fn session_pause(reason: Pause, paused: bool) {
 
 /// A loan that starts and ends while the worker is waiting still
 /// invalidates the original press. Always lock gesture before turn.
-pub(super) fn for_loan() -> parking_lot::MutexGuard<'static, PointerTurn> {
+pub(super) fn for_loan() -> super::turn::TurnGuard {
     let mut gesture = GESTURE.lock();
-    let turn = TURN.lock();
+    let turn = lock_turn();
     gesture.interrupt_release();
     turn
 }
@@ -313,7 +314,7 @@ pub(super) fn preempt(turn: &mut PointerTurn) -> Option<Point> {
 /// Invalidate even a queued up before the tap tests the next press.
 pub(crate) fn interrupt_viewer(input: PointerInput, timestamp: Stamp, at: Point) -> TapPoint {
     let mut gesture = GESTURE.lock();
-    let mut turn = TURN.lock();
+    let mut turn = lock_turn();
     let action = with_pointer_layout(|layout| turn.pointer_input(input, timestamp, at, layout));
     let point = apply_action(action.as_ref(), at, || {
         if let Some(token) = turn.held() {
