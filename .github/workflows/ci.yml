@@ -52,6 +52,10 @@ jobs:
         run: .github/scripts/check-docs-links.py
       - name: Do the docs link rules hold?
         run: .github/scripts/test-docs-links.sh
+      - name: Do the label allowlist and issue templates stay in sync?
+        run: .github/scripts/check-labels.sh
+      - name: Do the label check rules hold?
+        run: .github/scripts/test-labels.sh
       - name: Does crates/model reject OS, thread, and socket calls?
         run: .github/scripts/test-model-isolation.sh
       - name: Do the ratchet comparison rules hold?

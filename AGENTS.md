@@ -58,4 +58,10 @@ The test scripts are Rust too, in `tests/e2e` (see `docs/DEVELOPMENT.md`, Test).
 
 ## Issues
 
-Issues live in GitHub Issues of the public repo `Fanzzzd/agent-screen`, via the `gh` CLI: see `docs/agents/issue-tracker.md`. Labels: `docs/agents/triage-labels.md`.
+Issues live in GitHub Issues of the public repo `Fanzzzd/agent-screen`, via the `gh` CLI: see `docs/agents/issue-tracker.md`.
+
+- Use GitHub Issue Types for `Bug`, `Feature` and `Task`.
+- Apply only existing labels listed in `.github/labels.json`.
+- Never create, rename or delete labels during triage.
+- Propose taxonomy changes through a pull request.
+- See `docs/agents/triage-labels.md` for triage transitions.

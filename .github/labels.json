@@ -1,0 +1,37 @@
+[
+  {
+    "name": "needs-triage",
+    "color": "fbca04",
+    "description": "Awaiting maintainer review"
+  },
+  {
+    "name": "needs-info",
+    "color": "d4c5f9",
+    "description": "Waiting for the reporter to answer a maintainer's question"
+  },
+  {
+    "name": "ready-for-agent",
+    "color": "0e8a16",
+    "description": "Ready for implementation by a contributor or an AI agent"
+  },
+  {
+    "name": "good first issue",
+    "color": "7057ff",
+    "description": "Suitable for a first-time contributor"
+  },
+  {
+    "name": "dependencies",
+    "color": "0366d6",
+    "description": "Dependency updates"
+  },
+  {
+    "name": "github_actions",
+    "color": "000000",
+    "description": "GitHub Actions dependency updates"
+  },
+  {
+    "name": "rust",
+    "color": "000000",
+    "description": "Rust dependency updates"
+  }
+]

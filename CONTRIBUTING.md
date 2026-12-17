@@ -8,6 +8,11 @@ Use [GitHub Issues](https://github.com/Fanzzzd/agent-screen/issues) for bugs and
 
 For a bug report or a fix-verification report, follow [Reporting bugs](docs/REPORTING_BUGS.md). Keep the failing session's diagnostics and the reproduction result.
 
+- Anyone can take a `ready-for-agent` issue. Look for `good first issue` if you're new here.
+- To claim an unassigned issue, leave a comment saying you'll work on it.
+- `needs-triage` means a maintainer hasn't reviewed the issue yet.
+- `needs-info` means the reporter has a question to answer in the comments.
+
 ## Build and check
 
 Agent Screen builds on a Mac with macOS 26's SDK. The toolchain is pinned in `rust-toolchain.toml`. [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) has the layout, the build and every test script.
