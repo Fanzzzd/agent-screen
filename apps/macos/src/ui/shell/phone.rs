@@ -355,6 +355,7 @@ impl Shell {
                     .collect();
                 if shell.viewer_open
                     && let Some(vid) = shell.viewer_phone.clone()
+                    && !shell.core.read(cx).phones.is_absent(&vid)
                     && let Some(info) = infos.iter().find(|i| i.id == vid && !i.available).cloned()
                 {
                     let changed = Self::make_phone_changed_cb(cx);

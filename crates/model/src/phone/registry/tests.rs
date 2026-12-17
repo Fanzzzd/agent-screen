@@ -292,6 +292,60 @@ fn phone_attachment_persists_and_clears_negotiation_intent() {
 }
 
 #[test]
+fn coredevice_replug_keeps_only_the_original_live_attachment_across_fast_scans() {
+    let mut phone = session("ios-usb:one", "iPhone", PhonePlatform::IosUsb, true);
+    phone.info.route = PhoneRoute::IosCoreDevice;
+    let mut phones = registry(&[&phone]);
+    let id = &phone.info.id;
+    phones.attach(id, owner("agent", "Agent", 7), None).unwrap();
+    let generation = phones.get(id).unwrap().attachment_id;
+    for now in 1..=300 {
+        assert!(phones.sync_with_grace(vec![], 3, now).is_empty());
+        assert!(phones.is_absent(id));
+        assert!(!phones.get(id).unwrap().info.available);
+    }
+    phones.sync_with_grace(vec![phone.info.clone()], 3, REPLUG_WINDOW_MS);
+    assert!(!phones.is_absent(id));
+    let restored = phones.get(id).unwrap();
+    assert!(restored.info.available);
+    assert!(restored.held_by("agent", 7));
+    assert_eq!(restored.attachment_id, generation);
+}
+
+#[test]
+fn coredevice_replug_expires_even_between_scans_and_respects_explicit_disconnect() {
+    let mut phone = session("ios-usb:one", "iPhone", PhonePlatform::IosUsb, true);
+    phone.info.route = PhoneRoute::IosCoreDevice;
+    let id = &phone.info.id;
+    for returns in [true, false] {
+        let mut phones = registry(&[&phone]);
+        phones.attach(id, owner("agent", "Agent", 7), None).unwrap();
+        phones.sync_with_grace(vec![], 3, 100);
+        let snapshot = if returns {
+            vec![phone.info.clone()]
+        } else {
+            vec![]
+        };
+        assert_eq!(
+            phones.sync_with_grace(snapshot, 3, 100 + REPLUG_WINDOW_MS),
+            vec![id.clone()]
+        );
+        assert_eq!(
+            phones.get(id).map(PhoneSession::is_live),
+            returns.then_some(false)
+        );
+    }
+    let mut phones = registry(&[&phone]);
+    phones.attach(id, owner("agent", "Agent", 7), None).unwrap();
+    for now in 0..4 {
+        phones.sync_with_grace(vec![], 3, now);
+    }
+    phones.detach(id, true);
+    assert_eq!(phones.sync_with_grace(vec![], 3, 5), vec![id.clone()]);
+    assert!(phones.kept.contains(id));
+}
+
+#[test]
 fn sync_with_grace_holds_transient_misses_and_evicts_on_limit() {
     let mut phones = Phones::default();
     let info = PhoneInfo {
@@ -306,7 +360,7 @@ fn sync_with_grace_holds_transient_misses_and_evicts_on_limit() {
         status_note: None,
         is_physical: true,
     };
-    assert!(phones.sync_with_grace(vec![info.clone()], 3).is_empty());
+    assert!(phones.sync_with_grace(vec![info.clone()], 3, 0).is_empty());
     assert!(
         phones
             .attach(&info.id, owner("sess-1", "Claude", 1), None)
@@ -315,19 +369,19 @@ fn sync_with_grace_holds_transient_misses_and_evicts_on_limit() {
     assert!(phones.begin_takeover(&info.id));
 
     // Miss #1 and #2: preserved with available=false, owner & takeover intact.
-    assert!(phones.sync_with_grace(vec![], 3).is_empty());
+    assert!(phones.sync_with_grace(vec![], 3, 0).is_empty());
     let s1 = phones.get(&info.id).expect("kept on miss 1");
     assert!(!s1.info.available);
     assert!(s1.is_live());
     assert!(s1.takeover);
 
-    assert!(phones.sync_with_grace(vec![], 3).is_empty());
+    assert!(phones.sync_with_grace(vec![], 3, 0).is_empty());
     let s2 = phones.get(&info.id).expect("kept on miss 2");
     assert!(!s2.info.available);
     assert!(s2.is_live());
 
     // Recovery before miss #3 restores availability and resets miss counter.
-    assert!(phones.sync_with_grace(vec![info.clone()], 3).is_empty());
+    assert!(phones.sync_with_grace(vec![info.clone()], 3, 0).is_empty());
     let recovered = phones.get(&info.id).expect("recovered");
     assert!(recovered.info.available);
     assert!(recovered.info.status_note.is_none());
@@ -335,9 +389,9 @@ fn sync_with_grace_holds_transient_misses_and_evicts_on_limit() {
     assert!(recovered.takeover);
 
     // Fresh 3 consecutive misses now evict on the 3rd miss.
-    assert!(phones.sync_with_grace(vec![], 3).is_empty());
-    assert!(phones.sync_with_grace(vec![], 3).is_empty());
-    assert_eq!(phones.sync_with_grace(vec![], 3), vec![info.id.clone()]);
+    assert!(phones.sync_with_grace(vec![], 3, 0).is_empty());
+    assert!(phones.sync_with_grace(vec![], 3, 0).is_empty());
+    assert_eq!(phones.sync_with_grace(vec![], 3, 0), vec![info.id.clone()]);
     assert!(phones.get(&info.id).is_none());
 }
 
@@ -356,9 +410,9 @@ fn sync_with_grace_evicts_dismissed_phone_immediately_when_absent() {
         status_note: None,
         is_physical: true,
     };
-    phones.sync_with_grace(vec![info.clone()], 3);
+    phones.sync_with_grace(vec![info.clone()], 3, 0);
     phones.dismiss(&info.id);
-    assert_eq!(phones.sync_with_grace(vec![], 3), vec![info.id.clone()]);
+    assert_eq!(phones.sync_with_grace(vec![], 3, 0), vec![info.id.clone()]);
     assert!(phones.get(&info.id).is_none());
 }
 
@@ -379,7 +433,7 @@ fn a_lost_connection_lists_the_phone_unavailable_until_discovery_sees_it_ready()
         status_note: None,
         is_physical: true,
     };
-    assert!(phones.sync_with_grace(vec![info.clone()], 3).is_empty());
+    assert!(phones.sync_with_grace(vec![info.clone()], 3, 0).is_empty());
     let attempt = phones
         .attach(&info.id, owner("s", "Codex", 1), None)
         .unwrap();
@@ -396,7 +450,7 @@ fn a_lost_connection_lists_the_phone_unavailable_until_discovery_sees_it_ready()
         Some("USB connection lost: gone")
     );
     // The next discovery that sees it ready lists it again.
-    assert!(phones.sync_with_grace(vec![info.clone()], 3).is_empty());
+    assert!(phones.sync_with_grace(vec![info.clone()], 3, 0).is_empty());
     let back = phones.get(&info.id).expect("back");
     assert!(back.info.available);
     assert!(back.info.status_note.is_none());

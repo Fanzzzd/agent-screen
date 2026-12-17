@@ -504,7 +504,9 @@ impl Core {
     ) -> Vec<PhoneId> {
         let dismissed_before = self.phones.dismissed.clone();
         let persisted_before = self.phones.dismissed_to_json();
-        let gone = self.phones.sync_with_grace(discovered, max_misses);
+        let gone = self
+            .phones
+            .sync_with_grace(discovered, max_misses, self.elapsed_ms());
         let newly_dismissed: Vec<PhoneId> = self
             .phones
             .dismissed

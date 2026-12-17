@@ -314,7 +314,7 @@ impl Phones {
                 self.restored_mirroring_seq.remove(&name);
             }
             self.note_dismissed_name(pid);
-            self.miss_counts.remove(pid);
+            self.absent.remove(pid);
             self.detach(pid, true);
             self.requests.retain(|r| r.phone_id != *pid);
         }

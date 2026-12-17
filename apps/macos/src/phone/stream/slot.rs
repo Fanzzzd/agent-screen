@@ -238,7 +238,6 @@ pub(super) mod tests {
     use super::*;
     use crate::phone::stream::tiers::{StreamHealth, StreamTransport};
     use core_video::pixel_buffer::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
-    use std::time::{Duration, Instant};
 
     pub(in crate::phone::stream) fn tiny_pixel_buffer() -> CVPixelBuffer {
         CVPixelBuffer::new(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, 2, 2, None)
@@ -264,37 +263,35 @@ pub(super) mod tests {
         let latest = Arc::new(LatestPhoneFrame::new());
         let (tx, _rx) = mpsc::unbounded();
         let sink = FrameSink::new(latest.clone(), latest.epoch(), tx, "test:concurrent".into());
-        let stop_thread = Arc::new(AtomicBool::new(false));
+        let (started, first) = std::sync::mpsc::sync_channel(0);
+        let (stopped, after_drop) = std::sync::mpsc::channel();
         let sink_worker = sink.clone();
-        let stop_worker = stop_thread.clone();
 
         let transport = Box::new(ThreadedTransport { sink });
         let worker = std::thread::spawn(move || {
-            while !stop_worker.load(Ordering::Relaxed) {
-                sink_worker.publish(tiny_pixel_buffer());
+            let frame = tiny_pixel_buffer();
+            assert!(sink_worker.publish(frame.clone()));
+            started.send(()).unwrap();
+            while matches!(
+                after_drop.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ) {
+                sink_worker.publish(frame.clone());
                 std::thread::yield_now();
             }
+            assert!(!sink_worker.publish(frame));
         });
-
-        // Wait until at least one frame has published.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while latest.count() == 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        first.recv().unwrap();
         assert!(latest.count() > 0);
-
-        // Drop transport while producer thread keeps calling `sink.publish()`.
         drop(transport);
         let count_after_drop = latest.count();
-        std::thread::sleep(Duration::from_millis(20));
+        stopped.send(()).unwrap();
+        worker.join().unwrap();
         assert_eq!(
             latest.count(),
             count_after_drop,
             "zero frames may publish after StreamTransport::drop returns"
         );
-
-        stop_thread.store(true, Ordering::Relaxed);
-        worker.join().unwrap();
     }
 
     #[test]

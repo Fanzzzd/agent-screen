@@ -20,6 +20,38 @@ use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
 use alloc::collections::VecDeque;
 
+const REPLUG_WINDOW_MS: u64 = 180_000;
+
+#[derive(Debug)]
+struct Absence {
+    replug_until_ms: Option<u64>,
+    scans: u8,
+}
+
+impl Absence {
+    fn new(session: &PhoneSession, now_ms: u64) -> Self {
+        let attached =
+            session.info.route == crate::phone::PhoneRoute::IosCoreDevice && session.is_live();
+        Self {
+            replug_until_ms: attached.then(|| now_ms.saturating_add(REPLUG_WINDOW_MS)),
+            scans: 0,
+        }
+    }
+
+    fn expired(&self, now_ms: u64) -> bool {
+        self.replug_until_ms.is_some_and(|until| now_ms >= until)
+    }
+
+    fn evict(&mut self, session: &PhoneSession, max_misses: u8, now_ms: u64) -> bool {
+        self.scans = self.scans.saturating_add(1);
+        if self.replug_until_ms.is_some() && session.is_live() {
+            self.expired(now_ms)
+        } else {
+            self.scans >= max_misses
+        }
+    }
+}
+
 /// Pure state registry for discovered phones, claims, Takeover, Kept phones,
 /// dismissed phones, and pending access requests.
 #[derive(Default, Debug)]
@@ -67,10 +99,7 @@ pub struct Phones {
     /// this app run, preserved across detach/unplug so an ended-display reply
     /// knows whether the calling session owned it in the current run.
     last_owner: BTreeMap<PhoneId, (String, u64)>,
-    /// Consecutive discovery scans where a previously connected phone was
-    /// absent, used by `sync_with_grace` so a momentary USB/ADB hiccup does
-    /// not slam the Viewer shut or drop a live session.
-    miss_counts: BTreeMap<PhoneId, u8>,
+    absent: BTreeMap<PhoneId, Absence>,
 }
 
 impl Phones {
@@ -78,20 +107,34 @@ impl Phones {
     /// ownership, Takeover, or pointer state for phones that remain connected.
     /// Phones missing from `discovered` are removed immediately.
     pub fn sync(&mut self, discovered: Vec<PhoneInfo>) -> Vec<PhoneId> {
-        self.sync_with_grace(discovered, 1)
+        self.sync_with_grace(discovered, 1, 0)
     }
 
-    /// Merge a fresh discovery snapshot while giving non-dismissed devices up
-    /// to `max_misses - 1` transient scan misses (marked `available = false`
-    /// while preserving ownership, Takeover, and Viewer state) before evicting
-    /// them on miss `max_misses`. `max_misses <= 1` behaves identically to
-    /// `sync()`.
-    pub fn sync_with_grace(&mut self, discovered: Vec<PhoneInfo>, max_misses: u8) -> Vec<PhoneId> {
+    /// Whether the last discovery pass missed this phone.
+    pub fn is_absent(&self, id: &str) -> bool {
+        self.absent.contains_key(id)
+    }
+
+    /// Retain missing phones as unavailable until `max_misses`. With grace
+    /// enabled, an attached `CoreDevice` iPhone gets three minutes to return
+    /// regardless of scan frequency. `now_ms` is monotonic.
+    pub fn sync_with_grace(
+        &mut self,
+        discovered: Vec<PhoneInfo>,
+        max_misses: u8,
+        now_ms: u64,
+    ) -> Vec<PhoneId> {
         let max_misses = max_misses.max(1);
+        let mut gone = Vec::new();
         let mut seen = BTreeSet::new();
         for mut info in discovered {
             seen.insert(info.id.clone());
-            self.miss_counts.remove(&info.id);
+            if let Some(absence) = self.absent.remove(&info.id)
+                && absence.expired(now_ms)
+            {
+                self.devices.remove(&info.id);
+                gone.push(info.id.clone());
+            }
             if let Some(existing) = self.devices.get_mut(&info.id) {
                 if info.screen_size.0 == 0 || info.screen_size.1 == 0 {
                     info.screen_size = existing.info.screen_size;
@@ -111,7 +154,6 @@ impl Phones {
             .filter(|id| !seen.contains(*id))
             .cloned()
             .collect();
-        let mut gone = Vec::new();
         for id in missing {
             // Dismissed devices leave immediately so offline-restore and
             // twin-propagation state stay exact.
@@ -119,11 +161,16 @@ impl Phones {
                 gone.push(id);
                 continue;
             }
-            let misses = self.miss_counts.entry(id.clone()).or_insert(0);
-            *misses = misses.saturating_add(1);
-            if *misses >= max_misses {
+            let Some(session) = self.devices.get_mut(&id) else {
+                continue;
+            };
+            let absence = self
+                .absent
+                .entry(id.clone())
+                .or_insert_with(|| Absence::new(session, now_ms));
+            if absence.evict(session, max_misses, now_ms) {
                 gone.push(id);
-            } else if let Some(session) = self.devices.get_mut(&id) {
+            } else {
                 session.attempts.note_probe_miss();
                 session.info.available = false;
                 session.info.status_note =
@@ -131,12 +178,18 @@ impl Phones {
             }
         }
         for id in &gone {
-            self.devices.remove(id);
-            self.miss_counts.remove(id);
+            if !seen.contains(id) {
+                self.devices.remove(id);
+            }
+            self.absent.remove(id);
             self.requests.retain(|r| &r.phone_id != id);
         }
-        self.miss_counts
-            .retain(|id, _| self.devices.contains_key(id));
+        self.absent.retain(|id, _| self.devices.contains_key(id));
+        self.sync_dismissals();
+        gone
+    }
+
+    fn sync_dismissals(&mut self) {
         // Backfill device-name metadata ONLY for IDs loaded from a legacy array
         // JSON file (never for an explicit dismissal of an unnamed Mirroring
         // window, which must not later bind to whichever iPhone Mirroring opens).
@@ -200,7 +253,6 @@ impl Phones {
                 }
             }
         }
-        gone
     }
 
     pub fn get(&self, id: &str) -> Option<&PhoneSession> {

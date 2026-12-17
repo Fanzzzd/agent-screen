@@ -436,7 +436,10 @@ pub(super) async fn use_phone(
         })
         .map_err(|message| with_phones(ControlError::not_found(message), &phones))?;
 
-    if !target.available && !phone::caps(&target).prepares_on_capture {
+    if !target.available
+        && (!phone::caps(&target).prepares_on_capture
+            || core.read_with(cx, |c, _| c.phones.is_absent(&target.id)))
+    {
         return Err(ControlError::failed(
             target
                 .status_note
