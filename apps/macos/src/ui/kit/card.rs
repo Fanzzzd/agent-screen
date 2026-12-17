@@ -6,7 +6,7 @@ use super::{
 use crate::i18n::t;
 use crate::model::DisplayId;
 use crate::num::to_f32;
-use crate::ui::theme::{self, Theme};
+use crate::ui::theme::Theme;
 use core_video::pixel_buffer::CVPixelBuffer;
 use gpui::{
     Bounds, InteractiveElement, IntoElement, ObjectFit, ParentElement, Pixels, Role, SharedString,
@@ -98,11 +98,14 @@ pub(crate) fn button_row() -> gpui::Div {
 
 /// Rounded live thumbnail container for a display, showing the captured frame
 /// when Screen Recording is granted or a waiting placeholder otherwise.
+/// The mask covers the picture and its overlays. Add strokes afterwards.
 pub(crate) fn display_thumb(
     id: DisplayId,
     frame: Option<CVPixelBuffer>,
     fit: (f32, f32),
     theme: &Theme,
+    surround: gpui::Hsla,
+    overlays: impl FnOnce(gpui::Div) -> gpui::Div,
 ) -> gpui::Div {
     let picture = match frame.filter(|_| crate::mac::permissions::last().screen) {
         Some(frame) => surface(frame)
@@ -115,11 +118,12 @@ pub(crate) fn display_thumb(
         .relative()
         .w(px(fit.0))
         .h(px(fit.1))
-        .rounded(px(9.))
+        .rounded(px(super::THUMB_RADIUS))
         .overflow_hidden()
         .bg(theme.screen_empty)
         .child(picture)
-        .child(theme::round_corners(9., theme.card))
+        .map(overlays)
+        .child(super::corner_mask(super::THUMB_RADIUS, surround))
 }
 
 /// The family's reason: up to two lines, the rest in its tooltip.

@@ -145,6 +145,7 @@ pub(super) fn queue_picture(
     frame: Option<CVPixelBuffer>,
     view: &QueueView,
     theme: &Theme,
+    background: gpui::Hsla,
 ) -> gpui::AnyElement {
     let fit = picture(size);
     let numbered = view.items.len() > 1;
@@ -220,25 +221,21 @@ pub(super) fn queue_picture(
         .flex_none()
         .flex()
         .justify_center()
-        .child(
-            display_thumb(id, frame, fit, theme)
-                .child(
-                    canvas(
-                        |_, _, _| {},
-                        move |bounds: Bounds<Pixels>,
-                              (),
-                              window: &mut Window,
-                              _: &mut gpui::App| {
-                            paint_marks(bounds, &marks, &colors, window);
-                        },
-                    )
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full(),
+        .child(display_thumb(id, frame, fit, theme, background, |d| {
+            d.child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds: Bounds<Pixels>, (), window: &mut Window, _: &mut gpui::App| {
+                        paint_marks(bounds, &marks, &colors, window);
+                    },
                 )
-                .children(badges),
-        )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
+            .children(badges)
+        }))
         .into_any_element()
 }
 

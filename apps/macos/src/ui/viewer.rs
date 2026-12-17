@@ -1,7 +1,7 @@
 //! The Viewer: the large panel that mirrors one Agent Display and forwards
 //! the user's input to it.
 
-use super::kit::{Panel, elevation};
+use super::kit::{Panel, corner_mask, elevation, paint_corner_mask};
 use super::pointer;
 use super::shell::{Shell, tell};
 use super::status::{AccessLine, Kind, Status, Wait};
@@ -1427,7 +1427,6 @@ impl Viewer {
             .overflow_hidden()
             .bg(theme.screen_empty)
             .child(picture)
-            .child(theme::round_corners(SCREEN_RADIUS, theme.card))
             // The capture leaves out the user's menu bar; the agent app's
             // own menus go in its place, where a click opens them.
             .when_some(IMAGE.with(Cell::get), |d, image| {
@@ -1441,6 +1440,7 @@ impl Viewer {
                 ))
             })
             .child(pointer::layer(id, pointer, size, theme.accent))
+            .child(corner_mask(SCREEN_RADIUS, theme.card))
             .when_some(outline, |d, (color, width)| {
                 d.child(
                     div()
@@ -1777,9 +1777,6 @@ impl Viewer {
                     f32::from(c.size.width),
                     f32::from(c.size.height),
                 )));
-                if has_frame {
-                    theme::paint_corners(window, c, theme::phone_screen_radius(ratio, c), card);
-                }
                 if let Some(pt) = pointer {
                     let x = f32::from(c.origin.x)
                         + (pt.x as f32 / screen_size.0.max(1) as f32) * f32::from(c.size.width);
@@ -1795,6 +1792,9 @@ impl Viewer {
                             .border_widths(px(2.))
                             .border_color(accent),
                     );
+                }
+                if has_frame {
+                    paint_corner_mask(window, c, theme::phone_screen_radius(ratio, c), card);
                 }
             },
         )

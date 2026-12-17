@@ -686,7 +686,8 @@ impl Render for Recordings {
                             .rounded(px(10.))
                             .bg(theme.screen_empty)
                             .child(picture)
-                            .child(pointer::playback_layer(sample, video_size, theme.accent)),
+                            .child(pointer::playback_layer(sample, video_size, theme.accent))
+                            .child(kit::corner_mask(10., theme.card)),
                     )
                     .child(seek)
                     .child(controls)

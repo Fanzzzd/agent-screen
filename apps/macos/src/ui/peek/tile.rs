@@ -161,8 +161,8 @@ pub(super) fn tile(
                 .items_center()
                 .justify_center()
                 .child(
-                    kit::display_thumb(id, frame, fit, theme)
-                        .child(pointer::layer(id, pointer, size, theme.accent))
+                    kit::display_thumb(id, frame, fit, theme, theme.card, |d| {
+                        d.child(pointer::layer(id, pointer, size, theme.accent))
                         .when_some(remind, |d, remind| {
                             d.child(reminder(remind, size, fit, theme, shell))
                         })
@@ -175,12 +175,13 @@ pub(super) fn tile(
                             access.filter(|_| remind.is_none() && wait == Wait::None),
                             |d, access| d.child(access_pill(id, access, theme, revoke)),
                         )
+                    })
                         // Hover and "currently open" both show as a ring.
                         .child(
                             div()
                                 .absolute()
                                 .inset_0()
-                                .rounded(px(9.))
+                                .rounded(px(kit::THUMB_RADIUS))
                                 .border(px(if ringed { 2. } else { 0. }))
                                 .border_color(ring)
                                 .when(!ringed, |ring| {

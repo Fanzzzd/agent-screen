@@ -186,6 +186,10 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/claims.rs", &[Windows]),
     ("crates/model/src/claims/**", &[Windows]),
     ("crates/model/src/connect_policy.rs", &[Displays]),
+    (
+        "crates/model/src/continuous_corner.rs",
+        &[Viewer, Peek, Recording, InputQueue],
+    ),
     ("crates/model/src/cursor_guard.rs", &[Displays, InputQueue]),
     // Which debug methods each build answers: every script drives them.
     ("crates/model/src/debug_gate.rs", &[]),
