@@ -9,7 +9,7 @@ use crate::mac::cg;
 use crate::mac::click_diagnostics as diagnostics;
 use crate::mac::click_diagnostics::{Click, Event as ClickEvent, Phase};
 use crate::mac::viewer_input::GESTURE;
-use crate::model::{Rect, WindowTarget};
+use crate::model::Rect;
 use agent_screen_model::app_turn::What;
 use agent_screen_model::viewer_gesture::{GrabProgress, Post, global};
 use agent_screen_model::viewer_keys::Secrecy;
@@ -107,23 +107,6 @@ impl Forwarder {
             busy,
         }
     }
-}
-
-/// The window keys would go to now: the one focused while it is on the
-/// display, else the display's topmost.
-pub(super) fn keys_target_now(focused: Option<WindowTarget>, within: Rect) -> Option<WindowTarget> {
-    let list = hits();
-    focused
-        .filter(|t| {
-            list.iter()
-                .any(|h| (h.host == *t || h.target == *t) && within.intersects(&h.bounds))
-        })
-        .or_else(|| {
-            list.iter()
-                .filter(|h| within.contains(h.bounds.mid()))
-                .find(|h| h.layer == 0)
-                .map(|h| h.target)
-        })
 }
 
 impl Worker {
@@ -465,7 +448,7 @@ impl Forwarder {
             if moved {
                 p.moved_at = Some(Instant::now());
             }
-            p.waiting = Some((w.focused, within, ticket));
+            p.waiting = Some((w.focused.clone(), w.known.clone(), within, ticket));
             changed.notify_all();
         });
     }
@@ -510,6 +493,7 @@ impl Forwarder {
             // The one last clicked, if it is still there.
             let target = w
                 .focused
+                .target()
                 .filter(|t| there.contains(t))
                 .or_else(|| there.first().copied());
             let Some(target) = target else {

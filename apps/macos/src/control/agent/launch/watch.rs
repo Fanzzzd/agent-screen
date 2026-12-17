@@ -99,6 +99,7 @@ pub(in crate::control::agent) fn adopt_undescribed(
     path: std::path::PathBuf,
     window: Option<u32>,
     before: std::collections::HashSet<u32>,
+    tabs: crate::mac::catch::TabGuard,
     asked_at: Instant,
     user_window: Option<WindowTarget>,
     cx: &mut AsyncApp,
@@ -146,6 +147,10 @@ pub(in crate::control::agent) fn adopt_undescribed(
                         pid,
                         window_id: found,
                     };
+                    let guard = tabs.clone();
+                    if off(cx, move || guard.blocks(target)).await {
+                        return;
+                    }
                     let placed = settle(&core, target, id, cx).await;
                     if placed.is_ok() {
                         // Placing it made it key; the user's window gets
@@ -309,6 +314,7 @@ pub(in crate::control::agent) async fn watch_late_document(
     id: DisplayId,
     pid: i32,
     before: &std::collections::HashSet<u32>,
+    tabs: crate::mac::catch::TabGuard,
     document: Option<std::path::PathBuf>,
     document_catch: Option<crate::mac::catch::Catch>,
     launching: Option<crate::mac::catch::Launching>,
@@ -352,6 +358,9 @@ pub(in crate::control::agent) async fn watch_late_document(
             if marked_until.is_some_and(|until| Instant::now() >= until) {
                 break;
             }
+            if tabs.blocked().is_some() {
+                break;
+            }
             let taken = document_catch
                 .as_ref()
                 .and_then(crate::mac::catch::Catch::taken);
@@ -369,7 +378,10 @@ pub(in crate::control::agent) async fn watch_late_document(
                 })
                 .await;
             if let Some(late) = late {
-                place_logged(&core, late.target, id, cx).await;
+                let guard = tabs.clone();
+                if !off(cx, move || guard.blocks(late.target)).await {
+                    place_logged(&core, late.target, id, cx).await;
+                }
                 break;
             }
             if !takes_windows(&core, id, cx) {

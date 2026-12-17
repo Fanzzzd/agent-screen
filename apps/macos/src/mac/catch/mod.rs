@@ -4,6 +4,8 @@
 //! workspace and lays their windows out around it.
 
 mod observer;
+mod tabs;
+pub(crate) use tabs::{BlockedTab, TabGuard};
 mod workers;
 
 pub(crate) use observer::Catch;

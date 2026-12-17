@@ -1,7 +1,7 @@
 //! Keyboard Borrow through the user’s input method (ADR 0008).
 
 use super::super::Params;
-use super::keyboard::{app_busy, app_turn, keys_allowed, no_keyboard_target};
+use super::keyboard::{app_turn, keys_allowed, keys_refused};
 use super::stopped_input;
 use crate::control::off;
 use crate::control::server::ControlError;
@@ -35,9 +35,9 @@ pub(in crate::control::agent) async fn through_input_method(
             return Err(stopped_input(id, "the keys", false));
         }
         // Busy first: every forwarder job, `keys_done` too, clears it.
-        let busy = app_busy(core, &forwarder, cx).await;
+        let error = keys_refused(core, &forwarder, id, cx).await;
         forwarder.keys_done().await;
-        return Err(busy.unwrap_or_else(no_keyboard_target));
+        return Err(error);
     };
     let run = Borrowing {
         core,
@@ -69,7 +69,13 @@ pub(in crate::control::agent) async fn through_input_method(
             return Err(busy);
         }
     };
-    if run.forwarder.keys_target(bounds).await != Some(target) {
+    let current = run.forwarder.keys_target(bounds).await;
+    if current != Some(target) {
+        if current.is_none() && !run.forwarder.agent_stopped() {
+            let error = keys_refused(core, &run.forwarder, id, cx).await;
+            run.forwarder.keys_done().await;
+            return Err(error);
+        }
         let was_stopped = run.forwarder.agent_stopped();
         run.forwarder.keys_done().await;
         if was_stopped {
@@ -111,14 +117,17 @@ impl Borrowing<'_> {
             )));
         }
         keys_allowed(core, id, forwarder, bounds, cx).await?;
-        if forwarder.keys_target(bounds).await != Some(self.target) {
+        let current = forwarder.keys_target(bounds).await;
+        if current != Some(self.target) {
             if forwarder.agent_stopped() {
                 return Err(stopped_input(id, "the keys", false));
             }
-            let busy = app_busy(core, forwarder, cx).await;
-            return Err(busy.unwrap_or_else(|| ControlError::failed(
+            if current.is_none() {
+                return Err(keys_refused(core, forwarder, id, cx).await);
+            }
+            return Err(ControlError::failed(
                 "the window that would take the keys changed while they waited for the user's hands to rest, so nothing was typed. Take a screenshot and try again",
-            )));
+            ));
         }
         Ok(())
     }

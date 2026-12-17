@@ -78,7 +78,7 @@ fn ready_popup_button(
         return Err(PopupTyped::Gone);
     }
     w.refused = None;
-    w.focus_waking_checked(target, false, &is_stopped);
+    w.focus_waking_checked(target, target, false, &is_stopped);
     if is_stopped() {
         return Err(PopupTyped::Stopped(0));
     }
@@ -161,7 +161,7 @@ impl Forwarder {
             if is_stopped() {
                 return Sent::Nowhere;
             }
-            let Some(target) = w.focused else {
+            let Some(target) = w.focused.target() else {
                 return Sent::Nowhere;
             };
             // The caller checked where keys go with the app in the
@@ -401,7 +401,7 @@ impl Forwarder {
                 return;
             }
             if app_turn::take_while(target.pid, What::Pointer, || !is_stopped()) && !is_stopped() {
-                w.wake_checked(target, bounds, &is_stopped);
+                w.wake_checked(target, target, bounds, &is_stopped);
             }
         });
     }
@@ -426,7 +426,7 @@ impl Forwarder {
                 !stopped.load(std::sync::atomic::Ordering::Relaxed)
             }) && !is_stopped()
             {
-                w.wake_checked(target, bounds, &is_stopped);
+                w.wake_checked(target, target, bounds, &is_stopped);
             }
         })
         .await;
@@ -455,7 +455,7 @@ impl Forwarder {
                 !stopped.load(std::sync::atomic::Ordering::Relaxed)
             }) && !is_stopped()
             {
-                w.focus_waking_checked(target, true, &is_stopped);
+                w.focus_waking_checked(target, target, true, &is_stopped);
             }
         })
         .await;
@@ -482,7 +482,7 @@ impl Forwarder {
             if is_stopped() {
                 return None;
             }
-            let target = w.focused?;
+            let target = w.focused.target()?;
             w.key(chord.code, down, flags(chord.modifiers), true);
             Some(target)
         })
@@ -515,11 +515,13 @@ impl Forwarder {
     /// that window back.
     pub(crate) async fn forget_target(&self, target: WindowTarget) {
         self.run(move |w| {
-            if w.focused == Some(target) {
-                w.focused = None;
-            }
+            w.focused.forget_target(target);
         })
         .await;
+    }
+
+    pub(crate) async fn take_lost(&self) -> Option<agent_screen_model::key_window::Lost> {
+        self.run(|w| w.lost.take()).await.flatten()
     }
 
     /// Why the last keys found nowhere to go, if the app's focused window
@@ -550,7 +552,7 @@ impl Forwarder {
             if is_stopped() {
                 return None;
             }
-            w.focused
+            w.focused.target()
         })
         .await
         .flatten()
@@ -568,7 +570,7 @@ impl Forwarder {
             if is_stopped() {
                 return None;
             }
-            let pid = w.focused?.pid;
+            let pid = w.focused.target()?.pid;
             let front_at_start = is_front(pid);
             for pressed in 0..count.max(1) {
                 // A takeover stops the presses still to go, the first

@@ -6,6 +6,7 @@ use crate::mac::click_diagnostics as diagnostics;
 use crate::mac::click_diagnostics::Event as ClickEvent;
 use crate::mac::windows::Grab;
 use crate::model::WindowTarget;
+use agent_screen_model::key_window::{Focus, Lost};
 use agent_screen_model::viewer_gesture::GrabProgress;
 use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{
@@ -43,9 +44,10 @@ pub(super) struct PostedDown {
 
 pub(super) struct Worker {
     pub(super) source: Option<CFRetained<CGEventSource>>,
-    pub(super) focused: Option<WindowTarget>,
+    pub(super) focused: Focus,
+    pub(super) lost: Option<Lost>,
     /// `ACTIVATIONS` when `focused` was focused.
-    pub(super) focused_at: u64,
+    pub(super) focused_at: Option<u64>,
     /// The window that last had a click, and `ACTIVATIONS` then.
     pub(super) woken: Option<(u32, u64)>,
     /// The user's window in a shared app whose key focus the agent's keys
@@ -103,8 +105,9 @@ impl Worker {
     pub(super) fn new() -> Self {
         Self {
             source: CGEventSource::new(CGEventSourceStateID::HIDSystemState),
-            focused: None,
-            focused_at: 0,
+            focused: Focus::Never,
+            lost: None,
+            focused_at: None,
             woken: None,
             restore: Vec::new(),
             retry_at: None,

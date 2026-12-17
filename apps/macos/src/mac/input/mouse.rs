@@ -203,7 +203,7 @@ impl Worker {
             if !self.still_goes(at, hit) {
                 return None;
             }
-            self.focus_waking_checked(target, true, &|| !source.allowed());
+            self.focus_waking_checked(target, hit.host, true, &|| !source.allowed());
         }
         if !source.allowed() || !self.send_press(hit, at, button, clicks, flags, source) {
             return None;
@@ -357,7 +357,7 @@ impl Worker {
         if !crate::mac::app_turn::take_while(hit.target.pid, What::Pointer, || source.allowed()) {
             return false;
         }
-        self.focus_waking_checked(hit.target, false, &|| !source.allowed());
+        self.focus_waking_checked(hit.target, hit.host, false, &|| !source.allowed());
         tracing::debug!(
             "input: holding window {} by its title bar",
             hit.target.window_id
@@ -618,12 +618,12 @@ impl Worker {
         // to their focused view, so focus the window under the pointer when
         // a gesture starts, as a click would. Wheel ticks have no phase.
         let starts = matches!(phase, 1 | 128) || (phase == 0 && momentum == 0);
-        if starts && self.focused != Some(hit.target) {
+        if starts && self.focused.target() != Some(hit.target) {
             if !crate::mac::app_turn::take_while(hit.target.pid, What::Pointer, || source.allowed())
             {
                 return false;
             }
-            self.focus_waking_checked(hit.target, true, &|| !source.allowed());
+            self.focus_waking_checked(hit.target, hit.host, true, &|| !source.allowed());
         }
         let Some(event) = scroll_event(
             self.source.as_deref(),

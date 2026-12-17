@@ -35,6 +35,14 @@ impl Start {
     /// may be the user's. Given arguments, the app gets exactly those:
     /// Electron takes the first one that isn't a flag for its app folder.
     pub(super) fn open_arguments(&self) -> Vec<String> {
+        let mut arguments = self.process_arguments();
+        if self.arguments.is_empty() {
+            arguments.extend(["-AppleWindowTabbingMode", "manual"].map(String::from));
+        }
+        arguments
+    }
+
+    pub(super) fn process_arguments(&self) -> Vec<String> {
         if self.arguments.is_empty() {
             [
                 "-NSShowAppCentricOpenPanelInsteadOfUntitledFile",
@@ -277,4 +285,31 @@ pub(in crate::control::agent) async fn agents_run(
         })
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Start;
+
+    #[test]
+    fn only_default_launches_receive_appkit_preferences() {
+        let start = Start::default();
+        assert!(
+            start
+                .open_arguments()
+                .windows(2)
+                .any(|pair| pair == ["-AppleWindowTabbingMode", "manual"])
+        );
+        assert!(
+            !start
+                .process_arguments()
+                .iter()
+                .any(|arg| arg == "-AppleWindowTabbingMode")
+        );
+        let switches = vec!["--user-data-dir=/tmp/profile".to_owned()];
+        assert_eq!(
+            start.with_switches(switches.clone()).open_arguments(),
+            switches
+        );
+    }
 }

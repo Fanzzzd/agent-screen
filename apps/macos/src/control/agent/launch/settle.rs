@@ -56,6 +56,9 @@ pub(super) async fn settle_window(
             )
             .await;
         }
+        if a.tabs.blocked().is_some() {
+            break;
+        }
         let mut taken = pending
             .catch
             .as_ref()
@@ -112,12 +115,7 @@ pub(super) async fn settle_window(
                 pending.outcome.finished.map(|(_, at)| at),
             )
         {
-            waiting.document_catch = match a.document.clone() {
-                Some(d) => {
-                    crate::mac::catch::Catch::for_document(a.pid, a.id, a.screen.clone(), d).await
-                }
-                None => None,
-            };
+            waiting.document_catch = document_catch(a).await;
             tracing::debug!(
                 "launch: {} file catch armed: {}",
                 a.name,
@@ -129,9 +127,14 @@ pub(super) async fn settle_window(
         }
         let watch_id = pending.reopen_watch.as_ref().map(|w| w.id);
         let finder = finder.clone();
+        let tabs = a.tabs.clone();
         if let Some(fresh) = cx
             .background_executor()
-            .spawn(async move { finder.find(taken, watch_id) })
+            .spawn(async move {
+                finder
+                    .find(taken, watch_id)
+                    .filter(|w| !tabs.blocks(w.target))
+            })
             .await
         {
             return place_found(a, &mut pending, fresh, cx).await;
@@ -148,9 +151,49 @@ pub(super) async fn settle_window(
             break;
         }
     }
+    let tabs = a.tabs.clone();
+    if let Some(tab) = off(cx, move || tabs.finish_check()).await {
+        return Ok(tab_reply(a, &mut pending, tab, cx).await);
+    }
     drop(pending.launch_turn.take());
     keep_catch(a.core, a.id, pending.catch.take(), cx);
     no_window(attempt, pending, waiting, asked_at, cx).await
+}
+
+async fn document_catch(a: &LaunchAttempt<'_>) -> Option<crate::mac::catch::Catch> {
+    crate::mac::catch::Catch::for_document(
+        a.pid,
+        a.id,
+        a.screen.clone(),
+        a.document.clone()?,
+        a.tabs.clone(),
+    )
+    .await
+}
+
+async fn tab_reply(
+    a: &LaunchAttempt<'_>,
+    pending: &mut PendingWindow,
+    tab: crate::mac::catch::BlockedTab,
+    cx: &mut AsyncApp,
+) -> Launched {
+    finish_key_hold(
+        &mut pending.hold,
+        agent_screen_model::key_hold::End::NoWindow,
+        cx,
+    )
+    .await;
+    let turns = a.core.read_with(cx, |c, _| {
+        let now = c.elapsed_ms();
+        let held = c.displays.held_by_at(a.id, tab.host, tab.display, now)?;
+        c.displays
+            .turn_entry(&held, tab.host.window_id, a.name, now)
+    });
+    Launched {
+        tab: Some(tab),
+        turns,
+        ..Launched::without_window(true, "opened_as_tab")
+    }
 }
 
 #[derive(Default)]
@@ -344,6 +387,7 @@ async fn place_found(
         pid: (!a.was_running).then_some(pid),
         shared: false,
         turns: None,
+        tab: None,
         windows_on: Vec::new(),
     })
 }
@@ -556,6 +600,7 @@ async fn no_window(
         name,
         path,
         target,
+        tabs,
         before,
         all_before,
         was_running,
@@ -594,6 +639,7 @@ async fn no_window(
             path,
             window,
             all_before,
+            tabs,
             asked_at,
             user_window,
             cx,
@@ -617,6 +663,7 @@ async fn no_window(
         id,
         pid,
         &before,
+        tabs,
         document,
         waiting.document_catch.take(),
         pending.launching.take(),
@@ -650,6 +697,7 @@ async fn no_window(
         pid: (!was_running).then_some(pid),
         shared: false,
         turns,
+        tab: None,
         windows_on: Vec::new(),
         reason: Some(if !was_running {
             "still_starting"
