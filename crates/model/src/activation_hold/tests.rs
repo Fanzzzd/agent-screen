@@ -763,10 +763,18 @@ fn wait_for_return_stops_immediately_when_another_app_takes_second_activation() 
 
 #[test]
 fn recent_key_target_blocks_same_epoch_panel_but_not_prior_front_app() {
-    let mut s = armed();
-    assert_eq!(s.key(K, Down, 449, 1, ctx()), Pass);
-    assert_eq!(s.key(K, Down, APP, 2, ctx()), Pass);
-    assert_eq!(s.phase(), Phase::Armed);
+    for (front, act) in [(Some(USER), 10), (Some(APP), 11)] {
+        let mut s = armed();
+        let at_gap = Context {
+            front,
+            activations: act,
+            ..ctx()
+        };
+        assert_eq!(s.key(K, Down, 449, 1, at_gap), Pass);
+        assert_eq!(s.key(K, Down, APP, 2, at_gap), Pass);
+        s.activated(ID, USER, at_gap);
+        assert_eq!(s.phase(), Phase::Idle);
+    }
 
     let mut s = armed();
     assert_eq!(s.key(K, Down, USER, 1, ctx()), Pass);

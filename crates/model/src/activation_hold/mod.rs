@@ -349,7 +349,7 @@ impl<E> TopState<E> {
                 || ctx.front == Some(id.0) && ctx.activations == w.activations + 1)
             || self.last_key_target.is_some_and(|(pid, activations, at)| {
                 pid != w.user
-                    && activations == w.activations
+                    && activations >= w.activations
                     && ctx.now < at + Duration::from_secs(5)
             })
         {
