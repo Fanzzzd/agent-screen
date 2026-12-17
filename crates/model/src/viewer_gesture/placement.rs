@@ -1,4 +1,6 @@
-use super::{Admission, Phase, Point, PointerInput, Post, TapPoint, Token, ViewerGesture};
+use super::{
+    Admission, PassedLeft, Phase, Point, PointerInput, Post, TapPoint, Token, ViewerGesture,
+};
 use crate::model::Rect;
 use crate::pointer_turn::{PointerLayout, PointerTurn, ReleasePointer};
 
@@ -101,13 +103,16 @@ impl ViewerGesture {
     /// Called before the tap queues this event. Samples keep their HID
     /// time through main dispatch and every interpolated worker post.
     pub fn sample(&mut self, input: PointerInput, stamp: Stamp, point: TapPoint) {
-        if matches!(input, PointerInput::LeftUp) && self.captured[0].is_none() {
-            self.local_up = self.picture.map(|_| (stamp, point.location()));
-        } else if !matches!(input, PointerInput::Motion((0., 0.)))
-            || self.local_up.is_some_and(|(_, at)| at != point.location())
-        {
-            self.local_up = None;
-        }
+        self.passed_left = match (self.passed_left, input) {
+            (Some(PassedLeft::Down), PointerInput::LeftUp) => {
+                Some(PassedLeft::Up(stamp, point.location()))
+            }
+            (Some(PassedLeft::Up(_, at)), PointerInput::Motion(_)) if at != point.location() => {
+                None
+            }
+            (previous, PointerInput::Motion((0., 0.))) => previous,
+            _ => None,
+        };
         // Absolute input can report zero delta. Only compare raw positions
         // from this press, so a placement's own remap cannot cancel it.
         let displaced = matches!(
@@ -150,7 +155,7 @@ impl ViewerGesture {
         {
             return;
         }
-        let Some((sample, point)) = self.local_up.take() else {
+        let Some(PassedLeft::Up(sample, point)) = self.passed_left.take() else {
             return;
         };
         // WindowServer can retimestamp the event between the HID tap and AppKit.
@@ -247,6 +252,22 @@ mod tests {
             assert!(g.dispatch(up));
             assert!(!g.dispatch(up));
         }
+    }
+
+    #[test]
+    fn handoff_before_local_release_retires_placement_but_still_posts_up() {
+        let (mut g, _) = captured();
+        g.capture(0, None);
+        let a = g.admit(g.snapshot().unwrap(), 0, (0., 0.)).unwrap();
+        let down = g.down(a, (10., 20.)).unwrap();
+        assert!(g.dispatch(down));
+        g.interrupt_release();
+        g.sample(LeftUp, t(200), Raw((20., 20.)));
+        g.confirm_local_up(a, t(201), (20., 20.), t(202), (20., 20.));
+        let up = g.motion(a, (10., 20.), true).unwrap();
+        assert!(!g.can_place(up, a.picture.bounds, t(203)));
+        assert!(g.dispatch(up));
+        assert!(!g.dispatch(up));
     }
 
     #[test]
