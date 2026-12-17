@@ -1,4 +1,3 @@
-use super::HOLDING;
 use super::borrow::{SetupStop, sleep_watching};
 use super::bounded::{BoundedCheck, BoundedOp};
 use super::source::{Source, restore_source_if_still};
@@ -6,7 +5,6 @@ use crate::mac::{app, ax};
 use crate::model::WindowTarget;
 use agent_screen_model::ime::handback_confirmed;
 use objc2_core_foundation::CFBoolean;
-use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -86,7 +84,7 @@ fn restore_saved_windows(
 /// keyboard focus during the query: checks global focus before the window
 /// read, reads the window, then reads frontmost and global focus AFTER the
 /// window read completes.
-pub(super) fn read_handback_focus_with(
+pub(crate) fn read_handback_focus_with(
     saved_pid: Option<i32>,
     our_pid: i32,
     read_window: impl FnOnce(i32) -> Option<u32>,
@@ -331,7 +329,7 @@ pub(super) fn give_back(
         |front, _, _| hand.restore_windows(front),
         |front| hand.bring_front(front),
         |_front, _want| hand.wait_for_focus_back(),
-        || HOLDING.store(0, Ordering::Relaxed),
+        || super::set_holding(0),
         || {
             if let Some((before, wanted_id)) = source {
                 let _ = restore_source_if_still(before, wanted_id);

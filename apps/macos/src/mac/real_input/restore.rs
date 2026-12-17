@@ -1,4 +1,4 @@
-use super::turn::TURN;
+use super::turn::lock_turn;
 use super::{returning, touched};
 use crate::model::WindowTarget;
 use agent_screen_model::app_turn::What;
@@ -25,17 +25,17 @@ pub(crate) struct Saved {
 
 impl Drop for Saved {
     fn drop(&mut self) {
-        TURN.lock().end(self.grant);
+        lock_turn().end(self.grant);
     }
 }
 
 impl Saved {
     pub(crate) fn arm(&self) {
-        TURN.lock().arm(self.grant);
+        lock_turn().arm(self.grant);
     }
     pub(crate) fn pointer(&self) -> Option<(f64, f64)> {
         let (change, users) = returning::user_displays();
-        let point = TURN.lock().saved_position(self.grant, &users)?;
+        let point = lock_turn().saved_position(self.grant, &users)?;
         (change == crate::mac::cg::display_change_state()).then_some(point)
     }
 }

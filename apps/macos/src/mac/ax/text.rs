@@ -135,6 +135,30 @@ pub(crate) fn text_focus(target: WindowTarget) -> (Focus, Option<Rect>, Option<u
     (focus, caret, id, element_frame)
 }
 
+// Electron and browsers can expose identical roles for different internal
+// widgets, and can omit marked ranges. AX cannot distinguish those cases.
+pub(crate) fn activation_focus(
+    pid: i32,
+) -> Result<Option<agent_screen_model::activation_hold::Role>, AXError> {
+    use super::ffi::{application, try_attribute, try_element_attribute, try_string_attribute};
+    let app = application(pid);
+    // SAFETY: these live AX objects belong to this bounded query.
+    unsafe { app.set_messaging_timeout(0.1) };
+    let Some(element) = try_element_attribute(&app, "AXFocusedUIElement")? else {
+        return Ok(None);
+    };
+    // SAFETY: the element stays retained for this query.
+    unsafe { element.set_messaging_timeout(0.1) };
+    if let Some(value) = try_attribute(&element, "AXMarkedTextRange")?
+        && range_value(&value).is_none_or(|range| range.length != 0)
+    {
+        return Err(AXError::Failure);
+    }
+    let role = try_string_attribute(&element, "AXRole")?;
+    let subrole = try_string_attribute(&element, "AXSubrole")?;
+    Ok(role.map(|role| (role, subrole)))
+}
+
 fn range_value(value: &CFType) -> Option<objc2_core_foundation::CFRange> {
     let value = value.downcast_ref::<AXValue>()?;
     let mut range = objc2_core_foundation::CFRange::new(0, 0);

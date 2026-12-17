@@ -253,6 +253,7 @@ fn start_id_with(
         return None;
     }
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    super::activation_hold::set_slot(super::activation_hold::Slot::ArmedHold, true);
     *s = State::Armed {
         id,
         mode,
@@ -271,6 +272,7 @@ fn start_id_with(
     if !enable_and_check(id) {
         super::real_input::drained(id);
         *s = State::Idle;
+        super::activation_hold::set_slot(super::activation_hold::Slot::ArmedHold, false);
         disable();
         drop(s);
         tracing::warn!("armed hold: the tap didn't turn on; no grant");
@@ -530,6 +532,7 @@ pub(crate) fn disarm_if_empty() -> bool {
         State::Armed { id, held, .. } if held.is_empty() => {
             super::real_input::drained(*id);
             *s = State::Idle;
+            super::activation_hold::set_slot(super::activation_hold::Slot::ArmedHold, false);
             if let Some(tap) = TAP.get() {
                 CGEvent::tap_enable(&tap.0, false);
             }

@@ -201,6 +201,16 @@ impl ObserverState {
 /// A missing or disabled observer prevents real input and Keyboard Borrow.
 static OBSERVER: ObserverState = ObserverState::new();
 
+pub(crate) fn atomic_token() -> Option<ObserverToken> {
+    OBSERVER.token()
+}
+
+impl ObserverToken {
+    pub(crate) fn epoch(self) -> (u64, u64) {
+        (self.0, self.1)
+    }
+}
+
 /// How many of the user's events were noted. Strictly monotonic; never resets.
 static USER_INPUT_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -365,6 +375,9 @@ pub(crate) fn watching() -> bool {
 
 pub(crate) fn debug_down(on: bool) {
     OBSERVER.set_debug_down(on, now_us());
+    if on {
+        crate::mac::activation_hold::on_observer_disabled();
+    }
 }
 
 pub(crate) fn debug_is_down() -> bool {
@@ -386,6 +399,7 @@ fn notify_user_took_input() {
 
 fn observer_disabled() {
     OBSERVER.disable();
+    crate::mac::activation_hold::on_observer_disabled();
     if super::turn::touch() {
         notify_user_took_input();
     }
@@ -557,6 +571,9 @@ unsafe extern "C-unwind" fn seen(
     let mark = CGEvent::integer_value_field(Some(cg), CGEventField::EventSourceUserData);
     let button_number =
         CGEvent::integer_value_field(Some(cg), CGEventField::MouseEventButtonNumber);
+    if kind == CGEventType::KeyDown && !is_agent_screen_tag(mark) {
+        crate::mac::activation_hold::on_cancel_shortcut_hid(cg);
+    }
     let timestamp = Capture::read(cg).decoded.ok();
     observe_tap_event_at(kind, mark, button_number, timestamp);
     // A listen-only callback never replaces the original event.
@@ -567,6 +584,7 @@ pub(crate) fn watch() {
     if !crate::mac::ax::is_trusted() {
         return;
     }
+    crate::mac::activation_hold::preinstall();
     let _one = INSTALL.lock();
     if TAP.lock().is_some() {
         return;

@@ -7,6 +7,17 @@ use objc2_core_graphics::{
     CGWindowListOption,
 };
 
+pub(crate) fn window_ids_of(pid: i32) -> Vec<u32> {
+    let mut ids = Vec::new();
+    list_raw(CGWindowListOption::OptionAll, 0, |owner, id, _, _, _| {
+        if owner == pid {
+            ids.push(id);
+        }
+    });
+    ids.sort_unstable();
+    ids
+}
+
 /// Ids of every window, hidden, minimized and on other Spaces included,
 /// so one that only comes back into view isn't taken for new.
 pub(crate) fn all_ids() -> std::collections::HashSet<u32> {

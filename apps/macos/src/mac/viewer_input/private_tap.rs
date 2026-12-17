@@ -252,9 +252,8 @@ unsafe extern "C-unwind" fn private_press_seen(
     // SAFETY: the tap passes a non-null, live event that outlives this callback.
     let cg = unsafe { event.as_ref() };
     // Input Agent Screen posts for an Input Loan is not the user's.
-    if CGEvent::integer_value_field(Some(cg), CGEventField::EventSourceUserData)
-        == crate::mac::real_input::TAG
-    {
+    let mark = CGEvent::integer_value_field(Some(cg), CGEventField::EventSourceUserData);
+    if mark == crate::mac::real_input::TAG || crate::mac::activation_hold::is_replay(mark) {
         return event.as_ptr();
     }
     if matches!(

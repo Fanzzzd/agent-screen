@@ -128,6 +128,8 @@ If the focused window leaves an Agent Display, keyboard input stops until the ag
 
 - **Hover.** On an Agent Display, `mouse_move` triggers hover on web pages connected through DevTools. Moving off a page onto a toolbar or another window does not send a leave event to that page. Pages without a DevTools connection, AppKit tracking areas and native tooltips (including HTML `title` tooltips) may need the system pointer. Agent Screen leaves it in place.
 
+- **Focus changes.** If an agent's app comes to the front, Agent Screen blocks stray clicks on its new windows and sends held keys only after it can confirm your window has focus again.
+
 - **Context menus.** If a background right click fails on an Agent Display, Auto or YOLO can retry with your pointer and keep the app in front for up to 20 seconds while the agent chooses an item. Manual Allow does not keep the menu open, so Agent Screen refuses this retry in Ask.
 
 - **Stopped pointer actions.** When Agent Screen stops a click, drag or menu selection, it tells the agent which check failed. If a pop-up closes before the screenshot, Agent Screen still refuses a real click aimed at the reported pop-up so it cannot hit the window underneath. If another window of the same app covers a click, the agent gets a reminder to dismiss any pop-up and check a fresh screenshot before retrying.

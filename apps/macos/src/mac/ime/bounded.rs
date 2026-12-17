@@ -6,7 +6,7 @@ use std::time::Instant;
 /// thread/channel setup plus a hung 1 s system-wide AX query can never stall
 /// hand-back or drain past `MAX_HOLD_MS`. Once a call times out, the worker
 /// closes its channel and never starts another blocked call.
-pub(super) struct BoundedOp<T, F> {
+pub(crate) struct BoundedOp<T, F> {
     op: Option<F>,
     worker: Option<(
         std::sync::mpsc::SyncSender<()>,
@@ -16,7 +16,7 @@ pub(super) struct BoundedOp<T, F> {
 }
 
 impl<T: Send + 'static, F: FnMut() -> T + Send + 'static> BoundedOp<T, F> {
-    pub(super) fn new(op: F) -> Self {
+    pub(crate) fn new(op: F) -> Self {
         Self {
             op: Some(op),
             worker: None,
@@ -24,7 +24,7 @@ impl<T: Send + 'static, F: FnMut() -> T + Send + 'static> BoundedOp<T, F> {
         }
     }
 
-    pub(super) fn run_until(&mut self, deadline: Instant) -> Option<T> {
+    pub(crate) fn run_until(&mut self, deadline: Instant) -> Option<T> {
         if self.timed_out || Instant::now() >= deadline {
             return None;
         }
@@ -71,14 +71,14 @@ impl<T: Send + 'static, F: FnMut() -> T + Send + 'static> BoundedOp<T, F> {
     }
 }
 
-pub(super) struct BoundedCheck<F>(BoundedOp<bool, F>);
+pub(crate) struct BoundedCheck<F>(BoundedOp<bool, F>);
 
 impl<F: FnMut() -> bool + Send + 'static> BoundedCheck<F> {
-    pub(super) fn new(check: F) -> Self {
+    pub(crate) fn new(check: F) -> Self {
         Self(BoundedOp::new(check))
     }
 
-    pub(super) fn run_until(&mut self, deadline: Instant) -> bool {
+    pub(crate) fn run_until(&mut self, deadline: Instant) -> bool {
         self.0.run_until(deadline).unwrap_or(false)
     }
 }

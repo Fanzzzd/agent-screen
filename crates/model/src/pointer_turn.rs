@@ -142,6 +142,15 @@ pub fn with_loan_mouse<G, R>(
 }
 
 impl PointerTurn {
+    pub fn is_busy(&self) -> bool {
+        self.grant.is_some()
+            || self.session.is_some()
+            || self.hold.is_some()
+            || self.viewer.is_some()
+            || self.returned.is_some()
+            || self.mouse != Mouse::Attached
+    }
+
     fn available(&self) -> bool {
         self.viewer.is_none()
             && self.grant.is_none()

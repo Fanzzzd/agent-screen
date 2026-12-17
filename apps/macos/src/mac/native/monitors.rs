@@ -33,6 +33,22 @@ pub(crate) fn report_mouse(event: &NSEvent) {
     }
 }
 
+fn clicked_owner(event: &NSEvent, window: Option<u32>) -> Option<i32> {
+    use objc2_core_graphics::{CGEvent, CGEventField};
+    // The annotated event carries the clicked process, even for a background window.
+    event
+        .CGEvent()
+        .and_then(|cg| {
+            i32::try_from(CGEvent::integer_value_field(
+                Some(&cg),
+                CGEventField::EventTargetUnixProcessID,
+            ))
+            .ok()
+            .filter(|&pid| pid > 0)
+        })
+        .or_else(|| crate::mac::cg::listed(window.filter(|&id| id != 0)?).map(|w| w.pid))
+}
+
 /// Report every mouse down anywhere, and left-button drags, for Peek's
 /// outside clicks and for window Handover by drag. Note the user's presses
 /// for the catches.
@@ -82,6 +98,9 @@ pub(crate) fn watch_mouse() {
                     .modifierFlags()
                     .contains(objc2_app_kit::NSEventModifierFlags::Command)
             {
+                if !crate::mac::activation_hold::is_replay_event(event) {
+                    crate::mac::activation_hold::user_acted();
+                }
                 crate::mac::catch::user_pressed_focus_key();
             }
             crate::mac::catch::user_pressed_key();
@@ -101,6 +120,12 @@ pub(crate) fn watch_mouse() {
                 mtm,
             );
             let front = crate::mac::input::front();
+            let owner = clicked_owner(event, u32::try_from(number).ok());
+            if (owner.is_none() || owner != front)
+                && !crate::mac::activation_hold::is_replay_event(event)
+            {
+                crate::mac::activation_hold::user_acted();
+            }
             if let Ok(window) = u32::try_from(number) {
                 crate::mac::activity::pressed(window);
             }
@@ -118,7 +143,7 @@ pub(crate) fn watch_mouse() {
     let local = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
         // SAFETY: AppKit passes the handler a non-null pointer to an `NSEvent` that outlives the call.
         let ev = unsafe { event.as_ref() };
-        if crate::mac::real_input::is_ours(ev) {
+        if crate::mac::real_input::is_ours(ev) || crate::mac::activation_hold::is_replay_event(ev) {
             return std::ptr::null_mut();
         }
         report_mouse(ev);
@@ -148,7 +173,8 @@ pub(crate) fn watch_mouse() {
         | NSEventMask::FlagsChanged;
     let self_guard = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
         // SAFETY: AppKit passes the handler a non-null pointer to an `NSEvent` that outlives the call.
-        if crate::mac::real_input::is_ours(unsafe { event.as_ref() }) {
+        let ev = unsafe { event.as_ref() };
+        if crate::mac::real_input::is_ours(ev) || crate::mac::activation_hold::is_replay_event(ev) {
             return std::ptr::null_mut();
         }
         event.as_ptr()

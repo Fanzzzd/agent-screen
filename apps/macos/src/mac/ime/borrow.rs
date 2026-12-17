@@ -8,7 +8,7 @@ use super::source::{
     Source, SourceSwitch, current_source_id, find_source, on_main, restore_source_if_still,
     secure_input, switch_source_if,
 };
-use super::{BorrowOutcome, HOLDING, QUIET, Typed, stop_signal};
+use super::{BorrowOutcome, QUIET, Typed, stop_signal};
 use crate::keychord::KeyChord;
 use crate::mac::real_input::ObserverToken;
 use crate::mac::{app, ax};
@@ -16,7 +16,6 @@ use crate::model::WindowTarget;
 use agent_screen_model::ime::{BorrowStop, fits_one_borrow, target_focused};
 use objc2_core_foundation::{CFBoolean, CFRetained};
 use objc2_core_graphics::{CGEventSource, CGEventSourceStateID};
-use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -559,7 +558,7 @@ impl Borrow {
     fn front_target(&self) -> Result<(), Early> {
         let target = self.target;
         let application = ax::application(target.pid);
-        HOLDING.store(target.pid, Ordering::Relaxed);
+        super::set_holding(target.pid);
         crate::mac::catch::note_ours(target.pid);
         if ax::set_attribute_if(&application, "AXFrontmost", CFBoolean::new(true), || {
             self.setup_stop().is_none()
@@ -567,7 +566,7 @@ impl Borrow {
         .is_none()
             && let Some(why) = self.setup_stop()
         {
-            HOLDING.store(0, Ordering::Relaxed);
+            super::set_holding(0);
             self.restore_source();
             return Err(Ok(self.stopped_early(why)));
         }

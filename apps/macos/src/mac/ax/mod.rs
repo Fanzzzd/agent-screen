@@ -40,6 +40,7 @@ pub(crate) use placement::{
     set_element_frame_if, set_frame, set_frame_asked_if, set_frame_holding_gate, set_frame_into_if,
     set_frame_repark_if, set_window_position,
 };
+pub(crate) use text::activation_focus;
 pub(crate) use text::{
     MAIN_THREAD_LOOKUPS, editing, focused_text, is_focused_element, select_all, selected_range,
     set_selected_range_if, text_focus,

@@ -313,6 +313,7 @@ fn begin(
             Carried::Ask(why) => (Some(why), None),
             Carried::EndNow(why) => (None, Some(why)),
         };
+        super::activation_hold::set_slot(super::activation_hold::Slot::KeyHold, true);
         *state = State::Holding {
             id,
             hold,
@@ -376,6 +377,7 @@ pub(crate) fn finish(id: u64, why: End) -> bool {
             } if *current == id && hold.holds_nothing() => {
                 hold.release(why);
                 *state = State::Idle;
+                super::activation_hold::set_slot(super::activation_hold::Slot::KeyHold, false);
                 if let Some(Some(tap)) = TAP.get() {
                     CGEvent::tap_enable(&tap.0, false);
                 }
@@ -440,6 +442,9 @@ pub(crate) fn finish(id: u64, why: End) -> bool {
             until: Instant::now() + DRAIN,
             replay: Replay::new(mark, count),
         };
+    }
+    if !drain {
+        super::activation_hold::set_slot(super::activation_hold::Slot::KeyHold, false);
     }
     if !drain && let Some(Some(tap)) = TAP.get() {
         CGEvent::tap_enable(&tap.0, false);
@@ -523,6 +528,7 @@ fn end_drain() {
     let mut state = STATE.lock();
     if matches!(*state, State::Draining { until, .. } if Instant::now() >= until) {
         *state = State::Idle;
+        super::activation_hold::set_slot(super::activation_hold::Slot::KeyHold, false);
         if let Some(Some(tap)) = TAP.get() {
             CGEvent::tap_enable(&tap.0, false);
         }

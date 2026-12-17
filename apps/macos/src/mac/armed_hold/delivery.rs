@@ -278,6 +278,10 @@ pub(super) fn finish_matching_with_hooks(
                 State::Draining { id, .. } if *id == drain_id => {
                     crate::mac::real_input::drained(drain_id);
                     *s = State::Idle;
+                    crate::mac::activation_hold::set_slot(
+                        crate::mac::activation_hold::Slot::ArmedHold,
+                        false,
+                    );
                     if let Some(tap) = TAP.get() {
                         CGEvent::tap_enable(&tap.0, false);
                     }

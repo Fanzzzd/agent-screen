@@ -29,6 +29,7 @@ pub enum Reach {
 /// Every debug method and how far it reaches; `debugShow` by surface.
 pub const METHODS: &[(&str, Reach)] = &[
     // Read only.
+    ("debugActivationHold", Reach::Inspect),
     ("debugAgentReady", Reach::Inspect),
     ("debugCard", Reach::Inspect),
     ("debugCheckForUpdates", Reach::Inspect),
@@ -325,6 +326,7 @@ mod tests {
     use super::*;
 
     const ALLOWED_IN_RELEASE: &[&str] = &[
+        "debugActivationHold",
         "debugAgentReady",
         "debugCard",
         "debugCheckForUpdates",
