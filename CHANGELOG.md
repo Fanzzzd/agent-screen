@@ -1,5 +1,67 @@
 # Changelog
 
+## 0.1.56 (2026-12-17)
+
+### Fixes
+
+- In Ask, a search pop-up could close when your app came back to the front. A click meant for a result could then hit the window underneath. Agent Screen now stops the click and tells the agent how to reopen the pop-up.
+- When macOS reported empty window bounds during a return, Agent Screen could let AeroSpace manage a window still on an Agent Display. Agent Screen now keeps the window claimed until valid bounds show it has left all Agent Displays or AeroSpace confirms it reached its workspace.
+- Phone accessibility tree parsing now fails explicitly on malformed, truncated, or deeply nested XML dumps and invalid iOS display scales instead of returning an empty tree or silently assuming `1.0` scale, and recording timeline playback now marks empty or unrecognized `.timeline.jsonl` files as invalid instead of legacy.
+- Agent Screen could move a context menu or search results to the middle of an Agent Display just after reporting where they opened. It now leaves these panels where the app opened them, so the next click can reach the item shown.
+- Connecting a display could push an open Viewer past the edge of your screen and hide the review controls. Agent Screen now brings the Viewer back inside the visible area when the screen layout changes.
+- When a window closed or left an Agent Display, the agent's next keystrokes could go to a different app. Agent Screen now stops those keys and tells the agent which window it lost. Opening a document as a tab could also pull your window or another agent's window onto the requesting display. Agent Screen now leaves that window in place and tries to close only the new tab.
+- Kiro and LM Studio users can now click **Connect All Detected** in Settings or run `AgentScreen mcp install`. Previously, they had to edit their MCP config by hand.
+- `mouse_move` could report success while a web page ignored the move. It now triggers hover on pages connected through DevTools without moving your pointer. It tells the agent when a background move may have no effect or when no window received it.
+- An app could keep dragging when an agent timed out waiting to release the mouse button. Agent Screen now reports the busy app and keeps the press until a retry, Takeover or the next press releases it once.
+- Phone `request_help` and `answer_help` now enforce the same parameter validation as desktop displays. Before, a phone `request_help` accepted arbitrary step lists without the 5-step / length checks and a phone `answer_help` accepted calls without `user_instruction`; now both run through the shared control wire decoders so malformed steps and missing or overlong user instructions fail cleanly with `invalid`.
+- Your pointer could stay on a hidden display if macOS refused to move it back. Agent Screen now retries once when safe. If you unplug the original monitor, the pointer and held clicks return to the nearest point on a remaining screen.
+- The Input Queue said a pop-up would close after 20 seconds. It now explains that typing resets the timer. The card and the agent's instructions both give the limit of 60 seconds from the click that opened the pop-up.
+- AeroSpace could pull a window into your workspace while Agent Screen was still moving it. Agent Screen now keeps the window protected through the last move and ignores an old position check if an agent has claimed the window again.
+- An approved click could stop before the press if Agent Screen rearranged displays while you were idle or AeroSpace moved the window as its app came forward. Agent Screen now waits for real input to finish before tidying displays. If AeroSpace moves the window, Agent Screen puts it back and checks the target again before pressing.
+- Agents used to hear that approval or geometry changed when a pop-up covered a click. Stopped clicks, drags and menu selections now report which check failed. The WeCom App Note explains how to clear search results before clicking a chat.
+- Some apps ignored background right clicks, leaving agents unable to open a context menu. In Auto and YOLO, agents can now retry with your pointer on an Agent Display. Agent Screen keeps the app in front for up to 20 seconds so the agent can choose an item.
+- An agent chatting with you in another language could file an Agent Screen bug report in that language, which the English issue tracker could not match to earlier reports. `report_issue` now tells agents to write in English and rejects a report whose unquoted title, steps, expected or actual prose contains non-Latin letters (it cannot catch other Latin-script languages).
+- Choosing Stop Sharing in the macOS menu bar used to restart the live picture immediately. It now stops live previews for that Agent Display and expires its Web Preview link. Close the display and create a new one to share again.
+- After you closed the lid or unplugged a monitor, a window you handed over could return to an Agent Display that took its place. Agent Screen now remembers the original display and returns the window to an available screen of yours if that display is gone.
+- When an agent opened a window, an app such as Finder could come to the front and receive your typing or clicks. Agent Screen now blocks stray clicks on new windows and holds your keys for up to two seconds. It discards the keys if you click or it cannot confirm that focus returned to your window.
+- Fixed AeroSpace losing track of your windows after the Mac's display slept or the lid closed while Agent Screen had spare displays. Before, Agent Screen could move your windows onto an Agent Display that macOS had made the main display and claim them there. When your display came back, AeroSpace kept those windows out of every workspace until Agent Screen restarted. Now Agent Screen leaves your windows where they are until one of your displays is back, never claims a window it returns to you, and drops any claim on a window that sits on your screen within a few seconds of a display change.
+- Agent Screen could treat a failed save as successful. If macOS mirrors a new Agent Display and Agent Screen cannot check the arrangement or save the mirror history, it now releases that display.
+- An agent could end your Takeover right after you pressed, scrolled or typed in the Viewer: your input reached the display, but Agent Screen had not counted it yet when the agent asked to resume. It now counts every input the Viewer forwarded before it decides, so the agent waits as it does for any recent input. Input you made before answering Keep Control no longer undoes the Keep, and a press still on its way when you chose Let It Continue no longer takes the display back.
+- Dragging an exposed title bar next to another resizable window of the same app could leave the window in place. Drags in the Viewer and drags by an agent now move the window you grabbed.
+- `use_display` could report success when a USB iPhone lost its connection during attachment. It now reports the phone as unavailable and releases the new attachment if WebDriverAgent stops responding.
+- Some chat rows flashed without opening when you clicked them in the Viewer. Controls that checked the pointer during a drag could also miss your movement. The Viewer now briefly places the pointer at the matching spot in the app while you click or drag, then returns it to the Viewer.
+- If macOS refused to detach the mouse from the cursor, your mouse movements could interfere with a YOLO action. Agent Screen now skips the action and tells the agent why.
+
+#### A continuing Window Authorization could take a Protected App's window or a window you chose to Keep without asking. Agent Screen now asks first unless you turn on No restrictions.
+
+On a User Display, `act_on_element` now sends `click`, `double_click` and `right_click` through the Input Queue instead of reporting an unknown action.
+
+#### Control requests and accessibility value checks now reject malformed inputs instead of falling back silently.
+
+- Before: `drag` accepted an unknown `button` name by silently falling back to a left-button drag, `click` treated non-string `button` values as left-click, non-string `turn` arguments were ignored, and `set_value` on pop-up controls reported `""` when Accessibility returned no value or failed when a field stored `\r\n` line endings.
+- Now: unknown or non-string `button` values on `click` and `drag` and non-string `turn` values fail with an `invalid` error, pop-up verification reports no readable value when Accessibility returns none, and text-field verification normalizes `\r\n` and `\r` line endings.
+
+#### Hardened DevTools select handling, AeroSpace home-monitor resolution, and Accessibility focus/text readback against silent error fallbacks.
+
+- Before: unexpected JSON from a Chromium DevTools `<select>` script fell back to keyboard type-ahead, a transient AeroSpace `monitor_id` timeout fell back to `"main"`, `FocusGuard` queried the focused AX element without a 0.1 s timeout, transient `AXValue` read failures were treated as empty strings `""`, and clearing the recordings library left stale scrub state.
+- Now: only explicit cross-origin `unreachable` DevTools results fall back to keyboard typing while unexpected payloads stop safely, transient AeroSpace errors abort the guard pass instead of guessing `"main"`, focused AX element checks bound their timeout to 0.1 s, transient `AXValue` read errors are skipped or bounded to 5 s and reported explicitly (`Sent::Unverified` stops remaining typing runs) instead of fabricating `""`, `HideFirst` window recovery shares the post-unhide re-move guard with `WhileHidden`, and an empty recordings library resets scrub and seek state cleanly.
+
+#### Remove dead pre-ADR-0021 legacy-app fallbacks and harden control-socket and store-lock handling:
+
+- `act_on_element` with `root` no longer runs a preflight `windowState` dump before acting; macOS and phone `elementAction` now validate `root` directly before executing, avoiding double accessibility/phone tree reads and phone tree renumbering races.
+- `AgentScreen mcp` now surfaces actual handshake refusal messages instead of reporting them as an older app, rejects malformed control replies instead of treating them as empty success, never emits null image blocks on missing screenshot payloads, and never falls through to `wait_for_control` on `request_control` with `resume`.
+- `agent-screen-store` now shares a bounded 5 s lock wait across both recovery and seal key locks instead of blocking unboundedly on `seal.key.lock`, and `agent-screen-mcp` no longer bypasses pre-boot ledger staleness checks on bare-list payloads.
+
+#### Harden SQLite store lock handling, phone `get_window_state` detachment reporting, and MCP pipe JSON-RPC framing:
+
+- `agent-screen-store` now requires acquiring the shared recovery lock before opening SQLite on every ordinary open, secondary reader open, and state dump, falling back to volatile/unreadable mode instead of opening unguarded beside recovery.
+- Phone `get_window_state` now propagates phone detachment, reattachment, and session-ownership errors that happen during its optional screenshot instead of returning stale tree output as success.
+- `AgentScreen mcp` discards truncated non-newline EOF fragments from a crashing app before emitting a clean JSON-RPC error, and tracks synthetic `initialize` replay state per connection so valid client requests whose JSON-RPC id matches the replay id never lose their response.
+
+#### Agents could lose their place in line when a shared window moved, was minimized or belonged to a hidden app. They now keep their place. A repeat request during a move and a request whose window arrives late both return `window_pending` without resizing the window. If another display takes the request's place or the window moves elsewhere, the reply explains what happened.
+
+Agent Screen now skips a queued spare display if you start working again before it is created. This avoids a brief pause in drawing while you work.
+
 ## 0.1.55 (2026-12-15)
 
 ### Fixes
