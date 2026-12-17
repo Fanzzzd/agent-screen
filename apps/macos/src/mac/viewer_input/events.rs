@@ -139,6 +139,8 @@ fn admission(event: &NSEvent, mtm: MainThreadMarker) -> Option<Admission> {
             Some((
                 crate::mac::clock::Stamp(stamp),
                 (point.x, native::primary_height() - point.y),
+                crate::mac::clock::now(),
+                crate::mac::real_input::cursor_location()?,
             ))
         })
         .flatten();
@@ -153,8 +155,8 @@ fn admission(event: &NSEvent, mtm: MainThreadMarker) -> Option<Admission> {
         }
         _ => {
             let a = g.active(number).filter(|a| a.picture.window == id)?;
-            if let Some((stamp, point)) = local_up {
-                g.confirm_local_up(a, stamp, point);
+            if let Some((stamp, point, observed, cursor)) = local_up {
+                g.confirm_local_up(a, stamp, point, observed, cursor);
             }
             Some(a)
         }

@@ -130,7 +130,14 @@ impl ViewerGesture {
 
     /// `WindowServer` may route a press through a click-through overlay.
     /// Only `AppKit` delivery to the Viewer can claim a passed HID release.
-    pub fn confirm_local_up(&mut self, receipt: Admission, stamp: Stamp, at: Point) {
+    pub fn confirm_local_up(
+        &mut self,
+        receipt: Admission,
+        stamp: Stamp,
+        at: Point,
+        observed: Stamp,
+        cursor: Point,
+    ) {
         if receipt.button != 0
             || self.tracking.is_some()
             || self.captured[0].is_some()
@@ -147,9 +154,13 @@ impl ViewerGesture {
             return;
         };
         // WindowServer can retimestamp the event between the HID tap and AppKit.
-        if sample.fresh_at(stamp).is_ok() && within_click_slop(point, at) {
+        if sample.fresh_at(stamp).is_ok()
+            && sample.fresh_at(observed).is_ok()
+            && within_click_slop(point, at)
+            && within_click_slop(point, cursor)
+        {
             self.tracking = Some(receipt);
-            self.sampled_at = Some(sample);
+            self.sampled_at = Some(observed);
             self.last_left = Some((receipt.token, point));
         }
     }
@@ -230,11 +241,33 @@ mod tests {
             if let Some(input) = interrupt {
                 g.sample(input, t(5100), Raw((20., 20.)));
             }
-            g.confirm_local_up(a, t(time), point);
+            g.confirm_local_up(a, t(time), point, t(time), (20., 20.));
             let up = g.motion(a, (10., 20.), true).unwrap();
-            assert_eq!(g.can_place(up, a.picture.bounds, t(6000)), expected);
+            assert_eq!(g.can_place(up, a.picture.bounds, t(time + 1000)), expected);
             assert!(g.dispatch(up));
             assert!(!g.dispatch(up));
+        }
+    }
+
+    #[test]
+    fn delayed_first_click_requires_a_fresh_stationary_cursor_read() {
+        for (delay, cursor, expected) in [
+            (418, (20., 20.), true),
+            (418, (25., 20.), false),
+            (500, (20., 20.), false),
+        ] {
+            let ms = |n| Stamp(Duration::from_millis(n));
+            let (mut g, _) = captured();
+            g.capture(0, None);
+            let a = g.admit(g.snapshot().unwrap(), 0, (0., 0.)).unwrap();
+            g.down(a, (10., 20.)).unwrap();
+            g.sample(LeftUp, ms(88), Raw((20., 20.)));
+            g.confirm_local_up(a, ms(89), (20., 20.), ms(88 + delay), cursor);
+            let up = g.motion(a, (10., 20.), true).unwrap();
+            assert_eq!(g.can_place(up, a.picture.bounds, ms(636)), expected);
+            assert!(!g.can_place(up, a.picture.bounds, ms(1006)));
+            g.sample(Motion((1., 0.)), ms(637), Raw((21., 20.)));
+            assert!(!g.can_place(up, a.picture.bounds, ms(638)));
         }
     }
 
