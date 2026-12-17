@@ -34,7 +34,7 @@ Agent Screen is a Cargo workspace:
 | Real input waits in a user-approved Input Queue; Autonomy Mode sets how far it runs alone | Some actions need the real pointer, and the user decides when it leaves their hands | Silent real input, or no real input at all |
 | Updates through Sparkle; a release ships only a commit that ran as a Nightly for 2 hours | Users get fixes without looking, and every release soaked first | Manual DMG or `brew upgrade` only |
 | Agents' browser windows open in a separate Chrome instance on its own profile | The user's browser stays front and keeps its focus while agents click | Sharing the user's browser process, which posted clicks could not reach without taking focus |
-| Viewer clicks and drags place the user's pointer on the display only around the button's up | Apps that ignore synthetic input take the user's real click, and the pointer comes back at once | Native HID passthrough for all Viewer input |
+| Only a stationary Viewer click places the pointer on the Agent Display at release | Apps can check the global position on click. Drags keep the system cursor under the user's hand | Moving the pointer to the Agent Display throughout a drag and drawing a substitute cursor |
 | Phone Screens are a third display kind behind `use_display` | Agents use one API, and the user keeps Peek, the Viewer and Takeover | A separate phone tool family |
 | App state lives in one SQLite store; settings that grant agents more are sealed with a Keychain key | Writes are atomic, and a shell with `sqlite3` cannot raise the Autonomy Mode | About fifteen JSON files with ad hoc locking |
 

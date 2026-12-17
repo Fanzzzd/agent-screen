@@ -280,9 +280,7 @@ unsafe extern "C-unwind" fn private_press_seen(
     } else {
         None
     };
-    // Only a swallowed event may use the gesture's fallback coordinates.
-    // Leave the CGEvent seen by other applications untouched.
-    let (admission, at) = {
+    let (admission, at, move_cursor) = {
         let mut gesture = GESTURE.lock();
         let receipt = if press.down {
             gesture.capture(number, hit)
@@ -292,8 +290,15 @@ unsafe extern "C-unwind" fn private_press_seen(
         let Some(admission) = receipt else {
             return event.as_ptr();
         };
-        let at = with_pointer_layout(|layout| gesture.captured_point(admission, point, layout));
-        (admission, at)
+        with_pointer_layout(|layout| {
+            let move_cursor = kind == CGEventType::LeftMouseDragged
+                && layout.users.iter().any(|screen| screen.contains(at));
+            (
+                admission,
+                gesture.captured_point(admission, point, layout),
+                move_cursor,
+            )
+        })
     };
     if capture.decoded.is_err() {
         crate::mac::real_input::stop_tracking(admission.token);
@@ -324,6 +329,12 @@ unsafe extern "C-unwind" fn private_press_seen(
         }
         drop(hold);
     });
+    // Dropping a drag at the HID tap also drops WindowServer's cursor
+    // movement. Pass only motion, keeping both button edges private.
+    if move_cursor {
+        CGEvent::set_type(Some(cg), CGEventType::MouseMoved);
+        return event.as_ptr();
+    }
     std::ptr::null_mut()
 }
 

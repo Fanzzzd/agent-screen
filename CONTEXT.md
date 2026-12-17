@@ -65,12 +65,8 @@ The floating panel that shows one display live and sends the user's input in its
 _Avoid_: control panel, popup, window
 
 **Release Pointer**:
-On the user's left click or drag in the Viewer, Agent Screen briefly places the user's pointer at the matching display point as the button goes up, then returns it.
+On the user's left click in the Viewer, Agent Screen briefly places the user's pointer at the matching display point as the button goes up, then returns it. A drag keeps the pointer on the User Display.
 _Avoid_: Viewer Passthrough, warp click
-
-**Held**:
-Release Pointer's drag state, after a press crosses the click slop.
-_Avoid_: drag passthrough
 
 **Peek**:
 The strip of live display thumbnails under the menu bar icon. Displays in use come first, Review Displays after.

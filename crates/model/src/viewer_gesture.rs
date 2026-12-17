@@ -183,6 +183,7 @@ pub struct ViewerGesture {
     tracking: Option<Admission>,
     sample_id: SampleId,
     sampled_at: Option<Stamp>,
+    local_up: Option<(Stamp, Point)>,
     picture: Option<Picture>,
     // Routing receipts for swallowed hardware events, including a menu
     // dismissal. Only an admitted, forwarded down creates a Press.
@@ -223,6 +224,7 @@ impl ViewerGesture {
 
     pub fn interrupt_release(&mut self) {
         self.tracking = None;
+        self.local_up = None;
     }
 
     pub fn invalidate(&mut self) {

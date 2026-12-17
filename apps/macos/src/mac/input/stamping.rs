@@ -139,15 +139,12 @@ pub(super) fn viewer_post(
     target: WindowTarget,
     post: agent_screen_model::viewer_gesture::Post,
 ) -> bool {
-    // A drag step already has the turn for the whole interpolation.
-    if post.phase == agent_screen_model::viewer_press::Phase::Up
-        && !crate::mac::app_turn::take(target.pid, What::Pointer)
-    {
+    if !crate::mac::app_turn::take(target.pid, What::Pointer) {
         crate::mac::real_input::release_log::refused(post.token, "app_turn_denied");
         return false;
     }
     prepare_post(event, target.pid);
-    crate::mac::real_input::post_viewer(post, target, CGEvent::location(Some(event)), || {
+    crate::mac::real_input::post_viewer(post, CGEvent::location(Some(event)), || {
         send_event(event, target.pid, false);
     })
 }

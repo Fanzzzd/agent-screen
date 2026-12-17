@@ -1,4 +1,4 @@
-//! Measure Release Pointer on one Agent Display. Only sweep moves the mouse.
+//! Check contact and avatar selection. The default run and sweep move the mouse.
 //! hand <ms> leaves native double and triple click counting to the user.
 use agent_screen_tests::{
     Control, Rect, chat_list_app, e2e_println, hid, json, kill_ours, on_screen, our_binary, out,
@@ -69,13 +69,20 @@ fn sweep_reports_a_stall_separately_from_the_read_delay() {
     assert_eq!(summary(&mut gaps), "p50=2.00 p95=9.00 max=1216.83");
 }
 
+enum Mode {
+    Contacts,
+    Sweep,
+    Hand(u64),
+}
+
 fn main() -> ExitCode {
     run_e2e_only_en(|| {
         let args: Vec<_> = std::env::args().skip(1).collect();
-        let hand = match args.as_slice() {
-            [mode] if mode == "sweep" => None,
-            [mode, ms] if mode == "hand" => Some(ms.parse::<u64>()?),
-            _ => anyhow::bail!("use sweep or hand <ms>"),
+        let mode = match args.as_slice() {
+            [] => Mode::Contacts,
+            [mode] if mode == "sweep" => Mode::Sweep,
+            [mode, ms] if mode == "hand" => Mode::Hand(ms.parse()?),
+            _ => anyhow::bail!("use no arguments, sweep or hand <ms>"),
         };
         let control = Control::connect()?;
         let made = control.call(
@@ -88,7 +95,7 @@ fn main() -> ExitCode {
             id,
             state: out().join(format!("chatlist-{}.json", std::process::id())),
         };
-        let result = list.measure(&made, hand);
+        let result = list.measure(&made, &mode);
         kill_ours(our_binary("ChatList"));
         list.control
             .call("endDisplay", json!({"sessionKey":KEY,"displayId":id}))?;
@@ -170,8 +177,12 @@ impl List {
         Ok(())
     }
 
-    fn measure(&self, made: &Value, hand: Option<u64>) -> Result<()> {
-        let idle = if hand.is_none() { N * CAPS.len() } else { 0 };
+    fn measure(&self, made: &Value, mode: &Mode) -> Result<()> {
+        let idle = match mode {
+            Mode::Contacts => 3,
+            Mode::Sweep => N * CAPS.len(),
+            Mode::Hand(_) => 0,
+        };
         self.control.call(
             "launchApp",
             json!({
@@ -192,7 +203,7 @@ impl List {
         sleep_ms(1200);
         let viewer = self.control.call("debugViewer", json!({}))?;
         ensure!(viewer["privatePress"] == true, "private tap unavailable");
-        if let Some(ms) = hand {
+        if let Mode::Hand(ms) = *mode {
             self.cap(ms)?;
             sign_step(
                 "Double and triple click one row for 20 s / 请在同一行双击和三击，持续 20 秒",
@@ -220,11 +231,45 @@ impl List {
             points.push((name, px.to_string(), py.to_string()));
         }
         let home = hid(&["where"])?;
-        let result = self.sweep(&points);
+        let result = if matches!(mode, Mode::Contacts) {
+            self.contacts(&state, size, x, y)
+        } else {
+            self.sweep(&points)
+        };
         if let [x, y] = home.split_whitespace().collect::<Vec<_>>()[..] {
             hid(&["warp", x, y])?;
         }
         result
+    }
+
+    fn contacts(&self, state: &Value, size: (f64, f64), x: f64, y: f64) -> Result<()> {
+        for (index, row) in ["bob", "carol", "dave", "alice", "carol", "bob"]
+            .into_iter()
+            .enumerate()
+        {
+            let viewer = self.control.call("debugViewer", json!({}))?;
+            ensure!(viewer["display"] == self.id, "Viewer changed displays");
+            let image = serde_json::from_value(viewer["image"].clone())?;
+            let [left, top, width, height]: Rect =
+                serde_json::from_value(state["rows"][row].clone())?;
+            let avatar = index % 2 == 1;
+            let offset = if avatar { 26. } else { width / 2. };
+            let (px, py) = on_screen(image, size, x + left + offset, y + top + height / 2.);
+            hid(&["click", &px.to_string(), &py.to_string(), "--stay"])?;
+            let log = self.wait_up(index, 0)?;
+            let up = &log["ups"][index];
+            let field = if avatar { "profile" } else { "selected" };
+            ensure!(
+                log["downs"][index]["row"] == row
+                    && log["downs"][index + 1].is_null()
+                    && up["row"] == row
+                    && up["eventInside"] == true
+                    && up["pointerInside"] == true
+                    && log[field] == row,
+                "click {index} expected {field}={row}, observed {log}"
+            );
+        }
+        Ok(())
     }
 
     fn sweep(&self, points: &[(&str, String, String)]) -> Result<()> {

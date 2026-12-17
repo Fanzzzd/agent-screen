@@ -307,12 +307,20 @@ mod held_release_tests {
         };
         // A stale retry must not schedule even a pointer cancellation.
         assert!(plan_release_after_takeover(&mut s, 10).is_none());
-        assert!(s.gesture.lock().can_place(drag, bounds, t(11)));
+        assert!(s.gesture.lock().live(drag.token));
+        assert_eq!(
+            s.gesture.lock().check_placement(drag, bounds, t(11)),
+            Err("drag")
+        );
         assert_eq!(s.gesture.lock().held(), Some(0));
 
         // Matching display 20 releases both mouse and keys and clears held watch.
         let plan = plan_release_after_takeover(&mut s, 20).unwrap();
-        assert!(!s.gesture.lock().can_place(drag, bounds, t(12)));
+        assert!(!s.gesture.lock().live(drag.token));
+        assert_eq!(
+            s.gesture.lock().check_placement(drag, bounds, t(12)),
+            Err("tracking_interrupted")
+        );
         assert!(plan.release.is_some());
         let (forwarder, up, _) = plan.release.expect("planned mouse_up");
         assert_eq!((forwarder, up.button, up.at), (200, 0, (80.0, 90.0)));

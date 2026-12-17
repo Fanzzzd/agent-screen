@@ -418,7 +418,7 @@ impl Worker {
         let Some(from) = self.posted.as_ref().map(|g| g.at) else {
             return false;
         };
-        self.drag_steps((from, to), None, button, flags, allowed, Some)
+        self.drag_steps((from, to), button, flags, allowed, Some)
     }
 
     /// Viewer easing stays display-local even if the display moves during
@@ -426,7 +426,6 @@ impl Worker {
     pub(super) fn drag_steps(
         &mut self,
         (from, to): ((f64, f64), (f64, f64)),
-        viewer: Option<Post>,
         button: Button,
         flags: CGEventFlags,
         allowed: impl Fn() -> bool,
@@ -450,12 +449,7 @@ impl Worker {
             else {
                 return false;
             };
-            let sent = if let Some(p) = viewer.filter(|p| p.moved && p.button == 0) {
-                super::stamping::viewer_post(&event, target, p)
-            } else {
-                post_now_if(&event, target.pid, false, &allowed)
-            };
-            if !sent {
+            if !post_now_if(&event, target.pid, false, &allowed) {
                 return false;
             }
             if let Some(g) = &mut self.posted {

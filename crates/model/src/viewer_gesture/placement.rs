@@ -101,6 +101,13 @@ impl ViewerGesture {
     /// Called before the tap queues this event. Samples keep their HID
     /// time through main dispatch and every interpolated worker post.
     pub fn sample(&mut self, input: PointerInput, stamp: Stamp, point: TapPoint) {
+        if matches!(input, PointerInput::LeftUp) && self.captured[0].is_none() {
+            self.local_up = self.picture.map(|_| (stamp, point.location()));
+        } else if !matches!(input, PointerInput::Motion((0., 0.)))
+            || self.local_up.is_some_and(|(_, at)| at != point.location())
+        {
+            self.local_up = None;
+        }
         // Absolute input can report zero delta. Only compare raw positions
         // from this press, so a placement's own remap cannot cancel it.
         let displaced = matches!(
@@ -118,6 +125,32 @@ impl ViewerGesture {
             self.tracking = Some(*a);
         } else if displaced || input.return_delta().is_some() {
             self.interrupt_release();
+        }
+    }
+
+    /// `WindowServer` may route a press through a click-through overlay.
+    /// Only `AppKit` delivery to the Viewer can claim a passed HID release.
+    pub fn confirm_local_up(&mut self, receipt: Admission, stamp: Stamp, at: Point) {
+        if receipt.button != 0
+            || self.tracking.is_some()
+            || self.captured[0].is_some()
+            || !self.current(receipt.token)
+            || self.picture != Some(receipt.picture)
+            || self
+                .press
+                .as_ref()
+                .is_none_or(|p| p.last.token != receipt.token || p.last.moved)
+        {
+            return;
+        }
+        let Some((sample, point)) = self.local_up.take() else {
+            return;
+        };
+        // WindowServer can retimestamp the event between the HID tap and AppKit.
+        if sample.fresh_at(stamp).is_ok() && within_click_slop(point, at) {
+            self.tracking = Some(receipt);
+            self.sampled_at = Some(sample);
+            self.last_left = Some((receipt.token, point));
         }
     }
 
@@ -141,13 +174,12 @@ impl ViewerGesture {
             return Err("picture_changed");
         }
         self.sampled_at.ok_or("missing_hid_time")?.fresh_at(now)?;
-        match post.phase {
-            Phase::Drag if post.moved && self.captured[0].is_some() && self.live(post.token) => {
-                Ok(())
-            }
-            Phase::Up if self.captured[0].is_none() => Ok(()),
-            _ => Err("ineligible_phase"),
+        if post.moved {
+            return Err("drag");
         }
+        (post.phase == Phase::Up && self.captured[0].is_none())
+            .then_some(())
+            .ok_or("ineligible_phase")
     }
 
     pub fn can_place(&self, post: Post, bounds: Rect, now: Stamp) -> bool {
@@ -176,6 +208,35 @@ mod tests {
         PointerInput::{Down, LeftDrag, LeftUp, Motion, Scroll},
         tests::captured,
     };
+
+    #[test]
+    fn appkit_release_must_match_the_unclaimed_tap_sample() {
+        for (time, point, interrupt, expected) in [
+            (5000, (20., 20.), None, true),
+            (4_697_542, (20., 20.), None, true),
+            (500_005_000, (20., 20.), None, false),
+            (5000, (20., 20.), Some(Scroll), false),
+            (5000, (20., 20.), Some(Down), false),
+            (5000, (20., 20.), Some(Motion((1., 0.))), false),
+            (1000, (20., 20.), None, false),
+            (5000, (24., 20.), None, false),
+        ] {
+            let (mut g, _) = captured();
+            g.capture(0, None);
+            let a = g.admit(g.snapshot().unwrap(), 0, (0., 0.)).unwrap();
+            let down = g.down(a, (10., 20.)).unwrap();
+            assert!(g.dispatch(down));
+            g.sample(LeftUp, t(5000), Raw((20., 20.)));
+            if let Some(input) = interrupt {
+                g.sample(input, t(5100), Raw((20., 20.)));
+            }
+            g.confirm_local_up(a, t(time), point);
+            let up = g.motion(a, (10., 20.), true).unwrap();
+            assert_eq!(g.can_place(up, a.picture.bounds, t(6000)), expected);
+            assert!(g.dispatch(up));
+            assert!(!g.dispatch(up));
+        }
+    }
 
     #[test]
     fn all_hand_releases_are_fresh_at_their_posts() {
@@ -216,7 +277,7 @@ mod tests {
     }
 
     #[test]
-    fn drag_latches_on_excursion_and_only_the_latest_sample_can_place() {
+    fn drag_never_places_the_pointer_even_after_returning_to_the_press() {
         let (mut g, a) = captured();
         let b = a.picture.bounds;
         let down = g.down(a, (10., 10.)).unwrap();
@@ -230,9 +291,9 @@ mod tests {
         };
         assert!(!drag(1, 11.).1);
         let (first, eligible) = drag(2, 13.);
-        assert!(eligible);
+        assert!(!eligible);
         let (back, eligible) = drag(2, 10.);
-        assert!(eligible && back.moved);
+        assert!(!eligible && back.moved);
         assert!(!g.can_place(first, b, t(3)));
         assert!(!g.can_place(back, b, Stamp(t(3).0 + STALE)));
         assert!(!g.can_place(back, b.offset(1., 0.), t(3)));
@@ -240,7 +301,7 @@ mod tests {
         let up = g.follow(0, true).unwrap();
         assert!(!g.can_place(back, b, t(4)));
         let up = g.motion(up, (10., 10.), true).unwrap();
-        assert!(up.moved && g.dispatch(up) && g.can_place(up, b, t(5)));
+        assert!(up.moved && g.dispatch(up) && !g.can_place(up, b, t(5)));
         g.invalidate();
         assert!(!g.can_place(up, b, t(6)));
     }
@@ -283,7 +344,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_picture_or_tap_loss_never_restarts_a_private_drag() {
+    fn a_new_picture_or_tap_loss_never_restarts_a_private_press() {
         for loss in [false, true] {
             let (mut g, a) = captured();
             let down = g.down(a, (10., 10.)).unwrap();
@@ -291,7 +352,7 @@ mod tests {
             g.sample(LeftDrag((5., 0.)), t(1), Raw((15., 10.)));
             let drag = g.follow(0, false).unwrap();
             let p = g.motion(drag, (15., 10.), false).unwrap();
-            assert!(g.can_place(p, a.picture.bounds, t(1)));
+            assert_eq!(g.check_placement(p, a.picture.bounds, t(1)), Err("drag"));
             if loss {
                 g.disable();
             } else {
@@ -398,13 +459,9 @@ mod tests {
             if held {
                 assert!(turn.track(id, a.token, t(1), false));
             }
-            g.sample(
-                LeftDrag((5., 0.)),
-                t(if held { 10 } else { 1 }),
-                Raw((15., 10.)),
-            );
-            let receipt = g.follow(0, false).unwrap();
-            let post = g.motion(receipt, (15., 10.), false).unwrap();
+            g.sample(LeftUp, t(if held { 10 } else { 1 }), Raw((10., 10.)));
+            let receipt = g.follow(0, true).unwrap();
+            let post = g.motion(receipt, (10., 10.), true).unwrap();
             assert!(g.dispatch(post));
             let before = Stamp(STALE);
             assert!(g.can_place(post, bounds, before));

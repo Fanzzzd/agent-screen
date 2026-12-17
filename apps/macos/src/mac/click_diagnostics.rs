@@ -50,6 +50,9 @@ pub(crate) fn within<T>(click: Option<Click>, phase: Phase, action: impl FnOnce(
 }
 
 pub(crate) enum Event {
+    Placement {
+        refusal: Option<&'static str>,
+    },
     Mapping {
         display: u32,
         window_frame: [f64; 4],
@@ -142,6 +145,7 @@ impl Event {
                 "stage": "stamp", "event_type": event_type, "target": target(t),
                 "global": global, "bounds": bounds.map(rect), "local": local,
             }),
+            Self::Placement { refusal } => json!({"stage": "placement", "refusal": refusal}),
             Self::Grab { held } => json!({"stage": "grab", "held": held}),
         }
     }
@@ -305,6 +309,12 @@ pub(super) mod tests {
                 &["bounds", "event_type", "global", "local", "stage", "target"],
             ),
             (Event::Grab { held: false }, &["held", "stage"]),
+            (
+                Event::Placement {
+                    refusal: Some("expired"),
+                },
+                &["refusal", "stage"],
+            ),
         ];
         for (event, expected) in cases {
             let value = event.json();
