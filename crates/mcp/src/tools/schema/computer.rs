@@ -49,7 +49,7 @@ pub(crate) struct ComputerParams {
     pub(crate) coordinate: Option<Coordinate>,
     pub(crate) start_coordinate: Option<Coordinate>,
     pub(crate) region: Option<Region>,
-    /// type: the text. key: an xdotool chord such as "Return", "cmd+l" or "cmd+shift+t"; hold_key: the key to hold. Clicks, drags and scroll: held modifiers such as "shift" or "cmd+shift".
+    /// type: the text. key: an xdotool chord such as "Return", "cmd+l" or "cmd+shift+t"; hold_key: the key to hold. Clicks, unheld mouse_move, drags and scroll: held modifiers such as "shift" or "cmd+shift".
     pub(crate) text: Option<String>,
     /// up, down, left or right. Default down.
     pub(crate) scroll_direction: Option<ScrollDirectionParam>,
@@ -95,6 +95,8 @@ pub(super) fn tools() -> Vec<Value> {
             "The text says how input went in.",
             "On a phone: left_click taps, double_click double-taps, right_click long-presses, left_click_drag swipes, scroll",
             "swipes the content, and key takes one phone key: home, back, recents, power, lock, volume_up, volume_down, mute, enter or backspace.",
+            "On an Agent Display, mouse_move triggers web hover through a DevTools pipe. Native title tooltips follow the system pointer, and moving outside the page to a toolbar or another window leaves hover on the previous page.",
+            "Native windows and pages without a pipe get a background move event only. Tracking areas, tooltips and hover may not react.",
             "For a drag left_click_drag can't express, use left_mouse_down, mouse_move steps, then left_mouse_up;",
             "without a coordinate they act at the pointer.",
             "A drag that needs the user's pointer, such as one between windows, returns input_pending: nothing was sent; see input_queue.",

@@ -7,7 +7,7 @@ pub(super) mod keyboard_borrow;
 pub(super) mod mouse;
 pub(super) mod popups;
 
-use self::drag_route::modifier_bits;
+use self::drag_route::{modifier_bits, web_route};
 use self::keyboard::{app_busy, forwarder_stopped, key_action, type_action};
 use self::mouse::click_action;
 use self::popups::Aimed;
@@ -20,6 +20,7 @@ use super::{Args, reply};
 use crate::control::off;
 use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
+use crate::mac::devtools::Route;
 use crate::mac::windows::Grab;
 use crate::mac::{cg, devtools};
 use crate::model::{DEFAULT_SIZE, DisplayId, Rect, WindowTarget, shot_scale};
@@ -502,26 +503,73 @@ pub(super) async fn move_pointer(
         HOLDS.with(|h| h.borrow_mut().insert(id, drag));
         return Ok(Arm::Early(reply(json!({}))));
     }
+    let modifiers = super::wire::modifiers(p)?;
+    background_move(core, id, point, bounds, modifiers, cx).await
+}
+
+async fn background_move(
+    core: &Entity<Core>,
+    id: DisplayId,
+    point: (f64, f64),
+    bounds: Rect,
+    modifiers: crate::keychord::Modifiers,
+    cx: &mut AsyncApp,
+) -> Result<Arm, ControlError> {
     let generation = live_generation(core, id, cx);
     let forwarder = core.update(cx, |c, _| c.forwarder(id));
-    forwarder
-        .prepare_agent_move(async {
+    let route = forwarder
+        .prepare_agent_move(async |held| {
             check_pointer_bounds(bounds, cg::display_bounds(id), point)?;
-            guard_agent_point(core, id, point, cx).await
+            guard_agent_point(core, id, point, cx).await?;
+            if held {
+                return Ok(None);
+            }
+            let route = web_route(point, cx).await;
+            guard_agent_point(core, id, point, cx).await?;
+            Ok(Some(route))
         })
         .await
         .map_err(|error| mouse::prepare_error(core, error, cx))?;
     ensure_still_acting(core, id, generation, "before the pointer move", cx)?;
     check_pointer_bounds(bounds, cg::display_bounds(id), point)?;
+    let note = match route {
+        Some(Route::Pipe(page)) => {
+            let bits = modifier_bits(modifiers);
+            show_pointer(core, id, point, false, cx);
+            off(cx, move || page.hover(point, bits))
+                .await
+                .map_err(|e| {
+                    ControlError::failed(format!("the move didn't reach the page: {e}"))
+                })?;
+            return Ok(Arm::Finish(Ok(json!({ "route": "devtools" }))));
+        }
+        Some(Route::Unmapped(why)) => Some(format!(
+            "Sent a background move only; could not map the web page under that point ({why}), so hover may follow the system pointer."
+        )),
+        Some(Route::Refused(_)) => Some(
+            "Sent a background move only. Without a DevTools pipe, hover may follow the system pointer. Start a new instance with launch_app (for a browser, with arguments such as --user-data-dir=/tmp/profile, as a browser's default profile takes no pipe)."
+                .to_string(),
+        ),
+        Some(Route::Posted) => Some(
+            "Sent a background move only. AppKit tracking areas and tooltips may follow the system pointer."
+                .to_string(),
+        ),
+        None => None,
+    };
     show_pointer(core, id, point, false, cx);
-    forwarder
-        .move_to(point)
+    let sent = forwarder
+        .move_to(point, modifiers)
         .await
         .map_err(|stopped| stopped_input(id, "the pointer move", stopped.sent))?;
     if let Some(busy) = app_busy(core, &forwarder, cx).await {
         return Err(busy);
     }
-    Ok(Arm::Finish(Ok(json!({}))))
+    let result = match (sent, note) {
+        (false, _) => json!({ "note": "No window received a move event at that point." }),
+        (true, Some(note)) => json!({ "route": "posted", "note": note }),
+        (true, None) => json!({}),
+    };
+    Ok(Arm::Finish(Ok(result)))
 }
 
 pub(super) async fn cursor_position(

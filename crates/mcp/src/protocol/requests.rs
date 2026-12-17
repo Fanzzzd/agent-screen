@@ -138,6 +138,8 @@ pub struct MoveRequest {
     pub display_id: i64,
     pub x: f64,
     pub y: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modifiers: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

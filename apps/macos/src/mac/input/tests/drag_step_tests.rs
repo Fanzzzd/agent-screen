@@ -2,6 +2,7 @@ use super::super::Button;
 use super::super::PrepareError;
 use super::super::mouse::{PointerSource, ViewerHit};
 use super::super::worker::{PostedDown, Press, Worker};
+use crate::keychord::Modifiers;
 use crate::mac::app_turn;
 use crate::model::{Rect, WindowTarget};
 use objc2_core_graphics::CGEventFlags;
@@ -51,11 +52,12 @@ fn a_queued_move_cannot_take_the_refusal_from_a_release_reply() {
             w.mouse_up(PREVIOUS, Button::Left, 1, CGEventFlags::empty())
         }));
         assert!(futures::poll!(&mut release).is_pending());
-        let mut movement = std::pin::pin!(forwarder.prepare_agent_move(async { Ok::<_, ()>(()) }));
+        let mut movement =
+            std::pin::pin!(forwarder.prepare_agent_move(async |held| Ok::<_, ()>(held)));
         assert!(futures::poll!(&mut movement).is_pending());
         resume.send(()).unwrap();
         // Read the release only after the next job has finished.
-        assert_eq!(movement.await, Ok(()));
+        assert_eq!(movement.await, Ok(false));
         assert_eq!(release.await, Some((false, Some(refusal))));
     });
 }
@@ -73,7 +75,7 @@ fn handback_during_release_cancels_the_waiting_input_but_finishes_the_up() {
         let mut click = std::pin::pin!(forwarder.prepare_click::<()>(true));
         let mut drag =
             std::pin::pin!(forwarder.prepare_agent_points(&[PREVIOUS], async |_| Ok::<_, ()>(())));
-        let mut movement = std::pin::pin!(forwarder.prepare_agent_move(async { Ok::<_, ()>(()) }));
+        let mut movement = std::pin::pin!(forwarder.prepare_agent_move(async |_| Ok::<_, ()>(())));
         assert!(futures::poll!(&mut click).is_pending());
         assert!(futures::poll!(&mut drag).is_pending());
         assert!(futures::poll!(&mut movement).is_pending());
@@ -208,7 +210,10 @@ fn real_input_and_shared_app_clicks_end_a_timed_out_drag_before_routing() {
                 Ok(expected)
             );
             assert_eq!(forwarder.run(|w| w.posted.is_none()).await, Some(true));
-            assert!(forwarder.move_to((-1e9, -1e9)).await.is_ok());
+            assert!(matches!(
+                forwarder.move_to((-1e9, -1e9), Modifiers::default()).await,
+                Ok(false)
+            ));
             // Hover hit-tests the point. A drag would reuse the old target.
             assert_eq!(forwarder.run(|w| w.cache.is_some()).await, Some(true));
         }
@@ -245,11 +250,14 @@ fn takeover_timeout_cannot_resume_a_drag_after_handback() {
         forwarder.stop_agent(false);
         assert_eq!(
             forwarder
-                .prepare_agent_move(async { Ok::<_, ()>(()) })
+                .prepare_agent_move(async |held| Ok::<_, ()>(held))
                 .await,
-            Ok(())
+            Ok(false)
         );
-        assert!(forwarder.move_to((-1e9, -1e9)).await.is_ok());
+        assert!(matches!(
+            forwarder.move_to((-1e9, -1e9), Modifiers::default()).await,
+            Ok(false)
+        ));
         assert_eq!(
             forwarder
                 .run(|w| (w.posted.is_none(), w.cache.is_some()))
@@ -275,7 +283,7 @@ fn viewer_hover_without_takeover_leaves_the_agents_release_for_retry() {
         assert_eq!(forwarder.take_busy(), Some(refusal));
         forwarder.mouse_moved_in(OFFSCREEN.mid(), CGEventFlags::empty(), || OFFSCREEN);
         let retry = forwarder
-            .button(PREVIOUS, false, crate::keychord::Modifiers::default(), None)
+            .button(PREVIOUS, false, Modifiers::default(), None)
             .await;
         assert!(matches!(retry, Ok((Some(target), None)) if target.pid == refusal.pid()));
         assert_eq!(forwarder.run(|w| w.posted.is_none()).await, Some(true));
@@ -359,9 +367,9 @@ fn agent_move_checks_the_target_after_recovery_but_keeps_a_live_drag() {
         );
         assert_eq!(
             forwarder
-                .prepare_agent_move(async { Ok::<_, ()>(()) })
+                .prepare_agent_move(async |held| Ok::<_, ()>(held))
                 .await,
-            Ok(())
+            Ok(true)
         );
         let released = forwarder
             .run(move |w| {
@@ -378,7 +386,7 @@ fn agent_move_checks_the_target_after_recovery_but_keeps_a_live_drag() {
         assert_eq!(forwarder.take_busy(), Some(refusal));
         // The point is covered by a prompt by the time the up gets through.
         let result = forwarder
-            .prepare_agent_move(async {
+            .prepare_agent_move(async |_| {
                 if forwarder.run(|w| w.posted.is_none()).await == Some(true) {
                     return Err("prompt");
                 }

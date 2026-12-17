@@ -225,6 +225,32 @@ async fn queue_status_and_drag_failure_never_imply_execution() {
 }
 
 #[tokio::test]
+async fn mouse_move_forwards_modifiers_and_reports_delivery() {
+    let calls = run_session(
+        "hover",
+        |method, _| match method {
+            "move" => Ok(json!({"route":"posted", "note":"Move only.", "waitedSeconds":1.5})),
+            "settle" => Ok(json!({})),
+            _ => Err(("failed", "unexpected mock control call")),
+        },
+        |mcp| {
+            let mut args = json!({"display_id":7, "action":"mouse_move", "coordinate":[10,20],
+                                  "text":"cmd+shift", "screenshot":false});
+            let result = mcp.call("computer", &args);
+            let text = result["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("Input route: posted."), "{text}");
+            assert!(text.contains("waited 1.5 s"), "{text}");
+            assert!(text.contains("Move only."), "{text}");
+            args["real_input"] = json!(true);
+            assert_err_text(&mcp.call("computer", &args), "real_input applies to");
+        },
+    )
+    .await;
+    assert_eq!(methods(&calls), ["move", "settle"]);
+    assert_eq!(calls[0]["params"]["modifiers"], json!(["cmd", "shift"]));
+}
+
+#[tokio::test]
 async fn a_real_element_right_click_shows_the_display_including_the_context_menu() {
     let calls = run_session(
         "contextmenu",
