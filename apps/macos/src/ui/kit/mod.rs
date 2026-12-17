@@ -28,6 +28,11 @@ pub(crate) const BUTTONS: f32 = 30.;
 pub(crate) const RADIUS: f32 = 18.;
 pub(crate) const THUMB_RADIUS: f32 = 9.;
 
+/// Leave room for the continuous curve at both ends of a text control.
+pub(crate) fn control_radius(height: f32) -> gpui::Pixels {
+    gpui::px(height * 0.4)
+}
+
 /// How a card button stands out.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Tone {

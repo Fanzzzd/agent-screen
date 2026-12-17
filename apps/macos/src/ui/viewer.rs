@@ -1,7 +1,7 @@
 //! The Viewer: the large panel that mirrors one Agent Display and forwards
 //! the user's input to it.
 
-use super::kit::{Panel, corner_mask, elevation, paint_corner_mask};
+use super::kit::{Panel, control_radius, corner_mask, elevation, paint_corner_mask};
 use super::pointer;
 use super::shell::{Shell, tell};
 use super::status::{AccessLine, Kind, Status, Wait};
@@ -1020,7 +1020,7 @@ fn header(
                 .flex_none()
                 .h(px(28.))
                 .flex()
-                .rounded_full()
+                .rounded(control_radius(28.))
                 .overflow_hidden()
                 .bg(theme.control)
                 .child(menu_button(
@@ -1123,8 +1123,8 @@ fn menu_button(
         // GPUI clips children to rectangles, so each half rounds its own
         // outer side for the hover to match the capsule.
         .map(|d| match menu {
-            WindowMenu::Give => d.rounded_l_full(),
-            WindowMenu::TakeBack => d.rounded_r_full(),
+            WindowMenu::Give => d.rounded_l(control_radius(28.)),
+            WindowMenu::TakeBack => d.rounded_r(control_radius(28.)),
         })
         .text_size(px(12.))
         .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -1186,7 +1186,7 @@ fn button(
         .flex()
         .items_center()
         .gap(px(4.))
-        .rounded_full()
+        .rounded(control_radius(28.))
         .bg(bg)
         .hover(move |s| s.bg(hover))
         .active(|s| s.opacity(0.7))
@@ -2515,7 +2515,7 @@ fn sheet_button(
         .px(px(14.))
         .flex()
         .items_center()
-        .rounded_full()
+        .rounded(control_radius(28.))
         .bg(bg)
         .hover(move |s| s.bg(hover))
         .active(|s| s.opacity(0.7))
