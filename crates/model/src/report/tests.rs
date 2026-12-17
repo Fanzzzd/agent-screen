@@ -616,7 +616,7 @@ fn english_draft(title: &str, note: &str, call_result: &str) -> Draft {
 #[test]
 fn english_prose_with_symbols_and_latin_letters_passes() {
     let d = english_draft(
-        "⌘× click on café — naïve… it’s 5 px off",
+        "⌘× click on café — naïve ﬁle… it’s 5 px off",
         "Press ⌘V, then wait…",
         "窗口不存在",
     );
@@ -631,6 +631,7 @@ fn non_english_prose_is_rejected_with_the_field_name() {
         "클릭",
         "Клик не работает",
         "a 点 b",
+        "Click 点击/拖动",
     ] {
         let mut d = english_draft("t", "n", "r");
         d.title = text.into();
@@ -649,13 +650,51 @@ fn non_english_prose_is_rejected_with_the_field_name() {
 }
 
 #[test]
-fn tool_output_and_quoted_literals_may_be_non_english() {
-    let d = english_draft(
+fn tool_output_and_quoted_literals_match_redaction() {
+    let redactor = Redactor::new(Vec::new(), Vec::new());
+    let max_fit = format!("Type \"{}a中文\"", "a ".repeat(498));
+    for allowed in [
         r#"Typing "你好" drops text and `日本語` too"#,
-        r#"Type "say \"好\" now""#,
-        "错误：失败",
-    );
-    assert!(d.validate().is_ok());
-    let d = english_draft("Typing \"你好 drops text 点击", "n", "r");
-    assert!(d.validate().is_err());
+        "Typing “你好” and '中文' and 「日本語」 drops text",
+        max_fit.as_str(),
+    ] {
+        let d = english_draft(allowed, "Type `你好`", "错误：失败");
+        let valid = d.validate().unwrap_or_else(|e| panic!("{allowed}: {e}"));
+        let redacted = redactor.text(&valid.title);
+        assert!(
+            !redacted.chars().any(|c| c.is_alphabetic() && !c.is_ascii()),
+            "{allowed} -> {redacted}"
+        );
+    }
+
+    let too_long = format!("Type \"{}中文\"", "a ".repeat(499));
+    let expanded_past_limit = format!("Type \"a.txt {}x中文\"", "x ".repeat(495));
+    assert!(redactor.text(&too_long).contains("中文"));
+    assert!(redactor.text(&expanded_past_limit).contains("中文"));
+    assert!(redactor.text(r#"Type "say \"中文 now""#).contains("中文"));
+    for rejected in [
+        "Typing \"你好 drops text 点击",
+        r#"Type "say \"中文 now""#,
+        r#"Type "say \"中文\" now""#,
+        "Type \"line one\n中文\"",
+        "Type ``中文``",
+        too_long.as_str(),
+        expanded_past_limit.as_str(),
+    ] {
+        let d = english_draft("t", rejected, "r");
+        assert!(
+            d.validate().is_err(),
+            "expected rejection for {rejected}, redacted as: {}",
+            redactor.text(rejected)
+        );
+    }
+}
+
+#[test]
+fn dropped_steps_past_the_cap_are_not_validated() {
+    let mut d = english_draft("t", "n", "r");
+    d.steps = (0..30).map(|i| Step::Note(format!("Step {i}"))).collect();
+    d.steps.push(Step::Note("多余的中文步骤".into()));
+    let valid = d.validate().expect("step 31 is truncated away");
+    assert_eq!(valid.steps.len(), 30);
 }
