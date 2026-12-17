@@ -324,7 +324,6 @@ impl Forwarder {
                     }
                     w.drag_steps(
                         (post.from, post.at),
-                        Some(post),
                         button,
                         flags,
                         || source.allowed(),

@@ -132,6 +132,18 @@ fn admission(event: &NSEvent, mtm: MainThreadMarker) -> Option<Admission> {
     let number = event_button(event)?;
     let window = event.window(mtm)?;
     let id = window_number(&window);
+    let local_up = (event.r#type() == NSEventType::LeftMouseUp && !INJECTING.with(Cell::get))
+        .then(|| {
+            let stamp = std::time::Duration::try_from_secs_f64(event.timestamp()).ok()?;
+            let point = window.convertPointToScreen(event.locationInWindow());
+            Some((
+                crate::mac::clock::Stamp(stamp),
+                (point.x, native::primary_height() - point.y),
+                crate::mac::clock::now(),
+                crate::mac::real_input::cursor_location()?,
+            ))
+        })
+        .flatten();
     let mut g = GESTURE.lock();
     match event.r#type() {
         NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown => {
@@ -141,7 +153,13 @@ fn admission(event: &NSEvent, mtm: MainThreadMarker) -> Option<Admission> {
             }
             g.admit(snapshot, number, (0., 0.))
         }
-        _ => g.active(number).filter(|a| a.picture.window == id),
+        _ => {
+            let a = g.active(number).filter(|a| a.picture.window == id)?;
+            if let Some((stamp, point, observed, cursor)) = local_up {
+                g.confirm_local_up(a, stamp, point, observed, cursor);
+            }
+            Some(a)
+        }
     }
 }
 

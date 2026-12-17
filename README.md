@@ -63,7 +63,7 @@ With foreground computer use, your real mouse and keyboard are driven while an a
 
 - **Takeover and Help Requests.** Click into the Viewer and the agent waits. It resumes when you click **Let … Continue**, when you tell it in chat, or when it sees you finished its step. When an agent runs into trouble or needs confirmation, it drops a Help Request card under the menu bar.
 
-- **Viewer clicks and drags.** Some apps check the pointer's position when you release the mouse button or drag a control. The Viewer places your pointer at the matching point on the Agent Display and draws the cursor where you're working in the Viewer.
+- **Viewer clicks and drags.** On a left click, the Viewer briefly places your pointer on the Agent Display for apps that check its position on release. During a drag, the pointer stays on your screen and the Viewer forwards the movement to the app. Controls that require the system pointer throughout a drag may ignore it.
 
 - **Accessibility controls.** Agents can press buttons, choose menus and step sliders, and they can set supported closed pop-ups or web selects by name. Controls that are not supported, and drags between windows, fall back to background clicks or to the user-approved Input Queue.
 

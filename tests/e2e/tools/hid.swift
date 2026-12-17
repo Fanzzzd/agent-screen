@@ -18,6 +18,14 @@ import CoreGraphics
 import Foundation
 
 let args = CommandLine.arguments
+if !["where", "source", "type", "key"].contains(args[1]) {
+  var guest: Int32 = 0
+  var length = MemoryLayout.size(ofValue: guest)
+  if sysctlbyname("kern.hv_vmm_present", &guest, &length, nil, 0) != 0 || guest != 0 {
+    fputs("VM mouse input requires the virtual hardware mouse.\n", stderr)
+    exit(1)
+  }
+}
 let saved = CGEvent(source: nil)!.location
 
 func post(_ type: CGEventType, _ p: CGPoint) {

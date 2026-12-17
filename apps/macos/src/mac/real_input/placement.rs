@@ -2,21 +2,21 @@
 //! turn. Neither AppKit nor the return timer waits with a lock held.
 use super::returning;
 use super::turn::{lock_turn, warp};
+use crate::mac::click_diagnostics::{self, Event};
 use crate::mac::{
     activity, cg,
     clock::{Stamp, now},
     cursor_guard::{with_pointer_layout, with_user_displays},
     viewer_input::{GESTURE, private_press},
-    windows,
 };
 #[cfg(test)]
 use agent_screen_model::model::Rect;
 use agent_screen_model::{
-    model::{DisplayRole, WindowTarget},
+    model::DisplayRole,
     pointer_turn::{
         Pause, PointerAction, PointerReturn, PointerTurn, ReleasePointer, ReturnResult,
     },
-    viewer_gesture::{PointerInput, Post, STALE, TapPoint, Token, global},
+    viewer_gesture::{PointerInput, Post, TapPoint, Token, global},
     viewer_press::Phase,
 };
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, DispatchTime, GlobalQueueIdentifier};
@@ -39,7 +39,7 @@ pub(crate) fn set_release_cap(ms: u64) -> serde_json::Value {
     super::release_log::take()
 }
 
-fn still_owned(post: Post, target: WindowTarget) -> Result<(), &'static str> {
+fn still_owned(post: Post) -> Result<(), &'static str> {
     if !private_press() {
         return Err("tap_disabled");
     }
@@ -49,28 +49,15 @@ fn still_owned(post: Post, target: WindowTarget) -> Result<(), &'static str> {
     if cg::window_display_role(post.display) != DisplayRole::Agent {
         return Err("not_agent_display");
     }
-    if !post.moved {
-        return Ok(());
-    }
-    let Some((pid, layer, frame)) = cg::on_screen_window_frame(target.window_id) else {
-        return Err("window_missing");
-    };
-    (pid == target.pid
-        && layer != crate::mac::native::LEVEL_POP_UP_MENU as i64
-        && windows::recorded_owner(target.window_id).is_none_or(|id| id == post.display)
-        && agent_screen_model::arrangement::effective_agent_display(
-            &frame,
-            &windows::online_display_areas(),
-            None,
-        )
-        .is_some_and(|(id, _)| id == post.display))
-    .then_some(())
-    .ok_or("drag_target_changed")
+    Ok(())
 }
 
 fn plain(post: Post, send: impl FnOnce(), reason: &'static str) -> bool {
     if post.phase == Phase::Up {
         super::release_log::refused(post.token, reason);
+        click_diagnostics::emit(|| Event::Placement {
+            refusal: Some(reason),
+        });
     } else if !GESTURE.lock().live(post.token) {
         return false;
     }
@@ -80,13 +67,7 @@ fn plain(post: Post, send: impl FnOnce(), reason: &'static str) -> bool {
 
 /// App Turn and window lookups precede Pointer Turn. An overtaken step
 /// still follows the synthetic route, without moving the real pointer.
-pub(crate) fn post_viewer(
-    post: Post,
-    target: WindowTarget,
-    point: CGPoint,
-    send: impl FnOnce(),
-) -> bool {
-    let up = post.phase == Phase::Up;
+pub(crate) fn post_viewer(post: Post, point: CGPoint, send: impl FnOnce()) -> bool {
     let change = cg::display_change_state();
     let bounds = cg::display_bounds(post.display);
     let check = {
@@ -100,44 +81,34 @@ pub(crate) fn post_viewer(
     if let Err(reason) = check {
         return plain(post, send, reason);
     }
-    let continuing = lock_turn().held() == Some(post.token);
-    let home = (!continuing).then(|| cursor::show(post));
-    if let Err(reason) = still_owned(post, target) {
+    if let Err(reason) = still_owned(post) {
         stop_tracking(post.token);
-        if matches!(home, Some(Ok(_))) {
-            cursor::hide();
-        }
         return plain(post, send, reason);
     }
+    let home = cursor::show(post);
     let at = (point.x, point.y);
     let mut gesture = GESTURE.lock();
     let mut turn = lock_turn();
     let check = gesture.check_placement(post, bounds, now()).and_then(|()| {
-        if !bounds.contains(at) || (up && global(post.at, bounds) != Some(at)) {
+        if !bounds.contains(at) || global(post.at, bounds) != Some(at) {
             return Err("target_mismatch");
         }
         Ok(())
     });
     let reservation = check.and_then(|()| {
-        if let Some(home) = home {
-            let saved = home?;
-            let current = super::cursor_location().ok_or("cursor_unavailable")?;
-            if saved != current {
-                return Err("cursor_moved");
-            }
-            with_pointer_layout(|layout| {
-                if change.reconfiguring || change.generation != layout.generation {
-                    return Err("layout_changed");
-                }
-                turn.place(bounds, saved, now(), layout)
-                    .inspect(|_| turn.sync_busy())
-                    .ok_or("placement_unavailable")
-            })
-        } else {
-            turn.placement()
-                .filter(|_| turn.held() == Some(post.token))
-                .ok_or("drag_ended")
+        let saved = home?;
+        let current = super::cursor_location().ok_or("cursor_unavailable")?;
+        if saved != current {
+            return Err("cursor_moved");
         }
+        with_pointer_layout(|layout| {
+            if change.reconfiguring || change.generation != layout.generation {
+                return Err("layout_changed");
+            }
+            turn.place(bounds, saved, now(), layout)
+                .inspect(|_| turn.sync_busy())
+                .ok_or("placement_unavailable")
+        })
     });
     let result = reservation.and_then(|serial| {
         let stamp = target_time(&turn, serial, post.display, at, change)?;
@@ -148,35 +119,25 @@ pub(crate) fn post_viewer(
         Err(reason) => reason,
         Ok((serial, stamp)) => {
             send();
-            if up {
-                gesture.stop_tracking(post.token);
-                super::release_log::placed(post.token, serial, stamp);
-                let ms = CAP.load(Ordering::Relaxed);
-                if ms == 0 || !schedule(serial, Duration::from_millis(ms), Timer::Release) {
-                    restore(&mut turn, serial);
-                }
-            } else if !continuing && !schedule(serial, STALE, Timer::Drag) {
-                gesture.stop_tracking(post.token);
+            gesture.stop_tracking(post.token);
+            super::release_log::placed(post.token, serial, stamp);
+            click_diagnostics::emit(|| Event::Placement { refusal: None });
+            let ms = CAP.load(Ordering::Relaxed);
+            if ms == 0 || !schedule(serial, Duration::from_millis(ms), Timer::Release) {
                 restore(&mut turn, serial);
             }
             return true;
         }
     };
     if let Ok(serial) = reservation {
-        if continuing {
-            restore(&mut turn, serial);
-        } else {
-            turn.released(serial, None);
-        }
-    } else if reason == "expired" && turn.held() == Some(post.token) {
-        preempt(&mut turn);
+        turn.released(serial, None);
     }
     if check.is_ok() || reason == "expired" {
         gesture.stop_tracking(post.token);
     }
     drop(turn);
     drop(gesture);
-    if matches!(home, Some(Ok(_))) {
+    if home.is_ok() {
         cursor::hide();
     }
     plain(post, send, reason)
@@ -201,7 +162,6 @@ fn target_time(
 }
 
 enum Timer {
-    Drag,
     Release,
     Retry(PointerReturn),
 }
@@ -213,21 +173,8 @@ fn schedule(serial: ReleasePointer, delay: Duration, timer: Timer) -> bool {
     let when = DispatchTime::try_from(delay).unwrap_or(DispatchTime::NOW);
     queue
         .after(when, move || {
-            let mut gesture = GESTURE.lock();
             let mut turn = lock_turn();
             match timer {
-                Timer::Drag => {
-                    let Some(end) = turn.expiry(serial) else {
-                        return;
-                    };
-                    let remaining = end.0.saturating_sub(now().0);
-                    if !remaining.is_zero() && schedule(serial, remaining, Timer::Drag) {
-                        return;
-                    }
-                    if let Some(token) = turn.held() {
-                        gesture.stop_tracking(token);
-                    }
-                }
                 Timer::Retry(retry) => {
                     if turn.recovery(serial, false) {
                         return_attempt(&mut turn, serial, retry);

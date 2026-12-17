@@ -170,6 +170,7 @@ fn a_viewer_input_change_runs_the_viewer_and_input_method_scripts() {
             "oneclick",
             "reviewtyping",
             "takeover",
+            "viewerchatlist",
             "viewerdrag",
             "viewerime",
             "viewerkey",
@@ -178,7 +179,7 @@ fn a_viewer_input_change_runs_the_viewer_and_input_method_scripts() {
             "viewerwetype"
         ]
     );
-    assert_eq!(names(&picked.by_hand), ["run", "viewerchatlist"]);
+    assert_eq!(names(&picked.by_hand), ["run"]);
     assert_eq!(picked.notes, ["Areas changed: viewer-input, input-method."]);
 }
 
@@ -295,6 +296,7 @@ fn an_area_and_a_tier_narrow_the_choice() {
             "oneclick",
             "reviewtyping",
             "takeover",
+            "viewerchatlist",
             "viewerime",
             "viewerpopup",
             "viewerqt",

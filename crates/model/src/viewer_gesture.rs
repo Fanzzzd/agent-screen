@@ -174,6 +174,12 @@ struct Delivery {
     cancelled: bool,
 }
 
+#[derive(Clone, Copy)]
+enum PassedLeft {
+    Down,
+    Up(Stamp, Point),
+}
+
 #[derive(Default)]
 pub struct ViewerGesture {
     epoch: u64,
@@ -183,6 +189,7 @@ pub struct ViewerGesture {
     tracking: Option<Admission>,
     sample_id: SampleId,
     sampled_at: Option<Stamp>,
+    passed_left: Option<PassedLeft>,
     picture: Option<Picture>,
     // Routing receipts for swallowed hardware events, including a menu
     // dismissal. Only an admitted, forwarded down creates a Press.
@@ -223,6 +230,7 @@ impl ViewerGesture {
 
     pub fn interrupt_release(&mut self) {
         self.tracking = None;
+        self.passed_left = None;
     }
 
     pub fn invalidate(&mut self) {
@@ -299,6 +307,8 @@ impl ViewerGesture {
         *self.captured.get_mut(index)? = receipt;
         if index == 0 {
             self.tracking = receipt;
+            self.passed_left =
+                (receipt.is_none() && self.picture.is_some()).then_some(PassedLeft::Down);
             self.sampled_at = None;
         }
         receipt
