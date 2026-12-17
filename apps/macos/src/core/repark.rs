@@ -87,6 +87,7 @@ impl Core {
                 .await;
             this.update(cx, |core, cx| {
                 let (tucked_ok, retried) = match outcome {
+                    // Wake/unlock handlers call `repark` once the screen is back; do not re-arm here.
                     Parking::Asleep => return,
                     Parking::Busy => return core.retry_in(true, 1000, cx),
                     Parking::Done(ok, retried) => (ok, retried),

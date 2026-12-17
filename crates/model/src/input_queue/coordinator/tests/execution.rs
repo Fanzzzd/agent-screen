@@ -40,7 +40,7 @@ fn a_loan_waits_for_a_display_change_already_in_progress() {
 }
 
 #[test]
-fn detached_plans_pin_geometry_but_waiting_for_an_app_does_not() {
+fn detached_plans_do_not_pin_geometry_and_waiting_for_an_app_does_not() {
     for plan in [
         click_plan(1, None, 1, "left_click", "Notes"),
         plan(1.0),
@@ -49,8 +49,10 @@ fn detached_plans_pin_geometry_but_waiting_for_an_app_does_not() {
     ] {
         let (mut input, a) = one();
         let id = submit(&mut input, &a, "op", "Input", Some(plan));
-        input.detach(id);
         assert!(input.holds_geometry());
+        input.detach(id);
+        assert!(!input.holds_geometry());
+        assert!(input.display_geometry().begin_change().is_some());
         input.withdraw(&a, id).unwrap();
         assert!(!input.holds_geometry());
     }

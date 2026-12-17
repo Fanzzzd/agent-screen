@@ -62,8 +62,12 @@ pub fn forward_step(elapsed: Duration, activated: bool) -> ForwardStep {
     }
 }
 
+/// While `AeroSpace` runs: how long after a loan's AX writes it keeps
+/// touching the claim file, and how long the window must then keep its
+/// frame before anything is pressed.
 pub const TOUCHING: Duration = Duration::from_millis(500);
 const SETTLED: Duration = Duration::from_millis(300);
+/// How long a loan waits for `AeroSpace` to settle before giving up.
 const SETTLE_LIMIT: Duration = Duration::from_millis(1500);
 
 pub struct ForwardChecks<'a> {

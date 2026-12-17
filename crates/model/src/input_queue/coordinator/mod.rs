@@ -73,7 +73,8 @@ pub struct DisplayGeometry(Arc<Mutex<GeometryState>>);
 pub struct GeometryChange(Arc<Mutex<GeometryState>>);
 
 impl DisplayGeometry {
-    /// Reserve a change until macOS finishes creating and parking the display.
+    /// Reserve a display or window-layout change; returns `None` while real
+    /// input holds geometry. Loans wait until every reservation drops.
     pub fn begin_change(&self) -> Option<GeometryChange> {
         let mut state = self.0.locked();
         if state.held {
@@ -432,7 +433,10 @@ impl InputQueue {
         self.queue.grant().is_some()
             || self.queue.active().is_some()
             || self.queue.pending_end().is_some()
-            || self.queue.waiting().any(|r| self.plans.contains_key(&r.id))
+            || self
+                .queue
+                .waiting()
+                .any(|r| r.attached() && self.plans.contains_key(&r.id))
     }
 
     pub fn new(gate: Gate) -> Self {

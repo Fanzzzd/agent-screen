@@ -315,19 +315,20 @@ impl Core {
             cx.background_executor().timer(RECLAIM_DELAY).await;
             let start = this.update(cx, |core, cx| {
                 core.reclaim.due = false;
-                if core.input_queue.holds_geometry() {
+                let Some(change) = core.input_queue.display_geometry().begin_change() else {
                     core.reclaim_soon(cx);
-                    return false;
-                }
+                    return None;
+                };
                 core.reclaim.running = true;
-                true
+                Some(change)
             });
-            if !matches!(start, Ok(true)) {
+            let Ok(Some(change)) = start else {
                 return;
-            }
+            };
             let (helper, result) = cx
                 .background_executor()
                 .spawn(async move {
+                    let _change = change;
                     let helper = colorsync::helper();
                     let result = match helper {
                         colorsync::Helper::Ready => colorsync::reclaim(),
