@@ -35,7 +35,9 @@ WEBSITE = "apps/website/public"
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`)(?:(?!(?<!`)\1(?!`)).)+?(?<!`)\1(?!`)")
 LINK_OPEN = re.compile(r"!?\[(?:[^\[\]]|\[[^\[\]]*\])*\]\(")
-TITLE_TAIL = re.compile(r"""\s*(?:\s(?:"[^"]*"|'[^']*'|\([^()]*\))\s*)?\)""")
+TITLE_TAIL = re.compile(
+    r"""\s*(?:\s(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\))\s*)?\)"""
+)
 ADR_REF = re.compile(r"""(?<![A-Za-z0-9_-])docs/adr(?=$|[/#?"'\s>)])""")
 REF_LINK = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*<?(\S+?)>?(?:\s+.*)?$")
 SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")

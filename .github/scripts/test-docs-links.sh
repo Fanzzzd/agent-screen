@@ -75,6 +75,10 @@ dir="$(repo title)"
 printf "[x](missing.md 'title')\n" >> "$dir/README.md"
 expect "a dead link with a single-quoted title" fail "$dir"
 
+dir="$(repo esctitle)"
+printf '[x](missing.md "say \\"hello\\"")\n' >> "$dir/README.md"
+expect "a dead link with escaped quotes in a title" fail "$dir"
+
 dir="$(repo dblcode)"
 printf 'Inline ``a ` [x](fake.md)`` is code.\n' >> "$dir/docs/guide.md"
 expect "double-backtick code with a single backtick" pass "$dir"
