@@ -2,8 +2,8 @@ use super::actions::{Action, element_at_in, perform};
 use super::ffi::{
     BELONGS_NAMES, BELONGS_NAMES_ARRAY, application, attribute, element_attribute,
     elements_attribute, multiple_values_result, pid_of, set_attribute, set_attribute_if,
-    set_attribute_result_if, string_attribute, try_elements_attribute, try_string_attribute,
-    window_id,
+    set_attribute_result_if, string_attribute, try_element_attribute, try_elements_attribute,
+    try_string_attribute, window_id,
 };
 use super::placement::MoveError;
 use super::{Element, file_url_path};
@@ -190,20 +190,29 @@ pub(crate) fn is_standard_window(target: WindowTarget) -> bool {
 /// Cmd+N window as a confirmed modal dialog.
 pub(crate) fn window_is_standard(target: WindowTarget) -> Option<bool> {
     let app = application(target.pid);
-    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value on it.
-    unsafe { app.set_messaging_timeout(0.15) };
-    let windows = try_elements_attribute(&app, "AXWindows").ok()?;
-    let w = windows
-        .into_iter()
-        .find(|w| window_id(w) == Some(target.window_id))?;
-    // SAFETY: `w` is a live AX element, and setting its messaging timeout only stores the value on it.
-    unsafe { w.set_messaging_timeout(0.15) };
+    input_timeout(&app);
+    let w = input_window(&app, target.window_id)?;
     match try_string_attribute(&w, "AXSubrole") {
         Ok(Some(subrole)) => Some(subrole == "AXStandardWindow"),
         // Missing/unsupported `AXSubrole` (`Ok(None)`) or AX timeout (`Err(_)`)
         // cannot prove the window is a non-standard dialog/sheet.
         Ok(None) | Err(_) => None,
     }
+}
+
+fn input_timeout(element: &AXUIElement) {
+    // SAFETY: The element is live and the timeout is stored on this reference.
+    unsafe { element.set_messaging_timeout(0.15) };
+}
+
+fn input_window(app: &AXUIElement, id: u32) -> Option<Element> {
+    try_elements_attribute(app, "AXWindows")
+        .ok()?
+        .into_iter()
+        .find(|w| {
+            input_timeout(w);
+            window_id(w) == Some(id)
+        })
 }
 
 /// A window as [`windows_quick`] lists it.
@@ -354,19 +363,33 @@ pub(crate) fn on_title_bar(target: WindowTarget, bounds: Rect, at: (f64, f64)) -
         return false;
     }
     let app = application(target.pid);
-    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value on it.
-    unsafe { app.set_messaging_timeout(0.15) };
+    input_timeout(&app);
     let Some(mut element) = element_at_in(&app, at) else {
         return false;
     };
+    // AppKit's AXUIElementCopyElementAtPosition includes a resizable sibling's
+    // roughly 4 pt resize apron outside its Core Graphics frame. Even a child
+    // control there describes the sibling, not the exposed target.
+    if let Some(other) = super::enclosing_window_id(&element)
+        && other != target.window_id
+    {
+        return pid_of(&element) == Some(target.pid)
+            && agent_screen_model::viewer_press::sibling_apron_title_bar(
+                bounds,
+                crate::mac::cg::window_bounds(other),
+                at,
+            )
+            && input_window(&app, target.window_id).is_some_and(|w| plain_title_bar_at(&w, at));
+    }
     let mut saw_tab_group = false;
     let mut saw_toolbar = false;
     for _ in 0..12 {
-        // SAFETY: `element` is a live AX element, and setting its messaging timeout only stores the value on it.
-        unsafe { element.set_messaging_timeout(0.15) };
+        input_timeout(&element);
         match string_attribute(&element, "AXRole").as_deref() {
             Some("AXWindow") => {
-                return (!saw_tab_group || saw_toolbar) && has_title_bar(&element);
+                return window_id(&element) == Some(target.window_id)
+                    && (!saw_tab_group || saw_toolbar)
+                    && has_title_bar(&element);
             }
             Some("AXToolbar") => {
                 saw_toolbar = true;
@@ -390,19 +413,50 @@ pub(crate) fn on_title_bar(target: WindowTarget, bounds: Rect, at: (f64, f64)) -
     false
 }
 
+const TITLE_BUTTONS: [&str; 4] = [
+    "AXCloseButton",
+    "AXMinimizeButton",
+    "AXZoomButton",
+    "AXFullScreenButton",
+];
+
 /// Whether a window has a title bar: one of its buttons. A borderless
 /// window, such as a Qt pop-up list or a custom-drawn panel, answers for
 /// itself wherever its content has no accessibility element, and its top
 /// edge is its first item: a click to wake it there picked that item.
 fn has_title_bar(window: &AXUIElement) -> bool {
-    [
-        "AXCloseButton",
-        "AXMinimizeButton",
-        "AXZoomButton",
-        "AXFullScreenButton",
-    ]
-    .iter()
-    .any(|button| element_attribute(window, button).is_some())
+    TITLE_BUTTONS
+        .iter()
+        .any(|button| element_attribute(window, button).is_some())
+}
+
+fn plain_title_bar_at(window: &AXUIElement, at: (f64, f64)) -> bool {
+    let mut has_button = false;
+    for name in TITLE_BUTTONS {
+        let Ok(button) = try_element_attribute(window, name) else {
+            return false;
+        };
+        if let Some(button) = button {
+            input_timeout(&button);
+            if frame(&button).is_none_or(|rect| rect.contains(at)) {
+                return false;
+            }
+            has_button = true;
+        }
+    }
+    has_button
+        && try_elements_attribute(window, "AXChildren").is_ok_and(|children| {
+            children.iter().all(|child| {
+                input_timeout(child);
+                match string_attribute(child, "AXRole").as_deref() {
+                    Some("AXToolbar" | "AXTabGroup") => {
+                        frame(child).is_some_and(|rect| !rect.contains(at))
+                    }
+                    Some(_) => true,
+                    None => false,
+                }
+            })
+        })
 }
 
 /// Fit the window inside `bounds` with a 40 pt margin, centered.

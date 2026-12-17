@@ -119,6 +119,14 @@ pub fn can_grab_window(
         && crate::arrangement::window_belongs_to_area(&bounds, &area, others)
 }
 
+/// When a sibling's resize area can overlap the target's plain title bar.
+/// The caller still has to verify the target's native buttons and controls.
+pub fn sibling_apron_title_bar(bounds: Rect, sibling: Option<Rect>, at: (f64, f64)) -> bool {
+    bounds.contains(at)
+        && at.1 - bounds.y <= 28.0
+        && sibling.is_some_and(|frame| !frame.contains(at))
+}
+
 /// Window target `keep_on_display` should watch after a Viewer press: when the
 /// press hits an attached modal sheet (`hit != host`), watch the parent `host`
 /// window so dragging a sheet cannot carry the host window onto the user's
@@ -396,6 +404,27 @@ mod menu_press_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sibling_apron_leaves_the_sheet_hosts_title_bar_exposed() {
+        let host = Rect::new(1615.0, -1512.0, 230.0, 190.0);
+        let sibling = Some(Rect::new(1620.0, -1497.0, 220.0, 160.0));
+        let at = (1724.5, -1500.36);
+        assert!(sibling_apron_title_bar(host, sibling, at));
+        assert!(!sibling_apron_title_bar(host, sibling, (at.0, -1497.0)));
+        assert!(!sibling_apron_title_bar(host, None, at));
+    }
+
+    #[test]
+    fn sibling_apron_fallback_stays_inside_the_plain_title_strip() {
+        let target = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let sibling = Some(Rect::new(100.0, 0.0, 200.0, 100.0));
+        let eligible = |at| sibling_apron_title_bar(target, sibling, at);
+        assert!(eligible((98.0, 28.0)));
+        assert!(!eligible((98.0, 28.1)));
+        assert!(!eligible((98.0, -1.0)));
+        assert!(!eligible((-1.0, 10.0)));
+    }
 
     fn window(pid: i32, x: f64, y: f64, w: f64, h: f64) -> Window {
         Window {
