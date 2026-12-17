@@ -261,7 +261,9 @@ pub(super) struct AfterList {
 
 /// After a press on a list: the Viewer takes the keyboard, as it does at
 /// any other press, now that the list has the press and its release. The
-/// Viewer becomes key first (ADR 0008).
+/// Viewer becomes key first: once Agent Screen is the front process, AppKit
+/// waits for the press the Viewer withholds, `makeKeyWindow` does nothing,
+/// and the input method composes nothing.
 fn take_keyboard_after_list(after: &AfterList) {
     let window = STATE.with(|s| s.try_borrow().map(|s| s.window).unwrap_or(0));
     let Some(window) = window_at(window) else {

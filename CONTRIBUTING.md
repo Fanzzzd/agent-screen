@@ -36,8 +36,8 @@ Every script shows a countdown sign on your main screen before it starts. Orange
 
 ## Rules the code keeps
 
-- Agent Screen exists so agents never take the user's pointer, keyboard or focus. Agent input goes to the target process through SkyLight ([ADR 0001](docs/adr/0001-background-input-through-skylight.md)). Nothing may warp the cursor, activate an app or raise a window on the user's screen to get a job done.
-- Decisions about input, the display lifecycle, window ownership and AeroSpace live in [docs/adr](docs/adr). Read the one that touches your change. A change that goes against an ADR updates it, or adds a new ADR, in the same pull request.
+- Agent Screen exists so agents never take the user's pointer, keyboard or focus. Agent input goes to the target process through SkyLight. The exceptions are the user-approved Input Queue and Keyboard Borrow, what the user's Autonomy Mode permits, Popup Hold, User Displays the user switched on (and `No restrictions`), the user's own pointer through the Viewer (Release Pointer), and Phone Screens, which take no Mac input. Outside those, nothing may warp the cursor, activate an app or raise a window on the user's screen to get a job done.
+- A hard-to-reverse system choice gets one row in [ARCHITECTURE.md](ARCHITECTURE.md)'s Core trade-offs table, changed in the same pull request. A constraint from macOS or another vendor goes in a comment beside the code it shapes. There is no `docs/adr/`.
 - `crates/model` holds domain rules with no OS calls. Put a rule there when it can be tested without macOS, and test it there.
 - UI copy is in both languages at the call site: `t("English", "中文")` or `tf!(…)`. Text sent to agents and log lines are English only.
 - Every new UI surface gets a `debugShow` entry behind `debug_methods()`, so scripts can drive it without a real click. List it in docs/DEVELOPMENT.md. A new test script gets a line there too.
@@ -63,7 +63,7 @@ Fixes #123
 - Scopes, optional: `app` (apps/macos), `mcp` (crates/mcp), `model` (crates/model), `store` (crates/store), `colorsync` (crates/colorsync), `e2e` (tests/e2e), `website` (apps/website), `docs`, `release`.
 - The body wraps at 72 characters. It says what changed for users and why.
 - A footer `Fixes #N` closes the issue.
-- A breaking change to the control socket's protocol ([ADR 0005](docs/adr/0005-rust-app-and-mcp.md)) or to an MCP tool's schema gets `!` after the type or scope, as in `feat(mcp)!: rename place_window's frame arguments`, and a `BREAKING CHANGE:` footer that says what callers must change.
+- A breaking change to the control socket's protocol or to an MCP tool's schema gets `!` after the type or scope, as in `feat(mcp)!: rename place_window's frame arguments`, and a `BREAKING CHANGE:` footer that says what callers must change.
 
 CI checks the title on every pull request. The branch's commit messages become the squash commit's body, so write them in the same form. The maintainer may tidy the message when merging.
 

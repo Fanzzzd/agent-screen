@@ -14,8 +14,6 @@ extend-exclude = [
     "crates/model/src/typing.rs",
     # Intentional truncated JSONC parser error fixture (`{"a": tru}`).
     "crates/mcp/src/install/jsonc.rs",
-    # Local HTML prototype fixture.
-    "docs/prototypes/",
 ]
 
 [default]

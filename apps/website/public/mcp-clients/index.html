@@ -638,7 +638,7 @@ startup_timeout_sec = 30</code></pre>
           <summary>Sessions, timeouts and MCP protocol details</summary>
           <div class="doc-fold-body">
             <ul>
-              <li><strong>Sessions:</strong> Agent Screen keys a session on the call's Codex <code>_meta</code> (<code>x-codex-turn-metadata</code>), then Claude Code's <code>CLAUDE_CODE_SESSION_ID</code> (only when the client is <code>claude-code</code>), else one session per <code>AgentScreen mcp</code> stdio process. Displays end 2 s after the client disconnects. Concurrent sessions take turns with Window Turn and App Turn (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0030-sessions-take-turns-at-a-window.md">ADR 0030</a>).</li>
+              <li><strong>Sessions:</strong> Agent Screen keys a session on the call's Codex <code>_meta</code> (<code>x-codex-turn-metadata</code>), then Claude Code's <code>CLAUDE_CODE_SESSION_ID</code> (only when the client is <code>claude-code</code>), else one session per <code>AgentScreen mcp</code> stdio process. Displays end 2 s after the client disconnects. Concurrent sessions take turns with Window Turn and App Turn.</li>
               <li><strong>Timeouts:</strong> <code>wait_for_control</code>, <code>request_help</code>, <code>request_control</code> and <code>place_window</code> can wait up to 600 s. Clients with shorter defaults (Codex, Gemini CLI, Cline, Roo Code, Goose) get 700 s.</li>
               <li><strong>Protocol:</strong> MCP <code>2024-11-05</code> through <code>2026-07-28</code> (rmcp 3.5), including headerless <code>2026-07-28</code>: <code>server/discover</code>, <code>resultType: "complete"</code>, and <code>tools/list</code> cache hints.</li>
             </ul>

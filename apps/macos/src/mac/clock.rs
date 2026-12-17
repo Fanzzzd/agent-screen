@@ -1,4 +1,8 @@
 //! Decode once at capture. A replay must keep the original ordering key.
+//!
+//! `CGEventGetTimestamp` is documented as nanoseconds since boot but can
+//! carry Mach absolute ticks: both readings are kept, and the one inside
+//! the capture window wins (`Stamp::resolve`).
 pub(crate) use agent_screen_model::viewer_gesture::Stamp;
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGEvent;

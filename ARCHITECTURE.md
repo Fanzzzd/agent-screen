@@ -1,49 +1,64 @@
-# Architecture & Feature Map
+# Architecture
 
-Agent Screen splits cleanly into four workspace layers:
+Agent Screen is a Cargo workspace:
 
-- `crates/model/` — OS-free domain rules and state machines (displays, windows, Input Queue coordinator, Window Turn, Autonomy Mode, Takeover, Peek, arrangement, reports). Always put pure rules and unit tests here.
-- `crates/store/` — SQLite persistence and HMAC-sealed records (`db`/`part`, `dump`, `seal`, `records`, ADR 0035 / ADR 0036).
-- `crates/mcp/` — Stdio pipe (`AgentScreen mcp`), MCP host, tool schemas/dispatch (`src/tools/`), and client installer (`src/install/`).
-- `apps/macos/` — macOS GPUI app:
-  - `src/core/` — shared `Core` entity (display handles, spares, reparking, handover returns, phones).
-  - `src/mac/` — macOS OS bridges (SkyLight, CoreGraphics, Accessibility, AppKit, ScreenCaptureKit, VideoToolbox, DevTools).
-  - `src/control/` — NDJSON control socket server (`server/`), agent tool dispatch (`agent/`), debug hooks (`debug/`), and shared-app/turn helpers.
-  - `src/ui/` — GPUI UI surfaces (`kit/`, `cards/`, `displays/`, `peek/`, `setup/`, `stream/`, `shell/`, `viewer.rs`).
-  - `src/web/` — Read-only loopback Web Preview server (ADR 0019).
-  - `src/phone/` — Connected Phone Screens (Android ADB/scrcpy, iOS USB/WDA/Mirroring/Simulator, ADR 0033).
+- `crates/model/`: OS-free domain rules and state machines (displays, windows, Input Queue, Window Turn, Autonomy Mode, Takeover, Peek, arrangement, reports). Put pure rules and their unit tests here.
+- `crates/store/`: SQLite persistence and sealed records (`part`, `records`, `dump`, `seal`, `migration`).
+- `crates/mcp/`: the stdio pipe (`AgentScreen mcp`), MCP host, wire protocol (`src/protocol/`), tool schemas and dispatch (`src/tools/`), and client installer (`src/install/`).
+- `crates/colorsync/`: the root helper that keeps ColorSync's display registry short.
+- `vendor/gpui_apple/`: Agent Screen's patched copy of GPUI's macOS platform.
+- `apps/macos/`: the macOS GPUI app:
+  - `src/core/`: the shared `Core` entity (display handles, spares, reparking, handover returns, phones).
+  - `src/mac/`: macOS bridges (SkyLight, CoreGraphics, Accessibility, AppKit, ScreenCaptureKit, VideoToolbox, DevTools).
+  - `src/control/`: NDJSON control socket server (`server/`), agent tool dispatch (`agent/`), debug hooks (`debug/`), shared-app and turn helpers.
+  - `src/ui/`: GPUI surfaces (`kit/`, `cards/`, `displays/`, `peek/`, `setup/`, `stream/`, `shell/`, `viewer.rs`).
+  - `src/web/`: the read-only loopback Web Preview server.
+  - `src/phone/`: Phone Screens (Android ADB/scrcpy, iPhone USB/WDA, iPhone Mirroring, iOS Simulator).
+  - `native/`: Objective-C shims (`SkyLight.m`, `ProcSocket.m`, `VideoDecoder.m`, `Playback.m`).
 
-## Layer Rules
+## Layer rules
 
-`.github/scripts/check-architecture.py` enforces these in CI.
+`.github/scripts/check-architecture.py` enforces these in CI; its messages name the fix.
 
-- Crates: `model` <- `store` <- `mcp` <- `apps/macos`; `colorsync` stands alone; `tests/e2e` uses `model` and `store` only. `model` takes no OS, I/O, database, or async-runtime crate (`MODEL_FORBIDDEN_CRATES`). `model`, `store` and `mcp` take no macOS binding crate (`objc2*`, `gpui*`, `core-*`, …).
-- App modules, lowest first: OS bridges (`mac/`, `phone/`) <- services (`web/`, `loan/`, root files such as `state.rs`, `lifecycle.rs`, `autonomy.rs`) <- runtime (`core/` <- production `control/`, plus `transit.rs`) <- `ui/` <- `control/debug/` (ADR 0036 test-only UI inspection and preview hooks). Lower layers notify higher layers through callbacks registered in `main.rs` (`core/hooks.rs`, `control/ui_bridge.rs`). Zero legacy upward references remain (`.config/architecture-ratchet.txt` is empty).
+- Crates: `model` <- `store` <- `mcp` <- `apps/macos`; `colorsync` stands alone; `tests/e2e` uses `model` and `store` only. `model` takes no OS, I/O, database or async-runtime crate (`MODEL_TRANSITIVE_FORBIDDEN`). `model`, `store` and `mcp` take no macOS binding crate.
+- App modules, lowest first: OS bridges (`mac/`, `phone/`) <- services (`web/`, `loan/`, root files such as `state.rs`, `lifecycle.rs`, `autonomy.rs`) <- runtime (`core/` <- production `control/`, plus `transit.rs`) <- `ui/` <- `control/debug/`. Lower layers notify higher ones through callbacks registered in `main.rs` (`core/hooks.rs`, `control/ui_bridge.rs`).
 
-## Feature-to-Folder Map
+## Core trade-offs
 
-Use `CONTEXT.md` for domain terminology and this table to jump straight to the right folders for a task:
+| Choice | Why | Rejected alternative |
+| --- | --- | --- |
+| Agent input goes to the target process through SkyLight | The user's pointer, keyboard and focus stay theirs while agents work | Driving the real cursor, or moving windows to the user's screen |
+| One Rust binary; `AgentScreen mcp` is a pipe into the app | A client registers one path, and an update reaches every session at its next call | A separate MCP server process holding its own build and state |
+| AeroSpace leaves Agent Displays alone through `ignored-monitors` or the `aerospace-claims-v1` fork | Only AeroSpace can stop itself filing windows and workspaces onto virtual displays | Repairing AeroSpace's moves after the fact, which always leaks a frame |
+| A root helper, run through sudo, trims ColorSync's display registry | Each display change otherwise parses every display identity macOS has seen and stalls WindowServer | Leaving the registry to grow, or asking for the password at every cleanup |
+| Real input waits in a user-approved Input Queue; Autonomy Mode sets how far it runs alone | Some actions need the real pointer, and the user decides when it leaves their hands | Silent real input, or no real input at all |
+| Updates through Sparkle; a release ships only a commit that ran as a Nightly for 2 hours | Users get fixes without looking, and every release soaked first | Manual DMG or `brew upgrade` only |
+| Agents' browser windows open in a separate Chrome instance on its own profile | The user's browser stays front and keeps its focus while agents click | Sharing the user's browser process, which posted clicks could not reach without taking focus |
+| Viewer clicks and drags place the user's pointer on the display only around the button's up | Apps that ignore synthetic input take the user's real click, and the pointer comes back at once | Native HID passthrough for all Viewer input |
+| Phone Screens are a third display kind behind `use_display` | Agents use one API, and the user keeps Peek, the Viewer and Takeover | A separate phone tool family |
+| App state lives in one SQLite store; settings that grant agents more are sealed with a Keychain key | Writes are atomic, and a shell with `sqlite3` cannot raise the Autonomy Mode | About fifteen JSON files with ad hoc locking |
+
+## Feature-to-folder map
 
 | Feature (`CONTEXT.md`) | Pure model (`crates/model/src/`) | macOS bridge (`apps/macos/src/mac/`) | Control & runtime (`apps/macos/src/`) | UI surface (`apps/macos/src/ui/`) |
 | --- | --- | --- | --- | --- |
 | **Agent Display, Spare, Arrangement** | `model/`, `arrangement/`, `landing/`, `spares.rs`, `budget.rs`, `connect_policy.rs`, `ended.rs` | `display/`, `cg/`, `colorsync.rs`, `cursor_guard.rs`, `spaces.rs` | `core/{mod,lifecycle,spares,repark}.rs`, `control/agent/displays/`, `park_side.rs`, `lifecycle.rs` | `displays/`, `shell/{events,spaces,regather}.rs` |
-| **User Display (ADR 0032)** | `physical_display.rs`, `direct_input/` | `cg/windows.rs`, `real_input/direct.rs` | `control/agent/user_display.rs`, `loan/direct.rs` | `shell/autonomy.rs` |
-| **Windows, Placement, Recovery, Transit** | `placement.rs`, `launch/`, `new_window/`, `held/`, `regather/`, `bring_out.rs`, `transit.rs`, `claims.rs`, `alerts.rs` | `windows/`, `app/`, `catch/`, `aerospace/`, `alerts.rs`, `claims.rs` | `control/agent/{windows,launch}/`, `core/handover.rs`, `transit.rs`, `dismissal.rs` | `window_picker.rs`, `shell/{handover,transit,dismissal,regather,aerospace}.rs` |
+| **User Display** | `physical_display.rs`, `direct_input/` | `cg/windows.rs`, `real_input/direct.rs` | `control/agent/user_display.rs`, `loan/direct.rs` | `shell/autonomy.rs` |
+| **Windows, Placement, Recovery, Transit** | `placement/`, `launch/`, `new_window/`, `held/`, `regather/`, `bring_out.rs`, `transit.rs`, `claims.rs`, `alerts.rs` | `windows/`, `app/`, `catch/`, `aerospace/`, `alerts.rs`, `claims.rs` | `control/agent/{windows,launch}/`, `core/handover.rs`, `transit.rs`, `dismissal.rs` | `window_picker.rs`, `shell/{handover,transit,dismissal,regather,aerospace}.rs` |
 | **Window Access & Window Turn** | `window_turn/`, `access.rs`, `returns.rs`, `session.rs` | `app_turn.rs` | `control/agent/access/`, `control/turn/` | `cards/help/`, `shell/requests.rs` |
-| **Agent Input, Elements & Shared App** | `shared_app/`, `tree.rs`, `numbers.rs`, `watch.rs`, `keychord.rs`, `typing.rs`, `scroll.rs`, `menu_press.rs`, `open_menu.rs`, `substitute.rs` | `input/`, `ax/` (`guarded.rs` App Turn seam), `shared_app/`, `devtools/`, `popups.rs`, `key_hold.rs` | `control/agent/{input,elements}/`, `control/shared_app/`, `control/values/`, `control/front_{hold,queue}.rs` | `pointer.rs` |
-| **Input Queue, Input Loan & Autonomy Mode** | `input_queue/` (`coordinator/` behind `Gate`), `autonomy/`, `glow.rs`, `screen_edge/`, `real_click/`, `real_drag.rs`, `popup_hold/`, `user_activity.rs`, `front_hold.rs` | `real_input/`, `armed_hold/`, `native/glow.rs`, `activity.rs`, `hotkey.rs` | `autonomy.rs`, `loan/`, `control/agent/queue/` | `cards/help/queue/`, `input_bar.rs`, `shell/{input_queue,input_grants,glow,autonomy}.rs` |
+| **Agent Input, Elements & Shared App** | `shared_app/`, `tree.rs`, `numbers.rs`, `watch.rs`, `keychord.rs`, `typing.rs`, `scroll.rs`, `menu_press.rs`, `open_menu.rs`, `substitute.rs` | `input/`, `ax/` (`ax/guarded.rs` is the App Turn seam), `shared_app/`, `devtools/`, `popups.rs`, `key_hold.rs` | `control/agent/{input,elements}/`, `control/shared_app/`, `control/values/`, `control/front_{hold,queue}.rs` | `pointer.rs` |
+| **Input Queue, Input Loan & Autonomy Mode** | `input_queue/` (`input_queue/coordinator/` behind `Gate`), `autonomy/`, `glow.rs`, `screen_edge/`, `real_click/`, `real_drag.rs`, `popup_hold/`, `user_activity.rs`, `front_hold.rs` | `real_input/`, `armed_hold/`, `native/glow.rs`, `activity.rs`, `hotkey.rs` | `autonomy.rs`, `loan/`, `control/agent/queue/` | `cards/help/queue/`, `input_bar.rs`, `shell/{input_queue,input_grants,glow,autonomy}.rs` |
 | **Input Method & Keyboard Borrow** | `ime.rs`, `viewer_keys.rs` | `ime/`, `viewer_input/ime_bridge.rs` | `control/agent/input/keyboard_borrow.rs` | `viewer.rs` |
-| **Takeover, Done Signal & Cards** | `request/`, `takeover_end/`, `card.rs` | `notify.rs` | `control/agent/takeover.rs` | `kit/`, `cards/{help,crash,report,resumed,update}`, `reply_field.rs`, `shell/{cards,cards_status,requests}.rs` |
-| **Peek, Viewer & Live Frames** | `peek.rs`, `viewer_press.rs`, `passthrough/`, `pointer_geometry.rs`, `display_picture.rs` | `viewer_input/`, `capture.rs`, `screenshot/`, `click_diagnostics.rs`, `menubar.rs` | `control/agent/screenshot.rs` | `peek/`, `stream/`, `viewer.rs`, `status.rs`, `shell/{peek,peek_state,viewer_ops}.rs` |
-| **Web Preview (ADR 0019)** | `web_preview.rs` | `screenshot/` | `web/{mod,feed,encode,http}.rs` | — |
+| **Takeover, Done Signal & Cards** | `request/`, `takeover_end/`, `card.rs` | `notify.rs` | `control/agent/takeover.rs` | `kit/`, `cards/{help/,crash.rs,report.rs,resumed.rs,update.rs}`, `reply_field.rs`, `shell/{cards,cards_status,requests}.rs` |
+| **Peek, Viewer & Live Frames** | `peek.rs`, `viewer_press.rs`, `viewer_gesture/`, `pointer_geometry.rs`, `display_picture.rs` | `viewer_input/`, `capture.rs`, `clock.rs`, `screenshot/`, `click_diagnostics.rs`, `menubar.rs` | `control/agent/screenshot.rs` | `peek/`, `stream/`, `viewer.rs`, `status.rs`, `shell/{peek,peek_state,viewer_ops}.rs` |
+| **Web Preview** | `web_preview.rs` | `screenshot/` | `web/{mod,feed,encode,http}.rs` | none |
 | **Recording** | `recording_playback.rs` | `recording/`, `mux.rs`, `playback.rs` | `control/agent/screenshot.rs` | `recordings.rs` |
 | **Settings, Setup, Notes, Reports & Updates** | `settings.rs`, `app_notes.rs`, `report/`, `crash.rs`, `uc/`, `update.rs`, `assist.rs`, `location.rs`, `wallpaper.rs` | `permissions.rs`, `assist.rs`, `uc.rs`, `update.rs`, `relocate.rs`, `keychain.rs` | `state.rs`, `app_notes.rs`, `control/app_notes.rs`, `reports.rs`, `crash.rs`, `logger.rs` | `setup/`, `cards/{crash,report,update}.rs`, `shell/{setup,setup_clients,setup_permissions}.rs` |
-| **Phone Screens (ADR 0033)** | `phone.rs`, `phone_tree.rs`, `scrcpy.rs`, `display_policy.rs` | `native/` (`ProcSocket.m`, `VideoDecoder.m`) | `phone/`, `control/phone/`, `core/phones.rs` | `device_card.rs`, `peek/phone_tile.rs`, `cards/help/phone.rs`, `shell/phone/` |
-| **MCP Pipe & Tools** | `mcp_process.rs`, `diagnostics.rs` | — | `crates/mcp/src/{pipe,host,tools,install,ledger,report}/` | — |
+| **Phone Screens** | `phone.rs`, `phone_tree/`, `scrcpy.rs`, `display_policy.rs` | none (`apps/macos/native/{ProcSocket,VideoDecoder}.m`) | `phone/`, `control/phone/`, `core/phones.rs` | `device_card.rs`, `peek/phone_tile.rs`, `cards/help/phone.rs`, `shell/phone/` |
+| **MCP Pipe & Tools** | `mcp_process.rs`, `diagnostics.rs` | none | `crates/mcp/src/{pipe/,host.rs,protocol/,tools/,install/,ledger/,report/}` | none |
 
-## Module Conventions
+## Module conventions
 
-- **800-line ceiling**: every source file outside `vendor/` must stay at or below 800 lines (`.github/scripts/check-file-lines.py`).
-- **One feature, one folder**: group related state, logic, and tests inside a module directory (`mod.rs` as the narrow interface, private/crate-internal submodules, no `#[path]` test includes).
-- **Explicit dependencies, no silent fallbacks**: pass OS/policy adapters explicitly (like `input_queue::Gate`), decode production control parameters through sealed `Args` in `control/agent/wire/` (and debug parameters with `DebugArgs::require_str` / `require_int`), and surface errors rather than mapping failures to empty defaults.
-- **Keep `tests/e2e/src/select/paths.rs` in sync**: every source file or folder maps to its e2e test areas (`select::tests::every_source_file_is_mapped`).
+- **One feature, one folder**: group related state, logic and tests in a module directory, with `mod.rs` as the narrow interface and no `#[path]` test includes.
+- **Explicit dependencies, no silent fallbacks**: pass OS and policy adapters explicitly (like `input_queue::Gate`), decode control parameters through sealed `Args` in `control/agent/wire/` (debug ones with `DebugArgs::require_str` / `require_int`), and surface errors rather than mapping failures to empty defaults.
+- **Keep `tests/e2e/src/select/paths.rs` in sync**: every source file or folder maps to its e2e test areas (`select::tests::every_source_file_is_mapped` checks it).
