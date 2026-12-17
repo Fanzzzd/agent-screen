@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
-    Control, McpClient, check, debug_pid, instance, json, put_back_autonomy, run,
+    Control, McpClient, PhoneStep, check, debug_pid, instance, json, put_back_autonomy, run,
     set_autonomy_file, sh, sh_lenient, skip, sleep_ms, start_test_app, stop_test_app, tool,
 };
 use anyhow::{Result, bail};
@@ -155,7 +155,6 @@ fn main() -> ExitCode {
         let cache_dir = cache.0.display().to_string();
         let mut ran = Vec::new();
         let result = start_test_app(&[
-            ("AGENTSCREEN_LANG", "en"),
             ("AGENTSCREEN_NO_XCODE", "1"),
             ("DEVELOPER_DIR", "/var/empty"),
             ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
@@ -337,10 +336,14 @@ fn lane_a(
         runners.is_null() || runners["phase"] == "idle",
         runners.to_string(),
     );
+    PhoneStep::Video.show();
     lane_a_ddi(control, cache, &tag, id, udid, options.replace_ddi)?;
+    PhoneStep::Gesture.show();
     lane_a_gate(control, options, &tag, udid)?;
     lane_a_drag(control, &tag, id, udid)?;
+    PhoneStep::Snapshot.show();
     lane_a_attach(control, &tag, id)?;
+    PhoneStep::Release.show();
 
     // A11: the lease follows the Viewer.
     control.call("debugShow", json!({ "surface": "collapse" }))?;

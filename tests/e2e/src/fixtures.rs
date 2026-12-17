@@ -47,7 +47,10 @@ pub fn prebuild_tools() {
     if stale.is_empty() {
         return;
     }
-    sign_step("building test helpers, you can keep working / 正在编译测试工具，可以继续操作");
+    sign_step(
+        "building test helpers, you can keep working",
+        "正在编译测试工具，可以继续操作",
+    );
     for name in stale {
         tool(&name).ok();
     }

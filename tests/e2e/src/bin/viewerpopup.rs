@@ -135,7 +135,7 @@ fn test() -> Result<()> {
         top + 2.5 * ROW,
     );
 
-    sign_step("one click on item2 of the list / 点列表的 item2");
+    sign_step("one click on item2 of the list", "点列表的 item2");
     hid(&["click", &at.0.to_string(), &at.1.to_string()])?;
     let got = wait_title(&control, id, "got=item");
     check(

@@ -636,7 +636,7 @@ fn test(control: &Control, field: &Path, source: &str, any_typed: &mut bool) -> 
         frame,
         source,
     };
-    sign_step("typing with your keyboard / 正在使用你的键盘，请勿操作");
+    sign_step("typing with your keyboard", "正在使用你的键盘，请勿操作");
     if !wait_for_idle() {
         bail!("the screen is locked");
     }

@@ -163,7 +163,7 @@ fn second_display_asks(
     b1: u64,
     tag: &str,
 ) -> Result<(u64, u64, u32)> {
-    sign_step("a second display of the session asks / 同一会话的第二个显示器请求");
+    sign_step("A second display asks", "同一会话的第二块屏幕发出请求");
     let b2 = asker
         .call(
             "create_display",
@@ -246,7 +246,7 @@ fn done_on_the_wrong_display(
     window: u64,
     pid: u32,
 ) -> Result<()> {
-    sign_step("done on the display that doesn't hold it / 在未持有窗口的显示器上说 done");
+    sign_step("Releasing from another display", "从另一块屏幕释放窗口");
     asker.tool(
         "get_window_state",
         json!({ "display_id": b2, "window_id": window }),

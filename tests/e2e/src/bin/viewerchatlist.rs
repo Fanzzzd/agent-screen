@@ -195,7 +195,8 @@ impl List {
         if let Some(ms) = hand {
             self.cap(ms)?;
             sign_step(
-                "Double and triple click one row for 20 s / 请在同一行双击和三击，持续 20 秒",
+                "Double and triple click one row for 20 s",
+                "请在同一行双击和三击，持续 20 秒",
             );
             sleep_ms(20_000);
             let log = self.read()?;

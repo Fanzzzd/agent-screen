@@ -68,7 +68,7 @@ fn transit(control: &Control) -> Value {
 
 fn test(tag: &str) -> Result<()> {
     let stage = Control::connect()?;
-    sign_step("opening the user stand-in stage / 打开模拟用户显示器");
+    sign_step("opening the user stand-in stage", "打开模拟用户显示器");
     let stage_id = open_user_stage(&stage)?;
     let field = stage.call(
         "launchApp",
@@ -90,7 +90,7 @@ fn test(tag: &str) -> Result<()> {
     let home = frame(pid, window);
     stage.call("debugTransit", json!({ "on": true }))?;
 
-    sign_step("the agent's Handover goes to transit / 交出的窗口进入中转区");
+    sign_step("Moving to transit", "将交出的窗口移到中转区");
     let client = McpClient::start(&[])?;
     let id = client
         .call(
@@ -133,7 +133,7 @@ fn test(tag: &str) -> Result<()> {
     );
     client.close();
 
-    sign_step("a real click on Field's Dock icon / 真实点击 Dock 中的 Field");
+    sign_step("Clicking Field in the Dock", "点按程序坞中的 Field");
     let icon = dock_icon("Field").context("no Dock icon for Field")?;
     hid(&["click", &icon.0.to_string(), &icon.1.to_string()])?;
     let back = within(6, || on(pid, window, stage_id));

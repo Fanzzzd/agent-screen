@@ -119,7 +119,7 @@ fn test(tag: &str) -> Result<()> {
         .display_id()
         .context("C's display")?;
 
-    sign_step("C waits and B takes Field for a short visit / C 排队，B 短暂借用");
+    sign_step("B borrows Field while C waits", "C 排队，B 短暂借用");
     let launched = holder.call(
         "launch_app",
         json!({
@@ -159,7 +159,7 @@ fn test(tag: &str) -> Result<()> {
         visit.text(),
     );
 
-    sign_step("the move back to A fails / 归还失败");
+    sign_step("the move back to A fails", "归还失败");
     let started = Instant::now();
     let asking = holder.begin(
         "place_window",

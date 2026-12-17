@@ -75,7 +75,7 @@ fn main() -> ExitCode {
             "mode": "ask", "protected": [],
         }))?;
         let mut skipped = false;
-        let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| {
+        let result = start_test_app(&[]).and_then(|()| {
             let control = Control::connect()?;
             let mut ready = Vec::new();
             for _ in 0..40 {

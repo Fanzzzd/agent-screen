@@ -39,7 +39,7 @@ fn main() -> ExitCode {
         let before = set_autonomy_file(&json!({
             "mode": "ask", "protected": [],
         }))?;
-        let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test());
+        let result = start_test_app(&[]).and_then(|()| test());
         if let Ok(control) = Control::connect() {
             control
                 .call("debugRemovePhone", json!({ "phoneId": PHONE }))

@@ -65,8 +65,8 @@ fn main() -> ExitCode {
             let before = set_autonomy_file(&json!({
                 "mode": "ask", "protected": [],
             }))?;
-            let result = start_test_app(&[("AGENTSCREEN_LANG", "en")])
-                .and_then(|()| serials.iter().try_for_each(|s| test(&adb, s)));
+            let result =
+                start_test_app(&[]).and_then(|()| serials.iter().try_for_each(|s| test(&adb, s)));
             stop_test_app();
             put_back_autonomy(before);
             result

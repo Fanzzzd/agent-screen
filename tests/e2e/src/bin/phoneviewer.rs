@@ -34,7 +34,7 @@ const SESSION: &str = "e2e-phoneviewer";
 fn main() -> ExitCode {
     run_e2e_only(|| {
         stop_test_app();
-        let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test());
+        let result = start_test_app(&[]).and_then(|()| test());
         if let Ok(control) = Control::connect() {
             control
                 .call("debugShow", json!({ "surface": "collapse" }))

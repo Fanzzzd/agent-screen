@@ -66,7 +66,7 @@ fn workspace_of(window: u64) -> Option<String> {
 #[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn test() -> Result<()> {
     agent_screen_tests::countdown();
-    sign_step("Field opens and goes to a hidden workspace / Field 打开后移到隐藏工作区");
+    sign_step("Field opens in a hidden space", "Field 移到隐藏工作区");
     allow_on_your_screen(
         "Field",
         3000,
@@ -139,7 +139,7 @@ fn test() -> Result<()> {
     let made = client.call("create_display", json!({ "width": 1280, "height": 800 }))?;
     let id = made.display_id().context("display id")?;
 
-    sign_step("asking for the hidden window / 请求隐藏工作区里的窗口");
+    sign_step("asking for the hidden window", "请求隐藏工作区里的窗口");
     let missing = client.tool(
         "place_window",
         json!({ "display_id": id, "app": "No Such App E2E" }),

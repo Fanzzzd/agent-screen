@@ -132,7 +132,7 @@ fn click_password_field(
             json!({ "kind": "click", "x": px / dw, "y": py / dh }),
         )?;
     } else {
-        sign_step("3/3 one click on the password field / 点密码框");
+        sign_step("3/3 one click on the password field", "点密码框");
         let at = (image[0] + px / dw * image[2], image[1] + py / dh * image[3]);
         hid(&["click", &at.0.to_string(), &at.1.to_string()])?;
         sleep_ms(600);
@@ -184,7 +184,7 @@ fn test(electron: &Path, field: &Path) -> Result<()> {
     // window, and a click makes the test app active, so keys typed
     // meanwhile would go to them: the sign `run` counted down first.
     if real {
-        sign_step("1/3 the login app opens and comes to the front / 登录窗口打开");
+        sign_step("1/3 Opening the login window", "1/3 打开登录窗口");
     }
     let launched = control.call(
         "launchApp",
@@ -218,7 +218,7 @@ fn test(electron: &Path, field: &Path) -> Result<()> {
 
     // The user's last click goes to another app on the display.
     if real {
-        sign_step("2/3 a click on another app on the display / 点另一个应用");
+        sign_step("2/3 a click on another app on the display", "点另一个应用");
     }
     let other = control.call(
         "launchApp",

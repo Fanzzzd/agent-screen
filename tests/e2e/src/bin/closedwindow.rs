@@ -48,7 +48,7 @@ fn main() -> ExitCode {
 
 fn test(pid: &mut Option<u64>) -> Result<()> {
     let client = McpClient::start(&[])?;
-    sign_step("Field's window closed / Field 的窗口已关闭");
+    sign_step("Field's window closed", "Field 的窗口已关闭");
     let (field, state) = start_field()?;
     *pid = Some(field);
     check(
@@ -58,7 +58,7 @@ fn test(pid: &mut Option<u64>) -> Result<()> {
     );
     // An app that started moments ago may still open its window by itself:
     // Agent Screen waits that out, as it would for a chat app at login.
-    sign_step("waiting 30 s for Field to settle / 等 Field 启动完毕 30 秒");
+    sign_step("Waiting 30 s for Field", "等待 Field 启动 30 秒");
     sleep_ms(31_000);
     let front = snapshot().front;
 

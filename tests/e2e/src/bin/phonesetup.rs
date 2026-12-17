@@ -32,7 +32,7 @@ const NOTE: &str = "Connected via USB. Start WebDriverAgent on port 8100 (or set
 fn main() -> ExitCode {
     run_e2e_only(|| {
         stop_test_app();
-        let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test());
+        let result = start_test_app(&[]).and_then(|()| test());
         if let Ok(control) = Control::connect() {
             for id in [USB, MIRRORING] {
                 control

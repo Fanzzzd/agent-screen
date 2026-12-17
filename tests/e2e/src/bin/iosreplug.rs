@@ -18,8 +18,8 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
-    Control, McpClient, check, instance, json, out, put_back_autonomy, run, set_autonomy_file,
-    sh_lenient, skip, sleep_ms, start_test_app, stop_test_app,
+    Control, McpClient, PhoneStep, check, instance, json, out, put_back_autonomy, run,
+    set_autonomy_file, sh, skip, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::Result;
 use serde_json::Value;
@@ -27,29 +27,25 @@ use serde_json::Value;
 const WAIT_FOR_USER: Duration = Duration::from_secs(180);
 const RECOVER: Duration = Duration::from_secs(60);
 
-fn usb_iphone_present() -> bool {
-    sh_lenient("ioreg", &["-p", "IOUSB", "-w0"])
+fn usb_iphone_present() -> Result<bool> {
+    let devices = sh("ioreg", &["-p", "IOUSB", "-w0"])?;
+    let count = devices
         .lines()
-        .any(|l| l.contains("-o iPhone@") || l.contains("-o iPad@"))
+        .filter(|l| l.contains("-o iPhone@") || l.contains("-o iPad@"))
+        .count();
+    anyhow::ensure!(count <= 1, "connect only the iPhone under test");
+    Ok(count == 1)
 }
 
-#[expect(
-    clippy::print_stderr,
-    reason = "the script asks the person at the Mac to unplug and replug the phone"
-)]
-fn ask_user(what: &str) {
-    eprintln!("\n>>>>>> {what}\n");
-}
-
-fn wait_usb(present: bool) -> bool {
+fn wait_usb(present: bool) -> Result<bool> {
     let started = Instant::now();
     while started.elapsed() < WAIT_FOR_USER {
-        if usb_iphone_present() == present {
-            return true;
+        if usb_iphone_present()? == present {
+            return Ok(true);
         }
         sleep_ms(250);
     }
-    false
+    Ok(false)
 }
 
 fn entry(phones: &Value, id: &str) -> Value {
@@ -87,10 +83,19 @@ fn main() -> ExitCode {
         stop_test_app();
         let before = set_autonomy_file(&json!({ "mode": "ask", "protected": [] }))?;
         let mut skipped = false;
-        let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| {
+        let result = start_test_app(&[]).and_then(|()| {
+            if !usb_iphone_present()? {
+                PhoneStep::Connect(WAIT_FOR_USER).show();
+                if !wait_usb(true)? {
+                    skipped = true;
+                    return Ok(());
+                }
+            }
+            PhoneStep::Unlock(RECOVER).show();
             let control = Control::connect()?;
             let mut phone = None;
-            for _ in 0..60 {
+            let discovery = Instant::now();
+            while discovery.elapsed() < RECOVER {
                 let phones = control.call("debugPhones", json!({}))?;
                 phone = phones["phones"].as_array().and_then(|list| {
                     list.iter()
@@ -122,6 +127,7 @@ fn main() -> ExitCode {
 }
 
 fn test(control: &Control, id: &str, udid: &str) -> Result<()> {
+    PhoneStep::CheckVideo.show();
     let mcp = McpClient::start(&[("E2E_CLIENT_NAME", "iosreplug")])?;
     let asked = mcp.begin("use_display", json!({ "phone": id }))?;
     for _ in 0..100 {
@@ -135,12 +141,30 @@ fn test(control: &Control, id: &str, udid: &str) -> Result<()> {
         check("use_display attaches the phone", false, attached.text());
         return Ok(());
     };
-    check(
+    if !check(
         "use_display attaches it with a PNG screenshot",
         !attached.is_error && png(attached.image()),
         attached.text(),
-    );
-    let shot = |mcp: &McpClient| {
+    ) {
+        return Ok(());
+    }
+    let result = check_connection(control, id, udid, &mcp, handle);
+    let collapse = control.call("debugShow", json!({ "surface": "collapse" }));
+    let ended = mcp.tool("end_display", json!({ "display_id": handle }))?;
+    check("end_display lets it go", !ended.is_error, ended.text());
+    mcp.close();
+    collapse?;
+    result
+}
+
+fn check_connection(
+    control: &Control,
+    id: &str,
+    udid: &str,
+    mcp: &McpClient,
+    handle: u64,
+) -> Result<()> {
+    let shot = || {
         mcp.tool(
             "computer",
             json!({ "display_id": handle, "action": "screenshot" }),
@@ -152,18 +176,19 @@ fn test(control: &Control, id: &str, udid: &str) -> Result<()> {
         json!({ "surface": "phone-viewer", "phoneId": id }),
     )?;
     let live = wait_live(control, udid)?;
-    check("the Viewer streams live frames before the unplug", live, "");
-
-    ask_user("UNPLUG the iPhone's USB cable now / 现在拔掉 iPhone 的 USB 线");
-    if !wait_usb(false) {
+    if !check("the Viewer streams live frames before the unplug", live, "") {
+        return Ok(());
+    }
+    PhoneStep::Unplug(WAIT_FOR_USER).show();
+    if !wait_usb(false)? {
         check("the iPhone was unplugged", false, "timed out");
         return Ok(());
     }
-    sleep_ms(1000);
-    let gone = shot(&mcp)?;
+    PhoneStep::Disconnected.show();
+    let gone = shot()?;
     check(
         "unplugged: a screenshot fails instead of answering",
-        gone.is_error || !png(gone.image()),
+        gone.is_error && gone.image().is_none(),
         gone.text(),
     );
     let (unavailable, last) = wait_unavailable(control, id)?;
@@ -173,17 +198,20 @@ fn test(control: &Control, id: &str, udid: &str) -> Result<()> {
         last.to_string(),
     );
 
-    ask_user("PLUG the iPhone back in and keep it unlocked / 把 iPhone 插回去并保持解锁");
-    if !wait_usb(true) {
-        check("the iPhone was plugged back in", false, "timed out");
-        return Ok(());
+    if !usb_iphone_present()? {
+        PhoneStep::Reconnect(WAIT_FOR_USER).show();
+        if !wait_usb(true)? {
+            check("the iPhone was plugged back in", false, "timed out");
+            return Ok(());
+        }
     }
+    PhoneStep::Recover.show();
     let replugged = Instant::now();
     let mut answered = None;
     let mut last_text = String::new();
     while replugged.elapsed() < RECOVER {
-        let back = shot(&mcp)?;
-        if !back.is_error && png(back.image()) {
+        let back = shot()?;
+        if !back.is_error && png(back.image()) && replugged.elapsed() <= RECOVER {
             answered = Some(replugged.elapsed().as_secs_f64());
             break;
         }
@@ -198,7 +226,7 @@ fn test(control: &Control, id: &str, udid: &str) -> Result<()> {
         answered.is_some(),
         last_text,
     );
-    let (ready, streaming, last) = wait_streaming(control, id, udid)?;
+    let (ready, streaming, last) = wait_streaming(control, id, udid, replugged)?;
     check(
         "replugged: discovery calls it available",
         ready,
@@ -209,10 +237,9 @@ fn test(control: &Control, id: &str, udid: &str) -> Result<()> {
         streaming,
         last.to_string(),
     );
-    control.call("debugShow", json!({ "surface": "collapse" }))?;
-    let ended = mcp.tool("end_display", json!({ "display_id": handle }))?;
-    check("end_display lets it go", !ended.is_error, ended.text());
-    mcp.close();
+    if answered.is_some() && ready && streaming {
+        PhoneStep::Restored.show();
+    }
     Ok(())
 }
 
@@ -247,8 +274,12 @@ fn wait_unavailable(control: &Control, id: &str) -> Result<(bool, Value)> {
 
 /// Within [`RECOVER`]: whether discovery calls `id` available, whether its
 /// frames keep coming, and the last state seen.
-fn wait_streaming(control: &Control, id: &str, udid: &str) -> Result<(bool, bool, Value)> {
-    let started = Instant::now();
+fn wait_streaming(
+    control: &Control,
+    id: &str,
+    udid: &str,
+    started: Instant,
+) -> Result<(bool, bool, Value)> {
     let mut ready = false;
     let mut streaming = false;
     let mut last = Value::Null;
@@ -259,7 +290,8 @@ fn wait_streaming(control: &Control, id: &str, udid: &str) -> Result<(bool, bool
         if ready && first > 0 {
             sleep_ms(1000);
             let next = control.call("debugPhones", json!({}))?;
-            streaming = frames(&next, udid) > first;
+            ready = entry(&next, id)["available"] == true;
+            streaming = ready && frames(&next, udid) > first && started.elapsed() <= RECOVER;
             last = next["coredevice"][udid].clone();
             if streaming {
                 break;

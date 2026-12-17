@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
-    Control, McpClient, check, debug_pid, instance, json, out, put_back_autonomy, run,
+    Control, McpClient, PhoneStep, check, debug_pid, instance, json, out, put_back_autonomy, run,
     set_autonomy_file, sh, sh_lenient, skip, sleep_ms, start_test_app, stop_test_app, tool,
 };
 use anyhow::Result;
@@ -170,7 +170,7 @@ fn main() -> ExitCode {
             "mode": "ask", "protected": [],
         }))?;
         let mut skipped = false;
-        let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| {
+        let result = start_test_app(&[]).and_then(|()| {
             let control = Control::connect()?;
             let mut phones = Vec::new();
             for _ in 0..60 {
@@ -266,10 +266,14 @@ fn test(control: &Control, phone: &Phone) -> Result<()> {
         runners.is_null() || runners["phase"] == "idle",
         runners.to_string(),
     );
+    PhoneStep::Video.show();
     check_viewer(control, id, udid)?;
+    PhoneStep::Gesture.show();
     check_gate(control, udid)?;
     check_drag(control, id, udid)?;
+    PhoneStep::Snapshot.show();
     check_attach(control, id, udid)?;
+    PhoneStep::Release.show();
 
     // Closing the Viewer ends the display lease.
     control.call("debugShow", json!({ "surface": "collapse" }))?;
