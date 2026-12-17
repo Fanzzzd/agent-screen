@@ -3,7 +3,7 @@
 //! reach shows the same focus ring.
 
 use crate::i18n::t;
-use crate::ui::kit::{Keyboard, elevation, key_button, small_key_button};
+use crate::ui::kit::{Keyboard, control_radius, elevation, key_button, small_key_button};
 use crate::ui::theme::Theme;
 use gpui::{
     AnyElement, App, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
@@ -99,7 +99,7 @@ pub(super) fn segmented<T: Copy + PartialEq + 'static, const N: usize>(
         .flex_none()
         .p(px(2.))
         .gap(px(2.))
-        .rounded_full()
+        .rounded(control_radius(24.) + px(2.))
         .bg(theme.card)
         .children(options.map(|(value, name, label)| {
             let pick = pick.clone();
@@ -117,7 +117,7 @@ pub(super) fn segmented<T: Copy + PartialEq + 'static, const N: usize>(
                 .px(px(padding))
                 .flex()
                 .items_center()
-                .rounded_full()
+                .rounded(control_radius(24.))
                 .text_size(px(11.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .whitespace_nowrap()

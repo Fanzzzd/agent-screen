@@ -44,12 +44,17 @@ impl HelpCard {
         let label = shown
             .map(agent_screen_model::model::Display::label)
             .unwrap_or_default();
+        let asking = matches!(view.phase, Phase::Asking { .. });
+        let background = if asking {
+            theme.asking_card
+        } else {
+            theme.card
+        };
         let picture = shown.filter(|d| d.is_virtual()).map(|d| {
             let size = (d.width, d.height);
             let frame = self.streams.read(cx).frame(d.id);
-            queue_picture(d.id, size, frame, &view, theme)
+            queue_picture(d.id, size, frame, &view, theme, background)
         });
-        let asking = matches!(view.phase, Phase::Asking { .. });
         let waiting = waiting_rows(core, theme, &self.shell);
         let border_pad = if asking { 4. } else { 2. };
         let root = div()
@@ -61,11 +66,7 @@ impl HelpCard {
             .flex_col()
             .gap(px(if zh { 6. } else { GAP }))
             .p(px(if asking { PADDING - 1. } else { PADDING }))
-            .bg(if asking {
-                theme.asking_card
-            } else {
-                theme.card
-            })
+            .bg(background)
             .when(asking, |d| d.border_2().border_color(theme.asking_border))
             .when(!asking, |d| d.border_1().border_color(theme.card_border))
             .rounded(px(RADIUS))

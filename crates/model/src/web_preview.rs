@@ -226,6 +226,7 @@ pub fn render_page(token: PreviewToken, label: &str, lang: &str, badge: &str) ->
   span {{ color: #8e8e95; font-size: 12px; margin-left: 12px; flex: none; }}\n\
   main {{ flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 12px; }}\n\
   img {{ max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 6px; background: #212124; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45); user-select: none; -webkit-user-drag: none; }}\n\
+  @supports (corner-shape: superellipse(1.322)) {{ img {{ border-radius: 7.2px; corner-shape: superellipse(1.322); }} }}\n\
 </style>\n\
 </head>\n\
 <body>\n\

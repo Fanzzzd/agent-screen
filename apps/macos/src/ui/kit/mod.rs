@@ -3,6 +3,7 @@
 
 mod button;
 mod card;
+mod corners;
 pub(crate) mod elevation;
 mod hint;
 
@@ -13,6 +14,7 @@ pub(crate) use card::{
     button_row, card_button, dialog, display_thumb, forget_painted, label_row, painted,
     painted_button, painted_buttons, reason_text, title_row,
 };
+pub(crate) use corners::{corner_mask, paint_corner_mask};
 pub(crate) use elevation::Panel;
 pub(crate) use hint::{HINT_DELAY, hint};
 
@@ -24,6 +26,12 @@ pub(crate) const REASON: f32 = 36.;
 pub(crate) const LABEL: f32 = 16.;
 pub(crate) const BUTTONS: f32 = 30.;
 pub(crate) const RADIUS: f32 = 18.;
+pub(crate) const THUMB_RADIUS: f32 = 9.;
+
+/// Leave room for the continuous curve at both ends of a text control.
+pub(crate) fn control_radius(height: f32) -> gpui::Pixels {
+    gpui::px(height * 0.4)
+}
 
 /// How a card button stands out.
 #[derive(Clone, Copy, PartialEq)]

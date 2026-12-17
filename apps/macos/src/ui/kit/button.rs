@@ -111,7 +111,7 @@ fn pill(
         .h(px(height))
         .flex()
         .items_center()
-        .rounded_full()
+        .rounded(super::control_radius(height))
         .bg(fill.bg)
         .hover(move |s| s.bg(fill.hover))
         .active(|s| s.opacity(0.7))

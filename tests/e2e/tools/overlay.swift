@@ -58,6 +58,7 @@ final class Copy {
     panel.hidesOnDeactivate = false
     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
     box.wantsLayer = true
+    box.layer?.cornerCurve = .continuous
     box.layer?.backgroundColor = NSColor(white: 0, alpha: 0.78).cgColor
     big.alignment = .center
     line.textColor = .white

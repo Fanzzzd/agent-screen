@@ -1,7 +1,7 @@
 //! The Viewer: the large panel that mirrors one Agent Display and forwards
 //! the user's input to it.
 
-use super::kit::{Panel, elevation};
+use super::kit::{Panel, control_radius, corner_mask, elevation, paint_corner_mask};
 use super::pointer;
 use super::shell::{Shell, tell};
 use super::status::{AccessLine, Kind, Status, Wait};
@@ -1020,7 +1020,7 @@ fn header(
                 .flex_none()
                 .h(px(28.))
                 .flex()
-                .rounded_full()
+                .rounded(control_radius(28.))
                 .overflow_hidden()
                 .bg(theme.control)
                 .child(menu_button(
@@ -1123,8 +1123,8 @@ fn menu_button(
         // GPUI clips children to rectangles, so each half rounds its own
         // outer side for the hover to match the capsule.
         .map(|d| match menu {
-            WindowMenu::Give => d.rounded_l_full(),
-            WindowMenu::TakeBack => d.rounded_r_full(),
+            WindowMenu::Give => d.rounded_l(control_radius(28.)),
+            WindowMenu::TakeBack => d.rounded_r(control_radius(28.)),
         })
         .text_size(px(12.))
         .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -1186,7 +1186,7 @@ fn button(
         .flex()
         .items_center()
         .gap(px(4.))
-        .rounded_full()
+        .rounded(control_radius(28.))
         .bg(bg)
         .hover(move |s| s.bg(hover))
         .active(|s| s.opacity(0.7))
@@ -1427,7 +1427,6 @@ impl Viewer {
             .overflow_hidden()
             .bg(theme.screen_empty)
             .child(picture)
-            .child(theme::round_corners(SCREEN_RADIUS, theme.card))
             // The capture leaves out the user's menu bar; the agent app's
             // own menus go in its place, where a click opens them.
             .when_some(IMAGE.with(Cell::get), |d, image| {
@@ -1441,6 +1440,7 @@ impl Viewer {
                 ))
             })
             .child(pointer::layer(id, pointer, size, theme.accent))
+            .child(corner_mask(SCREEN_RADIUS, theme.card))
             .when_some(outline, |d, (color, width)| {
                 d.child(
                     div()
@@ -1777,9 +1777,6 @@ impl Viewer {
                     f32::from(c.size.width),
                     f32::from(c.size.height),
                 )));
-                if has_frame {
-                    theme::paint_corners(window, c, theme::phone_screen_radius(ratio, c), card);
-                }
                 if let Some(pt) = pointer {
                     let x = f32::from(c.origin.x)
                         + (pt.x as f32 / screen_size.0.max(1) as f32) * f32::from(c.size.width);
@@ -1795,6 +1792,9 @@ impl Viewer {
                             .border_widths(px(2.))
                             .border_color(accent),
                     );
+                }
+                if has_frame {
+                    paint_corner_mask(window, c, theme::phone_screen_radius(ratio, c), card);
                 }
             },
         )
@@ -2515,7 +2515,7 @@ fn sheet_button(
         .px(px(14.))
         .flex()
         .items_center()
-        .rounded_full()
+        .rounded(control_radius(28.))
         .bg(bg)
         .hover(move |s| s.bg(hover))
         .active(|s| s.opacity(0.7))

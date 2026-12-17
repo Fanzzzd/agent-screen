@@ -316,17 +316,18 @@ impl HelpCard {
                     })
             })
             .child(
-                display_thumb(id, frame, fit, theme)
-                    .child(pointer::layer(id, display.pointer, size, theme.accent))
-                    .when(takeover, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .rounded(px(9.))
-                                .hover(|s| s.border(px(2.)).border_color(theme.orange)),
-                        )
-                    }),
+                display_thumb(id, frame, fit, theme, theme.asking_card, |d| {
+                    d.child(pointer::layer(id, display.pointer, size, theme.accent))
+                })
+                .when(takeover, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(kit::THUMB_RADIUS))
+                            .hover(|s| s.border(px(2.)).border_color(theme.orange)),
+                    )
+                }),
             )
     }
 

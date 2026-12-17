@@ -85,10 +85,9 @@ pub(super) fn phone_tile(
         ),
     );
     let picture = match frame {
-        Some(frame) => div()
+        Some(frame) => surface(frame)
+            .object_fit(ObjectFit::Contain)
             .size_full()
-            .child(surface(frame).object_fit(ObjectFit::Contain).size_full())
-            .child(theme::round_corners(radius, theme.card))
             .into_any_element(),
         None => div()
             .size_full()
@@ -153,6 +152,7 @@ pub(super) fn phone_tile(
                         .rounded(px(radius))
                         .overflow_hidden()
                         .child(picture)
+                        .child(kit::corner_mask(radius, theme.card))
                         // Open in the Viewer, reached with the arrow keys, or
                         // hovered: a ring, as on a display's tile.
                         .child(

@@ -2,8 +2,8 @@
 
 use crate::ui::kit::Panel;
 use gpui::{
-    App, AssetSource, Bounds, Div, Hsla, IntoElement, ParentElement, PathBuilder, Pixels, Result,
-    SharedString, Styled, Window, WindowAppearance, canvas, div, point, px, rgb, rgba,
+    AssetSource, Bounds, Div, Hsla, IntoElement, ParentElement, Pixels, Result, SharedString,
+    Styled, Window, WindowAppearance, div, px, rgb, rgba,
 };
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -239,62 +239,13 @@ pub(crate) fn phone_screen_radius(ratio: f32, bounds: Bounds<Pixels>) -> f32 {
     (short * ratio).max(4.0).min(short * 0.45)
 }
 
-/// Rounds the corners of a live surface using a fixed radius.
-pub(crate) fn round_corners(radius: f32, color: Hsla) -> impl IntoElement {
-    canvas(
-        |_, _, _| {},
-        move |bounds: Bounds<Pixels>, (), window: &mut Window, _: &mut App| {
-            paint_corners(window, bounds, radius, color);
-        },
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .size_full()
-}
-
-/// Paints `color` outside a quarter circle of radius `r` at each corner of
-/// `bounds`, so a rectangular surface under it reads as a rounded one.
-pub(crate) fn paint_corners(window: &mut Window, bounds: Bounds<Pixels>, r: f32, color: Hsla) {
-    let (l, t) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
-    let (rr, b) = (
-        l + f32::from(bounds.size.width),
-        t + f32::from(bounds.size.height),
-    );
-    // Large radii (a phone's glass) need more segments to stay smooth.
-    let steps = ceil_count(r / 2.0).clamp(12, 32);
-    // Each corner: the corner point and the center of its arc, plus
-    // the quarter of the circle that faces the corner.
-    let corners = [
-        ((l, t), (l + r, t + r), 180.0f32),
-        ((rr, t), (rr - r, t + r), 270.0),
-        ((rr, b), (rr - r, b - r), 0.0),
-        ((l, b), (l + r, b - r), 90.0),
-    ];
-    for (corner, center, start) in corners {
-        let mut path = PathBuilder::fill();
-        path.move_to(point(px(corner.0), px(corner.1)));
-        for step in 0..=steps {
-            let angle = (start + count_f32(step) * 90.0 / count_f32(steps)).to_radians();
-            path.line_to(point(
-                px(center.0 + r * angle.cos()),
-                px(center.1 + r * angle.sin()),
-            ));
-        }
-        path.close();
-        if let Ok(path) = path.build() {
-            window.paint_path(path, color);
-        }
-    }
-}
-
 #[cfg(test)]
 #[expect(clippy::float_cmp, reason = "exact float equality in theme tests")]
 mod tests {
     use super::*;
 
     fn screen(w: f32, h: f32) -> Bounds<Pixels> {
-        Bounds::new(point(px(0.), px(0.)), gpui::size(px(w), px(h)))
+        Bounds::new(gpui::point(px(0.), px(0.)), gpui::size(px(w), px(h)))
     }
 
     #[test]
