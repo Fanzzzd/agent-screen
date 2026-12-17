@@ -593,3 +593,141 @@ fn text_with_a_letter_before_a_wide_character_never_panics() {
         let _ = r.text(input);
     }
 }
+
+fn english_draft(title: &str, note: &str, call_result: &str) -> Draft {
+    Draft {
+        title: title.into(),
+        steps: vec![
+            Step::Note(note.into()),
+            Step::Call {
+                tool: "computer".into(),
+                arguments: serde_json::from_str(r#"{"text":"打开"}"#).unwrap(),
+                result: Some(call_result.into()),
+            },
+        ],
+        expected: "It works".into(),
+        actual: "Nothing happened".into(),
+        reproducible: Reproducible::Unknown,
+        tool: Some("computer".into()),
+        error: Some("窗口不存在".into()),
+    }
+}
+
+#[test]
+fn english_prose_with_symbols_and_latin_letters_passes() {
+    let d = english_draft(
+        "⌘× click on café — naïve ﬁle… it’s 5 px off",
+        "Press ⌘V, then wait…",
+        "窗口不存在",
+    );
+    assert!(d.validate().is_ok());
+}
+
+#[test]
+fn non_english_prose_is_rejected_with_the_field_name() {
+    for text in [
+        "点击没有反应",
+        "クリック",
+        "클릭",
+        "Клик не работает",
+        "a 点 b",
+        "Click 点击/拖动",
+    ] {
+        let mut d = english_draft("t", "n", "r");
+        d.title = text.into();
+        let e = d.validate().unwrap_err();
+        assert!(e.starts_with("title ") && e.contains("English"), "{e}");
+        let mut d = english_draft("t", "n", "r");
+        d.expected = text.into();
+        assert!(d.validate().unwrap_err().starts_with("expected "));
+        let mut d = english_draft("t", "n", "r");
+        d.actual = text.into();
+        assert!(d.validate().unwrap_err().starts_with("actual "));
+        let d = english_draft("t", text, "r");
+        let e = d.validate().unwrap_err();
+        assert!(e.starts_with("steps ") && e.contains("English"), "{e}");
+    }
+}
+
+#[test]
+fn tool_output_and_quoted_literals_match_redaction() {
+    let redactor = Redactor::new(Vec::new(), Vec::new());
+    let max_fit = format!("Type \"{}a中文\"", "a ".repeat(498));
+    for allowed in [
+        r#"Typing "你好" drops text and `日本語` too"#,
+        "Typing “你好” and '中文' and 「日本語」 drops text",
+        max_fit.as_str(),
+    ] {
+        let d = english_draft(allowed, "Type `你好`", "错误：失败");
+        let valid = d.validate().unwrap_or_else(|e| panic!("{allowed}: {e}"));
+        let redacted = redactor.text(&valid.title);
+        assert!(
+            !redacted.chars().any(|c| c.is_alphabetic() && !c.is_ascii()),
+            "{allowed} -> {redacted}"
+        );
+    }
+
+    let too_long = format!("Type \"{}中文\"", "a ".repeat(499));
+    let expanded_past_limit = format!("Type \"a.txt {}x中文\"", "x ".repeat(495));
+    assert!(redactor.text(&too_long).contains("中文"));
+    assert!(redactor.text(&expanded_past_limit).contains("中文"));
+    assert!(redactor.text(r#"Type "say \"中文 now""#).contains("中文"));
+    for rejected in [
+        "Typing \"你好 drops text 点击",
+        r#"Type "say \"中文 now""#,
+        r#"Type "say \"中文\" now""#,
+        "Type \"line one\n中文\"",
+        "Type ``中文``",
+        too_long.as_str(),
+        expanded_past_limit.as_str(),
+    ] {
+        let d = english_draft("t", rejected, "r");
+        assert!(
+            d.validate().is_err(),
+            "expected rejection for {rejected}, redacted as: {}",
+            redactor.text(rejected)
+        );
+    }
+}
+
+#[test]
+fn dropped_steps_past_the_cap_are_not_validated() {
+    let mut d = english_draft("t", "n", "r");
+    d.steps = (0..30).map(|i| Step::Note(format!("Step {i}"))).collect();
+    d.steps.push(Step::Note("多余的中文步骤".into()));
+    let valid = d.validate().expect("step 31 is truncated away");
+    assert_eq!(valid.steps.len(), 30);
+}
+
+#[test]
+fn validate_redacted_catches_text_exposed_by_session_redactor() {
+    let quote_eaten = english_draft(r#"Type "foo 中文""#, "n", "r")
+        .validate()
+        .expect("passes without session titles");
+    let title_redactor = Redactor::new(["Type \"foo".into()], Vec::new());
+    assert!(
+        title_redactor
+            .text(quote_eaten.title.trim())
+            .contains("中文")
+    );
+    assert!(
+        quote_eaten
+            .validate_redacted(&title_redactor)
+            .unwrap_err()
+            .starts_with("title ")
+    );
+
+    let mut name_expanded = english_draft("t", "n", "r");
+    name_expanded.actual = format!("Type \"Sam {}x中文\"", "x ".repeat(496));
+    let name_expanded = name_expanded
+        .validate()
+        .expect("999 inner chars pass without user name expansion");
+    let name_redactor = Redactor::new(Vec::new(), Vec::new()).with_name("Sam Someone");
+    assert!(name_redactor.text(&name_expanded.actual).contains("中文"));
+    assert!(
+        name_expanded
+            .validate_redacted(&name_redactor)
+            .unwrap_err()
+            .starts_with("actual ")
+    );
+}

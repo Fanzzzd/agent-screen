@@ -359,3 +359,22 @@ mod tests {
         "###);
     }
 }
+
+#[cfg(test)]
+mod report_issue_language {
+    #[test]
+    fn report_issue_asks_for_english() {
+        let tools = super::definitions();
+        let tool = tools
+            .iter()
+            .find(|t| t["name"] == "report_issue")
+            .expect("report_issue");
+        assert!(tool["description"].as_str().unwrap().contains("in English"));
+        for field in ["title", "steps", "expected", "actual"] {
+            let d = tool["inputSchema"]["properties"][field]["description"]
+                .as_str()
+                .unwrap();
+            assert!(d.contains("Write in English."), "{field}: {d}");
+        }
+    }
+}

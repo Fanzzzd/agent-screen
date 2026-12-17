@@ -222,34 +222,9 @@ impl Redactor {
         let mut out = String::with_capacity(input.len());
         let mut i = 0;
         while i < chars.len() {
-            let c = chars[i];
-            let close = match c {
-                '"' => Some('"'),
-                '`' => Some('`'),
-                '“' => Some('”'),
-                '‘' => Some('’'),
-                '「' => Some('」'),
-                '『' => Some('』'),
-                '«' => Some('»'),
-                // An apostrophe inside a word, as in "didn't", opens nothing.
-                '\'' if i == 0 || !chars[i - 1].is_alphanumeric() => Some('\''),
-                _ => None,
-            };
-            let end = close.and_then(|close| {
-                chars[i + 1..]
-                    .iter()
-                    .take(1000)
-                    .position(|&d| d == close || d == '\n')
-                    .map(|p| i + 1 + p)
-                    .filter(|&e| chars[e] == close)
-                    // A closing apostrophe ends a word, as in "the users' ".
-                    .filter(|&e| {
-                        close != '\'' || chars.get(e + 1).is_none_or(|n| !n.is_alphanumeric())
-                    })
-            });
-            if let Some(end) = end {
+            if let Some(end) = quoted_span_end(&chars, i) {
                 let inner: String = chars[i + 1..end].iter().collect();
-                out.push(c);
+                out.push(chars[i]);
                 if self.known_word(inner.trim()) {
                     out.push_str(&inner);
                 } else if !inner.is_empty() {
@@ -258,7 +233,7 @@ impl Redactor {
                 out.push(chars[end]);
                 i = end + 1;
             } else {
-                out.push(c);
+                out.push(chars[i]);
                 i += 1;
             }
         }
@@ -295,6 +270,31 @@ impl Redactor {
             _ => json!(REMOVED),
         }
     }
+}
+
+/// Closing index of a single-line quoted span (up to 999 inner chars)
+/// starting at `i`, matching the spans `Redactor::quotes` replaces.
+pub(super) fn quoted_span_end(chars: &[char], i: usize) -> Option<usize> {
+    let close = match chars[i] {
+        '"' => '"',
+        '`' => '`',
+        '“' => '”',
+        '‘' => '’',
+        '「' => '」',
+        '『' => '』',
+        '«' => '»',
+        // An apostrophe inside a word, as in "didn't", opens nothing.
+        '\'' if i == 0 || !chars[i - 1].is_alphanumeric() => '\'',
+        _ => return None,
+    };
+    chars[i + 1..]
+        .iter()
+        .take(1000)
+        .position(|&d| d == close || d == '\n')
+        .map(|p| i + 1 + p)
+        .filter(|&e| chars[e] == close)
+        // A closing apostrophe ends a word, as in "the users' ".
+        .filter(|&e| close != '\'' || chars.get(e + 1).is_none_or(|n| !n.is_alphanumeric()))
 }
 
 /// A short value with no room for the user's words: `left_click`, `cmd+c`.

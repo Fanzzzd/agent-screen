@@ -93,7 +93,7 @@ pub struct Draft {
 }
 
 impl Draft {
-    /// Check required fields and cap step count before redaction.
+    /// Check required fields, unquoted prose script, and step cap before redaction.
     pub fn validate(mut self) -> Result<Self, String> {
         for (key, value) in [
             ("title", &self.title),
@@ -105,8 +105,67 @@ impl Draft {
             }
         }
         self.steps.truncate(MAX_STEPS);
+        self.check_prose(outside_quotes_latin)?;
+        self.validate_redacted(&Redactor::new(core::iter::empty(), core::iter::empty()))?;
         Ok(self)
     }
+
+    /// Check prose fields after redacting with the session redactor, matching
+    /// the trimmed title, truncated notes, expected, and actual inputs `prepare` reads.
+    pub fn validate_redacted(&self, redactor: &Redactor) -> Result<(), String> {
+        self.check_prose(|value| redactor.text(value).chars().all(latin_or_non_letter))
+    }
+
+    fn check_prose(&self, mut ok: impl FnMut(&str) -> bool) -> Result<(), String> {
+        let notes = self.steps.iter().take(MAX_STEPS).filter_map(|s| match s {
+            Step::Note(n) => Some(("steps", n.as_str())),
+            Step::Call { .. } => None,
+        });
+        let prose = [
+            ("title", self.title.trim()),
+            ("expected", self.expected.as_str()),
+            ("actual", self.actual.as_str()),
+        ];
+        for (key, value) in prose.into_iter().chain(notes) {
+            if !ok(value) {
+                return Err(format!(
+                    "{key} must be written in English (this issue tracker is English-only), even when chatting with the user in another language; rewrite it in English (keep an essential non-English literal inside a single-line quote or single backticks, under 1000 chars and without backslash-escaped quotes)"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn outside_quotes_latin(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some(end) = redactor::quoted_span_end(&chars, i) {
+            i = end + 1;
+            continue;
+        }
+        if !latin_or_non_letter(chars[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn latin_or_non_letter(c: char) -> bool {
+    !c.is_alphabetic()
+        || c.is_ascii_alphabetic()
+        || matches!(
+            c,
+            '\u{00C0}'..='\u{024F}'
+                | '\u{1E00}'..='\u{1EFF}'
+                | '\u{2C60}'..='\u{2C7F}'
+                | '\u{A720}'..='\u{A7FF}'
+                | '\u{FB00}'..='\u{FB06}'
+                | 'ª'
+                | 'º'
+        )
 }
 
 // MARK: The app's facts

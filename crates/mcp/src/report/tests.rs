@@ -514,3 +514,49 @@ fn report_issue_steps_accepts_inline_call_objects_while_keeping_string_schema() 
         agent_screen_model::report::Step::Call { ref tool, .. } if tool == "computer"
     ));
 }
+
+#[tokio::test]
+async fn run_rejects_non_english_text_exposed_by_session_redactor() {
+    let (api, seen) = mock(vec![]).await;
+    let mut ctx = context(true, true);
+    ctx["titles"] = json!(["Type \"foo"]);
+    let (control, requests) = fake_app(ctx, "waiting");
+    let session = Session {
+        key: "pipe:abc".into(),
+        client: "Codex".into(),
+        folder: "acme-payroll".into(),
+    };
+    let client = ClientInfo {
+        name: Some("codex-mcp-client".into()),
+        version: Some("0.50.0".into()),
+    };
+    let expanded_actual = format!("Type \"Sam {}x中文\"", "x ".repeat(496));
+    for (args, field) in [
+        (
+            json!({ "title": r#"Type "foo 中文""#, "expected": "e", "actual": "a" }),
+            "title ",
+        ),
+        (
+            json!({ "title": "t", "expected": "e", "actual": expanded_actual }),
+            "actual ",
+        ),
+    ] {
+        let err = run(
+            args.as_object().unwrap(),
+            &session,
+            &control,
+            client.clone(),
+            json!({}),
+            &GitHub::at(&api),
+            &Form,
+            Box::pin(std::future::pending()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "invalid");
+        assert!(err.message.starts_with(field), "{err}");
+        assert!(!err.message.contains("中文") && !err.message.contains("Type \"foo"));
+    }
+    assert!(seen.lock().is_empty());
+    assert!(filed(&requests).is_none());
+}

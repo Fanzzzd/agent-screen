@@ -369,7 +369,7 @@ pub async fn run(
         pipe,
         automatic,
         consent,
-    } = prepare(&draft, &context, session, &client, diagnostics);
+    } = prepare(&draft, &context, session, &client, diagnostics)?;
     let finish = |out: Value| finish(out, pipe.as_deref(), &version);
 
     if !automatic {
@@ -473,7 +473,7 @@ fn prepare(
     session: &Session,
     client: &ClientInfo,
     diagnostics: Value,
-) -> Prepared {
+) -> Result<Prepared, ControlError> {
     let strings = |key: &str| -> Vec<String> {
         context
             .get(key)
@@ -514,7 +514,10 @@ fn prepare(
     if let Some(name) = text("name") {
         redactor = redactor.with_name(&name);
     }
-    Prepared {
+    draft
+        .validate_redacted(&redactor)
+        .map_err(ControlError::invalid)?;
+    Ok(Prepared {
         report: model::prepare(draft, &facts, &redactor),
         version,
         pipe,
@@ -526,7 +529,7 @@ fn prepare(
             .get("consent")
             .and_then(Value::as_bool)
             .unwrap_or(false),
-    }
+    })
 }
 
 fn finish(mut out: Value, pipe: Option<&str>, version: &str) -> Value {

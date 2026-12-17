@@ -52,15 +52,15 @@ impl JsonSchema for StepParam {
 
 #[derive(Deserialize, JsonSchema)]
 pub(crate) struct ReportIssueParams {
-    /// One line naming the failure, such as "computer left_click on a Safari tab does nothing".
+    /// Write in English. One line naming the failure, such as "computer left_click on a Safari tab does nothing".
     pub(crate) title: String,
-    /// What you did, in order, as sentences about Agent Screen's tools.
+    /// Write in English. What you did, in order, as sentences about Agent Screen's tools.
     pub(crate) steps: Option<Vec<StepParam>>,
     /// The Agent Screen tool calls that led to the failure, in order. Arguments keep only handles, coordinates, actions and sizes; text, titles, URLs and paths are removed.
     pub(crate) calls: Option<Vec<ReportCallParam>>,
-    /// What you expected to happen.
+    /// Write in English. What you expected to happen.
     pub(crate) expected: String,
-    /// What happened instead.
+    /// Write in English. What happened instead.
     pub(crate) actual: String,
     /// Whether doing it again fails again. Default unknown.
     pub(crate) reproducible: Option<ReproducibleParam>,
@@ -126,6 +126,7 @@ pub(super) fn tools() -> Vec<Value> {
             "Report an Agent Screen bug",
             &[
                 "Report a bug in Agent Screen itself: one of its tools failed, hung or did something other than its description says.",
+                "Write every prose field (title, steps, expected, actual) in English, even when you chat with the user or operate an app in another language: the issue tracker is public and English, and reports are deduplicated by fingerprint. Keep tool and error names verbatim.",
                 "Not for bugs in the app you operate, and not for your own mistakes. Call it once per failure, in the session where it happened.",
                 "Agent Screen adds its versions, your client's name, this session's diagnostics and its log lines.",
                 "Reports are public. Known private patterns are redacted, but not every private word can be:",

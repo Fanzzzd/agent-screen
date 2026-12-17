@@ -43,6 +43,7 @@ const INSTRUCTIONS: &[&str] = &[
     "The user picks an Autonomy Mode in Agent Screen (Ask, Auto or YOLO). You cannot change it or ask a tool to. In Auto a call may wait while the user uses the window or their mouse; in every mode keep using background input first and request_help for logins and captchas.",
     "When an Agent Screen tool fails or misbehaves, report it with report_issue in that session, before restarting the client:",
     "it adds the version and diagnostics and redacts known patterns, and the user reviews it on a card in the menu bar before it is sent.",
+    "Write the report in English, whatever language you are chatting in.",
     "Write only about Agent Screen's behavior, never what the user typed or what a window showed. get_diagnostics stays for a report a person files by hand.",
 ];
 
