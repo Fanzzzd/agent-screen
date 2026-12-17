@@ -698,3 +698,36 @@ fn dropped_steps_past_the_cap_are_not_validated() {
     let valid = d.validate().expect("step 31 is truncated away");
     assert_eq!(valid.steps.len(), 30);
 }
+
+#[test]
+fn validate_redacted_catches_text_exposed_by_session_redactor() {
+    let quote_eaten = english_draft(r#"Type "foo 中文""#, "n", "r")
+        .validate()
+        .expect("passes without session titles");
+    let title_redactor = Redactor::new(["Type \"foo".into()], Vec::new());
+    assert!(
+        title_redactor
+            .text(quote_eaten.title.trim())
+            .contains("中文")
+    );
+    assert!(
+        quote_eaten
+            .validate_redacted(&title_redactor)
+            .unwrap_err()
+            .starts_with("title ")
+    );
+
+    let mut name_expanded = english_draft("t", "n", "r");
+    name_expanded.actual = format!("Type \"Sam {}x中文\"", "x ".repeat(496));
+    let name_expanded = name_expanded
+        .validate()
+        .expect("999 inner chars pass without user name expansion");
+    let name_redactor = Redactor::new(Vec::new(), Vec::new()).with_name("Sam Someone");
+    assert!(name_redactor.text(&name_expanded.actual).contains("中文"));
+    assert!(
+        name_expanded
+            .validate_redacted(&name_redactor)
+            .unwrap_err()
+            .starts_with("actual ")
+    );
+}
