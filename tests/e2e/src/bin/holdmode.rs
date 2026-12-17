@@ -10,22 +10,12 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, instance, json, run, sh, sh_lenient, sleep_ms, start_test_app, stop_test_app,
-    tool,
+    Control, check, e2e_println, instance, json, run_e2e_en, sh, sh_lenient, sleep_ms, tool,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test();
-        stop_test_app();
-        result
-    })
+    run_e2e_en(test)
 }
 
 fn mode(id: u64) -> Result<String> {
@@ -51,11 +41,11 @@ fn test() -> Result<()> {
         "Library/Logs/Agent Screen/displays-{}.log",
         instance().unwrap_or_default()
     ));
-    let logged = || std::fs::read_to_string(&log).unwrap_or_default();
+    let logged = || fs_err::read_to_string(&log).unwrap_or_default();
     let before_log = logged().len();
     let switched = sh_lenient(tool("mode")?, &[&id.to_string(), "800", "600"]);
     let dropped = mode(id)?;
-    println!("  switched to 800×600: {} (now {dropped})", switched.trim());
+    e2e_println!("  switched to 800×600: {} (now {dropped})", switched.trim());
     // Agent Screen may switch it back before the first look above, and
     // notes it in the display log once done.
     let noted = || {

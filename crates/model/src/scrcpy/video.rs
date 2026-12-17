@@ -2,6 +2,8 @@
 //! Annex B framing turned into AVCC for `VideoToolbox`.
 
 /// `"h264"` in ASCII, the video stream's first 4 bytes after the device name.
+#[cfg(not(test))]
+use crate::prelude::*;
 pub const CODEC_H264: u32 = 0x6832_3634;
 
 /// The device name field that opens the first socket.

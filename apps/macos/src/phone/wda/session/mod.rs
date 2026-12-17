@@ -139,7 +139,7 @@ pub(super) async fn ensure_session_id(
         )
         .await
         {
-            log::warn!(
+            tracing::warn!(
                 "ios_usb {serial}: failed to apply WDA session settings for cached session {sid}: {err}"
             );
         }
@@ -165,7 +165,7 @@ pub(super) async fn ensure_session_id(
                 )
                 .await
                 {
-                    log::warn!(
+                    tracing::warn!(
                         "ios_usb {serial}: failed to apply WDA session settings for status session {sid}: {err}"
                     );
                 }
@@ -173,7 +173,7 @@ pub(super) async fn ensure_session_id(
             }
         }
         Err(err) => {
-            log::warn!(
+            tracing::warn!(
                 "ios_usb {serial}: GET /status failed while resolving session ({err}); creating fresh WDA session"
             );
         }
@@ -197,7 +197,7 @@ pub(super) async fn force_new_session_id_with_pool(
         apply_session_settings_if_needed(serial, route, provider, pool, port, &sid, HTTP_TIMEOUT)
             .await
     {
-        log::warn!(
+        tracing::warn!(
             "ios_usb {serial}: failed to apply WDA session settings for new session {sid}: {err}"
         );
     }
@@ -227,7 +227,7 @@ pub(super) async fn wda_scale(
             Ok((scale, scale))
         }
         Err(err) => {
-            log::warn!(
+            tracing::warn!(
                 "ios_usb {serial}: GET /wda/screens failed while resolving point scale: {err}"
             );
             Err(err)

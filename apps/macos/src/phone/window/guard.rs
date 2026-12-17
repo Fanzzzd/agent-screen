@@ -6,8 +6,9 @@
 use super::post::warn_throttle;
 use crate::mac::ax;
 use crate::model::WindowTarget;
+use parking_lot::Mutex;
 use std::cell::Cell;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,12 +29,9 @@ thread_local! {
 /// activation count then.
 type LastFocus = Option<(i32, u32, Instant, u64)>;
 
-fn last_focus() -> std::sync::MutexGuard<'static, LastFocus> {
+fn last_focus() -> parking_lot::MutexGuard<'static, LastFocus> {
     static FOCUS: OnceLock<Mutex<LastFocus>> = OnceLock::new();
-    FOCUS
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+    FOCUS.get_or_init(|| Mutex::new(None)).lock()
 }
 
 /// Run `f` with its input to phone windows counted as the user's: their

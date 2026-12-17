@@ -16,8 +16,9 @@ use idevice::provider::UsbmuxdProvider;
 use idevice::services::cryptexd::Cryptex1Assets;
 use idevice::services::rsd::RsdHandshake;
 use idevice::tcp::handle::AdapterHandle;
+use parking_lot::Mutex;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 fn remount_guard() -> &'static Mutex<RemountGuard> {
@@ -27,21 +28,15 @@ fn remount_guard() -> &'static Mutex<RemountGuard> {
 
 /// Clear the remount-loop history for `udid` (e.g. on explicit user retry or test reset).
 pub(crate) fn clear_remount_guard(udid: &str) {
-    remount_guard()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clear(udid);
+    remount_guard().lock().clear(udid);
 }
 
 /// An older DDI came back within 10 min of the last replacement: Xcode
 /// keeps mounting its own, and replacing it again would loop.
 fn check_remount_loop(udid: &str, kind: &str, old_build: &str) -> Result<(), DdiOpError> {
-    let verdict = remount_guard()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .try_replace(udid, monotonic_now());
+    let verdict = remount_guard().lock().try_replace(udid, monotonic_now());
     if verdict == RemountVerdict::XcodeLoop {
-        log::warn!("ios_cd {udid}: {kind} ({old_build}) returned within 10 min -> XcodeLoop");
+        tracing::warn!("ios_cd {udid}: {kind} ({old_build}) returned within 10 min -> XcodeLoop");
         return Err(DdiOpError::Failure(CdFailure::XcodeLoop {
             old_build: old_build.to_string(),
         }));
@@ -100,7 +95,7 @@ pub(crate) async fn ensure_ddi_mounted(
 
     let (source, old) = match plan_step(&before, &avail, force) {
         DdiStep::AlreadyMounted { version } => {
-            log::info!("ios_cd {udid}: DDI {version} already mounted; skipping install");
+            tracing::info!("ios_cd {udid}: DDI {version} already mounted; skipping install");
             return Ok(MountReport {
                 before,
                 installed_version: version,
@@ -196,14 +191,14 @@ pub(crate) async fn ensure_ddi_mounted(
         })?;
 
     if !is_ddi_version_acceptable(&installed.version) {
-        log::warn!(
+        tracing::warn!(
             "ios_cd {udid}: mounted DDI version {} is below 27.2.52.0",
             installed.version
         );
     }
 
     let install_ms = t0.elapsed().as_millis();
-    log::info!(
+    tracing::info!(
         "ios_cd {udid}: installed DDI {} ({}) from {} in {} ms",
         installed.identifier,
         installed.version,

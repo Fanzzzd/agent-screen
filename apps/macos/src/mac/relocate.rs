@@ -9,14 +9,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// The running `.app`, None for a bare binary.
-pub fn bundle() -> Option<PathBuf> {
+pub(crate) fn bundle() -> Option<PathBuf> {
     let path = NSBundle::mainBundle().bundlePath().to_string();
     let path = PathBuf::from(path);
     path.extension().is_some_and(|e| e == "app").then_some(path)
 }
 
 /// Where the running bundle is.
-pub fn location() -> Location {
+pub(crate) fn location() -> Location {
     let Some(bundle) = bundle() else {
         return Location::Dev;
     };
@@ -27,10 +27,12 @@ pub fn location() -> Location {
     location::classify(&bundle, &home, instance)
 }
 
-#[derive(Debug, PartialEq)]
-pub enum MoveError {
+#[derive(Debug, PartialEq, thiserror::Error)]
+pub(crate) enum MoveError {
     /// The destination has an Agent Screen already: ask before replacing.
+    #[error("Agent Screen already exists at {}", .0.display())]
     Exists(PathBuf),
+    #[error("{0}")]
     Failed(String),
 }
 
@@ -39,7 +41,7 @@ pub enum MoveError {
 /// already there is replaced only with `replace`, and only after the new
 /// one is in place. The source is never changed: a disk image is
 /// read-only, and the user may want the download.
-pub fn move_to(source: &Path, dir: &Path, replace: bool) -> Result<PathBuf, MoveError> {
+pub(crate) fn move_to(source: &Path, dir: &Path, replace: bool) -> Result<PathBuf, MoveError> {
     let plan = move_plan(dir, std::process::id());
     if same_place(source, &plan.dest) {
         return Err(MoveError::Failed(format!(
@@ -52,13 +54,13 @@ pub fn move_to(source: &Path, dir: &Path, replace: bool) -> Result<PathBuf, Move
     }
     let fail = |e: String| MoveError::Failed(e);
     // An attempt of this process that died halfway.
-    let _ = std::fs::remove_dir_all(&plan.staging);
+    discard(&plan.staging);
     // ditto keeps the code signature, extended attributes and links.
     if let Err(e) = run(
         "/usr/bin/ditto",
         &[source.as_os_str(), plan.staging.as_os_str()],
     ) {
-        let _ = std::fs::remove_dir_all(&plan.staging);
+        discard(&plan.staging);
         return Err(fail(e));
     }
     // Quarantine travels with the copy and would translocate it again.
@@ -67,43 +69,56 @@ pub fn move_to(source: &Path, dir: &Path, replace: bool) -> Result<PathBuf, Move
         .arg(&plan.staging)
         .output()
         .is_ok_and(|o| o.status.success());
-    if quarantined {
-        let _ = run(
+    if quarantined
+        && let Err(e) = run(
             "/usr/bin/xattr",
             &[
                 "-dr".as_ref(),
                 "com.apple.quarantine".as_ref(),
                 plan.staging.as_os_str(),
             ],
+        )
+    {
+        tracing::warn!(
+            "clearing quarantine on {} failed: {e}",
+            plan.staging.display()
         );
     }
     // Checked on every copy: a damaged download never replaces a working
     // install.
     let had = plan.dest.exists();
     if let Err(why) = may_promote(signed(&plan.staging), had) {
-        let _ = std::fs::remove_dir_all(&plan.staging);
+        discard(&plan.staging);
         return Err(fail(why.into()));
     }
     if had {
         // One step: the new copy takes the old one's place, and the old one
         // lands at the staging name. A failure leaves the install as it was.
         swap(&plan.staging, &plan.dest).map_err(|e| {
-            let _ = std::fs::remove_dir_all(&plan.staging);
+            discard(&plan.staging);
             fail(format!("{}: {e}", plan.dest.display()))
         })?;
-        if let Err(e) = std::fs::remove_dir_all(&plan.staging) {
-            log::warn!("the replaced copy stays at {}: {e}", plan.staging.display());
+        if let Err(e) = fs_err::remove_dir_all(&plan.staging) {
+            tracing::warn!("the replaced copy stays at {}: {e}", plan.staging.display());
         }
-    } else if let Err(e) = std::fs::rename(&plan.staging, &plan.dest) {
-        let _ = std::fs::remove_dir_all(&plan.staging);
+    } else if let Err(e) = fs_err::rename(&plan.staging, &plan.dest) {
+        discard(&plan.staging);
         return Err(fail(format!("{}: {e}", plan.dest.display())));
     }
-    log::info!(
+    tracing::info!(
         "copied {} to {} (quarantine cleared: {quarantined}, replaced: {had})",
         source.display(),
         plan.dest.display()
     );
     Ok(plan.dest)
+}
+
+fn discard(staging: &Path) {
+    if let Err(e) = fs_err::remove_dir_all(staging)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!("removing {} failed: {e}", staging.display());
+    }
 }
 
 fn signed(bundle: &Path) -> bool {
@@ -131,7 +146,6 @@ fn run(program: &str, args: &[&std::ffi::OsStr]) -> Result<(), String> {
     })
 }
 
-/// Swap two paths on one volume in one step (renamex_np, RENAME_SWAP).
 fn swap(a: &Path, b: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let a = std::ffi::CString::new(a.as_os_str().as_bytes())?;

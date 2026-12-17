@@ -58,7 +58,7 @@ mod tests {
     use super::*;
     use tokio::io::BufReader;
 
-    fn block_on<T>(f: impl std::future::Future<Output = T>) -> T {
+    fn block_on<T>(f: impl Future<Output = T>) -> T {
         tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()

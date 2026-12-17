@@ -4,7 +4,7 @@ use super::*;
 fn saved_turns_come_back() {
     let mut d = sessions();
     d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
-    d.turns.join(123, 7, 30, "WeCom", 8, 0);
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
     mv(&mut d, 8, Why::Free, 0);
     d.turns.set_turn(8, 456, 31, "Notes", Turn::Done);
     assert_eq!(
@@ -107,9 +107,9 @@ fn rule_21_a_session_never_back_leaves_it_with_its_holder() {
         (),
     );
     d.turn_restore("asker", &[saved(123, 30, Turn::Use, Some("holder"))], 0);
-    d.turns.join(123, 17, 30, "WeCom", 19, IDLE);
+    d.turn_join(123, 17, 30, "WeCom", 19, IDLE);
     assert_eq!(d.turn_next(123, IDLE), Next::To(19, Why::Idle));
-    d.turn_moved(123, 19, Why::Idle, None, IDLE);
+    assert!(d.turn_moved_if(123, 19, Why::Idle, None, IDLE, None, None));
     let slot = d.turns.slot(123).unwrap();
     assert_eq!(slot.from_key, None);
     assert_eq!(slot.away.as_ref().map(|a| a.from), Some(17));
@@ -122,7 +122,7 @@ fn rule_21_a_session_never_back_leaves_it_with_its_holder() {
 fn rule_22_take_back_ends_the_turn() {
     let mut d = sessions();
     d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
-    d.turns.join(123, 7, 30, "WeCom", 8, 0);
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
     let moved = d.transfer(7, 8, wecom()).unwrap();
     d.finish_transfer(&moved);
     mv(&mut d, 8, Why::Free, 0);
@@ -153,20 +153,20 @@ fn rule_22_a_window_its_holder_lets_go_has_no_turn() {
 fn rule_22_a_move_only_takes_a_window_from_its_holder() {
     let mut d = sessions();
     d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
-    d.turns.join(123, 7, 30, "WeCom", 8, 0);
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
     assert_eq!(d.turn_next(123, IDLE), Next::To(8, Why::Free));
     // Display 7 let the window go while a move waited.
     d.forget_on(7, 123);
     assert!(d.transfer(7, 8, wecom()).is_err());
-    assert!(d.turn_transfer(7, 8, wecom(), "WeCom", IDLE).is_err());
+    assert!(transfer(&mut d, 7, 8, wecom(), "WeCom", IDLE).is_err());
     assert!(d.turns.slot(123).is_none(), "no slot recreated");
     assert!(!d.get(8).unwrap().records.contains_key(&123));
     // Display 9 never had it.
-    assert!(d.turn_transfer(9, 8, wecom(), "WeCom", IDLE).is_err());
+    assert!(transfer(&mut d, 9, 8, wecom(), "WeCom", IDLE).is_err());
     assert!(d.turns.slot(123).is_none());
     // One it holds moves, with its turn.
     d.get_mut(7).unwrap().claim(wecom(), Origin::Launched, None);
-    let moved = d.turn_transfer(7, 8, wecom(), "WeCom", IDLE).unwrap();
+    let moved = transfer(&mut d, 7, 8, wecom(), "WeCom", IDLE).unwrap();
     assert!(d.turns.slot(123).is_some_and(|s| s.holder == 7 && s.moving));
     d.finish_transfer(&moved);
     assert!(d.get(8).unwrap().records.contains_key(&123));
@@ -179,8 +179,8 @@ fn rule_22_a_move_only_takes_a_window_from_its_holder() {
 fn rule_22_no_turn_outlives_its_display() {
     let mut d = sessions();
     d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
-    d.turns.join(123, 7, 30, "WeCom", 8, 0);
-    let moved = d.turn_transfer(7, 8, wecom(), "WeCom", 0).unwrap();
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
+    let moved = transfer(&mut d, 7, 8, wecom(), "WeCom", 0).unwrap();
     d.finish_transfer(&moved);
     mv(&mut d, 8, Why::Free, 0);
     d.turns.set_turn(8, 456, 31, "Notes", Turn::Done);
@@ -204,6 +204,6 @@ fn rule_22_no_turn_outlives_its_display() {
     assert!(d.turn_due(IDLE * 3).is_empty(), "nothing moves");
     assert!(d.turn_entries(8, None, IDLE).is_empty());
     assert!(d.turn_entries(7, None, IDLE).is_empty());
-    assert!(d.turn_transfer(8, 7, wecom(), "WeCom", IDLE).is_err());
+    assert!(transfer(&mut d, 8, 7, wecom(), "WeCom", IDLE).is_err());
     assert!(d.turns.slot(123).is_none());
 }

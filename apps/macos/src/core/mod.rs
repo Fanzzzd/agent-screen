@@ -3,6 +3,7 @@
 
 mod autonomy;
 mod handover;
+pub(crate) mod hooks;
 mod lifecycle;
 mod phones;
 mod repark;
@@ -11,7 +12,7 @@ mod spares;
 pub(crate) use lifecycle::{WakeTx, wake_channel};
 pub(crate) use repark::{park_fillers, watch_uc};
 pub(crate) use spares::evacuate_window_to_user;
-pub(crate) use spares::{make_display, watch_idle};
+pub(crate) use spares::{heal_claims, make_display, watch_idle};
 
 #[cfg(test)]
 mod tests;
@@ -24,12 +25,13 @@ use crate::mac::windows;
 use crate::model::{DisplayId, Displays, WindowId};
 use crate::numbers::Numbers;
 use agent_screen_model::arrangement::OldSide;
-use agent_screen_model::budget::{ColorState, Keeper, Keeps, MadeLimit, Making};
+use agent_screen_model::budget::{ColorState, Holds, Keeper, Keeps, MadeLimit, Making, Room};
 use agent_screen_model::phone::{PhoneId, PhoneInfo, Phones};
 use agent_screen_model::phone_tree::PhoneTree;
 use agent_screen_model::retry::Backoff;
 use gpui::{App, AsyncApp, Context, Entity};
 use phones::{load_dismissed_phones_into, save_dismissed_phones};
+use rustc_hash::{FxHashMap, FxHashSet};
 use spares::{MADE, MADE_WINDOW, evacuate_spare_windows};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -40,7 +42,7 @@ pub(crate) struct SpareSnapshot {
     pub online: Vec<DisplayId>,
     pub counts: HashMap<DisplayId, usize>,
     pub physically_occupied: HashSet<DisplayId>,
-    pub untwinned: HashSet<DisplayId>,
+    pub untwinned: FxHashSet<DisplayId>,
 }
 
 /// The unused displays whose windows `Core::probe_strays` counts off the UI
@@ -75,7 +77,7 @@ pub(crate) struct Core {
     /// Last UI accessibility tree read per phone, used by `elementAction` on a phone handle.
     pub phone_trees: HashMap<PhoneId, PhoneTree>,
     /// Pending user approval cards for `useDisplay` with `phone`, keyed by request id.
-    phone_access_waiters: HashMap<u64, futures::channel::oneshot::Sender<bool>>,
+    phone_access_waiters: FxHashMap<u64, futures::channel::oneshot::Sender<bool>>,
     /// Agent calls waiting in `waitForControl` on a phone handle.
     phone_control_waiters:
         HashMap<PhoneId, Vec<futures::channel::oneshot::Sender<serde_json::Value>>>,
@@ -83,50 +85,50 @@ pub(crate) struct Core {
     /// The user's Autonomy Mode and the Kept Windows (ADR 0025).
     pub autonomy: crate::autonomy::Autonomy,
     /// Window Requests waiting in Auto for a window In Use, by display.
-    pub window_waits: HashMap<DisplayId, crate::autonomy::WindowWait>,
+    pub window_waits: FxHashMap<DisplayId, crate::autonomy::WindowWait>,
     window_wait_serial: u64,
     /// Per-display monotonic sequence for active Window Requests / Auto waits
     /// so an older withdrawn request never replaces a newer card (#414).
-    window_request_seq: HashMap<DisplayId, u64>,
-    window_request_atomics: HashMap<DisplayId, std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    window_request_seq: FxHashMap<DisplayId, u64>,
+    window_request_atomics: FxHashMap<DisplayId, std::sync::Arc<std::sync::atomic::AtomicU64>>,
     next_window_request_seq: u64,
     /// Why the mode left a display's Window Request to the user, for its
     /// card's line.
-    pub window_notes: HashMap<DisplayId, crate::autonomy::CardNote>,
+    pub window_notes: FxHashMap<DisplayId, crate::autonomy::CardNote>,
     /// Open Window Request tasks waiting to re-evaluate if the user switches
     /// Autonomy Mode or toggles `unrestricted` (#414).
     autonomy_waiters: Vec<futures::channel::oneshot::Sender<()>>,
     /// Ref-counted in-flight Handover returns (`return_handovers` /
     /// `send_home_from`), keyed by `(display, lifetime, window)` so stranded
     /// Review Display recovery never races an active return (#414).
-    returning_handovers: HashMap<(DisplayId, u64, WindowId), u32>,
+    returning_handovers: FxHashMap<(DisplayId, u64, WindowId), u32>,
     /// Handovers whose end-of-display return was deferred only because a
     /// Window Turn was still due or in flight (#414). Removed one-shot once
     /// attempted so failed returns stay for dismissal and are never retried.
-    deferred_end_handovers: HashSet<(DisplayId, u64, WindowId)>,
+    deferred_end_handovers: FxHashSet<(DisplayId, u64, WindowId)>,
     /// Handovers on an ended display whose automatic end-of-display return has
     /// already been attempted (`give_back` ran) so a failed return stays for
     /// dismissal and is never retried across later rollbacks or ticks (#414).
-    attempted_end_handovers: HashSet<(DisplayId, u64, WindowId)>,
-    forwarders: HashMap<DisplayId, Forwarder>,
+    attempted_end_handovers: FxHashSet<(DisplayId, u64, WindowId)>,
+    forwarders: FxHashMap<DisplayId, Forwarder>,
     /// Lifetime-scoped live flags flipped permanently to `false` the moment a
     /// display ends, enters Review, or is removed, so off-thread placement,
     /// frame, and AX writes abort right before OS mutation even if a Spare
     /// later reclaims the same `DisplayId`.
-    live_flags: HashMap<(DisplayId, u64), std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    live_flags: FxHashMap<(DisplayId, u64), std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The numbered elements of each window an agent has looked at, by
     /// display. Dropped with the display.
-    pub elements: HashMap<(DisplayId, WindowId), Numbers<ax::Element>>,
+    pub elements: FxHashMap<(DisplayId, WindowId), Numbers<ax::Element>>,
     /// Connections that have closed. A request from one can still be queued
     /// behind its close, and must not create a display nobody owns.
-    pub closed: HashSet<u64>,
+    pub closed: FxHashSet<u64>,
     closed_order: std::collections::VecDeque<u64>,
     /// The Agent Session each connection created or reused a display for.
     /// A connection may only use displays its session owns.
-    pub sessions: HashMap<u64, String>,
+    pub sessions: FxHashMap<u64, String>,
     /// Displays moved to where they stay. Until then a new display can sit
     /// over one of the user's windows parked off screen.
-    pub tucked: HashSet<DisplayId>,
+    pub tucked: FxHashSet<DisplayId>,
     /// Last verified global bounds of each adopted display, so windows left
     /// behind at an old viewport follow when a display moves (#204).
     /// Serialized repark state and last verified global rect of each adopted
@@ -144,8 +146,8 @@ pub(crate) struct Core {
     /// Apps an Agent Session is launching. Two launches of one app at once
     /// can't tell their new windows apart, so they take turns.
     pub launching: HashSet<std::path::PathBuf>,
-    /// Catches on apps launch_app started, kept while their display lives:
-    /// a window such an app opens later, as TextEdit does for a second
+    /// Catches on apps `launch_app` started, kept while their display lives:
+    /// a window such an app opens later, as `TextEdit` does for a second
     /// `open`, goes to the agent's display instead of the user's screen.
     pub kept_catches: Vec<(DisplayId, crate::mac::catch::Catch)>,
     /// For apps the user took back: returns their new windows that open on
@@ -158,7 +160,7 @@ pub(crate) struct Core {
     /// Files a running app is still opening, by pid, each watched once.
     pub watching: HashSet<(i32, std::path::PathBuf)>,
     /// Undecided windows of the kept catches already reported to an agent.
-    pub told: HashSet<(DisplayId, u32)>,
+    pub told: FxHashSet<(DisplayId, u32)>,
     /// Windows `adopt_opened` left on the user's screen because the user
     /// had just acted on the app, by display, until reported.
     pub left_alone: Vec<(DisplayId, u32)>,
@@ -181,7 +183,7 @@ pub(crate) struct Core {
     /// Monotonic origin for session activity and disconnect grace timestamps.
     started_at: Instant,
     /// In-flight calls whose `handle` future dropped mid-await (L8).
-    pub dropped_calls: std::sync::Arc<std::sync::Mutex<Vec<(String, u64)>>>,
+    pub dropped_calls: std::sync::Arc<parking_lot::Mutex<Vec<(String, u64)>>>,
     /// When a display was last taken on, new or spare.
     last_used: Option<Instant>,
     /// A spare is being made while the user is idle.
@@ -225,43 +227,42 @@ impl Core {
         displays.transit = agent_screen_model::transit::Transit::new(crate::transit::load());
         let mut phones = Phones::default();
         load_dismissed_phones_into(&mut phones);
-        #[cfg(target_os = "macos")]
         crate::phone::remote::load_from_store();
-        Core {
+        Self {
             displays,
             phones,
             phone_trees: HashMap::new(),
-            phone_access_waiters: HashMap::new(),
+            phone_access_waiters: FxHashMap::default(),
             phone_control_waiters: HashMap::new(),
             input_queue: agent_screen_model::input_queue::InputQueue::new(crate::autonomy::gate()),
             autonomy: crate::autonomy::Autonomy::load(),
-            window_waits: HashMap::new(),
+            window_waits: FxHashMap::default(),
             window_wait_serial: 0,
-            window_request_seq: HashMap::new(),
-            window_request_atomics: HashMap::new(),
+            window_request_seq: FxHashMap::default(),
+            window_request_atomics: FxHashMap::default(),
             next_window_request_seq: 0,
-            window_notes: HashMap::new(),
+            window_notes: FxHashMap::default(),
             autonomy_waiters: Vec::new(),
-            returning_handovers: HashMap::new(),
-            deferred_end_handovers: HashSet::new(),
-            attempted_end_handovers: HashSet::new(),
-            forwarders: HashMap::new(),
-            live_flags: HashMap::new(),
-            elements: HashMap::new(),
-            closed: HashSet::new(),
+            returning_handovers: FxHashMap::default(),
+            deferred_end_handovers: FxHashSet::default(),
+            attempted_end_handovers: FxHashSet::default(),
+            forwarders: FxHashMap::default(),
+            live_flags: FxHashMap::default(),
+            elements: FxHashMap::default(),
+            closed: FxHashSet::default(),
             closed_order: std::collections::VecDeque::new(),
-            sessions: HashMap::new(),
-            tucked: HashSet::new(),
-            repark_state: Default::default(),
+            sessions: FxHashMap::default(),
+            tucked: FxHashSet::default(),
+            repark_state: agent_screen_model::arrangement::ReparkState::default(),
             reparks: Backoff::default(),
             remodes: Backoff::default(),
             retry_set: (false, false),
             launching: HashSet::new(),
             kept_catches: Vec::new(),
             returning: Vec::new(),
-            pending_returns: Default::default(),
+            pending_returns: agent_screen_model::returns::Returns::default(),
             watching: HashSet::new(),
-            told: HashSet::new(),
+            told: FxHashSet::default(),
             left_alone: Vec::new(),
             spares: Vec::new(),
             retiring: Vec::new(),
@@ -270,7 +271,7 @@ impl Core {
             uc_recommended: None,
             uc_reading: (false, false),
             started_at: Instant::now(),
-            dropped_calls: Default::default(),
+            dropped_calls: std::sync::Arc::default(),
             last_used: None,
             warming: false,
             made: MadeLimit::new(MADE, MADE_WINDOW),
@@ -281,7 +282,7 @@ impl Core {
     }
 
     pub(crate) fn elapsed_ms(&self) -> u64 {
-        self.started_at.elapsed().as_millis() as u64
+        u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     pub(crate) fn started_at_instant(&self) -> Instant {
@@ -289,10 +290,9 @@ impl Core {
     }
 
     pub(crate) fn drain_dropped_calls(&mut self) {
-        if let Ok(mut guard) = self.dropped_calls.lock() {
-            for (key, at_ms) in guard.drain(..) {
-                self.displays.sessions.note_call_end(&key, at_ms);
-            }
+        let mut guard = self.dropped_calls.lock();
+        for (key, at_ms) in guard.drain(..) {
+            self.displays.sessions.note_call_end(&key, at_ms);
         }
     }
 
@@ -308,13 +308,22 @@ impl Core {
         self.reclaim.due = true;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(RECLAIM_DELAY).await;
-            let _ = this.update(cx, |core, _| {
+            let start = this.update(cx, |core, cx| {
                 core.reclaim.due = false;
+                let Some(change) = core.input_queue.display_geometry().begin_change() else {
+                    core.reclaim_soon(cx);
+                    return None;
+                };
                 core.reclaim.running = true;
+                Some(change)
             });
+            let Ok(Some(change)) = start else {
+                return;
+            };
             let (helper, result) = cx
                 .background_executor()
                 .spawn(async move {
+                    let _change = change;
                     let helper = colorsync::helper();
                     let result = match helper {
                         colorsync::Helper::Ready => colorsync::reclaim(),
@@ -326,7 +335,7 @@ impl Core {
                     (helper, result)
                 })
                 .await;
-            let _ = this.update(cx, |core, cx| {
+            this.update(cx, |core, cx| {
                 core.reclaim.running = false;
                 core.reclaim.helper = Some(helper);
                 match result {
@@ -342,7 +351,7 @@ impl Core {
                         }
                     }
                     Err(error) => {
-                        log::warn!("ColorSync helper: {error}");
+                        tracing::warn!("ColorSync helper: {error}");
                         crate::lifecycle::line(&format!("colorsync failed: {error}"));
                     }
                 }
@@ -350,7 +359,8 @@ impl Core {
                     core.reclaim_soon(cx);
                 }
                 cx.notify();
-            });
+            })
+            .ok();
         })
         .detach();
     }
@@ -404,8 +414,33 @@ impl Core {
                 online,
                 &refused,
                 &self.keepers(&old),
+                &self.room(&state, self.making.pending(), old.busy()),
             )),
         }
+    }
+
+    /// What holds the Agent Displays online, as a refusal tells an agent:
+    /// the ones sessions use, the Review Displays that wait for the user,
+    /// the `pending` ones being made, and whether the old side is `frozen`.
+    fn room(&self, state: &ColorState, pending: usize, frozen: bool) -> Room {
+        let mut room = Room {
+            with_helper: state.more_with_helper(),
+            making: pending,
+            frozen,
+            ..Room::default()
+        };
+        for d in self
+            .displays
+            .parkable_ids()
+            .into_iter()
+            .filter_map(|id| self.displays.get(id))
+            .filter(|d| d.is_virtual())
+        {
+            if let Some(holds) = Holds::of(d.is_ended(), d.is_live(), d.owner.is_some()) {
+                room.count(d.id, d.label(), holds);
+            }
+        }
+        room
     }
 
     /// The displays that keep the old side frozen, as a refusal names them
@@ -453,8 +488,6 @@ impl Core {
     }
 
     /// Merge freshly discovered phones without dropping live session/Takeover state.
-    /// Removes phones absent from `discovered` immediately (used by debug/test
-    /// hooks that expect synchronous eviction).
     pub(crate) fn sync_phones(
         &mut self,
         discovered: Vec<PhoneInfo>,
@@ -463,9 +496,6 @@ impl Core {
         self.sync_phones_with_grace(discovered, 1, cx)
     }
 
-    /// Merge freshly discovered phones with consecutive-miss grace so a single
-    /// transient USB/ADB hiccup marks the device unavailable instead of
-    /// tearing down its live session, WDA runner, or Viewer.
     pub(crate) fn sync_phones_with_grace(
         &mut self,
         discovered: Vec<PhoneInfo>,
@@ -487,10 +517,10 @@ impl Core {
         for id in gone.iter().chain(newly_dismissed.iter()) {
             crate::phone::disconnected(id);
             self.phone_trees.remove(id);
-            self.wake_phone_control(id, serde_json::json!({ "event": "disconnected" }));
+            self.wake_phone_control(id, &serde_json::json!({ "event": "disconnected" }));
         }
         // Fail any access waiters whose requests were removed when the phone disappeared.
-        let active_reqs: HashSet<u64> = self.phones.requests.iter().map(|r| r.id).collect();
+        let active_reqs: FxHashSet<u64> = self.phones.requests.iter().map(|r| r.id).collect();
         let stale: Vec<u64> = self
             .phone_access_waiters
             .keys()
@@ -499,7 +529,7 @@ impl Core {
             .collect();
         for req_id in stale {
             if let Some(tx) = self.phone_access_waiters.remove(&req_id) {
-                let _ = tx.send(false);
+                tx.send(false).ok();
             }
         }
         cx.notify();
@@ -514,7 +544,7 @@ pub(crate) fn watch_colorsync(core: Entity<Core>, cx: &mut App) {
         let mut wait = Duration::from_secs(10);
         loop {
             cx.background_executor().timer(wait).await;
-            core.update(cx, |core, cx| core.reclaim_soon(cx));
+            core.update(cx, Core::reclaim_soon);
             wait = RECLAIM_EVERY;
         }
     })
@@ -592,7 +622,7 @@ const CLOSET_LOOK: Duration = Duration::from_secs(5);
 
 fn log_sent_home(moved: Vec<String>) {
     for alert in moved {
-        log::info!(
+        tracing::info!(
             "moved the system prompt {alert} from an agent display or the closet to the main display"
         );
     }
@@ -616,7 +646,7 @@ fn label_soon(id: DisplayId, cx: &mut Context<Core>) {
             cx.background_executor()
                 .timer(Duration::from_millis(300))
                 .await;
-            let labelling = std::time::Instant::now();
+            let labelling = Instant::now();
             let step = this.update(cx, |core, _| {
                 core.displays.get(id)?;
                 let mtm = objc2::MainThreadMarker::new()?;
@@ -646,7 +676,7 @@ fn label_soon(id: DisplayId, cx: &mut Context<Core>) {
                 done(cx);
                 return;
             };
-            log::debug!(
+            tracing::debug!(
                 "display {id}: desktop picture {labelled} in {} ms",
                 labelling.elapsed().as_millis()
             );
@@ -655,7 +685,7 @@ fn label_soon(id: DisplayId, cx: &mut Context<Core>) {
                 return;
             }
             if attempt == 10 {
-                log::info!(
+                tracing::info!(
                     "display {id}: no desktop picture after 3 s; trying again at the next screen change"
                 );
                 done(cx);

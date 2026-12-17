@@ -246,3 +246,11 @@ fn a_refused_value_that_lands_late_is_accepted() {
     let error = run(&mut fake, "new").unwrap_err();
     assert!(error.message.contains("refused"), "{}", error.message);
 }
+
+#[test]
+fn plain_field_matches_crlf_and_cr_line_endings() {
+    for stored in ["line1\r\nline2", "line1\rline2"] {
+        let mut fake = field(&[Some("old"), Some(stored)]);
+        run(&mut fake, "line1\nline2").unwrap();
+    }
+}

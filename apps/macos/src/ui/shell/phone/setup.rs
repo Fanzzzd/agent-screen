@@ -15,9 +15,9 @@ impl Shell {
             .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Camera")
             .spawn()
         {
-            log::warn!("phone: failed to open System Settings Camera pane: {err}");
+            tracing::warn!("phone: failed to open System Settings Camera pane: {err}");
             if let Some(id) = self.viewer_phone.clone() {
-                self.phone_refused(&id, "open Camera settings", err.to_string(), cx);
+                self.phone_refused(&id, "open Camera settings", &err.to_string(), cx);
             }
         }
     }
@@ -31,10 +31,10 @@ impl Shell {
                 .spawn(async { phone::open_iphone_mirroring() })
                 .await;
             if let Err(err) = res {
-                log::warn!("phone: open iPhone Mirroring failed: {err}");
+                tracing::warn!("phone: open iPhone Mirroring failed: {err}");
                 this.update(cx, |shell, cx| {
                     if let Some(id) = shell.viewer_phone.clone() {
-                        shell.phone_refused(&id, "open iPhone Mirroring", err, cx);
+                        shell.phone_refused(&id, "open iPhone Mirroring", &err, cx);
                     }
                 })
                 .ok();
@@ -74,29 +74,29 @@ impl Shell {
     }
 
     /// Run a data-driven [`phone::setup::SetupAction`] triggered from the phone
-    /// Viewer's setup screen (ADR 0037).
+    /// Viewer's setup screen.
     pub(crate) fn run_phone_setup_action(
         &mut self,
-        id: PhoneId,
+        id: &PhoneId,
         action: phone::setup::SetupAction,
         cx: &mut Context<Self>,
     ) {
         use phone::setup::SetupAction;
 
         match action {
-            SetupAction::Retry => self.reconnect_phone(&id, cx),
-            SetupAction::RetryEndpoint => self.retry_remote_phone(&id, cx),
+            SetupAction::Retry => self.reconnect_phone(id, cx),
+            SetupAction::RetryEndpoint => self.retry_remote_phone(id, cx),
             SetupAction::RemoveEndpoint => self.remove_phone(id, cx),
             SetupAction::OpenCameraSettings => self.open_camera_settings(cx),
             SetupAction::OpenMirroring => Self::open_iphone_mirroring(cx),
             SetupAction::RestartAdb => Self::restart_adb(cx),
             SetupAction::StartWda | SetupAction::AskTrust | SetupAction::RevealDeveloperMode => {
-                let Some(info) = self.core.read(cx).phones.get(&id).map(|p| p.info.clone()) else {
+                let Some(info) = self.core.read(cx).phones.get(id).map(|p| p.info.clone()) else {
                     return;
                 };
                 let changed = Self::make_phone_changed_cb(cx);
                 if let Err(err) = phone::run_setup(&info, action, changed) {
-                    self.phone_refused(&id, "setup", err.message, cx);
+                    self.phone_refused(id, "setup", &err.message, cx);
                 }
             }
         }
@@ -152,7 +152,7 @@ impl Shell {
             // Try Again streams the driver's progress into the Viewer.
             let changed = Self::make_phone_changed_cb(cx);
             if let Err(err) = phone::run_setup(&info, phone::setup::SetupAction::Retry, changed) {
-                self.phone_refused(id, "retry", err.message, cx);
+                self.phone_refused(id, "retry", &err.message, cx);
             }
         } else {
             phone::endpoints::retry_endpoint(id);
@@ -210,7 +210,7 @@ impl Shell {
             this.update(cx, |shell, cx| {
                 if let Err(err) = res {
                     if let Some(id) = shell.viewer_phone.clone() {
-                        shell.phone_refused(&id, "restart adb", err, cx);
+                        shell.phone_refused(&id, "restart adb", &err, cx);
                     }
                 } else {
                     shell.refresh_phones(cx);

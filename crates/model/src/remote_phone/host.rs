@@ -1,6 +1,8 @@
 //! Host strings: sanitizing a typed host and joining or splitting `host:port`.
 
-use std::net::IpAddr;
+#[cfg(not(test))]
+use crate::prelude::*;
+use core::net::IpAddr;
 
 /// Format `host` and `port` as `host:port`, bracketing bare IPv6 literals
 /// as `[host]:port`.
@@ -21,7 +23,7 @@ pub(crate) fn sanitize_host(raw: &str) -> Option<String> {
         return None;
     }
     if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        let v6 = inner.parse::<std::net::Ipv6Addr>().ok()?;
+        let v6 = inner.parse::<core::net::Ipv6Addr>().ok()?;
         return Some(v6.to_string());
     }
     if trimmed.contains('[') || trimmed.contains(']') {
@@ -58,7 +60,7 @@ pub(crate) fn split_host_port(raw: &str) -> Option<(String, Option<u16>)> {
     }
     if let Some(rest) = trimmed.strip_prefix('[') {
         let (host_raw, after) = rest.split_once(']')?;
-        let v6 = host_raw.trim().parse::<std::net::Ipv6Addr>().ok()?;
+        let v6 = host_raw.trim().parse::<core::net::Ipv6Addr>().ok()?;
         let host = v6.to_string();
         if after.is_empty() {
             return Some((host, None));

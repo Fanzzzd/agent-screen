@@ -1,9 +1,11 @@
-//! Shorter forms of a window's element tree, as get_window_state writes
+//! Shorter forms of a window's element tree, as `get_window_state` writes
 //! it: one element a line, "[n] role ..." indented two spaces a level, the
 //! app's menu titles last. A tree of a mail app ran to 200 elements, over
 //! 6,000 tokens, and every element action sent it again (#30).
 
-use std::collections::HashMap;
+#[cfg(not(test))]
+use crate::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Which part of a window a read covers. Depth is relative to its root,
 /// and counts numbered elements; unnamed containers do not add a level.
@@ -111,12 +113,12 @@ pub fn walk<E>(
 
 /// Whether a current parent chain reaches the requested window. Detached
 /// nodes, another window and malformed cycles fail closed.
-pub fn within<E: Clone + Eq + std::hash::Hash>(
+pub fn within<E: Clone + Eq + core::hash::Hash>(
     element: E,
     window: &E,
     mut parent: impl FnMut(&E) -> Option<E>,
 ) -> bool {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = FxHashSet::default();
     let mut current = Some(element);
     for _ in 0..MAX_VISITS {
         let Some(element) = current else { return false };
@@ -155,49 +157,16 @@ fn number(line: &str) -> Option<usize> {
     rest.split_once(']')?.0.parse().ok()
 }
 
-fn depth(line: &str) -> usize {
-    (line.len() - line.trim_start().len()) / 2
-}
-
-/// The tree without elements nested deeper than `max_depth` levels, 0
-/// being the window's own children. Where elements are left out, a line
-/// says how many, so the agent knows to look deeper.
-pub fn cut_depth(tree: &str, max_depth: usize) -> String {
-    let mut out: Vec<String> = Vec::new();
-    let mut hidden = 0;
-    let mut hidden_at = 0;
-    let flush = |out: &mut Vec<String>, hidden: &mut usize, at: usize| {
-        if *hidden > 0 {
-            out.push(format!("{}… {} more inside", "  ".repeat(at), hidden));
-            *hidden = 0;
-        }
-    };
-    for line in tree.lines() {
-        let d = depth(line);
-        if d > max_depth {
-            if hidden == 0 {
-                hidden_at = max_depth + 1;
-            }
-            hidden += 1;
-            continue;
-        }
-        flush(&mut out, &mut hidden, hidden_at);
-        out.push(line.to_string());
-    }
-    flush(&mut out, &mut hidden, hidden_at);
-    out.join("\n")
-}
-
 /// What changed from one tree of a window to the next, by element number:
 /// numbers keep naming the same element across trees. New elements and
 /// changed ones show their new line, gone ones their old line. None when
 /// nothing changed.
 pub fn changes(before: &str, after: &str) -> Option<String> {
-    let old: HashMap<usize, &str> = before
+    let old: FxHashMap<usize, &str> = before
         .lines()
         .filter_map(|l| Some((number(l)?, l.trim_start())))
         .collect();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = FxHashSet::default();
     let mut out = Vec::new();
     for line in after.lines() {
         let Some(n) = number(line) else { continue };
@@ -392,22 +361,6 @@ Menu bar (press a title to list its items):
     }
 
     #[test]
-    fn a_depth_cut_keeps_the_top_and_counts_what_it_hides() {
-        assert_eq!(
-            cut_depth(TREE, 0),
-            "\
-[0] toolbar
-  … 4 more inside
-[5] textfield \"Search\" at (600,20) 200×24
-Menu bar (press a title to list its items):
-[6] menubaritem \"File\""
-        );
-        let one = cut_depth(TREE, 1);
-        assert!(one.contains("[2] group \"Folders\"\n    … 2 more inside\n[5]"));
-        assert_eq!(cut_depth(TREE, 5), TREE);
-    }
-
-    #[test]
     fn changes_name_new_changed_and_gone_elements_by_number() {
         let after = "\
 [0] toolbar
@@ -418,15 +371,11 @@ Menu bar (press a title to list its items):
 [7] sheet \"Reply\"
 Menu bar (press a title to list its items):
 [6] menubaritem \"File\"";
-        assert_eq!(
-            changes(TREE, after).as_deref(),
-            Some(
-                "\
-~ [3] row \"Inbox\" selected at (60,100) 200×20
-+ [7] sheet \"Reply\"
-- [4] row \"Sent\" at (60,120) 200×20"
-            )
-        );
+        insta::assert_snapshot!(changes(TREE, after).unwrap(), @r###"
+        ~ [3] row "Inbox" selected at (60,100) 200×20
+        + [7] sheet "Reply"
+        - [4] row "Sent" at (60,120) 200×20
+        "###);
         assert_eq!(changes(TREE, TREE), None);
     }
 }

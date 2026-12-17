@@ -54,6 +54,7 @@ fn named(window: WindowId) -> NamedWindow {
 
 fn home() -> Home {
     Home {
+        display: None,
         frame: Rect::new(10.0, 20.0, 900.0, 700.0),
         workspace: Some("2".into()),
         minimized: false,

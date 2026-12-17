@@ -2,28 +2,30 @@
 //! point so screenshot pixels and input coordinates are the same numbers.
 
 use crate::model::{DisplayId, WindowTarget};
+use parking_lot::Mutex;
 use screencapturekit::prelude::*;
 use screencapturekit::screenshot_manager::{CGImage, SCScreenshotManager};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
 mod content_cache_tests;
 mod encode;
 
+use crate::num::{buffer_len_u32 as px, trunc_u32 as whole};
 use encode::{
-    CFRelease, CGContextDrawImage, CGImageCreateWithImageInRect, draw_and_encode, plain,
-    rgb_bitmap_context,
+    CFRelease, CGContextDrawImage, CGImageCreateWithImageInRect, coordinate, draw_and_encode,
+    plain, rgb_bitmap_context,
 };
-pub use encode::{encode, encode_cg_image, encode_pixel_buffer};
+pub(crate) use encode::{encode, encode_cg_image, encode_pixel_buffer};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Format {
+pub(crate) enum Format {
     Png,
     Jpeg,
 }
 
-pub struct Shot {
+pub(crate) struct Shot {
     pub data: Vec<u8>,
     pub mime_type: &'static str,
     pub width: usize,
@@ -77,7 +79,7 @@ impl<T> ContentCache<T> {
         fetch: impl FnOnce() -> Result<T, E>,
     ) -> Result<Arc<T>, E> {
         let generation = {
-            let cache = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let cache = self.state.lock();
             if let Some(entry) = &cache.listing {
                 let current = entry.stamp == stamp
                     && match &ids {
@@ -92,7 +94,7 @@ impl<T> ContentCache<T> {
         };
         let ids = ids.unwrap_or_else(load_ids);
         let content = Arc::new(fetch()?);
-        let mut cache = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.state.lock();
         if cache.generation == generation {
             cache.listing = Some(Listing {
                 content: content.clone(),
@@ -105,7 +107,7 @@ impl<T> ContentCache<T> {
     }
 
     fn forget(&self) {
-        let mut cache = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.state.lock();
         cache.listing = None;
         cache.generation = cache.generation.wrapping_add(1);
     }
@@ -138,7 +140,7 @@ fn content_with_ids(
 }
 
 /// Whether ScreenCaptureKit lets this process list the screen. Blocking.
-pub fn can_capture() -> bool {
+pub(crate) fn can_capture() -> bool {
     forget();
     content(true).is_ok()
 }
@@ -154,7 +156,7 @@ fn forget() {
 /// agent. Its strip shows the wallpaper instead. `plain` also leaves out the
 /// wallpaper and desktop icons, for agents: a photo makes up most of a
 /// screenshot's bytes and tells them nothing. Blocking.
-pub fn filter(id: DisplayId, fresh: bool, plain: bool) -> Result<SCContentFilter, String> {
+pub(crate) fn filter(id: DisplayId, fresh: bool, plain: bool) -> Result<SCContentFilter, String> {
     filter_counting(id, fresh, plain).map(|(filter, _)| filter)
 }
 
@@ -166,7 +168,9 @@ fn filter_counting(
 ) -> Result<(SCContentFilter, usize), String> {
     // ScreenCaptureKit would capture either display, maybe the other one.
     if let Some(twin) = super::cg::unit_twin(id) {
-        log::debug!("display {id} shares its unit number with display {twin}; not capturing it");
+        tracing::debug!(
+            "display {id} shares its unit number with display {twin}; not capturing it"
+        );
         return Err("macOS mixes this display up with another one right now, so Agent Screen won't capture it".into());
     }
     let area = super::cg::display_bounds(id);
@@ -209,7 +213,7 @@ fn filter_counting(
         if in_bar.is_empty() {
             return true;
         }
-        let ids: std::collections::HashSet<u32> = windows.iter().map(|w| w.window_id()).collect();
+        let ids: std::collections::HashSet<u32> = windows.iter().map(SCWindow::window_id).collect();
         in_bar.iter().all(|w| ids.contains(w))
     };
     if !all_listed(&windows) {
@@ -219,7 +223,7 @@ fn filter_counting(
         content = content_with_ids(Some(retry_ids))?;
         windows = content.windows();
         if !all_listed(&windows) {
-            log::debug!("display {id}: a menu bar window is not in the listing yet");
+            tracing::debug!("display {id}: a menu bar window is not in the listing yet");
         }
     }
     let display = content
@@ -277,7 +281,7 @@ fn filter_counting(
 
 /// Blocking: call off the main thread. `source` limits the capture to a
 /// display-local rect in points, for a zoomed view.
-pub fn display(
+pub(crate) fn display(
     id: DisplayId,
     size: (f64, f64),
     format: Format,
@@ -297,8 +301,8 @@ pub fn display(
                 return Ok(None);
             }
             let mut config = SCStreamConfiguration::new()
-                .with_width(size.0 as u32)
-                .with_height(size.1 as u32)
+                .with_width(whole(size.0))
+                .with_height(whole(size.1))
                 .with_shows_cursor(false);
             // Where the wallpaper was: the dark gray of a window background.
             config.set_background_color(0.13, 0.13, 0.14);
@@ -309,9 +313,7 @@ pub fn display(
                 let bounds = super::cg::display_bounds(id);
                 crate::model::Rect::new(0.0, 0.0, bounds.width, bounds.height)
             });
-            config.set_source_rect(screencapturekit::cg::CGRect::new(
-                r.x, r.y, r.width, r.height,
-            ));
+            config.set_source_rect(CGRect::new(r.x, r.y, r.width, r.height));
             SCScreenshotManager::capture_image(&filter, &config)
                 .map(Some)
                 .map_err(|e| e.to_string())
@@ -329,7 +331,7 @@ pub fn display(
     }
     // Still failing on a region: cut it from a whole capture instead.
     if let (Err(error), Some(region)) = (&result, source) {
-        log::debug!("zoom of display {id} failed ({error}); cropping a whole capture");
+        tracing::debug!("zoom of display {id} failed ({error}); cropping a whole capture");
         let bounds = super::cg::display_bounds(id);
         let scale = (size.0 / region.width)
             .max(size.1 / region.height)
@@ -363,7 +365,7 @@ pub fn display(
 /// as PNG: the wallpaper and the windows over it as they show, without
 /// the menu bar macOS draws on an Agent Display or the cursor. For
 /// `debugSnapshot`, which compares two in a row byte for byte. Blocking.
-pub fn region_as_shown(
+pub(crate) fn region_as_shown(
     id: DisplayId,
     region: crate::model::Rect,
     scale: f64,
@@ -371,15 +373,10 @@ pub fn region_as_shown(
     let capture = || -> Result<CGImage, String> {
         let (filter, _) = filter_counting(id, true, false)?;
         let mut config = SCStreamConfiguration::new()
-            .with_width((region.width * scale).round() as u32)
-            .with_height((region.height * scale).round() as u32)
+            .with_width(whole((region.width * scale).round()))
+            .with_height(whole((region.height * scale).round()))
             .with_shows_cursor(false);
-        config.set_source_rect(screencapturekit::cg::CGRect::new(
-            region.x,
-            region.y,
-            region.width,
-            region.height,
-        ));
+        config.set_source_rect(CGRect::new(region.x, region.y, region.width, region.height));
         SCScreenshotManager::capture_image(&filter, &config).map_err(|e| e.to_string())
     };
     let mut result = capture();
@@ -399,10 +396,10 @@ pub fn region_as_shown(
 /// agent's screenshot shows it:
 /// a real click compares it before and after the user's answer (ADR 0013,
 /// "Clicks"). Blocking: call off the main thread.
-pub fn samples(id: DisplayId, source: crate::model::Rect) -> Result<Vec<u8>, String> {
+pub(crate) fn samples(id: DisplayId, source: crate::model::Rect) -> Result<Vec<u8>, String> {
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use objc2_core_graphics::{CGBitmapContextGetData, CGContext};
-    let (width, height) = (source.width as usize, source.height as usize);
+    let (width, height) = (whole(source.width) as usize, whole(source.height) as usize);
     if width == 0 || height == 0 {
         return Err("nothing to capture".into());
     }
@@ -412,8 +409,8 @@ pub fn samples(id: DisplayId, source: crate::model::Rect) -> Result<Vec<u8>, Str
             return Ok(None);
         }
         let mut config = SCStreamConfiguration::new()
-            .with_width(width as u32)
-            .with_height(height as u32)
+            .with_width(px(width))
+            .with_height(px(height))
             .with_shows_cursor(false);
         config.set_background_color(0.13, 0.13, 0.14);
         config.set_source_rect(screencapturekit::cg::CGRect::new(
@@ -437,26 +434,26 @@ pub fn samples(id: DisplayId, source: crate::model::Rect) -> Result<Vec<u8>, Str
     }
     let image = result?;
     let context = rgb_bitmap_context(width, height, width * 4, "could not draw the region")?;
+    // SAFETY: `context` is a live RGB bitmap context of `width` x `height` pixels that owns its pixel storage; `image`
+    // is a live CGImage; `data` is checked non-null, and `width * height * 4` bytes is exactly the storage of that
+    // context (4 bytes a pixel, no row padding), which stays valid while `context` lives.
     unsafe {
         let all = CGRect::new(
             CGPoint::new(0.0, 0.0),
-            CGSize::new(width as f64, height as f64),
+            CGSize::new(coordinate(width), coordinate(height)),
         );
-        match &image {
-            Some(image) => {
-                CGContextDrawImage(
-                    objc2_core_foundation::CFRetained::as_ptr(&context)
-                        .as_ptr()
-                        .cast(),
-                    all,
-                    image.as_ptr().cast(),
-                );
-            }
+        if let Some(image) = &image {
+            CGContextDrawImage(
+                objc2_core_foundation::CFRetained::as_ptr(&context)
+                    .as_ptr()
+                    .cast(),
+                all,
+                image.as_ptr().cast(),
+            );
+        } else {
             // Nothing but the desktop: the plain background.
-            None => {
-                CGContext::set_rgb_fill_color(Some(&context), 0.13, 0.13, 0.14, 1.0);
-                CGContext::fill_rect(Some(&context), all);
-            }
+            CGContext::set_rgb_fill_color(Some(&context), 0.13, 0.13, 0.14, 1.0);
+            CGContext::fill_rect(Some(&context), all);
         }
         let data = CGBitmapContextGetData(Some(&context)) as *const u8;
         if data.is_null() {
@@ -475,7 +472,8 @@ fn crop(
     format: Format,
 ) -> Result<Shot, String> {
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-    let (width, height) = (size.0 as usize, size.1 as usize);
+    let (width, height) = (whole(size.0) as usize, whole(size.1) as usize);
+    // SAFETY: `image` is a live CGImage; `cut` is checked non-null, is a +1 CGImage that `draw_and_encode` only reads, and is released exactly once after it.
     unsafe {
         let cut = CGImageCreateWithImageInRect(
             image.as_ptr().cast(),
@@ -494,30 +492,29 @@ fn crop(
 }
 
 /// One window without what lies above or below it. Blocking.
-pub fn window(target: WindowTarget, size: (f64, f64)) -> Result<Shot, String> {
-    window_impl(target, None, size, Format::Jpeg, false)
+pub(crate) fn window(target: WindowTarget, size: (f64, f64)) -> Result<Shot, String> {
+    window_impl(target, None, size)
 }
 
-/// A cropped region of one window (in window-local points) encoded as PNG at
-/// the window's native backing pixel scale (`filter.point_pixel_scale()`), so
-/// Retina captures keep full clarity and magic bytes match `image/png`. Blocking.
-pub fn window_region_png(
+/// A cropped region of one window (in window-local points) without what lies
+/// above or below it. Blocking.
+pub(crate) fn window_region_png(
     target: WindowTarget,
     source: crate::model::Rect,
     size: (f64, f64),
 ) -> Result<Shot, String> {
-    window_impl(target, Some(source), size, Format::Png, true)
+    window_impl(target, Some(source), size)
 }
 
 fn scaled_capture_dimensions(size: (f64, f64), scale: f64) -> (u32, u32) {
-    let s = if scale.is_finite() {
-        scale.clamp(1.0, 4.0)
+    let scale = if scale.is_finite() {
+        scale.clamp(1., 4.)
     } else {
-        1.0
+        1.
     };
     (
-        (size.0.max(1.0) * s).round().max(1.0) as u32,
-        (size.1.max(1.0) * s).round().max(1.0) as u32,
+        crate::num::round_u32(size.0.max(1.) * scale),
+        crate::num::round_u32(size.1.max(1.) * scale),
     )
 }
 
@@ -525,10 +522,8 @@ fn window_impl(
     target: WindowTarget,
     source: Option<crate::model::Rect>,
     size: (f64, f64),
-    format: Format,
-    scale_by_backing: bool,
 ) -> Result<Shot, String> {
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     // The list shared with display screenshots: while displays record,
     // each listing waits seconds on ScreenCaptureKit.
     let find = |content: &SCShareableContent| {
@@ -539,7 +534,7 @@ fn window_impl(
     };
     let window = match find(&*content(false)?) {
         Some(window) => window,
-        None => find(&*self::content(true)?)
+        None => find(&*content(true)?)
             .ok_or("the window is not capturable; is Screen Recording granted?")?,
     };
     let listed = started.elapsed();
@@ -547,25 +542,22 @@ fn window_impl(
         .with_window(&window)
         .build()
         .map_err(|e| e.to_string())?;
-    let scale = if scale_by_backing {
-        f64::from(filter.point_pixel_scale())
-    } else {
-        1.0
+    let (format, scale) = match source {
+        Some(_) => (Format::Png, f64::from(filter.point_pixel_scale())),
+        None => (Format::Jpeg, 1.),
     };
-    let (cap_w, cap_h) = scaled_capture_dimensions(size, scale);
+    let (width, height) = scaled_capture_dimensions(size, scale);
     let mut config = SCStreamConfiguration::new()
-        .with_width(cap_w)
-        .with_height(cap_h)
+        .with_width(width)
+        .with_height(height)
         .with_shows_cursor(false);
-    let _ = config.set_ignores_shadows_single_window(true);
+    ignore_shadows(&mut config);
     if let Some(r) = source {
         config.set_background_color(0.0, 0.0, 0.0);
-        config.set_source_rect(screencapturekit::cg::CGRect::new(
-            r.x, r.y, r.width, r.height,
-        ));
+        config.set_source_rect(CGRect::new(r.x, r.y, r.width, r.height));
     }
     let image = SCScreenshotManager::capture_image(&filter, &config).map_err(|e| e.to_string())?;
-    log::debug!(
+    tracing::debug!(
         "window picture {}: listed in {} ms, captured by {} ms",
         target.window_id,
         listed.as_millis(),
@@ -574,10 +566,16 @@ fn window_impl(
     encode(&image, format)
 }
 
+fn ignore_shadows(config: &mut SCStreamConfiguration) {
+    if let Err(error) = config.set_ignores_shadows_single_window(true) {
+        tracing::debug!("screenshot: shadow setting refused: {error:?}");
+    }
+}
+
 /// The alpha of window `window_id` alone, `size` pixels, one byte a pixel,
 /// rows top to bottom: what it adds over whatever lies below. For
 /// `debugGlow`, which reads Agent Screen's own Red Glow. Blocking.
-pub fn window_alpha(window_id: u32, size: (usize, usize)) -> Result<Vec<u8>, String> {
+pub(crate) fn window_alpha(window_id: u32, size: (usize, usize)) -> Result<Vec<u8>, String> {
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     let (width, height) = size;
     let content = SCShareableContent::create()
@@ -594,14 +592,17 @@ pub fn window_alpha(window_id: u32, size: (usize, usize)) -> Result<Vec<u8>, Str
         .build()
         .map_err(|e| e.to_string())?;
     let mut config = SCStreamConfiguration::new()
-        .with_width(width as u32)
-        .with_height(height as u32)
+        .with_width(px(width))
+        .with_height(px(height))
         .with_shows_cursor(false);
-    let _ = config.set_ignores_shadows_single_window(true);
-    let _ = config.set_should_be_opaque(false);
+    ignore_shadows(&mut config);
+    if let Err(error) = config.set_should_be_opaque(false) {
+        tracing::debug!("screenshot: opaque setting refused: {error:?}");
+    }
     config.set_background_color_rgba(0.0, 0.0, 0.0, 0.0);
     let image = SCScreenshotManager::capture_image(&filter, &config).map_err(|e| e.to_string())?;
     let space = objc2_core_graphics::CGColorSpace::new_device_rgb().ok_or("no color space")?;
+    // SAFETY: a null data pointer asks CoreGraphics to allocate the bitmap itself, and `space` is a live color space for the call; the context retains it.
     let context = unsafe {
         objc2_core_graphics::CGBitmapContextCreate(
             std::ptr::null_mut(),
@@ -614,6 +615,9 @@ pub fn window_alpha(window_id: u32, size: (usize, usize)) -> Result<Vec<u8>, Str
         )
     }
     .ok_or("could not draw the window")?;
+    // SAFETY: `context` is a live RGBA bitmap context of `width` x `height` pixels that owns its storage; `image` is a
+    // live CGImage; `data` is checked non-null, and `width * height * 4` bytes is exactly that storage, which stays
+    // valid while `context` lives.
     unsafe {
         CGContextDrawImage(
             objc2_core_foundation::CFRetained::as_ptr(&context)
@@ -621,7 +625,7 @@ pub fn window_alpha(window_id: u32, size: (usize, usize)) -> Result<Vec<u8>, Str
                 .cast(),
             CGRect::new(
                 CGPoint::new(0.0, 0.0),
-                CGSize::new(width as f64, height as f64),
+                CGSize::new(coordinate(width), coordinate(height)),
             ),
             image.as_ptr().cast(),
         );

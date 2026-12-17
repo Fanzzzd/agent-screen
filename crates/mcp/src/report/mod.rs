@@ -8,9 +8,11 @@
 //! failure. The relay sender, for a service the owner may run later, is off.
 
 use crate::control::{Control, ControlError, Object};
+use crate::protocol::{ControlMethod, FileReportRequest, ReportContextRequest};
 use crate::session::Session;
 use agent_screen_model::report::{self as model, Draft, Facts, Found, Redactor, Report, Verdict};
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
@@ -145,11 +147,17 @@ async fn curl(url: &str, post: Option<String>) -> Result<(u16, String), String> 
     .map_err(|e| e.to_string())?
 }
 
-fn host_of(url: &str) -> &str {
-    url.split("://")
-        .nth(1)
-        .and_then(|rest| rest.split('/').next())
-        .unwrap_or(url)
+fn host_of(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| {
+            let host = parsed.host_str()?;
+            Some(match parsed.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host.to_string(),
+            })
+        })
+        .unwrap_or_else(|| url.to_string())
 }
 
 // MARK: Senders
@@ -194,16 +202,16 @@ async fn file_report(
 ) -> Result<(Sent, bool), ControlError> {
     let reply = control
         .call(
-            "fileReport",
-            json!({
-                "sessionKey": out.session_key,
-                "agent": out.agent,
-                "title": out.report.title,
-                "fingerprint": out.report.fingerprint,
-                "url": out.url,
-                "body": out.report.review(),
-                "via": via,
-            }),
+            ControlMethod::FileReport,
+            &FileReportRequest {
+                session_key: out.session_key.clone(),
+                agent: out.agent.clone(),
+                title: out.report.title.clone(),
+                fingerprint: out.report.fingerprint.clone(),
+                url: out.url.clone(),
+                body: out.report.review(),
+                via: via.to_string(),
+            },
         )
         .await?;
     Ok(match reply.get("status").and_then(Value::as_str) {
@@ -346,82 +354,23 @@ pub async fn run(
     sender: &dyn Sender,
     cancelled: crate::tools::Cancelled,
 ) -> Result<Value, ControlError> {
-    let draft = Draft::from_args(args).map_err(ControlError::invalid)?;
+    let draft = crate::tools::decode::<crate::tools::ReportIssueParams>(args)?.into_draft()?;
     let context = control
-        .call("reportContext", json!({ "sessionKey": session.key }))
-        .await
-        .map_err(|error| match error.code.as_str() {
-            "invalid" if error.message.contains("unknown method") => ControlError::new(
-                "unsupported",
-                "the running Agent Screen app is older than report_issue. Ask the user to update Agent Screen, or collect get_diagnostics for a manual report",
-            ),
-            _ => error,
-        })?;
-    let strings = |key: &str| -> Vec<String> {
-        context
-            .get(key)
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(String::from)
-            .collect()
-    };
-    let text = |key: &str| context.get(key).and_then(Value::as_str).map(String::from);
-    // The app's build, which is what the user updates. The process the
-    // client started may be older: it keeps the binary it started from.
-    let own = crate::diagnostics::build_identity(env!("CARGO_PKG_VERSION"));
-    let version = text("version").unwrap_or(own.package_version);
-    let pipe = diagnostics
-        .pointer("/pipe/build/package_version")
-        .and_then(Value::as_str)
-        .filter(|pipe| *pipe != version)
-        .map(String::from);
-    let facts = Facts {
-        version: version.clone(),
-        revision: text("revision").or(own.git_revision),
-        dirty: context.get("dirty").and_then(Value::as_bool).or(own.dirty),
-        macos: text("macos"),
-        client: client.name.clone(),
-        client_version: client.version.clone(),
-        aerospace: context.get("aerospace").and_then(Value::as_bool),
-        diagnostics,
-        log: strings("log"),
-    };
-    let mut redactor = Redactor::new(strings("titles"), tool_names()).with_private(
-        strings("private")
-            .into_iter()
-            .chain([session.folder.clone()])
-            .chain(account()),
-    );
-    if let Some(name) = text("name") {
-        redactor = redactor.with_name(&name);
-    }
-    let mut report = model::prepare(&draft, &facts, &redactor);
-    let automatic = context
-        .get("automatic")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let consent = context
-        .get("consent")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    // Said on every answer when the client runs an older process.
-    let restart = pipe
-        .as_ref()
-        .map(|pipe| {
-            format!(
-                " This client runs AgentScreen mcp {pipe} and the app is {version}: ask the user to restart the client (not to update Agent Screen) so it uses the app's build."
-            )
-        })
-        .unwrap_or_default();
-    let finish = |mut out: Value| {
-        if let Some(pipe) = &pipe {
-            out["note"] = json!(format!("{}{restart}", out["note"].as_str().unwrap_or("")));
-            out["mcp_process_version"] = json!(pipe);
-        }
-        out
-    };
+        .call(
+            ControlMethod::ReportContext,
+            &ReportContextRequest {
+                session_key: session.key.clone(),
+            },
+        )
+        .await?;
+    let Prepared {
+        mut report,
+        version,
+        pipe,
+        automatic,
+        consent,
+    } = prepare(&draft, &context, session, &client, diagnostics)?;
+    let finish = |out: Value| finish(out, pipe.as_deref(), &version);
 
     if !automatic {
         return Ok(finish(outcome(
@@ -436,17 +385,7 @@ pub async fn run(
     // opened a report from the card: before that nothing leaves the Mac.
     // Without an answer the report goes on, saying the check couldn't run.
     let (found, latest, checked) = if consent {
-        let lookups =
-            async { tokio::join!(github.search(&report.fingerprint), github.latest_release()) };
-        let (found, latest) = tokio::select! {
-            both = lookups => both,
-            () = cancelled => return Err(ControlError::new("failed", "the call was cancelled")),
-        };
-        let checked = match (&found, &latest) {
-            (Ok(_), Ok(_)) => "checked".to_string(),
-            (Err(e), _) | (_, Err(e)) => format!("unavailable: {e}"),
-        };
-        (found.unwrap_or_default(), latest.ok().flatten(), checked)
+        look_up(github, &report.fingerprint, cancelled).await?
     } else {
         (
             Vec::new(),
@@ -487,9 +426,11 @@ pub async fn run(
             regression_of: Some(number),
         } => {
             if let Some(more) = report.fields.iter_mut().find(|f| f.id == "more") {
-                more.text.push_str(&format!(
+                write!(
+                    more.text,
                     "\nThe same fingerprint is on issue #{number}, closed as fixed: this may be a regression."
-                ));
+                )
+                .ok();
             }
         }
         Verdict::File { .. } => {}
@@ -504,8 +445,123 @@ pub async fn run(
         session_key: session.key.clone(),
     };
     let sent = sender.send(control, &out).await?;
-    let report = &out.report;
-    let (status, note) = match &sent {
+    let (status, note) = sent_status(&sent);
+    let mut result = outcome(status, &out.report, Some(&checked), &note);
+    result["sender"] = json!(sender.name());
+    result["form_shortened"] = json!(shortened);
+    if let Sent::Filed { number, url } = &sent {
+        result["issue"] = json!({ "number": number, "url": url });
+    }
+    Ok(finish(result))
+}
+
+struct Prepared {
+    report: Report,
+    /// The app's build, which is what the user updates.
+    version: String,
+    /// The client's MCP process version when it differs from the app's.
+    pipe: Option<String>,
+    /// Whether the user left agent bug reports on.
+    automatic: bool,
+    /// Whether the user has opened a report from the card, so GitHub may be read.
+    consent: bool,
+}
+
+fn prepare(
+    draft: &Draft,
+    context: &Object,
+    session: &Session,
+    client: &ClientInfo,
+    diagnostics: Value,
+) -> Result<Prepared, ControlError> {
+    let strings = |key: &str| -> Vec<String> {
+        context
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(String::from)
+            .collect()
+    };
+    let text = |key: &str| context.get(key).and_then(Value::as_str).map(String::from);
+    // The app's build, which is what the user updates. The process the
+    // client started may be older: it keeps the binary it started from.
+    let own = crate::diagnostics::build_identity(env!("CARGO_PKG_VERSION"));
+    let version = text("version").unwrap_or(own.package_version);
+    let pipe = diagnostics
+        .pointer("/pipe/build/package_version")
+        .and_then(Value::as_str)
+        .filter(|pipe| *pipe != version)
+        .map(String::from);
+    let facts = Facts {
+        version: version.clone(),
+        revision: text("revision").or(own.git_revision),
+        dirty: context.get("dirty").and_then(Value::as_bool).or(own.dirty),
+        macos: text("macos"),
+        client: client.name.clone(),
+        client_version: client.version.clone(),
+        aerospace: context.get("aerospace").and_then(Value::as_bool),
+        diagnostics,
+        log: strings("log"),
+    };
+    let mut redactor = Redactor::new(strings("titles"), tool_names()).with_private(
+        strings("private")
+            .into_iter()
+            .chain([session.folder.clone()])
+            .chain(account()),
+    );
+    if let Some(name) = text("name") {
+        redactor = redactor.with_name(&name);
+    }
+    draft
+        .validate_redacted(&redactor)
+        .map_err(ControlError::invalid)?;
+    Ok(Prepared {
+        report: model::prepare(draft, &facts, &redactor),
+        version,
+        pipe,
+        automatic: context
+            .get("automatic")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        consent: context
+            .get("consent")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+fn finish(mut out: Value, pipe: Option<&str>, version: &str) -> Value {
+    if let Some(pipe) = pipe {
+        let restart = format!(
+            " This client runs AgentScreen mcp {pipe} and the app is {version}: ask the user to restart the client (not to update Agent Screen) so it uses the app's build."
+        );
+        out["note"] = json!(format!("{}{restart}", out["note"].as_str().unwrap_or("")));
+        out["mcp_process_version"] = json!(pipe);
+    }
+    out
+}
+
+async fn look_up(
+    github: &GitHub,
+    fingerprint: &str,
+    cancelled: crate::tools::Cancelled,
+) -> Result<(Vec<Found>, Option<String>, String), ControlError> {
+    let lookups = async { tokio::join!(github.search(fingerprint), github.latest_release()) };
+    let (found, latest) = tokio::select! {
+        both = lookups => both,
+        () = cancelled => return Err(ControlError::new("failed", "the call was cancelled")),
+    };
+    let checked = match (&found, &latest) {
+        (Ok(_), Ok(_)) => "checked".to_string(),
+        (Err(e), _) | (_, Err(e)) => format!("unavailable: {e}"),
+    };
+    Ok((found.unwrap_or_default(), latest.ok().flatten(), checked))
+}
+
+fn sent_status(sent: &Sent) -> (&'static str, String) {
+    match sent {
         Sent::Off => (
             "off",
             "The user turned agent bug reports off. Nothing was sent.".to_string(),
@@ -526,14 +582,7 @@ pub async fn run(
             "filed",
             format!("Filed as #{number}: {url}. Tell the user."),
         ),
-    };
-    let mut result = outcome(status, report, Some(&checked), &note);
-    result["sender"] = json!(sender.name());
-    result["form_shortened"] = json!(shortened);
-    if let Sent::Filed { number, url } = &sent {
-        result["issue"] = json!({ "number": number, "url": url });
     }
-    Ok(finish(result))
 }
 
 /// The tool's result: what happened, and the report exactly as it would

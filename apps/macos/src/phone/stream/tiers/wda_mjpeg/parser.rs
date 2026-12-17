@@ -262,7 +262,7 @@ impl MjpegStreamParser {
         let eoi_rel = hdr[2..].windows(2).position(|w| w == [0xFF, 0xD9])?;
         if !self.warned_no_content_length {
             self.warned_no_content_length = true;
-            log::warn!(
+            tracing::warn!(
                 "phone stream: MJPEG server omitted Content-Length; using SOI/EOI marker scan fallback"
             );
         }

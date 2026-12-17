@@ -2,12 +2,148 @@
 //! Electron project runs the same Electron.app, so a new process of the
 //! bundle may be another tool's, started from a shell while the launch
 //! waits for its own (issue #35). `open` hands the launch to launchd, the
-//! parent of every app LaunchServices starts, with exactly the arguments
+//! parent of every app `LaunchServices` starts, with exactly the arguments
 //! asked for.
 
-use std::path::{Path, PathBuf};
+use crate::host::{Path, PathBuf};
+#[cfg(not(test))]
+use crate::prelude::*;
 
-use crate::model::Rect;
+use crate::model::{Rect, WindowTarget};
+
+#[derive(Clone, Copy, Debug)]
+pub struct TabHost {
+    pub target: WindowTarget,
+    pub bounds: Rect,
+    pub on_destination: bool,
+}
+
+pub fn native_tab_group<'a>(subroles: impl Iterator<Item = &'a str>) -> bool {
+    subroles
+        .filter(|role| *role == "AXTabButton")
+        .nth(1)
+        .is_some()
+}
+
+/// `AppKit` orders the inactive window out and may resize the frame for the tab bar.
+pub fn tab_host(
+    before: &[TabHost],
+    new: WindowTarget,
+    frame: Rect,
+    visible: impl Fn(u32) -> bool,
+    has_tabs: impl FnOnce() -> bool,
+) -> Option<WindowTarget> {
+    let close = |a: f64, b: f64| (a - b).abs() <= 2.0;
+    if before.iter().any(|w| w.target.window_id == new.window_id) {
+        return None;
+    }
+    let mut aligned = None;
+    for w in before {
+        let old = w.bounds;
+        if w.on_destination
+            || w.target.pid != new.pid
+            || !close(frame.x, old.x)
+            || !close(frame.width, old.width)
+        {
+            continue;
+        }
+        let same_top = close(frame.y, old.y);
+        if same_top && close(frame.height, old.height) && !visible(w.target.window_id) {
+            return Some(w.target);
+        }
+        if same_top || close(frame.max_y(), old.max_y()) {
+            aligned.get_or_insert(w.target);
+        }
+    }
+    aligned.filter(|_| has_tabs())
+}
+
+#[cfg(test)]
+mod tab_tests {
+    use super::*;
+
+    const NEW: WindowTarget = WindowTarget {
+        pid: 1,
+        window_id: 2,
+    };
+    const OLD: TabHost = TabHost {
+        target: WindowTarget {
+            pid: 1,
+            window_id: 1,
+        },
+        bounds: Rect::new(0., 30., 1297., 636.),
+        on_destination: false,
+    };
+
+    #[test]
+    fn a_tab_needs_another_window_of_this_app_off_the_destination() {
+        for before in [
+            &[][..],
+            &[TabHost {
+                on_destination: true,
+                ..OLD
+            }],
+            &[TabHost { target: NEW, ..OLD }],
+            &[TabHost {
+                target: WindowTarget {
+                    pid: 2,
+                    window_id: 1,
+                },
+                ..OLD
+            }],
+        ] {
+            assert_eq!(tab_host(before, NEW, OLD.bounds, |_| false, || true), None);
+        }
+    }
+
+    #[test]
+    fn native_buttons_allow_the_tab_bar_to_shift_the_top() {
+        let frame = Rect::new(1., 2., 1296., 664.);
+        assert_eq!(
+            tab_host(
+                &[OLD],
+                NEW,
+                frame,
+                |_| true,
+                || native_tab_group(["AXTabButton", "AXTabButton", "AXButton"].into_iter())
+            ),
+            Some(OLD.target)
+        );
+        assert_eq!(tab_host(&[OLD], NEW, frame, |_| false, || false), None);
+    }
+
+    #[test]
+    fn an_ordered_out_match_is_enough_without_accessibility() {
+        assert_eq!(
+            tab_host(&[OLD], NEW, OLD.bounds.offset(2., -1.), |_| false, || false),
+            Some(OLD.target)
+        );
+        assert_eq!(
+            tab_host(&[OLD], NEW, OLD.bounds.offset(3., 0.), |_| false, || true),
+            None
+        );
+    }
+
+    #[test]
+    fn stacked_windows_and_inspector_controls_do_not_count() {
+        for roles in [
+            vec![],
+            vec!["AXRadioButton", "AXRadioButton"],
+            vec!["AXTabButton", "AXButton"],
+        ] {
+            assert_eq!(
+                tab_host(
+                    &[OLD],
+                    NEW,
+                    OLD.bounds,
+                    |_| true,
+                    || native_tab_group(roles.into_iter())
+                ),
+                None
+            );
+        }
+    }
+}
 
 /// launchd's pid, the parent of an app `open` started.
 pub const LAUNCHD: i32 = 1;
@@ -45,14 +181,14 @@ pub fn answers_launch(
 /// a window it already has (#309). The system sends the URL to the app's
 /// front window. The app must have at least one window, and this display
 /// must hold them all, including minimized, hidden and other-Space windows.
-pub fn url_into_held_window(app_windows: &[u32], held: &std::collections::HashSet<u32>) -> bool {
+pub fn url_into_held_window(app_windows: &[u32], held: &crate::host::HashSet<u32>) -> bool {
     !app_windows.is_empty() && app_windows.iter().all(|w| held.contains(w))
 }
 
 /// The reasons a running app gave no new window for which `launch_app`
 /// brings back the window it has, or reopens a closed one (#413): its menus
 /// have no New Window, can't be read, or the app is busy. The app may well
-/// have no window open at all, as WeChat after its main window closed.
+/// have no window open at all, as `WeChat` after its main window closed.
 pub const REOPEN_REASONS: &[&str] = &["no_new_window", "menus_unreadable", "app_busy"];
 
 /// Whether `launch_app` on a running app that made no new window should
@@ -63,6 +199,10 @@ pub const REOPEN_REASONS: &[&str] = &["no_new_window", "menus_unreadable", "app_
 /// the shared agents browser instance), the app gave one of
 /// [`REOPEN_REASONS`], and [`windowless`] found nothing open or put away
 /// that a reopen would show on the user's screen.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "independent facts the shell reports, each named at the call site"
+)]
 pub fn should_reopen_windowless(
     was_running: bool,
     has_target: bool,
@@ -79,7 +219,7 @@ pub fn should_reopen_windowless(
 
 /// Smallest frame, in points, of a window on another Space that Accessibility
 /// doesn't list and that is still worth moving onto the display: a document
-/// window rather than one of the helper windows WeChat keeps by the dozen.
+/// window rather than one of the helper windows `WeChat` keeps by the dozen.
 const DOCUMENT_MIN: (f64, f64) = (200.0, 150.0);
 
 /// One window of a running app, as the windowless check reads it.
@@ -119,13 +259,13 @@ pub struct Windowless {
     /// another Space, which a reopen would show on the user's screen.
     pub may_reopen: bool,
     /// Off-screen windows a reopen may show again, which then answer it.
-    pub reshow: std::collections::HashSet<u32>,
+    pub reshow: crate::host::HashSet<u32>,
 }
 
 /// Sort a running app's windows into what `launch_app` and `place_window`
 /// do about them (#413). A window Accessibility doesn't list and that isn't
 /// a document window on another Space is a helper the app keeps, as the
-/// dozens of off-screen windows WeChat holds, and its dead login window on
+/// dozens of off-screen windows `WeChat` holds, and its dead login window on
 /// Space 1: it never stops a reopen. Display records play no part here: an
 /// ended display's record of a closed window says nothing about the app
 /// now ([`record_vetoes_reopen`]).
@@ -139,7 +279,7 @@ pub fn windowless(windows: &[AppWindow]) -> Windowless {
     }
     let mut listed: Vec<(u8, u32)> = Vec::new();
     let mut unlisted = Vec::new();
-    let mut reshow = std::collections::HashSet::new();
+    let mut reshow = crate::host::HashSet::new();
     for w in windows {
         let Some(why) = w.away else { continue };
         match (w.ax, why) {
@@ -169,7 +309,7 @@ pub fn windowless(windows: &[AppWindow]) -> Windowless {
 /// Whether a display's record of an app's window stops a reopen of the app
 /// (#413): only a live display's record of a window that is on screen. An
 /// ended or Review Display's record of a window the app closed is stale:
-/// WeChat never destroys its main window, so such a record outlived the
+/// `WeChat` never destroys its main window, so such a record outlived the
 /// display and once stopped every later reopen.
 pub fn record_vetoes_reopen(display_live: bool, window_on_screen: bool) -> bool {
     display_live && window_on_screen
@@ -199,7 +339,7 @@ const WINDOW_MENU_TITLES: &[&str] = &[
 ];
 
 /// Window menu items that bring back a chat app's main window, beside the
-/// app's own name: WeChat lists "Weixin", WeCom "WeCom".
+/// app's own name: `WeChat` lists "Weixin", `WeCom` "`WeCom`".
 const MAIN_WINDOW_TITLES: &[&str] = &[
     "main window",
     "主窗口",
@@ -259,6 +399,15 @@ pub fn is_opened(parent: i32, argv: &[String], asked: &[String]) -> bool {
 /// Agent Screen moves one onto it.
 pub const WINDOW_MARGIN: f64 = 40.0;
 
+/// `value` rounded to a whole pixel; screen coordinates sit far inside `i64`.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "screen coordinates are far inside i64"
+)]
+fn whole(value: f64) -> i64 {
+    value.round() as i64
+}
+
 /// The switches that open a Chromium browser's windows on the display,
 /// for a browser Agent Screen starts. Chrome makes its first window on the
 /// main screen, clear, and draws it there about 250 ms later, unless it has
@@ -273,32 +422,22 @@ pub fn browser_window_switches(display: Rect) -> Vec<String> {
         return Vec::new();
     }
     vec![
-        format!(
-            "--window-position={},{}",
-            area.x.round() as i64,
-            area.y.round() as i64
-        ),
-        format!(
-            "--window-size={},{}",
-            area.width.round() as i64,
-            area.height.round() as i64
-        ),
+        format!("--window-position={},{}", whole(area.x), whole(area.y)),
+        format!("--window-size={},{}", whole(area.width), whole(area.height)),
     ]
 }
 
 /// What `launch_app` asks macOS while it finds the app an agent named.
 pub trait AppLookup {
-    /// The app LaunchServices has for a bundle id.
     fn by_bundle_id(&self, id: &str) -> Option<PathBuf>;
     /// The app bundle at `path`, spelled as on disk: the file system
     /// ignores case, and "finder" should name Finder.app.
     fn bundle_at(&self, path: &Path) -> Option<PathBuf>;
-    /// The app LaunchServices finds by name, wherever it is installed.
     fn by_name(&self, name: &str) -> Option<PathBuf>;
 }
 
-/// The folders searched for `<name>.app` before LaunchServices is asked by
-/// name, in order. LaunchServices reports some apps at a path other than the
+/// The folders searched for `<name>.app` before `LaunchServices` is asked by
+/// name, in order. `LaunchServices` reports some apps at a path other than the
 /// one the user knows, as Safari in its cryptex, so the familiar folders
 /// come first.
 pub fn app_folders(home: &str) -> Vec<PathBuf> {
@@ -318,7 +457,7 @@ pub fn app_folders(home: &str) -> Vec<PathBuf> {
 
 /// The app bundle `launch_app` opens for `app`: an .app path (absolute or
 /// from `~/`), a bundle id, or a name, with or without `.app`, found in
-/// [`app_folders`] or by LaunchServices. Finder lives in
+/// [`app_folders`] or by `LaunchServices`. Finder lives in
 /// /System/Library/CoreServices, which the folders used to leave out
 /// (#168).
 pub fn find_app(app: &str, home: &str, lookup: &impl AppLookup) -> Option<PathBuf> {
@@ -351,12 +490,14 @@ pub fn find_app(app: &str, home: &str, lookup: &impl AppLookup) -> Option<PathBu
 /// A file URL for an absolute path, as a browser takes it in its address
 /// field: everything but unreserved characters and `/` percent-encoded.
 pub fn file_url(path: &str) -> String {
+    use core::fmt::Write as _;
+
     let mut url = String::from("file://");
     for byte in path.bytes() {
         if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
             url.push(byte as char);
         } else {
-            url.push_str(&format!("%{byte:02X}"));
+            write!(url, "%{byte:02X}").expect("a String takes any write");
         }
     }
     url
@@ -400,7 +541,7 @@ pub struct MenuEntry {
 /// New Window as macOS titles it: Terminal's MainMenu.loctable in macOS
 /// 26 for 21 languages, and Finder's New Finder Window in English and
 /// Simplified Chinese. Chrome titles it its own way in Chinese, in its
-/// zh_CN and zh_TW locale.pak (the string English calls New Window).
+/// `zh_CN` and `zh_TW` locale.pak (the string English calls New Window).
 const WINDOW_TITLES: &[&str] = &[
     "new window",
     "neues fenster",
@@ -427,7 +568,7 @@ const WINDOW_TITLES: &[&str] = &[
     "新建访达窗口",
 ];
 
-/// A document app's New: TextEdit's Edit.loctable in macOS 26, plus the
+/// A document app's New: `TextEdit`'s Edit.loctable in macOS 26, plus the
 /// English New Document.
 const DOCUMENT_TITLES: &[&str] = &[
     "new",

@@ -6,6 +6,9 @@
 //! post-wait target/focus verification) be tested without macOS.
 
 use crate::model::{DisplayId, Rect};
+#[cfg(not(test))]
+use crate::prelude::*;
+use crate::real_click::Click;
 
 /// Maximum duration accepted for `hold_key` on a User Display, matching the
 /// MCP tool schema (10 seconds).
@@ -17,11 +20,14 @@ pub const MAX_HOLD_MS: u64 = 10_000;
 pub enum ElementOpKind {
     ReadOnly,
     Mutating,
+    Click(Click),
 }
 
 pub fn classify_element_action(action: &str) -> Option<ElementOpKind> {
     match action {
         "read_text" => Some(ElementOpKind::ReadOnly),
+        "click" => Click::of_action("left_click").map(ElementOpKind::Click),
+        "double_click" | "right_click" => Click::of_action(action).map(ElementOpKind::Click),
         "press" | "show_menu" | "set_value" | "insert_text" | "focus" | "increment"
         | "decrement" | "scroll_into_view" => Some(ElementOpKind::Mutating),
         _ => None,
@@ -111,14 +117,6 @@ pub struct Lift {
 }
 
 impl Lift {
-    /// Only the No restrictions setting, with no Allow of the user's.
-    pub const fn setting(unrestricted: bool) -> Lift {
-        Lift {
-            unrestricted,
-            user_allowed: false,
-        }
-    }
-
     fn targets(self) -> bool {
         self.unrestricted || self.user_allowed
     }
@@ -224,6 +222,10 @@ pub enum TargetExpectation {
 /// Live macOS state sampled by the loan adapter right before firing a direct
 /// User Display action.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts the shell reports, each read on its own"
+)]
 pub struct LiveObservation {
     pub area: Rect,
     /// Host + optional hosted process IDs currently under the pointer /

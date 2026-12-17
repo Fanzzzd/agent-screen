@@ -5,8 +5,10 @@
 
 use crate::autonomy::Mode;
 use crate::model::DisplayId;
+#[cfg(not(test))]
+use crate::prelude::*;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod coordinator;
 mod enqueue;
@@ -14,13 +16,13 @@ mod grant;
 mod loan;
 
 pub use coordinator::{
-    Click, Direct, DirectAction, Drag, Front, Gate, HeldPopup, InputQueue, Look, MenuItem, Plan,
-    WAITING_LINE_MS,
+    Click, Direct, DirectAction, DisplayGeometry, Drag, Front, FrontMethod, Gate, GeometryChange,
+    HeldPopup, InputQueue, Look, MenuItem, Plan, WAITING_LINE_MS,
 };
 
 pub const IDLE_MS: u64 = 30_000;
 pub const MAX_REQUESTS: usize = 256;
-/// One Agent Session's share of MAX_REQUESTS, kept results included, so a
+/// One Agent Session's share of `MAX_REQUESTS`, kept results included, so a
 /// session that never says done cannot shut out the others.
 pub const MAX_SESSION_REQUESTS: usize = 64;
 pub type RequestId = u64;
@@ -37,7 +39,7 @@ impl Owner {
     /// Whether `other` is a display of the same Agent Session, on the same
     /// connection. A session with several displays has one owner per
     /// display, and declares itself done for all of them at once.
-    pub fn same_session(&self, other: &Owner) -> bool {
+    pub fn same_session(&self, other: &Self) -> bool {
         self.session == other.session && self.connection == other.connection
     }
 }
@@ -82,6 +84,10 @@ impl Status {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent request flags, each read on its own"
+)]
 pub struct Request {
     pub id: RequestId,
     pub owner: Owner,
@@ -268,13 +274,13 @@ pub struct GrantEnd {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnqueueError {
     Full,
-    /// This session holds MAX_SESSION_REQUESTS records; done releases them.
+    /// This session holds `MAX_SESSION_REQUESTS` records; done releases them.
     SessionFull,
     Invalid,
     Closed,
 }
 
-/// An input_queue call, checked before anything changes.
+/// An `input_queue` call, checked before anything changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Request,

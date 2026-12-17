@@ -1,9 +1,20 @@
 use super::*;
 
+fn no_window(id: i64, sighting: &WindowSighting) -> String {
+    no_window_named(id, sighting, None)
+}
+
 #[test]
 fn the_system_window_note_names_the_window_and_request_help() {
     let note = system_window_note(5, "Problem Reporter");
     assert!(note.contains("request_help") && note.contains("Window 5"));
+}
+
+#[test]
+fn only_a_window_named_by_id_on_the_display_takes_just_a_frame() {
+    assert_eq!(frame_in_place(Some(123), [456, 123]), Some(123));
+    assert_eq!(frame_in_place(Some(123), [456]), None);
+    assert_eq!(frame_in_place(None, [123]), None);
 }
 
 #[test]

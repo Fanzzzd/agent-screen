@@ -1,5 +1,50 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+enum CheckFailure {
+    Failed,
+    Volatile,
+}
+
+#[test]
+fn landing_releases_when_the_arrangement_check_fails() {
+    assert_eq!(
+        OnLanding::after_checks(Err(CheckFailure::Failed), Ok(OnLanding::Unmirror)),
+        OnLanding::Release
+    );
+}
+
+#[test]
+fn landing_releases_when_the_history_write_fails() {
+    assert_eq!(
+        OnLanding::after_checks(Ok(OnLanding::Unmirror), Err(CheckFailure::Failed)),
+        OnLanding::Release
+    );
+}
+
+#[test]
+fn landing_releases_when_either_write_is_volatile() {
+    let volatile = Err(CheckFailure::Volatile);
+    let allowed = Ok(OnLanding::Unmirror);
+    assert_eq!(
+        OnLanding::after_checks(volatile, allowed),
+        OnLanding::Release
+    );
+    assert_eq!(
+        OnLanding::after_checks(allowed, volatile),
+        OnLanding::Release
+    );
+}
+
+#[test]
+fn landing_unmirrors_when_both_checks_allow_it() {
+    let allowed = Ok::<_, CheckFailure>(OnLanding::Unmirror);
+    assert_eq!(
+        OnLanding::after_checks(allowed, allowed),
+        OnLanding::Unmirror
+    );
+}
+
 const STORED_LOG: &str = include_str!("../../../testdata/issue-220-stored.log");
 const STORED_ARRANGEMENTS: &str =
     include_str!("../../../testdata/issue-220-stored-arrangements.txt");
@@ -13,7 +58,6 @@ fn uuid_of_serial(serial: u32) -> String {
     }
 }
 
-/// The built-in display and AeroSpace's closet, at their sizes that day.
 fn fixed_displays() -> Vec<(String, (u32, u32))> {
     vec![
         ("builtin".to_string(), (1728, 1117)),
@@ -26,7 +70,7 @@ fn size_of(line: &str) -> (u32, u32) {
     (w.parse().unwrap(), h.parse().unwrap())
 }
 
-/// WindowServer's stored arrangements as its plist holds them: one per
+/// `WindowServer`'s stored arrangements as its plist holds them: one per
 /// set of displays, the last stored.
 type WindowServerStore = std::collections::BTreeMap<String, String>;
 
@@ -36,7 +80,7 @@ fn store_of(keys: &[&str]) -> WindowServerStore {
         .collect()
 }
 
-/// WindowServer as the logs of 2026-11-17 and 2026-11-18 show it: a set
+/// `WindowServer` as the logs of 2026-11-17 and 2026-11-18 show it: a set
 /// whose stored arrangement fits gets it, and any other set gets the
 /// default, which since 17:05 mirrors the built-in display.
 fn windowserver_mirrors(store: &WindowServerStore, key: &str) -> bool {
@@ -69,10 +113,10 @@ fn the_arrangement_key_is_every_display_and_its_size_in_any_order() {
     assert_eq!(display_set(&a), "builtin closet serial1");
 }
 
-/// The creations of the logs against WindowServer's stored
+/// The creations of the logs against `WindowServer`'s stored
 /// arrangements, under the new rule.
 struct Replay {
-    /// WindowServer's stored arrangements.
+    /// `WindowServer`'s stored arrangements.
     store: WindowServerStore,
     /// Agent Screen's displays online: id, UUID and size.
     ours: Vec<(u32, String, (u32, u32))>,
@@ -124,7 +168,7 @@ impl Replay {
         if mirrors {
             self.flashes.push(key.clone());
             let set = self.stored.on_landing(&key, at);
-            let decision = self.mirrors.on_landing(set, at);
+            let decision = OnLanding::after_checks::<()>(Ok(set), Ok(self.mirrors.on_landing(at)));
             self.mirrors.landed(at);
             if decision == OnLanding::Release {
                 self.releases.push(key.clone());
@@ -146,7 +190,7 @@ impl Replay {
 }
 
 /// Replays the creations of 2026-11-18 from 10:32 on against the
-/// arrangements WindowServer had stored: each landed parked exactly when
+/// arrangements `WindowServer` had stored: each landed parked exactly when
 /// its set had one (13:38, serial 3, at 1728,-2400), and the one that
 /// didn't (13:56, serial 10001; its set was stored at 1728x1117) landed
 /// on the built-in display. Under the new rule that one is unmirrored and
@@ -197,7 +241,7 @@ fn wall_of(line: &str) -> u64 {
 /// The e2e instance's creations of 2026-11-18 from 14:34 to 16:44, with
 /// the installed app's displays offline: one set of displays (built-in,
 /// closet, serial 10001) at 1280x800, 1200x800, 1152x800, then 1280x800
-/// again. WindowServer kept only the 1152x800 arrangement, so at 16:44
+/// again. `WindowServer` kept only the 1152x800 arrangement, so at 16:44
 /// the 1280x800 display mirrored; 0.1.40 took that for its stored
 /// arrangement failing, released it and refused new displays for 30
 /// minutes. Now it is unmirrored and stored again, and kept. The third
@@ -282,7 +326,9 @@ fn in_turn(
             serial((w, h), at)
         );
         mirrored.push(replay.line(&line));
-        replay.ours.retain(|&(d, _, _)| d != 300 + i as u32);
+        replay
+            .ours
+            .retain(|&(d, _, _)| d != 300 + u32::try_from(i).unwrap());
     }
     (mirrored, replay)
 }
@@ -291,7 +337,7 @@ fn in_turn(
 fn per_size() -> impl FnMut((u32, u32), u64) -> u32 {
     let mut sizes = crate::model::SerialSizes::default();
     move |size, at| {
-        let serial = sizes.serial_for(10_001, &Default::default(), size);
+        let serial = sizes.serial_for(10_001, &std::collections::BTreeSet::default(), size);
         sizes.leased(serial, size, at);
         serial
     }
@@ -325,7 +371,7 @@ fn forgetting_a_set_keeps_the_instances_count() {
     let mut mirrors = RecentMirrors::new();
     let mut land = |stored: &mut StoredSets, key: &str, at: u64| {
         let set = stored.on_landing(key, at);
-        let decision = mirrors.on_landing(set, at);
+        let decision = OnLanding::after_checks::<()>(Ok(set), Ok(mirrors.on_landing(at)));
         mirrors.landed(at);
         match (set, decision) {
             (OnLanding::Release, _) => stored.forget(key),

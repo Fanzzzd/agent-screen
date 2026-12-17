@@ -20,63 +20,76 @@ fn path() -> PathBuf {
 }
 
 /// The setting in the file, Auto on the right without one.
-pub fn load() -> ParkSetting {
-    ParkSetting::parse(std::fs::read_to_string(path()).ok().as_deref())
+pub(crate) fn load() -> ParkSetting {
+    ParkSetting::parse(fs_err::read_to_string(path()).ok().as_deref())
 }
 
 /// Whether the file exists: Auto writes it the first time it finds a peer
 /// side, even when that is the side in effect, so AeroSpace's closet
 /// follows.
-pub fn saved() -> bool {
+pub(crate) fn saved() -> bool {
     path().exists()
 }
 
 /// Write the setting beside the file and rename it in, so AeroSpace never
 /// reads half of one.
-pub fn save(setting: ParkSetting) {
+pub(crate) fn save(setting: ParkSetting) {
     let path = path();
     if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        fs_err::create_dir_all(dir).ok();
     }
     let temp = path.with_extension(format!("json.{}", std::process::id()));
     let written =
-        std::fs::write(&temp, setting.to_json()).and_then(|()| std::fs::rename(&temp, &path));
+        fs_err::write(&temp, setting.to_json()).and_then(|()| fs_err::rename(&temp, &path));
     if let Err(error) = written {
-        let _ = std::fs::remove_file(&temp);
-        log::warn!("park side: {}: {error}", path.display());
+        fs_err::remove_file(&temp).ok();
+        tracing::warn!("park side: {}: {error}", path.display());
     }
 }
 
 /// The side Universal Control's stored links ask for, read now. Off the
-/// main thread: it reads CoreGraphics and CFPreferences.
+/// main thread: it reads CoreGraphics and `CFPreferences`.
 ///
 /// A test build on the e2e instance takes a made-up peer from
-/// AGENTSCREEN_TEST_UC_PEER (`left`, `right` or `none`), so scripts don't
+/// `AGENTSCREEN_TEST_UC_PEER` (`left`, `right` or `none`), so scripts don't
 /// depend on the developer's own link.
-pub fn recommended() -> Option<Side> {
+pub(crate) fn recommended() -> Option<Side> {
     if let Some(peer) = test_peer() {
-        return peer.map(Side::other);
+        return peer.side().map(Side::other);
     }
-    let snapshot = crate::mac::uc::snapshot(&Default::default());
+    let snapshot = crate::mac::uc::snapshot(&std::collections::HashMap::new());
     recommended_in(&snapshot.diagnoses)
 }
 
-pub fn recommended_in(diagnoses: &[Diagnosis]) -> Option<Side> {
+pub(crate) fn recommended_in(diagnoses: &[Diagnosis]) -> Option<Side> {
     if let Some(peer) = test_peer() {
-        return peer.map(Side::other);
+        return peer.side().map(Side::other);
     }
     agent_screen_model::uc::recommended_side(diagnoses)
 }
 
-/// The made-up peer side of a test build on the e2e instance: Some(None)
-/// for none.
-fn test_peer() -> Option<Option<Side>> {
+#[derive(Clone, Copy)]
+enum TestPeer {
+    Absent,
+    On(Side),
+}
+
+impl TestPeer {
+    fn side(self) -> Option<Side> {
+        match self {
+            Self::Absent => None,
+            Self::On(side) => Some(side),
+        }
+    }
+}
+
+fn test_peer() -> Option<TestPeer> {
     if !cfg!(debug_assertions) || agent_screen_mcp::endpoint::instance().as_deref() != Some("e2e") {
         return None;
     }
     let value = std::env::var("AGENTSCREEN_TEST_UC_PEER").ok()?;
     match value.trim() {
-        "none" | "" => Some(None),
-        other => Side::parse(other).map(Some),
+        "none" | "" => Some(TestPeer::Absent),
+        other => Side::parse(other).map(TestPeer::On),
     }
 }

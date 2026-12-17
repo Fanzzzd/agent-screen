@@ -7,8 +7,9 @@ use crate::phone::stream::slot::FrameSink;
 use crate::phone::{android, frame};
 use agent_screen_model::phone::{PhoneInfo, PhoneRoute};
 use core_video::pixel_buffer::CVPixelBuffer;
+use parking_lot::{Condvar, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 const POLL_VIEWER_INTERVAL: Duration = Duration::from_millis(90);
@@ -30,7 +31,7 @@ struct Shared {
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, WakeState> {
-        self.wake.lock().unwrap_or_else(PoisonError::into_inner)
+        self.wake.lock()
     }
 
     fn stopped(&self) -> bool {
@@ -56,7 +57,7 @@ pub(super) fn open(
     ctx: StreamCtx,
 ) -> Result<Box<dyn StreamTransport>, StreamFault> {
     if info.route != PhoneRoute::Synthetic {
-        log::warn!(
+        tracing::warn!(
             "phone stream {} ({}): entering screenshot polling fallback",
             info.id,
             info.route.as_str()
@@ -128,15 +129,14 @@ fn poll_loop(info: &PhoneInfo, shared: &Shared, sink: &FrameSink) {
         } else {
             POLL_PEEK_INTERVAL
         };
-        let st = shared.lock();
+        let mut st = shared.lock();
         if st.stop {
             break;
         }
         let seq = st.wake_seq;
-        let (st, _) = shared
+        shared
             .cv
-            .wait_timeout_while(st, interval, |s| !s.stop && s.wake_seq == seq)
-            .unwrap_or_else(PoisonError::into_inner);
+            .wait_while_for(&mut st, |s| !s.stop && s.wake_seq == seq, interval);
         if st.stop {
             break;
         }

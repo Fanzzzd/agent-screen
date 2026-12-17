@@ -1,9 +1,12 @@
 use super::{
-    Avail, Away, DisplayId, Ev, Event, Holder, Intent, Next, Record, SHORT_VISIT_STARVATION_MS,
-    Saved, Slot, Turn, Waiter, Why, WindowId, avail_with_promise, peer,
+    Avail, Away, DisplayId, Ev, Event, Holder, Intent, Next, NoSay, Record,
+    SHORT_VISIT_STARVATION_MS, Saved, Slot, Turn, Waiter, Whose, Why, WindowId, avail_with_promise,
+    peer,
 };
 use crate::held::Transfer;
 use crate::model::{Displays, Disposition, WindowTarget};
+#[cfg(not(test))]
+use crate::prelude::*;
 
 impl<H> Displays<H> {
     /// Display `id`'s label for `peer` and `from`.
@@ -13,6 +16,44 @@ impl<H> Displays<H> {
             Some(o) => peer(&o.client, &o.title),
             None => d.label(),
         })
+    }
+
+    /// Whether display `id`, which doesn't show `window`, still has a say
+    /// in its turn: its turn says the display has it, or the window is
+    /// away from it on a visit (rule 12). Otherwise the display that has
+    /// it, or the move that runs, so a `turn` meant for the window isn't
+    /// dropped unheard (#542).
+    pub fn turn_say(&self, id: DisplayId, window: WindowId) -> Result<(), NoSay> {
+        let holder = match self.turns.slot(window) {
+            // Rule 12 holds through a move: `done` gives up the return.
+            Some(s) if s.away.as_ref().is_some_and(|a| a.from == id) => return Ok(()),
+            // The turn it lands with replaces any said meanwhile.
+            Some(s) if s.moving => return Err(NoSay::Moving { to: s.moving_to }),
+            Some(s) if s.holder == id => return Ok(()),
+            Some(s) => Some(s.holder),
+            None => self.recorded_display_of(window),
+        };
+        // A window that left on its own is on the user's screen (ADR
+        // 0018): no display has it to say its turn.
+        let left = |d: DisplayId| {
+            self.get(d)
+                .and_then(|d| d.records.get(&window))
+                .is_some_and(|r| r.left)
+        };
+        match holder.filter(|&d| !left(d)) {
+            Some(holder) if holder == id => Ok(()),
+            Some(holder) => Err(NoSay::Elsewhere {
+                holder,
+                whose: if self.same_session(id, holder) {
+                    Whose::Ours
+                } else if self.get(holder).and_then(|d| d.session()).is_some() {
+                    Whose::Theirs
+                } else {
+                    Whose::Nobodys
+                },
+            }),
+            None => Err(NoSay::Nowhere),
+        }
     }
 
     /// The holder's display as a turn sees it.
@@ -44,7 +85,7 @@ impl<H> Displays<H> {
     /// (`expect_seconds <= 30`) unless the earliest waiter has already waited
     /// past [`SHORT_VISIT_STARVATION_MS`] (#412).
     fn pick_waiter(&self, slot: &Slot, now_ms: u64) -> Option<DisplayId> {
-        let live = |id: DisplayId| self.get(id).is_some_and(|d| d.is_live());
+        let live = |id: DisplayId| self.get(id).is_some_and(crate::model::Display::is_live);
         let eligible: Vec<&Waiter> = slot
             .waiters
             .iter()
@@ -67,7 +108,7 @@ impl<H> Displays<H> {
     /// in-flight waiters (matching [`Self::pick_waiter`]) and falls back to
     /// queued live waiters when none is currently in flight.
     pub fn next_waiter<'a>(&self, slot: &'a Slot, now_ms: u64) -> Option<&'a Waiter> {
-        let live = |id: DisplayId| self.get(id).is_some_and(|d| d.is_live());
+        let live = |id: DisplayId| self.get(id).is_some_and(crate::model::Display::is_live);
         let in_flight: Vec<&'a Waiter> = slot
             .waiters
             .iter()
@@ -87,7 +128,7 @@ impl<H> Displays<H> {
     /// The first live waiter with a call in flight, and the live session
     /// the window goes back to.
     fn turn_parties(&self, slot: &Slot, now_ms: u64) -> (Option<DisplayId>, Option<DisplayId>) {
-        let live = |id: DisplayId| self.get(id).is_some_and(|d| d.is_live());
+        let live = |id: DisplayId| self.get(id).is_some_and(crate::model::Display::is_live);
         let first = self.pick_waiter(slot, now_ms);
         let from = slot.away.as_ref().map(|a| a.from).filter(|&f| live(f));
         (first, from)
@@ -119,7 +160,10 @@ impl<H> Displays<H> {
         if slot.moving {
             return Next::Stay;
         }
-        if !self.get(slot.holder).is_some_and(|d| d.is_live()) {
+        if !self
+            .get(slot.holder)
+            .is_some_and(crate::model::Display::is_live)
+        {
             return self.turn_on_end(window, slot, now_ms);
         }
         let (first, from) = self.turn_parties(slot, now_ms);
@@ -170,6 +214,23 @@ impl<H> Displays<H> {
         }
     }
 
+    /// Display `id`'s waiting call for `window` has it: its turn says so,
+    /// and no move of it runs. A record alone proves nothing: a move puts
+    /// it on the display before the window lands, and a Take Back can drop
+    /// the turn mid-move. With no turn left the call answers that, and
+    /// its repeat finds the window wherever it is (#513).
+    pub fn turn_landed(&self, window: WindowId, id: DisplayId) -> bool {
+        self.turn_landed_by(window, id, u64::MAX)
+    }
+
+    /// The next check may be late. Only a move committed by the deadline
+    /// lets that call apply its frame (#526).
+    pub fn turn_landed_by(&self, window: WindowId, id: DisplayId, deadline_ms: u64) -> bool {
+        self.turns
+            .slot(window)
+            .is_some_and(|s| s.holder == id && !s.moving && s.landed_ms <= deadline_ms)
+    }
+
     /// Rule 15: the windows display `id` has that go on by turn, not home
     /// or closed, when it ends: to the session it took them from, or to a
     /// session waiting. Dismissing it leaves them out, and so do the
@@ -198,22 +259,10 @@ impl<H> Displays<H> {
     }
 
     /// The move of `target` from display `from` to `to` starts (rules 9,
-    /// 20, 22): [`Displays::transfer`] first, which refuses unless `from`
-    /// holds the window, then the move's turn, so a refused move leaves no
-    /// slot behind. Every move has a turn, so both sides hear it.
-    pub fn turn_transfer(
-        &mut self,
-        from: DisplayId,
-        to: DisplayId,
-        target: WindowTarget,
-        app: &str,
-        now_ms: u64,
-    ) -> Result<Transfer, String> {
-        self.turn_transfer_on_review(from, to, target, app, now_ms, false)
-    }
-
-    /// Like [`Displays::turn_transfer`], allowing reclamation of a window
-    /// verified physically stranded on an ended Review Display (#414).
+    /// 20, 22): [`Displays::transfer`] first (or
+    /// [`Displays::transfer_stranded_on_review`] when `stranded_review` is
+    /// true, #414), then the move's turn, so a refused move leaves no slot
+    /// behind. Every move has a turn, so both sides hear it.
     pub fn turn_transfer_on_review(
         &mut self,
         from: DisplayId,
@@ -272,7 +321,8 @@ impl<H> Displays<H> {
 
     /// Display `waiter` asks for `window`, which `holder` has: one place in
     /// line per session (rule 8), so a session asking from another of its
-    /// displays keeps its place.
+    /// displays keeps its place. A call still running on the other display
+    /// is replaced ([`Turns::replaced_by`]).
     pub fn turn_join(
         &mut self,
         window: WindowId,
@@ -315,13 +365,22 @@ impl<H> Displays<H> {
             })
             .unwrap_or_default();
         if let Some(slot) = self.turns.slots.get_mut(&window) {
+            // A running call of another display loses its place here: it
+            // hears it was replaced instead of waiting for a window that
+            // now goes to `waiter` (#500).
+            slot.replaced.extend(
+                slot.waiters
+                    .iter()
+                    .filter(|w| w.in_flight && w.display != waiter && ours.contains(&w.display))
+                    .map(|w| (w.call_token, waiter)),
+            );
             let mut first = true;
             slot.waiters.retain_mut(|w| {
                 if !ours.contains(&w.display) {
                     return true;
                 }
                 w.display = waiter;
-                std::mem::replace(&mut first, false)
+                core::mem::replace(&mut first, false)
             });
         }
         self.turns
@@ -385,11 +444,11 @@ impl<H> Displays<H> {
             slot.holder = holder;
             slot.pid = s.pid;
             if slot.app.is_empty() {
-                slot.app = s.app.clone();
+                slot.app.clone_from(&s.app);
             }
             slot.turn = s.turn;
             slot.released = false;
-            slot.purpose = s.purpose.clone();
+            slot.purpose.clone_from(&s.purpose);
             slot.yield_at_ms = None;
             slot.at_step_end = false;
             slot.away = None;
@@ -464,37 +523,9 @@ impl<H> Displays<H> {
         {
             return false;
         }
-        self.turn_moved_inner(window, to, why, record, now_ms, from_lifetime);
-        true
-    }
-
-    /// The window moved to `to` (rules 1, 9, 10, 11, 17): `to` has it at
-    /// `use`, or at the turn it left with when it came back. A visit
-    /// records the session it goes back to, once; `record` is that
-    /// session's record of it before the move. Both sides hear it once.
-    pub fn turn_moved(
-        &mut self,
-        window: WindowId,
-        to: DisplayId,
-        why: Why,
-        record: Option<Record>,
-        now_ms: u64,
-    ) {
-        self.turn_moved_inner(window, to, why, record, now_ms, None);
-    }
-
-    fn turn_moved_inner(
-        &mut self,
-        window: WindowId,
-        to: DisplayId,
-        why: Why,
-        record: Option<Record>,
-        now_ms: u64,
-        from_lifetime: Option<u64>,
-    ) {
         let to_peer = self.peer_of(to);
         let Some(slot) = self.turns.slots.get(&window) else {
-            return;
+            return true;
         };
         let prev = slot.holder;
         let prev_live = self
@@ -529,6 +560,7 @@ impl<H> Displays<H> {
         }
         let went = slot.away.as_ref().is_some_and(|a| a.from == prev);
         slot.holder = to;
+        slot.landed_ms = now_ms;
         slot.turn = back.as_ref().map_or(Turn::Use, |b| b.turn);
         slot.released = slot.turn == Turn::Free;
         slot.purpose = back
@@ -584,11 +616,6 @@ impl<H> Displays<H> {
                 s: went.then_some(0),
             });
         }
-    }
-
-    /// The record display `from` had of the window before a visit, which
-    /// it gets back when the window returns.
-    pub fn turn_record(&self, window: WindowId) -> Option<Record> {
-        self.turns.slot(window)?.away.as_ref()?.record.clone()
+        true
     }
 }

@@ -8,23 +8,19 @@ const EXE: &str = "/Applications/Agent Screen.app/Contents/MacOS/AgentScreen";
 const DEV: &str = "/Users/me/agent-screen/target/Agent Screen Dev.app/Contents/MacOS/AgentScreen";
 const OLD: &str = "/Volumes/Agent Screen/Agent Screen.app/Contents/MacOS/AgentScreen";
 
-struct Home(Env);
+struct Home(
+    Env,
+    #[expect(dead_code, reason = "keeps temp directory alive until drop")] tempfile::TempDir,
+);
 
 impl Home {
-    fn new(name: &str) -> Home {
-        let dir = std::env::temp_dir().join(format!(
-            "agent-screen-install-{name}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Home(Env::for_home(dir))
-    }
-}
-
-impl Drop for Home {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0.home);
+    fn new(name: &str) -> Self {
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("agent-screen-install-{name}-"))
+            .tempdir()
+            .unwrap();
+        let env = Env::for_home(dir.path().to_path_buf());
+        Self(env, dir)
     }
 }
 
@@ -77,9 +73,9 @@ fn every_client_installs_repairs_and_uninstalls_without_touching_the_rest() {
         let home = Home::new(client.id);
         let env = &home.0;
         let config = client.config(env);
-        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs_err::create_dir_all(config.parent().unwrap()).unwrap();
         let before = with_other_server(client);
-        std::fs::write(&config, before).unwrap();
+        fs_err::write(&config, before).unwrap();
         assert!(client.detected(env), "{client:?}: its config shows it");
         assert_eq!(state(client, env, EXE), State::NotConnected, "{client:?}");
 
@@ -89,7 +85,7 @@ fn every_client_installs_repairs_and_uninstalls_without_touching_the_rest() {
             Ok(Done::AddedTo(config.clone())),
             "{client:?}"
         );
-        let installed = std::fs::read_to_string(&config).unwrap();
+        let installed = fs_err::read_to_string(&config).unwrap();
         assert_eq!(
             state(client, env, EXE),
             State::Connected,
@@ -103,13 +99,13 @@ fn every_client_installs_repairs_and_uninstalls_without_touching_the_rest() {
         let again = install(Path::new(EXE), env, &only(client));
         assert_eq!(again.outcomes[0].result, Ok(Done::Already), "{client:?}");
         assert_eq!(
-            std::fs::read_to_string(&config).unwrap(),
+            fs_err::read_to_string(&config).unwrap(),
             installed,
             "{client:?}"
         );
 
         // A copy run from the disk image, since moved to Applications.
-        std::fs::write(&config, installed.replace(EXE, OLD)).unwrap();
+        fs_err::write(&config, installed.replace(EXE, OLD)).unwrap();
         assert_eq!(
             state(client, env, EXE),
             State::StalePath(OLD.into()),
@@ -125,7 +121,7 @@ fn every_client_installs_repairs_and_uninstalls_without_touching_the_rest() {
             "{client:?}"
         );
         assert_eq!(
-            std::fs::read_to_string(&config).unwrap(),
+            fs_err::read_to_string(&config).unwrap(),
             installed,
             "{client:?}"
         );
@@ -141,7 +137,7 @@ fn every_client_installs_repairs_and_uninstalls_without_touching_the_rest() {
             "{client:?}"
         );
         assert_eq!(
-            std::fs::read_to_string(&config).unwrap(),
+            fs_err::read_to_string(&config).unwrap(),
             installed,
             "{client:?}"
         );
@@ -153,7 +149,7 @@ fn every_client_installs_repairs_and_uninstalls_without_touching_the_rest() {
             Ok(Removed::From(config.clone())),
             "{client:?}"
         );
-        let after = std::fs::read_to_string(&config).unwrap();
+        let after = fs_err::read_to_string(&config).unwrap();
         assert_eq!(state(client, env, EXE), State::NotConnected, "{client:?}");
         assert!(
             after.contains("other") && after.contains("mine"),
@@ -187,8 +183,8 @@ fn a_broken_config_is_never_written() {
         let home = Home::new(&format!("broken-{}", client.id));
         let env = &home.0;
         let config = client.config(env);
-        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-        std::fs::write(&config, broken(client)).unwrap();
+        fs_err::create_dir_all(config.parent().unwrap()).unwrap();
+        fs_err::write(&config, broken(client)).unwrap();
         assert!(
             matches!(state(client, env, EXE), State::InvalidConfig(_)),
             "{client:?}"
@@ -198,7 +194,7 @@ fn a_broken_config_is_never_written() {
         let removed = uninstall(Path::new(EXE), env, Some(&[client]), false);
         assert!(removed[0].result.is_err(), "{client:?}");
         assert_eq!(
-            std::fs::read_to_string(&config).unwrap(),
+            fs_err::read_to_string(&config).unwrap(),
             broken(client),
             "{client:?}"
         );
@@ -207,27 +203,30 @@ fn a_broken_config_is_never_written() {
 
 #[test]
 fn the_expected_entry_for_each_json_client() {
+    use serde_json::json;
     let home = Home::new("entries");
     let env = &home.0;
     let entry = |id: &str, pointer: &str| {
         let client = client(id).unwrap();
         install(Path::new(EXE), env, &only(client));
-        let text = std::fs::read_to_string(client.config(env)).unwrap();
+        let text = fs_err::read_to_string(client.config(env)).unwrap();
         jsonc::read(&text)
             .unwrap()
             .pointer(pointer)
             .cloned()
             .unwrap()
     };
-    use serde_json::json;
     assert_eq!(
         entry("claude-code", "/mcpServers/agent-screen"),
         json!({"type": "stdio", "command": EXE, "args": ["mcp"]})
     );
-    assert_eq!(
-        entry("cursor", "/mcpServers/agent-screen"),
-        json!({"command": EXE, "args": ["mcp"]})
-    );
+    for id in ["cursor", "kiro", "lm-studio"] {
+        assert_eq!(
+            entry(id, "/mcpServers/agent-screen"),
+            json!({"command": EXE, "args": ["mcp"]}),
+            "{id}"
+        );
+    }
     assert_eq!(
         entry("gemini-cli", "/mcpServers/agent-screen/timeout"),
         json!(700_000)
@@ -274,6 +273,14 @@ fn config_paths_follow_the_clients_variables() {
         h.join("cx/config.toml")
     );
     assert_eq!(
+        client("kiro").unwrap().config(&env),
+        h.join(".kiro/settings/mcp.json")
+    );
+    assert_eq!(
+        client("lm-studio").unwrap().config(&env),
+        h.join(".lmstudio/mcp.json")
+    );
+    assert_eq!(
         client("opencode").unwrap().config(&env),
         h.join("xdg/opencode/opencode.json")
     );
@@ -290,8 +297,8 @@ fn config_paths_follow_the_clients_variables() {
         h.join(".claude.json")
     );
     // OpenCode reads opencode.jsonc first when there is one.
-    std::fs::create_dir_all(h.join("xdg/opencode")).unwrap();
-    std::fs::write(h.join("xdg/opencode/opencode.jsonc"), "{}").unwrap();
+    fs_err::create_dir_all(h.join("xdg/opencode")).unwrap();
+    fs_err::write(h.join("xdg/opencode/opencode.jsonc"), "{}").unwrap();
     assert_eq!(
         client("opencode").unwrap().config(&env),
         h.join("xdg/opencode/opencode.jsonc")
@@ -309,8 +316,8 @@ fn antigravity_follows_where_its_version_keeps_the_config() {
         env.home.join(".gemini/config/mcp_config.json")
     );
     let legacy = env.home.join(".gemini/antigravity/mcp_config.json");
-    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-    std::fs::write(&legacy, "").unwrap();
+    fs_err::create_dir_all(legacy.parent().unwrap()).unwrap();
+    fs_err::write(&legacy, "").unwrap();
     assert_eq!(agy.config(env), legacy, "Antigravity 1 only");
     install(Path::new(EXE), env, &only(agy));
     assert_eq!(
@@ -318,7 +325,7 @@ fn antigravity_follows_where_its_version_keeps_the_config() {
         State::Connected,
         "an empty file reads as no settings"
     );
-    std::fs::create_dir_all(env.home.join(".gemini/config")).unwrap();
+    fs_err::create_dir_all(env.home.join(".gemini/config")).unwrap();
     assert_eq!(
         agy.config(env),
         env.home.join(".gemini/config/mcp_config.json")
@@ -333,10 +340,10 @@ fn detects_by_app_command_line_or_folder() {
         CLIENTS.iter().all(|c| !c.detected(env)),
         "an empty home has none"
     );
-    std::fs::create_dir_all(env.home.join("Applications/Cursor.app")).unwrap();
-    std::fs::create_dir_all(env.home.join(".local/bin")).unwrap();
-    std::fs::write(env.home.join(".local/bin/goose"), "").unwrap();
-    std::fs::create_dir_all(vscode_storage(env, "rooveterinaryinc.roo-cline")).unwrap();
+    fs_err::create_dir_all(env.home.join("Applications/Cursor.app")).unwrap();
+    fs_err::create_dir_all(env.home.join(".local/bin")).unwrap();
+    fs_err::write(env.home.join(".local/bin/goose"), "").unwrap();
+    fs_err::create_dir_all(vscode_storage(env, "rooveterinaryinc.roo-cline")).unwrap();
     let found: Vec<&str> = CLIENTS
         .iter()
         .filter(|c| c.detected(env))
@@ -354,6 +361,26 @@ fn detects_by_app_command_line_or_folder() {
     let ids: Vec<&str> = report.outcomes.iter().map(|o| o.client.id).collect();
     assert_eq!(ids, ["cursor", "roo-code", "goose"]);
     assert_eq!(report.missing.len(), CLIENTS.len() - 3);
+}
+
+#[test]
+fn kiro_and_lm_studio_are_detected_before_their_first_config() {
+    for (id, app, cli, folder) in [
+        ("kiro", "Kiro.app", "kiro-cli", ".kiro"),
+        ("lm-studio", "LM Studio.app", "lms", ".lmstudio"),
+    ] {
+        let client = client(id).unwrap();
+        for marker in [format!("Applications/{app}"), folder.to_owned()] {
+            let home = Home::new(id);
+            fs_err::create_dir_all(home.0.home.join(&marker)).unwrap();
+            assert!(client.detected(&home.0), "{marker}");
+        }
+        let home = Home::new(id);
+        let bin = home.0.home.join(".local/bin");
+        fs_err::create_dir_all(&bin).unwrap();
+        fs_err::write(bin.join(cli), "").unwrap();
+        assert!(client.detected(&home.0), "{cli}");
+    }
 }
 
 #[test]
@@ -420,8 +447,8 @@ fn refreshes_skills_only_for_the_installed_app() {
     let home = Home::new("refresh");
     let env = &home.0;
     let shared = skills::shared(env);
-    std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
-    std::fs::write(&shared, "older").unwrap();
+    fs_err::create_dir_all(shared.parent().unwrap()).unwrap();
+    fs_err::write(&shared, "older").unwrap();
     assert!(refresh_skills_in(Path::new(DEV), env).is_empty());
     assert!(
         refresh_skills_in(
@@ -433,7 +460,7 @@ fn refreshes_skills_only_for_the_installed_app() {
     let e2e = env.clone().with_var("AGENTSCREEN_INSTANCE", "e2e");
     assert!(refresh_skills_in(Path::new(EXE), &e2e).is_empty());
     assert_eq!(refresh_skills_in(Path::new(EXE), env), vec![shared.clone()]);
-    assert_eq!(std::fs::read_to_string(&shared).unwrap(), SKILL);
+    assert_eq!(fs_err::read_to_string(&shared).unwrap(), SKILL);
 }
 
 #[test]
@@ -449,23 +476,35 @@ fn every_id_and_alias_names_one_client() {
     assert_eq!(client("vscode-insiders").unwrap().id, "vscode");
 }
 
+#[derive(clap::Parser)]
+struct TestMcpCli {
+    #[command(subcommand)]
+    command: cli::Command,
+}
+
+fn parse_mcp(cmd: &str, args: &[&str]) -> Result<cli::Command, clap::Error> {
+    use clap::Parser as _;
+    let argv = ["mcp", cmd].into_iter().chain(args.iter().copied());
+    TestMcpCli::try_parse_from(argv).map(|c| c.command)
+}
+
 #[test]
 fn the_cli_reports_installs_and_refuses_unknown_clients() {
     let home = Home::new("cli");
     let env = &home.0;
     let exe = Path::new(EXE);
-    let run = |cmd: &str, args: &[&str]| {
-        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        cli::run(cmd, &args, exe, env).unwrap()
-    };
-    assert!(
-        cli::run("--v1", &[], exe, env).is_none(),
-        "not a command of these"
+    let run = |cmd: &str, args: &[&str]| cli::run(parse_mcp(cmd, args).unwrap(), exe, env);
+    assert!(parse_mcp("--v1", &[]).is_err(), "not a command of these");
+    let bad = parse_mcp("install", &["--client", "nope"]).err().unwrap();
+    assert_eq!(bad.exit_code(), 2);
+    assert!(bad.to_string().contains("unknown client nope"), "{bad}");
+    assert_eq!(
+        parse_mcp("status", &["--frobnicate"])
+            .err()
+            .unwrap()
+            .exit_code(),
+        2
     );
-    let bad = run("install", &["--client", "nope"]);
-    assert_eq!(bad.code, 2);
-    assert!(bad.text.contains("unknown client nope"), "{}", bad.text);
-    assert_eq!(run("status", &["--frobnicate"]).code, 2);
 
     let out = run("install", &["--client=cursor,zed", "--no-skill"]);
     assert_eq!(out.code, 0, "{}", out.text);
@@ -511,7 +550,7 @@ fn the_cli_reports_installs_and_refuses_unknown_clients() {
             .contains("Cursor (cursor): not connected")
     );
 
-    std::fs::write(client("zed").unwrap().config(env), "{").unwrap();
+    fs_err::write(client("zed").unwrap().config(env), "{").unwrap();
     let out = run("install", &["--client", "zed"]);
     assert_eq!(out.code, 1, "{}", out.text);
     assert!(
@@ -527,12 +566,9 @@ fn json_output_survives_a_path_that_isnt_utf8() {
     use std::os::unix::ffi::OsStrExt;
     let home = Home::new("lossy");
     let odd = home.0.home.join(std::ffi::OsStr::from_bytes(b"codex-\xff"));
-    let env = home.0.clone().with_var("CODEX_HOME", &odd);
+    let env = home.0.with_var("CODEX_HOME", &odd);
     let exe = Path::new(EXE);
-    let run = |cmd: &str, args: &[&str]| {
-        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        cli::run(cmd, &args, exe, &env).unwrap()
-    };
+    let run = |cmd: &str, args: &[&str]| cli::run(parse_mcp(cmd, args).unwrap(), exe, &env);
     // APFS refuses such a name, so the write fails; the report still comes.
     let installed = run("install", &["--client", "codex", "--no-skill", "--json"]);
     let json: serde_json::Value = serde_json::from_str(&installed.text).unwrap();
@@ -564,6 +600,10 @@ fn sessions_are_matched_to_their_client_by_name() {
         ("codex-mcp-client", "codex"),
         ("cursor-vscode", "cursor"),
         ("Cursor", "cursor"),
+        ("kiro-cli", "kiro"),
+        ("Kiro IDE", "kiro"),
+        ("lm-studio-client", "lm-studio"),
+        ("LM Studio", "lm-studio"),
         ("antigravity-client", "antigravity"),
         ("gemini-cli-mcp-client", "gemini-cli"),
         ("opencode", "opencode"),

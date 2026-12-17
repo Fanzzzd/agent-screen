@@ -1,5 +1,7 @@
 use super::{AgentPointer, DisplayId, Displays, WindowTarget};
 use crate::access::{Access, Authority, Refusal};
+#[cfg(not(test))]
+use crate::prelude::*;
 
 impl<H> Displays<H> {
     /// The Window Access of the session using display `id`, which covers
@@ -88,12 +90,17 @@ impl<H> Displays<H> {
         &self,
         id: DisplayId,
         candidates: &[(WindowTarget, Option<String>)],
+        subject: impl Fn(super::WindowId, Option<&str>) -> crate::autonomy::Subject,
+        unrestricted: bool,
     ) -> Option<usize> {
         candidates.iter().position(|(target, bundle_id)| {
             let authority = Authority::Grant {
                 bundle_id: bundle_id.clone(),
             };
             self.may_hand_over(id, *target, &authority).is_ok()
+                && authority
+                    .check_grant(target.window_id, &subject, unrestricted)
+                    .is_ok()
         })
     }
 

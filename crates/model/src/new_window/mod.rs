@@ -2,11 +2,14 @@
 //! The catch decides as macOS reports the window. The launch's watch
 //! decides, from the same facts, a window of an app the display started
 //! cold that the catch couldn't: one an app makes while its main thread is
-//! too busy to answer Accessibility, as WeCom's main window is, or before
+//! too busy to answer Accessibility, as `WeCom`'s main window is, or before
 //! the app takes observers.
 
-use std::collections::HashSet;
-use std::time::{Duration, Instant};
+use crate::host::Instant;
+#[cfg(not(test))]
+use crate::prelude::*;
+use core::time::Duration;
+use rustc_hash::FxHashSet;
 
 /// How long after an action a new window counts as its result.
 pub const ACTION_WINDOW: Duration = Duration::from_secs(3);
@@ -57,9 +60,9 @@ impl Seen {
     /// display's action nor the app being on it alone makes it this
     /// display's. `only_on`: every other window of the app is on this
     /// display.
-    pub fn from(driven: bool, others: bool, user: bool, only_on: impl FnOnce() -> bool) -> Seen {
+    pub fn from(driven: bool, others: bool, user: bool, only_on: impl FnOnce() -> bool) -> Self {
         let agent = driven && !others;
-        Seen {
+        Self {
             agent,
             user,
             only_here: !agent && !user && !others && only_on(),
@@ -90,8 +93,9 @@ impl Seen {
     /// The facts from when a window first showed, with whether the user
     /// has acted since: a window they clicked into while the app was too
     /// busy to describe it isn't the agent's.
-    pub fn with_user_now(self, user: bool) -> Seen {
-        Seen {
+    #[must_use]
+    pub fn with_user_now(self, user: bool) -> Self {
+        Self {
             user: self.user || user,
             ..self
         }
@@ -144,7 +148,7 @@ impl<K, T> Default for LaunchMarks<K, T> {
 
 impl<K, T> LaunchMarks<K, T> {
     pub const fn new() -> Self {
-        LaunchMarks {
+        Self {
             held: Vec::new(),
             next: 0,
         }
@@ -159,7 +163,7 @@ impl<K, T> LaunchMarks<K, T> {
 impl<K, T> LaunchMarks<K, T>
 where
     K: Copy + PartialEq,
-    T: Copy + Ord + std::ops::Add<Duration, Output = T>,
+    T: Copy + Ord + core::ops::Add<Duration, Output = T>,
 {
     /// Mark `key` for a launch beginning at `now`, until it is released or
     /// `LAUNCH_MARK_MAX` passes. Returns the launch's id.
@@ -240,7 +244,7 @@ pub enum Watch {
 /// What Accessibility says a new window is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
-    /// An AXWindow, as the catch takes.
+    /// An `AXWindow`, as the catch takes.
     Window,
     /// A sheet, a panel the app doesn't list, or anything else the catch
     /// leaves where the app puts it.
@@ -252,7 +256,7 @@ pub enum Role {
     Unreadable,
 }
 
-/// The app's answer for its AXWindows.
+/// The app's answer for its `AXWindows`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Listing<'a> {
     /// No answer within the messaging timeout (kAXErrorCannotComplete).
@@ -264,7 +268,7 @@ pub enum Listing<'a> {
     Answered(Option<Option<&'a str>>),
 }
 
-/// What the window is, from the app's answer for its AXWindows.
+/// What the window is, from the app's answer for its `AXWindows`.
 pub fn role(listing: Listing) -> Role {
     match listing {
         Listing::TimedOut | Listing::Answered(Some(None)) => Role::Unanswered,
@@ -325,6 +329,10 @@ pub enum Step {
 
 /// What is known at the start of a watch tick.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts known at one watch tick"
+)]
 pub struct Tick {
     /// Since the launch.
     pub elapsed: Duration,
@@ -424,7 +432,7 @@ pub const LAST_LOOK_AFTER: Duration = Duration::from_millis(250);
 #[derive(Clone, Debug)]
 pub struct LateScan {
     acted: Instant,
-    seen: HashSet<u32>,
+    seen: FxHashSet<u32>,
     last_look: bool,
 }
 
@@ -432,7 +440,7 @@ impl LateScan {
     pub fn new(acted: Instant) -> Self {
         Self {
             acted,
-            seen: HashSet::new(),
+            seen: FxHashSet::default(),
             last_look: false,
         }
     }
@@ -478,12 +486,12 @@ impl LateScan {
     /// that look already came so late.
     pub fn last_look(&mut self, looked: Instant) -> Option<Instant> {
         let at = self.deadline() + LAST_LOOK_AFTER;
-        (looked < at && !std::mem::replace(&mut self.last_look, true)).then_some(at)
+        (looked < at && !core::mem::replace(&mut self.last_look, true)).then_some(at)
     }
 
     /// Take in what the same action's readings off the main thread have
     /// seen by the deadline. Another action's readings add nothing.
-    pub fn absorb(&mut self, readings: &LateScan) {
+    pub fn absorb(&mut self, readings: &Self) {
         if readings.acted == self.acted {
             self.seen.extend(&readings.seen);
         }

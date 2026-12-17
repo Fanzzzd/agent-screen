@@ -1,6 +1,10 @@
 use super::*;
 
 #[test]
+#[expect(
+    clippy::float_cmp,
+    reason = "exact pixel coordinates and input deltas are part of this test"
+)]
 fn card_height_grows_with_rows_and_caps_at_max() {
     let base = height(0, 0, 0, false, false);
     let one_removed = height(1, 0, 0, false, false);
@@ -24,6 +28,10 @@ fn card_height_grows_with_rows_and_caps_at_max() {
 }
 
 #[test]
+#[expect(
+    clippy::float_cmp,
+    reason = "exact pixel coordinates and input deltas are part of this test"
+)]
 fn clamped_height_fits_compact_display_and_respects_floor() {
     let tall = height(MAX_ROWS, MAX_ROWS, MAX_MESH_SUGGESTIONS, true, true);
     assert!(tall > 800.0);

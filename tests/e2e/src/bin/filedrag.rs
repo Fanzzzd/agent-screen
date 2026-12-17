@@ -1,15 +1,15 @@
 //! A file dragged from one app's window to another's on the same Agent
 //! Display (issue #166), as from Finder to a web page. The fixtures,
-//! FileSource and FileDrop from tools/filedrag.swift, run in two processes:
+//! `FileSource` and `FileDrop` from tools/filedrag.swift, run in two processes:
 //! a file icon that starts a system drag session, and a view that takes a
 //! dropped file URL. A system drag session follows the real pointer, so a
 //! drag sent in the background can't carry the file across: the drag asks
 //! for the user's pointer instead, and declined, sends nothing. Allowed, as
 //! the card's Allow does, it runs with your pointer from the icon to the
-//! drop view, which gets the file, and reports route real_input. A drop
+//! drop view, which gets the file, and reports route `real_input`. A drop
 //! window that moves while the user decides gets nothing: the allowed drag
 //! presses nothing. Then the same file goes onto a web page: the drop zone
-//! of the Electron harness (E2E_ELECTRON, or target/e2e/Electron.app),
+//! of the Electron harness (`E2E_ELECTRON`, or target/e2e/Electron.app),
 //! which answers dragover from its page's process, as a browser does, and
 //! must get the file.
 //!
@@ -21,77 +21,62 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, allow_on_your_screen, check, file_drag_apps, fixture, hid, instance, json,
-    locked, out, probe, run, sh_lenient, skip, sleep_ms, start_test_app,
+    Control, Value, allow_on_your_screen, check, cursor, e2e_main, e2e_println, file_drag_apps,
+    fixture, hid, json, locked, out, probe, run, sh_lenient, skip, sleep_ms, start_test_app,
 };
 use anyhow::{Context, Result};
 
 const KEY: &str = "filedrag";
 const FILE: &str = "drop-me.txt";
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Point {
-    x: f64,
-    y: f64,
-}
-
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
-    fn CGEventCreate(source: *const std::ffi::c_void) -> *mut std::ffi::c_void;
-    fn CGEventGetLocation(event: *mut std::ffi::c_void) -> Point;
     fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
 }
 
-#[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {
-    fn CFRelease(object: *mut std::ffi::c_void);
-}
-
-fn cursor() -> Point {
-    unsafe {
-        let event = CGEventCreate(std::ptr::null());
-        let at = CGEventGetLocation(event);
-        CFRelease(event);
-        at
-    }
+fn left_button_down() -> bool {
+    // SAFETY: `CGEventSourceButtonState` takes two plain integers (state 0 is the combined session state, button 0 the left button) and reads no caller memory.
+    unsafe { CGEventSourceButtonState(0, 0) }
 }
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if locked() {
-        skip("the screen is locked, and this test moves the real pointer");
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let control = Control::connect()?;
-        let made = control.call(
-            "createDisplay",
-            json!({ "sessionKey": KEY, "title": "File drag", "width": 1280, "height": 800 }),
-        )?;
-        let id = made["displayId"].clone();
-        let mut pids = Vec::new();
-        let pointer = cursor();
-        let front = probe(&["frontpid"])?;
-        let result = test(&control, &id, &mut pids);
-        for pid in pids {
-            let _ = std::process::Command::new("/bin/kill")
-                .arg(pid.to_string())
-                .status();
+    e2e_main(|| {
+        if locked() {
+            skip("the screen is locked, and this test moves the real pointer");
         }
-        let _ = control.call(
-            "inputQueue",
-            json!({ "sessionKey": KEY, "displayId": id, "action": "done" }),
-        );
-        let _ = control.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }));
-        let _ = hid(&["warp", &pointer.x.to_string(), &pointer.y.to_string()]);
-        if probe(&["frontpid"])? != front {
-            probe(&["activate", front.trim()])?;
-        }
-        result
+        run(|| {
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let control = Control::connect()?;
+            let made = control.call(
+                "createDisplay",
+                json!({ "sessionKey": KEY, "title": "File drag", "width": 1280, "height": 800 }),
+            )?;
+            let id = made["displayId"].clone();
+            let mut pids = Vec::new();
+            let pointer = cursor();
+            let front = probe(&["frontpid"])?;
+            let result = test(&control, &id, &mut pids);
+            for pid in pids {
+                std::process::Command::new("/bin/kill")
+                    .arg(pid.to_string())
+                    .status()
+                    .ok();
+            }
+            control
+                .call(
+                    "inputQueue",
+                    json!({ "sessionKey": KEY, "displayId": id, "action": "done" }),
+                )
+                .ok();
+            control
+                .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+                .ok();
+            hid(&["warp", &pointer.x.to_string(), &pointer.y.to_string()]).ok();
+            if probe(&["frontpid"])? != front {
+                probe(&["activate", front.trim()])?;
+            }
+            result
+        })
     })
 }
 
@@ -108,11 +93,12 @@ fn count(title: &str, key: &str) -> i64 {
     seen(title, key).parse().unwrap_or(0)
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
     let dir = std::env::temp_dir().join("agent-screen-filedrag");
-    std::fs::create_dir_all(&dir)?;
+    fs_err::create_dir_all(&dir)?;
     let file = dir.join(FILE);
-    std::fs::write(&file, "dropped by filedrag\n")?;
+    fs_err::write(&file, "dropped by filedrag\n")?;
     let (source_app, drop_app) = file_drag_apps()?;
     // A system drag session shows a transparent window of the source app
     // over every screen at the dragging level, 500, while it runs. One run
@@ -207,7 +193,7 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
     let (asked, dragged) = answered(0, false, "input-queue-decline", &|| Ok(()))?;
     sleep_ms(500);
     let (src, dst) = (title(&source)?, title(&drop)?);
-    println!("     background: {src:?} {dst:?} {dragged:?}");
+    e2e_println!("     background: {src:?} {dst:?} {dragged:?}");
     check(
         "a drag between two apps' windows asks for the user's pointer, and declined sends nothing",
         asked["waiting"] == 1
@@ -231,7 +217,7 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
             && seen(&src, "op") == "1"
             && count(&dst, "drops") == 1
             && seen(&dst, "got") == FILE
-            && !unsafe { CGEventSourceButtonState(0, 0) },
+            && !left_button_down(),
         format!("{src:?} {dst:?} {dragged:?}"),
     );
     // A web page needs a few dragover events before the drop.
@@ -276,7 +262,7 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
             .is_err_and(|e| e.to_string().contains("drop window"))
             && count(&src, "down") == downs
             && count(&dst, "drops") == 1
-            && !unsafe { CGEventSourceButtonState(0, 0) },
+            && !left_button_down(),
         format!("{src:?} {dst:?} {dragged:?}"),
     );
 
@@ -287,7 +273,7 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| out().join("Electron.app"));
     if !electron.exists() {
-        println!(
+        e2e_println!(
             "skip the web page drop: no Electron.app; copy one to target/e2e or set E2E_ELECTRON"
         );
         return Ok(());
@@ -411,7 +397,7 @@ fn web_drop(
             .and_then(|w| w.iter().find(|w| w["windowId"] == *source).cloned())
             .map(|w| w["title"].as_str().unwrap_or_default().to_string())
             .unwrap_or_default();
-    println!(
+    e2e_println!(
         "     web page: {} ({} dragover events over {} ms before the drop)",
         page["title"].as_str().unwrap_or_default(),
         harness_seen(&page, "over"),
@@ -425,7 +411,7 @@ fn web_drop(
             && count(&src, "began") == 2
             && count(&src, "ended") == 2
             && seen(&src, "op") == "1"
-            && !unsafe { CGEventSourceButtonState(0, 0) },
+            && !left_button_down(),
         format!("{:?} {src:?} {dragged:?}", page["title"]),
     );
     Ok(())

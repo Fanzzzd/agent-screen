@@ -12,7 +12,7 @@ use agent_screen_model::menu_guard::{
     after_close, close_poll, closes, step, watch_after_timeout, watching,
 };
 use agent_screen_model::open_menu::MENU_LAYER;
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -40,10 +40,8 @@ static GUARDING: Mutex<Guarding> = Mutex::new(Guarding {
     worker: None,
 });
 
-fn lock() -> std::sync::MutexGuard<'static, Guarding> {
-    GUARDING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+fn lock() -> parking_lot::MutexGuard<'static, Guarding> {
+    GUARDING.lock()
 }
 
 /// The guard's last list showed an agent's menu. A hold that ends by its
@@ -56,16 +54,12 @@ pub(crate) fn menu_listed() -> bool {
     MENUS_LISTED.load(Ordering::Relaxed)
 }
 
-fn own_pid() -> i32 {
-    i32::try_from(std::process::id()).unwrap_or(-1)
-}
-
 /// Wake a known menu's guard on the first held key or press. The
 /// input tap must never wait for the guard. If it is listing a new
 /// menu or updating its watch, the usual timed look still sees the
 /// input count. An early notification stays pending until the park.
 pub(crate) fn input_held() {
-    if let Ok(guarding) = GUARDING.try_lock()
+    if let Some(guarding) = GUARDING.try_lock()
         && guarding.opening.is_none()
         && let Some(worker) = &guarding.worker
     {
@@ -106,13 +100,13 @@ pub(crate) fn after_input(pid: i32) {
 /// A hold already in progress stays in charge. Never wait on the OS
 /// with the watch lock held.
 pub(crate) fn before_menu(pid: i32) {
-    if pid == own_pid() {
+    if pid == crate::num::own_pid() {
         return;
     }
     let prepared = Opening::new(
         pid,
         super::input::front(),
-        own_pid(),
+        crate::num::own_pid(),
         super::key_hold::user_input_seen(),
     )
     .map(|opening| Prepared {
@@ -124,7 +118,7 @@ pub(crate) fn before_menu(pid: i32) {
 }
 
 fn watch(pid: i32, prepared: Option<Prepared>) {
-    if pid == own_pid() {
+    if pid == crate::num::own_pid() {
         return;
     }
     let mut guarding = lock();
@@ -201,7 +195,7 @@ fn opening_waits(open: &[i32]) -> bool {
 
 fn run() {
     let mut guard = Guard {
-        own: own_pid(),
+        own: crate::num::own_pid(),
         hold: None,
         open: Vec::new(),
         listed: None,
@@ -248,7 +242,7 @@ impl Guard {
         if let Some((id, front)) = self.hold
             && !super::key_hold::holds(id)
         {
-            log::info!("menu guard: its hold of pid {front}'s input was taken over or ended");
+            tracing::info!("menu guard: its hold of pid {front}'s input was taken over or ended");
             self.hold = None;
         }
         // A release looks again at once, as the guard may hold for a new
@@ -286,7 +280,7 @@ impl Guard {
                     // even for several apps or repeated attempts.
                     self.closed_at = Some(Instant::now());
                     self.closing = why;
-                    log::debug!("menu guard: closing menus for {why:?}");
+                    tracing::debug!("menu guard: closing menus for {why:?}");
                     break;
                 }
                 Step::Release(end) => self.release(end),
@@ -328,7 +322,7 @@ impl Guard {
                 o.bounds = bounds;
                 continue;
             }
-            log::info!("menu guard: pid {pid}'s menu is open on an Agent Display");
+            tracing::info!("menu guard: pid {pid}'s menu is open on an Agent Display");
             self.open.push(Open {
                 pid,
                 window,
@@ -381,13 +375,13 @@ impl Guard {
         let Some(hold) = super::key_hold::start_yielding(front) else {
             if self.failed != Some(front) {
                 self.failed = Some(front);
-                log::info!("menu guard: can't hold pid {front}'s input yet; looking again");
+                tracing::info!("menu guard: can't hold pid {front}'s input yet; looking again");
             }
             return;
         };
         self.failed = None;
         self.hold = Some((hold.detach(), front));
-        log::info!(
+        tracing::info!(
             "menu guard: holding pid {front}'s input while {} agent menu(s) are open",
             self.open.len()
         );
@@ -409,7 +403,7 @@ impl Guard {
                 break;
             }
             let answer = super::ax::cancel_menu_until(o.pid, o.bounds.mid(), deadline, || true);
-            log::info!("menu guard: closing pid {}'s menu: {answer:?}", o.pid);
+            tracing::info!("menu guard: closing pid {}'s menu: {answer:?}", o.pid);
             match answer {
                 Cancel::Requested => o.dismissal.accept(),
                 Cancel::NotMenu => self.not_menus.push(o.window),
@@ -446,7 +440,7 @@ impl Guard {
     /// still open at the next look.
     fn keep_for_opening(&mut self) {
         if self.closed_at.take().is_some() {
-            log::info!("menu guard: menus closed; holding on for another menu");
+            tracing::info!("menu guard: menus closed; holding on for another menu");
         }
         self.closing = Why::UserInput;
     }
@@ -455,7 +449,7 @@ impl Guard {
     fn release(&mut self, end: End) {
         if let Some((id, front)) = self.hold.take() {
             super::key_hold::finish(id, end.hold_end());
-            log::info!("menu guard: released pid {front}'s input: {end:?}");
+            tracing::info!("menu guard: released pid {front}'s input: {end:?}");
         }
         let close_started = self.closed_at.take();
         let why = std::mem::replace(&mut self.closing, Why::UserInput);
@@ -475,7 +469,7 @@ impl Guard {
                 retry
             });
             if !stayed.is_empty() {
-                log::info!("menu guard: menus of {stayed:?} stayed open; no longer guarded");
+                tracing::info!("menu guard: menus of {stayed:?} stayed open; no longer guarded");
                 // An agent's input during the close may open a new menu.
                 lock().apps.retain(|(pid, last)| {
                     let stays = stayed.contains(pid);

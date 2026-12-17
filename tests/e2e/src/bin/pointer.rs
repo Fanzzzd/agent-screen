@@ -10,7 +10,7 @@
 use std::process::{Command, ExitCode, Stdio};
 
 use agent_screen_tests::{
-    Control, Rect, json, open_stage, out, run, sleep_ms, start_test_app, stop_test_app,
+    Control, Rect, e2e_println, json, open_stage, out, run, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result, bail};
 
@@ -37,7 +37,7 @@ fn record(control: &Control) -> Result<()> {
     let frame: Rect = serde_json::from_value(viewer["frame"].clone())?;
 
     let movie = out().join("pointer.mov");
-    let _ = std::fs::remove_file(&movie);
+    fs_err::remove_file(&movie).ok();
     let region = frame.map(|v| v.round().to_string()).join(",");
     let mut recorder = Command::new("/usr/sbin/screencapture")
         .args(["-v", "-x", "-V", "9", "-R", &region])
@@ -50,7 +50,9 @@ fn record(control: &Control) -> Result<()> {
 
     let at = |method: &str, x: f64, y: f64| {
         // A click on the empty display finds no window; the pointer shows anyway.
-        let _ = control.send(method, json!({ "displayId": id, "x": x, "y": y }));
+        control
+            .send(method, json!({ "displayId": id, "x": x, "y": y }))
+            .ok();
     };
     // A long diagonal, a short hop, a long horizontal, then up.
     at("move", 200.0, 150.0);
@@ -76,13 +78,13 @@ fn record(control: &Control) -> Result<()> {
     sleep_ms(1800);
 
     drop(recorder.stdin.take());
-    let _ = recorder.wait();
+    recorder.wait().ok();
     if !movie.exists() {
         bail!("screencapture recorded nothing");
     }
     let frames = out().join("pointer");
-    let _ = std::fs::remove_dir_all(&frames);
-    std::fs::create_dir_all(&frames)?;
+    fs_err::remove_dir_all(&frames).ok();
+    fs_err::create_dir_all(&frames)?;
     let ffmpeg = Command::new("ffmpeg")
         .args(["-y", "-loglevel", "error", "-i"])
         .arg(&movie)
@@ -93,6 +95,6 @@ fn record(control: &Control) -> Result<()> {
     if !ffmpeg.status.success() {
         bail!("{}", String::from_utf8_lossy(&ffmpeg.stderr));
     }
-    println!("{}", movie.display());
+    e2e_println!("{}", movie.display());
     Ok(())
 }

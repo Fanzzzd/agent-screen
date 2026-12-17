@@ -11,7 +11,8 @@ use super::stop_for_phone;
 use crate::phone::{DirectInput, ScrollPhase};
 use agent_screen_model::phone::{PhoneInfo, PhonePlatform, PhoneRoute, ScrollDirection};
 use agent_screen_model::phone_caps::WheelMode;
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 type Sent = Vec<(u32, ScrollPhase, f64)>;
@@ -61,7 +62,10 @@ fn scroll_gesture_resolves_once_per_trackpad_gesture() {
     let mut sent = Sent::new();
 
     let began = || {
-        assert!(state.try_lock().is_ok(), "resolve_live must not hold lock");
+        assert!(
+            state.try_lock().is_some(),
+            "resolve_live must not hold lock"
+        );
         Ok(77u32)
     };
     track(&state, 0, scroll(ScrollPhase::Began, 0.0), began, &mut sent).unwrap();
@@ -103,7 +107,7 @@ fn scroll_gesture_resolves_once_per_trackpad_gesture() {
         .unwrap();
     }
     assert_eq!(lookups, 2);
-    assert!(state.lock().unwrap().active.is_none());
+    assert!(state.lock().active.is_none());
 
     let discrete = || {
         lookups += 1;
@@ -125,12 +129,12 @@ fn scroll_gesture_resolves_once_per_trackpad_gesture() {
 fn scroll_gesture_drops_stale_events_after_disconnect_bumps_generation() {
     let state: Mutex<ScrollQueueState<u32>> = Mutex::new(ScrollQueueState::default());
     track_silent(&state, 0, scroll(ScrollPhase::Began, 0.0), || {
-        state.lock().unwrap().clear_and_bump();
+        state.lock().clear_and_bump();
         Ok(55u32)
     })
     .unwrap();
-    assert!(state.lock().unwrap().active.is_none());
-    let gen1 = state.lock().unwrap().generation;
+    assert!(state.lock().active.is_none());
+    let gen1 = state.lock().generation;
     let mut sent = Sent::new();
     track(
         &state,
@@ -148,25 +152,26 @@ fn scroll_gesture_drops_stale_events_after_disconnect_bumps_generation() {
         panic!("stale Ended must not resolve")
     })
     .unwrap();
-    assert_eq!(
-        state.lock().unwrap().active,
-        Some(ScrollGesture::Active(66))
-    );
+    assert_eq!(state.lock().active, Some(ScrollGesture::Active(66)));
 
-    let gen_before_fail = state.lock().unwrap().generation;
-    state.lock().unwrap().active = None;
+    let gen_before_fail = state.lock().generation;
+    state.lock().active = None;
     for phase in [ScrollPhase::Changed, ScrollPhase::None] {
-        let g_now = state.lock().unwrap().generation;
+        let g_now = state.lock().generation;
         track_silent(&state, g_now, scroll(phase, -4.0), || {
-            state.lock().unwrap().clear_and_bump();
+            state.lock().clear_and_bump();
             Err("stale lookup failure after disconnect".into())
         })
         .unwrap();
     }
-    assert!(state.lock().unwrap().generation > gen_before_fail);
+    assert!(state.lock().generation > gen_before_fail);
 }
 
 #[test]
+#[expect(
+    clippy::float_cmp,
+    reason = "exact pixel coordinates and input deltas are part of this test"
+)]
 fn live_scroll_queue_coalesces_backlog() {
     let info = PhoneInfo {
         id: "ios-sim:udid-1".into(),
@@ -302,6 +307,10 @@ fn coalesced_swipe_scroll_maps_accumulated_deltas_to_direction_and_clamped_amoun
 }
 
 #[test]
+#[expect(
+    clippy::float_cmp,
+    reason = "exact pixel coordinates and input deltas are part of this test"
+)]
 fn swipe_scroll_queue_scales_pixels_debounces_caps_reverses_and_drops_post_ended_momentum() {
     let info = PhoneInfo {
         id: "ios-usb:udid-scroll".into(),

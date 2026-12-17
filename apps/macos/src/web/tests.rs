@@ -62,6 +62,57 @@ fn test_feed_handle(
 }
 
 #[test]
+fn stopped_preview_cannot_take_a_fallback_screenshot() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let latest = Arc::new(Latest::default());
+    latest.note_stop(&screencapturekit::error::SCStreamErrorCode::UserStopped.into());
+    let source = encode::Source::Display {
+        display: 0,
+        pixels: (1280, 800),
+        latest,
+    };
+    let result = rt.block_on(encode::encode_off_main(source));
+    assert_eq!(result.expect_err("no screenshot"), "user stopped sharing");
+}
+
+#[test]
+fn expiring_preview_disconnects_viewers_and_invalidates_the_cached_jpeg() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (events, mut rx) = mpsc::unbounded();
+    let state = Arc::new(ServerState {
+        port: 0,
+        events,
+        registry: Mutex::new(Registry::default()),
+        runtime: rt.handle().clone(),
+    });
+    let (feed, _tx) = test_feed_handle(1, 42);
+    let token = {
+        let mut reg = state.registry.lock();
+        reg.feeds.insert(42, feed.clone());
+        reg.tokens
+            .issue(42, [0x22; TOKEN_BYTES], "Agent 1", (1280, 800))
+    };
+    let path = format!("/d/{token}/frame.jpg");
+    assert!(matches!(
+        feed::resolve_target(&state, &path),
+        Some(feed::Resolved::FrameInstant(_))
+    ));
+    expire_preview(&state, 42);
+    assert!(feed.stopped());
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Event::Unsubscribe { display: 42 })
+    ));
+    for suffix in ["", "/frame.jpg", "/stream"] {
+        assert!(feed::resolve_target(&state, &format!("/d/{token}{suffix}")).is_none());
+    }
+}
+
+#[test]
 fn stalled_stream_write_times_out_and_expiry_cuts_pending_write() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -117,7 +168,7 @@ fn page_localizes_readonly_text_and_frame_reuses_feed_with_grace() {
         runtime: rt.handle().clone(),
     });
     let token = {
-        let mut reg = state.registry.lock().unwrap();
+        let mut reg = state.registry.lock();
         let tok = reg
             .tokens
             .issue(42, [0x22; TOKEN_BYTES], "Agent 1", (2560, 1600));
@@ -127,8 +178,7 @@ fn page_localizes_readonly_text_and_frame_reuses_feed_with_grace() {
         feed.active_clients.store(0, Ordering::Release);
         feed.stream_clients.store(0, Ordering::Release);
         feed.leases.store(1, Ordering::Release);
-        *feed.grace_until.lock().unwrap() =
-            Some(tokio::time::Instant::now() + Duration::from_secs(5));
+        *feed.grace_until.lock() = Some(tokio::time::Instant::now() + Duration::from_secs(5));
         std::mem::forget(tx);
         reg.feeds.insert(42, feed);
         reg.next_gen = 1;
@@ -185,8 +235,22 @@ fn page_localizes_readonly_text_and_frame_reuses_feed_with_grace() {
             let raw = client.await.unwrap();
             assert!(raw.starts_with(b"HTTP/1.1 200 OK\r\n"));
         }
-        let reg = state.registry.lock().unwrap();
+        let reg = state.registry.lock();
         assert_eq!(reg.feeds.get(&42).map(|f| f.generation), Some(1));
         assert!(events_rx.try_recv().is_err());
     });
+}
+
+#[test]
+fn state_file_deletion_requires_matching_pid() {
+    assert!(owns_state_file(r#"{"port":8080,"pid":42}"#, 42));
+    assert!(owns_state_file(r#"{"pid":42}"#, 42));
+    assert!(!owns_state_file(r#"{"port":8080,"pid":99}"#, 42));
+    assert!(!owns_state_file(r#"{"pid":99}"#, 42));
+    assert!(!owns_state_file(r#"{"port":8080}"#, 42));
+    assert!(!owns_state_file("[42]", 42));
+    assert!(!owns_state_file("[8080, 42]", 42));
+    assert!(!owns_state_file("42", 42));
+    assert!(!owns_state_file("not json", 42));
+    assert!(!owns_state_file("", 42));
 }

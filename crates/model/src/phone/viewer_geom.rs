@@ -1,6 +1,8 @@
 //! Viewer geometry for phones: mapping Viewer points to phone pixels, the
 //! pointer state machine, gesture classification, and frame padding.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScrollDirection {
     Up,
@@ -265,7 +267,7 @@ pub fn visible_frame(frame: (u32, u32), screen: (u32, u32)) -> (u32, u32) {
     let (fw, fh) = frame;
     let (mut sw, mut sh) = screen;
     if (sw > sh) != (fw > fh) {
-        std::mem::swap(&mut sw, &mut sh);
+        core::mem::swap(&mut sw, &mut sh);
     }
     let pad = |f: u32, s: u32| s > 0 && s <= f && f - s < MAX_FRAME_PADDING;
     if pad(fw, sw) && pad(fh, sh) {

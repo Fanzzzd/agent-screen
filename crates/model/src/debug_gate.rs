@@ -8,6 +8,8 @@
 //! those only on an instance beside the user's (`AGENTSCREEN_INSTANCE`, or
 //! the `dev` bundle), and some only on the `e2e` instance.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 /// How far a method reaches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reach {
@@ -27,6 +29,7 @@ pub enum Reach {
 /// Every debug method and how far it reaches; `debugShow` by surface.
 pub const METHODS: &[(&str, Reach)] = &[
     // Read only.
+    ("debugActivationHold", Reach::Inspect),
     ("debugAgentReady", Reach::Inspect),
     ("debugCard", Reach::Inspect),
     ("debugCheckForUpdates", Reach::Inspect),
@@ -88,6 +91,7 @@ pub const METHODS: &[(&str, Reach)] = &[
     ("debugMoveApp", Reach::E2e),
     ("debugPhoneViewerPointer", Reach::E2e),
     ("debugPressDelay", Reach::E2e),
+    ("debugReleasePointer", Reach::E2e),
     ("debugResetHelper", Reach::E2e),
     ("debugSnapshot", Reach::E2e),
     ("debugTransit", Reach::E2e),
@@ -233,7 +237,7 @@ const CONSENT_SURFACES: &[&str] = &[
 ];
 
 /// The rows `setup-jump:` scrolls Settings to: navigation only.
-const JUMP_ROWS: &[&str] = &["aerospace", "colorsync", "notifications"];
+const JUMP_ROWS: &[&str] = &["aerospace", "colorsync", "notifications", "park"];
 
 /// Whether `row` is a Settings row `setup-jump:` may scroll to: a listed
 /// row, or a client's, `client-<id>` with a lowercase id.
@@ -339,6 +343,7 @@ mod tests {
     use super::*;
 
     const ALLOWED_IN_RELEASE: &[&str] = &[
+        "debugActivationHold",
         "debugAgentReady",
         "debugCard",
         "debugCheckForUpdates",
@@ -450,13 +455,13 @@ mod tests {
             let on = |instance| allowed(method, None, true, false, instance);
             match reach {
                 Reach::Inspect | Reach::Test => {
-                    assert!(on(None) && on(Some("dev")) && on(Some("e2e")), "{method}")
+                    assert!(on(None) && on(Some("dev")) && on(Some("e2e")), "{method}");
                 }
                 Reach::Consent => {
-                    assert!(!on(None) && on(Some("dev")) && on(Some("e2e")), "{method}")
+                    assert!(!on(None) && on(Some("dev")) && on(Some("e2e")), "{method}");
                 }
                 Reach::E2e => {
-                    assert!(!on(None) && !on(Some("dev")) && on(Some("e2e")), "{method}")
+                    assert!(!on(None) && !on(Some("dev")) && on(Some("e2e")), "{method}");
                 }
             }
         }
@@ -634,6 +639,7 @@ mod tests {
             "setup-pane-autonomy",
             "setup-jump:notifications",
             "setup-jump:aerospace",
+            "setup-jump:park",
             "setup-jump:client-claude-code",
         ] {
             assert_eq!(

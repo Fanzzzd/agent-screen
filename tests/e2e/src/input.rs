@@ -1,7 +1,7 @@
 use crate::runner::{FIRST_FAILURE, PASSES};
 use crate::{
-    Control, card_of, command, env_is, failed, json, locked, manifest, now_ms, probe, sh, sleep_ms,
-    tool,
+    Control, card_of, command, env_is, failed, json, locked, manifest, now_millis, now_ms, probe,
+    sh, sleep_ms, tool,
 };
 use anyhow::{Context, Result};
 use std::process::Stdio;
@@ -25,7 +25,7 @@ pub fn plain_keyboard() -> Option<String> {
                 && probe(&["source"]).is_ok_and(|now| now.trim() == *layout)
         });
     if !picked {
-        println!("note: no plain keyboard layout to select; {source} stays current");
+        crate::e2e_println!("note: no plain keyboard layout to select; {source} stays current");
     }
     Some(source)
 }
@@ -35,7 +35,7 @@ pub fn restore_input_source(source: Option<String>) {
     if let Some(source) = source
         && probe(&["source"]).is_ok_and(|now| now.trim() != source)
     {
-        let _ = hid(&["source", &source]);
+        hid(&["source", &source]).ok();
     }
 }
 
@@ -45,24 +45,24 @@ pub fn restore_input_source(source: Option<String>) {
 /// badge again with the current step and each check, then the
 /// result and "可以操作了" when the script ends, whatever the result: a
 /// skip, an error and a panic too. One per process, however many
-/// threads the script runs. E2E_NO_SIGN=1 turns it off.
+/// threads the script runs. `E2E_NO_SIGN=1` turns it off.
 struct Sign {
     child: std::process::Child,
     acks: std::io::BufReader<std::process::ChildStdout>,
     hidden: usize,
 }
 
-static SIGN: std::sync::Mutex<Option<Sign>> = std::sync::Mutex::new(None);
+static SIGN: parking_lot::Mutex<Option<Sign>> = parking_lot::Mutex::new(None);
 
-fn sign() -> std::sync::MutexGuard<'static, Option<Sign>> {
-    SIGN.lock().unwrap_or_else(|e| e.into_inner())
+fn sign() -> parking_lot::MutexGuard<'static, Option<Sign>> {
+    SIGN.lock()
 }
 
 impl Sign {
     fn say(&mut self, line: &str) {
         use std::io::Write;
         if let Some(stdin) = self.child.stdin.as_mut() {
-            let _ = writeln!(stdin, "{line}");
+            writeln!(stdin, "{line}").ok();
         }
     }
 }
@@ -84,7 +84,7 @@ static COUNTDOWN: std::sync::Once = std::sync::Once::new();
 /// Count down from 3 on the sign, once per run, and return once the count
 /// is over. A script calls it after its setup, right before its first step
 /// that needs hands off. A script that doesn't call it counts down at its
-/// first real input, create_display, launch_app or debugShow. Later calls return at
+/// first real input, `create_display`, `launch_app` or debugShow. Later calls return at
 /// once; other threads wait for the count to end. Outside `run`, nothing.
 pub fn countdown() {
     if !RUNNING.load(Ordering::SeqCst) {
@@ -122,7 +122,7 @@ fn start_sign(name: &str) {
     if !open_sign() {
         return;
     }
-    let Some(mut sign) = self::sign().take() else {
+    let Some(mut sign) = sign().take() else {
         return;
     };
     match acts {
@@ -163,7 +163,7 @@ pub(crate) fn open_sign() -> bool {
     let mut child = match started {
         Ok(child) => child,
         Err(e) => {
-            println!("no sign: {e:#}");
+            crate::e2e_println!("no sign: {e:#}");
             return false;
         }
     };
@@ -178,7 +178,7 @@ pub(crate) fn open_sign() -> bool {
     {
         use std::io::BufRead;
         let mut ready = String::new();
-        let _ = sign.acks.read_line(&mut ready);
+        sign.acks.read_line(&mut ready).ok();
     }
     sign.say(&format!("badge {}", script_name()));
     *self::sign() = Some(sign);
@@ -189,9 +189,9 @@ pub(crate) fn open_sign() -> bool {
 /// 1970: the watch for the user's input leaves it out.
 static OWN_INPUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// When the user first used the Mac during the run, in seconds into it.
-pub(super) static YOU_ACTED: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+pub(super) static YOU_ACTED: parking_lot::Mutex<Option<u64>> = parking_lot::Mutex::new(None);
 
-/// With E2E_ABORT_ON_INPUT=1, a run the user touched stops acting: from
+/// With `E2E_ABORT_ON_INPUT=1`, a run the user touched stops acting: from
 /// then on every action, new display and real input of the script fails,
 /// so it ends through its usual cleanup. Reads, ends and closes still go.
 pub fn stop_if_you_acted(what: &str) -> Result<()> {
@@ -219,7 +219,7 @@ pub fn stop_if_you_acted(what: &str) -> Result<()> {
     if !env_is("E2E_ABORT_ON_INPUT", "1") || !ACTS.contains(&what) {
         return Ok(());
     }
-    match *YOU_ACTED.lock().unwrap_or_else(|e| e.into_inner()) {
+    match *YOU_ACTED.lock() {
         Some(at) => {
             anyhow::bail!("stopped: you used the Mac {at} s into the run, so {what} wasn't sent")
         }
@@ -234,12 +234,12 @@ fn watch_for_you() {
     std::thread::spawn(move || {
         loop {
             sleep_ms(500);
-            let own = OWN_INPUT.load(Ordering::SeqCst) as u128;
+            let own = u128::from(OWN_INPUT.load(Ordering::SeqCst));
             let ours = own > 0 && now_ms().saturating_sub(own) < 1500;
             if idle_seconds() == 0 && !ours && started.elapsed() > Duration::from_secs(1) {
                 let at = started.elapsed().as_secs();
-                *YOU_ACTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
-                println!(
+                *YOU_ACTED.lock() = Some(at);
+                crate::e2e_println!(
                     "     you used the mouse or keyboard {at} s into the run; results may be off"
                 );
                 sign_step("you used the Mac: results may be off / 检测到你的操作，结果可能不准");
@@ -257,6 +257,7 @@ pub fn sign_step(text: &str) {
 }
 
 /// How a script ended, as the sign shows it.
+#[derive(Clone, Copy)]
 pub(crate) enum Outcome<'a> {
     Passed,
     Failed,
@@ -276,11 +277,7 @@ pub(crate) fn finish_sign(outcome: Outcome) {
         }
         Outcome::Failed => {
             let n = failed().max(1);
-            let first = FIRST_FAILURE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-                .unwrap_or_default();
+            let first = FIRST_FAILURE.lock().clone().unwrap_or_default();
             format!("fail {n} 项失败 / {n} failed\t{name}: {first}")
         }
         Outcome::Skipped(reason) => format!("skip 跳过 / skipped\t{name}: {reason}"),
@@ -301,7 +298,7 @@ pub fn hide_sign() -> SignHidden {
             sign.say("hide");
             // The overlay answers once WindowServer stops listing it.
             let mut ack = String::new();
-            let _ = sign.acks.read_line(&mut ack);
+            sign.acks.read_line(&mut ack).ok();
         }
     }
     SignHidden(())
@@ -324,9 +321,9 @@ pub fn hid(args: &[&str]) -> Result<String> {
     countdown();
     stop_if_you_acted("hid")?;
     let _hidden = (args.first() == Some(&"hover") && args.len() > 3).then(hide_sign);
-    OWN_INPUT.store(now_ms() as u64, Ordering::SeqCst);
+    OWN_INPUT.store(now_millis(), Ordering::SeqCst);
     let result = sh(tool("hid")?, args);
-    OWN_INPUT.store(now_ms() as u64, Ordering::SeqCst);
+    OWN_INPUT.store(now_millis(), Ordering::SeqCst);
     result
 }
 
@@ -334,7 +331,7 @@ pub fn hid(args: &[&str]) -> Result<String> {
 /// `hid`: the watch for the user's input leaves it out.
 pub fn own_input_now() {
     countdown();
-    OWN_INPUT.store(now_ms() as u64, Ordering::SeqCst);
+    OWN_INPUT.store(now_millis(), Ordering::SeqCst);
 }
 
 /// Click a painted Help Card button in the test app through real HID input.
@@ -357,7 +354,7 @@ pub fn click_card_button(control: &Control, pid: u32, button: &str) -> Result<(f
     );
     let x = card.x + rect[0] + rect[2] / 2.0;
     let y = card.y + rect[1] + rect[3] / 2.0;
-    println!(
+    crate::e2e_println!(
         "     actual HID click {button} at ({x}, {y}), card {} bounds {b}",
         card.id
     );
@@ -376,7 +373,7 @@ fn wait_until(limit: Duration, mut ready: impl FnMut() -> Option<&'static str>) 
             return true;
         };
         if shown != Some(waiting) {
-            println!("waiting: {waiting}");
+            crate::e2e_println!("waiting: {waiting}");
             if open_sign() {
                 sign_step(&format!("waiting / 等待中: {waiting}"));
             }
@@ -395,7 +392,7 @@ fn counts_down() -> bool {
 }
 
 /// Seconds without mouse or keyboard input before a script starts:
-/// E2E_IDLE_SECS, 3 by default.
+/// `E2E_IDLE_SECS`, 3 by default.
 fn quiet_seconds() -> u64 {
     std::env::var("E2E_IDLE_SECS")
         .ok()
@@ -417,7 +414,7 @@ fn idle_seconds() -> u64 {
 
 /// Wait until the user has stopped for a moment (`quiet_seconds`), has no
 /// Agent Display open (restarting the app ends every display) and the
-/// screen is unlocked. E2E_NOW=1 skips the wait.
+/// screen is unlocked. `E2E_NOW=1` skips the wait.
 pub fn wait_for_quiet() -> bool {
     if env_is("E2E_NOW", "1") {
         return true;
@@ -459,13 +456,13 @@ pub fn wait_for_unlocked() -> bool {
 /// for the user land there.
 pub struct Holder {
     child: std::process::Child,
-    printed: std::sync::Arc<std::sync::Mutex<String>>,
+    printed: std::sync::Arc<parking_lot::Mutex<String>>,
 }
 
 impl Holder {
     /// Start it for `seconds`; it takes the front and its field the
     /// keyboard.
-    pub fn start(seconds: u32) -> Result<Holder> {
+    pub fn start(seconds: u32) -> Result<Self> {
         use std::io::Read;
         let mut child = command(tool("keyholder")?)
             .arg(seconds.to_string())
@@ -473,7 +470,7 @@ impl Holder {
             .stdout(Stdio::piped())
             .spawn()?;
         let mut stdout = child.stdout.take().context("keyholder's stdout")?;
-        let printed = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let printed = std::sync::Arc::new(parking_lot::Mutex::new(String::new()));
         let sink = printed.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 256];
@@ -481,12 +478,10 @@ impl Holder {
                 if n == 0 {
                     break;
                 }
-                if let Ok(mut s) = sink.lock() {
-                    s.push_str(&String::from_utf8_lossy(&buf[..n]));
-                }
+                sink.lock().push_str(&String::from_utf8_lossy(&buf[..n]));
             }
         });
-        Ok(Holder { child, printed })
+        Ok(Self { child, printed })
     }
 
     pub fn pid(&self) -> u32 {
@@ -495,12 +490,12 @@ impl Holder {
 
     /// Everything it printed: key changes and each text, in order.
     pub fn printed(&self) -> String {
-        self.printed.lock().map(|s| s.clone()).unwrap_or_default()
+        self.printed.lock().clone()
     }
 
     /// The field's text now.
     pub fn text(&self) -> String {
-        let printed = self.printed.lock().map(|s| s.clone()).unwrap_or_default();
+        let printed = self.printed.lock().clone();
         printed
             .lines()
             .rev()
@@ -511,14 +506,14 @@ impl Holder {
 
     /// Bring it to the front again.
     pub fn activate(&self) {
-        let _ = probe(&["activate", &self.pid().to_string()]);
+        probe(&["activate", &self.pid().to_string()]).ok();
     }
 }
 
 impl Drop for Holder {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.child.kill().ok();
+        self.child.wait().ok();
     }
 }
 

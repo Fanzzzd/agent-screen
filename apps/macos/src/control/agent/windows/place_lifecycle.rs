@@ -20,6 +20,7 @@ use std::time::Duration;
 
 #[derive(Clone)]
 pub(in crate::control::agent) enum MoveAuth {
+    Grant(Option<String>),
     /// Automatic Review Display transfer under YOLO (#414).
     Review(Option<String>),
     /// Post-placement retry of a Review Display transfer: also refuses to pull
@@ -37,25 +38,24 @@ pub(in crate::control::agent) enum MoveAuth {
 impl MoveAuth {
     pub(in crate::control::agent) fn for_retry(self) -> Self {
         match self {
-            MoveAuth::Review(b) | MoveAuth::ReviewRetry(b) => MoveAuth::ReviewRetry(b),
-            MoveAuth::UserWindow { bundle, in_transit } => {
-                MoveAuth::UserWindow { bundle, in_transit }
-            }
-            MoveAuth::TurnWaiter(b) => MoveAuth::TurnWaiter(b),
+            Self::Review(b) | Self::ReviewRetry(b) => Self::ReviewRetry(b),
+            other => other,
         }
     }
 
-    fn allowed_now(&self, window: u32) -> bool {
+    pub(in crate::control::agent) fn allowed_now(&self, window: u32) -> bool {
         match self {
-            MoveAuth::Review(b) => crate::autonomy::review_window_allowed_now(window, b.as_deref()),
-            MoveAuth::ReviewRetry(b) => {
+            Self::Grant(b) => !crate::autonomy::window_subject(window, b.as_deref())
+                .requires_consent(crate::autonomy::unrestricted()),
+            Self::Review(b) => crate::autonomy::review_window_allowed_now(window, b.as_deref()),
+            Self::ReviewRetry(b) => {
                 !crate::mac::activity::pressed_on(window)
                     && crate::autonomy::review_window_allowed_now(window, b.as_deref())
             }
-            MoveAuth::UserWindow { bundle, in_transit } => {
+            Self::UserWindow { bundle, in_transit } => {
                 crate::autonomy::user_window_allowed_now(window, bundle.as_deref(), *in_transit)
             }
-            MoveAuth::TurnWaiter(b) => {
+            Self::TurnWaiter(b) => {
                 crate::autonomy::unrestricted() || !crate::autonomy::is_protected_raw(b.as_deref())
             }
         }
@@ -85,16 +85,16 @@ pub(in crate::control::agent) enum ReopenCheck {
 impl ReopenCheck {
     pub(super) fn resolve_initial(self, target: WindowTarget) -> Self {
         match self {
-            ReopenCheck::IfReopened => reopened_token(target)
+            Self::IfReopened => reopened_token(target)
                 .map(ReopenCheck::Token)
-                .unwrap_or(ReopenCheck::None),
+                .unwrap_or(Self::None),
             other => other,
         }
     }
 
     fn for_retry(self) -> Self {
         match self {
-            ReopenCheck::TokenFrom { token, from, .. } => ReopenCheck::TokenFrom {
+            Self::TokenFrom { token, from, .. } => Self::TokenFrom {
                 token,
                 from,
                 allow_from_source: false,
@@ -106,9 +106,9 @@ impl ReopenCheck {
     /// `(token, source_display, allow_moving_from_source)`
     fn spec(self) -> Option<(u64, Option<DisplayId>, bool)> {
         match self {
-            ReopenCheck::None | ReopenCheck::IfReopened => None,
-            ReopenCheck::Token(tok) => Some((tok, None, false)),
-            ReopenCheck::TokenFrom {
+            Self::None | Self::IfReopened => None,
+            Self::Token(tok) => Some((tok, None, false)),
+            Self::TokenFrom {
                 token,
                 from,
                 allow_from_source,
@@ -155,7 +155,11 @@ pub(in crate::control::agent) async fn place_once_for_lifetime(
     let placed = cx
         .background_executor()
         .spawn(async move {
-            let valid = move || {
+            // The lane and AX both report a stopped guard as a display end.
+            // Capture a changed record at the check that actually stopped
+            // the write, before another transfer can roll back (#518).
+            let record_changed = std::cell::Cell::new(false);
+            let valid = || {
                 let fast_state_ok = || {
                     live_flag.load(std::sync::atomic::Ordering::Acquire)
                         && !forwarder.agent_stopped()
@@ -163,13 +167,17 @@ pub(in crate::control::agent) async fn place_once_for_lifetime(
                             .as_ref()
                             .is_none_or(|(a, s)| a.load(std::sync::atomic::Ordering::Acquire) == *s)
                         && expected_record.is_none_or(|(lt, ser)| {
-                            windows::has_record_serial(
+                            let current = windows::has_record_serial(
                                 id,
                                 lt,
                                 target.window_id,
                                 ser,
                                 own_handover_serial,
-                            )
+                            );
+                            if !current {
+                                record_changed.set(true);
+                            }
+                            current
                         })
                 };
                 if !fast_state_ok() {
@@ -199,7 +207,7 @@ pub(in crate::control::agent) async fn place_once_for_lifetime(
                         }));
                 allowed && reopened_can_return(target, tok) && fast_state_ok()
             };
-            match review_source {
+            let result = match review_source {
                 Some((src, true)) => {
                     windows::place_stranded_on_review_if(target, id, screen.as_deref(), src, valid)
                 }
@@ -207,13 +215,90 @@ pub(in crate::control::agent) async fn place_once_for_lifetime(
                     windows::place_from_review_if(target, id, screen.as_deref(), src, valid)
                 }
                 None => windows::place_for_agent_if(target, id, screen.as_deref(), valid),
-            }
+            };
+            placement_result(
+                result,
+                live_flag.load(std::sync::atomic::Ordering::Acquire),
+                record_changed.get(),
+            )
         })
         .await;
     if placed.is_err()
         && let Some((tok, from_src, _)) = reopen_spec
         && off(cx, move || reopened_user_took_for(target, Some(tok))).await
     {
+        let back = ReturnedReopen {
+            target,
+            id,
+            initial,
+            tok,
+            from_src,
+            expected_record,
+            expected_record_serial,
+            own_handover_serial,
+        };
+        if back.to_user(core, cx).await {
+            return Err(REOPEN_USER_TAKEN_MSG.into());
+        }
+    }
+    placed
+}
+
+fn placement_result(
+    result: Result<(), String>,
+    live: bool,
+    record_changed: bool,
+) -> Result<(), String> {
+    match result {
+        Err(_) if !live => Err("the display ended".into()),
+        Err(_) if record_changed => Err("the window moved meanwhile".into()),
+        other => other,
+    }
+}
+
+#[test]
+fn regression_529_a_superseded_placement_is_not_a_display_end() {
+    let target = WindowTarget {
+        window_id: 10192,
+        pid: 30,
+    };
+    let lane = windows::place_for_agent_if(target, 120, None, || false);
+    let ax = Err(ax::MoveError::Cancelled.to_string());
+    for cancelled in [lane, ax] {
+        assert_eq!(
+            placement_result(cancelled.clone(), false, true).unwrap_err(),
+            "the display ended"
+        );
+        assert_eq!(
+            placement_result(cancelled, true, true).unwrap_err(),
+            "the window moved meanwhile"
+        );
+    }
+}
+
+struct ReturnedReopen {
+    target: WindowTarget,
+    id: DisplayId,
+    initial: Option<(crate::model::DisplayKind, u64)>,
+    tok: u64,
+    from_src: Option<DisplayId>,
+    expected_record: Option<(u64, u64)>,
+    expected_record_serial: Option<u64>,
+    own_handover_serial: Option<u64>,
+}
+
+impl ReturnedReopen {
+    async fn to_user(&self, core: &Entity<Core>, cx: &mut AsyncApp) -> bool {
+        let Self {
+            target,
+            id,
+            initial,
+            tok,
+            from_src,
+            expected_record,
+            expected_record_serial,
+            own_handover_serial,
+        } = *self;
         // Lane-serialized check & return if AXPosition landed on `id` before
         // AXSize cancelled, gated on `reopened_can_return` + active record
         // serial AFTER the source-display geometry check, and only returning
@@ -242,35 +327,31 @@ pub(in crate::control::agent) async fn place_once_for_lifetime(
             })
         })
         .await;
-        if off_id_and_ours {
-            let committed = core.update(cx, |c, cx| {
-                windows::try_in_window_lane(target.window_id, || {
-                    if same_lifetime_in(c, id, initial)
-                        && reopened_can_return(target, tok)
-                        && c.displays.get(id).is_some_and(|d| {
-                            d.handing_over_serial(target.window_id) == own_handover_serial
-                                && expected_record_serial.is_none_or(|ser| {
-                                    d.record_serial(target.window_id) == Some(ser)
-                                })
-                        })
-                        && windows::confirmed_on_user_display(target)
-                        && reopened_can_return(target, tok)
-                    {
-                        keep_reopened_with_user(c, id, target);
-                        cx.notify();
-                        true
-                    } else {
-                        false
-                    }
-                })
-                .unwrap_or(false)
-            });
-            if committed {
-                return Err(REOPEN_USER_TAKEN_MSG.into());
-            }
+        if !off_id_and_ours {
+            return false;
         }
+        core.update(cx, |c, cx| {
+            windows::try_in_window_lane(target.window_id, || {
+                if same_lifetime_in(c, id, initial)
+                    && reopened_can_return(target, tok)
+                    && c.displays.get(id).is_some_and(|d| {
+                        d.handing_over_serial(target.window_id) == own_handover_serial
+                            && expected_record_serial
+                                .is_none_or(|ser| d.record_serial(target.window_id) == Some(ser))
+                    })
+                    && windows::confirmed_on_user_display(target)
+                    && reopened_can_return(target, tok)
+                {
+                    keep_reopened_with_user(c, id, target);
+                    cx.notify();
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false)
+        })
     }
-    placed
 }
 
 /// Move a window onto display `id` and keep it there, stopping immediately
@@ -348,7 +429,7 @@ pub(in crate::control::agent) async fn place_and_hold_for_lifetime_with(
                     .into(),
             );
         }
-        log::info!(
+        tracing::info!(
             "window {} left display {id} after place_window; placing again",
             target.window_id
         );
@@ -420,7 +501,7 @@ pub(crate) async fn place_and_hold(
                     .into(),
             );
         }
-        log::info!(
+        tracing::info!(
             "window {} left display {id} after place_window; placing again",
             target.window_id
         );
@@ -462,7 +543,11 @@ pub(in crate::control::agent) async fn held(
 
 /// Move a window onto a display for the agent, off the main thread. A
 /// window the user took back stays where it went.
-pub async fn place(target: WindowTarget, id: DisplayId, cx: &mut AsyncApp) -> Result<(), String> {
+pub(crate) async fn place(
+    target: WindowTarget,
+    id: DisplayId,
+    cx: &mut AsyncApp,
+) -> Result<(), String> {
     let screen = MainThreadMarker::new().and_then(|mtm| app::screen_name(id, mtm));
     cx.background_executor()
         .spawn(async move { windows::place_for_agent(target, id, screen.as_deref()) })

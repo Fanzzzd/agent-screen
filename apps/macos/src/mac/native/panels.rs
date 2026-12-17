@@ -1,11 +1,12 @@
 use super::{keep, later, main_runloop};
 use block2::RcBlock;
+use objc2::ffi::object_setClass;
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, Message, msg_send, sel};
 use objc2_app_kit::{
     NSAnimationContext, NSApplication, NSColor, NSEvent, NSEventMask, NSEventModifierFlags,
-    NSEventType, NSView, NSWindow, NSWindowCollectionBehavior,
+    NSEventType, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use std::cell::RefCell;
@@ -26,42 +27,52 @@ thread_local! {
 /// system shadow. The window takes them only over its content.
 pub(crate) fn own_shadow(window: &NSWindow, margin: [f64; 4]) {
     window.setHasShadow(false);
-    // GPUI opens every window titled, its content under a hidden title bar.
-    // macOS draws a titled window's light rim along its top edge, which
-    // showed as a line across the top of the transparent margin. The app
-    // draws these windows' outline itself. A new style mask makes the
-    // window its own first responder, so GPUI's view, which takes the keys
-    // and holds the input context, is made first responder again.
-    let responder = window.firstResponder();
-    window.setStyleMask(window.styleMask() & !objc2_app_kit::NSWindowStyleMask::Titled);
-    if let Some(responder) = responder {
-        window.makeFirstResponder(Some(&responder));
-    }
+    // GPUI makes a window with no title bar titled, its content under the
+    // hidden title bar. On macOS 26 a titled window's frame draws a 1-pt
+    // highlight along its top edge, over the clear margin above the card:
+    // a line across the whole window. Borderless, the frame draws nothing.
+    // The new frame takes first responder from GPUI's view, which then
+    // gets no keys: give it back.
+    // Callers hold GPUI's `App` while they set a window up, and the frame
+    // change calls GPUI's resize callback, which needs the `App` and then
+    // only logs "RefCell already borrowed". On the next turn of the run
+    // loop the callback finds it free. Call it before `set_keyable` or
+    // `set_keyable_while_typing`, whose class change must come after this
+    // one (`subclass_later`).
+    let titled = window.retain();
+    later(move || {
+        let responder = titled.firstResponder();
+        titled.setStyleMask(titled.styleMask() & !NSWindowStyleMask::Titled);
+        titled.makeFirstResponder(responder.as_deref());
+    });
     let first = MARGINS.with(|m| {
         let mut m = m.borrow_mut();
         m.push((window.retain(), margin));
         m.len() == 1
     });
     if first {
-        let follow = |_: &NSEvent| super::follow_pointer(NSEvent::mouseLocation());
+        let follow = |_: &NSEvent| follow_pointer(NSEvent::mouseLocation());
         let mask =
             NSEventMask::MouseMoved | NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp;
+        // SAFETY: AppKit passes the handler a non-null pointer to an `NSEvent` that outlives the call.
         let global = RcBlock::new(move |event: NonNull<NSEvent>| follow(unsafe { event.as_ref() }));
         if let Some(monitor) = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &global)
         {
             keep(monitor);
         }
         let local = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+            // SAFETY: AppKit passes the handler a non-null pointer to an `NSEvent` that outlives the call.
             follow(unsafe { event.as_ref() });
             event.as_ptr()
         });
         if let Some(monitor) =
+            // SAFETY: the handler returns the event it was given or null, as the local monitor contract allows, and AppKit retains the handler.
             unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &local) }
         {
             keep(monitor);
         }
     }
-    super::follow_pointer(NSEvent::mouseLocation());
+    follow_pointer(NSEvent::mouseLocation());
 }
 
 /// The margin `own_shadow` gave `window`, or none.
@@ -69,7 +80,7 @@ pub(crate) fn margin(window: &NSWindow) -> [f64; 4] {
     MARGINS.with(|m| {
         m.borrow()
             .iter()
-            .find(|(w, _)| std::ptr::eq::<NSWindow>(&**w, window))
+            .find(|(w, _)| std::ptr::eq::<NSWindow>(&raw const **w, window))
             .map_or([0.0; 4], |(_, margin)| *margin)
     })
 }
@@ -98,24 +109,36 @@ pub(crate) fn follow_pointer(at: NSPoint) {
     // A press keeps its window: a drag in the Viewer's picture that leaves
     // the card still ends there.
     let pressed = NSEvent::pressedMouseButtons() != 0;
-    MARGINS.with(|m| {
-        for (window, margin) in m.borrow().iter() {
-            if !window.isVisible() {
-                continue;
-            }
-            let content = inset(window.frame(), *margin);
-            let over = at.x >= content.origin.x
-                && at.x <= content.origin.x + content.size.width
-                && at.y >= content.origin.y
-                && at.y <= content.origin.y + content.size.height;
-            if pressed && !over && !window.ignoresMouseEvents() {
-                continue;
-            }
-            if window.ignoresMouseEvents() == over {
-                window.setIgnoresMouseEvents(!over);
-            }
+    // A copy, so no AppKit call below runs with `MARGINS` borrowed: one
+    // that calls back into `own_shadow` or `margin` would find it taken.
+    let windows = MARGINS.with(|m| m.borrow().clone());
+    for (window, margin) in windows {
+        if !window.isVisible() {
+            continue;
         }
-    });
+        let over = contains(inset(window.frame(), margin), at);
+        if let Some(ignore) = ignore_mouse(over, pressed, window.ignoresMouseEvents()) {
+            window.setIgnoresMouseEvents(ignore);
+        }
+    }
+}
+
+/// Whether `at` is in `rect`, edges included.
+fn contains(rect: NSRect, at: NSPoint) -> bool {
+    at.x >= rect.origin.x
+        && at.x <= rect.origin.x + rect.size.width
+        && at.y >= rect.origin.y
+        && at.y <= rect.origin.y + rect.size.height
+}
+
+/// What a window with a margin sets `ignoresMouseEvents` to, or none to
+/// leave it: it takes mouse events only with the pointer `over` its
+/// content, except that a press keeps the window that has it.
+fn ignore_mouse(over: bool, pressed: bool, ignoring: bool) -> Option<bool> {
+    if pressed && !over && !ignoring {
+        return None;
+    }
+    (ignoring == over).then_some(!over)
 }
 // MARK: Windows
 
@@ -126,6 +149,8 @@ pub(crate) fn ns_window(window: &gpui::Window) -> Option<Retained<NSWindow>> {
     let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
         return None;
     };
+    // SAFETY: `raw_window_handle` guarantees `ns_view` points at the window's live `NSView` while
+    // `handle`, which borrows `window`, lives; the reference does not escape this function.
     let view: &NSView = unsafe { appkit.ns_view.cast().as_ref() };
     view.window()
 }
@@ -146,168 +171,97 @@ pub(crate) fn style_panel(window: &NSWindow, level: isize) {
 /// key and main for every window, so each window gets a subclass of its
 /// own class that answers for it. Never main, either way.
 pub(crate) fn set_keyable(window: &NSWindow, keyable: bool) {
-    use objc2::ffi::object_setClass;
-    use objc2::runtime::{AnyClass, Bool, ClassBuilder, Sel};
-    extern "C-unwind" fn yes(_: &AnyObject, _: Sel) -> Bool {
+    extern "C-unwind" fn yes(_: *mut AnyObject, _: Sel) -> Bool {
         // Not while the Help Card gives the keyboard back: AppKit must not
         // hand it to the Viewer instead of the user's app.
         Bool::new(!GIVING_BACK.load(std::sync::atomic::Ordering::Relaxed))
     }
-    extern "C-unwind" fn no(_: &AnyObject, _: Sel) -> Bool {
-        Bool::NO
+    if keyable {
+        subclass_later(window, "Keyable", yes);
+    } else {
+        subclass_later(window, "Unkeyable", never);
     }
-    let base = window.class();
-    let name = format!(
-        "AgentScreen{}{}",
-        if keyable { "Keyable" } else { "Unkeyable" },
-        base.name().to_string_lossy()
-    );
-    let name = std::ffi::CString::new(name).expect("class name");
-    let class = AnyClass::get(&name).or_else(|| {
-        let mut builder = ClassBuilder::new(&name, base)?;
-        unsafe {
-            builder.add_method(
-                sel!(canBecomeKeyWindow),
-                if keyable { yes } else { no } as extern "C-unwind" fn(_, _) -> _,
-            );
-            builder.add_method(
-                sel!(canBecomeMainWindow),
-                no as extern "C-unwind" fn(_, _) -> _,
-            );
+}
+
+extern "C-unwind" fn never(_: *mut AnyObject, _: Sel) -> Bool {
+    Bool::NO
+}
+
+/// Give `window` a subclass of its class, named `prefix` before it, that
+/// answers `canBecomeKeyWindow` with `can_become_key` and never becomes
+/// main. On the next turn of the main run loop, after the style change
+/// `own_shadow` queued before it: AppKit's title bar observes a titled
+/// window through key-value observing, which a class set over the
+/// window's own loses, and taking the title bar off afterwards throws
+/// `NSRangeException` ("Cannot remove an observer <NSTitlebarView>").
+/// The exception leaves the run loop's queue, and every block queued
+/// behind it goes too: every panel stayed titled, the Help Card and the
+/// Window Request card drew nothing, and the other cards under the menu
+/// bar sat 48 pt low (0.1.55).
+fn subclass_later(
+    window: &NSWindow,
+    prefix: &'static str,
+    can_become_key: extern "C-unwind" fn(*mut AnyObject, Sel) -> Bool,
+) {
+    let window = window.retain();
+    later(move || {
+        let base = window.class();
+        let name = format!("AgentScreen{prefix}{}", base.name().to_string_lossy());
+        let name = std::ffi::CString::new(name).expect("class name");
+        let class = AnyClass::get(&name).or_else(|| {
+            let mut builder = ClassBuilder::new(&name, base)?;
+            // SAFETY: each implementation is an `extern "C-unwind"` function with the `(id, SEL) ->
+            // BOOL` shape of its selector, and the class is not registered yet.
+            unsafe {
+                builder.add_method(sel!(canBecomeKeyWindow), can_become_key);
+                builder.add_method(
+                    sel!(canBecomeMainWindow),
+                    never as extern "C-unwind" fn(_, _) -> _,
+                );
+            }
+            Some(builder.register())
+        });
+        if let Some(class) = class {
+            // SAFETY: `window` is a live `NSWindow`, and `class` subclasses its own class and adds only methods, no ivars, so the object's layout is unchanged.
+            unsafe {
+                object_setClass(
+                    std::ptr::from_ref::<NSWindow>(&window).cast_mut().cast(),
+                    std::ptr::from_ref::<AnyClass>(class).cast(),
+                )
+            };
         }
-        Some(builder.register())
     });
-    if let Some(class) = class {
-        unsafe {
-            object_setClass(
-                std::ptr::from_ref::<NSWindow>(window).cast_mut().cast(),
-                std::ptr::from_ref::<AnyClass>(class).cast(),
-            )
-        };
-    }
 }
 
-/// Per-window keyable state for `set_keyable_while_typing` cards, paired with
-/// a legacy global flag for `HelpCard` (`card_keys(bool)`) so hiding or
-/// dismissing `DeviceCard` never clobbers `HelpCard`'s active text input.
-#[derive(Default)]
-struct CardKeyRegistry {
-    global: bool,
-    windows: std::collections::HashSet<usize>,
+thread_local! {
+    static TYPING_CARDS: RefCell<std::collections::BTreeSet<usize>> =
+        const { RefCell::new(std::collections::BTreeSet::new()) };
 }
 
-impl CardKeyRegistry {
-    fn set_global(&mut self, on: bool) {
-        self.global = on;
-    }
-
-    fn set_window(&mut self, addr: usize, on: bool) {
-        if on {
-            self.windows.insert(addr);
-        } else {
-            self.windows.remove(&addr);
-        }
-    }
-
-    fn clear_window(&mut self, addr: usize) {
-        self.windows.remove(&addr);
-    }
-
-    fn can_become_key(&self, addr: usize) -> bool {
-        self.global || self.windows.contains(&addr)
-    }
-
-    fn any_on(&self) -> bool {
-        self.global || !self.windows.is_empty()
-    }
-}
-
-fn card_key_registry() -> &'static std::sync::Mutex<CardKeyRegistry> {
-    static REGISTRY: std::sync::OnceLock<std::sync::Mutex<CardKeyRegistry>> =
-        std::sync::OnceLock::new();
-    REGISTRY.get_or_init(|| std::sync::Mutex::new(CardKeyRegistry::default()))
-}
-
-fn window_addr(window: &NSWindow) -> usize {
-    std::ptr::from_ref::<NSWindow>(window) as usize
-}
-
-/// Make `window` keyable only while `card_keys(true)` or
-/// `card_keys_for(window, true)`, as `set_keyable` does for good: cards take
-/// the keyboard for their text field and at no other time, so a click on
-/// their buttons leaves the user's app the keyboard. Never main.
 pub(crate) fn set_keyable_while_typing(window: &NSWindow) {
-    use objc2::ffi::object_setClass;
-    use objc2::runtime::{AnyClass, Bool, ClassBuilder, Sel};
-    extern "C-unwind" fn typing(this: &AnyObject, _: Sel) -> Bool {
-        if GIVING_BACK.load(std::sync::atomic::Ordering::Relaxed) {
-            return Bool::NO;
-        }
-        let addr = std::ptr::from_ref::<AnyObject>(this) as usize;
-        let allowed = card_key_registry()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .can_become_key(addr);
-        Bool::new(allowed)
+    extern "C-unwind" fn typing(window: *mut AnyObject, _: Sel) -> Bool {
+        Bool::new(TYPING_CARDS.with_borrow(|cards| cards.contains(&window.addr())))
     }
-    extern "C-unwind" fn no(_: &AnyObject, _: Sel) -> Bool {
-        Bool::NO
-    }
-    let base = window.class();
-    let name = format!("AgentScreenTyping{}", base.name().to_string_lossy());
-    let name = std::ffi::CString::new(name).expect("class name");
-    let class = AnyClass::get(&name).or_else(|| {
-        let mut builder = ClassBuilder::new(&name, base)?;
-        unsafe {
-            builder.add_method(
-                sel!(canBecomeKeyWindow),
-                typing as extern "C-unwind" fn(_, _) -> _,
-            );
-            builder.add_method(
-                sel!(canBecomeMainWindow),
-                no as extern "C-unwind" fn(_, _) -> _,
-            );
-        }
-        Some(builder.register())
-    });
-    if let Some(class) = class {
-        unsafe {
-            object_setClass(
-                std::ptr::from_ref::<NSWindow>(window).cast_mut().cast(),
-                std::ptr::from_ref::<AnyClass>(class).cast(),
-            )
-        };
-    }
+    subclass_later(window, "Typing", typing);
 }
 
-/// The Help Card's reply field opened (true) or closed.
-pub(crate) fn card_keys(on: bool) {
-    card_key_registry()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .set_global(on);
-}
-
-/// Mark a specific typing card window (e.g. `DeviceCard`) as keyable (`true`)
-/// or unkeyable (`false`) without disturbing other cards such as `HelpCard`.
 pub(crate) fn card_keys_for(window: &NSWindow, on: bool) {
-    card_key_registry()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .set_window(window_addr(window), on);
+    let id = std::ptr::from_ref(window).addr();
+    TYPING_CARDS.with_borrow_mut(|cards| {
+        if on {
+            cards.insert(id);
+        } else {
+            cards.remove(&id);
+        }
+    });
 }
 
-/// Whether any typing card (global Help Card or a registered card window) may
-/// take the keyboard now.
-pub(crate) fn card_keys_on() -> bool {
-    card_key_registry()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .any_on()
+pub(crate) fn card_keys_on(window: &NSWindow) -> bool {
+    TYPING_CARDS.with_borrow(|cards| cards.contains(&std::ptr::from_ref(window).addr()))
 }
 
-/// Set while a card gives the keyboard back, until the next turn of the run
-/// loop: no Agent Screen window may become key meanwhile.
+/// Set while the Help Card gives the keyboard back, until the next turn of
+/// the run loop: no Agent Screen window may become key meanwhile.
 static GIVING_BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Give the keyboard back to the user's app if `window` has it. The card is
@@ -318,17 +272,13 @@ static GIVING_BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// window, such as the Viewer, may take it.
 pub(crate) fn give_up_keys(window: &NSWindow) {
     use std::sync::atomic::Ordering;
-    card_key_registry()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clear_window(window_addr(window));
     if !window.isKeyWindow() {
         return;
     }
     GIVING_BACK.store(true, Ordering::Relaxed);
     window.orderOut(None);
     window.orderFrontRegardless();
-    super::follow_pointer(NSEvent::mouseLocation());
+    follow_pointer(NSEvent::mouseLocation());
     later(|| GIVING_BACK.store(false, Ordering::Relaxed));
 }
 
@@ -337,10 +287,6 @@ pub(crate) fn give_up_keys(window: &NSWindow) {
 /// it.
 pub(crate) fn hide_giving_back(window: &NSWindow) {
     use std::sync::atomic::Ordering;
-    card_key_registry()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clear_window(window_addr(window));
     GIVING_BACK.store(true, Ordering::Relaxed);
     window.orderOut(None);
     later(|| GIVING_BACK.store(false, Ordering::Relaxed));
@@ -353,8 +299,8 @@ pub(crate) fn is_key(window: &NSWindow) -> bool {
 thread_local! {
     /// Asked when the app should terminate: true holds the quit until
     /// `reply_terminate`.
-    static ON_TERMINATE: std::cell::RefCell<Option<Box<dyn Fn() -> bool>>> =
-        const { std::cell::RefCell::new(None) };
+    static ON_TERMINATE: RefCell<Option<Box<dyn Fn() -> bool>>> =
+        const { RefCell::new(None) };
 }
 
 /// Answer the app delegate's `applicationShouldTerminate:` with `hold`:
@@ -363,16 +309,14 @@ thread_local! {
 /// GPUI sends `terminate:` from a main-queue block, and the quit waits in a
 /// nested run loop inside it, so no GPUI task runs until it is answered.
 /// `hold` therefore does its work right away or on its own thread.
-pub(crate) fn intercept_terminate(mtm: objc2::MainThreadMarker, hold: impl Fn() -> bool + 'static) {
-    use objc2::ffi::object_setClass;
-    use objc2::runtime::{AnyClass, ClassBuilder, Sel};
+pub(crate) fn intercept_terminate(mtm: MainThreadMarker, hold: impl Fn() -> bool + 'static) {
     extern "C-unwind" fn should_terminate(_: &AnyObject, _: Sel, _: *mut AnyObject) -> usize {
         let later = ON_TERMINATE.with(|f| f.borrow().as_ref().is_some_and(|hold| hold()));
         // NSTerminateLater or NSTerminateNow
         if later { 2 } else { 1 }
     }
     ON_TERMINATE.with(|f| *f.borrow_mut() = Some(Box::new(hold)));
-    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    let app = NSApplication::sharedApplication(mtm);
     let Some(delegate) = app.delegate() else {
         return;
     };
@@ -382,6 +326,7 @@ pub(crate) fn intercept_terminate(mtm: objc2::MainThreadMarker, hold: impl Fn() 
     let name = std::ffi::CString::new(name).expect("class name");
     let class = AnyClass::get(&name).or_else(|| {
         let mut builder = ClassBuilder::new(&name, base)?;
+        // SAFETY: `should_terminate` has the `(id, SEL, id) -> NSUInteger` shape of `applicationShouldTerminate:`, and the class is not registered yet.
         unsafe {
             builder.add_method(
                 sel!(applicationShouldTerminate:),
@@ -391,6 +336,7 @@ pub(crate) fn intercept_terminate(mtm: objc2::MainThreadMarker, hold: impl Fn() 
         Some(builder.register())
     });
     if let Some(class) = class {
+        // SAFETY: `delegate` is a live object, and `class` subclasses its own class and adds only a method, no ivars, so the object's layout is unchanged.
         unsafe {
             object_setClass(
                 std::ptr::from_ref::<AnyObject>(delegate).cast_mut().cast(),
@@ -404,9 +350,8 @@ pub(crate) fn intercept_terminate(mtm: objc2::MainThreadMarker, hold: impl Fn() 
 /// through the main run loop, which the waiting quit keeps running.
 pub(crate) fn reply_terminate() {
     main_runloop(|| {
-        if let Some(mtm) = objc2::MainThreadMarker::new() {
-            objc2_app_kit::NSApplication::sharedApplication(mtm)
-                .replyToApplicationShouldTerminate(true);
+        if let Some(mtm) = MainThreadMarker::new() {
+            NSApplication::sharedApplication(mtm).replyToApplicationShouldTerminate(true);
         }
     });
 }
@@ -417,9 +362,9 @@ pub(crate) const LEVEL_POP_UP_MENU: isize = 101;
 /// Move and size `window` so its card fills `frame`: a window that draws
 /// its own shadow (`own_shadow`) takes its margin around it.
 pub(crate) fn set_frame(window: &NSWindow, frame: NSRect) {
-    window.setFrame_display(super::outset(frame, super::margin(window)), true);
+    window.setFrame_display(outset(frame, margin(window)), true);
     window.invalidateShadow();
-    super::follow_pointer(NSEvent::mouseLocation());
+    follow_pointer(NSEvent::mouseLocation());
 }
 
 /// Resize a GPUI window that is showing, once the GPUI update in progress
@@ -436,7 +381,7 @@ pub(crate) fn set_frame_later(window: &NSWindow, frame: NSRect) {
 /// state for an unmoved pointer since `follow_pointer` skips hidden windows.
 pub(crate) fn order_front(window: &NSWindow) {
     window.orderFrontRegardless();
-    super::follow_pointer(NSEvent::mouseLocation());
+    follow_pointer(NSEvent::mouseLocation());
 }
 
 pub(crate) fn order_out(window: &NSWindow) {
@@ -452,11 +397,13 @@ thread_local! {
 /// the main screen's bottom-left corner, ignoring the mouse. Ordered in;
 /// its window number. Main thread.
 pub(crate) fn front_anchor() -> Option<u32> {
-    use objc2_app_kit::{NSBackingStoreType, NSWindowStyleMask};
+    use objc2_app_kit::NSBackingStoreType;
     let mtm = MainThreadMarker::new()?;
     ANCHOR.with(|anchor| {
         let mut anchor = anchor.borrow_mut();
         let window = anchor.get_or_insert_with(|| {
+            // SAFETY: `mtm` proves the main thread, `alloc` gives a fresh uninitialised `NSWindow`
+            // that `init` consumes, and the style mask and backing store are valid values.
             let window = unsafe {
                 NSWindow::initWithContentRect_styleMask_backing_defer(
                     NSWindow::alloc(mtm),
@@ -466,6 +413,7 @@ pub(crate) fn front_anchor() -> Option<u32> {
                     false,
                 )
             };
+            // SAFETY: `window` is a live `NSWindow`; with `false` the `Retained` handle alone owns it, so AppKit never releases it on close.
             unsafe { window.setReleasedWhenClosed(false) };
             window.setOpaque(false);
             window.setBackgroundColor(Some(&NSColor::clearColor()));
@@ -479,7 +427,7 @@ pub(crate) fn front_anchor() -> Option<u32> {
             window
         });
         window.orderFrontRegardless();
-        u32::try_from(window.windowNumber()).ok()
+        Some(super::window_number(window))
     })
 }
 
@@ -521,12 +469,14 @@ fn run_animation(
 ) {
     use objc2_quartz_core::{CAMediaTimingFunction, kCAMediaTimingFunctionEaseIn};
     let changes = RcBlock::new(move |context: NonNull<NSAnimationContext>| {
+        // SAFETY: AppKit passes the changes block a non-null pointer to its `NSAnimationContext`, which outlives the call.
         let context = unsafe { context.as_ref() };
         context.setDuration(seconds);
         let timing = match curve {
             Curve::Settle => CAMediaTimingFunction::functionWithControlPoints(0.16, 1.0, 0.3, 1.0),
             Curve::Spring => CAMediaTimingFunction::functionWithControlPoints(0.34, 1.4, 0.64, 1.0),
             Curve::EaseIn => {
+                // SAFETY: `kCAMediaTimingFunctionEaseInEaseOut` is an immutable constant Core Animation initialises at load.
                 CAMediaTimingFunction::functionWithName(unsafe { kCAMediaTimingFunctionEaseIn })
             }
         };
@@ -541,9 +491,13 @@ fn run_animation(
     }
 }
 
+fn has_margin(margin: [f64; 4]) -> bool {
+    margin.iter().any(|side| side.abs() > 0.0)
+}
+
 pub(crate) fn animate_frame(window: &NSWindow, frame: NSRect, seconds: f64, curve: Curve) {
     let m = margin(window);
-    if m != [0.0; 4] && window.isVisible() {
+    if has_margin(m) && window.isVisible() {
         let at = NSEvent::mouseLocation();
         let over_target = at.x >= frame.origin.x
             && at.x <= frame.origin.x + frame.size.width
@@ -558,12 +512,13 @@ pub(crate) fn animate_frame(window: &NSWindow, frame: NSRect, seconds: f64, curv
     // Refresh mouse-ignore state when the frame finishes landing so a
     // stationary pointer over (or clear of) the landed card gets accurate
     // hit-testing without needing a MouseMoved event first.
-    let refresh = (m != [0.0; 4])
-        .then(|| Box::new(|| super::follow_pointer(NSEvent::mouseLocation())) as Box<dyn Fn()>);
+    let refresh = has_margin(m)
+        .then(|| Box::new(|| follow_pointer(NSEvent::mouseLocation())) as Box<dyn Fn()>);
     run_animation(
         seconds,
         curve,
         move || {
+            // SAFETY: `animator` takes no arguments and returns the window's animation proxy, an `NSWindow` the `Retained` result retains.
             let animator: Retained<NSWindow> = unsafe { msg_send![&window, animator] };
             animator.setFrame_display(frame, true);
         },
@@ -577,6 +532,7 @@ pub(crate) fn animate_alpha(window: &NSWindow, alpha: f64, seconds: f64, curve: 
         seconds,
         curve,
         move || {
+            // SAFETY: `animator` takes no arguments and returns the window's animation proxy, an `NSWindow` the `Retained` result retains.
             let animator: Retained<NSWindow> = unsafe { msg_send![&window, animator] };
             animator.setAlphaValue(alpha);
         },
@@ -592,7 +548,7 @@ pub(crate) fn set_alpha(window: &NSWindow, alpha: f64) {
 /// a window that draws its own shadow draws it. Every other window's card
 /// is its frame.
 pub(crate) fn frame(window: &NSWindow) -> NSRect {
-    super::inset(window.frame(), margin(window))
+    inset(window.frame(), margin(window))
 }
 
 /// `window`'s whole frame, margin included: the origin of GPUI's window
@@ -734,48 +690,30 @@ pub(crate) fn post_scroll_wheel(
 }
 
 #[cfg(test)]
-mod card_key_registry_tests {
+mod tests {
     use super::*;
 
     #[test]
-    fn clearing_device_card_window_never_clobbers_help_card_global_typing() {
-        let mut reg = CardKeyRegistry::default();
-        let help_win = 0x1000usize;
-        let device_win = 0x2000usize;
+    fn content_takes_the_pointer_and_the_margin_passes_it_on() {
+        let content = inset(
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(100.0, 80.0)),
+            [10.0, 20.0, 30.0, 40.0],
+        );
+        assert!(contains(content, NSPoint::new(20.0, 30.0)));
+        assert!(contains(content, NSPoint::new(60.0, 70.0)));
+        assert!(!contains(content, NSPoint::new(19.0, 50.0)));
+        assert!(!contains(content, NSPoint::new(50.0, 71.0)));
 
-        assert!(!reg.any_on());
-        assert!(!reg.can_become_key(help_win));
-        assert!(!reg.can_become_key(device_win));
-
-        // HelpCard opens reply field via global card_keys(true).
-        reg.set_global(true);
-        assert!(reg.any_on());
-        assert!(reg.can_become_key(help_win));
-
-        // DeviceCard hides/clears its window: HelpCard stays keyable.
-        reg.clear_window(device_win);
-        assert!(reg.any_on());
-        assert!(reg.can_become_key(help_win));
-
-        // Closing HelpCard clears global.
-        reg.set_global(false);
-        assert!(!reg.any_on());
-        assert!(!reg.can_become_key(help_win));
-
-        // DeviceCard focuses its remote field per-window; HelpCard stays unkeyable.
-        reg.set_window(device_win, true);
-        assert!(reg.any_on());
-        assert!(reg.can_become_key(device_win));
-        assert!(!reg.can_become_key(help_win));
-
-        // HelpCard closing global flag does not clear DeviceCard's window entry.
-        reg.set_global(false);
-        assert!(reg.any_on());
-        assert!(reg.can_become_key(device_win));
-
-        // DeviceCard releases keys.
-        reg.clear_window(device_win);
-        assert!(!reg.any_on());
-        assert!(!reg.can_become_key(device_win));
+        // Over the content, a window that ignores the mouse takes it.
+        assert_eq!(ignore_mouse(true, false, true), Some(false));
+        // Over the margin, one that takes it lets it pass.
+        assert_eq!(ignore_mouse(false, false, false), Some(true));
+        // Already right: nothing to set.
+        assert_eq!(ignore_mouse(true, false, false), None);
+        assert_eq!(ignore_mouse(false, false, true), None);
+        // A drag that leaves the content keeps its window.
+        assert_eq!(ignore_mouse(false, true, false), None);
+        // A press from elsewhere that comes over the content takes it.
+        assert_eq!(ignore_mouse(true, true, true), Some(false));
     }
 }

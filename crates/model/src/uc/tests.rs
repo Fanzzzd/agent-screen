@@ -25,7 +25,7 @@ fn link_entry(edge: i64, dev1: &str, disp1: &str, dev2: &str, disp2: &str) -> Pl
 fn node(id: u8, kind: i64, parents: &[u8], entries: Vec<Plist>) -> Plist {
     let mut items = vec![digest(id), Plist::Int(786_000_000_000), Plist::Int(kind)];
     items.extend(parents.iter().map(|&p| digest(p)));
-    items.push(Plist::Int(entries.len() as i64));
+    items.push(Plist::Int(i64::try_from(entries.len()).unwrap()));
     items.extend(entries);
     Plist::Array(items)
 }
@@ -44,6 +44,39 @@ fn stored(vers: i64, head: u8, id: u8, heap: Vec<Plist>) -> Stored {
 
 const PEER: &str = "PEER-DEVICE";
 const HERE: &str = "HERE-DEVICE";
+
+fn on_user(peer: usize, display: DisplayId, side: Option<Side>) -> Diagnosis {
+    Diagnosis::OnUser {
+        peer,
+        display,
+        side,
+    }
+}
+
+fn on_hidden(peer: usize, display: DisplayId, class: Class, side: Option<Side>) -> Diagnosis {
+    Diagnosis::OnHidden {
+        peer,
+        display,
+        class,
+        side,
+    }
+}
+
+fn edge_held(side: Side, holder: DisplayId, class: Class) -> Diagnosis {
+    Diagnosis::EdgeHeld {
+        side,
+        holder,
+        class,
+    }
+}
+
+fn diag(inv: &Inventory, links: Vec<Link>) -> Vec<Diagnosis> {
+    diagnose(Ok(links), inv)
+}
+
+fn diag_dev(links: Vec<Link>) -> Vec<Diagnosis> {
+    diag(&developer(), links)
+}
 
 #[test]
 fn decodes_a_one_parent_head_and_ignores_history() {
@@ -79,98 +112,66 @@ fn decodes_a_two_parent_merge_with_two_links_or_none() {
 
 #[test]
 fn every_bad_shape_is_unreadable_and_never_panics() {
+    fn edit_node(mut n: Plist, edit: impl FnOnce(&mut Vec<Plist>)) -> Stored {
+        if let Plist::Array(items) = &mut n {
+            edit(items);
+        }
+        stored(3, 2, 2, vec![n])
+    }
+
     let good = || node(2, 1, &[1], vec![link_entry(1, PEER, "A", HERE, "B")]);
-    assert_eq!(
-        decode(&stored(2, 2, 2, vec![good()])),
-        Err(Unreadable::Version)
-    );
-    assert_eq!(
-        decode(&stored(3, 2, 2, vec![node(9, 1, &[1], vec![])])),
-        Err(Unreadable::HeadMissing)
-    );
-    assert_eq!(
-        decode(&stored(3, 2, 7, vec![good()])),
-        Err(Unreadable::Head)
-    );
-    assert_eq!(
-        decode(&stored(3, 2, 2, vec![node(2, 9, &[1], vec![])])),
-        Err(Unreadable::Kind)
-    );
-    assert_eq!(
-        decode(&stored(3, 2, 2, vec![node(2, 1, &[], vec![])])),
-        Err(Unreadable::Shape)
-    );
-    assert_eq!(
-        decode(&stored(3, 2, 2, vec![node(2, 1, &[1, 3, 4], vec![])])),
-        Err(Unreadable::Shape)
-    );
-    // A short entry.
-    let mut short = good();
-    if let Plist::Array(items) = &mut short
-        && let Some(Plist::Array(entry)) = items.last_mut()
-    {
-        entry.pop();
-    }
-    assert_eq!(
-        decode(&stored(3, 2, 2, vec![short])),
-        Err(Unreadable::Entry)
-    );
-    // An entry with a number where a device belongs.
-    let mut typed = good();
-    if let Plist::Array(items) = &mut typed
-        && let Some(Plist::Array(entry)) = items.last_mut()
-    {
-        entry[2] = Plist::Int(1);
-    }
-    assert_eq!(
-        decode(&stored(3, 2, 2, vec![typed])),
-        Err(Unreadable::Entry)
-    );
-    // The count disagrees with the entries.
-    let mut counted = good();
-    if let Plist::Array(items) = &mut counted {
-        items[4] = Plist::Int(3);
-    }
-    assert_eq!(
-        decode(&stored(3, 2, 2, vec![counted])),
-        Err(Unreadable::Shape)
-    );
-    // A negative count.
-    let mut negative = node(2, 1, &[1], vec![]);
-    if let Plist::Array(items) = &mut negative {
-        items[4] = Plist::Int(-1);
-    }
-    assert_eq!(
-        decode(&stored(3, 2, 2, vec![negative])),
-        Err(Unreadable::Shape)
-    );
-    // A node too short to hold anything.
-    let tiny = Plist::Array(vec![digest(2)]);
-    assert_eq!(decode(&stored(3, 2, 2, vec![tiny])), Err(Unreadable::Shape));
-    // Heap that isn't a list, a config that isn't a dictionary, keys
-    // missing one of the pair.
+    let s = |n| stored(3, 2, 2, vec![n]);
+    let raw = |configuration, configuration_id| Stored {
+        configuration,
+        configuration_id,
+    };
+    let edit_entry = |edit: fn(&mut Vec<Plist>)| {
+        edit_node(good(), |items| {
+            if let Some(Plist::Array(entry)) = items.last_mut() {
+                edit(entry);
+            }
+        })
+    };
     let mut no_heap = stored(3, 2, 2, vec![]);
     if let Some(Plist::Dict(entries)) = &mut no_heap.configuration {
         entries.retain(|(k, _)| k != "heap");
     }
-    assert_eq!(decode(&no_heap), Err(Unreadable::HeadMissing));
-    let other = Stored {
-        configuration: Some(Plist::Other),
-        configuration_id: Some(vec![2; DIGEST]),
-    };
-    assert_eq!(decode(&other), Err(Unreadable::Version));
-    let half = Stored {
-        configuration: None,
-        configuration_id: Some(vec![2; DIGEST]),
-    };
-    assert_eq!(decode(&half), Err(Unreadable::Keys));
-    assert_eq!(
-        decode(&Stored {
-            configuration: stored(3, 2, 2, vec![good()]).configuration,
-            configuration_id: None,
-        }),
-        Err(Unreadable::Keys)
-    );
+    let cases = [
+        (stored(2, 2, 2, vec![good()]), Unreadable::Version),
+        (s(node(9, 1, &[1], vec![])), Unreadable::HeadMissing),
+        (stored(3, 2, 7, vec![good()]), Unreadable::Head),
+        (s(node(2, 9, &[1], vec![])), Unreadable::Kind),
+        (s(node(2, 1, &[], vec![])), Unreadable::Shape),
+        (s(node(2, 1, &[1, 3, 4], vec![])), Unreadable::Shape),
+        // Short entry, wrong-typed entry field, bad count, negative count, tiny node.
+        (
+            edit_entry(|e| {
+                e.pop();
+            }),
+            Unreadable::Entry,
+        ),
+        (edit_entry(|e| e[2] = Plist::Int(1)), Unreadable::Entry),
+        (
+            edit_node(good(), |i| i[4] = Plist::Int(3)),
+            Unreadable::Shape,
+        ),
+        (
+            edit_node(node(2, 1, &[1], vec![]), |i| i[4] = Plist::Int(-1)),
+            Unreadable::Shape,
+        ),
+        (s(Plist::Array(vec![digest(2)])), Unreadable::Shape),
+        // Missing heap, non-dict config, or only one of the key pair.
+        (no_heap, Unreadable::HeadMissing),
+        (
+            raw(Some(Plist::Other), Some(vec![2; DIGEST])),
+            Unreadable::Version,
+        ),
+        (raw(None, Some(vec![2; DIGEST])), Unreadable::Keys),
+        (raw(s(good()).configuration, None), Unreadable::Keys),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(decode(&input), Err(expected));
+    }
 }
 
 fn link(edge: i64, first: (&str, String), second: (&str, String)) -> Link {
@@ -199,98 +200,39 @@ fn a_link_on_the_built_in_display_is_on_user() {
     // external display is offline, so `side` stays None and Auto never
     // reverses its inferred side.
     let inv = developer();
-    let d = diagnose(Ok(vec![link(1, (PEER, away()), (HERE, uuid(1)))]), &inv);
-    assert_eq!(
-        d,
-        [Diagnosis::OnUser {
-            peer: 1,
-            display: 1,
-            side: None,
-        }]
-    );
+    let d = diag(&inv, vec![link(1, (PEER, away()), (HERE, uuid(1)))]);
+    assert_eq!(d, [on_user(1, 1, None)]);
     assert!(!d[0].needs_fix());
     assert_eq!(recommended_side(&d), None);
-    let d = diagnose(Ok(vec![link(1, (HERE, uuid(1)), (PEER, away()))]), &inv);
-    assert_eq!(
-        d,
-        [Diagnosis::OnUser {
-            peer: 1,
-            display: 1,
-            side: None,
-        }]
-    );
+    let d = diag(&inv, vec![link(1, (HERE, uuid(1)), (PEER, away()))]);
+    assert_eq!(d, [on_user(1, 1, None)]);
     assert_eq!(recommended_side(&d), None);
 
     // Once this Mac has a unique (non-built-in) user display, the side
     // is proven and Auto parks away from it.
     let mut with_ext = developer();
-    with_ext.displays.push(crate::inventory::Online {
-        id: 2,
-        uuid: uuid(2),
-        name: "Studio Display".into(),
-        bounds: crate::model::Rect::new(1728., 0., 2560., 1440.),
-        class: Class::User,
-        builtin: false,
-        main: false,
-        active: true,
-        mirror_of: None,
-    });
-    let d = diagnose(
-        Ok(vec![link(1, (PEER, away()), (HERE, uuid(2)))]),
-        &with_ext,
-    );
-    assert_eq!(
-        d,
-        [Diagnosis::OnUser {
-            peer: 1,
-            display: 2,
-            side: Some(Side::Right),
-        }]
-    );
+    let mut ext = display(2, Class::User, 1728., 0., 2560., 1440.);
+    ext.name = "Studio Display".into();
+    with_ext.displays.push(ext);
+    let d = diag(&with_ext, vec![link(1, (PEER, away()), (HERE, uuid(2)))]);
+    assert_eq!(d, [on_user(1, 2, Some(Side::Right))]);
     assert_eq!(recommended_side(&d), Some(Side::Left));
-    let d = diagnose(
-        Ok(vec![link(1, (HERE, uuid(2)), (PEER, away()))]),
-        &with_ext,
-    );
-    assert_eq!(
-        d,
-        [Diagnosis::OnUser {
-            peer: 1,
-            display: 2,
-            side: Some(Side::Left),
-        }]
-    );
+    let d = diag(&with_ext, vec![link(1, (HERE, uuid(2)), (PEER, away()))]);
+    assert_eq!(d, [on_user(1, 2, Some(Side::Left))]);
     assert_eq!(recommended_side(&d), Some(Side::Right));
 }
 
 #[test]
 fn an_unverified_edge_names_no_side() {
-    let inv = developer();
-    let d = diagnose(Ok(vec![link(3, (PEER, away()), (HERE, uuid(1)))]), &inv);
-    assert_eq!(
-        d,
-        [Diagnosis::OnUser {
-            peer: 1,
-            display: 1,
-            side: None
-        }]
-    );
+    let d = diag_dev(vec![link(3, (PEER, away()), (HERE, uuid(1)))]);
+    assert_eq!(d, [on_user(1, 1, None)]);
 }
 
 #[test]
 fn the_developers_closet_link_is_on_hidden_even_with_a_shared_built_in_uuid() {
     // The peer's built-in display has the same UUID as this Mac's.
-    let inv = developer();
-    let d = diagnose(Ok(vec![link(1, (PEER, uuid(1)), (HERE, uuid(30)))]), &inv);
-    assert_eq!(
-        d,
-        [Diagnosis::OnHidden {
-            peer: 1,
-            display: 30,
-            class: Class::Closet,
-            side: Some(Side::Right)
-        }]
-    );
+    let d = diag_dev(vec![link(1, (PEER, uuid(1)), (HERE, uuid(30)))]);
+    assert_eq!(d, [on_hidden(1, 30, Class::Closet, Some(Side::Right))]);
     assert!(d[0].needs_fix());
     assert_eq!(d[0].park_instead(), None);
     // The other Mac sits right of the closet: Auto parks on the left.
@@ -299,49 +241,36 @@ fn the_developers_closet_link_is_on_hidden_even_with_a_shared_built_in_uuid() {
 
 #[test]
 fn auto_parks_away_from_every_peer_with_a_known_side() {
-    let on_user = |side| Diagnosis::OnUser {
-        peer: 1,
-        display: 1,
-        side,
-    };
-    let on_hidden = |side| Diagnosis::OnHidden {
-        peer: 2,
-        display: 30,
-        class: Class::Closet,
-        side,
-    };
+    let user = |side| on_user(1, 1, side);
+    let hidden = |side| on_hidden(2, 30, Class::Closet, side);
     assert_eq!(
-        recommended_side(&[on_user(Some(Side::Right))]),
+        recommended_side(&[user(Some(Side::Right))]),
         Some(Side::Left)
     );
     assert_eq!(
-        recommended_side(&[on_hidden(Some(Side::Left))]),
+        recommended_side(&[hidden(Some(Side::Left))]),
         Some(Side::Right)
     );
     // Two links on one side agree; an unknown side doesn't count.
     assert_eq!(
         recommended_side(&[
-            on_user(Some(Side::Right)),
-            on_hidden(None),
-            on_hidden(Some(Side::Right))
+            user(Some(Side::Right)),
+            hidden(None),
+            hidden(Some(Side::Right))
         ]),
         Some(Side::Left)
     );
     // Peers on both sides: no side is free.
     assert_eq!(
-        recommended_side(&[on_user(Some(Side::Right)), on_hidden(Some(Side::Left))]),
+        recommended_side(&[user(Some(Side::Right)), hidden(Some(Side::Left))]),
         None
     );
     // No link, or none with a side.
     assert_eq!(recommended_side(&[]), None);
     assert_eq!(recommended_side(&[Diagnosis::NoLink]), None);
-    assert_eq!(recommended_side(&[on_user(None)]), None);
+    assert_eq!(recommended_side(&[user(None)]), None);
     assert_eq!(
-        recommended_side(&[Diagnosis::EdgeHeld {
-            side: Side::Right,
-            holder: 10,
-            class: Class::Ours
-        }]),
+        recommended_side(&[edge_held(Side::Right, 10, Class::Ours)]),
         None
     );
     assert_eq!(
@@ -352,74 +281,38 @@ fn auto_parks_away_from_every_peer_with_a_known_side() {
 
 #[test]
 fn a_learned_device_settles_which_end_is_local() {
-    let inv = developer();
     // The second link shows HERE alone resolving, so in the first the
     // closet end is ours and the side is known.
-    let d = diagnose(
-        Ok(vec![
-            link(1, (PEER, uuid(1)), (HERE, uuid(30))),
-            link(0, ("THIRD", away()), (HERE, uuid(10))),
-        ]),
-        &inv,
-    );
-    assert_eq!(
-        d[0],
-        Diagnosis::OnHidden {
-            peer: 1,
-            display: 30,
-            class: Class::Closet,
-            side: Some(Side::Right)
-        }
-    );
-    assert_eq!(
-        d[1],
-        Diagnosis::OnHidden {
-            peer: 2,
-            display: 10,
-            class: Class::Ours,
-            side: None
-        }
-    );
+    let d = diag_dev(vec![
+        link(1, (PEER, uuid(1)), (HERE, uuid(30))),
+        link(0, ("THIRD", away()), (HERE, uuid(10))),
+    ]);
+    assert_eq!(d[0], on_hidden(1, 30, Class::Closet, Some(Side::Right)));
+    assert_eq!(d[1], on_hidden(2, 10, Class::Ours, None));
 }
 
 #[test]
 fn a_shared_built_in_display_teaches_no_device() {
     // A same-model peer's link from its built-in display to an iPad
     // resolves at one end only, yet says nothing about this Mac.
-    let inv = developer();
-    let d = diagnose(
-        Ok(vec![
-            link(1, (PEER, uuid(1)), (HERE, uuid(30))),
-            link(1, (PEER, uuid(1)), ("IPAD", away())),
-        ]),
-        &inv,
-    );
+    let d = diag_dev(vec![
+        link(1, (PEER, uuid(1)), (HERE, uuid(30))),
+        link(1, (PEER, uuid(1)), ("IPAD", away())),
+    ]);
     // The closet tells the ends apart, so the side is known even so.
-    assert_eq!(
-        d[0],
-        Diagnosis::OnHidden {
-            peer: 1,
-            display: 30,
-            class: Class::Closet,
-            side: Some(Side::Right)
-        }
-    );
+    assert_eq!(d[0], on_hidden(1, 30, Class::Closet, Some(Side::Right)));
 }
 
 #[test]
 fn two_resolved_ends_neither_built_in_are_ambiguous() {
     let inv = developer();
-    let d = diagnose(Ok(vec![link(1, (PEER, uuid(10)), (HERE, uuid(30)))]), &inv);
-    assert_eq!(d, [Diagnosis::Ambiguous]);
-    let d = diagnose(Ok(vec![link(1, (PEER, uuid(30)), (HERE, uuid(30)))]), &inv);
     assert_eq!(
-        d,
-        [Diagnosis::OnHidden {
-            peer: 1,
-            display: 30,
-            class: Class::Closet,
-            side: None
-        }]
+        diag(&inv, vec![link(1, (PEER, uuid(10)), (HERE, uuid(30)))]),
+        [Diagnosis::Ambiguous]
+    );
+    assert_eq!(
+        diag(&inv, vec![link(1, (PEER, uuid(30)), (HERE, uuid(30)))]),
+        [on_hidden(1, 30, Class::Closet, None)]
     );
 }
 
@@ -427,94 +320,53 @@ fn two_resolved_ends_neither_built_in_are_ambiguous() {
 fn a_link_on_an_agent_display_is_on_hidden() {
     let inv = developer();
     for (id, class) in [(12, Class::Ours), (20, Class::OtherInstance)] {
-        let d = diagnose(Ok(vec![link(1, (PEER, away()), (HERE, uuid(id)))]), &inv);
-        assert_eq!(
-            d,
-            [Diagnosis::OnHidden {
-                peer: 1,
-                display: id,
-                class,
-                side: Some(Side::Right)
-            }]
-        );
+        let d = diag(&inv, vec![link(1, (PEER, away()), (HERE, uuid(id)))]);
+        assert_eq!(d, [on_hidden(1, id, class, Some(Side::Right))]);
     }
 }
 
 #[test]
 fn a_link_to_no_display_here_is_endpoint_offline() {
-    let inv = developer();
-    let d = diagnose(Ok(vec![link(1, (PEER, away()), (HERE, away()))]), &inv);
+    let d = diag_dev(vec![link(1, (PEER, away()), (HERE, away()))]);
     assert_eq!(d, [Diagnosis::EndpointOffline { peer: 1 }]);
     assert!(d[0].needs_fix());
 }
 
 #[test]
 fn a_link_between_two_other_macs_is_skipped() {
-    let inv = developer();
-    let d = diagnose(
-        Ok(vec![
-            link(1, (PEER, away()), (HERE, uuid(1))),
-            link(1, ("THIRD", away()), ("FOURTH", away())),
-        ]),
-        &inv,
-    );
-    assert_eq!(
-        d,
-        [Diagnosis::OnUser {
-            peer: 1,
-            display: 1,
-            side: None,
-        }]
-    );
+    let d = diag_dev(vec![
+        link(1, (PEER, away()), (HERE, uuid(1))),
+        link(1, ("THIRD", away()), ("FOURTH", away())),
+    ]);
+    assert_eq!(d, [on_user(1, 1, None)]);
 }
 
 #[test]
 fn two_peers_at_once_get_a_line_each() {
-    let inv = developer();
-    let d = diagnose(
-        Ok(vec![
-            link(1, (PEER, away()), (HERE, uuid(1))),
-            link(1, (HERE, uuid(30)), ("SECOND-PEER", away())),
-        ]),
-        &inv,
-    );
+    let d = diag_dev(vec![
+        link(1, (PEER, away()), (HERE, uuid(1))),
+        link(1, (HERE, uuid(30)), ("SECOND-PEER", away())),
+    ]);
     assert_eq!(
         d,
         [
-            Diagnosis::OnUser {
-                peer: 1,
-                display: 1,
-                side: Some(Side::Right)
-            },
-            Diagnosis::OnHidden {
-                peer: 2,
-                display: 30,
-                class: Class::Closet,
-                side: Some(Side::Left)
-            },
+            on_user(1, 1, Some(Side::Right)),
+            on_hidden(2, 30, Class::Closet, Some(Side::Left)),
         ]
     );
 }
 
 #[test]
 fn no_link_names_a_hidden_edge_holder_and_where_to_park() {
-    let inv = developer();
-    let d = diagnose(Ok(vec![]), &inv);
-    assert_eq!(
-        d,
-        [Diagnosis::EdgeHeld {
-            side: Side::Right,
-            holder: 14,
-            class: Class::Ours
-        }]
-    );
+    let d = diag_dev(vec![]);
+    assert_eq!(d, [edge_held(Side::Right, 14, Class::Ours)]);
     assert_eq!(d[0].park_instead(), Some(Side::Left));
     assert!(d[0].needs_fix());
     let closet = Inventory::new(vec![
         display(1, Class::User, 0., 0., 1000., 800.),
         display(2, Class::Closet, 1000., 800., 1000., 800.),
     ]);
-    let d = diagnose(Ok(vec![]), &closet);
+    let d = diag(&closet, vec![]);
     assert_eq!(d[0].park_instead(), None);
     assert!(d[0].needs_fix());
 }
@@ -522,19 +374,18 @@ fn no_link_names_a_hidden_edge_holder_and_where_to_park() {
 #[test]
 fn no_link_with_both_edges_the_users_is_plain() {
     let inv = Inventory::new(vec![display(1, Class::User, 0., 0., 1000., 800.)]);
-    assert_eq!(diagnose(Ok(vec![]), &inv), [Diagnosis::NoLink]);
+    assert_eq!(diag(&inv, vec![]), [Diagnosis::NoLink]);
 }
 
 #[test]
 fn unreadable_and_ambiguous_show_no_fix() {
-    let inv = developer();
-    let d = diagnose(Err(Unreadable::Version), &inv);
+    let d = diagnose(Err(Unreadable::Version), &developer());
     assert_eq!(d, [Diagnosis::Unreadable(Unreadable::Version)]);
     assert!(!d[0].needs_fix());
     let mut asleep = Inventory::new(vec![display(1, Class::User, 0., 0., 1000., 800.)]);
     asleep.displays[0].active = false;
     assert_eq!(
-        diagnose(Ok(vec![]), &asleep),
+        diag(&asleep, vec![]),
         [Diagnosis::NoLink, Diagnosis::Ambiguous]
     );
 }
@@ -545,28 +396,17 @@ fn fix_targets_the_users_screen_at_the_known_side() {
     // A second user display left of the built-in.
     inv.displays
         .push(display(2, Class::User, -1920., 0., 1920., 1080.));
-    let held = Diagnosis::EdgeHeld {
-        side: Side::Right,
-        holder: 14,
-        class: Class::Ours,
-    };
+    let target = |d: &Diagnosis| d.fix_target(&inv).map(|(d, s)| (d.id(), s));
     assert_eq!(
-        held.fix_target(&inv).map(|(d, s)| (d.id(), s)),
+        target(&edge_held(Side::Right, 14, Class::Ours)),
         Some((1, Some(Side::Right)))
     );
-    let left = Diagnosis::OnHidden {
-        peer: 1,
-        display: 30,
-        class: Class::Closet,
-        side: Some(Side::Left),
-    };
     assert_eq!(
-        left.fix_target(&inv).map(|(d, s)| (d.id(), s)),
+        target(&on_hidden(1, 30, Class::Closet, Some(Side::Left))),
         Some((2, Some(Side::Left)))
     );
-    let unknown = Diagnosis::EndpointOffline { peer: 1 };
     assert_eq!(
-        unknown.fix_target(&inv).map(|(d, s)| (d.id(), s)),
+        target(&Diagnosis::EndpointOffline { peer: 1 }),
         Some((1, None))
     );
     assert_eq!(Diagnosis::NoLink.fix_target(&inv), None);
@@ -578,23 +418,10 @@ fn diagnostics_lines_hold_no_uuid_and_no_name() {
     assert!(!uuid_shaped("peer#1 linked to closet display"));
     let inv = developer();
     let all = [
-        Diagnosis::OnUser {
-            peer: 1,
-            display: 1,
-            side: Some(Side::Right),
-        },
-        Diagnosis::OnHidden {
-            peer: 2,
-            display: 30,
-            class: Class::Closet,
-            side: None,
-        },
+        on_user(1, 1, Some(Side::Right)),
+        on_hidden(2, 30, Class::Closet, None),
         Diagnosis::EndpointOffline { peer: 1 },
-        Diagnosis::EdgeHeld {
-            side: Side::Right,
-            holder: 14,
-            class: Class::Ours,
-        },
+        edge_held(Side::Right, 14, Class::Ours),
         Diagnosis::NoLink,
         Diagnosis::Unreadable(Unreadable::Shape),
         Diagnosis::Ambiguous,

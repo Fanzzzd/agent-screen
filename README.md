@@ -7,6 +7,8 @@
 
 <h1>Agent Screen</h1>
 
+<p><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
+
 <p><strong>Give every AI agent its own screen.</strong><br>
 Agents run your real apps on separate virtual displays while you keep using your desktop. Watch from the side, or click straight in to take over.</p>
 
@@ -55,27 +57,31 @@ With foreground computer use, your real mouse and keyboard are driven while an a
 
 ## What it does
 
-- **Virtual display per session.** Run agents across separate apps at the same time, up to four displays per session (sessions sharing one app take turns). Subagents share the display of their parent. Displays park off a top corner, away from your cursor ([ADR 0026](docs/adr/0026-agent-displays-park-on-a-side.md)). Google Chrome has a separate agent profile of its own, so your own browser stays untouched ([ADR 0022](docs/adr/0022-agents-get-their-own-browser-instance.md)).
+- **Virtual display per session.** Run agents across separate apps at the same time, up to four displays per session (sessions sharing one app take turns). Subagents share the display of their parent. Displays park off a top corner, away from your cursor. Google Chrome has a separate agent profile of its own, so your own browser stays untouched.
 
-- **Peek and Web Preview.** Hover over or click the menu bar icon and Peek shows every display live, or you can open the read-only `127.0.0.1` `preview_url` in a browser ([ADR 0019](docs/adr/0019-read-only-loopback-web-preview.md)). On top of that, each display is recorded to MP4 in `~/Movies/Agent Screen`, with app audio and pointer playback.
+- **Peek and Web Preview.** Hover over or click the menu bar icon and Peek shows every display live, or you can open the read-only `127.0.0.1` `preview_url` in a browser. Choosing **Stop Sharing** in the macOS menu bar stops the live picture in Peek and the Viewer and expires that display's Web Preview link. Close the display and create a new one to share again. Agents can record a display to MP4 in `~/Movies/Agent Screen`, with app audio and pointer playback.
 
-- **Takeover and Help Requests.** Click into the Viewer and the agent waits. It resumes when you click **Let … Continue**, when you tell it in chat, or when it sees you finished its step ([ADR 0027](docs/adr/0027-takeover-ends-on-a-checked-done-signal.md)). When an agent runs into trouble or needs confirmation, it drops a Help Request card under the menu bar ([ADR 0015](docs/adr/0015-help-request-answers.md)).
+- **Takeover and Help Requests.** Click into the Viewer and the agent waits. It resumes when you click **Let … Continue**, when you tell it in chat, or when it sees you finished its step. When an agent runs into trouble or needs confirmation, it drops a Help Request card under the menu bar.
 
-- **Accessibility controls.** Agents can press buttons, choose menus and step sliders, and they can set supported closed pop-ups or web selects by name. Controls that are not supported, and drags between windows, fall back to background clicks or to the user-approved Input Queue ([ADR 0001](docs/adr/0001-background-input-through-skylight.md), [ADR 0010](docs/adr/0010-chromium-apps-get-a-private-devtools-pipe.md), [ADR 0013](docs/adr/0013-user-approved-input-queue.md)).
+- **Viewer clicks and drags.** Some apps check the pointer's position when you release the mouse button or drag a control. The Viewer places your pointer at the matching point on the Agent Display and draws the cursor where you're working in the Viewer.
 
-- **Handover and turns.** You can drag windows onto a display, or grant a session authorization that you can revoke later ([ADR 0011](docs/adr/0011-conversation-window-authorization.md)). Windows you hand over come back when the display ends ([ADR 0004](docs/adr/0004-display-lifecycle.md)). A window on a display you made yourself counts as one of yours: an agent asks for it on a card, or takes it as your Autonomy Mode allows, and it goes back to that display ([ADR 0017](docs/adr/0017-another-sessions-window.md)). When sessions share an app or window, they queue through Window Turn and App Turn ([ADR 0030](docs/adr/0030-sessions-take-turns-at-a-window.md)).
+- **Accessibility controls.** Agents can press buttons, choose menus and step sliders, and they can set supported closed pop-ups or web selects by name. Controls that are not supported, and drags between windows, fall back to background clicks or to the user-approved Input Queue.
 
-- **Connected phones.** Agents can drive Android devices and emulators (ADB), USB iPhones (iOS 27 and later with no Xcode, over the phone's own CoreDevice services; older ones through WebDriverAgent), iPhone Mirroring, and booted iOS Simulators through `use_display` ([ADR 0033](docs/adr/0033-connected-phone-screens.md)). Android streams at up to 60 fps through the bundled `scrcpy-server`, and an iOS 27 iPhone at 60 fps as HEVC, both decoded on your Mac's GPU; Android falls back to screenshots, and Peek and the Viewer support direct touch and hardware keys.
+- **Handover and turns.** You can drag windows onto a display, or grant a session authorization that you can revoke later. Windows you hand over come back when the display ends. If you unplug the original monitor, the window returns to an available screen of yours. A window on an Agent Display you made in Peek counts as yours. An agent asks for it on a card or takes it as your Autonomy Mode allows. It goes back there only while that same display is open and no session holds it. When sessions share an app or window, they queue through Window Turn and App Turn. If an agent times out waiting to release a mouse button, it can retry `left_mouse_up`. Takeover or a new press also retries the release at the last point the app received.
 
-- **App Notes.** Agents keep short notes on how to operate each app, by bundle id: which controls work in the background, shortcuts and workarounds. The next session gets the note with its first look at the app's window, so it skips the blind clicks. Built-in notes cover WeChat and WeCom. You can read, delete or reset every note in Settings > App Notes, and notes never hold messages, personal data or credentials ([ADR 0037](docs/adr/0037-app-memory.md)).
+- **Connected phones.** Attach with `use_display` to an Android device or emulator, a USB iPhone, iPhone Mirroring or a booted iOS Simulator. The app bundles ADB and scrcpy. USB iPhones on iOS 27 or later use CoreDevice without Xcode. Earlier versions use WebDriverAgent. If the USB connection drops during attachment, the call reports the phone as unavailable. Android and CoreDevice can stream at up to 60 fps. Peek and the Viewer support direct touch and hardware keys.
 
-- **Autonomy modes.** Settings has three modes: **Ask** is the default, **Auto** waits until a window has been idle for 2 min and your input for 5 s and stops if you move or type, and **YOLO** acts right away with a red glow on the screen edge where `⌃⌥⌘.` stops it back to Ask ([ADR 0025](docs/adr/0025-autonomy-modes.md)).
+- **App Notes.** Agents keep short notes on how to operate each app, by bundle id: which controls work in the background, shortcuts and workarounds. The next session gets the note with its first look at the app's window, so it skips the blind clicks. Built-in notes cover WeChat and WeCom. You can read, delete or reset every note in Settings > App Notes, and notes never hold messages, personal data or credentials.
 
-- **Opt-in switches and keychain seal.** Settings has separate opt-in switches for physical screens and Protected Apps ([ADR 0032](docs/adr/0032-user-displays-and-unrestricted-mode.md)). In signed releases, the SQLite database where autonomy settings are stored is sealed with a key from your login keychain, so a shell script cannot raise them ([ADR 0036](docs/adr/0036-seal-autonomy-settings.md)).
+- **Autonomy modes.** Settings has three modes: **Ask** is the default, **Auto** waits until a window has been idle for 2 min and your input for 5 s and stops if you move or type, and **YOLO** acts right away with a red glow on the screen edge where `⌃⌥⌘.` stops it back to Ask. If macOS refuses to detach your mouse from the cursor, Agent Screen skips the YOLO action and tells the agent why.
+
+- **Pointer return.** If you unplug a monitor while an agent uses your mouse, Agent Screen returns the pointer and any held clicks to the nearest point on a remaining screen.
+
+- **Opt-in switches and keychain seal.** Settings has separate opt-in switches for physical screens and Protected Apps. In signed releases, the SQLite database where autonomy settings are stored is sealed with a key from your login keychain, so a shell script cannot raise them.
 
 ## Install
 
-1. **Install.** You can use the Homebrew commands above (`brew trust` authorizes third-party taps), or you can [download the notarized DMG](https://agentscreen.app/download) into `/Applications`. Sparkle updates the app by itself when the app is idle. If you choose **Nightly** in Settings, the app tracks `main`.
+1. **Install.** You can use the Homebrew commands above (`brew trust` authorizes third-party taps), or you can [download the notarized DMG](https://agentscreen.app/download) into `/Applications`. Sparkle updates the app by itself when the app is idle. If you choose **Nightly** in Settings (Updates), the app gets each build of `main` a few hours after it changes, the builds releases are promoted from; choose **Stable** there to go back at the next release.
 
 2. **Grant permissions.** Open Agent Screen and allow **Accessibility** and **Screen & System Audio Recording**.
 
@@ -85,7 +91,7 @@ With foreground computer use, your real mouse and keyboard are driven while an a
    "/Applications/Agent Screen.app/Contents/MacOS/AgentScreen" mcp install
    ```
 
-   This configures Claude Code, Codex, Cursor, Claude Desktop, Gemini CLI, OpenCode, VS Code, Zed and 6 other supported clients, and it also sets up the bundled skill ([docs/clients.md](docs/clients.md)).
+   This configures the [supported clients](docs/clients.md) it finds, including Claude Code, Codex, Cursor, Claude Desktop, Gemini CLI, OpenCode, VS Code, Zed, Kiro and LM Studio. It also sets up the bundled skill.
 
 4. **Standalone skill (optional).** You can track it from GitHub, with `claude plugin install agent-screen --marketplace Fanzzzd/agent-screen` in Claude Code or `npx skills add Fanzzzd/agent-screen -g`, or you can paste [docs/agents/AGENTS.md](docs/agents/AGENTS.md) into `AGENTS.md` or `CLAUDE.md`.
 
@@ -104,7 +110,11 @@ With foreground computer use, your real mouse and keyboard are driven while an a
 
 Each session only drives its own display. Agents are guided in their use of the tools by the bundled [skill](skills/agent-screen/SKILL.md).
 
+If the focused window leaves an Agent Display, keyboard input stops until the agent selects a window again. If the window closes, keys can return to another window of the same app on that display. When macOS opens a document as a tab in a window on another display, `launch_app` leaves that window in place and tries to close only the new tab.
+
 ## Known limits
+
+- **Display mirroring.** If macOS mirrors a new Agent Display, Agent Screen releases it when it cannot check the saved arrangement or save the mirror history.
 
 - **Private macOS APIs.** Relies on SkyLight and `CGVirtualDisplay`, so it cannot ship on the Mac App Store and future macOS releases may require patches.
 
@@ -116,15 +126,24 @@ Each session only drives its own display. Agents are guided in their use of the 
 
 - **Typing while an agent opens a menu.** macOS can send your keys to a menu on another display. Agent Screen briefly holds your input while it closes the menu. If the app stays unresponsive, held keystrokes may be lost to keep them from selecting a menu command.
 
-- **Drags and shared browsers.** Cross-window drags and unsupported web drags wait in the Input Queue ([ADR 0013](docs/adr/0013-user-approved-input-queue.md)). Non-Chrome browsers that you are typing in defer conflicting clicks and keys until you switch away.
+- **Hover.** On an Agent Display, `mouse_move` triggers hover on web pages connected through DevTools. Moving off a page onto a toolbar or another window does not send a leave event to that page. Pages without a DevTools connection, AppKit tracking areas and native tooltips (including HTML `title` tooltips) may need the system pointer. Agent Screen leaves it in place.
 
-- **Spaces, window managers, and setup fixes.** With "Displays have separate Spaces" off, desktop switches move agent windows onto the active Space. See [docs/aerospace.md](docs/aerospace.md) for AeroSpace (yabai is untested). After a display change you can get stutter, and then you run `AgentScreen colorsync setup` ([ADR 0009](docs/adr/0009-colorsync-registry-reclaim.md)). After an update you can get permission errors, and then you run `AgentScreen permissions reset`.
+- **Focus changes.** If an agent's app comes to the front, Agent Screen blocks stray clicks on its new windows and sends held keys only after it can confirm your window has focus again.
+
+- **Context menus.** If a background right click fails on an Agent Display, Auto or YOLO can retry with your pointer and keep the app in front for up to 20 seconds while the agent chooses an item. Manual Allow does not keep the menu open, so Agent Screen refuses this retry in Ask.
+
+- **Stopped pointer actions.** When Agent Screen stops a click, drag or menu selection, it tells the agent which check failed. If a pop-up closes before the screenshot, Agent Screen still refuses a real click aimed at the reported pop-up so it cannot hit the window underneath. If another window of the same app covers a click, the agent gets a reminder to dismiss any pop-up and check a fresh screenshot before retrying.
+- **Drags and shared browsers.** Cross-window drags and unsupported web drags wait in the Input Queue. Non-Chrome browsers that you are typing in defer conflicting clicks and keys until you switch away.
+
+- **Spaces, window managers, and setup fixes.** With "Displays have separate Spaces" off, desktop switches move agent windows onto the active Space. See [docs/aerospace.md](docs/aerospace.md) for AeroSpace (yabai is untested). After a display change you can get stutter, and then you run `AgentScreen colorsync setup`. After an update you can get permission errors, and then you run `AgentScreen permissions reset`.
 
 ## Privacy
 
 - No telemetry. The app runs on your Mac, and Sparkle checks GitHub for updates at launch and every 4 hours.
 
-- Screen & System Audio Recording and Accessibility stay on your Mac. The local socket that MCP uses to talk to the app can only be opened by your user account.
+- Agent Screen saves screen recordings and system audio on your Mac. Only your user account can open the local socket that connects your MCP client to Agent Screen.
+
+- `get_window_state` returns accessibility text to your MCP client and, by default, a window image when available. Depending on its configuration, the client may send tool results to its model provider.
 
 - `report_issue` removes known private patterns from the report. It also waits for you to review the draft, and nothing opens on GitHub until you do.
 
@@ -138,7 +157,7 @@ Each session only drives its own display. Agents are guided in their use of the 
 
 ## Docs and development
 
-[CONTEXT.md](CONTEXT.md) (domain concepts) · [docs/adr/](docs/adr/) (architecture decisions) · [docs/clients.md](docs/clients.md) (MCP clients) · [docs/aerospace.md](docs/aerospace.md) (AeroSpace) · [docs/REPORTING_BUGS.md](docs/REPORTING_BUGS.md) (troubleshooting) · [CHANGELOG.md](CHANGELOG.md) (releases)
+[CONTEXT.md](CONTEXT.md) (domain concepts) · [ARCHITECTURE.md](ARCHITECTURE.md) (architecture and trade-offs) · [docs/clients.md](docs/clients.md) (MCP clients) · [docs/aerospace.md](docs/aerospace.md) (AeroSpace) · [docs/REPORTING_BUGS.md](docs/REPORTING_BUGS.md) (troubleshooting) · [CHANGELOG.md](CHANGELOG.md) (releases)
 
 If you build from source, you need Rust, and the script to run is `apps/macos/scripts/install.sh`. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
 

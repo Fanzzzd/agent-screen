@@ -3,9 +3,10 @@
 //! `AgentScreen mcp --v1` runs one over stdio, as MCP processes before the
 //! pipe did.
 
-use crate::control::{self, AppLink, Control};
+use crate::control::{self, AbortOnDrop, AppLink, Control};
 use crate::ledger::Ledger;
 use crate::pipe::Hello;
+use crate::protocol::{AgentReadyRequest, ControlMethod};
 use crate::session::{self, ClientEnv};
 use crate::tools::{self, Output, text};
 use rmcp::model::{
@@ -15,9 +16,11 @@ use rmcp::model::{
 use rmcp::service::{NotificationContext, RequestContext};
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::{Value, json};
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tracing::Instrument as _;
 
 const INSTRUCTIONS: &[&str] = &[
     "Agent Screen gives this session its own virtual display for operating GUI apps in the background.",
@@ -40,6 +43,7 @@ const INSTRUCTIONS: &[&str] = &[
     "The user picks an Autonomy Mode in Agent Screen (Ask, Auto or YOLO). You cannot change it or ask a tool to. In Auto a call may wait while the user uses the window or their mouse; in every mode keep using background input first and request_help for logins and captchas.",
     "When an Agent Screen tool fails or misbehaves, report it with report_issue in that session, before restarting the client:",
     "it adds the version and diagnostics and redacts known patterns, and the user reviews it on a card in the menu bar before it is sent.",
+    "Write the report in English, whatever language you are chatting in.",
     "Write only about Agent Screen's behavior, never what the user typed or what a window showed. get_diagnostics stays for a report a person files by hand.",
 ];
 
@@ -72,6 +76,8 @@ struct Host {
     client: Client,
     /// Whether the app has heard that this client loaded the tools.
     announced: AtomicBool,
+    /// Aborts any in-flight `agentReady` greeting if `Host` drops early.
+    announce_task: parking_lot::Mutex<Option<AbortOnDrop<tokio::task::AbortHandle>>>,
 }
 
 impl Host {
@@ -83,11 +89,12 @@ impl Host {
         }
         let client = session::pretty_client_name(client_name);
         let control = self.control.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             control
-                .greet("agentReady", json!({ "client": client }))
+                .greet(ControlMethod::AgentReady, &AgentReadyRequest { client })
                 .await;
         });
+        *self.announce_task.lock() = Some(AbortOnDrop(task.abort_handle()));
     }
 }
 
@@ -116,31 +123,17 @@ impl ServerHandler for Host {
                 .peer_info()
                 .map(|info| info.client_info.name.clone());
             self.announce(name.as_deref());
-            let _ = context.peer.notify_tool_list_changed().await;
+            // Best effort: a client that already left has nobody to refresh.
+            context.peer.notify_tool_list_changed().await.ok();
         }
     }
 
-    async fn list_tools(
+    fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
-    ) -> Result<ListToolsResult, ErrorData> {
-        // From initialize, or from the request's own _meta for a client on
-        // protocol 2026-07-28, which sends no initialize.
-        let name = context.client_info().map(|info| info.name);
-        self.announce(name.as_deref());
-        let tools: ListToolsResult = from_json(json!({ "tools": tools::definitions() }));
-        let list = ListToolsResult::with_all_items(tools.tools);
-        // Protocol 2026-07-28 requires resultType on every result, which rmcp
-        // strips for older clients, and ttlMs and cacheScope on lists, which
-        // it doesn't: an older client gets the list as its version defines it.
-        if !speaks_2026(&context) {
-            return Ok(list);
-        }
-        // The list is fixed for a build, the same for every user.
-        Ok(list
-            .with_ttl_ms(3_600_000)
-            .with_cache_scope(CacheScope::Public))
+    ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
+        std::future::ready(Ok(self.tool_list(&context)))
     }
 
     async fn call_tool(
@@ -157,12 +150,18 @@ impl ServerHandler for Host {
         let session = session::identify(&self.client.env, &meta, client.as_deref());
         let args = request.arguments.unwrap_or_default();
 
+        let session_tag = agent_screen_model::ended::session_tag(Some(&session.key));
         if request.name == "report_issue" {
             let client = context.client_info().map(|info| crate::report::ClientInfo {
                 name: Some(info.name),
                 version: Some(info.version),
             });
             let ct = context.ct.clone();
+            let span = tracing::info_span!(
+                "mcp.tool",
+                tool = "report_issue",
+                session = %session_tag
+            );
             let result = match tools::report_issue(
                 &args,
                 &session,
@@ -171,6 +170,7 @@ impl ServerHandler for Host {
                 self.pipe_report(),
                 Box::pin(async move { ct.cancelled().await }),
             )
+            .instrument(span)
             .await
             {
                 Ok(object) => json!({
@@ -185,15 +185,34 @@ impl ServerHandler for Host {
         }
         let ct = context.ct.clone();
         let cancelled: tools::Cancelled = Box::pin(async move { ct.cancelled().await });
+        let display_id = args.get("display_id").and_then(Value::as_i64);
+        let window_id = args.get("window_id").and_then(Value::as_i64);
+        let tool = tools::log_label(&request.name);
+        let span = tracing::info_span!(
+            "mcp.tool",
+            tool,
+            session = %session_tag,
+            display_id,
+            window_id
+        );
         let run = tools::run(&request.name, &args, &session, &self.control, cancelled);
-        let run = control::TURNS.scope(Default::default(), async move {
+        let run = control::TURNS.scope(std::cell::RefCell::default(), async move {
             let outcome = run.await;
-            (outcome, control::TURNS.with(|t| t.take()))
+            (outcome, control::TURNS.with(std::cell::RefCell::take))
         });
-        let (outcome, turns) = control::SESSION_KEY.scope(session.key.clone(), run).await;
+        let (outcome, turns) = control::SESSION_KEY
+            .scope(session.key.clone(), run)
+            .instrument(span.clone())
+            .await;
         let outcome = tools::with_turns(outcome, &turns).map_err(|error| {
-            let display = args.get("display_id").and_then(Value::as_i64);
-            map_ended_with_app(error, display, &session.key, self.control.ledger())
+            map_ended_with_app(error, display_id, &session.key, self.control.ledger())
+        });
+        span.in_scope(|| {
+            tracing::debug!(
+                ok = outcome.is_ok(),
+                error_code = outcome.as_ref().err().map(|e| e.code.as_str()),
+                "mcp tool finished"
+            );
         });
         let result = match outcome {
             Ok(Output::Object(mut object)) => {
@@ -242,11 +261,29 @@ impl Host {
             None => json!({ "status": "none", "control_protocol_version": 1 }),
         }
     }
+
+    fn tool_list(&self, context: &RequestContext<RoleServer>) -> ListToolsResult {
+        // From initialize, or from the request's own _meta for a client on
+        // protocol 2026-07-28, which sends no initialize.
+        let name = context.client_info().map(|info| info.name);
+        self.announce(name.as_deref());
+        let tools: ListToolsResult = from_json(json!({ "tools": tools::definitions() }));
+        let list = ListToolsResult::with_all_items(tools.tools);
+        // Protocol 2026-07-28 requires resultType on every result, which rmcp
+        // strips for older clients, and ttlMs and cacheScope on lists, which
+        // it doesn't: an older client gets the list as its version defines it.
+        if !speaks_2026(context) {
+            return list;
+        }
+        // The list is fixed for a build, the same for every user.
+        list.with_ttl_ms(3_600_000)
+            .with_cache_scope(CacheScope::Public)
+    }
 }
 
 /// Rewrite an error naming a display that ended when the app quit.
 ///
-/// The restarted app doesn't know a prior run's display ("not_found", or
+/// The restarted app doesn't know a prior run's display ("`not_found`", or
 /// "locked" before it looks), whereas `"ended"` means the current running app
 /// explicitly knows the display lived and ended in this run (e.g. detached by
 /// the user through another pipe) and already gave its authoritative reason.
@@ -258,9 +295,9 @@ fn map_ended_with_app(
     ledger: &Ledger,
 ) -> control::ControlError {
     if let Some(id) = display
-        && error.code != "unavailable"
-        && !(error.code == "ended" && error.current_run)
-        && let Some(kind) = ledger.ended_with_app(id as u64, session_key)
+        && error.code_kind() != control::ErrorCode::Unavailable
+        && !(error.code_kind() == control::ErrorCode::Ended && error.current_run)
+        && let Some(kind) = ledger.ended_with_app(id.cast_unsigned(), session_key)
     {
         tools::ended_with_app(id, kind)
     } else {
@@ -299,6 +336,7 @@ where
         control: Arc::new(Control::new(link, ledger)),
         client,
         announced: AtomicBool::new(false),
+        announce_task: parking_lot::Mutex::default(),
     };
     let service = host.serve((reader, writer)).await?;
     service.waiting().await?;

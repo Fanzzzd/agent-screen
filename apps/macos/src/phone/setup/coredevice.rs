@@ -1,4 +1,4 @@
-//! Setup plans for the iOS 27 `CoreDevice` route (ADR 0037).
+//! Setup plans for the iOS 27 `CoreDevice` route.
 
 use super::ios_wda::usb_needs_27_plan;
 use super::{
@@ -7,10 +7,9 @@ use super::{
 use crate::i18n::t;
 use crate::phone::ios_mirroring;
 use agent_screen_model::ios_coredevice::{CdFailure, CdStage};
-use agent_screen_model::phone::{PhoneInfo, PhoneRoute};
 
 /// The setup screen for a `CoreDevice` session `stage`, or `None` once the
-/// phone is live (`Ready`). Copy follows ADR 0037 §1a.
+/// phone is live (`Ready`).
 pub(crate) fn plan_for_coredevice_stage(
     stage: &CdStage,
     is_first_download: bool,
@@ -309,18 +308,4 @@ pub(crate) fn preview_plan(code: &str) -> Option<SetupPlan> {
         )),
         _ => None,
     }
-}
-
-/// Legacy placeholder for `IosUsbPending` / `IosCoreDevice` phones whose live
-/// session has no stage yet; kept until the driver calls
-/// [`plan_for_coredevice_stage`] directly.
-pub(crate) fn plan_for_coredevice_stub(info: &PhoneInfo, retrying: bool) -> Option<SetupPlan> {
-    if info.available {
-        return None;
-    }
-    let stage = match info.route {
-        PhoneRoute::IosUsbPending => CdStage::TrustNeeded { denied: false },
-        _ => CdStage::Checking,
-    };
-    plan_for_coredevice_stage(&stage, false, retrying)
 }

@@ -22,7 +22,7 @@ use gpui::{
 use std::collections::HashMap;
 use std::sync::Arc;
 
-pub const WIDTH: f32 = 380.;
+pub(crate) const WIDTH: f32 = 380.;
 const PADDING: f32 = 6.;
 const SEARCH: f32 = 30.;
 const GAP: f32 = 6.;
@@ -34,24 +34,29 @@ const RADIUS: f32 = 12.;
 
 /// One of the user's windows in the list.
 #[derive(Clone, Debug)]
-pub struct Row {
+pub(crate) struct Row {
     pub target: WindowTarget,
     pub app: String,
     pub title: String,
     pub listing: Listing,
 }
 
-impl Row {
-    fn name(&self) -> String {
-        if self.title.is_empty() || self.title == self.app {
-            self.app.clone()
-        } else {
-            format!("{} — {}", self.app, self.title)
-        }
+/// "Safari — Flights", or just the app when the title adds nothing.
+pub(crate) fn window_label(app: &str, title: &str) -> String {
+    if title.is_empty() || title == app {
+        app.to_string()
+    } else {
+        format!("{app} — {title}")
     }
 }
 
-pub struct WindowPicker {
+impl Row {
+    fn name(&self) -> String {
+        window_label(&self.app, &self.title)
+    }
+}
+
+pub(crate) struct WindowPicker {
     shell: WeakEntity<Shell>,
     /// The display a pick goes to, while the menu shows.
     pub display: Option<DisplayId>,
@@ -70,7 +75,11 @@ pub struct WindowPicker {
 }
 
 impl WindowPicker {
-    pub fn new(shell: WeakEntity<Shell>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        shell: WeakEntity<Shell>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let theme = theme::theme(window);
         let field = cx.new(|cx| {
             ReplyField::new(
@@ -95,7 +104,7 @@ impl WindowPicker {
         .detach();
         // Another click, in the user's app or elsewhere, takes the
         // keyboard from it: it closes, as a menu does.
-        cx.observe_window_activation(window, |picker: &mut WindowPicker, window, cx| {
+        cx.observe_window_activation(window, |picker: &mut Self, window, cx| {
             if !window.is_window_active() && picker.display.is_some() {
                 picker.close(false, cx);
             }
@@ -117,7 +126,13 @@ impl WindowPicker {
 
     /// Start over for display `id`, with `rows` so far; `loading` while
     /// the minimized windows are still being read.
-    pub fn open(&mut self, id: DisplayId, rows: Vec<Row>, loading: bool, cx: &mut Context<Self>) {
+    pub(crate) fn open(
+        &mut self,
+        id: DisplayId,
+        rows: Vec<Row>,
+        loading: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.display = Some(id);
         self.loading = loading;
         self.query.clear();
@@ -129,14 +144,14 @@ impl WindowPicker {
 
     /// Every row, the minimized windows read. The selection stays on its
     /// window.
-    pub fn set_rows(&mut self, rows: Vec<Row>, cx: &mut Context<Self>) {
+    pub(crate) fn set_rows(&mut self, rows: Vec<Row>, cx: &mut Context<Self>) {
         let keep = self.selected_row().map(|r| r.target);
         self.rows = rows;
         self.loading = false;
         self.refilter(keep, cx);
     }
 
-    pub fn close_now(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn close_now(&mut self, cx: &mut Context<Self>) {
         self.display = None;
         self.rows.clear();
         self.shown.clear();
@@ -145,23 +160,23 @@ impl WindowPicker {
     }
 
     /// The height the panel needs for what it shows now.
-    pub fn height(&self) -> f32 {
+    pub(crate) fn height(&self) -> f32 {
         let list = if self.shown.is_empty() {
             EMPTY
         } else {
-            self.shown.len().min(MAX_ROWS) as f32 * ROW
+            theme::count_f32(self.shown.len().min(MAX_ROWS)) * ROW
         };
         PADDING * 2. + SEARCH + GAP + list
     }
 
     /// Type `text` into the search field, for the debug hook.
-    pub fn search(&mut self, text: &str, cx: &mut Context<Self>) {
+    pub(crate) fn search(&mut self, text: &str, cx: &mut Context<Self>) {
         self.field.update(cx, |field, cx| field.set_text(text, cx));
     }
 
     /// What the menu shows, for tests: each row, which match, the
     /// selection.
-    pub fn debug(&self) -> serde_json::Value {
+    pub(crate) fn debug(&self) -> serde_json::Value {
         serde_json::json!({
             "open": self.display.is_some(),
             "display": self.display,
@@ -262,7 +277,7 @@ impl WindowPicker {
             return;
         }
         tell(&self.shell, cx, move |shell, cx| {
-            shell.pick_window(id, target, cx)
+            shell.pick_window(id, target, cx);
         });
     }
 
@@ -271,7 +286,7 @@ impl WindowPicker {
             return;
         }
         tell(&self.shell, cx, move |shell, cx| {
-            shell.close_picker(keys_back, cx)
+            shell.close_picker(keys_back, cx);
         });
     }
 
@@ -373,7 +388,7 @@ impl Render for WindowPicker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // One outline, the card's border, and one shadow, the card's own
         // (`native::own_shadow`).
-        theme::shadowed(RADIUS, self.card(window, cx))
+        theme::shadowed(kit::Panel::Popover, RADIUS, self.card(window, cx))
     }
 }
 

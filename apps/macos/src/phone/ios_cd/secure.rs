@@ -52,7 +52,7 @@ pub(crate) async fn is_locked(udid: &str) -> Result<bool, String> {
         .await
         .map_err(|e| format!("PasswordProtected: {e}"))?;
     if let Err(err) = lockdown.stop_session().await {
-        log::debug!("ios_cd {udid}: lockdown stop_session failed: {err}");
+        tracing::debug!("ios_cd {udid}: lockdown stop_session failed: {err}");
     }
     value
         .as_boolean()
@@ -153,7 +153,7 @@ pub(crate) fn hidden_in(
     let Some(diff) = diff else {
         return Vec::new();
     };
-    if log::log_enabled!(log::Level::Debug) {
+    if tracing::enabled!(tracing::Level::DEBUG) {
         let map: Vec<String> = diff
             .chunks(COLS)
             .map(|row| {
@@ -166,7 +166,7 @@ pub(crate) fn hidden_in(
                     .collect()
             })
             .collect();
-        log::debug!(
+        tracing::debug!(
             "ios_cd secure diff, screenshot vs stream:\n{}",
             map.join("\n")
         );

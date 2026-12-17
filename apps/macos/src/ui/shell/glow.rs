@@ -47,10 +47,10 @@ impl GlowState {
     }
 
     /// Show the glow `facts` call for on every user screen, and log a change.
-    pub(super) fn show(&mut self, facts: &glow::Facts) -> GlowShown {
-        let state = glow::state(facts);
+    pub(super) fn show(&mut self, facts: glow::Facts) -> GlowShown {
+        let state = glow::state(&facts);
         if state != self.shown {
-            log::info!(
+            tracing::info!(
                 "red glow: {} -> {} ({facts:?})",
                 self.shown.name(),
                 state.name()

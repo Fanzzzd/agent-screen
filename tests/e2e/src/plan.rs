@@ -3,110 +3,114 @@
 //! table at the end.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use crate::budget::{BUDGET, CAP, Limits};
 use crate::manifest::{Area, Script, Tier};
+use clap::Parser;
 
-pub const USAGE: &str = "\
-usage: AGENTSCREEN_INSTANCE=e2e cargo suite <what> [options]
-
-what, one or more; together they narrow the choice:
-  --changed            the scripts that cover the files changed since --base
-  --area A[,B]         the scripts that cover these areas
-  --tier core|full     core: a small set across every area; full: every script
-
-options:
-  --list               print the chosen scripts, or all of them, and run nothing
-  --dry-run            print the plan and run nothing
-  --while-you-work     run only scripts that leave your pointer, keyboard and screen alone
-  --require-all        fail the run when a chosen script skipped instead of checking
-  --base REF           what --changed compares with (origin/main)
-  --display-budget N   new displays the last 10 minutes may hold (12, or fewer)
-  --display-cap N      new displays one run may make (60, or fewer)";
-
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Parser)]
+#[command(
+    name = "suite",
+    about = "Run the e2e scripts that cover a change, an area, or a tier."
+)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one flag per command-line switch"
+)]
 pub struct Options {
+    /// Print the chosen scripts, or all of them, and run nothing
+    #[arg(long)]
     pub list: bool,
+    /// Print the plan and run nothing
+    #[arg(long)]
     pub dry_run: bool,
+    /// Run only scripts that leave your pointer, keyboard and screen alone
+    #[arg(long)]
     pub while_you_work: bool,
-    /// A skipped script fails the run: what it covers went unchecked.
+    /// Fail the run when a chosen script skipped instead of checking
+    #[arg(long)]
     pub require_all: bool,
+    /// The scripts that cover the files changed since --base
+    #[arg(long)]
     pub changed: bool,
+    /// What --changed compares with
+    #[arg(long, default_value = "origin/main", requires = "changed")]
     pub base: String,
+    /// The scripts that cover these areas
+    #[arg(long = "area", value_delimiter = ',')]
     pub areas: Vec<Area>,
+    /// core: a small set across every area; full: every script
+    #[arg(long)]
     pub tier: Option<Tier>,
-    pub limits: Limits,
+    /// New displays the last 10 minutes may hold (12, or fewer)
+    #[arg(long, default_value_t = BUDGET, value_parser = parse_budget)]
+    pub display_budget: usize,
+    /// New displays one run may make (60, or fewer)
+    #[arg(long, default_value_t = CAP, value_parser = parse_cap)]
+    pub display_cap: usize,
+}
+
+impl Options {
+    pub fn limits(&self) -> Limits {
+        Limits {
+            budget: self.display_budget,
+            cap: self.display_cap,
+        }
+    }
+
+    fn finish(mut self) -> Result<Self, String> {
+        let mut seen = Vec::with_capacity(self.areas.len());
+        for area in self.areas {
+            if !seen.contains(&area) {
+                seen.push(area);
+            }
+        }
+        self.areas = seen;
+        if !self.changed && self.areas.is_empty() && self.tier.is_none() && !self.list {
+            return Err("say what to run: --changed, --area or --tier".into());
+        }
+        Ok(self)
+    }
+}
+
+fn parse_budget(raw: &str) -> Result<usize, String> {
+    parse_limit(raw, BUDGET, "--display-budget")
+}
+
+fn parse_cap(raw: &str) -> Result<usize, String> {
+    parse_limit(raw, CAP, "--display-cap")
+}
+
+/// A display limit may only go down: too many displays at once once froze
+/// the Mac.
+fn parse_limit(raw: &str, most: usize, flag: &str) -> Result<usize, String> {
+    let n = raw
+        .parse::<usize>()
+        .map_err(|_| format!("{flag} needs a number, not {raw}"))?;
+    if n > most {
+        return Err(format!(
+            "{flag} is at most {most}; it can only make the limit stricter"
+        ));
+    }
+    Ok(n)
+}
+
+/// Parse arguments from the process command line, handling `--help` natively.
+pub fn parse_env() -> Result<Options, clap::Error> {
+    Options::try_parse()?.finish().map_err(|msg| {
+        <Options as clap::CommandFactory>::command()
+            .error(clap::error::ErrorKind::MissingRequiredArgument, msg)
+    })
 }
 
 /// Read the arguments after the script's name.
 pub fn parse(args: &[String]) -> Result<Options, String> {
-    let mut options = Options {
-        list: false,
-        dry_run: false,
-        while_you_work: false,
-        require_all: false,
-        changed: false,
-        base: "origin/main".into(),
-        areas: Vec::new(),
-        tier: None,
-        limits: Limits::default(),
-    };
-    let mut based = false;
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        let mut value = || {
-            args.next()
-                .ok_or_else(|| format!("{arg} needs a value"))
-                .map(String::as_str)
-        };
-        let count = |text: &str| {
-            text.parse::<usize>()
-                .map_err(|_| format!("{arg} needs a number, not {text}"))
-        };
-        match arg.as_str() {
-            "--list" => options.list = true,
-            "--dry-run" => options.dry_run = true,
-            "--while-you-work" => options.while_you_work = true,
-            "--require-all" => options.require_all = true,
-            "--changed" => options.changed = true,
-            "--base" => {
-                options.base = value()?.to_string();
-                based = true;
-            }
-            "--area" => {
-                for name in value()?.split(',') {
-                    let known = || Area::ALL.iter().map(|a| a.name()).collect::<Vec<_>>();
-                    let area = Area::named(name).ok_or_else(|| {
-                        format!("no area {name}; the areas are {}", known().join(", "))
-                    })?;
-                    if !options.areas.contains(&area) {
-                        options.areas.push(area);
-                    }
-                }
-            }
-            "--tier" => {
-                options.tier = Some(match value()? {
-                    "core" => Tier::Core,
-                    "full" => Tier::Full,
-                    other => return Err(format!("no tier {other}; the tiers are core and full")),
-                })
-            }
-            "--display-budget" => {
-                options.limits.budget = lower(count(value()?)?, BUDGET, "--display-budget")?
-            }
-            "--display-cap" => options.limits.cap = lower(count(value()?)?, CAP, "--display-cap")?,
-            other => return Err(format!("unknown argument {other}")),
-        }
-    }
-    if based && !options.changed {
-        return Err("--base goes with --changed".into());
-    }
-    let chosen = options.changed || !options.areas.is_empty() || options.tier.is_some();
-    if !chosen && !options.list {
-        return Err("say what to run: --changed, --area or --tier".into());
-    }
-    Ok(options)
+    let argv = std::iter::once("suite").chain(args.iter().map(String::as_str));
+    Options::try_parse_from(argv)
+        .map_err(|e| e.to_string())?
+        .finish()
 }
 
 /// Seconds a script with no recorded run counts for in an estimate.
@@ -149,10 +153,10 @@ pub enum Outcome {
 impl Outcome {
     pub fn name(self) -> &'static str {
         match self {
-            Outcome::Pass => "pass",
-            Outcome::Fail => "FAIL",
-            Outcome::Skip => "skip",
-            Outcome::NotRun => "not run",
+            Self::Pass => "pass",
+            Self::Fail => "FAIL",
+            Self::Skip => "skip",
+            Self::NotRun => "not run",
         }
     }
 }
@@ -210,10 +214,10 @@ pub fn table(rows: &[Row]) -> String {
         count(Outcome::Skip)
     );
     if count(Outcome::NotRun) > 0 {
-        totals.push_str(&format!(", {} not run", count(Outcome::NotRun)));
+        write!(totals, ", {} not run", count(Outcome::NotRun)).ok();
     }
     let secs = rows.iter().map(|r| r.secs).sum();
-    text.push_str(&format!("{totals}, in {}\n", span(secs)));
+    writeln!(text, "{totals}, in {}", span(secs)).ok();
     text
 }
 
@@ -253,7 +257,7 @@ pub fn verified(rows: &[Row]) -> String {
         }
     }
     if !left.is_empty() {
-        line.push_str(&format!(" ({})", left.join("; ")));
+        write!(line, " ({})", left.join("; ")).ok();
     }
     line
 }
@@ -289,17 +293,6 @@ pub fn built_executables(stdout: &str) -> BTreeMap<String, PathBuf> {
     bins
 }
 
-/// A display limit may only go down: too many displays at once once froze
-/// the Mac.
-fn lower(n: usize, most: usize, flag: &str) -> Result<usize, String> {
-    if n > most {
-        return Err(format!(
-            "{flag} is at most {most}; it can only make the limit stricter"
-        ));
-    }
-    Ok(n)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,7 +313,7 @@ mod tests {
                 .require_all
         );
         assert_eq!(options.base, "main");
-        assert_eq!(options.limits, Limits::default());
+        assert_eq!(options.limits(), Limits::default());
 
         let options = parse(&args("--area peek,viewer-input --area peek --tier core")).unwrap();
         assert_eq!(options.areas, [Area::Peek, Area::ViewerInput]);
@@ -328,7 +321,7 @@ mod tests {
         assert_eq!(options.base, "origin/main");
 
         let options = parse(&args("--tier full --display-budget 8 --display-cap 30")).unwrap();
-        assert_eq!(options.limits, Limits { budget: 8, cap: 30 });
+        assert_eq!(options.limits(), Limits { budget: 8, cap: 30 });
 
         assert!(parse(&args("--list")).unwrap().list);
     }
@@ -339,12 +332,12 @@ mod tests {
         assert!(refused("").contains("say what to run"));
         assert!(refused("--dry-run").contains("say what to run"));
         assert!(refused("--while-you-work").contains("say what to run"));
-        assert!(refused("--area menus").contains("no area menus; the areas are viewer-input"));
-        assert!(refused("--tier manual").contains("no tier manual"));
-        assert!(refused("--area").contains("needs a value"));
+        assert!(refused("--area menus").contains("viewer-input"));
+        assert!(refused("--tier manual").contains("manual"));
+        assert!(refused("--area").contains("--area"));
         assert!(refused("--display-budget many --tier core").contains("needs a number"));
-        assert!(refused("--base main --tier core").contains("goes with --changed"));
-        assert!(refused("takeover").contains("unknown argument takeover"));
+        assert!(refused("--base main --tier core").contains("--changed"));
+        assert!(refused("takeover").contains("takeover"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! The outline the Red Glow follows around a screen: the screen's
 //! visible glass, square on an external display and on built-in panels
-//! nobody has measured, and the measured shape on a notched MacBook Pro:
+//! nobody has measured, and the measured shape on a notched `MacBook` Pro:
 //! rounded top corners, square bottom corners, and a path around the
 //! camera notch. Points are in points from the screen's top-left corner,
 //! y down. No OS calls.
@@ -11,20 +11,22 @@
 //! An inset path can't do that exactly: a curve offset by half a stroke is
 //! no longer a cubic Bézier.
 //!
-//! macOS has no API for the glass's shape: NSScreen answers no corner
-//! selector, and neither IORegistry nor SkyLight names one. The rounding
-//! comes from fitting Apple's MacBook Pro bezel art (Apple Design
+//! macOS has no API for the glass's shape: `NSScreen` answers no corner
+//! selector, and neither `IORegistry` nor `SkyLight` names one. The rounding
+//! comes from fitting Apple's `MacBook` Pro bezel art (Apple Design
 //! Resources), whose screen opening is the glass, pixel for pixel.
 //!
 //! Every corner is a smoothed corner, the construction Figma calls corner
 //! smoothing: a circular arc of the corner's radius, shortened at both
 //! ends, with a cubic Bézier from each end onto its edge. More smoothing
 //! starts the curve farther along the edge and eases it in. Apple's
-//! continuous corner, SwiftUI's `RoundedRectangle(style: .continuous)`, is
+//! continuous corner, `SwiftUI`'s `RoundedRectangle(style: .continuous)`, is
 //! close to 0.6. The bezel art's corners are not that curve: at the radius
 //! that fits a top corner's middle, Apple's curve reaches the side sooner
 //! than the glass does and runs 0.5 px past the glass's edge there.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 pub type Point = (f64, f64);
 
 /// One corner's rounding, in the panel's own pixels, so it holds in every
@@ -40,13 +42,13 @@ pub struct Corner {
 }
 
 impl Corner {
-    pub const SQUARE: Corner = Corner {
+    pub const SQUARE: Self = Self {
         radius: 0.0,
         smoothing: 0.0,
     };
 
-    const fn new(radius: f64, smoothing: f64) -> Corner {
-        Corner { radius, smoothing }
+    const fn new(radius: f64, smoothing: f64) -> Self {
+        Self { radius, smoothing }
     }
 
     /// How far the curve reaches along each edge, per unit of radius.
@@ -60,47 +62,55 @@ impl Corner {
     /// 0) and end at (0, extent × radius), mirror images about the
     /// diagonal.
     fn cubics(self, radius: f64) -> Vec<[Point; 3]> {
-        let s = self.smoothing.clamp(0.0, 1.0);
-        let r = radius;
-        let p = (1.0 + s) * r;
+        let smooth = self.smoothing.clamp(0.0, 1.0);
+        let reach = (1.0 + smooth) * radius;
         // The arc's sweep, and its chord along each axis.
-        let arc = std::f64::consts::FRAC_PI_2 * (1.0 - s);
-        let chord = (arc / 2.0).sin() * r * std::f64::consts::SQRT_2;
+        let arc = core::f64::consts::FRAC_PI_2 * (1.0 - smooth);
+        let chord = (arc / 2.0).sin() * radius * core::f64::consts::SQRT_2;
         // The easing curve's last leg, which meets the arc on its tangent.
-        let alpha = (std::f64::consts::FRAC_PI_2 - arc) / 2.0;
-        let beta = std::f64::consts::FRAC_PI_4 * s;
-        let c = r * (alpha / 2.0).tan() * beta.cos();
-        let d = c * beta.tan();
-        let b = (p - chord - c - d) / 3.0;
-        let a = 2.0 * b;
+        let alpha = (core::f64::consts::FRAC_PI_2 - arc) / 2.0;
+        let beta = core::f64::consts::FRAC_PI_4 * smooth;
+        let ease = radius * (alpha / 2.0).tan() * beta.cos();
+        let lift = ease * beta.tan();
+        let step = (reach - chord - ease - lift) / 3.0;
+        let twice = 2.0 * step;
         // Built along the incoming edge, x from where the curve leaves it
         // and y towards the outgoing edge, then turned into (u, v).
-        let uv = |(x, y): Point| (p - x, y);
-        let arc_start = (a + b + c, d);
+        let uv = |(along, across): Point| (reach - along, across);
+        let arc_start = (twice + step + ease, lift);
         let arc_end = (arc_start.0 + chord, arc_start.1 + chord);
         let mut out = Vec::new();
-        if a + b + c > 1e-12 {
-            out.push([(a, 0.0), (a + b, 0.0), arc_start].map(uv));
+        if twice + step + ease > 1e-12 {
+            out.push([(twice, 0.0), (twice + step, 0.0), arc_start].map(uv));
         }
         if arc > 1e-12 {
             // One cubic per arc of at most 90°: its tangents' lengths are
             // 4/3 × tan(sweep / 4) radii.
-            let centre = (p - r, r);
-            let tangent = |(x, y): Point| (-(y - centre.1) / r, (x - centre.0) / r);
-            let k = 4.0 / 3.0 * (arc / 4.0).tan() * r;
+            let centre = (reach - radius, radius);
+            let tangent = |(along, across): Point| {
+                (-(across - centre.1) / radius, (along - centre.0) / radius)
+            };
+            let handle = 4.0 / 3.0 * (arc / 4.0).tan() * radius;
             let (t0, t1) = (tangent(arc_start), tangent(arc_end));
             out.push(
                 [
-                    (arc_start.0 + k * t0.0, arc_start.1 + k * t0.1),
-                    (arc_end.0 - k * t1.0, arc_end.1 - k * t1.1),
+                    (arc_start.0 + handle * t0.0, arc_start.1 + handle * t0.1),
+                    (arc_end.0 - handle * t1.0, arc_end.1 - handle * t1.1),
                     arc_end,
                 ]
                 .map(uv),
             );
         }
-        if a + b + c > 1e-12 {
-            let (x, y) = arc_end;
-            out.push([(x + d, y + c), (x + d, y + b + c), (x + d, y + a + b + c)].map(uv));
+        if twice + step + ease > 1e-12 {
+            let (along, across) = arc_end;
+            out.push(
+                [
+                    (along + lift, across + ease),
+                    (along + lift, across + step + ease),
+                    (along + lift, across + twice + step + ease),
+                ]
+                .map(uv),
+            );
         }
         out
     }
@@ -125,25 +135,25 @@ impl Bezel {
     /// would draw the line off the glass's edge where the panel is square;
     /// square corners on a rounded panel only lose the corner's tip under
     /// the bezel.
-    pub const SQUARE: Bezel = Bezel {
+    pub const SQUARE: Self = Self {
         top: Corner::SQUARE,
         bottom: Corner::SQUARE,
         notch_corner: Corner::SQUARE,
         notch_fillet: Corner::SQUARE,
     };
 
-    /// The 16-inch MacBook Pro (M1 Pro and later, 3456 × 2234 panel),
+    /// The 16-inch `MacBook` Pro (M1 Pro and later, 3456 × 2234 panel),
     /// fitted to its bezel art so the outline stays on the glass.
-    pub const MACBOOK_PRO_16: Bezel = Bezel {
+    pub const MACBOOK_PRO_16: Self = Self {
         top: Corner::new(39.2, 0.92),
         bottom: Corner::SQUARE,
         notch_corner: Corner::new(20.5, 0.5),
         notch_fillet: Corner::new(10.25, 0.6),
     };
 
-    /// The 14-inch MacBook Pro (M1 Pro and later, 3024 × 1964 panel),
+    /// The 14-inch `MacBook` Pro (M1 Pro and later, 3024 × 1964 panel),
     /// fitted to its bezel art so the outline stays on the glass.
-    pub const MACBOOK_PRO_14: Bezel = Bezel {
+    pub const MACBOOK_PRO_14: Self = Self {
         top: Corner::new(39.2, 0.78),
         bottom: Corner::SQUARE,
         notch_corner: Corner::new(21.0, 0.6),
@@ -153,14 +163,14 @@ impl Bezel {
     /// The rounding of a built-in panel with `pixels` native pixels, wide
     /// and tall, on a screen that reports a notch or not. Keyed on the
     /// panel, which is what has the shape, rather than on `hw.model`, which
-    /// changes every generation while the panels stay. A notched MacBook
+    /// changes every generation while the panels stay. A notched `MacBook`
     /// Pro in a mode that ends below the notch reports none: the screen's
     /// top then runs below the rounded corners, so it is square too.
-    pub fn of_builtin(pixels: (u32, u32), notch: bool) -> Bezel {
+    pub fn of_builtin(pixels: (u32, u32), notch: bool) -> Self {
         match (pixels, notch) {
-            ((3456, 2234), true) => Bezel::MACBOOK_PRO_16,
-            ((3024, 1964), true) => Bezel::MACBOOK_PRO_14,
-            _ => Bezel::SQUARE,
+            ((3456, 2234), true) => Self::MACBOOK_PRO_16,
+            ((3024, 1964), true) => Self::MACBOOK_PRO_14,
+            _ => Self::SQUARE,
         }
     }
 }
@@ -177,24 +187,24 @@ pub struct Notch {
 impl Notch {
     /// The notch between the screen's top-left area, which ends at
     /// `left`, and its top-right area, which starts at `right`, on a
-    /// screen `width` points wide. NSScreen reports the areas in whole
+    /// screen `width` points wide. `NSScreen` reports the areas in whole
     /// points, so a 185-point notch on a 1728-point screen ends the left
     /// area at 771 and starts the right one at 956, half a point left of
-    /// the centre, while the bezel art of both MacBook Pros has the
+    /// the centre, while the bezel art of both `MacBook` Pros has the
     /// housing centred on the panel to a hundredth of a pixel. A notch
     /// within a point of the centre is the centred housing, as wide as
     /// reported.
-    pub fn from_areas(width: f64, left: f64, right: f64, depth: f64) -> Notch {
+    pub fn from_areas(width: f64, left: f64, right: f64, depth: f64) -> Self {
         let half = (right - left) / 2.0;
         let centre = width / 2.0;
         if (f64::midpoint(left, right) - centre).abs() <= 1.0 {
-            Notch {
+            Self {
                 left: centre - half,
                 right: centre + half,
                 depth,
             }
         } else {
-            Notch { left, right, depth }
+            Self { left, right, depth }
         }
     }
 }
@@ -225,18 +235,6 @@ pub enum Segment {
 pub struct Outline {
     pub start: Point,
     pub segments: Vec<Segment>,
-}
-
-impl Outline {
-    /// Every point that defines the outline: its start, and each segment's
-    /// control points and end. Each curve lies within the hull of its
-    /// points, so a region holding them all holds the outline.
-    pub fn points(&self) -> impl Iterator<Item = Point> + '_ {
-        std::iter::once(self.start).chain(self.segments.iter().flat_map(|s| match *s {
-            Segment::Line(p) => vec![p],
-            Segment::Curve(a, b, p) => vec![a, b, p],
-        }))
-    }
 }
 
 /// The edge of `screen`'s visible glass. Stroke it at twice the edge's
@@ -318,8 +316,8 @@ struct Path {
 }
 
 impl Path {
-    fn new(start: Point) -> Path {
-        Path {
+    fn new(start: Point) -> Self {
+        Self {
             outline: Outline {
                 start,
                 segments: Vec::new(),

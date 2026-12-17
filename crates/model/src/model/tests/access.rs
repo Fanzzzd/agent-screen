@@ -163,7 +163,8 @@ fn window_access_ends_with_the_display() {
     // A display that comes back as a spare starts with none.
     let mut d = displays();
     grant_safari(&mut d);
-    d.connection_closed(1);
+    d.connection_disconnected(1, 0);
+    d.expire_disconnected(0, 0);
     d.remove(7);
     d.add(7, "Agent Screen 1".into(), DEFAULT_SIZE, owner(2), ());
     let access = d.access(7).unwrap();
@@ -288,6 +289,7 @@ fn a_modes_take_is_refused_in_a_takeover_and_elsewhere_and_is_a_handover() {
             Err(Refusal::Elsewhere)
         );
         let home = Home {
+            display: None,
             frame: Rect::new(10.0, 20.0, 300.0, 200.0),
             workspace: None,
             minimized: false,

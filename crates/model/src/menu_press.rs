@@ -1,5 +1,5 @@
 //! A press on a menu item of an Electron app (issue #39, ADR 0013's "Menu
-//! items of Electron apps"). AppKit runs an accessibility press with no
+//! items of Electron apps"). `AppKit` runs an accessibility press with no
 //! current event, and Electron reads anything but a mouse click as the
 //! item's keyboard shortcut (`triggeredByAccelerator`). Apps that drop
 //! shortcuts while a text field has focus then ignore the press. Only a
@@ -7,11 +7,13 @@
 //! the user's pointer, so it goes through the Input Queue.
 
 use crate::model::Rect;
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// How a press on a menu item goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
-    /// Accessibility's AXPress, in the background.
+    /// Accessibility's `AXPress`, in the background.
     Press,
     /// A real click on the Agent Display's menu bar and the open menu,
     /// once the user allows it.
@@ -20,6 +22,10 @@ pub enum Route {
 
 /// What the app and the agent's call say about one press.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about one press"
+)]
 pub struct Press {
     /// An item of the app's own menu bar, not of a context or pop-up menu.
     pub in_menu_bar: bool,

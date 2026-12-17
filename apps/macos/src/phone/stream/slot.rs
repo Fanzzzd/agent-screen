@@ -5,8 +5,9 @@ use super::WARN;
 use agent_screen_model::phone::PhoneId;
 use core_video::pixel_buffer::CVPixelBuffer;
 use futures::channel::mpsc;
+use parking_lot::{Mutex, MutexGuard};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Owning wrapper to transfer an unlocked `CVPixelBuffer` across threads.
 pub(crate) struct SendPixelBuffer(pub(crate) CVPixelBuffer);
@@ -41,7 +42,7 @@ impl<T> LatestSlot<T> {
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<T>> {
-        self.buffer.lock().unwrap_or_else(PoisonError::into_inner)
+        self.buffer.lock()
     }
 
     pub(crate) fn epoch(&self) -> u64 {

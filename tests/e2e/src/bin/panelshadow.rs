@@ -2,8 +2,10 @@
 //! WindowServer draws a panel's shadow and a light outline around its
 //! whole window, so a card that draws its own border showed two outlines.
 //! Each card here, shown with `debugShow`, has no WindowServer shadow
-//! (`native::own_shadow`) and sits in its window with the margin its own
-//! shadow takes. Captures each window alone, shadow included, under
+//! (`native::own_shadow`), sits in its window with the margin its own
+//! shadow takes, and draws: a capture of its window alone is opaque over
+//! the card, which lies whole on a screen below the menu bar (0.1.55's
+//! cards showed clear windows). Captures each window alone, shadow included, under
 //! target/e2e. No display; each card shows on your screen for a moment.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e panelshadow
@@ -11,8 +13,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    CARD_MARGIN, Control, Value, check, debug_pid, instance, json, out, run, sh, sleep_ms,
-    start_test_app, stop_test_app, windows_of,
+    Control, Value, card_margin, check, check_card_drawn, debug_pid, e2e_println, json, out,
+    run_e2e_only, sh, sleep_ms, start_test_app, stop_test_app, windows_of,
 };
 use anyhow::{Context, Result};
 
@@ -23,15 +25,12 @@ const CARDS: &[(&str, &str, &str)] = &[
     ("update-card", "update", "update-card-later"),
     ("report-card", "report", "report-card-later"),
     ("input-bar-keyboard", "bar", "input-bar-stop"),
+    ("add-device", "device", "add-device-close"),
     ("peek", "peek", "hide"),
 ];
 
 fn main() -> ExitCode {
-    if instance().as_deref() != Some("e2e") {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e_only(|| {
         stop_test_app();
         let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test());
         stop_test_app();
@@ -44,7 +43,7 @@ fn capture_window(name: &str, id: u64) -> Result<std::path::PathBuf> {
     let file = out().join(format!("{name}.png"));
     sh(
         "/usr/sbin/screencapture",
-        &["-x", "-o", "-l", &id.to_string(), file.to_str().unwrap()],
+        &["-x", "-o", "-l", &id.to_string(), &file.to_string_lossy()],
     )?;
     Ok(file)
 }
@@ -79,7 +78,7 @@ fn test() -> Result<()> {
         );
         let (window, card) = (rect(&panel["window"]), rect(&panel["card"]));
         let inset = window.zip(card).is_some_and(|(w, c)| {
-            let [top, left, bottom, right] = CARD_MARGIN;
+            let [top, left, bottom, right] = card_margin();
             (c[0] - w[0] - left).abs() < 0.5
                 && (c[1] - w[1] - top).abs() < 0.5
                 && (w[2] - c[2] - left - right).abs() < 0.5
@@ -99,15 +98,19 @@ fn test() -> Result<()> {
                     && (w.height - f[3]).abs() < 1.0
             }) || (window.is_none() && !before.contains(&w.id) && w.layer > 0)
         });
-        // The Input Bar draws nothing without a display to name; `glow`
-        // captures it on one.
+        // The Input Bar draws nothing without a display to name, so it is
+        // neither captured nor checked for drawing here; `glow` captures
+        // it on one.
         let shown = shown.filter(|_| name != "bar");
+        if name != "bar" {
+            check_card_drawn(name, &format!("panelshadow-{name}-drawn"), shown.as_ref());
+        }
         match shown {
-            Some(w) => println!(
+            Some(w) => e2e_println!(
                 "     {}",
                 capture_window(&format!("panelshadow-{name}"), w.id)?.display()
             ),
-            None => println!("     {name}: no window to capture"),
+            None => e2e_println!("     {name}: no window to capture"),
         }
         control.call("debugShow", json!({ "surface": away }))?;
         sleep_ms(500);

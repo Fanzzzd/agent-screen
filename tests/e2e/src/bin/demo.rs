@@ -1,11 +1,11 @@
 //! Record the README's demo, out of the user's sight. The agent writes in
-//! TextEdit on its own display, seen in the Viewer, while "the user" types
+//! `TextEdit` on its own display, seen in the Viewer, while "the user" types
 //! in their notes over it. The agent asks for a check, the user takes over,
 //! adds a line, and lets the agent continue.
 //!
 //!     cargo e2e demo
 //!
-//! Runs beside the user's Agent Screen (AGENTSCREEN_INSTANCE=demo). The Viewer
+//! Runs beside the user's Agent Screen (`AGENTSCREEN_INSTANCE=demo`). The Viewer
 //! opens on a stage display that stands in for the user's screen; the
 //! user's notes, pointer, clicks and keys there are made by the script, so
 //! the real pointer and keyboard stay with the user. Writes
@@ -17,9 +17,9 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
 use std::time::Instant;
 
 use agent_screen_tests::{
-    Control, Rect, capture, document_text, json, open_stage, out, probe, quit_discarding, quoted,
-    root, run, running, sh_lenient, skip, sleep_ms, start_test_app, stop_test_app, tool,
-    type_in_viewer, wait_for_unlocked,
+    Control, Rect, capture, card_rect, document_text, e2e_println, json, open_stage, out, probe,
+    quit_discarding, quoted, root, run, running, sh_lenient, skip, sleep_ms, start_test_app,
+    stop_test_app, tool, type_in_viewer, wait_for_unlocked,
 };
 use anyhow::{Context, Result, bail};
 
@@ -89,6 +89,7 @@ fn main() -> ExitCode {
     })
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn record(
     control: &Control,
     notes_tool: &Path,
@@ -116,7 +117,7 @@ fn record(
     let id = display["displayId"].as_u64().context("display id")?;
     // A named document, not "Untitled 32", in 16 pt so it reads in the GIF.
     let note = out().join("Launch note.rtf");
-    std::fs::write(
+    fs_err::write(
         &note,
         r"{\rtf1\ansi{\fonttbl\f0\fswiss Helvetica;}\f0\fs32 \par }",
     )?;
@@ -129,7 +130,8 @@ fn record(
     let viewer = control.call("debugViewer", json!({}))?;
     let frame: Rect = serde_json::from_value(viewer["frame"].clone())?;
     let image: Rect = serde_json::from_value(viewer["image"].clone())?;
-    let [fx, fy, fw, _] = frame;
+    // The Viewer's card, its window less the shadow's margin.
+    let [fx, fy, fw, _] = card_rect(frame);
     let [ix, iy, iw, ih] = image;
 
     // The user's notes float over the lower right of the agent's screen.
@@ -153,7 +155,7 @@ fn record(
         notes.user(&format!("move {} {}", ix + iw * x, iy + ih * y))
     };
 
-    let _ = std::fs::remove_file(&movie);
+    fs_err::remove_file(&movie).ok();
     let region = frame.map(|v| v.round().to_string()).join(",");
     // An open stdin, as screencapture's video mode stops on a key typed there.
     *recorder = Some(
@@ -184,7 +186,14 @@ fn record(
     pause(3000);
     // Let … Continue takes the place of Take Over, which shares its right edge.
     let header = capture("demo-header", [fx, fy, fw, 52.0])?;
-    let span = probe(&["span", header.to_str().unwrap(), "52", "255", "159", "10"])?;
+    let span = probe(&[
+        "span",
+        header.to_str().expect("e2e paths are valid UTF-8"),
+        "52",
+        "255",
+        "159",
+        "10",
+    ])?;
     let span: Vec<&str> = span.split(' ').collect();
     if span.len() != 2 {
         bail!("no Take Over button in the Viewer's header");
@@ -226,7 +235,7 @@ fn record(
     pause(2000);
     let done = Instant::now();
     let text = document_text();
-    println!("TextEdit: {}", quoted(&text));
+    e2e_println!("TextEdit: {}", quoted(&text));
     if !text.contains("Looks good, ship it.") || !text.ends_with("Publishing now.") {
         bail!("the story didn't reach TextEdit");
     }
@@ -241,7 +250,7 @@ fn record(
     if !movie.exists() {
         bail!("screencapture recorded nothing");
     }
-    std::fs::create_dir_all(&media)?;
+    fs_err::create_dir_all(&media)?;
     let ffmpeg = Command::new("ffmpeg")
         .args(["-y", "-loglevel", "error", "-t", &format!("{length:.1}"), "-i"])
         .arg(&movie)
@@ -255,6 +264,6 @@ fn record(
     if !ffmpeg.status.success() {
         bail!("{}", String::from_utf8_lossy(&ffmpeg.stderr));
     }
-    println!("{}", gif.display());
+    e2e_println!("{}", gif.display());
     Ok(())
 }

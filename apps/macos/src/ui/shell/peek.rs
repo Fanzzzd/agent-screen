@@ -1,11 +1,13 @@
 use super::bootstrap::TIDIED;
-use super::{By, Shell, beep, contains, intersects, offset, rect, thumbnail_pixels};
+use super::{By, Shell, beep, contains, differs, intersects, offset, rect, thumbnail_pixels};
+use crate::core::Core;
 use crate::i18n::t;
 use crate::mac::native::{self, Native};
 use crate::model::{DEFAULT_SIZE, DisplayId};
+use crate::num::{to_f32 as narrow, trunc_u32 as whole};
 use crate::ui::peek::{self, Peek};
 use agent_screen_model::peek as peek_intent;
-use agent_screen_model::phone::PhoneId;
+use agent_screen_model::phone::{PhoneId, PhoneInfo};
 use gpui::{App, Context};
 use objc2_foundation::NSRect;
 use std::cell::Cell;
@@ -166,24 +168,28 @@ impl Shell {
     pub(super) fn settle_hover(&mut self, cx: &mut Context<Self>) {
         self.peek.settle();
         self.after(Duration::from_millis(1250), cx, |shell, cx| {
-            shell.hover_changed(cx)
+            shell.hover_changed(cx);
         });
     }
 
-    pub fn card_hover(&mut self, over: bool, cx: &mut Context<Self>) {
+    pub(crate) fn card_hover(&mut self, over: bool, cx: &mut Context<Self>) {
         self.peek.hover_card(over);
         self.hover_changed(cx);
     }
 
+    #[expect(
+        clippy::unused_self,
+        reason = "every shell module calls it as `self.after`, phone.rs included"
+    )]
     pub(super) fn after(
         &self,
         delay: Duration,
         cx: &mut Context<Self>,
-        f: impl FnOnce(&mut Shell, &mut Context<Shell>) + 'static,
+        f: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
     ) {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
-            let _ = this.update(cx, f);
+            this.update(cx, f).ok();
         })
         .detach();
     }
@@ -234,9 +240,9 @@ impl Shell {
         let (frame, visible) = screens
             .iter()
             .find(|(frame, _)| contains(*frame, pointer))
-            .or(screens.first())
+            .or_else(|| screens.first())
             .copied()
-            .unwrap_or((rect(0.0, 0.0, 1440.0, 900.0), rect(0.0, 0.0, 1440.0, 875.0)));
+            .unwrap_or_else(|| (rect(0.0, 0.0, 1440.0, 900.0), rect(0.0, 0.0, 1440.0, 875.0)));
         rect(
             frame.origin.x + frame.size.width / 2.0 - 12.0,
             visible.origin.y + visible.size.height - 24.0,
@@ -252,7 +258,7 @@ impl Shell {
         screens
             .iter()
             .find(|(frame, _)| intersects(*frame, anchor))
-            .or(screens.first())
+            .or_else(|| screens.first())
             .copied()
     }
 
@@ -266,11 +272,11 @@ impl Shell {
         if !self.peek.shown() {
             // Ended displays whose windows are all gone close before Peek
             // would show them.
-            self.core.update(cx, |core, cx| core.sweep_ended(cx));
+            self.core.update(cx, Core::sweep_ended);
             self.refresh_phones(cx);
         }
         let ids = peek::ordered(self.core.read(cx));
-        let phone_infos: Vec<agent_screen_model::phone::PhoneInfo> = self
+        let phone_infos: Vec<PhoneInfo> = self
             .core
             .read(cx)
             .phones
@@ -281,7 +287,8 @@ impl Shell {
         let Some((screen, _)) = self.host_screen() else {
             return false;
         };
-        let phone_sizes: Vec<(f64, f64)> = phone_infos.iter().map(|p| p.logical_size()).collect();
+        let phone_sizes: Vec<(f64, f64)> =
+            phone_infos.iter().map(PhoneInfo::logical_size).collect();
         let (w, h, tile) = Peek::size(
             ids.len() + self.creating,
             &phone_sizes,
@@ -305,14 +312,15 @@ impl Shell {
             .then(|| self.viewer_phone.clone())
             .flatten();
         let creating = self.creating;
-        let _ = peek.update(cx, |peek, _, cx| {
+        peek.update(cx, |peek, _, cx| {
             peek.shown = true;
             peek.active = active;
             peek.active_phone = active_phone;
             peek.tile = tile;
             peek.pending = creating;
             cx.notify();
-        });
+        })
+        .ok();
         for id in &ids {
             let size = self
                 .core
@@ -321,7 +329,7 @@ impl Shell {
                 .get(*id)
                 .map_or(DEFAULT_SIZE, |d| (d.width, d.height));
             self.streams.update(cx, |s, cx| {
-                s.want(*id, "peek", 12, thumbnail_pixels(size), cx)
+                s.want(*id, "peek", 12, thumbnail_pixels(size), cx);
             });
         }
         // A phone Peek no longer shows, as the swapped-out entry of an
@@ -336,13 +344,15 @@ impl Shell {
         self.peek.bump();
         if self.peek.shown() {
             let now = native::frame(&window);
-            if now.size.width != frame.size.width && now.size.height == frame.size.height {
+            if differs(now.size.width, frame.size.width)
+                && !differs(now.size.height, frame.size.height)
+            {
                 self.slide_peek(now, frame, cx);
             } else {
                 // A new height jumps: the card fills the window again.
-                if now.size.width != frame.size.width {
+                if differs(now.size.width, frame.size.width) {
                     self.peek.cancel_slide();
-                    let _ = peek.update(cx, |peek, _, _| peek.slide = None);
+                    peek.update(cx, |peek, _, _| peek.slide = None).ok();
                 }
                 native::set_frame_later(&window, frame);
             }
@@ -380,14 +390,15 @@ impl Shell {
         let right = (from.origin.x + from.size.width).max(to.origin.x + to.size.width);
         let span = rect(left, to.origin.y, right - left, to.size.height);
         let slide = peek::Slide {
-            from: ((from.origin.x - left) as f32, from.size.width as f32),
-            to: ((to.origin.x - left) as f32, to.size.width as f32),
+            from: (narrow(from.origin.x - left), narrow(from.size.width)),
+            to: (narrow(to.origin.x - left), narrow(to.size.width)),
             started: std::time::Instant::now(),
         };
-        let _ = peek.update(cx, |peek, _, cx| {
+        peek.update(cx, |peek, _, cx| {
             peek.slide = Some(slide);
             cx.notify();
-        });
+        })
+        .ok();
         native::set_frame_later(&window, span);
         self.after(
             peek::RESIZE + Duration::from_millis(30),
@@ -405,18 +416,19 @@ impl Shell {
         );
     }
 
-    pub fn hide_peek(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn hide_peek(&mut self, cx: &mut Context<Self>) {
         self.peek.cancel_intent();
         self.peek.cancel_native_show();
         // A slide going stops where it is; the next show sizes afresh.
         self.peek.cancel_slide();
         if let Some(peek) = self.peek.handle() {
-            let _ = peek.update(cx, |peek, _, _| {
+            peek.update(cx, |peek, _, _| {
                 peek.keys = false;
                 peek.focused = None;
                 peek.slide = None;
                 peek.remind = None;
-            });
+            })
+            .ok();
         }
         // Gone from under the pointer, which GPUI won't report.
         self.peek.hover_card(false);
@@ -449,13 +461,13 @@ impl Shell {
             }
             shell.stop_phone_subscriber("peek", cx);
             if let Some(peek) = shell.peek.handle() {
-                let _ = peek.update(cx, |peek, _, _| peek.shown = false);
+                peek.update(cx, |peek, _, _| peek.shown = false).ok();
             }
         });
     }
 
     /// A tile was clicked.
-    pub fn select(&mut self, id: DisplayId, cx: &mut Context<Self>) {
+    pub(crate) fn select(&mut self, id: DisplayId, cx: &mut Context<Self>) {
         let from = self.tile_rect(id, cx);
         self.hide_peek(cx);
         self.open_viewer_from(id, from, By::User, cx);
@@ -469,18 +481,20 @@ impl Shell {
             .position(|&d| d == id)?;
         let card = native::frame(window);
         let tile = self.peek.handle()?.read(cx).ok()?.tile;
-        let thumb = peek::thumb_height(tile) as f64;
-        let step = (tile + peek::SPACING) as f64;
-        let top = card.origin.y + card.size.height - peek::PADDING as f64;
+        let thumb = f64::from(peek::thumb_height(tile));
+        let step = f64::from(tile + peek::SPACING);
+        let top = card.origin.y + card.size.height - f64::from(peek::PADDING);
         Some(rect(
-            card.origin.x + peek::PADDING as f64 + index as f64 * step,
+            card.origin.x
+                + f64::from(peek::PADDING)
+                + f64::from(u32::try_from(index).unwrap_or(u32::MAX)) * step,
             top - thumb,
-            tile as f64,
+            f64::from(tile),
             thumb,
         ))
     }
 
-    pub fn create_display(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn create_display(&mut self, cx: &mut Context<Self>) {
         // A tile says so at once, whatever macOS takes.
         self.creating += 1;
         if self.peek.shown() {
@@ -494,29 +508,26 @@ impl Shell {
         cx.spawn(async move |shell, cx| {
             let snap = cx
                 .background_executor()
-                .spawn(async move { crate::core::Core::probe_spares(&spare_ids, &scope) })
+                .spawn(async move { Core::probe_spares(&spare_ids, &scope) })
                 .await;
             let Ok(choice) = shell.update(cx, |shell, cx| {
                 let spare = shell
                     .core
                     .update(cx, |core, _| core.take_spare_with(DEFAULT_SIZE, &snap));
-                match spare {
-                    Some((handle, name, resize)) => {
-                        let others = shell.core.read(cx).virtual_ids();
-                        (Ok((handle, resize, others)), name, None)
-                    }
-                    None => {
-                        let size = (DEFAULT_SIZE.0 as u32, DEFAULT_SIZE.1 as u32);
-                        // The slot counts it toward agents' budget while
-                        // it is being made (#477), and stays on the main
-                        // thread until `adopt` lists the display: dropped
-                        // off it, between the budget's two reads, the
-                        // display would count zero times.
-                        let (serial, name, slot) =
-                            shell.core.update(cx, |core, _| core.next_name_held(size));
-                        let others = shell.core.read(cx).virtual_ids();
-                        (Err((serial, others)), name, Some(slot))
-                    }
+                if let Some((handle, name, resize)) = spare {
+                    let others = shell.core.read(cx).virtual_ids();
+                    (Ok((handle, resize, others)), name, None)
+                } else {
+                    let size = (whole(DEFAULT_SIZE.0), whole(DEFAULT_SIZE.1));
+                    // The slot counts it toward agents' budget while
+                    // it is being made (#477), and stays on the main
+                    // thread until `adopt` lists the display: dropped
+                    // off it, between the budget's two reads, the
+                    // display would count zero times.
+                    let (serial, name, slot) =
+                        shell.core.update(cx, |core, _| core.next_name_held(size));
+                    let others = shell.core.read(cx).virtual_ids();
+                    (Err((serial, others)), name, Some(slot))
                 }
             }) else {
                 return;
@@ -533,7 +544,7 @@ impl Shell {
                                 if resize {
                                     executor.timer(grown).await;
                                 }
-                                let (w, h) = (DEFAULT_SIZE.0 as u32, DEFAULT_SIZE.1 as u32);
+                                let (w, h) = (whole(DEFAULT_SIZE.0), whole(DEFAULT_SIZE.1));
                                 let made =
                                     crate::mac::display::reuse_parked(handle, w, h, resize, others)
                                         .await;
@@ -546,8 +557,8 @@ impl Shell {
                                 executor.timer(grown).await;
                                 match crate::mac::display::create_parked(
                                     name,
-                                    DEFAULT_SIZE.0 as u32,
-                                    DEFAULT_SIZE.1 as u32,
+                                    whole(DEFAULT_SIZE.0),
+                                    whole(DEFAULT_SIZE.1),
                                     serial,
                                     others,
                                 )
@@ -563,42 +574,45 @@ impl Shell {
                 })
                 .await;
             let (made, refused) = made;
-            let _ = shell.update(cx, |shell, cx| {
-                shell.creating = shell.creating.saturating_sub(1);
-                let Some(handle) = made else {
-                    if refused {
-                        shell.explain_paused(cx);
-                    } else {
+            shell
+                .update(cx, |shell, cx| {
+                    shell.creating = shell.creating.saturating_sub(1);
+                    let Some(handle) = made else {
+                        if refused {
+                            Self::explain_paused(cx);
+                        } else {
+                            beep();
+                        }
+                        if shell.peek.shown() {
+                            shell.show_peek(cx);
+                        }
+                        return;
+                    };
+                    let Some(id) = shell.core.update(cx, |core, cx| {
+                        core.adopt(handle, name, DEFAULT_SIZE, None, cx)
+                    }) else {
                         beep();
+                        if shell.peek.shown() {
+                            shell.show_peek(cx);
+                        }
+                        return;
+                    };
+                    // Its tile takes the waiting one's place.
+                    if let Some(peek) = shell.peek.handle() {
+                        let creating = shell.creating;
+                        peek.update(cx, |peek, _, _| {
+                            peek.arrived.insert(id);
+                            peek.pending = creating;
+                        })
+                        .ok();
                     }
-                    if shell.peek.shown() {
-                        shell.show_peek(cx);
-                    }
-                    return;
-                };
-                let Some(id) = shell.core.update(cx, |core, cx| {
-                    core.adopt(handle, name, DEFAULT_SIZE, None, cx)
-                }) else {
-                    beep();
-                    if shell.peek.shown() {
-                        shell.show_peek(cx);
-                    }
-                    return;
-                };
-                // Its tile takes the waiting one's place.
-                if let Some(peek) = shell.peek.handle() {
-                    let creating = shell.creating;
-                    let _ = peek.update(cx, |peek, _, _| {
-                        peek.arrived.insert(id);
-                        peek.pending = creating;
+                    // Peek stays up and grows a tile; the Viewer opens on the
+                    // new display, or switches to it when already open.
+                    shell.after(Duration::from_millis(500), cx, move |shell, cx| {
+                        shell.open_viewer(id, By::App, cx);
                     });
-                }
-                // Peek stays up and grows a tile; the Viewer opens on the
-                // new display, or switches to it when already open.
-                shell.after(Duration::from_millis(500), cx, move |shell, cx| {
-                    shell.open_viewer(id, By::App, cx)
-                });
-            });
+                })
+                .ok();
             // `adopt` has listed the display, or it was never made.
             drop(slot);
         })
@@ -608,7 +622,7 @@ impl Shell {
     /// Say why "+" made no display: one landed on the user's screen, with
     /// Allow New Displays, or parking failed twice. After the current event,
     /// since the alert runs its own loop.
-    fn explain_paused(&mut self, cx: &mut Context<Self>) {
+    fn explain_paused(cx: &mut Context<Self>) {
         cx.defer(|_| {
             if crate::mac::display::paused_by_mirror() {
                 let allow = native::confirm(

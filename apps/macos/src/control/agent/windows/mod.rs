@@ -15,7 +15,7 @@ use super::Args;
 use super::access::request::same_lifetime_in;
 use super::displays::lifetime::{display, ended_during_lifetime_in};
 use super::screenshot::display_scale;
-use super::user_display::{display_binding, live_user_display_guard};
+use super::user_display::{DisplayBinding, display_binding, live_user_display_guard};
 use crate::control::off;
 use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
@@ -29,7 +29,7 @@ use serde_json::{Map, Value, json};
 use std::time::Duration;
 
 /// Apply only an explicit frame request. The callback is the real AX writer
-/// in frame_window and an offline capture in the geometry regression tests.
+/// in `frame_window` and an offline capture in the geometry regression tests.
 pub(super) fn apply_frame_request(
     asked: FrameRequest,
     current: Rect,
@@ -44,6 +44,72 @@ pub(super) fn apply_frame_request(
     let frame = asked.resolve_with_top_inset(current, area, scale, reserved_top);
     set(frame)?;
     Ok(frame != asked.resolve(current, area, scale))
+}
+
+fn settle_after_write(
+    target: WindowTarget,
+    before: Rect,
+    refused: Option<Rect>,
+    area: Rect,
+) -> Result<Rect, String> {
+    // Some apps, Electron's among them, answer a resize a moment
+    // later: wait until two reads agree, up to half a second. An app
+    // that answered with an error may be busy, with writes still
+    // queued while its window stands still, so for it wait up to
+    // 1.5 s while the window still has the frame it had.
+    let reads = if refused.is_some() { 30 } else { 10 };
+    let now = || windows::find(target.window_id).map(|w| w.bounds);
+    let closed = || "the window closed".to_string();
+    let mut last = None;
+    for _ in 0..reads {
+        std::thread::sleep(Duration::from_millis(50));
+        let read = now().ok_or_else(closed)?;
+        let steady = last == Some(read);
+        last = Some(read);
+        let unchanged = refused.is_some_and(|frame| {
+            agent_screen_model::placement::frame_write(before, frame, read)
+                == agent_screen_model::placement::FrameWrite::Unchanged
+        });
+        if steady && !unchanged {
+            break;
+        }
+    }
+    let bounds = last.unwrap_or(before);
+    let centre = (
+        bounds.x + bounds.width / 2.0,
+        bounds.y + bounds.height / 2.0,
+    );
+    if !area.contains(centre) {
+        return Err("the app moved the window off the display after the frame was set".to_string());
+    }
+    Ok(bounds)
+}
+
+/// An error from the app says only that some write failed: the frame the
+/// window settled at says what it did (#167).
+fn check_refused_write(
+    target: WindowTarget,
+    before: Rect,
+    frame: Rect,
+    bounds: Rect,
+    (area, scale): (Rect, f64),
+) -> Result<(), String> {
+    let write = agent_screen_model::placement::frame_write(before, frame, bounds);
+    tracing::info!(
+        "window {}: the app answered a frame write with an error; {write:?}, at {bounds:?} for {frame:?}",
+        target.window_id
+    );
+    if write == agent_screen_model::placement::FrameWrite::Unchanged {
+        if let Some(why) = ax::lock_shield_error_message() {
+            return Err(format!("could not set the window's frame: {why}"));
+        }
+        let kept = frame_in_shot(bounds, area, scale);
+        return Err(format!(
+            "could not set the window's frame: the app rejected the change, and the window kept its frame x {}, y {}, width {}, height {}",
+            kept.x, kept.y, kept.width, kept.height
+        ));
+    }
+    Ok(())
 }
 
 /// Give a window on display `id` the frame the agent asked for, if any, and
@@ -122,55 +188,10 @@ pub(super) async fn frame_window(
             Ok(())
         })?;
         if !asked.is_empty() {
-            // Some apps, Electron's among them, answer a resize a moment
-            // later: wait until two reads agree, up to half a second. An app
-            // that answered with an error may be busy, with writes still
-            // queued while its window stands still, so for it wait up to
-            // 1.5 s while the window still has the frame it had.
-            let reads = if refused.is_some() { 30 } else { 10 };
-            let mut last = None;
-            for _ in 0..reads {
-                std::thread::sleep(Duration::from_millis(50));
-                let read = now().ok_or_else(closed)?;
-                let steady = last == Some(read);
-                last = Some(read);
-                let unchanged = refused.is_some_and(|frame| {
-                    agent_screen_model::placement::frame_write(before, frame, read)
-                        == agent_screen_model::placement::FrameWrite::Unchanged
-                });
-                if steady && !unchanged {
-                    break;
-                }
-            }
-            bounds = last.unwrap_or(bounds);
-            let centre = (
-                bounds.x + bounds.width / 2.0,
-                bounds.y + bounds.height / 2.0,
-            );
-            if !area.contains(centre) {
-                return Err(
-                    "the app moved the window off the display after the frame was set".to_string(),
-                );
-            }
+            bounds = settle_after_write(target, before, refused, area)?;
         }
-        // An error from the app says only that some write failed: the frame
-        // the window settled at says what it did (#167).
         if let Some(frame) = refused {
-            let write = agent_screen_model::placement::frame_write(before, frame, bounds);
-            log::info!(
-                "window {}: the app answered a frame write with an error; {write:?}, at {bounds:?} for {frame:?}",
-                target.window_id
-            );
-            if write == agent_screen_model::placement::FrameWrite::Unchanged {
-                if let Some(why) = ax::lock_shield_error_message() {
-                    return Err(format!("could not set the window's frame: {why}"));
-                }
-                let kept = frame_in_shot(bounds, area, scale);
-                return Err(format!(
-                    "could not set the window's frame: the app rejected the change, and the window kept its frame x {}, y {}, width {}, height {}",
-                    kept.x, kept.y, kept.width, kept.height
-                ));
-            }
+            check_refused_write(target, before, frame, bounds, (area, scale))?;
         }
         Ok::<_, String>((frame_in_shot(bounds, area, scale), constrained))
     })
@@ -202,7 +223,7 @@ pub(super) async fn frame_window(
         })
         .await;
         if raised != agent_screen_model::placement::RaiseStep::Front {
-            log::info!(
+            tracing::info!(
                 "window {}: placed on display {id}, not raised: {raised:?}",
                 target.window_id
             );
@@ -213,16 +234,16 @@ pub(super) async fn frame_window(
         (
             "window".into(),
             json!({
-                "x": frame.x as i64,
-                "y": frame.y as i64,
-                "width": frame.width as i64,
-                "height": frame.height as i64,
+                "x": crate::num::round_i64(frame.x),
+                "y": crate::num::round_i64(frame.y),
+                "width": crate::num::round_i64(frame.width),
+                "height": crate::num::round_i64(frame.height),
             }),
         ),
     ]))
 }
 
-/// place_window for a window on `from`, another live display of the same
+/// `place_window` for a window on `from`, another live display of the same
 /// Agent Session: a Placement between the session's own displays, never a
 /// Window Request. The window's record goes with it, so a Handover stays a
 /// Handover and still goes home when its new display ends (ADR 0016).
@@ -281,6 +302,7 @@ pub(super) async fn move_between_own(
             let same_lt = same_lifetime_in(c, to, to_initial);
             let same_live =
                 to_initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(to, lt));
+            c.displays.placed(&moved);
             if same_lt && !physically_on_to {
                 c.displays.undo_move(moved);
                 cx.notify();
@@ -295,13 +317,14 @@ pub(super) async fn move_between_own(
             target.window_id
         )));
     }
+    core.update(cx, |c, _| c.displays.placed(&moved));
     core.read_with(cx, |c, _| {
         if !to_initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(to, lt)) {
             return Err(ended_during_lifetime_in(c, to, to_initial));
         }
         Ok(())
     })?;
-    log::info!(
+    tracing::info!(
         "window {} moved from display {from} to display {to}, both of one session",
         target.window_id
     );
@@ -325,9 +348,40 @@ pub(super) async fn list_strays(
     let list: Vec<Value> = strays(core, id, cx)
         .await
         .iter()
-        .map(|w| w.json())
+        .map(windows::Window::json)
         .collect();
     Ok(json!({ "windows": list }))
+}
+
+async fn list_user_windows(
+    core: &Entity<Core>,
+    id: DisplayId,
+    binding: &DisplayBinding,
+    cx: &mut AsyncApp,
+) -> Result<Value, ControlError> {
+    live_user_display_guard(core, binding, cx)?;
+    let scale = display_scale(core, id, cx);
+    let shown = off(cx, move || windows::on_user_display(id)).await;
+    live_user_display_guard(core, binding, cx)?;
+    let list: Vec<Value> = shown
+        .iter()
+        .map(|w| {
+            let mut json = w.display_json(scale);
+            if agent_screen_model::alerts::is_system_window(
+                app::bundle_id(w.target.pid).as_deref(),
+                &w.app,
+            ) {
+                json["systemDialog"] = json!(true);
+            }
+            json
+        })
+        .collect();
+    Ok(json!({
+        "windows": list,
+        "scale": scale,
+        "displayKind": "user",
+        "autonomyMode": crate::autonomy::mode().as_str(),
+    }))
 }
 
 pub(super) async fn list_windows(
@@ -338,29 +392,7 @@ pub(super) async fn list_windows(
     let id = display(core, p, false, cx)?;
     let binding = display_binding(core, id, cx);
     if binding.kind == crate::model::DisplayKind::User {
-        live_user_display_guard(core, &binding, cx)?;
-        let scale = display_scale(core, id, cx);
-        let shown = off(cx, move || windows::on_user_display(id)).await;
-        live_user_display_guard(core, &binding, cx)?;
-        let list: Vec<Value> = shown
-            .iter()
-            .map(|w| {
-                let mut json = w.display_json(scale);
-                if agent_screen_model::alerts::is_system_window(
-                    app::bundle_id(w.target.pid).as_deref(),
-                    &w.app,
-                ) {
-                    json["systemDialog"] = json!(true);
-                }
-                json
-            })
-            .collect();
-        return Ok(json!({
-            "windows": list,
-            "scale": scale,
-            "displayKind": "user",
-            "autonomyMode": crate::autonomy::mode().as_str(),
-        }));
+        return list_user_windows(core, id, &binding, cx).await;
     }
     let (records, started, not_its) = core.read_with(cx, |c, _| {
         c.displays
@@ -401,7 +433,7 @@ pub(super) async fn list_windows(
     .await;
     let advice: Vec<String> = away
         .iter()
-        .filter_map(|(w, p)| p.advice(w.target.window_id as i64, id))
+        .filter_map(|(w, p)| p.advice(i64::from(w.target.window_id), id))
         .map(|advice| format!("{advice}."))
         .collect();
     let away_json = away.iter().filter_map(|(w, p)| {
@@ -477,22 +509,22 @@ pub(super) async fn set_disposition(
 ) -> Result<Value, ControlError> {
     let id = display(core, p, true, cx)?;
     // Only a turn or purpose: `handle` applies it as the call ends (ADR 0030, #412).
-    if !p.0.contains_key("disposition") {
-        if crate::control::turn::turn_arg(p.0)?.is_none()
-            && crate::control::turn::purpose_arg(p.0)?.is_none()
-        {
-            return Err(ControlError::invalid(
-                "disposition, turn, or purpose is required",
-            ));
+    let (wanted, disposition) = match super::wire::set_disposition_params(p)? {
+        super::wire::SetDispositionParams::TurnOnly => {
+            // A window this display has no say in fails as the turn is
+            // applied, in the same step (#542).
+            return Ok(json!({}));
         }
-        return Ok(json!({}));
-    }
-    let wanted = p.int("windowId");
+        super::wire::SetDispositionParams::Disposition {
+            window_id,
+            disposition,
+        } => (window_id, disposition),
+    };
     let window = off(cx, move || {
         let w = wanted?;
         windows::on_display(id)
             .into_iter()
-            .find(|x| x.target.window_id as i64 == w)
+            .find(|x| i64::from(x.target.window_id) == w)
     })
     .await
     .ok_or_else(|| {
@@ -500,10 +532,6 @@ pub(super) async fn set_disposition(
             "no window with that id on display {id}; call list_windows for its windows"
         ))
     })?;
-    let disposition = p
-        .string("disposition")
-        .and_then(|d| Disposition::parse(&d))
-        .ok_or_else(|| ControlError::invalid("disposition must be keep or close"))?;
     let handed_over = core.update(cx, |c, cx| {
         let d = c.displays.get_mut(id)?;
         d.set_disposition(window.target, disposition);

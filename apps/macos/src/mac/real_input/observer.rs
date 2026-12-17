@@ -2,8 +2,10 @@
 use super::buttons::default_button_number;
 use super::buttons::user_buttons_at;
 use super::is_agent_screen_tag;
+use crate::mac::clock::{Capture, Stamp};
 use crate::mac::native;
 use crate::mac::native::Native;
+use agent_screen_model::tap_health;
 use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopCommonModes};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
@@ -13,19 +15,15 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 
-pub(super) static ARMED: AtomicBool = AtomicBool::new(false);
-
-pub(super) static TOUCHED: AtomicBool = AtomicBool::new(false);
-
 /// A monotonic token representing one uninterrupted span of observer
 /// watching. Any tap disable, recovery, or debug-down transition produces a
 /// new token so callers comparing two tokens never miss an outage in between.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ObserverToken(u64, u64);
+pub(crate) struct ObserverToken(u64, u64);
 
 #[cfg(test)]
 impl ObserverToken {
-    pub const fn for_test(epoch: u64) -> Self {
+    pub(crate) const fn for_test(epoch: u64) -> Self {
         Self(epoch, 0)
     }
 }
@@ -40,6 +38,11 @@ pub(super) struct ObserverState {
     pub(super) state: AtomicU64,
     pub(super) debug: AtomicU64,
     last_us: AtomicU64,
+    /// The latest user event ever observed, kept across outages: `last_us`
+    /// starts again at each enable, this never does. Caps the `POSTED`
+    /// fallback while the observer is down, so a user event it saw right
+    /// after an Agent Screen post isn't read as the post (#505).
+    seen_us: AtomicU64,
     /// When the current continuous-watching span became active (recorded AFTER
     /// `tap_enable` succeeds and BEFORE `publish_enabled`), so `tapped_idle`
     /// has a guaranteed lower bound even before the first user event arrives.
@@ -52,12 +55,22 @@ impl ObserverState {
             state: AtomicU64::new(0),
             debug: AtomicU64::new(0),
             last_us: AtomicU64::new(0),
+            seen_us: AtomicU64::new(0),
             watching_since_us: AtomicU64::new(0),
         }
     }
 
     pub(super) fn record_input(&self, at_us: u64) {
         self.last_us.fetch_max(at_us, Ordering::SeqCst);
+        self.seen_us.fetch_max(at_us, Ordering::SeqCst);
+    }
+
+    /// Seconds since the latest user event the observer ever saw, watching
+    /// or not. None before the first.
+    pub(super) fn seen_idle_at(&self, now_us: u64) -> Option<f64> {
+        let seen = self.seen_us.load(Ordering::SeqCst);
+        (seen > 0)
+            .then(|| std::time::Duration::from_micros(now_us.saturating_sub(seen)).as_secs_f64())
     }
 
     fn debug_is_down(&self) -> bool {
@@ -90,13 +103,13 @@ impl ObserverState {
     /// any event delivered between `tap_enable` and `publish_enabled` is kept
     /// rather than erased.
     pub(super) fn begin_enable(&self) -> u64 {
-        let preparing = self
-            .state
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
-                Some((s & !1).wrapping_add(2))
-            })
-            .map(|prev| (prev & !1).wrapping_add(2))
-            .unwrap();
+        // The update always succeeds, so `Ok` and `Err` both hold the previous state.
+        let (Ok(prev) | Err(prev)) =
+            self.state
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
+                    Some((s & !1).wrapping_add(2))
+                });
+        let preparing = (prev & !1).wrapping_add(2);
         self.last_us.store(0, Ordering::SeqCst);
         preparing
     }
@@ -123,30 +136,33 @@ impl ObserverState {
 
     /// Mark the observer disabled and advance its epoch.
     pub(super) fn disable(&self) {
-        let _ = self
-            .state
+        // The update always succeeds.
+        self.state
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
                 Some((s & !1).wrapping_add(2))
-            });
+            })
+            .ok();
     }
 
     /// Toggle `debugAutonomy observerDown`, advancing `debug`'s epoch on
     /// every real transition and clearing `last_us` before re-enabling.
     pub(super) fn set_debug_down(&self, on: bool, at_us: u64) {
         if on {
-            let _ = self
-                .debug
+            // Already down is the expected `Err`.
+            self.debug
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
                     (s & 1 == 0).then_some(s.wrapping_add(1))
-                });
+                })
+                .ok();
         } else if self.debug_is_down() {
             self.last_us.store(0, Ordering::SeqCst);
             self.watching_since_us.store(at_us, Ordering::SeqCst);
-            let _ = self
-                .debug
+            // Already up is the expected `Err`.
+            self.debug
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
                     (s & 1 != 0).then_some(s.wrapping_add(1))
-                });
+                })
+                .ok();
         }
     }
 
@@ -170,11 +186,11 @@ impl ObserverState {
         }
         let last = self.last_us.load(Ordering::SeqCst);
         if last > 0 {
-            return Some(now_us.saturating_sub(last) as f64 / 1e6);
+            return Some(micros_to_secs(now_us.saturating_sub(last)));
         }
         let since = self.watching_since_us.load(Ordering::SeqCst);
         let watched_secs = if since > 0 {
-            now_us.saturating_sub(since) as f64 / 1e6
+            micros_to_secs(now_us.saturating_sub(since))
         } else {
             0.0
         };
@@ -185,24 +201,37 @@ impl ObserverState {
 /// A missing or disabled observer prevents real input and Keyboard Borrow.
 static OBSERVER: ObserverState = ObserverState::new();
 
+pub(crate) fn atomic_token() -> Option<ObserverToken> {
+    OBSERVER.token()
+}
+
+impl ObserverToken {
+    pub(crate) fn epoch(self) -> (u64, u64) {
+        (self.0, self.1)
+    }
+}
+
 /// How many of the user's events were noted. Strictly monotonic; never resets.
 static USER_INPUT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Microseconds on a monotonic clock that starts at the first call, never 0.
 pub(super) fn now_us() -> u64 {
     static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    (EPOCH
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_micros() as u64)
-        .max(1)
+    u64::try_from(
+        EPOCH
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_micros(),
+    )
+    .unwrap_or(u64::MAX)
+    .max(1)
 }
 
 /// Note one event of the user's: when it came, and that it came. The
 /// observer calls it for every event it sees and the armed hold for every
 /// one it swallows, which the observer never sees. Lock-free, so the armed
 /// hold calls it inside its `STATE` critical section.
-pub fn note_user_input() {
+pub(crate) fn note_user_input() {
     OBSERVER.record_input(now_us());
     USER_INPUT_SEQ.fetch_add(1, Ordering::SeqCst);
     #[cfg(test)]
@@ -217,28 +246,76 @@ thread_local! {
 
 /// How many events the calling test's thread noted.
 #[cfg(test)]
-pub fn noted_here() -> u64 {
-    NOTED_HERE.with(|n| n.get())
+pub(crate) fn noted_here() -> u64 {
+    NOTED_HERE.with(std::cell::Cell::get)
 }
 
 /// How many of the user's events were noted so far. A Keyboard Borrow
 /// compares two readings: any difference is the user's touch, whatever
 /// Agent Screen posted meanwhile.
-pub fn user_input_seq() -> u64 {
+pub(crate) fn user_input_seq() -> u64 {
     USER_INPUT_SEQ.load(Ordering::SeqCst)
 }
 
 /// The observer's current continuous-watching token, or None when it is not
-/// watching or its CGEventTap is currently disabled in WindowServer (even if
+/// watching or its `CGEventTap` is currently disabled in WindowServer (even if
 /// a stalled tap thread has not yet processed `TapDisabledByTimeout`).
 /// Two equal tokens prove no disable or recovery occurred between the two reads.
-pub fn observer_token() -> Option<ObserverToken> {
-    observer_token_with(&OBSERVER, || {
-        TAP.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|tap| CGEvent::tap_is_enabled(&tap.0))
-    })
+/// Makes a WindowServer call. Each answer is kept for `tidy_tapped_idle`.
+pub(crate) fn observer_token() -> Option<ObserverToken> {
+    let seq = CHECK_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let at_us = now_us();
+    let token = observer_token_with(&OBSERVER, || {
+        tap_port().is_some_and(|tap| CGEvent::tap_is_enabled(&tap))
+    });
+    HEALTH
+        .lock()
+        .record(seq, token.map(|token| tap_health::Check { token, at_us }));
+    token
+}
+
+/// The tap's port, retained, so the WindowServer call doesn't hold `TAP`'s
+/// lock, which `recover_observer` takes on the main thread.
+fn tap_port() -> Option<CFRetained<CFMachPort>> {
+    TAP.lock().as_ref().map(|p| p.0.clone())
+}
+
+/// The latest live check of the tap, made off the main thread.
+static HEALTH: parking_lot::Mutex<tap_health::Health<ObserverToken>> =
+    parking_lot::Mutex::new(tap_health::Health::new());
+
+/// Numbers the live checks as they begin.
+static CHECK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// The latest live check, when it vouches for the observer's current token.
+pub(super) fn vouched_check(
+    state: &ObserverState,
+    health: &parking_lot::Mutex<tap_health::Health<ObserverToken>>,
+    now_us: u64,
+) -> Option<tap_health::Check<ObserverToken>> {
+    let current = state.token()?;
+    let check = health.lock().check().copied();
+    tap_health::vouches(check.as_ref(), &current, now_us)
+        .then_some(check)
+        .flatten()
+}
+
+/// Ask WindowServer about the tap once, off the main thread, so the next
+/// `tidy_tapped_idle` has a fresh check. The spares' tidy calls it just
+/// before each tidy, and once more after its window probe (#505).
+pub(crate) fn check_tap_health() {
+    observer_token();
+}
+
+/// How many live checks of the tap began, for `debugInputObserver`.
+pub(crate) fn tap_checks() -> u64 {
+    CHECK_SEQ.load(Ordering::SeqCst)
+}
+
+/// Seconds since the latest user event the observer saw, across outages.
+/// Caps the idle fallbacks while it isn't watching.
+pub(crate) fn last_seen_idle() -> Option<f64> {
+    OBSERVER.seen_idle_at(now_us())
 }
 
 pub(super) fn observer_token_with(
@@ -256,49 +333,63 @@ pub(super) fn observer_token_with(
 /// Seconds since the user's last noted event. None while the observer
 /// isn't watching, and until it has seen an event since it began.
 #[cfg(test)]
-pub fn observer_user_idle() -> Option<f64> {
+pub(crate) fn observer_user_idle() -> Option<f64> {
     OBSERVER.idle_at(now_us())
 }
 
 /// Idle seconds for all tapped input types while the observer is watching and
 /// its tap is live in WindowServer, unaffected by Agent Screen posts; None
 /// when the observer is not watching or disabled.
-pub fn observer_tapped_idle(raw_hid_secs: f64) -> Option<f64> {
+pub(crate) fn observer_tapped_idle(raw_hid_secs: f64) -> Option<f64> {
     observer_token()?;
     OBSERVER.tapped_idle_at(raw_hid_secs, now_us())
+}
+
+/// As `observer_tapped_idle`, with no WindowServer call: the latest check
+/// off the main thread vouches for the tap instead, and its age in seconds
+/// comes along (`tap_health::idle_since_check`). Only for paths that tidy up
+/// after the user; none that decides on the user's input.
+pub(crate) fn tidy_tapped_idle(raw_hid_secs: f64) -> Option<(f64, f64)> {
+    let now = now_us();
+    let check = vouched_check(&OBSERVER, &HEALTH, now)?;
+    let tapped = OBSERVER.tapped_idle_at(raw_hid_secs, now)?;
+    let age = std::time::Duration::from_micros(now.saturating_sub(check.at_us));
+    Some((tapped, age.as_secs_f64()))
 }
 
 /// Lock-free variant of `observer_tapped_idle` (no `CGEventTapIsEnabled` IPC)
 /// used by `ime::note_posted` right before `CGEvent::post` so key posting
 /// never inserts a live tap IPC after `send_keys`'s final touch check.
-pub fn cached_observer_tapped_idle(raw_hid_secs: f64) -> Option<f64> {
+pub(crate) fn cached_observer_tapped_idle(raw_hid_secs: f64) -> Option<f64> {
     OBSERVER.tapped_idle_at(raw_hid_secs, now_us())
 }
 
 #[cfg(test)]
 pub(super) fn observed_idle(watching: bool, last_us: u64, now_us: u64) -> Option<f64> {
-    (watching && last_us > 0).then(|| now_us.saturating_sub(last_us) as f64 / 1e6)
+    (watching && last_us > 0).then(|| micros_to_secs(now_us.saturating_sub(last_us)))
 }
 
-pub fn watching() -> bool {
+pub(crate) fn watching() -> bool {
     OBSERVER.watching()
 }
 
-pub fn debug_down(on: bool) {
+pub(crate) fn debug_down(on: bool) {
     OBSERVER.set_debug_down(on, now_us());
+    if on {
+        crate::mac::activation_hold::on_observer_disabled();
+    }
 }
 
-pub fn debug_is_down() -> bool {
+pub(crate) fn debug_is_down() -> bool {
     OBSERVER.debug_is_down()
 }
 
 struct SendablePort(CFRetained<CFMachPort>);
 
-// SAFETY: `CFMachPort` is thread-safe for `CGEventTapEnable` and
-// `CGEventTapIsEnabled`. The port is retained here for the life of the app.
+// SAFETY: `CFMachPort` is thread-safe for `CGEventTapEnable` and `CGEventTapIsEnabled`. The port is retained here for the life of the app.
 unsafe impl Send for SendablePort {}
 
-static TAP: std::sync::Mutex<Option<SendablePort>> = std::sync::Mutex::new(None);
+static TAP: parking_lot::Mutex<Option<SendablePort>> = parking_lot::Mutex::new(None);
 
 static RECOVERING: AtomicBool = AtomicBool::new(false);
 
@@ -308,25 +399,27 @@ fn notify_user_took_input() {
 
 fn observer_disabled() {
     OBSERVER.disable();
-    if ARMED.load(Ordering::SeqCst) && !TOUCHED.swap(true, Ordering::SeqCst) {
+    crate::mac::activation_hold::on_observer_disabled();
+    if super::turn::touch() {
         notify_user_took_input();
     }
 }
 
 /// Actual tap health.
-pub fn observer_enabled() -> bool {
-    let tap = TAP.lock().unwrap_or_else(|e| e.into_inner());
-    tap.as_ref().is_some_and(|p| CGEvent::tap_is_enabled(&p.0))
+pub(crate) fn observer_enabled() -> bool {
+    tap_port().is_some_and(|tap| CGEvent::tap_is_enabled(&tap))
 }
 
 /// Recover only after the shell has revoked the old grant and finished
 /// releasing its inputs. Runs off the main thread so WindowServer event-tap
 /// IPC never stalls the UI thread. This restores observation, never permission.
-pub fn recover_observer() {
-    if watching() || debug_is_down() {
+/// No thread holds `TAP` across a WindowServer call, and a recovery under
+/// way returns here before taking it (#505).
+pub(crate) fn recover_observer() {
+    if watching() || debug_is_down() || RECOVERING.load(Ordering::Acquire) {
         return;
     }
-    let has_tap = TAP.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    let has_tap = TAP.lock().is_some();
     // Before Accessibility a key tap makes macOS ask for Input Monitoring:
     // the launch's guard holds here too (#342).
     if !has_tap && !crate::mac::ax::is_trusted() {
@@ -339,8 +432,9 @@ pub fn recover_observer() {
     // it now (#342). `watch` waits until it's registered or refused.
     if !has_tap {
         // At most every 5 s: each try spawns the tap's thread.
-        static TRIED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-        let mut tried = TRIED.lock().unwrap_or_else(|e| e.into_inner());
+        static TRIED: parking_lot::Mutex<Option<std::time::Instant>> =
+            parking_lot::Mutex::new(None);
+        let mut tried = TRIED.lock();
         if tried.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(5)) {
             RECOVERING.store(false, Ordering::Release);
             return;
@@ -352,7 +446,7 @@ pub fn recover_observer() {
             .spawn(|| {
                 watch();
                 if watching() {
-                    log::info!("input queue: input observer installed late");
+                    tracing::info!("input queue: input observer installed late");
                 }
                 RECOVERING.store(false, Ordering::Release);
             });
@@ -361,47 +455,48 @@ pub fn recover_observer() {
         }
         return;
     }
-    let _ = thread::Builder::new()
+    let spawned = thread::Builder::new()
         .name("agent-screen-tap-recover".into())
         .spawn(|| {
-            let published = {
-                let tap = TAP.lock().unwrap_or_else(|e| e.into_inner());
-                match tap.as_ref() {
-                    Some(p) => {
-                        let preparing = OBSERVER.begin_enable();
-                        CGEvent::tap_enable(&p.0, true);
-                        let enabled = CGEvent::tap_is_enabled(&p.0);
-                        OBSERVER.publish_enabled(preparing, enabled, now_us())
-                    }
-                    None => false,
-                }
-            };
+            // The port, retained, so the WindowServer calls below don't
+            // hold `TAP`, which `recover_observer` reads on the main thread.
+            let published = tap_port().is_some_and(|tap| {
+                let preparing = OBSERVER.begin_enable();
+                CGEvent::tap_enable(&tap, true);
+                let enabled = CGEvent::tap_is_enabled(&tap);
+                OBSERVER.publish_enabled(preparing, enabled, now_us())
+            });
             if published {
-                log::info!("input queue: input observer recovered; a new approval is required");
+                tracing::info!("input queue: input observer recovered; a new approval is required");
             }
             RECOVERING.store(false, Ordering::Release);
         });
+    // A guard left set would stop every later recovery.
+    if let Err(why) = spawned {
+        tracing::warn!("input queue: could not start the observer's recovery: {why}");
+        RECOVERING.store(false, Ordering::Release);
+    }
 }
 
 /// E2E-only control hook: disable the real tap and take its timeout path.
-/// The control handler gates this behind debug_methods and the e2e instance.
-pub fn debug_observer_timeout() {
-    if let Some(p) = TAP.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        CGEvent::tap_enable(&p.0, false);
+/// The control handler gates this behind `debug_methods` and the e2e instance.
+pub(crate) fn debug_observer_timeout() {
+    if let Some(tap) = tap_port() {
+        CGEvent::tap_enable(&tap, false);
     }
     observer_disabled();
 }
 
 /// Test helper for noting one user event without a live `CGEvent`.
 #[cfg(test)]
-pub fn user_event(kind: CGEventType) {
-    user_event_at(kind, default_button_number(kind), 0);
+pub(crate) fn user_event(kind: CGEventType) {
+    user_event_at(kind, default_button_number(kind), None);
 }
 
 /// Note one event of the user's: that it came, the buttons they hold (tracked
-/// per physical `button_number` and ordered by HID `timestamp`, `0` applying
+/// per physical `button_number` and ordered by HID `timestamp`, `None` applying
 /// unconditionally), and that they took input while a grant is armed.
-pub fn user_event_at(kind: CGEventType, button_number: i64, timestamp: u64) {
+pub(crate) fn user_event_at(kind: CGEventType, button_number: i64, timestamp: Option<Stamp>) {
     note_user_input();
     user_buttons_at(kind, button_number, timestamp);
     note_user_touch(kind);
@@ -410,17 +505,17 @@ pub fn user_event_at(kind: CGEventType, button_number: i64, timestamp: u64) {
 /// Note that the user touched input while a grant is armed, ending the grant.
 /// Called outside `armed_hold`'s state lock after `held_user_buttons` already
 /// ran inside it.
-pub fn note_user_touch(kind: CGEventType) {
-    if ARMED.load(Ordering::SeqCst) && !TOUCHED.swap(true, Ordering::SeqCst) {
+pub(crate) fn note_user_touch(kind: CGEventType) {
+    if super::turn::touch() {
         // Which input it was: a grant that ends "at the user's touch" says
         // what touched it.
-        log::info!("input queue: the user's input ({}) ends the grant", kind.0);
+        tracing::info!("input queue: the user's input ({}) ends the grant", kind.0);
         notify_user_took_input();
     }
 }
 
 /// Observe HID events before AppKit manufactures pointer moves when a
-/// window opens under the cursor. ListenOnly neither suppresses nor
+/// window opens under the cursor. `ListenOnly` neither suppresses nor
 /// changes an event. Runs on its own run loop thread so user mouse moves
 /// never wake the main UI thread and main-thread stalls never time out the
 /// tap. Waits until registration finishes so taps installed later still
@@ -432,7 +527,12 @@ pub fn note_user_touch(kind: CGEventType) {
 /// Process one non-disable event seen by the HID observer tap. Ignores all
 /// Agent Screen tags (synthetic posts and key/armed-hold replays) so delayed
 /// replays never count as fresh user input.
-fn observe_tap_event_at(kind: CGEventType, mark: i64, button_number: i64, timestamp: u64) {
+fn observe_tap_event_at(
+    kind: CGEventType,
+    mark: i64,
+    button_number: i64,
+    timestamp: Option<Stamp>,
+) {
     if !is_agent_screen_tag(mark) {
         user_event_at(kind, button_number, timestamp);
     }
@@ -440,40 +540,54 @@ fn observe_tap_event_at(kind: CGEventType, mark: i64, button_number: i64, timest
 
 #[cfg(test)]
 pub(super) fn observe_tap_event(kind: CGEventType, mark: i64) {
-    observe_tap_event_at(kind, mark, default_button_number(kind), 0);
+    observe_tap_event_at(kind, mark, default_button_number(kind), None);
 }
 
-pub fn watch() {
+static INSTALL: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+static UNAVAILABLE_SAID: AtomicBool = AtomicBool::new(false);
+
+fn micros_to_secs(us: u64) -> f64 {
+    std::time::Duration::from_micros(us).as_secs_f64()
+}
+
+/// The observer's callback, on the tap's thread.
+unsafe extern "C-unwind" fn seen(
+    _proxy: CGEventTapProxy,
+    kind: CGEventType,
+    event: NonNull<CGEvent>,
+    _context: *mut std::ffi::c_void,
+) -> *mut CGEvent {
+    let disabled = matches!(
+        kind,
+        CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
+    );
+    if disabled {
+        observer_disabled();
+        return event.as_ptr();
+    }
+    // SAFETY: CoreGraphics hands the callback a non-null pointer to an event that stays alive and unaliased for the duration of the callback.
+    let cg = unsafe { event.as_ref() };
+    let mark = CGEvent::integer_value_field(Some(cg), CGEventField::EventSourceUserData);
+    let button_number =
+        CGEvent::integer_value_field(Some(cg), CGEventField::MouseEventButtonNumber);
+    if kind == CGEventType::KeyDown && !is_agent_screen_tag(mark) {
+        crate::mac::activation_hold::on_cancel_shortcut_hid(cg);
+    }
+    let timestamp = Capture::read(cg).decoded.ok();
+    observe_tap_event_at(kind, mark, button_number, timestamp);
+    // A listen-only callback never replaces the original event.
+    event.as_ptr()
+}
+
+pub(crate) fn watch() {
     if !crate::mac::ax::is_trusted() {
         return;
     }
-    static INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
-    if TAP.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+    crate::mac::activation_hold::preinstall();
+    let _one = INSTALL.lock();
+    if TAP.lock().is_some() {
         return;
-    }
-    unsafe extern "C-unwind" fn seen(
-        _proxy: CGEventTapProxy,
-        kind: CGEventType,
-        event: NonNull<CGEvent>,
-        _context: *mut std::ffi::c_void,
-    ) -> *mut CGEvent {
-        let disabled = matches!(
-            kind,
-            CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
-        );
-        if disabled {
-            observer_disabled();
-            return event.as_ptr();
-        }
-        let cg = unsafe { event.as_ref() };
-        let mark = CGEvent::integer_value_field(Some(cg), CGEventField::EventSourceUserData);
-        let button_number =
-            CGEvent::integer_value_field(Some(cg), CGEventField::MouseEventButtonNumber);
-        let timestamp = CGEvent::timestamp(Some(cg));
-        observe_tap_event_at(kind, mark, button_number, timestamp);
-        // A listen-only callback never replaces the original event.
-        event.as_ptr()
     }
     let kinds = [
         CGEventType::MouseMoved,
@@ -498,6 +612,8 @@ pub fn watch() {
     let spawned = thread::Builder::new()
         .name("agent-screen-input-watch".into())
         .spawn(move || {
+            // SAFETY: `seen` has the callback signature `CGEventTapCallBack` wants and only reads the event it is
+            // handed. The user-info pointer is null because `seen` ignores it.
             let Some(tap) = (unsafe {
                 CGEvent::tap_create(
                     CGEventTapLocation::HIDEventTap,
@@ -508,32 +624,36 @@ pub fn watch() {
                     std::ptr::null_mut(),
                 )
             }) else {
-                static SAID: AtomicBool = AtomicBool::new(false);
-                if !SAID.swap(true, Ordering::Relaxed) {
-                    log::warn!("input queue: input observer unavailable; real input is disabled");
+                if !UNAVAILABLE_SAID.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        "input queue: input observer unavailable; real input is disabled"
+                    );
                 }
-                let _ = ready_tx.send(());
+                // The installer may have stopped waiting; a failed send then needs no
+                // answer.
+                ready_tx.send(()).ok();
                 return;
             };
             let Some(source) = CFMachPort::new_run_loop_source(None, Some(&tap), 0) else {
-                let _ = ready_tx.send(());
+                ready_tx.send(()).ok();
                 return;
             };
             let Some(run_loop) = CFRunLoop::current() else {
-                let _ = ready_tx.send(());
+                ready_tx.send(()).ok();
                 return;
             };
+            // SAFETY: `kCFRunLoopCommonModes` is a process-lifetime CoreFoundation constant, only read here.
             run_loop.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
             let preparing = OBSERVER.begin_enable();
             CGEvent::tap_enable(&tap, true);
             let enabled = CGEvent::tap_is_enabled(&tap);
-            *TAP.lock().unwrap_or_else(|e| e.into_inner()) = Some(SendablePort(tap));
+            *TAP.lock() = Some(SendablePort(tap));
             OBSERVER.publish_enabled(preparing, enabled, now_us());
-            let _ = ready_tx.send(());
+            ready_tx.send(()).ok();
             CFRunLoop::run();
             drop(source);
         });
     if spawned.is_ok() {
-        let _ = ready_rx.recv();
+        ready_rx.recv().ok();
     }
 }

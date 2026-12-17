@@ -5,6 +5,8 @@ use super::Displays;
 use super::arrange::{Grab, Grip, STRIP_GRAB};
 use super::text::tile_name;
 use crate::mac::uc::Snapshot;
+use crate::num::to_f32;
+use crate::ui::kit::elevation;
 use crate::ui::theme::Theme;
 use agent_screen_model::arrangement::Side;
 use agent_screen_model::model::{DisplayId, Rect};
@@ -16,6 +18,9 @@ use gpui::{
 };
 
 pub(super) const CANVAS: (f32, f32) = (592., 236.);
+/// Room around the screens on the map, inside its clipping well: a
+/// dragged tile's shadow (`elevation::CARD`) fits in it.
+pub(super) const FIT_MARGIN: f64 = 16.;
 pub(super) const MAP: (f32, f32) = (520., 200.);
 
 impl Displays {
@@ -23,13 +28,13 @@ impl Displays {
     /// dragged; the main one's menu bar too.
     pub(super) fn map_view(
         &self,
-        s: &Snapshot,
+        snapshot: &Snapshot,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let fit = self.fit();
-        let tiles = s.inventory.ui_tiles();
-        let linked: Vec<(DisplayId, Option<Side>)> = s
+        let tiles = snapshot.inventory.ui_tiles();
+        let linked: Vec<(DisplayId, Option<Side>)> = snapshot
             .diagnoses
             .iter()
             .filter_map(|d| match d {
@@ -47,20 +52,7 @@ impl Displays {
         let mut children: Vec<AnyElement> = Vec::new();
         // Where the dragged screen was when the drag began.
         if let Some(drag) = drag {
-            let (x, y, w, h) = fit.place(&drag.from);
-            children.push(
-                div()
-                    .absolute()
-                    .left(px(x))
-                    .top(px(y))
-                    .w(px(w))
-                    .h(px(h))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_dashed()
-                    .border_color(theme.secondary.opacity(0.6))
-                    .into_any_element(),
-            );
+            children.push(drag_origin(fit.place(&drag.from), theme));
         }
         // The dragged screen draws last, over the others.
         let mut order: Vec<&agent_screen_model::inventory::Tile> = tiles.iter().collect();
@@ -79,9 +71,9 @@ impl Displays {
                 && self.grab.is_some_and(|g| g.moved);
             let view = tile_view(
                 fit.place(&rect),
-                tile_name(&s.inventory, id),
+                tile_name(&snapshot.inventory, id),
                 Some(size_text(&rect)),
-                id == main && !(menu_bar_away && id == main),
+                id == main && !menu_bar_away,
                 look,
                 edge.flatten(),
                 theme,
@@ -120,30 +112,13 @@ impl Displays {
             ..
         }) = self.grab
         {
-            let w = self
+            let width = self
                 .draft
                 .rect(main)
-                .map(|r| (r.width * fit.scale) as f32)
+                .map(|r| to_f32(r.width * fit.scale))
                 .unwrap_or(80.)
                 .clamp(40., 160.);
-            children.push(
-                div()
-                    .absolute()
-                    .left(px(x - w / 2.))
-                    .top(px(y - 4.))
-                    .w(px(w))
-                    .h(px(8.))
-                    .rounded(px(3.))
-                    .bg(theme.secondary.opacity(0.85))
-                    .shadow(vec![gpui::BoxShadow {
-                        color: gpui::black().opacity(0.25),
-                        offset: gpui::point(px(0.), px(2.)),
-                        blur_radius: px(6.),
-                        spread_radius: px(0.),
-                        inset: false,
-                    }])
-                    .into_any_element(),
-            );
+            children.push(menu_bar_ghost((x, y), width, theme));
         }
         div()
             .id("displays-canvas")
@@ -155,7 +130,7 @@ impl Displays {
             .overflow_hidden()
             .bg(theme.control.opacity(0.5))
             .child(
-                canvas(move |bounds, _, _| at.set(Some(bounds)), |_, _, _, _| {})
+                canvas(move |bounds, _, _| at.set(Some(bounds)), |_, (), _, _| {})
                     .absolute()
                     .size_full(),
             )
@@ -163,8 +138,39 @@ impl Displays {
     }
 }
 
+fn drag_origin((x, y, w, h): (f32, f32, f32, f32), theme: &Theme) -> AnyElement {
+    div()
+        .absolute()
+        .left(px(x))
+        .top(px(y))
+        .w(px(w))
+        .h(px(h))
+        .rounded(px(6.))
+        .border_1()
+        .border_dashed()
+        .border_color(theme.secondary.opacity(0.6))
+        .into_any_element()
+}
+
+fn menu_bar_ghost((x, y): (f32, f32), width: f32, theme: &Theme) -> AnyElement {
+    div()
+        .absolute()
+        .left(px(x - width / 2.))
+        .top(px(y - 4.))
+        .w(px(width))
+        .h(px(8.))
+        .rounded(px(3.))
+        .bg(theme.secondary.opacity(0.85))
+        .shadow(elevation::card())
+        .into_any_element()
+}
+
 fn size_text(r: &Rect) -> String {
-    format!("{} × {}", r.width.round() as i64, r.height.round() as i64)
+    format!(
+        "{} × {}",
+        crate::num::round_i64(r.width),
+        crate::num::round_i64(r.height)
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -213,15 +219,7 @@ pub(super) fn tile_view(
         .flex_col()
         .items_center()
         .justify_center()
-        .when(lifted, |d| {
-            d.shadow(vec![gpui::BoxShadow {
-                color: gpui::black().opacity(0.22),
-                offset: gpui::point(px(0.), px(4.)),
-                blur_radius: px(12.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
-        })
+        .when(lifted, |d| d.shadow(elevation::card()))
         .when(main && user, |d| {
             d.child(
                 div()
@@ -276,19 +274,19 @@ pub(super) struct Fit {
 }
 
 impl Fit {
-    pub(super) fn new(rects: &[Rect], (w, h): (f32, f32)) -> Fit {
-        let margin = 16.;
+    pub(super) fn new(rects: &[Rect], (w, h): (f32, f32)) -> Self {
+        let margin = FIT_MARGIN;
         let Some(first) = rects.first() else {
-            return Fit {
+            return Self {
                 origin: (0., 0.),
                 scale: 1.,
                 offset: (0., 0.),
             };
         };
         let all = rects.iter().fold(*first, |a, r| a.union(r));
-        let (bw, bh) = (w as f64 - margin * 2., h as f64 - margin * 2.);
+        let (bw, bh) = (f64::from(w) - margin * 2., f64::from(h) - margin * 2.);
         let scale = (bw / all.width.max(1.)).min(bh / all.height.max(1.));
-        Fit {
+        Self {
             origin: (all.x, all.y),
             scale,
             offset: (
@@ -301,18 +299,18 @@ impl Fit {
     pub(super) fn place(&self, r: &Rect) -> (f32, f32, f32, f32) {
         let gap = 1.5;
         (
-            ((r.x - self.origin.0) * self.scale + self.offset.0 + gap) as f32,
-            ((r.y - self.origin.1) * self.scale + self.offset.1 + gap) as f32,
-            (r.width * self.scale - gap * 2.).max(4.) as f32,
-            (r.height * self.scale - gap * 2.).max(4.) as f32,
+            to_f32((r.x - self.origin.0) * self.scale + self.offset.0 + gap),
+            to_f32((r.y - self.origin.1) * self.scale + self.offset.1 + gap),
+            to_f32((r.width * self.scale - gap * 2.).max(4.)),
+            to_f32((r.height * self.scale - gap * 2.).max(4.)),
         )
     }
 
     /// The global point at canvas point `at`.
     pub(super) fn unplace(&self, (x, y): (f32, f32)) -> (f64, f64) {
         (
-            (x as f64 - self.offset.0) / self.scale + self.origin.0,
-            (y as f64 - self.offset.1) / self.scale + self.origin.1,
+            (f64::from(x) - self.offset.0) / self.scale + self.origin.0,
+            (f64::from(y) - self.offset.1) / self.scale + self.origin.1,
         )
     }
 }

@@ -10,6 +10,10 @@ use crate::model::DisplayKind;
 
 /// Lifecycle and UI capabilities derived from [`DisplayKind`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one independent capability per flag, read on its own"
+)]
 pub struct Capabilities {
     /// Owns and adopts windows via Placement/Handover/Launch records.
     pub tracks_windows: bool,
@@ -30,7 +34,7 @@ pub struct Capabilities {
 impl DisplayKind {
     pub const fn capabilities(self) -> Capabilities {
         match self {
-            DisplayKind::Virtual => Capabilities {
+            Self::Virtual => Capabilities {
                 tracks_windows: true,
                 enters_review: true,
                 participates_in_parking: true,
@@ -39,7 +43,7 @@ impl DisplayKind {
                 help_card_takeover: true,
                 help_card_give_window: true,
             },
-            DisplayKind::User => Capabilities {
+            Self::User => Capabilities {
                 tracks_windows: false,
                 enters_review: false,
                 participates_in_parking: false,
@@ -50,7 +54,7 @@ impl DisplayKind {
             },
             // A phone has its own registry, tile and Viewer (ADR 0033):
             // the user takes it over there, and nothing on it is a window.
-            DisplayKind::Phone => Capabilities {
+            Self::Phone => Capabilities {
                 tracks_windows: false,
                 enters_review: false,
                 participates_in_parking: false,
@@ -101,7 +105,7 @@ pub enum ControlOp {
 }
 
 impl ControlOp {
-    pub const ALL: [ControlOp; 30] = [
+    pub const ALL: [Self; 30] = [
         Self::EndDisplay,
         Self::Settle,
         Self::RecordStart,
@@ -133,80 +137,6 @@ impl ControlOp {
         Self::WindowAccess,
         Self::InputQueue,
     ];
-
-    /// Map a control socket method name to its display-scoped [`ControlOp`].
-    /// Returns `None` for non-display-scoped methods (`createDisplay`,
-    /// `useDisplay`, `diagnostics`, `debug*`, etc.).
-    pub fn from_method(method: &str) -> Option<Self> {
-        match method {
-            "endDisplay" => Some(Self::EndDisplay),
-            "settle" => Some(Self::Settle),
-            "recordStart" => Some(Self::RecordStart),
-            "recordStop" => Some(Self::RecordStop),
-            "screenshot" => Some(Self::Screenshot),
-            "cursorPosition" => Some(Self::CursorPosition),
-            "click" => Some(Self::Click),
-            "drag" => Some(Self::Drag),
-            "move" => Some(Self::Move),
-            "scroll" => Some(Self::Scroll),
-            "type" => Some(Self::Type),
-            "key" => Some(Self::Key),
-            "holdKey" => Some(Self::HoldKey),
-            "mouseDown" => Some(Self::MouseDown),
-            "mouseUp" => Some(Self::MouseUp),
-            "listWindows" => Some(Self::ListWindows),
-            "windowState" => Some(Self::WindowState),
-            "elementAction" => Some(Self::ElementAction),
-            "waitForChange" => Some(Self::WaitForChange),
-            "placeWindow" => Some(Self::PlaceWindow),
-            "launchApp" => Some(Self::LaunchApp),
-            "setDisposition" => Some(Self::SetDisposition),
-            "requestHelp" => Some(Self::RequestHelp),
-            "withdrawHelp" => Some(Self::WithdrawHelp),
-            "answerHelp" => Some(Self::AnswerHelp),
-            "requestControl" => Some(Self::RequestControl),
-            "withdrawControlRequest" => Some(Self::WithdrawControlRequest),
-            "waitForControl" => Some(Self::WaitForControl),
-            "windowAccess" => Some(Self::WindowAccess),
-            "inputQueue" => Some(Self::InputQueue),
-            _ => None,
-        }
-    }
-
-    pub const fn method_name(self) -> &'static str {
-        match self {
-            Self::EndDisplay => "endDisplay",
-            Self::Settle => "settle",
-            Self::RecordStart => "recordStart",
-            Self::RecordStop => "recordStop",
-            Self::Screenshot => "screenshot",
-            Self::CursorPosition => "cursorPosition",
-            Self::Click => "click",
-            Self::Drag => "drag",
-            Self::Move => "move",
-            Self::Scroll => "scroll",
-            Self::Type => "type",
-            Self::Key => "key",
-            Self::HoldKey => "holdKey",
-            Self::MouseDown => "mouseDown",
-            Self::MouseUp => "mouseUp",
-            Self::ListWindows => "listWindows",
-            Self::WindowState => "windowState",
-            Self::ElementAction => "elementAction",
-            Self::WaitForChange => "waitForChange",
-            Self::PlaceWindow => "placeWindow",
-            Self::LaunchApp => "launchApp",
-            Self::SetDisposition => "setDisposition",
-            Self::RequestHelp => "requestHelp",
-            Self::WithdrawHelp => "withdrawHelp",
-            Self::AnswerHelp => "answerHelp",
-            Self::RequestControl => "requestControl",
-            Self::WithdrawControlRequest => "withdrawControlRequest",
-            Self::WaitForControl => "waitForControl",
-            Self::WindowAccess => "windowAccess",
-            Self::InputQueue => "inputQueue",
-        }
-    }
 }
 
 /// Admission check executed at the single control-dispatch seam before any
@@ -306,12 +236,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_control_op_round_trips_method_name() {
-        for op in ControlOp::ALL {
-            assert_eq!(ControlOp::from_method(op.method_name()), Some(op));
-        }
-        assert_eq!(ControlOp::from_method("createDisplay"), None);
-        assert_eq!(ControlOp::from_method("useDisplay"), None);
+    fn control_op_all_has_unique_entries() {
+        let unique: std::collections::HashSet<_> = ControlOp::ALL.into_iter().collect();
+        assert_eq!(unique.len(), ControlOp::ALL.len());
     }
 
     #[test]

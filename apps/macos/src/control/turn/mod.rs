@@ -3,7 +3,7 @@
 //! reply carries, and the moves `window_turn` decides.
 //!
 //! The model decides; this side counts calls, moves windows one at a time
-//! with `agent::transfer_window`, and answers place_window for a window
+//! with `agent::transfer_window`, and answers `place_window` for a window
 //! another live session has.
 
 use super::off;
@@ -11,6 +11,7 @@ use super::server::ControlError;
 use crate::core::Core;
 use crate::mac::windows;
 use crate::model::DisplayId;
+use agent_screen_mcp::protocol::ControlMethod;
 use agent_screen_model::window_turn::{self, Call, Intent, Promise, Turn};
 use gpui::{AsyncApp, Entity};
 use serde_json::{Map, Value, json};
@@ -20,8 +21,29 @@ use std::time::Instant;
 mod delivery;
 
 pub(super) use delivery::{
-    HOLDER_ENDED, NOT_DUE, PROTECTED, ensure_mover, inputs_done, take_turn, user_move,
+    HOLDER_ENDED, NOT_DUE, PROTECTED, ensure_mover, fail_moves, inputs_done, pending,
+    take_failed_move, take_turn, user_move,
 };
+
+/// A repeat by id can see the destination record while the mover is still
+/// checking the placement. Give it the same retry instructions as the
+/// original call, without joining the line or replacing that call (#508).
+pub(super) fn check_existing<T>(
+    displays: &mut agent_screen_model::model::Displays<T>,
+    id: DisplayId,
+    window: u32,
+    now_ms: u64,
+) -> Result<(), ControlError> {
+    if displays.turns.moving_to(window, id)
+        && let Some(slot) = displays.turns.slot(window)
+    {
+        let app = slot.app.clone();
+        return Err(delivery::timeout_error(
+            displays, &app, window, id, false, now_ms,
+        ));
+    }
+    Ok(())
+}
 
 /// A call dropped before [`CallTurn::end`]: its display, window, kind and
 /// when.
@@ -34,139 +56,37 @@ thread_local! {
 }
 
 /// What `method` does to the window or display it names.
-pub(super) fn call_kind(method: &str) -> Option<Call> {
-    match method {
-        "click" | "mouseDown" | "mouseUp" | "move" | "drag" | "scroll" | "key" | "holdKey"
-        | "type" | "elementAction" => Some(Call::Input),
-        "screenshot" | "windowState" => Some(Call::Read),
-        "waitForChange" => Some(Call::Wait),
+pub(super) fn call_kind(method: Option<ControlMethod>) -> Option<Call> {
+    match method? {
+        ControlMethod::Click
+        | ControlMethod::MouseDown
+        | ControlMethod::MouseUp
+        | ControlMethod::Move
+        | ControlMethod::Drag
+        | ControlMethod::Scroll
+        | ControlMethod::Key
+        | ControlMethod::HoldKey
+        | ControlMethod::Type
+        | ControlMethod::ElementAction => Some(Call::Input),
+        ControlMethod::Screenshot | ControlMethod::WindowState => Some(Call::Read),
+        ControlMethod::WaitForChange => Some(Call::Wait),
         _ => None,
     }
 }
 
-/// The calls whose reply covers every window of the display: the rest name
-/// one window, or none.
-fn display_wide(method: &str) -> bool {
-    matches!(
-        method,
-        "click"
-            | "mouseDown"
-            | "mouseUp"
-            | "move"
-            | "drag"
-            | "scroll"
-            | "key"
-            | "holdKey"
-            | "type"
-            | "screenshot"
-            | "settle"
-            | "listWindows"
-            | "zoom"
-    )
-}
-
 /// What a call's reply covers: every window (None), one, or only news
 /// (`Some(0)`, a window id nothing has).
-pub(super) fn reply_scope(method: &str, window: Option<u32>) -> Option<u32> {
+pub(super) fn reply_scope(method: Option<ControlMethod>, window: Option<u32>) -> Option<u32> {
     match window {
         Some(w) => Some(w),
-        None if display_wide(method) => None,
+        None if method.is_some_and(ControlMethod::is_display_wide) => None,
         None => Some(0),
     }
 }
 
-/// The `turn` a call carries, checked before it runs.
-pub(super) fn turn_arg(p: &Map<String, Value>) -> Result<Option<Turn>, ControlError> {
-    match p.get("turn").and_then(Value::as_str) {
-        None => Ok(None),
-        Some(text) => Turn::parse(text)
-            .map(Some)
-            .ok_or_else(|| ControlError::invalid("turn must be use, free or done")),
-    }
-}
-
-pub(super) fn purpose_arg(p: &Map<String, Value>) -> Result<Option<String>, ControlError> {
-    let Some(raw) = p.get("purpose") else {
-        return Ok(None);
-    };
-    if raw.is_null() {
-        return Ok(None);
-    }
-    let text = raw
-        .as_str()
-        .ok_or_else(|| ControlError::invalid("purpose must be a string"))?;
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    if trimmed.chars().count() > window_turn::PURPOSE_MAX {
-        return Err(ControlError::invalid(format!(
-            "purpose must be at most {} characters",
-            window_turn::PURPOSE_MAX
-        )));
-    }
-    Ok(Some(trimmed.to_string()))
-}
-
-pub(super) fn expect_seconds_arg(p: &Map<String, Value>) -> Result<Option<u64>, ControlError> {
-    let Some(raw) = p.get("expectSeconds") else {
-        return Ok(None);
-    };
-    if raw.is_null() {
-        return Ok(None);
-    }
-    let secs = raw
-        .as_u64()
-        .ok_or_else(|| ControlError::invalid("expectSeconds must be a positive integer"))?;
-    window_turn::clean_expect_secs(secs)
-        .map(Some)
-        .ok_or_else(|| {
-            ControlError::invalid(format!(
-                "expectSeconds must be between 1 and {}",
-                window_turn::MAX_NEGOTIATION_SECS
-            ))
-        })
-}
-
-pub(super) fn promise_arg(
-    p: &Map<String, Value>,
-    turn: Option<Turn>,
-) -> Result<Promise, ControlError> {
-    let in_seconds = match p.get("inSeconds") {
-        None | Some(Value::Null) => None,
-        Some(raw) => {
-            let secs = raw
-                .as_u64()
-                .ok_or_else(|| ControlError::invalid("inSeconds must be a positive integer"))?;
-            let clean = window_turn::clean_expect_secs(secs).ok_or_else(|| {
-                ControlError::invalid(format!(
-                    "inSeconds must be between 1 and {}",
-                    window_turn::MAX_NEGOTIATION_SECS
-                ))
-            })?;
-            Some(clean)
-        }
-    };
-    let at_step_end = match p.get("atStepEnd") {
-        None | Some(Value::Null) => false,
-        Some(raw) => raw
-            .as_bool()
-            .ok_or_else(|| ControlError::invalid("atStepEnd must be a boolean"))?,
-    };
-    if (in_seconds.is_some() || at_step_end) && turn != Some(Turn::Free) {
-        return Err(ControlError::invalid(
-            "inSeconds and atStepEnd require turn free",
-        ));
-    }
-    Ok(Promise {
-        in_seconds,
-        at_step_end,
-    })
-}
-
 /// The call on display `id` names window `window`, which is away from it
-/// on a visit: it fails at once with the entry (place_window and
-/// wait_for_change excepted, which the caller leaves out).
+/// on a visit: it fails at once with the entry (`place_window` and
+/// `wait_for_change` excepted, which the caller leaves out).
 pub(super) fn away_error(
     core: &Entity<Core>,
     id: DisplayId,
@@ -243,7 +163,7 @@ impl Drop for CallTurn {
         if !self.ended {
             ENDED.with(|e| {
                 e.borrow_mut()
-                    .push((self.id, self.window, self.call, Instant::now()))
+                    .push((self.id, self.window, self.call, Instant::now()));
             });
         }
     }
@@ -258,12 +178,15 @@ pub(crate) fn settle(c: &mut Core) {
     }
     let now = c.elapsed_ms();
     for (id, window, call, at) in ended {
-        let at = now.saturating_sub(at.elapsed().as_millis() as u64);
+        let at = now.saturating_sub(crate::num::millis(at.elapsed()));
         c.displays.turns.call_end(id, window, call, at);
     }
 }
 
 /// Display `id` says `turn` / `purpose` / `promise` for `window`, or for every window on it.
+/// A named window the display has no say in changes nothing, checked in
+/// the same step as the change: the error names the display that has it
+/// (#542).
 pub(super) async fn apply_turn(
     core: &Entity<Core>,
     id: DisplayId,
@@ -272,9 +195,19 @@ pub(super) async fn apply_turn(
     purpose: Option<String>,
     promise: Promise,
     cx: &mut AsyncApp,
-) {
+) -> Result<(), ControlError> {
     let here = off(cx, move || windows::on_display(id)).await;
     let changed = core.update(cx, |c, cx| {
+        settle(c);
+        // The window list came from before this step: a window with a
+        // turn is checked by its turn as it stands now.
+        if let Some(w) = window
+            && (c.displays.turns.slot(w).is_some()
+                || !here.iter().any(|x| x.layer == 0 && x.target.window_id == w))
+            && let Err(no) = c.displays.turn_say(id, w)
+        {
+            return Err(ControlError::not_found(no.message(w, id)));
+        }
         let now = c.elapsed_ms();
         let mut changed = false;
         for w in here
@@ -316,18 +249,19 @@ pub(super) async fn apply_turn(
             changed |= c.displays.turns.set_turn(id, w, 0, "", t);
         }
         if changed {
-            log::info!(
+            tracing::info!(
                 "display {id}: turn {} for {}",
                 turn.map_or("purpose", Turn::as_str),
-                window.map_or("every window".to_string(), |w| format!("window {w}"))
+                window.map_or_else(|| "every window".to_string(), |w| format!("window {w}"))
             );
             cx.notify();
         }
-        changed
-    });
+        Ok(changed)
+    })?;
     if changed {
         ensure_mover(core, cx);
     }
+    Ok(())
 }
 
 /// The `turns` entries display `id` reads on this reply, put on it: a
@@ -355,29 +289,36 @@ pub(super) fn attach(
                 object.insert("turnsNote".into(), json!(note));
             }
         }
-        Err(error) => {
-            if !error.message.contains("\nturns: ") {
-                error.message.push('\n');
-                error.message.push_str(&window_turn::line(&entries));
-            }
-            if let Some(note) = window_turn::notes(&entries) {
-                error.message.push(' ');
-                error.message.push_str(&note);
-            }
-        }
+        Err(error) => put_on_error(error, &entries),
     }
+}
+
+/// The `entries` a reply reads, put on its error: merged into the ones the
+/// error already carries, as a timeout's (#542), and as a text line.
+pub(super) fn put_on_error(error: &mut ControlError, entries: &[window_turn::Entry]) {
+    // The text line stays for an older `AgentScreen mcp`; a newer one
+    // reads the fields and adds no second line.
+    if !error.message.contains("\nturns: ") {
+        error.message.push('\n');
+        error.message.push_str(&window_turn::line(entries));
+    }
+    if let Some(note) = window_turn::notes(entries) {
+        error.message.push(' ');
+        error.message.push_str(&note);
+    }
+    window_turn::merge(&mut error.turns, entries);
 }
 
 /// Display `id` ended (rules 10, 13, 14, 19): its place in every line and
 /// the windows away from it go; a window it took on a visit, or one a
 /// session waits for, is moved on by the mover instead of going home.
 /// Returns those windows, which stay out of the Handovers it sends home.
-pub fn display_ended(core: &mut Core, id: DisplayId) -> Vec<u32> {
+pub(crate) fn display_ended(core: &mut Core, id: DisplayId) -> Vec<u32> {
     settle(core);
     core.displays.turns.display_ended(id);
     let due = core.displays.turn_leaving(id);
     if !due.is_empty() {
-        log::info!("display {id}: windows {due:?} move on by turn as it ends");
+        tracing::info!("display {id}: windows {due:?} move on by turn as it ends");
     }
     due
 }
@@ -389,6 +330,6 @@ pub(crate) fn reconcile_ended_handovers(c: &mut Core, cx: &mut gpui::Context<Cor
 }
 
 /// Kick the mover from a model change outside a call.
-pub fn kick(core: &Entity<Core>, cx: &mut AsyncApp) {
+pub(crate) fn kick(core: &Entity<Core>, cx: &mut AsyncApp) {
     ensure_mover(core, cx);
 }

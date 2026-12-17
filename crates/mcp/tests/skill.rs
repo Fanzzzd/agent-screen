@@ -25,12 +25,12 @@ fn frontmatter(skill: &str) -> &str {
 
 #[test]
 fn the_skill_body_is_the_agents_snippet() {
-    let snippet = std::fs::read_to_string(repo().join(SNIPPET)).unwrap();
-    let skill = std::fs::read_to_string(repo().join(SKILL)).unwrap();
+    let snippet = fs_err::read_to_string(repo().join(SNIPPET)).unwrap();
+    let skill = fs_err::read_to_string(repo().join(SKILL)).unwrap();
     let head = frontmatter(&skill);
     let expected = format!("{head}{snippet}");
     if std::env::var_os("AGENTSCREEN_BLESS_SKILL").is_some() {
-        std::fs::write(repo().join(SKILL), &expected).unwrap();
+        fs_err::write(repo().join(SKILL), &expected).unwrap();
         return;
     }
     assert!(
@@ -42,7 +42,7 @@ fn the_skill_body_is_the_agents_snippet() {
 
 #[test]
 fn the_description_names_the_triggers() {
-    let skill = std::fs::read_to_string(repo().join(SKILL)).unwrap();
+    let skill = fs_err::read_to_string(repo().join(SKILL)).unwrap();
     let head = frontmatter(&skill);
     assert!(head.contains("\nname: agent-screen\n"), "{head}");
     let description = head

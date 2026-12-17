@@ -175,7 +175,7 @@ fn idle_plan(has_mirroring: bool, retrying: bool) -> SetupPlan {
 
 /// `ios-usb-needs-27`: an iOS 17-26 iPhone on the WDA route with no Xcode on
 /// this Mac. USB control needs iOS 27 (or Xcode), so mirroring leads and there
-/// is deliberately no Start USB Control button (ADR 0037).
+/// is deliberately no Start USB Control button.
 pub(super) fn usb_needs_27_plan(
     os_version: Option<&str>,
     has_mirroring: bool,

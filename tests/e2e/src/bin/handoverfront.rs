@@ -17,7 +17,7 @@
 //!   reach the login window: its title shows the user field focused and
 //!   the text.
 //!
-//!     AGENTSCREEN_INSTANCE=e2e cargo e2e handoverfront
+//!     `AGENTSCREEN_INSTANCE=e2e` cargo e2e handoverfront
 //!
 //! Makes 2 displays: the stage and the agent's. No real pointer or keyboard
 //! input; the front app is only noted, not changed.
@@ -25,21 +25,19 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, McpClient, check, instance, json, kill_ours, login_app, open_user_stage, our_binary,
-    run, sleep_ms, start_test_app, stop_test_app,
+    Control, McpClient, check, json, kill_ours, login_app, open_user_stage, our_binary, run_e2e,
+    sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
         let login = login_app()?;
         let result = test(login.to_str().context("Login's path")?);
-        let _ = Control::connect().and_then(|c| c.call("debugFront", json!({})));
+        Control::connect()
+            .and_then(|c| c.call("debugFront", json!({})))
+            .ok();
         kill_ours(our_binary("Login"));
         sleep_ms(500);
         stop_test_app();
@@ -181,8 +179,10 @@ fn test(login: &str) -> Result<()> {
     stage.call("debugFront", json!({}))?;
     kill_ours(our_binary("Login"));
     sleep_ms(500);
-    let _ = client.call("end_display", json!({ "display_id": id }));
+    client.call("end_display", json!({ "display_id": id })).ok();
     client.close();
-    let _ = stage.call("endDisplay", json!({ "displayId": stage_id }));
+    stage
+        .call("endDisplay", json!({ "displayId": stage_id }))
+        .ok();
     Ok(())
 }

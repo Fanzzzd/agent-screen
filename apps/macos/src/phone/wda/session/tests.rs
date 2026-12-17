@@ -5,8 +5,9 @@ use crate::phone::wda::stop_tunnels;
 use crate::phone::wda::test_support::{
     read_http_request, remote_test_phone, tcp_provider, write_json_reply,
 };
+use parking_lot::Mutex;
 use std::net::TcpListener;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 #[test]
 fn wda_scale_uses_standalone_screens_and_propagates_errors_without_fallback() {
@@ -18,7 +19,7 @@ fn wda_scale_uses_standalone_screens_and_propagates_errors_without_fallback() {
         // 1) Error on /wda/screens -> propagated immediately, zero /wda/screen fallback.
         let (mut c1, _) = listener.accept().unwrap();
         let (line1, _) = read_http_request(&mut c1);
-        seen_srv.lock().unwrap().push(line1);
+        seen_srv.lock().push(line1);
         write_json_reply(
             &mut c1,
             "500 Internal Server Error",
@@ -28,7 +29,7 @@ fn wda_scale_uses_standalone_screens_and_propagates_errors_without_fallback() {
         // 2) Success on /wda/screens -> cached in the phone's WdaConn.
         let (mut c2, _) = listener.accept().unwrap();
         let (line2, _) = read_http_request(&mut c2);
-        seen_srv.lock().unwrap().push(line2);
+        seen_srv.lock().push(line2);
         write_json_reply(
             &mut c2,
             "200 OK",
@@ -57,7 +58,7 @@ fn wda_scale_uses_standalone_screens_and_propagates_errors_without_fallback() {
 
     assert_eq!(scale, (2.0, 2.0));
     assert_eq!(cached, (2.0, 2.0));
-    let paths = seen.lock().unwrap();
+    let paths = seen.lock();
     assert_eq!(paths.len(), 2, "{paths:?}");
     assert!(paths[0].starts_with("GET /wda/screens "));
     assert!(paths[1].starts_with("GET /wda/screens "));

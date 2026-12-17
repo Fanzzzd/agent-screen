@@ -29,16 +29,16 @@ use core_foundation::boolean::CFBoolean;
 use core_foundation::data::{CFData, CFDataRef};
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::string::{CFString, CFStringRef};
-use std::ffi::{CString, c_void};
+use parking_lot::{Mutex, MutexGuard};
+use std::ffi::{CString, c_char, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
 
 #[cfg(debug_assertions)]
 static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Security.framework calls this process made, for `debugAutonomy`: a
 /// debug build must make none. Always 0 in a release build.
-pub fn keychain_calls() -> u64 {
+pub(crate) fn keychain_calls() -> u64 {
     #[cfg(debug_assertions)]
     {
         CALLS.load(std::sync::atomic::Ordering::Relaxed)
@@ -59,7 +59,7 @@ type SecKeychainRef = *mut c_void;
 type SecKeychainItemRef = *mut c_void;
 type SecAccessRef = *mut c_void;
 type SecACLRef = *mut c_void;
-type SecTrustedApplicationRef = *mut c_void;
+type SecTrustedApp = *mut c_void;
 
 const ERR_SEC_SUCCESS: OSStatus = 0;
 const ERR_SEC_ITEM_NOT_FOUND: OSStatus = -25300;
@@ -95,17 +95,10 @@ unsafe extern "C" {
     fn SecItemAdd(attributes: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
     fn SecKeychainGetUserInteractionAllowed(state: *mut u8) -> OSStatus;
     fn SecKeychainSetUserInteractionAllowed(state: u8) -> OSStatus;
-    fn SecKeychainOpen(path: *const std::ffi::c_char, keychain: *mut SecKeychainRef) -> OSStatus;
-    fn SecKeychainGetStatus(keychain: SecKeychainRef, status: *mut u32) -> OSStatus;
-    fn SecKeychainGetPath(
-        keychain: SecKeychainRef,
-        length: *mut u32,
-        path: *mut std::ffi::c_char,
-    ) -> OSStatus;
-    fn SecKeychainItemCopyKeychain(
-        item: SecKeychainItemRef,
-        keychain: *mut SecKeychainRef,
-    ) -> OSStatus;
+    fn SecKeychainOpen(path: *const c_char, kc: *mut SecKeychainRef) -> OSStatus;
+    fn SecKeychainGetStatus(kc: SecKeychainRef, status: *mut u32) -> OSStatus;
+    fn SecKeychainGetPath(kc: SecKeychainRef, length: *mut u32, path: *mut c_char) -> OSStatus;
+    fn SecKeychainItemCopyKeychain(item: SecKeychainItemRef, kc: *mut SecKeychainRef) -> OSStatus;
     fn SecKeychainItemCopyAccess(item: SecKeychainItemRef, access: *mut SecAccessRef) -> OSStatus;
     fn SecKeychainItemCopyContent(
         item: SecKeychainItemRef,
@@ -122,59 +115,74 @@ unsafe extern "C" {
         data: *const c_void,
     ) -> OSStatus;
     fn SecKeychainItemDelete(item: SecKeychainItemRef) -> OSStatus;
-    fn SecAccessCreate(
-        descriptor: CFStringRef,
-        trusted: CFArrayRef,
-        access: *mut SecAccessRef,
-    ) -> OSStatus;
+    fn SecAccessCreate(name: CFStringRef, apps: CFArrayRef, access: *mut SecAccessRef) -> OSStatus;
     fn SecAccessCopyMatchingACLList(access: SecAccessRef, tag: CFTypeRef) -> CFArrayRef;
     fn SecACLCopyContents(
         acl: SecACLRef,
-        applications: *mut CFArrayRef,
+        apps: *mut CFArrayRef,
         description: *mut CFStringRef,
         prompt: *mut u16,
     ) -> OSStatus;
     fn SecTrustedApplicationCreateFromPath(
-        path: *const std::ffi::c_char,
-        app: *mut SecTrustedApplicationRef,
+        path: *const c_char,
+        app: *mut SecTrustedApp,
     ) -> OSStatus;
-    fn SecTrustedApplicationCopyData(
-        app: SecTrustedApplicationRef,
-        data: *mut CFDataRef,
-    ) -> OSStatus;
+    fn SecTrustedApplicationCopyData(app: SecTrustedApp, data: *mut CFDataRef) -> OSStatus;
     fn SecCodeCopySelf(flags: u32, code: *mut SecCodeRef) -> OSStatus;
     fn SecCodeCopySigningInformation(
         code: SecCodeRef,
         flags: u32,
-        information: *mut CFDictionaryRef,
+        info: *mut CFDictionaryRef,
     ) -> OSStatus;
 }
 
 fn key(name: CFStringRef) -> CFString {
+    // SAFETY: a Security constant string, valid for the process; get rule retains it.
     unsafe { CFString::wrap_under_get_rule(name) }
+}
+
+/// One of Security.framework's constant strings, as an owned `CFString`.
+macro_rules! constant {
+    ($name:ident) => {
+        // SAFETY: an extern constant that Security initialises at load and never mutates.
+        key(unsafe { $name })
+    };
 }
 
 /// A Security object returned under the Create rule; None for null.
 fn owned(ptr: *const c_void) -> Option<CFType> {
-    (!ptr.is_null()).then(|| unsafe { CFType::wrap_under_create_rule(ptr as CFTypeRef) })
+    // SAFETY: a non-null `ptr` is a +1 object from a Security call; the create rule owns it.
+    (!ptr.is_null()).then(|| unsafe { CFType::wrap_under_create_rule(ptr.cast()) })
+}
+
+fn entry(name: CFString, value: impl TCFType) -> (CFString, CFType) {
+    (name, value.into_CFType())
+}
+
+fn delete(item: &CFType) -> OSStatus {
+    counted();
+    // SAFETY: `item` is a live SecKeychainItem that `item.as_CFTypeRef()` points at.
+    unsafe { SecKeychainItemDelete(item.as_CFTypeRef().cast_mut()) }
 }
 
 /// The team identifier this process's code signature names: a Developer
 /// ID release's. Ad-hoc and unsigned builds name none.
-pub fn team_id() -> Option<String> {
+pub(crate) fn team_id() -> Option<String> {
+    // SAFETY: each call gets a valid out-pointer to a local; `code` and `info` are checked non-null and wrapped under
+    // the create rule, and `code` is a live SecCode when it is passed on.
     unsafe {
         let mut code: SecCodeRef = std::ptr::null_mut();
         counted();
-        if SecCodeCopySelf(0, &mut code) != ERR_SEC_SUCCESS {
+        if SecCodeCopySelf(0, &raw mut code) != ERR_SEC_SUCCESS {
             return None;
         }
         let code = owned(code)?;
         let mut info: CFDictionaryRef = std::ptr::null();
         counted();
         let status = SecCodeCopySigningInformation(
-            code.as_CFTypeRef() as SecCodeRef,
+            code.as_CFTypeRef().cast_mut(),
             K_SEC_CS_SIGNING_INFORMATION,
-            &mut info,
+            &raw mut info,
         );
         if status != ERR_SEC_SUCCESS || info.is_null() {
             return None;
@@ -201,24 +209,25 @@ struct NoInteraction {
 impl NoInteraction {
     /// None when interaction can't be read or turned off: no keychain call
     /// then, since one might show a dialog or leave the switch changed.
-    fn new() -> Option<NoInteraction> {
-        let turn = KEYCHAIN.lock().unwrap_or_else(|e| e.into_inner());
+    fn new() -> Option<Self> {
+        let turn = KEYCHAIN.lock();
         let mut was = 1u8;
+        // SAFETY: `was` is a valid local out-pointer; `KEYCHAIN` is held throughout.
         unsafe {
             counted();
-            let got = SecKeychainGetUserInteractionAllowed(&mut was);
+            let got = SecKeychainGetUserInteractionAllowed(&raw mut was);
             if got != ERR_SEC_SUCCESS {
-                log::warn!("seal: couldn't read keychain interaction ({got})");
+                tracing::warn!("seal: couldn't read keychain interaction ({got})");
                 return None;
             }
             counted();
             let set = SecKeychainSetUserInteractionAllowed(0);
             if set != ERR_SEC_SUCCESS {
-                log::warn!("seal: couldn't turn keychain interaction off ({set})");
+                tracing::warn!("seal: couldn't turn keychain interaction off ({set})");
                 return None;
             }
         }
-        Some(NoInteraction { was, _turn: turn })
+        Some(Self { was, _turn: turn })
     }
 }
 
@@ -226,9 +235,10 @@ impl Drop for NoInteraction {
     fn drop(&mut self) {
         if self.was != 0 {
             counted();
+            // SAFETY: restores the flag read in `new`, which holds `KEYCHAIN`.
             let set = unsafe { SecKeychainSetUserInteractionAllowed(self.was) };
             if set != ERR_SEC_SUCCESS {
-                log::warn!("seal: couldn't restore keychain interaction ({set})");
+                tracing::warn!("seal: couldn't restore keychain interaction ({set})");
             }
         }
     }
@@ -237,21 +247,24 @@ impl Drop for NoInteraction {
 /// The user's home folder, from the user database: never `HOME`.
 fn home() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
-    let mut buf = vec![0 as libc::c_char; 4096];
+    let mut buf = vec![0 as c_char; 4096];
+    // SAFETY: `passwd` is a C struct of integers and pointers; all-zero is valid.
     let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
     let mut out: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: `buf`, `pwd` and `out` are valid writable locals outliving the call.
     let rc = unsafe {
         libc::getpwuid_r(
             libc::getuid(),
-            &mut pwd,
+            &raw mut pwd,
             buf.as_mut_ptr(),
             buf.len(),
-            &mut out,
+            &raw mut out,
         )
     };
     if rc != 0 || out.is_null() || pwd.pw_dir.is_null() {
         return None;
     }
+    // SAFETY: `pw_dir` is non-null (checked) and NUL-terminated, in `buf`.
     let dir = unsafe { std::ffi::CStr::from_ptr(pwd.pw_dir) };
     Some(PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes())))
 }
@@ -273,6 +286,7 @@ fn own_entry(path: &Path, dir: bool) -> Result<(), String> {
     if !dir && !kind.is_file() {
         return Err(format!("{} is not a regular file", path.display()));
     }
+    // SAFETY: `getuid` takes no arguments and cannot fail.
     if meta.uid() != unsafe { libc::getuid() } {
         return Err(format!("{} belongs to another user", path.display()));
     }
@@ -282,15 +296,16 @@ fn own_entry(path: &Path, dir: bool) -> Result<(), String> {
 /// The path a keychain reference stands for.
 fn keychain_path(kc: SecKeychainRef) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
-    let mut buf = vec![0 as std::ffi::c_char; 4096];
-    let mut length = buf.len() as u32;
+    let mut buf = vec![0 as c_char; 4096];
+    let mut length = u32::try_from(buf.len()).unwrap_or(u32::MAX);
     counted();
-    if unsafe { SecKeychainGetPath(kc, &mut length, buf.as_mut_ptr()) } != ERR_SEC_SUCCESS {
+    // SAFETY: `buf` holds `length` writable bytes; `length` is a valid in/out pointer.
+    if unsafe { SecKeychainGetPath(kc, &raw mut length, buf.as_mut_ptr()) } != ERR_SEC_SUCCESS {
         return None;
     }
     let bytes: Vec<u8> = buf[..(length as usize).min(buf.len())]
         .iter()
-        .map(|&c| c as u8)
+        .map(|&c| c.cast_unsigned())
         .take_while(|&b| b != 0)
         .collect();
     Some(PathBuf::from(std::ffi::OsStr::from_bytes(&bytes)))
@@ -317,7 +332,7 @@ fn login_keychain() -> Result<(CFType, PathBuf), String> {
         dir.join("login.keychain")
     };
     own_entry(&path, false)?;
-    let path = std::fs::canonicalize(&path)
+    let path = fs_err::canonicalize(&path)
         .ok()
         .filter(|real| *real == path)
         .ok_or_else(|| format!("{} is not its own canonical path", path.display()))?;
@@ -325,12 +340,13 @@ fn login_keychain() -> Result<(CFType, PathBuf), String> {
         .map_err(|_| "a keychain path with a NUL".to_string())?;
     let mut kc: SecKeychainRef = std::ptr::null_mut();
     counted();
-    let status = unsafe { SecKeychainOpen(c_path.as_ptr(), &mut kc) };
+    // SAFETY: `c_path` is NUL-terminated and outlives the call; `kc` is a valid out-pointer.
+    let status = unsafe { SecKeychainOpen(c_path.as_ptr(), &raw mut kc) };
     if status != ERR_SEC_SUCCESS {
         return Err(format!("couldn't open the login keychain ({status})"));
     }
     let kc = owned(kc).ok_or("the login keychain opened as nothing")?;
-    if keychain_path(kc.as_CFTypeRef() as SecKeychainRef).as_deref() != Some(path.as_path()) {
+    if keychain_path(kc.as_CFTypeRef().cast_mut()).as_deref() != Some(path.as_path()) {
         return Err(format!("the keychain opened is not {}", path.display()));
     }
     Ok((kc, path))
@@ -340,14 +356,13 @@ fn login_keychain() -> Result<(CFType, PathBuf), String> {
 fn in_keychain(item: &CFType, path: &Path) -> bool {
     let mut kc: SecKeychainRef = std::ptr::null_mut();
     counted();
+    // SAFETY: `item` is a live SecKeychainItem and `kc` a valid out-pointer.
     let status =
-        unsafe { SecKeychainItemCopyKeychain(item.as_CFTypeRef() as SecKeychainItemRef, &mut kc) };
+        unsafe { SecKeychainItemCopyKeychain(item.as_CFTypeRef().cast_mut(), &raw mut kc) };
     if status != ERR_SEC_SUCCESS {
         return false;
     }
-    owned(kc).is_some_and(|kc| {
-        keychain_path(kc.as_CFTypeRef() as SecKeychainRef).as_deref() == Some(path)
-    })
+    owned(kc).is_some_and(|kc| keychain_path(kc.as_CFTypeRef().cast_mut()).as_deref() == Some(path))
 }
 
 /// Whether `kc` is unlocked now. A keychain whose status can't be read
@@ -355,16 +370,19 @@ fn in_keychain(item: &CFType, path: &Path) -> bool {
 fn unlocked(kc: &CFType) -> bool {
     let mut status = 0u32;
     counted();
-    let got = unsafe { SecKeychainGetStatus(kc.as_CFTypeRef() as SecKeychainRef, &mut status) };
+    // SAFETY: `kc` is a live SecKeychain and `status` a valid out-pointer.
+    let got = unsafe { SecKeychainGetStatus(kc.as_CFTypeRef().cast_mut(), &raw mut status) };
     got == ERR_SEC_SUCCESS && status & K_SEC_UNLOCK_STATE_STATUS != 0
 }
 
 /// This app as a keychain trusted application, and the data that names it
 /// in an ACL.
 fn this_app() -> Option<(CFType, Vec<u8>)> {
-    let mut app: SecTrustedApplicationRef = std::ptr::null_mut();
+    let mut app: SecTrustedApp = std::ptr::null_mut();
     counted();
-    if unsafe { SecTrustedApplicationCreateFromPath(std::ptr::null(), &mut app) } != ERR_SEC_SUCCESS
+    // SAFETY: a null path names this process, and `app` is a valid out-pointer.
+    if unsafe { SecTrustedApplicationCreateFromPath(std::ptr::null(), &raw mut app) }
+        != ERR_SEC_SUCCESS
     {
         return None;
     }
@@ -377,12 +395,13 @@ fn this_app() -> Option<(CFType, Vec<u8>)> {
 fn app_data(app: &CFType) -> Option<Vec<u8>> {
     let mut data: CFDataRef = std::ptr::null();
     counted();
-    let status = unsafe {
-        SecTrustedApplicationCopyData(app.as_CFTypeRef() as SecTrustedApplicationRef, &mut data)
-    };
+    // SAFETY: `app` is a live SecTrustedApplication and `data` a valid out-pointer.
+    let status =
+        unsafe { SecTrustedApplicationCopyData(app.as_CFTypeRef().cast_mut(), &raw mut data) };
     if status != ERR_SEC_SUCCESS || data.is_null() {
         return None;
     }
+    // SAFETY: `data` is non-null (checked) and +1 owned, as the create rule needs.
     let data = unsafe { CFData::wrap_under_create_rule(data) };
     let mut bytes = data.bytes().to_vec();
     while bytes.last() == Some(&0) {
@@ -398,23 +417,34 @@ fn acl_contents(acl: *const c_void) -> Option<(Option<CFArray<CFType>>, Option<S
     let mut description: CFStringRef = std::ptr::null();
     let mut prompt = 0u16;
     counted();
-    let status =
-        unsafe { SecACLCopyContents(acl as SecACLRef, &mut apps, &mut description, &mut prompt) };
+    // SAFETY: `acl` is a live SecACL; the three out-pointers point at locals.
+    let status = unsafe {
+        SecACLCopyContents(
+            acl.cast_mut(),
+            &raw mut apps,
+            &raw mut description,
+            &raw mut prompt,
+        )
+    };
+    // SAFETY: each non-null out-value is +1 owned, as the create rule needs.
     let apps = (!apps.is_null()).then(|| unsafe { CFArray::wrap_under_create_rule(apps) });
+    // SAFETY: as for `apps`.
     let description = (!description.is_null())
         .then(|| unsafe { CFString::wrap_under_create_rule(description) }.to_string());
     (status == ERR_SEC_SUCCESS).then_some((apps, description))
 }
 
 /// The ACLs of `access` that grant `tag`.
-fn acls(access: &CFType, tag: CFStringRef) -> Vec<CFType> {
+fn acls(access: &CFType, tag: &CFString) -> Vec<CFType> {
     counted();
+    // SAFETY: `access` is a live SecAccess and `tag` a live authorization string.
     let list = unsafe {
-        SecAccessCopyMatchingACLList(access.as_CFTypeRef() as SecAccessRef, tag as CFTypeRef)
+        SecAccessCopyMatchingACLList(access.as_CFTypeRef().cast_mut(), tag.as_CFTypeRef())
     };
     if list.is_null() {
         return Vec::new();
     }
+    // SAFETY: `list` is non-null (checked) and +1 owned, as the create rule needs.
     let list: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(list) };
     list.iter().map(|acl| (*acl).clone()).collect()
 }
@@ -425,9 +455,9 @@ fn acls(access: &CFType, tag: CFStringRef) -> Vec<CFType> {
 fn untrusted(item: &CFType, team: &str, me: &[u8]) -> Option<&'static str> {
     let mut access: SecAccessRef = std::ptr::null_mut();
     counted();
-    let status = unsafe {
-        SecKeychainItemCopyAccess(item.as_CFTypeRef() as SecKeychainItemRef, &mut access)
-    };
+    // SAFETY: `item` is a live SecKeychainItem and `access` a valid out-pointer.
+    let status =
+        unsafe { SecKeychainItemCopyAccess(item.as_CFTypeRef().cast_mut(), &raw mut access) };
     if status != ERR_SEC_SUCCESS {
         return Some("unreadable access list");
     }
@@ -436,7 +466,7 @@ fn untrusted(item: &CFType, team: &str, me: &[u8]) -> Option<&'static str> {
     };
     // Made by this team's build alone: the partition list names our team
     // and nothing else.
-    let partitions = acls(&access, unsafe { kSecACLAuthorizationPartitionID });
+    let partitions = acls(&access, &constant!(kSecACLAuthorizationPartitionID));
     let [partition] = partitions.as_slice() else {
         return Some("untrusted partition");
     };
@@ -449,11 +479,11 @@ fn untrusted(item: &CFType, team: &str, me: &[u8]) -> Option<&'static str> {
     }
     // Readable by this app alone: every ACL that decrypts or exports the
     // data trusts exactly this app, never every app (`-A`) or another.
-    let decrypt = acls(&access, unsafe { kSecACLAuthorizationDecrypt });
+    let decrypt = acls(&access, &constant!(kSecACLAuthorizationDecrypt));
     if decrypt.is_empty() {
         return Some("untrusted acl");
     }
-    let export = acls(&access, unsafe { kSecACLAuthorizationExportClear });
+    let export = acls(&access, &constant!(kSecACLAuthorizationExportClear));
     let only_me = |acl: &CFType| {
         acl_contents(acl.as_CFTypeRef())
             .and_then(|(apps, _)| apps)
@@ -488,17 +518,17 @@ enum Added {
 }
 
 /// The seal key in the login keychain (alg 2).
-pub struct KeychainSealer {
+pub(crate) struct KeychainSealer {
     service: String,
     account: String,
     team: String,
 }
 
 impl KeychainSealer {
-    pub const ALG: u8 = 2;
+    pub(crate) const ALG: u8 = 2;
 
-    pub fn new(bundle_id: &str, team: &str, instance: Option<&str>) -> KeychainSealer {
-        KeychainSealer {
+    pub(crate) fn new(bundle_id: &str, team: &str, instance: Option<&str>) -> Self {
+        Self {
             service: format!("{bundle_id}.seal"),
             account: seal::instance_label(instance),
             team: team.to_string(),
@@ -507,25 +537,13 @@ impl KeychainSealer {
 
     fn item(&self) -> Vec<(CFString, CFType)> {
         vec![
-            (
-                key(unsafe { kSecClass }),
-                key(unsafe { kSecClassGenericPassword }).as_CFType(),
-            ),
-            (
-                key(unsafe { kSecAttrService }),
-                CFString::new(&self.service).as_CFType(),
-            ),
-            (
-                key(unsafe { kSecAttrAccount }),
-                CFString::new(&self.account).as_CFType(),
-            ),
-            (
-                key(unsafe { kSecAttrSynchronizable }),
-                CFBoolean::false_value().as_CFType(),
-            ),
-            (
-                key(unsafe { kSecUseAuthenticationUI }),
-                key(unsafe { kSecUseAuthenticationUIFail }).as_CFType(),
+            entry(constant!(kSecClass), constant!(kSecClassGenericPassword)),
+            entry(constant!(kSecAttrService), CFString::new(&self.service)),
+            entry(constant!(kSecAttrAccount), CFString::new(&self.account)),
+            entry(constant!(kSecAttrSynchronizable), CFBoolean::false_value()),
+            entry(
+                constant!(kSecUseAuthenticationUI),
+                constant!(kSecUseAuthenticationUIFail),
             ),
         ]
     }
@@ -537,22 +555,18 @@ impl KeychainSealer {
             return Read::NoAccess(ERR_SEC_INTERACTION_NOT_ALLOWED);
         }
         let mut query = self.item();
-        query.push((
-            key(unsafe { kSecMatchSearchList }),
-            CFArray::from_CFTypes(std::slice::from_ref(kc)).as_CFType(),
-        ));
-        query.push((
-            key(unsafe { kSecReturnRef }),
-            CFBoolean::true_value().as_CFType(),
-        ));
-        query.push((
-            key(unsafe { kSecMatchLimit }),
-            key(unsafe { kSecMatchLimitOne }).as_CFType(),
+        let lists = CFArray::from_CFTypes(std::slice::from_ref(kc));
+        query.push(entry(constant!(kSecMatchSearchList), lists));
+        query.push(entry(constant!(kSecReturnRef), CFBoolean::true_value()));
+        query.push(entry(
+            constant!(kSecMatchLimit),
+            constant!(kSecMatchLimitOne),
         ));
         let query = CFDictionary::from_CFType_pairs(&query);
         let mut out: CFTypeRef = std::ptr::null();
         counted();
-        let status = unsafe { SecItemCopyMatching(query.as_concrete_TypeRef(), &mut out) };
+        // SAFETY: `query` is a live CFDictionary and `out` a valid out-pointer.
+        let status = unsafe { SecItemCopyMatching(query.as_concrete_TypeRef(), &raw mut out) };
         let item = match status {
             ERR_SEC_SUCCESS => match owned(out) {
                 Some(item) => item,
@@ -570,13 +584,14 @@ impl KeychainSealer {
         let mut length = 0u32;
         let mut data: *mut c_void = std::ptr::null_mut();
         counted();
+        // SAFETY: `item` is live; the null class and attribute pointers skip those outputs; `length` and `data` are valid out-pointers.
         let status = unsafe {
             SecKeychainItemCopyContent(
-                item.as_CFTypeRef() as SecKeychainItemRef,
+                item.as_CFTypeRef().cast_mut(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                &mut length,
-                &mut data,
+                &raw mut length,
+                &raw mut data,
             )
         };
         match status {
@@ -584,10 +599,12 @@ impl KeychainSealer {
                 let state = if data.is_null() {
                     None
                 } else {
+                    // SAFETY: `data` holds `length` readable bytes until the free below.
                     let bytes =
-                        unsafe { std::slice::from_raw_parts(data as *const u8, length as usize) };
+                        unsafe { std::slice::from_raw_parts(data.cast::<u8>(), length as usize) };
                     let state = KeyState::from_json(bytes);
                     counted();
+                    // SAFETY: frees the buffer the copy returned; `bytes` is not used again.
                     unsafe { SecKeychainItemFreeContent(std::ptr::null_mut(), data) };
                     state
                 };
@@ -617,48 +634,45 @@ impl KeychainSealer {
         // A locked keychain would make the legacy add path ask for, or
         // fall back to, another keychain.
         if !unlocked(kc) {
-            log::warn!("seal: the login keychain locked before the add");
+            tracing::warn!("seal: the login keychain locked before the add");
             return Added::No;
         }
         let mut access: SecAccessRef = std::ptr::null_mut();
         counted();
+        // SAFETY: the name and app array are live CF objects; `access` is a valid out-pointer.
         let status = unsafe {
             SecAccessCreate(
                 CFString::new("Agent Screen seal key").as_concrete_TypeRef(),
                 CFArray::from_CFTypes(std::slice::from_ref(app)).as_concrete_TypeRef(),
-                &mut access,
+                &raw mut access,
             )
         };
         let Some(access) = owned(access).filter(|_| status == ERR_SEC_SUCCESS) else {
-            log::warn!("seal: couldn't make the keychain item's access list ({status})");
+            tracing::warn!("seal: couldn't make the keychain item's access list ({status})");
             return Added::No;
         };
         let mut attributes = self.item();
-        attributes.push((key(unsafe { kSecUseKeychain }), kc.clone()));
-        attributes.push((key(unsafe { kSecAttrAccess }), access));
-        attributes.push((
-            key(unsafe { kSecValueData }),
-            CFData::from_buffer(state.to_json().as_bytes()).as_CFType(),
-        ));
-        attributes.push((
-            key(unsafe { kSecReturnRef }),
-            CFBoolean::true_value().as_CFType(),
-        ));
+        let data = CFData::from_buffer(state.to_json().as_bytes());
+        attributes.push(entry(constant!(kSecUseKeychain), kc.clone()));
+        attributes.push(entry(constant!(kSecAttrAccess), access));
+        attributes.push(entry(constant!(kSecValueData), data));
+        attributes.push(entry(constant!(kSecReturnRef), CFBoolean::true_value()));
         let attributes = CFDictionary::from_CFType_pairs(&attributes);
         let mut out: CFTypeRef = std::ptr::null();
         counted();
-        let status = unsafe { SecItemAdd(attributes.as_concrete_TypeRef(), &mut out) };
+        // SAFETY: `attributes` is a live CFDictionary and `out` a valid out-pointer.
+        let status = unsafe { SecItemAdd(attributes.as_concrete_TypeRef(), &raw mut out) };
         let added = owned(out);
         match status {
             ERR_SEC_SUCCESS => {}
             ERR_SEC_DUPLICATE_ITEM => return Added::Duplicate,
             status => {
-                log::warn!("seal: couldn't add the keychain item ({status})");
+                tracing::warn!("seal: couldn't add the keychain item ({status})");
                 return Added::No;
             }
         }
         let Some(added) = added else {
-            log::warn!("seal: the keychain added an item it didn't return");
+            tracing::warn!("seal: the keychain added an item it didn't return");
             return Added::No;
         };
         let why = if in_keychain(&added, path) {
@@ -669,29 +683,33 @@ impl KeychainSealer {
         let Some(why) = why else {
             return Added::Yes;
         };
-        log::warn!("seal: the keychain item just added can't be trusted ({why}); deleting it");
-        counted();
-        let deleted = unsafe { SecKeychainItemDelete(added.as_CFTypeRef() as SecKeychainItemRef) };
+        tracing::warn!("seal: the keychain item just added can't be trusted ({why}); deleting it");
+        let deleted = delete(&added);
         if deleted != ERR_SEC_SUCCESS {
-            log::warn!("seal: couldn't delete it ({deleted})");
+            tracing::warn!("seal: couldn't delete it ({deleted})");
         }
         Added::No
     }
 
     /// Write `state` into the item `read` checked, keeping its access list.
-    fn update(&self, item: &CFType, state: &KeyState) -> bool {
+    fn update(item: &CFType, state: &KeyState) -> bool {
         let json = state.to_json();
+        let Ok(length) = u32::try_from(json.len()) else {
+            tracing::warn!("seal: the key state is too long to store");
+            return false;
+        };
         counted();
+        // SAFETY: `item` is live; null attributes keep its own; `json` holds `length` bytes.
         let status = unsafe {
             SecKeychainItemModifyAttributesAndData(
-                item.as_CFTypeRef() as SecKeychainItemRef,
+                item.as_CFTypeRef().cast_mut(),
                 std::ptr::null(),
-                json.len() as u32,
-                json.as_ptr() as *const c_void,
+                length,
+                json.as_ptr().cast::<c_void>(),
             )
         };
         if status != ERR_SEC_SUCCESS {
-            log::warn!("seal: couldn't update the keychain item ({status})");
+            tracing::warn!("seal: couldn't update the keychain item ({status})");
         }
         status == ERR_SEC_SUCCESS
     }
@@ -706,35 +724,33 @@ impl KeychainSealer {
         let (kc, path) = match login_keychain() {
             Ok(found) => found,
             Err(why) => {
-                log::warn!("seal: {why}");
+                tracing::warn!("seal: {why}");
                 return None;
             }
         };
         let Some((app, me)) = this_app() else {
-            log::warn!("seal: this app can't be named in a keychain access list");
+            tracing::warn!("seal: this app can't be named in a keychain access list");
             return None;
         };
         for _ in 0..2 {
             match self.read(&kc, &path, &me) {
                 Read::Found(item, mut state) => {
                     let (out, changed) = job(&mut state);
-                    return (!changed || self.update(&item, &state)).then_some(out);
+                    return (!changed || Self::update(&item, &state)).then_some(out);
                 }
                 Read::Missing => {}
                 Read::Replace(item, why) => {
-                    log::warn!(
+                    tracing::warn!(
                         "seal: the keychain item can't be trusted ({why}); a new key voids every seal"
                     );
-                    counted();
-                    let deleted =
-                        unsafe { SecKeychainItemDelete(item.as_CFTypeRef() as SecKeychainItemRef) };
+                    let deleted = delete(&item);
                     if deleted != ERR_SEC_SUCCESS && deleted != ERR_SEC_ITEM_NOT_FOUND {
-                        log::warn!("seal: couldn't delete it ({deleted})");
+                        tracing::warn!("seal: couldn't delete it ({deleted})");
                         return None;
                     }
                 }
                 Read::NoAccess(status) => {
-                    log::warn!(
+                    tracing::warn!(
                         "seal: the login keychain is locked or didn't answer without a dialog ({status})"
                     );
                     return None;
@@ -745,12 +761,12 @@ impl KeychainSealer {
             match self.add(&kc, &path, (&app, &me), &state) {
                 Added::Yes => return Some(out),
                 Added::No => return None,
-                // Another writer's item: check and use it rather than
-                // delete it.
-                Added::Duplicate => continue,
+                // Another writer's item: the next pass checks and uses it
+                // rather than deleting it.
+                Added::Duplicate => {}
             }
         }
-        log::warn!("seal: the keychain item kept changing under this app");
+        tracing::warn!("seal: the keychain item kept changing under this app");
         None
     }
 }

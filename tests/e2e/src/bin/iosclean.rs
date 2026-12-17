@@ -1,4 +1,4 @@
-//! The Clean-Customer Simulation (ADR 0037): a phone on a Mac that has no
+//! The Clean-Customer Simulation: a phone on a Mac that has no
 //! Xcode, no Homebrew and no developer tools, with only the app. The test
 //! app starts with `AGENTSCREEN_NO_XCODE=1`, `DEVELOPER_DIR=/var/empty`,
 //! `PATH=/usr/bin:/bin:/usr/sbin:/sbin` and an empty Developer Disk Image
@@ -25,10 +25,11 @@
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e iosclean -- [--lane all|a|d] [--gate-seconds N]
 
+use parking_lot::Mutex;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
@@ -103,7 +104,7 @@ struct Cache(PathBuf);
 impl Drop for Cache {
     fn drop(&mut self) {
         // A cache that is already gone is fine.
-        std::fs::remove_dir_all(&self.0).ok();
+        fs_err::remove_dir_all(&self.0).ok();
     }
 }
 
@@ -153,7 +154,7 @@ fn main() -> ExitCode {
         ])
         .and_then(|()| clean_run(&options, &cache.0, &mut ran));
         stop_test_app();
-        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        let text = fs_err::read_to_string(&log).unwrap_or_default();
         if !ran.is_empty() {
             audit(&text, ran.contains(&Lane::A));
         }
@@ -265,9 +266,7 @@ fn clean_run(options: &Options, cache: &std::path::Path, ran: &mut Vec<Lane>) ->
             while !stop.load(Ordering::Relaxed) {
                 let found = forbidden_children(pid);
                 if !found.is_empty() {
-                    seen.lock()
-                        .expect("the monitor holds the lock only to extend it")
-                        .extend(found);
+                    seen.lock().extend(found);
                 }
                 sleep_ms(200);
             }
@@ -298,10 +297,7 @@ fn clean_run(options: &Options, cache: &std::path::Path, ran: &mut Vec<Lane>) ->
     if let Some(monitor) = monitor {
         monitor.join().ok();
     }
-    let found = seen
-        .lock()
-        .expect("the monitor holds the lock only to extend it")
-        .clone();
+    let found = seen.lock().clone();
     check(
         "no forbidden child process ever ran under the app",
         found.is_empty(),

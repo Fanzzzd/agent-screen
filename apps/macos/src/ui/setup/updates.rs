@@ -90,7 +90,7 @@ impl Setup {
                 t("Restart Anyway", "仍然重启"),
                 true,
                 theme,
-                move |cx| tell(&cancel, cx, |shell, cx| shell.close_confirm(cx)),
+                move |cx| tell(&cancel, cx, super::super::shell::Shell::close_confirm),
                 move |cx| tell(&go, cx, |shell, cx| shell.settings_restart(true, cx)),
             )
         });
@@ -102,7 +102,8 @@ impl Setup {
             .into_any_element()
     }
 
-    /// Stable takes releases, Nightly the daily builds of main.
+    /// Stable takes releases, Nightly the builds of main that releases
+    /// are promoted from (ADR 0012).
     fn channel_row(&self, theme: &Theme) -> AnyElement {
         let shell = self.shell.clone();
         let control = widgets::segmented(
@@ -126,7 +127,7 @@ impl Setup {
             move |channel, cx| {
                 tell(&shell, cx, move |shell, cx| {
                     shell.choose_update_channel(channel, cx);
-                })
+                });
             },
         );
         widgets::row()
@@ -134,8 +135,8 @@ impl Setup {
             .detail(match self.update_channel {
                 Channel::Stable => t("Releases only.", "仅正式发布的版本。"),
                 Channel::Nightly => t(
-                    "Daily builds from main before the next release.",
-                    "来自 main 的每日构建，提前体验新修复。",
+                    "Builds of main a few hours after each change. Releases come from these.",
+                    "main 每次改动后几小时内的构建，正式版从中晋级。",
                 ),
             })
             .action(control.into_any_element())

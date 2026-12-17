@@ -10,9 +10,10 @@ use super::{ChangedCallback, LeaseState, SessionState};
 use agent_screen_model::ios_coredevice::{
     CdFailure, CdStage, DDI_BUILD, UsbChange, is_ddi_version_acceptable, usb_change,
 };
+use parking_lot::{Mutex, MutexGuard};
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 const DEFAULT_DIMS: (u32, u32) = (1179, 2556);
@@ -73,7 +74,7 @@ impl SharedTelemetry {
     }
 
     fn lock(&self) -> MutexGuard<'_, TelemetryInner> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+        self.inner.lock()
     }
 
     /// Run `update` under the lock; when it returns true, fire the changed

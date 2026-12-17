@@ -8,9 +8,10 @@ use super::session::{self, TunnelConn};
 use super::{input, pair};
 use agent_screen_model::ios_coredevice::{CdStage, InstalledDdi, missing_required_services};
 use idevice::services::rsd::RsdHandshake;
+use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// `e2e`-only debug hook for exercising the `CoreDevice` engine in isolation
@@ -213,10 +214,7 @@ async fn op_mount(args: &Map<String, Value>) -> Result<Value, String> {
     let stages = Arc::new(Mutex::new(Vec::<String>::new()));
     let stages_cb = stages.clone();
     let on_stage: Arc<dyn Fn(CdStage) + Send + Sync> = Arc::new(move |stage| {
-        stages_cb
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(stage.as_str().to_string());
+        stages_cb.lock().push(stage.as_str().to_string());
     });
 
     let (tunnel, report) = Box::pin(open_mounted(
@@ -229,10 +227,7 @@ async fn op_mount(args: &Map<String, Value>) -> Result<Value, String> {
     let rsd = key_services_summary(&tunnel.handshake);
     tunnel.close().await;
 
-    let stage_log = stages
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
+    let stage_log = stages.lock().clone();
     Ok(json!({
         "op": "mount",
         "udid": udid,
@@ -272,7 +267,7 @@ async fn op_screenshot(args: &Map<String, Value>) -> Result<Value, String> {
     };
 
     if let Some(ref path) = out_path {
-        std::fs::write(path, &png)
+        fs_err::write(path, &png)
             .map_err(|e| format!("failed to write screenshot {}: {e}", path.display()))?;
     }
 

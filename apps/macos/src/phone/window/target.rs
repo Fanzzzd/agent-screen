@@ -5,8 +5,9 @@
 use super::super::DirectInput;
 use super::PhoneWindow;
 use agent_screen_model::phone::{PhoneId, PhoneInfo};
+use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::OnceLock;
 
 /// Per phone: the target holding the press and the press's last point.
 type PressMap<T> = HashMap<PhoneId, (T, (f64, f64))>;
@@ -36,13 +37,12 @@ fn dispatch_with_press_tracking<T: Copy>(
             send(target, input)?;
             pressed
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
                 .insert(phone_id.to_string(), (target, (x, y)));
             Ok(())
         }
         DirectInput::PointerDrag { x, y } => {
             let active = {
-                let mut g = pressed.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut g = pressed.lock();
                 g.get_mut(phone_id).map(|entry| {
                     entry.1 = (x, y);
                     entry.0
@@ -54,11 +54,7 @@ fn dispatch_with_press_tracking<T: Copy>(
             send(target, input)
         }
         DirectInput::PointerUp { .. } => {
-            let active = pressed
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(phone_id)
-                .map(|(target, _)| target);
+            let active = pressed.lock().remove(phone_id).map(|(target, _)| target);
             let Some(target) = active else {
                 return Ok(());
             };
@@ -78,10 +74,7 @@ fn release_tracked_press<T: Copy>(
     phone_id: &str,
     send: impl FnOnce(T, DirectInput) -> Result<(), String>,
 ) {
-    let active = pressed
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(phone_id);
+    let active = pressed.lock().remove(phone_id);
     if let Some((entry, (x, y))) = active
         && let Err(err) = send(
             entry,
@@ -92,7 +85,7 @@ fn release_tracked_press<T: Copy>(
             },
         )
     {
-        log::warn!("phone: failed to release tracked press for {phone_id}: {err}");
+        tracing::warn!("phone: failed to release tracked press for {phone_id}: {err}");
     }
 }
 
@@ -121,14 +114,11 @@ pub(crate) fn release_held_press(phone_id: &str) {
 /// dropped out of `core.phones` before the user lifted the mouse button.
 /// Runs on the phone's FIFO input thread.
 pub(crate) fn release_direct_press(phone_id: &str, x: f64, y: f64, click_count: i64) {
-    let active = pressed_windows()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(phone_id);
+    let active = pressed_windows().lock().remove(phone_id);
     if let Some((window, _)) = active
         && let Err(err) = window.send(DirectInput::PointerUp { x, y, click_count })
     {
-        log::warn!("phone: failed to release held direct press for {phone_id}: {err}");
+        tracing::warn!("phone: failed to release held direct press for {phone_id}: {err}");
     }
 }
 
@@ -156,11 +146,11 @@ mod tests {
                 click_count: 1,
             },
             || {
-                assert!(pressed.try_lock().is_ok());
+                assert!(pressed.try_lock().is_some());
                 Ok(77u32)
             },
             |t, i| {
-                assert!(pressed.try_lock().is_ok());
+                assert!(pressed.try_lock().is_some());
                 sent.push((t, tag(&i)));
                 Ok(())
             },
@@ -173,7 +163,7 @@ mod tests {
             DirectInput::PointerDrag { x: 15.0, y: 25.0 },
             || Err("ambiguous".into()),
             |t, i| {
-                assert!(pressed.try_lock().is_ok());
+                assert!(pressed.try_lock().is_some());
                 sent.push((t, tag(&i)));
                 Ok(())
             },
@@ -189,7 +179,7 @@ mod tests {
             },
             || Err("ambiguous".into()),
             |t, i| {
-                assert!(pressed.try_lock().is_ok());
+                assert!(pressed.try_lock().is_some());
                 sent.push((t, tag(&i)));
                 Ok(())
             },
@@ -239,7 +229,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, "ambiguous");
         assert_eq!(sent, vec![(77, "down"), (77, "drag"), (77, "up")]);
-        assert!(pressed.lock().unwrap().is_empty());
+        assert!(pressed.lock().is_empty());
     }
 
     #[test]
@@ -308,6 +298,6 @@ mod tests {
                 (77, "up", 40.0, 55.0),
             ]
         );
-        assert!(pressed.lock().unwrap().is_empty());
+        assert!(pressed.lock().is_empty());
     }
 }

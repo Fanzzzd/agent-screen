@@ -2,10 +2,13 @@ use super::*;
 use crate::model::{DisplayId, Displays, Disposition, EndReason, Origin, Owner, WindowTarget};
 
 mod entries;
+mod lookups;
 mod negotiation;
 mod restart;
 mod rules;
+mod say;
 mod transfer;
+mod wait;
 
 const IDLE: u64 = IDLE_MS;
 
@@ -18,7 +21,7 @@ fn owner(key: &str, client: &str, title: &str, connection: u64) -> Owner {
     }
 }
 
-/// Display 7 is Claude Code's, "Watch WeCom", holding WeCom's window;
+/// Display 7 is Claude Code's, "Watch `WeCom`", holding `WeCom`'s window;
 /// display 8 is Codex's, "Send report"; display 9 is Cursor's.
 fn sessions() -> Displays<()> {
     let mut d = Displays::default();
@@ -55,7 +58,7 @@ fn wecom() -> WindowTarget {
 }
 
 fn json(entries: &[Entry]) -> String {
-    format!(r#""turns":{}"#, array(entries))
+    format!(r#""turns":{}"#, serde_json::to_string(entries).unwrap())
 }
 
 fn free() -> Usage {
@@ -69,8 +72,36 @@ fn at(touch: u64) -> Usage {
     }
 }
 
+fn avail(
+    turn: Turn,
+    u: &Usage,
+    released: bool,
+    holder: Holder,
+    idle_ms: u64,
+    now_ms: u64,
+) -> Avail {
+    avail_with_promise(turn, u, released, None, false, holder, idle_ms, now_ms)
+}
+
+fn transfer(
+    d: &mut Displays<()>,
+    from: DisplayId,
+    to: DisplayId,
+    target: WindowTarget,
+    app: &str,
+    now_ms: u64,
+) -> Result<crate::held::Transfer, String> {
+    d.turn_transfer_on_review(from, to, target, app, now_ms, false)
+}
+
+fn leave_waiter(turns: &mut Turns, window: WindowId, waiter: DisplayId, now_ms: u64) {
+    if let Some(tok) = turns.waiter_token(window, waiter) {
+        assert!(turns.leave_call_token(window, waiter, tok, now_ms));
+    }
+}
+
 fn mv(d: &mut Displays<()>, to: DisplayId, why: Why, now: u64) {
-    d.turn_moved(123, to, why, None, now);
+    assert!(d.turn_moved_if(123, to, why, None, now, None, None));
 }
 
 /// The app restarted: displays 17 ("asker") and 18 ("holder") are new,

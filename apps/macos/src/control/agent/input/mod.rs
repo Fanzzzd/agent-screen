@@ -1,12 +1,13 @@
 //! Pointer routing and held input on a display.
 
+pub(super) mod click;
 pub(super) mod drag_route;
 pub(super) mod keyboard;
 pub(super) mod keyboard_borrow;
 pub(super) mod mouse;
 pub(super) mod popups;
 
-use self::drag_route::modifier_bits;
+use self::drag_route::{modifier_bits, web_route};
 use self::keyboard::{app_busy, forwarder_stopped, key_action, type_action};
 use self::mouse::click_action;
 use self::popups::Aimed;
@@ -19,7 +20,7 @@ use super::{Args, reply};
 use crate::control::off;
 use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
-use crate::keychord::KeyChord;
+use crate::mac::devtools::Route;
 use crate::mac::windows::Grab;
 use crate::mac::{cg, devtools};
 use crate::model::{DEFAULT_SIZE, DisplayId, Rect, WindowTarget, shot_scale};
@@ -44,11 +45,12 @@ pub(super) enum Arm {
 pub(in crate::control) async fn replay(
     core: &Entity<Core>,
     connection: u64,
-    method: &str,
+    method: agent_screen_model::input_queue::FrontMethod,
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Reply {
-    let acted = p.int("displayId").map(|id| id as DisplayId);
+    use agent_screen_model::input_queue::FrontMethod;
+    let acted = super::wire::opt_display_id(p);
     let refresh = || {
         if let Some(id) = acted {
             crate::mac::catch::agent_acted(id);
@@ -56,18 +58,17 @@ pub(in crate::control) async fn replay(
     };
     match method {
         // Boxed: a click with real_input waits in the Input Queue too.
-        "click" => finish_arm(
+        FrontMethod::Click => finish_arm(
             Box::pin(click_action(core, connection, p, cx)).await,
             refresh,
         ),
-        "type" => finish_arm(
+        FrontMethod::Type => finish_arm(
             Box::pin(type_action(core, connection, p, cx)).await,
             refresh,
         ),
-        "key" => finish_arm(Box::pin(key_action(core, connection, p, cx)).await, refresh),
-        other => Err(ControlError::invalid(format!(
-            "{other} can't wait in the queue"
-        ))),
+        FrontMethod::Key => {
+            finish_arm(Box::pin(key_action(core, connection, p, cx)).await, refresh)
+        }
     }
 }
 
@@ -110,7 +111,7 @@ pub(super) async fn guard_prompt_point(
     let Some(prompt) = off(cx, move || {
         let prompt = crate::mac::alerts::prompt_at(at)?;
         let moved = crate::mac::alerts::send_home(&[id]);
-        log::info!("refused an agent's press on the system prompt {prompt}; moved {moved:?}");
+        tracing::info!("refused an agent's press on the system prompt {prompt}; moved {moved:?}");
         Some(prompt)
     })
     .await
@@ -132,7 +133,7 @@ pub(super) async fn guard_prompt_window(
     let Some(prompt) = off(cx, move || {
         let prompt = crate::mac::alerts::prompt_window(target)?;
         let moved = crate::mac::alerts::send_home(&[id]);
-        log::info!("refused an agent's action on the system prompt {prompt}; moved {moved:?}");
+        tracing::info!("refused an agent's action on the system prompt {prompt}; moved {moved:?}");
         Some(prompt)
     })
     .await
@@ -156,7 +157,11 @@ pub(super) fn foreign_point_error(
         c.displays
             .held_by_at(id, target, Some(owner_display), now_ms)
             .map(|h| h.label)
-            .or_else(|| c.displays.get(owner_display).map(|d| d.label()))
+            .or_else(|| {
+                c.displays
+                    .get(owner_display)
+                    .map(agent_screen_model::model::Display::label)
+            })
     });
     ControlError::failed(held::foreign_top_window_message(
         id,
@@ -239,15 +244,10 @@ pub(super) async fn drag_to(grab: Grab, to: (f64, f64), cx: &mut AsyncApp) -> bo
         .await
 }
 
-/// A drag an agent holds on a display across calls, from left_mouse_down
-/// to left_mouse_up, in a web page.
-pub(super) enum Hold {
-    /// Through the app's DevTools pipe.
-    Pipe(devtools::Drag),
-}
-
 thread_local! {
-    static HOLDS: std::cell::RefCell<std::collections::HashMap<DisplayId, Hold>> =
+    /// A drag an agent holds on a display across calls, from `left_mouse_down`
+    /// to `left_mouse_up`, in a web page through the app's DevTools pipe.
+    static HOLDS: std::cell::RefCell<std::collections::HashMap<DisplayId, devtools::Drag>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
@@ -257,9 +257,9 @@ pub(super) fn forget_grab(id: DisplayId) {
     GRAB.with(|g| g.borrow_mut().remove(&id));
 }
 
-pub fn release_hold(id: DisplayId) {
+pub(crate) fn release_hold(id: DisplayId) {
     forget_grab(id);
-    if let Some(Hold::Pipe(drag)) = HOLDS.with(|h| h.borrow_mut().remove(&id)) {
+    if let Some(drag) = HOLDS.with(|h| h.borrow_mut().remove(&id)) {
         std::thread::spawn(move || drag.cancel());
     }
 }
@@ -270,7 +270,7 @@ pub(super) fn release_hold_on(id: DisplayId, window: u32) {
     let in_window = HOLDS.with(|h| {
         h.borrow()
             .get(&id)
-            .is_some_and(|Hold::Pipe(drag)| drag.window() == window)
+            .is_some_and(|drag| drag.window() == window)
     });
     if in_window {
         release_hold(id);
@@ -296,8 +296,19 @@ pub(in crate::control) async fn target(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<(DisplayId, (f64, f64)), ControlError> {
+    let (id, point, _) = target_with_bounds(core, p, cx).await?;
+    Ok((id, point))
+}
+
+async fn target_with_bounds(
+    core: &Entity<Core>,
+    p: &Args<'_>,
+    cx: &mut AsyncApp,
+) -> Result<(DisplayId, (f64, f64), Rect), ControlError> {
     let id = input_display(core, p, cx).await?;
-    Ok((id, global(core, id, p.require("x")?, p.require("y")?, cx)?))
+    let (x, y) = super::wire::point_xy(p)?;
+    let bounds = cg::display_bounds(id);
+    Ok((id, global_in(core, id, x, y, bounds, cx)?, bounds))
 }
 
 /// Screenshot pixel → global point. Agents aim in the screenshot, which is
@@ -309,6 +320,17 @@ pub(super) fn global(
     y: f64,
     cx: &mut AsyncApp,
 ) -> Result<(f64, f64), ControlError> {
+    global_in(core, id, x, y, cg::display_bounds(id), cx)
+}
+
+fn global_in(
+    core: &Entity<Core>,
+    id: DisplayId,
+    x: f64,
+    y: f64,
+    bounds: Rect,
+    cx: &mut AsyncApp,
+) -> Result<(f64, f64), ControlError> {
     let size = display_size(core, id, cx);
     let scale = shot_scale(size);
     let (w, h) = ((size.0 * scale).round(), (size.1 * scale).round());
@@ -316,11 +338,36 @@ pub(super) fn global(
     if !(0.0..w).contains(&x) || !(0.0..h).contains(&y) {
         return Err(ControlError::invalid(format!(
             "({}, {}) is outside the {}×{} screenshot",
-            x as i64, y as i64, w as i64, h as i64
+            crate::num::round_i64(x),
+            crate::num::round_i64(y),
+            crate::num::round_i64(w),
+            crate::num::round_i64(h)
         )));
     }
-    let bounds: Rect = cg::display_bounds(id);
     Ok((bounds.x + x / scale, bounds.y + y / scale))
+}
+
+/// A display can move without changing its lifetime. A global point
+/// computed before the release wait then names a different location.
+fn check_pointer_bounds(before: Rect, now: Rect, point: (f64, f64)) -> Result<(), ControlError> {
+    if before != now || !now.contains(point) {
+        return Err(ControlError::failed(
+            "the display bounds changed or the point left the display. Take a new screenshot before retrying",
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_moved_display_invalidates_points_even_where_the_frames_overlap() {
+    let before = Rect::new(1200., 100., 800., 600.);
+    let point = (1400., 200.);
+    assert!(check_pointer_bounds(before, before, point).is_ok());
+    // The same display and lifetime moved while the release waited.
+    let after = before.offset(100., 0.);
+    assert!(after.contains(point));
+    assert!(check_pointer_bounds(before, after, point).is_err());
+    assert!(check_pointer_bounds(before, before.offset(-1000., 0.), point).is_err());
 }
 
 /// The strip at the top of the display holds the user's menu bar, left out
@@ -367,17 +414,6 @@ pub(super) fn show_pointer(
     })
 }
 
-pub(super) fn modifiers(p: &Args) -> Result<crate::keychord::Modifiers, ControlError> {
-    let names: Vec<String> = match p.0.get("modifiers") {
-        Some(Value::Array(items)) => items
-            .iter()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect(),
-        _ => Vec::new(),
-    };
-    KeyChord::parse_modifiers(&names).map_err(|e| ControlError::invalid(e.to_string()))
-}
-
 /// The user took over display `id` while the agent's input waited to go
 /// out, so the rest of it never went (#287, ADR 0004). `some` when part of
 /// it went out before.
@@ -403,11 +439,11 @@ pub(super) async fn move_pointer(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Arm, ControlError> {
-    let (id, point) = target(core, p, cx).await?;
+    let (id, point, bounds) = target_with_bounds(core, p, cx).await?;
     let binding = display_binding(core, id, cx);
     if binding.kind == crate::model::DisplayKind::User {
         live_user_display_guard(core, &binding, cx)?;
-        let modifiers = modifiers(p)?;
+        let modifiers = super::wire::modifiers(p)?;
         let target_pid = hit_user_display_at(point, cx).await?;
         let area = cg::display_bounds(id);
         let (x, y) = real_click::display_point(point, area);
@@ -434,53 +470,106 @@ pub(super) async fn move_pointer(
         drag_to(grab, point, cx).await;
         return Ok(Arm::Early(reply(json!({}))));
     }
-    match HOLDS.with(|h| h.borrow_mut().remove(&id)) {
-        Some(Hold::Pipe(drag)) => {
-            let generation = live_generation(core, id, cx);
-            if forwarder_stopped(core, id, cx) {
-                off(cx, move || drag.cancel()).await;
-                return Err(ControlError::takeover(format!(
-                    "the user took over display {id}, which let go of the button where it was. Call wait_for_control to wait until they hand it back."
-                )));
-            }
-            show_pointer(core, id, point, false, cx);
-            let mut drag = drag;
-            let (drag, moved) = off(cx, move || {
-                let moved = drag.move_to(point);
-                (drag, moved)
-            })
-            .await;
-            if let Err(e) = moved {
-                off(cx, move || drag.cancel()).await;
-                return Err(ControlError::failed(format!(
-                    "the move didn't reach the page, so the button was let go: {e}"
-                )));
-            }
-            if let Err(err) = ensure_still_acting(
-                core,
-                id,
-                generation,
-                "during the move; the button was let go",
-                cx,
-            ) {
-                off(cx, move || drag.cancel()).await;
-                return Err(err);
-            }
-            HOLDS.with(|h| h.borrow_mut().insert(id, Hold::Pipe(drag)));
-            return Ok(Arm::Early(reply(json!({}))));
+    if let Some(mut drag) = HOLDS.with(|h| h.borrow_mut().remove(&id)) {
+        let generation = live_generation(core, id, cx);
+        if forwarder_stopped(core, id, cx) {
+            off(cx, move || drag.cancel()).await;
+            return Err(ControlError::takeover(format!(
+                "the user took over display {id}, which let go of the button where it was. Call wait_for_control to wait until they hand it back."
+            )));
         }
-        None => {}
+        show_pointer(core, id, point, false, cx);
+        let (drag, moved) = off(cx, move || {
+            let moved = drag.move_to(point);
+            (drag, moved)
+        })
+        .await;
+        if let Err(e) = moved {
+            off(cx, move || drag.cancel()).await;
+            return Err(ControlError::failed(format!(
+                "the move didn't reach the page, so the button was let go: {e}"
+            )));
+        }
+        if let Err(err) = ensure_still_acting(
+            core,
+            id,
+            generation,
+            "during the move; the button was let go",
+            cx,
+        ) {
+            off(cx, move || drag.cancel()).await;
+            return Err(err);
+        }
+        HOLDS.with(|h| h.borrow_mut().insert(id, drag));
+        return Ok(Arm::Early(reply(json!({}))));
     }
-    guard_agent_point(core, id, point, cx).await?;
-    let forwarder = show_pointer(core, id, point, false, cx);
-    forwarder
-        .move_to(point)
+    let modifiers = super::wire::modifiers(p)?;
+    background_move(core, id, point, bounds, modifiers, cx).await
+}
+
+async fn background_move(
+    core: &Entity<Core>,
+    id: DisplayId,
+    point: (f64, f64),
+    bounds: Rect,
+    modifiers: crate::keychord::Modifiers,
+    cx: &mut AsyncApp,
+) -> Result<Arm, ControlError> {
+    let generation = live_generation(core, id, cx);
+    let forwarder = core.update(cx, |c, _| c.forwarder(id));
+    let route = forwarder
+        .prepare_agent_move(async |held| {
+            check_pointer_bounds(bounds, cg::display_bounds(id), point)?;
+            guard_agent_point(core, id, point, cx).await?;
+            if held {
+                return Ok(None);
+            }
+            let route = web_route(point, cx).await;
+            guard_agent_point(core, id, point, cx).await?;
+            Ok(Some(route))
+        })
+        .await
+        .map_err(|error| mouse::prepare_error(core, error, cx))?;
+    ensure_still_acting(core, id, generation, "before the pointer move", cx)?;
+    check_pointer_bounds(bounds, cg::display_bounds(id), point)?;
+    let note = match route {
+        Some(Route::Pipe(page)) => {
+            let bits = modifier_bits(modifiers);
+            show_pointer(core, id, point, false, cx);
+            off(cx, move || page.hover(point, bits))
+                .await
+                .map_err(|e| {
+                    ControlError::failed(format!("the move didn't reach the page: {e}"))
+                })?;
+            return Ok(Arm::Finish(Ok(json!({ "route": "devtools" }))));
+        }
+        Some(Route::Unmapped(why)) => Some(format!(
+            "Sent a background move only; could not map the web page under that point ({why}), so hover may follow the system pointer."
+        )),
+        Some(Route::Refused(_)) => Some(
+            "Sent a background move only. Without a DevTools pipe, hover may follow the system pointer. Start a new instance with launch_app (for a browser, with arguments such as --user-data-dir=/tmp/profile, as a browser's default profile takes no pipe)."
+                .to_string(),
+        ),
+        Some(Route::Posted) => Some(
+            "Sent a background move only. AppKit tracking areas and tooltips may follow the system pointer."
+                .to_string(),
+        ),
+        None => None,
+    };
+    show_pointer(core, id, point, false, cx);
+    let sent = forwarder
+        .move_to(point, modifiers)
         .await
         .map_err(|stopped| stopped_input(id, "the pointer move", stopped.sent))?;
     if let Some(busy) = app_busy(core, &forwarder, cx).await {
         return Err(busy);
     }
-    Ok(Arm::Finish(Ok(json!({}))))
+    let result = match (sent, note) {
+        (false, _) => json!({ "note": "No window received a move event at that point." }),
+        (true, Some(note)) => json!({ "route": "posted", "note": note }),
+        (true, None) => json!({}),
+    };
+    Ok(Arm::Finish(Ok(result)))
 }
 
 pub(super) async fn cursor_position(
@@ -533,11 +622,7 @@ pub(super) async fn scroll(
     cx: &mut AsyncApp,
 ) -> Result<Arm, ControlError> {
     let (id, point) = target(core, p, cx).await?;
-    let delta = (
-        p.number("deltaX").unwrap_or(0.0),
-        p.number("deltaY").unwrap_or(0.0),
-    );
-    let modifiers = modifiers(p)?;
+    let super::wire::ScrollParams { delta, modifiers } = super::wire::scroll_params(p)?;
     let binding = display_binding(core, id, cx);
     if binding.kind == crate::model::DisplayKind::User {
         live_user_display_guard(core, &binding, cx)?;
@@ -552,8 +637,8 @@ pub(super) async fn scroll(
                 p,
                 format!(
                     "direct-scroll:{id}:{x}:{y}:{}:{}:{}",
-                    delta.0.round() as i64,
-                    delta.1.round() as i64,
+                    crate::num::round_i64(delta.0),
+                    crate::num::round_i64(delta.1),
                     modifier_bits(modifiers)
                 ),
                 format!("Scroll at ({x}, {y}) on the user's screen"),

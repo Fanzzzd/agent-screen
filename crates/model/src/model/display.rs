@@ -2,8 +2,10 @@ use super::{
     AgentPointer, DisplayId, DisplayKind, DisplayRole, Disposition, EndReason, GivenBack, Home,
     Origin, Owner, Record, WindowId, WindowTarget,
 };
+#[cfg(not(test))]
+use crate::prelude::*;
 use crate::request::Requests;
-use std::collections::BTreeMap;
+use alloc::collections::BTreeMap;
 
 pub struct Display<H> {
     pub id: DisplayId,
@@ -30,18 +32,18 @@ pub struct Display<H> {
     pub records: BTreeMap<WindowId, Record>,
     /// Processes `launch_app` started for this display. Their windows are
     /// the Agent Session's wherever they open; other apps' may be the user's.
-    pub started: std::collections::BTreeSet<i32>,
+    pub started: alloc::collections::BTreeSet<i32>,
     /// Windows the user took back. They are the user's from then on, even
     /// in an app the agent started.
-    pub returned: std::collections::BTreeSet<WindowId>,
+    pub returned: alloc::collections::BTreeSet<WindowId>,
     /// Original records of windows removed by `give_back`, retained so
     /// stranded Review Display recovery preserves exact origin and home (#414).
     pub returned_records: BTreeMap<WindowId, Record>,
     /// Windows an app the agent started made with no agent action just
     /// before: the user's doing.
-    pub user_made: std::collections::BTreeSet<WindowId>,
+    pub user_made: alloc::collections::BTreeSet<WindowId>,
     /// Apps the agent started that the user took back a window of.
-    pub released: std::collections::BTreeSet<i32>,
+    pub released: alloc::collections::BTreeSet<i32>,
     /// The user is operating the display in the Viewer; agent input is refused.
     pub takeover: bool,
     /// The Takeover's watch for Done Signals (ADR 0027).
@@ -54,6 +56,8 @@ pub struct Display<H> {
     /// another still types, so each call returns only its own.
     pub(super) keyboard_borrows: u32,
     pub pointer: Option<AgentPointer>,
+    /// The last input's pop-up, even if it closed before the screenshot.
+    pub reported_popup: Option<crate::open_menu::ReportedPopup>,
     pub(crate) handover_serial: u64,
     /// Monotonic per-window record version on this display, bumped whenever a
     /// record is claimed, moved, handed over, transferred, or forgotten (#413).
@@ -67,7 +71,7 @@ pub struct Display<H> {
     /// Windows that went from this display to another Agent Session
     /// (ADR 0017, ADR 0030): no longer its own. Its session hears of them
     /// in `turns`.
-    pub given: std::collections::BTreeSet<WindowId>,
+    pub given: alloc::collections::BTreeSet<WindowId>,
     /// The platform display. Only held: dropping it removes the display.
     pub handle: H,
 }

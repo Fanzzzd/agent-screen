@@ -11,9 +11,9 @@ use agent_screen_model::phone::{PhoneInfo, PhonePlatform, PhoneRoute};
 use agent_screen_model::remote_phone::{
     MeshNetwork, MeshSnapshot, RemoteEndpoint, RemoteKind, format_host_port,
 };
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 fn mesh_alias_ips_for(ep: &RemoteEndpoint, mesh: &MeshSnapshot) -> Vec<String> {
@@ -107,7 +107,6 @@ fn merge_remote_android_with<D, C, R>(
         let finished_at = Instant::now();
         backoff
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .finish(&job.addr, job.token, res.is_ok(), finished_at);
         (job.phone_id, job.addr, res)
     });
@@ -117,10 +116,7 @@ fn merge_remote_android_with<D, C, R>(
         match res {
             Ok(stdout) => {
                 connected_new_android = true;
-                android_last_errors()
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&phone_id);
+                android_last_errors().lock().remove(&phone_id);
                 if let Some(connected_addr) = parse_connected_addr_from_adb_output(&stdout) {
                     let entry = alias_map.entry(phone_id).or_default();
                     if !entry.contains(&connected_addr) {
@@ -129,14 +125,11 @@ fn merge_remote_android_with<D, C, R>(
                 }
             }
             Err(err) => {
-                log::warn!("remote: adb connect {addr} failed: {err}");
-                android_last_errors()
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(
-                        phone_id,
-                        format!("Remote Android at {addr} failed to connect: {err}"),
-                    );
+                tracing::warn!("remote: adb connect {addr} failed: {err}");
+                android_last_errors().lock().insert(
+                    phone_id,
+                    format!("Remote Android at {addr} failed to connect: {err}"),
+                );
             }
         }
     }
@@ -180,10 +173,7 @@ fn due_connects(
         let aliases = alias_map.get(&id).map(Vec::as_slice).unwrap_or(&[]);
         if let Some(idx) = find_matching_android_index(all, ep, aliases) {
             if all[idx].available {
-                backoff
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .reset(&addr);
+                backoff.lock().reset(&addr);
                 continue;
             }
             // Existing entry is offline/unavailable (zombie wireless ADB
@@ -193,11 +183,7 @@ fn due_connects(
             if all[idx].serial != addr {
                 disconnect_addrs.push(all[idx].serial.clone());
             }
-            if let Some(token) = backoff
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .begin(&addr, now)
-            {
+            if let Some(token) = backoff.lock().begin(&addr, now) {
                 pending.push(PendingConnect {
                     phone_id: id,
                     addr,
@@ -205,11 +191,7 @@ fn due_connects(
                     disconnect_addrs,
                 });
             }
-        } else if let Some(token) = backoff
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .begin(&addr, now)
-        {
+        } else if let Some(token) = backoff.lock().begin(&addr, now) {
             pending.push(PendingConnect {
                 phone_id: id,
                 addr,
@@ -232,10 +214,7 @@ fn label_endpoints(
         let id = ep.phone_id();
         let aliases = alias_map.get(&id).map(Vec::as_slice).unwrap_or(&[]);
         if let Some(idx) = find_matching_android_index(all, ep, aliases) {
-            android_last_errors()
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&id);
+            android_last_errors().lock().remove(&id);
             let existing = &mut all[idx];
             existing.route = PhoneRoute::AdbEndpoint;
             if ep.name.is_some() || ep.network != MeshNetwork::Direct {
@@ -249,11 +228,7 @@ fn label_endpoints(
                 }
             }
         } else {
-            let err_detail = android_last_errors()
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&id)
-                .cloned();
+            let err_detail = android_last_errors().lock().get(&id).cloned();
             let note = err_detail.unwrap_or_else(|| {
                 format!(
                     "Remote Android at {} is unreachable over {}. Check your mesh connection and ensure wireless ADB is listening on port {}.",
@@ -265,7 +240,7 @@ fn label_endpoints(
             all.push(PhoneInfo {
                 id,
                 platform: PhonePlatform::Android,
-                route: agent_screen_model::phone::PhoneRoute::AdbEndpoint,
+                route: PhoneRoute::AdbEndpoint,
                 name: ep.display_name(),
                 serial: ep.serial(),
                 os_version: None,
@@ -333,7 +308,7 @@ pub(crate) fn merge_remote_android(all: &mut Vec<PhoneInfo>) {
             all.push(PhoneInfo {
                 id,
                 platform: PhonePlatform::Android,
-                route: agent_screen_model::phone::PhoneRoute::AdbEndpoint,
+                route: PhoneRoute::AdbEndpoint,
                 name: ep.display_name(),
                 serial: ep.serial(),
                 os_version: None,
@@ -373,7 +348,7 @@ mod tests {
             PhoneInfo {
                 id: ep_offline.phone_id(),
                 platform: PhonePlatform::Android,
-                route: agent_screen_model::phone::PhoneRoute::AdbEndpoint,
+                route: PhoneRoute::AdbEndpoint,
                 name: "Pixel 8".into(),
                 serial: "10.223.1.5:5555".into(),
                 os_version: None,
@@ -385,7 +360,7 @@ mod tests {
             PhoneInfo {
                 id: "android:10.223.1.9:5555".into(),
                 platform: PhonePlatform::Android,
-                route: agent_screen_model::phone::PhoneRoute::Adb,
+                route: PhoneRoute::Adb,
                 name: "Pixel 9".into(),
                 serial: "10.223.1.9:5555".into(),
                 os_version: Some("Android 15".into()),
@@ -405,20 +380,17 @@ mod tests {
             &backoff,
             AndroidMergeOps {
                 disconnect: |addr: &str| {
-                    log_events
-                        .lock()
-                        .unwrap()
-                        .push(format!("disconnect:{addr}"));
+                    log_events.lock().push(format!("disconnect:{addr}"));
                 },
                 connect: |addr: &str| {
-                    log_events.lock().unwrap().push(format!("connect:{addr}"));
+                    log_events.lock().push(format!("connect:{addr}"));
                     Ok(format!("connected to {addr}"))
                 },
                 rediscover: || {
                     vec![PhoneInfo {
                         id: ep_offline.phone_id(),
                         platform: PhonePlatform::Android,
-                        route: agent_screen_model::phone::PhoneRoute::AdbEndpoint,
+                        route: PhoneRoute::AdbEndpoint,
                         name: "Pixel 8".into(),
                         serial: "10.223.1.5:5555".into(),
                         os_version: Some("Android 15".into()),
@@ -431,7 +403,7 @@ mod tests {
             },
         );
 
-        let events = log_events.into_inner().unwrap();
+        let events = log_events.into_inner();
         assert_eq!(
             events,
             vec![
@@ -472,6 +444,6 @@ mod tests {
             note.contains("Connection refused"),
             "expected real adb connect failure in status_note, got: {note}"
         );
-        android_last_errors().lock().unwrap().remove(&ep.phone_id());
+        android_last_errors().lock().remove(&ep.phone_id());
     }
 }

@@ -68,7 +68,7 @@ fn eramesh_state_dir_candidates(env_state: Option<&Path>, home: Option<&Path>) -
     if let Some(home) = home {
         let desktop_cfg =
             home.join("Library/Application Support/dev.erasuite.eramesh/desktop.json");
-        match std::fs::read_to_string(&desktop_cfg) {
+        match fs_err::read_to_string(&desktop_cfg) {
             Ok(text) => match serde_json::from_str::<Value>(&text) {
                 Ok(val) => {
                     warn_throttle().clear("eramesh-desktop-json");
@@ -119,7 +119,7 @@ fn eramesh_state_dir_candidates(env_state: Option<&Path>, home: Option<&Path>) -
 
 fn eramesh_socket_path(dir: &Path) -> Option<PathBuf> {
     let sock = dir.join(ERAMESH_SOCK_NAME);
-    match std::fs::symlink_metadata(&sock) {
+    match fs_err::symlink_metadata(&sock) {
         Ok(meta) => meta.file_type().is_socket().then_some(sock),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => {
@@ -270,7 +270,7 @@ fn query_eramesh_from_dirs_detailed(dirs: &[PathBuf], timeout: Duration) -> Eram
                 }
             }
             Err(ErameshSocketError::ConnectRefused) => {
-                log::debug!(
+                tracing::debug!(
                     "remote: stale EraMesh socket {} refused connection",
                     sock.display()
                 );
@@ -342,7 +342,7 @@ pub(super) fn query_eramesh_status() -> Option<Value> {
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
         let detail = if !stderr.is_empty() { stderr } else { stdout };
         if is_mesh_daemon_stopped_stderr(&detail) {
-            log::debug!(
+            tracing::debug!(
                 "remote: {} status --json indicates stopped daemon: {detail}",
                 bin.display()
             );
@@ -399,7 +399,7 @@ fn tailscale_bin_candidates() -> Vec<PathBuf> {
         if !is_executable_file(&p) {
             continue;
         }
-        let key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        let key = fs_err::canonicalize(&p).unwrap_or_else(|_| p.clone());
         if seen.insert(key) {
             out.push(p);
         }
@@ -423,7 +423,7 @@ fn query_tailscale_status_from_bins(bins: &[PathBuf], timeout: Duration) -> Opti
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
             let detail = if !stderr.is_empty() { stderr } else { stdout };
             if is_mesh_daemon_stopped_stderr(&detail) {
-                log::debug!(
+                tracing::debug!(
                     "remote: {} status --json indicates stopped/disconnected daemon: {detail}",
                     bin.display()
                 );
@@ -509,7 +509,7 @@ mod tests {
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("as-{tag}-{}-{seq}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        fs_err::create_dir_all(&dir).unwrap();
         dir
     }
 
@@ -517,9 +517,9 @@ mod tests {
     fn eramesh_unix_socket_query_and_state_dir_precedence_without_cli() {
         let home = make_temp_dir("emh");
         let desktop_dir = home.join("Library/Application Support/dev.erasuite.eramesh");
-        std::fs::create_dir_all(&desktop_dir).unwrap();
+        fs_err::create_dir_all(&desktop_dir).unwrap();
         let custom_dir = home.join("custom-state");
-        std::fs::write(
+        fs_err::write(
             desktop_dir.join("desktop.json"),
             json!({"state_dir": custom_dir.to_string_lossy()}).to_string(),
         )
@@ -594,11 +594,11 @@ mod tests {
         }
         oversize_server.join().unwrap();
 
-        std::fs::remove_dir_all(&home).ok();
-        std::fs::remove_dir_all(&dir_empty).ok();
-        std::fs::remove_dir_all(&dir_stopped).ok();
-        std::fs::remove_dir_all(&dir_live).ok();
-        std::fs::remove_dir_all(&dir_oversize).ok();
+        fs_err::remove_dir_all(&home).ok();
+        fs_err::remove_dir_all(&dir_empty).ok();
+        fs_err::remove_dir_all(&dir_stopped).ok();
+        fs_err::remove_dir_all(&dir_live).ok();
+        fs_err::remove_dir_all(&dir_oversize).ok();
     }
 
     #[test]
@@ -606,14 +606,14 @@ mod tests {
         let dir = make_temp_dir("tsb");
         let bad = dir.join("ts-bad");
         let good = dir.join("ts-good");
-        std::fs::write(&bad, "#!/bin/sh\nexit 1\n").unwrap();
-        std::fs::write(
+        fs_err::write(&bad, "#!/bin/sh\nexit 1\n").unwrap();
+        fs_err::write(
             &good,
             "#!/bin/sh\necho '{\"BackendState\":\"Running\",\"Self\":{\"HostName\":\"mac\"}}'\n",
         )
         .unwrap();
-        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o755)).unwrap();
+        fs_err::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
+        fs_err::set_permissions(&good, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let val = query_tailscale_status_from_bins(&[bad, good], Duration::from_secs(2))
             .expect("expected second tailscale binary to succeed");
@@ -621,6 +621,6 @@ mod tests {
             val.get("BackendState").and_then(Value::as_str),
             Some("Running")
         );
-        std::fs::remove_dir_all(&dir).ok();
+        fs_err::remove_dir_all(&dir).ok();
     }
 }

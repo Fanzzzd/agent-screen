@@ -9,9 +9,10 @@ use super::super::video::{self, CdVideoStream, FrameCallback, StreamNegotiationM
 use super::{arg_ddi_dir, open_mounted, resolve_udid};
 use agent_screen_model::ios_coredevice::missing_required_services;
 use idevice::services::core_device::hid::{TOUCHSCREEN_STATE_CONTACT, TOUCHSCREEN_STATE_RELEASE};
+use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 const GATE_DEFAULT_SECONDS: u32 = 30;
@@ -30,10 +31,6 @@ struct GateFrameRecord {
 }
 
 type Frames = Arc<Mutex<Vec<GateFrameRecord>>>;
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// What the input loop measured.
 #[derive(Default)]
@@ -111,7 +108,7 @@ pub(super) async fn op_gate(args: &Map<String, Value>) -> Result<Value, String> 
         }
     };
     let t_start = stream.started_at();
-    *lock(&stream_t0) = Some(t_start);
+    *stream_t0.lock() = Some(t_start);
 
     let hid_surfaces = Box::pin(hid.connected_surface_count()).await.unwrap_or(0);
     let mut samples = GateSamples::default();
@@ -137,7 +134,7 @@ pub(super) async fn op_gate(args: &Map<String, Value>) -> Result<Value, String> 
 
     loop_res?;
 
-    let all_frames = lock(&frames);
+    let all_frames = frames.lock();
     Ok(report(
         &udid,
         &gate,
@@ -157,9 +154,9 @@ fn frame_recorder(frames: Frames, stream_t0: Arc<Mutex<Option<Instant>>>) -> Fra
         let now = Instant::now();
         let (strip_hash, _luma_sum, width, height, iosurface) =
             video::center_strip_hash_and_luma(&pb);
-        let base = lock(&stream_t0).unwrap_or(now);
+        let base = stream_t0.lock().unwrap_or(now);
         let t_secs = now.saturating_duration_since(base).as_secs_f64();
-        lock(&frames).push(GateFrameRecord {
+        frames.lock().push(GateFrameRecord {
             t_secs,
             width,
             height,
@@ -226,7 +223,7 @@ async fn swipe_loop(
     let end = Instant::now() + Duration::from_secs(u64::from(seconds));
     let mut dir_left = true;
     while Instant::now() + Duration::from_millis(600) < end {
-        let base_hash = lock(frames).last().map(|f| f.strip_hash);
+        let base_hash = frames.lock().last().map(|f| f.strip_hash);
         let (x0, x1) = if dir_left {
             (52_000u16, 13_000u16)
         } else {
@@ -240,7 +237,8 @@ async fn swipe_loop(
         tokio::time::sleep(Duration::from_millis(1450)).await;
 
         if let (Some(bh), Some(fmt)) = (base_hash, first_move_t)
-            && let Some(changed) = lock(frames)
+            && let Some(changed) = frames
+                .lock()
                 .iter()
                 .find(|f| f.t_secs >= fmt && f.strip_hash != bh)
         {

@@ -52,22 +52,34 @@ fn element_actions_classify_reads_vs_mutations_and_gate_protected_reads() {
         );
     }
     assert_eq!(classify_element_action("unknown"), None);
+    for (action, button, count) in [
+        ("click", crate::real_click::Button::Left, 1),
+        ("double_click", crate::real_click::Button::Left, 2),
+        ("right_click", crate::real_click::Button::Right, 1),
+    ] {
+        assert_eq!(
+            classify_element_action(action),
+            Some(ElementOpKind::Click(Click { button, count }))
+        );
+    }
 
     assert!(authorize_user_display_read(true, false).is_err());
     assert!(authorize_user_display_read(true, true).is_ok());
     assert!(authorize_user_display_read(false, false).is_ok());
 }
 
-#[test]
-fn verify_execution_catches_pid_swap_protected_drift_self_ui_and_system_guards() {
-    let p42 = Some(EndpointPids::host_only(42));
-    let base = LiveObservation {
+fn host42() -> EndpointPids {
+    EndpointPids::host_only(42)
+}
+
+fn base() -> LiveObservation {
+    LiveObservation {
         area: area(),
-        hit_pids: p42,
+        hit_pids: Some(host42()),
         hit_protected: false,
         hit_self_ui: false,
         hit_unverified: false,
-        to_hit_pids: p42,
+        to_hit_pids: Some(host42()),
         to_hit_protected: false,
         to_hit_self_ui: false,
         to_hit_unverified: false,
@@ -78,364 +90,195 @@ fn verify_execution_catches_pid_swap_protected_drift_self_ui_and_system_guards()
         screen_locked: false,
         system_prompt: false,
         secure_input: false,
-    };
+    }
+}
 
+fn pointer() -> TargetExpectation {
+    TargetExpectation::Pointer {
+        point: (100.0, 200.0),
+        expect_pids: Some(host42()),
+    }
+}
+
+fn drag() -> TargetExpectation {
+    TargetExpectation::Drag {
+        from: (10.0, 10.0),
+        to: (200.0, 200.0),
+        expect_pids: Some(host42()),
+        expect_to_pids: Some(host42()),
+    }
+}
+
+fn keyboard() -> TargetExpectation {
+    TargetExpectation::Keyboard {
+        expect_pid: Some(42),
+    }
+}
+
+fn element() -> TargetExpectation {
+    TargetExpectation::Element {
+        expect_pid: 42,
+        secure_field: false,
+    }
+}
+
+fn passes(target: TargetExpectation, seen: &LiveObservation, unrestricted: bool) -> bool {
+    let lift = Lift {
+        unrestricted,
+        user_allowed: false,
+    };
+    verify_execution(area(), target, seen, lift).is_ok()
+}
+
+#[test]
+fn verify_execution_catches_pid_swap_and_protected_drift() {
     // Matching pointer passes; swapped PID fails.
-    assert!(
-        verify_execution(
-            area(),
-            TargetExpectation::Pointer {
-                point: (100.0, 200.0),
-                expect_pids: p42,
-            },
-            &base,
-            Lift::setting(false),
-        )
-        .is_ok()
-    );
+    assert!(passes(pointer(), &base(), false));
     let swapped = LiveObservation {
         hit_pids: Some(EndpointPids::host_only(99)),
-        ..base
+        ..base()
     };
-    assert!(
-        verify_execution(
-            area(),
-            TargetExpectation::Pointer {
-                point: (100.0, 200.0),
-                expect_pids: p42,
-            },
-            &swapped,
-            Lift::setting(false),
-        )
-        .is_err()
-    );
+    assert!(!passes(pointer(), &swapped, false));
 
     // Protected App blocks unless unrestricted.
     let prot = LiveObservation {
         hit_protected: true,
-        ..base
+        ..base()
     };
-    assert!(
-        verify_execution(
-            area(),
-            TargetExpectation::Pointer {
-                point: (100.0, 200.0),
-                expect_pids: p42,
-            },
-            &prot,
-            Lift::setting(false),
-        )
-        .is_err()
-    );
-    assert!(
-        verify_execution(
-            area(),
-            TargetExpectation::Pointer {
-                point: (100.0, 200.0),
-                expect_pids: p42,
-            },
-            &prot,
-            Lift::setting(true),
-        )
-        .is_ok()
-    );
+    assert!(!passes(pointer(), &prot, false));
+    assert!(passes(pointer(), &prot, true));
+}
 
-    // Self-UI and locked screen are ALWAYS refused even with unrestricted.
+#[test]
+fn verify_execution_always_refuses_self_ui_and_a_locked_screen() {
     for unrestricted in [false, true] {
         let self_hit = LiveObservation {
             hit_self_ui: true,
-            ..base
+            ..base()
         };
-        assert!(
-            verify_execution(
-                area(),
-                TargetExpectation::Pointer {
-                    point: (100.0, 200.0),
-                    expect_pids: p42,
-                },
-                &self_hit,
-                Lift::setting(unrestricted),
-            )
-            .is_err()
-        );
+        assert!(!passes(pointer(), &self_hit, unrestricted));
         let drag_to_self = LiveObservation {
             to_hit_self_ui: true,
-            ..base
+            ..base()
         };
-        assert!(
-            verify_execution(
-                area(),
-                TargetExpectation::Drag {
-                    from: (10.0, 10.0),
-                    to: (200.0, 200.0),
-                    expect_pids: p42,
-                    expect_to_pids: p42,
-                },
-                &drag_to_self,
-                Lift::setting(unrestricted),
-            )
-            .is_err()
-        );
+        assert!(!passes(drag(), &drag_to_self, unrestricted));
         let front_self = LiveObservation {
             front_self_ui: true,
-            ..base
+            ..base()
         };
-        assert!(
-            verify_execution(
-                area(),
-                TargetExpectation::Keyboard {
-                    expect_pid: Some(42),
-                },
-                &front_self,
-                Lift::setting(unrestricted),
-            )
-            .is_err()
-        );
+        assert!(!passes(keyboard(), &front_self, unrestricted));
         let locked = LiveObservation {
             screen_locked: true,
-            ..base
+            ..base()
         };
-        assert!(
-            verify_execution(
-                area(),
-                TargetExpectation::Element {
-                    expect_pid: 42,
-                    secure_field: false,
-                },
-                &locked,
-                Lift::setting(unrestricted),
-            )
-            .is_err()
-        );
+        assert!(!passes(element(), &locked, unrestricted));
     }
+}
 
+#[test]
+fn verify_execution_blocks_drag_prompts_and_secure_input_unless_unrestricted() {
     // Drag destination Protected App, system prompt, and Secure Input block when !unrestricted.
     let drag_to_prot = LiveObservation {
         to_hit_protected: true,
-        ..base
+        ..base()
     };
-    assert!(
-        verify_execution(
-            area(),
-            TargetExpectation::Drag {
-                from: (10.0, 10.0),
-                to: (200.0, 200.0),
-                expect_pids: p42,
-                expect_to_pids: p42,
-            },
-            &drag_to_prot,
-            Lift::setting(false),
-        )
-        .is_err()
-    );
-    assert!(
-        verify_execution(
-            area(),
-            TargetExpectation::Drag {
-                from: (10.0, 10.0),
-                to: (200.0, 200.0),
-                expect_pids: p42,
-                expect_to_pids: p42,
-            },
-            &drag_to_prot,
-            Lift::setting(true),
-        )
-        .is_ok()
-    );
+    assert!(!passes(drag(), &drag_to_prot, false));
+    assert!(passes(drag(), &drag_to_prot, true));
 
     let prompt = LiveObservation {
         system_prompt: true,
-        ..base
+        ..base()
     };
-    assert!(
-        verify_execution(
-            area(),
-            TargetExpectation::Element {
-                expect_pid: 42,
-                secure_field: false,
-            },
-            &prompt,
-            Lift::setting(false),
-        )
-        .is_err()
-    );
-    assert!(
-        verify_execution(
-            area(),
-            TargetExpectation::Element {
-                expect_pid: 42,
-                secure_field: false,
-            },
-            &prompt,
-            Lift::setting(true),
-        )
-        .is_ok()
-    );
+    assert!(!passes(element(), &prompt, false));
+    assert!(passes(element(), &prompt, true));
 
     let secure = LiveObservation {
         secure_input: true,
-        ..base
+        ..base()
     };
-    assert!(
-        verify_execution(
-            area(),
-            TargetExpectation::Element {
-                expect_pid: 42,
-                secure_field: false,
-            },
-            &secure,
-            Lift::setting(false),
-        )
-        .is_err()
-    );
-    assert!(
-        verify_execution(
-            area(),
-            TargetExpectation::Element {
-                expect_pid: 42,
-                secure_field: false,
-            },
-            &secure,
-            Lift::setting(true),
-        )
-        .is_ok()
-    );
+    assert!(!passes(element(), &secure, false));
+    assert!(passes(element(), &secure, true));
+}
 
+#[test]
+fn verify_execution_blocks_unverified_targets_unless_unrestricted() {
     // Unverified targets (such as Window Server menu bar chrome) block
     // when !unrestricted and pass when unrestricted.
     let unverified = LiveObservation {
         hit_pids: None,
         hit_unverified: true,
-        ..base
+        ..base()
     };
-    assert!(
-        verify_execution(
-            area(),
-            TargetExpectation::Pointer {
-                point: (100.0, 10.0),
-                expect_pids: None,
-            },
-            &unverified,
-            Lift::setting(false),
-        )
-        .is_err()
-    );
-    assert!(
-        verify_execution(
-            area(),
-            TargetExpectation::Pointer {
-                point: (100.0, 10.0),
-                expect_pids: None,
-            },
-            &unverified,
-            Lift::setting(true),
-        )
-        .is_ok()
-    );
-
-    // Keyboard fails when focused window is on another screen or app changed.
-    let other_screen = LiveObservation {
-        focused_on_display: false,
-        ..base
+    let menu_bar = TargetExpectation::Pointer {
+        point: (100.0, 10.0),
+        expect_pids: None,
     };
-    assert!(
-        verify_execution(
-            area(),
-            TargetExpectation::Keyboard {
-                expect_pid: Some(42),
-            },
-            &other_screen,
-            Lift::setting(false),
-        )
-        .is_err()
-    );
-    let other_app = LiveObservation {
-        front_pid: Some(77),
-        ..base
-    };
-    assert!(
-        verify_execution(
-            area(),
-            TargetExpectation::Keyboard {
-                expect_pid: Some(42),
-            },
-            &other_app,
-            Lift::setting(false),
-        )
-        .is_err()
-    );
+    assert!(!passes(menu_bar, &unverified, false));
+    assert!(passes(menu_bar, &unverified, true));
 }
 
 #[test]
-fn the_users_allow_lifts_protected_apps_and_prompts_only() {
-    let p42 = Some(EndpointPids::host_only(42));
-    let base = LiveObservation {
-        area: area(),
-        hit_pids: p42,
-        hit_protected: false,
-        hit_self_ui: false,
-        hit_unverified: false,
-        to_hit_pids: p42,
-        to_hit_protected: false,
-        to_hit_self_ui: false,
-        to_hit_unverified: false,
-        front_pid: Some(42),
-        front_protected: false,
-        front_self_ui: false,
-        focused_on_display: true,
-        screen_locked: false,
-        system_prompt: false,
-        secure_input: false,
+fn verify_execution_fails_a_keyboard_on_another_screen_or_app() {
+    // Keyboard fails when focused window is on another screen or app changed.
+    let other_screen = LiveObservation {
+        focused_on_display: false,
+        ..base()
     };
-    let allowed = Lift {
-        unrestricted: false,
-        user_allowed: true,
+    assert!(!passes(keyboard(), &other_screen, false));
+    let other_app = LiveObservation {
+        front_pid: Some(77),
+        ..base()
     };
-    let click = TargetExpectation::Pointer {
-        point: (100.0, 200.0),
-        expect_pids: p42,
-    };
-    let keys = TargetExpectation::Keyboard {
-        expect_pid: Some(42),
-    };
+    assert!(!passes(keyboard(), &other_app, false));
+}
+
+const ALLOWED: Lift = Lift {
+    unrestricted: false,
+    user_allowed: true,
+};
+
+fn allowed_passes(target: TargetExpectation, seen: &LiveObservation) -> bool {
+    verify_execution(area(), target, seen, ALLOWED).is_ok()
+}
+
+#[test]
+fn the_users_allow_lifts_prompts_and_protected_apps() {
     // A prompt on screen, or a Protected App under the point: the
     // mode alone refuses; the user's Allow and No restrictions run it.
     for live in [
         LiveObservation {
             system_prompt: true,
-            ..base
+            ..base()
         },
         LiveObservation {
             hit_protected: true,
             front_protected: true,
-            ..base
+            ..base()
         },
     ] {
-        assert!(verify_execution(area(), click, &live, Lift::setting(false)).is_err());
-        assert!(verify_execution(area(), click, &live, allowed).is_ok());
-        assert!(verify_execution(area(), click, &live, Lift::setting(true)).is_ok());
-        assert!(verify_execution(area(), keys, &live, allowed).is_ok());
+        assert!(!passes(pointer(), &live, false));
+        assert!(allowed_passes(pointer(), &live));
+        assert!(passes(pointer(), &live, true));
+        assert!(allowed_passes(keyboard(), &live));
     }
-    let drag = TargetExpectation::Drag {
-        from: (10.0, 10.0),
-        to: (200.0, 200.0),
-        expect_pids: p42,
-        expect_to_pids: p42,
-    };
+}
+
+#[test]
+fn the_users_allow_keeps_checking_a_drag_destination() {
     let drag_to_protected = LiveObservation {
         to_hit_protected: true,
-        ..base
+        ..base()
     };
-    assert!(verify_execution(area(), drag, &drag_to_protected, Lift::setting(false)).is_err());
-    assert!(verify_execution(area(), drag, &drag_to_protected, allowed).is_ok());
+    assert!(!passes(drag(), &drag_to_protected, false));
+    assert!(allowed_passes(drag(), &drag_to_protected));
     // A replacement Protected App appearing at the drag destination MUST
     // be refused even when the user clicked Allow for the original drag.
     let drag_replacement_protected = LiveObservation {
         to_hit_pids: Some(EndpointPids::host_only(99)),
         to_hit_protected: true,
-        ..base
+        ..base()
     };
-    assert!(verify_execution(area(), drag, &drag_replacement_protected, allowed).is_err());
+    assert!(!allowed_passes(drag(), &drag_replacement_protected));
     // Keeping the same hosted protected PID while swapping the host window
     // to a different process MUST also be refused even with explicit Allow.
     let hosted_orig = Some(EndpointPids::new(42, Some(700)));
@@ -443,74 +286,70 @@ fn the_users_allow_lifts_protected_apps_and_prompts_only() {
     let hosted_drag = TargetExpectation::Drag {
         from: (10.0, 10.0),
         to: (200.0, 200.0),
-        expect_pids: p42,
+        expect_pids: Some(host42()),
         expect_to_pids: hosted_orig,
     };
     let same_hosted_swapped_host = LiveObservation {
         to_hit_pids: hosted_new_host,
         to_hit_protected: true,
-        ..base
+        ..base()
     };
-    assert!(verify_execution(area(), hosted_drag, &same_hosted_swapped_host, allowed).is_err());
+    assert!(!allowed_passes(hosted_drag, &same_hosted_swapped_host));
     let same_hosted_same_host = LiveObservation {
         to_hit_pids: hosted_orig,
         to_hit_protected: true,
-        ..base
+        ..base()
     };
-    assert!(verify_execution(area(), hosted_drag, &same_hosted_same_host, allowed).is_ok());
+    assert!(allowed_passes(hosted_drag, &same_hosted_same_host));
     let drag_unknown_dest = TargetExpectation::Drag {
         from: (10.0, 10.0),
         to: (200.0, 200.0),
-        expect_pids: p42,
+        expect_pids: Some(host42()),
         expect_to_pids: None,
     };
-    assert!(
-        verify_execution(
-            area(),
-            drag_unknown_dest,
-            &drag_replacement_protected,
-            allowed
-        )
-        .is_err()
-    );
+    assert!(!allowed_passes(
+        drag_unknown_dest,
+        &drag_replacement_protected
+    ));
+}
+
+#[test]
+fn the_users_allow_lifts_neither_the_lock_nor_own_windows_nor_secrets() {
     // The Allow still checks the target, and lifts neither the lock,
     // Agent Screen's own windows, Secure Input, a password field nor
     // an unverified target.
     let swapped = LiveObservation {
         system_prompt: true,
         hit_pids: Some(EndpointPids::host_only(7)),
-        ..base
+        ..base()
     };
-    assert!(verify_execution(area(), click, &swapped, allowed).is_err());
+    assert!(!allowed_passes(pointer(), &swapped));
     for live in [
         LiveObservation {
             screen_locked: true,
-            ..base
+            ..base()
         },
         LiveObservation {
             hit_self_ui: true,
-            ..base
+            ..base()
         },
         LiveObservation {
             secure_input: true,
-            ..base
+            ..base()
         },
         LiveObservation {
             hit_unverified: true,
-            ..base
+            ..base()
         },
     ] {
-        assert!(
-            verify_execution(area(), click, &live, allowed).is_err(),
-            "{live:?}"
-        );
+        assert!(!allowed_passes(pointer(), &live), "{live:?}");
     }
     let password = TargetExpectation::Element {
         expect_pid: 42,
         secure_field: true,
     };
-    assert!(verify_execution(area(), password, &base, allowed).is_err());
-    assert!(verify_execution(area(), password, &base, Lift::setting(true)).is_ok());
+    assert!(!allowed_passes(password, &base()));
+    assert!(passes(password, &base(), true));
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! USB iPhone discovery shared by every iOS USB route (ADR 0037).
+//! USB iPhone discovery shared by every iOS USB route.
 //!
 //! One read-only pass over macOS `/var/run/usbmuxd` and `LockdownClient`
 //! lists the plugged-in iPhones and iPads and pins each one's route:
@@ -27,7 +27,7 @@ pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// is ready.
 ///
 /// Discovery is strictly read-only: never pairs, mounts DDI, starts WDA,
-/// shells out to `xcrun devicectl`, or initializes `CoreMediaIO` (ADR 0037).
+/// shells out to `xcrun devicectl`, or initializes `CoreMediaIO`.
 pub(crate) fn discover() -> Vec<PhoneInfo> {
     static DISCOVER_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = DISCOVER_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
@@ -40,7 +40,7 @@ pub(crate) fn discover() -> Vec<PhoneInfo> {
             devices
         }
         Err(err) => {
-            log::warn!("ios_usb: usbmuxd discovery failed: {err}");
+            tracing::warn!("ios_usb: usbmuxd discovery failed: {err}");
             return Vec::new();
         }
     };

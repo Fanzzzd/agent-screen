@@ -1,8 +1,8 @@
 //! While the user is idle, Agent Screen makes the two spares the next two
-//! "+" or create_display of the default size take, so those add no display
+//! "+" or `create_display` of the default size take, so those add no display
 //! and nothing on the Mac stops drawing. The test build counts the user as
-//! idle at once (AGENTSCREEN_IDLE_SECS=0) and tidies every 25 s
-//! (AGENTSCREEN_TIDY_SECS), so the tidy that refills the pool after both
+//! idle at once (`AGENTSCREEN_IDLE_SECS=0`) and tidies every 25 s
+//! (`AGENTSCREEN_TIDY_SECS`), so the tidy that refills the pool after both
 //! are taken comes after the two counts, not inside the second.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e warmspare
@@ -13,25 +13,20 @@ use std::process::ExitCode;
 use std::thread;
 
 use agent_screen_tests::{
-    Control, check, instance, json, probe, run, sleep_ms, start_test_app, stop_test_app,
+    Control, check, create_display_default as create, e2e_log_text as log, probe, run_e2e_app,
+    sleep_ms,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
-        start_test_app(&[
+    run_e2e_app(
+        &[
             ("AGENTSCREEN_LANG", "en"),
             ("AGENTSCREEN_IDLE_SECS", "0"),
             ("AGENTSCREEN_TIDY_SECS", "25"),
-        ])?;
-        let result = test();
-        stop_test_app();
-        result
-    })
+        ],
+        test,
+    )
 }
 
 /// Display reconfigurations while `act` runs, counted for `seconds`.
@@ -47,23 +42,6 @@ fn reconfigurations<T>(seconds: u32, act: impl FnOnce() -> Result<T>) -> Result<
         .parse()
         .context("count")?;
     Ok((value, count))
-}
-
-fn create(control: &Control, key: &str) -> Result<u64> {
-    control.call(
-        "createDisplay",
-        json!({ "sessionKey": key, "title": key, "width": 1280, "height": 800 }),
-    )?["displayId"]
-        .as_u64()
-        .context("display id")
-}
-
-fn log() -> String {
-    std::fs::read_to_string(
-        std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
-            .join("Library/Logs/Agent Screen/displays-e2e.log"),
-    )
-    .unwrap_or_default()
 }
 
 fn test() -> Result<()> {

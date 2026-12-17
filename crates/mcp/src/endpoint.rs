@@ -21,7 +21,7 @@ pub fn instance() -> Option<String> {
 /// The bundle `scripts/bundle.sh` builds for development, beside the
 /// release one: its own name and bundle id, so macOS keeps its privacy
 /// grants and agents keep their registration apart.
-pub const DEV_BUNDLE: &str = "Agent Screen Dev.app";
+const DEV_BUNDLE: &str = "Agent Screen Dev.app";
 
 /// Whether this process runs from the development bundle.
 pub fn is_dev_build() -> bool {
@@ -35,26 +35,25 @@ pub fn is_dev_exe(exe: &std::path::Path) -> bool {
 /// The per-user directory where the app keeps its control socket, web
 /// preview state file and its store (ADR 0035).
 pub fn state_dir() -> std::path::PathBuf {
-    use std::path::PathBuf;
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
+    let home = dirs::home_dir().unwrap_or_default();
     #[cfg(target_os = "macos")]
     {
-        home.join("Library/Application Support/Agent Screen")
+        dirs::data_dir()
+            .unwrap_or_else(|| home.join("Library/Application Support"))
+            .join("Agent Screen")
     }
     // XDG_RUNTIME_DIR is per user and mode 0700 by the spec.
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         std::env::var_os("XDG_RUNTIME_DIR")
-            .map(|dir| PathBuf::from(dir).join("agent-screen"))
+            .map(|dir| std::path::PathBuf::from(dir).join("agent-screen"))
             .unwrap_or_else(|| home.join(".local/state/agent-screen"))
     }
     #[cfg(windows)]
     {
-        std::env::var_os("LOCALAPPDATA")
-            .map(|dir| PathBuf::from(dir).join("Agent Screen"))
-            .unwrap_or_else(|| home.join("AppData/Local/Agent Screen"))
+        dirs::data_local_dir()
+            .unwrap_or_else(|| home.join("AppData/Local"))
+            .join("Agent Screen")
     }
 }
 
@@ -74,17 +73,11 @@ pub fn web_state_path() -> std::path::PathBuf {
     web_state_path_for(&state_dir(), instance().as_deref())
 }
 
-pub fn web_state_path_for(base: &std::path::Path, instance: Option<&str>) -> std::path::PathBuf {
+fn web_state_path_for(base: &std::path::Path, instance: Option<&str>) -> std::path::PathBuf {
     match instance {
         Some(instance) => base.join(format!("web-{instance}.json")),
         None => base.join("web.json"),
     }
-}
-
-pub fn parse_web_port(contents: &str) -> Option<u16> {
-    let value: serde_json::Value = serde_json::from_str(contents).ok()?;
-    let port = value.get("port")?.as_u64()?;
-    u16::try_from(port).ok().filter(|&p| p > 0)
 }
 
 /// The pipe, named per user. The app creates it with a security
@@ -129,14 +122,5 @@ mod tests {
             web_state_path_for(base, Some("e2e")),
             Path::new("/tmp/agent-screen-state/web-e2e.json")
         );
-    }
-
-    #[test]
-    fn parse_web_port_accepts_valid_ports_and_rejects_bad_json() {
-        assert_eq!(parse_web_port(r#"{"port":51234,"pid":99}"#), Some(51234));
-        assert_eq!(parse_web_port(r#"{"port":0}"#), None);
-        assert_eq!(parse_web_port(r#"{"port":70000}"#), None);
-        assert_eq!(parse_web_port(r#"{}"#), None);
-        assert_eq!(parse_web_port("not json"), None);
     }
 }

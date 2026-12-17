@@ -217,9 +217,9 @@ impl Viewer {
                     let pid = pid_primary.clone();
                     tell(&shell_primary, cx, move |shell, cx| {
                         if in_takeover {
-                            shell.phone_hand_back(pid, cx);
+                            shell.phone_hand_back(&pid, cx);
                         } else {
-                            shell.phone_take_over(pid, cx);
+                            shell.phone_take_over(&pid, cx);
                         }
                     });
                 })
@@ -234,7 +234,7 @@ impl Viewer {
                     move |cx| {
                         let pid = pid_disconnect.clone();
                         tell(&shell_disconnect, cx, move |shell, cx| {
-                            shell.phone_disconnect(pid, cx);
+                            shell.phone_disconnect(&pid, cx);
                         });
                     },
                 )
@@ -250,7 +250,7 @@ impl Viewer {
                 move |cx| {
                     let pid = pid_remove.clone();
                     tell(&shell_remove, cx, move |shell, cx| {
-                        shell.remove_phone(pid, cx);
+                        shell.remove_phone(&pid, cx);
                     });
                 },
             )

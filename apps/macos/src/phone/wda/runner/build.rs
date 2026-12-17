@@ -8,9 +8,10 @@ use agent_screen_model::wda::{
     WdaFailure, WdaPhase, classify_xcodebuild_error, parse_signing_identities, select_xctestrun,
     wda_bundle_id,
 };
+use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 const WDA_VERSION: &str = "16.15.3";
@@ -44,7 +45,7 @@ pub(super) fn ensure_built(
     let dd = derived_data_dir().ok_or_else(|| {
         WdaFailure::CommandFailed("HOME is unset; cannot locate Application Support".into())
     })?;
-    std::fs::create_dir_all(&dd).map_err(|e| {
+    fs_err::create_dir_all(&dd).map_err(|e| {
         WdaFailure::CommandFailed(format!(
             "failed to create DerivedData directory {}: {e}",
             dd.display()
@@ -56,7 +57,9 @@ pub(super) fn ensure_built(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| wda_bundle_id(team_id));
     let proj = src_dir.join("WebDriverAgent.xcodeproj");
-    log::info!("wda {udid}: building WebDriverAgentRunner (team={team_id}, bundle={bundle_id})");
+    tracing::info!(
+        "wda {udid}: building WebDriverAgentRunner (team={team_id}, bundle={bundle_id})"
+    );
     let args = [
         "build-for-testing".to_string(),
         "-project".into(),
@@ -82,7 +85,7 @@ pub(super) fn ensure_built(
             String::from_utf8_lossy(&out.stderr)
         );
         let failure = classify_xcodebuild_error(&combined);
-        log::warn!(
+        tracing::warn!(
             "wda {udid}: xcodebuild build-for-testing failed ({}) -> {failure:?}",
             out.status
         );
@@ -104,18 +107,18 @@ fn derived_data_dir() -> Option<PathBuf> {
 }
 
 fn remove_file_if_exists(path: &Path, label: &str) {
-    if let Err(err) = std::fs::remove_file(path)
+    if let Err(err) = fs_err::remove_file(path)
         && err.kind() != std::io::ErrorKind::NotFound
     {
-        log::warn!("wda: failed to remove {label} {}: {err}", path.display());
+        tracing::warn!("wda: failed to remove {label} {}: {err}", path.display());
     }
 }
 
 fn remove_dir_if_exists(path: &Path, label: &str) {
-    if let Err(err) = std::fs::remove_dir_all(path)
+    if let Err(err) = fs_err::remove_dir_all(path)
         && err.kind() != std::io::ErrorKind::NotFound
     {
-        log::warn!("wda: failed to remove {label} {}: {err}", path.display());
+        tracing::warn!("wda: failed to remove {label} {}: {err}", path.display());
     }
 }
 
@@ -127,17 +130,17 @@ pub(super) fn find_xctestrun() -> Option<PathBuf> {
         if p.is_file() {
             return Some(p);
         }
-        log::warn!(
+        tracing::warn!(
             "wda: AGENTSCREEN_WDA_XCTESTRUN points to missing file {}; ignoring override",
             p.display()
         );
     }
     let products = derived_data_dir()?.join("Build/Products");
-    let rd = match std::fs::read_dir(&products) {
+    let rd = match fs_err::read_dir(&products) {
         Ok(rd) => rd,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
         Err(err) => {
-            log::warn!(
+            tracing::warn!(
                 "wda: failed to scan DerivedData products {}: {err}",
                 products.display()
             );
@@ -153,7 +156,7 @@ pub(super) fn find_xctestrun() -> Option<PathBuf> {
                 }
             }
             Err(err) => {
-                log::warn!("wda: failed to read entry in {}: {err}", products.display());
+                tracing::warn!("wda: failed to read entry in {}: {err}", products.display());
             }
         }
     }
@@ -166,11 +169,11 @@ pub(super) fn remove_stale_xctestruns() {
         return;
     };
     let products = dd.join("Build/Products");
-    let rd = match std::fs::read_dir(&products) {
+    let rd = match fs_err::read_dir(&products) {
         Ok(rd) => rd,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
         Err(err) => {
-            log::warn!(
+            tracing::warn!(
                 "wda: failed to scan {} while cleaning stale xctestruns: {err}",
                 products.display()
             );
@@ -181,7 +184,7 @@ pub(super) fn remove_stale_xctestruns() {
         let entry = match entry {
             Ok(e) => e,
             Err(err) => {
-                log::warn!(
+                tracing::warn!(
                     "wda: failed to read entry in {} while cleaning stale xctestruns: {err}",
                     products.display()
                 );
@@ -203,7 +206,7 @@ fn find_wda_source() -> Option<PathBuf> {
         if p.join("WebDriverAgent.xcodeproj").is_dir() {
             return Some(p);
         }
-        log::warn!(
+        tracing::warn!(
             "wda: AGENTSCREEN_WDA_SRC {} does not contain WebDriverAgent.xcodeproj; ignoring override",
             p.display()
         );
@@ -219,12 +222,9 @@ fn download_wda_source() -> Result<PathBuf, WdaFailure> {
     static DOWNLOAD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     static DOWNLOAD_SEQ: AtomicU64 = AtomicU64::new(1);
 
-    let _download_guard = DOWNLOAD_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let _download_guard = DOWNLOAD_LOCK.get_or_init(|| Mutex::new(())).lock();
     let root = wda_root_dir().ok_or_else(|| WdaFailure::DownloadFailed("HOME is unset".into()))?;
-    std::fs::create_dir_all(&root).map_err(|e| WdaFailure::DownloadFailed(e.to_string()))?;
+    fs_err::create_dir_all(&root).map_err(|e| WdaFailure::DownloadFailed(e.to_string()))?;
     let dest = root.join(format!("src-v{WDA_VERSION}"));
     if dest.join("WebDriverAgent.xcodeproj").is_dir() {
         return Ok(dest);
@@ -237,7 +237,7 @@ fn download_wda_source() -> Result<PathBuf, WdaFailure> {
 
     let staging = root.join(format!("staging-v{WDA_VERSION}-{pid}-{seq}"));
     remove_dir_if_exists(&staging, "stale WDA staging dir");
-    std::fs::create_dir_all(&staging).map_err(|e| WdaFailure::DownloadFailed(e.to_string()))?;
+    fs_err::create_dir_all(&staging).map_err(|e| WdaFailure::DownloadFailed(e.to_string()))?;
     let tar_out = crate::phone::run_cmd_with_timeout(
         Path::new("/usr/bin/tar"),
         &[
@@ -252,7 +252,7 @@ fn download_wda_source() -> Result<PathBuf, WdaFailure> {
     .map_err(|e| {
         remove_file_if_exists(&archive, "WDA archive");
         remove_dir_if_exists(&staging, "WDA staging dir");
-        log::warn!("wda: tar invocation failed: {e}");
+        tracing::warn!("wda: tar invocation failed: {e}");
         WdaFailure::DownloadFailed(e)
     })?;
     remove_file_if_exists(&archive, "extracted WDA archive");
@@ -264,12 +264,12 @@ fn download_wda_source() -> Result<PathBuf, WdaFailure> {
         } else {
             format!("tar failed ({}): {stderr}", tar_out.status)
         };
-        log::warn!("wda: failed to extract WebDriverAgent source archive: {detail}");
+        tracing::warn!("wda: failed to extract WebDriverAgent source archive: {detail}");
         return Err(WdaFailure::DownloadFailed(detail));
     }
     if !staging.join("WebDriverAgent.xcodeproj").is_dir() {
         remove_dir_if_exists(&staging, "incomplete WDA staging dir");
-        log::warn!("wda: extracted WebDriverAgent archive missing WebDriverAgent.xcodeproj");
+        tracing::warn!("wda: extracted WebDriverAgent archive missing WebDriverAgent.xcodeproj");
         return Err(WdaFailure::DownloadFailed(
             "extracted WebDriverAgent archive missing WebDriverAgent.xcodeproj".into(),
         ));
@@ -279,9 +279,9 @@ fn download_wda_source() -> Result<PathBuf, WdaFailure> {
         return Ok(dest);
     }
     remove_dir_if_exists(&dest, "previous WDA source dir");
-    std::fs::rename(&staging, &dest).map_err(|e| {
+    fs_err::rename(&staging, &dest).map_err(|e| {
         remove_dir_if_exists(&staging, "unmoved WDA staging dir");
-        log::warn!(
+        tracing::warn!(
             "wda: failed to move staged source {} -> {}: {e}",
             staging.display(),
             dest.display()
@@ -300,7 +300,7 @@ fn fetch_archive(archive: &Path) -> Result<(), WdaFailure> {
         "-fsSL".into(),
     ];
     if let Some(proxy) = crate::phone::ios_cd::ddi::detect_system_proxy() {
-        log::info!(
+        tracing::info!(
             "wda: using macOS system proxy {} for WDA download",
             proxy.curl_arg()
         );
@@ -316,7 +316,7 @@ fn fetch_archive(archive: &Path) -> Result<(), WdaFailure> {
         DOWNLOAD_TIMEOUT,
     )
     .map_err(|e| {
-        log::warn!("wda: curl invocation failed: {e}");
+        tracing::warn!("wda: curl invocation failed: {e}");
         WdaFailure::DownloadFailed(e)
     })?;
     if !out.status.success() {
@@ -327,7 +327,7 @@ fn fetch_archive(archive: &Path) -> Result<(), WdaFailure> {
         } else {
             err
         };
-        log::warn!("wda: download failed: {detail}");
+        tracing::warn!("wda: download failed: {detail}");
         return Err(WdaFailure::DownloadFailed(detail));
     }
     Ok(())
@@ -342,7 +342,7 @@ fn verify_archive(archive: &Path) -> Result<(), WdaFailure> {
     )
     .map_err(|e| {
         remove_file_if_exists(archive, "unverified WDA archive");
-        log::warn!("wda: shasum invocation failed: {e}");
+        tracing::warn!("wda: shasum invocation failed: {e}");
         WdaFailure::DownloadFailed(e)
     })?;
     if !hash_out.status.success() {
@@ -353,7 +353,7 @@ fn verify_archive(archive: &Path) -> Result<(), WdaFailure> {
         } else {
             format!("shasum failed ({}): {err}", hash_out.status)
         };
-        log::warn!("wda: {detail}");
+        tracing::warn!("wda: {detail}");
         return Err(WdaFailure::DownloadFailed(detail));
     }
     let got = String::from_utf8_lossy(&hash_out.stdout)
@@ -363,7 +363,7 @@ fn verify_archive(archive: &Path) -> Result<(), WdaFailure> {
         .to_string();
     if got != WDA_TARBALL_SHA256 {
         remove_file_if_exists(archive, "corrupt WDA archive");
-        log::warn!(
+        tracing::warn!(
             "wda: SHA-256 mismatch for WebDriverAgent v{WDA_VERSION}: expected {WDA_TARBALL_SHA256}, got {got}"
         );
         return Err(WdaFailure::DownloadFailed(format!(
@@ -390,13 +390,13 @@ pub(super) fn detect_team_id() -> Option<String> {
     ) {
         Ok(out) => out,
         Err(err) => {
-            log::warn!("wda: security find-identity failed: {err}");
+            tracing::warn!("wda: security find-identity failed: {err}");
             return None;
         }
     };
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        log::warn!(
+        tracing::warn!(
             "wda: security find-identity exited with {} ({})",
             out.status,
             stderr.trim()

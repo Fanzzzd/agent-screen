@@ -27,7 +27,9 @@
 //!     the display stopped being the Transit Display (#454).
 
 use crate::model::{DisplayId, Home, WindowId, WindowTarget};
-use std::collections::BTreeMap;
+#[cfg(not(test))]
+use crate::prelude::*;
+use alloc::collections::BTreeMap;
 
 /// How recent the user's Dock click or launcher key must be
 /// for an activation to bring the app's windows home (rule 7).
@@ -118,7 +120,7 @@ impl Press {
     pub fn is_gesture(self) -> bool {
         matches!(
             self,
-            Press::Key { launcher: true } | Press::Click { opener: true }
+            Self::Key { launcher: true } | Self::Click { opener: true }
         )
     }
 }
@@ -312,7 +314,7 @@ impl Transit {
         if on {
             Vec::new()
         } else {
-            std::mem::take(&mut self.windows).into_values().collect()
+            core::mem::take(&mut self.windows).into_values().collect()
         }
     }
 
@@ -329,6 +331,7 @@ mod tests {
 
     fn home(minimized: bool) -> Home {
         Home {
+            display: None,
             frame: Rect::new(100.0, 80.0, 600.0, 400.0),
             workspace: Some("2".into()),
             minimized,

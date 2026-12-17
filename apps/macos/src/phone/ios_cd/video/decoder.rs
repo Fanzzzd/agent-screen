@@ -1,4 +1,4 @@
-//! VideoToolbox HEVC decoding (Phase 1 Fact #4): Annex-B access units in,
+//! VideoToolbox HEVC decoding: Annex-B access units in,
 //! `420f` `IOSurface`-backed `CVPixelBuffer`s out, plus the centre-strip
 //! hash the `debugIosCd` gate uses to see the picture change.
 
@@ -134,7 +134,7 @@ impl CdVideoDecoder {
             if status == 0 {
                 self.configured = true;
             } else {
-                log::warn!(
+                tracing::warn!(
                     "ios_cd: ASVideoDecoderConfigureHEVC failed: OSStatus={status} (vps={}, sps={}, pps={})",
                     v.len(),
                     s.len(),
@@ -234,7 +234,7 @@ fn split_annexb(buf: &[u8]) -> Vec<&[u8]> {
 }
 
 /// Compute FNV-1a center-strip luma hash and luma sum over plane 0 of a `420f` `CVPixelBuffer`
-/// (matching Phase 1 `hevc_vt.m` for live gate input-to-frame latency checks).
+/// for live input-to-frame latency checks.
 pub(crate) fn center_strip_hash_and_luma(pb: &CVPixelBuffer) -> (u64, u64, u32, u32, bool) {
     let w = u32::try_from(pb.get_width()).unwrap_or(u32::MAX);
     let h = u32::try_from(pb.get_height()).unwrap_or(u32::MAX);
@@ -271,7 +271,7 @@ pub(crate) fn center_strip_hash_and_luma(pb: &CVPixelBuffer) -> (u64, u64, u32, 
         }
         let unlock_status = pb.unlock_base_address(kCVPixelBufferLock_ReadOnly);
         if unlock_status != 0 {
-            log::debug!("ios_cd: CVPixelBuffer unlock returned {unlock_status}");
+            tracing::debug!("ios_cd: CVPixelBuffer unlock returned {unlock_status}");
         }
     }
 

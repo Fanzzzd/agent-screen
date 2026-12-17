@@ -2,6 +2,8 @@
 //! iPhone USB (WebDriverAgent / `CoreDevice`), macOS iPhone Mirroring, and iOS
 //! Simulators through the [`hub`] route-dispatch facade.
 
+mod attachment;
+pub(crate) use attachment::{FirstShotError, RouteCheck, capture_for_attach};
 pub(crate) mod android;
 pub(crate) mod driver;
 pub(crate) mod exec;
@@ -29,7 +31,7 @@ pub(crate) use hub::{
     caps, debug_state, disconnected, discover_all, mirroring_installed, open_iphone_mirroring,
     reap_leftovers, released, restart_adb, shutdown,
 };
-pub(crate) use hub::{media_busy, not_ready_note, secure_overlay};
+pub(crate) use hub::{media_busy, secure_overlay};
 pub(crate) use hub::{on_surface_opened, run_setup, setup};
 pub(crate) use remote as endpoints;
 pub(crate) use synthetic::is_test_phone;
@@ -41,7 +43,7 @@ pub(crate) use warn::WarnThrottle;
 pub(crate) use window::{as_user, release_direct_press};
 
 use agent_screen_model::phone::PhoneInfo;
-pub(crate) use agent_screen_model::phone_action::{ActionKind, ActionRequest, PhoneAction};
+pub(crate) use agent_screen_model::phone_action::{PhoneAction, Scroll};
 use agent_screen_model::phone_tree::PhoneTree;
 
 #[derive(Clone, Debug)]
@@ -106,8 +108,12 @@ pub(crate) fn ui_tree(info: &PhoneInfo) -> Result<PhoneTree, String> {
 }
 
 /// Perform an action on `info`. Blocking: call off the main thread.
-pub(crate) fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, String> {
-    hub::perform(info, req).map_err(Into::into)
+pub(crate) fn perform(
+    info: &PhoneInfo,
+    action: &PhoneAction,
+    screenshot: bool,
+) -> Result<ActionOutput, String> {
+    hub::perform(info, action, screenshot).map_err(Into::into)
 }
 
 /// Forward a real-time pointer/scroll event to `info`'s live input seam.

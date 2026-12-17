@@ -249,3 +249,45 @@ fn plan_repair_resets_breaks_from_good_serial_without_ui_wakes() {
     assert_eq!(s.plan_repair(5), (false, Duration::ZERO));
     assert_eq!(s.breaks, 1);
 }
+
+#[test]
+fn stop_sharing_survives_wake_resize_and_subscriber_changes_for_this_display() {
+    use screencapturekit::error::SCStreamErrorCode;
+    let mut stream = Stream::new();
+    let now = Instant::now();
+    let thumb = (800, 500);
+    assert_eq!(
+        stream.apply_want("warm", 1, thumb, false, false, now),
+        WantPlan::Start
+    );
+    stream
+        .latest
+        .note_stop(&SCStreamErrorCode::SystemStoppedStream.into());
+    assert!(stream.idle());
+    stream
+        .latest
+        .note_stop(&SCStreamErrorCode::UserStopped.into());
+    stream
+        .latest
+        .note_stop(&SCStreamErrorCode::SystemStoppedStream.into());
+    assert!(!stream.idle());
+    stream.stop_sharing();
+    assert_eq!(*stream.target.lock(), (0, (0, 0)));
+    assert!(stream.wants.is_empty());
+    for (who, fps) in [
+        ("warm", 0),
+        ("peek", 12),
+        ("viewer", 60),
+        ("web", 30),
+        ("agent", 30),
+    ] {
+        assert_eq!(
+            stream.apply_want(who, fps, (2560, 1600), false, false, now),
+            WantPlan::NoOp
+        );
+    }
+    assert_eq!(
+        Stream::new().apply_want("warm", 1, thumb, false, false, now),
+        WantPlan::Start
+    );
+}

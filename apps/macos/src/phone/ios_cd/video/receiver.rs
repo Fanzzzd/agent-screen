@@ -10,8 +10,9 @@ use idevice::services::core_device::display_stream::{
     build_keyframe_request, build_liveness, build_rctl, is_rtcp,
 };
 use idevice::tcp::handle::UdpSocketHandle;
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const RCTL_INTERVAL: Duration = Duration::from_millis(50);
@@ -113,7 +114,7 @@ impl VideoReceiver {
                 }
                 Ok(Err(err)) => {
                     if !self.parts.stop.load(Ordering::Relaxed) {
-                        log::warn!("ios_cd {}: video UDP recv ended: {err}", self.parts.udid);
+                        tracing::warn!("ios_cd {}: video UDP recv ended: {err}", self.parts.udid);
                     }
                     break;
                 }
@@ -190,12 +191,7 @@ impl VideoReceiver {
                 let w = u32::try_from(pb.get_width()).unwrap_or(u32::MAX);
                 let h = u32::try_from(pb.get_height()).unwrap_or(u32::MAX);
                 self.parts.stats.record_frame(outcome.at, w, h);
-                let cb = self
-                    .parts
-                    .frame_cb
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone();
+                let cb = self.parts.frame_cb.lock().clone();
                 if let Some(cb) = cb {
                     cb(pb);
                 }
@@ -211,7 +207,7 @@ impl VideoReceiver {
             .send_to(pp, build_frame_ack(OUR_VIDEO_SSRC, ts))
             .await;
         if let Err(err) = res {
-            log::debug!("ios_cd {}: {what} send failed: {err}", self.parts.udid);
+            tracing::debug!("ios_cd {}: {what} send failed: {err}", self.parts.udid);
         } else {
             self.parts
                 .stats
@@ -249,7 +245,7 @@ impl VideoReceiver {
             self.fir_seq,
         );
         if let Err(err) = self.parts.udp.send_to(pp, request).await {
-            log::debug!(
+            tracing::debug!(
                 "ios_cd {}: keyframe request send failed: {err}",
                 self.parts.udid
             );
@@ -273,7 +269,7 @@ impl VideoReceiver {
             let rel_seq = self.seq.highest.wrapping_sub(self.seq.base.unwrap_or(0));
             let rctl = build_rctl(OUR_VIDEO_SSRC, clock_ms, self.frame_counter, rel_seq);
             if let Err(err) = self.parts.udp.send_to(pp, rctl).await {
-                log::debug!("ios_cd {}: RCTL send failed: {err}", self.parts.udid);
+                tracing::debug!("ios_cd {}: RCTL send failed: {err}", self.parts.udid);
             } else {
                 self.parts.stats.rctl_sent.fetch_add(1, Ordering::Relaxed);
             }
@@ -282,7 +278,7 @@ impl VideoReceiver {
         if self.last_live.elapsed() >= LIVENESS_INTERVAL {
             let liveness = build_liveness(OUR_VIDEO_SSRC, RTCP_CNAME, &[self.report_block()]);
             if let Err(err) = self.parts.udp.send_to(pp, liveness).await {
-                log::debug!(
+                tracing::debug!(
                     "ios_cd {}: video RTCP liveness failed: {err}",
                     self.parts.udid
                 );

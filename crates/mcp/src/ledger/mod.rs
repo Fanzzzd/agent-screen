@@ -1,4 +1,4 @@
-//! Which session made which display, and the apps launch_app started there,
+//! Which session made which display, and the apps `launch_app` started there,
 //! so a display that ended when the app quit can say so and hand its apps
 //! to the session's next display.
 //!
@@ -18,9 +18,10 @@
 use crate::process::{self, Identity};
 use agent_screen_model::model::DisplayKind;
 use agent_screen_store::{Record, Scope, Store};
+use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::collections::HashSet;
 
 pub struct Ledger {
     state: Mutex<State>,
@@ -80,7 +81,7 @@ impl Default for Ledger {
 struct State {
     run: u64,
     /// By display id and the run it was made in.
-    made: HashMap<(u64, u64), Made>,
+    made: FxHashMap<(u64, u64), Made>,
     /// The displays, with their session, seen in this run: made, or live in
     /// the app's model at a sync. One that ended in this run didn't end with
     /// the app, whatever an earlier run's entry for its id says.
@@ -112,7 +113,6 @@ impl Default for Made {
     }
 }
 
-/// An app launch_app started, and its process when it started.
 #[derive(Clone, Serialize, Deserialize)]
 struct Started {
     pid: i64,
@@ -133,10 +133,8 @@ struct Saved {
 }
 
 /// The `ledger` record: the last run's displays and when it wrote them.
-/// `ledger.json` of earlier versions held the bare list, with no time: the
-/// store imports it with the file's modification time as `savedMs`, so a
-/// file from before the Mac booted stays stale. A bare list read anyway
-/// has no time and is read as current.
+/// `ledger.json` of earlier versions is wrapped with its mtime on import
+/// (`crates/store/src/migration.rs`), so pre-boot ledgers always stay stale.
 #[derive(Default)]
 struct Saving {
     saved_ms: Option<u64>,
@@ -147,14 +145,8 @@ impl Record for Saving {
     const KEY: &'static str = "ledger";
     const SCOPE: Scope = Scope::Instance;
     fn decode(text: &str) -> Option<Self> {
-        if let Ok(displays) = serde_json::from_str::<Vec<Saved>>(text) {
-            return Some(Saving {
-                saved_ms: None,
-                displays,
-            });
-        }
         let value: serde_json::Value = serde_json::from_str(text).ok()?;
-        Some(Saving {
+        Some(Self {
             saved_ms: value.get("savedMs").and_then(serde_json::Value::as_u64),
             displays: serde_json::from_value(value.get("displays")?.clone()).ok()?,
         })
@@ -166,7 +158,7 @@ impl Record for Saving {
 
 fn millis(at: std::time::SystemTime) -> u64 {
     at.duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 impl Ledger {
@@ -218,7 +210,7 @@ impl Ledger {
             identify,
             kept_by_app: true,
         };
-        ledger.save(&mut ledger.state.lock().unwrap());
+        ledger.save(&mut ledger.state.lock());
         ledger
     }
 
@@ -226,7 +218,7 @@ impl Ledger {
     /// started anew. The app's own ledger has one run for its life.
     pub fn connected(&self) {
         if self.store.is_none() {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock();
             state.run += 1;
             state.seen_this_run.clear();
         }
@@ -240,7 +232,7 @@ impl Ledger {
         if self.kept_by_app {
             return;
         }
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         let run = state.run;
         if Self::has_prior_run(&state, id, session) {
             state.seen_this_run.insert((id, session.to_string()));
@@ -256,13 +248,13 @@ impl Ledger {
         self.save(&mut state);
     }
 
-    /// Note an app launch_app started for a display.
+    /// Note an app `launch_app` started for a display.
     pub fn started_app(&self, display: u64, pid: i64) {
         if self.kept_by_app {
             return;
         }
         let process = (self.identify)(pid);
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         let run = state.run;
         if let Some(made) = state.made.get_mut(&(display, run)) {
             made.started.push(Started { pid, process });
@@ -272,14 +264,14 @@ impl Ledger {
 
     /// The app's displays now: `live` are the ones live in its model, each
     /// with the apps it started that are still its own. They replace this
-    /// run's, so a display that ended, as by end_display or the user
+    /// run's, so a display that ended, as by `end_display` or the user
     /// closing it, and an app the user took back, are never handed on
     /// after a restart (ADR 0016). An app keeps the process it was noted
     /// with; one new here is noted with the process that has its pid now.
     pub fn sync(&self, live: &[Live]) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         let run = state.run;
-        let mut before: HashMap<u64, Made> = HashMap::new();
+        let mut before: FxHashMap<u64, Made> = FxHashMap::default();
         state.made.retain(|&(display, r), made| {
             if r == run {
                 before.insert(display, std::mem::take(made));
@@ -336,7 +328,7 @@ impl Ledger {
     /// or that ended since the app started didn't end with the app, and an
     /// earlier run's entry for its id is not its record.
     pub fn ended_with_app(&self, id: u64, session: &str) -> Option<DisplayKind> {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock();
         if state.seen_this_run.contains(&(id, session.to_string())) {
             return None;
         }
@@ -356,14 +348,14 @@ impl Ledger {
     }
 
     /// The apps session `session` started on virtual displays that ended when
-    /// the app quit, by the display they were on, for its next create_display
+    /// the app quit, by the display they were on, for its next `create_display`
     /// to adopt. Never another session's: an app one agent launched once
     /// went onto another agent's display (ADR 0016). Never a pid another
     /// process has now. Never a User Display: user screens have no agent-owned
-    /// launched apps to adopt. They stay until `adopted`, so a create_display
+    /// launched apps to adopt. They stay until `adopted`, so a `create_display`
     /// that fails hands them to the next one.
     pub fn orphans(&self, session: &str) -> Option<Vec<(u64, Vec<i64>)>> {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock();
         let mut keys: Vec<(u64, u64)> = state
             .made
             .iter()
@@ -392,10 +384,10 @@ impl Ledger {
     }
 
     /// The Window Turns of session `session`'s windows on displays that
-    /// ended when the app quit, for its next create_display to restore with
+    /// ended when the app quit, for its next `create_display` to restore with
     /// its orphans (ADR 0030).
     pub fn orphan_turns(&self, session: &str) -> Vec<SavedTurn> {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock();
         let mut turns: Vec<SavedTurn> = state
             .made
             .iter()
@@ -409,7 +401,7 @@ impl Ledger {
     /// A display of session `session` was made with its `orphans`: none is
     /// handed on again.
     pub fn adopted(&self, session: &str) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         let run = state.run;
         for (&(_, r), m) in &mut state.made {
             if r < run && m.session == session {

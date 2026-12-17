@@ -29,14 +29,13 @@ fn window(target: WindowTarget, bounds: Rect, layer: i64) -> cg::WindowInfo {
         title: String::new(),
         bounds,
         layer,
-        alpha: 1.0,
     }
 }
 
 fn popover_hit(layer: i64, is_remote: impl Fn(i32) -> bool) -> Hit {
     let list = hit_list(
         vec![window(FINDER, POPOVER, layer)],
-        vec![window(SHARING, CONTENT, 3)],
+        &[window(SHARING, CONTENT, 3)],
         24,
         25,
         101,
@@ -71,11 +70,11 @@ fn share_popover_click_goes_to_the_remote_view() {
         |field, value| fields.push((field, value)),
         |_| {},
     );
-    assert!(fields.contains(&(40, SHARING.pid as i64)));
-    assert!(fields.contains(&(51, SHARING.window_id as i64)));
+    assert!(fields.contains(&(40, i64::from(SHARING.pid))));
+    assert!(fields.contains(&(51, i64::from(SHARING.window_id))));
     assert_eq!(resolved, Some(CONTENT));
-    assert!((local.0 - 100.0).abs() < 0.000001);
-    assert!((local.1 - 87.0).abs() < 0.000001);
+    assert!((local.0 - 100.0).abs() < 0.000_001);
+    assert!((local.1 - 87.0).abs() < 0.000_001);
 }
 
 #[test]
@@ -162,7 +161,7 @@ fn a_click_on_a_window_covering_the_popover_stays_on_that_window() {
     let cover = Rect::new(990.0, 190.0, 340.0, 400.0);
     let list = hit_list(
         vec![window(COVER, cover, 0), window(FINDER, POPOVER, 0)],
-        vec![window(SHARING, CONTENT, 3)],
+        &[window(SHARING, CONTENT, 3)],
         24,
         25,
         101,
@@ -179,7 +178,7 @@ fn a_click_on_a_window_covering_the_popover_stays_on_that_window() {
     // A file panel's exact window still gets its panel.
     let list = hit_list(
         vec![window(COVER, cover, 0), window(FINDER, POPOVER, 0)],
-        vec![window(SHARING, POPOVER, 0)],
+        &[window(SHARING, POPOVER, 0)],
         24,
         25,
         101,
@@ -218,7 +217,7 @@ fn keys_after_a_click_on_the_content_go_to_sharing() {
 fn keys_after_focusing_a_file_panels_app_window_go_to_the_panel() {
     let list = hit_list(
         vec![window(FINDER, POPOVER, 0)],
-        vec![window(SHARING, POPOVER, 0)],
+        &[window(SHARING, POPOVER, 0)],
         24,
         25,
         101,
@@ -236,7 +235,7 @@ fn keys_on_an_unclicked_popover_send_no_wake_click() {
     // once.
     let list = hit_list(
         vec![window(FINDER, POPOVER, 0)],
-        vec![window(SHARING, POPOVER, 0)],
+        &[window(SHARING, POPOVER, 0)],
         24,
         25,
         101,
@@ -258,8 +257,8 @@ fn a_scroll_near_the_content_bottom_lands_inside_it() {
     assert_eq!(hit.target, SHARING);
     for routed in [Some(CONTENT), None] {
         let local = hit.scroll_location(at, routed);
-        assert!((local.0 - 100.0).abs() < 0.000001);
-        assert!((local.1 - 362.0).abs() < 0.000001);
+        assert!((local.0 - 100.0).abs() < 0.000_001);
+        assert!((local.1 - 362.0).abs() < 0.000_001);
         assert!(local.1 < CONTENT.height);
     }
     // An ordinary window keeps its window-relative point.

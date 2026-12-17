@@ -11,7 +11,10 @@ fn hand_over_moves_it_and_both_sessions_hear() {
     let (_, mut rx) = d.request_window(8, named(1), Some(held)).unwrap();
     // The user's Hand Over: the waiting place_window moves it, so the
     // model asks the platform for nothing here.
-    assert_eq!(d.answer(8, Kind::Window, None, Answer::Give), Ok(vec![]));
+    assert_eq!(
+        d.answer(8, Kind::Window, None, Answer::Give, crate::test_instant()),
+        Ok(vec![])
+    );
     assert_eq!(
         rx.try_recv().unwrap(),
         Some(Resolution::HandedOver(named(1)))
@@ -39,7 +42,8 @@ fn a_takeover_on_the_holder_still_lets_the_user_hand_it_over() {
     d.begin_takeover(7);
     let held = d.held_by(8, wechat(1), Some(7)).unwrap();
     let (_, mut rx) = d.request_window(8, named(1), Some(held)).unwrap();
-    d.answer(8, Kind::Window, None, Answer::Give).unwrap();
+    d.answer(8, Kind::Window, None, Answer::Give, crate::test_instant())
+        .unwrap();
     assert!(matches!(
         rx.try_recv().unwrap(),
         Some(Resolution::HandedOver(_))
@@ -218,7 +222,10 @@ fn hand_over_of_a_users_window_another_session_took_meanwhile_moves_nothing() {
     let (_, mut rx) = d.request_window(8, named(1), None).unwrap();
     // While the card is open, display 7's session places the window.
     d.get_mut(7).unwrap().claim(wechat(1), Origin::Placed, None);
-    assert_eq!(d.answer(8, Kind::Window, None, Answer::Give), Ok(vec![]));
+    assert_eq!(
+        d.answer(8, Kind::Window, None, Answer::Give, crate::test_instant()),
+        Ok(vec![])
+    );
     assert_eq!(rx.try_recv().unwrap(), Some(Resolution::Claimed));
     assert!(!d.get(8).unwrap().records.contains_key(&1));
     // The asker asks again, naming the session that has it.
@@ -365,7 +372,7 @@ fn stranded_window_on_review_display_transfers_and_undoes_cleanly() {
     );
     let w = WindowTarget {
         pid: 42,
-        window_id: 469635,
+        window_id: 469_635,
     };
     let saved_home = home();
     d.claim_on(7, w, Origin::HandedOver, Some(saved_home.clone()));
@@ -421,7 +428,7 @@ fn stranded_window_on_review_display_transfers_and_undoes_cleanly() {
     {
         let sw = WindowTarget {
             pid: 42,
-            window_id: 469636 + idx as u32,
+            window_id: 469_636 + u32::try_from(idx).unwrap(),
         };
         d.claim_on(10, sw, Origin::HandedOver, Some(saved_home.clone()));
         let _ = d.end(10, EndReason::Finished);

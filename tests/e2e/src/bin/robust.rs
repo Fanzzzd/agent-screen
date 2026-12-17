@@ -1,10 +1,10 @@
 //! Reliability checks from the launch reviews: what an agent gets back, and
 //! that nothing lands on the user's screen. Run with the app open and
-//! TextEdit and Calculator not in use:
+//! `TextEdit` and Calculator not in use:
 //!
 //!     cargo e2e robust
 //!
-//! With AGENTSCREEN_INSTANCE=e2e it starts the debug app beside the user's
+//! With `AGENTSCREEN_INSTANCE=e2e` it starts the debug app beside the user's
 //! and quits it afterwards, so it can run while the user works.
 
 use std::path::PathBuf;
@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
     Control, McpClient, ToolResult, Value, Window, allow_on_your_screen, check, check_within, cut,
-    in_test_app, instance, json, load_average, now_ms, quit_app, quit_discarding, quoted, run,
-    running, sh, sh_lenient, skip, sleep_ms, tool, try_osa, wait_for_idle, watch_flash,
+    e2e_println, in_test_app, instance, json, load_average, now_ms, quit_app, quit_discarding,
+    quoted, run, running, sh, sh_lenient, skip, sleep_ms, tool, try_osa, wait_for_idle,
+    watch_flash,
 };
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -69,7 +70,7 @@ impl Robust {
             .filter(|w| w.owner == app && w.layer == 0)
             .collect();
         for w in &found {
-            println!("  on main: {} at {},{}", w.name, w.x, w.y);
+            e2e_println!("  on main: {} at {},{}", w.name, w.x, w.y);
         }
         Ok(found.len())
     }
@@ -89,7 +90,6 @@ impl Robust {
         self.client.tool("list_windows", args)
     }
 
-    /// The display's windows of `app`; fails when list_windows lists none.
     fn windows_of(&self, app: &str) -> Result<Vec<Window>> {
         Ok(self
             .list(false)?
@@ -117,232 +117,189 @@ impl Robust {
             json!({ "displayId": self.display_id, "active": active }),
         )
     }
-}
 
-/// The first capture of `pattern` in `text`.
-fn capture(pattern: &Regex, text: &str) -> Option<String> {
-    pattern.captures(text).map(|c| c[1].to_string())
-}
-
-fn main() -> ExitCode {
-    if running("TextEdit") || running("Calculator") {
-        skip("TextEdit or Calculator is the user's");
-    }
-    // Launching windows can show them on the user's screen for a moment.
-    if instance().is_some() && !wait_for_idle() {
-        return ExitCode::FAILURE;
-    }
-    run(|| in_test_app(test))
-}
-
-fn test() -> Result<()> {
-    let lister = tool("onscreen")?;
-    tool("flash")?;
-    let client = McpClient::start(&[("CLAUDE_CODE_SESSION_ID", &format!("robust-{}", now_ms()))])?;
-    let display_id = client
-        .tool("create_display", json!({ "title": "Robust" }))?
-        .display_id()
-        .context("create_display gave no display")?;
-    let robust = Robust {
-        client,
-        display_id,
-        lister,
-    };
-
-    // Files TextEdit has open stay until the end: deleting one under it can
-    // raise an autosave sheet later.
-    let mut temporary = Vec::new();
-    let result = body(&robust, &mut temporary);
-
-    let _ = robust
-        .client
-        .tool("end_display", json!({ "display_id": display_id }));
-    quit_discarding("TextEdit");
-    quit_app("Calculator");
-    for f in &temporary {
-        sh_lenient("/bin/rm", &["-f", f]);
-    }
-    robust.client.close();
-    result
-}
-
-fn body(r: &Robust, temporary: &mut Vec<String>) -> Result<()> {
-    let client = &r.client;
-    let display_id = r.display_id;
-    let textarea_value = Regex::new(r#"textarea[^\n]*value="([^"]*)""#)?;
-    let doc_text = |id: u64| -> Result<String> {
-        Ok(capture(&textarea_value, &r.state(id)?).unwrap_or_default())
-    };
-
-    // An empty display: every screenshot succeeds, small, with no wallpaper.
-    let mut sizes = Vec::new();
-    let mut errors = Vec::new();
-    for i in 0..20 {
-        let shot = r.computer(json!({ "action": "screenshot" }))?;
-        if shot.is_error {
-            errors.push(shot.text().to_string());
-            if errors.len() == 1 {
-                println!(
-                    "  on the display: {}",
-                    Value::Array(r.windows_on(&display_id.to_string())?)
-                );
-            }
-        } else {
-            let image = shot.image().unwrap_or_default();
-            sizes.push(image.len());
-            // Keep a large one to see what got in.
-            if image.len() >= 30_000 {
-                std::fs::write(format!("/tmp/robust-large-{i}.jpg"), &image)?;
+    fn empty_display_screenshots(&self) -> Result<()> {
+        let display_id = self.display_id;
+        let mut sizes = Vec::new();
+        let mut errors = Vec::new();
+        for i in 0..20 {
+            let shot = self.computer(json!({ "action": "screenshot" }))?;
+            if shot.is_error {
+                errors.push(shot.text().to_string());
+                if errors.len() == 1 {
+                    e2e_println!(
+                        "  on the display: {}",
+                        Value::Array(self.windows_on(&display_id.to_string())?)
+                    );
+                }
+            } else {
+                let image = shot.image().unwrap_or_default();
+                sizes.push(image.len());
+                // Keep a large one to see what got in.
+                if image.len() >= 30_000 {
+                    fs_err::write(format!("/tmp/robust-large-{i}.jpg"), &image)?;
+                }
             }
         }
+        check(
+            "20 screenshots of an empty display succeed",
+            errors.is_empty(),
+            format!(
+                "{} failed{}",
+                errors.len(),
+                errors
+                    .first()
+                    .map_or(String::new(), |e| format!(", first: {e}"))
+            ),
+        );
+        let largest = sizes.iter().max();
+        check(
+            "an empty display's screenshot is plain",
+            largest.is_some_and(|&l| l < 30_000),
+            format!("largest {} bytes", json!(largest)),
+        );
+        Ok(())
     }
-    check(
-        "20 screenshots of an empty display succeed",
-        errors.is_empty(),
-        format!(
-            "{} failed{}",
-            errors.len(),
-            errors
-                .first()
-                .map_or(String::new(), |e| format!(", first: {e}"))
-        ),
-    );
-    let largest = sizes.iter().max();
-    check(
-        "an empty display's screenshot is plain",
-        largest.is_some_and(|&l| l < 30_000),
-        format!("largest {} bytes", json!(largest)),
-    );
 
-    // TextEdit from not running: a document window on the agent's display.
-    // Every window TextEdit makes in the cold start's 30 s from here is the
-    // agent's (ADR 0007).
-    let cold_start = Instant::now();
-    let (first_flash, launched) = watch_flash("TextEdit", || r.launch("TextEdit"))?;
-    check(
-        "TextEdit's first window shows on the user's screen 34 ms at most",
-        first_flash.ms <= FLASH_LIMIT,
-        format!("{} windows for {} ms", first_flash.windows, first_flash.ms),
-    );
-    // From here TextEdit runs, and the script measures its new windows'
-    // flashes itself.
-    allow_on_your_screen(
-        "TextEdit",
-        RUNNING_FLASH_LIMIT as u64,
-        "a running app's new window shows where the app puts it until the catch moves it",
-    );
-    let window = launched.window();
-    check(
-        "TextEdit's first launch opens a document window",
-        window.as_ref().is_some_and(|w| w.app == "TextEdit"),
-        launched.text(),
-    );
-    check(
-        "no TextEdit window on the user's screen",
-        r.on_main_display("TextEdit")? == 0,
-        "",
-    );
-    if let Some(window) = &window {
+    fn cold_start_launch(&self) -> Result<Option<Window>> {
+        let (first_flash, launched) = watch_flash("TextEdit", || self.launch("TextEdit"))?;
+        check(
+            "TextEdit's first window shows on the user's screen 34 ms at most",
+            first_flash.ms <= FLASH_LIMIT,
+            format!("{} windows for {} ms", first_flash.windows, first_flash.ms),
+        );
+        // From here TextEdit runs, and the script measures its new windows'
+        // flashes itself.
+        allow_on_your_screen(
+            "TextEdit",
+            RUNNING_FLASH_LIMIT as u64,
+            "a running app's new window shows where the app puts it until the catch moves it",
+        );
+        let window = launched.window();
+        check(
+            "TextEdit's first launch opens a document window",
+            window.as_ref().is_some_and(|w| w.app == "TextEdit"),
+            launched.text(),
+        );
+        check(
+            "no TextEdit window on the user's screen",
+            self.on_main_display("TextEdit")? == 0,
+            "",
+        );
+        Ok(window)
+    }
+
+    fn document_typing(&self, window: &Window, textarea_value: &Regex) -> Result<()> {
         let id = window.window_id;
+        let doc_text = |id: u64| -> Result<String> {
+            Ok(capture(textarea_value, &self.state(id)?).unwrap_or_default())
+        };
         check(
             "the new document starts empty, with nothing restored",
             doc_text(id)?.is_empty(),
             quoted(&doc_text(id)?),
         );
         // The judge's sequence: type, select all, type over it, with no click.
-        r.computer(json!({ "action": "type", "text": "one two" }))?;
-        r.computer(json!({ "action": "key", "text": "cmd+a" }))?;
-        r.computer(json!({ "action": "type", "text": "X" }))?;
+        self.computer(json!({ "action": "type", "text": "one two" }))?;
+        self.computer(json!({ "action": "key", "text": "cmd+a" }))?;
+        self.computer(json!({ "action": "type", "text": "X" }))?;
         check(
             "type, cmd+a, type replaces the text",
             doc_text(id)? == "X",
             quoted(&doc_text(id)?),
         );
-        r.computer(json!({ "action": "key", "text": "cmd+a" }))?;
-        r.computer(json!({ "action": "key", "text": "BackSpace" }))?;
-        r.computer(json!({ "action": "type", "text": "Hello from an agent" }))?;
+        self.computer(json!({ "action": "key", "text": "cmd+a" }))?;
+        self.computer(json!({ "action": "key", "text": "BackSpace" }))?;
+        self.computer(json!({ "action": "type", "text": "Hello from an agent" }))?;
         check(
             "typing reaches the document",
-            r.state(id)?.contains("Hello from an agent"),
+            self.state(id)?.contains("Hello from an agent"),
             "",
         );
 
         // Menu shortcuts reach an app in the background.
-        r.computer(json!({ "action": "key", "text": "cmd+a" }))?;
-        r.computer(json!({ "action": "type", "text": "Replaced" }))?;
-        let value = capture(&textarea_value, &r.state(id)?);
+        self.computer(json!({ "action": "key", "text": "cmd+a" }))?;
+        self.computer(json!({ "action": "type", "text": "Replaced" }))?;
+        let value = capture(textarea_value, &self.state(id)?);
         check(
             "cmd+a selects all in a background app",
             value.as_deref() == Some("Replaced"),
             value.as_deref().map_or(String::new(), quoted),
         );
-
-        // The user takes over in the middle of a long type: it stops there,
-        // and the agent hears how far it got.
-        {
-            let viewer = Control::connect()?;
-            let typing = client.begin(
-                "computer",
-                json!({ "display_id": display_id, "action": "type", "text": "x".repeat(2000) }),
-            )?;
-            sleep_ms(400);
-            r.takeover(&viewer, true)?;
-            let stopped = typing.wait()?;
-            r.takeover(&viewer, false)?;
-            drop(viewer);
-            let text = stopped.text();
-            check(
-                "a takeover stops the agent's typing partway",
-                Regex::new(r"took over display \d+ after \d+ of 2000 characters")?.is_match(text),
-                cut(text, 140),
-            );
-            let typed: i64 = capture(&Regex::new(r"after (\d+) of")?, text)
-                .and_then(|n| n.parse().ok())
-                .unwrap_or(-1);
-            check(
-                "it stopped partway, not at the start or the end",
-                typed > 0 && typed < 2000,
-                typed.to_string(),
-            );
-        }
-
-        // The same for a held key and a drag: both let go when the user steps in.
-        {
-            let viewer = Control::connect()?;
-            let take_over = |mut args: Value| -> Result<(ToolResult, u128)> {
-                args["display_id"] = json!(display_id);
-                let work = client.begin("computer", args)?;
-                let started = Instant::now();
-                sleep_ms(300);
-                r.takeover(&viewer, true)?;
-                let reply = work.wait()?;
-                let ms = started.elapsed().as_millis();
-                r.takeover(&viewer, false)?;
-                Ok((reply, ms))
-            };
-            let (held, ms) =
-                take_over(json!({ "action": "hold_key", "text": "shift", "duration": 5 }))?;
-            check(
-                "a takeover releases a held key at once",
-                held.text().contains("keys were released early") && ms < 1500,
-                format!("{ms} ms: {}", cut(held.text(), 100)),
-            );
-            let w = window;
-            let (dragged, _) = take_over(json!({
-                "action": "left_click_drag",
-                "start_coordinate": [w.x + 40.0, w.y + 60.0],
-                "coordinate": [w.x + w.width - 40.0, w.y + w.height - 40.0],
-            }))?;
-            check(
-                "a takeover stops a drag short of its target",
-                dragged.text().contains("let go short of its target"),
-                cut(dragged.text(), 120),
-            );
-        }
+        self.takeover_stops_typing()?;
+        self.takeover_releases_hold_and_drag(window)?;
+        Ok(())
     }
 
-    // Two sessions launching the same app at once each get their own window.
-    {
+    fn takeover_stops_typing(&self) -> Result<()> {
+        let client = &self.client;
+        let display_id = self.display_id;
+        let viewer = Control::connect()?;
+        let typing = client.begin(
+            "computer",
+            json!({ "display_id": display_id, "action": "type", "text": "x".repeat(2000) }),
+        )?;
+        sleep_ms(400);
+        self.takeover(&viewer, true)?;
+        let stopped = typing.wait()?;
+        self.takeover(&viewer, false)?;
+        drop(viewer);
+        let text = stopped.text();
+        check(
+            "a takeover stops the agent's typing partway",
+            Regex::new(r"took over display \d+ after \d+ of 2000 characters")?.is_match(text),
+            cut(text, 140),
+        );
+        let typed: i64 = capture(&Regex::new(r"after (\d+) of")?, text)
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(-1);
+        check(
+            "it stopped partway, not at the start or the end",
+            typed > 0 && typed < 2000,
+            typed.to_string(),
+        );
+        Ok(())
+    }
+
+    fn takeover_releases_hold_and_drag(&self, window: &Window) -> Result<()> {
+        let client = &self.client;
+        let display_id = self.display_id;
+        let viewer = Control::connect()?;
+        let take_over = |mut args: Value| -> Result<(ToolResult, u128)> {
+            args["display_id"] = json!(display_id);
+            let work = client.begin("computer", args)?;
+            let started = Instant::now();
+            sleep_ms(300);
+            self.takeover(&viewer, true)?;
+            let reply = work.wait()?;
+            let ms = started.elapsed().as_millis();
+            self.takeover(&viewer, false)?;
+            Ok((reply, ms))
+        };
+        let (held, ms) =
+            take_over(json!({ "action": "hold_key", "text": "shift", "duration": 5 }))?;
+        check(
+            "a takeover releases a held key at once",
+            held.text().contains("keys were released early") && ms < 1500,
+            format!("{ms} ms: {}", cut(held.text(), 100)),
+        );
+        let w = window;
+        let (dragged, _) = take_over(json!({
+            "action": "left_click_drag",
+            "start_coordinate": [w.x + 40.0, w.y + 60.0],
+            "coordinate": [w.x + w.width - 40.0, w.y + w.height - 40.0],
+        }))?;
+        check(
+            "a takeover stops a drag short of its target",
+            dragged.text().contains("let go short of its target"),
+            cut(dragged.text(), 120),
+        );
+        Ok(())
+    }
+
+    fn concurrent_launches(&self) -> Result<()> {
+        let client = &self.client;
+        let display_id = self.display_id;
         let other = McpClient::start(&[(
             "CLAUDE_CODE_SESSION_ID",
             &format!("robust-other-{}", now_ms()),
@@ -387,79 +344,86 @@ fn body(r: &Robust, temporary: &mut Vec<String>) -> Result<()> {
         );
         check(
             "no window on the user's screen after concurrent launches",
-            r.on_main_display("TextEdit")? == 0,
+            self.on_main_display("TextEdit")? == 0,
             "",
         );
         other.tool("end_display", json!({ "display_id": second }))?;
         other.close();
+        Ok(())
     }
 
-    // Launched again while running: a second document, still not on the user's screen.
-    let (again_flash, again) = watch_flash("TextEdit", || r.launch("TextEdit"))?;
-    check_within(
-        "a running app's new window shows on the user's screen 150 ms at most",
-        again_flash.ms,
-        RUNNING_FLASH_LIMIT,
-        load_average(),
-        format!("{} windows for {} ms", again_flash.windows, again_flash.ms),
-    );
-    check(
-        "TextEdit launched again opens a window on the display",
-        again.window().is_some_and(|w| w.app == "TextEdit"),
-        again.text(),
-    );
-    check(
-        "still no TextEdit window on the user's screen",
-        r.on_main_display("TextEdit")? == 0,
-        "",
-    );
+    fn relaunch_and_open_files(&self, temporary: &mut Vec<String>) -> Result<()> {
+        let client = &self.client;
+        let display_id = self.display_id;
+        // Launched again while running: a second document, still not on the user's screen.
+        let (again_flash, again) = watch_flash("TextEdit", || self.launch("TextEdit"))?;
+        check_within(
+            "a running app's new window shows on the user's screen 150 ms at most",
+            again_flash.ms,
+            RUNNING_FLASH_LIMIT,
+            load_average(),
+            format!("{} windows for {} ms", again_flash.windows, again_flash.ms),
+        );
+        check(
+            "TextEdit launched again opens a window on the display",
+            again.window().is_some_and(|w| w.app == "TextEdit"),
+            again.text(),
+        );
+        check(
+            "still no TextEdit window on the user's screen",
+            self.on_main_display("TextEdit")? == 0,
+            "",
+        );
 
-    // A file opened in the running app: the window showing it is the agent's.
-    let file = format!("/tmp/agent-screen robust {}.txt", now_ms());
-    std::fs::write(&file, "robust\n")?;
-    let opened = client.tool(
-        "launch_app",
-        json!({ "display_id": display_id, "app": "TextEdit", "open": file }),
-    )?;
-    check(
-        "a file opened in a running app lands on the display",
-        opened
-            .window()
-            .is_some_and(|w| w.title.starts_with("agent-screen robust")),
-        cut(opened.text(), 160),
-    );
-    check(
-        "the file's window isn't on the user's screen",
-        r.on_main_display("TextEdit")? == 0,
-        "",
-    );
-    temporary.push(file);
-    // The same with a file URL.
-    let url_file = format!("/tmp/agent-screen url {}.txt", now_ms());
-    std::fs::write(&url_file, "robust\n")?;
-    let by_url = client.tool(
-        "launch_app",
-        json!({
-            "display_id": display_id,
-            "app": "TextEdit",
-            "open": format!("file://{}", url_file.replace(' ', "%20")),
-        }),
-    )?;
-    check(
-        "a file:// URL opens like its path",
-        by_url
-            .window()
-            .is_some_and(|w| w.title.starts_with("agent-screen url")),
-        cut(by_url.text(), 160),
-    );
-    temporary.push(url_file);
+        // A file opened in the running app: the window showing it is the agent's.
+        let file = format!("/tmp/agent-screen robust {}.txt", now_ms());
+        fs_err::write(&file, "robust\n")?;
+        let opened = client.tool(
+            "launch_app",
+            json!({ "display_id": display_id, "app": "TextEdit", "open": file }),
+        )?;
+        check(
+            "a file opened in a running app lands on the display",
+            opened
+                .window()
+                .is_some_and(|w| w.title.starts_with("agent-screen robust")),
+            cut(opened.text(), 160),
+        );
+        check(
+            "the file's window isn't on the user's screen",
+            self.on_main_display("TextEdit")? == 0,
+            "",
+        );
+        temporary.push(file);
+        // The same with a file URL.
+        let url_file = format!("/tmp/agent-screen url {}.txt", now_ms());
+        fs_err::write(&url_file, "robust\n")?;
+        let by_url = client.tool(
+            "launch_app",
+            json!({
+                "display_id": display_id,
+                "app": "TextEdit",
+                "open": format!("file://{}", url_file.replace(' ', "%20")),
+            }),
+        )?;
+        check(
+            "a file:// URL opens like its path",
+            by_url
+                .window()
+                .is_some_and(|w| w.title.starts_with("agent-screen url")),
+            cut(by_url.text(), 160),
+        );
+        temporary.push(url_file);
+        Ok(())
+    }
 
-    // Copy and paste between two documents, through accessibility.
-    {
-        let docs = r.windows_of("TextEdit")?;
+    fn copy_between_documents(&self) -> Result<()> {
+        let client = &self.client;
+        let display_id = self.display_id;
+        let docs = self.windows_of("TextEdit")?;
         let textarea = Regex::new(r"\[(\d+)\] textarea")?;
         let area = |id: u64| -> Result<Option<u64>> {
-            Ok(capture(&textarea, &r.state(id)?).and_then(|n| n.parse().ok()))
+            Ok(capture(&textarea, &self.state(id)?).and_then(|n| n.parse().ok()))
         };
         let act = |window_id: u64, element: Option<u64>, action: &str, value: Option<&str>| {
             let mut args = json!({
@@ -493,93 +457,97 @@ fn body(r: &Robust, temporary: &mut Vec<String>) -> Result<()> {
             !pasted.is_error && after.text().contains("Pasted."),
             cut(after.text(), 120),
         );
+        Ok(())
     }
 
-    // set_value on something without a settable value fails.
-    r.launch("Calculator")?;
-    let calc = r
-        .windows_of("Calculator")?
-        .into_iter()
-        .next()
-        .context("no Calculator window on the display")?;
-    let tree = r.state(calc.window_id)?;
-    let two: Option<u64> =
-        capture(&Regex::new(r#"\[(\d+)\] button "2""#)?, &tree).and_then(|n| n.parse().ok());
-    let set = client.tool(
-        "act_on_element",
-        json!({
-            "display_id": display_id,
-            "window_id": calc.window_id,
-            "element": two,
-            "action": "set_value",
-            "value": "9",
-        }),
-    )?;
-    check(
-        "set_value on a button fails",
-        set.is_error,
-        cut(set.text(), 120),
-    );
+    fn set_value_and_strays(&self) -> Result<()> {
+        let client = &self.client;
+        let display_id = self.display_id;
+        self.launch("Calculator")?;
+        let calc = self
+            .windows_of("Calculator")?
+            .into_iter()
+            .next()
+            .context("no Calculator window on the display")?;
+        let tree = self.state(calc.window_id)?;
+        let two: Option<u64> =
+            capture(&Regex::new(r#"\[(\d+)\] button "2""#)?, &tree).and_then(|n| n.parse().ok());
+        let set = client.tool(
+            "act_on_element",
+            json!({
+                "display_id": display_id,
+                "window_id": calc.window_id,
+                "element": two,
+                "action": "set_value",
+                "value": "9",
+            }),
+        )?;
+        check(
+            "set_value on a button fails",
+            set.is_error,
+            cut(set.text(), 120),
+        );
 
-    // place_window takes only strays of apps this session started.
-    let strays = r.list(true)?;
-    check(
-        "list_windows strays lists none when every window is on the display",
-        strays.get("windows").as_array().is_some_and(Vec::is_empty),
-        strays.structured_content.to_string(),
-    );
-    let not_ours = client.tool(
-        "place_window",
-        json!({ "display_id": display_id, "window_id": 1 }),
-    )?;
-    check(
-        "place_window refuses a window that isn't a stray of the session's apps",
-        not_ours.is_error,
-        cut(not_ours.text(), 120),
-    );
+        // place_window takes only strays of apps this session started.
+        let strays = self.list(true)?;
+        check(
+            "list_windows strays lists none when every window is on the display",
+            strays.get("windows").as_array().is_some_and(Vec::is_empty),
+            strays.structured_content.to_string(),
+        );
+        let not_ours = client.tool(
+            "place_window",
+            json!({ "display_id": display_id, "window_id": 1 }),
+        )?;
+        check(
+            "place_window refuses a window that isn't a stray of the session's apps",
+            not_ours.is_error,
+            cut(not_ours.text(), 120),
+        );
 
-    // Calculator runs and has one window: a second launch makes none, says
-    // so soon, and takes nothing.
-    let started_again = Instant::now();
-    let second = r.launch("Calculator")?;
-    let took_ms = started_again.elapsed().as_millis();
-    let structured = &second.structured_content;
-    check(
-        "launch_app on a running single-window app says no_new_window within 1.5 s",
-        // A window of null, not a missing one.
-        structured.get("window") == Some(&Value::Null)
-            && structured["reason"] == "no_new_window"
-            && took_ms < 1500,
-        format!("{} in {took_ms} ms", cut(&structured.to_string(), 120)),
-    );
+        // Calculator runs and has one window: a second launch makes none, says
+        // so soon, and takes nothing.
+        let started_again = Instant::now();
+        let second = self.launch("Calculator")?;
+        let took_ms = started_again.elapsed().as_millis();
+        let structured = &second.structured_content;
+        check(
+            "launch_app on a running single-window app says no_new_window within 1.5 s",
+            // A window of null, not a missing one.
+            structured.get("window") == Some(&Value::Null)
+                && structured["reason"] == "no_new_window"
+                && took_ms < 1500,
+            format!("{} in {took_ms} ms", cut(&structured.to_string(), 120)),
+        );
 
-    // Listing the tools tells the running app an agent loaded them, for the
-    // setup window.
-    client.request("tools/list", json!({}))?;
-    sleep_ms(500);
-    let ready = Control::connect()?.call("debugAgentReady", json!({}))?;
-    check(
-        "listing the tools tells the app which agent loaded them",
-        ready["agent"] == "smoke",
-        ready.to_string(),
-    );
+        // Listing the tools tells the running app an agent loaded them, for the
+        // setup window.
+        client.request("tools/list", json!({}))?;
+        sleep_ms(500);
+        let ready = Control::connect()?.call("debugAgentReady", json!({}))?;
+        check(
+            "listing the tools tells the app which agent loaded them",
+            ready["agent"] == "smoke",
+            ready.to_string(),
+        );
+        Ok(())
+    }
 
-    // Window ownership: a window the agent's action opens goes to the display;
-    // one that opens with no action near it stays put, and the agent may
-    // place it.
-    {
-        let shown = r.windows_of("TextEdit")?;
+    fn window_ownership(&self, cold_start: Instant) -> Result<()> {
+        let client = &self.client;
+        let display_id = self.display_id;
+        let shown = self.windows_of("TextEdit")?;
         let front = shown.last().context("no TextEdit window on the display")?;
         // The title bar's right end, clear of the title: a click on a
         // document's title can open its rename popover.
-        r.computer(json!({
+        self.computer(json!({
             "action": "left_click",
             "coordinate": [front.x + front.width - 30.0, front.y + 10.0],
         }))?;
-        let main_at_key = r.on_main_display("TextEdit")?;
-        let key = r.computer(json!({ "action": "key", "text": "cmd+n" }))?;
+        let main_at_key = self.on_main_display("TextEdit")?;
+        let key = self.computer(json!({ "action": "key", "text": "cmd+n" }))?;
         sleep_ms(1000);
-        let added: Vec<Window> = r
+        let added: Vec<Window> = self
             .windows_of("TextEdit")?
             .into_iter()
             .filter(|w| !shown.iter().any(|s| s.window_id == w.window_id))
@@ -594,7 +562,7 @@ fn body(r: &Robust, temporary: &mut Vec<String>) -> Result<()> {
             format!(
                 "new on the display: {}; {main_at_key} -> {} on the user's screen; {}",
                 json!(described),
-                r.on_main_display("TextEdit")?,
+                self.on_main_display("TextEdit")?,
                 cut(key.text(), 80)
             ),
         );
@@ -604,7 +572,7 @@ fn body(r: &Robust, temporary: &mut Vec<String>) -> Result<()> {
         if let Some(left) = past_cold_start.checked_sub(cold_start.elapsed()) {
             std::thread::sleep(left);
         }
-        let main_before = r.on_main_display("TextEdit")?;
+        let main_before = self.on_main_display("TextEdit")?;
         // From here the script puts windows on the user's screen on
         // purpose, until TextEdit quits at the end: this late one, the one
         // taken back and the one the user makes after. The agent's Command-N
@@ -619,16 +587,16 @@ fn body(r: &Robust, temporary: &mut Vec<String>) -> Result<()> {
         sleep_ms(1500);
         check(
             "a window that opens long after the agent's last action stays put",
-            r.on_main_display("TextEdit")? == main_before + 1,
+            self.on_main_display("TextEdit")? == main_before + 1,
             format!("made {made_at:.1} s after TextEdit's cold start began"),
         );
-        let moved = r.computer(json!({ "action": "mouse_move", "coordinate": [1270, 790] }))?;
+        let moved = self.computer(json!({ "action": "mouse_move", "coordinate": [1270, 790] }))?;
         check(
             "the agent's next screenshot names the window that stayed",
             moved.text().contains("call place_window with that id"),
             cut(moved.text(), 200),
         );
-        let late_strays = r.list(true)?;
+        let late_strays = self.list(true)?;
         let late = late_strays
             .windows()
             .unwrap_or_default()
@@ -650,66 +618,133 @@ fn body(r: &Robust, temporary: &mut Vec<String>) -> Result<()> {
                 cut(placed.text(), 120),
             );
         }
+        Ok(())
     }
 
-    // The user takes a TextEdit window back: TextEdit is theirs from then on.
-    // A window they make next stays on their screen and isn't a stray.
-    let control = Control::connect()?;
-    let mine = r
-        .windows_of("TextEdit")?
-        .into_iter()
-        .next()
-        .context("no TextEdit window on the display")?;
-    control.call(
-        "debugTakeBack",
-        json!({ "displayId": display_id, "windowId": mine.window_id }),
-    )?;
-    try_osa("tell application \"TextEdit\" to make new document")?;
-    sleep_ms(1500);
-    let shown_after: Vec<String> = r
-        .windows_of("TextEdit")?
-        .iter()
-        .map(|w| format!("{} {}", w.window_id, w.title))
-        .collect();
-    check(
-        "after a take-back, a window the user makes stays on their screen",
-        r.on_main_display("TextEdit")? >= 2,
-        format!(
-            "taken back {}; on the display: {}",
-            mine.window_id,
-            shown_after.join(", ")
-        ),
-    );
-    let after = r.list(true)?;
-    check(
-        "after a take-back, strays lists none of the user's windows",
-        after.get("windows").as_array().is_some_and(Vec::is_empty),
-        cut(&after.structured_content.to_string(), 160),
-    );
-    // A window taken back is the user's: place_window asks them with a
-    // Window Request (ADR 0007), and they answer Keep, as the card's
-    // button would.
-    let keep = std::thread::spawn(move || {
-        sleep_ms(800);
-        Control::connect()?.call(
-            "debugAnswerWindow",
-            json!({ "displayId": display_id, "give": false }),
-        )
-    });
-    let back = client.tool(
-        "place_window",
-        json!({ "display_id": display_id, "window_id": mine.window_id }),
-    )?;
-    let kept = keep.join().expect("answer thread");
-    check(
-        "place_window asks for the window taken back, and Keep leaves it with the user",
-        back.is_error
-            && back.text().contains("declined")
-            && !r
-                .windows_of("TextEdit")?
-                .iter()
-                .any(|w| w.window_id == mine.window_id),
-        format!("{}; answer: {kept:?}", cut(back.text(), 120)),
-    );
-    Ok(())
+    fn user_take_back(&self) -> Result<()> {
+        let client = &self.client;
+        let display_id = self.display_id;
+        let control = Control::connect()?;
+        let mine = self
+            .windows_of("TextEdit")?
+            .into_iter()
+            .next()
+            .context("no TextEdit window on the display")?;
+        control.call(
+            "debugTakeBack",
+            json!({ "displayId": display_id, "windowId": mine.window_id }),
+        )?;
+        try_osa("tell application \"TextEdit\" to make new document")?;
+        sleep_ms(1500);
+        let shown_after: Vec<String> = self
+            .windows_of("TextEdit")?
+            .iter()
+            .map(|w| format!("{} {}", w.window_id, w.title))
+            .collect();
+        check(
+            "after a take-back, a window the user makes stays on their screen",
+            self.on_main_display("TextEdit")? >= 2,
+            format!(
+                "taken back {}; on the display: {}",
+                mine.window_id,
+                shown_after.join(", ")
+            ),
+        );
+        let after = self.list(true)?;
+        check(
+            "after a take-back, strays lists none of the user's windows",
+            after.get("windows").as_array().is_some_and(Vec::is_empty),
+            cut(&after.structured_content.to_string(), 160),
+        );
+        // A window taken back is the user's: place_window asks them with a
+        // Window Request (ADR 0007), and they answer Keep, as the card's
+        // button would.
+        let keep = std::thread::spawn(move || {
+            sleep_ms(800);
+            Control::connect()?.call(
+                "debugAnswerWindow",
+                json!({ "displayId": display_id, "give": false }),
+            )
+        });
+        let back = client.tool(
+            "place_window",
+            json!({ "display_id": display_id, "window_id": mine.window_id }),
+        )?;
+        let kept = keep.join().expect("answer thread");
+        check(
+            "place_window asks for the window taken back, and Keep leaves it with the user",
+            back.is_error
+                && back.text().contains("declined")
+                && !self
+                    .windows_of("TextEdit")?
+                    .iter()
+                    .any(|w| w.window_id == mine.window_id),
+            format!("{}; answer: {kept:?}", cut(back.text(), 120)),
+        );
+        Ok(())
+    }
+}
+
+/// The first capture of `pattern` in `text`.
+fn capture(pattern: &Regex, text: &str) -> Option<String> {
+    pattern.captures(text).map(|c| c[1].to_string())
+}
+
+fn main() -> ExitCode {
+    if running("TextEdit") || running("Calculator") {
+        skip("TextEdit or Calculator is the user's");
+    }
+    // Launching windows can show them on the user's screen for a moment.
+    if instance().is_some() && !wait_for_idle() {
+        return ExitCode::FAILURE;
+    }
+    run(|| in_test_app(test))
+}
+
+fn test() -> Result<()> {
+    let lister = tool("onscreen")?;
+    tool("flash")?;
+    let client = McpClient::start(&[("CLAUDE_CODE_SESSION_ID", &format!("robust-{}", now_ms()))])?;
+    let display_id = client
+        .tool("create_display", json!({ "title": "Robust" }))?
+        .display_id()
+        .context("create_display gave no display")?;
+    let robust = Robust {
+        client,
+        display_id,
+        lister,
+    };
+
+    // Files TextEdit has open stay until the end: deleting one under it can
+    // raise an autosave sheet later.
+    let mut temporary = Vec::new();
+    let result = body(&robust, &mut temporary);
+
+    robust
+        .client
+        .tool("end_display", json!({ "display_id": display_id }))
+        .ok();
+    quit_discarding("TextEdit");
+    quit_app("Calculator");
+    for f in &temporary {
+        sh_lenient("/bin/rm", &["-f", f]);
+    }
+    robust.client.close();
+    result
+}
+
+fn body(r: &Robust, temporary: &mut Vec<String>) -> Result<()> {
+    let textarea_value = Regex::new(r#"textarea[^\n]*value="([^"]*)""#)?;
+    r.empty_display_screenshots()?;
+    let cold_start = Instant::now();
+    let window = r.cold_start_launch()?;
+    if let Some(window) = &window {
+        r.document_typing(window, &textarea_value)?;
+    }
+    r.concurrent_launches()?;
+    r.relaunch_and_open_files(temporary)?;
+    r.copy_between_documents()?;
+    r.set_value_and_strays()?;
+    r.window_ownership(cold_start)?;
+    r.user_take_back()
 }

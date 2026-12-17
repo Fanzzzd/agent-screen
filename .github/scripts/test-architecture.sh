@@ -37,7 +37,7 @@ metadata() { # <package json>...
 }
 
 good_crates() {
-  metadata "$(pkg agent-screen-model futures serde_json)" \
+  metadata "$(pkg agent-screen-model futures-channel serde serde_json thiserror rustc-hash hex smol_str gpui_shared_string)" \
     "$(pkg agent-screen-store agent-screen-model)" \
     "$(pkg agent-screen-mcp agent-screen-model agent-screen-store tokio)" \
     "$(pkg agent-screen agent-screen-model gpui objc2)"
@@ -55,10 +55,73 @@ expect "allowed crate and module edges pass; comments ignored" pass run
 
 metadata "$(pkg agent-screen-model agent-screen-store)"
 expect "model depending on store fails" fail run
-metadata "$(pkg agent-screen-model rusqlite)"
-expect "model taking an unlisted dependency fails" fail run
-metadata "$(pkg agent-screen-store agent-screen-model objc2-app-kit)"
-expect "store depending on a macOS binding fails" fail run
+for bad in rusqlite tokio rustix async-fs smol libsqlite3-sys tracing objc \
+  memmap2 libloading blocking futures futures-executor which winreg \
+  getrandom num_cpus console anstyle-wincon \
+  apple-cf apple-metal cgl raw-window-metal; do
+  metadata "$(pkg agent-screen-model "$bad")"
+  expect "model taking forbidden dep $bad fails" fail run
+done
+cat > "$tmp/meta.json" <<'JSON'
+{
+  "workspace_members": ["agent-screen-model#0.1.0"],
+  "packages": [
+    {"id": "agent-screen-model#0.1.0", "name": "agent-screen-model", "dependencies": [{"name": "innocent-wrapper", "kind": null}]},
+    {"id": "innocent-wrapper#0.1.0", "name": "innocent-wrapper", "dependencies": [{"name": "libc", "kind": null}]},
+    {"id": "libc#0.2.0", "name": "libc", "dependencies": []}
+  ],
+  "resolve": {
+    "nodes": [
+      {"id": "agent-screen-model#0.1.0", "deps": [{"pkg": "innocent-wrapper#0.1.0", "dep_kinds": [{"kind": null}]}]},
+      {"id": "innocent-wrapper#0.1.0", "deps": [{"pkg": "libc#0.2.0", "dep_kinds": [{"kind": null}]}]},
+      {"id": "libc#0.2.0", "deps": []}
+    ]
+  }
+}
+JSON
+expect "model pulling libc transitively through an unlisted crate fails" fail run
+cat > "$tmp/meta.json" <<'JSON'
+{
+  "workspace_members": ["agent-screen-model#0.1.0"],
+  "packages": [
+    {"id": "agent-screen-model#0.1.0", "name": "agent-screen-model", "dependencies": [{"name": "proptest", "kind": "dev"}]},
+    {"id": "proptest#1.0.0", "name": "proptest", "dependencies": [{"name": "libc", "kind": null}]},
+    {"id": "libc#0.2.0", "name": "libc", "dependencies": []}
+  ],
+  "resolve": {
+    "nodes": [
+      {"id": "agent-screen-model#0.1.0", "deps": [{"pkg": "proptest#1.0.0", "dep_kinds": [{"kind": "dev"}]}]},
+      {"id": "proptest#1.0.0", "deps": [{"pkg": "libc#0.2.0", "dep_kinds": [{"kind": null}]}]},
+      {"id": "libc#0.2.0", "deps": []}
+    ]
+  }
+}
+JSON
+expect "model dev-dependency pulling libc transitively still passes" pass run
+cat > "$tmp/meta.json" <<'JSON'
+{
+  "workspace_members": ["agent-screen-model#0.1.0"],
+  "packages": [
+    {"id": "agent-screen-model#0.0.1-external", "name": "agent-screen-model", "dependencies": []},
+    {"id": "agent-screen-model#0.1.0", "name": "agent-screen-model", "dependencies": [{"name": "innocent-wrapper", "kind": null}]},
+    {"id": "innocent-wrapper#0.1.0", "name": "innocent-wrapper", "dependencies": [{"name": "libc", "kind": null}]},
+    {"id": "libc#0.2.0", "name": "libc", "dependencies": []}
+  ],
+  "resolve": {
+    "nodes": [
+      {"id": "agent-screen-model#0.0.1-external", "deps": []},
+      {"id": "agent-screen-model#0.1.0", "deps": [{"pkg": "innocent-wrapper#0.1.0", "dep_kinds": [{"kind": null}]}]},
+      {"id": "innocent-wrapper#0.1.0", "deps": [{"pkg": "libc#0.2.0", "dep_kinds": [{"kind": null}]}]},
+      {"id": "libc#0.2.0", "deps": []}
+    ]
+  }
+}
+JSON
+expect "external package with same name cannot shadow workspace model in transitive check" fail run
+for mac in objc2-app-kit objc apple-cf apple-metal cgl raw-window-metal; do
+  metadata "$(pkg agent-screen-store agent-screen-model "$mac")"
+  expect "store depending on macOS binding $mac fails" fail run
+done
 metadata "$(pkg agent-screen-new)"
 expect "a workspace crate without a rule fails" fail run
 good_crates
@@ -78,5 +141,42 @@ expect "--tighten drops it" pass run --tighten
 printf '1 mac->ui apps/macos/src/mac/c.rs\n' > "$tmp/base.txt"
 printf '1 mac->ui apps/macos/src/mac/c.rs\n1 mac->ui apps/macos/src/mac/d.rs\n' > "$tmp/r.txt"
 expect "adding an entry against the base fails" fail run --base-ratchet "$tmp/base.txt"
+
+: > "$tmp/r.txt"
+mkdir -p "$src/control/agent" "$src/control/debug"
+printf 'fn d() { crate::ui::shell::current(); }\n' > "$src/control/debug/surfaces.rs"
+printf 'fn v() { crate::ui::shell::current(); }\n' > "$src/control/debug_visual.rs"
+expect "control/debug test harness may reach ui" pass run
+
+printf 'fn a() { crate::ui::shell::current(); }\n' > "$src/control/agent/mod.rs"
+expect "production control/agent naming ui fails" fail run
+
+# Model no_std facade structural checks.
+rm -f "$src/control/agent/mod.rs"
+model_src="$tmp/crates/model/src"
+mkdir -p "$model_src"
+printf '#![cfg_attr(not(test), no_std)]\nmod host;\n' > "$model_src/lib.rs"
+printf 'extern crate std;\n' > "$model_src/host.rs"
+expect "model with no_std and private host.rs facade passes" pass run
+
+printf 'mod host;\n' > "$model_src/lib.rs"
+expect "model missing no_std attribute fails" fail run
+
+printf '#![cfg_attr(not(test), no_std)]\nmod host;\n' > "$model_src/lib.rs"
+printf 'pub extern crate std;\n' > "$model_src/host.rs"
+expect "model host.rs with pub extern crate std fails" fail run
+
+printf 'extern crate std;\npub(crate) use std::time::Instant;\n' > "$model_src/host.rs"
+expect "model host.rs with allowlisted std re-export passes" pass run
+
+printf 'extern crate std;\npub(crate) use std::fs::File;\n' > "$model_src/host.rs"
+expect "model host.rs with disallowed std::fs::File fails" fail run
+
+printf 'extern crate std;\npub(crate) fn leak() { let _ = std::fs::read("/"); }\n' > "$model_src/host.rs"
+expect "model host.rs with function body fails" fail run
+
+printf 'extern crate std;\n' > "$model_src/host.rs"
+printf 'extern crate std;\n' > "$model_src/leak.rs"
+expect "model extern crate std outside host.rs fails" fail run
 
 exit "$failed"

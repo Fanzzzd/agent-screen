@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use subtle::ConstantTimeEq;
 
-/// A sealed record as `get_sealed` and `take_sealed` read it.
+/// A sealed record as `get_sealed` reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Sealed<R> {
     /// The seal checks: the app wrote this value last.
@@ -50,11 +50,11 @@ pub enum Check {
 impl Check {
     pub fn as_str(self) -> &'static str {
         match self {
-            Check::Good => "good",
-            Check::Unsealed => "unsealed",
-            Check::Stale => "stale",
-            Check::Forged => "forged",
-            Check::NoKey => "no_key",
+            Self::Good => "good",
+            Self::Unsealed => "unsealed",
+            Self::Stale => "stale",
+            Self::Forged => "forged",
+            Self::NoKey => "no_key",
         }
     }
 }
@@ -106,16 +106,16 @@ impl std::fmt::Debug for KeyState {
 impl KeyState {
     /// A new key from the system's random source; None when it can't be
     /// read.
-    pub fn fresh() -> Option<KeyState> {
+    pub fn fresh() -> Option<Self> {
         use std::io::Read;
         let mut key = [0u8; 32];
-        std::fs::File::open("/dev/urandom")
+        fs_err::File::open("/dev/urandom")
             .and_then(|mut f| f.read_exact(&mut key))
             .ok()?;
         if key == [0u8; 32] {
             return None;
         }
-        Some(KeyState {
+        Some(Self {
             key,
             seq: BTreeMap::new(),
         })
@@ -131,7 +131,7 @@ impl KeyState {
     }
 
     /// None unless the key is 32 bytes and every seq a number.
-    pub fn from_json(text: &[u8]) -> Option<KeyState> {
+    pub fn from_json(text: &[u8]) -> Option<Self> {
         let value: Value = serde_json::from_slice(text).ok()?;
         let key = base64::engine::general_purpose::STANDARD
             .decode(value.get("k")?.as_str()?)
@@ -145,7 +145,7 @@ impl KeyState {
                 .collect::<Option<_>>()?,
             Some(_) => return None,
         };
-        Some(KeyState { key, seq })
+        Some(Self { key, seq })
     }
 
     /// Advance `domain` and seal `payload` at the new seq.
@@ -221,16 +221,10 @@ pub fn acl_partitions(description: &str) -> Option<Vec<String>> {
     let text = if description.starts_with('<') {
         description.to_string()
     } else {
-        if description.is_empty()
-            || !description.len().is_multiple_of(2)
-            || !description.bytes().all(|b| b.is_ascii_hexdigit())
-        {
+        if description.is_empty() {
             return None;
         }
-        let bytes = (0..description.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&description[i..i + 2], 16).ok())
-            .collect::<Option<Vec<u8>>>()?;
+        let bytes = hex::decode(description).ok()?;
         String::from_utf8(bytes).ok()?
     };
     PlistReader { rest: &text }.partitions()
@@ -330,12 +324,12 @@ pub struct FileSealer {
 impl FileSealer {
     pub const ALG: u8 = 1;
 
-    pub fn open(dir: &Path, instance: Option<&str>) -> FileSealer {
+    pub fn open(dir: &Path, instance: Option<&str>) -> Self {
         let name = match instance {
             None => "seal.key".to_string(),
             Some(name) => format!("seal-{name}.key"),
         };
-        FileSealer {
+        Self {
             path: dir.join(name),
         }
     }
@@ -348,41 +342,33 @@ impl FileSealer {
     /// is none, and write it back when `job` says so. None when the file
     /// can't be read, made or written.
     fn with<T>(&self, job: impl FnOnce(&mut KeyState) -> (T, bool)) -> Option<T> {
-        use std::os::unix::fs::OpenOptionsExt;
-        let dir = self.path.parent()?;
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)
-                .ok()?;
-        }
         let mut lock_name = self.path.file_name()?.to_os_string();
         lock_name.push(".lock");
-        let lock = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(self.path.with_file_name(lock_name))
-            .ok()?;
-        lock.lock().ok()?;
-        let (mut state, made) = match std::fs::read(&self.path) {
-            Ok(text) => match KeyState::from_json(&text) {
-                Some(state) => (state, false),
-                None => {
-                    log::warn!(
+        let _lock = match crate::part::lock_file(
+            &self.path.with_file_name(lock_name),
+            crate::part::Lock::Exclusive,
+        ) {
+            Ok(lock) => lock,
+            Err(error) => {
+                tracing::warn!("seal: {} lock: {error}", self.path.display());
+                return None;
+            }
+        };
+        let (mut state, made) = match fs_err::read(&self.path) {
+            Ok(text) => {
+                if let Some(state) = KeyState::from_json(&text) {
+                    (state, false)
+                } else {
+                    tracing::warn!(
                         "seal: {} can't be read; a new key voids every seal",
                         self.path.display()
                     );
                     (KeyState::fresh()?, true)
                 }
-            },
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (KeyState::fresh()?, true),
             Err(e) => {
-                log::warn!("seal: {}: {e}", self.path.display());
+                tracing::warn!("seal: {}: {e}", self.path.display());
                 return None;
             }
         };
@@ -395,8 +381,8 @@ impl FileSealer {
 
     /// A new temp file beside the key, made here with mode 0600: never one
     /// that was already there, whose mode another process chose.
-    fn temp(&self) -> Option<(PathBuf, std::fs::File)> {
-        use std::os::unix::fs::OpenOptionsExt;
+    fn temp(&self) -> Option<(PathBuf, fs_err::File)> {
+        use fs_err::os::unix::fs::OpenOptionsExt;
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         for _ in 0..8 {
@@ -407,21 +393,21 @@ impl FileSealer {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             let temp = PathBuf::from(temp);
-            match std::fs::OpenOptions::new()
+            match fs_err::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .open(&temp)
             {
                 Ok(file) => return Some((temp, file)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => {
-                    log::warn!("seal: temp {}: {e}", temp.display());
+                    tracing::warn!("seal: temp {}: {e}", temp.display());
                     return None;
                 }
             }
         }
-        log::warn!("seal: no free temp name beside {}", self.path.display());
+        tracing::warn!("seal: no free temp name beside {}", self.path.display());
         None
     }
 
@@ -433,13 +419,15 @@ impl FileSealer {
         let written = file
             .write_all(state.to_json().as_bytes())
             .and_then(|()| file.sync_all())
-            .and_then(|()| std::fs::rename(&temp, &self.path))
+            .and_then(|()| fs_err::rename(&temp, &self.path))
             .and_then(|()| {
-                std::fs::File::open(self.path.parent().unwrap_or(Path::new(".")))?.sync_all()
+                fs_err::File::open(self.path.parent().unwrap_or_else(|| Path::new(".")))?.sync_all()
             });
         if let Err(e) = written {
-            log::warn!("seal: write {}: {e}", self.path.display());
-            let _ = std::fs::remove_file(&temp);
+            tracing::warn!("seal: write {}: {e}", self.path.display());
+            if let Err(e) = fs_err::remove_file(&temp) {
+                tracing::warn!("seal: remove {}: {e}", temp.display());
+            }
             return false;
         }
         true
@@ -470,20 +458,14 @@ mod tests {
     use super::*;
 
     fn hex(text: &str) -> String {
-        use std::fmt::Write as _;
-        let mut out = String::with_capacity(text.len() * 2);
-        for b in text.bytes() {
-            let _ = write!(out, "{b:02x}");
-        }
-        out
+        hex::encode(text)
     }
 
     fn plist(strings: &[&str]) -> String {
-        use std::fmt::Write as _;
-        let mut items = String::new();
-        for s in strings {
-            let _ = writeln!(items, "\t\t<string>{s}</string>");
-        }
+        let items: String = strings
+            .iter()
+            .map(|s| ["\t\t<string>", s, "</string>\n"].concat())
+            .collect();
         format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Partitions</key>\n\t<array>\n{items}\t</array>\n</dict>\n</plist>\n"
         )

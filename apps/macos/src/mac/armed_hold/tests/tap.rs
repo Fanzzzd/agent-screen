@@ -1,8 +1,7 @@
-use super::*;
-
 use super::super::delivery::{finish_matching, finish_with};
 use super::super::tap::{handle_seen_with, handle_tap_disabled_with};
 use super::super::{Held, NEXT, Queued, STATE, State, held, hold_active_with, holding, state};
+use super::*;
 use agent_screen_model::autonomy::Mode;
 use agent_screen_model::key_hold::{Armed, ArmedEvent, ArmedVerdict, Kind};
 use objc2_core_graphics::{CGEvent, CGEventField, CGEventType};
@@ -11,7 +10,7 @@ use std::time::Instant;
 
 #[test]
 fn armed_held_button_accounting_runs_under_state_lock() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = TEST_LOCK.lock();
     reset_test_state();
 
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -35,7 +34,7 @@ fn armed_held_button_accounting_runs_under_state_lock() {
     let swallowed = handle_seen_with(CGEventType::LeftMouseDown, &ev, |cg_ev| {
         // `STATE` is non-reentrant: `WouldBlock` proves `account_held`
         // ran strictly inside the `STATE` critical section.
-        called_under_lock = matches!(STATE.try_lock(), Err(TryLockError::WouldBlock));
+        called_under_lock = STATE.try_lock().is_none();
         noted_under_lock = crate::mac::real_input::noted_here();
         crate::mac::real_input::held_user_buttons(cg_ev);
     });
@@ -65,7 +64,7 @@ fn armed_held_button_accounting_runs_under_state_lock() {
 
 #[test]
 fn draining_held_button_accounting_runs_under_state_lock() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = TEST_LOCK.lock();
     reset_test_state();
 
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -83,7 +82,7 @@ fn draining_held_button_accounting_runs_under_state_lock() {
         deadline: None,
         held: vec![Queued::pre_expiry(
             Kind::KeyDown,
-            Held(synthetic_event(CGEventType::KeyDown)),
+            Held::new(synthetic_event(CGEventType::KeyDown)),
         )],
         tap_failed: false,
         tap_broken: false,
@@ -104,7 +103,7 @@ fn draining_held_button_accounting_runs_under_state_lock() {
             // STATE is now State::Draining; queue a user LeftMouseDown into it.
             let mouse_ev = synthetic_event(CGEventType::LeftMouseDown);
             swallowed = handle_seen_with(CGEventType::LeftMouseDown, &mouse_ev, |cg_ev| {
-                called_under_lock = matches!(STATE.try_lock(), Err(TryLockError::WouldBlock));
+                called_under_lock = STATE.try_lock().is_none();
                 noted_under_lock = crate::mac::real_input::noted_here();
                 crate::mac::real_input::held_user_buttons(cg_ev);
             });
@@ -136,7 +135,7 @@ fn draining_held_button_accounting_runs_under_state_lock() {
 
 #[test]
 fn a_held_key_counts_as_the_users_input() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = TEST_LOCK.lock();
     reset_test_state();
     // The observer never sees a key the hold swallows: a Keyboard
     // Borrow reads the count to know the user came back.
@@ -155,7 +154,7 @@ fn a_held_key_counts_as_the_users_input() {
 
 #[test]
 fn a_key_dropped_from_a_full_hold_counts_as_the_users_input() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = TEST_LOCK.lock();
     reset_test_state();
     let mut armed = Armed::new();
     let mut at = 0;
@@ -174,7 +173,7 @@ fn a_key_dropped_from_a_full_hold_counts_as_the_users_input() {
 
 #[test]
 fn agent_screens_own_event_is_not_the_users_input() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = TEST_LOCK.lock();
     reset_test_state();
     arm(Mode::Auto, Armed::new(), Vec::new());
     let noted = crate::mac::real_input::noted_here();
@@ -197,12 +196,12 @@ fn agent_screens_own_event_is_not_the_users_input() {
 
 #[test]
 fn tap_reenable_failure_immediately_marks_hold_inactive() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = TEST_LOCK.lock();
     reset_test_state();
     let id = arm(Mode::Yolo, Armed::new(), Vec::new());
     let mut active_checked_under_lock = false;
     assert!(hold_active_with(id, || {
-        active_checked_under_lock = matches!(STATE.try_lock(), Err(TryLockError::WouldBlock));
+        active_checked_under_lock = STATE.try_lock().is_none();
         true
     }));
     assert!(
@@ -217,7 +216,7 @@ fn tap_reenable_failure_immediately_marks_hold_inactive() {
     let mut reenable_under_lock = false;
     assert_eq!(
         handle_tap_disabled_with(|| {
-            reenable_under_lock = matches!(STATE.try_lock(), Err(TryLockError::WouldBlock));
+            reenable_under_lock = STATE.try_lock().is_none();
             true
         }),
         None
@@ -249,12 +248,15 @@ fn tap_reenable_failure_immediately_marks_hold_inactive() {
 
 #[test]
 fn hold_active_and_tap_disabled_reject_draining_hold() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = TEST_LOCK.lock();
     reset_test_state();
     let id = arm(
         Mode::Yolo,
         Armed::new(),
-        vec![(Kind::KeyDown, Held(synthetic_event(CGEventType::KeyDown)))],
+        vec![(
+            Kind::KeyDown,
+            Held::new(synthetic_event(CGEventType::KeyDown)),
+        )],
     );
 
     let mut active_while_draining = true;

@@ -56,7 +56,7 @@ impl BuildIdentity {
 }
 
 /// The version this build calls itself: a Nightly build's, which
-/// release.sh passes as AGENTSCREEN_VERSION at build time and stamps into
+/// release.sh passes as `AGENTSCREEN_VERSION` at build time and stamps into
 /// the bundle (ADR 0012), else the crate's `package_version`.
 pub fn release_version(package_version: &str) -> String {
     match env!("AGENTSCREEN_STAMPED_VERSION") {
@@ -100,7 +100,7 @@ fn process_identity(package_version: &str) -> ProcessIdentity {
 }
 
 /// The app answers from its own compiled constants, without consulting a file
-/// at current_exe or a checkout. Called before any session/display routing.
+/// at `current_exe` or a checkout. Called before any session/display routing.
 pub fn app_identity(package_version: &str) -> Value {
     json!({
         "report_schema_version": REPORT_SCHEMA_VERSION,
@@ -111,11 +111,10 @@ pub fn app_identity(package_version: &str) -> Value {
 /// Shared NDJSON dispatcher for the app's additive read-only method. It has
 /// no session, display, OS input, filesystem or GUI dependencies.
 pub fn control_reply(id: Value, method: &str, package_version: &str) -> Option<Value> {
-    (method == "getDiagnostics").then(|| {
-        json!({
-            "id": id,
-            "result": app_identity(package_version)
-        })
+    (method == crate::protocol::ControlMethod::GetDiagnostics.as_ref()).then(|| {
+        let mut reply = json!({ "result": app_identity(package_version) });
+        reply["id"] = id;
+        reply
     })
 }
 
@@ -159,7 +158,7 @@ pub struct AppReport {
 
 impl AppReport {
     fn without(status: AppStatus) -> Self {
-        AppReport {
+        Self {
             status,
             identity: None,
             ended_displays: Vec::new(),
@@ -261,7 +260,7 @@ impl Report {
     }
 }
 
-/// Opens only a short-lived diagnostics connection. Never calls Control::open,
+/// Opens only a short-lived diagnostics connection. Never calls `Control::open`,
 /// greets/registers a session, starts the app, or closes a session's connection.
 pub async fn collect(collector: Collector, package_version: &str) -> Report {
     collect_with(collector, package_version, endpoint::connect(), TIMEOUT).await
@@ -319,23 +318,23 @@ fn instance_label(instance: Option<&str>) -> &'static str {
     }
 }
 
-pub const CLI_USAGE: &str = "Usage: AgentScreen diagnostics [--json]\n\nReport this CLI and the responding app without starting it.\nFor the failing MCP process, collect get_diagnostics in that session.\nOlder builds: AgentScreen --version. See docs/REPORTING_BUGS.md.\n";
-
-/// The app and development binary use this same CLI path. Help and invalid
-/// arguments return before constructing a runtime or opening an endpoint.
-pub fn cli(args: &[String], package_version: &str) -> anyhow::Result<String> {
-    if args == ["--help"] || args == ["-h"] {
-        return Ok(CLI_USAGE.into());
-    }
-    if !args.is_empty() && args != ["--json"] {
-        anyhow::bail!("{CLI_USAGE}");
-    }
+/// Collect and format diagnostics for the CLI and status card without starting the app.
+pub fn run_cli(as_json: bool, package_version: &str) -> anyhow::Result<String> {
     let report = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(collect(Collector::Cli, package_version));
-    if args == ["--json"] {
-        return Ok(format!("{}\n", serde_json::to_string_pretty(&report)?));
+    format_cli(
+        &report,
+        as_json,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+}
+
+fn format_cli(report: &Report, as_json: bool, os: &str, arch: &str) -> anyhow::Result<String> {
+    if as_json {
+        return Ok(format!("{}\n", serde_json::to_string_pretty(report)?));
     }
     let app = report
         .app
@@ -349,8 +348,8 @@ pub fn cli(args: &[String], package_version: &str) -> anyhow::Result<String> {
         report.app.status,
         app,
         report.instance,
-        std::env::consts::OS,
-        std::env::consts::ARCH,
+        os,
+        arch,
         report.comparison,
         report.guidance,
     ))
@@ -358,7 +357,7 @@ pub fn cli(args: &[String], package_version: &str) -> anyhow::Result<String> {
 
 pub fn version(package_version: &str) -> String {
     format!(
-        "Agent Screen {}. For bug reports use diagnostics --json or MCP get_diagnostics.",
+        "{}. For bug reports use diagnostics --json or MCP get_diagnostics.",
         identity_summary(&build_identity(package_version))
     )
 }
@@ -379,8 +378,10 @@ fn identity_summary(build: &BuildIdentity) -> String {
 }
 
 async fn request(reader: Reader, mut writer: Writer) -> Result<AppReport, AppStatus> {
+    let method = crate::protocol::ControlMethod::GetDiagnostics.as_ref();
+    let wire = format!("{{\"id\":1,\"method\":\"{method}\",\"params\":{{}}}}\n");
     writer
-        .write_all(b"{\"id\":1,\"method\":\"getDiagnostics\",\"params\":{}}\n")
+        .write_all(wire.as_bytes())
         .await
         .map_err(|_| AppStatus::Unavailable)?;
     let mut line = String::new();
@@ -398,8 +399,10 @@ async fn request(reader: Reader, mut writer: Writer) -> Result<AppReport, AppSta
     if let Some(error) = reply.get("error") {
         return Err(
             if error.get("code").and_then(Value::as_str) == Some("invalid")
-                && error.get("message").and_then(Value::as_str)
-                    == Some("unknown method getDiagnostics")
+                && error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .is_some_and(|m| m == "unknown method getDiagnostics")
             {
                 AppStatus::Unsupported
             } else {
@@ -456,9 +459,7 @@ mod tests {
             let (client, mut server) = tokio::io::duplex(8192);
             tokio::spawn(async move {
                 let mut request = [0; 1024];
-                tokio::io::AsyncReadExt::read(&mut server, &mut request)
-                    .await
-                    .unwrap();
+                AsyncReadExt::read(&mut server, &mut request).await.unwrap();
                 server.write_all(bytes).await.unwrap();
             });
             test_collect(Collector::Cli, async { Ok(ends(client)) }, TIMEOUT).await
@@ -503,15 +504,16 @@ mod tests {
             let (read, mut write) = tokio::io::split(server);
             let mut request = String::new();
             BufReader::new(read).read_line(&mut request).await.unwrap();
-            let request: serde_json::Value = serde_json::from_str(&request).unwrap();
-            assert_eq!(
-                request,
-                serde_json::json!({"id": 1, "method": "getDiagnostics", "params": {}})
-            );
-            let mut result = app_identity(env!("CARGO_PKG_VERSION"));
-            result["window_title"] = serde_json::json!("PRIVATE CONTENT");
-            result["build"]["path"] = serde_json::json!("/Users/private");
-            let reply = serde_json::json!({"id": 1, "result": result});
+            let request: Value = serde_json::from_str(&request).unwrap();
+            assert_eq!(request["params"], serde_json::json!({}));
+            let mut reply = control_reply(
+                request["id"].clone(),
+                request["method"].as_str().expect("request method string"),
+                env!("CARGO_PKG_VERSION"),
+            )
+            .expect("control_reply must accept the method sent by diagnostics::request");
+            reply["result"]["window_title"] = serde_json::json!("PRIVATE CONTENT");
+            reply["result"]["build"]["path"] = serde_json::json!("/Users/private");
             write
                 .write_all(format!("{reply}\n").as_bytes())
                 .await
@@ -644,9 +646,126 @@ mod tests {
         }
     }
 
+    fn sample_report() -> Report {
+        let build = BuildIdentity {
+            package_version: "0.2.0".into(),
+            git_revision: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            dirty: Some(false),
+            profile: Some("release".into()),
+            target: Some("aarch64-apple-darwin".into()),
+            control_protocol_version: CONTROL_PROTOCOL_VERSION,
+        };
+        let identity = ProcessIdentity {
+            build,
+            bundle_version: None,
+            bundle_version_status: "not_collected".into(),
+        };
+        Report {
+            report_schema_version: REPORT_SCHEMA_VERSION,
+            collector: Collector::Cli,
+            local: identity.clone(),
+            mcp_status: "not_collected",
+            app: AppReport {
+                status: AppStatus::Available,
+                identity: Some(identity),
+                ended_displays: vec![EndedDisplay {
+                    display: 7,
+                    reason: "end_display".into(),
+                    session: "pipe:1a2b3c4d".into(),
+                }],
+                displays: vec![
+                    "displays: user 1, ours 1, other-instance 0, closet 0, mirror-secondary 0"
+                        .into(),
+                ],
+                update_channel: Some("stable".into()),
+                shared_spaces: Some(false),
+            },
+            instance: "default".into(),
+            os: json!({"name": "macos", "arch": "aarch64"}),
+            comparison: "same_source_metadata",
+            guidance: "Collect get_diagnostics in the failing MCP session before restarting it.",
+        }
+    }
+
+    #[test]
+    fn cli_diagnostics_format_snapshots_stay_stable() {
+        let report = sample_report();
+        let text = format_cli(&report, false, "macos", "aarch64").unwrap();
+        insta::assert_snapshot!(text, @r###"
+        Agent Screen diagnostics
+        Collector: CLI. MCP identity not collected.
+        Local: 0.2.0 (revision 0123456789abcdef0123456789abcdef01234567, dirty false, profile release, target aarch64-apple-darwin)
+        App: Available; 0.2.0 (revision 0123456789abcdef0123456789abcdef01234567, dirty false, profile release, target aarch64-apple-darwin)
+        Instance: default
+        OS/architecture: macos/aarch64
+        Comparison: same_source_metadata
+
+        Collect get_diagnostics in the failing MCP session before restarting it.
+
+        Use AgentScreen diagnostics --json for the full report.
+        "###);
+        let json_out = format_cli(&report, true, "macos", "aarch64").unwrap();
+        let parsed: Value = serde_json::from_str(&json_out).unwrap();
+        insta::with_settings!({ sort_maps => true }, {
+            insta::assert_json_snapshot!(parsed, @r###"
+            {
+              "app": {
+                "displays": [
+                  "displays: user 1, ours 1, other-instance 0, closet 0, mirror-secondary 0"
+                ],
+                "ended_displays": [
+                  {
+                    "display": 7,
+                    "reason": "end_display",
+                    "session": "pipe:1a2b3c4d"
+                  }
+                ],
+                "identity": {
+                  "build": {
+                    "control_protocol_version": 2,
+                    "dirty": false,
+                    "git_revision": "0123456789abcdef0123456789abcdef01234567",
+                    "package_version": "0.2.0",
+                    "profile": "release",
+                    "target": "aarch64-apple-darwin"
+                  },
+                  "bundle_version": null,
+                  "bundle_version_status": "not_collected"
+                },
+                "shared_spaces": false,
+                "status": "available",
+                "update_channel": "stable"
+              },
+              "collector": "cli",
+              "comparison": "same_source_metadata",
+              "guidance": "Collect get_diagnostics in the failing MCP session before restarting it.",
+              "instance": "default",
+              "local": {
+                "build": {
+                  "control_protocol_version": 2,
+                  "dirty": false,
+                  "git_revision": "0123456789abcdef0123456789abcdef01234567",
+                  "package_version": "0.2.0",
+                  "profile": "release",
+                  "target": "aarch64-apple-darwin"
+                },
+                "bundle_version": null,
+                "bundle_version_status": "not_collected"
+              },
+              "mcp_status": "not_collected",
+              "os": {
+                "arch": "aarch64",
+                "name": "macos"
+              },
+              "report_schema_version": 1
+            }
+            "###);
+        });
+    }
+
     fn ends<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
         stream: S,
-    ) -> (crate::endpoint::Reader, crate::endpoint::Writer) {
+    ) -> (Reader, Writer) {
         let (r, w) = tokio::io::split(stream);
         (Box::new(r), Box::new(w))
     }

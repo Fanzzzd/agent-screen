@@ -62,34 +62,9 @@ HEADER = f"""\
 """
 
 # Order matters: a later flag overrides an earlier one for the same lint.
-RATCHET_FLAGS: List[str] = [
-    # rustc
-    "-Wunreachable_pub",
-    # uv's pedantic baseline, with the same noisy lints allowed.
-    "-Wclippy::pedantic",
-    "-Aclippy::implicit_hasher",
-    "-Aclippy::map_unwrap_or",
-    "-Aclippy::match_same_arms",
-    "-Aclippy::missing_errors_doc",
-    "-Aclippy::missing_panics_doc",
-    "-Aclippy::module_name_repetitions",
-    "-Aclippy::must_use_candidate",
-    "-Aclippy::similar_names",
-    "-Aclippy::if_not_else",
-    "-Aclippy::used_underscore_binding",
-    "-Aclippy::unnecessary_debug_formatting",
-    # Restriction and nursery lints uv and Zed deny, plus crash and
-    # silent-failure guards.
-    "-Wclippy::cognitive_complexity",
-    "-Wclippy::exit",
-    "-Wclippy::ignore_without_reason",
-    "-Wclippy::let_underscore_must_use",
-    "-Wclippy::print_stderr",
-    "-Wclippy::print_stdout",
-    "-Wclippy::undocumented_unsafe_blocks",
-    "-Wclippy::unwrap_used",
-    "-Wclippy::use_self",
-]
+# All previously ratcheted lints have graduated to `[workspace.lints]` in
+# Cargo.toml. Add flags here when migrating the workspace to a new lint.
+RATCHET_FLAGS: List[str] = []
 
 IGNORED_PREFIXES = ("vendor/",)
 
@@ -137,6 +112,12 @@ def parse_sites(lines: Iterable[str]) -> Set[Site]:
         if not spans:
             continue
         span = spans[0]
+        while (
+            span["file_name"].startswith("/")
+            and isinstance(span.get("expansion"), dict)
+            and isinstance(span["expansion"].get("span"), dict)
+        ):
+            span = span["expansion"]["span"]
         path = span["file_name"]
         if path.startswith("/") or path.startswith(IGNORED_PREFIXES):
             continue
@@ -196,7 +177,7 @@ def main() -> int:
     lines = (
         args.diagnostics.read_text().splitlines()
         if args.diagnostics
-        else run_clippy(root)
+        else (run_clippy(root) if RATCHET_FLAGS else [])
     )
     sites = parse_sites(lines)
     counts = count_sites(sites)

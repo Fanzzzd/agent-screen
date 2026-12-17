@@ -1,6 +1,6 @@
 //! Where a window an Agent Display holds is now, for the tools that name
-//! it: wait_for_change, get_window_state and the other tools that take a
-//! window id, list_windows, and Take Back. A window off screen isn't
+//! it: `wait_for_change`, `get_window_state` and the other tools that take a
+//! window id, `list_windows`, and Take Back. A window off screen isn't
 //! closed: its app hid or minimized it, or it is on a macOS Space the
 //! display isn't showing, as after the user switches desktops while
 //! "Displays have separate Spaces" is off. Each tool says which, so the
@@ -8,6 +8,8 @@
 //! shows an app or raises a window (ADR 0001).
 
 use crate::placement::PutAway;
+#[cfg(not(test))]
+use crate::prelude::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Presence {
@@ -31,63 +33,63 @@ impl Presence {
     /// (`here`) or on screen anywhere (`on_screen`). Off screen, `exists`
     /// says whether the window server still lists it, and `away` why it is
     /// off screen; each is asked only when the answer before it leaves the
-    /// question open, since `away` costs a SkyLight call and an
+    /// question open, since `away` costs a `SkyLight` call and an
     /// Accessibility read.
     pub fn of(
         here: bool,
         on_screen: bool,
         exists: impl FnOnce() -> bool,
         away: impl FnOnce() -> PutAway,
-    ) -> Presence {
+    ) -> Self {
         if here {
-            return Presence::Here;
+            return Self::Here;
         }
         if on_screen {
-            return Presence::Elsewhere;
+            return Self::Elsewhere;
         }
         if !exists() {
-            return Presence::Closed;
+            return Self::Closed;
         }
         match away() {
-            PutAway::Minimized => Presence::Minimized,
-            PutAway::Hidden => Presence::Hidden,
-            PutAway::OtherSpace => Presence::OtherSpace,
-            PutAway::Closed | PutAway::Unknown => Presence::Closed,
+            PutAway::Minimized => Self::Minimized,
+            PutAway::Hidden => Self::Hidden,
+            PutAway::OtherSpace => Self::OtherSpace,
+            PutAway::Closed | PutAway::Unknown => Self::Closed,
         }
     }
 
-    /// list_windows' `offScreen` for a window the display holds that shows
+    /// `list_windows`' `offScreen` for a window the display holds that shows
     /// nowhere but is still open. None on screen or closed.
     pub fn off_screen(self) -> Option<&'static str> {
         match self {
-            Presence::OtherSpace => Some("otherSpace"),
-            Presence::Minimized => Some("minimized"),
-            Presence::Hidden => Some("hidden"),
-            Presence::Here | Presence::Elsewhere | Presence::Closed => None,
+            Self::OtherSpace => Some("otherSpace"),
+            Self::Minimized => Some("minimized"),
+            Self::Hidden => Some("hidden"),
+            Self::Here | Self::Elsewhere | Self::Closed => None,
         }
     }
 
-    /// wait_for_change's outcome when the window stops being on the
+    /// `wait_for_change`'s outcome when the window stops being on the
     /// display. None while it is.
     pub fn outcome(self) -> Option<&'static str> {
         match self {
-            Presence::Here => None,
-            Presence::Elsewhere => Some("windowLeft"),
-            Presence::OtherSpace => Some("windowOnOtherSpace"),
-            Presence::Minimized => Some("windowMinimized"),
-            Presence::Hidden => Some("windowHidden"),
-            Presence::Closed => Some("windowClosed"),
+            Self::Here => None,
+            Self::Elsewhere => Some("windowLeft"),
+            Self::OtherSpace => Some("windowOnOtherSpace"),
+            Self::Minimized => Some("windowMinimized"),
+            Self::Hidden => Some("windowHidden"),
+            Self::Closed => Some("windowClosed"),
         }
     }
 
-    /// The presence a wait_for_change outcome names, for its text.
-    pub fn of_outcome(outcome: &str) -> Option<Presence> {
+    /// The presence a `wait_for_change` outcome names, for its text.
+    pub fn of_outcome(outcome: &str) -> Option<Self> {
         [
-            Presence::Elsewhere,
-            Presence::OtherSpace,
-            Presence::Minimized,
-            Presence::Hidden,
-            Presence::Closed,
+            Self::Elsewhere,
+            Self::OtherSpace,
+            Self::Minimized,
+            Self::Hidden,
+            Self::Closed,
         ]
         .into_iter()
         .find(|p| p.outcome() == Some(outcome))
@@ -95,30 +97,30 @@ impl Presence {
 
     /// What is true of window `window` held by display `display` that shows
     /// nowhere, and what the agent can do about it: one sentence or two,
-    /// for an error and for wait_for_change. None on screen or closed.
+    /// for an error and for `wait_for_change`. None on screen or closed.
     pub fn advice(self, window: i64, display: u32) -> Option<String> {
         match self {
-            Presence::OtherSpace => Some(format!(
+            Self::OtherSpace => Some(format!(
                 "window {window} is still open, on a macOS Space (desktop) that display {display} isn't showing now, so Agent Screen can't see or reach it there, and it doesn't switch Spaces. Call place_window with window_id {window}: it moves the window to display {display}'s Space without switching the user's"
             )),
-            Presence::Minimized => Some(format!(
+            Self::Minimized => Some(format!(
                 "window {window} is minimized to the Dock. Call place_window with window_id {window}: it brings the window back onto display {display} without showing it on the user's screen"
             )),
-            Presence::Hidden => Some(format!(
+            Self::Hidden => Some(format!(
                 "window {window}'s app is hidden, so its windows show nowhere. Call place_window with window_id {window}: it brings the window back onto display {display}, and shows the app only when no other window of it would appear on the user's screen"
             )),
-            Presence::Here | Presence::Elsewhere | Presence::Closed => None,
+            Self::Here | Self::Elsewhere | Self::Closed => None,
         }
     }
 }
 
-/// The windows list_windows found closed while a record still held them:
+/// The windows `list_windows` found closed while a record still held them:
 /// an app that closes a window but keeps it can leave it in the records
-/// for good, and each look at it costs a SkyLight call and an
+/// for good, and each look at it costs a `SkyLight` call and an
 /// Accessibility read. Such a window is skipped until it shows on screen
 /// again, when its app brought it back.
 #[derive(Clone, Debug, Default)]
-pub struct ClosedMarks(std::collections::HashSet<u32>);
+pub struct ClosedMarks(rustc_hash::FxHashSet<u32>);
 
 impl ClosedMarks {
     /// Bounds what a long session marks.
@@ -186,11 +188,11 @@ mod tests {
     #[test]
     fn marks_stay_bounded() {
         let mut marks = ClosedMarks::default();
-        for w in 0..(ClosedMarks::MAX as u32 + 10) {
+        for w in 0..(u32::try_from(ClosedMarks::MAX).unwrap() + 10) {
             marks.note(w, Presence::Closed);
         }
         assert!(marks.0.len() <= ClosedMarks::MAX);
-        assert!(marks.skip(ClosedMarks::MAX as u32 + 9, false));
+        assert!(marks.skip(u32::try_from(ClosedMarks::MAX).unwrap() + 9, false));
     }
 
     #[test]

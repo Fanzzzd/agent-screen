@@ -19,6 +19,25 @@ fn secs(n: u64) -> Duration {
     Duration::from_secs(n)
 }
 
+/// The user's input on display 7, forwarded under its Takeover as it
+/// stands now, with a press `held` after it or not.
+fn press(d: &mut Displays<()>, at: Instant, held: bool) -> Vec<Effect> {
+    let epoch = d.takeover(7).epoch;
+    d.user_input(
+        7,
+        UserInput {
+            at,
+            epoch,
+            takes_over: false,
+            held,
+        },
+    )
+}
+
+fn input(d: &mut Displays<()>, at: Instant) {
+    press(d, at, false);
+}
+
 fn signal(w: &Watch, now: Instant) -> Option<Signal> {
     w.current(now).map(|c| c.signal)
 }
@@ -48,7 +67,7 @@ fn left_ask(d: &Displays<()>) -> bool {
         .is_some_and(|(_, left)| left)
 }
 
-fn waiter(d: &mut Displays<()>) -> futures::channel::oneshot::Receiver<crate::request::Woken> {
+fn waiter(d: &mut Displays<()>) -> futures_channel::oneshot::Receiver<crate::request::Woken> {
     let Wait::Later(rx) = d.wait_for_control(7) else {
         panic!("a Takeover waits");
     };
@@ -57,7 +76,7 @@ fn waiter(d: &mut Displays<()>) -> futures::channel::oneshot::Receiver<crate::re
 
 #[test]
 fn no_signal_until_the_viewer_leaves_or_the_user_goes_quiet() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut w = Watch::default();
     assert_eq!(w.current(t + secs(600)), None, "never touched, never idle");
     w.input(t);
@@ -73,7 +92,7 @@ fn no_signal_until_the_viewer_leaves_or_the_user_goes_quiet() {
 /// old input can't make an idle one the moment the user is back.
 #[test]
 fn coming_back_withdraws_the_signal_and_starts_the_quiet_over() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut w = Watch::default();
     w.input(t);
     w.viewer_left(t, Departure::Collapsed);
@@ -94,12 +113,14 @@ fn coming_back_withdraws_the_signal_and_starts_the_quiet_over() {
 /// press, however long the drag.
 #[test]
 fn a_held_press_is_never_idle_nor_resumed() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut w = Watch::default();
     w.press(t, true);
     assert_eq!(w.current(t + secs(60)), None);
     w.left = Some(Signal::ViewerClosed);
     let id = w.current(t + secs(60)).unwrap().id;
+    assert_eq!(take(&mut w, t + secs(60)), None, "no wait hears it");
+    w.heard = Some(id);
     assert_eq!(
         w.may_resume(id, t + secs(60)),
         Err(Refused::RecentInput(Duration::ZERO))
@@ -118,7 +139,7 @@ fn a_held_press_is_never_idle_nor_resumed() {
 /// nothing.
 #[test]
 fn every_departure_ends_a_held_press_and_only_the_users_signals() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     for (how, signal) in [
         (Departure::ByApp, None),
         (Departure::Collapsed, Some(Signal::ViewerClosed)),
@@ -147,7 +168,7 @@ fn every_departure_ends_a_held_press_and_only_the_users_signals() {
 /// hands back, and the waiting agent hears the hand-back.
 #[test]
 fn the_users_leaving_asks_them_at_once() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut d = displays();
     assert!(
         !d.note_viewer_left(7, t, Departure::Collapsed),
@@ -170,9 +191,15 @@ fn the_users_leaving_asks_them_at_once() {
     );
     let mut rx = waiter(&mut d);
     assert!(
-        !d.answer(7, Kind::Control, None, Answer::Continue)
-            .unwrap()
-            .is_empty()
+        !d.answer(
+            7,
+            Kind::Control,
+            None,
+            Answer::Continue,
+            crate::test_instant()
+        )
+        .unwrap()
+        .is_empty()
     );
     assert!(!d.get(7).unwrap().takeover);
     assert_eq!(
@@ -185,7 +212,7 @@ fn the_users_leaving_asks_them_at_once() {
 /// ask takes its place and stays.
 #[test]
 fn coming_back_withdraws_the_ask_and_the_agents_own_stays() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut d = displays();
     d.begin_takeover(7);
     let mut rx = waiter(&mut d);
@@ -211,7 +238,7 @@ fn coming_back_withdraws_the_ask_and_the_agents_own_stays() {
 /// the collapse signal nor a Keep.
 #[test]
 fn input_draining_after_the_viewer_left_keeps_the_signal_and_keep() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut w = Watch::default();
     w.input(t);
     w.viewer_left(t + secs(1), Departure::Collapsed);
@@ -225,17 +252,17 @@ fn input_draining_after_the_viewer_left_keeps_the_signal_and_keep() {
     assert_eq!(w.last_input, Some(t + secs(1)));
     w.viewer_back(t + secs(2));
     w.input(t + secs(2));
-    w.keep();
+    w.keep(t + secs(2));
     w.viewer_left(t + secs(3), Departure::Collapsed);
     w.input(t + secs(3));
-    assert!(w.kept, "a late input does not undo Keep");
+    assert!(w.kept.is_some(), "a late input does not undo Keep");
 }
 
 /// Review r5: Agent Screen's own card is not the agent's request, so
 /// a withdraw leaves it and a timed-out wait is not on it.
 #[test]
 fn the_agents_withdraw_leaves_agent_screens_card() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut d = displays();
     d.begin_takeover(7);
     d.note_viewer_left(7, t, Departure::Collapsed);
@@ -249,14 +276,15 @@ fn the_agents_withdraw_leaves_agent_screens_card() {
 /// signal; no signal, ask or resume comes until fresh input.
 #[test]
 fn keep_withdraws_every_signal_and_ask_until_fresh_input() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut d = displays();
     d.begin_takeover(7);
-    d.note_takeover_input(7, t);
+    input(&mut d, t);
     d.note_viewer_left(7, t, Departure::Collapsed);
     let heard = take_on(&mut d, t + secs(6)).unwrap();
     let mut rx = waiter(&mut d);
-    d.answer(7, Kind::Control, None, Answer::Keep).unwrap();
+    d.answer(7, Kind::Control, None, Answer::Keep, t + secs(6))
+        .unwrap();
     assert!(d.get(7).unwrap().takeover);
     assert_eq!(
         rx.try_recv().unwrap().map(|w| w.resolution),
@@ -274,7 +302,7 @@ fn keep_withdraws_every_signal_and_ask_until_fresh_input() {
     assert_eq!(take_on(&mut d, later + IDLE_DONE), None);
     // Fresh input, then a collapse: a new ask and a new signal.
     d.note_viewer_back(7, later);
-    d.note_takeover_input(7, later + secs(1));
+    input(&mut d, later + secs(1));
     assert!(d.note_viewer_left(7, later + secs(2), Departure::Collapsed));
     let fresh = d.done_signal(7, later + secs(2)).unwrap();
     assert_ne!(fresh.id, heard.id);
@@ -288,7 +316,7 @@ fn keep_withdraws_every_signal_and_ask_until_fresh_input() {
 /// wait hears it once the guard passes, once per signal.
 #[test]
 fn each_signal_wakes_one_wait_past_the_guard() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut w = Watch::default();
     w.input(t);
     w.viewer_left(t, Departure::Collapsed);
@@ -317,10 +345,10 @@ fn each_signal_wakes_one_wait_past_the_guard() {
 /// leaves it for the next wait.
 #[test]
 fn a_signal_is_heard_only_when_it_stands_after_the_look() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut d = displays();
     d.begin_takeover(7);
-    d.note_takeover_input(7, t);
+    input(&mut d, t);
     d.note_viewer_left(7, t, Departure::Collapsed);
     let hearing = Hearing::new(t, Some(60.0), true);
     let Step::Look(found) = d.wait_step(7, &hearing, t + secs(6)) else {
@@ -341,7 +369,8 @@ fn a_signal_is_heard_only_when_it_stands_after_the_look() {
     };
     assert_ne!(again.id, found.id);
     let mut rx = waiter(&mut d);
-    d.answer(7, Kind::Control, None, Answer::Keep).unwrap();
+    d.answer(7, Kind::Control, None, Answer::Keep, t + secs(9))
+        .unwrap();
     assert_eq!(
         rx.try_recv().unwrap().map(|w| w.resolution),
         Some(Resolution::Kept)
@@ -351,18 +380,89 @@ fn a_signal_is_heard_only_when_it_stands_after_the_look() {
 
 #[test]
 fn resume_needs_the_heard_signal_and_no_recent_input() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut w = Watch::default();
     assert_eq!(w.may_resume(0, t), Err(Refused::NoSignal));
     w.input(t);
     w.viewer_left(t, Departure::Collapsed);
     let id = w.current(t).unwrap().id;
     assert_eq!(
-        w.may_resume(id, t + secs(1)),
-        Err(Refused::RecentInput(secs(1)))
+        w.may_resume(id, t + RESUME_GUARD),
+        Err(Refused::Stale),
+        "a current id no wait told the agent"
     );
+    assert_eq!(take(&mut w, t + RESUME_GUARD).map(|c| c.id), Some(id));
     assert_eq!(w.may_resume(id + 1, t + RESUME_GUARD), Err(Refused::Stale));
     assert_eq!(w.may_resume(id, t + RESUME_GUARD), Ok(Signal::ViewerClosed));
+    // Input that drains after the Viewer left keeps the signal, and the
+    // guard.
+    w.input(t + secs(6));
+    assert_eq!(
+        w.may_resume(id, t + secs(7)),
+        Err(Refused::RecentInput(secs(1)))
+    );
+}
+
+/// Review of #591: motion, a scroll that takes over, then motion, each
+/// waiting for admission: the queue keeps the last motion's time, and
+/// the guard runs from it.
+#[test]
+fn queued_input_keeps_its_latest_time() {
+    let t = crate::test_instant();
+    let ms = Duration::from_millis;
+    let mut d = displays();
+    d.begin_takeover(7);
+    let on = d.takeover(7).epoch;
+    let base = t + secs(10);
+    let mut queue = Vec::new();
+    assert!(UserInput::enqueue(
+        &mut queue,
+        7,
+        seen(base, on, false, false)
+    ));
+    assert!(!UserInput::enqueue(
+        &mut queue,
+        7,
+        seen(base + ms(80), on, true, false)
+    ));
+    UserInput::enqueue(&mut queue, 7, seen(base + ms(120), on, false, false));
+    UserInput::enqueue(&mut queue, 7, seen(base + ms(150), on, false, false));
+    assert_eq!(queue.len(), 3, "the motion after the scroll coalesces");
+    assert_eq!(queue.last().map(|(_, i)| i.at), Some(base + ms(150)));
+    for (id, i) in queue {
+        d.user_input(id, i);
+    }
+    assert!(d.note_viewer_left(7, base + ms(200), Departure::Collapsed));
+    let again = take_on(&mut d, base + ms(150) + RESUME_GUARD).unwrap();
+    assert_eq!(
+        d.agent_resume(7, again.id, base + ms(149) + RESUME_GUARD),
+        Err(Refused::RecentInput(RESUME_GUARD.saturating_sub(ms(1))))
+    );
+    assert!(
+        d.agent_resume(7, again.id, base + ms(150) + RESUME_GUARD)
+            .is_ok()
+    );
+}
+
+/// Review 2 of #591: a press still waiting when the Viewer leaves is
+/// admitted first, as the Shell does, so the departure releases it and
+/// the guard runs from the departure, not from the press.
+#[test]
+fn a_press_waiting_at_departure_holds_until_the_departure() {
+    let t = crate::test_instant();
+    let ms = Duration::from_millis;
+    let mut d = displays();
+    d.begin_takeover(7);
+    let base = t + secs(10);
+    press(&mut d, base, true);
+    let gone = base + ms(100);
+    assert!(d.note_viewer_left(7, gone, Departure::Collapsed));
+    let heard = take_on(&mut d, gone + RESUME_GUARD).unwrap();
+    assert_eq!(
+        d.agent_resume(7, heard.id, base + ms(99) + RESUME_GUARD),
+        Err(Refused::RecentInput(RESUME_GUARD.saturating_sub(ms(1))))
+    );
+    assert!(d.agent_resume(7, heard.id, gone + RESUME_GUARD).is_ok());
 }
 
 /// Rule 3 of the new design: while the ask is up, the agent may still
@@ -370,12 +470,12 @@ fn resume_needs_the_heard_signal_and_no_recent_input() {
 /// hand-back does, and the ask with it. First of the two wins.
 #[test]
 fn the_agents_resume_ends_the_takeover_and_the_ask() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut d = displays();
     assert_eq!(d.agent_resume(7, 0, t), Err(Refused::NotInTakeover));
     d.request_help(7, "Sign in".into(), Vec::new(), true);
     d.begin_takeover(7);
-    d.note_takeover_input(7, t);
+    input(&mut d, t);
     assert!(d.note_viewer_left(7, t, Departure::Collapsed));
     let mut rx = waiter(&mut d);
     let heard = take_on(&mut d, t + secs(6)).unwrap();
@@ -389,7 +489,13 @@ fn the_agents_resume_ends_the_takeover_and_the_ask() {
         Some(Resolution::TookOver)
     );
     assert_eq!(
-        d.answer(7, Kind::Control, None, Answer::Continue),
+        d.answer(
+            7,
+            Kind::Control,
+            None,
+            Answer::Continue,
+            crate::test_instant()
+        ),
         Err(crate::request::Unanswered::NotOpen),
         "the agent was first"
     );
@@ -399,11 +505,11 @@ fn the_agents_resume_ends_the_takeover_and_the_ask() {
 /// deadline leaves the wait what is left of its time, not a second.
 #[test]
 fn a_withdrawal_just_before_the_deadline_never_waits_past_it() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let ms = Duration::from_millis;
     let mut d = displays();
     d.begin_takeover(7);
-    d.note_takeover_input(7, t);
+    input(&mut d, t);
     d.note_viewer_left(7, t, Departure::Collapsed);
     let hearing = Hearing::new(t, Some(10.0), true);
     let Step::Look(found) = d.wait_step(7, &hearing, t + ms(9_700)) else {
@@ -422,7 +528,7 @@ fn a_withdrawal_just_before_the_deadline_never_waits_past_it() {
 /// before Done Signals sleeps to it and never looks.
 #[test]
 fn a_wait_has_one_deadline_and_old_servers_never_look() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut d = displays();
     let step = |d: &Displays<()>, asked, signals, after| {
         d.wait_step(7, &Hearing::new(t, asked, signals), after)
@@ -433,7 +539,7 @@ fn a_wait_has_one_deadline_and_old_servers_never_look() {
     assert_eq!(step(&d, Some(9_000.0), false, t), Step::Sleep(secs(600)));
     assert_eq!(step(&d, Some(30.0), true, t), Step::Sleep(HEAR_EVERY));
     d.begin_takeover(7);
-    d.note_takeover_input(7, t);
+    input(&mut d, t);
     d.note_viewer_left(7, t, Departure::Collapsed);
     assert_eq!(
         step(&d, Some(60.0), false, t + secs(10)),
@@ -447,10 +553,10 @@ fn a_wait_has_one_deadline_and_old_servers_never_look() {
 
 #[test]
 fn a_new_takeover_starts_a_new_watch_with_new_ids() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut d = displays();
-    d.note_takeover_input(7, t);
-    d.note_takeover_press(7, t, true);
+    input(&mut d, t);
+    press(&mut d, t, true);
     d.note_viewer_left(7, t, Departure::Collapsed);
     d.begin_takeover(7);
     assert_eq!(
@@ -458,13 +564,13 @@ fn a_new_takeover_starts_a_new_watch_with_new_ids() {
         None,
         "notes outside count for nothing"
     );
-    d.note_takeover_input(7, t);
+    input(&mut d, t);
     d.note_viewer_left(7, t, Departure::Collapsed);
     let old = d.done_signal(7, t).unwrap();
     d.end_takeover(7);
     d.begin_takeover(7);
     assert_eq!(take_on(&mut d, t + secs(60)), None);
-    d.note_takeover_input(7, t);
+    input(&mut d, t);
     d.note_viewer_left(7, t, Departure::Collapsed);
     let new = d.done_signal(7, t).unwrap();
     assert_ne!(new.id, old.id, "an id from an old Takeover never matches");
@@ -490,7 +596,7 @@ fn notice(display: DisplayId, reason: &str) -> Notice {
 /// which keeps its whole time.
 #[test]
 fn notices_queue_per_display_and_each_shows_its_whole_time() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut n = Notices::default();
     n.push(notice(1, "a"));
     assert_eq!(n.show(t), Some(t + RESUMED_NOTICE));
@@ -511,7 +617,7 @@ fn notices_queue_per_display_and_each_shows_its_whole_time() {
 
 #[test]
 fn a_notice_behind_another_card_waits_and_gets_its_whole_time() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut n = Notices::default();
     n.push(notice(1, "a"));
     n.show(t);
@@ -525,7 +631,7 @@ fn a_notice_behind_another_card_waits_and_gets_its_whole_time() {
 
 #[test]
 fn a_displays_new_notice_replaces_its_old_one_and_dismiss_names_the_display() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut n = Notices::default();
     n.push(notice(1, "a"));
     n.push(notice(2, "b"));
@@ -538,4 +644,93 @@ fn a_displays_new_notice_replaces_its_old_one_and_dismiss_names_the_display() {
     assert_eq!(n.dismiss(2), None);
     n.retain(|d| d != 1);
     assert!(n.is_empty());
+}
+
+fn seen(at: Instant, epoch: u64, takes_over: bool, held: bool) -> UserInput {
+    UserInput {
+        at,
+        epoch,
+        takes_over,
+        held,
+    }
+}
+
+/// Input the user made before their Keep, admitted after it, was on its
+/// way: Keep stands until input made after it.
+#[test]
+fn keep_stands_against_input_made_before_it() {
+    let t = crate::test_instant();
+    let mut d = displays();
+    d.begin_takeover(7);
+    let on = d.takeover(7).epoch;
+    input(&mut d, t);
+    d.note_viewer_left(7, t, Departure::Collapsed);
+    let heard = take_on(&mut d, t + secs(6)).unwrap();
+    d.note_viewer_back(7, t + secs(7));
+    assert_eq!(d.request_control(7, "Done?".into()), ControlAsk::Asked);
+    d.answer(7, Kind::Control, None, Answer::Keep, t + secs(9))
+        .unwrap();
+    d.user_input(7, seen(t + secs(8), on, true, false));
+    d.note_viewer_left(7, t + secs(10), Departure::Collapsed);
+    assert_eq!(d.done_signal(7, t + secs(60)), None, "still kept");
+    assert_eq!(
+        d.agent_resume(7, heard.id, t + secs(60)),
+        Err(Refused::Kept)
+    );
+    // Input after the Keep ends it.
+    d.note_viewer_back(7, t + secs(61));
+    d.user_input(7, seen(t + secs(62), on, true, false));
+    assert!(d.note_viewer_left(7, t + secs(63), Departure::Collapsed));
+    assert!(d.done_signal(7, t + secs(63)).is_some());
+}
+
+/// The user's press the Viewer forwarded under a Takeover that the
+/// agent's resume or the user's hand-back ended since was meant for
+/// that Takeover: it starts no other, and a later one never counts it.
+#[test]
+fn input_from_a_takeover_that_ended_starts_no_other() {
+    let t = crate::test_instant();
+    let mut d = displays();
+    d.begin_takeover(7);
+    let on = d.takeover(7).epoch;
+    input(&mut d, t);
+    d.note_viewer_left(7, t, Departure::Collapsed);
+    let heard = take_on(&mut d, t + secs(6)).unwrap();
+    assert!(d.agent_resume(7, heard.id, t + secs(10)).is_ok());
+    let late = seen(t + secs(9), on, true, true);
+    assert_eq!(d.user_input(7, late), [], "no second Takeover");
+    assert!(!d.get(7).unwrap().takeover);
+    // The user hands back with a press on its way: the same.
+    d.begin_takeover(7);
+    let on = d.takeover(7).epoch;
+    d.end_takeover(7);
+    assert_eq!(d.user_input(7, seen(t + secs(11), on, true, true)), []);
+    // A later Takeover never counts input meant for an earlier one.
+    d.begin_takeover(7);
+    d.user_input(7, seen(t + secs(12), on, false, true));
+    assert!(!d.takeover_press_held(7));
+}
+
+/// The user's first input takes the display over; the reports the
+/// Viewer forwarded before it heard of that Takeover count for it.
+#[test]
+fn the_first_inputs_reports_count_for_the_takeover_it_started() {
+    let t = crate::test_instant();
+    let mut d = displays();
+    let off = d.takeover(7).epoch;
+    d.user_input(7, seen(t, off, false, false));
+    assert!(!d.get(7).unwrap().takeover, "motion takes nothing over");
+    let started = d.user_input(7, seen(t, off, true, false));
+    assert_eq!(
+        started,
+        [Effect::Takeover {
+            display: 7,
+            takeover: d.takeover(7),
+        }]
+    );
+    assert!(d.takeover(7).on);
+    d.user_input(7, seen(t, off, false, true));
+    assert!(d.takeover_press_held(7), "the press counts");
+    d.user_input(7, seen(t + secs(1), off, false, false));
+    assert!(!d.takeover_press_held(7), "and its release");
 }

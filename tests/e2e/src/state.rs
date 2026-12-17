@@ -71,7 +71,7 @@ impl agent_screen_store::Record for StoredAutonomy {
     const KEY: &'static str = "autonomy";
     const SCOPE: agent_screen_store::Scope = agent_screen_store::Scope::Instance;
     fn decode(text: &str) -> Option<Self> {
-        Some(StoredAutonomy(text.into()))
+        Some(Self(text.into()))
     }
     fn encode(&self) -> String {
         self.0.clone()

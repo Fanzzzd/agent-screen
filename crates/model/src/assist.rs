@@ -96,10 +96,10 @@ impl Follow {
         self.shown
     }
 
-    pub fn seen_running(&self) -> bool {
-        self.seen_running
-    }
-
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "independent facts the shell reports, each named at the call site"
+    )]
     pub fn tick(
         &mut self,
         running: bool,
@@ -324,10 +324,10 @@ mod tests {
             TickAction::HideForNow
         );
         assert!(f.is_shown());
-        assert!(!f.seen_running());
+        assert!(!f.seen_running);
 
         assert_eq!(f.tick(true, true, false, false, 1_500), TickAction::Show);
-        assert!(f.seen_running());
+        assert!(f.seen_running);
 
         assert_eq!(
             f.tick(true, true, true, false, 1_800),
@@ -362,7 +362,7 @@ mod tests {
         f.start(1_000);
         assert_eq!(f.tick(true, true, false, false, 1_200), TickAction::Show);
         f.start(1_400);
-        assert!(!f.seen_running());
+        assert!(!f.seen_running);
         assert_eq!(
             f.tick(false, false, false, false, 1_500),
             TickAction::HideForNow

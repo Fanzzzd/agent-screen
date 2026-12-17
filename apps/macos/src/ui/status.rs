@@ -8,7 +8,7 @@ use agent_screen_model::access::Access;
 use gpui::{Hsla, IntoElement, ParentElement, Styled, div, px, svg};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Kind {
+pub(crate) enum Kind {
     Manual,
     Agent,
     Help,
@@ -18,7 +18,7 @@ pub enum Kind {
 }
 
 #[derive(Clone)]
-pub struct Status {
+pub(crate) struct Status {
     pub kind: Kind,
     /// Short form for Peek: "需要帮助：输入验证码".
     pub short: String,
@@ -29,14 +29,14 @@ pub struct Status {
 }
 
 impl Status {
-    pub fn of<H>(display: &Display<H>, window_count: usize, theme: &Theme) -> Status {
+    pub(crate) fn of<H>(display: &Display<H>, window_count: usize, theme: &Theme) -> Self {
         let agent = display.agent_name();
         let windows = match (crate::i18n::lang(), window_count) {
             (Lang::En, 1) => "1 window".to_string(),
             _ => tf!("{window_count} windows", "{window_count} 个窗口"),
         };
         if display.keyboard_borrowed() && !display.is_ended() {
-            return Status {
+            return Self {
                 kind: Kind::Agent,
                 short: t("Using your keyboard", "正在用你的键盘").into(),
                 long: tf!(
@@ -48,7 +48,7 @@ impl Status {
             };
         }
         match display.ended {
-            Some(EndReason::Disconnected) => Status {
+            Some(EndReason::Disconnected) => Self {
                 kind: Kind::Disconnected,
                 short: tf!("Disconnected · {windows}", "已断开 · {windows}"),
                 long: tf!(
@@ -58,7 +58,7 @@ impl Status {
                 icon: Some("icons/alert.svg"),
                 color: theme.secondary,
             },
-            Some(EndReason::Finished | EndReason::ClosedByUser) => Status {
+            Some(EndReason::Finished | EndReason::ClosedByUser) => Self {
                 kind: Kind::Review,
                 short: tf!("Needs Review · {windows}", "待查看 · {windows}"),
                 long: tf!(
@@ -68,7 +68,7 @@ impl Status {
                 icon: Some("icons/tray.svg"),
                 color: theme.secondary,
             },
-            None if display.takeover => Status {
+            None if display.takeover => Self {
                 kind: Kind::Takeover,
                 short: t("You’re in control", "你在操作").into(),
                 // The reason stays up while the user answers it.
@@ -89,14 +89,14 @@ impl Status {
                 display.requests.help().map(|(reason, _)| reason),
                 &display.owner,
             ) {
-                (Some(reason), _) => Status {
+                (Some(reason), _) => Self {
                     kind: Kind::Help,
                     short: tf!("Needs help: {reason}", "需要帮助：{reason}"),
                     long: tf!("Needs your help: {reason}", "需要你帮助：{reason}"),
                     icon: Some("icons/hand.svg"),
                     color: theme.orange,
                 },
-                (None, None) => Status {
+                (None, None) => Self {
                     kind: Kind::Manual,
                     short: t("Created by you", "你新建的").into(),
                     long: t(
@@ -116,7 +116,7 @@ impl Status {
                         ),
                         None => tf!("Controlled by {agent}", "由 {agent} 控制"),
                     };
-                    Status {
+                    Self {
                         kind: Kind::Agent,
                         short: line.clone(),
                         long: line,
@@ -129,7 +129,7 @@ impl Status {
     }
 
     /// The status line: its icon, then the text, truncated at the end.
-    pub fn line(&self, text: &str, size: f32) -> impl IntoElement + use<> {
+    pub(crate) fn line(&self, text: &str, size: f32) -> impl IntoElement + use<> {
         let icon = self.icon.map(|path| {
             svg()
                 .path(path)
@@ -152,7 +152,7 @@ impl Status {
 /// What the Viewer and Peek say about the session's Window Access, while
 /// it has one: what it covers, and whether a Takeover pauses it.
 #[derive(Clone, Debug, PartialEq)]
-pub struct AccessLine {
+pub(crate) struct AccessLine {
     /// Peek's pill: "Your windows" or "Paused".
     pub short: String,
     /// The Viewer's line and Peek's hint.
@@ -166,7 +166,7 @@ pub struct AccessLine {
 /// "Let the agent continue" for real input waiting in Auto, which is the
 /// user's Allow (ADR 0025).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Wait {
+pub(crate) enum Wait {
     #[default]
     None,
     Front,
@@ -178,7 +178,7 @@ pub enum Wait {
 
 /// A wait the Autonomy Mode has, for the status line.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ModeWait {
+pub(crate) enum ModeWait {
     /// A Window Request in Auto waits for the user's `app` window.
     Window(String),
     /// Real input in Auto has waited 30 s for the user's hands.
@@ -187,7 +187,7 @@ pub enum ModeWait {
 
 /// The display's status with its agent's waits, and what its tile and the
 /// Viewer offer for them: a front request's line first, then the mode's.
-pub fn with_waits(
+pub(crate) fn with_waits(
     core: &crate::core::Core,
     id: crate::model::DisplayId,
     status: Status,
@@ -241,11 +241,11 @@ pub(super) fn intent_detail(purpose: Option<&str>, expect_secs: Option<u64>) -> 
 /// window this display has (honoring short-visit ordering and showing declared
 /// purpose/duration), or a window of this display's that is with another
 /// session for now. None when neither.
-pub fn turn_line(core: &crate::core::Core, id: crate::model::DisplayId) -> Option<String> {
+pub(crate) fn turn_line(core: &crate::core::Core, id: crate::model::DisplayId) -> Option<String> {
     turn_line_in(&core.displays, id, core.elapsed_ms())
 }
 
-pub fn turn_line_in<H>(
+pub(crate) fn turn_line_in<H>(
     displays: &agent_screen_model::model::Displays<H>,
     id: crate::model::DisplayId,
     now_ms: u64,
@@ -293,9 +293,9 @@ pub fn turn_line_in<H>(
 impl Status {
     /// The Autonomy Mode's wait, below Takeover and Help and above
     /// "Controlled by": only while the agent works there.
-    pub fn waiting_by_mode(self, agent: &str, wait: Option<ModeWait>) -> Status {
+    pub(crate) fn waiting_by_mode(self, agent: &str, wait: Option<ModeWait>) -> Self {
         match wait {
-            Some(ModeWait::Window(app)) if self.kind == Kind::Agent => Status {
+            Some(ModeWait::Window(app)) if self.kind == Kind::Agent => Self {
                 short: tf!("Waiting for {app} · in use", "等待 {app} · 你在用"),
                 long: tf!(
                     "{agent} waits for your {app} window. It moves once you stop using it.",
@@ -303,7 +303,7 @@ impl Status {
                 ),
                 ..self
             },
-            Some(ModeWait::Hands) if self.kind == Kind::Agent => Status {
+            Some(ModeWait::Hands) if self.kind == Kind::Agent => Self {
                 short: t("Waiting for your mouse", "等待鼠标空闲").into(),
                 long: tf!(
                     "{agent} waits to use your mouse. It starts once you leave it alone for 5 seconds.",
@@ -318,9 +318,9 @@ impl Status {
     /// An action of `agent`'s on this display has waited a while in the
     /// Input Queue for the user to leave `app`, whose window of theirs has
     /// focus: the card says so, quietly. Only while the agent works there.
-    pub fn waiting_for(self, agent: &str, app: Option<String>) -> Status {
+    pub(crate) fn waiting_for(self, agent: &str, app: Option<String>) -> Self {
         match app {
-            Some(app) if self.kind == Kind::Agent => Status {
+            Some(app) if self.kind == Kind::Agent => Self {
                 short: tf!("Waits for you to leave {app}", "等你离开 {app}"),
                 long: tf!(
                     "{agent} waits for you to leave {app}, then continues in its window there.",
@@ -335,7 +335,7 @@ impl Status {
 
 impl AccessLine {
     /// `access` is the session's, which covers all its displays.
-    pub fn of<H>(display: &Display<H>, access: Option<&Access>) -> Option<AccessLine> {
+    pub(crate) fn of<H>(display: &Display<H>, access: Option<&Access>) -> Option<Self> {
         let access = access.filter(|a| a.scope.is_some())?;
         if !display.is_live() {
             return None;
@@ -363,7 +363,7 @@ impl AccessLine {
             t("Takes your windows", "可取用你的窗口")
         }
         .to_string();
-        Some(AccessLine {
+        Some(Self {
             short,
             long,
             paused,

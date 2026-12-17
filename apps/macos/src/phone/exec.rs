@@ -13,7 +13,7 @@ pub(crate) fn log_spawn<S: AsRef<OsStr>>(program: &Path, args: &[S]) {
         .iter()
         .map(|arg| arg.as_ref().to_string_lossy().into_owned())
         .collect();
-    log::info!("exec: {} {:?}", program.display(), rendered);
+    tracing::info!("exec: {} {:?}", program.display(), rendered);
 }
 
 fn cleanup_child_and_readers(
@@ -25,16 +25,16 @@ fn cleanup_child_and_readers(
     if let Err(err) = child.kill()
         && err.kind() != std::io::ErrorKind::InvalidInput
     {
-        log::warn!("phone: failed to kill {label}: {err}");
+        tracing::warn!("phone: failed to kill {label}: {err}");
     }
     if let Err(err) = child.wait() {
-        log::warn!("phone: failed to reap {label}: {err}");
+        tracing::warn!("phone: failed to reap {label}: {err}");
     }
     if out_reader.join().is_err() {
-        log::warn!("phone: {label} stdout reader thread panicked during cleanup");
+        tracing::warn!("phone: {label} stdout reader thread panicked during cleanup");
     }
     if err_reader.join().is_err() {
-        log::warn!("phone: {label} stderr reader thread panicked during cleanup");
+        tracing::warn!("phone: {label} stderr reader thread panicked during cleanup");
     }
 }
 
@@ -69,7 +69,7 @@ pub(crate) fn run_cmd_with_timeout<S: AsRef<OsStr>>(
         if let Some(ref mut p) = out_pipe
             && let Err(err) = p.read_to_end(&mut buf)
         {
-            log::warn!("phone: {out_label} stdout read error: {err}");
+            tracing::warn!("phone: {out_label} stdout read error: {err}");
         }
         buf
     });
@@ -79,7 +79,7 @@ pub(crate) fn run_cmd_with_timeout<S: AsRef<OsStr>>(
         if let Some(ref mut p) = err_pipe
             && let Err(err) = p.read_to_end(&mut buf)
         {
-            log::warn!("phone: {err_label} stderr read error: {err}");
+            tracing::warn!("phone: {err_label} stderr read error: {err}");
         }
         buf
     });
@@ -103,11 +103,11 @@ pub(crate) fn run_cmd_with_timeout<S: AsRef<OsStr>>(
     };
 
     let stdout = out_reader.join().map_err(|_| {
-        log::warn!("phone: {label} stdout reader thread panicked");
+        tracing::warn!("phone: {label} stdout reader thread panicked");
         format!("{label} stdout reader thread panicked")
     })?;
     let stderr = err_reader.join().map_err(|_| {
-        log::warn!("phone: {label} stderr reader thread panicked");
+        tracing::warn!("phone: {label} stderr reader thread panicked");
         format!("{label} stderr reader thread panicked")
     })?;
     Ok(Output {

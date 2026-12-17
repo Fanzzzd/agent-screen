@@ -122,7 +122,7 @@ pub(crate) fn prepare_cmio() {
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
         .is_ok()
     {
-        log::info!("ios_capture: prepare_cmio");
+        tracing::info!("ios_capture: prepare_cmio");
         // SAFETY: `as_ios_prepare_cmio` takes no arguments and only sets a CoreMediaIO system
         // property; the atomic above runs it once.
         unsafe { as_ios_prepare_cmio() };
@@ -138,11 +138,11 @@ pub(crate) fn camera_auth_status() -> CameraAuth {
 
 extern "C" fn camera_access_trampoline(granted: i32, _ctx: *mut c_void) {
     if granted != 0 {
-        log::info!(
+        tracing::info!(
             "ios_capture: macOS Camera permission granted; 60 FPS CoreMediaIO capture is now allowed"
         );
     } else {
-        log::warn!(
+        tracing::warn!(
             "ios_capture: macOS Camera permission denied by user; USB iPhone capture will use slower WDA MJPEG fallback"
         );
     }
@@ -164,28 +164,28 @@ pub(crate) fn request_camera_access_once() {
         };
         match rc {
             0 => {
-                log::info!("ios_capture: requested macOS Camera TCC permission prompt");
+                tracing::info!("ios_capture: requested macOS Camera TCC permission prompt");
             }
             1 => {
-                log::debug!("ios_capture: Camera TCC already authorized");
+                tracing::debug!("ios_capture: Camera TCC already authorized");
             }
             2 => {
-                log::warn!(
+                tracing::warn!(
                     "ios_capture: Camera TCC already denied; user must enable it in System Settings -> Privacy & Security -> Camera"
                 );
             }
             3 => {
-                log::warn!(
+                tracing::warn!(
                     "ios_capture: Camera TCC is restricted by macOS policy; 60 FPS CoreMediaIO capture unavailable"
                 );
             }
             -1 => {
-                log::warn!(
+                tracing::warn!(
                     "ios_capture: skipping Camera TCC prompt because NSCameraUsageDescription is missing from Info.plist"
                 );
             }
             other => {
-                log::warn!(
+                tracing::warn!(
                     "ios_capture: unexpected as_ios_request_camera_access return code {other}"
                 );
             }
@@ -246,7 +246,7 @@ impl IosUsbCapture {
         let c_name = match CString::new(device_name) {
             Ok(s) => Some(s),
             Err(err) => {
-                log::warn!(
+                tracing::warn!(
                     "ios_capture: ignoring USB iPhone device name containing NUL byte for {udid}: {err}"
                 );
                 None

@@ -1,16 +1,24 @@
-use super::args::{Args, parse_expect_seconds, parse_purpose};
-use super::{Output, image};
+use super::args::{parse_expect_seconds, parse_purpose, parse_user_instruction};
+use super::schema::displays::{
+    CreateDisplayParams, EndDisplayParams, RecordActionParam, RecordDisplayParams, UseDisplayParams,
+};
+use super::{Output, reply_image};
 use crate::control::{Control, ControlError, Object};
+use crate::protocol::{
+    AdoptGroup, ControlMethod, CreateDisplayRequest, DisplayOnlyRequest, UsePhoneDisplayRequest,
+    UseScreenDisplayRequest,
+};
 use crate::session::Session;
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 
 pub(super) async fn create_display(
-    a: &Args<'_>,
+    p: CreateDisplayParams,
     session: &Session,
     control: &Control,
 ) -> Result<Output, ControlError> {
-    let title = a.string("title")?.unwrap_or_else(|| session.folder.clone());
-    let new = a.flag("new");
+    let title = p.title.unwrap_or_else(|| session.folder.clone());
+    let new = p.new.unwrap_or(false);
     // A display ended by the app quitting hands its apps on, so
     // their windows, now on the user's screen, are strays here.
     // Only this session's, by the display they were on, and taken
@@ -19,41 +27,36 @@ pub(super) async fn create_display(
     let groups = orphans.as_ref().map(|groups| {
         groups
             .iter()
-            .map(|(display, pids)| json!({ "display": display, "pids": pids }))
-            .collect::<Vec<_>>()
-    });
-    // The same pids flat, for an app older than ADR 0016, which
-    // reads only `adopt` (ADR 0005).
-    let adopt = orphans.as_ref().map(|groups| {
-        groups
-            .iter()
-            .flat_map(|(_, pids)| pids.clone())
+            .map(|(display, pids)| AdoptGroup {
+                display: *display,
+                pids: pids.clone(),
+            })
             .collect::<Vec<_>>()
     });
     // Its windows' Window Turns from before the restart, whenever there
     // are any (ADR 0030).
     let turns = Some(control.ledger().orphan_turns(&session.key)).filter(|t| !t.is_empty());
+    let has_turns = turns.is_some();
     let reply = control
         .call(
-            "createDisplay",
-            json!({
-                "sessionKey": session.key,
-                "client": session.client,
-                "title": title,
-                "width": a.int("width")?,
-                "height": a.int("height")?,
-                "new": new,
-                "adopt": adopt,
-                "adoptGroups": groups,
-                "turns": turns,
-            }),
+            ControlMethod::CreateDisplay,
+            &CreateDisplayRequest {
+                session_key: session.key.clone(),
+                client: session.client.clone(),
+                title,
+                width: p.width,
+                height: p.height,
+                new,
+                adopt_groups: groups,
+                turns,
+            },
         )
         .await?;
     let reused = reply.get("reused").and_then(Value::as_bool) == Some(true);
     if let Some(id) = reply.get("displayId").and_then(Value::as_u64) {
         // Only a display made takes the orphans: after a refusal, the
         // session's next create_display still hands them on.
-        if orphans.is_some() || turns.is_some() {
+        if orphans.is_some() || has_turns {
             control.ledger().adopted(&session.key);
         }
         control.ledger().made_display(
@@ -62,9 +65,6 @@ pub(super) async fn create_display(
             &session.key,
             reused,
         );
-    }
-    if let Some(error) = needs_newer_app(new, &reply) {
-        return Err(error);
     }
     let mut out = json!({
         "display_id": reply.get("displayId"),
@@ -96,42 +96,40 @@ pub(super) async fn create_display(
 }
 
 pub(super) async fn use_display(
-    a: &Args<'_>,
+    p: UseDisplayParams,
     session: &Session,
     control: &Control,
 ) -> Result<Output, ControlError> {
-    let screen = a.string("screen")?;
-    let screen_id = a.int("screen_id")?;
-    if screen.is_some() && screen_id.is_some() {
+    if p.screen.is_some() && p.screen_id.is_some() {
         return Err(ControlError::invalid(
             "pass either screen or screen_id, not both",
         ));
     }
-    let title = a.string("title")?.unwrap_or_else(|| session.folder.clone());
-    let purpose = parse_purpose(a)?;
-    let expect_seconds = parse_expect_seconds(a)?;
-    if let Some(phone) = a.string("phone")? {
-        if screen.is_some() || screen_id.is_some() {
+    let title = p.title.clone().unwrap_or_else(|| session.folder.clone());
+    let purpose = parse_purpose(p.purpose.as_ref().map(|v| v.0.clone()))?;
+    let expect_seconds = parse_expect_seconds(p.expect_seconds.map(|v| v.0))?;
+    if p.phone.is_some() {
+        if p.screen.is_some() || p.screen_id.is_some() {
             return Err(ControlError::invalid(
                 "pass phone, or screen or screen_id, not both",
             ));
         }
-        return use_phone(a, session, control, phone, title, purpose, expect_seconds).await;
+        return use_phone(p, session, control, title, purpose, expect_seconds).await;
     }
-    let mut params = json!({
-        "sessionKey": session.key,
-        "client": session.client,
-        "title": title,
-        "screen": screen,
-        "screenId": screen_id,
-    });
-    if let Some(purpose) = purpose {
-        params["purpose"] = json!(purpose);
-    }
-    if let Some(expect_seconds) = expect_seconds {
-        params["expectSeconds"] = json!(expect_seconds);
-    }
-    let reply = control.call("useDisplay", params).await?;
+    let reply = control
+        .call(
+            ControlMethod::UseDisplay,
+            &UseScreenDisplayRequest {
+                session_key: session.key.clone(),
+                client: session.client.clone(),
+                title,
+                screen: p.screen,
+                screen_id: p.screen_id,
+                purpose,
+                expect_seconds,
+            },
+        )
+        .await?;
     let reused = reply.get("reused").and_then(Value::as_bool) == Some(true);
     if let Some(id) = reply.get("displayId").and_then(Value::as_u64) {
         control.ledger().made_display(
@@ -162,7 +160,7 @@ pub(super) async fn use_display(
         .unwrap_or_default();
     let mut out = json!({
         "display_id": reply.get("displayId"),
-        "display_kind": reply.get("displayKind").unwrap_or(&json!("user")),
+        "display_kind": reply.get("displayKind").cloned().unwrap_or_else(|| json!("user")),
         "name": reply.get("name"),
         "is_main": reply.get("isMain"),
         "width": reply.get("width"),
@@ -180,33 +178,32 @@ pub(super) async fn use_display(
     Ok(Output::Object(out))
 }
 
-/// use_display with phone (ADR 0033): the phone's display handle, the
+/// `use_display` with phone (ADR 0033): the phone's display handle, the
 /// connected phones and a first screenshot.
 async fn use_phone(
-    a: &Args<'_>,
+    p: UseDisplayParams,
     session: &Session,
     control: &Control,
-    phone: String,
     title: String,
     purpose: Option<String>,
     expect_seconds: Option<u64>,
 ) -> Result<Output, ControlError> {
-    let mut params = json!({
-        "sessionKey": session.key,
-        "client": session.client,
-        "title": title,
-        "phone": phone,
-        "userInstruction": a.user_instruction()?,
-        "reason": a.string("reason")?,
-        "timeoutSeconds": a.number("timeout_seconds")?,
-    });
-    if let Some(purpose) = purpose {
-        params["purpose"] = json!(purpose);
-    }
-    if let Some(expect_seconds) = expect_seconds {
-        params["expectSeconds"] = json!(expect_seconds);
-    }
-    let reply = control.call("useDisplay", params).await?;
+    let reply = control
+        .call(
+            ControlMethod::UseDisplay,
+            &UsePhoneDisplayRequest {
+                session_key: session.key.clone(),
+                client: session.client.clone(),
+                title,
+                phone: p.phone,
+                user_instruction: parse_user_instruction(p.user_instruction)?,
+                reason: p.reason,
+                timeout_seconds: p.timeout_seconds,
+                purpose,
+                expect_seconds,
+            },
+        )
+        .await?;
     let reused = reply.get("reused").and_then(Value::as_bool) == Some(true);
     if let Some(id) = reply.get("displayId").and_then(Value::as_u64) {
         control.ledger().made_display(
@@ -243,7 +240,7 @@ async fn use_phone(
         .unwrap_or_default();
     let mut out = json!({
         "display_id": reply.get("displayId"),
-        "display_kind": reply.get("displayKind").unwrap_or(&json!("phone")),
+        "display_kind": reply.get("displayKind").cloned().unwrap_or_else(|| json!("phone")),
         "phone_id": reply.get("phoneId"),
         "name": reply.get("name"),
         "platform": reply.get("platform"),
@@ -258,34 +255,42 @@ async fn use_phone(
             out[key] = value.clone();
         }
     }
-    Ok(match (reply.get("data"), reply.get("mimeType")) {
-        (Some(data), Some(mime)) => Output::ObjectWithImage(out, image(data, mime)),
-        _ => Output::Object(out),
+    Ok(match reply_image(&reply) {
+        Some(img) => Output::ObjectWithImage(out, img),
+        None => Output::Object(out),
     })
 }
 
 pub(super) async fn record_display(
-    a: &Args<'_>,
+    p: RecordDisplayParams,
     control: &Control,
 ) -> Result<Output, ControlError> {
-    let action = a
-        .one_of("action", &["start", "stop"])?
-        .ok_or_else(|| ControlError::invalid("action is required"))?;
-    let method = if action == "start" {
-        "recordStart"
-    } else {
-        "recordStop"
+    let method = match p.action {
+        RecordActionParam::Start => ControlMethod::RecordStart,
+        RecordActionParam::Stop => ControlMethod::RecordStop,
     };
     let reply = control
-        .call(method, json!({ "displayId": a.require_int("display_id")? }))
+        .call(
+            method,
+            &DisplayOnlyRequest {
+                display_id: p.display_id.0,
+            },
+        )
         .await?;
     Ok(Output::Object(Value::Object(reply)))
 }
 
-pub(super) async fn end_display(a: &Args<'_>, control: &Control) -> Result<Output, ControlError> {
-    let display = a.require_int("display_id")?;
+pub(super) async fn end_display(
+    p: EndDisplayParams,
+    control: &Control,
+) -> Result<Output, ControlError> {
     let reply = control
-        .call("endDisplay", json!({ "displayId": display }))
+        .call(
+            ControlMethod::EndDisplay,
+            &DisplayOnlyRequest {
+                display_id: p.display_id.0,
+            },
+        )
         .await?;
     Ok(Output::Object(end_reply_output(&reply)))
 }
@@ -316,7 +321,7 @@ pub(super) fn end_reply_output(reply: &Object) -> Value {
     }
 }
 
-/// What end_display tells the agent, from the display's windows as it
+/// What `end_display` tells the agent, from the display's windows as it
 /// ended: which went back to the user and which wait for their review.
 pub(super) fn end_output(list: &Object) -> Value {
     let windows = list
@@ -350,9 +355,11 @@ pub(super) fn end_output(list: &Object) -> Value {
         );
         if unset > 0 {
             let them = if unset == 1 { "it" } else { "them" };
-            note.push_str(&format!(
+            write!(
+                note,
                 " {unset} had no disposition, so the user decides {them} without your verdict."
-            ));
+            )
+            .ok();
         }
         note
     };
@@ -362,26 +369,13 @@ pub(super) fn end_output(list: &Object) -> Value {
     json!({ "ended": true, "review": review, "returned": returned, "note": note })
 }
 
-/// create_display's note after the app quit and took the session's
-/// display with it.
-/// `new: true` answered by an app older than ADR 0016, which ignores it
-/// and reuses the session's display: say so, rather than hand the agent
-/// the display it already has as if it were another.
-pub(super) fn needs_newer_app(new: bool, reply: &Object) -> Option<ControlError> {
-    let reused = reply.get("reused").and_then(Value::as_bool) == Some(true);
-    let able = reply.get("multiDisplay").and_then(Value::as_bool) == Some(true);
-    (new && reused && !able).then(|| {
-        ControlError::new("failed", format!(
-            "the running Agent Screen app is older than this MCP server and can't give a session a second display. Ask the user to update Agent Screen. Until then, keep using display {}",
-            reply.get("displayId").and_then(Value::as_u64).unwrap_or_default()
-        ))
-    })
-}
-
 const RESTARTED: &str = "Agent Screen quit since your last call and restarted; your earlier display ended with it, and macOS moved its windows to the user's screen. Windows of apps you launched there are strays now: list_windows with strays: true, then place_window.";
 
 /// What a call naming a display that ended when the app quit gets back.
-pub fn ended_with_app(id: i64, kind: agent_screen_model::model::DisplayKind) -> ControlError {
+pub(crate) fn ended_with_app(
+    id: i64,
+    kind: agent_screen_model::model::DisplayKind,
+) -> ControlError {
     ControlError::new(
         "ended",
         agent_screen_model::ended::app_quit_message(id, kind),

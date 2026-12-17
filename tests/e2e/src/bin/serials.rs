@@ -12,22 +12,11 @@
 
 use std::process::ExitCode;
 
-use agent_screen_tests::{
-    Control, check, instance, json, probe, run, sleep_ms, start_test_app, stop_test_app,
-};
+use agent_screen_tests::{Control, check, json, probe, run_e2e_en, sleep_ms};
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test();
-        stop_test_app();
-        result
-    })
+    run_e2e_en(test)
 }
 
 fn create(control: &Control, key: &str, width: u32, height: u32) -> Result<u64> {
@@ -40,7 +29,7 @@ fn create(control: &Control, key: &str, width: u32, height: u32) -> Result<u64> 
 }
 
 fn display_log() -> Result<String> {
-    Ok(std::fs::read_to_string(
+    Ok(fs_err::read_to_string(
         std::path::PathBuf::from(std::env::var("HOME")?)
             .join("Library/Logs/Agent Screen/displays-e2e.log"),
     )?)
@@ -101,7 +90,7 @@ fn test() -> Result<()> {
             .collect();
         check(
             "a spare of another size takes the new size",
-            spares.contains(&id) && size == [width as f64, height as f64],
+            spares.contains(&id) && size == [f64::from(width), f64::from(height)],
             format!("display {id} of spares {spares:?}, now {bounds}"),
         );
         let shot = control.call("screenshot", json!({ "sessionKey": key, "displayId": id }))?;
@@ -111,7 +100,7 @@ fn test() -> Result<()> {
         );
         check(
             "its screenshot has the new shape",
-            w > 0.0 && (w / h - width as f64 / height as f64).abs() < 0.01,
+            w > 0.0 && (w / h - f64::from(width) / f64::from(height)).abs() < 0.01,
             format!("{w}×{h}"),
         );
         taking.push((control, key, id));

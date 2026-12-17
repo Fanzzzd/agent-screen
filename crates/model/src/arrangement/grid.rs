@@ -1,5 +1,7 @@
 use super::{Role, Screen, Side, user_bounds};
 use crate::model::Rect;
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// `rect` mirrored around x = 0. Mirroring twice gives `rect` back.
 pub(super) fn mirror(rect: &Rect) -> Rect {
@@ -24,18 +26,6 @@ pub(super) fn facing(screens: &[Screen], side: Side) -> Vec<Screen> {
             },
         })
         .collect()
-}
-
-/// The corner Agent Screen's displays grow from on `side`: the top corner
-/// of the outermost user display there, the topmost one when several end
-/// at the same x. Every user display ends at or inside it, and none of
-/// those ending there reaches above it.
-pub fn corner(screens: &[Screen], side: Side) -> Option<(f64, f64)> {
-    let (x, y) = corner_right(&facing(screens, side))?;
-    Some(match side {
-        Side::Right => (x, y),
-        Side::Left => (flip(x, 0.), y),
-    })
 }
 
 /// Where each of Agent Screen's displays goes on `side`, as origins. Empty
@@ -69,24 +59,6 @@ pub fn out_of_the_way(rect: &Rect, screens: &[Screen], side: Side) -> bool {
     }
 }
 
-/// The invariant `Side` exists for: the edge of all displays' bounding box
-/// opposite `side` belongs to a user display, so Universal Control attaches
-/// a Mac linked on that side to the user's display, not an Agent Display.
-/// Fixed displays are left out: another instance parks by its own setting,
-/// and AeroSpace places its closet. False without a user display.
-pub fn outer_edge_is_users(screens: &[Screen], side: Side) -> bool {
-    let edge = |s: &Screen| match side {
-        Side::Left => s.rect.max_x(),
-        Side::Right => -s.rect.x,
-    };
-    let counted = screens.iter().filter(|s| s.role != Role::Fixed);
-    let users = counted.clone().filter(|s| s.role == Role::User).map(edge);
-    match users.reduce(f64::max) {
-        Some(user) => counted.map(edge).all(|e| e <= user),
-        None => false,
-    }
-}
-
 /// The `Right` rule's corner: the top-right corner of the rightmost user
 /// display, the topmost one when several end at the same x.
 fn corner_right(screens: &[Screen]) -> Option<(f64, f64)> {
@@ -94,12 +66,10 @@ fn corner_right(screens: &[Screen]) -> Option<(f64, f64)> {
         .iter()
         .filter(|s| s.role == Role::User)
         .map(|s| (s.rect.max_x(), s.rect.y))
-        .reduce(|a, b| {
-            if b.0 > a.0 || (b.0 == a.0 && b.1 < a.1) {
-                b
-            } else {
-                a
-            }
+        .reduce(|a, b| match b.0.total_cmp(&a.0) {
+            core::cmp::Ordering::Greater => b,
+            core::cmp::Ordering::Equal if b.1 < a.1 => b,
+            _ => a,
         })
 }
 
@@ -109,7 +79,7 @@ fn corner_right(screens: &[Screen]) -> Option<(f64, f64)> {
 /// Displays of ours that are already `out_of_the_way`, overlap neither a fixed
 /// display nor an earlier display of ours, and stay attached to the user's
 /// screens keep their origins: moving a live display in CoreGraphics moves only
-/// its viewport while WindowServer leaves windows at their global coordinates,
+/// its viewport while `WindowServer` leaves windows at their global coordinates,
 /// which would hand one display's windows to whichever display took its old
 /// slot (#204). If a vacated slot would leave a pinned display floating, macOS
 /// would refuse the layout and move displays itself, so `plan` unpins one
@@ -134,7 +104,7 @@ struct Grid<'a> {
 
 impl<'a> Grid<'a> {
     /// None without a user display to arrange around.
-    fn new(screens: &'a [Screen]) -> Option<Grid<'a>> {
+    fn new(screens: &'a [Screen]) -> Option<Self> {
         let user = user_bounds(screens)?;
         let (right, top) = corner_right(screens)?;
         // Keep clear of fixed displays above the corner: another instance's
@@ -144,11 +114,15 @@ impl<'a> Grid<'a> {
             .filter(|s| s.role == Role::Fixed && s.rect.y < top && s.rect.max_x() > right)
             .map(|s| s.rect)
             .collect();
+        // Only advance `start` across fixed displays that reach down to `top`;
+        // a wider fixed display sitting strictly above `top` stays in `fixed`
+        // for collision checks, so a shorter display of ours can still attach
+        // to the narrower fixed display below it instead of starting in mid-air.
         let mut start = right;
         while let Some(end) = fixed
             .iter()
-            .filter(|f| f.x <= start && f.max_x() > start)
-            .map(|f| f.max_x())
+            .filter(|f| f.x <= start && f.max_x() > start && f.max_y() >= top)
+            .map(Rect::max_x)
             .reduce(f64::max)
         {
             start = end;
@@ -194,11 +168,16 @@ impl<'a> Grid<'a> {
                 .copied()
                 .filter(|id| !reached.contains(id))
                 .max_by(|&a, &b| {
-                    let ra = ours.iter().find(|&&(_, id, _)| id == a).unwrap().2;
-                    let rb = ours.iter().find(|&&(_, id, _)| id == b).unwrap().2;
+                    let rect_of = |want: u32| {
+                        ours.iter()
+                            .find(|&&(_, id, _)| id == want)
+                            .expect("a pinned id is one of ours")
+                            .2
+                    };
+                    let (ra, rb) = (rect_of(a), rect_of(b));
                     (-ra.y, ra.x)
                         .partial_cmp(&(-rb.y, rb.x))
-                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .unwrap_or(core::cmp::Ordering::Equal)
                 });
             match drop_pin {
                 Some(id) => pinned_allowed.retain(|&p| p != id),
@@ -245,13 +224,12 @@ fn wrap_width(grid: &Grid) -> f64 {
     let widest = widths.clone().fold(0., f64::max);
     let total: f64 = widths.sum();
     let planned = grid.plan(grid.start + users_width);
+    let baseline = with_origins(grid.screens, &planned);
     let mut best = users_width;
-    let mut best_rank = (
-        moved(&planned),
-        score(&with_origins(grid.screens, &planned)),
-    );
+    let mut best_connected = connected(&baseline);
+    let mut best_rank = (moved(&planned), score(&baseline));
     for columns in 1..=grid.ours.len() {
-        let row_width = columns as f64 * widest;
+        let row_width = count_f64(columns) * widest;
         if row_width <= users_width {
             continue;
         }
@@ -259,9 +237,11 @@ fn wrap_width(grid: &Grid) -> f64 {
         let after = with_origins(grid.screens, &planned);
         let rank = (moved(&planned), score(&after));
         if connected(&after)
-            && (rank.0 < best_rank.0 || (rank.0 == best_rank.0 && rank.1 < best_rank.1))
+            && (!best_connected
+                || rank.0 < best_rank.0
+                || (rank.0 == best_rank.0 && rank.1 < best_rank.1))
         {
-            (best, best_rank) = (row_width, rank);
+            (best, best_connected, best_rank) = (row_width, true, rank);
         }
         if row_width >= total {
             break;
@@ -311,6 +291,8 @@ fn place_grid(
                 x = hit.max_x();
                 continue;
             }
+            let candidate = settle_floating(candidate, start, top, &obstacles, screens);
+            let y = candidate.y;
             obstacles.push(candidate);
             placed.push((order, id, (x, y)));
             x += rect.width;
@@ -320,6 +302,53 @@ fn place_grid(
     }
     placed.sort_by_key(|&(order, id, _)| (order, id));
     placed.into_iter().map(|(_, id, at)| (id, at)).collect()
+}
+
+/// If `candidate` would float with an air gap above a shorter display in the
+/// previous row (touching neither an already-placed obstacle nor a user
+/// display), drop it straight down toward `top` until it rests on the highest
+/// obstacle under its horizontal span, or aligns with its left neighbor when
+/// nothing sits underneath.
+fn settle_floating(
+    candidate: Rect,
+    start: f64,
+    top: f64,
+    obstacles: &[Rect],
+    screens: &[Screen],
+) -> Rect {
+    let attached = obstacles.iter().any(|o| touches(&candidate, o))
+        || screens
+            .iter()
+            .any(|s| s.role == Role::User && touches(&candidate, &s.rect));
+    if attached {
+        return candidate;
+    }
+    let bottom = candidate.max_y();
+    let floor = obstacles
+        .iter()
+        .filter(|o| o.x < candidate.max_x() && o.max_x() > candidate.x && o.y >= bottom)
+        .map(|o| o.y)
+        .fold(top, f64::min);
+    let settled_bottom = if candidate.x > start {
+        #[expect(
+            clippy::float_cmp,
+            reason = "exact horizontal abutment from x += width / hit.max_x()"
+        )]
+        let left_support = obstacles
+            .iter()
+            .filter(|o| o.max_x() == candidate.x && o.y >= bottom)
+            .map(Rect::max_y)
+            .fold(top, f64::min);
+        floor.min(left_support)
+    } else {
+        floor
+    };
+    Rect::new(
+        candidate.x,
+        settled_bottom - candidate.height,
+        candidate.width,
+        candidate.height,
+    )
 }
 
 pub(super) fn with_origins(screens: &[Screen], origins: &[(u32, (f64, f64))]) -> Vec<Screen> {
@@ -445,7 +474,7 @@ pub fn put_back(now: &[Screen], before: &[(u32, (f64, f64))], new: u32) -> Vec<(
 pub const STAND_IN: u32 = 0;
 
 /// The screens as parking sees them while no user display is online at all:
-/// the lid closed with no external screen, where only AeroSpace's closet,
+/// the lid closed with no external screen, where only `AeroSpace`'s closet,
 /// which is no user display, holds the main display's place (#363). There
 /// is nothing to keep clear, but a display parked anywhere could land on
 /// the main display when it comes back. So a stand-in user display takes
@@ -454,7 +483,7 @@ pub const STAND_IN: u32 = 0;
 /// `connected`), never the landing check or the snapshot of the user's
 /// displays: there is no user display there to land on or put back.
 ///
-/// The stand-in is the closet and no larger. WindowServer keeps a display
+/// The stand-in is the closet and no larger. `WindowServer` keeps a display
 /// only touching the displays online, so a spot beside a larger stand-in,
 /// past the closet's edge, would snap back and never verify. A user display
 /// larger than the closet that comes back later re-parks the displays by
@@ -502,13 +531,23 @@ fn out_of_the_way_right(rect: &Rect, screens: &[Screen]) -> bool {
 /// single corner point is not sharing an edge.
 pub(super) fn shares_edge(a: &Rect, b: &Rect) -> bool {
     let overlap = |a0: f64, a1: f64, b0: f64, b1: f64| a1.min(b1) > a0.max(b0);
-    ((a.x == b.max_x() || a.max_x() == b.x) && overlap(a.y, a.max_y(), b.y, b.max_y()))
-        || ((a.y == b.max_y() || a.max_y() == b.y) && overlap(a.x, a.max_x(), b.x, b.max_x()))
+    #[expect(
+        clippy::float_cmp,
+        reason = "exact comparison is the rule: an epsilon misses real changes of small values"
+    )]
+    let same = |p: f64, q: f64| p == q;
+    ((same(a.x, b.max_x()) || same(a.max_x(), b.x)) && overlap(a.y, a.max_y(), b.y, b.max_y()))
+        || ((same(a.y, b.max_y()) || same(a.max_y(), b.y))
+            && overlap(a.x, a.max_x(), b.x, b.max_x()))
+}
+
+fn count_f64(n: usize) -> f64 {
+    f64::from(u32::try_from(n).unwrap_or(u32::MAX))
 }
 
 #[cfg(test)]
 /// The `Right` plan with rows `columns` times `width` wide.
 pub(super) fn forced(s: &[Screen], columns: usize, width: f64) -> Vec<(u32, (f64, f64))> {
     let grid = Grid::new(s).unwrap();
-    grid.plan(grid.start + columns as f64 * width)
+    grid.plan(grid.start + count_f64(columns) * width)
 }

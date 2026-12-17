@@ -1,4 +1,4 @@
-//! Internal seam shared by every phone backend adapter (ADR 0037).
+//! Internal seam shared by every phone backend adapter.
 
 use super::setup::{SetupAction, SetupPlan};
 use super::{ActionOutput, DirectInput, PhoneAction, PhoneShot};
@@ -74,8 +74,6 @@ impl From<PhoneError> for String {
 pub(crate) type Changed = Arc<dyn Fn() + Send + Sync>;
 
 pub(crate) trait PhoneDriver: Send + Sync + 'static {
-    /// Blocking, off the main thread. Reads only: never pairs, mounts, or starts a helper.
-    fn discover(&self) -> Vec<PhoneInfo>;
     /// No I/O; main thread. What this connection can do now.
     fn caps(&self, info: &PhoneInfo) -> PhoneCaps;
     /// No I/O; main thread. `None` means the phone is live.

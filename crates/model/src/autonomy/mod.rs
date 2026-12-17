@@ -10,9 +10,11 @@
 //! another or presses Stop.
 
 use crate::model::WindowId;
+#[cfg(not(test))]
+use crate::prelude::*;
 use crate::user_activity::Hands;
+use alloc::collections::BTreeSet;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum Mode {
@@ -26,24 +28,24 @@ impl Mode {
     /// The name agents and the log read.
     pub fn as_str(self) -> &'static str {
         match self {
-            Mode::Ask => "ask",
-            Mode::Auto => "auto",
-            Mode::Yolo => "yolo",
+            Self::Ask => "ask",
+            Self::Auto => "auto",
+            Self::Yolo => "yolo",
         }
     }
 
-    pub fn parse(name: &str) -> Option<Mode> {
+    pub fn parse(name: &str) -> Option<Self> {
         match name {
-            "ask" => Some(Mode::Ask),
-            "auto" => Some(Mode::Auto),
-            "yolo" => Some(Mode::Yolo),
+            "ask" => Some(Self::Ask),
+            "auto" => Some(Self::Auto),
+            "yolo" => Some(Self::Yolo),
             _ => None,
         }
     }
 
     /// Whether the mode decides a crossing by itself: Auto and YOLO.
     pub fn acts(self) -> bool {
-        self != Mode::Ask
+        self != Self::Ask
     }
 }
 
@@ -104,51 +106,48 @@ impl Setting {
     /// protected. Auto and YOLO also need `protected`, as `to_json` writes
     /// it: a record without it loads as Ask with both switches off. The
     /// `yoloEnded` field of older versions is ignored.
-    pub fn from_json(text: &str) -> Setting {
+    pub fn from_json(text: &str) -> Self {
         let Ok(value) = serde_json::from_str::<Value>(text) else {
-            return Setting::default();
+            return Self::default();
         };
-        let protected: Option<BTreeSet<String>> = match value.get("protected") {
-            None => Some(BTreeSet::new()),
-            Some(Value::Array(list)) => list
-                .iter()
-                .map(|id| id.as_str().map(str::trim))
-                .filter(|id| id != &Some(""))
-                .map(|id| id.map(String::from))
-                .collect(),
-            Some(_) => None,
+        let Some(Value::Array(list)) = value.get("protected") else {
+            return Self::default();
         };
-        let Some(protected) = protected else {
-            return Setting::default();
+        let Some(protected): Option<BTreeSet<String>> = list
+            .iter()
+            .map(|id| id.as_str().map(str::trim))
+            .filter(|id| id != &Some(""))
+            .map(|id| id.map(String::from))
+            .collect()
+        else {
+            return Self::default();
         };
-        let user_displays = match (value.get("allowUserDisplays"), value.get("userDisplays")) {
+        let Some(user_displays) = (match (value.get("allowUserDisplays"), value.get("userDisplays"))
+        {
             (Some(Value::Bool(v)), None | Some(Value::Bool(_))) => Some(*v),
             (None, Some(Value::Bool(v))) => Some(*v),
             (None, None) => Some(false),
             _ => None,
+        }) else {
+            return Self::default();
         };
         let unrestricted = match value.get("unrestricted") {
             None => false,
             Some(Value::Bool(v)) => *v,
-            Some(_) => return Setting::default(),
-        };
-        let Some(user_displays) = user_displays else {
-            return Setting::default();
+            Some(_) => return Self::default(),
         };
         let Some(mode) = value
             .get("mode")
             .and_then(Value::as_str)
             .and_then(Mode::parse)
         else {
-            return Setting::default();
+            return Self::default();
         };
-        let whole = value.get("protected").is_some();
-        let mode = if whole { mode } else { Mode::Ask };
-        Setting {
+        Self {
             mode,
             protected,
-            user_displays: whole && user_displays,
-            unrestricted: whole && unrestricted,
+            user_displays,
+            unrestricted,
         }
     }
 
@@ -156,7 +155,7 @@ impl Setting {
     /// agents off the user's screens, restrictions on. Never Auto or YOLO,
     /// whatever `raw` says. Only the apps the user added to the Protected
     /// Apps stay, when `raw` names them: they only ever protect more.
-    pub fn unsealed(raw: Option<&str>) -> Setting {
+    pub fn unsealed(raw: Option<&str>) -> Self {
         let protected = raw
             .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
             .and_then(|value| match value.get("protected") {
@@ -171,9 +170,9 @@ impl Setting {
                 _ => None,
             })
             .unwrap_or_default();
-        Setting {
+        Self {
             protected,
-            ..Setting::default()
+            ..Self::default()
         }
     }
 }
@@ -229,6 +228,10 @@ pub enum Crossing {
 
 /// What the crossing is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts the shell reports, each read on its own"
+)]
 pub struct Subject {
     /// The window, or the target of real input, belongs to a Protected App.
     pub protected: bool,
@@ -238,6 +241,12 @@ pub struct Subject {
     pub in_use: bool,
     /// The user holds a mouse button with the pointer on the window.
     pub pressed: bool,
+}
+
+impl Subject {
+    pub fn requires_consent(self, unrestricted: bool) -> bool {
+        !unrestricted && (self.protected || self.kept)
+    }
 }
 
 /// Why the hands are not free.
@@ -262,11 +271,11 @@ impl Busy {
     /// `input_queue status`'s `waitingOn`.
     pub fn waiting_on(self) -> &'static str {
         match self {
-            Busy::Active | Busy::ButtonHeld | Busy::HoldGap => "userActive",
-            Busy::Composing => "composing",
-            Busy::SecureInput => "secureInput",
-            Busy::SystemPrompt => "systemPrompt",
-            Busy::Locked => "locked",
+            Self::Active | Self::ButtonHeld | Self::HoldGap => "userActive",
+            Self::Composing => "composing",
+            Self::SecureInput => "secureInput",
+            Self::SystemPrompt => "systemPrompt",
+            Self::Locked => "locked",
         }
     }
 }
@@ -293,10 +302,10 @@ impl Blocker {
     /// `input_queue status`'s `waitingOn`.
     pub fn waiting_on(self) -> &'static str {
         match self {
-            Blocker::Observer => "observerUnavailable",
-            Blocker::Busy => "inputBusy",
-            Blocker::ArmedHold => "armedHoldUnavailable",
-            Blocker::Glow => "glowUnavailable",
+            Self::Observer => "observerUnavailable",
+            Self::Busy => "inputBusy",
+            Self::ArmedHold => "armedHoldUnavailable",
+            Self::Glow => "glowUnavailable",
         }
     }
 
@@ -304,8 +313,8 @@ impl Blocker {
     /// is not tried again at the monitor's fast pace.
     pub fn retry_ms(self) -> u64 {
         match self {
-            Blocker::ArmedHold | Blocker::Glow => ARMED_HOLD_RETRY_MS,
-            Blocker::Observer | Blocker::Busy => crate::user_activity::WAITING_SAMPLE_MS,
+            Self::ArmedHold | Self::Glow => ARMED_HOLD_RETRY_MS,
+            Self::Observer | Self::Busy => crate::user_activity::WAITING_SAMPLE_MS,
         }
     }
 }
@@ -354,8 +363,8 @@ pub enum ModeWait {
 impl ModeWait {
     pub fn waiting_on(self) -> &'static str {
         match self {
-            ModeWait::Hands(busy) => busy.waiting_on(),
-            ModeWait::Blocked(blocker) => blocker.waiting_on(),
+            Self::Hands(busy) => busy.waiting_on(),
+            Self::Blocked(blocker) => blocker.waiting_on(),
         }
     }
 }
@@ -375,6 +384,10 @@ pub fn mode_waiting_on(attached: bool, last: Option<ModeWait>) -> &'static str {
 
 /// What keeps the mode's look from starting, as the shell finds it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts the shell reports, each read on its own"
+)]
 pub struct Blockers {
     /// A look is already under way.
     pub looking: bool,
@@ -438,12 +451,9 @@ fn hands(result: Result<(), Busy>) -> Decision {
 /// The matrix of ADR 0025, and nothing else.
 pub fn decide(mode: Mode, crossing: Crossing, subject: Subject, hands_now: &Hands) -> Decision {
     let Subject {
-        protected,
-        kept,
-        in_use,
-        pressed,
+        in_use, pressed, ..
     } = subject;
-    if mode == Mode::Ask || (!hands_now.unrestricted && (protected || kept)) {
+    if mode == Mode::Ask || subject.requires_consent(hands_now.unrestricted) {
         return Decision::AskPath;
     }
     // No mode moves a window while the screen is locked: In Use reads
@@ -488,11 +498,11 @@ impl AskReason {
     /// Stable rule id included in agent-facing replies.
     pub fn as_str(self) -> &'static str {
         match self {
-            AskReason::AskMode => "ask_mode",
-            AskReason::ProtectedApp => "protected_app",
-            AskReason::KeptWindow => "kept_window",
-            AskReason::ReviewWindowInAuto => "review_window_in_auto",
-            AskReason::ScreenLocked => "screen_locked",
+            Self::AskMode => "ask_mode",
+            Self::ProtectedApp => "protected_app",
+            Self::KeptWindow => "kept_window",
+            Self::ReviewWindowInAuto => "review_window_in_auto",
+            Self::ScreenLocked => "screen_locked",
         }
     }
 }
@@ -575,6 +585,10 @@ pub fn grant_close(saved_front: Option<i32>, restore: bool) -> GrantClose {
 /// user keystrokes (`!has_held_keys`), leave the pointer and front app where
 /// the direct action left them instead of yanking them back; when held keys
 /// exist, always restore the saved front so those keys are replayed safely.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "independent facts the shell reports, each named at the call site"
+)]
 pub fn grant_close_for_grant(
     saved_front: Option<i32>,
     restore: bool,
@@ -620,11 +634,6 @@ impl Kept {
     /// The window closed.
     pub fn closed(&mut self, window: WindowId) {
         self.0.remove(&window);
-    }
-
-    /// Forget the windows not in `open`.
-    pub fn retain_open(&mut self, open: &BTreeSet<WindowId>) {
-        self.0.retain(|w| open.contains(w));
     }
 
     pub fn contains(&self, window: WindowId) -> bool {

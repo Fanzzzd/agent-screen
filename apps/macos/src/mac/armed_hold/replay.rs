@@ -1,10 +1,36 @@
 use super::delivery::{draining_expired, is_release, prune_non_releases};
 use super::tap::TAP;
 use super::{Held, Queued, State, TAG, state};
+use crate::mac::clock::Stamp;
 use agent_screen_model::key_hold::{Kind, sent_on_discard};
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEvent, CGEventField};
 use std::time::Instant;
+
+#[derive(Clone, Copy)]
+pub(super) enum ReplayPointer<'a> {
+    Fixed(Option<(f64, f64)>),
+    Grant(&'a dyn Fn() -> Option<(f64, f64)>),
+}
+
+impl ReplayPointer<'_> {
+    fn locate(self, event: &CGEvent) -> bool {
+        let target = match self {
+            Self::Fixed(point) => point,
+            Self::Grant(resolve) => match resolve() {
+                Some(point) => Some(point),
+                None if crate::mac::real_input::owes_release(event) => {
+                    crate::mac::real_input::cursor_location()
+                }
+                None => return false,
+            },
+        };
+        if let Some((x, y)) = target {
+            CGEvent::set_location(Some(event), CGPoint::new(x, y));
+        }
+        true
+    }
+}
 
 /// Send on `held` in order, tagged so the tap lets it pass.
 ///
@@ -26,7 +52,7 @@ use std::time::Instant;
 pub(super) fn send_with(
     drain_id: u64,
     held: &[Queued],
-    pointer: Option<(f64, f64)>,
+    pointer: ReplayPointer<'_>,
     still_confirmed: &mut bool,
     saw_mouse_down: &mut bool,
     drain_deadline: Instant,
@@ -36,212 +62,44 @@ pub(super) fn send_with(
     post_locked: &mut impl FnMut(&CGEvent),
     after_post: &mut impl FnMut(&CGEvent),
 ) -> usize {
-    let mut discarded = 0;
+    let mut drain = Drain {
+        id: drain_id,
+        deadline: drain_deadline,
+        still_confirmed,
+        saw_mouse_down,
+        discarded: 0,
+        now,
+        tap_enabled,
+        post_locked,
+    };
     for Queued {
         kind,
-        event: Held(event),
+        event: Held(event, stamp),
         post_expiry_live,
     } in held
     {
-        // Only relocate pre-expiry mouse events to the saved pointer; fresh
-        // post-expiry live mouse events keep their real live cursor coordinates.
         if !*post_expiry_live
             && matches!(kind, Kind::MouseDown | Kind::MouseUp | Kind::MouseDragged)
-            && let Some((x, y)) = pointer
+            && !pointer.locate(event)
         {
-            CGEvent::set_location(Some(event), CGPoint::new(x, y));
+            if *kind == Kind::MouseUp {
+                drain.release(*kind, None, *stamp);
+            } else {
+                drain.discarded += 1;
+            }
+            continue;
         }
         CGEvent::set_integer_value_field(Some(event), CGEventField::EventSourceUserData, TAG);
 
         let posted = if *post_expiry_live {
-            let mut s = state();
-            if let State::Draining {
-                id,
-                borrow,
-                expired,
-                tap_broken,
-                pending_tail,
-                held: queued,
-                ..
-            } = &mut *s
-                && *id == drain_id
-            {
-                // Once a Keyboard Borrow hold expires, we cannot run per-key
-                // AX focus verification past `MAX_HOLD_MS`; drop post-expiry
-                // `KeyDown` unconditionally instead of trusting stale cached
-                // focus confirmation. Non-borrow Input Grants keep full FIFO
-                // replay for both keys and clicks ONLY while the tap has never
-                // been disabled during this drain (if the tap disabled even
-                // transiently, live releases may already have passed through
-                // macOS, so discard non-release presses/drags).
-                let tap_ok = is_release(*kind) || (!*tap_broken && tap_enabled());
-                if (*borrow && *kind == Kind::KeyDown) || !tap_ok {
-                    if !tap_ok {
-                        *tap_broken = true;
-                        *expired = true;
-                        prune_non_releases(queued, pending_tail);
-                    }
-                    *pending_tail = pending_tail.saturating_sub(1);
-                    if *expired
-                        && *pending_tail == 0
-                        && let Some(tap) = TAP.get()
-                    {
-                        CGEvent::tap_enable(&tap.0, false);
-                    }
-                    discarded += 1;
-                    false
-                } else {
-                    if *kind == Kind::MouseDown {
-                        *saw_mouse_down = true;
-                    }
-                    if matches!(kind, Kind::MouseDown | Kind::MouseUp) {
-                        crate::mac::real_input::replayed_user_buttons(event);
-                    }
-                    post_locked(event);
-                    *pending_tail = pending_tail.saturating_sub(1);
-                    if *expired
-                        && *pending_tail == 0
-                        && let Some(tap) = TAP.get()
-                    {
-                        CGEvent::tap_enable(&tap.0, false);
-                    }
-                    true
-                }
-            } else {
-                false
-            }
+            drain.post_expiry_live(*kind, event, *stamp)
         } else if !sent_on_discard(*kind) {
-            let pre_ok = if !*still_confirmed
-                || now() >= drain_deadline
-                || draining_expired(drain_id)
-                || !tap_enabled()
-            {
-                false
-            } else if let Some(check) = allow_key_down.as_deref_mut() {
-                !*saw_mouse_down && check(drain_deadline)
-            } else {
-                true
-            };
-            let mut s = state();
-            if let State::Draining {
-                id,
-                deadline,
-                expired,
-                tap_broken,
-                pending_tail,
-                held: queued,
-                ..
-            } = &mut *s
-                && *id == drain_id
-            {
-                if !pre_ok {
-                    *still_confirmed = false;
-                    discarded += 1;
-                    false
-                } else {
-                    let tap_live = !*tap_broken && tap_enabled();
-                    if *expired || now() >= *deadline || !tap_live || now() >= *deadline {
-                        if !tap_live {
-                            *tap_broken = true;
-                        }
-                        *expired = true;
-                        *still_confirmed = false;
-                        // If the tap was disabled (even transiently), live
-                        // releases may already have passed through macOS: keep
-                        // ONLY buffered releases so a queued press never
-                        // replays after its live release.
-                        if tap_live {
-                            queued.retain(|q| is_release(q.kind) || q.post_expiry_live);
-                        } else {
-                            prune_non_releases(queued, pending_tail);
-                        }
-                        if *pending_tail == 0
-                            && let Some(tap) = TAP.get()
-                        {
-                            CGEvent::tap_enable(&tap.0, false);
-                        }
-                        discarded += 1;
-                        false
-                    } else {
-                        post_locked(event);
-                        true
-                    }
-                }
-            } else {
-                *still_confirmed = false;
-                discarded += 1;
-                false
-            }
+            let pre_ok = drain.pre_ok(allow_key_down);
+            drain.pre_expiry_input(event, pre_ok)
         } else if matches!(kind, Kind::MouseDown | Kind::MouseDragged) {
-            let mut s = state();
-            if let State::Draining {
-                id,
-                deadline,
-                expired,
-                tap_broken,
-                pending_tail,
-                held: queued,
-                ..
-            } = &mut *s
-                && *id == drain_id
-            {
-                let tap_live = !*tap_broken && tap_enabled();
-                if *expired || now() >= *deadline || !tap_live || now() >= *deadline {
-                    if !tap_live {
-                        *tap_broken = true;
-                    }
-                    *expired = true;
-                    *still_confirmed = false;
-                    if tap_live {
-                        queued.retain(|q| is_release(q.kind) || q.post_expiry_live);
-                    } else {
-                        prune_non_releases(queued, pending_tail);
-                    }
-                    if *pending_tail == 0
-                        && let Some(tap) = TAP.get()
-                    {
-                        CGEvent::tap_enable(&tap.0, false);
-                    }
-                    discarded += 1;
-                    false
-                } else {
-                    if *kind == Kind::MouseDown {
-                        *saw_mouse_down = true;
-                        crate::mac::real_input::replayed_user_buttons(event);
-                    }
-                    post_locked(event);
-                    true
-                }
-            } else {
-                *still_confirmed = false;
-                discarded += 1;
-                false
-            }
+            drain.press(*kind, event, *stamp)
         } else if is_release(*kind) {
-            let mut s = state();
-            if let State::Draining {
-                id,
-                expired,
-                pending_tail,
-                ..
-            } = &mut *s
-                && *id == drain_id
-            {
-                if *kind == Kind::MouseUp {
-                    crate::mac::real_input::replayed_user_buttons(event);
-                }
-                post_locked(event);
-                *pending_tail = pending_tail.saturating_sub(1);
-                if *expired
-                    && *pending_tail == 0
-                    && let Some(tap) = TAP.get()
-                {
-                    CGEvent::tap_enable(&tap.0, false);
-                }
-                true
-            } else {
-                false
-            }
+            drain.release(*kind, Some(event), *stamp)
         } else {
             false
         };
@@ -249,5 +107,218 @@ pub(super) fn send_with(
             after_post(event);
         }
     }
-    discarded
+    drain.discarded
+}
+
+struct Drain<'a, N, T, P> {
+    id: u64,
+    deadline: Instant,
+    still_confirmed: &'a mut bool,
+    saw_mouse_down: &'a mut bool,
+    discarded: usize,
+    now: &'a mut N,
+    tap_enabled: &'a mut T,
+    post_locked: &'a mut P,
+}
+
+fn tap_off_when_done(expired: bool, pending_tail: usize) {
+    if expired
+        && pending_tail == 0
+        && let Some(tap) = TAP.get()
+    {
+        CGEvent::tap_enable(&tap.0, false);
+    }
+}
+
+fn expire_draining(
+    tap_live: bool,
+    tap_broken: &mut bool,
+    expired: &mut bool,
+    queued: &mut Vec<Queued>,
+    pending_tail: &mut usize,
+) {
+    if !tap_live {
+        *tap_broken = true;
+    }
+    *expired = true;
+    if tap_live {
+        queued.retain(|q| is_release(q.kind) || q.post_expiry_live);
+    } else {
+        prune_non_releases(queued, pending_tail);
+    }
+    if *pending_tail == 0
+        && let Some(tap) = TAP.get()
+    {
+        CGEvent::tap_enable(&tap.0, false);
+    }
+}
+
+impl<N, T, P> Drain<'_, N, T, P>
+where
+    N: FnMut() -> Instant,
+    T: FnMut() -> bool,
+    P: FnMut(&CGEvent),
+{
+    fn post_expiry_live(&mut self, kind: Kind, event: &CGEvent, stamp: Option<Stamp>) -> bool {
+        let mut s = state();
+        let State::Draining {
+            id,
+            borrow,
+            expired,
+            tap_broken,
+            pending_tail,
+            held: queued,
+            ..
+        } = &mut *s
+        else {
+            return false;
+        };
+        if *id != self.id {
+            return false;
+        }
+        // Once a Keyboard Borrow hold expires, we cannot run per-key
+        // AX focus verification past `MAX_HOLD_MS`; drop post-expiry
+        // `KeyDown` unconditionally instead of trusting stale cached
+        // focus confirmation. Non-borrow Input Grants keep full FIFO
+        // replay for both keys and clicks ONLY while the tap has never
+        // been disabled during this drain (if the tap disabled even
+        // transiently, live releases may already have passed through
+        // macOS, so discard non-release presses/drags).
+        let tap_ok = is_release(kind) || (!*tap_broken && (self.tap_enabled)());
+        if (*borrow && kind == Kind::KeyDown) || !tap_ok {
+            if !tap_ok {
+                *tap_broken = true;
+                *expired = true;
+                prune_non_releases(queued, pending_tail);
+            }
+            *pending_tail = pending_tail.saturating_sub(1);
+            tap_off_when_done(*expired, *pending_tail);
+            self.discarded += 1;
+            return false;
+        }
+        if kind == Kind::MouseDown {
+            *self.saw_mouse_down = true;
+        }
+        if matches!(kind, Kind::MouseDown | Kind::MouseUp) {
+            crate::mac::real_input::replayed_user_buttons(event, stamp);
+        }
+        (self.post_locked)(event);
+        *pending_tail = pending_tail.saturating_sub(1);
+        tap_off_when_done(*expired, *pending_tail);
+        true
+    }
+
+    fn pre_ok(&mut self, allow_key_down: &mut Option<&mut dyn FnMut(Instant) -> bool>) -> bool {
+        if !*self.still_confirmed
+            || (self.now)() >= self.deadline
+            || draining_expired(self.id)
+            || !(self.tap_enabled)()
+        {
+            false
+        } else if let Some(check) = allow_key_down.as_deref_mut() {
+            !*self.saw_mouse_down && check(self.deadline)
+        } else {
+            true
+        }
+    }
+
+    fn pre_expiry_input(&mut self, event: &CGEvent, pre_ok: bool) -> bool {
+        let mut s = state();
+        let State::Draining {
+            id,
+            deadline,
+            expired,
+            tap_broken,
+            pending_tail,
+            held: queued,
+            ..
+        } = &mut *s
+        else {
+            *self.still_confirmed = false;
+            self.discarded += 1;
+            return false;
+        };
+        if *id != self.id {
+            *self.still_confirmed = false;
+            self.discarded += 1;
+            return false;
+        }
+        if !pre_ok {
+            *self.still_confirmed = false;
+            self.discarded += 1;
+            return false;
+        }
+        let tap_live = !*tap_broken && (self.tap_enabled)();
+        if *expired || (self.now)() >= *deadline || !tap_live || (self.now)() >= *deadline {
+            expire_draining(tap_live, tap_broken, expired, queued, pending_tail);
+            *self.still_confirmed = false;
+            self.discarded += 1;
+            return false;
+        }
+        (self.post_locked)(event);
+        true
+    }
+
+    fn press(&mut self, kind: Kind, event: &CGEvent, stamp: Option<Stamp>) -> bool {
+        let mut s = state();
+        let State::Draining {
+            id,
+            deadline,
+            expired,
+            tap_broken,
+            pending_tail,
+            held: queued,
+            ..
+        } = &mut *s
+        else {
+            *self.still_confirmed = false;
+            self.discarded += 1;
+            return false;
+        };
+        if *id != self.id {
+            *self.still_confirmed = false;
+            self.discarded += 1;
+            return false;
+        }
+        let tap_live = !*tap_broken && (self.tap_enabled)();
+        if *expired || (self.now)() >= *deadline || !tap_live || (self.now)() >= *deadline {
+            expire_draining(tap_live, tap_broken, expired, queued, pending_tail);
+            *self.still_confirmed = false;
+            self.discarded += 1;
+            return false;
+        }
+        if kind == Kind::MouseDown {
+            *self.saw_mouse_down = true;
+            crate::mac::real_input::replayed_user_buttons(event, stamp);
+        }
+        (self.post_locked)(event);
+        true
+    }
+
+    fn release(&mut self, kind: Kind, event: Option<&CGEvent>, stamp: Option<Stamp>) -> bool {
+        let mut s = state();
+        let State::Draining {
+            id,
+            expired,
+            pending_tail,
+            ..
+        } = &mut *s
+        else {
+            return false;
+        };
+        if *id != self.id {
+            return false;
+        }
+        if let Some(event) = event {
+            if kind == Kind::MouseUp {
+                crate::mac::real_input::replayed_user_buttons(event, stamp);
+            }
+            (self.post_locked)(event);
+        } else {
+            self.discarded += 1;
+        }
+        *pending_tail = pending_tail.saturating_sub(1);
+        tap_off_when_done(*expired, *pending_tail);
+        event.is_some()
+    }
 }

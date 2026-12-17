@@ -8,7 +8,7 @@ use crate::model::{DisplayId, WindowTarget};
 use agent_screen_model::{autonomy, held::Held};
 use gpui::{AsyncApp, Entity};
 
-/// Where a window place_window asked for is when the user answers.
+/// Where a window `place_window` asked for is when the user answers.
 pub(in crate::control::agent) enum Now {
     Gone,
     /// On the asking display already.
@@ -98,6 +98,58 @@ pub(in crate::control::agent) async fn where_now(
     }
 }
 
+#[derive(Clone)]
+pub(super) struct WindowReading {
+    pub(super) bundle: Option<String>,
+    pub(super) hands: agent_screen_model::user_activity::Hands,
+    pub(super) in_use: bool,
+    pub(super) pressed: bool,
+}
+
+pub(super) async fn read_window_activity(
+    target: WindowTarget,
+    check_user_activity: bool,
+    cx: &mut AsyncApp,
+) -> WindowReading {
+    off(cx, move || {
+        let bundle = app::bundle_id(target.pid);
+        let hands = crate::mac::activity::hands();
+        let (in_use, pressed) = if check_user_activity {
+            (
+                crate::mac::activity::in_use(target.window_id),
+                crate::mac::activity::pressed_on(target.window_id),
+            )
+        } else {
+            (false, false)
+        };
+        WindowReading {
+            bundle,
+            hands,
+            in_use,
+            pressed,
+        }
+    })
+    .await
+}
+
+pub(super) fn window_subject(
+    c: &Core,
+    target: WindowTarget,
+    reading: &WindowReading,
+    check_user_activity: bool,
+) -> autonomy::Subject {
+    autonomy::Subject {
+        protected: c.autonomy.protected(reading.bundle.as_deref()),
+        kept: c.autonomy.kept.contains(target.window_id),
+        in_use: if check_user_activity {
+            transit_in_use(c, target.window_id).unwrap_or(reading.in_use)
+        } else {
+            false
+        },
+        pressed: reading.pressed,
+    }
+}
+
 /// Live Autonomy Mode, target subject, and user hands for a window (#414).
 pub(in crate::control::agent) async fn window_autonomy_state(
     core: &Entity<Core>,
@@ -109,33 +161,41 @@ pub(in crate::control::agent) async fn window_autonomy_state(
     autonomy::Subject,
     agent_screen_model::user_activity::Hands,
 ) {
-    let (bundle, mut hands, in_use, pressed) = off(cx, move || {
-        let bundle = app::bundle_id(target.pid);
-        let hands = crate::mac::activity::hands();
-        let (in_use, pressed) = if check_user_activity {
-            (
-                crate::mac::activity::in_use(target.window_id),
-                crate::mac::activity::pressed_on(target.window_id),
-            )
-        } else {
-            (false, false)
-        };
-        (bundle, hands, in_use, pressed)
-    })
-    .await;
+    let reading = read_window_activity(target, check_user_activity, cx).await;
     // Sample mode and `unrestricted` AFTER awaiting off-thread reads so rapid
     // mode toggles (e.g. Ask -> YOLO -> Ask) never act on a stale mode (#414).
     let mode = crate::autonomy::mode();
+    let mut hands = reading.hands;
     hands.unrestricted = crate::autonomy::unrestricted();
-    let subject = core.read_with(cx, |c, _| autonomy::Subject {
-        protected: c.autonomy.protected(bundle.as_deref()),
-        kept: c.autonomy.kept.contains(target.window_id),
-        in_use: if check_user_activity {
-            transit_in_use(c, target.window_id).unwrap_or(in_use)
-        } else {
-            false
-        },
-        pressed,
+    let subject = core.read_with(cx, |c, _| {
+        window_subject(c, target, &reading, check_user_activity)
     });
     (mode, subject, hands)
+}
+
+/// Timeout error for a window request, tagged with the live Autonomy Mode and
+/// ask reason (#414).
+pub(super) async fn window_timed_out(
+    core: &Entity<Core>,
+    target: WindowTarget,
+    app: &str,
+    seconds: f64,
+    held: Option<&Held>,
+    cx: &mut AsyncApp,
+) -> crate::control::server::ControlError {
+    let review_held = held.is_some_and(|h| h.place == agent_screen_model::held::Place::Review);
+    let crossing = if review_held {
+        autonomy::Crossing::ReviewWindow
+    } else {
+        autonomy::Crossing::UserWindow
+    };
+    let (mode, subject, hands) = window_autonomy_state(core, target, held.is_none(), cx).await;
+    let reason = if held.is_some() && !review_held && subject.protected && !hands.unrestricted {
+        Some(autonomy::AskReason::ProtectedApp)
+    } else {
+        autonomy::ask_reason(mode, crossing, subject, &hands)
+    };
+    crate::control::server::ControlError::failed(agent_screen_model::held::timed_out_message_with(
+        app, seconds, held, mode, reason,
+    ))
 }

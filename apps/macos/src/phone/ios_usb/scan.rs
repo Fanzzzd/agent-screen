@@ -1,6 +1,6 @@
 //! One read-only usbmuxd pass: list USB iPhones and read their lockdown
 //! metadata (class, name, iOS version, pairing state). Never pairs, mounts
-//! a DDI or starts anything on the phone (ADR 0037).
+//! a DDI or starts anything on the phone.
 
 use super::topology::{self, LockdownWarn};
 use super::{CONNECT_TIMEOUT, provider::usbmuxd_addr};
@@ -169,7 +169,7 @@ pub(super) fn discover_via_usbmux() -> Result<UsbmuxScan, String> {
                         }
                     } else {
                         if topology::should_warn(&normalized_udid, LockdownWarn::Error) {
-                            log::warn!(
+                            tracing::warn!(
                                 "ios_usb {normalized_udid}: skipping USB device because lockdown metadata failed: {err}"
                             );
                         }
@@ -273,20 +273,20 @@ async fn read_in_session(
         match read_lockdown_screen_size(lockdown).await {
             Ok(Some(size)) => crate::phone::ios_cd::pair::note_screen_size(udid, size),
             Ok(None) => {}
-            Err(err) => log::warn!("ios_usb {udid}: lockdown screen size read failed: {err}"),
+            Err(err) => tracing::warn!("ios_usb {udid}: lockdown screen size read failed: {err}"),
         }
     }
     if (name.err.is_some() || version.err.is_some())
         && topology::should_warn(udid, LockdownWarn::Error)
     {
-        log::warn!(
+        tracing::warn!(
             "ios_usb {udid}: lockdown metadata read errors after session start (DeviceName: {:?}, ProductVersion: {:?})",
             name.err.as_ref().map(ToString::to_string),
             version.err.as_ref().map(ToString::to_string),
         );
     }
     if let Err(err) = lockdown.stop_session().await {
-        log::warn!("ios_usb {udid}: lockdown stop_session failed: {err}");
+        tracing::warn!("ios_usb {udid}: lockdown stop_session failed: {err}");
     }
 }
 
@@ -302,7 +302,7 @@ fn session_refused(udid: &str, err: &IdeviceError) -> (bool, bool, Option<String
         .is_some_and(|n| n.contains("Unlock your iPhone to connect"));
     let is_invalid_host = matches!(err, IdeviceError::InvalidHostID);
     if note.is_none() && topology::should_warn(udid, LockdownWarn::Error) {
-        log::warn!("ios_usb {udid}: lockdown start_session failed: {err}");
+        tracing::warn!("ios_usb {udid}: lockdown start_session failed: {err}");
     }
     (!is_invalid_host, is_locked, note)
 }
@@ -318,7 +318,7 @@ async fn read_lockdown_metadata(
         Ok(v) => v,
         Err(err) => {
             if topology::should_warn(udid, LockdownWarn::Error) {
-                log::warn!("ios_usb {udid}: lockdown DeviceClass query failed: {err}");
+                tracing::warn!("ios_usb {udid}: lockdown DeviceClass query failed: {err}");
             }
             None
         }
@@ -338,7 +338,7 @@ async fn read_lockdown_metadata(
         }
         Err(err) => {
             if topology::should_warn(udid, LockdownWarn::Pairing) {
-                log::warn!(
+                tracing::warn!(
                     "ios_usb {udid}: could not read pairing record ({err}); marking device as needing trust"
                 );
             }

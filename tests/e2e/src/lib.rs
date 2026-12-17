@@ -9,7 +9,9 @@ mod app;
 mod commands;
 mod display_budget;
 mod fixtures;
+mod helpers;
 mod input;
+mod num;
 mod runner;
 mod screen;
 mod state;
@@ -33,8 +35,10 @@ pub use commands::*;
 pub use control::Control;
 pub use display_budget::*;
 pub use fixtures::*;
+pub use helpers::*;
 pub use input::*;
 pub use mcp::{McpClient, ToolResult, Window};
+pub use num::*;
 pub use runner::*;
 pub use screen::*;
 pub use serde_json::{Value, json};
@@ -48,10 +52,9 @@ use std::time::Duration;
 /// The repository root.
 pub fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
+        .ancestors()
+        .nth(2)
+        .expect("tests/e2e sits two levels below the repository root")
 }
 
 /// Where tools, captures and copies of the app go: `target/e2e`.
@@ -72,12 +75,22 @@ pub fn env_count(name: &str, fallback: f64) -> f64 {
     }
 }
 
+/// [`env_count`] as a count.
+pub fn env_usize(name: &str, fallback: usize) -> usize {
+    count_usize(env_count(name, f64_from_usize(fallback)))
+}
+
 /// Milliseconds since 1970, to make names unique.
 pub fn now_ms() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0)
+}
+
+/// [`now_ms`] as a `u64`, which holds milliseconds for 584 million years.
+pub fn now_millis() -> u64 {
+    u64::try_from(now_ms()).unwrap_or(u64::MAX)
 }
 
 pub fn sleep_ms(ms: u64) {

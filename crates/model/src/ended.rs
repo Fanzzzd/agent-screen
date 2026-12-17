@@ -9,11 +9,13 @@
 //! macOS reconfiguring the screens and a Takeover leave it live.
 //!
 //! The agent's error used to say only "has ended", and once an empty
-//! display was swept nothing told an end_display from a dropped
+//! display was swept nothing told an `end_display` from a dropped
 //! connection. [`Endings`] keeps the reason and the owner's session key
 //! for the last [`KEEP`] ends.
 
-use std::collections::VecDeque;
+#[cfg(not(test))]
+use crate::prelude::*;
+use alloc::collections::VecDeque;
 
 use crate::model::{DisplayId, DisplayKind, EndReason};
 
@@ -94,11 +96,6 @@ impl Endings {
             .iter()
             .find(|(l, _)| *l == lifetime)
             .map(|(_, reason)| *reason)
-    }
-
-    /// The last `n` ends, newest first.
-    pub fn latest(&self, n: usize) -> impl Iterator<Item = &Ending> {
-        self.list.iter().rev().take(n)
     }
 
     pub fn len(&self) -> usize {
@@ -401,7 +398,7 @@ mod tests {
         assert_eq!(seven.reason, EndReason::ClosedByUser);
         assert_eq!(seven.session_key.as_deref(), Some("pipe:b"));
         assert_eq!(e.get(8).unwrap().kind, DisplayKind::User);
-        let newest: Vec<_> = e.latest(5).map(|x| x.id).collect();
+        let newest: Vec<_> = e.list.iter().rev().take(5).map(|x| x.id).collect();
         assert_eq!(newest, [7, 8]);
         e.forget(7);
         assert!(e.get(7).is_none());
@@ -410,14 +407,15 @@ mod tests {
 
     #[test]
     fn endings_stay_bounded_and_drop_the_oldest() {
+        let keep = u32::try_from(KEEP).expect("KEEP fits a display id");
         let mut e = Endings::new();
-        for id in 0..(KEEP as u32 + 10) {
+        for id in 0..(keep + 10) {
             e.record(id, DisplayKind::Virtual, EndReason::Finished, None);
         }
         assert_eq!(e.len(), KEEP);
         assert!(e.get(9).is_none());
         assert!(e.get(10).is_some());
-        assert_eq!(e.latest(1).next().unwrap().id, KEEP as u32 + 9);
+        assert_eq!(e.list.back().unwrap().id, keep + 9);
     }
 
     #[test]

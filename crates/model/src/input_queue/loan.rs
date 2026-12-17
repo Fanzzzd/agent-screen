@@ -2,8 +2,41 @@ use super::{Owner, PopupHold, Queue, Request, RequestId, Status, Stop};
 use crate::popup_hold::{self, Held, Input, Next};
 
 impl Queue {
+    /// Fail waiting requests before dispatch. The predicate knows whether
+    /// the current grant admits the owner, including a display-scoped Allow.
+    pub(super) fn refuse_waiting(
+        &mut self,
+        now: u64,
+        mut refuse: impl FnMut(RequestId, bool) -> bool,
+    ) -> bool {
+        let count = self.waiting.len();
+        self.waiting.retain(|id| {
+            let Some(r) = self.requests.get_mut(id) else {
+                return false;
+            };
+            let admitted = self.grant.as_ref().is_some_and(|g| g.admits(&r.owner));
+            if refuse(*id, admitted) {
+                r.status = Status::Stopped(Stop::Failed);
+                r.times.ended = Some(now);
+                return false;
+            }
+            true
+        });
+        self.waiting.len() != count
+    }
+
     /// FIFO among eligible requests. A Takeover cannot block other sessions.
     pub fn start(&mut self, now: u64) -> Option<RequestId> {
+        self.start_if(now, |_| true)
+    }
+
+    /// Refuse an ineligible plan before recording a loan. A grant that
+    /// never moved the pointer must not restore it when it ends.
+    pub(super) fn start_if(
+        &mut self,
+        now: u64,
+        eligible: impl FnOnce(RequestId) -> bool,
+    ) -> Option<RequestId> {
         self.tick(now);
         if self.grant.is_none() || self.active.is_some() {
             return None;
@@ -14,6 +47,13 @@ impl Queue {
             .position(|id| self.requests.get(id).is_some_and(|r| self.covered(r)))?;
         let id = self.waiting.remove(index)?;
         let r = self.requests.get_mut(&id)?;
+        if !eligible(id) {
+            r.status = Status::Stopped(Stop::Failed);
+            r.times.ended = Some(now);
+            self.refresh_idle(now);
+            self.tick(now);
+            return None;
+        }
         r.status = Status::Running;
         r.times.allowed.get_or_insert(now);
         r.times.started = Some(now);

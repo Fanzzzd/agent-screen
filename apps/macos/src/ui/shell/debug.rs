@@ -1,5 +1,6 @@
 use super::bootstrap::leave_dock;
 use super::setup_clients::agents_test_home;
+use super::setup_permissions::ListScan;
 use super::{By, Shell};
 use crate::dismissal;
 use crate::i18n::t;
@@ -11,6 +12,7 @@ use crate::mac::{assist, update};
 use crate::model::DisplayId;
 use crate::phone;
 use crate::ui::cards;
+use crate::ui::cards::help::HelpCard;
 use crate::ui::input_bar;
 use crate::ui::setup;
 use crate::ui::viewer::WindowMenu;
@@ -22,7 +24,7 @@ use gpui::Context;
 impl Shell {
     /// Drive the UI from the control socket in debug builds, the way a
     /// click would.
-    pub fn debug_show(
+    pub(crate) fn debug_show(
         &mut self,
         surface: &str,
         id: DisplayId,
@@ -73,6 +75,21 @@ impl Shell {
                 })
                 .map_err(|e| e.to_string())?;
         }
+        if self.debug_show_input(surface, id, cx)
+            || self.debug_show_setup_windows(surface, id, cx)
+            || self.debug_show_setup_panes(surface, id, cx)
+            || self.debug_show_setup_banners(surface, id, cx)
+            || self.debug_show_cards(surface, id, cx)
+            || self.debug_show_menus(surface, id, cx)?
+            || self.debug_show_viewer(surface, id, cx)?
+            || self.debug_show_phones(surface, id, cx)?
+        {
+            return Ok(());
+        }
+        Err(format!("unknown surface {surface}"))
+    }
+
+    fn debug_show_input(&mut self, surface: &str, id: DisplayId, cx: &mut Context<Self>) -> bool {
         match surface {
             "pretend-screen-off" | "pretend-ax-off" | "pretend-clear" => {
                 use std::sync::atomic::Ordering;
@@ -92,7 +109,7 @@ impl Shell {
                         .ok();
                 }
                 let now = permissions::status();
-                self.check_permissions(now, None, None, cx);
+                self.check_permissions(now, None, ListScan::Skipped, cx);
             }
             // Held open, as a click holds it, so scripts can look at it.
             "peek" => {
@@ -178,6 +195,18 @@ impl Shell {
                     leave_dock(cx);
                 }
             }
+            _ => return false,
+        }
+        true
+    }
+
+    fn debug_show_setup_windows(
+        &mut self,
+        surface: &str,
+        _id: DisplayId,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match surface {
             "setup" | "settings" => self.open_setup(cx),
             "setup-close" => self.close_setup(cx),
             // The window closed as its red button closes it: only
@@ -216,9 +245,9 @@ impl Shell {
             // missing, 2 with made-up clients, 3 with the test prompt.
             "setup-wizard-1" | "setup-wizard-2" | "setup-wizard-3" => {
                 let step = surface.as_bytes()[13] - b'0';
-                self.setup_preview = step == 1;
-                self.preview_stuck = None;
-                self.agents_preview = match step {
+                self.previews.setup = step == 1;
+                self.previews.stuck = None;
+                self.previews.agents = match step {
                     1 => None,
                     2 => Some("setup-agents-mixed"),
                     _ => Some("setup-agents-prompt"),
@@ -234,6 +263,18 @@ impl Shell {
             // A confirmation in place, as its switch or button asks; Turn On
             // or Cancel go through the autonomy-* surfaces. Restart's comes
             // with an update as if downloaded, which never installs.
+            _ => return false,
+        }
+        true
+    }
+
+    fn debug_show_setup_panes(
+        &mut self,
+        surface: &str,
+        _id: DisplayId,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match surface {
             "setup-confirm-userdisplays"
             | "setup-confirm-unrestricted"
             | "setup-confirm-yolo"
@@ -244,7 +285,7 @@ impl Shell {
                     "setup-confirm-unrestricted" => Confirm::Unrestricted,
                     "setup-confirm-yolo" => Confirm::Yolo,
                     _ => {
-                        self.update_preview = true;
+                        self.previews.update = true;
                         Confirm::Restart
                     }
                 };
@@ -253,14 +294,14 @@ impl Shell {
             // Updates with an update as if downloaded: Restart to Update…
             // asks first and never installs.
             "setup-update-pending" => {
-                self.update_preview = true;
+                self.previews.update = true;
                 self.show_setup_pane(agent_screen_model::settings::Pane::Updates, cx);
             }
             // Overview's Needs You with made-up faults: broken clients,
             // notifications denied. Nothing is fixed.
             "setup-attention" => {
-                self.agents_preview = Some("setup-agents-mixed");
-                self.notifications_preview = true;
+                self.previews.agents = Some("setup-agents-mixed");
+                self.previews.notifications = true;
                 self.show_setup_pane(agent_screen_model::settings::Pane::Overview, cx);
             }
             // A click on a row of Needs You: its pane, the row scrolled to
@@ -309,13 +350,25 @@ impl Shell {
             // The open setup window as with both permissions missing, the
             // first row explaining what to do in System Settings: the
             // tallest it gets.
+            _ => return false,
+        }
+        true
+    }
+
+    fn debug_show_setup_banners(
+        &mut self,
+        surface: &str,
+        _id: DisplayId,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match surface {
             // The Move to Applications banner as from the disk image, at
             // each of its steps. Its buttons never copy in a preview.
             "setup-temp-location"
             | "setup-temp-location-replace"
             | "setup-temp-location-copying"
             | "setup-temp-location-failed" => {
-                self.location_preview = true;
+                self.previews.location = true;
                 self.moving = match surface {
                     "setup-temp-location-replace" => setup::MoveStep::AskReplace,
                     "setup-temp-location-copying" => setup::MoveStep::Copying,
@@ -332,7 +385,7 @@ impl Shell {
             // Reset Permissions asking first, or after it failed. Reset &
             // Reopen does nothing in a preview.
             "setup-reset-confirm" | "setup-reset-failed" => {
-                self.reset_preview = true;
+                self.previews.reset = true;
                 self.reset = if surface == "setup-reset-failed" {
                     setup::ResetStep::Failed("this copy has no bundle id; nothing was reset".into())
                 } else {
@@ -345,7 +398,7 @@ impl Shell {
             // (`mixed`), and the test prompt waiting or done. Its buttons
             // write nothing in a preview.
             "setup-agents-mixed" | "setup-agents-prompt" | "setup-agents-prompt-done" => {
-                self.agents_preview = Some(match surface {
+                self.previews.agents = Some(match surface {
                     "setup-agents-mixed" => "setup-agents-mixed",
                     "setup-agents-prompt" => "setup-agents-prompt",
                     _ => "setup-agents-prompt-done",
@@ -355,14 +408,21 @@ impl Shell {
             // Connect All Detected, as a click presses it.
             "setup-agents-connect-all" => self.connect_client(None, cx),
             "setup-waiting" | "setup-still-off" | "setup-duplicate" => {
-                self.setup_preview = true;
-                self.preview_stuck = match surface {
+                self.previews.setup = true;
+                self.previews.stuck = match surface {
                     "setup-still-off" => Some(agent_screen_model::assist::StuckReason::StillOff),
                     "setup-duplicate" => Some(agent_screen_model::assist::StuckReason::Duplicate),
                     _ => None,
                 };
                 self.push_setup(cx);
             }
+            _ => return false,
+        }
+        true
+    }
+
+    fn debug_show_cards(&mut self, surface: &str, id: DisplayId, cx: &mut Context<Self>) -> bool {
+        match surface {
             // The pane and its drag/toggle helper, as Turn On… opens them.
             "assist-screen" | "grant-screen" => self.grant(Permission::ScreenRecording, cx),
             "assist-ax" | "grant-ax" => self.grant(Permission::Accessibility, cx),
@@ -402,7 +462,9 @@ impl Shell {
             // the keyboard from the user's app; Give a Window opens the
             // Give menu from the card.
             "card-help-continue" => {
-                self.answer_help(id, None, Answer::Continue, cx).ok();
+                if let Err(error) = self.answer_help(id, None, Answer::Continue, cx) {
+                    tracing::info!("debugShow: the Help Card answer was refused: {error:?}");
+                }
             }
             // `card-reply-long` opens it with a draft past the limit, which
             // shows its length.
@@ -420,19 +482,30 @@ impl Shell {
             }
             "card-reply-cancel" => {
                 if let Some((card, _)) = self.card.clone() {
-                    card.update(cx, |card, window, cx| card.close_reply(window, cx))
-                        .ok();
+                    card.update(cx, HelpCard::close_reply).ok();
                 }
             }
             "card-give-window" => {
                 let button = crate::ui::kit::painted_button("help-give");
                 self.card_give(id, button, cx);
             }
+            _ => return false,
+        }
+        true
+    }
+
+    fn debug_show_menus(
+        &mut self,
+        surface: &str,
+        id: DisplayId,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, String> {
+        match surface {
             // The Viewer's and Peek's Revoke, as a click presses it.
             "access-revoke" => self.revoke_access(id, cx),
             // The Viewer on a display, showing its Window Access line.
             "access" => self.open_viewer(id, By::User, cx),
-            "connect" => self.menu(MenuAction::ConnectAgents, cx),
+            "connect" => self.menu(&MenuAction::ConnectAgents, cx),
             "wallpaper" => self.choose_wallpaper(cx),
             // The Bug Report Card with a report from no agent, and its
             // buttons as a click presses them. Nothing opens.
@@ -444,15 +517,15 @@ impl Shell {
             ),
             "resumed-take-over" => {
                 let front = self.notices.front().map_or(id, |n| n.display);
-                self.resumed_take_over(front, cx)
+                self.resumed_take_over(front, cx);
             }
             "resumed-ok" => {
                 let front = self.notices.front().map_or(id, |n| n.display);
-                self.dismiss_resumed(front, cx)
+                self.dismiss_resumed(front, cx);
             }
             // The Update card for a made-up update that never restarts
             // the app, and its buttons as a click presses them.
-            "update-card" => self.preview_update("0.2.0".into(), cx),
+            "update-card" => self.preview_update("0.2.0", cx),
             "update-card-restart" => self.update_restart(cx),
             "update-card-later" => self.update_later(cx),
             // Restart to Update in the menu, as a click picks it.
@@ -488,6 +561,18 @@ impl Shell {
             "report-card-more" => self.toggle_report_details(cx),
             "report-card-off" => self.set_reports_automatic(false, cx),
             "report-card-on" => self.set_reports_automatic(true, cx),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn debug_show_viewer(
+        &mut self,
+        surface: &str,
+        id: DisplayId,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, String> {
+        match surface {
             "click" => self.native(
                 Native::IconClicked {
                     right: false,
@@ -519,7 +604,7 @@ impl Shell {
                 crate::mac::display::debug_pause_new_displays();
                 self.status_menu(cx);
             }
-            "allow-displays" => self.menu(MenuAction::AllowNewDisplays, cx),
+            "allow-displays" => self.menu(&MenuAction::AllowNewDisplays, cx),
             "dismiss" => self.dismiss(id, cx),
             // The Dismiss sheet's confirm, with the plan as it stands.
             "dismiss-confirm" => {
@@ -546,6 +631,18 @@ impl Shell {
                     .ok();
             }
             "focus" => self.take_keyboard(),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn debug_show_phones(
+        &mut self,
+        surface: &str,
+        id: DisplayId,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, String> {
+        match surface {
             "viewer" => self.open_viewer(id, By::User, cx),
             "phone-peek" => {
                 let effect = self.peek.pin();
@@ -615,11 +712,11 @@ impl Shell {
                     .filter(|id| self.core.read(cx).phones.get(id).is_some())
                     .ok_or("phoneId names no connected phone")?;
                 match surface {
-                    "phone-help-take-over" => self.phone_open_for_help(phone_id, cx),
-                    "phone-help-continue" => self.phone_continue(phone_id, cx),
-                    "phone-help-later" => self.phone_help_later(phone_id, cx),
-                    "phone-control-continue" => self.phone_hand_back(phone_id, cx),
-                    _ => self.phone_keep_control(phone_id, cx),
+                    "phone-help-take-over" => self.phone_open_for_help(&phone_id, cx),
+                    "phone-help-continue" => self.phone_continue(&phone_id, cx),
+                    "phone-help-later" => self.phone_help_later(&phone_id, cx),
+                    "phone-control-continue" => self.phone_hand_back(&phone_id, cx),
+                    _ => self.phone_keep_control(&phone_id, cx),
                 }
             }
             // The input method's marked text over the display image, as
@@ -647,8 +744,8 @@ impl Shell {
             }
             "select" => self.select(id, cx),
             "quit" => self.quit(cx),
-            other => return Err(format!("unknown surface {other}")),
+            _ => return Ok(false),
         }
-        Ok(())
+        Ok(true)
     }
 }

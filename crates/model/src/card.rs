@@ -50,7 +50,7 @@ pub fn select<H>(
     let help = asking()
         .find(|(id, r)| r.kind() == Kind::Help && !r.put_off && viewing != Some(*id))
         .map(|(id, _)| Card::Help(id));
-    request.or(help).or(input.map(Card::Input))
+    request.or(help).or_else(|| input.map(Card::Input))
 }
 
 /// Whether any display asks the user something: the menu bar icon turns

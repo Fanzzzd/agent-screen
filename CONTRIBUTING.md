@@ -8,6 +8,11 @@ Use [GitHub Issues](https://github.com/Fanzzzd/agent-screen/issues) for bugs and
 
 For a bug report or a fix-verification report, follow [Reporting bugs](docs/REPORTING_BUGS.md). Keep the failing session's diagnostics and the reproduction result.
 
+- Anyone can take a `ready-for-agent` issue. Look for `good first issue` if you're new here.
+- To claim an unassigned issue, leave a comment saying you'll work on it.
+- `needs-triage` means a maintainer hasn't reviewed the issue yet.
+- `needs-info` means the reporter has a question to answer in the comments.
+
 ## Build and check
 
 Agent Screen builds on a Mac with macOS 26's SDK. The toolchain is pinned in `rust-toolchain.toml`. [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) has the layout, the build and every test script.
@@ -36,8 +41,8 @@ Every script shows a countdown sign on your main screen before it starts. Orange
 
 ## Rules the code keeps
 
-- Agent Screen exists so agents never take the user's pointer, keyboard or focus. Agent input goes to the target process through SkyLight ([ADR 0001](docs/adr/0001-background-input-through-skylight.md)). Nothing may warp the cursor, activate an app or raise a window on the user's screen to get a job done.
-- Decisions about input, the display lifecycle, window ownership and AeroSpace live in [docs/adr](docs/adr). Read the one that touches your change. A change that goes against an ADR updates it, or adds a new ADR, in the same pull request.
+- Agent Screen exists so agents never take the user's pointer, keyboard or focus. Agent input goes to the target process through SkyLight. The exceptions are the user-approved Input Queue and Keyboard Borrow, what the user's Autonomy Mode permits, Popup Hold, User Displays the user switched on (and `No restrictions`), the user's own pointer through the Viewer (Release Pointer), and Phone Screens, which take no Mac input. Outside those, nothing may warp the cursor, activate an app or raise a window on the user's screen to get a job done.
+- A hard-to-reverse system choice gets one row in [ARCHITECTURE.md](ARCHITECTURE.md)'s Core trade-offs table, changed in the same pull request. A constraint from macOS or another vendor goes in a comment beside the code it shapes. There is no `docs/adr/`.
 - `crates/model` holds domain rules with no OS calls. Put a rule there when it can be tested without macOS, and test it there.
 - UI copy is in both languages at the call site: `t("English", "中文")` or `tf!(…)`. Text sent to agents and log lines are English only.
 - Every new UI surface gets a `debugShow` entry behind `debug_methods()`, so scripts can drive it without a real click. List it in docs/DEVELOPMENT.md. A new test script gets a line there too.
@@ -60,12 +65,14 @@ Fixes #123
 
 - The subject reads `type(scope): summary`, at most 72 characters. Write the summary in the imperative and start it in lowercase, unless it starts with the name Agent Screen. It has no period.
 - Types: `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `build`, `ci`, `chore`, `revert`.
-- Scopes, optional: `app` (apps/macos), `mcp` (crates/mcp), `model` (crates/model), `e2e` (tests/e2e), `website` (apps/website), `docs`, `release`.
+- Scopes, optional: `app` (apps/macos), `mcp` (crates/mcp), `model` (crates/model), `store` (crates/store), `colorsync` (crates/colorsync), `e2e` (tests/e2e), `website` (apps/website), `docs`, `release`.
 - The body wraps at 72 characters. It says what changed for users and why.
 - A footer `Fixes #N` closes the issue.
-- A breaking change to the control socket's protocol ([ADR 0005](docs/adr/0005-rust-app-and-mcp.md)) or to an MCP tool's schema gets `!` after the type or scope, as in `feat(mcp)!: rename place_window's frame arguments`, and a `BREAKING CHANGE:` footer that says what callers must change.
+- A breaking change to the control socket's protocol or to an MCP tool's schema gets `!` after the type or scope, as in `feat(mcp)!: rename place_window's frame arguments`, and a `BREAKING CHANGE:` footer that says what callers must change.
 
 CI checks the title on every pull request. The branch's commit messages become the squash commit's body, so write them in the same form. The maintainer may tidy the message when merging.
+
+From a fork, keep **Allow edits by maintainers** checked on your pull request. When a small fix is all that stands between it and a merge, the maintainer may push it to your branch, and the pull request still merges as yours. Only you can set the box, and GitHub offers it only on a fork in your personal account, so open the pull request from a personal fork rather than an organization's. See [Allowing changes to a pull request branch created from a fork](https://docs.github.com/en/pull-requests/how-tos/work-with-forks/allowing-changes-to-a-pull-request-branch-created-from-a-fork).
 
 The pull request template asks what changed and why, how you checked it, and whether it has a changeset. For a bug fix, show the repro failing before the fix and passing after it, with the command and the end of its output. Name the e2e scripts you ran.
 

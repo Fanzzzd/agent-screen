@@ -8,25 +8,28 @@ mod restore;
 #[cfg(test)]
 mod tests;
 
-pub use lanes::{
-    Lanes, NOW_ON_SCREEN, SpaceMove, in_window_lane, is_users, move_to_space_unless_returned_if,
+#[cfg(test)]
+pub(crate) use lanes::Lanes;
+pub(crate) use lanes::{
+    NOW_ON_SCREEN, SpaceMove, in_window_lane, is_users, move_to_space_unless_returned_if,
     place_for_agent, place_for_agent_if, place_from_review_if, place_handed_over_if,
     place_stranded_on_review_if, put_back_unless_returned, put_back_unless_returned_if,
     raise_on_display_if, recover_own_if, return_home, return_reopened_if, still_stray_on_space,
     times_returned, try_in_window_lane, write_frame_unless_returned,
 };
-pub use placement::{keep_inside, keep_inside_window_if, place, place_if};
-pub use presence::{
+pub(crate) use placement::{keep_inside, keep_inside_window_if, place_if, place_returning};
+#[cfg(test)]
+pub(crate) use presence::physically_occupied_displays;
+pub(crate) use presence::{
     counts, counts_and_physical, filter_on_display, forget_seen, has_record_serial,
     held_off_screen, menus_after_input, menus_on, on_display, on_user_display,
-    online_display_areas, physical_display_of, physically_occupied_displays, physically_on_display,
-    presence, record_serials_handle, recorded_owner, recorded_owners_handle,
-    recorded_owners_snapshot, seen_on, space_eligible_handle, space_eligible_owner,
-    window_presence,
+    online_display_areas, physical_display_of, physically_on_display, presence,
+    record_serials_handle, recorded_owner, recorded_owners_handle, recorded_owners_snapshot,
+    seen_on, space_eligible_handle, space_eligible_owner, window_presence,
 };
-pub(crate) use presence::{is_unheld_display, unheld_handle};
-pub use recovery::{Recovered, app_state, bring_out_if, from_other_space_if, recover_if};
-pub use restore::{PutBackError, put_back};
+pub(crate) use presence::{unheld_handle, unheld_lifetime};
+pub(crate) use recovery::{Recovered, app_state, recover_if};
+pub(crate) use restore::{PutBackError, put_back};
 
 use super::aerospace::AeroSpace;
 use super::{ax, cg};
@@ -38,7 +41,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug)]
-pub struct Window {
+pub(crate) struct Window {
     pub target: WindowTarget,
     pub app: String,
     pub title: String,
@@ -61,15 +64,15 @@ impl Window {
         }
     }
 
-    pub fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         json!({
             "windowId": self.target.window_id,
             "app": self.app,
             "title": self.title,
-            "x": self.bounds.x as i64,
-            "y": self.bounds.y as i64,
-            "width": self.bounds.width as i64,
-            "height": self.bounds.height as i64,
+            "x": crate::num::trunc_i64(self.bounds.x),
+            "y": crate::num::trunc_i64(self.bounds.y),
+            "width": crate::num::trunc_i64(self.bounds.width),
+            "height": crate::num::trunc_i64(self.bounds.height),
             "kind": self.kind_str(),
         })
     }
@@ -77,7 +80,7 @@ impl Window {
     /// JSON for `listWindows` of a window the display holds that shows
     /// nowhere now, with why (`Presence::off_screen`): no bounds, since it
     /// has none on the display.
-    pub fn off_screen_json(&self, why: &str) -> Value {
+    pub(crate) fn off_screen_json(&self, why: &str) -> Value {
         json!({
             "windowId": self.target.window_id,
             "app": self.app,
@@ -90,7 +93,7 @@ impl Window {
     /// JSON serialized for `listWindows` on an Agent Display (`M2`): omits
     /// misleading coordinates and sets `offDisplay: true` when a recorded
     /// window sits outside its display's viewport.
-    pub fn display_json(&self, scale: f64) -> Value {
+    pub(crate) fn display_json(&self, scale: f64) -> Value {
         if self.off_display {
             json!({
                 "windowId": self.target.window_id,
@@ -104,10 +107,10 @@ impl Window {
                 "windowId": self.target.window_id,
                 "app": self.app,
                 "title": self.title,
-                "x": (self.bounds.x * scale).round() as i64,
-                "y": (self.bounds.y * scale).round() as i64,
-                "width": (self.bounds.width * scale).round() as i64,
-                "height": (self.bounds.height * scale).round() as i64,
+                "x": crate::num::trunc_i64((self.bounds.x * scale).round()),
+                "y": crate::num::trunc_i64((self.bounds.y * scale).round()),
+                "width": crate::num::trunc_i64((self.bounds.width * scale).round()),
+                "height": crate::num::trunc_i64((self.bounds.height * scale).round()),
                 "kind": self.kind_str(),
             })
         }
@@ -119,7 +122,7 @@ impl Window {
 /// to the real pointer, and while the user's button is down that is on
 /// their own screen.
 #[derive(Clone, Copy, Debug)]
-pub struct Grab {
+pub(crate) struct Grab {
     pub target: WindowTarget,
     frame: Rect,
     from: (f64, f64),
@@ -133,7 +136,7 @@ impl Grab {
     /// The window on display `id` whose title bar is at a global point,
     /// held there. A user window that only overhangs the display is never
     /// taken.
-    pub fn on_display(id: DisplayId, at: (f64, f64)) -> Option<Grab> {
+    pub(crate) fn on_display(id: DisplayId, at: (f64, f64)) -> Option<Self> {
         let area = cg::display_bounds(id);
         let window = on_display(id)
             .into_iter()
@@ -142,34 +145,34 @@ impl Grab {
                 ..w
             })
             .find(|w| w.bounds.contains(at))?;
-        Grab::title_bar(window.target, window.bounds, at, id)
+        Self::title_bar(window.target, window.bounds, at, id)
     }
 
     /// `target`, at global `bounds` on `display`, if `at` is on its title
     /// bar.
-    pub fn title_bar(
+    pub(crate) fn title_bar(
         target: WindowTarget,
         bounds: Rect,
         at: (f64, f64),
         display: DisplayId,
-    ) -> Option<Grab> {
+    ) -> Option<Self> {
         let is_sheet = ax::host_window_target(target) != target;
         let min_or_full = ax::is_minimized_or_fullscreen(target);
-        Grab::held_checked(target, bounds, at, display, min_or_full, false, is_sheet)
+        Self::held_checked(target, bounds, at, display, min_or_full, false, is_sheet)
             .filter(|_| ax::on_title_bar(target, bounds, at))
     }
 
     /// `target`, at global `bounds` belonging to `display`, pressed at `at`
     /// inside `display` wherever that is on the window (including a tall or
     /// wide window hanging past `display`'s edges).
-    pub fn held(
+    pub(crate) fn held(
         target: WindowTarget,
         bounds: Rect,
         at: (f64, f64),
         display: DisplayId,
-    ) -> Option<Grab> {
+    ) -> Option<Self> {
         let min_or_full = ax::is_minimized_or_fullscreen(target);
-        Grab::held_checked(target, bounds, at, display, min_or_full, false, false)
+        Self::held_checked(target, bounds, at, display, min_or_full, false, false)
     }
 
     fn held_checked(
@@ -180,13 +183,13 @@ impl Grab {
         minimized: bool,
         fullscreen: bool,
         is_sheet: bool,
-    ) -> Option<Grab> {
+    ) -> Option<Self> {
         let area = cg::display_bounds(display);
         let others = other_displays(display);
         agent_screen_model::viewer_press::can_grab_window(
             bounds, at, area, &others, minimized, fullscreen, is_sheet,
         )
-        .then_some(Grab {
+        .then_some(Self {
             target,
             frame: bounds,
             from: at,
@@ -208,7 +211,7 @@ impl Grab {
     /// Whether the window has left its display, carried off by something
     /// other than this grab. Uses single-window `cg::window_bounds` instead of
     /// enumerating the global window list (M3). Blocking.
-    pub fn left_display(&self) -> bool {
+    pub(crate) fn left_display(&self) -> bool {
         let (_, _, _, area) = self.rebased(self.from);
         let others = other_displays(self.display);
         cg::window_bounds(self.target.window_id).is_some_and(|bounds| {
@@ -217,20 +220,13 @@ impl Grab {
     }
 
     /// Where it was pressed.
-    pub fn from(&self) -> (f64, f64) {
+    pub(crate) fn from(&self) -> (f64, f64) {
         self.rebased(self.from).1
-    }
-
-    /// Whether the pointer has gone far enough from the press to count as
-    /// a drag rather than a click.
-    pub fn moved(&self, to: (f64, f64)) -> bool {
-        let (_, from, to, _) = self.rebased(to);
-        (to.0 - from.0).hypot(to.1 - from.1) >= 3.0
     }
 
     /// Move the window's origin as far as the pointer moved from the press,
     /// without mutating its size. Blocking.
-    pub fn drag_to(&self, to: (f64, f64)) -> bool {
+    pub(crate) fn drag_to(&self, to: (f64, f64)) -> bool {
         let (frame, from, to, area) = self.rebased(to);
         let (x, y) = agent_screen_model::viewer_press::dragged_window_origin(frame, from, to, area);
         ax::set_window_position(self.target, x, y).is_ok()
@@ -240,14 +236,16 @@ impl Grab {
     /// frame on the display, restoring its size as well in case the user's
     /// window manager tiled it (`set_frame_asked` also tolerates Chromium's
     /// spurious AX error codes, #167). Blocking.
-    pub fn restore_to(&self, to: (f64, f64)) -> bool {
+    pub(crate) fn restore_to(&self, to: (f64, f64)) -> bool {
         let (frame, from, to, area) = self.rebased(to);
         let (x, y) = agent_screen_model::viewer_press::dragged_window_origin(frame, from, to, area);
-        let _ = ax::set_frame_asked_if(
+        if let Err(error) = ax::set_frame_asked_if(
             self.target,
             Rect::new(x, y, frame.width, frame.height),
             || true,
-        );
+        ) {
+            tracing::debug!("restore to dragged frame: {error:?}");
+        }
         !self.left_display()
     }
 }
@@ -255,7 +253,7 @@ impl Grab {
 /// Other apps' windows a user can act on, front to back, global bounds:
 /// documents, floating panels such as inspectors, and modal panels and
 /// alerts (levels 0 to 8). Menus, the Dock and status items sit higher.
-pub fn all() -> Vec<Window> {
+pub(crate) fn all() -> Vec<Window> {
     cg::on_screen_where(|_, layer, bounds| {
         (0..=8).contains(&layer) && bounds.width > 40.0 && bounds.height > 40.0
     })
@@ -276,7 +274,7 @@ pub fn all() -> Vec<Window> {
 /// `agent_screens`, front to back, then the document windows they
 /// minimized to the Dock. Blocking: a few Accessibility reads for each
 /// window off screen.
-pub fn give_list(agent_screens: &[Rect]) -> Vec<(Window, give_list::Listing)> {
+pub(crate) fn give_list(agent_screens: &[Rect]) -> Vec<(Window, give_list::Listing)> {
     let shown = all().into_iter().filter_map(|w| {
         let on_agent_display = agent_screens.iter().any(|s| s.intersects(&w.bounds));
         give_list::listing(
@@ -311,7 +309,7 @@ pub fn give_list(agent_screens: &[Rect]) -> Vec<(Window, give_list::Listing)> {
 
 /// A window by id, on screen or not: its names for a window handed over
 /// from the Dock. Blocking.
-pub fn find_any(window_id: u32) -> Option<Window> {
+pub(crate) fn find_any(window_id: u32) -> Option<Window> {
     find(window_id).or_else(|| {
         cg::all_windows()
             .into_iter()
@@ -331,8 +329,8 @@ pub fn find_any(window_id: u32) -> Option<Window> {
 /// `keep` takes, with why each is off screen (#221). Global bounds: where
 /// each shows when it comes back. Blocking: a few Accessibility reads for
 /// each window `keep` takes.
-pub fn put_away(mut keep: impl FnMut(&Window) -> bool) -> Vec<(Window, PutAway)> {
-    let own = std::process::id() as i32;
+pub(crate) fn put_away(mut keep: impl FnMut(&Window) -> bool) -> Vec<(Window, PutAway)> {
+    let own = crate::num::own_pid();
     let on = cg::on_screen_ids();
     let candidates = cg::all_windows()
         .into_iter()
@@ -393,7 +391,7 @@ fn away_by_app(
 /// Why a window that exists isn't on screen. Blocking. Only the bench
 /// and single-window checks read one window; `put_away` reads per app.
 #[cfg(test)]
-pub fn why_away(target: WindowTarget) -> PutAway {
+pub(crate) fn why_away(target: WindowTarget) -> PutAway {
     why_away_on(target, cg::spaces(target.window_id))
 }
 
@@ -421,7 +419,7 @@ fn away_why(
     let listed = minimized.is_some();
     let minimized = minimized.unwrap_or(false);
     let why = PutAway::of(listed, minimized, hidden, spaces);
-    log::debug!(
+    tracing::debug!(
         "window {window_id} off screen: {why:?} (listed {listed}, minimized {minimized}, app hidden {hidden}, on {held} Spaces, {unshown} unshown)"
     );
     why
@@ -430,7 +428,7 @@ fn away_why(
 /// Positively confirm that `target` (matching both `window_id` and `pid`) is
 /// currently visible on-screen on a physical User Display and NOT on any Agent
 /// Display, closet display, minimized, or on a hidden Space (#413).
-pub fn confirmed_on_user_display(target: WindowTarget) -> bool {
+pub(crate) fn confirmed_on_user_display(target: WindowTarget) -> bool {
     // Require a PID-matched ON-SCREEN window entry (excluding minimized and
     // hidden-Space windows whose stale bounds remain in `cg::listed` /
     // `routing_window_bounds`) (#413).
@@ -456,17 +454,17 @@ pub fn confirmed_on_user_display(target: WindowTarget) -> bool {
         == agent_screen_model::regather::Place::Users
 }
 
-pub fn find(window_id: u32) -> Option<Window> {
+pub(crate) fn find(window_id: u32) -> Option<Window> {
     all().into_iter().find(|w| w.target.window_id == window_id)
 }
 
 /// Whether the window sits on a virtual display of Agent Screen's, any
 /// instance's, rather than on one of the user's screens. Blocking.
-pub fn on_virtual_display(window_id: u32) -> bool {
+pub(crate) fn on_virtual_display(window_id: u32) -> bool {
     find(window_id).is_some_and(|w| display_role(&w) == crate::model::DisplayRole::Agent)
 }
 
-pub fn display_role(window: &Window) -> crate::model::DisplayRole {
+pub(crate) fn display_role(window: &Window) -> crate::model::DisplayRole {
     // The rule `physical_display_of` uses, so a window whose center is off
     // every screen but which still overlaps a Review Display is that
     // display's, not the user's, when place_window picks candidates (#414).
@@ -480,7 +478,7 @@ pub fn display_role(window: &Window) -> crate::model::DisplayRole {
 }
 
 /// Whether `bounds`'s center sits on one of `displays`. Blocking.
-pub fn on_any(bounds: &Rect, displays: &[DisplayId]) -> bool {
+pub(crate) fn on_any(bounds: &Rect, displays: &[DisplayId]) -> bool {
     let mid = bounds.mid();
     displays
         .iter()
@@ -494,8 +492,8 @@ pub fn on_any(bounds: &Rect, displays: &[DisplayId]) -> bool {
 /// took an old one's place, and AeroSpace still files in the user's
 /// workspace, goes back there. A new window it files for a few seconds
 /// and then lets go. Blocking.
-pub fn kept_on(displays: &[DisplayId]) -> std::collections::HashSet<u32> {
-    let mut on: std::collections::HashSet<u32> = displays
+pub(crate) fn kept_on(displays: &[DisplayId]) -> HashSet<u32> {
+    let mut on: HashSet<u32> = displays
         .iter()
         .filter(|&&d| cg::window_display_role(d) == crate::model::DisplayRole::Agent)
         .flat_map(|&d| on_display(d))
@@ -527,7 +525,7 @@ pub fn kept_on(displays: &[DisplayId]) -> std::collections::HashSet<u32> {
 /// CG window geometry (never trusting pre-installed logical owner records in
 /// `RECORDED_OWNERS`) and, when AeroSpace manages the display, verifies the
 /// window sits in the visible workspace shown on that display.
-pub fn held(target: WindowTarget, display: DisplayId, screen_name: Option<&str>) -> bool {
+pub(crate) fn held(target: WindowTarget, display: DisplayId, screen_name: Option<&str>) -> bool {
     let windows = all();
     let online = online_display_areas();
     let physical_only = std::collections::BTreeMap::new();

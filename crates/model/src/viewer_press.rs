@@ -1,7 +1,7 @@
 //! When a press the user makes in the Viewer makes Agent Screen the front
 //! process (ADR 0008, ADR 0014). Taking the front makes the app on the
 //! display lose active, if it had it, and some apps close a list on that:
-//! a Qt tool window hides with its app, and WeCom's search results closed
+//! a Qt tool window hides with its app, and `WeCom`'s search results closed
 //! before the press reached them, which then picked the chat under the
 //! list. An app that made itself the front process, as aTrust does, drops
 //! every press Agent Screen posts to its main window until Agent Screen
@@ -56,7 +56,7 @@ pub const LIST_SHARE: f64 = 0.6;
 /// title-bar drag so its title bar stays reachable.
 const MIN_TITLE_STRIP: f64 = 60.0;
 
-/// Convert a Viewer window location `at` (AppKit bottom-left origin in a view
+/// Convert a Viewer window location `at` (`AppKit` bottom-left origin in a view
 /// of `view_height`) into normalized `[0.0, 1.0]` coordinates within `content`
 /// (`[x, y, w, h]`, top-left origin). Presses (`!clamp`) outside the image
 /// return `None`; drags and releases (`clamp`) clamp to `[0.0, 1.0]` so a drag
@@ -117,6 +117,50 @@ pub fn can_grab_window(
         && !is_sheet
         && area.contains(at)
         && crate::arrangement::window_belongs_to_area(&bounds, &area, others)
+}
+
+const PLAIN_TITLE_BAR_HEIGHT: f64 = 28.0;
+const SIBLING_RESIZE_APRON: f64 = 8.0;
+
+/// When a point lies inside a resizable sibling's outside resize apron
+/// (within 8 pt of a finite, positive-area frame) over the target's half-open
+/// plain title strip. The caller still verifies that the sibling is on screen
+/// for the same process and checks the target's native buttons and controls.
+pub fn sibling_apron_title_bar(bounds: Rect, sibling: Option<Rect>, at: (f64, f64)) -> bool {
+    if !at.0.is_finite()
+        || !at.1.is_finite()
+        || !bounds.contains(at)
+        || at.1 - bounds.y >= PLAIN_TITLE_BAR_HEIGHT
+    {
+        return false;
+    }
+    let Some(frame) = sibling else {
+        return false;
+    };
+    let valid_sibling = frame.x.is_finite()
+        && frame.y.is_finite()
+        && frame.width.is_finite()
+        && frame.height.is_finite()
+        && frame.width > 0.0
+        && frame.height > 0.0;
+    if !valid_sibling || frame.contains(at) {
+        return false;
+    }
+    let dx = if at.0 < frame.x {
+        frame.x - at.0
+    } else if at.0 >= frame.max_x() {
+        at.0 - frame.max_x()
+    } else {
+        0.0
+    };
+    let dy = if at.1 < frame.y {
+        frame.y - at.1
+    } else if at.1 >= frame.max_y() {
+        at.1 - frame.max_y()
+    } else {
+        0.0
+    };
+    dx <= SIBLING_RESIZE_APRON && dy <= SIBLING_RESIZE_APRON
 }
 
 /// Window target `keep_on_display` should watch after a Viewer press: when the
@@ -215,7 +259,7 @@ pub fn dragged_window_origin(
 
 /// Whether a non-grabbed Viewer press on a display window needs post-release
 /// monitoring (`keep_on_display`) after `LeftMouseUp`. Posted drag events are
-/// processed asynchronously by AppKit, Chromium IPC, and WindowServer, so the
+/// processed asynchronously by `AppKit`, Chromium IPC, and `WindowServer`, so the
 /// window can leave the Agent Display tens of milliseconds after `mouse_up`
 /// even when `left_now` is still `false` at `t = 0 ms`.
 pub fn should_watch_after_release(
@@ -247,7 +291,7 @@ pub enum MenuTake {
 }
 
 /// The Viewer's Give menu and the press that closes it. While the menu is
-/// open, a press on the picture closes it and reaches nothing, as AppKit's
+/// open, a press on the picture closes it and reaches nothing, as `AppKit`'s
 /// menus take the press that closes them; that press's drags and release
 /// go nowhere either. Only that one press: the menu counts as closed from
 /// that press on, before the app has closed it.
@@ -396,6 +440,39 @@ mod menu_press_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sibling_apron_leaves_the_sheet_hosts_title_bar_exposed() {
+        let host = Rect::new(1615.0, -1512.0, 230.0, 190.0);
+        let sibling = Some(Rect::new(1620.0, -1497.0, 220.0, 160.0));
+        let at = (1724.5, -1500.36);
+        assert!(sibling_apron_title_bar(host, sibling, at));
+        assert!(!sibling_apron_title_bar(host, sibling, (at.0, -1497.0)));
+        assert!(!sibling_apron_title_bar(host, None, at));
+    }
+
+    #[test]
+    fn sibling_apron_fallback_stays_inside_the_plain_title_strip() {
+        let target = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let sibling = Some(Rect::new(100.0, 0.0, 200.0, 100.0));
+        let eligible = |at| sibling_apron_title_bar(target, sibling, at);
+        assert!(eligible((92.0, 27.9)));
+        assert!(!eligible((91.9, 27.9)));
+        assert!(!eligible((98.0, 28.0)));
+        assert!(!eligible((98.0, -1.0)));
+        assert!(!eligible((-1.0, 10.0)));
+        assert!(!sibling_apron_title_bar(
+            target,
+            Some(Rect::new(100.0, 0.0, 0.0, 100.0)),
+            (98.0, 10.0),
+        ));
+        assert!(!sibling_apron_title_bar(
+            target,
+            Some(Rect::new(f64::NAN, 0.0, 100.0, 100.0)),
+            (98.0, 10.0),
+        ));
+        assert!(!sibling_apron_title_bar(target, sibling, (f64::NAN, 10.0),));
+    }
 
     fn window(pid: i32, x: f64, y: f64, w: f64, h: f64) -> Window {
         Window {

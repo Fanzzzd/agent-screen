@@ -1,6 +1,6 @@
 use super::super::RealClickHit;
 use super::super::agent_keys::wait_typeahead;
-use super::super::click_target::resolve_real_click;
+use super::super::click_target::{checked_click_hit, resolve_real_click};
 use super::super::drag::{
     VIEWER_DRAG_GUARD_TTL, ViewerDragGuard, foreign_recorded_top_window_in, resolve_drag_under,
     viewer_watching_window, viewer_watching_window_at,
@@ -39,6 +39,88 @@ fn the_typeahead_wait_outlasts_a_search() {
     assert!(start.elapsed() >= Duration::from_millis(1200));
 }
 
+fn win(pid: i32, window_id: u32) -> WindowTarget {
+    WindowTarget { pid, window_id }
+}
+
+fn hit(host: WindowTarget, target: WindowTarget, bounds: Rect, layer: i64) -> Hit {
+    Hit {
+        host,
+        target,
+        bounds,
+        layer,
+        content: None,
+    }
+}
+
+#[test]
+fn only_right_up_accepts_a_new_menu_covering_the_original_hit() {
+    use agent_screen_model::open_menu::{AIM_GONE, Listed, MENU_LAYER};
+
+    let area = Rect::new(1000.0, 0.0, 800.0, 600.0);
+    let at = (1050.0, 50.0);
+    let owner = win(7, 1);
+    let host = hit(owner, owner, area, 0);
+    let panel = Rect::new(1040.0, 40.0, 180.0, 90.0);
+    let menu = hit(win(7, 2), win(7, 2), panel, MENU_LAYER);
+    let before = [Listed {
+        window: 1,
+        pid: 7,
+        layer: 0,
+        alpha: 1.0,
+        bounds: area,
+    }];
+    let release = Some((before.as_slice(), area));
+    for layer in [MENU_LAYER, 0] {
+        let now = [Hit { layer, ..menu }, host];
+        assert_eq!(
+            checked_click_hit(&now, at, owner, None, Some(1), release),
+            Ok(7),
+            "menu opened on rightMouseDown at level {layer}"
+        );
+        assert!(checked_click_hit(&now, at, owner, None, None, None).is_err());
+        let already_open = [
+            before[0],
+            Listed {
+                window: 2,
+                layer,
+                bounds: panel,
+                ..before[0]
+            },
+        ];
+        assert!(
+            checked_click_hit(&now, at, owner, None, None, Some((&already_open, area))).is_err()
+        );
+    }
+    for cover in [
+        hit(win(8, 2), win(8, 2), panel, MENU_LAYER),
+        hit(win(7, 2), win(8, 3), panel, MENU_LAYER),
+        hit(win(7, 2), win(7, 2), area, 0),
+        hit(
+            win(7, 2),
+            win(7, 2),
+            Rect {
+                height: 30.0,
+                ..panel
+            },
+            0,
+        ),
+        hit(win(8, 2), win(8, 2), panel, 0),
+        hit(win(7, 2), win(8, 3), panel, 0),
+        hit(win(7, 2), win(7, 2), panel.offset(-60.0, 0.0), 0),
+        hit(win(7, 2), win(7, 2), panel.offset(-60.0, 0.0), MENU_LAYER),
+    ] {
+        assert!(checked_click_hit(&[cover, host], at, owner, None, None, release).is_err());
+    }
+    // Even a valid new menu cannot hide a changed or missing target.
+    let replacement = hit(win(7, 3), win(7, 3), area, 0);
+    assert!(checked_click_hit(&[menu, replacement], at, owner, None, None, release).is_err());
+    assert_eq!(
+        checked_click_hit(&[menu], at, owner, None, Some(1), release),
+        Err(AIM_GONE)
+    );
+}
+
 #[test]
 fn drag_and_real_click_accept_session_popup_menus_and_sheets_only_on_the_display() {
     let area = Rect::new(4288.0, -800.0, 1280.0, 800.0);
@@ -57,23 +139,8 @@ fn drag_and_real_click_accept_session_popup_menus_and_sheets_only_on_the_display
     let sheet_rect = Rect::new(4500.0, -700.0, 600.0, 400.0);
     let menu_rect = Rect::new(4600.0, -600.0, 200.0, 180.0);
     let hits = vec![
-        Hit {
-            host: appex_menu,
-            target: appex_menu,
-            bounds: menu_rect,
-            layer: 101,
-            content: None,
-        },
-        Hit {
-            host: sheet,
-            target: WindowTarget {
-                pid: 300,
-                window_id: 301,
-            },
-            bounds: sheet_rect,
-            layer: 8,
-            content: None,
-        },
+        hit(appex_menu, appex_menu, menu_rect, 101),
+        hit(sheet, win(300, 301), sheet_rect, 8),
     ];
     let at_menu = (4650.0, -520.0);
     let at_sheet = (4900.0, -520.0);
@@ -96,16 +163,7 @@ fn drag_and_real_click_accept_session_popup_menus_and_sheets_only_on_the_display
         Some(sheet)
     );
     // An unrelated non-remote app's menu does not pass.
-    let stranger_hits = vec![
-        Hit {
-            host: stranger_menu,
-            target: stranger_menu,
-            bounds: menu_rect,
-            layer: 101,
-            content: None,
-        },
-        hits[1],
-    ];
+    let stranger_hits = vec![hit(stranger_menu, stranger_menu, menu_rect, 101), hits[1]];
     assert_eq!(
         resolve_drag_under(
             &stranger_hits,
@@ -138,39 +196,11 @@ fn drag_and_real_click_accept_session_popup_menus_and_sheets_only_on_the_display
     // remote-service menus add only the frontmost adjacent host window PID,
     // skipping unrelated side windows (`999`) and background windows (`888`)
     // behind the host window.
-    let behind_host = Hit {
-        host: WindowTarget {
-            pid: 888,
-            window_id: 888,
-        },
-        target: WindowTarget {
-            pid: 888,
-            window_id: 888,
-        },
-        bounds: sheet_rect,
-        layer: 0,
-        content: None,
-    };
-    let bystander = Hit {
-        host: WindowTarget {
-            pid: 999,
-            window_id: 999,
-        },
-        target: WindowTarget {
-            pid: 999,
-            window_id: 999,
-        },
-        bounds: Rect::new(4700.0, -500.0, 200.0, 200.0),
-        layer: 0,
-        content: None,
-    };
-    let native_menu = Hit {
-        host: sheet,
-        target: sheet,
-        bounds: menu_rect,
-        layer: 101,
-        content: None,
-    };
+    let behind = win(888, 888);
+    let behind_host = hit(behind, behind, sheet_rect, 0);
+    let side = win(999, 999);
+    let bystander = hit(side, side, Rect::new(4700.0, -500.0, 200.0, 200.0), 0);
+    let native_menu = hit(sheet, sheet, menu_rect, 101);
     let all_windows = vec![hits[0], bystander, hits[1], behind_host];
     assert_eq!(
         resolve_menu_pids(&native_menu, &all_windows, Some(area), |_| false),

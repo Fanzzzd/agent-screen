@@ -3,6 +3,18 @@ use crate::model::WindowTarget;
 use crate::ui::shell;
 use std::time::Duration;
 
+fn window_target(p: &Args<'_>) -> Result<Option<WindowTarget>, ControlError> {
+    let pid = p
+        .int("windowPid")
+        .map(i32::try_from)
+        .transpose()
+        .map_err(|_| ControlError::invalid("windowPid is out of range"))?;
+    Ok(pid.map(|pid| WindowTarget {
+        pid,
+        window_id: u32::try_from(p.int("windowId").unwrap_or(0)).unwrap_or(0),
+    }))
+}
+
 pub(super) async fn handle(
     core: &Entity<Core>,
     method: &str,
@@ -40,10 +52,7 @@ pub(super) async fn handle(
             // `windowPid` and `windowId`: the phone stands in for a
             // window-backed phone with that window. `failWith`: its every
             // action fails with that reason.
-            let window = p.int("windowPid").map(|pid| WindowTarget {
-                pid: pid as i32,
-                window_id: u32::try_from(p.int("windowId").unwrap_or(0)).unwrap_or(0),
-            });
+            let window = required!(window_target(p));
             crate::phone::register_test_phone(info, window, p.string("failWith"));
             let discovered = off(cx, crate::phone::discover_all).await;
             let handle = core.update(cx, |c, cx| {

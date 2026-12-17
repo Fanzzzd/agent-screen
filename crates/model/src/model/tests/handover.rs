@@ -1,5 +1,18 @@
 use super::*;
 
+fn user_screen() -> crate::stranding::Screen {
+    crate::stranding::Screen {
+        id: 1,
+        serial: 123,
+        role: DisplayRole::User,
+        bounds: Rect::new(0.0, 0.0, 1512.0, 982.0),
+    }
+}
+
+fn user_display(frame: Rect) -> crate::stranding::HomeDisplay {
+    crate::stranding::home_display(frame, &[user_screen()], |_| None).unwrap()
+}
+
 /// ADR 0031: a window on the Transit Display is the user's for
 /// another session, which gets it with the home it had before, and it
 /// leaves the Transit Display once it lands.
@@ -12,8 +25,10 @@ fn a_session_takes_a_transit_window_with_its_original_home() {
         pid: 40,
         window_id: 70,
     };
+    let frame = Rect::new(10.0, 20.0, 600.0, 400.0);
     let home = Home {
-        frame: Rect::new(10.0, 20.0, 600.0, 400.0),
+        display: Some(user_display(frame)),
+        frame,
         workspace: Some("3".into()),
         minimized: false,
         space: None,
@@ -30,6 +45,7 @@ fn a_session_takes_a_transit_window_with_its_original_home() {
     );
     assert!(!d.owned_elsewhere(7, target));
     let here = Home {
+        display: None,
         frame: Rect::new(5000.0, 0.0, 600.0, 400.0),
         workspace: None,
         minimized: false,
@@ -138,6 +154,7 @@ fn a_hand_over_that_never_moved_keeps_the_exclusion() {
 #[test]
 fn a_home_from_another_space_goes_back_to_that_space() {
     let home = |workspace: Option<&str>, minimized: bool, space: Option<u64>| Home {
+        display: None,
         frame: Rect::new(10.0, 20.0, 600.0, 400.0),
         workspace: workspace.map(String::from),
         minimized,
@@ -160,6 +177,7 @@ fn a_home_from_another_space_goes_back_to_that_space() {
 fn a_handover_from_another_space_keeps_that_space_in_its_home() {
     let mut d = displays();
     let home = Home {
+        display: None,
         frame: Rect::new(10.0, 20.0, 600.0, 400.0),
         workspace: None,
         minimized: false,
@@ -180,6 +198,7 @@ fn a_handover_from_another_space_keeps_that_space_in_its_home() {
 fn only_a_handover_goes_back_on_the_users_word() {
     let mut d = displays();
     let home = Home {
+        display: None,
         frame: Rect::new(10.0, 20.0, 300.0, 200.0),
         workspace: Some("2".into()),
         minimized: false,
@@ -261,6 +280,7 @@ fn the_dismissal_returns_handovers_when_the_user_closes_the_display() {
 fn a_window_that_couldnt_leave_shows_again_for_another_try() {
     let mut d = displays();
     let home = Home {
+        display: None,
         frame: Rect::new(10.0, 20.0, 300.0, 200.0),
         workspace: Some("2".into()),
         minimized: false,
@@ -422,6 +442,7 @@ fn an_old_failure_does_not_remove_a_new_identical_handover() {
 fn a_failed_move_keeps_an_earlier_record_and_its_home() {
     let mut d = displays();
     let home = Home {
+        display: None,
         frame: Rect::new(1.0, 2.0, 3.0, 4.0),
         workspace: None,
         minimized: false,
@@ -459,6 +480,73 @@ fn a_take_back_during_the_move_outlasts_the_failure() {
 }
 
 #[test]
+fn a_continuing_grant_skips_protected_and_kept_windows_unless_unrestricted() {
+    use crate::autonomy::{Kept, Subject, protected};
+
+    let mut d = displays();
+    d.access_mut(7).unwrap().grant_all();
+    let mut kept = Kept::default();
+    kept.keep(2);
+    let candidates = [
+        (users(1), Some("com.apple.systempreferences".into())),
+        (users(2), Some("com.apple.Safari".into())),
+        (users(3), Some("com.apple.Safari".into())),
+    ];
+    let subject = |window, bundle: Option<&str>| Subject {
+        protected: protected(
+            bundle,
+            &std::collections::BTreeSet::new(),
+            &std::collections::BTreeSet::new(),
+        ),
+        kept: kept.contains(window),
+        ..Subject::default()
+    };
+    for window in &candidates[..2] {
+        let one = std::slice::from_ref(window);
+        assert_eq!(d.grantable(7, one, subject, false), None);
+        assert_eq!(d.grantable(7, one, subject, true), Some(0));
+    }
+    assert_eq!(d.grantable(7, &candidates, subject, false), Some(2));
+}
+
+#[test]
+fn a_grant_rechecks_consent_after_preparation_without_blocking_the_users_word() {
+    use crate::autonomy::Subject;
+
+    let mut d = displays();
+    grant_safari(&mut d);
+    let grant = safari();
+    assert_eq!(d.may_hand_over(7, users(1), &grant), Ok(()));
+    assert_eq!(
+        grant.check_grant(1, |_, _| Subject::default(), false),
+        Ok(())
+    );
+    for changed in [
+        Subject {
+            kept: true,
+            ..Subject::default()
+        },
+        Subject {
+            protected: true,
+            ..Subject::default()
+        },
+    ] {
+        assert_eq!(
+            grant.check_grant(1, |_, _| changed, false),
+            Err(Refusal::NotGranted)
+        );
+        assert_eq!(
+            Authority::Once.check_grant(1, |_, _| changed, false),
+            Ok(())
+        );
+        assert_eq!(
+            Authority::User.check_grant(1, |_, _| changed, false),
+            Ok(())
+        );
+    }
+}
+
+#[test]
 fn a_grant_by_app_skips_the_window_the_user_just_took_back() {
     let mut d = displays();
     grant_safari(&mut d);
@@ -467,17 +555,29 @@ fn a_grant_by_app_skips_the_window_the_user_just_took_back() {
             .map(|&w| (users(w), Some("com.apple.Safari".to_string())))
             .collect()
     };
-    assert_eq!(d.grantable(7, &candidates(&[1, 2])), Some(0));
+    let subject = |_, _: Option<&str>| crate::autonomy::Subject::default();
+    assert_eq!(
+        d.grantable(7, &candidates(&[1, 2]), subject, false),
+        Some(0)
+    );
     d.give_back(7, users(1)).unwrap();
     assert_eq!(
-        d.grantable(7, &candidates(&[1, 2])),
+        d.grantable(7, &candidates(&[1, 2]), subject, false),
         Some(1),
         "the front window was taken back; the next is covered"
     );
-    assert_eq!(d.grantable(7, &candidates(&[1])), None, "ask instead");
-    assert_eq!(d.grantable(7, &[]), None);
+    assert_eq!(
+        d.grantable(7, &candidates(&[1]), subject, false),
+        None,
+        "ask instead"
+    );
+    assert_eq!(d.grantable(7, &[], subject, false), None);
     assert!(!d.begin_takeover(7).is_empty());
-    assert_eq!(d.grantable(7, &candidates(&[1, 2])), None, "paused");
+    assert_eq!(
+        d.grantable(7, &candidates(&[1, 2]), subject, false),
+        None,
+        "paused"
+    );
 }
 
 #[test]
@@ -507,15 +607,50 @@ fn only_a_hand_over_that_landed_commits() {
 }
 
 #[test]
+fn a_dock_return_applies_a_display_shift_during_recovery_only_once() {
+    use crate::stranding::{HomePosition, Return, Screen, return_to};
+    let mut d = displays();
+    let original = user_screen();
+    let frame = Rect::new(100.0, 50.0, 600.0, 400.0);
+    let claimed = HomePosition::capture(frame, &[original], |_| None).home(None, true);
+    let ticket = d
+        .hand_over(7, users(1), &Authority::Once, Some(claimed))
+        .unwrap();
+    let shifted = Screen {
+        bounds: original.bounds.offset(100.0, 0.0),
+        ..original
+    };
+    let recovered = frame.offset(100.0, 0.0);
+    d.note_docked(
+        7,
+        &ticket,
+        HomePosition::capture(recovered, &[shifted], |_| None),
+    );
+    assert!(d.commit_hand_over(7, &ticket, None));
+    let home = d.get(7).unwrap().records[&1].home.as_ref().unwrap();
+    assert_eq!(
+        return_to(home.placement(), 1, &[shifted]),
+        Return::Home {
+            frame: recovered,
+            screen: shifted
+        }
+    );
+}
+
+#[test]
 fn a_window_brought_out_of_the_dock_goes_back_to_it_whatever_was_read() {
     let frame = Rect::new(40.0, 50.0, 600.0, 400.0);
-    let dock = Home::from_dock(frame);
+    let dock = Home {
+        display: Some(user_display(frame)),
+        ..Home::from_dock(frame)
+    };
     assert!(dock.minimized);
     assert_eq!(dock.frame, frame);
     assert_eq!(dock.workspace, None);
     let mut d = displays();
     // Accessibility timed out: the claim recorded it as not minimized.
     let read = Home {
+        display: dock.display,
         frame: Rect::new(1.0, 2.0, 3.0, 4.0),
         workspace: Some("1".into()),
         minimized: false,
@@ -524,7 +659,11 @@ fn a_window_brought_out_of_the_dock_goes_back_to_it_whatever_was_read() {
     let ticket = d
         .hand_over(7, users(1), &Authority::Once, Some(read))
         .unwrap();
-    d.note_docked(7, &ticket, frame);
+    d.note_docked(
+        7,
+        &ticket,
+        crate::stranding::HomePosition::capture(frame, &[user_screen()], |_| None),
+    );
     assert!(d.commit_hand_over(7, &ticket, None));
     let home = d.get(7).unwrap().records[&1].home.clone();
     assert_eq!(home, Some(dock));

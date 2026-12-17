@@ -5,18 +5,18 @@
 //! in the other window.
 //!
 //! The Electron harness stands in for WeCom's chat windows. Session A and
-//! session B each have a display. A's launch_app starts the harness with
-//! its window there; B's launch_app asks the running harness for a new
+//! session B each have a display. A's `launch_app` starts the harness with
+//! its window there; B's `launch_app` asks the running harness for a new
 //! window, which its File > New Window opens on B's display.
 //!
 //! - A types 3000 characters into its window's field while B types 200
 //!   into its own. Each field holds exactly its own text;
 //! - B's call waited and then typed, or failed with `app_busy` naming A
 //!   and sent nothing;
-//! - B's launch_app for a third window during A's next long `type`: A's
+//! - B's `launch_app` for a third window during A's next long `type`: A's
 //!   text is complete.
 //!
-//! Needs an Electron.app: `target/e2e/Electron.app`, or E2E_ELECTRON.
+//! Needs an Electron.app: `target/e2e/Electron.app`, or `E2E_ELECTRON`.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e appturn
 //!
@@ -26,8 +26,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, allow_on_your_screen, check, cut, fixture, instance, json, out, run,
-    sh_lenient, skip, sleep_ms, start_test_app, stop_test_app,
+    Control, Value, allow_on_your_screen, check, cut, e2e_main, fixture, json, out,
+    require_electron, run, sh_lenient, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
@@ -36,43 +36,40 @@ const B: &str = "appturn-b";
 const A_TITLE: &str = "Turn A";
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let electron = std::env::var("E2E_ELECTRON")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| out().join("Electron.app"));
-    if !electron.exists() {
-        skip("no Electron.app; copy one to target/e2e or set E2E_ELECTRON");
-    }
-    run(|| {
-        allow_on_your_screen(
-            "Electron",
-            1500,
-            "the harness's new window shows on your screen until the launch's catch moves it",
-        );
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let control = Control::connect()?;
-        let log = out().join("appturn.log");
-        let _ = std::fs::remove_file(&log);
-        let mut pid = None;
-        let mut displays = Vec::new();
-        let result = test(&control, &electron, &log, &mut pid, &mut displays);
-        // Only the instance this script started.
-        if let Some(pid) = pid {
-            let _ = std::process::Command::new("/bin/kill")
-                .arg(pid.to_string())
-                .status();
-        }
-        for (key, id) in displays {
-            let _ = control.call("endDisplay", json!({ "sessionKey": key, "displayId": id }));
-        }
-        stop_test_app();
-        result
+    e2e_main(|| {
+        let electron = require_electron();
+        run(|| {
+            allow_on_your_screen(
+                "Electron",
+                1500,
+                "the harness's new window shows on your screen until the launch's catch moves it",
+            );
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let control = Control::connect()?;
+            let log = out().join("appturn.log");
+            fs_err::remove_file(&log).ok();
+            let mut pid = None;
+            let mut displays = Vec::new();
+            let result = test(&control, &electron, &log, &mut pid, &mut displays);
+            // Only the instance this script started.
+            if let Some(pid) = pid {
+                std::process::Command::new("/bin/kill")
+                    .arg(pid.to_string())
+                    .status()
+                    .ok();
+            }
+            for (key, id) in displays {
+                control
+                    .call("endDisplay", json!({ "sessionKey": key, "displayId": id }))
+                    .ok();
+            }
+            stop_test_app();
+            result
+        })
     })
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn test(
     control: &Control,
     electron: &std::path::Path,
@@ -232,7 +229,7 @@ fn landed(field: &str, typed: &str) -> String {
 fn text(first: char, count: usize) -> String {
     (0..count)
         .map(|i| match i % 10 {
-            9 => char::from(b'0' + (i / 10 % 10) as u8),
+            9 => char::from(b'0' + u8::try_from(i / 10 % 10).unwrap_or(0)),
             _ => first,
         })
         .collect()

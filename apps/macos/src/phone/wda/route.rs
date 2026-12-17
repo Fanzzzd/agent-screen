@@ -98,7 +98,7 @@ fn parse_local_port(url: &str) -> Option<u16> {
         .trim()
         .strip_prefix("http://")
         .or_else(|| url.trim().strip_prefix("https://"))
-        .unwrap_or(url.trim());
+        .unwrap_or_else(|| url.trim());
     let host_port = stripped.split('/').next()?;
     let (_, port_str) = host_port.rsplit_once(':')?;
     port_str.parse().ok()
@@ -119,7 +119,7 @@ pub(super) fn shared_port_override(
         .filter(|url| !url.trim().is_empty())?;
     let Some(port) = parse_local_port(&url) else {
         if with_state(|st| st.should_warn_env(serial, usbmux, Instant::now())) {
-            log::warn!(
+            tracing::warn!(
                 "ios_usb {serial}: ignoring malformed {var}={url:?}; falling back to usbmuxd port {default_port}"
             );
         }
@@ -130,14 +130,14 @@ pub(super) fn shared_port_override(
             .then(|| (port, st.epoch()))
     });
     if shared.is_none() && with_state(|st| st.should_warn_env(serial, usbmux, Instant::now())) {
-        log::warn!(
+        tracing::warn!(
             "ios_usb {serial}: ignoring {var}={url} because multiple USB iPhones are connected; using per-device usbmuxd"
         );
     }
     shared
 }
 
-pub(super) fn resolve_wda_route(target: &WdaTarget) -> WdaRoute {
+pub(crate) fn resolve_wda_route(target: &WdaTarget) -> WdaRoute {
     let serial = target.serial();
     if let Some(RemoteIosTarget {
         http_port,

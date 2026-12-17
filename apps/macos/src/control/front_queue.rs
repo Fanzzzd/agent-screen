@@ -10,12 +10,13 @@
 //! route, while the agent's call waits. A call that waits too long answers
 //! `input_pending`; the same call again, or `input_queue wait`, waits on.
 
-use super::agent::{Args, display, own_windows, replay, target};
+use super::agent::{Args, Drive, Step, display, own_windows, target, wire};
 use super::off;
 use super::server::{ControlError, Reply};
 use crate::core::Core;
 use crate::model::DisplayId;
-use agent_screen_model::input_queue::{Front, Look};
+use agent_screen_mcp::protocol::ControlMethod;
+use agent_screen_model::input_queue::{Front, FrontMethod, Look};
 use agent_screen_model::input_queue::{RequestId, Status, Stop};
 use agent_screen_model::real_click;
 use agent_screen_model::shared_app::bound_click_reaches;
@@ -33,10 +34,10 @@ thread_local! {
     static PROBING: RefCell<HashSet<RequestId>> = RefCell::new(HashSet::new());
 }
 
-struct ProbeGuard(RequestId);
+pub(in crate::control) struct ProbeGuard(RequestId);
 
 impl ProbeGuard {
-    fn try_acquire(request: RequestId) -> Option<Self> {
+    pub(in crate::control) fn try_acquire(request: RequestId) -> Option<Self> {
         let inserted = PROBING.with(|p| p.borrow_mut().insert(request));
         inserted.then(|| Self(request))
     }
@@ -59,13 +60,13 @@ const WAIT: Duration = Duration::from_secs(30);
 /// scripts reach `input_pending` fast. 0 means `WAIT`.
 static WAIT_MS: AtomicU64 = AtomicU64::new(0);
 
-pub fn set_wait_for_tests(ms: u64) {
+pub(super) fn set_wait_for_tests(ms: u64) {
     WAIT_MS.store(ms, Ordering::Relaxed);
 }
 
 /// How long a front request may wait for its app to leave the front,
 /// from its ask, before it lapses unsent.
-const MAX_AGE: Duration = Duration::from_secs(600);
+pub(in crate::control) const MAX_AGE: Duration = Duration::from_secs(600);
 
 fn wait_limit() -> Duration {
     match WAIT_MS.load(Ordering::Relaxed) {
@@ -78,15 +79,8 @@ fn wait_limit() -> Duration {
 /// call: strips Agent Screen's internal popup marker and structured negotiation
 /// metadata so retries with or without intent fields rejoin the exact same
 /// queued request instead of sending input twice.
-pub fn operation(method: &str, p: &Args<'_>) -> String {
-    let mut sent = p.0.clone();
-    sent.remove(super::agent::AIMED_POPUP);
-    sent.remove("purpose");
-    sent.remove("expectSeconds");
-    sent.remove("turn");
-    sent.remove("inSeconds");
-    sent.remove("atStepEnd");
-    format!("{method} {}", Value::Object(sent))
+pub(super) fn operation(method: ControlMethod, p: &Args<'_>) -> String {
+    wire::front_queue_operation(method, p)
 }
 
 /// `first`, the reply of a click, key or type call: unless the user's
@@ -94,15 +88,16 @@ pub fn operation(method: &str, p: &Args<'_>) -> String {
 /// action is queued, and this waits for it to run. `operation` names the
 /// call a retry repeats, when it isn't `method` with `p`, as for an
 /// element action that waits as a click (`rejoin`).
-pub async fn queue_if_blocked(
+pub(super) async fn queue_if_blocked(
     core: &Entity<Core>,
     connection: u64,
-    method: &str,
+    method: FrontMethod,
     p: &Args<'_>,
     first: Reply,
     operation: Option<String>,
     cx: &mut AsyncApp,
 ) -> Reply {
+    let control = ControlMethod::from_front_method(method);
     let why = match &first {
         Err(e) if e.code == "front_blocked" => e.message.clone(),
         _ => {
@@ -124,7 +119,7 @@ pub async fn queue_if_blocked(
     // A click runs later only if what is under its point is still there:
     // without a first look, nothing can tell, so it isn't queued.
     let look = match method {
-        "click" => match look_at(core, p, cx).await {
+        FrontMethod::Click => match look_at(core, p, cx).await {
             Some(look) => Some(look),
             None => {
                 return Err(ControlError::failed(format!(
@@ -133,18 +128,17 @@ pub async fn queue_if_blocked(
                 )));
             }
         },
-        _ => None,
+        FrontMethod::Type | FrontMethod::Key => None,
     };
-    let params = Value::Object(p.0.clone());
-    let operation = operation.unwrap_or_else(|| self::operation(method, p));
-    let call_purpose = super::turn::purpose_arg(p.0)?;
-    let call_expect = super::turn::expect_seconds_arg(p.0)?;
+    let params = wire::front_queue_params(p);
+    let operation = operation.unwrap_or_else(|| self::operation(control, p));
+    let (call_purpose, call_expect) = wire::turn_intent_arg(p)?;
     let reason = format!(
         "{} in {app} once the user's window there no longer has focus",
-        verb(method)
+        control.front_queue_verb()
     );
     let front = Front {
-        method: method.into(),
+        method,
         params,
         pid,
         app,
@@ -174,7 +168,7 @@ pub async fn queue_if_blocked(
 /// after the call answered `input_pending`: wait on that request or read
 /// what came of it, so the action never goes out twice. None when no such
 /// request is kept: the call runs as new.
-pub async fn rejoin(
+pub(super) async fn rejoin(
     core: &Entity<Core>,
     connection: u64,
     id: DisplayId,
@@ -182,8 +176,7 @@ pub async fn rejoin(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Option<Reply> {
-    let call_purpose = super::turn::purpose_arg(p.0).ok().flatten();
-    let call_expect = super::turn::expect_seconds_arg(p.0).ok().flatten();
+    let (call_purpose, call_expect) = wire::turn_intent_arg(p).unwrap_or((None, None));
     let (owner, request) = core.read_with(cx, |c, _| {
         let owner = c.input_queue.owner(id, connection).ok()?;
         let req = c.input_queue.retry_front(&owner, operation)?;
@@ -216,7 +209,7 @@ pub async fn rejoin(
 
 /// The agent acted on display `id` another way: its waiting front request
 /// no longer applies.
-pub fn replaced_by(core: &Entity<Core>, connection: u64, id: DisplayId, cx: &mut AsyncApp) {
+pub(super) fn replaced_by(core: &Entity<Core>, connection: u64, id: DisplayId, cx: &mut AsyncApp) {
     core.update(cx, |c, cx| {
         if let Ok(owner) = c.input_queue.owner(id, connection) {
             c.input_queue.replace_fronts(&owner);
@@ -257,7 +250,7 @@ async fn look_at(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncApp) -> Option
 
 /// Whether what was under the click's point when it was queued is still
 /// there.
-async fn look_kept(look: &Look, cx: &mut AsyncApp) -> bool {
+pub(in crate::control) async fn look_kept(look: &Look, cx: &mut AsyncApp) -> bool {
     let look = look.clone();
     off(cx, move || {
         let now = if look.by_host {
@@ -273,7 +266,7 @@ async fn look_kept(look: &Look, cx: &mut AsyncApp) -> bool {
 }
 
 /// Why a front request stopped, in words for the agent.
-fn stopped(why: Stop) -> &'static str {
+pub(in crate::control) fn stopped(why: Stop) -> &'static str {
     match why {
         Stop::Withdrawn => "was withdrawn",
         Stop::Replaced => "was replaced by a newer action of yours",
@@ -285,17 +278,9 @@ fn stopped(why: Stop) -> &'static str {
     }
 }
 
-fn verb(method: &str) -> &'static str {
-    match method {
-        "click" => "Click",
-        "key" => "Keys",
-        _ => "Typing",
-    }
-}
-
 /// `input_queue wait` on front request `request`: wait for it to run, as
 /// the call that queued it did.
-pub async fn wait(
+pub(super) async fn wait(
     core: &Entity<Core>,
     connection: u64,
     id: DisplayId,
@@ -338,7 +323,7 @@ async fn run(
 /// `why` is None: that one never answers a call. It runs the request once
 /// the user's window leaves the front, within `MAX_AGE` of its ask, and
 /// keeps what came of it for the agent's next call.
-async fn drive(
+pub(in crate::control) async fn drive(
     core: &Entity<Core>,
     connection: u64,
     id: DisplayId,
@@ -346,9 +331,16 @@ async fn drive(
     why: Option<&str>,
     cx: &mut AsyncApp,
 ) -> Reply {
-    let background = why.is_none();
-    let started = Instant::now();
     let initial = core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime)));
+    let run = Drive {
+        core,
+        connection,
+        id,
+        request,
+        background: why.is_none(),
+        started: Instant::now(),
+        initial,
+    };
     loop {
         let (status, front, paused, age, same_live) = core.read_with(cx, |c, _| {
             let same_live =
@@ -369,7 +361,9 @@ async fn drive(
                 "input request {request} was replaced by a newer action of yours, or its display ended, so it was not sent. Take a screenshot before you act again."
             )));
         };
-        let action = verb(&front.method).to_lowercase();
+        let action = ControlMethod::from_front_method(front.method)
+            .front_queue_verb()
+            .to_lowercase();
         match status {
             Status::Queued => {}
             // The other loop on it, a call's or the background run, is
@@ -380,242 +374,31 @@ async fn drive(
                     .await;
                 continue;
             }
-            ended => {
-                if background {
-                    return Err(ControlError::failed("ended"));
-                }
-                let kept = core.update(cx, |c, _| c.input_queue.take_outcome(request));
-                forget(core, request, cx);
-                if let Some(outcome) = kept {
-                    return outcome
-                        .map_err(|(code, message)| ControlError::with_code(code, message));
-                }
-                if matches!(ended, Status::Stopped(Stop::DisplayEnded)) || !same_live {
-                    return Err(super::agent::ended_during_lifetime(core, id, initial, cx));
-                }
-                let how = match ended {
-                    Status::Stopped(why) => stopped(why),
-                    Status::Completed => "already ran",
-                    _ => "is running in another call",
-                };
-                return Err(ControlError::failed(format!(
-                    "the queued {action} (input request {request}) {how}; nothing more was sent. Take a screenshot before you act again."
-                )));
-            }
+            ended => return run.on_ended(ended, same_live, &action, cx),
         }
         if paused {
-            if !background {
+            if !run.background {
                 detach(core, request, cx);
                 return Err(ControlError::takeover(format!(
                     "the user took over display {id}, so your queued {action} (input request {request}) waits. Call wait_for_control, then take a screenshot before you act again."
                 )));
             }
-        } else if crate::mac::input::front() != Some(front.pid)
-            && let Some(epoch_before) = core.read_with(cx, |c, _| {
-                (!c.displays.turns.moving_involving(id) && c.input_queue.may_start(id, front.pid))
-                    .then(|| c.displays.turns.move_epoch(id))
-            })
-            && let Some(_probe) = ProbeGuard::try_acquire(request)
-        {
-            // Keep the request `Queued` during `look_kept` so `input_queue withdraw`
-            // and `replaced_by` still cancel it before any input is sent, while
-            // `ProbeGuard` prevents a concurrent retry/driver from racing `look_kept`.
-            let mut probe_valid = true;
-            if let Some(look) = &front.look {
-                let kept = look_kept(look, cx).await;
-                let (still_live, still_queued, epoch_same) = core.read_with(cx, |c, _| {
-                    let live = initial
-                        .is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime));
-                    let queued = c
-                        .input_queue
-                        .queue
-                        .request(request)
-                        .is_some_and(|r| r.status == Status::Queued);
-                    let same = c.displays.turns.move_epoch(id) == epoch_before;
-                    (live, queued, same)
-                });
-                if !still_live {
-                    return Err(super::agent::ended_during_lifetime(core, id, initial, cx));
-                }
-                if !still_queued {
-                    continue;
-                }
-                if !epoch_same {
-                    // Fall through to the foreground wait-limit and background
-                    // expiry checks instead of bypassing deadlines with `continue`.
-                    probe_valid = false;
-                } else if !kept {
-                    let refused = ControlError::failed(format!(
-                        "The click (input request {request}) waited until the user's window of {} lost focus, but {}, so it was not sent. Take a screenshot and click again.",
-                        front.app,
-                        real_click::CONTENT_CHANGED
-                    ));
-                    return settle(core, request, background, Err(refused), cx);
-                }
-            }
-            // Atomically recheck liveness, verify no Window Turn involving `id`
-            // started or completed during `look_kept` (which would invalidate
-            // the probed target), verify no Window Turn is moving off or onto
-            // `id`, verify expiry and queue eligibility, claim `start_front`
-            // (Queued -> Running), and start `CallTurn` in the same synchronous
-            // step (#412).
-            let claimed = if !probe_valid || crate::mac::input::front() == Some(front.pid) {
-                Ok(None)
-            } else {
-                core.update(cx, |c, cx| {
-                    if !initial
-                        .is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
-                    {
-                        return Err(super::agent::ended_during_lifetime_in(c, id, initial));
-                    }
-                    let expired = background
-                        && c.input_queue.queue.request(request).is_some_and(|r| {
-                            Duration::from_millis(c.input_queue.now().saturating_sub(r.times.asked))
-                                >= MAX_AGE
-                        });
-                    if expired
-                        || c.displays.turns.move_epoch(id) != epoch_before
-                        || c.displays.turns.moving_involving(id)
-                        || !c.input_queue.may_start(id, front.pid)
-                        || !c.input_queue.start_front(request)
-                    {
-                        return Ok(None);
-                    }
-                    let call_turn = super::turn::CallTurn::start_in(
-                        c,
-                        id,
-                        None,
-                        agent_screen_model::window_turn::Call::Input,
-                    );
-                    cx.notify();
-                    let held = c
-                        .input_queue
-                        .hold()
-                        .is_some_and(|h| h.app == front.pid && h.display == id);
-                    Ok(Some((call_turn, held)))
-                })
-            }?;
-            if let Some((call_turn, held)) = claimed {
-                let params = front.params.as_object().cloned().unwrap_or_default();
-                // A posted click or key makes the agent's window the app's
-                // key window. The user's window gets that back after, with
-                // a focus record that doesn't bring the app forward, so
-                // switching back to the app lands them in their window.
-                let forwarder = core.update(cx, |c, _| c.forwarder(id));
-                forwarder.remember_user_window(front.pid).await;
-                let still_live = core.read_with(cx, |c, _| {
-                    initial
-                        .is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
-                });
-                if !still_live {
-                    return Err(super::agent::ended_during_lifetime(core, id, initial, cx));
-                }
-                let result = replay(core, connection, &front.method, &Args(&params), cx).await;
-                forwarder.keys_done().await;
-                call_turn.end(core, cx);
-                let still_live = core.read_with(cx, |c, _| {
-                    initial
-                        .is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
-                });
-                if !still_live {
-                    return Err(super::agent::ended_during_lifetime(core, id, initial, cx));
-                }
-                match result {
-                    // The app came back to the front first: wait on.
-                    Err(e) if e.code == "front_blocked" => {
-                        core.update(cx, |c, _| c.input_queue.requeue_front(request));
-                    }
-                    Err(e) => return settle(core, request, background, Err(e), cx),
-                    Ok(mut answer) => {
-                        let waited = age as f64 / 1000.0;
-                        let after = if background {
-                            ", after your call had returned input_pending,"
-                        } else {
-                            ""
-                        };
-                        let note = if held {
-                            format!(
-                                "It waited {waited:.1} s in the Input Queue (input request {request}){after} until the user pressed Let the agent continue: Agent Screen held the front for a moment, it went in through the background route, and {} got the front back with the user's window key.",
-                                front.app
-                            )
-                        } else {
-                            format!(
-                                "It waited {waited:.1} s in the Input Queue (input request {request}){after} until the user's window of {} no longer had focus, then went in through the background route.",
-                                front.app
-                            )
-                        };
-                        let said = answer
-                            .get("note")
-                            .and_then(Value::as_str)
-                            .map(|n| format!("{n} {note}"))
-                            .unwrap_or(note);
-                        answer.insert("note".into(), json!(said));
-                        answer.insert("requestId".into(), json!(request));
-                        answer.insert(
-                            "waitedSeconds".into(),
-                            json!((waited * 10.0).round() / 10.0),
-                        );
-                        return settle(core, request, background, Ok(answer), cx);
-                    }
-                }
+        } else {
+            match run.start_when_free(&front, age, cx).await {
+                Step::Done(reply) => return reply,
+                Step::Again => continue,
+                Step::Wait => {}
             }
         }
         if let Some(why) = why
-            && started.elapsed() >= wait_limit()
+            && run.started.elapsed() >= wait_limit()
         {
-            let still_live = core.read_with(cx, |c, _| {
-                initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
-            });
-            if !still_live {
-                return Err(super::agent::ended_during_lifetime(core, id, initial, cx));
-            }
-            detach(core, request, cx);
-            let first = core.update(cx, |c, _| c.input_queue.drive(request));
-            if first {
-                let core = core.clone();
-                cx.spawn(async move |cx: &mut AsyncApp| {
-                    let _ = drive(&core, connection, id, request, None, cx).await;
-                })
-                .detach();
-            }
-            let entries = core.read_with(cx, |c, _| c.input_queue.queue_summary(&c.displays));
-            let queue_note = if entries.is_empty() {
-                String::new()
-            } else {
-                format!(" Input queue: {}.", json!(entries))
-            };
-            let why = why.trim_end_matches('.');
-            return Err(ControlError::input_pending(
-                format!(
-                    "{why}. It waits as input request {request} and runs by itself, through the background route, once the user's window of {app} no longer has focus, for up to {minutes} minutes from now; repeat the same call, or call input_queue wait with request_id {request}, to wait for it and read its result. Meanwhile reads still work. It also runs at once if the user presses Let the agent continue in Agent Screen. Any other action of yours on this display replaces it, and input_queue withdraw cancels it. Agent Screen won't switch apps for the user.{queue_note}",
-                    app = front.app,
-                    minutes = MAX_AGE.as_secs() / 60,
-                ),
-                Some(entries),
-            ));
+            return run.leave_pending(why, &front, cx);
         }
-        if background {
-            let age_now = core.read_with(cx, |c, _| {
-                c.input_queue
-                    .queue
-                    .request(request)
-                    .map_or(age, |r| c.input_queue.now().saturating_sub(r.times.asked))
-            });
-            if Duration::from_millis(age_now) >= MAX_AGE {
-                let minutes = MAX_AGE.as_secs() / 60;
-                let why = if paused {
-                    format!("the user still had display {id} in a Takeover after {minutes} minutes")
-                } else {
-                    format!(
-                        "the user's window of {} kept focus for {minutes} minutes",
-                        front.app
-                    )
-                };
-                let lapsed = ControlError::failed(format!(
-                    "the queued {action} (input request {request}) was not sent: {why}. Take a screenshot before you act again."
-                ));
-                return settle(core, request, true, Err(lapsed), cx);
-            }
+        if run.background
+            && let Some(lapsed) = run.lapse(&front, (paused, age), &action, cx)
+        {
+            return lapsed;
         }
         cx.background_executor()
             .timer(Duration::from_millis(100))
@@ -625,7 +408,7 @@ async fn drive(
 
 /// What came of front request `request`: a call reads it now, so it goes;
 /// a background run keeps it for the agent's next call.
-fn settle(
+pub(in crate::control) fn settle(
     core: &Entity<Core>,
     request: RequestId,
     background: bool,
@@ -646,7 +429,7 @@ fn settle(
     outcome
 }
 
-fn detach(core: &Entity<Core>, request: RequestId, cx: &mut AsyncApp) {
+pub(in crate::control) fn detach(core: &Entity<Core>, request: RequestId, cx: &mut AsyncApp) {
     core.update(cx, |c, cx| {
         c.input_queue.detach(request);
         cx.notify();
@@ -663,7 +446,7 @@ fn finish(core: &Entity<Core>, request: RequestId, failure: Option<String>, cx: 
     forget(core, request, cx);
 }
 
-fn forget(core: &Entity<Core>, request: RequestId, cx: &mut AsyncApp) {
+pub(in crate::control) fn forget(core: &Entity<Core>, request: RequestId, cx: &mut AsyncApp) {
     core.update(cx, |c, cx| {
         c.input_queue.forget(request);
         cx.notify();

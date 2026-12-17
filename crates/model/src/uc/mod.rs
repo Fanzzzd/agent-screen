@@ -9,6 +9,8 @@
 use crate::arrangement::Side;
 use crate::inventory::{Class, Holder, Inventory, Online, UserDisplay};
 use crate::model::DisplayId;
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// A property list as plain values.
 #[derive(Clone, Debug, PartialEq)]
@@ -16,37 +18,37 @@ pub enum Plist {
     Int(i64),
     Data(Vec<u8>),
     Str(String),
-    Array(Vec<Plist>),
-    Dict(Vec<(String, Plist)>),
+    Array(Vec<Self>),
+    Dict(Vec<(String, Self)>),
     /// A bool, real, date or anything the decoder never needs.
     Other,
 }
 
 impl Plist {
-    fn get(&self, key: &str) -> Option<&Plist> {
+    fn get(&self, key: &str) -> Option<&Self> {
         match self {
-            Plist::Dict(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            Self::Dict(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
             _ => None,
         }
     }
 
     fn int(&self) -> Option<i64> {
         match self {
-            Plist::Int(n) => Some(*n),
+            Self::Int(n) => Some(*n),
             _ => None,
         }
     }
 
     fn digest(&self) -> Option<&[u8]> {
         match self {
-            Plist::Data(d) if d.len() == DIGEST => Some(d),
+            Self::Data(d) if d.len() == DIGEST => Some(d),
             _ => None,
         }
     }
 
     fn str(&self) -> Option<&str> {
         match self {
-            Plist::Str(s) => Some(s),
+            Self::Str(s) => Some(s),
             _ => None,
         }
     }
@@ -89,13 +91,13 @@ pub enum Unreadable {
 impl Unreadable {
     pub fn as_str(self) -> &'static str {
         match self {
-            Unreadable::Keys => "keys",
-            Unreadable::Version => "version",
-            Unreadable::Head => "head",
-            Unreadable::HeadMissing => "head-missing",
-            Unreadable::Shape => "shape",
-            Unreadable::Kind => "kind",
-            Unreadable::Entry => "entry",
+            Self::Keys => "keys",
+            Self::Version => "version",
+            Self::Head => "head",
+            Self::HeadMissing => "head-missing",
+            Self::Shape => "shape",
+            Self::Kind => "kind",
+            Self::Entry => "entry",
         }
     }
 }
@@ -246,9 +248,7 @@ impl Diagnosis {
     pub fn needs_fix(&self) -> bool {
         matches!(
             self,
-            Diagnosis::OnHidden { .. }
-                | Diagnosis::EndpointOffline { .. }
-                | Diagnosis::EdgeHeld { .. }
+            Self::OnHidden { .. } | Self::EndpointOffline { .. } | Self::EdgeHeld { .. }
         )
     }
 
@@ -256,7 +256,7 @@ impl Diagnosis {
     /// of ours holds the edge with no stored link.
     pub fn park_instead(&self) -> Option<Side> {
         match self {
-            Diagnosis::EdgeHeld {
+            Self::EdgeHeld {
                 side,
                 class: Class::Ours,
                 ..
@@ -273,9 +273,9 @@ impl Diagnosis {
     /// side, else the main display with no side.
     pub fn fix_target(&self, inventory: &Inventory) -> Option<(UserDisplay, Option<Side>)> {
         let side = match self {
-            Diagnosis::OnHidden { side, .. } => *side,
-            Diagnosis::EdgeHeld { side, .. } => Some(*side),
-            Diagnosis::EndpointOffline { .. } => None,
+            Self::OnHidden { side, .. } => *side,
+            Self::EdgeHeld { side, .. } => Some(*side),
+            Self::EndpointOffline { .. } => None,
             _ => return None,
         };
         let tiles = inventory.ui_tiles();
@@ -286,12 +286,12 @@ impl Diagnosis {
         };
         let tile = match side {
             Some(_) => tiles.iter().max_by(|a, b| at(a).total_cmp(&at(b))),
-            None => tiles.iter().find(|t| t.main).or(tiles.first()),
+            None => tiles.iter().find(|t| t.main).or_else(|| tiles.first()),
         }?;
         Some((tile.display, side))
     }
 
-    /// One English line for get_diagnostics: no UUID, no device or display
+    /// One English line for `get_diagnostics`: no UUID, no device or display
     /// name. Peers are numbered in the order the links name them.
     pub fn line(&self, inventory: &Inventory) -> String {
         let what = |id: DisplayId| describe(inventory.get(id));
@@ -300,28 +300,28 @@ impl Diagnosis {
             None => String::new(),
         };
         match self {
-            Diagnosis::OnUser {
+            Self::OnUser {
                 peer,
                 display,
                 side,
             }
-            | Diagnosis::OnHidden {
+            | Self::OnHidden {
                 peer,
                 display,
                 side,
                 ..
             } => format!("uc: peer#{peer} linked to {}{}", what(*display), edge(side)),
-            Diagnosis::EndpointOffline { peer } => {
+            Self::EndpointOffline { peer } => {
                 format!("uc: peer#{peer} link endpoint not online")
             }
-            Diagnosis::EdgeHeld { side, holder, .. } => format!(
+            Self::EdgeHeld { side, holder, .. } => format!(
                 "uc: no stored link; {} edge held by {}",
                 side.as_str(),
                 what(*holder)
             ),
-            Diagnosis::NoLink => "uc: no stored link".into(),
-            Diagnosis::Unreadable(why) => format!("uc: config unreadable ({})", why.as_str()),
-            Diagnosis::Ambiguous => "uc: link end or edge holder ambiguous".into(),
+            Self::NoLink => "uc: no stored link".into(),
+            Self::Unreadable(why) => format!("uc: config unreadable ({})", why.as_str()),
+            Self::Ambiguous => "uc: link end or edge holder ambiguous".into(),
         }
     }
 }
@@ -341,7 +341,7 @@ fn describe(display: Option<&Online>) -> String {
     }
 }
 
-/// The inventory's counts as one English line for get_diagnostics.
+/// The inventory's counts as one English line for `get_diagnostics`.
 pub fn inventory_line(inventory: &Inventory) -> String {
     let counts: Vec<String> = Class::ALL
         .iter()
@@ -352,7 +352,7 @@ pub fn inventory_line(inventory: &Inventory) -> String {
 
 /// Every diagnostics line: the inventory, then each diagnosis.
 pub fn diagnostics_lines(inventory: &Inventory, diagnoses: &[Diagnosis]) -> Vec<String> {
-    std::iter::once(inventory_line(inventory))
+    core::iter::once(inventory_line(inventory))
         .chain(diagnoses.iter().map(|d| d.line(inventory)))
         .collect()
 }

@@ -5,12 +5,13 @@
 //! once per trackpad gesture, and other `Live` wheels stream through the hub.
 
 use super::super::window::PhoneWindow;
-use super::super::{ActionKind, ActionRequest, DirectInput, ScrollPhase, as_user, hub};
+use super::super::{DirectInput, PhoneAction, Scroll, ScrollPhase, as_user, hub};
 use super::scroll_queue::{PendingScroll, ScrollGesture, ScrollQueueState, coalesced_swipe_scroll};
 use agent_screen_model::phone::{PhoneId, PhoneInfo};
 use agent_screen_model::phone_caps::WheelMode;
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::collections::HashMap;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 pub(super) struct ScrollWorker {
@@ -20,7 +21,7 @@ pub(super) struct ScrollWorker {
 
 impl ScrollWorker {
     fn state(&self) -> MutexGuard<'_, ScrollQueueState<PhoneWindow>> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock()
     }
 
     fn is_current(&self, popped_gen: u64) -> bool {
@@ -32,10 +33,7 @@ type ScrollWorkerMap = HashMap<PhoneId, Arc<ScrollWorker>>;
 
 pub(super) fn scroll_workers() -> MutexGuard<'static, ScrollWorkerMap> {
     static WORKERS: OnceLock<Mutex<ScrollWorkerMap>> = OnceLock::new();
-    WORKERS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+    WORKERS.get_or_init(|| Mutex::new(HashMap::new())).lock()
 }
 
 /// Dispatch a window-backed scroll event under one shared
@@ -58,7 +56,7 @@ pub(super) fn dispatch_scroll_with_tracking<T: Copy>(
     let DirectInput::Scroll { phase, .. } = input else {
         return Err("expected scroll input".into());
     };
-    let lock = || state.lock().unwrap_or_else(PoisonError::into_inner);
+    let lock = || state.lock();
     match phase {
         ScrollPhase::Began => {
             {
@@ -161,13 +159,14 @@ fn dispatch_scroll_for_worker(
         let Some((dir, amount)) = coalesced_swipe_scroll(dx, dy) else {
             return Ok(());
         };
-        let req = ActionRequest {
-            coordinate: Some((x, y)),
-            scroll_direction: Some(dir),
-            scroll_amount: Some(amount),
-            ..ActionRequest::new(ActionKind::Scroll)
-        };
-        return hub::perform(info, &req).map(|_| ()).map_err(Into::into);
+        let action = PhoneAction::Scroll(Scroll {
+            at: Some((x, y)),
+            direction: dir,
+            amount: Some(amount),
+        });
+        return hub::perform(info, &action, false)
+            .map(|_| ())
+            .map_err(Into::into);
     }
 
     if let Some(find_window) = hub::phone_window_lookup(info.route) {
@@ -195,20 +194,13 @@ fn next_scroll(worker: &ScrollWorker) -> Option<(PendingScroll, u64)> {
             if guard.shutdown {
                 return None;
             }
-            guard = worker
-                .ready
-                .wait(guard)
-                .unwrap_or_else(PoisonError::into_inner);
+            worker.ready.wait(&mut guard);
             continue;
         }
         if let Some(until) = guard.swipe_debounce_until {
             let now = Instant::now();
             if now < until {
-                let (next_guard, _) = worker
-                    .ready
-                    .wait_timeout(guard, until - now)
-                    .unwrap_or_else(PoisonError::into_inner);
-                guard = next_guard;
+                worker.ready.wait_for(&mut guard, until - now);
                 continue;
             }
             guard.swipe_debounce_until = None;
@@ -249,7 +241,7 @@ fn scroll_worker(phone_id: &str) -> Result<Arc<ScrollWorker>, String> {
         .name(format!("phone-scroll-{phone_id}"))
         .spawn(move || run_scroll_worker(&worker_bg))
         .map_err(|err| {
-            log::warn!("phone: failed to spawn scroll worker for {phone_id}: {err}");
+            tracing::warn!("phone: failed to spawn scroll worker for {phone_id}: {err}");
             format!("failed to start scroll worker: {err}")
         })?;
     map.insert(phone_id.to_string(), worker.clone());
@@ -272,7 +264,7 @@ pub(crate) fn enqueue_viewer_scroll(
         phase,
     } = input
     else {
-        log::warn!(
+        tracing::warn!(
             "phone: enqueue_viewer_scroll called with non-scroll input for {}",
             info.id
         );

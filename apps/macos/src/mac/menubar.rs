@@ -21,12 +21,12 @@ thread_local! {
 
 enum Node {
     Separator,
-    Submenu(String, Vec<Node>),
+    Submenu(String, Vec<Self>),
     Item {
         title: String,
         element: Sendable,
         enabled: bool,
-        /// Key equivalent and AXMenuItemCmdModifiers.
+        /// Key equivalent and `AXMenuItemCmdModifiers`.
         key: Option<(String, i64)>,
         checked: bool,
     },
@@ -35,7 +35,7 @@ enum Node {
 /// The menu bar of the front app on a display: its name and its menu
 /// titles, without the Apple menu.
 #[derive(Clone, PartialEq, Debug)]
-pub struct Bar {
+pub(crate) struct Bar {
     pub pid: i32,
     pub app: String,
     pub titles: Vec<String>,
@@ -44,7 +44,7 @@ pub struct Bar {
 /// The front app on `display` and its menu bar, or None when it has none.
 /// Its topmost document window there, as a menu command acts on one: a
 /// panel or alert alone gives no strip.
-pub fn bar(display: DisplayId) -> Option<Bar> {
+pub(crate) fn bar(display: DisplayId) -> Option<Bar> {
     let area = crate::mac::cg::display_bounds(display);
     let local = crate::model::Rect::new(0.0, 0.0, area.width, area.height);
     let window = windows::on_display(display)
@@ -66,9 +66,9 @@ pub fn bar(display: DisplayId) -> Option<Bar> {
 
 /// The items of one menu of `pid`'s menu bar, `index` counting from the
 /// first title after the Apple menu.
-pub struct Items(Vec<Node>);
+pub(crate) struct Items(Vec<Node>);
 
-pub fn items(pid: i32, index: usize) -> Option<Items> {
+pub(crate) fn items(pid: i32, index: usize) -> Option<Items> {
     let app = ax::application(pid);
     let bar = ax::element_attribute(&app, "AXMenuBar")?;
     let title = ax::elements_attribute(&bar, "AXChildren")
@@ -81,7 +81,7 @@ pub fn items(pid: i32, index: usize) -> Option<Items> {
 }
 
 /// One menu, ready to pop up. Main thread.
-pub fn build_items(title: &str, items: Items) -> Menu {
+pub(crate) fn build_items(title: &str, items: Items) -> Menu {
     let menu = Menu::new(title);
     ITEMS.with(|items| items.borrow_mut().clear());
     fill(&menu, items.0);
@@ -100,13 +100,13 @@ fn nodes(ax_menu: &Element) -> Vec<Node> {
                 return Node::Submenu(title, nodes(sub));
             }
             let enabled = ax::attribute(&element, "AXEnabled")
-                .and_then(|v| v.downcast_ref::<CFBoolean>().map(|b| b.as_bool()))
+                .and_then(|v| v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))
                 .unwrap_or(true);
             let key = ax::string_attribute(&element, "AXMenuItemCmdChar")
                 .filter(|k| !k.is_empty())
                 .map(|k| {
                     let mods = ax::attribute(&element, "AXMenuItemCmdModifiers")
-                        .and_then(|v| v.downcast_ref::<CFNumber>().and_then(|n| n.as_i64()))
+                        .and_then(|v| v.downcast_ref::<CFNumber>().and_then(CFNumber::as_i64))
                         .unwrap_or(0);
                     (k, mods)
                 });
@@ -149,14 +149,20 @@ fn fill(menu: &Menu, nodes: Vec<Node>) {
                 // AXMenuItemCmdModifiers: bit 3 means no Command; bits 0-2
                 // add Shift, Option and Control.
                 if let Some((key, mods)) = key {
-                    set_key_equivalent(
-                        &item,
-                        &key,
-                        mods & 8 == 0,
-                        mods & 1 != 0,
-                        mods & 2 != 0,
-                        mods & 4 != 0,
-                    );
+                    let mut mask = objc2_app_kit::NSEventModifierFlags::empty();
+                    if mods & 8 == 0 {
+                        mask |= objc2_app_kit::NSEventModifierFlags::Command;
+                    }
+                    if mods & 1 != 0 {
+                        mask |= objc2_app_kit::NSEventModifierFlags::Shift;
+                    }
+                    if mods & 2 != 0 {
+                        mask |= objc2_app_kit::NSEventModifierFlags::Option;
+                    }
+                    if mods & 4 != 0 {
+                        mask |= objc2_app_kit::NSEventModifierFlags::Control;
+                    }
+                    set_key_equivalent(&item, &key, mask);
                 }
                 if checked {
                     set_checked(&item);
@@ -167,6 +173,6 @@ fn fill(menu: &Menu, nodes: Vec<Node>) {
 }
 
 /// The element behind a chosen proxy item, to press off the main thread.
-pub fn chosen(index: usize) -> Option<Sendable> {
+pub(crate) fn chosen(index: usize) -> Option<Sendable> {
     ITEMS.with(|items| items.borrow().get(index).map(|e| Sendable(e.0.clone())))
 }

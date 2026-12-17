@@ -1,7 +1,9 @@
 mod watchers;
 
 use self::watchers::{spawn_housekeeping_loop, spawn_permission_watcher};
-use super::{CURRENT, GlowState, PeekState, PermissionWait, Shell, cursor_guard, main_screen_name};
+use super::{
+    CURRENT, GlowState, PeekState, PermissionWait, Previews, Shell, cursor_guard, main_screen_name,
+};
 use crate::core::Core;
 use crate::dismissal::{self, Item};
 use crate::mac::native::{self, Native, StatusIcon};
@@ -16,7 +18,8 @@ use crate::ui::cards::resumed::ResumedCard;
 use crate::ui::cards::update::UpdateCard;
 use crate::ui::device_card::DeviceCard;
 use crate::ui::input_bar::InputBar;
-use crate::ui::peek::{self, Peek};
+use crate::ui::kit::Panel;
+use crate::ui::peek::Peek;
 use crate::ui::setup;
 use crate::ui::stream::Streams;
 use crate::ui::viewer::Viewer;
@@ -29,6 +32,8 @@ use gpui::{
     WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
 use objc2::MainThreadMarker;
+use objc2::rc::Retained;
+use objc2_app_kit::NSWindow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -81,7 +86,11 @@ pub(super) fn watch_input() {
 }
 
 /// Start the shell: the menu bar icon, Peek, the Viewer and the guards.
-pub fn start(core: Entity<Core>, cx: &mut App) -> anyhow::Result<Entity<Shell>> {
+pub(crate) fn start(
+    core: &Entity<Core>,
+    reopen_setup: bool,
+    cx: &mut App,
+) -> anyhow::Result<Entity<Shell>> {
     let mtm = MainThreadMarker::new().expect("main thread");
     let (events, mut native_events) = mpsc::unbounded::<Native>();
     native::set_sender(events);
@@ -110,7 +119,7 @@ pub fn start(core: Entity<Core>, cx: &mut App) -> anyhow::Result<Entity<Shell>> 
     phone::stream::set_global(&phone_streams);
     phone::reap_leftovers();
     let shell = cx.new(|cx| {
-        cx.observe(&core, |shell: &mut Shell, _, cx| shell.sync(cx))
+        cx.observe(core, |shell: &mut Shell, _, cx| shell.sync(cx))
             .detach();
         Shell::new(core.clone(), streams.clone(), phone_streams.clone(), icon)
     });
@@ -118,14 +127,16 @@ pub fn start(core: Entity<Core>, cx: &mut App) -> anyhow::Result<Entity<Shell>> 
     cx.on_window_closed({
         let shell = shell.downgrade();
         move |cx, id| {
-            let _ = shell.update(cx, |shell, cx| shell.window_closed(id, cx));
+            shell
+                .update(cx, |shell, cx| shell.window_closed(id, cx))
+                .ok();
         }
     })
     .detach();
     let weak = shell.downgrade();
     CURRENT.with(|c| *c.borrow_mut() = Some(shell.clone()));
 
-    open_panels(&shell, &weak, &core, &streams, &phone_streams, cx)?;
+    open_panels(&shell, &weak, core, &streams, &phone_streams, cx)?;
 
     cx.spawn(async move |cx: &mut AsyncApp| {
         while let Some(event) = native_events.next().await {
@@ -138,7 +149,7 @@ pub fn start(core: Entity<Core>, cx: &mut App) -> anyhow::Result<Entity<Shell>> 
         }
     })
     .detach();
-    install_quit_handlers(&core, mtm, cx);
+    install_quit_handlers(core, mtm, cx);
     cursor_guard(core, cx);
     // Permissions: the icon shows what's missing, and the setup window
     // opens by itself at launch. Checked often while the user is granting,
@@ -146,7 +157,7 @@ pub fn start(core: Entity<Core>, cx: &mut App) -> anyhow::Result<Entity<Shell>> 
     shell.update(cx, |shell, cx| {
         let status = shell.permissions;
         shell.record_permissions_seen(status);
-        log::info!(
+        tracing::info!(
             "permissions at launch: screen={} (preflight={:?}), ax={} (preflight={:?})",
             status.screen,
             permissions::tcc_preflight_raw(Permission::ScreenRecording),
@@ -154,9 +165,8 @@ pub fn start(core: Entity<Core>, cx: &mut App) -> anyhow::Result<Entity<Shell>> 
             permissions::tcc_preflight_raw(Permission::Accessibility),
         );
         shell.icon.set_needs_setup(!status.complete());
-        // Reopened from the setup window: finish setup with the agents.
-        let reopened = std::env::args().any(|a| a == "--setup");
-        if !status.complete() || reopened {
+        // Reopened from the setup window (`--setup`): finish setup with the agents.
+        if !status.complete() || reopen_setup {
             shell.open_setup(cx);
         }
         shell.refresh_phones(cx);
@@ -164,6 +174,37 @@ pub fn start(core: Entity<Core>, cx: &mut App) -> anyhow::Result<Entity<Shell>> 
     spawn_permission_watcher(shell.downgrade(), cx);
     spawn_housekeeping_loop(shell.downgrade(), cx);
     Ok(shell)
+}
+
+fn open_card<V: gpui::Render + 'static>(
+    cx: &mut App,
+    what: &str,
+    keys: fn(&NSWindow),
+    build: impl FnOnce(&mut gpui::Window, &mut App) -> Entity<V> + 'static,
+) -> anyhow::Result<(gpui::WindowHandle<V>, Retained<NSWindow>)> {
+    let handle = cx.open_window(panel_options(), build)?;
+    let ns = handle
+        .update(cx, |_, window, _| native::ns_window(window))?
+        .expect(what);
+    native::style_panel(&ns, native::LEVEL_POP_UP_MENU);
+    native::own_shadow(&ns, Panel::Floating.margin());
+    keys(&ns);
+    Ok((handle, ns))
+}
+
+fn open_notice<V: gpui::Render + 'static>(
+    cx: &mut App,
+    what: &str,
+    shell: &WeakEntity<Shell>,
+    build: fn(WeakEntity<Shell>) -> V,
+) -> anyhow::Result<(gpui::WindowHandle<V>, Retained<NSWindow>)> {
+    let weak = shell.clone();
+    open_card(
+        cx,
+        what,
+        |ns| native::set_keyable(ns, false),
+        move |_, cx| cx.new(|_| build(weak)),
+    )
 }
 
 fn open_panels(
@@ -196,89 +237,29 @@ fn open_panels(
             cx.new(|cx| Viewer::new(weak, core, streams, phone_streams, window, cx))
         })?
     };
-    let card = {
+    let (card, card_ns) = open_card(cx, "Help Card window", native::set_keyable_while_typing, {
         let (weak, core, streams, phone_streams) = (
             weak.clone(),
             core.clone(),
             streams.clone(),
             phone_streams.clone(),
         );
-        cx.open_window(panel_options(), move |window, cx| {
-            cx.new(|cx| HelpCard::new(weak, core, streams, phone_streams, window, cx))
-        })?
-    };
-    let card_ns = card
-        .update(cx, |_, window, _| native::ns_window(window))?
-        .expect("Help Card window");
-    native::style_panel(&card_ns, native::LEVEL_POP_UP_MENU);
-    native::own_shadow(&card_ns, crate::ui::theme::PANEL_MARGIN);
-    native::set_keyable_while_typing(&card_ns);
-    let report = {
-        let weak = weak.clone();
-        cx.open_window(panel_options(), move |_, cx| {
-            cx.new(|_| ReportCard::new(weak))
-        })?
-    };
-    let report_ns = report
-        .update(cx, |_, window, _| native::ns_window(window))?
-        .expect("Bug Report Card window");
-    // A non-activating panel that never takes the keyboard, as the Input
-    // Bar: its buttons leave the user's app in front.
-    native::style_panel(&report_ns, native::LEVEL_POP_UP_MENU);
-    native::own_shadow(&report_ns, crate::ui::theme::PANEL_MARGIN);
-    native::set_keyable(&report_ns, false);
-    let resumed = {
-        let weak = weak.clone();
-        cx.open_window(panel_options(), move |_, cx| {
-            cx.new(|_| ResumedCard::new(weak))
-        })?
-    };
-    let resumed_ns = resumed
-        .update(cx, |_, window, _| native::ns_window(window))?
-        .expect("Resumed card window");
-    // Never takes the keyboard: its buttons leave the user's app in front.
-    native::style_panel(&resumed_ns, native::LEVEL_POP_UP_MENU);
-    native::own_shadow(&resumed_ns, crate::ui::theme::PANEL_MARGIN);
-    native::set_keyable(&resumed_ns, false);
-    let update_card = {
-        let weak = weak.clone();
-        cx.open_window(panel_options(), move |_, cx| {
-            cx.new(|_| UpdateCard::new(weak))
-        })?
-    };
-    let update_ns = update_card
-        .update(cx, |_, window, _| native::ns_window(window))?
-        .expect("Update card window");
-    // Never takes the keyboard: its buttons leave the user's app in front.
-    native::style_panel(&update_ns, native::LEVEL_POP_UP_MENU);
-    native::own_shadow(&update_ns, crate::ui::theme::PANEL_MARGIN);
-    native::set_keyable(&update_ns, false);
-    let device_card = {
-        let weak = weak.clone();
-        let core = core.clone();
-        cx.open_window(panel_options(), move |window, cx| {
-            cx.new(|cx| DeviceCard::new(weak, core, window, cx))
-        })?
-    };
-    let device_card_ns = device_card
-        .update(cx, |_, window, _| native::ns_window(window))?
-        .expect("Add Device card window");
-    native::style_panel(&device_card_ns, native::LEVEL_POP_UP_MENU);
-    native::own_shadow(&device_card_ns, crate::ui::theme::PANEL_MARGIN);
-    native::set_keyable_while_typing(&device_card_ns);
-    let crash = {
-        let weak = weak.clone();
-        cx.open_window(panel_options(), move |_, cx| {
-            cx.new(|_| CrashCard::new(weak))
-        })?
-    };
-    let crash_ns = crash
-        .update(cx, |_, window, _| native::ns_window(window))?
-        .expect("crash card window");
-    // Never takes the keyboard: its buttons leave the user's app in front.
-    native::style_panel(&crash_ns, native::LEVEL_POP_UP_MENU);
-    native::own_shadow(&crash_ns, crate::ui::theme::PANEL_MARGIN);
-    native::set_keyable(&crash_ns, false);
+        move |window, cx| cx.new(|cx| HelpCard::new(weak, core, streams, phone_streams, window, cx))
+    })?;
+    let (report, report_ns) = open_notice(cx, "Bug Report Card window", weak, ReportCard::new)?;
+    let (resumed, resumed_ns) = open_notice(cx, "Resumed card window", weak, ResumedCard::new)?;
+    let (update_card, update_ns) = open_notice(cx, "Update card window", weak, UpdateCard::new)?;
+    let (device_card, device_card_ns) = open_card(
+        cx,
+        "Add Device card window",
+        native::set_keyable_while_typing,
+        {
+            let weak = weak.clone();
+            let core = core.clone();
+            move |window, cx| cx.new(|cx| DeviceCard::new(weak, core, window, cx))
+        },
+    )?;
+    let (crash, crash_ns) = open_notice(cx, "crash card window", weak, CrashCard::new)?;
     let picker = {
         let weak = weak.clone();
         cx.open_window(panel_options(), move |window, cx| {
@@ -292,7 +273,7 @@ fn open_panels(
     // menu's level: a press on the Viewer's picture meanwhile closes it
     // (`viewer_input::set_menu_open`) rather than passing to AppKit.
     native::style_panel(&picker_ns, native::LEVEL_POP_UP_MENU + 1);
-    native::own_shadow(&picker_ns, crate::ui::theme::PANEL_MARGIN);
+    native::own_shadow(&picker_ns, Panel::Popover.margin());
     native::set_keyable(&picker_ns, true);
     let bar = {
         let (weak, core) = (weak.clone(), core.clone());
@@ -307,7 +288,7 @@ fn open_panels(
     // Stop leaves the user's app in front. Just above the Red Glow, which
     // would tint its Stop.
     native::style_panel(&bar_ns, native::BORDER_LEVEL + 1);
-    native::own_shadow(&bar_ns, crate::ui::theme::PANEL_MARGIN);
+    native::own_shadow(&bar_ns, Panel::Floating.margin());
     native::set_keyable(&bar_ns, false);
     let peek_ns = peek
         .update(cx, |_, window, _| native::ns_window(window))?
@@ -316,9 +297,9 @@ fn open_panels(
         .update(cx, |_, window, _| native::ns_window(window))?
         .expect("Viewer window");
     native::style_panel(&peek_ns, native::LEVEL_POP_UP_MENU);
-    native::own_shadow(&peek_ns, peek::MARGIN);
+    native::own_shadow(&peek_ns, Panel::Floating.margin());
     native::style_panel(&viewer_ns, native::LEVEL_FLOATING);
-    native::own_shadow(&viewer_ns, crate::ui::theme::PANEL_MARGIN);
+    native::own_shadow(&viewer_ns, Panel::Floating.margin());
     // Peek never takes the keyboard from the user's app; neither panel
     // becomes the main window.
     native::set_keyable(&peek_ns, false);
@@ -335,11 +316,11 @@ fn open_panels(
         shell.update_card = Some((update_card, update_ns));
         shell.picker = Some((picker, picker_ns));
         shell.bar = Some((bar, bar_ns));
-        shell.check_aerospace(cx);
-        shell.check_spaces(cx);
+        Shell::check_aerospace(cx);
+        Shell::check_spaces(cx);
         // Once the menu bar icon has its place, the crash card drops from it.
         if shell.crash.is_some() {
-            shell.after(Duration::from_secs(1), cx, |shell, cx| shell.sync_card(cx));
+            shell.after(Duration::from_secs(1), cx, Shell::sync_card);
         }
     });
     Ok(())
@@ -368,8 +349,8 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
             let recording = crate::mac::recording::any_active();
             if plans.is_empty() {
                 if !recording && !crate::mac::devtools::any_agents() {
-                    if crate::mac::update::disarming() {
-                        crate::mac::update::when_disarmed(native::reply_terminate);
+                    if update::disarming() {
+                        update::when_disarmed(native::reply_terminate);
                         return true;
                     }
                     return false;
@@ -381,7 +362,7 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
                     crate::mac::recording::stop_all();
                     crate::mac::devtools::end_agents(true);
                     native::main_runloop(|| {
-                        crate::mac::update::when_disarmed(native::reply_terminate);
+                        update::when_disarmed(native::reply_terminate);
                     });
                 });
                 return true;
@@ -392,7 +373,7 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
                 dismissal::execute(&plans, main.as_deref());
                 crate::mac::devtools::end_agents(true);
                 native::main_runloop(|| {
-                    crate::mac::update::when_disarmed(native::reply_terminate);
+                    update::when_disarmed(native::reply_terminate);
                 });
             });
             true
@@ -409,7 +390,7 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
             crate::autonomy::drain_saves();
             // Display identities and serials queued to save.
             if !crate::state::store().settle(Duration::from_secs(1)) {
-                log::warn!("state: queued saves still waiting at quit");
+                tracing::warn!("state: queued saves still waiting at quit");
             }
             let plans: Vec<Item> = core
                 .read(cx)
@@ -441,7 +422,7 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
 
 /// `debugAutonomy tickOff`, the e2e instance only: the once-a-second tick
 /// doesn't drive the mode's attempts, so a script sees its re-look alone.
-pub static DEBUG_TICK_OFF: std::sync::atomic::AtomicBool =
+pub(crate) static DEBUG_TICK_OFF: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 impl Shell {
@@ -495,9 +476,8 @@ impl Shell {
             conflicts: Vec::new(),
             aerospace: None,
             guard_generation: 0,
-            regather_generation: 0,
-            regather_running: None,
-            space_moves: Default::default(),
+            regather: super::regather::RegatherState::default(),
+            space_moves: agent_screen_model::spaces::MoveTracker::default(),
             space_gathering: false,
             space_gather_again: false,
             space_epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -511,7 +491,7 @@ impl Shell {
             mode_opened: false,
             mode_waiting: None,
             mode_relook: false,
-            mode_retry: Default::default(),
+            mode_retry: agent_screen_model::autonomy::Retry::default(),
             tick_driving: false,
             front_opening: false,
             confirm: None,
@@ -521,7 +501,6 @@ impl Shell {
             colorsync: None,
             colorsync_busy: false,
             colorsync_error: None,
-            setup_preview: false,
             setup: None,
             recordings: None,
             displays: None,
@@ -546,17 +525,15 @@ impl Shell {
             crash_card: None,
             crash: crate::crash::pending(),
             crash_card_shown: false,
-            crash_preview: false,
             update_card: None,
             update_notice: agent_screen_model::update::Notice::new(update::load_told()),
             update_card_shown: false,
             reports: crate::reports::load(),
-            report_previews: HashSet::new(),
             perm_wait: PermissionWait::default(),
+            previews: Previews::default(),
             permissions_seen: crate::state::store()
                 .get::<agent_screen_store::records::PermissionsSeen>()
                 .unwrap_or_default(),
-            preview_stuck: None,
             restart: false,
             debug_menu_at: None,
             debug_phone: None,
@@ -565,10 +542,7 @@ impl Shell {
             agents_busy: None,
             agent_errors: Vec::new(),
             connect_after_probe: false,
-            agents_preview: None,
-            update_preview: false,
-            notifications_preview: false,
-            window_counts: Default::default(),
+            window_counts: HashMap::default(),
             settings_displays: Vec::new(),
             snippet_copied: None,
             prompt_copied: false,
@@ -577,10 +551,8 @@ impl Shell {
             rechecking: false,
             registered: Vec::new(),
             location: crate::mac::relocate::location(),
-            location_preview: false,
             moving: setup::MoveStep::Idle,
             reset: setup::ResetStep::Idle,
-            reset_preview: false,
         }
     }
 

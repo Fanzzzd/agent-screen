@@ -60,7 +60,7 @@ pub(crate) fn detect_local_xcode_ddi() -> Option<(BuildVersion, PathBuf)> {
     let dict = match plist::from_file::<_, plist::Dictionary>(&version_plist) {
         Ok(d) => d,
         Err(err) => {
-            log::debug!(
+            tracing::debug!(
                 "ios_cd: could not read local Xcode DDI {}: {err}",
                 version_plist.display()
             );
@@ -81,12 +81,12 @@ pub(crate) fn detect_system_proxy() -> Option<SystemProxy> {
     ) {
         Ok(o) => o,
         Err(err) => {
-            log::warn!("ios_cd: scutil --proxy failed: {err}");
+            tracing::warn!("ios_cd: scutil --proxy failed: {err}");
             return None;
         }
     };
     if !out.status.success() {
-        log::debug!("ios_cd: scutil --proxy exited with {}", out.status);
+        tracing::debug!("ios_cd: scutil --proxy exited with {}", out.status);
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
@@ -94,10 +94,10 @@ pub(crate) fn detect_system_proxy() -> Option<SystemProxy> {
 }
 
 pub(super) fn remove_dir_logged(path: &Path, reason: &str) {
-    match std::fs::remove_dir_all(path) {
-        Ok(()) => log::info!("ios_cd: removed {} ({reason})", path.display()),
+    match fs_err::remove_dir_all(path) {
+        Ok(()) => tracing::info!("ios_cd: removed {} ({reason})", path.display()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => log::warn!(
+        Err(err) => tracing::warn!(
             "ios_cd: failed to remove {} ({reason}): {err}",
             path.display()
         ),
@@ -105,10 +105,10 @@ pub(super) fn remove_dir_logged(path: &Path, reason: &str) {
 }
 
 pub(super) fn remove_file_logged(path: &Path, reason: &str) {
-    match std::fs::remove_file(path) {
-        Ok(()) => log::debug!("ios_cd: removed {} ({reason})", path.display()),
+    match fs_err::remove_file(path) {
+        Ok(()) => tracing::debug!("ios_cd: removed {} ({reason})", path.display()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => log::warn!(
+        Err(err) => tracing::warn!(
             "ios_cd: failed to remove {} ({reason}): {err}",
             path.display()
         ),
@@ -116,7 +116,7 @@ pub(super) fn remove_file_logged(path: &Path, reason: &str) {
 }
 
 pub(super) fn verify_pinned_file(path: &Path, expected: &PinnedDdiFile) -> Result<(), CdFailure> {
-    let meta = std::fs::metadata(path).map_err(|e| CdFailure::DdiHashMismatch {
+    let meta = fs_err::metadata(path).map_err(|e| CdFailure::DdiHashMismatch {
         file: expected.name.to_string(),
         detail: format!("cannot stat {}: {e}", path.display()),
     })?;
@@ -205,7 +205,7 @@ pub(super) fn acquire_ddi_dir(
                     ),
                 }));
             }
-            log::info!(
+            tracing::info!(
                 "ios_cd: using DDI from AGENTSCREEN_DDI_DIR {}",
                 dir.display()
             );
@@ -218,7 +218,7 @@ pub(super) fn acquire_ddi_dir(
                     detail: "local Xcode DDI disappeared".into(),
                 })
             })?;
-            log::info!(
+            tracing::info!(
                 "ios_cd: using local Xcode DDI {build} from {}",
                 dir.display()
             );
@@ -228,7 +228,7 @@ pub(super) fn acquire_ddi_dir(
             let cache = ddi_cache_dir();
             // Fable §2c: always re-hash cached files before every mount (~40 ms).
             if let Err(hash_err) = verify_pinned_dir(&cache) {
-                log::warn!(
+                tracing::warn!(
                     "ios_cd: cached DDI at {} failed pre-mount SHA-384 check: {}",
                     cache.display(),
                     hash_err.summary_en()
@@ -236,7 +236,7 @@ pub(super) fn acquire_ddi_dir(
                 remove_dir_logged(&cache, "pre-mount DDI hash mismatch");
                 return Err(DdiOpError::Failure(hash_err));
             }
-            log::info!(
+            tracing::info!(
                 "ios_cd: verified cached DDI {DDI_BUILD} at {}",
                 cache.display()
             );

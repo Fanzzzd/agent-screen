@@ -1,4 +1,4 @@
-//! iOS 27+ zero-Xcode, zero-WDA `CoreDevice` control engine (ADR 0037).
+//! iOS 27+ zero-Xcode, zero-WDA `CoreDevice` control engine.
 //!
 //! Powered by pure-Rust `idevice` over stock macOS `/var/run/usbmuxd`:
 //! `CoreDeviceProxy` -> `jktcp` userspace TCP/UDP tunnel (`mss = 1440`) ->
@@ -27,10 +27,11 @@ use agent_screen_model::phone::{PhoneId, PhoneInfo, PhoneRoute};
 use agent_screen_model::phone_caps::{PhoneCaps, base_caps};
 use agent_screen_model::phone_tree::PhoneTree;
 use agent_screen_model::touch_scroll::{WheelEvent, WheelPhase};
+use parking_lot::Mutex;
 use serde_json::Value;
 use session::HidAction;
 use std::collections::HashSet;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 const CAPTURE_BOUND: Duration = Duration::from_secs(45);
@@ -48,17 +49,11 @@ fn preparing_udids() -> &'static Mutex<HashSet<String>> {
 }
 
 fn try_begin_prepare(udid: &str) -> bool {
-    preparing_udids()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(udid.to_string())
+    preparing_udids().lock().insert(udid.to_string())
 }
 
 fn end_prepare(udid: &str) {
-    let _removed = preparing_udids()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(udid);
+    let _removed = preparing_udids().lock().remove(udid);
 }
 
 /// What `info`'s stream leaves out while the phone is locked (the passcode
@@ -147,7 +142,7 @@ pub(crate) fn status_note(udid: &str) -> Option<String> {
 pub(crate) fn shutdown_all() {
     let stopped = session::rt().block_on(session::stop_all());
     if !stopped.is_empty() {
-        log::info!(
+        tracing::info!(
             "ios_cd: stopped {} CoreDevice session(s) on quit",
             stopped.len()
         );
@@ -232,7 +227,7 @@ fn spawn_pairing_loop(udid: String, changed: Changed) {
                             }
                         }
                         Err(err) => {
-                            log::debug!("ios_cd {udid}: has_pair_record poll error: {err}");
+                            tracing::debug!("ios_cd {udid}: has_pair_record poll error: {err}");
                             break;
                         }
                     }
@@ -253,7 +248,7 @@ fn spawn_prepare_task(udid: String, handle: session::CdSessionHandle, changed: C
     let _task = session::rt().spawn(async move {
         let res = handle.prepare().await;
         if let Err(err) = res {
-            log::info!("ios_cd {udid}: background prepare did not finish ready: {err}");
+            tracing::info!("ios_cd {udid}: background prepare did not finish ready: {err}");
         }
         end_prepare(&udid);
         changed();
@@ -282,7 +277,7 @@ fn spawn_devmode_reveal_and_poll(udid: String, changed: Changed) {
             tokio::time::sleep(DEVMODE_POLL_INTERVAL).await;
             match pair::check_developer_mode(&udid).await {
                 pair::DevModeStatus::Enabled => {
-                    log::info!(
+                    tracing::info!(
                         "ios_cd {udid}: Developer Mode enabled; starting preparation automatically"
                     );
                     let handle = session::get_or_create(&udid);
@@ -329,12 +324,6 @@ fn effective_size(info: &PhoneInfo, handle: &session::CdSessionHandle) -> (u32, 
 }
 
 impl PhoneDriver for IosCoreDeviceDriver {
-    fn discover(&self) -> Vec<PhoneInfo> {
-        // USB discovery runs once in `ios_usb::discover()` and assigns `IosUsbPending`,
-        // `IosCoreDevice`, or `IosWda` without double-polling usbmuxd.
-        Vec::new()
-    }
-
     fn caps(&self, info: &PhoneInfo) -> PhoneCaps {
         base_caps(info.route)
     }

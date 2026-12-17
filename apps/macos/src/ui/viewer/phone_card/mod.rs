@@ -73,7 +73,7 @@ impl Viewer {
             .border_color(theme.card_border)
             .rounded(px(PHONE_RADIUS))
             // The one shadow: the window has none (`native::own_shadow`).
-            .shadow(theme::panel_shadow())
+            .shadow(crate::ui::kit::Panel::Floating.shadows())
             .overflow_hidden()
             .child(measure("viewer-phone"))
             .child(header_row)

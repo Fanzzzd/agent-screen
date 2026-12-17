@@ -13,26 +13,19 @@ use std::time::{Duration, Instant};
 
 use agent_screen_store::records::DesktopPicture;
 use agent_screen_tests::{
-    Control, check, e2e_record, instance, json, open_stage, probe, put_back_record, run, sleep_ms,
-    start_test_app, stop_test_app, support_dir,
+    Control, check, e2e_only_main, e2e_record, json, open_stage, probe, put_back_record, run_en,
+    sleep_ms, support_dir,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().as_deref() != Some("e2e") {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    // The e2e instance keeps its own choice; put back what was there.
-    let saved = e2e_record::<DesktopPicture>();
-    let code = run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test();
-        stop_test_app();
-        result
-    });
-    put_back_record(saved);
-    code
+    e2e_only_main(|| {
+        // The e2e instance keeps its own choice; put back what was there.
+        let saved = e2e_record::<DesktopPicture>();
+        let code = run_en(test);
+        put_back_record(saved);
+        code
+    })
 }
 
 fn asset(id: &str) -> PathBuf {
@@ -75,14 +68,14 @@ fn test() -> Result<()> {
     // An older copy of Paper, as an earlier version's artwork left it, in
     // the e2e instance's own folder: the user's app has another.
     let copies = support_dir().join("Wallpapers e2e");
-    std::fs::create_dir_all(&copies)?;
-    for entry in std::fs::read_dir(&copies)?.flatten() {
+    fs_err::create_dir_all(&copies)?;
+    for entry in fs_err::read_dir(&copies)?.flatten() {
         if entry.file_name().to_string_lossy().starts_with("paper-") {
-            std::fs::remove_file(entry.path())?;
+            fs_err::remove_file(entry.path())?;
         }
     }
     let stale = copies.join("paper-0000000000000000.png");
-    std::fs::write(&stale, b"old artwork")?;
+    fs_err::write(&stale, b"old artwork")?;
 
     show("wallpaper-paper")?;
     let paper = picture_when(id, |p| p.contains("/Wallpapers e2e/paper-"));
@@ -91,7 +84,7 @@ fn test() -> Result<()> {
         paper.contains("/Wallpapers e2e/paper-"),
         format!("display {id} shows {paper:?}"),
     );
-    let same = std::fs::read(&paper).ok() == std::fs::read(asset("paper")).ok();
+    let same = fs_err::read(&paper).ok() == fs_err::read(asset("paper")).ok();
     check(
         "the picture shown is Paper's artwork, byte for byte",
         same,

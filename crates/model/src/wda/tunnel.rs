@@ -4,6 +4,8 @@
 /// One `iproxy <port>:<device_port> -u <udid>` tunnel an instance started,
 /// as its ledger lists it so the next launch can stop it if the run ended
 /// without its quit path.
+#[cfg(not(test))]
+use crate::prelude::*;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunnelRecord {
     pub pid: i32,
@@ -70,7 +72,7 @@ pub fn is_leftover_tunnel(record: &TunnelRecord, ps_out: &str) -> bool {
 /// multiple devices, or a departing UDID not in `connected_udids` must not
 /// use a shared port.
 pub fn allow_shared_wda_port(
-    connected_udids: &std::collections::BTreeSet<String>,
+    connected_udids: &alloc::collections::BTreeSet<String>,
     udid: &str,
 ) -> bool {
     connected_udids.len() == 1 && connected_udids.contains(udid)
@@ -78,9 +80,9 @@ pub fn allow_shared_wda_port(
 
 /// Client timeout for one `/wda/keys` POST: 10 s plus 1 s per 10 characters,
 /// capped at 120 s, so long text isn't retried while WDA is still typing.
-pub fn wda_type_timeout(char_count: usize) -> std::time::Duration {
+pub fn wda_type_timeout(char_count: usize) -> core::time::Duration {
     let secs = (10 + char_count / 10).min(120);
-    std::time::Duration::from_secs(secs as u64)
+    core::time::Duration::from_secs(secs as u64)
 }
 
 /// Longest side of an iPhone USB MJPEG frame for Peek and the cards.
@@ -138,7 +140,7 @@ mod tests {
 
     #[test]
     fn shared_wda_port_only_for_sole_connected_udid() {
-        use std::collections::BTreeSet;
+        use alloc::collections::BTreeSet;
         let none: BTreeSet<String> = BTreeSet::new();
         let one: BTreeSet<String> = ["A".to_string()].into_iter().collect();
         let two: BTreeSet<String> = ["A".to_string(), "B".to_string()].into_iter().collect();
@@ -152,7 +154,7 @@ mod tests {
 
     #[test]
     fn wda_type_timeout_scales_with_text_and_caps() {
-        use std::time::Duration;
+        use core::time::Duration;
         assert_eq!(wda_type_timeout(0), Duration::from_secs(10));
         assert_eq!(wda_type_timeout(50), Duration::from_secs(15));
         assert_eq!(wda_type_timeout(600), Duration::from_secs(70));

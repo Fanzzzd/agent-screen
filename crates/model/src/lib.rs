@@ -1,11 +1,20 @@
 //! Agent Screen's domain rules, shared by the app on every platform: Agent
 //! Displays and their lifecycle, window records and fates, key chords, and
-//! the DevTools pipe's drags.
+//! the `DevTools` pipe's drags.
 //! Nothing here touches the OS.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), no_std)]
+
+#[macro_use]
+extern crate alloc;
+
+mod host;
+#[cfg(not(test))]
+mod prelude;
 
 pub mod access;
+pub mod activation_hold;
 pub mod agent_browser;
 pub mod alerts;
 pub mod app_notes;
@@ -27,6 +36,7 @@ pub mod direct_input;
 pub mod display_drag;
 pub mod display_picture;
 pub mod display_policy;
+pub mod elevation;
 pub mod ended;
 pub mod front_hold;
 pub mod give_list;
@@ -38,7 +48,6 @@ pub mod ime;
 pub mod input_front;
 pub mod input_queue;
 pub mod inventory;
-pub mod ios_coredevice;
 pub mod key_hold;
 pub mod key_window;
 pub mod keychord;
@@ -53,18 +62,15 @@ pub mod model;
 pub mod new_window;
 pub mod numbers;
 pub mod open_menu;
-pub mod passthrough;
-pub mod phone_action;
-pub mod phone_caps;
 pub mod physical_display;
 pub mod placement;
+pub mod pointer_turn;
 pub mod popup_hold;
 pub mod presence;
 pub mod real_click;
 pub mod real_drag;
 pub mod recording_playback;
 pub mod regather;
-pub mod remote_phone;
 pub mod remote_view;
 pub mod report;
 pub mod request;
@@ -79,11 +85,12 @@ pub mod settings;
 pub mod shared_app;
 pub mod spaces;
 pub mod spares;
-pub mod stream_policy;
+pub mod stranding;
 pub mod substitute;
+pub(crate) mod sync;
 pub mod takeover_end;
+pub mod tap_health;
 pub mod tcc_reset;
-pub mod touch_scroll;
 pub mod transit;
 pub mod tree;
 pub mod type_ahead;
@@ -91,21 +98,34 @@ pub mod typing;
 pub mod uc;
 pub mod update;
 pub mod user_activity;
+pub mod viewer_frame;
+pub mod viewer_gesture;
 pub mod viewer_keys;
 pub mod viewer_press;
 pub mod wallpaper;
 pub mod watch;
-pub mod wda;
 pub mod window_turn;
 
 pub mod diagnostics;
+pub mod ios_coredevice;
 pub mod peek;
 pub mod phone;
-#[expect(
-    clippy::allow_attributes,
-    clippy::allow_attributes_without_reason,
-    reason = "phone_tree.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
-)]
+pub mod phone_action;
+pub mod phone_caps;
 pub mod phone_tree;
 pub mod pointer_geometry;
+pub mod remote_phone;
+pub mod stream_policy;
+pub mod touch_scroll;
+pub mod wda;
 pub mod web_preview;
+
+/// Arbitrary monotonic epoch for unit tests of pure time-window logic.
+#[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Instant has no public constructor; tests create a single arbitrary epoch"
+)]
+pub(crate) fn test_instant() -> std::time::Instant {
+    std::time::Instant::now()
+}

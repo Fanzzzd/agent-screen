@@ -39,7 +39,6 @@ fn a_process_started_here_has_quit_only_once_it_ends() {
 
 use super::*;
 
-/// A Mac with these app bundles, and these in LaunchServices.
 struct Mac {
     bundles: Vec<&'static str>,
     ids: Vec<(&'static str, &'static str)>,
@@ -187,7 +186,7 @@ fn a_removed_display_gives_no_switches() {
 }
 
 fn strings(s: &[&str]) -> Vec<String> {
-    s.iter().map(|s| s.to_string()).collect()
+    s.iter().map(ToString::to_string).collect()
 }
 
 #[test]

@@ -1,8 +1,8 @@
 //! Rate limit for repeated phone warnings, shared by discovery, input and the
 //! live frame engine.
 
+use parking_lot::Mutex;
 use std::collections::BTreeMap;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Rate-limits repeated warnings by logical key. The first warning for a key
@@ -53,18 +53,12 @@ impl WarnThrottle {
 
     /// Forget `key`, so its next warning logs at once.
     pub(crate) fn clear(&self, key: &str) {
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(key);
+        self.entries.lock().remove(key);
     }
 
     /// `Some(held back since the last log)` when a warning for `key` logs at `now`.
     fn check_at(&self, key: &str, msg: &str, on_change: OnChange, now: Instant) -> Option<u64> {
-        let mut entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut entries = self.entries.lock();
         if let Some(held) = entries.get_mut(key) {
             let same_text = on_change == OnChange::Wait || held.msg == msg;
             if same_text && now.saturating_duration_since(held.last_at) < self.interval {
@@ -91,9 +85,9 @@ impl WarnThrottle {
 
 fn log_held(msg: &str, suppressed: u64) {
     if suppressed == 0 {
-        log::warn!("{msg}");
+        tracing::warn!("{msg}");
     } else {
-        log::warn!("{msg} (suppressed={suppressed})");
+        tracing::warn!("{msg} (suppressed={suppressed})");
     }
 }
 

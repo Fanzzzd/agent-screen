@@ -1,15 +1,17 @@
-//! set_value's steps, by the control's role (#79). A closed pop-up button
+//! `set_value`'s steps, by the control's role (#79). A closed pop-up button
 //! takes its item's title as type-ahead; a web page's select in a Chromium
 //! app with a DevTools pipe (ADR 0010) is chosen through the pipe instead,
 //! with no item in between, and one without the pipe takes type-ahead
-//! while posted keys reach the agent's window only. A combo box takes AXValue, then AXConfirm;
-//! anything else takes AXValue. No step opens a menu: an open menu takes
+//! while posted keys reach the agent's window only. A combo box takes `AXValue`, then `AXConfirm`;
+//! anything else takes `AXValue`. No step opens a menu: an open menu takes
 //! the user's keyboard (ADR 0001). Each step checks for a Takeover first,
 //! and so does the job that sends it, so nothing more goes out once the
 //! user has the display. Tests stand in for the AX and input calls; they
 //! say nothing about which apps honor them.
 
 use super::server::ControlError;
+use crate::mac::ax::StringRead;
+use crate::mac::devtools::SelectChoice;
 use agent_screen_model::devtools::Engine;
 use agent_screen_model::selection::{ValueRoute, value_route};
 use std::time::Duration;
@@ -17,7 +19,7 @@ use std::time::Duration;
 mod popup;
 use popup::popup;
 
-/// What became of an AXValue write.
+/// What became of an `AXValue` write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Set {
     /// The element doesn't let clients change its value: nothing was sent.
@@ -33,10 +35,10 @@ pub(super) enum Set {
     Stopped,
 }
 
-/// What became of AXConfirm.
+/// What became of `AXConfirm`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Confirm {
-    /// The element has no AXConfirm action, as a web page's combobox.
+    /// The element has no `AXConfirm` action, as a web page's combobox.
     Unsupported,
     Refused,
     Done,
@@ -59,30 +61,6 @@ pub(super) enum Typed {
     NotSent(ControlError),
 }
 
-/// What became of choosing a web page's select option through the pipe.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum PageChoice {
-    /// No pipe, or the point is in a frame from another site, which the
-    /// pipe's script can't reach: nothing is typed instead.
-    Unpiped,
-    /// The pipe reached the page or frame at the point and found no
-    /// select there, as for a button that opens a menu.
-    NotSelect,
-    /// The select at the point shows something other than accessibility
-    /// said: nothing was chosen.
-    Elsewhere,
-    Chosen,
-    Already,
-    Missing {
-        shown: String,
-        near: Option<String>,
-    },
-    Disabled,
-    /// The page didn't answer; the choice may have run.
-    Unknown(String),
-    Stopped,
-}
-
 /// What a closed pop-up is, read without opening it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct PopupFacts {
@@ -101,7 +79,7 @@ pub(super) struct PopupFacts {
     pub holds_menu: bool,
 }
 
-/// The AX and input calls set_value makes. The jobs behind `set`,
+/// The AX and input calls `set_value` makes. The jobs behind `set`,
 /// `confirm` and `choose_in_page` check `stopped` again just before they
 /// act.
 pub(super) trait ValueAccess {
@@ -111,7 +89,7 @@ pub(super) trait ValueAccess {
     /// Choose the option of a Chromium page's select through the app's
     /// DevTools pipe; `shown` is what accessibility says it shows, to make
     /// sure the pipe found the same select.
-    async fn choose_in_page(&mut self, title: &str, shown: &str) -> PageChoice;
+    async fn choose_in_page(&mut self, title: &str, shown: &str) -> SelectChoice;
     /// Type `keys`, which hold no space, into the closed pop-up.
     async fn type_popup(&mut self, keys: &str) -> Typed;
     async fn set(&mut self, value: &str) -> Set;
@@ -120,7 +98,7 @@ pub(super) trait ValueAccess {
     /// flight for the full remaining budget while checking Takeover every
     /// `READ_SLICE`, returning `StringRead::Unavailable` on timeout, deadline,
     /// Takeover, or error rather than `NoValue`.
-    async fn read_until(&mut self, deadline: Duration) -> crate::mac::ax::StringRead;
+    async fn read_until(&mut self, deadline: Duration) -> StringRead;
     async fn confirm(&mut self) -> Confirm;
     async fn pause(&mut self, duration: Duration);
     /// Monotonic elapsed clock for settle budgets; fakes advance it
@@ -193,22 +171,89 @@ fn normalize_newlines(s: &str) -> String {
     s.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+struct Expected<'a> {
+    needle: &'a str,
+    replacement: Option<String>,
+    replacement_norm: Option<String>,
+    identity: bool,
+    write_confirmed: bool,
+}
+
+impl<'a> Expected<'a> {
+    fn new(
+        before_text: Option<&str>,
+        before_selection: Option<(usize, usize)>,
+        value: &'a str,
+        write_confirmed: bool,
+    ) -> Self {
+        let needle = if value.trim().is_empty() {
+            value
+        } else {
+            value.trim()
+        };
+        let replacement = match (before_text, before_selection) {
+            (Some(b), Some((start, len))) => replace_utf16_range(b, start, len, value),
+            _ => None,
+        };
+        let replacement_norm = replacement.as_deref().map(normalize_newlines);
+        let identity = before_selection.is_some_and(|(_, len)| len > 0)
+            && before_text.is_some_and(|b| {
+                replacement.as_deref() == Some(b)
+                    || replacement_norm.as_deref() == Some(normalize_newlines(b).as_str())
+            });
+        Self {
+            needle,
+            replacement,
+            replacement_norm,
+            identity,
+            write_confirmed,
+        }
+    }
+
+    fn confirms(&self, before: &str, text: &str, matched_before: bool) -> bool {
+        // When replacing a known non-empty pre-write selection,
+        // require exact (or newline-normalized) match against
+        // the expected replacement so an unrelated concurrent
+        // edit like `"old abc"` -> `"new abc abc"` cannot spoof
+        // `Applied`. Only fall back to occurrence-count increase
+        // when no non-empty replacement target is known.
+        let matches_replacement = self.replacement.as_deref().is_some_and(|exp| text == exp)
+            || self
+                .replacement_norm
+                .as_deref()
+                .is_some_and(|exp| normalize_newlines(text) == exp);
+        if self.replacement.is_some() {
+            if self.identity {
+                // Replacing a non-empty selection with identical
+                // text leaves `AXValue == before`; accept when
+                // the write was positively confirmed instead of
+                // returning `Unchanged` and advising retyping.
+                self.write_confirmed && matches_replacement
+            } else {
+                !matched_before && matches_replacement
+            }
+        } else {
+            !matched_before
+                && text.matches(self.needle).count() > before.matches(self.needle).count()
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "value-insertion verifier threads before/after snapshots, selection, and timing inputs"
 )]
 pub(super) fn inserted_read(
-    before: &crate::mac::ax::StringRead,
+    before: &StringRead,
     before_selection: Option<(usize, usize)>,
     value: &str,
     secure: bool,
     write_confirmed: bool,
-    mut read: impl FnMut(Duration) -> crate::mac::ax::StringRead,
+    mut read: impl FnMut(Duration) -> StringRead,
     mut pause: impl FnMut(Duration),
     elapsed: impl Fn() -> Duration,
     stopped: impl Fn() -> bool,
 ) -> InsertOutcome {
-    use crate::mac::ax::StringRead;
     if stopped() {
         return InsertOutcome::Stopped;
     }
@@ -240,21 +285,7 @@ pub(super) fn inserted_read(
     let mut ran_read = false;
     let mut last_matched_before = false;
     let mut last_unavailable = false;
-    let needle = if value.trim().is_empty() {
-        value
-    } else {
-        value.trim()
-    };
-    let expected_replacement = match (before_text, before_selection) {
-        (Some(b), Some((start, len))) => replace_utf16_range(b, start, len, value),
-        _ => None,
-    };
-    let expected_replacement_norm = expected_replacement.as_deref().map(normalize_newlines);
-    let is_identity_replacement = before_selection.is_some_and(|(_, len)| len > 0)
-        && before_text.is_some_and(|b| {
-            expected_replacement.as_deref() == Some(b)
-                || expected_replacement_norm.as_deref() == Some(normalize_newlines(b).as_str())
-        });
+    let expect = Expected::new(before_text, before_selection, value, write_confirmed);
     let finish_unmatched = |saw_confirmed_change: bool,
                             ran_read: bool,
                             last_matched_before: bool,
@@ -310,41 +341,16 @@ pub(super) fn inserted_read(
                     saw_confirmed_change = true;
                 }
                 let confirmed_present = match before_text {
-                    Some(b) => {
-                        // When replacing a known non-empty pre-write selection,
-                        // require exact (or newline-normalized) match against
-                        // the expected replacement so an unrelated concurrent
-                        // edit like `"old abc"` -> `"new abc abc"` cannot spoof
-                        // `Applied`. Only fall back to occurrence-count increase
-                        // when no non-empty replacement target is known.
-                        let matches_replacement = expected_replacement
-                            .as_deref()
-                            .is_some_and(|exp| text.as_str() == exp)
-                            || expected_replacement_norm
-                                .as_deref()
-                                .is_some_and(|exp| normalize_newlines(text) == exp);
-                        if expected_replacement.is_some() {
-                            if is_identity_replacement {
-                                // Replacing a non-empty selection with identical
-                                // text leaves `AXValue == before`; accept when
-                                // the write was positively confirmed instead of
-                                // returning `Unchanged` and advising retyping.
-                                write_confirmed && matches_replacement
-                            } else {
-                                !matched_before && matches_replacement
-                            }
-                        } else {
-                            !matched_before
-                                && text.matches(needle).count() > b.matches(needle).count()
-                        }
-                    }
+                    Some(b) => expect.confirms(b, text.as_str(), matched_before),
                     None if before_unavailable => {
                         // Baseline read timed out or errored: we cannot rule
                         // out that `needle` was already present before a
                         // no-op write, so never claim Applied.
                         false
                     }
-                    None => write_confirmed && !value.trim().is_empty() && text.contains(needle),
+                    None => {
+                        write_confirmed && !value.trim().is_empty() && text.contains(expect.needle)
+                    }
                 };
                 if confirmed_present {
                     return InsertOutcome::Applied;
@@ -382,14 +388,14 @@ pub(super) fn inserted(
     value: &str,
     secure: bool,
     write_confirmed: bool,
-    read: impl FnMut(Duration) -> crate::mac::ax::StringRead,
+    read: impl FnMut(Duration) -> StringRead,
     pause: impl FnMut(Duration),
     elapsed: impl Fn() -> Duration,
     stopped: impl Fn() -> bool,
 ) -> InsertOutcome {
     let baseline = match before {
-        Some(s) => crate::mac::ax::StringRead::Text(s.to_string()),
-        None => crate::mac::ax::StringRead::NoValue,
+        Some(s) => StringRead::Text(s.to_string()),
+        None => StringRead::NoValue,
     };
     inserted_read(
         &baseline,
@@ -404,12 +410,6 @@ pub(super) fn inserted(
     )
 }
 
-/// `act`, unless the user took over since the caller looked.
-#[cfg(test)]
-pub(super) fn unless_stopped<T>(stopped: impl Fn() -> bool, act: impl FnOnce() -> T) -> Option<T> {
-    (!stopped()).then(act)
-}
-
 fn check(access: &impl ValueAccess, display: u32) -> Result<(), ControlError> {
     if access.stopped() {
         return Err(ControlError::takeover(format!(
@@ -420,7 +420,7 @@ fn check(access: &impl ValueAccess, display: u32) -> Result<(), ControlError> {
 }
 
 /// What an element shows, for a message.
-fn shown_text(shown: &Option<String>) -> String {
+fn shown_text(shown: Option<&str>) -> String {
     match shown {
         Some(text) => format!("{text:?}"),
         None => "no readable value".into(),
@@ -428,7 +428,7 @@ fn shown_text(shown: &Option<String>) -> String {
 }
 
 fn same(shown: &str, value: &str) -> bool {
-    shown.replace('\r', "\n") == value.replace('\r', "\n")
+    normalize_newlines(shown) == normalize_newlines(value)
 }
 
 /// Set the value; on success, a note for the agent, if any.
@@ -444,9 +444,11 @@ pub(super) async fn set_value(
         ValueRoute::PopupTypeAhead => popup(access, display, value).await,
         ValueRoute::ComboConfirm => {
             attribute(access, display, value, true).await?;
-            combo(access, display, value).await.map(|_| None)
+            combo(access, display, value).await.map(|()| None)
         }
-        ValueRoute::Attribute => attribute(access, display, value, false).await.map(|_| None),
+        ValueRoute::Attribute => attribute(access, display, value, false)
+            .await
+            .map(|()| None),
     }
 }
 
@@ -500,7 +502,6 @@ async fn attribute(
     // within `APPLY` (keeping one AX read in flight while checking Takeover
     // every `READ_SLICE`), and only accepting `StringRead::NoValue` (never
     // `StringRead::Unavailable` from a timeout or deadline) as unreadable.
-    use crate::mac::ax::StringRead;
     let deadline = access.now() + APPLY;
     let mut saw_readable = false;
     let mut shown = StringRead::Unavailable;
@@ -539,15 +540,15 @@ async fn attribute(
         Some(shown) if same(&shown, value) => Ok(()),
         shown if sent => Err(ControlError::failed(format!(
             "set the element's value to {value:?}, but it shows {}; the app may have changed or rejected it. Inspect it before retrying",
-            shown_text(&shown)
+            shown_text(shown.as_deref())
         ))),
         shown if uncertain => Err(ControlError::failed(format!(
             "Accessibility reported an error or timeout while setting the element's value to {value:?} and it shows {}; the value may already have changed. Inspect it before retrying so text isn't typed twice",
-            shown_text(&shown)
+            shown_text(shown.as_deref())
         ))),
         shown => Err(ControlError::failed(format!(
             "the element refused the value {value:?} and shows {}, which may still change. Inspect it before retrying, or focus it and type instead",
-            shown_text(&shown)
+            shown_text(shown.as_deref())
         ))),
     }
 }
@@ -587,7 +588,7 @@ async fn combo(
     if shown.as_deref() != Some(value) {
         return Err(ControlError::failed(format!(
             "the combo box confirmed {value:?}, but now shows {}; the app rejected or changed the value",
-            shown_text(&shown)
+            shown_text(shown.as_deref())
         )));
     }
     Ok(())

@@ -48,6 +48,16 @@ jobs:
         run: .github/scripts/check-architecture.py
       - name: Do the architecture rules hold?
         run: .github/scripts/test-architecture.sh
+      - name: Do the docs link only to files that exist, with no docs/adr?
+        run: .github/scripts/check-docs-links.py
+      - name: Do the docs link rules hold?
+        run: .github/scripts/test-docs-links.sh
+      - name: Do the label allowlist and issue templates stay in sync?
+        run: .github/scripts/check-labels.sh
+      - name: Do the label check rules hold?
+        run: .github/scripts/test-labels.sh
+      - name: Does crates/model reject OS, thread, and socket calls?
+        run: .github/scripts/test-model-isolation.sh
       - name: Do the ratchet comparison rules hold?
         run: .github/scripts/test-ratchets-shrink.sh
       # Ratchets only shrink: a pull request may lower a budget, never add
@@ -130,12 +140,24 @@ jobs:
       # nightly.yml's version and feed (ADR 0012).
       - name: Do the nightly version and feed hold?
         run: .github/scripts/test-nightly.sh
+      # The promotion gate of release.yml and the release pull request.
+      - name: Does the promotion rule hold?
+        run: .github/scripts/test-promoted.sh
+      # Which nightly the release pull request carries, and which commit
+      # release.yml builds from it.
+      - name: Does the release start from a soaked nightly?
+        run: .github/scripts/test-release-from-nightly.sh
 
       # The checks behind pr-evidence.yml.
       - name: Do the before and after screenshot rules hold?
         run: .github/scripts/test-visual-evidence.sh
       - name: Do the changeset rules hold?
         run: .github/scripts/test-changeset.sh
+      # The paths that let a pull request skip the macOS build, below.
+      - name: Do the CI path rules hold?
+        run: .github/scripts/test-ci-paths.sh
+      - name: Do the rules for rerunning unassigned jobs hold?
+        run: .github/scripts/test-rerun-unassigned.sh
 
       # A reminder on main, not a gate: pr-evidence.yml gates pull requests.
       - name: Does the app change come with a changeset?
@@ -174,14 +196,53 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy -p agent-screen-model -p agent-screen-store --all-targets --locked -- -D warnings
-      - run: cargo nextest run -p agent-screen-model -p agent-screen-store --locked
+      - run: cargo nextest run --profile ci -p agent-screen-model -p agent-screen-store --locked
       - run: cargo test --doc -p agent-screen-model -p agent-screen-store --locked
+
+  # Whether a pull request needs the macOS build. A pull request that
+  # changes only documentation, the website or the issue forms skips it
+  # (ci-paths.sh says which paths). Pushes and manual runs always build.
+  changes:
+    name: Changed paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      macos: ${{ steps.paths.outputs.macos }}
+    steps:
+      # A pull request checks out its merge commit: the first parent is the
+      # base, so the diff between them is the pull request's change.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          sparse-checkout: .github/scripts
+      - id: paths
+        name: Does the change need the macOS build?
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT" != pull_request ]]; then
+            echo "A $EVENT run always builds on macOS."
+            echo macos=true >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Write only a whole answer: a failed diff leaves no output, and
+          # the build runs.
+          decision="$(.github/scripts/ci-paths.sh HEAD^1 HEAD)"
+          echo "$decision" >> "$GITHUB_OUTPUT"
 
   # One macOS job per pull request: each extra one is another chance that
   # no runner takes it. The job id stays `rust` so the cache key does too.
+  # A job its if: skips reports as passing a required check, so a skipped
+  # build never blocks a merge. When the path check fails, the build runs.
   rust:
     name: macOS build and tests
-    if: github.event_name != 'pull_request' || github.head_ref != 'release' || github.event.pull_request.head.repo.full_name != github.repository
+    needs: changes
+    if: >-
+      !cancelled() &&
+      needs.changes.outputs.macos != 'false' &&
+      (github.event_name != 'pull_request' || github.head_ref != 'release' || github.event.pull_request.head.repo.full_name != github.repository)
     # apple-metal needs the macOS 26 SDK.
     runs-on: macos-26
     # A warm run takes 3 minutes, a cold one 18.
@@ -222,7 +283,7 @@ jobs:
       # only fall (.config/lint-ratchet.txt).
       - name: Do ratcheted lints stay within their budgets?
         run: .github/scripts/check-lint-ratchet.py
-      - run: cargo nextest run --workspace --locked
+      - run: cargo nextest run --profile ci --workspace --locked
       - run: cargo test --doc --workspace --locked
       # Debug-only code (`cfg(debug_assertions)`) must stay out of release
       # builds; #455 broke the release build and only the push run caught it.
@@ -260,3 +321,53 @@ jobs:
       - run: |
           chmod +x AgentScreen
           ./AgentScreen --version
+
+  # The release pull request's push runs: its code ran as a nightly for 2
+  # hours first (ADR 0012, Promotion). prepare-release.yml builds the
+  # branch on a soaked nightly, so this passes at once; it fails only after
+  # a "skip_soak" run of Prepare release. release.yml checks the same
+  # commit again after the merge and refuses to publish otherwise. Not part
+  # of `CI passed`, so a security fix can still merge and publish with
+  # "skip_soak".
+  promoted:
+    name: Promoted from a nightly
+    if: github.event_name == 'push' && github.ref == 'refs/heads/release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # History and the nightly-build/* tags.
+          fetch-depth: 0
+      - name: Did this code run as a nightly for 2 hours?
+        run: .github/scripts/check-promoted.sh
+
+  # One check that sums up the run, for a ruleset to require: it fails when
+  # a job failed or was cancelled, and passes when the macOS jobs were
+  # skipped on purpose.
+  ci-passed:
+    name: CI passed
+    needs: [changes, linux, rust, starts-on-macos-15]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Did every job pass or skip on purpose?
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          LINUX: ${{ needs.linux.result }}
+          RUST: ${{ needs.rust.result }}
+          MACOS_15: ${{ needs.starts-on-macos-15.result }}
+        run: |
+          set -euo pipefail
+          bad=0
+          for job in "Changed paths=$CHANGES" "Linux checks=$LINUX" \
+            "macOS build and tests=$RUST" "starts-on-macos-15=$MACOS_15"; do
+            echo "$job"
+            case "${job#*=}" in
+              success | skipped) ;;
+              *) bad=1 ;;
+            esac
+          done
+          exit "$bad"

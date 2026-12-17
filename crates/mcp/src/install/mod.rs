@@ -120,7 +120,6 @@ fn antigravity_config(env: &Env) -> PathBuf {
     }
 }
 
-/// OpenCode reads opencode.jsonc when it is there, else opencode.json.
 fn opencode_config(env: &Env) -> PathBuf {
     let dir = env.config_home().join("opencode");
     let jsonc = dir.join("opencode.jsonc");
@@ -307,6 +306,28 @@ pub static CLIENTS: &[Client] = &[
         clis: &["goose"],
         marks: |env| vec![env.config_home().join("goose")],
     },
+    Client {
+        id: "kiro",
+        aliases: &[],
+        name: "Kiro",
+        restart: false,
+        format: Format::Json(&json::MCP_SERVERS),
+        config: |env| env.home.join(".kiro/settings/mcp.json"),
+        apps: &["Kiro.app"],
+        clis: &["kiro-cli"],
+        marks: |env| vec![env.home.join(".kiro")],
+    },
+    Client {
+        id: "lm-studio",
+        aliases: &[],
+        name: "LM Studio",
+        restart: false,
+        format: Format::Json(&json::MCP_SERVERS),
+        config: |env| env.home.join(".lmstudio/mcp.json"),
+        apps: &["LM Studio.app"],
+        clis: &["lms"],
+        marks: |env| vec![env.home.join(".lmstudio")],
+    },
 ];
 
 /// The client `--client` names, by id or alias.
@@ -324,7 +345,7 @@ pub fn client(id: &str) -> Option<&'static Client> {
 pub fn client_for_info(info: &str) -> Option<&'static Client> {
     let squashed: String = info
         .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
+        .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_lowercase())
         .collect();
     let has = |word: &str| squashed.contains(word);
@@ -336,6 +357,10 @@ pub fn client_for_info(info: &str) -> Option<&'static Client> {
         "codex"
     } else if has("cursor") {
         "cursor"
+    } else if has("kiro") {
+        "kiro"
+    } else if has("lmstudio") {
+        "lm-studio"
     } else if has("antigravity") || squashed == "agy" {
         "antigravity"
     } else if has("gemini") {
@@ -367,7 +392,7 @@ pub fn client_for_info(info: &str) -> Option<&'static Client> {
 pub enum Snippet {
     /// A JSON config with `mcpServers`, as most clients take.
     Json,
-    /// OpenCode's JSON.
+    /// `OpenCode`'s JSON.
     OpenCode,
     /// Codex's TOML.
     Toml,
@@ -420,10 +445,10 @@ pub enum State {
 impl State {
     pub fn key(&self) -> &'static str {
         match self {
-            State::Connected => "connected",
-            State::StalePath(_) => "stale",
-            State::NotConnected => "not_connected",
-            State::InvalidConfig(_) => "invalid",
+            Self::Connected => "connected",
+            Self::StalePath(_) => "stale",
+            Self::NotConnected => "not_connected",
+            Self::InvalidConfig(_) => "invalid",
         }
     }
 }
@@ -462,16 +487,6 @@ pub fn status(exe: &Path, env: &Env) -> Vec<Status> {
         .collect()
 }
 
-/// The names of the clients whose config runs `exe`. An entry for another
-/// copy, moved or deleted since, doesn't count.
-pub fn registered(exe: &Path) -> Vec<&'static str> {
-    status(exe, &Env::current())
-        .into_iter()
-        .filter(|s| s.state == State::Connected)
-        .map(|s| s.client.name)
-        .collect()
-}
-
 /// Edit `client`'s config with `edit`, reading it again when the client
 /// saved it meanwhile.
 fn edit(
@@ -484,15 +499,6 @@ fn edit(
     for _ in 0..3 {
         let before = fs::read(&config)?;
         let text = before.as_deref().unwrap_or_default();
-        if let Some(e) = before
-            .as_deref()
-            .and_then(|t| match client.state_of(t, "") {
-                State::InvalidConfig(e) => Some(e),
-                _ => None,
-            })
-        {
-            return Err(format!("{} was left as it is: {e}", config.display()));
-        }
         let after =
             edit(text).map_err(|e| format!("{} was left as it is: {e}", config.display()))?;
         if after == text {
@@ -503,7 +509,8 @@ fn edit(
         }
         match fs::write(&config, before.as_deref(), &after)? {
             fs::Written::Done => return Ok(true),
-            fs::Written::Changed => continue,
+            // Changed under us: read it again.
+            fs::Written::Changed => {}
         }
     }
     Err(format!(

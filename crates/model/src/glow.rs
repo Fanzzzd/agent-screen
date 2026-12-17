@@ -26,15 +26,19 @@ pub enum Glow {
 impl Glow {
     pub fn name(self) -> &'static str {
         match self {
-            Glow::Off => "off",
-            Glow::Armed => "armed",
-            Glow::Live => "live",
+            Self::Off => "off",
+            Self::Armed => "armed",
+            Self::Live => "live",
         }
     }
 }
 
 /// What the glow's state follows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts the shell reports, each read on its own"
+)]
 pub struct Facts {
     /// An Input Grant is open.
     pub grant_open: bool,
@@ -64,7 +68,7 @@ pub fn state(f: &Facts) -> Glow {
 }
 
 /// The screen size, in points, the bands are drawn for at scale 1: a 14-inch
-/// MacBook Pro's 1512 by 982.
+/// `MacBook` Pro's 1512 by 982.
 pub const BASE_PT: f64 = 982.0;
 
 /// How much the bands grow on a screen `width` by `height` points: its
@@ -252,7 +256,7 @@ pub fn covers_all(expected: &[u32], windows: &[(u32, bool)]) -> bool {
 /// does not count toward the `Armed` lead.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ArmedLead {
-    armed_since: Option<std::time::Instant>,
+    armed_since: Option<crate::host::Instant>,
     served: bool,
 }
 
@@ -268,7 +272,7 @@ impl ArmedLead {
     /// `covered` is whether every user display currently has a visible glow
     /// window; `fresh` is whether glow windows were rebuilt or any glow window
     /// newly appeared during the sync.
-    pub fn sync(&mut self, state: Glow, covered: bool, fresh: bool, now: std::time::Instant) {
+    pub fn sync(&mut self, state: Glow, covered: bool, fresh: bool, now: crate::host::Instant) {
         if !covered || state == Glow::Off {
             self.armed_since = None;
             self.served = false;
@@ -299,9 +303,9 @@ impl ArmedLead {
     /// the lead is satisfied.
     pub fn remaining(
         &self,
-        now: std::time::Instant,
-        lead: std::time::Duration,
-    ) -> Option<std::time::Duration> {
+        now: crate::host::Instant,
+        lead: core::time::Duration,
+    ) -> Option<core::time::Duration> {
         if self.served {
             return None;
         }
@@ -318,9 +322,10 @@ impl ArmedLead {
 }
 
 #[cfg(test)]
+#[expect(clippy::float_cmp, reason = "exact float equality in glow scale tests")]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use core::time::Duration;
 
     #[test]
     fn coverage_needs_every_expected_display_visible() {
@@ -339,7 +344,7 @@ mod tests {
     #[test]
     fn armed_lead_waits_full_duration_from_visible_armed_glow() {
         let lead = Duration::from_millis(400);
-        let t0 = Instant::now();
+        let t0 = crate::test_instant();
         let mut tracker = ArmedLead::default();
 
         assert_eq!(tracker.remaining(t0, lead), Some(lead));
@@ -365,7 +370,7 @@ mod tests {
     #[test]
     fn armed_lead_restarts_on_rebuild_or_newly_appeared_screen() {
         let lead = Duration::from_millis(400);
-        let t0 = Instant::now();
+        let t0 = crate::test_instant();
         let mut tracker = ArmedLead::default();
 
         tracker.sync(Glow::Armed, true, true, t0);
@@ -389,7 +394,7 @@ mod tests {
     #[test]
     fn armed_lead_does_not_count_intervening_live_time() {
         let lead = Duration::from_millis(400);
-        let t0 = Instant::now();
+        let t0 = crate::test_instant();
         let mut tracker = ArmedLead::default();
 
         tracker.sync(Glow::Armed, true, true, t0);
@@ -411,7 +416,7 @@ mod tests {
     #[test]
     fn armed_lead_skips_re_wait_for_second_loan_unless_uncovered_or_reset() {
         let lead = Duration::from_millis(400);
-        let t0 = Instant::now();
+        let t0 = crate::test_instant();
         let mut tracker = ArmedLead::default();
 
         tracker.sync(Glow::Armed, true, true, t0);

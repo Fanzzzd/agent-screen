@@ -3,6 +3,8 @@
 //! here: the shell runs each Input Loan this hands out through the executor,
 //! and reports back how it ended.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 mod grants;
 mod operations;
 mod status;
@@ -13,16 +15,17 @@ mod tests;
 use crate::autonomy::Mode;
 use crate::direct_input::EndpointPids;
 use crate::front_hold;
+use crate::host::Mutex;
 use crate::input_queue::{Owner, Queue, RequestId};
 use crate::model::{DisplayId, Rect, WindowTarget};
 use crate::popup_hold::Transient;
+use crate::sync::LockExt as _;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::sync::Arc;
+use core::sync::atomic::AtomicBool;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::time::Instant;
 
-pub const EXECUTOR_AVAILABLE: bool = true;
+pub(super) const EXECUTOR_AVAILABLE: bool = true;
 /// How long a front request waits before the display's card says so.
 pub const WAITING_LINE_MS: u64 = 30_000;
 const REASON_CHARS: usize = 300;
@@ -37,33 +40,70 @@ struct Walls {
     ended: Option<u64>,
 }
 
-fn wall_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
-
-/// What the platform decides for the queue: the Autonomy Mode now, and
-/// whether a process runs a Protected App. A queue is built with one, so it
-/// never falls back to a mode nobody chose.
+/// What the platform decides for the queue: the Autonomy Mode now, whether
+/// a process runs a Protected App, and the monotonic / wall clocks in ms.
+/// A queue is built with one, so it never falls back to a mode or clock nobody chose.
 #[derive(Clone, Copy)]
 pub struct Gate {
     pub mode: fn() -> Mode,
     pub protected: fn(i32) -> bool,
+    pub mono_ms: fn() -> u64,
+    pub wall_ms: fn() -> u64,
 }
 
 impl Gate {
-    /// Ask, with no Protected App: how the queue decided in 0.1.44.
+    /// Ask, with no Protected App and a frozen zero clock (for pure tests).
     pub const ASK: Self = Self {
         mode: || Mode::Ask,
         protected: |_| false,
+        mono_ms: || 0,
+        wall_ms: || 0,
     };
+}
+
+#[derive(Default)]
+struct GeometryState {
+    held: bool,
+    changes: usize,
+}
+
+#[derive(Clone, Default)]
+pub struct DisplayGeometry(Arc<Mutex<GeometryState>>);
+
+pub struct GeometryChange(Arc<Mutex<GeometryState>>);
+
+impl DisplayGeometry {
+    /// Reserve a display or window-layout change; returns `None` while real
+    /// input holds geometry. Loans wait until every reservation drops.
+    pub fn begin_change(&self) -> Option<GeometryChange> {
+        let mut state = self.0.locked();
+        if state.held {
+            return None;
+        }
+        state.changes += 1;
+        Some(GeometryChange(self.0.clone()))
+    }
+
+    fn changing(&self) -> bool {
+        self.0.locked().changes != 0
+    }
+
+    fn set_held(&self, held: bool) {
+        self.0.locked().held = held;
+    }
+}
+
+impl Drop for GeometryChange {
+    fn drop(&mut self) {
+        self.0.locked().changes -= 1;
+    }
 }
 
 pub struct InputQueue {
     gate: Gate,
+    geometry: DisplayGeometry,
     pub queue: Queue,
-    clock: Instant,
+    epoch_ms: u64,
     /// When each request was asked, allowed, started and ended, read from
     /// the wall clock as it happened, in milliseconds since 1970. `clock`
     /// stops while the Mac sleeps, so it gives only the durations.
@@ -73,7 +113,7 @@ pub struct InputQueue {
     /// only a new request or a revocation asks again.
     pub approved: BTreeSet<RequestId>,
     /// What each runnable request does. A request without one, made with
-    /// input_queue's request action, only asks for approval.
+    /// `input_queue`'s request action, only asks for approval.
     plans: BTreeMap<RequestId, Plan>,
     /// What each front request does (`Queue::enqueue_front`).
     fronts: BTreeMap<RequestId, Front>,
@@ -129,15 +169,23 @@ pub struct InputQueue {
 
 /// What a front request's background run came to: the reply's result, or
 /// its error's code and message.
-pub type Outcome = Result<serde_json::Map<String, Value>, (&'static str, String)>;
+pub(super) type Outcome = Result<serde_json::Map<String, Value>, (&'static str, String)>;
+
+/// The three front-queueable background actions (`click`, `type`, `key`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FrontMethod {
+    Click,
+    Type,
+    Key,
+}
 
 /// An action refused only because the user's window of the target app has
 /// focus, to run through the background route once that app is no longer
-/// in front: the control method and its parameters, as the agent sent
+/// in front: the typed front action and its parameters, as the agent sent
 /// them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Front {
-    pub method: String,
+    pub method: FrontMethod,
     pub params: Value,
     /// The app whose front state holds it, and its name.
     pub pid: i32,
@@ -252,7 +300,7 @@ pub struct Drag {
     pub area: Rect,
     pub from: (f64, f64),
     pub to: (f64, f64),
-    /// CGEventFlags bits.
+    /// `CGEventFlags` bits.
     pub flags: u64,
     /// The pop-up the agent's screenshot showed at `from`, when the drag
     /// is aimed at one: the loan presses only while it is still there
@@ -289,7 +337,7 @@ pub struct Click {
     pub area: Rect,
     pub at: (f64, f64),
     pub click: crate::real_click::Click,
-    /// CGEventFlags bits.
+    /// `CGEventFlags` bits.
     pub flags: u64,
     /// The app's name and the window's title, for the card.
     pub app: String,
@@ -309,24 +357,30 @@ pub struct Click {
 }
 
 impl Plan {
+    /// Only Agent Display right clicks need a second loan to choose a
+    /// context menu item. User Display input follows ADR 0032.
+    fn needs_popup_hold(&self) -> bool {
+        matches!(self, Self::Click(c) if c.click.button == crate::real_click::Button::Right)
+    }
+
     /// Whether `f` holds for any process the loan touches: a drag's start
     /// and drop, a menu item's app, a click's window, its pop-up menu and
     /// the process hosting the clicked element (`ax_pid`).
     pub fn involves_pid(&self, mut f: impl FnMut(i32) -> bool) -> bool {
         match self {
-            Plan::Drag(d) => {
+            Self::Drag(d) => {
                 f(d.target.pid)
                     || f(d.drop.pid)
                     || (d.from_pid > 0 && f(d.from_pid))
                     || (d.to_pid > 0 && f(d.to_pid))
             }
-            Plan::MenuItem(m) => f(m.target.pid),
-            Plan::Click(c) => {
+            Self::MenuItem(m) => f(m.target.pid),
+            Self::Click(c) => {
                 f(c.target.pid)
                     || c.menu.is_some_and(|(m, _)| f(m.pid))
                     || (c.ax_pid > 0 && f(c.ax_pid))
             }
-            Plan::Direct(d) => {
+            Self::Direct(d) => {
                 d.target_pids.is_some_and(|p| p.involves(&mut f))
                     || d.to_pids.is_some_and(|p| p.involves(&mut f))
             }
@@ -337,12 +391,12 @@ impl Plan {
     /// a menu item's window, a click's window.
     pub fn touches(&self, window: u32) -> bool {
         match self {
-            Plan::Drag(d) => d.target.window_id == window || d.drop.window_id == window,
-            Plan::MenuItem(m) => m.target.window_id == window,
-            Plan::Click(c) => {
+            Self::Drag(d) => d.target.window_id == window || d.drop.window_id == window,
+            Self::MenuItem(m) => m.target.window_id == window,
+            Self::Click(c) => {
                 c.target.window_id == window || c.menu.is_some_and(|(m, _)| m.window_id == window)
             }
-            Plan::Direct(d) => matches!(
+            Self::Direct(d) => matches!(
                 &d.action,
                 DirectAction::Element { window: w, .. } if w.window_id == window
             ),
@@ -371,11 +425,26 @@ pub struct HeldPopup {
 }
 
 impl InputQueue {
+    pub fn display_geometry(&self) -> DisplayGeometry {
+        self.geometry.clone()
+    }
+
+    pub fn holds_geometry(&self) -> bool {
+        self.queue.grant().is_some()
+            || self.queue.active().is_some()
+            || self.queue.pending_end().is_some()
+            || self
+                .queue
+                .waiting()
+                .any(|r| r.attached() && self.plans.contains_key(&r.id))
+    }
+
     pub fn new(gate: Gate) -> Self {
         Self {
             gate,
+            geometry: DisplayGeometry::default(),
             queue: Queue::default(),
-            clock: Instant::now(),
+            epoch_ms: (gate.mono_ms)(),
             walls: BTreeMap::new(),
             approved: BTreeSet::new(),
             plans: BTreeMap::new(),
@@ -405,6 +474,14 @@ impl InputQueue {
 /// trailing content: operations longer than `OPERATION_CHARS` keep a prefix
 /// plus a SHA-256 digest of the full payload so distinct long `type` calls
 /// sharing a >2,048-char prefix can never rejoin each other.
+fn compact_front_operation_owned(operation: String) -> String {
+    if operation.chars().count() <= OPERATION_CHARS {
+        operation
+    } else {
+        compact_front_operation(&operation)
+    }
+}
+
 fn compact_front_operation(operation: &str) -> String {
     if operation.chars().count() <= OPERATION_CHARS {
         return operation.to_string();
@@ -416,22 +493,87 @@ fn compact_front_operation(operation: &str) -> String {
     format!("{header}{prefix}")
 }
 
+const K: [u32; 64] = [
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
+    0xc671_78f2,
+];
+
+#[expect(
+    clippy::many_single_char_names,
+    reason = "the working variables carry the names FIPS 180-4 gives them"
+)]
 fn sha256_hex(data: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
     let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
     ];
     let bit_len = (data.len() as u64).wrapping_mul(8);
     let mut msg = data.to_vec();
@@ -442,8 +584,8 @@ fn sha256_hex(data: &[u8]) -> String {
     msg.extend_from_slice(&bit_len.to_be_bytes());
     for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for (i, word) in w.iter_mut().take(16).enumerate() {
-            *word = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+        for (word, bytes) in w.iter_mut().zip(chunk.as_chunks::<4>().0) {
+            *word = u32::from_be_bytes(*bytes);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -478,10 +620,5 @@ fn sha256_hex(data: &[u8]) -> String {
             *dst = dst.wrapping_add(add);
         }
     }
-    let mut out = String::with_capacity(64);
-    for word in h {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{word:08x}");
-    }
-    out
+    h.map(|word| format!("{word:08x}")).concat()
 }

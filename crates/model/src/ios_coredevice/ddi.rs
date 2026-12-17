@@ -2,8 +2,10 @@
 //! and cryptex version ordering, and the decision tree that picks where a
 //! DDI comes from.
 
-use std::fmt;
-use std::time::Duration;
+#[cfg(not(test))]
+use crate::prelude::*;
+use core::fmt;
+use core::time::Duration;
 
 /// Public mirror repository holding Apple's Xcode 27 Cryptex1 `DeveloperDiskImage`.
 pub const DDI_REPO: &str = "doronz88/DeveloperDiskImage";

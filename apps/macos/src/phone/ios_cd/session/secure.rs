@@ -10,8 +10,9 @@ use crate::phone::stream::SendPixelBuffer;
 use agent_screen_model::hidden::scene_changed;
 use idevice::services::rsd::RsdHandshake;
 use idevice::tcp::handle::AdapterHandle;
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How often it asks lockdown whether the phone is locked.
@@ -41,10 +42,6 @@ pub(super) struct SecureWatch {
 type Watch = Arc<Mutex<SecureWatch>>;
 type LatestFrame = Arc<Mutex<Option<SendPixelBuffer>>>;
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 impl CdSessionActor {
     /// While the Viewer streams a locked phone, show what iOS leaves out of
     /// the stream (the passcode keypad) from a screenshot. A screenshot is
@@ -54,8 +51,8 @@ impl CdSessionActor {
     pub(super) fn check_secure(&mut self) {
         let streaming = self.viewer_held && self.video.is_some();
         let Some(tunnel) = self.tunnel.as_ref().filter(|_| streaming) else {
-            *lock(&self.latest_frame) = None;
-            let mut w = lock(&self.secure_watch);
+            *self.latest_frame.lock() = None;
+            let mut w = self.secure_watch.lock();
             // Keep the cached keypad for the next time the Viewer opens.
             *w = SecureWatch {
                 cached: w.cached.take(),
@@ -93,26 +90,27 @@ impl CdSessionActor {
 
 /// Ask lockdown whether the phone is locked, at most every [`LOCK_CHECK_GAP`].
 async fn refresh_lock(udid: &str, watch: &Watch) -> bool {
-    let due = lock(watch)
+    let due = watch
+        .lock()
         .lock_checked
         .is_none_or(|t| t.elapsed() >= LOCK_CHECK_GAP);
     if due {
         let locked = match secure::is_locked(udid).await {
             Ok(locked) => locked,
             Err(err) => {
-                log::debug!("ios_cd {udid}: lock check failed: {err}");
+                tracing::debug!("ios_cd {udid}: lock check failed: {err}");
                 false
             }
         };
-        let mut w = lock(watch);
+        let mut w = watch.lock();
         w.locked = locked;
         w.lock_checked = Some(Instant::now());
     }
-    lock(watch).locked
+    watch.lock().locked
 }
 
 fn latest_frame(latest: &LatestFrame) -> Option<SendPixelBuffer> {
-    lock(latest).as_ref().map(|f| SendPixelBuffer(f.0.clone()))
+    latest.lock().as_ref().map(|f| SendPixelBuffer(f.0.clone()))
 }
 
 /// One look by [`CdSessionActor::check_secure`].
@@ -125,19 +123,19 @@ async fn secure_step(
     handshake: &mut RsdHandshake,
 ) {
     if !refresh_lock(udid, watch).await {
-        lock(watch).reference = None;
+        watch.lock().reference = None;
         telemetry.set_secure(None);
         return;
     }
     let (reference, shot_at) = {
-        let w = lock(watch);
+        let w = watch.lock();
         (w.reference.clone(), w.shot_at)
     };
     let Some(now) = latest_frame(latest).and_then(|f| secure::luma_grid(&f.0)) else {
         return;
     };
     let settled = {
-        let mut w = lock(watch);
+        let mut w = watch.lock();
         let settled = w
             .last_grid
             .as_ref()
@@ -150,13 +148,14 @@ async fn secure_step(
     {
         return;
     }
-    let cached = lock(watch)
+    let cached = watch
+        .lock()
         .cached
         .clone()
         .filter(|(grid, _)| !scene_changed(grid, &now));
     if let Some((grid, overlay)) = cached {
-        log::debug!("ios_cd {udid}: secure overlay from cache");
-        lock(watch).reference = Some(grid);
+        tracing::debug!("ios_cd {udid}: secure overlay from cache");
+        watch.lock().reference = Some(grid);
         telemetry.set_secure(Some(overlay));
         return;
     }
@@ -169,7 +168,7 @@ async fn secure_step(
     if !settled || shot_at.is_some_and(|t| t.elapsed() < SECURE_SHOT_GAP) {
         return;
     }
-    lock(watch).shot_at = Some(Instant::now());
+    watch.lock().shot_at = Some(Instant::now());
     let Some(before) = latest_frame(latest) else {
         return;
     };
@@ -186,11 +185,13 @@ async fn secure_step(
         .is_none_or(|after| scene_changed(&now, after))
     {
         // The picture changed while the screenshot was taken; look again.
-        log::debug!("ios_cd {udid}: secure screenshot discarded: the picture changed meanwhile");
+        tracing::debug!(
+            "ios_cd {udid}: secure screenshot discarded: the picture changed meanwhile"
+        );
         return;
     }
     {
-        let mut w = lock(watch);
+        let mut w = watch.lock();
         if let (Some(grid), Some(overlay)) = (&after, &overlay) {
             w.cached = Some((grid.clone(), overlay.clone()));
         }
@@ -214,7 +215,7 @@ async fn secure_shot(
     let png = match Box::pin(take_screenshot(handle, handshake)).await {
         Ok(png) => png,
         Err(err) => {
-            log::debug!("ios_cd {udid}: secure screenshot failed: {err}");
+            tracing::debug!("ios_cd {udid}: secure screenshot failed: {err}");
             return None;
         }
     };
@@ -233,7 +234,7 @@ async fn secure_shot(
     .ok()
     .flatten();
     let (shot, rects, frame) = compared?;
-    log::info!(
+    tracing::info!(
         "ios_cd {udid}: locked; screenshot in {shot_ms} ms, {} hidden region(s), {} ms total",
         rects.len(),
         started.elapsed().as_millis()

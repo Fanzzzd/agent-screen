@@ -1,5 +1,4 @@
-//! Unified `displayservice` RTP/HEVC + RTCP feedback + VideoToolbox `IOSurface` decoder
-//! (Fable §2a + Phase 1 Fact #4).
+//! Unified `displayservice` RTP/HEVC + RTCP feedback + VideoToolbox `IOSurface` decoder.
 
 mod decoder;
 mod receiver;
@@ -19,9 +18,10 @@ use idevice::services::core_device::display_stream::{
 };
 use idevice::services::rsd::RsdHandshake;
 use idevice::tcp::handle::{AdapterHandle, UdpSocketHandle};
+use parking_lot::Mutex;
 use receiver::{LIVENESS_INTERVAL, ReceiverParts, VideoReceiver};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 
@@ -138,7 +138,7 @@ impl CdVideoStream {
 
     /// Replace or clear the active frame delivery callback (guarantees immediate cutoff on `None`).
     pub(crate) fn set_frame_callback(&self, cb: Option<FrameCallback>) {
-        *self.frame_cb.lock().unwrap_or_else(PoisonError::into_inner) = cb;
+        *self.frame_cb.lock() = cb;
     }
 
     /// Stop the stream cleanly on the device and join background receive tasks.
@@ -147,7 +147,7 @@ impl CdVideoStream {
         self.set_frame_callback(None);
 
         if let Err(err) = Box::pin(self.display.stop_media_stream()).await {
-            log::debug!(
+            tracing::debug!(
                 "ios_cd {}: stop_media_stream returned error during shutdown: {err}",
                 self.udid
             );
@@ -156,10 +156,10 @@ impl CdVideoStream {
             match tokio::time::timeout(Duration::from_secs(2), vt).await {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => {
-                    log::warn!("ios_cd {}: video task panicked on stop: {err}", self.udid);
+                    tracing::warn!("ios_cd {}: video task panicked on stop: {err}", self.udid);
                 }
                 Err(_) => {
-                    log::debug!("ios_cd {}: video task did not stop within 2s", self.udid);
+                    tracing::debug!("ios_cd {}: video task did not stop within 2s", self.udid);
                 }
             }
         }
@@ -168,7 +168,7 @@ impl CdVideoStream {
             if let Err(err) = at.await
                 && !err.is_cancelled()
             {
-                log::warn!("ios_cd {}: audio task error on stop: {err}", self.udid);
+                tracing::warn!("ios_cd {}: audio task error on stop: {err}", self.udid);
             }
         }
     }
@@ -226,7 +226,7 @@ async fn negotiate(
     let audio_keys = match Box::pin(display.start_media_stream(audio_params)).await {
         Ok(ans) => answer_keys(&ans),
         Err(err) if is_media_busy(&err.to_string()) => {
-            log::debug!("ios_cd {udid}: a call is in progress; streaming without audio");
+            tracing::debug!("ios_cd {udid}: a call is in progress; streaming without audio");
             Vec::new()
         }
         Err(err) => return Err(format!("start_media_stream(audio) failed: {err}")),
@@ -277,7 +277,7 @@ async fn drain_audio(udid: String, udp: Arc<UdpSocketHandle>, stop: Arc<AtomicBo
             }
             Ok(Err(err)) => {
                 if !stop.load(Ordering::Relaxed) {
-                    log::debug!("ios_cd {udid}: audio UDP closed: {err}");
+                    tracing::debug!("ios_cd {udid}: audio UDP closed: {err}");
                 }
                 break;
             }
@@ -290,7 +290,7 @@ async fn drain_audio(udid: String, udp: Arc<UdpSocketHandle>, stop: Arc<AtomicBo
                 .send_to(pp, build_liveness(OUR_AUDIO_SSRC, RTCP_CNAME, &[]))
                 .await
             {
-                log::debug!("ios_cd {udid}: audio RTCP liveness send failed: {err}");
+                tracing::debug!("ios_cd {udid}: audio RTCP liveness send failed: {err}");
             }
             last_live = Instant::now();
         }

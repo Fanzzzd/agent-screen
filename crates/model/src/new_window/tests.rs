@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn a_late_look_adopts_only_windows_seen_by_the_deadline() {
-    let acted = Instant::now();
+    let acted = crate::test_instant();
     let at = |ms: u64| acted + Duration::from_millis(ms);
     let mut scan = LateScan::new(acted);
     scan.observe(at(900), [5]);
@@ -55,7 +55,7 @@ fn on_screen(shows: Duration) -> impl Fn(Duration) -> Vec<u32> {
 
 #[test]
 fn the_ids_are_read_from_the_action_and_closely_as_its_3_s_end() {
-    let mut scan = LateScan::new(Instant::now());
+    let mut scan = LateScan::new(crate::test_instant());
     let made = read_through(&mut scan, |_| vec![]);
     let us: Vec<u128> = made.iter().map(Duration::as_micros).collect();
     // From the action itself, whatever the settle after it waits for.
@@ -82,7 +82,7 @@ fn the_ids_are_read_from_the_action_and_closely_as_its_3_s_end() {
 
 #[test]
 fn a_reading_that_ends_late_still_leaves_one_before_the_deadline() {
-    let acted = Instant::now();
+    let acted = crate::test_instant();
     let at = |us: u64| acted + Duration::from_micros(us);
     let scan = LateScan::new(acted);
     // The reading planned for 2.99 s ended at 2.991 s: a whole step on
@@ -134,15 +134,15 @@ fn a_window_shown_late_in_the_3_s_is_the_agents_and_one_after_them_is_not() {
     // A display change made the app show its child 2.95 s after the
     // click instead of 2 s: the one reading at 2.9 s missed it.
     let on_screen = |shows: u64| on_screen(Duration::from_millis(shows));
-    let mut scan = LateScan::new(Instant::now());
+    let mut scan = LateScan::new(crate::test_instant());
     read_through(&mut scan, on_screen(2950));
     assert!(scan.may_adopt(9));
-    let mut scan = LateScan::new(Instant::now());
+    let mut scan = LateScan::new(crate::test_instant());
     read_through(&mut scan, on_screen(2995));
     assert!(scan.may_adopt(9));
     // ADR 0007's 3 s stay 3 s: a window first shown past them is
     // refused, though the look at 3.25 s finds it.
-    let mut scan = LateScan::new(Instant::now());
+    let mut scan = LateScan::new(crate::test_instant());
     read_through(&mut scan, on_screen(3005));
     scan.observe(scan.acted() + Duration::from_millis(3250), [5, 9]);
     assert!(!scan.may_adopt(9));
@@ -150,7 +150,7 @@ fn a_window_shown_late_in_the_3_s_is_the_agents_and_one_after_them_is_not() {
 
 #[test]
 fn a_settle_that_waits_out_the_3_s_still_adopts_what_showed_in_them() {
-    let acted = Instant::now();
+    let acted = crate::test_instant();
     let at = |ms: u64| acted + Duration::from_millis(ms);
     // The display kept changing, so the settle waited its 1.5 s
     // twice: its first look came at 1.5 s and its next at 3.45 s. The
@@ -168,7 +168,7 @@ fn a_settle_that_waits_out_the_3_s_still_adopts_what_showed_in_them() {
 
 #[test]
 fn the_last_look_comes_once_after_the_deadline() {
-    let acted = Instant::now();
+    let acted = crate::test_instant();
     let at = |ms: u64| acted + Duration::from_millis(ms);
     let mut scan = LateScan::new(acted);
     // The settle's looks ended at 1.9 s: one more at 3.25 s, when a
@@ -184,7 +184,7 @@ fn the_last_look_comes_once_after_the_deadline() {
 
 #[test]
 fn a_look_delayed_past_the_deadline_still_knows_what_showed_in_time() {
-    let acted = Instant::now();
+    let acted = crate::test_instant();
     let at = |ms: u64| acted + Duration::from_millis(ms);
     let mut scan = LateScan::new(acted);
     scan.observe(at(1900), [5]);
@@ -205,7 +205,7 @@ fn a_look_delayed_past_the_deadline_still_knows_what_showed_in_time() {
 
 #[test]
 fn readings_count_for_their_own_action_only() {
-    let acted = Instant::now();
+    let acted = crate::test_instant();
     let mut scan = LateScan::new(acted);
     // Readings of the action before, still running as this one began.
     let mut older = LateScan::new(acted.checked_sub(Duration::from_millis(800)).unwrap());
@@ -216,7 +216,7 @@ fn readings_count_for_their_own_action_only() {
 
 #[test]
 fn a_newer_action_supersedes_a_scan_before_it_moves_anything() {
-    let acted = Instant::now();
+    let acted = crate::test_instant();
     let scan = LateScan::new(acted);
     assert!(scan.current(Some(acted)));
     // The agent acted again during the press lookup: the older scan
@@ -241,7 +241,7 @@ fn an_adopted_window_that_closes_is_not_replaced_by_another_of_its_app() {
 
 #[test]
 fn a_late_window_is_the_agents_only_with_no_press_since_its_action() {
-    let acted = Instant::now();
+    let acted = crate::test_instant();
     let at = |ms: u64| acted + Duration::from_millis(ms);
     let before = |ms: u64| acted.checked_sub(Duration::from_millis(ms)).unwrap();
     // The child window 2 s after the agent's click, found by the look
@@ -272,12 +272,16 @@ fn a_slow_lookup_does_not_move_a_press_before_the_action() {
     // The look began at 3.25 s; reading the presses took 2 s more. The
     // Command-N 0.2 s after the action is still after it, and a press
     // that came during the slow lookup counts too.
-    let acted = Instant::now();
+    let acted = crate::test_instant();
     let at = |ms: u64| acted + Duration::from_millis(ms);
     let look = at(3250);
     assert!(!adopts(acted, look, &[at(200)]));
     assert!(!adopts(acted, look, &[at(4500)]));
     // The verdict depends on the instants alone, not on when it's asked.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test confirms adopts depends only on passed Instant arguments, not wall time"
+    )]
     std::thread::sleep(Duration::from_millis(5));
     assert!(!adopts(acted, look, &[at(200)]));
     assert!(adopts(

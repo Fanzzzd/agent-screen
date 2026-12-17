@@ -8,11 +8,15 @@ use super::{Element, in_window, window_or_sheet};
 use crate::model::{Rect, WindowTarget};
 use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{CFBoolean, CFNumber, CFRetained, CFString};
+use std::fmt::Write as _;
 use std::ptr::NonNull;
 
 /// Each element of the first web area of `target`'s window, breadth
 /// first, at most `limit`: its role, its label and the actions it lists.
-pub fn web_actions(target: WindowTarget, limit: usize) -> Vec<(String, String, Vec<String>)> {
+pub(crate) fn web_actions(
+    target: WindowTarget,
+    limit: usize,
+) -> Vec<(String, String, Vec<String>)> {
     let Some(area) = window_element(target).and_then(|w| web_area(&w)) else {
         return Vec::new();
     };
@@ -35,20 +39,21 @@ pub fn web_actions(target: WindowTarget, limit: usize) -> Vec<(String, String, V
 }
 
 /// The address of the page in `target`'s window: its first web area's
-/// AXURL, which Chromium and WebKit give as a URL. None where the window
+/// AXURL, which Chromium and `WebKit` give as a URL. None where the window
 /// shows no page or the app doesn't say.
-pub fn web_url(target: WindowTarget) -> Option<String> {
+pub(crate) fn web_url(target: WindowTarget) -> Option<String> {
     let window = window_element(target)?;
     let area = web_area(&window)?;
     let value = attribute(&area, "AXURL")?;
     if let Some(url) = value.downcast_ref::<objc2_core_foundation::CFURL>() {
         return Some(url.string().to_string());
     }
-    value.downcast_ref::<CFString>().map(|s| s.to_string())
+    value.downcast_ref::<CFString>().map(ToString::to_string)
 }
 
 /// The window's first web area, breadth first.
-pub fn web_area(window: &AXUIElement) -> Option<Element> {
+pub(crate) fn web_area(window: &AXUIElement) -> Option<Element> {
+    // SAFETY: `window` is a live reference, so the pointer is non-null and valid; `retain` takes its own reference.
     let window = unsafe { CFRetained::retain(NonNull::from(window)) };
     let mut queue = std::collections::VecDeque::from([(window, 0)]);
     let mut visited = 0;
@@ -75,20 +80,22 @@ pub fn web_area(window: &AXUIElement) -> Option<Element> {
 /// web area there, whose frame is the page's viewport, an iframe's own web
 /// area inside it left aside. None where the point is on anything else,
 /// such as a toolbar, a native control or a title bar, and where the app
-/// publishes no page tree at all. Chromium and WebKit both report web
-/// content as AXWebArea.
-pub fn web_area_at(target: WindowTarget, at: (f64, f64)) -> Option<Rect> {
+/// publishes no page tree at all. Chromium and `WebKit` both report web
+/// content as `AXWebArea`.
+pub(crate) fn web_area_at(target: WindowTarget, at: (f64, f64)) -> Option<Rect> {
     let window = window_element(target)?;
     ask_for_web_tree(target.pid, &window);
     let mut raw: *const AXUIElement = std::ptr::null();
+    // SAFETY: `raw` is a live local out-pointer that starts null; AX writes an owned element into it, and the coordinates are plain numbers.
     let error = unsafe {
         application(target.pid).copy_element_at_position(
-            at.0 as f32,
-            at.1 as f32,
+            crate::num::to_f32(at.0),
+            crate::num::to_f32(at.1),
             NonNull::from(&mut raw),
         )
     };
-    let raw = NonNull::new(raw as *mut AXUIElement)?;
+    let raw = NonNull::new(raw.cast_mut())?;
+    // SAFETY: `raw` is non-null, and AX hands back an owned (+1) reference through the out- pointer, which the `CFRetained` now releases.
     let mut element = unsafe { CFRetained::from_raw(raw) };
     if error != AXError::Success {
         return None;
@@ -109,10 +116,10 @@ pub fn web_area_at(target: WindowTarget, at: (f64, f64)) -> Option<Rect> {
     frame(&outermost)
 }
 
-/// A browser window's page, by its first web area's AXLoaded, as Chromium
-/// and WebKit browsers publish it.
+/// A browser window's page, by its first web area's `AXLoaded`, as Chromium
+/// and `WebKit` browsers publish it.
 #[derive(Debug, PartialEq)]
-pub enum Page {
+pub(crate) enum Page {
     Loading,
     Loaded,
     /// A web page that doesn't say.
@@ -124,7 +131,7 @@ pub enum Page {
     NoWindow,
 }
 
-pub fn page(target: WindowTarget) -> Page {
+pub(crate) fn page(target: WindowTarget) -> Page {
     let Some(window) = window_element(target) else {
         return Page::NoWindow;
     };
@@ -135,7 +142,7 @@ pub fn page(target: WindowTarget) -> Page {
     // Chromium answers a number, WebKit a boolean.
     let loaded = attribute(&area, "AXLoaded").and_then(|v| {
         v.downcast_ref::<CFBoolean>()
-            .map(|b| b.as_bool())
+            .map(CFBoolean::as_bool)
             .or_else(|| v.downcast_ref::<CFNumber>()?.as_i64().map(|n| n != 0))
     });
     match loaded {
@@ -147,13 +154,14 @@ pub fn page(target: WindowTarget) -> Page {
 
 /// A window as an agent that works per window sees it: numbered elements it
 /// can act on. Coordinates are points from the window's top-left corner.
-pub struct Snapshot {
+pub(crate) struct Snapshot {
     pub tree: String,
     pub elements: Vec<Element>,
     pub truncated: bool,
     pub depth_limited: bool,
 }
 // See Sendable.
+// SAFETY: `Snapshot` holds plain data and AX elements, which are thread-safe CF objects the AX API accepts calls on from any thread (see `Sendable`).
 unsafe impl Send for Snapshot {}
 
 /// The window's elements, positioned by their centers in display points
@@ -161,12 +169,15 @@ unsafe impl Send for Snapshot {}
 /// tool clicks in.
 /// `origin` is the display's top-left corner; `scale` turns its points
 /// into screenshot pixels.
-pub enum SnapshotError {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum SnapshotError {
+    #[error("window unavailable to Accessibility")]
     WindowUnavailable,
+    #[error("requested root element unavailable")]
     RootUnavailable,
 }
 
-pub fn snapshot(
+pub(crate) fn snapshot(
     target: WindowTarget,
     origin: (f64, f64),
     scale: f64,
@@ -232,11 +243,11 @@ pub fn snapshot(
     })
 }
 
-/// Whether an element is in a web page: it has an AXWebArea above it,
+/// Whether an element is in a web page: it has an `AXWebArea` above it,
 /// below its window. None when that can't be told, as when a role or
 /// parent read fails or times out before the window: callers that act on
 /// a "no" must treat None as "maybe".
-pub fn in_web_area(element: &AXUIElement) -> Option<bool> {
+pub(crate) fn in_web_area(element: &AXUIElement) -> Option<bool> {
     let mut above = element_attribute(element, "AXParent")?;
     for _ in 0..200 {
         match string_attribute(&above, "AXRole")?.as_str() {
@@ -282,7 +293,11 @@ impl TreeWalker {
             let text: String = text.chars().filter(|c| !is_direction_mark(*c)).collect();
             agent_screen_model::tree::preview(&text)
         };
-        let boolean = |i: usize| values[i].downcast_ref::<CFBoolean>().map(|b| b.as_bool());
+        let boolean = |i: usize| {
+            values[i]
+                .downcast_ref::<CFBoolean>()
+                .map(CFBoolean::as_bool)
+        };
         let role = string(0).unwrap_or_else(|| "AXUnknown".into());
         // A ruler's tick marks: dozens of elements nobody acts on.
         if role == "AXRulerMarker" {
@@ -291,10 +306,10 @@ impl TreeWalker {
         let label = string(2).or_else(|| string(3));
         let value = values[4]
             .downcast_ref::<CFNumber>()
-            .and_then(|n| n.as_f64())
+            .and_then(CFNumber::as_f64)
             .map(|n| {
                 if n.fract() == 0.0 {
-                    format!("{}", n as i64)
+                    format!("{}", crate::num::round_i64(n))
                 } else {
                     format!("{n}")
                 }
@@ -307,15 +322,15 @@ impl TreeWalker {
         if named {
             let mut line = format!("[{}] {}", self.elements.len(), short(&role));
             if let Some(subrole) = string(1) {
-                line += &format!("({})", short(&subrole));
+                write!(line, "({})", short(&subrole)).expect("writing to a String cannot fail");
             }
             if let Some(label) = &label {
-                line += &format!(" \"{label}\"");
+                write!(line, " \"{label}\"").expect("writing to a String cannot fail");
             }
             if let Some(value) = &value
                 && Some(value) != label.as_ref()
             {
-                line += &format!(" value=\"{value}\"");
+                write!(line, " value=\"{value}\"").expect("writing to a String cannot fail");
             }
             if boolean(5) == Some(false) {
                 line += " disabled";
@@ -326,14 +341,19 @@ impl TreeWalker {
             if let Some(f) =
                 frame_from(&values[7], &values[8]).filter(|f| f.width > 0.0 && f.height > 0.0)
             {
-                let s = self.scale;
-                let x = ((f.x - self.origin.0 + f.width / 2.0) * s).round() as i64;
-                let y = ((f.y - self.origin.1 + f.height / 2.0) * s).round() as i64;
-                let (w, h) = ((f.width * s).round() as i64, (f.height * s).round() as i64);
-                line += &format!(" at ({x},{y}) {w}×{h}");
+                let scale = self.scale;
+                let x = crate::num::round_i64((f.x - self.origin.0 + f.width / 2.0) * scale);
+                let y = crate::num::round_i64((f.y - self.origin.1 + f.height / 2.0) * scale);
+                let (width, height) = (
+                    crate::num::round_i64(f.width * scale),
+                    crate::num::round_i64(f.height * scale),
+                );
+                write!(line, " at ({x},{y}) {width}×{height}")
+                    .expect("writing to a String cannot fail");
             }
             self.lines.push(format!("{}{line}", "  ".repeat(depth)));
             self.elements
+                // SAFETY: `element` is a live reference, so the pointer is non-null and valid; `retain` takes its own reference.
                 .push(unsafe { CFRetained::retain(NonNull::from(element)) });
         }
         Some(agent_screen_model::tree::Branch { named, children })
@@ -345,7 +365,6 @@ fn is_direction_mark(c: char) -> bool {
     matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
-/// "AXButton" → "button".
 fn short(name: &str) -> String {
     name.strip_prefix("AX").unwrap_or(name).to_lowercase()
 }
@@ -355,9 +374,10 @@ fn short(name: &str) -> String {
 /// order, as far as `limit` elements go. Focus and frames are left out:
 /// a press focuses what it presses, and a frame moves when the page
 /// scrolls. The digest, and whether elements were left out past `limit`.
-pub fn page_digest(root: &AXUIElement, limit: usize) -> (u64, bool) {
+pub(crate) fn page_digest(root: &AXUIElement, limit: usize) -> (u64, bool) {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    // SAFETY: `root` is a live reference, so the pointer is non-null and valid; `retain` takes its own reference.
     let mut stack = vec![unsafe { CFRetained::retain(NonNull::from(root)) }];
     let mut visits = 0;
     while let Some(element) = stack.pop() {
@@ -373,7 +393,7 @@ pub fn page_digest(root: &AXUIElement, limit: usize) -> (u64, bool) {
             let v = &values[i];
             if let Some(s) = v.downcast_ref::<CFString>() {
                 s.to_string().hash(&mut hasher);
-            } else if let Some(n) = v.downcast_ref::<CFNumber>().and_then(|n| n.as_f64()) {
+            } else if let Some(n) = v.downcast_ref::<CFNumber>().and_then(CFNumber::as_f64) {
                 n.to_bits().hash(&mut hasher);
             } else if let Some(b) = v.downcast_ref::<CFBoolean>() {
                 b.as_bool().hash(&mut hasher);

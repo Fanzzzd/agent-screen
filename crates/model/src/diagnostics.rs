@@ -1,5 +1,7 @@
 //! Build comparison is evidence about source metadata, not binary equality.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 #[derive(Clone)]
 pub struct BuildEvidence<'a> {
     pub package_version: &'a str,
@@ -50,8 +52,8 @@ pub enum LockShieldState {
     /// Session is currently locked (`CGSSessionScreenIsLocked`).
     ScreenLocked,
     /// Session is unlocked, yet macOS `notifyd` still reports the lock shield
-    /// or lock UI as showing (for example after a WindowServer restart while
-    /// locked), causing AppKit Accessibility to refuse window queries/moves.
+    /// or lock UI as showing (for example after a `WindowServer` restart while
+    /// locked), causing `AppKit` Accessibility to refuse window queries/moves.
     StuckShield {
         shield_showing: u64,
         lock_ui_showing: u64,

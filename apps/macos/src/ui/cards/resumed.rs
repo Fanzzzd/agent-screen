@@ -9,38 +9,39 @@
 use crate::i18n::t;
 use crate::model::DisplayId;
 use crate::ui::kit::{
-    self, BUTTONS, GAP, PADDING, RADIUS, REASON, TITLE, Tone, card_button, reason_text, title_row,
+    self, BUTTONS, GAP, PADDING, RADIUS, REASON, TITLE, Tone, button_row, card_button, dialog,
+    reason_text, title_row,
 };
 use crate::ui::shell::{Shell, tell};
 use crate::ui::theme;
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, Render, Role, SharedString,
-    StatefulInteractiveElement, Styled, WeakEntity, Window, div, px,
+    Context, InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement,
+    Styled, WeakEntity, Window, div, px,
 };
 
 /// One line under the reason: what Take Over does.
 const NOTE: f32 = 16.;
 
 /// The card's height: fixed, so the panel can be placed before it paints.
-pub fn height() -> f32 {
+pub(crate) fn height() -> f32 {
     PADDING * 2. + TITLE + REASON + NOTE + BUTTONS + GAP * 3.
 }
 
 /// What the card shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Shown {
+pub(crate) struct Shown {
     pub display: DisplayId,
     pub agent: String,
     pub reason: String,
 }
 
-pub struct ResumedCard {
+pub(crate) struct ResumedCard {
     shell: WeakEntity<Shell>,
     pub shown: Option<Shown>,
 }
 
 impl ResumedCard {
-    pub fn new(shell: WeakEntity<Shell>) -> Self {
+    pub(crate) fn new(shell: WeakEntity<Shell>) -> Self {
         Self { shell, shown: None }
     }
 }
@@ -49,7 +50,7 @@ impl Render for ResumedCard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // One outline, the card's border, and one shadow, the card's own
         // (`native::own_shadow`).
-        theme::shadowed(RADIUS, self.card(window, cx))
+        theme::shadowed(kit::Panel::Floating, RADIUS, self.card(window, cx))
     }
 }
 
@@ -63,22 +64,9 @@ impl ResumedCard {
         let (take, ok) = (self.shell.clone(), self.shell.clone());
         let display = shown.display;
         let title = tf!("{} continued", "{} 已继续", shown.agent);
-        div()
-            .id("resumed-card")
-            .role(Role::Dialog)
-            .aria_label(SharedString::from(title.clone()))
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap(px(GAP))
-            .p(px(PADDING - 1.))
-            .bg(theme.card)
-            .border_2()
-            .border_color(theme.card_border)
-            .rounded(px(RADIUS))
-            .text_color(theme.label)
+        dialog("resumed-card", title.clone(), false, &theme)
             .child(title_row("icons/alert.svg", theme.orange, title, None))
-            .child(reason_text(shown.reason, zh).h(px(REASON)))
+            .child(reason_text("resumed-reason", shown.reason, zh).h(px(REASON)))
             .child(
                 div()
                     .h(px(NOTE))
@@ -94,11 +82,7 @@ impl ResumedCard {
                     )),
             )
             .child(
-                div()
-                    .h(px(BUTTONS))
-                    .flex_none()
-                    .flex()
-                    .gap(px(8.))
+                button_row()
                     .child(
                         card_button(
                             "resumed-take-over",
@@ -109,15 +93,15 @@ impl ResumedCard {
                         .flex_1()
                         .on_click(move |_, _, cx| {
                             tell(&take, cx, move |shell, cx| {
-                                shell.resumed_take_over(display, cx)
-                            })
+                                shell.resumed_take_over(display, cx);
+                            });
                         }),
                     )
                     .child(
                         card_button("resumed-ok", t("OK", "好"), Tone::Plain, &theme)
                             .px(px(14.))
                             .on_click(move |_, _, cx| {
-                                tell(&ok, cx, move |shell, cx| shell.dismiss_resumed(display, cx))
+                                tell(&ok, cx, move |shell, cx| shell.dismiss_resumed(display, cx));
                             }),
                     ),
             )

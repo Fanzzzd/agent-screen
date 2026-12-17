@@ -21,7 +21,10 @@
 //! - Withdraw. Any input on the display, the Viewer showing it again, or
 //!   the user's Keep to a Control Request. Each gives the next signal a
 //!   new id. After Keep neither a signal nor that ask comes until the user
-//!   gives the display input again.
+//!   gives the display input made after it.
+//! - Admit. The user's input comes through one entry, `user_input`, with
+//!   when they made it and the Takeover epoch it was forwarded under:
+//!   input meant for a Takeover that has ended counts for no other.
 //! - Hold. A press is never idle. The Viewer leaving the display ends a
 //!   press held there, whoever moved it, as the user's input at that
 //!   moment, and none can be held there until the Viewer is back; only
@@ -35,10 +38,13 @@
 //! - Resume. On the id the agent heard, past the guard, with no press
 //!   held, and never after Keep without fresh input.
 
+use crate::host::Instant;
 use crate::model::{Display, DisplayId, Displays};
+#[cfg(not(test))]
+use crate::prelude::*;
 use crate::request::{Ask, Effect, Kind, Resolution};
-use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use alloc::collections::VecDeque;
+use core::time::Duration;
 
 /// Quiet on the display, after the user's input there, that counts as a
 /// Done Signal.
@@ -76,14 +82,14 @@ impl Signal {
     /// The control socket's name for it.
     pub fn tag(self) -> &'static str {
         match self {
-            Signal::ViewerClosed => "viewerClosed",
-            Signal::ViewerSwitched => "viewerSwitched",
-            Signal::Idle => "idle",
+            Self::ViewerClosed => "viewerClosed",
+            Self::ViewerSwitched => "viewerSwitched",
+            Self::Idle => "idle",
         }
     }
 
     pub fn parse(tag: &str) -> Option<Self> {
-        [Signal::ViewerClosed, Signal::ViewerSwitched, Signal::Idle]
+        [Self::ViewerClosed, Self::ViewerSwitched, Self::Idle]
             .into_iter()
             .find(|s| s.tag() == tag)
     }
@@ -91,9 +97,9 @@ impl Signal {
     /// What the agent hears, in English.
     pub fn reason(self) -> String {
         match self {
-            Signal::ViewerClosed => "the user collapsed the Viewer".into(),
-            Signal::ViewerSwitched => "the user switched the Viewer to another display".into(),
-            Signal::Idle => format!(
+            Self::ViewerClosed => "the user collapsed the Viewer".into(),
+            Self::ViewerSwitched => "the user switched the Viewer to another display".into(),
+            Self::Idle => format!(
                 "the user hasn't touched the display for {} s",
                 IDLE_DONE.as_secs()
             ),
@@ -119,17 +125,17 @@ impl Departure {
     /// `switched` when it went on to another display.
     pub fn of(by_user: bool, switched: bool) -> Self {
         match (by_user, switched) {
-            (false, _) => Departure::ByApp,
-            (true, true) => Departure::Switched,
-            (true, false) => Departure::Collapsed,
+            (false, _) => Self::ByApp,
+            (true, true) => Self::Switched,
+            (true, false) => Self::Collapsed,
         }
     }
 
     fn signal(self) -> Option<Signal> {
         match self {
-            Departure::Collapsed => Some(Signal::ViewerClosed),
-            Departure::Switched => Some(Signal::ViewerSwitched),
-            Departure::ByApp => None,
+            Self::Collapsed => Some(Signal::ViewerClosed),
+            Self::Switched => Some(Signal::ViewerSwitched),
+            Self::ByApp => None,
         }
     }
 }
@@ -164,12 +170,58 @@ pub enum Refused {
 impl Refused {
     pub fn tag(self) -> &'static str {
         match self {
-            Refused::NotInTakeover => "notInTakeover",
-            Refused::Kept => "kept",
-            Refused::NoSignal => "noSignal",
-            Refused::Stale => "stale",
-            Refused::RecentInput(_) => "recentInput",
+            Self::NotInTakeover => "notInTakeover",
+            Self::Kept => "kept",
+            Self::NoSignal => "noSignal",
+            Self::Stale => "stale",
+            Self::RecentInput(_) => "recentInput",
         }
+    }
+}
+
+/// A display's Takeover as one value, for everything that copies it:
+/// whether it is on, and its epoch, which each start and end bumps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Takeover {
+    pub on: bool,
+    pub epoch: u64,
+}
+
+/// The user's input on a display in the Viewer, as the Viewer forwarded
+/// it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UserInput {
+    /// When the user made it.
+    pub at: Instant,
+    /// The display's Takeover epoch when the Viewer forwarded it.
+    pub epoch: u64,
+    /// A press, a scroll or a key: the user's first takes the display
+    /// over. Motion and a drag's steps only count during a Takeover.
+    pub takes_over: bool,
+    /// A press is still held after it.
+    pub held: bool,
+}
+
+impl UserInput {
+    /// Queue `input` on `display` behind `queue`, the input waiting for
+    /// admission. Input like the last one waiting, on the same display
+    /// under the same Takeover with the same hold and neither taking over,
+    /// moves its time on instead: a stream of motion keeps one entry and
+    /// its latest time. Whether the queue was empty.
+    pub fn enqueue(queue: &mut Vec<(DisplayId, Self)>, display: DisplayId, input: Self) -> bool {
+        let was_empty = queue.is_empty();
+        match queue.last_mut() {
+            Some((d, last))
+                if *d == display
+                    && !last.takes_over
+                    && !input.takes_over
+                    && (last.epoch, last.held) == (input.epoch, input.held) =>
+            {
+                last.at = last.at.max(input.at);
+            }
+            _ => queue.push((display, input)),
+        }
+        was_empty
     }
 }
 
@@ -196,17 +248,21 @@ pub struct Watch {
     epoch: u64,
     /// The id a wait told its agent.
     heard: Option<u64>,
-    /// The user answered Keep to a Control Request: no signal stands, and
-    /// leaving the Viewer asks nothing, until they give the display input
-    /// again.
-    kept: bool,
+    /// When the user answered Keep to a Control Request: no signal
+    /// stands, and leaving the Viewer asks nothing, until they give the
+    /// display input after it.
+    kept: Option<Instant>,
+    /// The display's Takeover epoch, bumped as each Takeover starts and
+    /// ends: odd while one is on.
+    takeover: u64,
 }
 
 impl Watch {
     /// The next Takeover's watch: nothing stands, and no id repeats.
     pub fn reset(&mut self) {
-        *self = Watch {
+        *self = Self {
             epoch: self.epoch + 1,
+            takeover: self.takeover + 1,
             ..Default::default()
         };
     }
@@ -215,24 +271,25 @@ impl Watch {
     /// and the quiet starts over.
     pub fn input(&mut self, at: Instant) {
         self.last_input = Some(self.last_input.map_or(at, |t| t.max(at)));
-        // Input that drains after the Viewer left was on its way before:
-        // it counts for the touch guard, but withdraws neither the
-        // departure's signal nor a Keep.
-        if self.away {
+        // Input that drains after the Viewer left was on its way before,
+        // and input made before a Keep came before it: each counts for
+        // the touch guard, but withdraws neither the departure's signal
+        // nor the Keep.
+        if self.away || self.kept.is_some_and(|k| at < k) {
             return;
         }
         self.quiet_since = Some(self.quiet_since.map_or(at, |t| t.max(at)));
         self.left = None;
-        self.kept = false;
+        self.kept = None;
         self.epoch += 1;
     }
 
-    /// The user answered Keep: they keep control on purpose. Every signal
-    /// issued so far is withdrawn, and none stands, the Viewer leaving
-    /// included, until they give the display input again and a fresh
-    /// collapse or quiet follows.
-    pub fn keep(&mut self) {
-        self.kept = true;
+    /// The user answered Keep at `at`: they keep control on purpose.
+    /// Every signal issued so far is withdrawn, and none stands, the
+    /// Viewer leaving included, until they give the display input after
+    /// it and a fresh collapse or quiet follows.
+    pub fn keep(&mut self, at: Instant) {
+        self.kept = Some(at);
         self.left = None;
         self.quiet_since = None;
         self.epoch += 1;
@@ -264,7 +321,7 @@ impl Watch {
             self.left = Some(signal);
             self.epoch += 1;
         }
-        !self.kept
+        self.kept.is_none()
     }
 
     /// The Viewer shows the display again at `at`: the user is back to
@@ -280,7 +337,7 @@ impl Watch {
 
     /// The signal that stands now, heard or not.
     pub fn current(&self, now: Instant) -> Option<Current> {
-        if self.kept {
+        if self.kept.is_some() {
             return None;
         }
         let signal = self.left.or_else(|| {
@@ -324,13 +381,14 @@ impl Watch {
         Some(current)
     }
 
-    /// Whether the agent may end the Takeover now on signal `id`.
+    /// Whether the agent may end the Takeover now on signal `id`, which a
+    /// wait told it.
     pub fn may_resume(&self, id: u64, now: Instant) -> Result<Signal, Refused> {
-        if self.kept {
+        if self.kept.is_some() {
             return Err(Refused::Kept);
         }
         let current = self.current(now).ok_or(Refused::NoSignal)?;
-        if current.id != id {
+        if current.id != id || self.heard != Some(id) {
             return Err(Refused::Stale);
         }
         self.guard(now)?;
@@ -393,18 +451,34 @@ impl<H> Displays<H> {
             .map(|d| &d.takeover_watch)
     }
 
-    /// The user gave display `id` input in the Viewer, during its Takeover.
-    pub fn note_takeover_input(&mut self, id: DisplayId, at: Instant) {
-        if let Some(w) = self.watched(id) {
-            w.input(at);
-        }
+    /// Display `id`'s Takeover now.
+    pub fn takeover(&self, id: DisplayId) -> Takeover {
+        self.get(id).map_or_else(Takeover::default, |d| Takeover {
+            on: d.takeover,
+            epoch: d.takeover_watch.takeover,
+        })
     }
 
-    /// The user's press on display `id` went down (`held`) or came up.
-    pub fn note_takeover_press(&mut self, id: DisplayId, at: Instant, held: bool) {
-        if let Some(w) = self.watched(id) {
-            w.press(at, held);
+    /// The user's input on display `id` in the Viewer, in the order the
+    /// Viewer forwarded it: the one entry for it. Their first press,
+    /// scroll or key while the agent has the display takes it over. Input
+    /// counts for the Takeover it was forwarded under or, forwarded while
+    /// the agent had the display, for the one it started: never for a
+    /// later one. Input on its way as the user handed back or the agent
+    /// resumed changes nothing.
+    pub fn user_input(&mut self, id: DisplayId, input: UserInput) -> Vec<Effect> {
+        let effects = if input.takes_over && self.takeover(id).epoch == input.epoch {
+            self.begin_takeover(id)
+        } else {
+            Vec::new()
+        };
+        // Odd while on: the Takeover the input was forwarded under, or
+        // the next one.
+        let meant = input.epoch | 1;
+        if let Some(w) = self.watched(id).filter(|w| w.takeover == meant) {
+            w.press(input.at, input.held);
         }
+        effects
     }
 
     /// The Viewer stopped showing display `id`, the user's doing or the

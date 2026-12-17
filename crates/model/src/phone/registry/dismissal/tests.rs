@@ -156,7 +156,7 @@ fn dismiss_propagates_to_later_usb_twin_blocks_attach_and_restore_offline_keeps_
     };
     assert_eq!(
         phones.attach(&usb.id, owner, None),
-        Err("phone has been removed")
+        Err("phone has been removed".into())
     );
 
     // Restoring offline removed devices clears only the offline Android,

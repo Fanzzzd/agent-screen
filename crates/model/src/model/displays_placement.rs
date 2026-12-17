@@ -1,6 +1,15 @@
 use super::{DisplayId, DisplayRole, Displays, Moved, Origin, Record, WindowId, WindowTarget};
+#[cfg(not(test))]
+use crate::prelude::*;
 
 impl<H> Displays<H> {
+    /// Claim a stray and protect its turn until placement finishes. Returns
+    /// the record serial for rollback and the token for `Turns::placed`.
+    pub fn claim_stray(&mut self, id: DisplayId, target: WindowTarget) -> Option<(u64, u64)> {
+        let serial = self.claim_on(id, target, Origin::Placed, None)?;
+        Some((serial, self.turns.placing(target.window_id)))
+    }
+
     /// Whether a window off every Agent Display is display `id`'s to place:
     /// a stray of it or of another live display of its session, so a
     /// window an app the session started on one display opened on the
@@ -38,7 +47,7 @@ impl<H> Displays<H> {
     }
 
     /// Move a window's record from display `from` to display `to`, both
-    /// live displays of one session, as place_window moves it between them.
+    /// live displays of one session, as `place_window` moves it between them.
     /// The record keeps its origin, Disposition and home, so a Handover
     /// stays a Handover and still goes home. A window `from` never recorded
     /// becomes `to`'s as launched when `from`'s session started its app,
@@ -114,7 +123,7 @@ impl<H> Displays<H> {
             d.given.remove(&target.window_id);
             to_serial = d.bump_record_serial(target.window_id);
         }
-        self.turns.moved_within(target.window_id, from, to);
+        let placing = self.turns.placing_within(target.window_id, from, to);
         self.publish_recorded_owners();
         Ok(Moved {
             from,
@@ -126,7 +135,14 @@ impl<H> Displays<H> {
             target,
             record,
             before_to,
+            placing,
         })
+    }
+
+    /// The window `move_between` moved landed on `to`, or the placement
+    /// ended without `undo_move`: window lookups may start again (#501).
+    pub fn placed(&mut self, moved: &Moved) {
+        self.turns.placed(moved.target.window_id, moved.placing);
     }
 
     /// Whether the user took window `window` back or made it, on `from`, `to`,
@@ -148,7 +164,7 @@ impl<H> Displays<H> {
     }
 
     /// Of an app's windows on the session's other displays, in the order
-    /// found, the first place_window may move onto display `to`: not one
+    /// found, the first `place_window` may move onto display `to`: not one
     /// the user took back or made, nor one on a display the user is
     /// operating. None when every one is refused.
     pub fn first_movable(
@@ -171,6 +187,7 @@ impl<H> Displays<H> {
     /// since (#413).
     pub fn undo_move(&mut self, moved: Moved) {
         let window = moved.target.window_id;
+        self.placed(&moved);
         let to_same = self
             .get(moved.to)
             .is_some_and(|d| d.lifetime == moved.to_lifetime);

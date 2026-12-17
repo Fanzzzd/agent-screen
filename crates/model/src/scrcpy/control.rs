@@ -2,6 +2,8 @@
 //! clipboard, encoded as `control_msg.c` does.
 
 /// The longest text one `INJECT_TEXT` message carries, in UTF-8 bytes.
+#[cfg(not(test))]
+use crate::prelude::*;
 pub const INJECT_TEXT_MAX_LEN: usize = 300;
 
 /// The longest text one `SET_CLIPBOARD` message carries, in UTF-8 bytes

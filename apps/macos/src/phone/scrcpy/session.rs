@@ -10,8 +10,8 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Read};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -69,7 +69,9 @@ impl Session {
         let control_socket = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
             .map_err(|e| format!("scrcpy control socket: {e}"))?;
         if let Err(e) = control_socket.set_nodelay(true) {
-            log::warn!("scrcpy: failed to enable TCP_NODELAY on control socket for {serial}: {e}");
+            tracing::warn!(
+                "scrcpy: failed to enable TCP_NODELAY on control socket for {serial}: {e}"
+            );
         }
         control_socket
             .set_write_timeout(Some(CONTROL_WRITE_TIMEOUT))
@@ -139,7 +141,7 @@ impl Session {
                 .spawn(move || {
                     let why = read_video(video, &control, &stop, &frames, &on_frame);
                     if !stop.load(Ordering::Relaxed) {
-                        log::warn!("scrcpy stream of {name} ({}) ended: {why}", control.serial);
+                        tracing::warn!("scrcpy stream of {name} ({}) ended: {why}", control.serial);
                     }
                     control.mark_dead();
                     ended.store(true, Ordering::Release);
@@ -149,9 +151,8 @@ impl Session {
 
         registry()
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .insert(serial.to_string(), Arc::downgrade(&control));
-        log::info!("scrcpy stream of {serial} started at {width}x{height}");
+        tracing::info!("scrcpy stream of {serial} started at {width}x{height}");
         let forwarded = std::mem::take(&mut half.forwarded);
         let child = half.child.take();
         Ok(Self {
@@ -199,17 +200,17 @@ impl Drop for Session {
         if let Err(err) = self.video.shutdown(Shutdown::Both)
             && err.kind() != std::io::ErrorKind::NotConnected
         {
-            log::debug!("scrcpy: video socket shutdown on {}: {err}", self.serial);
+            tracing::debug!("scrcpy: video socket shutdown on {}: {err}", self.serial);
         }
         if let Err(err) = self.control_shutdown.shutdown(Shutdown::Both)
             && err.kind() != std::io::ErrorKind::NotConnected
         {
-            log::debug!("scrcpy: control socket shutdown on {}: {err}", self.serial);
+            tracing::debug!("scrcpy: control socket shutdown on {}: {err}", self.serial);
         }
         if let Some(reader) = self.reader.take()
             && reader.join().is_err()
         {
-            log::warn!(
+            tracing::warn!(
                 "scrcpy: video reader thread of {} panicked during teardown",
                 self.serial
             );
@@ -218,13 +219,13 @@ impl Drop for Session {
             reap(child, Duration::from_millis(1500));
         }
         if self.forwarded && !remove_forward(&self.serial, self.port) {
-            log::warn!(
+            tracing::warn!(
                 "scrcpy: leftover adb forward tcp:{} on {} could not be removed",
                 self.port,
                 self.serial
             );
         }
-        log::info!(
+        tracing::info!(
             "scrcpy stream of {} stopped after {} frames",
             self.serial,
             self.frames.load(Ordering::Relaxed)
@@ -272,9 +273,9 @@ fn kill_remote_server(serial: &str, scid: u32) {
     ) {
         // `pkill` exits with status 1 when the remote server already stopped.
         if err.contains("exit status: 1") {
-            log::debug!("scrcpy: remote cleanup pkill {pattern} on {serial}: {err}");
+            tracing::debug!("scrcpy: remote cleanup pkill {pattern} on {serial}: {err}");
         } else {
-            log::warn!("scrcpy: remote cleanup pkill {pattern} on {serial} failed: {err}");
+            tracing::warn!("scrcpy: remote cleanup pkill {pattern} on {serial} failed: {err}");
         }
     }
 }
@@ -287,7 +288,7 @@ fn remove_forward(serial: &str, port: u16) -> bool {
     ) {
         Ok(_) => true,
         Err(e) => {
-            log::warn!("scrcpy: adb forward --remove tcp:{port} on {serial} failed: {e}");
+            tracing::warn!("scrcpy: adb forward --remove tcp:{port} on {serial} failed: {e}");
             false
         }
     }
@@ -323,7 +324,7 @@ fn reap(mut child: Child, grace: Duration) {
             Ok(None) if started.elapsed() < grace => std::thread::sleep(Duration::from_millis(20)),
             Ok(None) => break,
             Err(err) => {
-                log::warn!("scrcpy: failed to poll adb shell child during reap: {err}");
+                tracing::warn!("scrcpy: failed to poll adb shell child during reap: {err}");
                 break;
             }
         }
@@ -331,10 +332,10 @@ fn reap(mut child: Child, grace: Duration) {
     if let Err(err) = child.kill()
         && err.kind() != std::io::ErrorKind::InvalidInput
     {
-        log::warn!("scrcpy: failed to kill adb shell child: {err}");
+        tracing::warn!("scrcpy: failed to kill adb shell child: {err}");
     }
     if let Err(err) = child.wait() {
-        log::warn!("scrcpy: failed to wait on adb shell child: {err}");
+        tracing::warn!("scrcpy: failed to wait on adb shell child: {err}");
     }
 }
 
@@ -383,11 +384,11 @@ fn spawn_server(serial: &str, scid: u32) -> Result<Child, String> {
                         Ok(line) => {
                             let line = line.trim();
                             if !line.is_empty() {
-                                log::warn!("scrcpy-server {serial}: {line}");
+                                tracing::warn!("scrcpy-server {serial}: {line}");
                             }
                         }
                         Err(err) => {
-                            log::debug!("scrcpy-server {serial} log pipe read error: {err}");
+                            tracing::debug!("scrcpy-server {serial} log pipe read error: {err}");
                             break;
                         }
                     }
@@ -589,6 +590,7 @@ mod tests {
                     Ok((s, _)) => {
                         accepts_bg.fetch_add(1, Ordering::SeqCst);
                         held.push(s);
+                        assert_eq!(held.len(), 1, "the stalled socket must stay open");
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(10));

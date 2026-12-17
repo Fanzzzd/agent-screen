@@ -11,8 +11,7 @@ use std::collections::HashMap;
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Rect, capture, check, instance, json, open_stage, probe, run, sleep_ms,
-    start_test_app, stop_test_app,
+    Control, Rect, capture, check, json, open_stage, probe, run_e2e_en, sleep_ms,
 };
 use anyhow::{Context, Result};
 
@@ -20,16 +19,7 @@ use anyhow::{Context, Result};
 const SAME: i64 = 12;
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test();
-        stop_test_app();
-        result
-    })
+    run_e2e_en(test)
 }
 
 /// Unit number of every online display.
@@ -82,10 +72,13 @@ fn test() -> Result<()> {
             &format!("viewerpicture-{id}-display"),
             [bounds[0], bounds[1], bounds[2], bounds[3]],
         )?;
-        let difference: i64 =
-            probe(&["differ", shown.to_str().unwrap(), display.to_str().unwrap()])?
-                .parse()
-                .context("differ")?;
+        let difference: i64 = probe(&[
+            "differ",
+            &shown.to_string_lossy(),
+            &display.to_string_lossy(),
+        ])?
+        .parse()
+        .context("differ")?;
         check(
             &format!("the Viewer shows display {id}, by its frames' screen rect"),
             viewer["misrouted"] == false && difference < SAME,

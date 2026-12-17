@@ -4,7 +4,7 @@
 //! user's channel (Stable: the latest GitHub release; Nightly: the rolling
 //! `nightly` pre-release) at launch and every few hours
 //! (`agent_screen_model::update::CHECK_EVERY_SECS`) and downloads a new
-//! version in the background, checked against the EdDSA key in Info.plist.
+//! version in the background, checked against the `EdDSA` key in Info.plist.
 //! Installing replaces the app and restarts it, which ends every Agent
 //! Display, so it waits: Sparkle hands Agent Screen the install, the ready
 //! card tells the user, and Agent Screen runs it once no display is in use
@@ -23,8 +23,8 @@ use objc2::{AnyThread, define_class, msg_send, sel};
 use objc2_foundation::{
     NSBundle, NSDictionary, NSError, NSLocalizedDescriptionKey, NSString, NSUserDefaults,
 };
+use parking_lot::Mutex;
 use std::cell::{Cell, RefCell};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// `SPUUserUpdateChoiceSkip` in Sparkle's `SPUUserUpdateState.h`. Replying
@@ -93,7 +93,10 @@ define_class!(
             STANDARD_DRIVER.with(|d| {
                 d.borrow()
                     .as_ref()
-                    .map_or(Bool::NO, |inner| unsafe { msg_send![&**inner, respondsToSelector: sel] })
+                    .map_or(Bool::NO, |inner| {
+                        // SAFETY: `-respondsToSelector:` takes a SEL and returns BOOL; `inner` is Sparkle's live driver.
+                        unsafe { msg_send![&**inner, respondsToSelector: sel] }
+                    })
             })
         }
 
@@ -102,7 +105,10 @@ define_class!(
             STANDARD_DRIVER.with(|d| {
                 d.borrow()
                     .as_ref()
-                    .map_or(Bool::NO, |inner| unsafe { msg_send![&**inner, conformsToProtocol: protocol] })
+                    .map_or(Bool::NO, |inner| {
+                        // SAFETY: `-conformsToProtocol:` takes a Protocol object and returns BOOL; `inner` is Sparkle's live driver.
+                        unsafe { msg_send![&**inner, conformsToProtocol: protocol] }
+                    })
             })
         }
 
@@ -112,7 +118,7 @@ define_class!(
                 d.borrow()
                     .as_ref()
                     .map_or(std::ptr::null_mut(), |inner| {
-                        Retained::as_ptr(inner) as *mut AnyObject
+                        Retained::as_ptr(inner).cast_mut()
                     })
             })
         }
@@ -126,7 +132,7 @@ define_class!(
         ) {
             if !item_allowed(item) {
                 let version = display_version(item);
-                log::info!(
+                tracing::info!(
                     "update: canceling disallowed {version} installer because channel is {}",
                     channel().as_str()
                 );
@@ -138,22 +144,24 @@ define_class!(
             ACTIVE_ITEM_NIGHTLY.with(|f| f.set(item_is_nightly(item)));
             STANDARD_DRIVER.with(|d| {
                 if let Some(inner) = d.borrow().as_ref() {
-                    let _: () = unsafe {
-                        msg_send![
+                    // SAFETY: forwards the call Sparkle made to us with the same arguments, to the standard driver that
+                    // implements `-showUpdateFoundWithAppcastItem:state:reply:` and returns void.
+                    unsafe {
+                        let () = msg_send![
                             &**inner,
                             showUpdateFoundWithAppcastItem: item,
                             state: state,
                             reply: reply
-                        ]
-                    };
+                        ];
+                    }
                 }
             });
         }
 
         #[unsafe(method(showReadyToInstallAndRelaunch:))]
         fn show_ready_to_install(&self, reply: &DynBlock<dyn Fn(isize)>) {
-            if channel() == Channel::Stable && ACTIVE_ITEM_NIGHTLY.with(|f| f.get()) {
-                log::info!("update: canceling ready nightly install because channel is stable");
+            if channel() == Channel::Stable && ACTIVE_ITEM_NIGHTLY.with(Cell::get) {
+                tracing::info!("update: canceling ready nightly install because channel is stable");
                 ACTIVE_ITEM_NIGHTLY.with(|f| f.set(false));
                 CANCEL_PREPARED.with(|c| c.set(false));
                 reply.call((SPU_USER_UPDATE_CHOICE_SKIP,));
@@ -161,9 +169,11 @@ define_class!(
             }
             STANDARD_DRIVER.with(|d| {
                 if let Some(inner) = d.borrow().as_ref() {
-                    let _: () = unsafe {
-                        msg_send![&**inner, showReadyToInstallAndRelaunch: reply]
-                    };
+                    // SAFETY: forwards the call Sparkle made to us, with the same reply block, to the standard driver,
+                    // which implements `-showReadyToInstallAndRelaunch:` and returns void.
+                    unsafe {
+                        let () = msg_send![&**inner, showReadyToInstallAndRelaunch: reply];
+                    }
                 }
             });
         }
@@ -214,7 +224,7 @@ define_class!(
                 return Bool::YES;
             }
             let version = display_version(item);
-            log::info!(
+            tracing::info!(
                 "update: declining {version} because channel is {}",
                 channel().as_str()
             );
@@ -222,6 +232,8 @@ define_class!(
                 let domain = NSString::from_str("com.fanzzzd.AgentScreen.update");
                 let message =
                     NSString::from_str("Skipped a Nightly build after switching to Stable.");
+                // SAFETY: `NSLocalizedDescriptionKey` is a Foundation constant string, valid for the process; `error`
+                // is non-null (checked) and is Sparkle's NSError out-parameter, which this callback may write once.
                 unsafe {
                     let info: Retained<NSDictionary<NSString, AnyObject>> =
                         NSDictionary::from_slices(
@@ -250,7 +262,7 @@ define_class!(
         ) -> Bool {
             if !item_allowed(item) {
                 let version = display_version(item);
-                log::info!(
+                tracing::info!(
                     "update: rejecting downloaded {version} because channel is {}",
                     channel().as_str()
                 );
@@ -299,7 +311,7 @@ define_class!(
         ) -> Bool {
             if !item_allowed(item) {
                 let version = display_version(item);
-                log::info!(
+                tracing::info!(
                     "update: ignoring relaunch for {version} because channel is {}",
                     channel().as_str()
                 );
@@ -330,20 +342,20 @@ fn sparkle_install(install: &DynBlock<dyn Fn()>) -> Box<dyn Fn()> {
 fn ready(version: String, install: Box<dyn Fn()>) {
     let active = channel();
     if !agent_screen_model::update::channel_allows(active, &version) {
-        log::info!(
+        tracing::info!(
             "update: ignoring {version} because channel is {}",
             active.as_str()
         );
         return;
     }
-    log::info!("update: {version} is downloaded and waits to be installed");
+    tracing::info!("update: {version} is downloaded and waits to be installed");
     PENDING.with(|p| *p.borrow_mut() = Some((version, install)));
     native::send(Native::UpdateReady);
 }
 
 /// A made-up downloaded update for scripts, as Sparkle hands one over.
 /// Its install only counts (`debug_installs`); nothing restarts.
-pub fn debug_ready(version: String) {
+pub(crate) fn debug_ready(version: String) {
     ready(
         version,
         Box::new(|| {
@@ -353,16 +365,18 @@ pub fn debug_ready(version: String) {
 }
 
 /// Installs of `debug_ready`'s updates so far.
-pub fn debug_installs() -> usize {
+pub(crate) fn debug_installs() -> usize {
     DEBUG_INSTALLS.load(Ordering::Relaxed)
 }
 
 fn display_version(item: &AnyObject) -> String {
+    // SAFETY: `-displayVersionString` returns an NSString or nil.
     let version: Option<Retained<NSString>> = unsafe { msg_send![item, displayVersionString] };
     version.map(|v| v.to_string()).unwrap_or_default()
 }
 
 fn bundle_version(item: &AnyObject) -> String {
+    // SAFETY: `-versionString` returns an NSString or nil.
     let version: Option<Retained<NSString>> = unsafe { msg_send![item, versionString] };
     version.map(|v| v.to_string()).unwrap_or_default()
 }
@@ -378,7 +392,7 @@ fn item_allowed(item: &AnyObject) -> bool {
         && agent_screen_model::update::channel_allows(active, &bundle_version(item))
 }
 
-/// A feed for tests: AGENTSCREEN_UPDATE_FEED, honored only where the test
+/// A feed for tests: `AGENTSCREEN_UPDATE_FEED`, honored only where the test
 /// control methods are.
 fn test_feed() -> Option<String> {
     let debug =
@@ -390,13 +404,13 @@ fn test_feed() -> Option<String> {
 }
 
 /// The feed Sparkle reads: a script's test feed first, then the channel's.
-pub fn feed() -> String {
+pub(crate) fn feed() -> String {
     test_feed().unwrap_or_else(|| channel().feed_url(agent_screen_model::update::REPO))
 }
 
 /// The update channel the user picked in Settings, Stable without one.
-pub fn channel() -> Channel {
-    let mut cached = CHANNEL.lock().unwrap_or_else(|e| e.into_inner());
+pub(crate) fn channel() -> Channel {
+    let mut cached = CHANNEL.lock();
     *cached.get_or_insert_with(load_channel)
 }
 
@@ -406,16 +420,16 @@ pub fn channel() -> Channel {
 /// Stable drops any pending Nightly install block so the idle timer or
 /// Restart to Update never installs a Nightly after leaving the channel.
 /// False when `channel` was already the one.
-pub fn set_channel(channel: Channel) -> bool {
+pub(crate) fn set_channel(channel: Channel) -> bool {
     {
-        let mut cached = CHANNEL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cached = CHANNEL.lock();
         if *cached.get_or_insert_with(load_channel) == channel {
             return false;
         }
         *cached = Some(channel);
     }
     save_channel(channel);
-    log::info!("update: channel is {}, feed {}", channel.as_str(), feed());
+    tracing::info!("update: channel is {}, feed {}", channel.as_str(), feed());
     if channel == Channel::Stable {
         let dropped = PENDING.with(|p| {
             let mut slot = p.borrow_mut();
@@ -429,7 +443,7 @@ pub fn set_channel(channel: Channel) -> bool {
             }
         });
         if let Some(version) = dropped {
-            log::info!("update: dropped pending nightly {version} after switching to stable");
+            tracing::info!("update: dropped pending nightly {version} after switching to stable");
             native::send(Native::UpdateReady);
         }
         // Abort any in-flight Nightly download (via old SPUUpdater dealloc)
@@ -455,14 +469,14 @@ fn load_channel() -> Channel {
 
 fn save_channel(channel: Channel) {
     if !crate::state::store().put(&channel) {
-        log::warn!("update: couldn't save the channel");
+        tracing::warn!("update: couldn't save the channel");
     }
 }
 
 /// Start Sparkle, when this build carries it. Only the user's own Agent
 /// Screen updates itself; a test or development instance doesn't, unless
 /// a script gives it a test feed.
-pub fn start() {
+pub(crate) fn start() {
     if agent_screen_mcp::endpoint::instance().is_some() && test_feed().is_none() {
         return;
     }
@@ -475,8 +489,9 @@ pub fn start() {
             return;
         };
         // Sparkle, signed with the app, from its own Frameworks folder.
+        // SAFETY: loads Sparkle from this app's own signed Frameworks folder, on the main thread; its initialisers have no preconditions of ours.
         if !unsafe { bundle.load() } {
-            log::warn!("update: couldn't load {path}");
+            tracing::warn!("update: couldn't load {path}");
             return;
         }
     }
@@ -508,14 +523,14 @@ fn restart_updater() {
 
 /// True while a prepared Nightly `Autoupdate` installer is still being
 /// canceled after leaving the Nightly channel.
-pub fn disarming() -> bool {
+pub(crate) fn disarming() -> bool {
     DISARMING_NIGHTLY.load(Ordering::Acquire)
 }
 
 /// Run `done` on the main thread once any in-progress Nightly installer
 /// cancellation finishes, or immediately if none is active. Caps the wait at
 /// 3 seconds so quitting can never hang.
-pub fn when_disarmed(done: impl FnOnce() + 'static) {
+pub(crate) fn when_disarmed(done: impl FnOnce() + 'static) {
     if !disarming() {
         done();
         return;
@@ -537,14 +552,16 @@ fn finish_disarming() {
 
 fn start_updater() -> bool {
     let Some(updater_class) = AnyClass::get(c"SPUUpdater") else {
-        log::warn!("update: Sparkle has no SPUUpdater");
+        tracing::warn!("update: Sparkle has no SPUUpdater");
         return false;
     };
     let Some(driver_class) = AnyClass::get(c"SPUStandardUserDriver") else {
-        log::warn!("update: Sparkle has no SPUStandardUserDriver");
+        tracing::warn!("update: Sparkle has no SPUStandardUserDriver");
         return false;
     };
     let host = NSBundle::mainBundle();
+    // SAFETY: `+alloc` gives an uninitialised SPUStandardUserDriver, which `-initWithHostBundle:delegate:` consumes
+    // with an NSBundle and a nil delegate and returns initialised, or nil.
     let standard: Option<Retained<AnyObject>> = unsafe {
         let allocated: Allocated<AnyObject> = msg_send![driver_class, alloc];
         msg_send![
@@ -556,11 +573,16 @@ fn start_updater() -> bool {
     let Some(standard) = standard else {
         return false;
     };
+    // SAFETY: `UserDriver` is defined in this file and inherits `NSObject`, whose `-init` takes no arguments.
     let user_driver: Retained<UserDriver> = unsafe { msg_send![UserDriver::alloc(), init] };
+    // SAFETY: as for `UserDriver`, with `Delegate`.
     let delegate: Retained<Delegate> = unsafe { msg_send![Delegate::alloc(), init] };
     // Store the standard driver before initializing SPUUpdater so any
     // forwarded protocol checks during init see it.
     STANDARD_DRIVER.with(|d| *d.borrow_mut() = Some(standard));
+    // SAFETY: `+alloc` gives an uninitialised SPUUpdater, which
+    // `-initWithHostBundle:applicationBundle:userDriver:delegate:` consumes with two NSBundles, an SPUUserDriver and an
+    // SPUUpdaterDelegate object, and returns initialised, or nil.
     let updater: Option<Retained<AnyObject>> = unsafe {
         let allocated: Allocated<AnyObject> = msg_send![updater_class, alloc];
         msg_send![
@@ -575,22 +597,25 @@ fn start_updater() -> bool {
         STANDARD_DRIVER.with(|d| *d.borrow_mut() = None);
         return false;
     };
+    // SAFETY: `-startUpdater:` takes an optional NSError** (null here) and returns BOOL.
     let started: Bool =
         unsafe { msg_send![&*updater, startUpdater: std::ptr::null_mut::<*mut NSError>()] };
     if !started.as_bool() {
-        log::warn!("update: Sparkle failed to start");
+        tracing::warn!("update: Sparkle failed to start");
         STANDARD_DRIVER.with(|d| *d.borrow_mut() = None);
         return false;
     }
-    log::info!(
+    tracing::info!(
         "update: Sparkle started, channel {}, feed {}",
         channel().as_str(),
         feed()
     );
     // Every few hours while the app runs, and once now: a Mac that sleeps
     // through the scheduled check still hears of a release at launch.
-    let every = agent_screen_model::update::CHECK_EVERY_SECS as f64;
-    let _: () = unsafe { msg_send![&*updater, setUpdateCheckInterval: every] };
+    let every =
+        f64::from(u32::try_from(agent_screen_model::update::CHECK_EVERY_SECS).unwrap_or(u32::MAX));
+    // SAFETY: `-setUpdateCheckInterval:` takes an NSTimeInterval (double) and returns void.
+    let () = unsafe { msg_send![&*updater, setUpdateCheckInterval: every] };
     UPDATER.with(|u| *u.borrow_mut() = Some(updater));
     USER_DRIVER.with(|u| *u.borrow_mut() = Some(user_driver));
     DELEGATE.with(|d| *d.borrow_mut() = Some(delegate));
@@ -605,75 +630,77 @@ fn clear_skipped_version() {
 }
 
 /// Whether this build updates itself.
-pub fn available() -> bool {
+pub(crate) fn available() -> bool {
     UPDATER.with(|u| u.borrow().is_some())
 }
 
 /// Check now, with Sparkle's window: Check for Updates… in the menu.
-pub fn check() {
+pub(crate) fn check() {
     UPDATER.with(|u| {
         if let Some(updater) = u.borrow().as_ref() {
-            let _: () = unsafe { msg_send![&**updater, checkForUpdates] };
+            // SAFETY: `-checkForUpdates` takes no arguments and returns void.
+            let () = unsafe { msg_send![&**updater, checkForUpdates] };
         }
     });
 }
 
 /// Check now without a window, as the scheduled check does: at launch,
 /// and for scripts.
-pub fn check_in_background() {
+pub(crate) fn check_in_background() {
     UPDATER.with(|u| {
         if let Some(updater) = u.borrow().as_ref() {
-            let _: () = unsafe { msg_send![&**updater, checkForUpdatesInBackground] };
+            // SAFETY: `-checkForUpdatesInBackground` takes no arguments and returns void.
+            let () = unsafe { msg_send![&**updater, checkForUpdatesInBackground] };
         }
     });
 }
 
 /// The version of the update waiting to be installed.
-pub fn pending() -> Option<String> {
+pub(crate) fn pending() -> Option<String> {
     PENDING.with(|p| p.borrow().as_ref().map(|(v, _)| v.clone()))
 }
 
 /// Install the waiting update and restart Agent Screen. Ends every Agent
 /// Display.
-pub fn install() {
+pub(crate) fn install() {
     let pending = PENDING.with(|p| p.borrow_mut().take());
     if let Some((version, block)) = pending {
         let active = channel();
         if !agent_screen_model::update::channel_allows(active, &version) {
-            log::info!(
+            tracing::info!(
                 "update: dropping pending {version} because channel is {}",
                 active.as_str()
             );
             native::send(Native::UpdateReady);
             return;
         }
-        log::info!("update: installing and restarting");
+        tracing::info!("update: installing and restarting");
         block();
     }
 }
 
-pub fn set_agents_using(count: usize) {
+pub(crate) fn set_agents_using(count: usize) {
     if AGENTS_USING.swap(count, Ordering::Relaxed) != count {
-        log::debug!("update: agents use {count} Agent Displays");
+        tracing::debug!("update: agents use {count} Agent Displays");
     }
 }
 
 /// The count Install and Relaunch reads, for scripts.
-pub fn agents_using() -> usize {
+pub(crate) fn agents_using() -> usize {
     AGENTS_USING.load(Ordering::Relaxed)
 }
 
 /// The last version the Update card told the user about, in the
 /// instance's store, so the card shows once per version across restarts
 /// and the e2e instance keeps its own.
-pub fn load_told() -> Option<String> {
+pub(crate) fn load_told() -> Option<String> {
     use agent_screen_store::records::UpdateTold;
     crate::state::store().get::<UpdateTold>().map(|told| told.0)
 }
 
-pub fn save_told(version: &str) {
+pub(crate) fn save_told(version: &str) {
     use agent_screen_store::records::UpdateTold;
     if !crate::state::store().put(&UpdateTold(version.into())) {
-        log::warn!("update: couldn't save the version told");
+        tracing::warn!("update: couldn't save the version told");
     }
 }

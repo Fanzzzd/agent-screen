@@ -5,10 +5,12 @@
 //! browser's web elements take no accessibility press, so every agent's
 //! browser work stopped. A second process with its own `--user-data-dir`
 //! is never the user's front app, and Agent Screen starts it with its
-//! private DevTools pipe (ADR 0010). Its profile persists, so a sign-in the
+//! private `DevTools` pipe (ADR 0010). Its profile persists, so a sign-in the
 //! user does there once carries over to later sessions.
 
-use std::path::{Path, PathBuf};
+use crate::host::{Path, PathBuf};
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// The folder in Agent Screen's support folder that holds the agents'
 /// browser profiles, one per browser.
@@ -158,7 +160,7 @@ pub fn verified(bundle_id: &str) -> bool {
 /// agents' windows in the user's process when the user runs it, as before
 /// ADR 0022, and starts as asked when no one does.
 /// `running`: the browser's processes, each with its command line.
-/// `piped`: the pids Agent Screen holds a DevTools pipe to.
+/// `piped`: the pids Agent Screen holds a `DevTools` pipe to.
 /// `refuses`: the browser is known to refuse a second instance.
 pub fn plan(
     chromium_browser: bool,
@@ -266,6 +268,10 @@ pub enum NewPage {
 
 /// What is known as a page appears in the agents' instance.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts the shell reports, each read on its own"
+)]
 pub struct PageOrigin {
     /// A page opened it, as a link with a target or `window.open`.
     pub opener: bool,
@@ -320,7 +326,7 @@ pub struct AgentsUse {
 
 impl AgentsUse {
     pub const fn new() -> Self {
-        AgentsUse {
+        Self {
             holds: 0,
             quitting: 0,
         }
@@ -396,12 +402,12 @@ pub fn was_refused(quit_at_once: bool, users_still_run: bool) -> bool {
     quit_at_once && users_still_run
 }
 
-/// The switches that would open a DevTools port, which any local process
+/// The switches that would open a `DevTools` port, which any local process
 /// could use to drive the agents' signed-in profile.
 const DEBUGGING_PORT: [&str; 2] = ["--remote-debugging-port", "--remote-debugging-address"];
 
 /// The agent's arguments for the agents' instance, without switches that
-/// open a DevTools port: Agent Screen's own channel is a private pipe.
+/// open a `DevTools` port: Agent Screen's own channel is a private pipe.
 pub fn without_debugging_port(arguments: &[String]) -> Vec<String> {
     arguments
         .iter()
@@ -419,7 +425,7 @@ mod tests {
     use super::*;
 
     fn s(items: &[&str]) -> Vec<String> {
-        items.iter().map(|s| s.to_string()).collect()
+        items.iter().map(ToString::to_string).collect()
     }
 
     const SUPPORT: &str = "/Users/u/Library/Application Support/Agent Screen";

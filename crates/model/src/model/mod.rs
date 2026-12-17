@@ -3,6 +3,8 @@
 //!
 //! `H` is the platform's handle that keeps a display alive. Tests use `()`.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 mod display;
 mod displays;
 mod displays_access;
@@ -16,7 +18,7 @@ mod types;
 
 pub use crate::request::{ControlAsk, Wait};
 pub use display::Display;
-pub use displays::{Displays, RecordSerialsMap, SpaceEligibleMap};
+pub use displays::{Displays, RecordSerialsMap, SpaceEligibleMap, UnheldMap};
 pub use geometry::{FrameRequest, Rect, frame_in_shot, shot_scale, usable_area};
 pub use serials::{
     HELP_STEP_CHARS, HELP_STEPS, SIZE_SLOTS, SerialBook, SerialSizes, heard_apps, help_steps,

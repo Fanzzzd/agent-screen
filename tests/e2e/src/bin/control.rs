@@ -1,5 +1,5 @@
 //! Control state against the running debug app: Takeover refusal and
-//! wait_for_control. Needs no Screen Recording or Accessibility grant.
+//! `wait_for_control`. Needs no Screen Recording or Accessibility grant.
 //!
 //!     cargo e2e control
 
@@ -21,6 +21,7 @@ fn takeover(display_id: u64, active: bool) -> Result<Value> {
     )
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn main() -> ExitCode {
     run(|| {
         let session = format!("control-{}", now_ms());

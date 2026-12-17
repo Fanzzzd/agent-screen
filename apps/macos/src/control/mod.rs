@@ -1,17 +1,18 @@
-pub mod agent;
+pub(crate) mod agent;
 mod app_notes;
 mod debug;
 #[cfg(debug_assertions)]
 mod debug_visual;
 
-/// Test hooks: debug builds, or AGENTSCREEN_DEBUG=1.
+/// Test hooks: debug builds, or `AGENTSCREEN_DEBUG=1`.
 pub(crate) use debug::enabled as debug_methods;
-pub mod front_hold;
+pub(crate) mod front_hold;
 mod front_queue;
-pub mod phone;
-pub mod server;
-pub mod shared_app;
+pub(crate) mod phone;
+pub(crate) mod server;
+pub(crate) mod shared_app;
 pub(crate) mod turn;
+pub(crate) mod ui_bridge;
 mod values;
 
 /// Run `f`, which waits on another process, off the UI thread.

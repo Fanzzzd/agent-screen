@@ -6,10 +6,11 @@ use crate::phone::android;
 use agent_screen_model::scrcpy::TouchAction;
 use core_foundation::base::TCFType;
 use core_video::pixel_buffer::CVPixelBufferRef;
+use parking_lot::Mutex;
 use std::ffi::c_void;
 use std::io::Write as _;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Report a line on stdout; the test runs with `--nocapture`.
@@ -103,7 +104,7 @@ fn start(serial: &str, size: (u32, u32), frames: &Arc<Frames>) -> Session {
             if !ok {
                 frames.bad.fetch_add(1, Ordering::Relaxed);
             }
-            frames.arrivals.lock().unwrap().push(Instant::now());
+            frames.arrivals.lock().push(Instant::now());
         })
         .expect("scrcpy session")
     };
@@ -165,7 +166,7 @@ fn scroll_rate(serial: &str, size: (u32, u32), session: &Session) {
 fn quiet(arrivals: &Mutex<Vec<Instant>>) -> usize {
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {
-        let last = arrivals.lock().unwrap().last().copied();
+        let last = arrivals.lock().last().copied();
         if last.is_none_or(|t| t.elapsed() > Duration::from_millis(400))
             || Instant::now() > deadline
         {
@@ -173,18 +174,17 @@ fn quiet(arrivals: &Mutex<Vec<Instant>>) -> usize {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    arrivals.lock().unwrap().len()
+    arrivals.lock().len()
 }
 
 /// Milliseconds from `t` to frame `n`, if it arrives within 2 s.
 fn next_frame(arrivals: &Mutex<Vec<Instant>>, n: usize, t: Instant) -> Option<u64> {
     let deadline = Instant::now() + Duration::from_secs(2);
-    while arrivals.lock().unwrap().len() == n && Instant::now() < deadline {
+    while arrivals.lock().len() == n && Instant::now() < deadline {
         std::thread::sleep(Duration::from_micros(500));
     }
     arrivals
         .lock()
-        .unwrap()
         .get(n)
         .map(|at| u64::try_from(at.duration_since(t).as_millis()).unwrap())
 }
@@ -206,7 +206,7 @@ fn input_latency(serial: &str, size: (u32, u32), arrivals: &Mutex<Vec<Instant>>)
         // A finger keeps moving, once a frame, until the picture follows.
         let mut y = y0;
         let deadline = t + Duration::from_secs(2);
-        while arrivals.lock().unwrap().len() == n && Instant::now() < deadline {
+        while arrivals.lock().len() == n && Instant::now() < deadline {
             y = (y - 6.0).max(y1);
             control.touch(TouchAction::Move, (x, y), size).unwrap();
             std::thread::sleep(Duration::from_millis(8));

@@ -2,7 +2,7 @@
 // The Worker lets browsers keep versioned /media/ files, /styles.css and /analytics.js for a year, so run this after any of them changes.
 // `node scripts/version-media.mjs --check` changes nothing and exits 1 if a version is stale.
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -26,9 +26,54 @@ export function withVersion(query, version) {
   return `?${out.join(sep)}`;
 }
 
-// Rewrites every asset URL in one HTML string; versionOf(path) gives the hash for a path such as /styles.css.
+const TEXT_META = /^(?:og:(?:title|description|site_name)|twitter:(?:title|description)|description)$/i;
+const TEXT_ITEM = /^(?:headline|name|description)$/;
+const TEXT_JSON = new Set(["headline", "name", "description", "alternativeHeadline", "caption", "text"]);
+const ATTRIBUTE = /(\s+([^\s=/>]+)\s*=\s*)("[^"]*"|'[^']*'|[^\s>]+)/g;
+
+// Match markup and raw text elements, leaving ordinary text nodes alone.
+const TAG_END = /(?:[^>"']|"[^"]*"|'[^']*')*>/.source;
+const MARKUP = new RegExp(
+  String.raw`<!--[\s\S]*?-->|(<(script|style|title)(?=[\s/>])${TAG_END})(?<!\/>)([\s\S]*?)<\/\2\s*>|<[a-z]${TAG_END}`,
+  "gi",
+);
+
+function textMeta(tag) {
+  for (const [, , key, raw] of tag.matchAll(ATTRIBUTE)) {
+    const value = raw.replace(/^["']|["']$/g, "");
+    if (/^(name|property)$/i.test(key) && TEXT_META.test(value)) return true;
+    if (/^itemprop$/i.test(key) && value.split(/\s+/).some((item) => TEXT_ITEM.test(item))) return true;
+  }
+  return false;
+}
+
+// Array entries and JSON-LD values, lists and sets inherit their enclosing property.
+// Edit string tokens in place to preserve JSON whitespace and escapes.
+function versionJson(json, version) {
+  const parents = [];
+  let field;
+  return json.replace(/"((?:\\.|[^"\\])*)"(\s*:)?|[{}[\]]/g, (token, text, colon) => {
+    if (colon) field = ["@value", "@list", "@set"].includes(text) ? parents.at(-1) : text;
+    else if (token === "{" || token === "[") parents.push(field);
+    else if (token === "}" || token === "]") field = parents.pop();
+    else if (!TEXT_JSON.has(field)) return version(token);
+    return token;
+  });
+}
+
 export function versionUrls(html, versionOf) {
-  return html.replace(ASSET_URL, (_, path, query) => `${path}${withVersion(query, versionOf(path))}`);
+  const version = (text) => text.replace(ASSET_URL, (_, path, query) => path + withVersion(query, versionOf(path)));
+  return html.replace(MARKUP, (block, tag, kind, body) => {
+    if (block.startsWith("<!--")) return block;
+    if (/^title$/i.test(kind)) return version(tag) + block.slice(tag.length);
+    if (/^<meta(?=[\s/>])/i.test(block) && textMeta(block)) {
+      return block.replace(ATTRIBUTE, (attr, prefix, key) => /^content$/i.test(key) ? attr : version(attr));
+    }
+    if (/^script$/i.test(kind) && /\stype\s*=\s*["']?\s*application\/ld\+json\s*["'>]/i.test(tag)) {
+      return version(tag) + versionJson(body, version) + block.slice(tag.length + body.length);
+    }
+    return version(block);
+  });
 }
 
 function collectHtml(dir, out = []) {
@@ -114,4 +159,5 @@ function main() {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
+// Through a symlinked path (/tmp is /private/tmp) too: Node loads the module by its real path.
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) main();

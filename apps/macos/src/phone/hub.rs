@@ -1,4 +1,4 @@
-//! Route-dispatched facade over every [`PhoneDriver`] adapter (ADR 0037).
+//! Route-dispatched facade over every [`PhoneDriver`] adapter.
 //!
 //! Callers in `control/` and `ui/` go through this module (re-exported at the
 //! root of `crate::phone`) instead of branching on `PhonePlatform` or naming
@@ -7,8 +7,8 @@
 use super::driver::{Changed, PhoneDriver, PhoneError};
 use super::setup::{SetupAction, SetupPlan};
 use super::{
-    ActionOutput, ActionRequest, DirectInput, PhoneAction, PhoneShot, android, ios_cd,
-    ios_mirroring, ios_sim, ios_usb, remote, synthetic, viewer_input, wda, window,
+    ActionOutput, DirectInput, PhoneAction, PhoneShot, android, ios_cd, ios_mirroring, ios_sim,
+    ios_usb, remote, synthetic, viewer_input, wda, window,
 };
 use agent_screen_model::phone::{PhoneInfo, PhoneRoute};
 use agent_screen_model::phone_caps::{PhoneCaps, PointerMode};
@@ -35,43 +35,43 @@ fn driver(route: PhoneRoute) -> &'static dyn PhoneDriver {
     }
 }
 
-/// Discover all connected phones across every local, remote, and synthetic
-/// driver concurrently. Blocking: call off the main thread.
+/// Discovery sources run concurrently. A single USB scan selects the driver
+/// for each iPhone. Device drivers operate on already selected routes.
 pub(crate) fn discover_all() -> Vec<PhoneInfo> {
-    let h_android = std::thread::spawn(|| ANDROID.discover());
-    // USB iPhones on every iOS USB route, from one usbmuxd pass.
-    let h_usb = std::thread::spawn(ios_usb::discover);
-    let h_cd = std::thread::spawn(|| IOS_COREDEVICE.discover());
-    let h_mirror = std::thread::spawn(|| IOS_MIRRORING.discover());
-    let h_sim = std::thread::spawn(|| IOS_SIM.discover());
+    let sources = [
+        (
+            "android",
+            std::thread::spawn(|| {
+                let mut devices = android::discover();
+                remote::merge_remote_android(&mut devices);
+                devices
+            }),
+        ),
+        ("ios_usb", std::thread::spawn(ios_usb::discover)),
+        ("ios_mirroring", std::thread::spawn(ios_mirroring::discover)),
+        ("ios_sim", std::thread::spawn(ios_sim::discover)),
+    ];
     let h_remote_ios = std::thread::spawn(remote::discover_remote_ios);
-
     let mut all = Vec::new();
-    for (label, handle) in [
-        ("android", h_android),
-        ("ios_usb", h_usb),
-        ("ios_cd", h_cd),
-        ("ios_mirroring", h_mirror),
-        ("ios_sim", h_sim),
-    ] {
-        match handle.join() {
-            Ok(list) => all.extend(list),
-            Err(_) => log::warn!("phone: {label} discovery thread panicked"),
+    for (label, handle) in sources {
+        if let Ok(list) = handle.join() {
+            all.extend(list);
+        } else {
+            tracing::warn!("phone: {label} discovery thread panicked");
         }
     }
-    match h_remote_ios.join() {
-        Ok(list) => {
-            for info in list {
-                if let Some(existing) = all.iter_mut().find(|p| p.id == info.id) {
-                    *existing = info;
-                } else {
-                    all.push(info);
-                }
+    if let Ok(list) = h_remote_ios.join() {
+        for info in list {
+            if let Some(existing) = all.iter_mut().find(|p| p.id == info.id) {
+                *existing = info;
+            } else {
+                all.push(info);
             }
         }
-        Err(_) => log::warn!("phone: remote_ios discovery thread panicked"),
+    } else {
+        tracing::warn!("phone: remote_ios discovery thread panicked");
     }
-    all.extend(SYNTHETIC.discover());
+    all.extend(synthetic::discover());
 
     // Only probe the local Xcode/WDA environment when a local WDA-routed USB
     // iPhone actually needs setup — never for CoreDevice or remote endpoints.
@@ -102,24 +102,6 @@ pub(crate) fn secure_overlay(
 /// camera is in use, as during a call.
 pub(crate) fn media_busy(info: &PhoneInfo) -> bool {
     ios_cd::media_busy(info)
-}
-
-/// Why `info` is no longer ready by its route's own state, as after a
-/// capture on a USB iPhone whose tunnel died (#452); `None` while ready or
-/// for a route that keeps no such state. No I/O: reads what the last
-/// operation left.
-pub(crate) fn not_ready_note(info: &PhoneInfo) -> Option<String> {
-    match info.route {
-        PhoneRoute::IosCoreDevice => ios_cd::not_ready_note(&info.serial),
-        PhoneRoute::IosUsbPending
-        | PhoneRoute::Adb
-        | PhoneRoute::AdbEndpoint
-        | PhoneRoute::IosWda
-        | PhoneRoute::IosWdaEndpoint
-        | PhoneRoute::IphoneMirroring
-        | PhoneRoute::IosSimulator
-        | PhoneRoute::Synthetic => None,
-    }
 }
 
 /// Whether the Viewer streams pointer events live to `info` instead of
@@ -171,21 +153,22 @@ pub(crate) fn ui_tree(info: &PhoneInfo) -> Result<PhoneTree, PhoneError> {
     driver(info.route).ui_tree(info)
 }
 
-/// Perform an action on `info` and capture the single post-action screenshot
-/// when `req.screenshot` is true. `req` is parsed here, once, into the
-/// [`PhoneAction`] every driver encodes. Blocking: call off the main thread.
-pub(crate) fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, PhoneError> {
-    let action = PhoneAction::parse(req).map_err(PhoneError::failed)?;
+/// Capture at most one follow-up picture, only when the caller needs one.
+pub(crate) fn perform(
+    info: &PhoneInfo,
+    action: &PhoneAction,
+    screenshot: bool,
+) -> Result<ActionOutput, PhoneError> {
     let drv = driver(info.route);
-    let mut out = drv.perform(info, &action)?;
-    if req.screenshot && out.shot.is_none() {
-        if action != PhoneAction::ListApps && info.route != PhoneRoute::Synthetic {
+    let mut out = drv.perform(info, action)?;
+    if screenshot && out.shot.is_none() {
+        if *action != PhoneAction::ListApps && info.route != PhoneRoute::Synthetic {
             std::thread::sleep(Duration::from_millis(120));
         }
         match drv.capture(info) {
             Ok(shot) => out.shot = Some(shot),
             Err(err) if matches!(info.route, PhoneRoute::IosWda | PhoneRoute::IosWdaEndpoint) => {
-                log::warn!(
+                tracing::warn!(
                     "phone {}: post-action screenshot failed: {}",
                     info.id,
                     err.message
@@ -275,7 +258,7 @@ pub(crate) fn reap_leftovers() {
         .name("phone-reap-leftovers".into())
         .spawn(wda::reap_leftover_tunnels)
     {
-        log::warn!("phone: failed to spawn leftover-tunnel cleanup thread: {err}");
+        tracing::warn!("phone: failed to spawn leftover-tunnel cleanup thread: {err}");
     }
 }
 
@@ -305,7 +288,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
+        let Ok(entries) = fs_err::read_dir(dir) else {
             return;
         };
         for entry in entries.flatten() {
@@ -327,7 +310,7 @@ mod tests {
             collect_rs_files(&root.join(dir), &mut ui_files);
         }
         for path in ui_files {
-            let src = std::fs::read_to_string(&path)
+            let src = fs_err::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
             assert!(
                 !src.contains("PhonePlatform::"),
@@ -343,7 +326,7 @@ mod tests {
             "expected Rust source files under src/phone/stream"
         );
         for path in stream_files {
-            let src = std::fs::read_to_string(&path)
+            let src = fs_err::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
             assert!(
                 !src.contains("PhonePlatform::"),
@@ -368,7 +351,7 @@ mod tests {
                 "expected Rust source files under src/{subdir}"
             );
             for path in files {
-                let src = std::fs::read_to_string(&path)
+                let src = fs_err::read_to_string(&path)
                     .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
                 for needle in forbidden_backends {
                     assert!(

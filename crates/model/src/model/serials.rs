@@ -1,5 +1,7 @@
 use super::Rect;
-use std::collections::BTreeMap;
+#[cfg(not(test))]
+use crate::prelude::*;
+use alloc::collections::BTreeMap;
 
 /// A Help Request carries at most this many steps, each at most this long:
 /// the user reads them beside the display while doing them.
@@ -38,10 +40,10 @@ pub fn heard_apps(
     windows: &[(i32, Rect, bool)],
     display: &Rect,
 ) -> (
-    std::collections::BTreeSet<i32>,
-    std::collections::BTreeSet<i32>,
+    alloc::collections::BTreeSet<i32>,
+    alloc::collections::BTreeSet<i32>,
 ) {
-    use std::collections::BTreeSet;
+    use alloc::collections::BTreeSet;
     let here = |(_, b, shown): &&(i32, Rect, bool)| *shown && display.contains(b.mid());
     let on: BTreeSet<i32> = windows.iter().filter(here).map(|w| w.0).collect();
     let elsewhere: BTreeSet<i32> = windows.iter().filter(|w| !here(w)).map(|w| w.0).collect();
@@ -49,28 +51,28 @@ pub fn heard_apps(
 }
 
 /// The serial for a new display: the lowest from `first` that no display
-/// holds. macOS keeps a ColorSync record for every display serial it has
-/// seen, and WindowServer reads all of them once per online display each
+/// holds. macOS keeps a `ColorSync` record for every display serial it has
+/// seen, and `WindowServer` reads all of them once per online display each
 /// time displays change, giving up after 50 ms and asking again every 5 s.
 /// Counting serials up grows that list without end; reusing them bounds it
 /// to the most displays held at once.
-pub fn lowest_free_serial(first: u32, taken: &std::collections::BTreeSet<u32>) -> u32 {
-    (first..)
+pub fn lowest_free_serial(first: u32, taken: &alloc::collections::BTreeSet<u32>) -> u32 {
+    (first..=u32::MAX)
         .find(|serial| !taken.contains(serial))
         .expect("a free serial")
 }
 
 /// Serials from an instance's first that each keep one display size
-/// (`SerialSizes`), within the ones ColorSync reclaim keeps (16).
+/// (`SerialSizes`), within the ones `ColorSync` reclaim keeps (16).
 pub const SIZE_SLOTS: u32 = 8;
 
 /// The size each serial of an instance was last leased for, in points,
-/// with when (seconds since 1970). WindowServer keeps one stored
+/// with when (seconds since 1970). `WindowServer` keeps one stored
 /// arrangement per set of display identities, and a serial is part of a
 /// display's identity: a serial leased at one size, then another, has its
 /// set's arrangement replaced each time, and macOS mirrors the next
 /// display of the first size again (#220). One serial per size keeps each
-/// size's arrangement, at the cost of a ColorSync record per size (at
+/// size's arrangement, at the cost of a `ColorSync` record per size (at
 /// most `SIZE_SLOTS`).
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct SerialSizes {
@@ -87,7 +89,7 @@ impl SerialSizes {
     pub fn serial_for(
         &self,
         first: u32,
-        taken: &std::collections::BTreeSet<u32>,
+        taken: &alloc::collections::BTreeSet<u32>,
         size: (u32, u32),
     ) -> u32 {
         let free: Vec<u32> = (first..first + SIZE_SLOTS)
@@ -167,7 +169,7 @@ impl SerialBook {
         &mut self,
         load: impl FnOnce() -> Result<Option<SerialSizes>, E>,
         first: u32,
-        taken: &std::collections::BTreeSet<u32>,
+        taken: &alloc::collections::BTreeSet<u32>,
         size: (u32, u32),
         at: u64,
     ) -> u32 {
@@ -180,10 +182,5 @@ impl SerialBook {
             }
             None => SerialSizes::default().serial_for(first, taken, size),
         }
-    }
-
-    /// Whether the stored record was read.
-    pub fn is_loaded(&self) -> bool {
-        self.0.is_some()
     }
 }

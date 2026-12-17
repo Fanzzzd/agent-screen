@@ -10,8 +10,9 @@ use crate::phone::ios_usb;
 use crate::phone::stream::PhoneStreamNotice;
 use crate::phone::stream::slot::FrameSink;
 use agent_screen_model::phone::PhoneInfo;
+use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const CMIO_VIEWER_FPS: u32 = 60;
@@ -56,11 +57,7 @@ fn cmio_notice_for_error(err: &CaptureStartError) -> PhoneStreamNotice {
 /// Viewer shows the phone. Logs each serial's permission state once per change.
 fn require_camera(info: &PhoneInfo, mode: SurfaceMode) -> Result<(), StreamFault> {
     let auth = ios_capture::camera_auth_status();
-    let logged = || {
-        last_logged_camera_auth()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    };
+    let logged = || last_logged_camera_auth().lock();
     if auth == CameraAuth::Authorized {
         logged().remove(&info.serial);
         return Ok(());
@@ -70,7 +67,7 @@ fn require_camera(info: &PhoneInfo, mode: SurfaceMode) -> Result<(), StreamFault
     }
     let changed = logged().insert(info.serial.clone(), auth) != Some(auth);
     if changed {
-        log::warn!(
+        tracing::warn!(
             "phone stream {}: macOS Camera permission is {}; cannot use 60 FPS CoreMediaIO, falling back to WDA MJPEG",
             info.serial,
             auth.as_str()
@@ -109,7 +106,7 @@ pub(super) fn open(
             sink_cb.publish(pb);
         })
         .map_err(|err| {
-            log::warn!(
+            tracing::warn!(
                 "phone stream {}: CoreMediaIO capture unavailable ({:?}: {}); falling back to WDA MJPEG",
                 info.serial,
                 err.kind,
@@ -141,12 +138,12 @@ impl CmioTransport {
             }
         });
         if self.ever_live {
-            log::warn!(
+            tracing::warn!(
                 "phone stream {}: active CoreMediaIO capture broke ({reason}); falling back to WDA MJPEG",
                 self.udid
             );
         } else {
-            log::warn!(
+            tracing::warn!(
                 "phone stream {}: CoreMediaIO capture broke before first frame ({reason}); falling back to WDA MJPEG",
                 self.udid
             );
@@ -168,7 +165,7 @@ impl StreamTransport for CmioTransport {
             return StreamHealth::Live;
         }
         if self.started_at.elapsed() >= CMIO_FIRST_FRAME_DEADLINE {
-            log::warn!(
+            tracing::warn!(
                 "phone stream {}: CoreMediaIO capture sent no frame within 2s (phone may be locked or idle); falling back to WDA MJPEG",
                 self.udid
             );
@@ -186,7 +183,7 @@ impl StreamTransport for CmioTransport {
             match self.capture.set_fps(target_fps) {
                 Ok(()) => self.fps = target_fps,
                 Err(err) => {
-                    log::warn!(
+                    tracing::warn!(
                         "phone stream {}: CoreMediaIO set_fps({target_fps}) failed: {err}",
                         self.udid
                     );

@@ -5,11 +5,12 @@ use super::{
     CLIPBOARD_ACK_TIMEOUT, CLIPBOARD_CHUNK_SETTLE, POINTER_ID_AGENT_FINGER, SWIPE_STEP_MS,
 };
 use agent_screen_model::scrcpy::{self as proto, KeyAction, Position, TouchAction};
+use parking_lot::{Condvar, Mutex};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 // MARK: Control
@@ -36,20 +37,20 @@ impl AckSync {
     }
 
     fn ack(&self, seq: u64) {
-        let mut g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut g = self.state.lock();
         g.acked = Some(g.acked.map_or(seq, |prev| prev.max(seq)));
         self.cv.notify_all();
     }
 
     fn close(&self) {
-        let mut g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut g = self.state.lock();
         g.closed = true;
         self.cv.notify_all();
     }
 
     fn wait(&self, seq: u64, timeout: Duration) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
-        let mut g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut g = self.state.lock();
         loop {
             if g.acked.is_some_and(|a| a >= seq) {
                 return Ok(());
@@ -63,11 +64,7 @@ impl AckSync {
             else {
                 return Err(format!("timed out waiting for scrcpy clipboard ack {seq}"));
             };
-            let (next_g, wait_res) = self
-                .cv
-                .wait_timeout(g, rem)
-                .unwrap_or_else(PoisonError::into_inner);
-            g = next_g;
+            let wait_res = self.cv.wait_for(&mut g, rem);
             if wait_res.timed_out() && g.acked.is_none_or(|a| a < seq) {
                 if g.closed {
                     return Err(
@@ -103,10 +100,7 @@ impl Control {
     }
 
     pub(super) fn set_video_size(&self, size: (u32, u32)) {
-        *self
-            .video_size
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = size;
+        *self.video_size.lock() = size;
     }
 
     pub(crate) fn is_alive(&self) -> bool {
@@ -129,7 +123,7 @@ impl Control {
         check_alive: impl FnOnce(&Self) -> bool,
         write: impl FnOnce(&mut TcpStream, &[u8]) -> std::io::Result<()>,
     ) -> Result<(), String> {
-        let mut socket = self.socket.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut socket = self.socket.lock();
         if !check_alive(self) {
             return Err("the scrcpy session ended".into());
         }
@@ -138,7 +132,7 @@ impl Control {
             if let Err(shut_err) = socket.shutdown(Shutdown::Both)
                 && shut_err.kind() != std::io::ErrorKind::NotConnected
             {
-                log::debug!(
+                tracing::debug!(
                     "scrcpy: control socket shutdown after write failure on {}: {shut_err}",
                     self.serial
                 );
@@ -159,10 +153,7 @@ impl Wire for Control {
     }
 
     fn video_size(&self) -> (u32, u32) {
-        *self
-            .video_size
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        *self.video_size.lock()
     }
 
     fn next_clipboard_seq(&self) -> u64 {
@@ -326,7 +317,6 @@ pub(super) fn registry() -> &'static Registry {
 pub(crate) fn control(serial: &str) -> Option<Arc<Control>> {
     registry()
         .lock()
-        .unwrap_or_else(PoisonError::into_inner)
         .get(serial)
         .and_then(Weak::upgrade)
         .filter(|c| c.is_alive())
@@ -338,7 +328,7 @@ pub(crate) fn is_live(serial: &str) -> bool {
 }
 
 pub(super) fn unregister(control: &Arc<Control>) {
-    let mut map = registry().lock().unwrap_or_else(PoisonError::into_inner);
+    let mut map = registry().lock();
     if map
         .get(&control.serial)
         .is_some_and(|w| w.as_ptr() == Arc::as_ptr(control))
@@ -376,7 +366,7 @@ fn drain_control(mut incoming: TcpStream, control: &Control) {
                         }
                         proto::DeviceMsgParse::Incomplete => break,
                         proto::DeviceMsgParse::Invalid(why) => {
-                            log::warn!(
+                            tracing::warn!(
                                 "scrcpy control device message framing error on {}: {why}; ending session",
                                 control.serial
                             );
@@ -388,7 +378,7 @@ fn drain_control(mut incoming: TcpStream, control: &Control) {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => {
                 if control.is_alive() {
-                    log::warn!(
+                    tracing::warn!(
                         "scrcpy control socket read error on {}: {e}",
                         control.serial
                     );
@@ -423,17 +413,14 @@ mod tests {
         assert!(!session_ended(&video_ended, &control));
 
         // First writer sends a partial frame prefix onto the loopback stream,
-        // then fails with a write timeout. `std::sync::Mutex` is non-reentrant,
-        // so `WouldBlock` inside `check_alive` proves the liveness check runs
+        // then fails with a write timeout. The mutex is non-reentrant,
+        // so a failed try_lock inside `check_alive` proves the liveness check runs
         // strictly while `control.socket` is locked (zero scheduler timing).
         let mut first_checked_under_lock = false;
         let r1 = control.send_with(
             b"PARTIAL",
             |c| {
-                first_checked_under_lock = matches!(
-                    c.socket.try_lock(),
-                    Err(std::sync::TryLockError::WouldBlock)
-                );
+                first_checked_under_lock = c.socket.try_lock().is_none();
                 c.is_alive()
             },
             |socket, msg| {
@@ -462,10 +449,7 @@ mod tests {
         let r2 = control.send_with(
             b"TAIL",
             |c| {
-                second_checked_under_lock = matches!(
-                    c.socket.try_lock(),
-                    Err(std::sync::TryLockError::WouldBlock)
-                );
+                second_checked_under_lock = c.socket.try_lock().is_none();
                 c.is_alive()
             },
             |socket, msg| {

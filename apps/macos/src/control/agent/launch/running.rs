@@ -3,7 +3,7 @@
 use super::plan::{PageWindow, new_window_in};
 use super::watch::{ASKED_WINDOW_WAIT, LATE_WINDOW_WAIT};
 use super::{AgentsInstance, Start};
-use super::{Launched, already_running, hold_launch_for_tests, open_in_background, shows_url};
+use super::{Launched, already_running, hold_launch_for_tests, open_url_in_background, shows_url};
 use crate::control::off;
 use crate::control::server::ControlError;
 use crate::core::Core;
@@ -19,7 +19,7 @@ const OPENED_WINDOW_WAIT: Duration = Duration::from_millis(2000);
 /// Agent Screen's request.
 const RUNNING_APP_TURN: Duration = Duration::from_millis(4000);
 
-/// RUNNING_APP_TURN, or in test builds AGENTSCREEN_RUNNING_TURN_MS, which
+/// `RUNNING_APP_TURN`, or in test builds `AGENTSCREEN_RUNNING_TURN_MS`, which
 /// sends every file down the path of one that opens late.
 fn running_app_turn() -> Duration {
     std::env::var("AGENTSCREEN_RUNNING_TURN_MS")
@@ -46,7 +46,7 @@ pub(in crate::control::agent) async fn finish_key_hold(
     end: agent_screen_model::key_hold::End,
     cx: &mut AsyncApp,
 ) {
-    if let Some(id) = hold.take().map(|h| h.detach()) {
+    if let Some(id) = hold.take().map(crate::mac::key_hold::Hold::detach) {
         off(cx, move || crate::mac::key_hold::finish(id, end)).await;
     }
 }
@@ -103,14 +103,14 @@ pub(in crate::control::agent) async fn spawn_piped_browser(
     } else {
         Vec::new()
     };
-    arguments.extend(start.open_arguments());
+    arguments.extend(start.process_arguments());
     // The agents' instance shows no window as it starts: Chromium shows
     // its startup window with activation, which takes the user's front
     // app. Its first window comes through the pipe, which opens windows
     // without activating it (ADR 0022). A browser that keeps its pages
     // in windows of its own, as Dia, opens its startup window without
     // activation and makes none through the pipe.
-    let through_pipe = start.agents_start && {
+    let through_pipe = start.shared_instance && {
         let path = path.clone();
         off(cx, move || {
             app::bundle_id_at(&path)
@@ -133,7 +133,7 @@ pub(in crate::control::agent) async fn spawn_piped_browser(
     .await;
     match started {
         Ok(pid) => {
-            if start.agents_start
+            if start.shared_instance
                 && let Some(profile) = start
                     .arguments
                     .iter()
@@ -155,18 +155,19 @@ pub(in crate::control::agent) async fn spawn_piped_browser(
                                 app::finish_launch(pid);
                                 c.new_window(&url, frame)
                             });
-                        log::info!(
+                        tracing::info!(
                             "launch: the agents' instance {pid}'s first window through its pipe: {made:?}"
                         );
                     })
                     .detach();
             }
             let (done, outcome) = std::sync::mpsc::channel();
-            let _ = done.send(true);
+            // The receiver is held right below; a send cannot fail.
+            done.send(true).ok();
             Some((pid, through_pipe, outcome))
         }
         Err(e) => {
-            log::warn!("launch: couldn't start {name} with a pipe ({e}); opening it");
+            tracing::warn!("launch: couldn't start {name} with a pipe ({e}); opening it");
             None
         }
     }
@@ -207,6 +208,62 @@ pub(in crate::control::agent) async fn held_url_window(
     .await
 }
 
+async fn just_started(pid: i32, cx: &mut AsyncApp) -> bool {
+    off(cx, move || {
+        app::launched_within(pid, LATE_WINDOW_WAIT)
+            && !windows::all()
+                .iter()
+                .any(|w| w.target.pid == pid && w.layer == 0)
+    })
+    .await
+}
+
+async fn press_new_window(
+    pid: i32,
+    pause: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    cx: &mut AsyncApp,
+) -> ax::NewWindow {
+    cx.background_executor()
+        .spawn(async move {
+            let asked = ax::press_new_window_with(pid, || {
+                if let Some(p) = pause.as_ref() {
+                    p.store(false, std::sync::atomic::Ordering::Release);
+                }
+            });
+            if asked != ax::NewWindow::Pressed
+                && let Some(p) = pause.as_ref()
+            {
+                p.store(true, std::sync::atomic::Ordering::Release);
+            }
+            asked
+        })
+        .await
+}
+
+async fn into_display_window(
+    id: DisplayId,
+    only: i32,
+    url: Option<String>,
+    bounds: Rect,
+    cx: &mut AsyncApp,
+) -> Result<(), String> {
+    off(cx, move || {
+        let window = windows::on_display(id)
+            .into_iter()
+            .find(|w| w.target.pid == only && w.layer == 0)
+            .ok_or_else(|| "keeps its pages in its own windows, which its pipe can't open, and has no window on this display; call launch_app again once its window is here".to_string())?;
+        if let Some(url) = url {
+            devtools::channel(only, Duration::from_secs(1))
+                .ok_or_else(|| "doesn't answer on its pipe".to_string())?
+                .navigate_visible_page(bounds, &url)
+                .map_err(|e| format!("couldn't open the page in its window on this display: {e}"))?;
+        }
+        Ok::<_, String>(window.target.window_id)
+    })
+    .await
+    .map(|_| ())
+}
+
 /// Ask a running app for a new window: through the agents' instance pipe
 /// (ADR 0022), or through the app's New Window menu item with retries for an
 /// app that just started.
@@ -226,9 +283,6 @@ pub(super) async fn request_running_window(
     catch_pause: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     cx: &mut AsyncApp,
 ) -> Result<Option<(String, PageWindow)>, RunningWindowStop> {
-    // An app that has just started may not have its menus yet.
-    let mut asked = ax::NewWindow::NotReady;
-    let mut pipe_page = None;
     // The agents' instance gets its window, and the URL in it, through
     // its pipe, never through its menus or LaunchServices (ADR 0022).
     if let Some(agents) = agents.cloned() {
@@ -238,68 +292,26 @@ pub(super) async fn request_running_window(
             let agents = agents.clone();
             off(cx, move || new_window_in(&agents, url.as_deref(), bounds)).await
         };
-        let failed = match opened {
+        let page = match opened {
             Ok((_, PageWindow::Frameless)) => {
-                // Into the agents' window on this display, through the
-                // page it shows.
-                let (only, url) = (agents.pid, url_for_page.clone());
-                let into = off(cx, move || {
-                    let window = windows::on_display(id)
-                        .into_iter()
-                        .find(|w| w.target.pid == only && w.layer == 0)
-                        .ok_or("keeps its pages in its own windows, which its pipe can't open, and has no window on this display; call launch_app again once its window is here".to_string())?;
-                    if let Some(url) = url {
-                        devtools::channel(only, Duration::from_secs(1))
-                            .ok_or("doesn't answer on its pipe".to_string())?
-                            .navigate_visible_page(bounds, &url)
-                            .map_err(|e| format!("couldn't open the page in its window on this display: {e}"))?;
-                    }
-                    Ok::<_, String>(window.target.window_id)
-                })
-                .await;
-                match into {
-                    Ok(_) => {
-                        asked = ax::NewWindow::Pressed;
-                        pipe_page = Some((String::new(), PageWindow::Frameless));
-                        None
-                    }
-                    Err(e) => Some(e),
-                }
+                into_display_window(id, agents.pid, url_for_page, bounds, cx)
+                    .await
+                    .map(|()| (String::new(), PageWindow::Frameless))
             }
-            Ok(page) => {
-                asked = ax::NewWindow::Pressed;
-                pipe_page = Some(page);
-                None
-            }
-            Err(e) => Some(e),
+            Ok(page) => Ok(page),
+            Err(e) => Err(e),
         };
-        if let Some(e) = failed {
-            return Err(RunningWindowStop::Failed(ControlError::failed(format!(
+        return match page {
+            Ok(page) => Ok(Some(page)),
+            Err(e) => Err(RunningWindowStop::Failed(ControlError::failed(format!(
                 "the agents' {name} {e}"
-            ))));
-        }
+            )))),
+        };
     }
+    // An app that has just started may not have its menus yet.
+    let mut asked = ax::NewWindow::NotReady;
     for _ in 0..10 {
-        if agents.is_some() {
-            break;
-        }
-        let pause = catch_pause.clone();
-        asked = cx
-            .background_executor()
-            .spawn(async move {
-                let asked = ax::press_new_window_with(pid, || {
-                    if let Some(p) = pause.as_ref() {
-                        p.store(false, std::sync::atomic::Ordering::Release);
-                    }
-                });
-                if asked != ax::NewWindow::Pressed
-                    && let Some(p) = pause.as_ref()
-                {
-                    p.store(true, std::sync::atomic::Ordering::Release);
-                }
-                asked
-            })
-            .await;
+        asked = press_new_window(pid, catch_pause.clone(), cx).await;
         if asked != ax::NewWindow::NotReady {
             break;
         }
@@ -309,48 +321,24 @@ pub(super) async fn request_running_window(
     }
     // Just started and no window yet: its menus may not have the item
     // yet. Give them up to 3 s.
-    let just_started = || {
-        off(cx, move || {
-            app::launched_within(pid, LATE_WINDOW_WAIT)
-                && !windows::all()
-                    .iter()
-                    .any(|w| w.target.pid == pid && w.layer == 0)
-        })
-    };
     // Only this display's own launch has a watch that moves the window.
     let started_here = core.read_with(cx, |c, _| {
         c.displays.get(id).is_some_and(|d| d.started.contains(&pid))
     });
     // This display's own launch answers at once: its watch moves the
     // window when it comes.
-    if asked == ax::NewWindow::Missing && !started_here && just_started().await {
+    if asked == ax::NewWindow::Missing && !started_here && just_started(pid, cx).await {
         for _ in 0..20 {
             cx.background_executor()
                 .timer(Duration::from_millis(150))
                 .await;
-            let pause = catch_pause.clone();
-            asked = cx
-                .background_executor()
-                .spawn(async move {
-                    let asked = ax::press_new_window_with(pid, || {
-                        if let Some(p) = pause.as_ref() {
-                            p.store(false, std::sync::atomic::Ordering::Release);
-                        }
-                    });
-                    if asked != ax::NewWindow::Pressed
-                        && let Some(p) = pause.as_ref()
-                    {
-                        p.store(true, std::sync::atomic::Ordering::Release);
-                    }
-                    asked
-                })
-                .await;
+            asked = press_new_window(pid, catch_pause.clone(), cx).await;
             if asked != ax::NewWindow::Missing {
                 break;
             }
         }
     }
-    let starting = asked == ax::NewWindow::Missing && just_started().await;
+    let starting = asked == ax::NewWindow::Missing && just_started(pid, cx).await;
     let missing = match asked {
         ax::NewWindow::Pressed => None,
         ax::NewWindow::Disabled => Some("app_busy"),
@@ -372,7 +360,7 @@ pub(super) async fn request_running_window(
     }
     match missing {
         Some(reason) => Err(RunningWindowStop::Missing(reason)),
-        None => Ok(pipe_page),
+        None => Ok(None),
     }
 }
 
@@ -415,29 +403,10 @@ pub(in crate::control::agent) async fn open_url_in_new_window(
                 .background_executor()
                 .spawn(async move { ax::open_in_address_field(new_window, &url) })
                 .await;
-            log::debug!("launch: URL through the address field: {in_field}");
+            tracing::debug!("launch: URL through the address field: {in_field}");
             Some(
                 in_field
-                    || match open_in_background(
-                        path.to_path_buf(),
-                        Some(target.to_string()),
-                        false,
-                        &Start::default(),
-                        cx,
-                    )
-                    .await
-                    {
-                        Some(outcome) => {
-                            cx.background_executor()
-                                .spawn(async move {
-                                    outcome
-                                        .recv_timeout(Duration::from_secs(10))
-                                        .unwrap_or(false)
-                                })
-                                .await
-                        }
-                        None => false,
-                    },
+                    || open_url_in_background(path.to_path_buf(), target.to_string(), cx).await,
             )
         }
         None => None,
@@ -454,7 +423,7 @@ pub(in crate::control::agent) fn spawn_url_handback(
     user_window: Option<WindowTarget>,
     cx: &mut AsyncApp,
 ) -> gpui::Task<bool> {
-    let held = hold.map(|h| h.detach());
+    let held = hold.map(crate::mac::key_hold::Hold::detach);
     cx.background_executor().spawn(async move {
         let shown = shows_url(window, &url, detected);
         // The hold makes the user's window key, then sends
@@ -469,13 +438,13 @@ pub(in crate::control::agent) fn spawn_url_handback(
             && ax::focused_window_id(user.pid) == Some(window.window_id)
         {
             let given = ax::make_main(user);
-            log::debug!("launch: key focus back to the user's window: {given}");
+            tracing::debug!("launch: key focus back to the user's window: {given}");
         }
         shown
     })
 }
 
-/// Whether a window shows a file, by its AXDocument URL.
+/// Whether a window shows a file, by its `AXDocument` URL.
 pub(in crate::control::agent) fn shows_document(
     target: WindowTarget,
     path: &std::path::Path,
@@ -487,7 +456,7 @@ pub(in crate::control::agent) fn shows_document(
 
 /// Whether a running app has had its time to make the window Agent Screen
 /// asked for: counted from Command-N, or from when `open` returned, and
-/// never longer than RUNNING_APP_TURN from the request.
+/// never longer than `RUNNING_APP_TURN` from the request.
 pub(in crate::control::agent) fn waited_long_enough(
     asked_for_window: bool,
     asked_at: Instant,

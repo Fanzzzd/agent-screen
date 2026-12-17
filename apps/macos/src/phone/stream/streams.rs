@@ -133,7 +133,9 @@ impl PhoneStreams {
         if latest.store(pb, latest.epoch())
             && let Err(err) = latest.wake(&tx, &id)
         {
-            log::warn!("phone stream {id}: wake channel send failed in push_pixel_buffer: {err}");
+            tracing::warn!(
+                "phone stream {id}: wake channel send failed in push_pixel_buffer: {err}"
+            );
         }
     }
 
@@ -151,7 +153,7 @@ impl PhoneStreams {
                         sink.publish(pb);
                     }
                     Err(err) => {
-                        log::warn!(
+                        tracing::warn!(
                             "phone stream {}: failed to decode pushed PNG: {err}",
                             sink.phone_id()
                         );

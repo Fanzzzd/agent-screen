@@ -5,6 +5,8 @@
 //! parentheses or an autocompletion do, or change its case, but a dropped
 //! key leaves one out.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 /// The text as typed: a Windows line ending, \r\n, is one Return.
 pub fn typed_text(text: &str) -> String {
     text.replace("\r\n", "\n")
@@ -98,9 +100,10 @@ fn runs_reach(t: &[char], n: &[char], changes: &[(usize, usize)]) -> bool {
 /// over the whole text when `fold`: "Straße" and "STRASSE" both give
 /// "strasse", and "İ" gives "i".
 fn letters(text: &str, fold: bool) -> Vec<char> {
-    let text = match fold {
-        true => text.to_uppercase().to_lowercase(),
-        false => text.to_string(),
+    let text = if fold {
+        text.to_uppercase().to_lowercase()
+    } else {
+        text.to_string()
     };
     text.chars()
         .filter(|&c| !mark(c))
@@ -541,7 +544,7 @@ mod tests {
             self.0 ^= self.0 << 13;
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;
-            (self.0 % n as u64) as usize
+            usize::try_from(self.0 % n as u64).expect("a remainder below n fits usize")
         }
 
         fn text(&mut self, from: &str, len: usize) -> Vec<char> {

@@ -196,6 +196,19 @@ fn was_owned_by_prefers_session_key_over_shared_connection() {
 }
 
 #[test]
+fn unnamed_sessions_on_separate_connections_get_distinct_attachments() {
+    let mut phones = Phones::default();
+    let info = android_phone("emu-1", false);
+    let id = info.id.clone();
+    phones.sync(vec![info]);
+    let first = phones.attach(&id, owner("", "Agent", 1), None).unwrap();
+    assert!(phones.begin_takeover(&id));
+    let second = phones.attach(&id, owner("", "Agent", 2), None).unwrap();
+    assert_ne!(first.generation, second.generation);
+    assert!(!phones.get(&id).unwrap().takeover);
+}
+
+#[test]
 fn phone_attachment_id_bumps_across_same_session_detach_and_reattach() {
     let mut phones = Phones::default();
     let info = android_phone("p1", true);
@@ -208,16 +221,16 @@ fn phone_attachment_id_bumps_across_same_session_detach_and_reattach() {
         connection: 42,
     };
     let first = phones.attach(&id, owner_t.clone(), None).unwrap();
-    assert!(first > 0);
+    assert!(first.generation > 0);
     // Re-attaching the same already-attached session keeps its generation.
     let reused = phones.attach(&id, owner_t.clone(), None).unwrap();
-    assert_eq!(reused, first);
+    assert_eq!(reused.generation, first.generation);
     // Detaching clears attachment_id; re-attaching even the SAME session
     // gets a strictly newer generation so stale in-flight captures fail.
     assert!(phones.detach(&id, false));
     assert_eq!(phones.get(&id).unwrap().attachment_id, 0);
     let second = phones.attach(&id, owner_t, None).unwrap();
-    assert!(second > first);
+    assert!(second.generation > first.generation);
 }
 
 #[test]
@@ -367,16 +380,21 @@ fn a_lost_connection_lists_the_phone_unavailable_until_discovery_sees_it_ready()
         is_physical: true,
     };
     assert!(phones.sync_with_grace(vec![info.clone()], 3).is_empty());
-    assert!(phones.mark_unavailable(&info.id, "USB connection lost: gone"));
+    let attempt = phones
+        .attach(&info.id, owner("s", "Codex", 1), None)
+        .unwrap();
+    let reason = "USB connection lost: gone";
+    assert_eq!(
+        phones.finish_usb_attach(&info.id, attempt, 1, Some(reason)),
+        Err(crate::phone::UsbAttachError::Disconnect(reason.into()))
+    );
+    assert!(phones.detach(&info.id, false));
     let lost = phones.get(&info.id).expect("still listed");
     assert!(!lost.info.available);
     assert_eq!(
         lost.info.status_note.as_deref(),
         Some("USB connection lost: gone")
     );
-    // Marking again reports it was not available; unknown phones are left.
-    assert!(!phones.mark_unavailable(&info.id, "USB connection lost: gone"));
-    assert!(!phones.mark_unavailable("ios-usb:nope", "x"));
     // The next discovery that sees it ready lists it again.
     assert!(phones.sync_with_grace(vec![info.clone()], 3).is_empty());
     let back = phones.get(&info.id).expect("back");

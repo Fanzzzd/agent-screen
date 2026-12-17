@@ -16,10 +16,11 @@ use std::process::{Child, ExitCode, Stdio};
 use std::time::Instant;
 
 use agent_screen_tests::{
-    Control, Frame, Rect, Window, capture, check, digest, failed, fixture, hid, json, locked,
-    on_screen, osa, out, pid_of, pixel, quit_app, reopen_installed, restore, run, running,
-    sh_lenient, sleep_ms, snapshot, socket_of, start_debug_app, start_ungranted_app, stop_app,
-    stop_debug_app, support_dir, tool, voided, wait_for_quiet, windows_of,
+    Control, Frame, Rect, Window, capture, check, digest, e2e_eprintln, e2e_println, failed,
+    fixture, hid, json, locked, on_screen, osa, out, pid_of, pixel, quit_app, reopen_installed,
+    restore, run, running, sh_lenient, sleep_ms, snapshot, socket_of, start_debug_app,
+    start_ungranted_app, stop_app, stop_debug_app, support_dir, tool, voided, wait_for_quiet,
+    windows_of,
 };
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -28,7 +29,8 @@ use serde::Deserialize;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Display {
-    display_id: u64,
+    #[serde(rename = "displayId")]
+    id: u64,
     width: f64,
     height: f64,
 }
@@ -65,7 +67,7 @@ fn release(control: &Control, id: u64) -> Result<()> {
 fn show_viewer(control: &Control, display: &Display) -> Result<Rect> {
     control.call(
         "debugShow",
-        json!({ "surface": "viewer", "displayId": display.display_id }),
+        json!({ "surface": "viewer", "displayId": display.id }),
     )?;
     sleep_ms(1200);
     let layout = control.call("debugViewer", json!({}))?;
@@ -77,15 +79,15 @@ fn show_viewer(control: &Control, display: &Display) -> Result<Rect> {
 /// A scroll over a window that isn't focused moves it, as on a Mac.
 fn scroll() -> Result<()> {
     if running("TextEdit") || running("Calculator") {
-        println!("skip scroll: TextEdit or Calculator is the user's");
+        e2e_println!("skip scroll: TextEdit or Calculator is the user's");
         return Ok(());
     }
-    std::fs::create_dir_all(out())?;
+    fs_err::create_dir_all(out())?;
     let text = out().join("long.txt");
     let lines: Vec<String> = (1..=400)
         .map(|i| format!("line {i} of a long document"))
         .collect();
-    std::fs::write(&text, lines.join("\n"))?;
+    fs_err::write(&text, lines.join("\n"))?;
     start_debug_app(&[])?;
     let control = Control::connect()?;
     let result = scroll_on(&control, &text);
@@ -99,7 +101,7 @@ fn scroll() -> Result<()> {
 
 fn scroll_on(control: &Control, text: &Path) -> Result<()> {
     let display = viewer_on(control, "e2e-scroll")?;
-    let id = display.display_id;
+    let id = display.id;
     control.call(
         "launchApp",
         json!({ "displayId": id, "app": "TextEdit", "open": text }),
@@ -158,7 +160,7 @@ fn scroll_on(control: &Control, text: &Path) -> Result<()> {
 /// The strip says it can't be clicked, and a dead click doesn't take over.
 fn strip() -> Result<()> {
     if running("Calculator") {
-        println!("skip strip: Calculator is the user's");
+        e2e_println!("skip strip: Calculator is the user's");
         return Ok(());
     }
     start_debug_app(&[])?;
@@ -172,7 +174,7 @@ fn strip() -> Result<()> {
 
 fn strip_on(control: &Control) -> Result<()> {
     let display = viewer_on(control, "e2e-strip")?;
-    let id = display.display_id;
+    let id = display.id;
     let image = show_viewer(control, &display)?;
     let size = display.size();
     let (sx, sy) = on_screen(image, size, display.width / 2.0, 12.0);
@@ -226,7 +228,7 @@ fn strip_on(control: &Control) -> Result<()> {
 /// The user's front app keeps its key window, and so its input method, while an agent types.
 fn focus() -> Result<()> {
     if running("Calculator") {
-        println!("skip focus: Calculator is the user's");
+        e2e_println!("skip focus: Calculator is the user's");
         return Ok(());
     }
     start_debug_app(&[])?;
@@ -238,8 +240,8 @@ fn focus() -> Result<()> {
         .stdout(Stdio::piped())
         .spawn()?;
     let result = focus_on(&control, &mut holder);
-    let _ = holder.kill();
-    let _ = holder.wait();
+    holder.kill().ok();
+    holder.wait().ok();
     quit_app("Calculator");
     drop(control);
     sleep_ms(800);
@@ -251,7 +253,7 @@ fn focus_on(control: &Control, holder: &mut Child) -> Result<()> {
         "createDisplay",
         json!({ "sessionKey": "e2e-focus", "client": "E2E", "title": "focus" }),
     )?;
-    let id = display.display_id;
+    let id = display.id;
     control.call("launchApp", json!({ "displayId": id, "app": "Calculator" }))?;
     sleep_ms(1500);
     // Launching may bring Calculator forward; the user's app is front again.
@@ -268,8 +270,10 @@ fn focus_on(control: &Control, holder: &mut Child) -> Result<()> {
     let shot = control.call("windowState", json!({ "displayId": id, "windowId": first }))?;
     let tree = shot["tree"].as_str().unwrap_or("");
     let typed = Regex::new(r#"value="\W*6""#)?.is_match(tree);
-    sleep_ms(2000u64.saturating_sub(before.elapsed().as_millis() as u64));
-    let _ = holder.kill();
+    sleep_ms(
+        2000u64.saturating_sub(u64::try_from(before.elapsed().as_millis()).unwrap_or(u64::MAX)),
+    );
+    holder.kill().ok();
     let mut log = String::new();
     if let Some(mut stdout) = holder.stdout.take() {
         stdout.read_to_string(&mut log)?;
@@ -297,7 +301,7 @@ fn near(a: f64, b: f64) -> bool {
 /// Without grants: the setup window, the agent's error, the Settings helper.
 fn permissions() -> Result<()> {
     if running("System Settings") {
-        println!("skip permissions: System Settings is the user's");
+        e2e_println!("skip permissions: System Settings is the user's");
         return Ok(());
     }
     stop_debug_app();
@@ -465,19 +469,19 @@ fn main() -> ExitCode {
     };
     let names: Vec<&str> = CASES.iter().map(|(name, _)| *name).collect();
     if let Some(unknown) = chosen.iter().find(|c| !names.contains(&c.as_str())) {
-        eprintln!("no case {unknown}; cases: {}", names.join(", "));
+        e2e_eprintln!("no case {unknown}; cases: {}", names.join(", "));
         return ExitCode::FAILURE;
     }
 
-    println!("waiting for an idle user with no Agent Display open…");
+    e2e_println!("waiting for an idle user with no Agent Display open…");
     if !wait_for_quiet() {
-        println!("never quiet; nothing ran");
+        e2e_println!("never quiet; nothing ran");
         return ExitCode::SUCCESS;
     }
     let before = snapshot();
     run(|| {
         for name in &chosen {
-            println!("— {name}");
+            e2e_println!("— {name}");
             if locked() && !wait_for_quiet() {
                 break;
             }
@@ -489,7 +493,7 @@ fn main() -> ExitCode {
                 check(&format!("{name} ran"), false, format!("{e:#}"));
             }
             if locked() && failed() > failed_before {
-                println!("void: the screen locked during {name}; rerun it");
+                e2e_println!("void: the screen locked during {name}; rerun it");
                 voided(failed() - failed_before);
             }
         }

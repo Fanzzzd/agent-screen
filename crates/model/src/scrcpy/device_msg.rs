@@ -1,5 +1,7 @@
 //! Device messages the server sends back on the control socket.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 use crate::scrcpy::video::be32;
 use crate::scrcpy::video::be64;
 

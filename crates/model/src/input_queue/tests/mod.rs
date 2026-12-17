@@ -32,6 +32,26 @@ fn restored(q: &mut Queue) {
     assert!(q.acknowledge_end(end.id));
 }
 
+impl Queue {
+    fn enqueue(
+        &mut self,
+        owner: Owner,
+        operation: String,
+        reason: String,
+        now: u64,
+    ) -> Result<RequestId, EnqueueError> {
+        self.enqueue_for(owner, operation, reason, false, now)
+    }
+
+    fn allow(&mut self, approval: u64, now: u64) -> bool {
+        self.allow_matching(approval, now, |_| true)
+    }
+
+    fn decline(&mut self, approval: u64, now: u64) {
+        self.decline_matching(approval, now, |_| true);
+    }
+}
+
 fn add(q: &mut Queue, session: &str, display: DisplayId, op: &str, now: u64) -> RequestId {
     q.enqueue(
         owner(session, display),
@@ -73,7 +93,7 @@ fn clicking(mode: Mode) -> (Queue, RequestId) {
 }
 
 /// A grant held for the pop-up session a's real click opened on
-/// display 1, until 20_100.
+/// display 1, until `20_100`.
 fn held() -> (Queue, RequestId) {
     let (mut q, click) = clicking(Mode::Auto);
     assert!(q.hold_popup(click, 77, 20_100));

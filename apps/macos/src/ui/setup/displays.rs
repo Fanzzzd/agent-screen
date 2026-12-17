@@ -27,7 +27,7 @@ fn side_name(side: Side) -> &'static str {
 /// What the side setting does now, in one line, and whether it warns:
 /// the user's own pick is the side a Mac linked by Universal Control is
 /// on.
-pub fn park_detail(park: ParkSetting, recommended: Option<Side>) -> (String, bool) {
+pub(crate) fn park_detail(park: ParkSetting, recommended: Option<Side>) -> (String, bool) {
     let side = side_name(park.side);
     match (park.mode, recommended) {
         (ParkMode::Auto, Some(_)) => {
@@ -70,7 +70,7 @@ pub fn park_detail(park: ParkSetting, recommended: Option<Side>) -> (String, boo
 
 /// The Auto / Left / Right selector, in Settings and the Displays window.
 /// `live` false shows it and moves nothing, for a made-up preview.
-pub fn park_segments(
+pub(crate) fn park_segments(
     prefix: &'static str,
     park: ParkSetting,
     shell: &WeakEntity<Shell>,
@@ -96,7 +96,7 @@ pub fn park_segments(
             if live {
                 tell(&shell, cx, move |shell, cx| {
                     shell.choose_park(choice, cx);
-                })
+                });
             }
         },
     )
@@ -112,7 +112,7 @@ impl Setup {
             widgets::section(
                 t("Arrangement", "排布"),
                 None,
-                vec![self.side_row(theme), self.screens_row(theme)],
+                vec![self.side_row(theme), Self::screens_row(theme)],
                 None,
                 Frame::default(),
                 theme,
@@ -171,7 +171,7 @@ impl Setup {
 
     /// Opens the Displays window: the user's own screens and where
     /// Universal Control links another Mac.
-    fn screens_row(&self, theme: &Theme) -> AnyElement {
+    fn screens_row(theme: &Theme) -> AnyElement {
         widgets::row()
             .title(t("Your Screens", "你的屏幕"))
             .detail(t(
@@ -329,8 +329,8 @@ impl Setup {
             .keyboard(
                 move |cx| {
                     tell(&shell, cx, move |shell, cx| {
-                        shell.pick_wallpaper(choice, cx)
-                    })
+                        shell.pick_wallpaper(choice, cx);
+                    });
                 },
                 theme,
             )
@@ -359,45 +359,37 @@ impl Setup {
                 label,
                 fix.then_some(theme.orange),
                 theme,
-                move |cx| tell(&shell, cx, |shell, cx| shell.set_up_colorsync(cx)),
+                move |cx| tell(&shell, cx, Shell::set_up_colorsync),
             )
             .into_any_element()
         }
     }
 
-    pub(super) fn colorsync_detail(&self) -> String {
-        use crate::mac::colorsync::Helper;
-        match &self.colorsync_error {
-            Some(error) => tf!("Didn't work: {error}", "未成功：{error}"),
-            None if self.colorsync == Some(Helper::Ready) => t(
+    fn colorsync_summary(&self) -> &'static str {
+        if self.colorsync == Some(crate::mac::colorsync::Helper::Ready) {
+            t(
                 "Keeps many displays from making your Mac stutter",
                 "多块显示器时保持系统流畅",
             )
-            .into(),
-            None => t(
+        } else {
+            t(
                 "Prevents stutter. Needs admin password once",
                 "防止卡顿。需输入一次管理员密码",
             )
-            .into(),
+        }
+    }
+
+    pub(super) fn colorsync_detail(&self) -> String {
+        match &self.colorsync_error {
+            Some(error) => tf!("Didn't work: {error}", "未成功：{error}"),
+            None => self.colorsync_summary().into(),
         }
     }
 
     fn colorsync_row(&self, theme: &Theme) -> AnyElement {
-        use crate::mac::colorsync::Helper;
-        let on = self.colorsync == Some(Helper::Ready);
         let mut row = widgets::row()
             .title(t("Smooth Display Changes", "流畅切换显示器"))
-            .detail(if on {
-                t(
-                    "Keeps many displays from making your Mac stutter",
-                    "多块显示器时保持系统流畅",
-                )
-            } else {
-                t(
-                    "Prevents stutter. Needs admin password once",
-                    "防止卡顿。需输入一次管理员密码",
-                )
-            })
+            .detail(self.colorsync_summary())
             .action(self.colorsync_action(theme))
             .flash(self.flashing("colorsync"));
         if let Some(error) = &self.colorsync_error {
@@ -430,21 +422,25 @@ impl Setup {
         }
     }
 
-    pub(super) fn aerospace_detail(&self) -> String {
-        if !self.pinned.is_empty() {
-            self.pinned_line()
-        } else if self.aerospace == Some(Ignoring::Yes) {
+    fn aerospace_summary(&self) -> &'static str {
+        if self.aerospace == Some(Ignoring::Yes) {
             t(
                 "Leaves Agent Screen's displays alone",
                 "忽略 Agent Screen 的显示器",
             )
-            .into()
         } else {
             t(
                 "Otherwise it puts your workspaces on agents' displays",
                 "否则会把你的工作区放到 agent 的显示器上",
             )
-            .into()
+        }
+    }
+
+    pub(super) fn aerospace_detail(&self) -> String {
+        if !self.pinned.is_empty() {
+            self.pinned_line()
+        } else {
+            self.aerospace_summary().into()
         }
     }
 
@@ -458,23 +454,12 @@ impl Setup {
 
     /// AeroSpace, when it runs: whether it leaves Agent Displays alone.
     fn aerospace_row(&self, theme: &Theme) -> AnyElement {
-        let ignoring = self.aerospace == Some(Ignoring::Yes);
         let mut row = widgets::row()
             .title(t(
                 "Keep AeroSpace Off Agent Displays",
                 "让 AeroSpace 忽略 Agent 显示器",
             ))
-            .detail(if ignoring {
-                t(
-                    "Leaves Agent Screen's displays alone",
-                    "忽略 Agent Screen 的显示器",
-                )
-            } else {
-                t(
-                    "Otherwise it puts your workspaces on agents' displays",
-                    "否则会把你的工作区放到 agent 的显示器上",
-                )
-            })
+            .detail(self.aerospace_summary())
             .action(self.aerospace_action(theme))
             .flash(self.flashing("aerospace"));
         if !self.pinned.is_empty() {

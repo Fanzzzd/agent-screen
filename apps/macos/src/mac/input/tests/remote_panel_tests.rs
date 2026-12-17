@@ -14,8 +14,8 @@ fn captured_remote_panel_keeps_window_local_coordinates() {
     ))
     .unwrap();
     let target = |name: &str| WindowTarget {
-        pid: fixture[name]["pid"].as_i64().unwrap() as i32,
-        window_id: fixture[name]["window_id"].as_u64().unwrap() as u32,
+        pid: i32::try_from(fixture[name]["pid"].as_i64().unwrap()).unwrap(),
+        window_id: u32::try_from(fixture[name]["window_id"].as_u64().unwrap()).unwrap(),
     };
     let b = fixture["bounds"].as_array().unwrap();
     let bounds = Rect::new(
@@ -34,12 +34,11 @@ fn captured_remote_panel_keeps_window_local_coordinates() {
         title: String::new(),
         bounds,
         layer: 0,
-        alpha: 1.0,
     };
     let remote = window(target("remote"));
     let hits = hit_list(
         vec![window(target("host"))],
-        vec![remote.clone()],
+        std::slice::from_ref(&remote),
         24,
         25,
         101,
@@ -76,6 +75,6 @@ fn captured_remote_panel_keeps_window_local_coordinates() {
         "a matched remote panel must retain its geometry"
     );
     let expected = &fixture["expected_local"];
-    assert!((local.0 - expected[0].as_f64().unwrap()).abs() < 0.000001);
-    assert!((local.1 - expected[1].as_f64().unwrap()).abs() < 0.000001);
+    assert!((local.0 - expected[0].as_f64().unwrap()).abs() < 0.000_001);
+    assert!((local.1 - expected[1].as_f64().unwrap()).abs() < 0.000_001);
 }

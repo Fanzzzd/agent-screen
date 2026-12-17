@@ -28,7 +28,7 @@ pub(crate) struct TunnelConn {
 impl TunnelConn {
     pub(crate) async fn close(mut self) {
         if let Err(err) = self.handle.close().await {
-            log::debug!(
+            tracing::debug!(
                 "ios_cd {}: tunnel close returned error: {err}",
                 self.provider.udid
             );

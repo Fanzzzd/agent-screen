@@ -11,22 +11,55 @@ use crate::ui::shell::tell;
 use crate::ui::theme::Theme;
 use agent_screen_model::settings::{Primary, Wizard};
 use gpui::{
-    AnyElement, FontWeight, InteractiveElement, IntoElement, ParentElement, Role,
+    AnyElement, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Role,
     StatefulInteractiveElement, Styled, div, img, prelude::FluentBuilder, px, svg,
 };
 
+type StepFooter = (Option<&'static str>, Option<AnyElement>);
+
+fn step_number(n: u8, on: bool, fin: bool, theme: &Theme) -> Div {
+    div()
+        .flex_none()
+        .size(px(20.))
+        .mt(px(1.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(11.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .when(fin, |d| {
+            d.bg(theme.green.opacity(0.18)).child(
+                svg()
+                    .path("icons/check.svg")
+                    .size(px(12.))
+                    .text_color(theme.green),
+            )
+        })
+        .when(!fin, |d| {
+            d.border(px(1.5))
+                .border_color(if on { theme.accent } else { theme.card_border })
+                .text_color(if on { theme.accent } else { theme.secondary })
+                .child(n.to_string())
+        })
+}
+
 impl Setup {
     fn wizard_state(&self) -> (Wizard, bool, usize, bool) {
-        let wizard = self.wizard.unwrap_or(Wizard::open(false));
+        let wizard = self.wizard.unwrap_or_else(|| Wizard::open(false));
         let prompt_done = matches!(self.agents.prompt, Prompt::Done(_));
         (wizard, self.ready(), self.connected(), prompt_done)
     }
 
-    /// The steps, in the sidebar's place.
-    pub(super) fn wizard_rail(&self, theme: &Theme) -> AnyElement {
-        let (wizard, ready, connected, prompt_done) = self.wizard_state();
+    fn step_labels(
+        &self,
+        wizard: Wizard,
+        ready: bool,
+        connected: usize,
+        prompt_done: bool,
+    ) -> [(u8, &'static str, String); 3] {
         let current = wizard.current(ready);
-        let steps = [
+        [
             (
                 1u8,
                 t("Turn On Permissions", "开启权限"),
@@ -60,37 +93,21 @@ impl Setup {
                     t("One test prompt", "一条测试指令").to_string()
                 },
             ),
-        ];
+        ]
+    }
+
+    /// The steps, in the sidebar's place.
+    pub(super) fn wizard_rail(&self, theme: &Theme) -> AnyElement {
+        let (wizard, ready, connected, prompt_done) = self.wizard_state();
+        let current = wizard.current(ready);
+        let steps = self.step_labels(wizard, ready, connected, prompt_done);
         let items = steps.map(|(n, title, sub)| {
             let on = current == n;
             let fin = wizard.finished(n, ready, connected, prompt_done);
             let locked = wizard.locked(n, ready, connected);
             let can_go = wizard.can_go(n, ready, connected) && !on;
             let this = self.this.clone();
-            let number = div()
-                .flex_none()
-                .size(px(20.))
-                .mt(px(1.))
-                .rounded_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(11.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .when(fin, |d| {
-                    d.bg(theme.green.opacity(0.18)).child(
-                        svg()
-                            .path("icons/check.svg")
-                            .size(px(12.))
-                            .text_color(theme.green),
-                    )
-                })
-                .when(!fin, |d| {
-                    d.border(px(1.5))
-                        .border_color(if on { theme.accent } else { theme.card_border })
-                        .text_color(if on { theme.accent } else { theme.secondary })
-                        .child(n.to_string())
-                });
+            let number = step_number(n, on, fin, theme);
             div()
                 .id(gpui::ElementId::Name(format!("setup-step-{n}").into()))
                 .role(Role::Button)
@@ -105,7 +122,7 @@ impl Setup {
                 .when(locked, |d| d.opacity(0.45))
                 .when(can_go, |d| {
                     d.hover(|s| s.bg(theme.control)).on_click(move |_, _, cx| {
-                        local(&this, cx, move |setup, cx| setup.wizard_go(n, cx))
+                        local(&this, cx, move |setup, cx| setup.wizard_go(n, cx));
                     })
                 })
                 .child(number)
@@ -132,19 +149,7 @@ impl Setup {
                         ),
                 )
         });
-        div()
-            .w(px(super::SIDEBAR))
-            .flex_none()
-            .h_full()
-            .bg(theme.sidebar)
-            .border_r_1()
-            .border_color(theme.card_border)
-            .flex()
-            .flex_col()
-            .pt(px(48.))
-            .px(px(10.))
-            .pb(px(14.))
-            .text_color(theme.label)
+        super::sidebar::sidebar_shell(theme)
             .child(div().flex().flex_col().gap(px(4.)).children(items))
             .child(
                 div()
@@ -166,7 +171,7 @@ impl Setup {
         let step = wizard.current(ready);
         let this = self.this.clone();
         let finish = move |cx: &mut gpui::App| {
-            local(&this, cx, |setup, cx| setup.finish_wizard(cx));
+            local(&this, cx, Self::finish_wizard);
         };
         let this = self.this.clone();
         let to = move |n: u8| {
@@ -199,100 +204,10 @@ impl Setup {
             )
             .into_any_element(),
         };
-        let (note, secondary): (Option<&'static str>, Option<AnyElement>) = match step {
-            1 => {
-                let shell = self.shell.clone();
-                blocks.add(Some(self.wizard_header(theme)));
-                let show_reset = agent_screen_model::settings::show_wizard_reset(
-                    wizard.returning,
-                    self.had_missing_before,
-                    self.stuck_reason.is_some(),
-                    self.reset != super::ResetStep::Idle,
-                );
-                blocks.add(widgets::section(
-                    t("Required", "必需"),
-                    show_reset.then(|| self.reset_link(theme)),
-                    self.required_rows(!ready, theme),
-                    None,
-                    Frame::default(),
-                    theme,
-                ));
-                blocks.add(widgets::section(
-                    t("Optional", "可选"),
-                    None,
-                    vec![self.notifications_row(theme)],
-                    None,
-                    Frame::default(),
-                    theme,
-                ));
-                (
-                    Some(perm_note()),
-                    Some(
-                        key_button("setup-close", t("Later", "稍后"), None, theme, {
-                            move |cx| tell(&shell, cx, |shell, cx| shell.close_setup(cx))
-                        })
-                        .into_any_element(),
-                    ),
-                )
-            }
-            2 => {
-                blocks.add(Some(
-                    div()
-                        .mt(px(4.))
-                        .child(widgets::pane_header(
-                            t("Connect an Agent", "接入 agent"),
-                            self.connect_all(theme),
-                        ))
-                        .into_any_element(),
-                ));
-                blocks.add(Some(widgets::pane_status(self.clients_detail(), theme)));
-                self.client_groups(blocks, theme);
-                blocks.add(widgets::section(
-                    t("Other MCP Clients", "其他客户端"),
-                    None,
-                    vec![self.other_clients_row(theme)],
-                    None,
-                    Frame::default(),
-                    theme,
-                ));
-                (
-                    None,
-                    Some(
-                        key_button(
-                            "setup-wizard-skip",
-                            t("Skip", "跳过"),
-                            None,
-                            theme,
-                            finish.clone(),
-                        )
-                        .into_any_element(),
-                    ),
-                )
-            }
-            _ => {
-                blocks.add(Some(
-                    div()
-                        .mt(px(4.))
-                        .child(widgets::pane_header(t("Try It", "试一试"), None))
-                        .into_any_element(),
-                ));
-                blocks.add(Some(widgets::pane_status(
-                    t(
-                        "Start a new agent session and ask it to create a display. Its apps run there, off your screen.",
-                        "新建一个 agent 会话，让它创建显示器。它的 app 将在其中运行，不占用你的屏幕。",
-                    ),
-                    theme,
-                )));
-                blocks.add(widgets::section(
-                    t("Test Prompt", "测试指令"),
-                    None,
-                    self.prompt_row(true, theme).into_iter().collect(),
-                    None,
-                    Frame::default(),
-                    theme,
-                ));
-                (None, None)
-            }
+        let (note, secondary) = match step {
+            1 => self.permissions_step(blocks, wizard.returning, ready, theme),
+            2 => self.connect_step(blocks, theme, finish),
+            _ => self.try_step(blocks, theme),
         };
         div()
             .flex_none()
@@ -313,6 +228,107 @@ impl Setup {
             .children(secondary)
             .child(primary)
             .into_any_element()
+    }
+
+    fn permissions_step(
+        &self,
+        blocks: &mut Blocks,
+        returning: bool,
+        ready: bool,
+        theme: &Theme,
+    ) -> StepFooter {
+        let shell = self.shell.clone();
+        blocks.add(Some(self.wizard_header(theme)));
+        let show_reset = agent_screen_model::settings::show_wizard_reset(
+            returning,
+            self.had_missing_before,
+            self.stuck_reason.is_some(),
+            self.reset != super::ResetStep::Idle,
+        );
+        blocks.add(widgets::section(
+            t("Required", "必需"),
+            show_reset.then(|| self.reset_link(theme)),
+            self.required_rows(!ready, theme),
+            None,
+            Frame::default(),
+            theme,
+        ));
+        blocks.add(widgets::section(
+            t("Optional", "可选"),
+            None,
+            vec![self.notifications_row(theme)],
+            None,
+            Frame::default(),
+            theme,
+        ));
+        (
+            Some(perm_note()),
+            Some(
+                key_button("setup-close", t("Later", "稍后"), None, theme, {
+                    move |cx| tell(&shell, cx, super::super::shell::Shell::close_setup)
+                })
+                .into_any_element(),
+            ),
+        )
+    }
+
+    fn connect_step(
+        &self,
+        blocks: &mut Blocks,
+        theme: &Theme,
+        skip: impl Fn(&mut gpui::App) + 'static,
+    ) -> StepFooter {
+        blocks.add(Some(
+            div()
+                .mt(px(4.))
+                .child(widgets::pane_header(
+                    t("Connect an Agent", "接入 agent"),
+                    self.connect_all(theme),
+                ))
+                .into_any_element(),
+        ));
+        blocks.add(Some(widgets::pane_status(self.clients_detail(), theme)));
+        self.client_groups(blocks, theme);
+        blocks.add(widgets::section(
+            t("Other MCP Clients", "其他客户端"),
+            None,
+            vec![self.other_clients_row(theme)],
+            None,
+            Frame::default(),
+            theme,
+        ));
+        (
+            None,
+            Some(
+                key_button("setup-wizard-skip", t("Skip", "跳过"), None, theme, skip)
+                    .into_any_element(),
+            ),
+        )
+    }
+
+    fn try_step(&self, blocks: &mut Blocks, theme: &Theme) -> StepFooter {
+        blocks.add(Some(
+            div()
+                .mt(px(4.))
+                .child(widgets::pane_header(t("Try It", "试一试"), None))
+                .into_any_element(),
+        ));
+        blocks.add(Some(widgets::pane_status(
+            t(
+                "Start a new agent session and ask it to create a display. Its apps run there, off your screen.",
+                "新建一个 agent 会话，让它创建显示器。它的 app 将在其中运行，不占用你的屏幕。",
+            ),
+            theme,
+        )));
+        blocks.add(widgets::section(
+            t("Test Prompt", "测试指令"),
+            None,
+            self.prompt_row(true, theme).into_iter().collect(),
+            None,
+            Frame::default(),
+            theme,
+        ));
+        (None, None)
     }
 
     fn wizard_header(&self, theme: &Theme) -> AnyElement {

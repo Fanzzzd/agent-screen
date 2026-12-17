@@ -4,6 +4,8 @@ use super::{
 };
 use crate::held::{Held, Place};
 use crate::model::Displays;
+#[cfg(not(test))]
+use crate::prelude::*;
 
 impl<H> Displays<H> {
     /// The holder's state for a waiter.
@@ -31,7 +33,7 @@ impl<H> Displays<H> {
         now_ms: u64,
     ) -> Vec<Entry> {
         let mine = |d: &Self, id: DisplayId| id == reader || d.same_session(id, reader);
-        let (heard, kept): (Vec<Event>, Vec<Event>) = std::mem::take(&mut self.turns.events)
+        let (heard, kept): (Vec<Event>, Vec<Event>) = core::mem::take(&mut self.turns.events)
             .into_iter()
             .partition(|e| mine(self, e.to));
         self.turns.events = kept;
@@ -53,7 +55,7 @@ impl<H> Displays<H> {
                 let live_next = self.next_waiter(slot, now_ms);
                 if let Some(first) = live_next.or_else(|| others.first().copied()) {
                     let peer_label = self.peer_of(first.display);
-                    e.peer = peer_label.clone();
+                    e.peer.clone_from(&peer_label);
                     e.s = Some(secs(first.since_ms));
                 }
                 if let Some(next) = live_next
@@ -75,7 +77,7 @@ impl<H> Displays<H> {
                 let mut e = Entry::bare(w, &slot.app, St::Away);
                 e.peer = self.peer_of(slot.holder);
                 e.s = Some(secs(away.since_ms));
-                e.purpose = slot.purpose.clone();
+                e.purpose.clone_from(&slot.purpose);
                 e.eta = slot.eta_secs(now_ms);
                 Some(e)
             } else if let Some(waiter) = slot
@@ -87,7 +89,7 @@ impl<H> Displays<H> {
                 e.peer = self.peer_of(slot.holder);
                 e.pst = Some(self.turn_pst(w, slot, now_ms));
                 e.s = Some(secs(waiter.since_ms));
-                e.purpose = slot.purpose.clone();
+                e.purpose.clone_from(&slot.purpose);
                 e.eta = slot.eta_secs(now_ms);
                 Some(e)
             } else {
@@ -111,7 +113,7 @@ impl<H> Displays<H> {
                     e.ev = Some(event.ev);
                     e.why = event.why;
                     if e.peer.is_none() {
-                        e.peer = event.peer.clone();
+                        e.peer.clone_from(&event.peer);
                     }
                     if e.s.is_none() {
                         e.s = event.s;
@@ -134,7 +136,7 @@ impl<H> Displays<H> {
                     Ev::Got | Ev::Back => St::Use,
                 },
             );
-            e.peer = event.peer.clone();
+            e.peer.clone_from(&event.peer);
             e.s = event.s;
             e.ev = Some(event.ev);
             e.why = event.why;
@@ -145,7 +147,7 @@ impl<H> Displays<H> {
 
     /// The `held` entry for window `window` of `app` that `held` names, at
     /// monotonic `now_ms`, read fresh from the holder's display: what
-    /// launch_app says when the running app's window is with another live
+    /// `launch_app` says when the running app's window is with another live
     /// session. None for a Review Display, or a holder that has ended.
     pub fn turn_entry(
         &self,
@@ -170,7 +172,7 @@ impl<H> Displays<H> {
         });
         e.s = Some(s);
         if let Some(slot) = self.turns.slot(window) {
-            e.purpose = slot.purpose.clone();
+            e.purpose.clone_from(&slot.purpose);
             e.eta = slot.eta_secs(now_ms);
         }
         Some(e)

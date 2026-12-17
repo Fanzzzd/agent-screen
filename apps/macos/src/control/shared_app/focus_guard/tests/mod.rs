@@ -3,6 +3,9 @@ mod focus_overlap;
 mod focus_restoration;
 
 use super::super::actions_keys::finish_tab_with;
+use super::FocusStatus::{Kept, Stolen, Unknown, UserSwitched};
+use super::UserActivity::{ActedBefore, ActedDuringRead, IdleThroughout};
+use super::WindowPlacement::{AgentDisplay, Unlisted};
 use super::{
     FocusOutcome, FocusStatus, FocusedSample, UserActivity, WindowPlacement,
     check_and_restore_with, check_and_restore_with_history, check_around, classify_focus,
@@ -32,6 +35,14 @@ const AGENT_HOST: u32 = 21;
 const NEW_DIALOG: u32 = 30;
 const NEW_DIALOG_2: u32 = 31;
 
+const USER_STD: WindowPlacement = WindowPlacement::UserDisplay {
+    standard: Some(true),
+};
+const USER_DIALOG: WindowPlacement = WindowPlacement::UserDisplay {
+    standard: Some(false),
+};
+const USER_UNKNOWN: WindowPlacement = WindowPlacement::UserDisplay { standard: None };
+
 fn sample(window: Option<u32>, acted_before: bool, acted_during_read: bool) -> FocusedSample {
     FocusedSample {
         window,
@@ -41,171 +52,263 @@ fn sample(window: Option<u32>, acted_before: bool, acted_during_read: bool) -> F
     }
 }
 
+fn sample_since(window: Option<u32>, acted_before: bool, acted_during_read: bool) -> FocusedSample {
+    FocusedSample {
+        window,
+        acted_before,
+        acted_during_read,
+        acted_since_prev: true,
+    }
+}
+
+fn unknown(user_window: u32) -> Result<Option<u32>, FocusOutcome> {
+    Err(FocusOutcome::Unknown { user_window })
+}
+
+fn stolen(took: u32, restored: bool, user_window: u32) -> Result<Option<u32>, FocusOutcome> {
+    Err(FocusOutcome::Stolen {
+        took,
+        restored,
+        user_window,
+    })
+}
+
+#[derive(Default)]
+struct History {
+    stolen: Vec<u32>,
+    ambiguous: Vec<u32>,
+}
+
+struct RestoreRun {
+    out: Result<Option<u32>, FocusOutcome>,
+    attempts: Vec<u32>,
+    raised: Vec<u32>,
+    confirmed: Vec<u32>,
+}
+
+#[derive(Clone, Copy)]
+enum ConfirmRule {
+    Always(bool),
+    Only(u32),
+}
+
+struct RestoreCase<'a> {
+    user: u32,
+    agent: u32,
+    before: &'a [u32],
+    capture_ambiguous: bool,
+    placement: WindowPlacement,
+    override_placement: Option<(u32, WindowPlacement)>,
+    confirm: ConfirmRule,
+}
+
+impl<'a> RestoreCase<'a> {
+    fn new(user: u32, agent: u32, before: &'a [u32]) -> Self {
+        Self {
+            user,
+            agent,
+            before,
+            capture_ambiguous: false,
+            placement: USER_STD,
+            override_placement: None,
+            confirm: ConfirmRule::Always(true),
+        }
+    }
+
+    fn ambiguous(mut self, ambiguous: bool) -> Self {
+        self.capture_ambiguous = ambiguous;
+        self
+    }
+
+    fn placement(mut self, placement: WindowPlacement) -> Self {
+        self.placement = placement;
+        self
+    }
+
+    fn placement_for(mut self, window: u32, placement: WindowPlacement) -> Self {
+        self.override_placement = Some((window, placement));
+        self
+    }
+
+    fn confirm(mut self, ok: bool) -> Self {
+        self.confirm = ConfirmRule::Always(ok);
+        self
+    }
+
+    fn confirm_window(mut self, window: u32) -> Self {
+        self.confirm = ConfirmRule::Only(window);
+        self
+    }
+
+    fn run(self, samples: &[FocusedSample]) -> RestoreRun {
+        self.run_samples(None, samples)
+    }
+
+    fn run_in(self, history: &mut History, samples: &[FocusedSample]) -> RestoreRun {
+        self.run_samples(Some(history), samples)
+    }
+
+    fn run_with(
+        self,
+        sample_focus: impl FnMut() -> FocusedSample,
+        placement: impl FnMut(u32) -> WindowPlacement,
+    ) -> RestoreRun {
+        self.run_core(None, sample_focus, placement)
+    }
+
+    fn run_samples(self, history: Option<&mut History>, samples: &[FocusedSample]) -> RestoreRun {
+        let mut idx = 0usize;
+        let default = self.placement;
+        let special = self.override_placement;
+        self.run_core(
+            history,
+            || {
+                let i = idx.min(samples.len() - 1);
+                idx = i + 1;
+                samples[i]
+            },
+            |w| match special {
+                Some((id, p)) if w == id => p,
+                _ => default,
+            },
+        )
+    }
+
+    fn run_core(
+        self,
+        history: Option<&mut History>,
+        sample_focus: impl FnMut() -> FocusedSample,
+        placement: impl FnMut(u32) -> WindowPlacement,
+    ) -> RestoreRun {
+        let mut attempts = Vec::new();
+        let mut raised = Vec::new();
+        let mut confirmed = Vec::new();
+        let confirm = self.confirm;
+        let confirm_fn = |w| {
+            confirmed.push(w);
+            match confirm {
+                ConfirmRule::Always(ok) => ok,
+                ConfirmRule::Only(want) => w == want,
+            }
+        };
+        let out = match history {
+            Some(h) => check_and_restore_with_history(
+                self.user,
+                self.agent,
+                None,
+                self.before,
+                self.capture_ambiguous,
+                &mut h.stolen,
+                &mut h.ambiguous,
+                sample_focus,
+                placement,
+                |w, allowed| {
+                    attempts.push(w);
+                    if allowed() {
+                        raised.push(w);
+                    }
+                },
+                confirm_fn,
+            ),
+            None => check_and_restore_with(
+                self.user,
+                self.agent,
+                None,
+                self.before,
+                self.capture_ambiguous,
+                sample_focus,
+                placement,
+                |w, allowed| {
+                    attempts.push(w);
+                    if allowed() {
+                        raised.push(w);
+                    }
+                },
+                confirm_fn,
+            ),
+        };
+        RestoreRun {
+            out,
+            attempts,
+            raised,
+            confirmed,
+        }
+    }
+}
+
+fn classify(
+    focused: Option<u32>,
+    in_before: bool,
+    placement: WindowPlacement,
+    activity: UserActivity,
+) -> FocusStatus {
+    classify_focus(USER, AGENT, None, focused, in_before, placement, activity)
+}
+
 #[test]
-fn classify_focus_distinguishes_kept_user_switch_stolen_and_unknown() {
-    let user_std = WindowPlacement::UserDisplay {
-        standard: Some(true),
-    };
-    let user_dialog = WindowPlacement::UserDisplay {
-        standard: Some(false),
-    };
-    let user_unknown_subrole = WindowPlacement::UserDisplay { standard: None };
-    assert_eq!(
-        classify_focus(
-            USER,
-            AGENT,
-            None,
-            Some(USER),
-            true,
-            user_std,
-            UserActivity::IdleThroughout
-        ),
-        FocusStatus::Kept
-    );
+fn classify_focus_keeps_the_user_window_and_follows_a_switch() {
+    assert_eq!(classify(Some(USER), true, USER_STD, IdleThroughout), Kept);
     // Unknown focus (AX timeout / unresolved sheet) is Unknown, never Kept.
-    assert_eq!(
-        classify_focus(
-            USER,
-            AGENT,
-            None,
-            None,
-            false,
-            WindowPlacement::Unlisted,
-            UserActivity::IdleThroughout
-        ),
-        FocusStatus::Unknown
-    );
+    assert_eq!(classify(None, false, Unlisted, IdleThroughout), Unknown);
     // Switch to an existing window of the user's on their screen -> UserSwitched(id).
     assert_eq!(
-        classify_focus(
-            USER,
-            AGENT,
-            None,
-            Some(USER_OTHER),
-            true,
-            user_std,
-            UserActivity::IdleThroughout
-        ),
-        FocusStatus::UserSwitched(USER_OTHER)
+        classify(Some(USER_OTHER), true, USER_STD, IdleThroughout),
+        UserSwitched(USER_OTHER)
     );
+}
+
+#[test]
+fn classify_focus_is_unknown_for_new_windows_after_input() {
     // User acted before read and a brand-new standard window appeared on their display ->
     // Unknown (ambiguous between user's Cmd+N and a delayed agent-opened standard window
     // coinciding with earlier typing/clicking; never adopts silently and never raises stale USER).
     assert_eq!(
-        classify_focus(
-            USER,
-            AGENT,
-            None,
-            Some(NEW_DIALOG),
-            false,
-            user_std,
-            UserActivity::ActedBefore
-        ),
-        FocusStatus::Unknown
+        classify(Some(NEW_DIALOG), false, USER_STD, ActedBefore),
+        Unknown
     );
     // User acted DURING read for a brand-new standard window -> Unknown (ambiguous between Cmd+N and typing into theft).
     assert_eq!(
-        classify_focus(
-            USER,
-            AGENT,
-            None,
-            Some(NEW_DIALOG),
-            false,
-            user_std,
-            UserActivity::ActedDuringRead
-        ),
-        FocusStatus::Unknown
+        classify(Some(NEW_DIALOG), false, USER_STD, ActedDuringRead),
+        Unknown
     );
     // AX metadata timeout (`standard: None`) on a brand-new window when user acted -> Unknown (never raises stale focus).
     assert_eq!(
-        classify_focus(
-            USER,
-            AGENT,
-            None,
-            Some(NEW_DIALOG),
-            false,
-            user_unknown_subrole,
-            UserActivity::ActedBefore
-        ),
-        FocusStatus::Unknown
+        classify(Some(NEW_DIALOG), false, USER_UNKNOWN, ActedBefore),
+        Unknown
     );
     // AX metadata timeout (`standard: None`) while user was completely idle -> Stolen.
     assert_eq!(
-        classify_focus(
-            USER,
-            AGENT,
-            None,
-            Some(NEW_DIALOG),
-            false,
-            user_unknown_subrole,
-            UserActivity::IdleThroughout
-        ),
-        FocusStatus::Stolen(NEW_DIALOG)
+        classify(Some(NEW_DIALOG), false, USER_UNKNOWN, IdleThroughout),
+        Stolen(NEW_DIALOG)
     );
     // Brand-new standard window on User Display while user did NOT act -> Stolen.
     assert_eq!(
-        classify_focus(
-            USER,
-            AGENT,
-            None,
-            Some(NEW_DIALOG),
-            false,
-            user_std,
-            UserActivity::IdleThroughout
-        ),
-        FocusStatus::Stolen(NEW_DIALOG)
+        classify(Some(NEW_DIALOG), false, USER_STD, IdleThroughout),
+        Stolen(NEW_DIALOG)
     );
+}
+
+#[test]
+fn classify_focus_calls_dialogs_and_agent_windows_stolen() {
     // Brand-new modal dialog/sheet on User Display even if user acted -> Stolen.
     assert_eq!(
-        classify_focus(
-            USER,
-            AGENT,
-            None,
-            Some(NEW_DIALOG),
-            false,
-            user_dialog,
-            UserActivity::ActedBefore
-        ),
-        FocusStatus::Stolen(NEW_DIALOG)
+        classify(Some(NEW_DIALOG), false, USER_DIALOG, ActedBefore),
+        Stolen(NEW_DIALOG)
     );
     // Brand-new unlisted dialog/sheet when user stayed idle -> Stolen;
     // when user acted before/during read (bounds may not be exposed yet) -> Unknown.
     assert_eq!(
-        classify_focus(
-            USER,
-            AGENT,
-            None,
-            Some(NEW_DIALOG),
-            false,
-            WindowPlacement::Unlisted,
-            UserActivity::IdleThroughout
-        ),
-        FocusStatus::Stolen(NEW_DIALOG)
+        classify(Some(NEW_DIALOG), false, Unlisted, IdleThroughout),
+        Stolen(NEW_DIALOG)
     );
     assert_eq!(
-        classify_focus(
-            USER,
-            AGENT,
-            None,
-            Some(NEW_DIALOG),
-            false,
-            WindowPlacement::Unlisted,
-            UserActivity::ActedBefore
-        ),
-        FocusStatus::Unknown
+        classify(Some(NEW_DIALOG), false, Unlisted, ActedBefore),
+        Unknown
     );
     // Moved to the agent's window -> Stolen.
     assert_eq!(
-        classify_focus(
-            USER,
-            AGENT,
-            None,
-            Some(AGENT),
-            false,
-            WindowPlacement::AgentDisplay,
-            UserActivity::ActedBefore
-        ),
-        FocusStatus::Stolen(AGENT)
+        classify(Some(AGENT), false, AgentDisplay, ActedBefore),
+        Stolen(AGENT)
     );
     // Moved to the host window of a sheet target -> Stolen.
     assert_eq!(
@@ -215,23 +318,15 @@ fn classify_focus_distinguishes_kept_user_switch_stolen_and_unknown() {
             Some(AGENT_HOST),
             Some(AGENT_HOST),
             true,
-            user_std,
-            UserActivity::ActedBefore
+            USER_STD,
+            ActedBefore
         ),
-        FocusStatus::Stolen(AGENT_HOST)
+        Stolen(AGENT_HOST)
     );
     // Moved to another Agent Display window -> Stolen.
     assert_eq!(
-        classify_focus(
-            USER,
-            AGENT,
-            None,
-            Some(NEW_DIALOG),
-            true,
-            WindowPlacement::AgentDisplay,
-            UserActivity::ActedBefore
-        ),
-        FocusStatus::Stolen(NEW_DIALOG)
+        classify(Some(NEW_DIALOG), true, AgentDisplay, ActedBefore),
+        Stolen(NEW_DIALOG)
     );
 }
 

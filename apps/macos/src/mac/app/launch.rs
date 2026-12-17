@@ -3,16 +3,16 @@ use objc2_foundation::NSString;
 use std::path::Path;
 
 unsafe extern "C" {
-    /// AECreateAppleEvent and AESendMessage, through the shim.
-    fn SSSendReopenEvent(pid: i32) -> i32;
+    /// `AECreateAppleEvent` and `AESendMessage`, through the shim.
+    safe fn SSSendReopenEvent(pid: i32) -> i32;
 }
 
 /// Send `pid` the Reopen Application Apple Event, as a click on its Dock
 /// icon does, without activating it (#413). Ok once macOS sent it; the
-/// OSStatus when it refused, as -1743 where Automation consent applies.
-pub fn send_reopen_event(pid: i32) -> Result<(), i32> {
+/// `OSStatus` when it refused, as -1743 where Automation consent applies.
+pub(crate) fn send_reopen_event(pid: i32) -> Result<(), i32> {
     crate::mac::catch::note_ours(pid);
-    match unsafe { SSSendReopenEvent(pid) } {
+    match SSSendReopenEvent(pid) {
         0 => Ok(()),
         err => Err(err),
     }
@@ -24,7 +24,7 @@ pub fn send_reopen_event(pid: i32) -> Result<(), i32> {
 /// responsible process and inherits none of Agent Screen's privacy grants.
 /// Waits up to 10 s for LaunchServices to say it opened; an address
 /// NSURL can't read opens nothing. Blocks: call it off the main thread.
-pub fn open_new_instance(
+pub(crate) fn open_new_instance(
     bundle: &Path,
     url: Option<&str>,
     arguments: &[String],
@@ -38,10 +38,15 @@ pub fn open_new_instance(
     let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
     let done = block2::RcBlock::new(
         move |_: *mut NSRunningApplication, error: *mut objc2_foundation::NSError| {
-            let _ = tx.send(match unsafe { error.as_ref() } {
+            // The caller stops listening after its timeout; a late answer has
+            // nowhere to go.
+            // SAFETY: LaunchServices passes a null error or a valid `NSError` that lives for the duration of this completion handler.
+            let failure = unsafe { error.as_ref() };
+            tx.send(match failure {
                 Some(e) => Err(e.localizedDescription().to_string()),
                 None => Ok(()),
-            });
+            })
+            .ok();
         },
     );
     if !arguments.is_empty() {

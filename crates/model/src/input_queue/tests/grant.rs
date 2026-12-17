@@ -286,8 +286,8 @@ fn interleaved_transitions_never_make_two_loans_or_revive_a_stopped_one() {
     let mut q = queue();
     let mut seed = 73_u64;
     for now in 0..20_000 {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-        let display = (seed % 2 + 1) as u32;
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        let display = u32::try_from(seed % 2 + 1).unwrap();
         let who = q.owners.get(&display).cloned().unwrap_or_else(|| {
             q.register(
                 if seed & 1 == 0 {
@@ -302,7 +302,8 @@ fn interleaved_transitions_never_make_two_loans_or_revive_a_stopped_one() {
         });
         match (seed >> 32) % 10 {
             0 => {
-                let _ = q.enqueue(who.clone(), format!("op{}", seed % 16), "Drag".into(), now);
+                q.enqueue(who.clone(), format!("op{}", seed % 16), "Drag".into(), now)
+                    .ok();
             }
             1 => {
                 q.allow(q.approval(), now);

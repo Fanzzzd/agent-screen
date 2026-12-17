@@ -1,6 +1,6 @@
 //! How long a running app's new window shows on the user's screen before it
-//! moves: TextEdit launched again RUNS times (default 15), with the
-//! distribution. TextEdit must not be in use.
+//! moves: `TextEdit` launched again RUNS times (default 15), with the
+//! distribution. `TextEdit` must not be in use.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e E2E_NOW=1 cargo e2e flash
 //!     FILES=1 AGENTSCREEN_RUNNING_TURN_MS=0 ...   a file window that comes late
@@ -8,8 +8,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    McpClient, env_count, env_is, in_test_app, instance, json, now_ms, quit_discarding, run,
-    running, sh, skip, sleep_ms, tool, wait_for_idle, watch_flash,
+    McpClient, e2e_println, env_count, env_is, in_test_app, instance, json, now_ms,
+    quit_discarding, run, running, sh, skip, sleep_ms, tool, wait_for_idle, watch_flash,
 };
 use anyhow::{Context, Result};
 
@@ -26,7 +26,7 @@ fn main() -> ExitCode {
         let mut sorted = times.clone();
         sorted.sort_unstable();
         let all: Vec<String> = times.iter().map(i64::to_string).collect();
-        println!(
+        e2e_println!(
             "flash ms: median {}, max {}, over 34: {}/{} ({})",
             json!(sorted.get(sorted.len() / 2)),
             json!(sorted.last()),
@@ -63,7 +63,7 @@ fn test(times: &mut Vec<i64>) -> Result<()> {
             let file =
                 env_is("FILES", "1").then(|| format!("/tmp/agent-screen flash {}.txt", now_ms()));
             if let Some(file) = &file {
-                std::fs::write(file, "flash\n")?;
+                fs_err::write(file, "flash\n")?;
             }
             let (seen, ()) = watch_flash("TextEdit", || {
                 let reply = launch(file.as_deref())?;
@@ -82,7 +82,9 @@ fn test(times: &mut Vec<i64>) -> Result<()> {
         Ok(())
     })();
 
-    let _ = client.tool("end_display", json!({ "display_id": display_id }));
+    client
+        .tool("end_display", json!({ "display_id": display_id }))
+        .ok();
     // Fails when TextEdit has quit already.
     quit_discarding("TextEdit");
     client.close();

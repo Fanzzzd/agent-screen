@@ -1,6 +1,11 @@
-use super::args::{Args, parse_expect_seconds, parse_purpose};
+use super::args::{parse_expect_seconds, parse_purpose};
+use super::schema::apps::{AppNotesActionParam, AppNotesParams};
+use super::schema::input_queue::{InputQueueActionParam, InputQueueParams};
 use super::{Cancelled, Output};
 use crate::control::{self, Control, ControlError, Object};
+use crate::protocol::{
+    AppNotesDeleteRequest, AppNotesGetRequest, AppNotesSetRequest, ControlMethod, InputQueueRequest,
+};
 use crate::session::Session;
 use serde_json::{Value, json};
 
@@ -41,30 +46,27 @@ pub(crate) async fn report_issue(
     control::SESSION_KEY.scope(session.key.clone(), run).await
 }
 
-pub(super) async fn input_queue(a: &Args<'_>, control: &Control) -> Result<Output, ControlError> {
-    let action = a
-        .one_of(
-            "action",
-            &["request", "wait", "status", "withdraw", "defer", "done"],
-        )?
-        .ok_or_else(|| ControlError::invalid("action is required"))?;
-    let request_id = a.int("request_id")?;
-    if request_id.is_some_and(|id| id < 1) {
+pub(super) async fn input_queue(
+    p: InputQueueParams,
+    control: &Control,
+) -> Result<Output, ControlError> {
+    if p.request_id.is_some_and(|id| id < 1) {
         return Err(ControlError::invalid("request_id must be positive"));
     }
     // The app checks the same rule, before anything changes.
-    agent_screen_model::input_queue::Action::parse(&action, request_id.map(|id| id as u64))
-        .map_err(ControlError::invalid)?;
-    let operation = a.string("operation")?;
-    let reason = a.string("reason")?;
-    let after = a.string("after")?;
-    let purpose = parse_purpose(a)?;
-    let expect_seconds = parse_expect_seconds(a)?;
-    if action == "request"
-        && (operation
+    agent_screen_model::input_queue::Action::parse(
+        p.action.as_ref(),
+        p.request_id.map(i64::cast_unsigned),
+    )
+    .map_err(ControlError::invalid)?;
+    let purpose = parse_purpose(p.purpose.map(|v| v.0))?;
+    let expect_seconds = parse_expect_seconds(p.expect_seconds.map(|v| v.0))?;
+    if p.action == InputQueueActionParam::Request
+        && (p
+            .operation
             .as_ref()
             .is_none_or(|s| s.trim().is_empty() || s.chars().count() > 2048)
-            || reason
+            || p.reason
                 .as_ref()
                 .is_none_or(|s| s.trim().is_empty() || s.chars().count() > 300))
     {
@@ -72,8 +74,8 @@ pub(super) async fn input_queue(a: &Args<'_>, control: &Control) -> Result<Outpu
             "request needs operation (1..2048 characters) and reason (1..300 characters)",
         ));
     }
-    if action == "defer"
-        && after
+    if p.action == InputQueueActionParam::Defer
+        && p.after
             .as_ref()
             .is_none_or(|s| s.trim().is_empty() || s.chars().count() > 80)
     {
@@ -81,30 +83,28 @@ pub(super) async fn input_queue(a: &Args<'_>, control: &Control) -> Result<Outpu
             "defer needs after (1..80 characters, a peer label from queue)",
         ));
     }
-    let timeout = a.number("timeout_seconds")?.unwrap_or(60.0);
+    let timeout = p.timeout_seconds.unwrap_or(60.0);
     if !(0.0..=60.0).contains(&timeout) {
         return Err(ControlError::invalid(
             "timeout_seconds must be between 0 and 60",
         ));
     }
-    let mut params = json!({
-        "displayId": a.require_int("display_id")?,
-        "action": action,
-        "requestId": request_id,
-        "operation": operation,
-        "reason": reason,
-        "timeout": timeout,
-    });
-    if let Some(after) = after {
-        params["after"] = json!(after);
-    }
-    if let Some(purpose) = purpose {
-        params["purpose"] = json!(purpose);
-    }
-    if let Some(expect_seconds) = expect_seconds {
-        params["expectSeconds"] = json!(expect_seconds);
-    }
-    let result = control.call("inputQueue", params).await?;
+    let result = control
+        .call(
+            ControlMethod::InputQueue,
+            &InputQueueRequest {
+                display_id: p.display_id.0,
+                action: p.action.as_ref().to_string(),
+                request_id: p.request_id,
+                operation: p.operation,
+                reason: p.reason,
+                timeout,
+                after: p.after,
+                purpose,
+                expect_seconds,
+            },
+        )
+        .await?;
     Ok(Output::Object(Value::Object(result)))
 }
 
@@ -137,7 +137,7 @@ pub(super) fn add_app_note(out: &mut Value, reply: &Object, session: &Session, c
     }
 }
 
-/// An App Note as get_window_state's first text block.
+/// An App Note as `get_window_state`'s first text block.
 pub(super) fn note_text(note: &Value) -> String {
     let source = match note["source"].as_str() {
         Some("builtIn") => "built in",
@@ -151,50 +151,59 @@ pub(super) fn note_text(note: &Value) -> String {
 }
 
 pub(super) async fn app_notes(
-    a: &Args<'_>,
+    p: AppNotesParams,
     session: &Session,
     control: &Control,
 ) -> Result<Output, ControlError> {
     use agent_screen_model::app_notes as notes;
-    let action = a
-        .one_of(
-            "action",
-            &["get", "list", "set", "append", "delete", "reset"],
-        )?
-        .ok_or_else(|| ControlError::invalid("action is required"))?;
-    if action == "list" {
-        let reply = control.call("appNotesGet", json!({})).await?;
+    if p.action == AppNotesActionParam::List {
+        let reply = control
+            .call(ControlMethod::AppNotesGet, &AppNotesGetRequest::default())
+            .await?;
         return Ok(Output::Object(Value::Object(reply)));
     }
-    let bundle = a
-        .string("bundle_id")?
-        .ok_or_else(|| ControlError::invalid(format!("bundle_id is required for {action}")))?;
+    let bundle = p.bundle_id.ok_or_else(|| {
+        ControlError::invalid(format!("bundle_id is required for {}", p.action.as_ref()))
+    })?;
     let bundle = notes::bundle_id(&bundle).map_err(|e| ControlError::invalid(e.to_string()))?;
-    let reply = match action.as_str() {
-        "get" => {
+    let reply = match p.action {
+        AppNotesActionParam::Get => {
             control
-                .call("appNotesGet", json!({ "bundleId": bundle }))
+                .call(
+                    ControlMethod::AppNotesGet,
+                    &AppNotesGetRequest {
+                        bundle_id: Some(bundle),
+                    },
+                )
                 .await?
         }
-        "set" | "append" => {
+        AppNotesActionParam::Set | AppNotesActionParam::Append => {
             // The app checks the same rules, before anything changes.
-            let note = a.string("note")?.unwrap_or_default();
+            let note = p.note.unwrap_or_default();
             notes::note_text(&note).map_err(|e| ControlError::invalid(e.to_string()))?;
             control
                 .call(
-                    "appNotesSet",
-                    json!({ "bundleId": bundle, "note": note, "append": action == "append" }),
+                    ControlMethod::AppNotesSet,
+                    &AppNotesSetRequest {
+                        bundle_id: bundle,
+                        note,
+                        append: p.action == AppNotesActionParam::Append,
+                    },
                 )
                 .await?
         }
-        _ => {
+        AppNotesActionParam::Delete | AppNotesActionParam::Reset => {
             control
                 .call(
-                    "appNotesDelete",
-                    json!({ "bundleId": bundle, "resetDefaults": action == "reset" }),
+                    ControlMethod::AppNotesDelete,
+                    &AppNotesDeleteRequest {
+                        bundle_id: bundle,
+                        reset_defaults: p.action == AppNotesActionParam::Reset,
+                    },
                 )
                 .await?
         }
+        AppNotesActionParam::List => unreachable!("handled above"),
     };
     // What this session read or wrote needn't show again with its window.
     let shown = reply.get("now").unwrap_or(&Value::Null);

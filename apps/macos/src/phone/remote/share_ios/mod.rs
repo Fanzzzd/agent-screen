@@ -10,9 +10,8 @@ use super::refresh_mesh;
 use crate::phone::{runtime, wda};
 use agent_screen_model::remote_phone::{DEFAULT_MJPEG_PORT, DEFAULT_WDA_PORT, format_host_port};
 use agent_screen_model::wda::normalize_udid;
-use cli::{
-    ShareBindTarget, ShareIosArgOutcome, ShareIosConfig, format_bind_error, parse_share_ios_args,
-};
+pub(crate) use cli::ShareIosConfig;
+use cli::{ShareBindTarget, format_bind_error};
 use forward::forward_loop;
 use idevice::provider::IdeviceProvider;
 use idevice::services::dvt::xctest::WdaRunHandle;
@@ -29,7 +28,7 @@ use tokio::sync::Semaphore;
 /// reader left to tell, so the failure only goes to the log.
 fn emit(out: &mut dyn Write, args: std::fmt::Arguments<'_>) {
     if let Err(err) = writeln!(out, "{args}") {
-        log::debug!("share-ios: could not write to the terminal: {err}");
+        tracing::debug!("share-ios: could not write to the terminal: {err}");
     }
 }
 
@@ -48,28 +47,14 @@ macro_rules! complain {
 const SHARE_MAX_CONNS: usize = 64;
 const SHARE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// CLI entrypoint: `AgentScreen share-ios [--udid UDID] [--bind 127.0.0.1|eramesh|tailscale|IP] [--port 8100] [--mjpeg-port 9100] [--start-wda]`
-///
-/// Bridges a local USB iPhone's WebDriverAgent HTTP (8100) and MJPEG (9100)
-/// ports onto TCP so another Mac running Agent Screen over EraMesh or Tailscale
-/// can control the iPhone remotely.
-pub(crate) fn share_ios_cli(args: &[String]) -> i32 {
-    let cfg = match parse_share_ios_args(args) {
-        Ok(ShareIosArgOutcome::Help) => {
-            say!(
-                "usage: AgentScreen share-ios [--udid UDID] [--bind 127.0.0.1|eramesh|tailscale|IP] [--port 8100] [--mjpeg-port 9100] [--start-wda]\n\n\
-                 Bridges a USB-connected iPhone's WebDriverAgent HTTP and MJPEG ports onto TCP\n\
-                 so another Mac running Agent Screen can control it over EraMesh or Tailscale.\n\
-                 Defaults to 127.0.0.1 (safe for `eramesh export set`)."
-            );
-            return 0;
-        }
-        Ok(ShareIosArgOutcome::Run(cfg)) => cfg,
-        Err(err) => {
-            complain!("share-ios: {err}");
-            return 2;
-        }
-    };
+pub(crate) fn share_ios_cli(cfg: ShareIosConfig) -> i32 {
+    if cfg.http_port == cfg.mjpeg_port {
+        complain!(
+            "share-ios: --port and --mjpeg-port cannot both be {}",
+            cfg.http_port
+        );
+        return 2;
+    }
     let res = bind_address(&cfg.bind)
         .and_then(|(bind_ip, mesh_self)| runtime::rt().block_on(share(cfg, bind_ip, mesh_self)));
     match res {
@@ -200,7 +185,7 @@ async fn usb_provider(udid: Option<&str>) -> Result<(String, Arc<dyn IdeviceProv
         Ok(addr) => addr,
         Err(err) => {
             if std::env::var_os("USBMUXD_SOCKET_ADDRESS").is_some() {
-                log::warn!(
+                tracing::warn!(
                     "share-ios: USBMUXD_SOCKET_ADDRESS is invalid ({err}); falling back to default usbmuxd socket"
                 );
             }

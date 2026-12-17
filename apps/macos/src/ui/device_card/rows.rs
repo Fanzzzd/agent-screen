@@ -211,7 +211,7 @@ pub(super) fn removed_device_row(
                     cx.stop_propagation();
                     release_window_keys(window, cx);
                     let pid = restore_id.clone();
-                    tell(&shell, cx, move |shell, cx| shell.restore_phone(pid, cx));
+                    tell(&shell, cx, move |shell, cx| shell.restore_phone(&pid, cx));
                 })
                 .child(t("Add", "添加")),
         )
@@ -314,7 +314,7 @@ pub(super) fn active_device_row(
                     release_window_keys(window, cx);
                     let pid = remove_id.clone();
                     tell(&remove_shell, cx, move |shell, cx| {
-                        shell.remove_phone(pid, cx);
+                        shell.remove_phone(&pid, cx);
                     });
                 })
                 .child(

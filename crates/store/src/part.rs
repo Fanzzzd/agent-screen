@@ -1,5 +1,6 @@
+use parking_lot::{Mutex, MutexGuard};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension};
@@ -68,7 +69,7 @@ struct Opened {
 pub(super) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 impl Part {
@@ -97,33 +98,27 @@ impl Part {
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<Opened>> {
-        self.open.lock().unwrap_or_else(|e| e.into_inner())
+        self.open.lock()
     }
 
-    /// Run `job` on the open database, opening it first. None, logged,
-    /// when it fails.
+    /// Run the job under the writer lock and report where it committed.
     pub(super) fn with<T>(
         &self,
         key: &str,
         job: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
-    ) -> Option<T> {
+    ) -> rusqlite::Result<(T, Health)> {
         let mut open = self.lock();
         self.run(&mut open, key, job)
     }
 
-    /// `with`, Some only when the change is where the next launch reads
-    /// it: a file that fell back to memory (`Health::Volatile`) takes it for
-    /// this launch, but answers None.
+    /// A volatile database takes the write for this launch only.
     pub(super) fn with_durable<T>(
         &self,
         key: &str,
         job: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
     ) -> Option<T> {
-        let mut open = self.lock();
-        let done = self.run(&mut open, key, job)?;
-        open.as_ref()
-            .is_some_and(|o| o.health != Health::Volatile)
-            .then_some(done)
+        let (done, health) = self.with(key, job).ok()?;
+        (health != Health::Volatile).then_some(done)
     }
 
     /// `with`, on the connection `open` guards.
@@ -132,19 +127,18 @@ impl Part {
         open: &mut Option<Opened>,
         key: &str,
         job: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
-    ) -> Option<T> {
+    ) -> rusqlite::Result<(T, Health)> {
         let opened = open.get_or_insert_with(|| self.open());
-        let _ = self.reads.set(match (&self.place, opened.health) {
-            (Place::Disk { path, .. }, Health::Ok | Health::Recovered) => Some(path.clone()),
-            _ => None,
-        });
-        match job(&mut opened.conn) {
-            Ok(out) => Some(out),
-            Err(error) => {
-                log::warn!("store: {} {key}: {error}", self.scope.as_str());
-                None
-            }
-        }
+        // Only the first call decides; a later one finds it set and keeps it.
+        self.reads
+            .set(match (&self.place, opened.health) {
+                (Place::Disk { path, .. }, Health::Ok | Health::Recovered) => Some(path.clone()),
+                _ => None,
+            })
+            .ok();
+        job(&mut opened.conn)
+            .inspect_err(|error| tracing::warn!("store: {} {key}: {error}", self.scope.as_str()))
+            .map(|done| (done, opened.health))
     }
 
     /// The text of `key`, never waiting behind a write: on its own
@@ -170,12 +164,12 @@ impl Part {
         query: impl Fn(&Connection) -> rusqlite::Result<Option<T>>,
     ) -> Found<T> {
         if let Some(Some(path)) = self.reads.get() {
-            let mut reader = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+            let mut reader = self.reader.lock();
             if reader.is_none() {
                 match open_reader(path) {
                     Ok(conn) => *reader = Some(conn),
                     Err(error) => {
-                        log::warn!("store: {} reader: {error:?}", self.scope.as_str())
+                        tracing::warn!("store: {} reader: {error:?}", self.scope.as_str());
                     }
                 }
             }
@@ -183,7 +177,7 @@ impl Part {
                 return match query(conn) {
                     Ok(text) => Found::from(text),
                     Err(error) => {
-                        log::warn!("store: {} {key}: {error}", self.scope.as_str());
+                        tracing::warn!("store: {} {key}: {error}", self.scope.as_str());
                         // Opened again next time: the file may have been
                         // set aside and made anew meanwhile.
                         *reader = None;
@@ -193,17 +187,16 @@ impl Part {
             }
         }
         let mut open = match self.open.try_lock() {
-            Ok(open) => open,
-            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Some(open) => open,
             // A write holds it; the first read waits for the first open.
-            Err(TryLockError::WouldBlock) if self.reads.get().is_some() => {
-                log::warn!("store: {} {key}: busy writing", self.scope.as_str());
+            None if self.reads.get().is_some() => {
+                tracing::warn!("store: {} {key}: busy writing", self.scope.as_str());
                 return Found::Unreadable;
             }
-            Err(TryLockError::WouldBlock) => self.lock(),
+            None => self.lock(),
         };
         self.run(&mut open, key, |conn| query(conn))
-            .map_or(Found::Unreadable, Found::from)
+            .map_or(Found::Unreadable, |(row, _)| Found::from(row))
     }
 
     fn open(&self) -> Opened {
@@ -213,23 +206,20 @@ impl Part {
         };
         // Shared with every other opener, so none opens the file while a
         // process sets it aside; dropped before `recover` takes it alone.
-        let opened = match file_lock(path, Lock::Shared) {
-            Err(LockError::Busy) => Err(Failure::Other(
-                "another process is still recovering it".into(),
-            )),
-            _lock => open_retrying(path, legacy, false),
-        };
+        let opened = file_lock(path, Lock::Shared)
+            .map_err(Failure::from)
+            .and_then(|_lock| open_retrying(path, legacy, false));
         match opened {
             Ok(conn) => Opened {
                 conn,
                 health: Health::Ok,
             },
             Err(Failure::Corrupt(why)) => {
-                log::warn!("store: {} is corrupt ({why})", path.display());
+                tracing::warn!("store: {} is corrupt ({why})", path.display());
                 recover(path, legacy)
             }
             Err(Failure::Other(error)) => {
-                log::warn!(
+                tracing::warn!(
                     "store: {}: {error}; in memory for this launch",
                     path.display()
                 );
@@ -282,7 +272,14 @@ impl Part {
             (None, Some(path)) => {
                 // Shared with openers, never beside a recovery. The lock
                 // file is made only beside a database that exists.
-                let _lock = file_lock(path, Lock::Shared).ok();
+                let _lock = match file_lock(path, Lock::Shared) {
+                    Ok(lock) => lock,
+                    Err(error) => {
+                        tracing::warn!("store: {} dump: {error}", path.display());
+                        dump.health = Health::Unreadable;
+                        return dump;
+                    }
+                };
                 (
                     Health::Ok,
                     Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).and_then(
@@ -307,12 +304,14 @@ impl Part {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 enum Failure {
     /// SQLite says the file is no database or a damaged one.
+    #[error("corrupt database: {0}")]
     Corrupt(String),
     /// Anything else: permissions, a full disk, another process holding
     /// the lock past the deadline. The file may be fine, so it stays.
+    #[error("{0}")]
     Other(String),
 }
 
@@ -320,9 +319,9 @@ impl From<rusqlite::Error> for Failure {
     fn from(error: rusqlite::Error) -> Self {
         match error.sqlite_error_code() {
             Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => {
-                Failure::Corrupt(error.to_string())
+                Self::Corrupt(error.to_string())
             }
-            _ => Failure::Other(error.to_string()),
+            _ => Self::Other(error.to_string()),
         }
     }
 }
@@ -332,16 +331,19 @@ impl From<rusqlite::Error> for Failure {
 /// database is checked again first, and one another process made anew
 /// meanwhile is used as it is, with its `-wal` and `-shm`.
 fn recover(path: &Path, legacy: &[Legacy]) -> Opened {
-    let Ok(_lock) = file_lock(path, Lock::Exclusive) else {
-        log::warn!(
-            "store: another process is still recovering {}; in memory for this launch",
-            path.display()
-        );
-        return volatile(legacy, Health::Volatile, Import::NoGrants);
+    let _lock = match file_lock(path, Lock::Exclusive) {
+        Ok(lock) => lock,
+        Err(error) => {
+            tracing::warn!(
+                "store: cannot lock {} for recovery ({error}); in memory for this launch",
+                path.display()
+            );
+            return volatile(legacy, Health::Volatile, Import::NoGrants);
+        }
     };
     match open_retrying(path, legacy, true) {
         Ok(conn) => {
-            log::info!("store: {} was made anew meanwhile", path.display());
+            tracing::info!("store: {} was made anew meanwhile", path.display());
             return Opened {
                 conn,
                 health: Health::Recovered,
@@ -349,14 +351,14 @@ fn recover(path: &Path, legacy: &[Legacy]) -> Opened {
         }
         Err(Failure::Corrupt(_)) => {}
         Err(Failure::Other(error)) => {
-            log::warn!(
+            tracing::warn!(
                 "store: {}: {error}; in memory for this launch",
                 path.display()
             );
             return volatile(legacy, Health::Volatile, Import::NoGrants);
         }
     }
-    log::warn!("store: setting {} aside", path.display());
+    tracing::warn!("store: setting {} aside", path.display());
     let unix = now_ms() / 1000;
     if !quarantine(path, unix) {
         return volatile(legacy, Health::Volatile, Import::NoGrants);
@@ -372,7 +374,7 @@ fn recover(path: &Path, legacy: &[Legacy]) -> Opened {
             }
         }
         Err(error) => {
-            log::warn!(
+            tracing::warn!(
                 "store: {} again: {error:?}; in memory for this launch",
                 path.display()
             );
@@ -382,41 +384,57 @@ fn recover(path: &Path, legacy: &[Legacy]) -> Opened {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Lock {
+pub(crate) enum Lock {
     /// Opening the database: any number of processes at once.
     Shared,
     /// Setting it aside and making it anew: one process, and no opener.
     Exclusive,
 }
 
-#[derive(Debug)]
-enum LockError {
-    /// The lock file couldn't be made, such as in a state folder that
-    /// isn't one.
-    Open,
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum LockError {
+    /// The lock file couldn't be created or opened, such as in a state folder
+    /// that isn't a directory.
+    #[error("could not open lock file: {0}")]
+    Open(std::io::Error),
+    /// The OS refused the `flock` syscall on the opened lock file.
+    #[error("could not acquire lock file: {0}")]
+    Lock(std::io::Error),
+    /// The database path had no filename component.
+    #[error("database path has no filename")]
+    MissingName,
     /// Another process held it past `RECOVER_WAIT`.
+    #[error("another process held lock file past deadline")]
     Busy,
 }
 
-/// A `flock` on `<name>.recover.lock` beside `path`, held until the file
-/// drops: shared around an ordinary open, exclusive around recovery, so no
-/// process opens the database, or makes its `-wal` and `-shm` again,
-/// while another sets it aside.
-fn file_lock(path: &Path, lock: Lock) -> Result<std::fs::File, LockError> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut name = path.file_name().ok_or(LockError::Open)?.to_os_string();
-    name.push(".recover.lock");
-    if let Some(dir) = path.parent() {
-        let _ = make_private_dir(dir);
+impl From<LockError> for Failure {
+    fn from(error: LockError) -> Self {
+        match error {
+            LockError::Busy => Self::Other("another process is still recovering it".into()),
+            other => Self::Other(other.to_string()),
+        }
     }
-    let file = std::fs::OpenOptions::new()
+}
+
+/// Acquire a bounded `flock` on `lock_path` (mode 0600 inside a mode 0700
+/// parent directory), held until the returned file drops.
+pub(crate) fn lock_file(lock_path: &Path, lock: Lock) -> Result<std::fs::File, LockError> {
+    use fs_err::os::unix::fs::OpenOptionsExt;
+    if let Some(dir) = lock_path.parent()
+        && let Err(error) = make_private_dir(dir)
+    {
+        tracing::warn!("store: make {} private: {error}", dir.display());
+    }
+    let file = fs_err::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .open(path.with_file_name(name))
-        .map_err(|_| LockError::Open)?;
+        .open(lock_path)
+        .map_err(LockError::Open)?
+        .into_file();
     let deadline = Instant::now() + RECOVER_WAIT;
     loop {
         let tried = match lock {
@@ -429,9 +447,22 @@ fn file_lock(path: &Path, lock: Lock) -> Result<std::fs::File, LockError> {
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(std::fs::TryLockError::WouldBlock) => return Err(LockError::Busy),
-            Err(std::fs::TryLockError::Error(_)) => return Err(LockError::Open),
+            Err(std::fs::TryLockError::Error(err)) => return Err(LockError::Lock(err)),
         }
     }
+}
+
+/// A `flock` on `<name>.recover.lock` beside `path`, held until the file
+/// drops: shared around an ordinary open, exclusive around recovery, so no
+/// process opens the database, or makes its `-wal` and `-shm` again,
+/// while another sets it aside.
+fn file_lock(path: &Path, lock: Lock) -> Result<std::fs::File, LockError> {
+    let mut name = path
+        .file_name()
+        .ok_or(LockError::MissingName)?
+        .to_os_string();
+    name.push(".recover.lock");
+    lock_file(&path.with_file_name(name), lock)
 }
 
 /// How long a read waits for SQLite, which in WAL only waits while another
@@ -441,14 +472,7 @@ const READ_BUSY: Duration = Duration::from_millis(100);
 /// A connection for reads to the database at `path`, open already: never
 /// made here, and asked to write nothing.
 fn open_reader(path: &Path) -> Result<Connection, Failure> {
-    let _lock = match file_lock(path, Lock::Shared) {
-        Err(LockError::Busy) => {
-            return Err(Failure::Other(
-                "another process is still recovering it".into(),
-            ));
-        }
-        lock => lock,
-    };
+    let _lock = file_lock(path, Lock::Shared)?;
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -504,7 +528,7 @@ fn open_disk(
     conn.busy_timeout(OPEN_BUSY.min(left).max(Duration::from_millis(1)))?;
     let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
     if !mode.eq_ignore_ascii_case("wal") {
-        log::warn!("store: {} journal mode is {mode}", path.display());
+        tracing::warn!("store: {} journal mode is {mode}", path.display());
     }
     conn.pragma_update(None, "synchronous", "FULL")?;
     let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
@@ -538,8 +562,8 @@ fn make_private_dir(dir: &Path) -> std::io::Result<()> {
 /// The database file, made only the user can read it before SQLite opens
 /// it. SQLite gives its `-wal` and `-shm` the same mode.
 fn create_private(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    match std::fs::OpenOptions::new()
+    use fs_err::os::unix::fs::OpenOptionsExt;
+    match fs_err::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
@@ -555,14 +579,15 @@ fn create_private(path: &Path) -> std::io::Result<()> {
 /// a copy left readable, made the user's alone. Folders are left alone.
 fn tighten(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    let Ok(meta) = std::fs::metadata(path) else {
+    let Ok(meta) = fs_err::metadata(path) else {
         return;
     };
-    if !meta.is_file() || meta.permissions().mode() & 0o077 == 0 {
+    let group_and_other = meta.permissions().mode() & 0o077;
+    if !meta.is_file() || group_and_other == 0 {
         return;
     }
-    if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
-        log::warn!("store: make {} private: {error}", path.display());
+    if let Err(error) = fs_err::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+        tracing::warn!("store: make {} private: {error}", path.display());
     }
 }
 
@@ -573,7 +598,7 @@ pub(super) fn set_aside_exists(path: &Path) -> bool {
         return false;
     };
     let prefix = format!("{name}.corrupt-");
-    std::fs::read_dir(dir)
+    fs_err::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
@@ -597,7 +622,7 @@ fn strip_prefix_icase<'a>(file: &'a str, prefix: &str) -> Option<&'a str> {
 fn volatile(legacy: &[Legacy], health: Health, import: Import) -> Opened {
     let mut conn = Connection::open_in_memory().expect("SQLite opens a database in memory");
     if let Err(error) = migrate(&mut conn, legacy, import) {
-        log::warn!("store: in memory: {error}");
+        tracing::warn!("store: in memory: {error}");
     }
     Opened { conn, health }
 }
@@ -668,11 +693,11 @@ pub(super) fn quarantine(path: &Path, unix: i64) -> bool {
         return false;
     };
     let marker = dir.join(format!("{}.corrupt-{unix}.marker", stems[2]));
-    let marked = std::fs::write(&marker, b"")
-        .and_then(|()| std::fs::File::open(&marker)?.sync_all())
-        .and_then(|()| std::fs::File::open(dir)?.sync_all());
+    let marked = fs_err::write(&marker, b"")
+        .and_then(|()| fs_err::File::open(&marker)?.sync_all())
+        .and_then(|()| fs_err::File::open(dir)?.sync_all());
     if let Err(error) = marked {
-        log::warn!("store: mark {} corrupt: {error}", path.display());
+        tracing::warn!("store: mark {} corrupt: {error}", path.display());
         return false;
     }
     let mut moved = true;
@@ -680,9 +705,9 @@ pub(super) fn quarantine(path: &Path, unix: i64) -> bool {
         let from = dir.join(stem);
         if from.exists() {
             let to = dir.join(format!("{stem}.corrupt-{unix}"));
-            if let Err(error) = std::fs::rename(&from, &to) {
-                log::warn!("store: set aside {}: {error}", from.display());
-                let _ = std::fs::remove_file(&from);
+            if let Err(error) = fs_err::rename(&from, &to) {
+                tracing::warn!("store: set aside {}: {error}", from.display());
+                remove_file_logged(&from);
                 if stem == &stems[2] {
                     moved = false;
                 }
@@ -691,7 +716,7 @@ pub(super) fn quarantine(path: &Path, unix: i64) -> bool {
     }
     // The database set aside is the mark now.
     if moved && dir.join(format!("{}.corrupt-{unix}", stems[2])).exists() {
-        let _ = std::fs::remove_file(&marker);
+        remove_file_logged(&marker);
     }
     true
 }
@@ -703,7 +728,7 @@ pub(super) fn prune_set_aside(path: &Path, unix: i64) {
         return;
     };
     let keep = unix.to_string();
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+    for entry in fs_err::read_dir(dir).into_iter().flatten().flatten() {
         let file = entry.file_name();
         let Some(file) = file.to_str() else { continue };
         let earlier = stems.iter().any(|stem| {
@@ -711,7 +736,31 @@ pub(super) fn prune_set_aside(path: &Path, unix: i64) {
                 .is_some_and(|rest| rest.split('.').next() != Some(keep.as_str()))
         });
         if earlier {
-            let _ = std::fs::remove_file(entry.path());
+            remove_file_logged(&entry.path());
         }
+    }
+}
+
+fn remove_file_logged(path: &Path) {
+    if let Err(error) = fs_err::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!("store: remove {}: {error}", path.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_reader_refuses_to_open_when_recovery_lock_cannot_be_acquired() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.sqlite3");
+        let conn = open_retrying(&db, &[], false).unwrap();
+        drop(conn);
+        fs_err::remove_file(dir.path().join("state.sqlite3.recover.lock")).ok();
+        fs_err::create_dir_all(dir.path().join("state.sqlite3.recover.lock")).unwrap();
+        assert!(matches!(open_reader(&db), Err(Failure::Other(_))));
     }
 }

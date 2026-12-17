@@ -11,8 +11,9 @@ use crate::phone::stream::tiers::{
 use agent_screen_model::phone::PhoneId;
 use agent_screen_model::stream_policy::{TierAction, TierEvent};
 use futures::channel::mpsc;
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Controlled `StreamTransport` for deterministic supervisor tests.
@@ -36,7 +37,7 @@ impl FakeTransportHandle {
     }
 
     fn set_health(&self, h: StreamHealth) {
-        *self.health.lock().unwrap() = h;
+        *self.health.lock() = h;
     }
 
     fn emit_frame(&self) -> bool {
@@ -48,7 +49,7 @@ impl FakeTransportHandle {
     }
 
     fn modes_seen(&self) -> Vec<SurfaceMode> {
-        self.modes_seen.lock().unwrap().clone()
+        self.modes_seen.lock().clone()
     }
 }
 
@@ -58,11 +59,11 @@ struct FakeStreamTransport {
 
 impl StreamTransport for FakeStreamTransport {
     fn health(&mut self) -> StreamHealth {
-        self.handle.health.lock().unwrap().clone()
+        self.handle.health.lock().clone()
     }
 
     fn set_mode(&mut self, mode: SurfaceMode) -> bool {
-        self.handle.modes_seen.lock().unwrap().push(mode);
+        self.handle.modes_seen.lock().push(mode);
         self.handle.mode_accepts.load(Ordering::Acquire)
     }
 }
@@ -228,7 +229,7 @@ fn flaky_tier0_opener(handles: TierHandles, tier0_opens: Arc<AtomicUsize>) -> Fa
             }
         }
         let h = FakeTransportHandle::new(StreamHealth::Starting, true, ctx.sink);
-        handles.lock().unwrap().push((tier, h.clone()));
+        handles.lock().push((tier, h.clone()));
         Ok(Box::new(FakeStreamTransport { handle: h }))
     })
 }
@@ -247,7 +248,7 @@ fn fall_back_and_probe(
         sup.run.notice,
         Some(PhoneStreamNotice::CameraPermissionDenied)
     );
-    let tier1_h = handles.lock().unwrap()[0].1.clone();
+    let tier1_h = handles.lock()[0].1.clone();
     assert!(tier1_h.emit_frame());
     tier1_h.set_health(StreamHealth::Live);
     sup.tick(Duration::from_secs(1));
@@ -284,7 +285,7 @@ fn supervisor_fault_fallback_promotion_retry_and_drop_stops_publishing() {
     assert_eq!(tier0_opens.load(Ordering::SeqCst), 3);
     assert!(sup.run.probe.is_some());
     assert!(!tier1_h.is_dropped());
-    let tier0_h = handles.lock().unwrap()[1].1.clone();
+    let tier0_h = handles.lock()[1].1.clone();
 
     // Tier 0 delivers a frame and goes Live -> promotion commits, tier 1 drops, notice clears.
     assert!(tier0_h.emit_frame());
@@ -320,7 +321,7 @@ fn supervisor_set_mode_false_reopens_current_tier_and_all_tiers_failed_combines_
         Box::new(move |tier, ctx| {
             if opens_in.fetch_add(1, Ordering::SeqCst) == 0 {
                 let h = FakeTransportHandle::new(StreamHealth::Live, false, ctx.sink);
-                handles_in.lock().unwrap().push(h.clone());
+                handles_in.lock().push(h.clone());
                 return Ok(Box::new(FakeStreamTransport { handle: h }));
             }
             if tier == 0 {
@@ -342,7 +343,7 @@ fn supervisor_set_mode_false_reopens_current_tier_and_all_tiers_failed_combines_
     // set_mode returns false -> reopens tier 0 -> fails (CameraDenied) ->
     // falls back to tier 1 -> fails (port 9100 refused) -> Unavailable with needs_camera=true.
     sup.set_mode(SurfaceMode::Peek, Duration::from_secs(1));
-    assert!(handles.lock().unwrap()[0].is_dropped());
+    assert!(handles.lock()[0].is_dropped());
     assert!(sup.run.policy.is_unavailable());
     assert_eq!(
         sup.run.notice,

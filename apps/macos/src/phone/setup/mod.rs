@@ -1,4 +1,4 @@
-//! Data-driven setup screen plans rendered by `ui/viewer.rs` (ADR 0037).
+//! Data-driven setup screen plans rendered by `ui/viewer/`.
 //!
 //! All user-facing copy lives here via `t("EN", "ZH")` / `tf!(…)` while
 //! `ui/viewer` renders any [`SetupPlan`] without backend-specific logic.
@@ -11,11 +11,12 @@ mod tests;
 mod window;
 
 pub(crate) use android::plan_for_android;
-pub(crate) use coredevice::{plan_for_coredevice_stage, plan_for_coredevice_stub, preview_plan};
+pub(crate) use coredevice::{plan_for_coredevice_stage, preview_plan};
 pub(crate) use ios_wda::plan_for_ios_wda;
 pub(crate) use window::{plan_for_mirroring, plan_for_simulator};
 
 use crate::i18n::t;
+use agent_screen_model::ios_coredevice::CdStage;
 use agent_screen_model::phone::{PhoneInfo, PhoneRoute};
 use gpui::SharedString;
 
@@ -204,8 +205,9 @@ pub(crate) fn plan_for_route(
         PhoneRoute::IosWda | PhoneRoute::IosWdaEndpoint => plan_for_ios_wda(&routed, retrying),
         PhoneRoute::IphoneMirroring => plan_for_mirroring(&routed, retrying),
         PhoneRoute::IosSimulator => plan_for_simulator(&routed, retrying),
-        PhoneRoute::IosCoreDevice | PhoneRoute::IosUsbPending => {
-            plan_for_coredevice_stub(&routed, retrying)
+        PhoneRoute::IosCoreDevice => plan_for_coredevice_stage(&CdStage::Checking, false, retrying),
+        PhoneRoute::IosUsbPending => {
+            plan_for_coredevice_stage(&CdStage::TrustNeeded { denied: false }, false, retrying)
         }
         PhoneRoute::Synthetic => None,
     }

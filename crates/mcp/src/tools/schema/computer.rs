@@ -1,0 +1,118 @@
+//! The computer tool: input to a whole display.
+
+use super::super::args::opt_whole_i64;
+use super::parameters::{
+    AtStepEndParam, Coordinate, DisplayIdParam, ExpectSecondsParam, InSecondsParam, PurposeParam,
+    Region, TurnParam,
+};
+use super::{PLAIN, tool};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, strum::AsRefStr)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub(crate) enum ComputerActionParam {
+    Screenshot,
+    LeftClick,
+    RightClick,
+    MiddleClick,
+    DoubleClick,
+    TripleClick,
+    MouseMove,
+    LeftClickDrag,
+    LeftMouseDown,
+    LeftMouseUp,
+    Scroll,
+    Type,
+    Key,
+    HoldKey,
+    CursorPosition,
+    Zoom,
+    Wait,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ScrollDirectionParam {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct ComputerParams {
+    pub(crate) display_id: DisplayIdParam,
+    pub(crate) action: ComputerActionParam,
+    pub(crate) coordinate: Option<Coordinate>,
+    pub(crate) start_coordinate: Option<Coordinate>,
+    pub(crate) region: Option<Region>,
+    /// type: the text. key: an xdotool chord such as "Return", "cmd+l" or "cmd+shift+t"; hold_key: the key to hold. Clicks, unheld mouse_move, drags and scroll: held modifiers such as "shift" or "cmd+shift".
+    pub(crate) text: Option<String>,
+    /// up, down, left or right. Default down.
+    pub(crate) scroll_direction: Option<ScrollDirectionParam>,
+    /// Scroll wheel clicks. Default 3.
+    #[serde(default, deserialize_with = "opt_whole_i64")]
+    pub(crate) scroll_amount: Option<i64>,
+    /// Seconds: for wait, at most 30; for hold_key, at most 10.
+    pub(crate) duration: Option<f64>,
+    /// false returns only the action's text, without the screenshot, for steps you don't need to see, such as a run of key presses. Default true.
+    pub(crate) screenshot: Option<bool>,
+    /// Use the real pointer after background input failed. Applies to left_click, double_click, triple_click, left_click_drag and left_mouse_down. On an Agent Display, right_click requires a grant opened by Auto or YOLO.
+    pub(crate) real_input: Option<bool>,
+    /// For type and key: send the keys through the user's input method (pinyin, Japanese, Korean) so they compose; text is then the keys to press, such as "nihao " for 你好. Compose and commit in one call, at most 250 keys. It briefly brings the app to the front and uses the user's keyboard: only to test input-method behavior.
+    pub(crate) via_input_method: Option<bool>,
+    /// With via_input_method: the input source for the call, such as com.apple.inputmethod.SCIM.ITABC. Default: the current one.
+    pub(crate) input_source: Option<String>,
+    pub(crate) expect_seconds: Option<ExpectSecondsParam>,
+    pub(crate) turn: Option<TurnParam>,
+    pub(crate) purpose: Option<PurposeParam>,
+    pub(crate) in_seconds: Option<InSecondsParam>,
+    pub(crate) at_step_end: Option<AtStepEndParam>,
+}
+
+pub(super) fn tools() -> Vec<Value> {
+    let idle = agent_screen_model::popup_hold::POPUP_HOLD_CAP_MS / 1000;
+    let max = agent_screen_model::popup_hold::POPUP_HOLD_MAX_MS / 1000;
+    vec![tool::<ComputerParams>(
+        "computer",
+        "Operate the display",
+        &[
+            "See and operate your Agent Display. Coordinates are screenshot pixels from the display's top-left corner.",
+            "Each action returns a fresh screenshot, unless screenshot is false; wait and cursor_position return text only,",
+            "and zoom returns a region at up to twice the detail, to read small text (aim with the full screenshot).",
+            "type sends about 200 characters a second: for long text in a field, use act_on_element insert_text.",
+            "Keys go to the window you last clicked; after a shortcut opens a window, click in it before typing.",
+            "Apps here stay in the background, so shortcuts that act on the selection (copy, paste, undo, bold) do nothing;",
+            "use act_on_element read_text, insert_text or set_value. App commands such as cmd+n, and cmd+a, work.",
+            "The strip at the top takes no clicks: reach an app's menus through the menu bar list at the end of get_window_state.",
+            "When the app is also the user's front app, with another of its windows focused, a single left click and type",
+            "go in through accessibility. Other input waits up to 30 s for that window to lose focus, then returns",
+            "input_pending with a request_id: repeat the action or call input_queue wait. It still runs by itself once the",
+            "user leaves, or at once if they press Let the agent continue, unless another action of yours replaces it.",
+            "The text says how input went in.",
+            "On a phone: left_click taps, double_click double-taps, right_click long-presses, left_click_drag swipes, scroll",
+            "swipes the content, and key takes one phone key: home, back, recents, power, lock, volume_up, volume_down, mute, enter or backspace.",
+            "On an Agent Display, mouse_move triggers web hover through a DevTools pipe. Native title tooltips follow the system pointer, and moving outside the page to a toolbar or another window leaves hover on the previous page.",
+            "Native windows and pages without a pipe get a background move event only. Tracking areas, tooltips and hover may not react.",
+            "For a drag left_click_drag can't express, use left_mouse_down, mouse_move steps, then left_mouse_up;",
+            "without a coordinate they act at the pointer.",
+            "A drag that needs the user's pointer, such as one between windows, returns input_pending: nothing was sent; see input_queue.",
+            "Click with the normal background route first. If the screenshot shows a click had no effect, retry the same left,",
+            "double or triple click with real_input true, which asks the user to allow their real pointer. Never on the first try.",
+            "If a background right_click opens no context menu, retry right_click with real_input true in Auto or YOLO.",
+            "Check the screenshot and immediately left_click the visible menu item with real_input true on the same display.",
+            "Ask and manual Allow cannot keep the context menu open. Try act_on_element show_menu if the element is listed.",
+            "Some apps show their own pop-ups, as a profile card or a more menu, only while in front: the text then says a pop-up",
+            "closed at once. Open it with real_input true. In Auto and YOLO the app stays in front for your next action.",
+            &format!(
+                "Typing restarts the {idle} s timer. Each hold lasts at most {max} s from the click that opened the pop-up."
+            ),
+            "Choose with a normal click. A click aimed at a pop-up that closed",
+            "since your last screenshot is refused and sends nothing.",
+        ],
+        PLAIN,
+    )]
+}

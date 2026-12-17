@@ -6,7 +6,9 @@
 //! command exists: only Agent Screen's own ids pass, and they reach the
 //! shell as arguments, never as script text.
 
-use std::path::{Path, PathBuf};
+use crate::host::{Path, PathBuf};
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// The privacy services reset, as `tccutil` names them: Screen Recording,
 /// Accessibility and Input Monitoring.
@@ -26,35 +28,21 @@ pub const TCCUTIL: &str = "/usr/bin/tccutil";
 pub const OPEN: &str = "/usr/bin/open";
 
 /// Why no helper was made.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Refused {
     /// macOS gave no bundle id: resetting would clear every app's entries.
+    #[error("this copy has no bundle id; nothing was reset")]
     NoBundleId,
     /// Not one of Agent Screen's ids.
+    #[error("{0:?} is not Agent Screen's bundle id; nothing was reset")]
     NotOurs(String),
     /// The bundle to reopen isn't an absolute `.app` path, or holds a
     /// character that has no place in one.
+    #[error("{} is not an app bundle; nothing was reset", .0.display())]
     BadBundle(PathBuf),
     /// No process to wait for.
+    #[error("no process {0} to wait for")]
     BadPid(u32),
-}
-
-impl std::fmt::Display for Refused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Refused::NoBundleId => write!(f, "this copy has no bundle id; nothing was reset"),
-            Refused::NotOurs(id) => write!(
-                f,
-                "{id:?} is not Agent Screen's bundle id; nothing was reset"
-            ),
-            Refused::BadBundle(path) => write!(
-                f,
-                "{} is not an app bundle; nothing was reset",
-                path.display()
-            ),
-            Refused::BadPid(pid) => write!(f, "no process {pid} to wait for"),
-        }
-    }
 }
 
 /// Whether `id` is Agent Screen's: one of `OUR_IDS` exactly, or a test
@@ -80,7 +68,7 @@ pub struct Tools {
 
 impl Default for Tools {
     fn default() -> Self {
-        Tools {
+        Self {
             tccutil: TCCUTIL.into(),
             open: OPEN.into(),
         }
@@ -121,7 +109,7 @@ pub fn reset_commands(
     }
     let bundle_text = bundle.to_str().unwrap_or_default();
     let sane = |path: &str| {
-        path.starts_with('/') && !path.chars().any(|c| c.is_control()) && !path.contains("/../")
+        path.starts_with('/') && !path.chars().any(char::is_control) && !path.contains("/../")
     };
     if !sane(bundle_text) || bundle.extension().is_none_or(|e| e != "app") {
         return Err(Refused::BadBundle(bundle.to_path_buf()));
@@ -166,7 +154,7 @@ pub fn reset_commands(
 }
 
 /// The programs a reset uses. Stand-ins (`tccutil`, `open`, from
-/// AGENTSCREEN_TCCUTIL and AGENTSCREEN_OPEN) count only in a build with
+/// `AGENTSCREEN_TCCUTIL` and `AGENTSCREEN_OPEN`) count only in a build with
 /// test hooks; a release build always runs macOS's own. A named instance
 /// with test hooks, a test's, must name a tccutil stand-in, so a test
 /// never reaches the real privacy database.

@@ -5,18 +5,19 @@ use super::pills::{access_pill, wait_pills};
 use super::{LABEL_HEIGHT, RESIZE, Remind, SPACING, THUMB_HEIGHT, TILE_WIDTH};
 use crate::i18n::t;
 use crate::model::DisplayId;
+use crate::num::to_f32;
 use crate::ui::kit;
 use crate::ui::pointer;
 use crate::ui::shell::{Shell, tell};
 use crate::ui::status::{AccessLine, Status, Wait};
-use crate::ui::theme::{self, Theme};
+use crate::ui::theme::Theme;
 use gpui::{
-    AnimationExt, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Role,
-    StatefulInteractiveElement, Styled, WeakEntity, div, prelude::FluentBuilder, px, surface, svg,
+    AnimationExt, InteractiveElement, IntoElement, MouseButton, ParentElement, Role,
+    StatefulInteractiveElement, Styled, WeakEntity, div, prelude::FluentBuilder, px, svg,
 };
 
 /// Thumbnail height for a tile width, at the 208×130 proportions.
-pub fn thumb_height(tile: f32) -> f32 {
+pub(crate) fn thumb_height(tile: f32) -> f32 {
     tile * THUMB_HEIGHT / TILE_WIDTH
 }
 
@@ -29,7 +30,7 @@ pub fn thumb_height(tile: f32) -> f32 {
 /// the card would put its id in every tile's element path, so the tiles'
 /// own grow and shrink would start over when the slide ends.
 #[derive(Clone, Copy, PartialEq)]
-pub struct Slide {
+pub(crate) struct Slide {
     pub from: (f32, f32),
     pub to: (f32, f32),
     pub started: std::time::Instant,
@@ -50,7 +51,7 @@ fn log_tile((kind, id): (&'static str, DisplayId), shown: f32) {
         let ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
-        log::debug!("peek {kind} {id} {shown} at {ms}");
+        tracing::debug!("peek {kind} {id} {shown} at {ms}");
     }
 }
 
@@ -67,7 +68,7 @@ pub(super) fn grow(
         .overflow_hidden()
         .child(content)
         .with_animation(
-            gpui::ElementId::NamedInteger(key.0.into(), key.1 as u64),
+            gpui::ElementId::NamedInteger(key.0.into(), u64::from(key.1)),
             gpui::Animation::new(RESIZE).with_easing(gpui::ease_out_quint()),
             move |d, t| {
                 let t = if entering { t } else { 1. - t };
@@ -87,7 +88,7 @@ pub(super) fn tile(
     label: String,
     recording: bool,
     access: Option<AccessLine>,
-    status: Status,
+    status: &Status,
     wait: Wait,
     frame: Option<core_video::pixel_buffer::CVPixelBuffer>,
     pointer: Option<crate::model::AgentPointer>,
@@ -110,18 +111,9 @@ pub(super) fn tile(
             .into_any_element(),
         None => status.line(&status.short, 10.5).into_any_element(),
     };
-    let picture = match frame.filter(|_| crate::mac::permissions::last().screen) {
-        Some(frame) => surface(frame)
-            .object_fit(ObjectFit::Contain)
-            .size_full()
-            .into_any_element(),
-        None => waiting(id, 10.5).into_any_element(),
-    };
-    // The thumbnail takes the display's shape inside the tile's box, so a
-    // portrait display gets round corners and a ring of its own size.
     let thumb = thumb_height(width);
-    let fit = (width / size.0 as f32).min(thumb / size.1 as f32);
-    let fit = (size.0 as f32 * fit, size.1 as f32 * fit);
+    let fit = (width / to_f32(size.0)).min(thumb / to_f32(size.1));
+    let fit = (to_f32(size.0) * fit, to_f32(size.1) * fit);
     let select = shell.clone();
     let menu_shell = shell.clone();
     let dismiss = shell.clone();
@@ -137,7 +129,7 @@ pub(super) fn tile(
     };
     let ringed = active || focused;
     div()
-        .id(gpui::ElementId::Integer(id as u64))
+        .id(gpui::ElementId::Integer(u64::from(id)))
         .group(group.clone())
         .role(Role::Button)
         .aria_label(if recording {
@@ -157,7 +149,7 @@ pub(super) fn tile(
         .on_mouse_down(MouseButton::Right, move |_, _, cx| {
             cx.stop_propagation();
             tell(&menu_shell, cx, move |shell, cx| {
-                shell.display_menu(id, None, cx)
+                shell.display_menu(id, None, cx);
             });
         })
         .on_click(move |_, _, cx| tell(&select, cx, move |shell, cx| shell.select(id, cx)))
@@ -169,15 +161,7 @@ pub(super) fn tile(
                 .items_center()
                 .justify_center()
                 .child(
-                    div()
-                        .relative()
-                        .w(px(fit.0))
-                        .h(px(fit.1))
-                        .rounded(px(9.))
-                        .overflow_hidden()
-                        .bg(theme.screen_empty)
-                        .child(picture)
-                        .child(theme::round_corners(9., theme.card))
+                    kit::display_thumb(id, frame, fit, theme)
                         .child(pointer::layer(id, pointer, size, theme.accent))
                         .when_some(remind, |d, remind| {
                             d.child(reminder(remind, size, fit, theme, shell))
@@ -205,8 +189,18 @@ pub(super) fn tile(
                                     })
                                 }),
                         )
-                        .child(
-                            div()
+                        .child(close_button(id, &group, dismiss)),
+                ),
+        )
+        .child(label_row(recording, label, group, status_line, theme))
+}
+
+fn close_button(
+    id: DisplayId,
+    group: &str,
+    dismiss: WeakEntity<Shell>,
+) -> gpui::Stateful<gpui::Div> {
+    div()
                                 .id(gpui::ElementId::Name(format!("close-{id}").into()))
                                 .role(Role::Button)
                                 .aria_label(t("Close Display", "关闭显示器"))
@@ -221,7 +215,7 @@ pub(super) fn tile(
                                 .items_center()
                                 .justify_center()
                                 .opacity(0.)
-                                .group_hover(group.clone(), |s| s.opacity(1.))
+                                .group_hover(group.to_owned(), |s| s.opacity(1.))
                                 .group(format!("close-{id}"))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(move |_, _, cx| {
@@ -245,20 +239,25 @@ pub(super) fn tile(
                                                 .size(px(9.))
                                                 .text_color(gpui::white()),
                                         ),
-                                ),
-                        ),
-                ),
-        )
+                                )
+}
+
+fn label_row(
+    recording: bool,
+    label: String,
+    group: String,
+    status_line: gpui::AnyElement,
+    theme: &Theme,
+) -> gpui::Div {
+    div()
+        .h(px(LABEL_HEIGHT))
+        .flex()
+        .flex_col()
+        .justify_center()
+        .items_center()
+        .gap(px(1.))
         .child(
             div()
-                .h(px(LABEL_HEIGHT))
-                .flex()
-                .flex_col()
-                .justify_center()
-                .items_center()
-                .gap(px(1.))
-                .child(
-                    div()
                         .max_w_full()
                         .flex()
                         .items_center()
@@ -286,21 +285,20 @@ pub(super) fn tile(
                                 .group_hover(group, |s| s.text_color(theme.label))
                                 .child(label),
                         ),
-                )
-                .child(
-                    div()
-                        .max_w_full()
-                        .flex()
-                        .justify_center()
-                        .child(status_line),
-                ),
+        )
+        .child(
+            div()
+                .max_w_full()
+                .flex()
+                .justify_center()
+                .child(status_line),
         )
 }
 
 /// What stands where display `id`'s picture goes until a frame comes, or
 /// while Screen Recording is off. A display that shares its unit number
 /// with another isn't captured (`cg::unit_twin`); say so rather than wait.
-pub fn waiting(id: DisplayId, size: f32) -> gpui::Div {
+pub(crate) fn waiting(id: DisplayId, size: f32) -> gpui::Div {
     let text = if !crate::mac::permissions::last().screen {
         // A frame from before would only look live; the Viewer this
         // opens offers the fix.

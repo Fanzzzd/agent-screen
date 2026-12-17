@@ -1,6 +1,6 @@
 #[cfg(test)]
 use super::STATE;
-use super::replay::send_with;
+use super::replay::{ReplayPointer, send_with};
 use super::tap::{TAP, tap_still_enabled};
 use super::{LAST, Queued, State, Stats, state};
 use agent_screen_model::key_hold::Kind;
@@ -11,14 +11,17 @@ fn post_to_session(event: &CGEvent) {
     CGEvent::post(CGEventTapLocation::SessionEventTap, Some(event));
 }
 
-/// The pointer, front app and focused window are back: send what the hold
-/// kept, in order, and let go. `pointer` is where a held press goes out;
-/// `confirmed`, whether the user's window is key again, without which the
-/// key downs are dropped. Blocks only to post.
-pub fn finish(pointer: Option<(f64, f64)>, confirmed: bool) {
+/// Resolve the grant's pointer at each held mouse event. Drop key downs
+/// unless restoration was confirmed.
+pub(crate) fn finish(saved: Option<&crate::mac::real_input::Saved>, confirmed: bool) {
+    let resolve = || saved?.pointer();
     finish_matching_with_hooks(
         None,
-        pointer,
+        if saved.is_some() {
+            ReplayPointer::Grant(&resolve)
+        } else {
+            ReplayPointer::Fixed(None)
+        },
         confirmed,
         None,
         |_| Instant::now(),
@@ -30,10 +33,10 @@ pub fn finish(pointer: Option<(f64, f64)>, confirmed: bool) {
 
 /// As `finish`, but only ends hold `id` (a no-op if `id` was already
 /// released by its hard timeout or tap failure).
-pub fn finish_id(id: u64, pointer: Option<(f64, f64)>, confirmed: bool) {
+pub(crate) fn finish_id(id: u64, pointer: Option<(f64, f64)>, confirmed: bool) {
     finish_matching_with_hooks(
         Some(id),
-        pointer,
+        ReplayPointer::Fixed(pointer),
         confirmed,
         None,
         |_| Instant::now(),
@@ -50,7 +53,7 @@ pub fn finish_id(id: u64, pointer: Option<(f64, f64)>, confirmed: bool) {
 /// hold limit. Also drops any `KeyDown` after a replayed `MouseDown` (whose
 /// async click routing could change focus before the key lands). Ordinary
 /// Input Grants call `finish` and retain full in-order replay.
-pub fn finish_id_checked(
+pub(crate) fn finish_id_checked(
     id: u64,
     pointer: Option<(f64, f64)>,
     confirmed: bool,
@@ -58,7 +61,7 @@ pub fn finish_id_checked(
 ) -> bool {
     finish_matching_with_hooks(
         Some(id),
-        pointer,
+        ReplayPointer::Fixed(pointer),
         confirmed,
         Some(&mut allow_key_down),
         |_| Instant::now(),
@@ -114,7 +117,7 @@ pub(super) fn finish_matching_with_clock(
 ) -> FinishOutcome {
     finish_matching_with_hooks(
         only_id,
-        pointer,
+        ReplayPointer::Fixed(pointer),
         confirmed,
         allow_key_down,
         now_instant,
@@ -122,12 +125,89 @@ pub(super) fn finish_matching_with_clock(
         |_| {
             // Prove production's `post_to_session` always runs with `STATE` held.
             assert!(
-                STATE.try_lock().is_err(),
+                STATE.try_lock().is_none(),
                 "post_locked must run while STATE is locked"
             );
         },
         post,
     )
+}
+
+fn take_armed_for_drain(
+    only_id: Option<u64>,
+    confirmed: bool,
+    now_instant: &mut impl FnMut(Instant) -> Instant,
+) -> Result<(State, u64, Instant), FinishOutcome> {
+    let mut s = state();
+    match &*s {
+        State::Armed {
+            id,
+            borrow,
+            armed,
+            started,
+            deadline,
+            tap_failed,
+            tap_broken: armed_tap_broken,
+            held,
+            ..
+        } if only_id.is_none_or(|want| *id == want) => {
+            let drain_id = *id;
+            let borrow = *borrow;
+            let now_inst = now_instant(*started);
+            let now_ms = crate::num::millis(now_inst.saturating_duration_since(*started));
+            let deadline_ms = armed
+                .first()
+                .unwrap_or(now_ms)
+                .saturating_add(agent_screen_model::key_hold::MAX_HOLD_MS);
+            let drain_deadline =
+                deadline.unwrap_or_else(|| *started + Duration::from_millis(deadline_ms));
+            let pending_tail = held
+                .iter()
+                .filter(|q| is_release(q.kind) || q.post_expiry_live)
+                .count();
+            let tap_broken = *tap_failed || *armed_tap_broken;
+            let already_expired = tap_broken || now_inst >= drain_deadline;
+            if already_expired
+                && pending_tail == 0
+                && let Some(tap) = TAP.get()
+            {
+                CGEvent::tap_enable(&tap.0, false);
+            }
+            let taken = std::mem::replace(
+                &mut *s,
+                State::Draining {
+                    id: drain_id,
+                    borrow,
+                    deadline: drain_deadline,
+                    expired: already_expired,
+                    tap_broken,
+                    pending_tail,
+                    held: Vec::new(),
+                },
+            );
+            Ok((taken, now_ms, drain_deadline))
+        }
+        State::Armed { .. } => Err(FinishOutcome {
+            took_armed: false,
+            confirmed,
+        }),
+        // Another finish is draining: it lets go.
+        State::Draining { .. } => Err(FinishOutcome {
+            took_armed: false,
+            confirmed,
+        }),
+        State::Idle => {
+            if only_id.is_none()
+                && let Some(tap) = TAP.get()
+            {
+                CGEvent::tap_enable(&tap.0, false);
+            }
+            Err(FinishOutcome {
+                took_armed: false,
+                confirmed,
+            })
+        }
+    }
 }
 
 #[expect(
@@ -136,7 +216,7 @@ pub(super) fn finish_matching_with_clock(
 )]
 pub(super) fn finish_matching_with_hooks(
     only_id: Option<u64>,
-    pointer: Option<(f64, f64)>,
+    pointer: ReplayPointer<'_>,
     confirmed: bool,
     mut allow_key_down: Option<&mut dyn FnMut(Instant) -> bool>,
     mut now_instant: impl FnMut(Instant) -> Instant,
@@ -144,82 +224,11 @@ pub(super) fn finish_matching_with_hooks(
     mut post_locked: impl FnMut(&CGEvent),
     mut after_post: impl FnMut(&CGEvent),
 ) -> FinishOutcome {
-    let (taken, now_ms, drain_deadline) = {
-        let mut s = state();
-        match &*s {
-            State::Armed {
-                id,
-                borrow,
-                armed,
-                started,
-                deadline,
-                tap_failed,
-                tap_broken: armed_tap_broken,
-                held,
-                ..
-            } if only_id.is_none_or(|want| *id == want) => {
-                let drain_id = *id;
-                let borrow = *borrow;
-                let now_inst = now_instant(*started);
-                let now_ms = now_inst.saturating_duration_since(*started).as_millis() as u64;
-                let deadline_ms = armed
-                    .first()
-                    .unwrap_or(now_ms)
-                    .saturating_add(agent_screen_model::key_hold::MAX_HOLD_MS);
-                let drain_deadline =
-                    deadline.unwrap_or_else(|| *started + Duration::from_millis(deadline_ms));
-                let pending_tail = held
-                    .iter()
-                    .filter(|q| is_release(q.kind) || q.post_expiry_live)
-                    .count();
-                let tap_broken = *tap_failed || *armed_tap_broken;
-                let already_expired = tap_broken || now_inst >= drain_deadline;
-                if already_expired
-                    && pending_tail == 0
-                    && let Some(tap) = TAP.get()
-                {
-                    CGEvent::tap_enable(&tap.0, false);
-                }
-                let taken = std::mem::replace(
-                    &mut *s,
-                    State::Draining {
-                        id: drain_id,
-                        borrow,
-                        deadline: drain_deadline,
-                        expired: already_expired,
-                        tap_broken,
-                        pending_tail,
-                        held: Vec::new(),
-                    },
-                );
-                (taken, now_ms, drain_deadline)
-            }
-            State::Armed { .. } => {
-                return FinishOutcome {
-                    took_armed: false,
-                    confirmed,
-                };
-            }
-            // Another finish is draining: it lets go.
-            State::Draining { .. } => {
-                return FinishOutcome {
-                    took_armed: false,
-                    confirmed,
-                };
-            }
-            State::Idle => {
-                if only_id.is_none()
-                    && let Some(tap) = TAP.get()
-                {
-                    CGEvent::tap_enable(&tap.0, false);
-                }
-                return FinishOutcome {
-                    took_armed: false,
-                    confirmed,
-                };
-            }
-        }
-    };
+    let (taken, now_ms, drain_deadline) =
+        match take_armed_for_drain(only_id, confirmed, &mut now_instant) {
+            Ok(taken) => taken,
+            Err(outcome) => return outcome,
+        };
     let State::Armed {
         id: drain_id,
         armed,
@@ -267,7 +276,12 @@ pub(super) fn finish_matching_with_hooks(
                     std::mem::take(held)
                 }
                 State::Draining { id, .. } if *id == drain_id => {
+                    crate::mac::real_input::drained(drain_id);
                     *s = State::Idle;
+                    crate::mac::activation_hold::set_slot(
+                        crate::mac::activation_hold::Slot::ArmedHold,
+                        false,
+                    );
                     if let Some(tap) = TAP.get() {
                         CGEvent::tap_enable(&tap.0, false);
                     }
@@ -303,15 +317,15 @@ pub(super) fn finish_matching_with_hooks(
         discarded,
     };
     if events == 0 {
-        log::info!("armed hold: off, nothing held");
+        tracing::info!("armed hold: off, nothing held");
     } else if still_confirmed {
-        log::info!("armed hold: off, sent on {stats:?}");
+        tracing::info!("armed hold: off, sent on {stats:?}");
     } else {
-        log::warn!(
-            "armed hold: off; the user's window couldn't be confirmed key, so the held key downs were dropped rather than sent to the agent's window: {stats:?}"
+        tracing::warn!(
+            "armed hold: off; restoration unconfirmed, held key downs dropped: {stats:?}"
         );
     }
-    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
+    *LAST.lock() = Some(stats);
     FinishOutcome {
         took_armed: true,
         confirmed: still_confirmed,

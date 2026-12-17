@@ -1,4 +1,4 @@
-use crate::{check, osa, out, probe, sh_lenient, sleep_ms};
+use crate::{check, osa, out, probe, same_pt, sh_lenient, sleep_ms};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -18,14 +18,33 @@ pub struct Frame {
 }
 
 /// The room around each floating card in its window, top, left, bottom,
-/// right, where the app draws the card's shadow (`theme::PANEL_MARGIN`).
-pub const CARD_MARGIN: [f64; 4] = [8., 28., 40., 28.];
+/// right, where the app draws the card's shadow: its elevation's whole
+/// extent (`Panel::Floating`).
+#[must_use]
+pub fn card_margin() -> [f64; 4] {
+    agent_screen_model::elevation::FLOATING.margin()
+}
+
+/// The card in a floating panel's window, as x, y, width and height from
+/// the window's: the window less `card_margin()`. `debugViewer`'s
+/// `frame` is the Viewer's whole window.
+#[must_use]
+pub fn card_rect([x, y, width, height]: Rect) -> Rect {
+    let [top, left, bottom, right] = card_margin();
+    [
+        x + left,
+        y + top,
+        width - left - right,
+        height - top - bottom,
+    ]
+}
 
 impl Frame {
-    /// The card in this window: the window less `CARD_MARGIN`.
-    pub fn card(&self) -> Frame {
-        let [top, left, bottom, right] = CARD_MARGIN;
-        Frame {
+    /// The card in this window: the window less `card_margin()`.
+    #[must_use]
+    pub fn card(&self) -> Self {
+        let [top, left, bottom, right] = card_margin();
+        Self {
             id: self.id,
             layer: self.layer,
             x: self.x + left,
@@ -36,13 +55,102 @@ impl Frame {
     }
 }
 
+/// How much of the card in the app's floating panel `window` is drawn: the
+/// share of nearly opaque pixels in a capture of the window alone, over
+/// the card less its rounded corners. A window AppKit shows but GPUI never
+/// drew is clear, 0; a drawn card is 1. The capture goes under target/e2e
+/// as `name`.
+pub fn card_drawn(name: &str, window: &Frame) -> f64 {
+    let Ok(file) = crate::capture_window(name, window.id) else {
+        return 0.0;
+    };
+    let Some(path) = file.to_str() else {
+        return 0.0;
+    };
+    let size: Vec<f64> = probe(&["imagesize", path])
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|v| v.parse().ok())
+        .collect();
+    let Some(&image_width) = size.first() else {
+        return 0.0;
+    };
+    let scale = image_width / window.width;
+    // Clear of the corners' radius and the border's antialiasing.
+    let inset = 16.0;
+    let card = window.card();
+    let rect = [
+        card.x - window.x + inset,
+        card.y - window.y + inset,
+        card.width - 2.0 * inset,
+        card.height - 2.0 * inset,
+    ]
+    .map(|v| (v * scale).round().to_string());
+    probe(&["opaque", path, &rect[0], &rect[1], &rect[2], &rect[3]])
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0.0)
+}
+
+/// Whether `card`, in global points, lies whole on one screen and below
+/// its menu bar: a card that drops from the menu bar icon is under it.
+pub fn on_screen_below_menu_bar(card: &Frame) -> bool {
+    probe(&["screens"])
+        .unwrap_or_default()
+        .lines()
+        .map(|line| {
+            line.split_whitespace()
+                .filter_map(|v| v.parse::<f64>().ok())
+                .collect::<Vec<_>>()
+        })
+        .filter(|s| s.len() == 8)
+        .any(|s| {
+            let (x, y, w, h, visible_top) = (s[0], s[1], s[2], s[3], s[5]);
+            card.x >= x - 0.5
+                && card.x + card.width <= x + w + 0.5
+                && card.y >= visible_top - 0.5
+                && card.y + card.height <= y + h + 0.5
+        })
+}
+
+/// Check that the card in floating panel `window` is drawn and whole on a
+/// screen below the menu bar, not only that AppKit shows its window: a
+/// card whose window shows clear (0.1.55's Window Request card) fails,
+/// and so does no window at all.
+pub fn check_card_drawn(what: &str, name: &str, window: Option<&Frame>) {
+    let Some(window) = window else {
+        check(&format!("{what}: its card draws"), false, "no window found");
+        return;
+    };
+    let drawn = card_drawn(name, window);
+    check(
+        &format!("{what}: its card draws"),
+        drawn > 0.95,
+        format!("{:.0} % of the card opaque", drawn * 100.0),
+    );
+    let card = window.card();
+    check(
+        &format!("{what}: its card is on screen, below the menu bar"),
+        on_screen_below_menu_bar(&card),
+        serde_json::json!(card).to_string(),
+    );
+}
+
+/// The test app's floating panel window whose card is `width` points
+/// wide, as the whole window, margin included.
+pub fn card_window_of(pid: u32, width: f64) -> Option<Frame> {
+    windows_of(pid)
+        .into_iter()
+        .find(|w| w.layer > 0 && same_pt(w.card().width, width))
+}
+
 /// The test app's floating card `width` points wide (the Help Card and
 /// the cards that drop from the menu bar icon are 320), as the card alone,
 /// less the margin its window keeps for the card's shadow.
 pub fn card_of(pid: u32, width: f64) -> Option<Frame> {
     windows_of(pid)
         .into_iter()
-        .find(|w| w.layer > 0 && w.card().width == width)
+        .find(|w| w.layer > 0 && same_pt(w.card().width, width))
         .map(|w| w.card())
 }
 
@@ -77,7 +185,7 @@ pub fn wait_gone(name: &str, ms: u64) -> bool {
     !running(name)
 }
 
-/// The front app is a system alert, a prompt UserNotificationCenter
+/// The front app is a system alert, a prompt `UserNotificationCenter`
 /// draws. macOS then gives an app that starts the front, so the app shows
 /// its first window on the main display for a moment however it was
 /// started (#358).
@@ -97,10 +205,11 @@ pub fn running_headed(name: &str) -> bool {
 /// checkout: a run of the same script in another worktree has its own path,
 /// so its fixtures live on.
 pub fn kill_ours(path: impl AsRef<Path>) {
-    let _ = Command::new("/usr/bin/pkill")
+    Command::new("/usr/bin/pkill")
         .arg("-f")
         .arg(path.as_ref())
-        .status();
+        .status()
+        .ok();
 }
 
 /// The executable of the app `name`.app this checkout builds in `out()`,
@@ -108,7 +217,7 @@ pub fn kill_ours(path: impl AsRef<Path>) {
 /// shared target directory.
 pub fn our_binary(name: &str) -> PathBuf {
     let path = out().join(format!("{name}.app/Contents/MacOS/{name}"));
-    std::fs::canonicalize(&path).unwrap_or(path)
+    fs_err::canonicalize(&path).unwrap_or(path)
 }
 
 /// Quit every browser process on the profile folder `dir`: TERM, then KILL
@@ -119,6 +228,7 @@ pub fn our_binary(name: &str) -> PathBuf {
 pub fn quit_profile(dir: &Path) {
     let gone = |signal: libc::c_int| {
         for pid in profile_pids(dir) {
+            // SAFETY: `kill` takes plain integers and touches no memory; the pid names a process on this profile.
             unsafe { libc::kill(pid, signal) };
         }
         for _ in 0..50 {
@@ -151,7 +261,7 @@ pub fn profile_pids(dir: &Path) -> Vec<i32> {
                 .then(|| pid.parse().ok())
                 .flatten()
         })
-        .filter(|&pid: &i32| pid != std::process::id() as i32)
+        .filter(|&pid: &i32| u32::try_from(pid) != Ok(std::process::id()))
         .collect()
 }
 

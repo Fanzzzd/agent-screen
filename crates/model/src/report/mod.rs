@@ -9,6 +9,9 @@
 //! Tool-call arguments keep only Agent Screen's own values. Free text it
 //! can't recognize stays, so the user reviews a report before it is sent.
 
+#[cfg(not(test))]
+use crate::prelude::*;
+use core::fmt::Write as _;
 use serde_json::{Map, Value, json};
 
 mod filing;
@@ -54,18 +57,6 @@ pub enum Reproducible {
 }
 
 impl Reproducible {
-    pub fn parse(s: Option<&str>) -> Result<Self, String> {
-        match s {
-            None | Some("unknown") => Ok(Self::Unknown),
-            Some("always") => Ok(Self::Always),
-            Some("sometimes") => Ok(Self::Sometimes),
-            Some("once") => Ok(Self::Once),
-            Some(other) => Err(format!(
-                "reproducible must be always, sometimes, once or unknown, not {other}"
-            )),
-        }
-    }
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Always => "always",
@@ -101,69 +92,80 @@ pub struct Draft {
     pub error: Option<String>,
 }
 
-fn required(args: &Map<String, Value>, key: &str) -> Result<String, String> {
-    optional(args, key)?
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| format!("{key} is required"))
-}
-
-fn optional(args: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.clone())),
-        Some(_) => Err(format!("{key} must be a string")),
-    }
-}
-
 impl Draft {
-    /// The tool's arguments, checked.
-    pub fn from_args(args: &Map<String, Value>) -> Result<Self, String> {
-        // `steps` are sentences and `calls` tool calls: plain lists, as
-        // every client's schema converter takes. A call in `steps` works too.
-        let list = |key: &str| match args.get(key) {
-            None | Some(Value::Null) => Ok(Vec::new()),
-            Some(Value::Array(items)) => Ok(items.clone()),
-            Some(_) => Err(format!("{key} must be a list")),
-        };
-        let items: Vec<Value> = list("steps")?.into_iter().chain(list("calls")?).collect();
-        let steps = items
-            .iter()
-            .take(MAX_STEPS)
-            .map(|item| match item {
-                Value::String(s) => Ok(Step::Note(s.clone())),
-                Value::Object(o) => {
-                    let tool = o
-                        .get("tool")
-                        .and_then(Value::as_str)
-                        .ok_or("each call needs tool")?
-                        .to_string();
-                    let arguments = match o.get("arguments") {
-                        None | Some(Value::Null) => Map::new(),
-                        Some(Value::Object(a)) => a.clone(),
-                        Some(_) => return Err("a call's arguments must be an object".into()),
-                    };
-                    let result = o.get("result").and_then(Value::as_str).map(String::from);
-                    Ok(Step::Call {
-                        tool,
-                        arguments,
-                        result,
-                    })
-                }
-                _ => Err(
-                    "each step is a string, and each call {tool, arguments, result}".to_string(),
-                ),
-            })
-            .collect::<Result<_, String>>()?;
-        Ok(Self {
-            title: required(args, "title")?,
-            steps,
-            expected: required(args, "expected")?,
-            actual: required(args, "actual")?,
-            reproducible: Reproducible::parse(optional(args, "reproducible")?.as_deref())?,
-            tool: optional(args, "tool")?,
-            error: optional(args, "error")?,
-        })
+    /// Check required fields, unquoted prose script, and step cap before redaction.
+    pub fn validate(mut self) -> Result<Self, String> {
+        for (key, value) in [
+            ("title", &self.title),
+            ("expected", &self.expected),
+            ("actual", &self.actual),
+        ] {
+            if value.trim().is_empty() {
+                return Err(format!("{key} is required"));
+            }
+        }
+        self.steps.truncate(MAX_STEPS);
+        self.check_prose(outside_quotes_latin)?;
+        self.validate_redacted(&Redactor::new(core::iter::empty(), core::iter::empty()))?;
+        Ok(self)
     }
+
+    /// Check prose fields after redacting with the session redactor, matching
+    /// the trimmed title, truncated notes, expected, and actual inputs `prepare` reads.
+    pub fn validate_redacted(&self, redactor: &Redactor) -> Result<(), String> {
+        self.check_prose(|value| redactor.text(value).chars().all(latin_or_non_letter))
+    }
+
+    fn check_prose(&self, mut ok: impl FnMut(&str) -> bool) -> Result<(), String> {
+        let notes = self.steps.iter().take(MAX_STEPS).filter_map(|s| match s {
+            Step::Note(n) => Some(("steps", n.as_str())),
+            Step::Call { .. } => None,
+        });
+        let prose = [
+            ("title", self.title.trim()),
+            ("expected", self.expected.as_str()),
+            ("actual", self.actual.as_str()),
+        ];
+        for (key, value) in prose.into_iter().chain(notes) {
+            if !ok(value) {
+                return Err(format!(
+                    "{key} must be written in English (this issue tracker is English-only), even when chatting with the user in another language; rewrite it in English (keep an essential non-English literal inside a single-line quote or single backticks, under 1000 chars and without backslash-escaped quotes)"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn outside_quotes_latin(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some(end) = redactor::quoted_span_end(&chars, i) {
+            i = end + 1;
+            continue;
+        }
+        if !latin_or_non_letter(chars[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn latin_or_non_letter(c: char) -> bool {
+    !c.is_alphabetic()
+        || c.is_ascii_alphabetic()
+        || matches!(
+            c,
+            '\u{00C0}'..='\u{024F}'
+                | '\u{1E00}'..='\u{1EFF}'
+                | '\u{2C60}'..='\u{2C7F}'
+                | '\u{A720}'..='\u{A7FF}'
+                | '\u{FB00}'..='\u{FB06}'
+                | 'ª'
+                | 'º'
+        )
 }
 
 // MARK: The app's facts
@@ -245,7 +247,7 @@ impl Report {
         const AGENT: &[&str] = &["steps", "expected", "actual", "logs", "more"];
         let agent = self.fields.iter().filter(|f| AGENT.contains(&f.id));
         let facts = self.fields.iter().filter(|f| !AGENT.contains(&f.id));
-        std::iter::once(format!("### Title\n\n{}", self.title))
+        core::iter::once(format!("### Title\n\n{}", self.title))
             .chain(
                 agent
                     .chain(facts)
@@ -271,10 +273,8 @@ impl Report {
     }
 }
 
-/// Redact the draft and fill the form's fields.
-pub fn prepare(draft: &Draft, facts: &Facts, redactor: &Redactor) -> Report {
-    let title = cap(&redactor.text(draft.title.trim()), MAX_TITLE);
-    let steps = draft
+fn redacted_steps(draft: &Draft, redactor: &Redactor) -> String {
+    draft
         .steps
         .iter()
         .enumerate()
@@ -296,13 +296,20 @@ pub fn prepare(draft: &Draft, facts: &Facts, redactor: &Redactor) -> Report {
                     Value::Object(redactor.arguments(arguments))
                 );
                 if let Some(result) = result {
-                    line.push_str(&format!(" → {}", cap(&redactor.text(result), 300)));
+                    write!(line, " → {}", cap(&redactor.text(result), 300))
+                        .expect("writing to a String cannot fail");
                 }
                 line
             }
         })
         .collect::<Vec<_>>()
-        .join("\n");
+        .join("\n")
+}
+
+/// Redact the draft and fill the form's fields.
+pub fn prepare(draft: &Draft, facts: &Facts, redactor: &Redactor) -> Report {
+    let title = cap(&redactor.text(draft.title.trim()), MAX_TITLE);
+    let steps = redacted_steps(draft, redactor);
     let tool = draft
         .tool
         .as_deref()
@@ -311,11 +318,13 @@ pub fn prepare(draft: &Draft, facts: &Facts, redactor: &Redactor) -> Report {
     let error = draft.error.as_deref().map(|e| redactor.text(e));
     let mut actual = redactor.text(&draft.actual);
     if let Some(error) = &error {
-        actual.push_str(&format!(
+        write!(
+            actual,
             "\n\nError from `{}`:\n\n```text\n{}\n```",
             tool.as_deref().unwrap_or("Agent Screen"),
             cap(error, 600)
-        ));
+        )
+        .expect("writing to a String cannot fail");
     }
     let log: Vec<String> = facts
         .log
@@ -449,7 +458,7 @@ pub fn encode(s: &str) -> String {
         if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            write!(out, "%{b:02X}").expect("writing to a String cannot fail");
         }
     }
     out
@@ -462,7 +471,7 @@ fn form_url_of(title: &str, fields: &[(&str, &str)]) -> String {
     );
     for (id, text) in fields {
         if !text.is_empty() {
-            url.push_str(&format!("&{id}={}", encode(text)));
+            write!(url, "&{id}={}", encode(text)).expect("writing to a String cannot fail");
         }
     }
     url
@@ -472,6 +481,7 @@ fn form_url_of(title: &str, fields: &[(&str, &str)]) -> String {
 /// loses its log lines first, then its diagnostics, then the end of its
 /// longest field; the URL says so.
 pub fn form_url(report: &Report) -> (String, bool) {
+    const CUT: &str = "(Shortened to fit GitHub's link. The agent has the full report.)";
     let mut fields: Vec<(&str, String)> = report
         .fields
         .iter()
@@ -485,7 +495,6 @@ pub fn form_url(report: &Report) -> (String, bool) {
     if url.len() <= MAX_URL {
         return (url, false);
     }
-    const CUT: &str = "(Shortened to fit GitHub's link. The agent has the full report.)";
     for id in ["logs", "diagnostics"] {
         if let Some(field) = fields.iter_mut().find(|(i, _)| *i == id) {
             field.1 = if id == "diagnostics" {

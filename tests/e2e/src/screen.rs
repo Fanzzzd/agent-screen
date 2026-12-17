@@ -11,7 +11,7 @@ use std::time::Instant;
 
 /// tools/sighting.swift, watching the user's displays for the test's windows
 /// while `run` runs the script.
-static SIGHTING: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
+static SIGHTING: parking_lot::Mutex<Option<std::process::Child>> = parking_lot::Mutex::new(None);
 
 /// When the watch began: sightings count their times from it.
 static SIGHTING_SINCE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -19,7 +19,7 @@ static SIGHTING_SINCE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new()
 /// What a script lets show on the user's screen: an owner ("" for any),
 /// how long each of its windows may show there, in ms, and from when, in
 /// ms since the watch began.
-static ALLOWED: std::sync::Mutex<Vec<(String, u64, i64)>> = std::sync::Mutex::new(Vec::new());
+static ALLOWED: parking_lot::Mutex<Vec<(String, u64, i64)>> = parking_lot::Mutex::new(Vec::new());
 
 /// Let `owner`'s windows ("" for any process of the test) that first show
 /// from now on stay on the user's screen for up to `ms` each, for the
@@ -28,14 +28,11 @@ static ALLOWED: std::sync::Mutex<Vec<(String, u64, i64)>> = std::sync::Mutex::ne
 /// the app shows before any call reaches it, or for a window the script
 /// puts there on purpose, as `alerts` does.
 pub fn allow_on_your_screen(owner: &str, ms: u64, why: &str) {
-    println!("allowed on your screen from here: {owner:?} for {ms} ms, {why}");
-    let from = SIGHTING_SINCE
-        .get()
-        .map_or(0, |since| since.elapsed().as_millis() as i64);
-    ALLOWED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((owner.to_string(), ms, from));
+    crate::e2e_println!("allowed on your screen from here: {owner:?} for {ms} ms, {why}");
+    let from = SIGHTING_SINCE.get().map_or(0, |since| {
+        i64::try_from(since.elapsed().as_millis()).unwrap_or(i64::MAX)
+    });
+    ALLOWED.lock().push((owner.to_string(), ms, from));
 }
 
 /// A window of the test's that showed on the user's screen.
@@ -83,7 +80,7 @@ pub fn load_average() -> f64 {
 pub fn check_within(label: &str, ms: i64, limit: i64, load: f64, detail: impl AsRef<str>) -> bool {
     let detail = detail.as_ref();
     if ms > limit && load > IDLE_LOAD {
-        println!(
+        crate::e2e_println!(
             "not judged {label}: {detail}, over {limit} ms at load {load:.1}, above {IDLE_LOAD}"
         );
         return true;
@@ -92,7 +89,7 @@ pub fn check_within(label: &str, ms: i64, limit: i64, load: f64, detail: impl As
 }
 
 /// Start watching the user's displays for windows of processes the test
-/// started. E2E_NO_SIGHTING=1 turns it off.
+/// started. `E2E_NO_SIGHTING=1` turns it off.
 pub(crate) fn start_sighting() {
     if env_is("E2E_NO_SIGHTING", "1") {
         return;
@@ -101,14 +98,14 @@ pub(crate) fn start_sighting() {
     // from SIGHTING_SINCE: both clocks start here. Before, the watcher timed
     // from its own launch, some time after the spawn, so a window the script
     // allowed looked older than the allowance.
-    let _ = SIGHTING_SINCE.set(Instant::now());
+    SIGHTING_SINCE.set(Instant::now()).ok();
     let since = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64());
     let mark = root().to_string_lossy().into_owned() + "/";
     // The watcher compares real executable paths: a `target` that is a
     // symlink, as in a worktree sharing another's build, would hide neither.
-    let real = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
+    let real = |p: PathBuf| fs_err::canonicalize(&p).unwrap_or(p);
     let overlay = real(out().join("overlay")).to_string_lossy().into_owned();
     let app = real(debug_app()).to_string_lossy().into_owned() + "/";
     let started = tool("sighting").and_then(|watcher| {
@@ -126,8 +123,10 @@ pub(crate) fn start_sighting() {
             .spawn()?)
     });
     match started {
-        Ok(child) => *SIGHTING.lock().unwrap_or_else(|e| e.into_inner()) = Some(child),
-        Err(e) => println!("not watching your screen: {e:#}"),
+        Ok(child) => {
+            *SIGHTING.lock() = Some(child);
+        }
+        Err(e) => crate::e2e_println!("not watching your screen: {e:#}"),
     }
 }
 
@@ -147,7 +146,10 @@ fn judge_sightings<'a>(
             .filter(|(owner, _, from)| (owner.is_empty() || *owner == s.owner) && s.first >= *from)
             .map(|(_, ms, _)| *ms)
             .collect();
-        if budgets.iter().any(|ms| s.ms as u64 <= *ms) {
+        if budgets
+            .iter()
+            .any(|ms| u64::try_from(s.ms).is_ok_and(|have| have <= *ms))
+        {
             continue;
         }
         if !budgets.is_empty() && s.load > IDLE_LOAD {
@@ -162,7 +164,7 @@ fn judge_sightings<'a>(
 /// Stop watching and check that nothing the test started showed on the
 /// user's screen, past what the script allowed. False when something did.
 pub(crate) fn finish_sighting() -> bool {
-    let Some(mut child) = SIGHTING.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+    let Some(mut child) = SIGHTING.lock().take() else {
         return true;
     };
     drop(child.stdin.take());
@@ -170,11 +172,12 @@ pub(crate) fn finish_sighting() -> bool {
         return true;
     };
     let text = String::from_utf8_lossy(&output.stdout);
-    let _ = std::fs::write(
+    fs_err::write(
         out().join(format!("sightings-{}.jsonl", script_name())),
         text.as_bytes(),
-    );
-    let allowed = ALLOWED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    )
+    .ok();
+    let allowed = ALLOWED.lock().clone();
     let seen: Vec<Sighting> = text
         .lines()
         .filter_map(|line| serde_json::from_str(line).ok())
@@ -185,16 +188,16 @@ pub(crate) fn finish_sighting() -> bool {
         let mut out = String::new();
         for s in list {
             let [x, y, w, h] = s.frame;
-            let _ = write!(
+            write!(
                 out,
                 "\n  {} (pid {}, layer {}) {:?} at {x},{y} {w}x{h}: {} ms, from {} to {} ms, load {:.1}",
                 s.owner, s.pid, s.layer, s.title, s.ms, s.first, s.last, s.load
-            );
+            ).ok();
         }
         out
     };
     if !unjudged.is_empty() {
-        println!(
+        crate::e2e_println!(
             "not judged: {} window(s) over their allowance at a load above {IDLE_LOAD}{}",
             unjudged.len(),
             lines(&unjudged)
@@ -221,7 +224,12 @@ pub fn capture(name: &str, [x, y, w, h]: Rect) -> Result<PathBuf> {
     let region = [x, y, w, h].map(|v| v.round().to_string()).join(",");
     sh(
         "/usr/sbin/screencapture",
-        &["-x", "-R", &region, file.to_str().unwrap()],
+        &[
+            "-x",
+            "-R",
+            &region,
+            file.to_str().expect("e2e paths are valid UTF-8"),
+        ],
     )?;
     Ok(file)
 }
@@ -232,18 +240,24 @@ pub fn capture_window(name: &str, id: u64) -> Result<PathBuf> {
     let file = out().join(format!("{name}.png"));
     sh(
         "/usr/sbin/screencapture",
-        &["-x", "-o", "-l", &id.to_string(), file.to_str().unwrap()],
+        &[
+            "-x",
+            "-o",
+            "-l",
+            &id.to_string(),
+            file.to_str().expect("e2e paths are valid UTF-8"),
+        ],
     )?;
     Ok(file)
 }
 
 pub fn digest(file: &Path) -> String {
     use std::fmt::Write as _;
-    let bytes = std::fs::read(file).unwrap_or_default();
+    let bytes = fs_err::read(file).unwrap_or_default();
     let digest = Md5::digest(bytes);
     let mut out = String::with_capacity(digest.len() * 2);
     for b in digest {
-        let _ = write!(out, "{b:02x}");
+        write!(out, "{b:02x}").ok();
     }
     out
 }
@@ -252,7 +266,7 @@ pub fn digest(file: &Path) -> String {
 pub fn pixel(file: &Path, x: f64, y: f64) -> Vec<f64> {
     probe(&[
         "pixel",
-        file.to_str().unwrap(),
+        file.to_str().expect("e2e paths are valid UTF-8"),
         &(x * 2.0).to_string(),
         &(y * 2.0).to_string(),
     ])
@@ -339,12 +353,12 @@ pub fn watch_shown<T>(
         if line.trim() == "ready" {
             break watcher;
         }
-        let _ = watcher.kill();
-        let _ = watcher.wait();
+        watcher.kill().ok();
+        watcher.wait().ok();
         if tries == 3 {
             bail!("shown: {}", line.trim());
         }
-        println!("     shown: {}; trying again", line.trim());
+        crate::e2e_println!("     shown: {}; trying again", line.trim());
         sleep_ms(500);
     };
     // Frames already on screen arrive first: let them pass.
@@ -376,13 +390,13 @@ pub fn fronts_during<T>(
     let probe = tool("probe")?;
     let fronts = std::process::Command::new(&probe)
         .args(["fronts", &seconds.to_string()])
-        .stdout(std::process::Stdio::piped())
+        .stdout(Stdio::piped())
         .spawn()?;
     let order = match harness {
         Some(pid) => Some(
             std::process::Command::new(&probe)
                 .args(["above", pid, &seconds.to_string()])
-                .stdout(std::process::Stdio::piped())
+                .stdout(Stdio::piped())
                 .spawn()?,
         ),
         None => None,

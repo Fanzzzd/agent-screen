@@ -55,7 +55,7 @@ pub(super) fn perform_adb(
             } else if let Some(size) = probe_size(serial) {
                 size
             } else {
-                log::warn!(
+                tracing::warn!(
                     "android {serial}: screen size unknown and wm size probe failed; falling back to 1080x2400 for scroll"
                 );
                 (1080, 2400)
@@ -208,13 +208,13 @@ fn type_text(serial: &str, text: &str) -> Result<Option<String>, String> {
                     if s.contains("result=0") || s.contains("Broadcast completed") {
                         return Ok(None);
                     }
-                    log::warn!(
+                    tracing::warn!(
                         "android {serial}: ADBKeyboard broadcast did not confirm completion ({:?}); falling back to cmd clipboard",
                         s.trim()
                     );
                 }
                 Err(err) => {
-                    log::warn!(
+                    tracing::warn!(
                         "android {serial}: ADBKeyboard broadcast failed ({err}); falling back to cmd clipboard"
                     );
                 }
@@ -222,7 +222,7 @@ fn type_text(serial: &str, text: &str) -> Result<Option<String>, String> {
         }
         Ok(_) => {}
         Err(err) => {
-            log::warn!(
+            tracing::warn!(
                 "android {serial}: failed to query active IME before non-ASCII type ({err}); falling back to cmd clipboard"
             );
         }
@@ -240,7 +240,7 @@ fn type_text(serial: &str, text: &str) -> Result<Option<String>, String> {
     let cmd = format!("cmd clipboard set '{}'", text.replace('\'', "'\\''"));
     match run_adb(&["-s", serial, "shell", &cmd], CMD_TIMEOUT) {
         Ok(out) if clipboard_set_succeeded(out.status.success(), &out.stdout, &out.stderr) => {
-            log::warn!(
+            tracing::warn!(
                 "android {serial}: scrcpy unavailable for non-ASCII text; pasting via Android cmd clipboard"
             );
             run_adb_checked(serial, &["shell", "input", "keyevent", "279"], CMD_TIMEOUT)?;
@@ -256,13 +256,13 @@ fn type_text(serial: &str, text: &str) -> Result<Option<String>, String> {
             } else {
                 format!("exit {}", out.status)
             };
-            log::warn!("android {serial}: cmd clipboard set failed ({detail})");
+            tracing::warn!("android {serial}: cmd clipboard set failed ({detail})");
             Err(format!(
                 "Android `input text` only supports ASCII without '%', and `cmd clipboard set` failed ({detail}); keep the Viewer open for scrcpy clipboard paste, install ADBKeyboard, or use Android 13+ clipboard support."
             ))
         }
         Err(err) => {
-            log::warn!("android {serial}: cmd clipboard set failed to run: {err}");
+            tracing::warn!("android {serial}: cmd clipboard set failed to run: {err}");
             Err(format!(
                 "Android `input text` only supports ASCII without '%', and `cmd clipboard set` failed ({err})."
             ))

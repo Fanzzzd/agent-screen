@@ -8,7 +8,7 @@ use crate::model::{DisplayId, Rect, WindowTarget};
 /// Calculator switching to Scientific, or under the strip that holds the
 /// user's menu bar, as a zoomed window does, back inside. True when one
 /// moved.
-pub fn keep_inside(display: DisplayId) -> bool {
+pub(crate) fn keep_inside(display: DisplayId) -> bool {
     let area = cg::display_bounds(display);
     let local = crate::model::usable_area(
         Rect::new(0.0, 0.0, area.width, area.height),
@@ -30,7 +30,7 @@ pub fn keep_inside(display: DisplayId) -> bool {
 /// Pull `target` inside `display`'s usable area if it overflows, serialized on
 /// `target`'s move lane and re-checking `still_valid()` before and inside the
 /// AX frame write so an ownership change stops the resize (#413). Blocking.
-pub fn keep_inside_window_if(
+pub(crate) fn keep_inside_window_if(
     display: DisplayId,
     target: WindowTarget,
     still_valid: impl Fn() -> bool,
@@ -58,19 +58,40 @@ pub fn keep_inside_window_if(
     })
 }
 
-pub fn place(
+/// Put a window going back to the user at `frame`, the frame
+/// `cg::return_to` checked: filed by AeroSpace on the monitor `screen_name`
+/// names, which lays it out itself, otherwise at exactly `frame`.
+pub(crate) fn place_returning(
     target: WindowTarget,
-    display: DisplayId,
+    frame: Rect,
     screen_name: Option<&str>,
 ) -> Result<(), String> {
-    place_if(target, display, screen_name, || true)
+    place_with(
+        target,
+        screen_name,
+        || true,
+        |still_valid| ax::set_frame_into_if(target, frame, still_valid),
+    )
 }
 
-pub fn place_if(
+pub(crate) fn place_if(
     target: WindowTarget,
     display: DisplayId,
     screen_name: Option<&str>,
     still_valid: impl Fn() -> bool,
+) -> Result<(), String> {
+    place_with(target, screen_name, still_valid, |still_valid| {
+        ax::move_into_if(target, cg::display_bounds(display), still_valid)
+    })
+}
+
+/// AeroSpace's move to the monitor `screen_name` names when it manages the
+/// window, otherwise or when it refuses, `direct`.
+fn place_with<V: Fn() -> bool>(
+    target: WindowTarget,
+    screen_name: Option<&str>,
+    still_valid: V,
+    direct: impl Fn(&dyn Fn() -> bool) -> Result<(), ax::MoveError>,
 ) -> Result<(), String> {
     if !still_valid() {
         return Err("the display ended".into());
@@ -89,19 +110,20 @@ pub fn place_if(
         // learns of a new window a moment late: move those directly. Run the
         // CG PID check BEFORE the final `still_valid()` ownership check (#413).
         let aero_valid = || pid_matches() && still_valid();
+        let moving = crate::mac::claims::moving(target.window_id);
         let Err(refused) = aerospace.move_to_monitor_if(target.window_id, &monitor, aero_valid)
         else {
             return Ok(());
         };
+        drop(moving);
         if !still_valid() {
             return Err("the display ended".into());
         }
-        return ax::move_into_if(target, cg::display_bounds(display), &still_valid)
+        return direct(&still_valid)
             .map_err(|e| format!("AeroSpace refused ({refused}) and Accessibility refused ({e})"));
     }
     if !still_valid() {
         return Err("the display ended".into());
     }
-    ax::move_into_if(target, cg::display_bounds(display), &still_valid)
-        .map_err(|e| format!("Accessibility refused: {e}"))
+    direct(&still_valid).map_err(|e| format!("Accessibility refused: {e}"))
 }

@@ -2,8 +2,10 @@
 //! read-only loopback web preview. Nothing here touches the OS or sockets.
 
 use crate::model::DisplayId;
-use std::collections::BTreeMap;
-use std::fmt;
+#[cfg(not(test))]
+use crate::prelude::*;
+use alloc::collections::BTreeMap;
+use core::fmt;
 
 pub const MAX_PREVIEW_WIDTH: u32 = 1280;
 pub const TOKEN_BYTES: usize = 16;
@@ -18,46 +20,27 @@ impl PreviewToken {
         Self(bytes)
     }
 
-    pub fn as_bytes(&self) -> &[u8; TOKEN_BYTES] {
-        &self.0
-    }
-
-    pub fn parse(hex: &str) -> Option<Self> {
-        if hex.len() != TOKEN_HEX_LEN {
+    pub fn parse(raw: &str) -> Option<Self> {
+        if raw.len() != TOKEN_HEX_LEN
+            || !raw
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        {
             return None;
         }
-        let raw = hex.as_bytes();
         let mut out = [0u8; TOKEN_BYTES];
-        for (i, slot) in out.iter_mut().enumerate() {
-            let hi = from_lower_hex(raw[i * 2])?;
-            let lo = from_lower_hex(raw[i * 2 + 1])?;
-            *slot = (hi << 4) | lo;
-        }
+        hex::decode_to_slice(raw, &mut out).ok()?;
         Some(Self(out))
     }
 
     pub fn to_hex(self) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut out = String::with_capacity(TOKEN_HEX_LEN);
-        for b in self.0 {
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        }
-        out
-    }
-}
-
-fn from_lower_hex(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
+        hex::encode(self.0)
     }
 }
 
 impl fmt::Debug for PreviewToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_hex())
+        f.write_str("PreviewToken([redacted])")
     }
 }
 
@@ -124,12 +107,6 @@ impl PreviewTokens {
         true
     }
 
-    pub fn lookup(&self, token: &str) -> Option<&PreviewEntry> {
-        let parsed = PreviewToken::parse(token)?;
-        let display = self.by_token.get(&parsed)?;
-        self.by_display.get(display).map(|(_, entry)| entry)
-    }
-
     pub fn token_of(&self, display: DisplayId) -> Option<PreviewToken> {
         self.by_display.get(&display).map(|(token, _)| *token)
     }
@@ -180,8 +157,10 @@ pub fn preview_size(pixels: (u32, u32)) -> (u32, u32) {
     if width <= MAX_PREVIEW_WIDTH {
         return (width, height);
     }
-    let scaled_h = ((height as u64 * MAX_PREVIEW_WIDTH as u64 + (width as u64 / 2)) / width as u64)
-        .max(1) as u32;
+    let scaled_h = ((u64::from(height) * u64::from(MAX_PREVIEW_WIDTH) + (u64::from(width) / 2))
+        / u64::from(width))
+    .max(1);
+    let scaled_h = u32::try_from(scaled_h).unwrap_or(u32::MAX);
     (MAX_PREVIEW_WIDTH, scaled_h)
 }
 
@@ -271,8 +250,8 @@ mod tests {
 
     fn sample_bytes(seed: u8) -> [u8; 16] {
         let mut out = [0u8; 16];
-        for (i, b) in out.iter_mut().enumerate() {
-            *b = seed.wrapping_mul(31).wrapping_add(i as u8);
+        for (i, b) in (0u8..).zip(out.iter_mut()) {
+            *b = seed.wrapping_mul(31).wrapping_add(i);
         }
         out
     }
@@ -288,6 +267,7 @@ mod tests {
         assert_eq!(hex.len(), 32);
         assert_eq!(hex, "00123456789abcdef0112233445566ff");
         assert_eq!(PreviewToken::parse(&hex), Some(token));
+        assert_eq!(format!("{token:?}"), "PreviewToken([redacted])");
 
         // Uppercase, wrong length, and non-hex all fail so each token has one URL form.
         assert_eq!(PreviewToken::parse(&hex.to_uppercase()), None);
@@ -302,13 +282,17 @@ mod tests {
 
     #[test]
     fn issue_lookup_and_expire_per_display() {
+        fn entry_of<'a>(tokens: &'a PreviewTokens, hex: &str) -> Option<&'a PreviewEntry> {
+            tokens
+                .resolve(&format!("/d/{hex}"))
+                .map(|(entry, _, _)| entry)
+        }
         let mut tokens = PreviewTokens::new();
         let t1 = tokens.issue(10, sample_bytes(1), "Agent 1", (2880, 1800));
         let t2 = tokens.issue(20, sample_bytes(2), "Agent 2", (2048, 1536));
         assert_ne!(t1, t2);
-
         assert_eq!(
-            tokens.lookup(&t1.to_hex()),
+            entry_of(&tokens, &t1.to_hex()),
             Some(&PreviewEntry {
                 display: 10,
                 label: "Agent 1".into(),
@@ -322,16 +306,16 @@ mod tests {
 
         // Wrong token and malformed token both miss identically.
         let wrong = PreviewToken::from_bytes(sample_bytes(9)).to_hex();
-        assert_eq!(tokens.lookup(&wrong), None);
-        assert_eq!(tokens.lookup("not-a-valid-token"), None);
+        assert_eq!(entry_of(&tokens, &wrong), None);
+        assert_eq!(entry_of(&tokens, "not-a-valid-token"), None);
 
         // Expiring display 10 invalidates t1 while keeping display 20 live.
         assert!(tokens.expire(10));
         assert!(!tokens.expire(10));
-        assert_eq!(tokens.lookup(&t1.to_hex()), None);
+        assert_eq!(entry_of(&tokens, &t1.to_hex()), None);
         assert_eq!(tokens.token_of(10), None);
         assert_eq!(tokens.url_of(10, 54321), None);
-        assert_eq!(tokens.lookup(&t2.to_hex()).map(|e| e.display), Some(20));
+        assert_eq!(entry_of(&tokens, &t2.to_hex()).map(|e| e.display), Some(20));
     }
 
     #[test]
@@ -340,9 +324,11 @@ mod tests {
         let first = tokens.issue(7, sample_bytes(3), "Agent 1", (2880, 1800));
         let second = tokens.issue(7, sample_bytes(4), "Agent 2", (2880, 1800));
         assert_ne!(first, second);
-        assert_eq!(tokens.lookup(&first.to_hex()), None);
+        assert_eq!(tokens.resolve(&format!("/d/{first}")), None);
         assert_eq!(
-            tokens.lookup(&second.to_hex()).map(|e| e.label.as_str()),
+            tokens
+                .resolve(&format!("/d/{second}"))
+                .map(|(e, _, _)| e.label.as_str()),
             Some("Agent 2")
         );
     }
@@ -354,8 +340,18 @@ mod tests {
         let t1 = tokens.issue(1, same, "Agent 1", (2880, 1800));
         let t2 = tokens.issue(2, same, "Agent 2", (2880, 1800));
         assert_ne!(t1, t2);
-        assert_eq!(tokens.lookup(&t1.to_hex()).map(|e| e.display), Some(1));
-        assert_eq!(tokens.lookup(&t2.to_hex()).map(|e| e.display), Some(2));
+        assert_eq!(
+            tokens
+                .resolve(&format!("/d/{t1}"))
+                .map(|(e, _, _)| e.display),
+            Some(1)
+        );
+        assert_eq!(
+            tokens
+                .resolve(&format!("/d/{t2}"))
+                .map(|(e, _, _)| e.display),
+            Some(2)
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@ use super::Core;
 use crate::model::Owner;
 use agent_screen_model::phone::{PhoneId, PhonePlatform, Phones};
 use gpui::Context;
-use std::collections::HashSet;
+use rustc_hash::FxHashSet;
 
 /// The phones the user dismissed, from the instance's store (ADR 0035).
 pub(super) fn load_dismissed_phones_into(phones: &mut Phones) {
@@ -16,7 +16,7 @@ pub(super) fn save_dismissed_phones(phones: &Phones) {
     use agent_screen_store::records::DismissedPhones;
     let record = DismissedPhones(phones.dismissed_to_json());
     if !crate::state::store().put(&record) {
-        log::warn!("phones: couldn't save the dismissed phones");
+        tracing::warn!("phones: couldn't save the dismissed phones");
     }
 }
 
@@ -26,7 +26,7 @@ impl Core {
         clippy::too_many_arguments,
         reason = "phone access card enqueue stores phone metadata, session identity, and reason"
     )]
-    pub fn enqueue_phone_access(
+    pub(crate) fn enqueue_phone_access(
         &mut self,
         phone_id: PhoneId,
         phone_name: String,
@@ -55,7 +55,7 @@ impl Core {
     }
 
     /// Answer a pending phone access approval card (`allow = true` or `false`).
-    pub fn answer_phone_access(
+    pub(crate) fn answer_phone_access(
         &mut self,
         request_id: u64,
         allow: bool,
@@ -66,20 +66,20 @@ impl Core {
             self.phones.kept.insert(req.phone_id.clone());
         }
         if let Some(tx) = self.phone_access_waiters.remove(&request_id) {
-            let _ = tx.send(allow);
+            tx.send(allow).ok();
         }
         cx.notify();
         Some(req.phone_id)
     }
 
     /// Cancel a timed-out or withdrawn phone access request without marking the phone Kept.
-    pub fn cancel_phone_access(&mut self, request_id: u64, cx: &mut Context<Self>) {
+    pub(crate) fn cancel_phone_access(&mut self, request_id: u64, cx: &mut Context<Self>) {
         self.phones.take_request(request_id);
         self.phone_access_waiters.remove(&request_id);
         cx.notify();
     }
 
-    pub fn take_over_phone(&mut self, phone_id: &str, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn take_over_phone(&mut self, phone_id: &str, cx: &mut Context<Self>) -> bool {
         if self.phones.begin_takeover(phone_id) {
             cx.notify();
             true
@@ -88,9 +88,9 @@ impl Core {
         }
     }
 
-    pub fn hand_back_phone(&mut self, phone_id: &str, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn hand_back_phone(&mut self, phone_id: &str, cx: &mut Context<Self>) -> bool {
         if self.phones.end_takeover(phone_id) {
-            self.wake_phone_control(phone_id, serde_json::json!({ "event": "handedBack" }));
+            self.wake_phone_control(phone_id, &serde_json::json!({ "event": "handedBack" }));
             cx.notify();
             true
         } else {
@@ -101,17 +101,17 @@ impl Core {
     /// Continue on a phone's Help Card, or the agent relaying the user's
     /// answer: the Help Request ends, and a Takeover with it, and the
     /// agent's wait hears the hand-back.
-    pub fn continue_phone(&mut self, phone_id: &str, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn continue_phone(&mut self, phone_id: &str, cx: &mut Context<Self>) -> bool {
         let helped = self.phones.clear_help(phone_id);
         let handed = self.phones.end_takeover(phone_id);
         if helped || handed {
-            self.wake_phone_control(phone_id, serde_json::json!({ "event": "handedBack" }));
+            self.wake_phone_control(phone_id, &serde_json::json!({ "event": "handedBack" }));
             cx.notify();
         }
         helped || handed
     }
 
-    pub fn disconnect_phone(
+    pub(crate) fn disconnect_phone(
         &mut self,
         phone_id: &str,
         by_user: bool,
@@ -130,7 +130,7 @@ impl Core {
             } else {
                 "disconnected"
             };
-            self.wake_phone_control(phone_id, serde_json::json!({ "event": event }));
+            self.wake_phone_control(phone_id, &serde_json::json!({ "event": event }));
             cx.notify();
         }
         had
@@ -139,9 +139,9 @@ impl Core {
     /// Remove `phone_id` (and its mirrored/USB twin if present) from Peek and
     /// agent discovery, detaching any live session, failing pending access
     /// waiters, releasing tunnels, and persisting the dismissal.
-    pub fn dismiss_phone(&mut self, phone_id: &str, cx: &mut Context<Self>) -> Vec<PhoneId> {
+    pub(crate) fn dismiss_phone(&mut self, phone_id: &str, cx: &mut Context<Self>) -> Vec<PhoneId> {
         let affected = self.phones.dismiss(phone_id);
-        let active_reqs: HashSet<u64> = self.phones.requests.iter().map(|r| r.id).collect();
+        let active_reqs: FxHashSet<u64> = self.phones.requests.iter().map(|r| r.id).collect();
         let stale: Vec<u64> = self
             .phone_access_waiters
             .keys()
@@ -150,13 +150,13 @@ impl Core {
             .collect();
         for req_id in stale {
             if let Some(tx) = self.phone_access_waiters.remove(&req_id) {
-                let _ = tx.send(false);
+                tx.send(false).ok();
             }
         }
         for id in &affected {
             crate::phone::disconnected(id);
             self.phone_trees.remove(id);
-            self.wake_phone_control(id, serde_json::json!({ "event": "disconnectedByUser" }));
+            self.wake_phone_control(id, &serde_json::json!({ "event": "disconnectedByUser" }));
         }
         save_dismissed_phones(&self.phones);
         cx.notify();
@@ -164,7 +164,7 @@ impl Core {
     }
 
     /// Restore a previously removed phone (and its mirrored/USB twin if present).
-    pub fn restore_phone(&mut self, phone_id: &str, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn restore_phone(&mut self, phone_id: &str, cx: &mut Context<Self>) -> bool {
         let restored = self.phones.restore(phone_id);
         if restored {
             save_dismissed_phones(&self.phones);
@@ -175,7 +175,7 @@ impl Core {
 
     /// Restore only currently offline removed phone IDs, leaving connected
     /// dismissed devices hidden.
-    pub fn restore_offline_phones(&mut self, cx: &mut Context<Self>) -> usize {
+    pub(crate) fn restore_offline_phones(&mut self, cx: &mut Context<Self>) -> usize {
         let count = self.phones.restore_offline();
         if count > 0 {
             save_dismissed_phones(&self.phones);
@@ -184,7 +184,7 @@ impl Core {
         count
     }
 
-    pub fn wait_for_phone_control(
+    pub(crate) fn wait_for_phone_control(
         &mut self,
         phone_id: PhoneId,
     ) -> futures::channel::oneshot::Receiver<serde_json::Value> {
@@ -196,10 +196,10 @@ impl Core {
         rx
     }
 
-    pub fn wake_phone_control(&mut self, phone_id: &str, payload: serde_json::Value) {
+    pub(crate) fn wake_phone_control(&mut self, phone_id: &str, payload: &serde_json::Value) {
         if let Some(waiters) = self.phone_control_waiters.remove(phone_id) {
             for tx in waiters {
-                let _ = tx.send(payload.clone());
+                tx.send(payload.clone()).ok();
             }
         }
     }
@@ -215,7 +215,7 @@ impl Core {
         let released = self.phones.release_connection(connection);
         for req_id in &cancelled_reqs {
             if let Some(tx) = self.phone_access_waiters.remove(req_id) {
-                let _ = tx.send(false);
+                tx.send(false).ok();
             }
         }
         for id in &released {
@@ -223,7 +223,7 @@ impl Core {
                 crate::phone::released(id);
             }
             self.phone_trees.remove(id);
-            self.wake_phone_control(id, serde_json::json!({ "event": "disconnected" }));
+            self.wake_phone_control(id, &serde_json::json!({ "event": "disconnected" }));
         }
         if !released.is_empty() || !cancelled_reqs.is_empty() {
             cx.notify();

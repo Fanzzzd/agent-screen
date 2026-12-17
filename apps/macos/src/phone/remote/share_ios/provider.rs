@@ -103,17 +103,17 @@ impl IdeviceProvider for ReconnectingUsbProvider {
                     if let Some(updated) = already_refreshed {
                         return connect_with_timeout(updated.as_ref(), port, timeout).await;
                     }
-                    log::warn!(
+                    tracing::warn!(
                         "share-ios: device:{port} connect failed ({first_err}); re-querying usbmuxd"
                     );
                     let fresh = match tokio::time::timeout(timeout, resolve()).await {
                         Ok(Ok(p)) => p,
                         Ok(Err(err)) => {
-                            log::warn!("share-ios: usbmuxd re-lookup failed: {err}");
+                            tracing::warn!("share-ios: usbmuxd re-lookup failed: {err}");
                             return Err(first_err);
                         }
                         Err(_) => {
-                            log::warn!("share-ios: usbmuxd re-lookup timed out");
+                            tracing::warn!("share-ios: usbmuxd re-lookup timed out");
                             return Err(first_err);
                         }
                     };
@@ -160,15 +160,15 @@ impl IdeviceProvider for ReconnectingUsbProvider {
             if let Some(updated) = already_refreshed {
                 return updated.get_pairing_file().await;
             }
-            log::warn!("share-ios: get_pairing_file failed ({first_err}); re-querying usbmuxd");
+            tracing::warn!("share-ios: get_pairing_file failed ({first_err}); re-querying usbmuxd");
             let fresh = match tokio::time::timeout(timeout, resolve()).await {
                 Ok(Ok(p)) => p,
                 Ok(Err(err)) => {
-                    log::warn!("share-ios: usbmuxd re-lookup for pairing file failed: {err}");
+                    tracing::warn!("share-ios: usbmuxd re-lookup for pairing file failed: {err}");
                     return Err(first_err);
                 }
                 Err(_) => {
-                    log::warn!("share-ios: usbmuxd re-lookup for pairing file timed out");
+                    tracing::warn!("share-ios: usbmuxd re-lookup for pairing file timed out");
                     return Err(first_err);
                 }
             };

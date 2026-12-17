@@ -2,12 +2,13 @@
 //! run in strict order on one thread per phone. Consecutive drags coalesce
 //! to the latest point and consecutive typing batches into one `Type`.
 
-use super::super::{ActionKind, ActionOutput, ActionRequest, DirectInput, as_user, hub};
+use super::super::{ActionOutput, DirectInput, PhoneAction, as_user, hub};
 use super::scroll::cancel_pending_swipe_scroll;
 use super::{ScrollDone, TypeDone};
 use agent_screen_model::phone::{PhoneId, PhoneInfo};
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 
 pub(super) enum ViewerQueueItem {
     Drag {
@@ -117,7 +118,7 @@ pub(super) struct ViewerInputWorker {
 
 impl ViewerInputWorker {
     pub(super) fn queue(&self) -> MutexGuard<'_, ViewerInputQueue> {
-        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+        self.queue.lock()
     }
 }
 
@@ -125,10 +126,7 @@ type ViewerQueueMap = HashMap<PhoneId, Arc<ViewerInputWorker>>;
 
 pub(super) fn viewer_queues() -> MutexGuard<'static, ViewerQueueMap> {
     static QUEUES: OnceLock<Mutex<ViewerQueueMap>> = OnceLock::new();
-    QUEUES
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+    QUEUES.get_or_init(|| Mutex::new(HashMap::new())).lock()
 }
 
 /// Wait for the next queued item; `None` once the worker shuts down with
@@ -142,10 +140,7 @@ fn next_item(worker: &ViewerInputWorker) -> Option<ViewerQueueItem> {
         if guard.shutdown {
             return None;
         }
-        guard = worker
-            .ready
-            .wait(guard)
-            .unwrap_or_else(PoisonError::into_inner);
+        worker.ready.wait(&mut guard);
     }
 }
 
@@ -171,12 +166,9 @@ fn run_item(item: ViewerQueueItem) {
             screenshot,
             on_done,
         } => {
-            let req = ActionRequest {
-                text: Some(text),
-                screenshot,
-                ..ActionRequest::new(ActionKind::Type)
-            };
-            let res = as_user(|| hub::perform(&info, &req).map_err(Into::into));
+            let res = as_user(|| {
+                hub::perform(&info, &PhoneAction::Type(text), screenshot).map_err(Into::into)
+            });
             if let Some(cb) = on_done {
                 cb(res);
             }
@@ -203,7 +195,7 @@ fn viewer_input_worker(phone_id: &str) -> Result<Arc<ViewerInputWorker>, String>
             }
         })
         .map_err(|err| {
-            log::warn!("phone: failed to spawn input worker for {phone_id}: {err}");
+            tracing::warn!("phone: failed to spawn input worker for {phone_id}: {err}");
             format!("failed to start phone input worker: {err}")
         })?;
     map.insert(phone_id.to_string(), worker.clone());
@@ -219,7 +211,7 @@ pub(crate) fn enqueue_viewer_job(phone_id: &str, job: impl FnOnce() + Send + 'st
     let worker = match viewer_input_worker(phone_id) {
         Ok(w) => w,
         Err(err) => {
-            log::warn!("phone: dropping viewer input job for {phone_id}: {err}");
+            tracing::warn!("phone: dropping viewer input job for {phone_id}: {err}");
             return;
         }
     };
@@ -250,7 +242,7 @@ pub(crate) fn enqueue_viewer_drag(
     worker.ready.notify_one();
 }
 
-/// Queue a Viewer `ActionKind::Type` onto the per-phone FIFO worker, batching
+/// Queue a Viewer `PhoneAction::Type` onto the per-phone FIFO worker, batching
 /// consecutive non-screenshot typing events into a single `Type` call.
 pub(crate) fn enqueue_viewer_type(
     info: PhoneInfo,

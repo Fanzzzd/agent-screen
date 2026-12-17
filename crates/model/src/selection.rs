@@ -1,19 +1,21 @@
-//! How set_value reaches a control (#79). A pop-up button, an HTML select
-//! among them, takes no AXValue, and opening its menu would take the user's
+//! How `set_value` reaches a control (#79). A pop-up button, an HTML select
+//! among them, takes no `AXValue`, and opening its menu would take the user's
 //! keyboard: its item is chosen by type-ahead into the closed control. A
-//! combo box takes AXValue, then AXConfirm, so the app commits the text.
+//! combo box takes `AXValue`, then `AXConfirm`, so the app commits the text.
 //! The route depends on the accessibility role alone: native and Chromium
 //! controls with the same role take the same route.
 
 use crate::devtools::Engine;
+#[cfg(not(test))]
+use crate::prelude::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ValueRoute {
     /// Type the item's title into the closed pop-up button.
     PopupTypeAhead,
-    /// Set AXValue, then AXConfirm.
+    /// Set `AXValue`, then `AXConfirm`.
     ComboConfirm,
-    /// Set AXValue.
+    /// Set `AXValue`.
     Attribute,
 }
 
@@ -28,7 +30,7 @@ pub fn value_route(role: Option<&str>) -> ValueRoute {
 /// Whether `title` can be typed into a closed pop-up button as type-ahead.
 /// Space can press a closed button and open its menu before a search
 /// starts, control characters such as Return and Tab press or leave it,
-/// and AppKit's private-use function-key characters are arrow and page
+/// and `AppKit`'s private-use function-key characters are arrow and page
 /// keys, not title text.
 pub fn popup_title_is_safe(title: &str) -> bool {
     !title.is_empty()
@@ -38,24 +40,24 @@ pub fn popup_title_is_safe(title: &str) -> bool {
             .any(|c| c.is_control() || ('\u{f700}'..='\u{f747}').contains(&c))
 }
 
-/// Which closed pop-ups Agent Screen types into: an AppKit app's pop-up
+/// Which closed pop-ups Agent Screen types into: an `AppKit` app's pop-up
 /// button and a Chromium page's select, where a typed letter can't open
 /// the menu. Another toolkit's pop-up gets no key: an open menu takes the
 /// user's keyboard (ADR 0001).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PopupKind {
     AppKit,
-    /// A select in a Chromium app's page, without the DevTools pipe
+    /// A select in a Chromium app's page, without the `DevTools` pipe
     /// (`web_select`). Letters search its options while it stays closed;
     /// space and the arrow keys open it.
     ChromiumSelect,
     Other,
 }
 
-/// How set_value reaches a select in a web page (ADR 0010).
+/// How `set_value` reaches a select in a web page (ADR 0010).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WebSelect {
-    /// Through the app's private DevTools pipe, with no key.
+    /// Through the app's private `DevTools` pipe, with no key.
     Pipe,
     /// Focus the closed select, confirm it took focus, and type the
     /// option's title as type-ahead, with no space (`keys_for`).
@@ -77,7 +79,11 @@ pub enum WebSelect {
 /// (`Front::posts`). `shared`: the user may be working in another window
 /// of the app (`Front::shared`). Only Chromium is known to search a closed
 /// select by its typed letters without opening it, as focus and type chose
-/// an option in Dia (#219); a WebKit or unknown page's select gets no key.
+/// an option in Dia (#219); a `WebKit` or unknown page's select gets no key.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "public API: each flag is one independent fact"
+)]
 pub fn web_select(
     engine: Option<Engine>,
     piped: bool,
@@ -101,7 +107,7 @@ pub fn web_select(
 }
 
 /// The kind of a pop-up button: in a web page or not, the engine of the
-/// app's pages, and whether the app draws with AppKit (no Qt, Java,
+/// app's pages, and whether the app draws with `AppKit` (no Qt, Java,
 /// Flutter or Chromium runtime in its bundle). Any of them unknown, as
 /// when an AX call failed, makes it `Other`: no key goes to a control that
 /// may open its menu on one.
@@ -119,10 +125,10 @@ pub fn popup_kind(
 /// Why no key goes to a closed pop-up.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
-    /// Not an AppKit app's pop-up button.
+    /// Not an `AppKit` app's pop-up button.
     Kind,
     /// A space can press the button and open its menu, so it is never
-    /// typed, and an AppKit pop-up lists no items while closed to tell
+    /// typed, and an `AppKit` pop-up lists no items while closed to tell
     /// whether `keys`, the part before the space, alone reaches the title.
     Space { keys: String },
 }

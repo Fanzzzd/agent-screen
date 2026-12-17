@@ -1,18 +1,70 @@
 use crate::input::{Outcome, RUNNING, YOU_ACTED, finish_sign, open_sign, script_name};
 use crate::screen::{finish_sighting, start_sighting};
-use crate::{bundle_debug, manifest, prebuild_tools, sign_step};
+use crate::{
+    bundle_debug, instance, manifest, out, prebuild_tools, sign_step, start_test_app, stop_test_app,
+};
 use anyhow::{Context, Result};
+use std::io::Write;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
+/// Write one formatted line to stdout for E2E harness output without tripping
+/// workspace-wide `clippy::print_stdout`.
+pub fn write_stdout_line(args: std::fmt::Arguments<'_>) {
+    writeln!(std::io::stdout(), "{args}").ok();
+}
+
+/// Write formatted text (no trailing newline) to stdout for E2E harness output.
+pub fn write_stdout(args: std::fmt::Arguments<'_>) {
+    let mut out = std::io::stdout();
+    out.write_fmt(args).ok();
+    out.flush().ok();
+}
+
+/// Write one formatted line to stderr for E2E harness output without tripping
+/// workspace-wide `clippy::print_stderr`.
+pub fn write_stderr_line(args: std::fmt::Arguments<'_>) {
+    writeln!(std::io::stderr(), "{args}").ok();
+}
+
+/// Print a line to stdout from an E2E harness binary.
+#[macro_export]
+macro_rules! e2e_println {
+    () => {
+        $crate::write_stdout_line(format_args!(""))
+    };
+    ($($arg:tt)*) => {
+        $crate::write_stdout_line(format_args!($($arg)*))
+    };
+}
+
+/// Print to stdout without a trailing newline from an E2E harness binary.
+#[macro_export]
+macro_rules! e2e_print {
+    ($($arg:tt)*) => {
+        $crate::write_stdout(format_args!($($arg)*))
+    };
+}
+
+/// Print a line to stderr from an E2E harness binary.
+#[macro_export]
+macro_rules! e2e_eprintln {
+    () => {
+        $crate::write_stderr_line(format_args!(""))
+    };
+    ($($arg:tt)*) => {
+        $crate::write_stderr_line(format_args!($($arg)*))
+    };
+}
+
 static FAILURES: AtomicIsize = AtomicIsize::new(0);
 pub(super) static PASSES: AtomicIsize = AtomicIsize::new(0);
-pub(super) static FIRST_FAILURE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+pub(super) static FIRST_FAILURE: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
 
 fn note_failure(label: &str) {
     FIRST_FAILURE
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(|| label.to_string());
 }
 
@@ -20,9 +72,9 @@ pub fn check(label: &str, ok: bool, detail: impl AsRef<str>) -> bool {
     let detail = detail.as_ref();
     let tag = if ok { "ok  " } else { "FAIL" };
     if detail.is_empty() {
-        println!("{tag} {label}");
+        e2e_println!("{tag} {label}");
     } else {
-        println!("{tag} {label}: {detail}");
+        e2e_println!("{tag} {label}: {detail}");
     }
     sign_step(&format!("{} {label}", if ok { "✓" } else { "✗" }));
     if ok {
@@ -51,12 +103,20 @@ pub fn voided(count: isize) {
 /// Stop here without failing, unless the test showed a window on the
 /// user's screen first.
 pub fn skip(reason: &str) -> ! {
-    println!("skip: {reason}");
+    e2e_println!("skip: {reason}");
     if !finish_sighting() {
         finish_sign(Outcome::Failed);
+        #[expect(
+            clippy::exit,
+            reason = "E2E skip terminates the script process immediately"
+        )]
         std::process::exit(1);
     }
     finish_sign(Outcome::Skipped(reason));
+    #[expect(
+        clippy::exit,
+        reason = "E2E skip terminates the script process immediately"
+    )]
     std::process::exit(0);
 }
 
@@ -72,15 +132,16 @@ pub fn hold_e2e_lock() -> Result<Option<std::fs::File>> {
     if std::env::var("AGENTSCREEN_E2E_LOCKED").is_ok_and(|v| v == "1") {
         return Ok(None);
     }
-    let file = std::fs::OpenOptions::new()
+    let file = fs_err::OpenOptions::new()
         .create(true)
         .append(true)
         .open(E2E_LOCK)
-        .with_context(|| format!("open {E2E_LOCK}"))?;
+        .with_context(|| format!("open {E2E_LOCK}"))?
+        .into_file();
     match file.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
-            eprintln!(
+            e2e_eprintln!(
                 "waiting for {E2E_LOCK}: another e2e run holds it. If this run is under lockf on that file already, set AGENTSCREEN_E2E_LOCKED=1"
             );
             file.lock().with_context(|| format!("lock {E2E_LOCK}"))?;
@@ -103,8 +164,10 @@ pub fn run(body: impl FnOnce() -> Result<()>) -> ExitCode {
     // the script's setup come first. A failed build fails the script when
     // it starts the app.
     open_sign();
-    if manifest::needs_app(&name) {
-        let _ = bundle_debug();
+    if manifest::needs_app(&name)
+        && let Err(e) = bundle_debug()
+    {
+        e2e_eprintln!("bundle_debug failed, the app start will report it: {e:#}");
     }
     // The Swift helpers and fixture apps too: built on first use, they
     // compiled after the countdown and kept a hands-off user waiting.
@@ -125,19 +188,97 @@ pub fn run(body: impl FnOnce() -> Result<()>) -> ExitCode {
         }
     }
     finish_sighting();
-    if let Some(at) = *YOU_ACTED.lock().unwrap_or_else(|e| e.into_inner()) {
-        println!(
+    if let Some(at) = *YOU_ACTED.lock() {
+        e2e_println!(
             "note: you used the mouse or keyboard {at} s into the run; a failure may come from that"
         );
     }
     let n = failed();
     if n > 0 {
-        println!("{n} failed");
+        e2e_println!("{n} failed");
         finish_sign(Outcome::Failed);
         ExitCode::FAILURE
     } else {
-        println!("all passed");
+        e2e_println!("all passed");
         finish_sign(Outcome::Passed);
         ExitCode::SUCCESS
     }
+}
+
+/// Require `AGENTSCREEN_INSTANCE` to be set before running `body`.
+pub fn e2e_main(body: impl FnOnce() -> ExitCode) -> ExitCode {
+    if instance().is_none() {
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        return ExitCode::FAILURE;
+    }
+    body()
+}
+
+/// Require `AGENTSCREEN_INSTANCE=e2e` before running `body`.
+pub fn e2e_only_main(body: impl FnOnce() -> ExitCode) -> ExitCode {
+    if instance().as_deref() != Some("e2e") {
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        return ExitCode::FAILURE;
+    }
+    body()
+}
+
+/// Require `AGENTSCREEN_INSTANCE` to be set, printing the reminder and
+/// returning `ExitCode::FAILURE` otherwise.
+pub fn run_e2e(body: impl FnOnce() -> Result<()>) -> ExitCode {
+    e2e_main(|| run(body))
+}
+
+/// Require `AGENTSCREEN_INSTANCE=e2e` specifically, then run `body`.
+pub fn run_e2e_only(body: impl FnOnce() -> Result<()>) -> ExitCode {
+    e2e_only_main(|| run(body))
+}
+
+/// Start the test app with `env`, run `body`, and stop the test app afterwards.
+pub fn with_test_app(env: &[(&str, &str)], body: impl FnOnce() -> Result<()>) -> Result<()> {
+    start_test_app(env)?;
+    let result = body();
+    stop_test_app();
+    result
+}
+
+/// Start the test app with `env`, run `body` under `run`, and stop the app.
+pub fn run_app(env: &[(&str, &str)], body: impl FnOnce() -> Result<()>) -> ExitCode {
+    run(|| with_test_app(env, body))
+}
+
+/// Start the English test app under `run` and stop it afterwards.
+pub fn run_en(body: impl FnOnce() -> Result<()>) -> ExitCode {
+    run_app(&[("AGENTSCREEN_LANG", "en")], body)
+}
+
+/// Require `AGENTSCREEN_INSTANCE`, start the test app with `env`, run `body`, and stop it.
+pub fn run_e2e_app(env: &[(&str, &str)], body: impl FnOnce() -> Result<()>) -> ExitCode {
+    run_e2e(|| with_test_app(env, body))
+}
+
+/// Require `AGENTSCREEN_INSTANCE`, start the English test app, run `body`, and stop it.
+pub fn run_e2e_en(body: impl FnOnce() -> Result<()>) -> ExitCode {
+    run_e2e_app(&[("AGENTSCREEN_LANG", "en")], body)
+}
+
+/// Require `AGENTSCREEN_INSTANCE=e2e`, start the test app with `env`, run `body`, and stop it.
+pub fn run_e2e_only_app(env: &[(&str, &str)], body: impl FnOnce() -> Result<()>) -> ExitCode {
+    run_e2e_only(|| with_test_app(env, body))
+}
+
+/// Require `AGENTSCREEN_INSTANCE=e2e`, start the English test app, run `body`, and stop it.
+pub fn run_e2e_only_en(body: impl FnOnce() -> Result<()>) -> ExitCode {
+    run_e2e_only_app(&[("AGENTSCREEN_LANG", "en")], body)
+}
+
+/// Resolve `E2E_ELECTRON` or `target/e2e/Electron.app`, skipping the test if absent.
+pub fn require_electron() -> PathBuf {
+    let electron = std::env::var("E2E_ELECTRON")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| out().join("Electron.app"));
+    if !electron.exists() {
+        skip("no Electron.app; copy one to target/e2e or set E2E_ELECTRON");
+    }
+    electron
 }

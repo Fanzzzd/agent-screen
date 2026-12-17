@@ -1,6 +1,9 @@
 name: Bug report
 description: Agent Screen did something wrong or broke.
-labels: [bug, needs-triage]
+type: Bug
+labels: [needs-triage]
+# Agent Screen prefills this form by field id (report_issue, ADR 0024, and
+# the crash card in crates/model/src/crash.rs). Keep every id unchanged.
 body:
   - type: markdown
     attributes:
@@ -8,6 +11,33 @@ body:
         Reports are public. Remove secrets, account details and unrelated user content from logs, screenshots and recordings.
         Report vulnerabilities privately through [Security Advisories](https://github.com/Fanzzzd/agent-screen/security/advisories/new), as [SECURITY.md](https://github.com/Fanzzzd/agent-screen/blob/main/SECURITY.md) says.
         Follow [Reporting bugs](https://github.com/Fanzzzd/agent-screen/blob/main/docs/REPORTING_BUGS.md). You can report older builds without upgrading first.
+        Ask questions in [Discussions](https://github.com/Fanzzzd/agent-screen/discussions/categories/q-a).
+  - type: checkboxes
+    id: searched
+    attributes:
+      label: Existing issues
+      description: Search [open and closed issues](https://github.com/Fanzzzd/agent-screen/issues?q=is%3Aissue) first. A report Agent Screen filed carries a fingerprint like `agentscreen-` and 12 hex digits; search for it. If a closed issue came back in a newer release, file this report and link that issue under Anything else.
+      options:
+        - label: I searched open and closed issues and found no open report of this problem.
+          required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Where the problem shows. Pick other when unsure.
+      options:
+        - display
+        - input
+        - mcp
+        - ui
+        - phone
+        - aerospace
+        - autonomy
+        - install/update
+        - website
+        - other
+    validations:
+      required: true
   - type: textarea
     id: diagnostics
     attributes:
@@ -16,15 +46,14 @@ body:
         In the failing MCP session, call `get_diagnostics` with `{}` and paste the report.
         Also run `"/Applications/Agent Screen.app/Contents/MacOS/AgentScreen" diagnostics --json` if useful. This identifies that CLI and the responding app, not the failing session's MCP.
         If either command/tool is unavailable on an older build, write `unavailable`, paste `"/Applications/Agent Screen.app/Contents/MacOS/AgentScreen" --version`, and say which app/MCP versions or builds remain unknown. Keep the original failure; no upgrade is required.
+        For an install, update, crash or website problem without an MCP session, paste the `--version` output if you have the app, or leave this empty.
       render: text
       placeholder: "MCP get_diagnostics report, CLI diagnostics report, or unavailable with --version output and unknown app/MCP identities."
-    validations:
-      required: true
   - type: input
     id: macos
     attributes:
       label: macOS version
-      description: Apple menu > About This Mac.
+      description: Apple menu > About This Mac. For a website problem on another system, name the system and browser.
       placeholder: "26.1"
     validations:
       required: true
@@ -32,10 +61,8 @@ body:
     id: agent
     attributes:
       label: MCP client and agent
-      description: The client that ran the tools, its version, and the Agent Screen MCP registration used. Say whether this was before or after a client/MCP restart.
+      description: The client that ran the tools, its version, and the Agent Screen MCP registration used. Say whether this was before or after a client/MCP restart. Leave it empty when no agent was involved.
       placeholder: Claude Code 2.1, Codex CLI 0.50
-    validations:
-      required: true
   - type: dropdown
     id: aerospace
     attributes:
@@ -74,8 +101,15 @@ body:
       label: Logs
       description: Paste only the relevant lines from `~/Library/Logs/Agent Screen/displays.log` or Console. Review and redact secrets, paths and user content first.
       render: text
+  - type: upload
+    id: files
+    attributes:
+      label: Screenshots, recordings or log files
+      description: Drag files here. Review them for private content first.
+    validations:
+      required: false
   - type: textarea
     id: more
     attributes:
       label: Anything else
-      description: Screenshots, a screen recording, or other window managers you run.
+      description: Other window managers you run, or anything the fields above miss.

@@ -1,5 +1,5 @@
 //! macOS's own prompts belong to the user, wherever macOS opens them: an
-//! Agent Display, or AeroSpace's closet, where no one sees them. Which
+//! Agent Display, or `AeroSpace`'s closet, where no one sees them. Which
 //! processes draw them, in one list: `list_windows` labels their windows,
 //! the watcher moves their prompts to the user's main display, an agent's
 //! click on one is refused, and Autonomy waits while one shows.
@@ -12,7 +12,7 @@ pub struct Host {
     /// Its process name, as the window server lists a window's owner.
     pub name: &'static str,
     /// Every window it shows is a prompt for the user. The Dock and
-    /// SpringBoard draw other windows too, so they are only labelled.
+    /// `SpringBoard` draw other windows too, so they are only labelled.
     pub prompts: bool,
 }
 
@@ -127,8 +127,8 @@ pub fn is_prompt_owner(owner: &str) -> bool {
 }
 
 /// Whether the watcher moves a prompt to the user's main display: always
-/// from an Agent Display; from AeroSpace's closet once per window, as
-/// AeroSpace parks a window of a workspace the user left there, and may
+/// from an Agent Display; from `AeroSpace`'s closet once per window, as
+/// `AeroSpace` parks a window of a workspace the user left there, and may
 /// do so again with that prompt, which is then the user's choice.
 pub fn sends_home(on_closet: bool, moved_from_closet_before: bool) -> bool {
     !on_closet || !moved_from_closet_before
@@ -184,9 +184,9 @@ mod tests {
     }
 
     /// "“Archive” Wants to Use “127.0.0.1” to Sign In": an app's
-    /// ASWebAuthenticationSession, which SafariLaunchAgent took after the
+    /// `ASWebAuthenticationSession`, which `SafariLaunchAgent` took after the
     /// default browser declined it (#356). On macOS 26 the consent is
-    /// UserNotificationCenter's window.
+    /// `UserNotificationCenter`'s window.
     #[test]
     fn web_sign_in_prompts_are_prompts() {
         assert!(is_prompt(None, "SafariLaunchAgent"));
@@ -194,7 +194,7 @@ mod tests {
         assert!(is_prompt_owner("SafariLaunchAgent"));
     }
 
-    /// AeroSpace's closet held this one for days (#356).
+    /// `AeroSpace`'s closet held this one for days (#356).
     #[test]
     fn the_accessibility_permission_warning_is_a_prompt() {
         assert!(is_prompt(
@@ -205,7 +205,7 @@ mod tests {
 
     /// "Your Apple Account is being used to sign in to a new device", with
     /// Don't Allow and Allow, and the verification code after it: windows of
-    /// CoreFollowUp's FollowUpUI.app (#22).
+    /// `CoreFollowUp`'s FollowUpUI.app (#22).
     #[test]
     fn apple_account_sign_in_alert_is_a_prompt() {
         assert!(is_prompt(Some("com.apple.FollowUpUI"), "FollowUpUI"));

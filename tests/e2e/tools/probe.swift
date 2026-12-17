@@ -30,6 +30,8 @@
 //   probe differ PNG PNG      mean RGB difference of two images, 0-255, below the menu bar
 //   probe video FILE          a video's duration in seconds and its frame size, "s w h"
 //   probe source              the current keyboard input source's id
+//   probe screens             each screen's frame and the part below its menu bar and beside its Dock, in global points from the top left, "x y w h vx vy vw vh" per line
+//   probe opaque PNG X Y W H  the share of nearly opaque pixels in a rect of a capture, in image pixels from its top left, 0-1
 import AVFoundation
 import AppKit
 import Carbon
@@ -445,6 +447,30 @@ case "imagesize":
     exit(1)
   }
   print("\(image.width) \(image.height)")
+case "screens":
+  let top = NSScreen.screens.first?.frame.maxY ?? 0
+  for screen in NSScreen.screens {
+    let (f, v) = (screen.frame, screen.visibleFrame)
+    print("\(f.minX) \(top - f.maxY) \(f.width) \(f.height) \(v.minX) \(top - v.maxY) \(v.width) \(v.height)")
+  }
+case "opaque":
+  // The share of a capture's pixels in a rect, in image pixels from its
+  // top-left corner, that are nearly opaque: a window capture is clear
+  // where the window drew nothing.
+  guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: args[2]) as CFURL, nil),
+        let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+    exit(1)
+  }
+  let (x, y, w, h) = (Int(Double(args[3])!), Int(Double(args[4])!), Int(Double(args[5])!), Int(Double(args[6])!))
+  guard w > 0, h > 0, let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+    exit(1)
+  }
+  ctx.interpolationQuality = .none
+  ctx.draw(image, in: CGRect(x: -x, y: -(image.height - y - h), width: image.width, height: image.height))
+  let px = ctx.data!.assumingMemoryBound(to: UInt8.self)
+  var opaque = 0
+  for i in 0..<(w * h) where px[i * 4 + 3] > 240 { opaque += 1 }
+  print(Double(opaque) / Double(w * h))
 case "imagediff":
   func cells(_ path: String) -> [UInt8] {
     guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),

@@ -1,0 +1,466 @@
+//! Typed ADR 0005 control-socket request payloads.
+//!
+//! Every request `crates/mcp` sends over the control socket serializes from
+//! one of these structs so wire keys and optional-field omission stay locked
+//! at compile time and verified by snapshot tests.
+
+use crate::ledger::SavedTurn;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Request carrying only `displayId` (`endDisplay`, `recordStart`, `recordStop`,
+/// `cursorPosition`, `withdrawHelp`, `withdrawControlRequest`, `settle`, `screenshot`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayOnlyRequest {
+    pub display_id: i64,
+}
+
+/// Request for `agentReady` greeting.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentReadyRequest {
+    pub client: String,
+}
+
+/// Request for `reportContext`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportContextRequest {
+    pub session_key: String,
+}
+
+/// Request for `fileReport`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileReportRequest {
+    pub session_key: String,
+    pub agent: String,
+    pub title: String,
+    pub fingerprint: String,
+    pub url: String,
+    pub body: String,
+    pub via: String,
+}
+
+/// Orphaned app PIDs grouped by the previous display they lived on (ADR 0016).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdoptGroup {
+    pub display: u64,
+    pub pids: Vec<i64>,
+}
+
+/// Request for `createDisplay`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateDisplayRequest {
+    pub session_key: String,
+    pub client: String,
+    pub title: String,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub new: bool,
+    pub adopt_groups: Option<Vec<AdoptGroup>>,
+    pub turns: Option<Vec<SavedTurn>>,
+}
+
+/// Request for `useDisplay` targeting a physical Mac screen (ADR 0032).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UseScreenDisplayRequest {
+    pub session_key: String,
+    pub client: String,
+    pub title: String,
+    pub screen: Option<String>,
+    pub screen_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expect_seconds: Option<u64>,
+}
+
+/// Request for `useDisplay` targeting a connected phone (ADR 0033).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsePhoneDisplayRequest {
+    pub session_key: String,
+    pub client: String,
+    pub title: String,
+    pub phone: Option<String>,
+    pub user_instruction: Option<String>,
+    pub reason: Option<String>,
+    pub timeout_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expect_seconds: Option<u64>,
+}
+
+/// Request for `screenshot` with a zoom `region`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZoomScreenshotRequest {
+    pub display_id: i64,
+    pub region: [f64; 4],
+}
+
+/// Request for follow-up `screenshot` or `settle` after a `computer` step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FollowUpRequest {
+    pub display_id: i64,
+    pub settle: bool,
+    pub news: bool,
+}
+
+/// Request for `click`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClickRequest {
+    pub display_id: i64,
+    pub x: f64,
+    pub y: f64,
+    pub button: String,
+    pub count: u8,
+    pub modifiers: Vec<String>,
+    pub real_input: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expect_seconds: Option<u64>,
+}
+
+/// Request for `move`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveRequest {
+    pub display_id: i64,
+    pub x: f64,
+    pub y: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modifiers: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expect_seconds: Option<u64>,
+}
+
+/// Request for `drag`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DragRequest {
+    pub display_id: i64,
+    pub from_x: f64,
+    pub from_y: f64,
+    pub to_x: f64,
+    pub to_y: f64,
+    pub modifiers: Vec<String>,
+    pub real_input: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expect_seconds: Option<u64>,
+}
+
+/// Request for `mouseDown` and `mouseUp`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MouseButtonRequest {
+    pub display_id: i64,
+    pub modifiers: Vec<String>,
+    pub real_input: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expect_seconds: Option<u64>,
+}
+
+/// Request for `scroll`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScrollRequest {
+    pub display_id: i64,
+    pub x: f64,
+    pub y: f64,
+    pub delta_x: f64,
+    pub delta_y: f64,
+    pub modifiers: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expect_seconds: Option<u64>,
+}
+
+/// Request for `holdKey`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HoldKeyRequest {
+    pub display_id: i64,
+    pub keys: String,
+    pub seconds: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expect_seconds: Option<u64>,
+}
+
+/// Request for `type`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TypeRequest {
+    pub display_id: i64,
+    pub text: String,
+    pub via_input_method: bool,
+    pub input_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expect_seconds: Option<u64>,
+}
+
+/// Request for `key`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyRequest {
+    pub display_id: i64,
+    pub keys: String,
+    pub via_input_method: bool,
+    pub input_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expect_seconds: Option<u64>,
+}
+
+/// Request for `listWindows`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListWindowsRequest {
+    pub display_id: i64,
+    #[serde(default)]
+    pub strays: bool,
+}
+
+/// Request for `placeWindow`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaceWindowRequest {
+    pub display_id: i64,
+    pub window_id: Option<i64>,
+    pub app: Option<String>,
+    pub timeout_seconds: Option<f64>,
+    pub user_instruction: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expect_seconds: Option<u64>,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    pub width: Option<f64>,
+    pub height: Option<f64>,
+}
+
+/// Request for `launchApp`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchAppRequest {
+    pub display_id: i64,
+    pub app: Option<String>,
+    pub open: Option<String>,
+    pub arguments: Option<Vec<String>>,
+    pub environment: Option<BTreeMap<String, String>>,
+}
+
+/// Request for `windowAccess`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowAccessRequest {
+    pub display_id: i64,
+    pub action: String,
+    pub all: bool,
+    pub apps: Option<Vec<String>>,
+    pub window_id: Option<i64>,
+    pub user_instruction: Option<String>,
+}
+
+/// Request for `setDisposition` (both explicit calls and `with_turn` follow-ups).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetDispositionRequest {
+    pub display_id: i64,
+    pub window_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at_step_end: Option<bool>,
+}
+
+/// Request for `windowState`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowStateRequest {
+    pub display_id: i64,
+    pub window_id: i64,
+    pub root: Option<usize>,
+    pub max_depth: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<bool>,
+}
+
+/// Request for `elementAction`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ElementActionRequest {
+    pub display_id: i64,
+    pub window_id: i64,
+    pub element: i64,
+    pub action: String,
+    pub value: Option<String>,
+    pub real_input: Option<bool>,
+    pub root: Option<usize>,
+    pub max_depth: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expect_seconds: Option<u64>,
+}
+
+/// Element predicate inside [`WaitConditionsRequest`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitElementMatchRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// Typed watch conditions for `waitForChange`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitConditionsRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub appears: Option<WaitElementMatchRequest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disappears: Option<WaitElementMatchRequest>,
+}
+
+/// Request for `waitForChange`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitForChangeRequest {
+    pub display_id: i64,
+    pub window_id: i64,
+    pub root: Option<usize>,
+    pub max_depth: Option<usize>,
+    pub conditions: WaitConditionsRequest,
+    pub timeout_seconds: f64,
+    pub baseline: Option<String>,
+    pub baseline_truncated: bool,
+    pub wait_id: u64,
+}
+
+/// Request for `cancelWaitForChange`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelWaitForChangeRequest {
+    pub wait_id: u64,
+}
+
+/// Request for `inputQueue`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InputQueueRequest {
+    pub display_id: i64,
+    pub action: String,
+    pub request_id: Option<i64>,
+    pub operation: Option<String>,
+    pub reason: Option<String>,
+    pub timeout: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expect_seconds: Option<u64>,
+}
+
+/// Request for `answerHelp`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnswerHelpRequest {
+    pub display_id: i64,
+    pub user_instruction: String,
+}
+
+/// Request for `requestHelp`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestHelpRequest {
+    pub display_id: i64,
+    pub reason: String,
+    pub steps: Option<Vec<String>>,
+    pub answers: bool,
+}
+
+/// Request for `requestControl` (chat relay, user ask, or Done Signal resume).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestControlRequest {
+    pub display_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_instruction: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub control: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signal_id: Option<i64>,
+}
+
+/// Request for `waitForControl`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitForControlRequest {
+    pub display_id: i64,
+    pub timeout_seconds: Option<f64>,
+    pub done_signals: bool,
+}
+
+/// Request for `appNotesGet` (omit `bundleId` to list all notes).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppNotesGetRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+}
+
+/// Request for `appNotesSet`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppNotesSetRequest {
+    pub bundle_id: String,
+    pub note: String,
+    pub append: bool,
+}
+
+/// Request for `appNotesDelete`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppNotesDeleteRequest {
+    pub bundle_id: String,
+    pub reset_defaults: bool,
+}

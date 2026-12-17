@@ -4,11 +4,13 @@
 //! user's monitors. The app draws it, so it needs no file in the bundle and
 //! keeps working wherever the app runs from.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 /// The picture's background, sRGB 0-255: the purple Agent Displays had.
 pub const BACKGROUND: (u8, u8, u8) = (69, 61, 111);
 
 /// Where the two lines go on a picture `width` × `height` pixels, in
-/// pixels with the origin at the bottom left, as AppKit draws.
+/// pixels with the origin at the bottom left, as `AppKit` draws.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Layout {
     /// The display's name, the big line.
@@ -69,6 +71,7 @@ pub fn file_name(name: &str, width: u32, height: u32, lang: &str) -> String {
 }
 
 #[cfg(test)]
+#[expect(clippy::float_cmp, reason = "exact float equality in fit tests")]
 mod tests {
     use super::*;
 

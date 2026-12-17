@@ -1,6 +1,8 @@
 //! Parsing network tool output: macOS `scutil --proxy` and TSS rejections.
 
 /// Proxy scheme to pass to `/usr/bin/curl -x`.
+#[cfg(not(test))]
+use crate::prelude::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProxyKind {
     /// HTTP CONNECT proxy (`http://host:port`) — used for both macOS `HTTPSProxy` and `HTTPProxy`.

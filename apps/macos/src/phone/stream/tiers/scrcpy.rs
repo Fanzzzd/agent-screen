@@ -45,7 +45,7 @@ pub(super) fn open(
         sink_cb.publish(pb);
     })
     .map_err(|err| {
-        log::warn!(
+        tracing::warn!(
             "scrcpy stream of {} unavailable, polling screencap: {err}",
             info.serial
         );
@@ -67,12 +67,12 @@ impl StreamTransport for ScrcpyTransport {
     fn health(&mut self) -> StreamHealth {
         if self.session.as_ref().is_none_or(scrcpy::Session::ended) {
             if self.ever_live {
-                log::warn!(
+                tracing::warn!(
                     "phone stream {}: scrcpy session ended; backing off 15s and falling back to screencap polling",
                     self.serial
                 );
             } else {
-                log::warn!(
+                tracing::warn!(
                     "scrcpy stream of {} sent no frame, polling screencap",
                     self.serial
                 );
@@ -85,7 +85,7 @@ impl StreamTransport for ScrcpyTransport {
         }
         match scrcpy_wait_action(self.started_at.elapsed(), self.sent_reset) {
             ScrcpyWaitAction::Timeout => {
-                log::warn!(
+                tracing::warn!(
                     "scrcpy stream of {} sent no frame, polling screencap",
                     self.serial
                 );
@@ -96,7 +96,7 @@ impl StreamTransport for ScrcpyTransport {
                 if let Some(ctrl) = scrcpy::control(&self.serial)
                     && let Err(e) = ctrl.reset_video()
                 {
-                    log::warn!("scrcpy reset_video nudge for {} failed: {e}", self.serial);
+                    tracing::warn!("scrcpy reset_video nudge for {} failed: {e}", self.serial);
                 }
                 StreamHealth::Starting
             }

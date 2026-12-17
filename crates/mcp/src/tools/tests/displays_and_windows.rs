@@ -1,8 +1,10 @@
 use super::args;
 use crate::control::Object;
-use crate::tools::args::Args;
-use crate::tools::displays::{end_output, end_reply_output, needs_newer_app};
-use crate::tools::windows::{access_output, launch_output, place_output, window_access_params};
+use crate::tools::args::decode;
+use crate::tools::displays::{end_output, end_reply_output};
+use crate::tools::windows::{
+    access_output, disposition_output, launch_output, place_output, window_access_params,
+};
 use crate::tools::{definitions, read_only};
 use serde_json::{Value, json};
 
@@ -193,6 +195,7 @@ fn launch_output_says_why_and_whether_it_ran() {
     for reason in [
         "still_starting",
         "existing_window",
+        "opened_as_tab",
         "no_new_window",
         "app_busy",
         "menus_unreadable",
@@ -212,6 +215,10 @@ fn launch_output_says_why_and_whether_it_ran() {
             assert!(note.contains("place_window"), "{reason}");
         }
     }
+}
+
+#[test]
+fn launch_output_carries_the_turns_the_app_reports() {
     for reason in ["no_new_window", "app_busy", "menus_unreadable"] {
         let turns = json!([{ "w": 5, "app": "Field", "st": "held", "peer": "Codex · Two screens", "pst": "use", "s": 3 }]);
         let held = launch_output(&json!({ "wasRunning": true, "reason": reason, "turns": turns }));
@@ -232,6 +239,10 @@ fn launch_output_says_why_and_whether_it_ran() {
     assert!(!note.to_lowercase().contains("ask the user"), "{note}");
     let alone = launch_output(&json!({ "wasRunning": true, "reason": "no_new_window" }));
     assert!(alone.get("turns").is_none());
+}
+
+#[test]
+fn launch_output_says_where_the_window_is_and_never_sends_the_agent_to_the_user() {
     // 2026-12-11: WeChat's window sat on a display the user made, and
     // the note said it was on the user's screen and that place_window
     // asks them. The note says where it is and that place_window takes
@@ -264,6 +275,11 @@ fn launch_output_says_why_and_whether_it_ran() {
             .to_string();
         assert!(!note.contains("Agent Screen asks the user for"), "{note}");
     }
+}
+
+#[test]
+fn launch_output_marks_a_shared_browser() {
+    let placed = launch_output(&json!({ "window": { "windowId": 7 }, "wasRunning": true }));
     let shared = launch_output(&json!({
         "window": { "windowId": 9 }, "wasRunning": true, "shared": true,
     }));
@@ -361,8 +377,9 @@ fn coordinate_copy_uses_screenshot_pixels() {
 #[test]
 fn grant_and_return_need_the_users_words_and_a_target() {
     let check = |v: Value| {
-        let o = args(v);
-        window_access_params(&Args(&o))
+        decode(&args(v))
+            .and_then(window_access_params)
+            .map(|req| serde_json::to_value(req).unwrap())
     };
     let words = "你可以用我的 Safari 窗口";
     let err = check(json!({ "display_id": 1, "action": "grant", "apps": ["Safari"] })).unwrap_err();
@@ -446,28 +463,6 @@ fn access_output_passes_the_status_through() {
 }
 
 #[test]
-fn new_against_an_app_without_multi_display_is_an_error() {
-    let reply = |reused: bool, able: bool| -> Object {
-        let mut reply = json!({ "displayId": 7, "reused": reused });
-        if able {
-            reply["multiDisplay"] = json!(true);
-        }
-        reply.as_object().unwrap().clone()
-    };
-    let error = needs_newer_app(true, &reply(true, false)).unwrap();
-    assert!(
-        error.message.contains("update Agent Screen"),
-        "{}",
-        error.message
-    );
-    assert!(error.message.contains("display 7"), "{}", error.message);
-    // The old app made a first display: that is what new asked for.
-    assert!(needs_newer_app(true, &reply(false, false)).is_none());
-    assert!(needs_newer_app(true, &reply(true, true)).is_none());
-    assert!(needs_newer_app(false, &reply(true, false)).is_none());
-}
-
-#[test]
 fn create_display_tells_agent_to_share_preview_url() {
     let tools = definitions();
     let create = tools
@@ -529,4 +524,51 @@ fn end_reply_output_separates_user_display_from_virtual_review() {
     })));
     assert_eq!(virt["ended"], true);
     assert_eq!(virt["review"][0]["window_id"], 1);
+}
+
+#[test]
+fn a_refused_turn_leaves_the_disposition_and_says_why() {
+    let reply = serde_json::from_value(json!({
+        "handedOver": false,
+        "turnRefused": "window 5 is on your display 9, not on display 8"
+    }))
+    .unwrap();
+    let out = disposition_output(
+        &reply,
+        json!({ "disposition": "close", "turn": "done", "purpose": "send" }),
+    );
+    assert_eq!(out["disposition"], "close");
+    assert!(out.get("turn").is_none(), "{out}");
+    assert!(out.get("purpose").is_none(), "{out}");
+    assert!(
+        out["turn_refused"]
+            .as_str()
+            .is_some_and(|m| m.contains("display 9")),
+        "{out}"
+    );
+    let kept = disposition_output(&serde_json::Map::new(), json!({ "turn": "done" }));
+    assert_eq!(kept, json!({ "turn": "done" }));
+}
+
+#[test]
+fn launch_output_explains_native_tabs_even_with_a_turn() {
+    let reply = launch_output(
+        &json!({"reason": "opened_as_tab", "wasRunning": true, "tabOnAgentDisplay": true, "tabClosed": true, "turns": [{"w": 5}]}),
+    );
+    assert_eq!(reply["turns"][0]["w"], 5);
+    let note = reply["note"].as_str().unwrap();
+    for text in [
+        "tab",
+        "another Agent Display",
+        "Nothing was moved",
+        "closed only the extra tab",
+        "place_window",
+    ] {
+        assert!(note.contains(text), "{note}");
+    }
+    let unconfirmed = launch_output(
+        &json!({"reason": "opened_as_tab", "tabOnAgentDisplay": false, "tabClosed": false}),
+    );
+    let note = unconfirmed["note"].as_str().unwrap();
+    assert!(note.contains("user's screen") && note.contains("could not confirm"));
 }

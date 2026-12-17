@@ -121,7 +121,7 @@ fn a_kept_window_is_released_by_the_users_own_handover_and_by_closing() {
     assert!(!kept.contains(7));
     kept.closed(8);
     assert!(!kept.contains(8));
-    kept.retain_open(&BTreeSet::new());
+    kept.closed(9);
     assert!(!kept.contains(9));
     assert_eq!(kept.ids().count(), 0);
 }
@@ -199,7 +199,7 @@ fn user_displays_and_unrestricted_persist_and_fail_closed() {
     let ask =
         Setting::from_json(r#"{"mode":"ask","protected":[],"yoloEnded":null,"unrestricted":true}"#);
     assert!(ask.unrestricted);
-    // A round-1 file's `unrestrictedEnded` line is ignored.
+    // Legacy settings files may contain `unrestrictedEnded`, which is ignored.
     let ended = Setting::from_json(
         r#"{"mode":"auto","protected":[],"yoloEnded":null,"unrestrictedEnded":"locked"}"#,
     );

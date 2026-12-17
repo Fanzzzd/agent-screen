@@ -3,6 +3,8 @@
 //! user's. The choice is kept apart from the user's picture, so picking a
 //! built-in one and going back keeps the user's picture.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 /// A picture that ships inside the app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BuiltIn {
@@ -57,49 +59,49 @@ impl Choice {
     /// user's picture is there. Before the choice was stored, having a
     /// picture meant it was in use, so no text means Custom then. A choice
     /// whose picture is gone falls back to Default.
-    pub fn load(stored: Option<&str>, has_custom: bool) -> Choice {
+    pub fn load(stored: Option<&str>, has_custom: bool) -> Self {
         match stored.map(str::trim) {
             None => {
                 if has_custom {
-                    Choice::Custom
+                    Self::Custom
                 } else {
-                    Choice::Default
+                    Self::Default
                 }
             }
-            Some("custom") if has_custom => Choice::Custom,
-            Some(text) => Choice::parse(text)
-                .filter(|c| *c != Choice::Custom)
+            Some("custom") if has_custom => Self::Custom,
+            Some(text) => Self::parse(text)
+                .filter(|c| *c != Self::Custom)
                 .unwrap_or_default(),
         }
     }
 
     /// `default`, `custom` or a built-in id.
-    pub fn parse(text: &str) -> Option<Choice> {
+    pub fn parse(text: &str) -> Option<Self> {
         match text {
-            "default" => Some(Choice::Default),
-            "custom" => Some(Choice::Custom),
+            "default" => Some(Self::Default),
+            "custom" => Some(Self::Custom),
             id => BUILT_IN
                 .iter()
                 .find(|b| b.id == id)
-                .map(|b| Choice::BuiltIn(b.id)),
+                .map(|b| Self::BuiltIn(b.id)),
         }
     }
 
     /// What `load` and `parse` read back.
     pub fn as_str(self) -> &'static str {
         match self {
-            Choice::Default => "default",
-            Choice::Custom => "custom",
-            Choice::BuiltIn(id) => id,
+            Self::Default => "default",
+            Self::Custom => "custom",
+            Self::BuiltIn(id) => id,
         }
     }
 
     /// Every choice Settings shows, in its order; Custom only when the
     /// user has a picture.
-    pub fn all(has_custom: bool) -> Vec<Choice> {
-        std::iter::once(Choice::Default)
-            .chain(BUILT_IN.iter().map(|b| Choice::BuiltIn(b.id)))
-            .chain(has_custom.then_some(Choice::Custom))
+    pub fn all(has_custom: bool) -> Vec<Self> {
+        core::iter::once(Self::Default)
+            .chain(BUILT_IN.iter().map(|b| Self::BuiltIn(b.id)))
+            .chain(has_custom.then_some(Self::Custom))
             .collect()
     }
 }
@@ -133,8 +135,8 @@ pub fn is_copy_of(file: &str, id: &str) -> bool {
 /// (`stamp`), as when the user picks one in Settings.
 #[derive(Clone, Debug, Default)]
 pub struct Labels {
-    shown: std::collections::HashMap<crate::model::DisplayId, (String, u64)>,
-    new: std::collections::HashSet<crate::model::DisplayId>,
+    shown: rustc_hash::FxHashMap<crate::model::DisplayId, (String, u64)>,
+    new: rustc_hash::FxHashSet<crate::model::DisplayId>,
     notes: u64,
 }
 
@@ -205,7 +207,7 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 /// asks macOS, as before.
 #[derive(Clone, Debug, Default)]
 pub struct MadeNames {
-    names: std::collections::HashMap<crate::model::DisplayId, String>,
+    names: rustc_hash::FxHashMap<crate::model::DisplayId, String>,
 }
 
 impl MadeNames {

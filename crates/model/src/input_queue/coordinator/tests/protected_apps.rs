@@ -1,14 +1,20 @@
 use super::*;
 
-fn drag_between(source: i32, drop: i32) -> Plan {
-    let Plan::Drag(mut drag) = plan(1.0) else {
-        unreachable!()
-    };
-    drag.target.pid = source;
-    drag.drop.pid = drop;
-    drag.from_pid = source;
-    drag.to_pid = drop;
-    Plan::Drag(drag)
+struct GateGuard;
+
+impl GateGuard {
+    fn new(mode: Mode, pids: &[i32]) -> Self {
+        set_mode(mode);
+        protect(pids);
+        Self
+    }
+}
+
+impl Drop for GateGuard {
+    fn drop(&mut self) {
+        set_mode(Mode::Ask);
+        protect(&[]);
+    }
 }
 
 fn drag_hosted(host_from: i32, from_pid: i32, host_to: i32, to_pid: i32) -> Plan {
@@ -22,33 +28,12 @@ fn drag_hosted(host_from: i32, from_pid: i32, host_to: i32, to_pid: i32) -> Plan
     Plan::Drag(drag)
 }
 
+fn drag_between(source: i32, drop: i32) -> Plan {
+    drag_hosted(source, source, drop, drop)
+}
+
 fn click_with(target: i32, menu: Option<i32>, ax_pid: i32) -> Plan {
-    use crate::real_click;
-    Plan::Click(Click {
-        target: model::WindowTarget {
-            pid: target,
-            window_id: 7,
-        },
-        frame: model::Rect::new(100.0, 100.0, 400.0, 300.0),
-        menu: menu.map(|pid| {
-            (
-                model::WindowTarget { pid, window_id: 8 },
-                model::Rect::new(120.0, 120.0, 80.0, 80.0),
-            )
-        }),
-        ax_pid,
-        area: model::Rect::new(0.0, 0.0, 800.0, 600.0),
-        at: (300.0, 250.0),
-        click: real_click::Click::of_action("left_click").unwrap(),
-        flags: 0,
-        app: "App".into(),
-        title: None,
-        region: model::Rect::new(0.0, 0.0, 4.0, 4.0),
-        look: vec![0; 48],
-        element: None,
-        asked_ms: 0,
-        aim: None,
-    })
+    click_plan(target, menu, ax_pid, "left_click", "App")
 }
 
 /// Submits `plan` for session 1 on display 1 and returns its id.
@@ -59,22 +44,28 @@ fn submit_plan(input: &mut InputQueue, plan: Plan) -> u64 {
 /// Submits `plan` for session `n` on display `n`. Sessions each have one
 /// waiting action: a later one of the same session replaces the earlier.
 fn submit_as(input: &mut InputQueue, n: u32, plan: Plan) -> u64 {
-    if input.owner(n, u64::from(n)).is_err() {
-        input.register(n, &owner(u64::from(n)));
-    }
-    let who = input.owner(n, u64::from(n)).unwrap();
-    input
-        .submit(who, "op".into(), "Reason".into(), Some(plan))
-        .unwrap()
+    let conn = u64::from(n);
+    let existing = input.owner(n, conn);
+    let who = existing.unwrap_or_else(|_| reg(input, n, conn));
+    submit(input, &who, "op", "Reason", Some(plan))
+}
+
+fn two_shared() -> (InputQueue, Owner, Owner) {
+    let mut input = queue();
+    let shared = owner(1);
+    input.register(1, &shared);
+    input.register(2, &shared);
+    let on_1 = input.owner(1, 1).unwrap();
+    let on_2 = input.owner(2, 1).unwrap();
+    (input, on_1, on_2)
 }
 
 #[test]
 fn a_protected_app_at_either_end_of_a_drag_asks_in_every_mode() {
-    use crate::autonomy::Mode;
+    let _gate = GateGuard::new(Mode::Ask, &[2]);
     for mode in [Mode::Auto, Mode::Yolo] {
+        set_mode(mode);
         for (source, drop) in [(1, 2), (2, 1)] {
-            set_mode(mode);
-            protect(&[2]);
             let mut input = queue();
             let id = submit_plan(&mut input, drag_between(source, drop));
             assert!(input.queue.request(id).unwrap().ask_only);
@@ -88,15 +79,11 @@ fn a_protected_app_at_either_end_of_a_drag_asks_in_every_mode() {
             assert!(input.asks(id));
         }
     }
-    set_mode(Mode::Ask);
-    protect(&[]);
 }
 
 #[test]
 fn a_drag_between_unprotected_apps_runs_under_a_mode_grant() {
-    use crate::autonomy::Mode;
-    set_mode(Mode::Auto);
-    protect(&[2]);
+    let _gate = GateGuard::new(Mode::Auto, &[2]);
     let mut input = queue();
     let id = submit_plan(&mut input, drag_between(1, 3));
     assert!(!input.queue.request(id).unwrap().ask_only);
@@ -104,17 +91,12 @@ fn a_drag_between_unprotected_apps_runs_under_a_mode_grant() {
     assert!(input.mode_wanted());
     assert!(!input.asks(id));
     assert!(input.open_by_mode(Mode::Auto));
-    let (loan, _) = input.start_loan().expect("the drag runs");
-    assert_eq!(loan, id);
-    input.finish_loan(id, None, true);
-    set_mode(Mode::Ask);
-    protect(&[]);
+    run_loan(&mut input, id);
 }
 
 #[test]
 fn a_protected_menu_or_hosted_view_in_a_click_asks_in_every_mode() {
-    use crate::autonomy::Mode;
-    protect(&[2]);
+    let _gate = GateGuard::new(Mode::Ask, &[2]);
     for mode in [Mode::Auto, Mode::Yolo] {
         set_mode(mode);
         for (name, plan, ask) in [
@@ -136,62 +118,38 @@ fn a_protected_menu_or_hosted_view_in_a_click_asks_in_every_mode() {
             assert_eq!(input.open_by_mode(mode), !ask, "{mode:?} {name}");
         }
     }
-    set_mode(Mode::Ask);
-    protect(&[]);
 }
 
 #[test]
 fn a_protected_menu_item_asks_in_every_mode() {
-    use crate::autonomy::Mode;
-    set_mode(Mode::Yolo);
-    protect(&[2]);
+    let _gate = GateGuard::new(Mode::Yolo, &[2]);
     let mut input = queue();
-    let item = MenuItem {
-        target: model::WindowTarget {
-            pid: 2,
-            window_id: 7,
-        },
-        area: model::Rect::new(0.0, 0.0, 800.0, 600.0),
-        app: "Settings".into(),
-        path: vec![(3, "Go".into()), (0, "Previous view".into())],
-    };
-    let id = submit_plan(&mut input, Plan::MenuItem(item));
+    let id = submit_plan(&mut input, menu_item(2, "Settings"));
     assert!(input.queue.request(id).unwrap().ask_only);
     assert!(input.asks(id));
     assert!(!input.open_by_mode(Mode::Yolo));
-    set_mode(Mode::Ask);
-    protect(&[]);
 }
 
 /// A request that only the user may allow keeps its card both during and
 /// after a mode grant for another request owned by the same session.
 #[test]
 fn an_ask_only_request_waiting_through_a_mode_grant_still_asks_during_and_after_it() {
-    use crate::autonomy::Mode;
-    set_mode(Mode::Auto);
-    protect(&[2]);
-    let mut input = queue();
-    let shared = owner(1);
-    input.register(1, &shared);
-    input.register(2, &shared);
-    let on_1 = input.owner(1, 1).unwrap();
-    let on_2 = input.owner(2, 1).unwrap();
-    let protected = input
-        .submit(
-            on_1,
-            "prot".into(),
-            "Protected drag".into(),
-            Some(drag_between(1, 2)),
-        )
-        .unwrap();
-    let plain = input
-        .submit(
-            on_2,
-            "plain".into(),
-            "Plain drag".into(),
-            Some(drag_between(1, 3)),
-        )
-        .unwrap();
+    let _gate = GateGuard::new(Mode::Auto, &[2]);
+    let (mut input, on_1, on_2) = two_shared();
+    let protected = submit(
+        &mut input,
+        &on_1,
+        "prot",
+        "Protected drag",
+        Some(drag_between(1, 2)),
+    );
+    let plain = submit(
+        &mut input,
+        &on_2,
+        "plain",
+        "Plain drag",
+        Some(drag_between(1, 3)),
+    );
     let both = displays(&[1, 2]);
     assert!(input.queue.request(protected).unwrap().ask_only);
     assert!(input.queue.request(protected).unwrap().each);
@@ -208,18 +166,16 @@ fn an_ask_only_request_waiting_through_a_mode_grant_still_asks_during_and_after_
     assert_eq!(input.approval_count(), 1);
     assert_eq!(input.card_display(&both), Some(1));
     assert_eq!(input.grant_display(&both), Some(1));
-    let (loan, _) = input.start_loan().expect("the plain drag runs");
+    assert_eq!(start_id(&mut input), Some(plain));
     assert_eq!(
         input.card_display(&both),
         Some(1),
         "the protected request keeps the card while the plain drag runs"
     );
-    assert_eq!(loan, plain);
     input.finish_loan(plain, None, true);
     input.tick();
     assert!(!input.approved.contains(&protected));
-    idle_out(&mut input);
-    settle(&mut input);
+    expire(&mut input);
     assert!(input.queue.grant().is_none());
     assert_eq!(
         input.queue.request(protected).unwrap().status,
@@ -228,8 +184,6 @@ fn an_ask_only_request_waiting_through_a_mode_grant_still_asks_during_and_after_
     assert!(input.asks(protected), "the user is still asked after it");
     assert_eq!(input.approval_count(), 1);
     assert_eq!(input.card_display(&both), Some(1));
-    set_mode(Mode::Ask);
-    protect(&[]);
 }
 
 /// A grant Auto or YOLO opened shows no menu-bar card, waiting, running
@@ -237,22 +191,17 @@ fn an_ask_only_request_waiting_through_a_mode_grant_still_asks_during_and_after_
 /// allowed keeps its card.
 #[test]
 fn a_mode_grant_shows_no_card_but_the_bar_names_its_display() {
-    use crate::autonomy::Mode;
+    let _gate = GateGuard::new(Mode::Ask, &[]);
     for mode in [Mode::Auto, Mode::Yolo] {
         set_mode(mode);
-        let mut input = queue();
-        input.register(1, &owner(1));
-        let a = input.owner(1, 1).unwrap();
+        let (mut input, a) = one();
         let d = displays(&[1]);
-        let id = input
-            .submit(a.clone(), "a".into(), "Drag A".into(), Some(plan(1.0)))
-            .unwrap();
+        let id = submit(&mut input, &a, "a", "Drag A", Some(plan(1.0)));
         assert!(input.open_by_mode(mode));
         assert_eq!(input.queue.mode_grant(), Some(mode));
         assert_eq!(input.card_display(&d), None, "{mode:?}: waiting");
         assert_eq!(input.grant_display(&d), Some(1));
-        let (loan, _) = input.start_loan().expect("the drag runs");
-        assert_eq!(loan, id);
+        assert_eq!(start_id(&mut input), Some(id));
         assert_eq!(input.card_display(&d), None, "{mode:?}: running");
         assert_eq!(input.grant_display(&d), Some(1));
         input.finish_loan(id, None, true);
@@ -264,14 +213,10 @@ fn a_mode_grant_shows_no_card_but_the_bar_names_its_display() {
         }
     }
     set_mode(Mode::Ask);
-    let mut input = queue();
-    input.register(1, &owner(1));
-    let a = input.owner(1, 1).unwrap();
+    let (mut input, a) = one();
     let d = displays(&[1]);
-    let id = input
-        .submit(a, "a".into(), "Drag A".into(), Some(plan(1.0)))
-        .unwrap();
-    assert!(input.approve(input.queue.approval()));
+    let id = submit(&mut input, &a, "a", "Drag A", Some(plan(1.0)));
+    approve(&mut input);
     assert_eq!(input.queue.mode_grant(), None);
     assert_eq!(input.card_display(&d), Some(1), "the user's grant keeps it");
     input.start_loan().expect("the drag runs");
@@ -283,54 +228,39 @@ fn a_mode_grant_shows_no_card_but_the_bar_names_its_display() {
 
 #[test]
 fn retrying_a_planless_request_with_a_protected_plan_asks_and_blocks_mode_grants() {
-    use crate::autonomy::Mode;
-    set_mode(Mode::Auto);
-    protect(&[2]);
-    let mut input = queue();
-    input.register(1, &owner(1));
-    let a = input.owner(1, 1).unwrap();
-    let id = input
-        .submit(a.clone(), "shared-op".into(), "Need mouse".into(), None)
-        .unwrap();
+    let _gate = GateGuard::new(Mode::Auto, &[2]);
+    let (mut input, a) = one();
+    let id = ask(&mut input, &a, "shared-op", "Need mouse");
     assert!(!input.queue.request(id).unwrap().ask_only);
     // Suppose the planless request was approved and lapsed before a protected
     // plan attaches under the same operation key.
-    assert!(input.approve(input.queue.approval()));
+    approve(&mut input);
     expire(&mut input);
     assert!(input.approved.contains(&id));
 
-    let retry = input
-        .submit(
-            a,
-            "shared-op".into(),
-            "Drag into protected app".into(),
-            Some(drag_between(1, 2)),
-        )
-        .unwrap();
+    let retry = submit(
+        &mut input,
+        &a,
+        "shared-op",
+        "Drag into protected app",
+        Some(drag_between(1, 2)),
+    );
     assert_eq!(retry, id);
     let r = input.queue.request(id).unwrap();
-    assert!(r.ask_only);
-    assert!(r.each);
-    assert!(!r.approved);
+    assert!(r.ask_only && r.each && !r.approved);
     assert!(!input.approved.contains(&id));
     assert!(input.asks(id));
     assert!(!input.open_by_mode(Mode::Auto));
     assert!(input.start_loan().is_none());
-    set_mode(Mode::Ask);
-    protect(&[]);
 }
 
 #[test]
 fn a_protected_request_does_not_piggyback_on_an_open_user_grant() {
-    use crate::autonomy::Mode;
-    set_mode(Mode::Ask);
-    protect(&[2]);
+    let _gate = GateGuard::new(Mode::Ask, &[2]);
     let mut input = queue();
     let plain = submit_as(&mut input, 1, drag_between(1, 3));
-    assert!(input.approve(input.queue.approval()));
-    let (loan, _) = input.start_loan().unwrap();
-    assert_eq!(loan, plain);
-    input.finish_loan(plain, None, true);
+    approve(&mut input);
+    run_loan(&mut input, plain);
 
     // While the user's grant is open, a protected request on another display
     // must not run without its own Allow.
@@ -343,15 +273,13 @@ fn a_protected_request_does_not_piggyback_on_an_open_user_grant() {
     // After the user grant ends, the card asks for the protected request.
     expire(&mut input);
     assert!(input.asks(protected));
-    assert!(input.approve(input.queue.approval()));
-    assert_eq!(input.start_loan().map(|(id, _)| id), Some(protected));
-    protect(&[]);
+    approve(&mut input);
+    assert_eq!(start_id(&mut input), Some(protected));
 }
 
 #[test]
 fn a_protected_hosted_drag_endpoint_asks_even_when_host_windows_are_unprotected() {
-    use crate::autonomy::Mode;
-    protect(&[9]);
+    let _gate = GateGuard::new(Mode::Ask, &[9]);
     for mode in [Mode::Auto, Mode::Yolo] {
         set_mode(mode);
         for (name, drag) in [
@@ -366,83 +294,60 @@ fn a_protected_hosted_drag_endpoint_asks_even_when_host_windows_are_unprotected(
             assert!(!input.open_by_mode(mode), "{mode:?} {name}");
         }
     }
-    set_mode(Mode::Ask);
-    protect(&[]);
 }
 
 #[test]
 fn retrying_an_approved_planless_request_with_protected_plan_clears_allowed_at_wall_time() {
-    use crate::autonomy::Mode;
-    set_mode(Mode::Auto);
-    protect(&[2]);
-    let mut input = queue();
-    input.register(1, &owner(1));
-    let a = input.owner(1, 1).unwrap();
-    let id = input
-        .submit(a.clone(), "shared-op".into(), "Need mouse".into(), None)
-        .unwrap();
-    assert!(input.approve(input.queue.approval()));
-    assert!(input.status(&a, Some(id), false)["requests"][0]["timing"]["allowedAt"].is_u64());
+    let _gate = GateGuard::new(Mode::Auto, &[2]);
+    let (mut input, a) = one();
+    let id = ask(&mut input, &a, "shared-op", "Need mouse");
+    approve(&mut input);
+    assert!(req_status(&input, &a, id)["timing"]["allowedAt"].is_u64());
     expire(&mut input);
 
-    let retry = input
-        .submit(
-            a.clone(),
-            "shared-op".into(),
-            "Drag into protected app".into(),
-            Some(drag_between(1, 2)),
-        )
-        .unwrap();
+    let retry = submit(
+        &mut input,
+        &a,
+        "shared-op",
+        "Drag into protected app",
+        Some(drag_between(1, 2)),
+    );
     assert_eq!(retry, id);
     let status = input.status(&a, Some(id), false);
     assert!(
         status["requests"][0]["timing"]["allowedAt"].is_null(),
         "upgraded retry must clear stale allowedAt: {status}"
     );
-    set_mode(Mode::Ask);
-    protect(&[]);
 }
 
 #[test]
 fn approve_hands_never_approves_an_unrelated_protected_app_request() {
-    use crate::autonomy::Mode;
-    set_mode(Mode::Auto);
-    protect(&[2]);
-    let mut input = queue();
-    let shared = owner(1);
-    input.register(1, &shared);
-    input.register(2, &shared);
-    let on_1 = input.owner(1, 1).unwrap();
-    let on_2 = input.owner(2, 1).unwrap();
-    let plain = input
-        .submit(
-            on_1,
-            "plain".into(),
-            "Plain drag".into(),
-            Some(drag_between(1, 3)),
-        )
-        .unwrap();
-    let protected = input
-        .submit(
-            on_2,
-            "prot".into(),
-            "Protected drag".into(),
-            Some(drag_between(1, 2)),
-        )
-        .unwrap();
+    let _gate = GateGuard::new(Mode::Auto, &[2]);
+    let (mut input, on_1, on_2) = two_shared();
+    let plain = submit(
+        &mut input,
+        &on_1,
+        "plain",
+        "Plain drag",
+        Some(drag_between(1, 3)),
+    );
+    let protected = submit(
+        &mut input,
+        &on_2,
+        "prot",
+        "Protected drag",
+        Some(drag_between(1, 2)),
+    );
 
     // Clicking "Let the agent continue" on display 1 admits only display 1's
     // unprotected request, never display 2's Protected App request (even when
     // both belong to the same session).
     assert!(input.approve_hands(1, input.queue.approval()));
-    assert_eq!(input.start_loan().map(|(id, _)| id), Some(plain));
-    input.finish_loan(plain, None, true);
+    run_loan(&mut input, plain);
     assert!(input.start_loan().is_none());
     assert!(!input.queue.request(protected).unwrap().approved);
     assert!(!input.approved.contains(&protected));
 
     expire(&mut input);
     assert!(input.asks(protected));
-    set_mode(Mode::Ask);
-    protect(&[]);
 }

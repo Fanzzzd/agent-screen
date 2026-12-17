@@ -11,7 +11,9 @@
 //!    press immediately lifts any active scroll contact.
 //! 5. macOS momentum ticks are dropped so iOS runs its own native scroll inertia.
 
-use std::time::Duration;
+#[cfg(not(test))]
+use crate::prelude::*;
+use core::time::Duration;
 
 /// Default idle timeout for lifting a discrete-wheel contact when no `Ended` phase arrives.
 pub const DEFAULT_IDLE_LIFT_TIMEOUT: Duration = Duration::from_millis(120);

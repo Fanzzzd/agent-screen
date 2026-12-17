@@ -59,8 +59,49 @@
 //!   the next display change then drops on the user's screen, stays there.
 //!   The agent can place it again.
 
+use crate::host::Instant;
 use crate::model::{DisplayId, Rect, WindowId};
-use std::collections::{HashMap, HashSet};
+#[cfg(not(test))]
+use crate::prelude::*;
+use alloc::collections::BTreeMap;
+use core::time::Duration;
+use rustc_hash::{FxHashMap, FxHashSet};
+
+/// Wake and unlock each start a regather, even on the same layout. Keep
+/// both sets of checks. Publication decides which sightings still count.
+#[derive(Default)]
+pub struct ClaimChecks {
+    pending: BTreeMap<Instant, ClaimCheck>,
+}
+
+enum ClaimCheck {
+    First,
+    FollowUp,
+}
+
+impl ClaimChecks {
+    /// True when the shared timer needs to start or wake earlier.
+    pub fn schedule(&mut self, start: Instant) -> bool {
+        let deadline = start + Duration::from_secs(3);
+        let earlier = self.next_deadline().is_none_or(|next| deadline < next);
+        // One read can finish an earlier pair and start a new one.
+        self.pending.insert(deadline, ClaimCheck::First);
+        earlier
+    }
+
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.pending.keys().next().copied()
+    }
+
+    /// Wait four seconds from completion. Tidy may first see a stranded
+    /// window just after this check and needs the full three-second grace.
+    pub fn completed(&mut self, deadline: Instant, finished: Instant) {
+        if let Some(ClaimCheck::First) = self.pending.remove(&deadline) {
+            let next = finished + Duration::from_secs(4);
+            self.pending.entry(next).or_insert(ClaimCheck::FollowUp);
+        }
+    }
+}
 
 /// When the first passes run, in milliseconds after the one before; the
 /// first counts from the display change. A newer change starts over.
@@ -180,16 +221,16 @@ pub type Key = (WindowId, DisplayId);
 /// One regather: what it saw of each window in earlier passes.
 #[derive(Debug, Default)]
 pub struct Regather {
-    tries: HashMap<Key, u32>,
-    missing: HashMap<Key, u32>,
+    tries: FxHashMap<Key, u32>,
+    missing: FxHashMap<Key, u32>,
     /// Windows whose return to the user's screen wasn't confirmed: left
     /// where they are, record and all, for the rest of this regather.
-    stuck: HashSet<Key>,
+    stuck: FxHashSet<Key>,
     /// Windows seen home since the displays changed.
-    home: HashSet<Key>,
+    home: FxHashSet<Key>,
     /// Of those, the ones on a user's screen at the last look. There at
     /// the next look too, they left.
-    away: HashSet<Key>,
+    away: FxHashSet<Key>,
 }
 
 impl Regather {

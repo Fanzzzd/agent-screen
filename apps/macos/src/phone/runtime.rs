@@ -1,5 +1,5 @@
 //! Shared Tokio runtime for phone backends (`idevice`, remote mesh proxies,
-//! and CoreDevice sessions; ADR 0037).
+//! and CoreDevice sessions).
 
 use std::sync::OnceLock;
 

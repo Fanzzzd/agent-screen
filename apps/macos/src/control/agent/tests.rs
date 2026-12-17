@@ -1,14 +1,14 @@
 use super::displays::changes::{
     SafetyTimerStep, count_holds, hold_change_counting, safety_timer_step,
 };
-use super::elements::read_scope;
 use super::input::keyboard::refused_error;
 use super::input::keyboard_borrow::borrow_stopped;
 use super::input::{Arm, finish_arm};
 use super::launch::file_target;
 use super::launch::running::waited_long_enough;
 use super::windows::apply_frame_request;
-use super::{Args, Params, needs_permissions, reply};
+use super::wire::read_scope;
+use super::{Args, Params, needs_permissions, reply, turn_refused};
 use crate::control::server::ControlError;
 use crate::mac::ax;
 use crate::model::{FrameRequest, Rect, shot_scale};
@@ -130,7 +130,7 @@ mod launch_tests {
             for key in ["root", "maxDepth"] {
                 let mut p = Params::new();
                 p.insert(key.into(), value.clone());
-                assert!(read_scope(&Args(&p)).is_err());
+                assert!(read_scope(&Args::new(&p)).is_err());
             }
         }
         let p = json!({"root": 0, "maxDepth": 2})
@@ -138,7 +138,7 @@ mod launch_tests {
             .unwrap()
             .clone();
         assert_eq!(
-            read_scope(&Args(&p)).unwrap(),
+            read_scope(&Args::new(&p)).unwrap(),
             agent_screen_model::tree::Scope {
                 root: Some(0),
                 max_depth: Some(2)
@@ -148,10 +148,9 @@ mod launch_tests {
 
     #[test]
     fn routes_file_urls() {
-        let dir = std::env::temp_dir().join(format!("agent-screen-route-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("a b.html");
-        std::fs::write(&file, "x").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a b.html");
+        fs_err::write(&file, "x").unwrap();
         let url = format!("file://{}", file.to_string_lossy().replace(' ', "%20"));
         let path = Some(file.to_string_lossy().into_owned());
         // Not a browser: the path, with or without a fragment or query.
@@ -178,7 +177,6 @@ mod launch_tests {
             None
         );
         assert_eq!(file_target(None, false).unwrap(), None);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -228,6 +226,7 @@ mod launch_tests {
 }
 
 #[cfg(test)]
+#[expect(clippy::float_cmp, reason = "exact float equality in geometry tests")]
 mod frame_request_tests {
     use super::*;
 
@@ -432,49 +431,79 @@ mod handle_one_arm_tests {
 
 #[cfg(test)]
 mod permission_tests {
+    use agent_screen_mcp::protocol::ControlMethod;
+
     #[test]
     fn reset_permissions_works_without_the_permissions_it_resets() {
-        assert!(!super::needs_permissions("resetPermissions"));
-        assert!(super::needs_permissions("createDisplay"));
+        assert!(!super::needs_permissions(
+            "resetPermissions",
+            ControlMethod::parse("resetPermissions")
+        ));
+        assert!(super::needs_permissions(
+            "createDisplay",
+            ControlMethod::parse("createDisplay")
+        ));
+        assert!(!super::needs_permissions("debugShow", None));
+        assert!(super::needs_permissions("unknownFutureMethod", None));
     }
 }
 
 #[cfg(test)]
 mod required_params_tests {
-    use super::{Args, ControlError, Params, json};
-
-    fn params(value: serde_json::Value) -> Params {
-        value.as_object().cloned().unwrap()
+    #[test]
+    fn negative_element_index_misses_element_zero() {
+        let mut numbers = crate::numbers::Numbers::default();
+        assert_eq!(numbers.renumber(vec!["first", "second"]), vec![0, 1]);
+        assert_eq!(
+            crate::control::agent::elements::lookup_numbered(&numbers, 0),
+            (Some("first"), true)
+        );
+        assert_eq!(
+            crate::control::agent::elements::lookup_numbered(&numbers, -1),
+            (None, false)
+        );
+        assert_eq!(
+            crate::control::agent::elements::lookup_numbered(&numbers, i64::MIN),
+            (None, false)
+        );
     }
+}
 
-    fn message(error: ControlError) -> String {
-        assert_eq!(error.code, "invalid");
-        error.message
+#[cfg(test)]
+mod turn_refused_tests {
+    use super::{ControlError, turn_refused};
+    use serde_json::{Map, json};
+
+    fn refused() -> ControlError {
+        ControlError::not_found("window 5 is on your display 9, not on display 8")
     }
 
     #[test]
-    fn a_present_string_and_integer_are_returned() {
-        let p = params(json!({ "name": "x", "pid": 7, "float": 7.0 }));
-        assert_eq!(Args(&p).require_str("name").unwrap(), "x");
-        assert_eq!(Args(&p).require_int("pid").unwrap(), 7);
-        assert_eq!(Args(&p).require_int("float").unwrap(), 7);
+    fn a_call_that_only_said_the_turn_answers_the_refusal() {
+        let mut reply = Ok(Map::new());
+        turn_refused(&mut reply, refused(), true);
+        assert!(reply.unwrap_err().message.contains("display 9"));
     }
 
     #[test]
-    fn a_missing_empty_or_mistyped_string_is_an_error() {
-        let p = params(json!({ "empty": "", "number": 3 }));
-        for key in ["absent", "empty", "number"] {
-            let error = Args(&p).require_str(key).unwrap_err();
-            assert_eq!(message(error), format!("{key} must be a non-empty string"));
-        }
+    fn a_disposition_written_before_the_refusal_keeps_its_answer() {
+        // A move between the disposition and the turn (#542): the
+        // disposition stands, so the reply says only the turn did nothing.
+        let mut reply = Ok(Map::from_iter([("handedOver".into(), json!(false))]));
+        turn_refused(&mut reply, refused(), false);
+        let object = reply.unwrap();
+        assert_eq!(object["handedOver"], json!(false));
+        assert!(
+            object["turnRefused"]
+                .as_str()
+                .is_some_and(|m| m.contains("display 9"))
+        );
     }
 
     #[test]
-    fn a_missing_or_mistyped_integer_is_an_error() {
-        let p = params(json!({ "text": "7", "null": null }));
-        for key in ["absent", "text", "null"] {
-            let error = Args(&p).require_int(key).unwrap_err();
-            assert_eq!(message(error), format!("{key} must be an integer"));
-        }
+    fn an_error_keeps_its_own_message() {
+        let mut reply = Err(ControlError::failed("no such display"));
+        turn_refused(&mut reply, refused(), true);
+        assert_eq!(reply.unwrap_err().message, "no such display");
     }
 }

@@ -1,8 +1,9 @@
 #[cfg(test)]
 use super::SHUTDOWN_WAIT;
 use agent_screen_model::model::DisplayId;
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// One display's place in the registry. A recording holds its `Starting`
@@ -69,7 +70,7 @@ pub(super) struct InFlightGuard<'a, R> {
     armed: bool,
 }
 
-impl<'a, R> InFlightGuard<'a, R> {
+impl<R> InFlightGuard<'_, R> {
     /// Atomically release this guard ONLY when no active (unexpired) shutdown
     /// is running. If Quit (`begin_shutdown_with`) published an unexpired
     /// `shutdown_deadline` under the registry lock, keeps `in_flight` held and
@@ -105,7 +106,7 @@ impl<R> Drop for InFlightGuard<'_, R> {
 
 impl<R> Shared<R> {
     pub(super) const fn new() -> Self {
-        Shared {
+        Self {
             state: Mutex::new(Registry {
                 slots: BTreeMap::new(),
                 shutting_down: false,
@@ -131,7 +132,7 @@ impl<R> Shared<R> {
     }
 
     fn lock(&self) -> MutexGuard<'_, Registry<R>> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.lock()
     }
 
     /// Reserve display `id` for a start, atomically with the check.
@@ -174,7 +175,7 @@ impl<R> Shared<R> {
             Some(Slot::Active { recording, .. }) => recording.clone(),
             _ => return None,
         };
-        let mut guard = handle.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = handle.lock();
         guard.as_mut().map(f)
     }
 
@@ -276,11 +277,7 @@ impl<R> Shared<R> {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return false;
             };
-            let (next, _) = self
-                .idle
-                .wait_timeout(all, remaining)
-                .unwrap_or_else(|e| e.into_inner());
-            all = next;
+            self.idle.wait_for(&mut all, remaining);
         }
         true
     }
@@ -346,7 +343,6 @@ impl<R> Finishing<'_, R> {
             .take()
             .expect("Finishing consumed once")
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .take()
             .expect("Active recording consumed once")
     }

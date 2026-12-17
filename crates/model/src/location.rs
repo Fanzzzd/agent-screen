@@ -5,7 +5,9 @@
 //! agent configs for a path that stops existing once the user moves it.
 //! Settings asks to move it to Applications before anything else.
 
-use std::path::{Path, PathBuf};
+use crate::host::{Path, PathBuf};
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// Why a bundle's place is temporary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,19 +34,19 @@ pub enum Location {
 impl Location {
     pub fn temporary(self) -> Option<Temporary> {
         match self {
-            Location::Temporary(why) => Some(why),
+            Self::Temporary(why) => Some(why),
             _ => None,
         }
     }
 }
 
 /// Where `bundle`, the running `.app`, is, for a user whose home is
-/// `home`. `instance` is whether AGENTSCREEN_INSTANCE names one.
+/// `home`. `instance` is whether `AGENTSCREEN_INSTANCE` names one.
 pub fn classify(bundle: &Path, home: &Path, instance: bool) -> Location {
-    let parts: Vec<&std::ffi::OsStr> = bundle
+    let parts: Vec<&crate::host::OsStr> = bundle
         .components()
         .filter_map(|c| match c {
-            std::path::Component::Normal(part) => Some(part),
+            crate::host::Component::Normal(part) => Some(part),
             _ => None,
         })
         .collect();

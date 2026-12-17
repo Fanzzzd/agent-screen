@@ -17,23 +17,24 @@
 //!   fallback cadence while any guarded display is online (catching programmatic
 //!   warps such as AeroSpace's `CGWarpMouseCursorPosition` or `move-mouse`, and
 //!   working even without Accessibility or while the main run loop stalls).
-//!   Before warping, the worker re-reads live CoreGraphics display bounds and
+//!   Before warping, the worker refreshes display bounds, reads live
 //!   cursor coordinates inside `real_input::with_cursor_guard_turn` and verifies
 //!   no display reconfiguration intervened, then sleeps with zero wakeups when
 //!   no guarded display is online.
 
+use parking_lot::{Condvar, Mutex};
 use std::collections::HashSet;
 use std::ptr::NonNull;
-use std::sync::{Condvar, LazyLock, Mutex, Once, OnceLock, mpsc};
+use std::sync::{LazyLock, Once, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use agent_screen_model::cursor_guard::{Decision, GuardDisplay, GuardLayout, classify_display};
 use agent_screen_model::model::DisplayId;
-use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, CGPoint, kCFRunLoopDefaultMode};
+use agent_screen_model::pointer_turn::PointerLayout;
+use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopDefaultMode};
 use objc2_core_graphics::{
-    CGAssociateMouseAndMouseCursorPosition, CGEvent, CGEventField, CGEventTapLocation,
-    CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
-    CGWarpMouseCursorPosition,
+    CGEvent, CGEventField, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
+    CGEventTapProxy, CGEventType,
 };
 
 use super::cg::{self, DisplayChangeState};
@@ -44,9 +45,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(33);
 const RECONFIG_TIMEOUT: Duration = Duration::from_millis(500);
 
 struct GuardTap(CFRetained<CFMachPort>);
-// SAFETY: `CFMachPort` is thread-safe for `CGEvent::tap_enable`. Retained for
-// the lifetime of the app.
+// SAFETY: `CFMachPort` is thread-safe for `CGEvent::tap_enable`. Retained for the lifetime of the app.
 unsafe impl Send for GuardTap {}
+// SAFETY: see `Send`; the port is only enabled through thread-safe CoreGraphics calls and never mutated.
 unsafe impl Sync for GuardTap {}
 
 static TAP: OnceLock<GuardTap> = OnceLock::new();
@@ -170,7 +171,8 @@ struct SignalOnDrop(Option<mpsc::SyncSender<()>>);
 impl SignalOnDrop {
     fn signal(&mut self) {
         if let Some(tx) = self.0.take() {
-            let _ = tx.send(());
+            // The installer stops waiting once it gives up; nobody then needs this.
+            tx.send(()).ok();
         }
     }
 }
@@ -182,14 +184,14 @@ impl Drop for SignalOnDrop {
 }
 
 /// Start the off-main-thread cursor-guard worker, once.
-pub fn start() {
+pub(crate) fn start() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new()
             .name("cursor-guard".into())
             .spawn(worker_loop);
         if let Err(error) = spawned {
-            log::warn!("cursor guard: worker unavailable: {error}");
+            tracing::warn!("cursor guard: worker unavailable: {error}");
         }
     });
 }
@@ -198,12 +200,12 @@ pub fn start() {
 /// Waits until registration succeeds or fails before returning so
 /// `viewer_input::install_private_press` installed right after runs strictly
 /// ahead of this tap (ADR 0014).
-pub fn install_tap() {
+pub(crate) fn install_tap() {
+    static INSTALLED: Once = Once::new();
     if std::env::var("AGENTSCREEN_NO_CURSOR_GUARD_TAP").as_deref() == Ok("1") {
-        log::info!("cursor guard: tap off (AGENTSCREEN_NO_CURSOR_GUARD_TAP)");
+        tracing::info!("cursor guard: tap off (AGENTSCREEN_NO_CURSOR_GUARD_TAP)");
         return;
     }
-    static INSTALLED: Once = Once::new();
     INSTALLED.call_once(|| {
         let kinds = [
             CGEventType::MouseMoved,
@@ -219,6 +221,8 @@ pub fn install_tap() {
             .name("cursor-guard-tap".into())
             .spawn(move || {
                 let mut ready = SignalOnDrop(Some(ready_tx));
+                // SAFETY: `cursor_event_seen` has the callback signature `CGEventTapCallBack` wants and only reads the
+                // event it is handed. The user-info pointer is null because the callback ignores it.
                 let Some(tap) = (unsafe {
                     CGEvent::tap_create(
                         CGEventTapLocation::HIDEventTap,
@@ -229,7 +233,7 @@ pub fn install_tap() {
                         std::ptr::null_mut(),
                     )
                 }) else {
-                    log::warn!("cursor guard: HID tap unavailable; using fallback poll only");
+                    tracing::warn!("cursor guard: HID tap unavailable; using fallback poll only");
                     return;
                 };
                 let Some(source) = CFMachPort::new_run_loop_source(None, Some(&tap), 0) else {
@@ -238,18 +242,23 @@ pub fn install_tap() {
                 let Some(run_loop) = CFRunLoop::current() else {
                     return;
                 };
+                // SAFETY: `kCFRunLoopDefaultMode` is a process-lifetime CoreFoundation constant, only read here.
                 run_loop.add_source(Some(&source), unsafe { kCFRunLoopDefaultMode });
                 CGEvent::tap_enable(&tap, true);
-                let _ = TAP.set(GuardTap(tap));
+                if TAP.set(GuardTap(tap)).is_err() {
+                    tracing::warn!("cursor guard: a tap was already installed");
+                }
                 ready.signal();
                 CFRunLoop::run();
             });
         match spawned {
             Ok(_) => {
-                let _ = ready_rx.recv();
+                if ready_rx.recv().is_err() {
+                    tracing::warn!("cursor guard: the tap thread ended before it reported");
+                }
             }
             Err(error) => {
-                log::warn!("cursor guard: HID tap unavailable: {error}");
+                tracing::warn!("cursor guard: HID tap unavailable: {error}");
             }
         }
     });
@@ -257,8 +266,8 @@ pub fn install_tap() {
 
 /// Publish this instance's virtual display ids (live Agent Displays, Spares,
 /// retiring displays, and fillers) and wake the worker if the list changed.
-pub fn set_owned_virtual_ids(ids: Vec<DisplayId>) {
-    let mut state = SHARED.state.lock().unwrap_or_else(|e| e.into_inner());
+pub(crate) fn set_owned_virtual_ids(ids: Vec<DisplayId>) {
+    let mut state = SHARED.state.lock();
     if state.owned_virtual == ids {
         return;
     }
@@ -271,11 +280,30 @@ pub fn set_owned_virtual_ids(ids: Vec<DisplayId>) {
 
 /// CoreGraphics reported a display reconfiguration (`state.reconfiguring` is
 /// `true` on `kCGDisplayBeginConfigurationFlag`, `false` on completion).
-pub fn notify_displays_changed(change: DisplayChangeState) {
-    let mut state = SHARED.state.lock().unwrap_or_else(|e| e.into_inner());
+pub(crate) fn notify_displays_changed(change: DisplayChangeState) {
+    let mut state = SHARED.state.lock();
     state.on_displays_changed(change, Instant::now());
     drop(state);
     SHARED.wake.notify_one();
+}
+
+/// The private tap uses this snapshot without querying WindowServer on
+/// every motion. Callers already holding Pointer Turn take this lock last.
+pub(super) fn with_user_displays<R>(read: impl FnOnce(&[crate::model::Rect]) -> R) -> R {
+    with_pointer_layout(|layout| read(layout.users))
+}
+
+pub(super) fn with_pointer_layout<R>(read: impl FnOnce(PointerLayout<'_>) -> R) -> R {
+    let state = SHARED.state.lock();
+    let current = cg::display_change_state();
+    read(PointerLayout {
+        generation: current.generation,
+        users: if state.tap_ready(current) {
+            &state.layout.users
+        } else {
+            &[]
+        },
+    })
 }
 
 /// Build the current guard layout outside `SHARED.state`.
@@ -332,23 +360,23 @@ unsafe extern "C-unwind" fn cursor_event_seen(
         kind,
         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
     ) {
-        log::warn!("cursor guard: HID tap disabled ({kind:?}); enabling it again");
+        tracing::warn!("cursor guard: HID tap disabled ({kind:?}); enabling it again");
         if let Some(tap) = TAP.get() {
             CGEvent::tap_enable(&tap.0, true);
         }
         return event.as_ptr();
     }
+    // SAFETY: CoreGraphics hands the callback a non-null pointer to an event that stays alive and unaliased for the duration of the callback.
     let cg_event = unsafe { event.as_ref() };
-    if CGEvent::integer_value_field(Some(cg_event), CGEventField::EventSourceUserData)
-        == super::real_input::TAG
-    {
+    let mark = CGEvent::integer_value_field(Some(cg_event), CGEventField::EventSourceUserData);
+    if mark == crate::mac::real_input::TAG || crate::mac::activation_hold::is_replay(mark) {
         return event.as_ptr();
     }
     let loc = CGEvent::location(Some(cg_event));
     let at = (loc.x, loc.y);
     let mut wake_worker = false;
-    let _ = super::real_input::try_cursor_guard_turn(|| {
-        let Ok(mut state) = SHARED.state.try_lock() else {
+    let _ = super::real_input::try_cursor_guard_turn(at, || {
+        let Some(mut state) = SHARED.state.try_lock() else {
             return;
         };
         if !state.tap_ready(cg::display_change_state()) {
@@ -374,14 +402,11 @@ unsafe extern "C-unwind" fn cursor_event_seen(
 fn worker_loop() {
     loop {
         let refresh = {
-            let mut state = SHARED.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = SHARED.state.lock();
             let mut change_before = cg::display_change_state();
             match state.reconfig_action(change_before, Instant::now()) {
                 ReconfigAction::Wait(remaining) => {
-                    let _ = SHARED
-                        .wake
-                        .wait_timeout(state, remaining)
-                        .unwrap_or_else(|e| e.into_inner());
+                    SHARED.wake.wait_for(&mut state, remaining);
                     continue;
                 }
                 ReconfigAction::ClearStale(tracked_gen) => {
@@ -410,14 +435,14 @@ fn worker_loop() {
         if let Some((before, owned)) = refresh {
             let layout = read_layout(&owned);
             let after = cg::display_change_state();
-            let mut state = SHARED.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = SHARED.state.lock();
             if !state.apply_refresh(layout, before, after) {
                 continue;
             }
         }
 
         let (layout, owned, layout_generation, last_good, from_tap) = {
-            let mut state = SHARED.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = SHARED.state.lock();
             if !state.layout_valid || state.dirty || state.reconfiguring.is_some() {
                 continue;
             }
@@ -425,7 +450,7 @@ fn worker_loop() {
                 // Clear any stale tap wake before sleeping with zero timer wakeups.
                 state.pending_warp = false;
                 while state.can_sleep_idle(cg::display_change_state()) {
-                    state = SHARED.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+                    SHARED.wake.wait(&mut state);
                 }
                 continue;
             }
@@ -442,7 +467,7 @@ fn worker_loop() {
         if let Some(updated_good) =
             check_and_pull_back(&layout, &owned, layout_generation, last_good, from_tap)
         {
-            let mut state = SHARED.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = SHARED.state.lock();
             if state.layout_valid
                 && state.layout_generation == layout_generation
                 && !state.pending_warp
@@ -451,12 +476,9 @@ fn worker_loop() {
             }
         }
 
-        let state = SHARED.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = SHARED.state.lock();
         if state.can_sleep_idle(cg::display_change_state()) && !state.pending_warp {
-            let _ = SHARED
-                .wake
-                .wait_timeout(state, POLL_INTERVAL)
-                .unwrap_or_else(|e| e.into_inner());
+            SHARED.wake.wait_for(&mut state, POLL_INTERVAL);
         }
     }
 }
@@ -486,46 +508,40 @@ fn check_and_pull_back(
     from_tap: bool,
 ) -> Option<(f64, f64)> {
     let initial = cg::display_change_state();
-    if super::real_input::in_use()
-        || initial.reconfiguring
-        || initial.generation != layout_generation
-    {
+    if initial.reconfiguring || initial.generation != layout_generation {
         return None;
     }
-    let event = CGEvent::new(None)?;
-    let loc = CGEvent::location(Some(&event));
-    let at = (loc.x, loc.y);
-    match layout.decide(at, last_good) {
+    let first =
+        super::real_input::with_cursor_guard_turn(|_, at| Some(layout.decide(at, last_good)))?;
+    match first {
         Decision::Keep { last_good } => Some(last_good),
         Decision::Ignore => None,
-        Decision::PullBack { .. } => super::real_input::with_cursor_guard_turn(|| {
-            // Refresh live bounds BEFORE reading the live cursor so a user who
-            // moved back onto a visible screen during `read_layout` is observed
-            // on the visible screen and never warped.
+        Decision::PullBack { .. } => {
             let live_layout = read_layout(owned_virtual);
-            let live_event = CGEvent::new(None)?;
-            let live_loc = CGEvent::location(Some(&live_event));
-            let live_at = (live_loc.x, live_loc.y);
-            let current = cg::display_change_state();
-            if !geometry_unchanged(layout, &live_layout, layout_generation, current) {
-                return None;
-            }
-            match live_layout.decide(live_at, last_good) {
-                Decision::Keep { last_good } => Some(last_good),
-                Decision::Ignore => None,
-                Decision::PullBack { to } => {
-                    let final_state = cg::display_change_state();
-                    if final_state.reconfiguring || final_state.generation != layout_generation {
-                        return None;
-                    }
-                    CGWarpMouseCursorPosition(CGPoint::new(to.0, to.1));
-                    CGAssociateMouseAndMouseCursorPosition(true);
-                    log::debug!("cursor pulled back from {live_at:?} to {to:?} (tap={from_tap})");
-                    Some(to)
+            super::real_input::with_cursor_guard_turn(|turn, live_at| {
+                let current = cg::display_change_state();
+                if !geometry_unchanged(layout, &live_layout, layout_generation, current) {
+                    return None;
                 }
-            }
-        })
-        .flatten(),
+                match live_layout.decide(live_at, last_good) {
+                    Decision::Keep { last_good } => Some(last_good),
+                    Decision::Ignore => None,
+                    Decision::PullBack { to } => {
+                        let to = super::real_input::returning::guard(
+                            turn,
+                            current,
+                            &live_layout.users,
+                            live_at,
+                            to,
+                        )?;
+                        tracing::debug!(
+                            "cursor pulled back from {live_at:?} to {to:?} (tap={from_tap})"
+                        );
+                        Some(to)
+                    }
+                }
+            })
+        }
     }
 }
 
@@ -674,30 +690,5 @@ mod tests {
             7,
             change(7, true)
         ));
-    }
-
-    #[test]
-    fn cursor_guard_turns_stand_down_while_input_loan_armed() {
-        crate::mac::real_input::arm(false);
-        assert_eq!(
-            crate::mac::real_input::with_cursor_guard_turn(|| 42),
-            Some(42)
-        );
-        assert_eq!(
-            crate::mac::real_input::try_cursor_guard_turn(|| 42),
-            Some(42)
-        );
-        crate::mac::real_input::arm(true);
-        assert_eq!(crate::mac::real_input::with_cursor_guard_turn(|| 42), None);
-        assert_eq!(crate::mac::real_input::try_cursor_guard_turn(|| 42), None);
-        crate::mac::real_input::arm(false);
-        assert_eq!(
-            crate::mac::real_input::with_cursor_guard_turn(|| 42),
-            Some(42)
-        );
-        assert_eq!(
-            crate::mac::real_input::try_cursor_guard_turn(|| 42),
-            Some(42)
-        );
     }
 }

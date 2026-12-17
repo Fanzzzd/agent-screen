@@ -12,7 +12,7 @@ use std::process::ExitCode;
 
 use agent_screen_model::update::Channel;
 use agent_screen_tests::{
-    Control, check, e2e_record, instance, json, put_back_record, run, sleep_ms, start_test_app,
+    Control, check, e2e_record, json, put_back_record, run_e2e_only, sleep_ms, start_test_app,
     stop_test_app, swap_record, user_record,
 };
 use anyhow::{Context, Result};
@@ -23,11 +23,7 @@ const NIGHTLY: &str =
     "https://github.com/Fanzzzd/agent-screen/releases/download/nightly/appcast.xml";
 
 fn main() -> ExitCode {
-    if instance().as_deref() != Some("e2e") {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e_only(|| {
         // Start from no setting: the default channel.
         let before = swap_record::<Channel>(None)?;
         let user_before = user_record("update-channel");

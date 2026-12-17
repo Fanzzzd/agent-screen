@@ -5,6 +5,7 @@ use crate::mac::{ax, cg};
 use crate::model::{DisplayId, Rect, WindowTarget};
 use agent_screen_model::bring_out;
 use agent_screen_model::bring_out::{AppState, OtherWindow, Plan, Refusal, Step, Undo};
+use agent_screen_model::stranding::{HomePosition, ReturnFrame};
 use objc2_application_services::AXUIElement;
 
 /// The app of `target` as the rules for bringing a window out read it
@@ -13,7 +14,7 @@ use objc2_application_services::AXUIElement;
 /// bounds of the Agent Display the window is on, when it goes back: a
 /// window on screen there is beside it, not on the user's screens.
 /// Blocking.
-pub fn app_state(target: WindowTarget, leaving: Option<Rect>) -> AppState {
+pub(crate) fn app_state(target: WindowTarget, leaving: Option<Rect>) -> AppState {
     let pid = target.pid;
     let on = cg::on_screen_ids();
     let listed = ax::windows_minimized(pid);
@@ -68,12 +69,12 @@ pub fn app_state(target: WindowTarget, leaving: Option<Rect>) -> AppState {
 /// `still_valid()` turns false (the display ended or a Takeover started).
 /// With `require_off_screen`, a window that came onto the user's screen
 /// while it was looked at stays there (`NOW_ON_SCREEN`). Blocking.
-pub fn bring_out_if(
+pub(crate) fn bring_out_if(
     target: WindowTarget,
     display: DisplayId,
     require_off_screen: bool,
     still_valid: &dyn Fn() -> bool,
-) -> Result<Option<Rect>, String> {
+) -> Result<Option<HomePosition>, String> {
     if !still_valid() {
         return Err("the display ended".into());
     }
@@ -87,7 +88,7 @@ pub fn bring_out_if(
     }
     let minimized = ax::is_minimized(&window);
     let state = app_state(target, None);
-    log::info!(
+    tracing::info!(
         "bringing out window {} of pid {pid}: minimized {minimized}, app hidden {}, in front {}, other windows {:?}",
         target.window_id,
         state.hidden,
@@ -96,6 +97,8 @@ pub fn bring_out_if(
     );
     let plan = bring_out::plan(minimized, &state).map_err(|r| r.reason().to_string())?;
     let home = ax::frame(&window).ok_or("Accessibility doesn't give its frame")?;
+    let docked =
+        minimized.then(|| HomePosition::capture(home, &cg::screens(), super::unheld_lifetime));
     // The last read before the first step: the user may have switched to
     // it, or the display may have ended / entered Takeover.
     if !still_valid() {
@@ -110,70 +113,88 @@ pub fn bring_out_if(
     {
         return Err(NOW_ON_SCREEN.into());
     }
-    log::info!("bring_out: window {} by {plan:?}", target.window_id);
+    tracing::info!("bring_out: window {} by {plan:?}", target.window_id);
     match plan {
         Plan::HideFirst => {
             let mut reached = None;
             let out = bring_out_steps_if(target, &window, bounds, &mut reached, still_valid);
             if let Err(error) = &out {
-                log::info!(
+                tracing::info!(
                     "bring_out: window {} failed after {reached:?}: {error}; undoing",
                     target.window_id
                 );
                 // Once shown, it is on the display.
                 let leaving = (reached == Some(Step::Shown)).then_some(bounds);
                 let undo = bring_out::undo(reached, &app_state(target, leaving));
-                run_undo(target, &window, home, &undo, Some(bounds));
+                run_undo(
+                    target,
+                    &window,
+                    ReturnFrame::Home(home),
+                    &undo,
+                    Some(bounds),
+                );
             }
-            out.map(|()| Some(home))
+            out.map(|()| docked)
         }
         Plan::WhileHidden { minimized } => {
             let mut shown = false;
             let out =
                 while_hidden_steps_if(target, &window, bounds, minimized, &mut shown, still_valid);
             if let Err(error) = &out {
-                log::info!(
+                tracing::info!(
                     "bring_out: hidden app's window {} failed (shown {shown}): {error}; undoing",
                     target.window_id
                 );
                 let undo = bring_out::undo_while_hidden(minimized, shown);
-                run_undo(target, &window, home, &undo, Some(bounds));
+                run_undo(
+                    target,
+                    &window,
+                    ReturnFrame::Home(home),
+                    &undo,
+                    Some(bounds),
+                );
             }
-            out.map(|()| minimized.then_some(home))
+            out.map(|()| docked)
         }
         Plan::InPlace => {
             let out = in_place_steps_if(target, &window, bounds, still_valid);
             if let Err(error) = &out {
-                log::info!(
+                tracing::info!(
                     "bring_out: window {} failed in place: {error}; undoing",
                     target.window_id
                 );
                 run_undo(
                     target,
                     &window,
-                    home,
+                    ReturnFrame::Home(home),
                     &[Undo::Minimize, Undo::RestoreFrame],
                     Some(bounds),
                 );
             }
-            out.map(|()| Some(home))
+            out.map(|()| docked)
         }
     }
 }
 
-/// `Plan::WhileHidden`: the window leaves the Dock if it is there and moves
-/// onto the display while its app stays hidden, then the app shows. `shown`
-/// turns true once the app was asked to show. Blocking.
-fn while_hidden_steps_if(
+/// Shared sequence for bringing a hidden app's window onto `bounds`:
+/// optionally unminimize, move while hidden and confirm its frame, unhide,
+/// wait until on screen (raising after 300 ms if needed), and re-move once
+/// if the app snapped it back. Reports each step via `on_step` before running
+/// it so callers can undo on failure.
+fn reveal_hidden_steps_if(
     target: WindowTarget,
     window: &AXUIElement,
     bounds: Rect,
     minimized: bool,
-    shown: &mut bool,
+    mut on_step: impl FnMut(Step),
     still_valid: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     let pid = target.pid;
     if minimized {
+        if !still_valid() {
+            return Err("the display ended".into());
+        }
+        on_step(Step::LeftDock);
         match ax::set_minimized_if(window, false, still_valid) {
             None => return Err("the display ended".into()),
             Some(false) => return Err("the app didn't take it out of the Dock".into()),
@@ -189,7 +210,12 @@ fn while_hidden_steps_if(
     if !still_valid() {
         return Err("the display ended".into());
     }
+    on_step(Step::Moved);
     ax::move_element_into_if(window, bounds, still_valid).map_err(|e| e.to_string())?;
+    if !still_valid() {
+        return Err("the display ended".into());
+    }
+    // The app shows it wherever it is: read it back while hidden.
     let frame = ax::frame(window);
     if !frame.is_some_and(|f| bounds.contains(f.mid())) {
         return Err(format!(
@@ -199,7 +225,7 @@ fn while_hidden_steps_if(
     if !still_valid() {
         return Err("the display ended".into());
     }
-    *shown = true;
+    on_step(Step::Shown);
     if !crate::mac::app::unhide_if(pid, still_valid) {
         return Err("the display ended".into());
     }
@@ -224,6 +250,31 @@ fn while_hidden_steps_if(
     Ok(())
 }
 
+/// `Plan::WhileHidden`: the window leaves the Dock if it is there and moves
+/// onto the display while its app stays hidden, then the app shows. `shown`
+/// turns true once the app was asked to show. Blocking.
+fn while_hidden_steps_if(
+    target: WindowTarget,
+    window: &AXUIElement,
+    bounds: Rect,
+    minimized: bool,
+    shown: &mut bool,
+    still_valid: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    reveal_hidden_steps_if(
+        target,
+        window,
+        bounds,
+        minimized,
+        |step| {
+            if step == Step::Shown {
+                *shown = true;
+            }
+        },
+        still_valid,
+    )
+}
+
 /// `Plan::InPlace`: the window's frame moves onto the display while it is in
 /// the Dock, then it comes out there, so the Dock's restore plays toward the
 /// Agent Display and the app's other windows stay as they are. Blocking.
@@ -235,7 +286,9 @@ fn in_place_steps_if(
 ) -> Result<(), String> {
     // Most apps take a frame for a minimized window, which it gets once
     // out of the Dock; one that doesn't is moved right after.
-    let _ = ax::move_element_into_if(window, bounds, still_valid);
+    if let Err(error) = ax::move_element_into_if(window, bounds, still_valid) {
+        tracing::debug!("recover minimized: frame before restore: {error:?}");
+    }
     if !still_valid() {
         return Err("the display ended".into());
     }
@@ -258,7 +311,7 @@ fn in_place_steps_if(
     // it in: a raise orders it in, on the display, and activates nothing.
     if !wait_for_ms_if(400, on_screen, still_valid) && still_valid() {
         let raised = ax::perform(window, "AXRaise");
-        log::info!(
+        tracing::info!(
             "bring_out: window {} not on screen after leaving the Dock; raised: {raised}",
             target.window_id
         );
@@ -285,7 +338,7 @@ fn in_place_steps_if(
 /// window that came onto the user's screen while it was looked at stays
 /// there (`NOW_ON_SCREEN`). The Space it came from, when it left one, and
 /// the frame it had there. Blocking.
-pub fn from_other_space_if(
+pub(crate) fn from_other_space_if(
     target: WindowTarget,
     display: DisplayId,
     require_off_screen: bool,
@@ -309,8 +362,9 @@ pub fn from_other_space_if(
     {
         return Err(NOW_ON_SCREEN.into());
     }
-    log::info!(
-        "recover: window {window} from Spaces {before:?} to Space {space} of display {display}"
+    let display_id = display;
+    tracing::info!(
+        "recover: window {window} from Spaces {before:?} to Space {space} of display {display_id}"
     );
     if !cg::move_window_to_space(window, space) {
         return Err("this macOS can't move another app's window between Spaces".into());
@@ -321,11 +375,11 @@ pub fn from_other_space_if(
             && let Some(frame) = frame_before
             && let Err(e) = ax::set_frame(target, frame)
         {
-            log::info!("recover: window {window}'s frame not restored: {e:?}");
+            tracing::info!("recover: window {window}'s frame not restored: {e:?}");
         }
         if let Some(back) = back {
             let ok = cg::move_window_to_space(window, back);
-            log::info!("recover: window {window} back to Space {back}: {ok}");
+            tracing::info!("recover: window {window} back to Space {back}: {ok}");
         }
         // The move onto the display claimed it before it could fail: off
         // the Agent Displays again, it is no longer theirs.
@@ -360,9 +414,9 @@ pub fn from_other_space_if(
 /// What `recover_if` changed to bring a window onto a display, so it can
 /// be undone, or remembered for the window's way home.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Recovered {
-    /// The frame it had in the Dock, when it came from there.
-    pub docked: Option<Rect>,
+pub(crate) struct Recovered {
+    /// The frame and display it had in the Dock, when it came from there.
+    pub docked: Option<HomePosition>,
     /// The macOS Space it came from, when it moved from another one.
     pub space: Option<u64>,
     /// The frame it had on that Space.
@@ -372,20 +426,20 @@ pub struct Recovered {
 impl Recovered {
     /// Put the window back where the recovery found it: into the Dock, or
     /// onto the Space it came from. Blocking.
-    pub fn undo(self, target: WindowTarget) {
+    pub(crate) fn undo(self, target: WindowTarget) {
         if let Some(home) = self.docked
-            && let Err(e) = put_back(target, home)
+            && let Err(e) = put_back(target, ReturnFrame::Home(home.frame))
         {
-            log::warn!("window {}: {e}", target.window_id);
+            tracing::warn!("window {}: {e}", target.window_id);
         }
         if let Some(space) = self.space {
             if let Some(frame) = self.space_frame
                 && let Err(e) = ax::set_frame(target, frame)
             {
-                log::info!("window {}'s frame not restored: {e:?}", target.window_id);
+                tracing::info!("window {}'s frame not restored: {e:?}", target.window_id);
             }
             let ok = cg::move_window_to_space(target.window_id, space);
-            log::info!("window {} back to Space {space}: {ok}", target.window_id);
+            tracing::info!("window {} back to Space {space}: {ok}", target.window_id);
             // Off the Agent Displays again, it is no longer theirs; one still
             // on one keeps its claim.
             crate::mac::claims::release_once_off(target.window_id, false);
@@ -399,7 +453,7 @@ impl Recovered {
 /// Space (`from_other_space_if`). With `require_off_screen`, a window that
 /// came onto the user's screen meanwhile stays there (`NOW_ON_SCREEN`).
 /// What changed, to undo it. Blocking.
-pub fn recover_if(
+pub(crate) fn recover_if(
     target: WindowTarget,
     display: DisplayId,
     require_off_screen: bool,
@@ -409,15 +463,13 @@ pub fn recover_if(
     let minimized = ax::window_element(target).map(|w| ax::is_minimized(&w));
     match minimized {
         Some(minimized) if hidden || minimized => {
-            super::bring_out_if(target, display, require_off_screen, still_valid).map(|docked| {
-                Recovered {
-                    docked,
-                    ..Recovered::default()
-                }
+            bring_out_if(target, display, require_off_screen, still_valid).map(|docked| Recovered {
+                docked,
+                ..Recovered::default()
             })
         }
         None if hidden => Err(Refusal::AppHidden.reason().into()),
-        _ => super::from_other_space_if(target, display, require_off_screen, still_valid).map(
+        _ => from_other_space_if(target, display, require_off_screen, still_valid).map(
             |(space, space_frame)| Recovered {
                 docked: None,
                 space,
@@ -450,57 +502,14 @@ fn bring_out_steps_if(
         }
         return Err("its app didn't hide, so taking it out of the Dock would show".into());
     }
-    if !still_valid() {
-        return Err("the display ended".into());
-    }
-    *reached = Some(Step::LeftDock);
-    match ax::set_minimized_if(window, false, still_valid) {
-        None => return Err("the display ended".into()),
-        Some(false) => return Err("the app didn't take it out of the Dock".into()),
-        Some(true) => {}
-    }
-    if !wait_for_if(|| !ax::is_minimized(window), still_valid) {
-        if !still_valid() {
-            return Err("the display ended".into());
-        }
-        return Err("the app didn't take it out of the Dock".into());
-    }
-    if !still_valid() {
-        return Err("the display ended".into());
-    }
-    *reached = Some(Step::Moved);
-    ax::move_element_into_if(window, bounds, still_valid).map_err(|e| e.to_string())?;
-    if !still_valid() {
-        return Err("the display ended".into());
-    }
-    // The app shows it wherever it is: read it back while hidden.
-    let frame = ax::frame(window);
-    if !frame.is_some_and(|f| bounds.contains(f.mid())) {
-        return Err(format!(
-            "it didn't move onto the display; Accessibility says its frame is {frame:?}"
-        ));
-    }
-    if !still_valid() {
-        return Err("the display ended".into());
-    }
-    *reached = Some(Step::Shown);
-    if !crate::mac::app::unhide_if(pid, still_valid) {
-        return Err("the display ended".into());
-    }
-    let on_screen = || cg::on_screen_ids().contains(&target.window_id);
-    if !wait_for_ms_if(300, on_screen, still_valid) {
-        if !still_valid() {
-            return Err("the display ended".into());
-        }
-        let _ = ax::perform_if(window, "AXRaise", still_valid);
-    }
-    if !wait_for_if(on_screen, still_valid) {
-        if !still_valid() {
-            return Err("the display ended".into());
-        }
-        return Err("it didn't come back on screen".into());
-    }
-    Ok(())
+    reveal_hidden_steps_if(
+        target,
+        window,
+        bounds,
+        true,
+        |step| *reached = Some(step),
+        still_valid,
+    )
 }
 
 /// Whether `done` came true within 2 s, checked every 20 ms. Blocking.

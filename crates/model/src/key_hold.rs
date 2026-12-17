@@ -13,6 +13,8 @@
 //! otherwise discarded. Losing what the user typed beats sending it to an
 //! agent.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 /// The longest input is held, in ms, whatever happens to the hand-back.
 pub const MAX_HOLD_MS: u64 = 3000;
 
@@ -69,7 +71,7 @@ pub enum Kind {
 
 impl Kind {
     fn mouse(self) -> bool {
-        matches!(self, Kind::MouseDown | Kind::MouseUp | Kind::MouseDragged)
+        matches!(self, Self::MouseDown | Self::MouseUp | Self::MouseDragged)
     }
 }
 
@@ -136,7 +138,7 @@ pub struct KeyHold<E> {
 
 impl<E> KeyHold<E> {
     pub fn new(app: i32) -> Self {
-        KeyHold {
+        Self {
             app,
             also: None,
             held: Vec::new(),
@@ -147,6 +149,7 @@ impl<E> KeyHold<E> {
     }
 
     /// Hold the input bound for `other` too.
+    #[must_use]
     pub fn also(mut self, other: i32) -> Self {
         self.also = Some(other);
         self
@@ -197,9 +200,10 @@ impl<E> KeyHold<E> {
             _ => {}
         }
         self.held.push((seen.kind, event));
-        match self.held.len() >= MAX_EVENTS {
-            true => (Verdict::HoldAndEnd, None),
-            false => (Verdict::Hold, None),
+        if self.held.len() >= MAX_EVENTS {
+            (Verdict::HoldAndEnd, None)
+        } else {
+            (Verdict::Hold, None)
         }
     }
 
@@ -209,7 +213,7 @@ impl<E> KeyHold<E> {
     /// agent's menu it guarded may still take it.
     #[must_use]
     pub fn take_over(mut self, old: &mut Self) -> Self {
-        let pressed = std::mem::take(&mut old.pressed);
+        let pressed = core::mem::take(&mut old.pressed);
         let mut held = old.release(End::HandedBack);
         held.append(&mut self.held);
         self.held = held;
@@ -225,7 +229,7 @@ impl<E> KeyHold<E> {
             self.ended = Some(why);
         }
         self.pressed.clear();
-        std::mem::take(&mut self.held)
+        core::mem::take(&mut self.held)
     }
 }
 
@@ -278,7 +282,7 @@ const _: () = assert!(
 
 impl Armed {
     pub fn new() -> Self {
-        Armed::default()
+        Self::default()
     }
 
     /// When the first event was held; None while nothing is.
@@ -307,11 +311,6 @@ impl Armed {
             crate::autonomy::Mode::Yolo => first + crate::user_activity::HELD_GRACE_MS,
             _ => first,
         })
-    }
-
-    /// When the hold must have let go of everything, whatever happens.
-    pub fn limit(&self) -> Option<u64> {
-        Some(self.first? + MAX_HOLD_MS)
     }
 
     /// One event of the user's at `now`, in `mode`. The chord comes first.
@@ -370,18 +369,6 @@ impl UserButtons {
     pub const LEFT: u8 = 1;
     pub const RIGHT: u8 = 2;
     pub const OTHER: u8 = 4;
-
-    /// Packed for an atomic: delivered in the low byte, held in the high.
-    pub const fn to_bits(self) -> u16 {
-        (self.delivered as u16) | ((self.held as u16) << 8)
-    }
-
-    pub const fn from_bits(bits: u16) -> Self {
-        Self {
-            delivered: (bits & 0xff) as u8,
-            held: (bits >> 8) as u8,
-        }
-    }
 
     /// The observer saw the button change.
     pub fn on_delivered(&mut self, bit: u8, down: bool) {
@@ -490,14 +477,13 @@ mod tests {
     }
 
     #[test]
-    fn buttons_are_independent_and_pack() {
+    fn buttons_are_independent() {
         let mut b = UserButtons::default();
         b.on_held(UserButtons::LEFT, true);
         b.on_delivered(UserButtons::OTHER, true);
         assert!(b.should_release_synthetic(UserButtons::RIGHT));
         assert!(b.should_release_synthetic(UserButtons::LEFT));
         assert!(!b.should_release_synthetic(UserButtons::OTHER));
-        assert_eq!(UserButtons::from_bits(b.to_bits()), b);
     }
 
     use crate::autonomy::Mode;
@@ -506,7 +492,6 @@ mod tests {
     fn no_clock_runs_before_the_first_held_event() {
         let mut armed = Armed::new();
         assert_eq!(armed.deadline(Mode::Auto), None);
-        assert_eq!(armed.limit(), None);
         assert_eq!(
             armed.see(ArmedEvent::Ours, Mode::Auto, 100),
             ArmedVerdict::Pass
@@ -521,7 +506,6 @@ mod tests {
             ArmedVerdict::Hold
         );
         assert_eq!(armed.first(), Some(500));
-        assert_eq!(armed.limit(), Some(500 + MAX_HOLD_MS));
         // A later event doesn't move the clock.
         armed.see(ArmedEvent::Input(Kind::KeyUp), Mode::Auto, 900);
         assert_eq!(armed.first(), Some(500));

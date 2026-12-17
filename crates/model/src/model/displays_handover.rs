@@ -1,8 +1,11 @@
 use super::{
-    DisplayId, Displays, EndReason, GivenBack, Home, Origin, Rect, Ticket, WindowId, WindowTarget,
+    DisplayId, Displays, EndReason, GivenBack, Home, Origin, Ticket, WindowId, WindowTarget,
 };
 use crate::access::{Authority, Refusal};
+#[cfg(not(test))]
+use crate::prelude::*;
 use crate::request::NamedWindow;
+use crate::stranding::HomePosition;
 
 impl<H> Displays<H> {
     /// The Handovers of ended display `id` to send home now, when its end
@@ -14,7 +17,7 @@ impl<H> Displays<H> {
     pub fn handovers_at_end(&self, id: DisplayId) -> Vec<WindowTarget> {
         self.get(id)
             .filter(|d| d.ended.is_some_and(EndReason::returns_handovers))
-            .map(|d| d.handovers())
+            .map(crate::model::Display::handovers)
             .unwrap_or_default()
     }
 
@@ -164,10 +167,9 @@ impl<H> Displays<H> {
         true
     }
 
-    /// The window left the Dock for the display: its home is the Dock at
-    /// `frame`, whatever was read of it when it was claimed. Accessibility
-    /// may have timed out then, and the way back must not follow that.
-    pub fn note_docked(&mut self, id: DisplayId, ticket: &Ticket, frame: Rect) {
+    /// The window left the Dock. Its recovery frame belongs to the layout
+    /// seen during recovery, which may differ from the one at claim time.
+    pub fn note_docked(&mut self, id: DisplayId, ticket: &Ticket, position: HomePosition) {
         if !self.still_ours(id, ticket) {
             return;
         }
@@ -175,7 +177,7 @@ impl<H> Displays<H> {
             .get_mut(id)
             .and_then(|d| d.records.get_mut(&ticket.target.window_id))
         {
-            r.home = Some(Home::from_dock(frame));
+            r.home = Some(position.home(None, true));
         }
     }
 

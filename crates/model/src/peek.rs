@@ -118,7 +118,7 @@ impl Intent {
         }
         match self.mode {
             Mode::Closed if pointer.icon && !self.suppressed => {
-                self.schedule(Kind::Open, now, timing.open_ms)
+                self.schedule(Kind::Open, now, timing.open_ms);
             }
             Mode::Hover if !pointer.inside() => self.schedule(Kind::Close, now, timing.close_ms),
             _ => self.cancel_timer(),
@@ -271,6 +271,10 @@ impl Row {
     /// at the thumbnail's full height, so a portrait phone takes no
     /// display-wide slot (#378). Never narrower than `min_phone`, which its
     /// labels need, nor wider than a display's tile.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "an aspect ratio of pixel sizes fits f32"
+    )]
     pub fn phone_tile(&self, tile: f32, phone: (f64, f64)) -> f32 {
         let aspect = (phone.0.max(1.0) / phone.1.max(1.0)) as f32;
         let picture = tile * self.thumb_ratio * aspect;
@@ -279,6 +283,7 @@ impl Row {
 
     /// The card's width for `displays` display tiles and the phones
     /// (screen sizes) at display tile width `tile`, with the "+" at the end.
+    #[expect(clippy::cast_precision_loss, reason = "tile counts are tiny")]
     pub fn width(&self, tile: f32, displays: usize, phones: &[(f64, f64)]) -> f32 {
         let items = displays + phones.len();
         let add = if items == 0 {
@@ -314,6 +319,10 @@ impl Row {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::float_cmp,
+    reason = "exact float equality in peek layout tests"
+)]
 mod tests {
     use super::*;
 

@@ -3,6 +3,7 @@
 use super::{EMPTY_ADD_TILE, LABEL_HEIGHT, NARROW, SPACING, WIDE_ADD, thumb_height};
 use crate::i18n::t;
 use crate::model::{DisplayId, Rect, WindowTarget};
+use crate::num::to_f32;
 use crate::ui::kit;
 use crate::ui::shell::{Shell, tell};
 use crate::ui::theme::Theme;
@@ -15,7 +16,7 @@ use std::time::Duration;
 /// Where an app the user went to has its windows: Peek came down to show
 /// it, and rings that display's tile and outlines the windows on it.
 #[derive(Clone)]
-pub struct Remind {
+pub(crate) struct Remind {
     pub display: DisplayId,
     pub app: String,
     /// The app's windows on the display, with their frames in the
@@ -34,15 +35,15 @@ pub(super) fn reminder(
     theme: &Theme,
     shell: &WeakEntity<Shell>,
 ) -> impl IntoElement {
-    let scale = fit.0 / size.0 as f32;
+    let scale = fit.0 / to_f32(size.0);
     let orange = theme.orange;
     let outlines = remind.windows.iter().map(move |(_, frame)| {
         div()
             .absolute()
-            .left(px(frame.x as f32 * scale))
-            .top(px(frame.y as f32 * scale))
-            .w(px(frame.width as f32 * scale))
-            .h(px(frame.height as f32 * scale))
+            .left(px(to_f32(frame.x) * scale))
+            .top(px(to_f32(frame.y) * scale))
+            .w(px(to_f32(frame.width) * scale))
+            .h(px(to_f32(frame.height) * scale))
             .rounded(px(3.))
             .border(px(1.5))
             .border_color(orange)
@@ -67,13 +68,11 @@ pub(super) fn reminder(
                     gpui::Animation::new(Duration::from_millis(2400)),
                     move |d, t| {
                         let swell = (t * 2. * std::f32::consts::TAU).cos() * -0.5 + 0.5;
-                        d.shadow(vec![gpui::BoxShadow {
-                            color: orange.opacity(0.85 * swell),
-                            offset: gpui::point(px(0.), px(0.)),
-                            blur_radius: px(4. + 10. * swell),
-                            spread_radius: px(2. * swell),
-                            inset: true,
-                        }])
+                        d.shadow(vec![kit::elevation::inset_glow(
+                            orange.opacity(0.85 * swell),
+                            4. + 10. * swell,
+                            2. * swell,
+                        )])
                     },
                 ),
         )
@@ -93,7 +92,7 @@ pub(super) fn reminder(
                     cx.stop_propagation();
                     let targets = targets.clone();
                     tell(&shell, cx, move |shell, cx| {
-                        shell.take_back_reminded(display, targets, cx)
+                        shell.take_back_reminded(display, targets, cx);
                     });
                 })
                 .child(
@@ -111,6 +110,131 @@ pub(super) fn reminder(
         )
 }
 
+struct AddTile {
+    id: &'static str,
+    label: &'static str,
+    icon: &'static str,
+    focused: bool,
+}
+
+type OnPress = Box<dyn Fn(&mut gpui::App) + 'static>;
+
+fn narrow_button(tile: &AddTile, theme: &Theme, on_press: OnPress) -> gpui::Stateful<gpui::Div> {
+    let label = tile.label;
+    div()
+        .id(tile.id)
+        .group(tile.id)
+        .role(Role::Button)
+        .aria_label(tile.label)
+        .tooltip(move |_, cx| kit::hint(label, cx))
+        .tooltip_show_delay(kit::HINT_DELAY)
+        .w_full()
+        .flex_1()
+        .rounded(px(9.))
+        .bg(theme.label.opacity(0.06))
+        .border(px(if tile.focused { 2. } else { 0. }))
+        .border_color(theme.accent.opacity(0.6))
+        .group_hover(tile.id, |s| {
+            s.border(px(1.5)).border_color(theme.label.opacity(0.55))
+        })
+        .active(|s| s.opacity(0.7))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(2.))
+        .on_click(move |_, _, cx| on_press(cx))
+        .child(
+            svg()
+                .path("icons/plus.svg")
+                .size(px(10.))
+                .text_color(theme.secondary)
+                .group_hover(tile.id, |s| s.text_color(theme.label)),
+        )
+        .child(
+            svg()
+                .path(tile.icon)
+                .size(px(13.))
+                .text_color(theme.secondary)
+                .group_hover(tile.id, |s| s.text_color(theme.label)),
+        )
+}
+
+fn wide_card(
+    tile: &AddTile,
+    hint: &'static str,
+    thumb: f32,
+    theme: &Theme,
+    on_press: OnPress,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(tile.id)
+        .group(tile.id)
+        .role(Role::Button)
+        .aria_label(tile.label)
+        .w(px(EMPTY_ADD_TILE))
+        .flex()
+        .flex_col()
+        .active(|s| s.opacity(0.7))
+        .on_click(move |_, _, cx| on_press(cx))
+        .child(
+            div()
+                .w_full()
+                .h(px(thumb))
+                .rounded(px(9.))
+                .bg(theme.label.opacity(0.06))
+                .border(px(if tile.focused { 2. } else { 0. }))
+                .border_color(theme.accent.opacity(0.6))
+                .group_hover(tile.id, |s| {
+                    s.border(px(1.5)).border_color(theme.label.opacity(0.55))
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            svg()
+                                .path("icons/plus.svg")
+                                .size(px(14.))
+                                .text_color(theme.secondary)
+                                .group_hover(tile.id, |s| s.text_color(theme.label)),
+                        )
+                        .child(
+                            svg()
+                                .path(tile.icon)
+                                .size(px(18.))
+                                .text_color(theme.secondary)
+                                .group_hover(tile.id, |s| s.text_color(theme.label)),
+                        ),
+                )
+                .child(
+                    div()
+                        .px(px(10.))
+                        .text_center()
+                        .text_size(px(10.5))
+                        .text_color(theme.secondary)
+                        .child(hint),
+                ),
+        )
+        .child(
+            div()
+                .h(px(LABEL_HEIGHT))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme.secondary)
+                .group_hover(tile.id, |s| s.text_color(theme.label))
+                .child(tile.label),
+        )
+}
+
 pub(super) fn add_tiles(
     narrow: bool,
     tile: f32,
@@ -122,51 +246,19 @@ pub(super) fn add_tiles(
     let display_shell = shell.clone();
     let device_shell = shell.clone();
     let thumb = thumb_height(tile);
+    let display = AddTile {
+        id: "add",
+        label: t("New Display", "新建显示器"),
+        icon: "icons/display.svg",
+        focused: display_focused,
+    };
+    let device = AddTile {
+        id: "add-device",
+        label: t("Add Device", "添加设备"),
+        icon: "icons/phone.svg",
+        focused: device_focused,
+    };
     if narrow {
-        let narrow_btn =
-            |id: &'static str,
-             group: &'static str,
-             label: &'static str,
-             icon: &'static str,
-             focused: bool,
-             on_press: Box<dyn Fn(&mut gpui::App) + 'static>| {
-                div()
-                    .id(id)
-                    .group(group)
-                    .role(Role::Button)
-                    .aria_label(label)
-                    .tooltip(move |_, cx| kit::hint(label, cx))
-                    .tooltip_show_delay(kit::HINT_DELAY)
-                    .w_full()
-                    .flex_1()
-                    .rounded(px(9.))
-                    .bg(theme.label.opacity(0.06))
-                    .border(px(if focused { 2. } else { 0. }))
-                    .border_color(theme.accent.opacity(0.6))
-                    .group_hover(group, |s| {
-                        s.border(px(1.5)).border_color(theme.label.opacity(0.55))
-                    })
-                    .active(|s| s.opacity(0.7))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(2.))
-                    .on_click(move |_, _, cx| on_press(cx))
-                    .child(
-                        svg()
-                            .path("icons/plus.svg")
-                            .size(px(10.))
-                            .text_color(theme.secondary)
-                            .group_hover(group, |s| s.text_color(theme.label)),
-                    )
-                    .child(
-                        svg()
-                            .path(icon)
-                            .size(px(13.))
-                            .text_color(theme.secondary)
-                            .group_hover(group, |s| s.text_color(theme.label)),
-                    )
-            };
         return div()
             .w(px(NARROW))
             .flex()
@@ -178,127 +270,42 @@ pub(super) fn add_tiles(
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(narrow_btn(
-                        "add",
-                        "add",
-                        t("New Display", "新建显示器"),
-                        "icons/display.svg",
-                        display_focused,
+                    .child(narrow_button(
+                        &display,
+                        theme,
                         Box::new(move |cx| {
-                            tell(&display_shell, cx, |shell, cx| shell.create_display(cx))
+                            tell(&display_shell, cx, Shell::create_display);
                         }),
                     ))
-                    .child(narrow_btn(
-                        "add-device",
-                        "add-device",
-                        t("Add Device", "添加设备"),
-                        "icons/phone.svg",
-                        device_focused,
+                    .child(narrow_button(
+                        &device,
+                        theme,
                         Box::new(move |cx| {
-                            tell(&device_shell, cx, |shell, cx| shell.open_device_card(cx))
+                            tell(&device_shell, cx, Shell::open_device_card);
                         }),
                     )),
             )
             .child(div().h(px(LABEL_HEIGHT)));
     }
-    let wide_card = |id: &'static str,
-                     group: &'static str,
-                     label: &'static str,
-                     hint: &'static str,
-                     icon: &'static str,
-                     focused: bool,
-                     on_press: Box<dyn Fn(&mut gpui::App) + 'static>| {
-        div()
-            .id(id)
-            .group(group)
-            .role(Role::Button)
-            .aria_label(label)
-            .w(px(EMPTY_ADD_TILE))
-            .flex()
-            .flex_col()
-            .active(|s| s.opacity(0.7))
-            .on_click(move |_, _, cx| on_press(cx))
-            .child(
-                div()
-                    .w_full()
-                    .h(px(thumb))
-                    .rounded(px(9.))
-                    .bg(theme.label.opacity(0.06))
-                    .border(px(if focused { 2. } else { 0. }))
-                    .border_color(theme.accent.opacity(0.6))
-                    .group_hover(group, |s| {
-                        s.border(px(1.5)).border_color(theme.label.opacity(0.55))
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(
-                                svg()
-                                    .path("icons/plus.svg")
-                                    .size(px(14.))
-                                    .text_color(theme.secondary)
-                                    .group_hover(group, |s| s.text_color(theme.label)),
-                            )
-                            .child(
-                                svg()
-                                    .path(icon)
-                                    .size(px(18.))
-                                    .text_color(theme.secondary)
-                                    .group_hover(group, |s| s.text_color(theme.label)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px(px(10.))
-                            .text_center()
-                            .text_size(px(10.5))
-                            .text_color(theme.secondary)
-                            .child(hint),
-                    ),
-            )
-            .child(
-                div()
-                    .h(px(LABEL_HEIGHT))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(11.))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(theme.secondary)
-                    .group_hover(group, |s| s.text_color(theme.label))
-                    .child(label),
-            )
-    };
     div()
         .w(px(WIDE_ADD))
         .flex()
         .gap(px(SPACING))
         .child(wide_card(
-            "add",
-            "add",
-            t("New Display", "新建显示器"),
+            &display,
             t("Agents create their own too.", "Agent 也会自己创建显示器。"),
-            "icons/display.svg",
-            display_focused,
-            Box::new(move |cx| tell(&display_shell, cx, |shell, cx| shell.create_display(cx))),
+            thumb,
+            theme,
+            Box::new(move |cx| tell(&display_shell, cx, Shell::create_display)),
         ))
         .child(wide_card(
-            "add-device",
-            "add-device",
-            t("Add Device", "添加设备"),
+            &device,
             t(
                 "iPhone, Android, or Simulator.",
                 "iPhone、Android 或模拟器。",
             ),
-            "icons/phone.svg",
-            device_focused,
-            Box::new(move |cx| tell(&device_shell, cx, |shell, cx| shell.open_device_card(cx))),
+            thumb,
+            theme,
+            Box::new(move |cx| tell(&device_shell, cx, Shell::open_device_card)),
         ))
 }

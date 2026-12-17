@@ -1,87 +1,103 @@
 use super::Output;
-use super::args::{Args, parse_expect_seconds, parse_purpose, parse_turn_promise};
+use super::args::{parse_expect_seconds, parse_user_instruction};
 use super::queue::add_app_note;
+use super::schema::apps::{LaunchAppParams, SetDispositionParams};
+use super::schema::windows::{
+    ListWindowsParams, PlaceWindowParams, WindowAccessActionParam, WindowAccessParams,
+};
 use crate::control::{Control, ControlError, Object};
+use crate::protocol::{
+    ControlMethod, LaunchAppRequest, ListWindowsRequest, PlaceWindowRequest, SetDispositionRequest,
+    WindowAccessRequest,
+};
 use crate::session::Session;
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 
-pub(super) async fn list_windows(a: &Args<'_>, control: &Control) -> Result<Output, ControlError> {
+pub(super) async fn list_windows(
+    p: ListWindowsParams,
+    control: &Control,
+) -> Result<Output, ControlError> {
     let reply = control
         .call(
-            "listWindows",
-            json!({ "displayId": a.require_int("display_id")?, "strays": a.flag("strays") }),
+            ControlMethod::ListWindows,
+            &ListWindowsRequest {
+                display_id: p.display_id.0,
+                strays: p.strays.unwrap_or(false),
+            },
         )
         .await?;
     Ok(Output::Object(Value::Object(reply)))
 }
 
 pub(super) async fn place_window(
-    a: &Args<'_>,
+    p: PlaceWindowParams,
+    purpose: Option<String>,
     session: &Session,
     control: &Control,
 ) -> Result<Output, ControlError> {
     let asked = [
-        ("x", a.number("x")?),
-        ("y", a.number("y")?),
-        ("width", a.number("width")?),
-        ("height", a.number("height")?),
+        ("x", p.x),
+        ("y", p.y),
+        ("width", p.width),
+        ("height", p.height),
     ];
     for (key, value) in &asked[2..] {
         if value.is_some_and(|v| v <= 0.0) {
             return Err(ControlError::invalid(format!("{key} must be above 0")));
         }
     }
-    let purpose = parse_purpose(a)?;
-    let expect_seconds = parse_expect_seconds(a)?;
-    let mut params = json!({
-        "displayId": a.require_int("display_id")?,
-        "windowId": a.int("window_id")?,
-        "app": a.string("app")?,
-        "timeoutSeconds": a.number("timeout_seconds")?,
-        "userInstruction": a.user_instruction()?,
-    });
-    if let Some(purpose) = purpose {
-        params["purpose"] = json!(purpose);
-    }
-    if let Some(expect_seconds) = expect_seconds {
-        params["expectSeconds"] = json!(expect_seconds);
-    }
-    for (key, value) in asked {
-        params[key] = json!(value);
-    }
-    let reply = control.call("placeWindow", params).await?;
+    let expect_seconds = parse_expect_seconds(p.expect_seconds.map(|v| v.0))?;
+    let reply = control
+        .call(
+            ControlMethod::PlaceWindow,
+            &PlaceWindowRequest {
+                display_id: p.display_id.0,
+                window_id: p.window_id,
+                app: p.app,
+                timeout_seconds: p.timeout_seconds,
+                user_instruction: parse_user_instruction(p.user_instruction)?,
+                purpose,
+                expect_seconds,
+                x: p.x,
+                y: p.y,
+                width: p.width,
+                height: p.height,
+            },
+        )
+        .await?;
     let mut out = place_output(&reply, &asked);
     add_app_note(&mut out, &reply, session, control);
     Ok(Output::Object(out))
 }
 
 pub(super) async fn launch_app(
-    a: &Args<'_>,
+    p: LaunchAppParams,
     session: &Session,
     control: &Control,
 ) -> Result<Output, ControlError> {
-    let display = a.require_int("display_id")?;
-    let app = a.string("app")?.filter(|s| !s.is_empty());
+    let display = p.display_id.0;
+    let app = p.app.filter(|s| !s.is_empty());
     // A phone opens a URL in its default app, so app is optional there.
     let phone_url = u32::try_from(display).is_ok_and(agent_screen_model::phone::is_phone_handle)
-        && a.string("open")?.is_some_and(|s| !s.is_empty());
+        && p.open.as_deref().is_some_and(|s| !s.is_empty());
     if app.is_none() && !phone_url {
         return Err(ControlError::invalid("app is required"));
     }
     let reply = control
         .call(
-            "launchApp",
-            json!({
-                "displayId": display,
-                "app": app,
-                "open": a.string("open")?,
-                "arguments": a.0.get("arguments"),
-                "environment": a.0.get("environment"),
-            }),
+            ControlMethod::LaunchApp,
+            &LaunchAppRequest {
+                display_id: display,
+                app,
+                open: p.open,
+                arguments: p.arguments,
+                environment: p.environment,
+            },
         )
         .await?;
     if let Some(pid) = reply.get("pid").and_then(Value::as_i64) {
-        control.ledger().started_app(display as u64, pid);
+        control.ledger().started_app(display.cast_unsigned(), pid);
     }
     let mut out = launch_output(&Value::Object(reply.clone()));
     add_app_note(&mut out, &reply, session, control);
@@ -89,66 +105,77 @@ pub(super) async fn launch_app(
 }
 
 pub(super) async fn set_disposition(
-    a: &Args<'_>,
+    p: SetDispositionParams,
     control: &Control,
 ) -> Result<Output, ControlError> {
-    let disposition = a.one_of("disposition", &["keep", "close"])?;
-    let turn = a.one_of("turn", &["use", "free", "done"])?;
-    let purpose = parse_purpose(a)?;
-    let (in_seconds, at_step_end) = parse_turn_promise(a, turn.as_deref())?;
-    let window = match &disposition {
-        Some(_) => Some(a.require_int("window_id")?),
-        None if turn.is_some() || purpose.is_some() => a.int("window_id")?,
+    let turn = super::args::ValidatedTurn::parse(p.turn, p.purpose, p.in_seconds, p.at_step_end)?;
+    let window = match p.disposition {
+        Some(_) => Some(
+            p.window_id
+                .ok_or_else(|| ControlError::invalid("window_id is required"))?,
+        ),
+        None if turn.turn.is_some() || turn.purpose.is_some() => p.window_id,
         None => {
             return Err(ControlError::invalid(
                 "disposition, turn or purpose is required",
             ));
         }
     };
-    let mut params = json!({ "displayId": a.require_int("display_id")?, "windowId": window });
-    if let Some(disposition) = &disposition {
-        params["disposition"] = json!(disposition);
-    }
-    if let Some(turn) = &turn {
-        params["turn"] = json!(turn);
-    }
-    if let Some(purpose) = &purpose {
-        params["purpose"] = json!(purpose);
-    }
-    if let Some(in_seconds) = in_seconds {
-        params["inSeconds"] = json!(in_seconds);
-    }
-    if at_step_end {
-        params["atStepEnd"] = json!(true);
-    }
-    let reply = control.call("setDisposition", params).await?;
+    let req = SetDispositionRequest {
+        display_id: p.display_id.0,
+        window_id: window,
+        disposition: p.disposition.map(|d| d.as_ref().to_string()),
+        turn: turn.turn.map(|t| t.as_ref().to_string()),
+        purpose: turn.purpose.clone(),
+        in_seconds: turn.in_seconds,
+        at_step_end: turn.at_step_end.then_some(true),
+    };
+    let reply = control.call(ControlMethod::SetDisposition, &req).await?;
     let mut out = json!({});
-    if let Some(disposition) = disposition {
+    if let Some(disposition) = p.disposition {
         out["disposition"] = json!(disposition);
     }
-    if let Some(turn) = turn {
-        out["turn"] = json!(turn);
+    if let Some(t) = turn.turn {
+        out["turn"] = json!(t);
     }
-    if let Some(purpose) = purpose {
+    if let Some(purpose) = turn.purpose {
         out["purpose"] = json!(purpose);
     }
-    if let Some(in_seconds) = in_seconds {
+    if let Some(in_seconds) = turn.in_seconds {
         out["in_seconds"] = json!(in_seconds);
     }
-    if at_step_end {
+    if turn.at_step_end {
         out["at_step_end"] = json!(true);
     }
     if reply.get("handedOver") == Some(&Value::Bool(true)) {
         out["note"] = json!("The user handed this window over; it returns to them regardless.");
     }
-    Ok(Output::Object(out))
+    Ok(Output::Object(disposition_output(&reply, out)))
 }
 
-pub(super) async fn window_access(a: &Args<'_>, control: &Control) -> Result<Output, ControlError> {
-    let params = window_access_params(a)?;
-    let action = params["action"].as_str().unwrap_or_default().to_string();
-    let reply = control.call("windowAccess", params).await?;
-    Ok(Output::Object(access_output(&action, reply)))
+/// `set_disposition`'s result `out` for its control reply. A turn the
+/// display had no say in changed nothing (#542): the turn fields go, and
+/// `turn_refused` says why; a disposition written stays.
+pub(super) fn disposition_output(reply: &Object, mut out: Value) -> Value {
+    if let Some(why) = reply.get("turnRefused").and_then(Value::as_str)
+        && let Some(object) = out.as_object_mut()
+    {
+        for key in ["turn", "purpose", "in_seconds", "at_step_end"] {
+            object.remove(key);
+        }
+        object.insert("turn_refused".into(), json!(why));
+    }
+    out
+}
+
+pub(super) async fn window_access(
+    p: WindowAccessParams,
+    control: &Control,
+) -> Result<Output, ControlError> {
+    let action = p.action;
+    let params = window_access_params(p)?;
+    let reply = control.call(ControlMethod::WindowAccess, &params).await?;
+    Ok(Output::Object(access_output(action.as_ref(), reply)))
 }
 
 /// `place_window`'s result: the frame the window ended with, and a note
@@ -218,35 +245,35 @@ pub(super) fn place_output(reply: &Object, asked: &[(&str, Option<f64>); 4]) -> 
 
 /// `window_access`'s control call, checked here so a mistake costs no
 /// round trip: grant and return need the user's words and a target.
-pub(super) fn window_access_params(a: &Args<'_>) -> Result<Value, ControlError> {
-    let action = a
-        .one_of("action", &["grant", "revoke", "return", "status"])?
-        .ok_or_else(|| ControlError::invalid("action is required"))?;
-    let all = a.bool("all")?.unwrap_or(false);
-    let apps: Option<Vec<String>> = match a.0.get("apps") {
-        None | Some(Value::Null) => None,
-        Some(Value::Array(items)) => Some(
+pub(super) fn window_access_params(
+    p: WindowAccessParams,
+) -> Result<WindowAccessRequest, ControlError> {
+    let all = p.all.unwrap_or(false);
+    let apps = p
+        .apps
+        .map(|items| {
             items
-                .iter()
-                .map(|v| {
-                    v.as_str()
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| ControlError::invalid("apps are non-empty strings"))
+                .into_iter()
+                .map(|s| {
+                    let trimmed = s.trim().to_string();
+                    if trimmed.is_empty() {
+                        Err(ControlError::invalid("apps are non-empty strings"))
+                    } else {
+                        Ok(trimmed)
+                    }
                 })
-                .collect::<Result<_, _>>()?,
-        ),
-        Some(_) => return Err(ControlError::invalid("apps is a list of app names")),
-    };
-    let window = a.int("window_id")?;
-    let words = a.user_instruction()?;
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?;
+    let words = parse_user_instruction(p.user_instruction)?;
     let needs_words = || {
         ControlError::invalid(format!(
-            "{action} needs user_instruction: the user's words from this chat that tell you to. Without them, place_window asks the user with a card"
+            "{} needs user_instruction: the user's words from this chat that tell you to. Without them, place_window asks the user with a card",
+            p.action.as_ref()
         ))
     };
-    match action.as_str() {
-        "grant" => {
+    match p.action {
+        WindowAccessActionParam::Grant => {
             words.as_ref().ok_or_else(needs_words)?;
             match (all, apps.as_ref().is_some_and(|a| !a.is_empty())) {
                 (true, true) => {
@@ -260,29 +287,29 @@ pub(super) fn window_access_params(a: &Args<'_>) -> Result<Value, ControlError> 
                 _ => {}
             }
         }
-        "return" => {
+        WindowAccessActionParam::Return => {
             words.as_ref().ok_or_else(needs_words)?;
-            if all == window.is_some() {
+            if all == p.window_id.is_some() {
                 return Err(ControlError::invalid(
                     "return needs window_id or all: true, one of them",
                 ));
             }
         }
-        "revoke" if all && apps.as_ref().is_some_and(|a| !a.is_empty()) => {
+        WindowAccessActionParam::Revoke if all && apps.as_ref().is_some_and(|a| !a.is_empty()) => {
             return Err(ControlError::invalid(
                 "pass apps or nothing, not all with apps",
             ));
         }
-        _ => {}
+        WindowAccessActionParam::Revoke | WindowAccessActionParam::Status => {}
     }
-    Ok(json!({
-        "displayId": a.require_int("display_id")?,
-        "action": action,
-        "all": all,
-        "apps": apps,
-        "windowId": window,
-        "userInstruction": words,
-    }))
+    Ok(WindowAccessRequest {
+        display_id: p.display_id.0,
+        action: p.action.as_ref().to_string(),
+        all,
+        apps,
+        window_id: p.window_id,
+        user_instruction: words,
+    })
 }
 
 /// `window_access`'s result: the app's status, and a word on what changed.
@@ -333,7 +360,9 @@ pub(super) fn launch_output(reply: &Value) -> Value {
         .filter(|t| out["window"].is_null() && t.as_array().is_some_and(|a| !a.is_empty()))
     {
         out["turns"] = turns.clone();
-        out["note"] = json!(HELD_NOTE);
+        if out["reason"] != "opened_as_tab" {
+            out["note"] = json!(HELD_NOTE);
+        }
     }
     if reply.get("shared") == Some(&Value::Bool(true)) {
         out["shared"] = json!(true);
@@ -423,6 +452,22 @@ fn launch_reason(reply: &Value) -> Value {
                 .get("reason")
                 .and_then(|r| r.as_str())
                 .unwrap_or("still_starting");
+            if reason == "opened_as_tab" {
+                let location = match reply.get("tabOnAgentDisplay").and_then(Value::as_bool) {
+                    Some(true) => "another Agent Display",
+                    Some(false) => "the user's screen",
+                    None => "another display",
+                };
+                let outcome = if reply.get("tabClosed") == Some(&Value::Bool(true)) {
+                    "Agent Screen closed only the extra tab. If allowed, call place_window to request the existing window, or tell the user."
+                } else {
+                    "Agent Screen could not confirm that the extra tab closed. Tell the user before continuing."
+                };
+                let note = format!(
+                    "The app opened the new document as a tab in an existing window on {location}. Nothing was moved. {outcome}"
+                );
+                return json!({ "window": null, "wasRunning": was_running, "reason": reason, "note": note });
+            }
             let note = match reason {
                 "existing_window" => {
                     "The app was already running and opened the file in a window it already had, which may be the user's; nothing moved. If you need that window, call place_window with its id: Agent Screen moves that window to your display or asks the user for it on a card, as the user's Autonomy Mode allows."
@@ -481,9 +526,11 @@ pub(super) fn strayed_note(result: &serde_json::Map<String, Value>) -> String {
         } else {
             "If you need it, call place_window with that id: Agent Screen moves it or asks the user for it, as the user's Autonomy Mode allows."
         };
-        note.push_str(&format!(
+        write!(
+            note,
             " A new {app} window, {id}, opened on the user's screen and stayed there: the user was using the app too, or it opened long after your last action. {next}"
-        ));
+        )
+        .ok();
     }
     note
 }

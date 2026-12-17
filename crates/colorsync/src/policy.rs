@@ -117,7 +117,7 @@ fn trim(value: &mut Value, languages: &BTreeSet<String>, changed: &mut bool) {
     }
 }
 
-/// "zh" of "zh_CN", "zh-Hans-HK" or "zh".
+/// "zh" of `zh_CN`, `zh-Hans-HK` or "zh".
 pub fn language_of(locale: &str) -> &str {
     locale.split(['_', '-']).next().unwrap_or("")
 }
@@ -168,7 +168,7 @@ mod tests {
     }
 
     fn set(items: &[&str]) -> BTreeSet<String> {
-        items.iter().map(|s| s.to_string()).collect()
+        items.iter().map(ToString::to_string).collect()
     }
 
     #[test]

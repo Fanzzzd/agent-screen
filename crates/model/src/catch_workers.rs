@@ -7,6 +7,8 @@
 //! all go to one worker, which keeps their order. Past `MAX_WORKERS` a new
 //! app shares the least-loaded worker. A worker ends with its last catch.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 /// The most workers at once: more apps share them.
 pub const MAX_WORKERS: usize = 8;
 
@@ -92,21 +94,6 @@ impl Workers {
         Some(worker)
     }
 
-    /// The worker `pid`'s catches go to now.
-    #[must_use]
-    pub fn worker_of(&self, pid: i32) -> Option<u64> {
-        self.apps
-            .iter()
-            .find(|(p, ..)| *p == pid)
-            .map(|(_, w, _)| *w)
-    }
-
-    /// How many workers run.
-    #[must_use]
-    pub fn running(&self) -> usize {
-        self.running.len()
-    }
-
     fn load(&self, worker: u64) -> usize {
         self.apps
             .iter()
@@ -139,10 +126,10 @@ mod tests {
         let first = w.assign(FINDER).worker();
         assert_eq!(w.assign(FINDER), Assigned::Existing(first));
         assert_eq!(w.release(FINDER), None, "one catch of Finder lives");
-        assert_eq!(w.worker_of(FINDER), Some(first));
+        assert_eq!(w.running.len(), 1);
         assert_eq!(w.release(FINDER), Some(first), "its last catch ended");
-        assert_eq!(w.running(), 0);
-        assert_eq!(w.worker_of(FINDER), None);
+        assert!(w.running.is_empty());
+        assert!(w.apps.is_empty());
     }
 
     #[test]
@@ -164,7 +151,7 @@ mod tests {
         // The first app has two catches; the rest one each.
         w.assign(1_000);
         let shared = w.assign(NOTES);
-        assert_eq!(w.running(), MAX_WORKERS);
+        assert_eq!(w.running.len(), MAX_WORKERS);
         assert_eq!(shared, Assigned::Existing(workers[1]));
         // The shared worker lives while either app has a catch.
         assert_eq!(w.release(1_001), None);
@@ -177,6 +164,6 @@ mod tests {
         assert_eq!(w.release(FINDER), None);
         w.assign(NOTES);
         assert_eq!(w.release(FINDER), None);
-        assert_eq!(w.running(), 1);
+        assert_eq!(w.running.len(), 1);
     }
 }

@@ -1,6 +1,6 @@
 //! Rate-limits main-thread wakeups for new frames of an Agent Display, always ending a burst with one trailing wake.
 
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,7 +38,7 @@ impl UiWakeGate {
         if min_ns == u64::MAX {
             return WakeAction::Suppress;
         }
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.0.lock();
         if min_ns == 0 {
             state.trailing_gen = state.trailing_gen.wrapping_add(1);
             state.trailing_due = None;
@@ -69,7 +69,7 @@ impl UiWakeGate {
     }
 
     pub(super) fn finish_trailing(&self, generation: u64, min_ns: u64, now: Instant) -> bool {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.0.lock();
         if state.trailing_gen != generation || state.trailing_due.is_none() {
             return false;
         }

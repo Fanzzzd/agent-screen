@@ -4,7 +4,7 @@
 //! for a menu that closed since its last call would land on the window
 //! under it, and is refused instead.
 //!
-//! A menu closed by a choice stays on screen a moment: AppKit flashes the
+//! A menu closed by a choice stays on screen a moment: `AppKit` flashes the
 //! chosen item for about 70 ms with the menu opaque, then fades the menu
 //! out over about 250 ms. Seen in that time, right after the agent's own
 //! click, Return or press chose an item, it looked open, and the agent's
@@ -13,13 +13,13 @@
 //! agent's last call gets a moment to show it is closing.
 //!
 //! Chrome drops a click that comes while the menu a Return closed is
-//! still fading: AppKit has not ended the menu's session yet. So the
+//! still fading: `AppKit` has not ended the menu's session yet. So the
 //! agent's next click or key waits until a menu its last input closed
 //! is gone, 400 ms at most.
 //!
 //! Some apps draw their own pop-ups: a chat app's profile card and its
 //! "more" menu are borderless windows of the app at a document's level,
-//! not AppKit menus, and close when the app leaves the front (#348, ADR
+//! not `AppKit` menus, and close when the app leaves the front (#348, ADR
 //! 0028). Such a pop-up is told by its shape, a window over a larger
 //! window of its own app. A click aimed at one that the agent's last
 //! screenshot showed, and that has closed since, is refused the same way.
@@ -27,21 +27,35 @@
 //! leaves by itself, and must not stop a key or a click elsewhere.
 
 use crate::model::Rect;
+#[cfg(not(test))]
+use crate::prelude::*;
 use crate::viewer_press::LIST_SHARE;
 
 /// The level of a pop-up menu window (kCGPopUpMenuWindowLevel).
 pub const MENU_LAYER: i64 = 101;
 
+/// Preserve the app's anchor only when the whole pop-up fits on the
+/// target display. Use the display edges, before the usual placement inset.
+pub fn keep_popup_frame(
+    display: Rect,
+    frame: Option<Rect>,
+    subrole: Option<&str>,
+    layer: Option<i64>,
+) -> bool {
+    (subrole == Some("AXSystemDialog") || layer == Some(MENU_LAYER))
+        && frame.is_some_and(|f| f.width > 0.0 && f.height > 0.0 && f.kept_inside(&display) == f)
+}
+
 /// The levels of document windows, floating panels and modal panels: where
 /// an app puts a pop-up it draws itself. Above them are the menu bar, the
 /// Dock and tooltips.
-pub const PANEL_LAYERS: std::ops::RangeInclusive<i64> = 0..=8;
+pub const PANEL_LAYERS: core::ops::RangeInclusive<i64> = 0..=8;
 
 /// A pop-up an app draws itself is at least this wide and tall, in points:
 /// smaller windows are badges and resize handles.
 pub const POPUP_MIN_SIDE: f64 = 40.0;
 
-/// An on-screen window, as WindowServer lists it, in global points.
+/// An on-screen window, as `WindowServer` lists it, in global points.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Listed {
     pub window: u32,
@@ -54,7 +68,7 @@ pub struct Listed {
 /// What makes a window a pop-up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// At the pop-up menu level: an AppKit menu, a web page's select.
+    /// At the pop-up menu level: an `AppKit` menu, a web page's select.
     Menu,
     /// Drawn by the app: a window over a larger window of its own app.
     Transient,
@@ -78,7 +92,7 @@ impl Menu {
     /// (`viewer_press::front_for_press`). A second document window is
     /// about the size of the first, and an invisible window is a panel the
     /// app keeps around, ordered in with alpha 0.
-    pub fn of(window: &Listed, under: &[Listed]) -> Option<Menu> {
+    pub fn of(window: &Listed, under: &[Listed]) -> Option<Self> {
         let area = |r: &Rect| r.width * r.height;
         let kind = if window.layer == MENU_LAYER {
             Kind::Menu
@@ -98,7 +112,7 @@ impl Menu {
         } else {
             return None;
         };
-        Some(Menu {
+        Some(Self {
             window: window.window,
             alpha: window.alpha,
             kind,
@@ -183,12 +197,46 @@ pub fn input_may_go(seen: &[u32], listed: &[Menu]) -> bool {
 }
 
 /// The pop-up a click is aimed at: the window the agent's last screenshot
-/// showed at the click's point, when that is a pop-up its app drew itself.
+/// showed at the click's point, for native menus and app-drawn pop-ups.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Aim {
     pub window: u32,
     /// As the screenshot showed it.
     pub alpha: f64,
+}
+
+/// A pop-up named in a click reply, in the screenshot pixels the agent received.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReportedPopup {
+    pub window: u32,
+    pub frame: Rect,
+}
+
+/// The screenshot and the click reply name different pop-ups at the point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConflictingPopups;
+
+impl ReportedPopup {
+    /// The reply can name a panel that closed before the screenshot.
+    /// Never substitute that panel for a different pop-up shown over it.
+    pub fn real_click_aim(
+        self,
+        pixel: (f64, f64),
+        shown: Option<Aim>,
+    ) -> Result<Option<Aim>, ConflictingPopups> {
+        if !self.frame.contains(pixel) {
+            return Ok(shown);
+        }
+        match shown {
+            Some(aim) if aim.window != self.window => Err(ConflictingPopups),
+            Some(_) => Ok(shown),
+            // Without a screenshot of this panel only visibility is known.
+            None => Ok(Some(Aim {
+                window: self.window,
+                alpha: 0.0,
+            })),
+        }
+    }
 }
 
 /// The front-most visible window at `at` among `listed`, front to back, and
@@ -200,8 +248,8 @@ fn front_at(listed: &[Listed], at: (f64, f64)) -> Option<(&Listed, &[Listed])> {
     Some((&listed[index], &listed[index + 1..]))
 }
 
-/// What a click at `at`, global points, is aimed at, when that is a pop-up
-/// its app drew itself: the front-most visible window at the point in what
+/// What a click at `at`, global points, is aimed at, when that is a menu
+/// or pop-up: the front-most visible window at the point in what
 /// the agent's last screenshot showed (`shown`, the windows a press can
 /// reach, front to back). None for any other window there, and for a
 /// pop-up behind one: a sheet or a document that covers a pop-up is what
@@ -209,7 +257,7 @@ fn front_at(listed: &[Listed], at: (f64, f64)) -> Option<(&Listed, &[Listed])> {
 pub fn aimed_popup(shown: &[Listed], at: (f64, f64)) -> Option<Aim> {
     let (front, under) = front_at(shown, at)?;
     let popup = Menu::of(front, under)?;
-    (popup.kind == Kind::Transient).then_some(Aim {
+    Some(Aim {
         window: popup.window,
         alpha: popup.alpha,
     })
@@ -231,7 +279,8 @@ pub fn aim_holds(aim: &Aim, at: (f64, f64), now: &[Listed]) -> bool {
 /// pop-up the agent's last screenshot showed (`aimed_popup`) that is no
 /// longer at the point (`aim_holds`), where it would land on the window
 /// under it.
-pub fn click_may_go(shown: &[Listed], at: (f64, f64), now: &[Listed]) -> bool {
+#[cfg(test)]
+fn click_may_go(shown: &[Listed], at: (f64, f64), now: &[Listed]) -> bool {
     aimed_popup(shown, at).is_none_or(|aim| aim_holds(&aim, at, now))
 }
 
@@ -247,6 +296,9 @@ pub fn press_reaches(aim: u32, hit: Option<(u32, u32)>) -> bool {
 /// Why a loan with the user's pointer pressed nothing: its click or drag
 /// was aimed at a pop-up that is no longer at its point (`press_reaches`).
 pub const AIM_GONE: &str = "the pop-up it was aimed at is no longer at its point";
+
+/// A press may already have acted, even if a later press was blocked.
+pub const AIM_GONE_AFTER_PRESS: &str = "the pop-up left the target point after a press was sent. Check whether the action already took effect before repeating it";
 
 /// Whether text the agent typed went to an open menu rather than a field:
 /// a menu was open before the keys and still is. Type-ahead in a menu
@@ -287,6 +339,29 @@ mod tests {
     /// A chat app's profile card over its main window.
     fn card(id: u32) -> Listed {
         window(id, 7, 0, Rect::new(2300.0, 150.0, 240.0, 180.0))
+    }
+
+    #[test]
+    fn keep_popup_frame_at_the_click_or_below_the_search_field() {
+        let display = Rect::new(1280.0, -800.0, 1280.0, 800.0);
+        let menu = Some(Rect::new(1710.0, -534.0, 180.0, 90.0));
+        let results = Some(Rect::new(1300.0, -266.0, 300.0, 96.0));
+        let dialog = Some("AXSystemDialog");
+        assert!(keep_popup_frame(display, menu, None, Some(MENU_LAYER)));
+        assert!(keep_popup_frame(display, results, dialog, Some(0)));
+        assert!(!keep_popup_frame(display, results, None, Some(0)));
+        let moved = display.offset(1280.0, 0.0);
+        assert!(!keep_popup_frame(moved, results, dialog, Some(0)));
+    }
+
+    #[test]
+    fn keep_popup_frame_requires_a_wholly_visible_panel() {
+        let edge = Rect::new(DISPLAY.x, DISPLAY.y, 180.0, 90.0);
+        let keep = |frame| keep_popup_frame(DISPLAY, frame, None, Some(MENU_LAYER));
+        assert!(keep(Some(edge)));
+        assert!(!keep(Some(edge.offset(-1.0, 0.0))));
+        assert!(!keep(Some(Rect { width: 0.0, ..edge })));
+        assert!(!keep(None));
     }
 
     #[test]
@@ -368,6 +443,74 @@ mod tests {
                 ..listed[0]
             }]
         ));
+    }
+
+    #[test]
+    fn a_context_menu_that_closed_after_the_screenshot_blocks_the_next_press() {
+        let menu = window(5, 7, MENU_LAYER, Rect::new(2380.0, 180.0, 180.0, 90.0));
+        let shown = [menu, main()];
+        let at = (2400.0, 200.0);
+        assert!(!click_may_go(&shown, at, &[main()]));
+        assert!(!click_may_go(
+            &shown,
+            at,
+            &[Listed { window: 6, ..menu }, main()]
+        ));
+        let aim = aimed_popup(&shown, at).unwrap();
+        assert!(aim_holds(&aim, at, &shown));
+        assert!(press_reaches(aim.window, Some((5, 5))));
+        assert!(!press_reaches(aim.window, Some((1, 1))));
+    }
+
+    #[test]
+    fn reported_popup_can_close_before_the_follow_up_screenshot() {
+        let popup = ReportedPopup {
+            window: 2,
+            frame: Rect::new(300.0, 150.0, 240.0, 180.0),
+        };
+        let at = (2400.0, 200.0);
+        let shown = aimed_popup(&[main()], at);
+        let aim = popup
+            .real_click_aim((400.0, 200.0), shown)
+            .unwrap()
+            .expect("reported panel");
+        assert!(!aim_holds(&aim, at, &[main()]));
+        assert!(!aim_holds(&aim, at, &[card(3), main()]));
+        let hidden = Listed {
+            alpha: 0.0,
+            ..card(2)
+        };
+        assert!(!aim_holds(&aim, at, &[hidden, main()]));
+        assert!(aim_holds(&aim, at, &[card(2), main()]));
+        assert_eq!(popup.real_click_aim((540.0, 200.0), shown), Ok(None));
+    }
+
+    #[test]
+    fn reported_popup_cannot_receive_a_click_meant_for_the_popup_above_it() {
+        let panel = card(2);
+        let above = window(3, 7, 0, Rect::new(2380.0, 180.0, 120.0, 90.0));
+        let popup = ReportedPopup {
+            window: panel.window,
+            frame: panel.bounds,
+        };
+        let at = (2400.0, 200.0);
+        let shown = aimed_popup(&[above, panel, main()], at);
+        assert_eq!(shown.map(|a| a.window), Some(above.window));
+        let now = [panel, main()];
+        assert!(!aim_holds(&shown.unwrap(), at, &now));
+        assert_eq!(popup.real_click_aim(at, shown), Err(ConflictingPopups));
+    }
+
+    #[test]
+    fn reported_popup_preserves_the_screenshot_fade_check() {
+        let popup = ReportedPopup {
+            window: 2,
+            frame: card(2).bounds,
+        };
+        let at = (2400.0, 200.0);
+        let shown = aimed_popup(&[card(2), main()], at);
+        assert_eq!(popup.real_click_aim(at, shown), Ok(shown));
+        assert_eq!(popup.real_click_aim((100.0, 100.0), shown), Ok(shown));
     }
 
     #[test]

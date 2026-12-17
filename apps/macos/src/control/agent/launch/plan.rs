@@ -9,52 +9,19 @@ use crate::control::server::ControlError;
 use crate::mac::{app, cg, devtools, windows};
 use crate::model::DisplayId;
 use gpui::AsyncApp;
-use serde_json::Value;
 use std::time::Duration;
 
 impl Start {
-    pub(super) fn parse(p: &Args) -> Result<Start, ControlError> {
-        let arguments = match p.0.get("arguments") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Array(items)) => items
-                .iter()
-                .map(|v| {
-                    v.as_str()
-                        .map(String::from)
-                        .ok_or_else(|| ControlError::invalid("arguments are strings"))
-                })
-                .collect::<Result<_, _>>()?,
-            Some(_) => return Err(ControlError::invalid("arguments is a list of strings")),
-        };
-        let environment = match p.0.get("environment") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Object(map)) => map
-                .iter()
-                .map(|(k, v)| {
-                    v.as_str()
-                        .map(|v| (k.clone(), v.to_string()))
-                        .ok_or_else(|| ControlError::invalid("environment values are strings"))
-                })
-                .collect::<Result<_, _>>()?,
-            Some(_) => {
-                return Err(ControlError::invalid(
-                    "environment maps variable names to strings",
-                ));
-            }
-        };
-        if environment
-            .iter()
-            .any(|(k, _)| k.is_empty() || k.contains('='))
-        {
-            return Err(ControlError::invalid(
-                "environment names are non-empty, without =",
-            ));
-        }
-        Ok(Start {
+    pub(in crate::control::agent) fn parse(p: &Args) -> Result<Self, ControlError> {
+        let super::super::wire::LaunchProcessParams {
+            arguments,
+            environment,
+        } = super::super::wire::launch_process_params(p)?;
+        Ok(Self {
             arguments,
             environment,
             agents: None,
-            agents_start: false,
+            shared_instance: false,
             reopen_only: None,
             reopen_pid: None,
         })
@@ -68,6 +35,14 @@ impl Start {
     /// may be the user's. Given arguments, the app gets exactly those:
     /// Electron takes the first one that isn't a flag for its app folder.
     pub(super) fn open_arguments(&self) -> Vec<String> {
+        let mut arguments = self.process_arguments();
+        if self.arguments.is_empty() {
+            arguments.extend(["-AppleWindowTabbingMode", "manual"].map(String::from));
+        }
+        arguments
+    }
+
+    pub(super) fn process_arguments(&self) -> Vec<String> {
         if self.arguments.is_empty() {
             [
                 "-NSShowAppCentricOpenPanelInsteadOfUntitledFile",
@@ -88,15 +63,15 @@ impl Start {
     }
 
     /// The same start with `switches` ahead of the agent's arguments.
-    pub(super) fn with_switches(&self, switches: Vec<String>) -> Start {
-        Start {
+    pub(super) fn with_switches(&self, switches: Vec<String>) -> Self {
+        Self {
             arguments: switches
                 .into_iter()
                 .chain(self.arguments.iter().cloned())
                 .collect(),
             environment: self.environment.clone(),
             agents: None,
-            agents_start: false,
+            shared_instance: false,
             reopen_only: None,
             reopen_pid: None,
         }
@@ -152,7 +127,7 @@ pub(in crate::control::agent) fn refusal(
 ) -> Option<(std::path::PathBuf, bool)> {
     use agent_screen_model::agent_browser::{REFUSALS, refuses};
     let file = profile.parent()?.join(REFUSALS);
-    let record = std::fs::read_to_string(&file).unwrap_or_default();
+    let record = fs_err::read_to_string(&file).unwrap_or_default();
     let known = refuses(
         &record,
         &app::bundle_id_at(path)?,
@@ -170,21 +145,22 @@ pub(in crate::control::agent) fn record_refusal(
     profile: &std::path::Path,
     made_profile: bool,
 ) {
-    use agent_screen_model::agent_browser::with_refusal;
-    if let (Some((file, _)), Some(id)) = (refusal(path, profile), app::bundle_id_at(path)) {
+    use agent_screen_model::agent_browser::{REFUSALS, with_refusal};
+    if let (Some(dir), Some(id)) = (profile.parent(), app::bundle_id_at(path)) {
+        let file = dir.join(REFUSALS);
         let version = app::bundle_version_at(path).unwrap_or_default();
-        let record = std::fs::read_to_string(&file).unwrap_or_default();
-        if let Err(e) = std::fs::write(&file, with_refusal(&record, &id, &version)) {
-            log::warn!("launch: couldn't record that {id} refuses a second instance: {e}");
+        let record = fs_err::read_to_string(&file).unwrap_or_default();
+        if let Err(e) = fs_err::write(&file, with_refusal(&record, &id, &version)) {
+            tracing::warn!("launch: couldn't record that {id} refuses a second instance: {e}");
         }
     }
     if made_profile && profile.exists() {
         match app::trash(profile) {
-            Ok(()) => log::info!(
+            Ok(()) => tracing::info!(
                 "launch: moved the unused profile {} to the Trash",
                 profile.display()
             ),
-            Err(e) => log::warn!(
+            Err(e) => tracing::warn!(
                 "launch: couldn't move {} to the Trash: {e}",
                 profile.display()
             ),
@@ -262,7 +238,7 @@ pub(in crate::control::agent) async fn fit_agents_window(
     let fitted = off(cx, move || {
         let set = devtools::channel(target.pid, Duration::from_secs(2))
             .is_some_and(|c| c.fit_window(current, display.inset(margin, margin)));
-        log::info!(
+        tracing::info!(
             "launch: window {} of the agents' instance was {}x{}, past the display; fitted through its pipe: {set}",
             target.window_id,
             size.0,
@@ -309,4 +285,31 @@ pub(in crate::control::agent) async fn agents_run(
         })
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Start;
+
+    #[test]
+    fn only_default_launches_receive_appkit_preferences() {
+        let start = Start::default();
+        assert!(
+            start
+                .open_arguments()
+                .windows(2)
+                .any(|pair| pair == ["-AppleWindowTabbingMode", "manual"])
+        );
+        assert!(
+            !start
+                .process_arguments()
+                .iter()
+                .any(|arg| arg == "-AppleWindowTabbingMode")
+        );
+        let switches = vec!["--user-data-dir=/tmp/profile".to_owned()];
+        assert_eq!(
+            start.with_switches(switches.clone()).open_arguments(),
+            switches
+        );
+    }
 }

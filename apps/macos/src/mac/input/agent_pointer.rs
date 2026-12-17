@@ -1,8 +1,10 @@
 use super::forwarder::Forwarder;
 use super::mouse::PointerSource;
 use super::stamping::WHEEL_GAP;
+use super::worker::{Press, Worker};
 use super::{Button, Clicked, PRESS_DELAY_MS, PopupClosed, Sent, flags};
 use crate::keychord::Modifiers;
+use crate::mac::app_turn::Busy;
 use crate::model::WindowTarget;
 use agent_screen_model::scroll::wheel_chunks;
 use objc2_core_graphics::CGEventFlags;
@@ -13,6 +15,23 @@ use std::time::Duration;
 /// already have sent some of its ticks.
 pub(crate) struct Interrupted {
     pub(crate) sent: bool,
+}
+
+const DRAG_STEPS: i32 = 20;
+
+/// The background route can finish with a shared app's accessibility press.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AgentClickRoute {
+    RealInput,
+    Background,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PrepareError<E> {
+    Guard(E),
+    Busy(Busy),
+    Takeover,
+    ReleaseFailed,
 }
 
 impl Forwarder {
@@ -34,7 +53,7 @@ impl Forwarder {
         clippy::too_many_arguments,
         reason = "click_in forwards target, coordinates, button, click count, and modifier flags"
     )]
-    pub async fn click_in(
+    pub(crate) async fn click_in(
         &self,
         at: (f64, f64),
         button: Button,
@@ -103,7 +122,7 @@ impl Forwarder {
     /// A drag aimed at a pop-up (`aim`, as for `click_in`) presses only
     /// that pop-up: `Err` when it was no longer at `from`, and nothing was
     /// sent.
-    pub async fn drag(
+    pub(crate) async fn drag(
         &self,
         from: (f64, f64),
         to: (f64, f64),
@@ -134,9 +153,8 @@ impl Forwarder {
                 return Ok(Sent::Nowhere);
             }
             thread::sleep(Duration::from_millis(100));
-            const STEPS: i32 = 20;
-            for step in 1..=STEPS {
-                let t = step as f64 / STEPS as f64;
+            for step in 1..=DRAG_STEPS {
+                let t = f64::from(step) / f64::from(DRAG_STEPS);
                 let at = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
                 w.mouse_dragged(at, Button::Left, flags(m));
                 // The user took over: let go where the pointer is, short of
@@ -157,76 +175,159 @@ impl Forwarder {
         .unwrap_or(Ok(Sent::Nowhere))
     }
 
+    /// A queued click and an accessibility press both bypass `mouse_down`.
+    /// Neither can start while the worker still owes a release.
+    pub(crate) async fn prepare_click<E>(
+        &self,
+        real_input: bool,
+    ) -> Result<AgentClickRoute, PrepareError<E>> {
+        self.prepare_pointer(self.takeover_epoch(), Worker::ready_for_press)
+            .await?;
+        Ok(if real_input {
+            AgentClickRoute::RealInput
+        } else {
+            AgentClickRoute::Background
+        })
+    }
+
+    /// Finish the old release even if Takeover intervenes. Handback
+    /// cannot authorize input requested before the user took over.
+    async fn prepare_pointer<E>(
+        &self,
+        epoch: u64,
+        prepare: fn(&mut Worker) -> bool,
+    ) -> Result<Option<Press>, PrepareError<E>> {
+        let result = self
+            .run_with_busy(move |w| (prepare(w), w.posted.as_ref().map(|g| g.press)))
+            .await;
+        self.check_epoch(epoch)?;
+        match result {
+            Some((_, Some(busy))) => Err(PrepareError::Busy(busy)),
+            Some(((true, press), None)) => Ok(press),
+            _ => Err(PrepareError::ReleaseFailed),
+        }
+    }
+
+    fn check_epoch<E>(&self, epoch: u64) -> Result<(), PrepareError<E>> {
+        if self.agent_stopped() || self.takeover_epoch() != epoch {
+            return Err(PrepareError::Takeover);
+        }
+        Ok(())
+    }
+
+    /// A prompt or another display's window can cover either endpoint
+    /// during the wait for the previous release.
+    pub(crate) async fn prepare_agent_points<E>(
+        &self,
+        points: &[(f64, f64)],
+        mut guard: impl AsyncFnMut((f64, f64)) -> Result<(), E>,
+    ) -> Result<(), PrepareError<E>> {
+        let epoch = self.takeover_epoch();
+        for &at in points {
+            guard(at).await.map_err(PrepareError::Guard)?;
+        }
+        self.prepare_pointer(epoch, Worker::ready_for_press).await?;
+        for &at in points {
+            guard(at).await.map_err(PrepareError::Guard)?;
+        }
+        self.check_epoch(epoch)
+    }
+
     /// Half a click, for drags an agent drives step by step. The window hit
     /// by the press, or None when there is nothing under the point.
     ///
     /// A press aimed at a pop-up (`aim`, as for `click_in`) goes out only
     /// onto that pop-up: `Err` when it was no longer at the point, and
     /// nothing was sent.
-    pub async fn button(
+    pub(crate) async fn button(
         &self,
         at: (f64, f64),
         down: bool,
         m: Modifiers,
         aim: Option<u32>,
-    ) -> Result<Option<WindowTarget>, PopupClosed> {
+    ) -> Result<(Option<WindowTarget>, Option<Busy>), PopupClosed> {
         let stopped = self.stopped.clone();
-        self.run(move |w| {
-            // A takeover since the agent asked: its press must not land
-            // after the release the takeover sent.
-            if down && stopped.load(std::sync::atomic::Ordering::Relaxed) {
-                return Ok(None);
-            }
-            if down {
-                w.aim = aim;
-                w.closed = false;
-                let hit = w.mouse_down(
-                    at,
-                    Button::Left,
-                    1,
-                    flags(m),
-                    PointerSource::Agent(&stopped),
-                );
-                w.aim = None;
-                if std::mem::take(&mut w.closed) {
-                    return Err(PopupClosed);
+        let (hit, busy) = self
+            .run_with_busy(move |w| {
+                // A takeover since the agent asked: its press must not land
+                // after the release the takeover sent.
+                if down && stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(None);
                 }
-                if hit.is_some()
-                    && let Some(g) = &mut w.gesture
-                {
-                    g.agent = true;
+                if down {
+                    w.aim = aim;
+                    w.closed = false;
+                    let hit = w.mouse_down(
+                        at,
+                        Button::Left,
+                        1,
+                        flags(m),
+                        PointerSource::Agent(&stopped),
+                    );
+                    w.aim = None;
+                    if std::mem::take(&mut w.closed) {
+                        return Err(PopupClosed);
+                    }
+                    if hit.is_some()
+                        && let Some(g) = &mut w.posted
+                    {
+                        g.press = Press::AgentHeld;
+                    }
+                    Ok(hit)
+                } else {
+                    let target = w
+                        .posted
+                        .as_ref()
+                        .filter(|g| g.press.split())
+                        .map(|g| g.target);
+                    Ok(target.filter(|_| w.mouse_up(at, Button::Left, 1, flags(m))))
                 }
-                Ok(hit)
-            } else {
-                let target = w.gesture.as_ref().map(|g| g.target);
-                w.mouse_up(at, Button::Left, 1, flags(m));
-                Ok(target)
-            }
-        })
-        .await
-        .unwrap_or(Ok(None))
+            })
+            .await
+            .unwrap_or((Ok(None), None));
+        Ok((hit?, busy))
+    }
+
+    /// A pending release can wait an entire App Turn. Runs `guard` with whether
+    /// an agent-held posted press is active and returns its value, only after
+    /// that wait and before showing or sending the move.
+    pub(crate) async fn prepare_agent_move<T, E>(
+        &self,
+        guard: impl AsyncFnOnce(bool) -> Result<T, E>,
+    ) -> Result<T, PrepareError<E>> {
+        let epoch = self.takeover_epoch();
+        let press = self.prepare_pointer(epoch, Worker::ready_for_move).await?;
+        let route = guard(press == Some(Press::AgentHeld))
+            .await
+            .map_err(PrepareError::Guard)?;
+        self.check_epoch(epoch)?;
+        Ok(route)
     }
 
     /// The agent moves the pointer: a drag while it holds the button down.
-    pub(crate) async fn move_to(&self, to: (f64, f64)) -> Result<(), Interrupted> {
+    pub(crate) async fn move_to(&self, to: (f64, f64), m: Modifiers) -> Result<bool, Interrupted> {
         let stopped = self.stopped.clone();
         self.run(move |w| {
             let source = PointerSource::Agent(&stopped);
             if !source.allowed() {
                 return Err(Interrupted { sent: false });
             }
-            let sent = if w.gesture.as_ref().is_some_and(|g| g.agent) {
+            let sent = if w
+                .posted
+                .as_ref()
+                .is_some_and(|g| g.press == Press::AgentHeld)
+            {
                 w.mouse_dragged_while(to, Button::Left, CGEventFlags::empty(), || source.allowed())
             } else {
-                w.mouse_moved(to, CGEventFlags::empty(), source)
+                w.mouse_moved(to, flags(m), source)
             };
             if !source.allowed() {
                 return Err(Interrupted { sent });
             }
-            Ok(())
+            Ok(sent)
         })
         .await
-        .unwrap_or(Ok(()))
+        .unwrap_or(Ok(false))
     }
 
     /// Wheel clicks as a wheel sends them: a few lines per event, a frame

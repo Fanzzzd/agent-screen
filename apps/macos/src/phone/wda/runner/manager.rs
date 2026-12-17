@@ -7,9 +7,10 @@ use super::launch::{kill_slot, run_for_device};
 use crate::phone::wda::WdaTarget;
 use crate::phone::xcode;
 use agent_screen_model::wda::{WdaFailure, WdaPhase};
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::process::Child;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 const ENV_CACHE_TTL: Duration = Duration::from_secs(10);
@@ -37,11 +38,11 @@ impl ActiveRunner {
                 if let Some(handle) = abort {
                     handle.abort();
                 }
-                let mut guard = cancel.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut guard = cancel.lock();
                 if let Some(tx) = guard.take()
                     && tx.send(()).is_err()
                 {
-                    log::debug!("wda: idevice watcher already exited before stop signal");
+                    tracing::debug!("wda: idevice watcher already exited before stop signal");
                 }
             }
             Self::Xcode(slot) => {
@@ -89,7 +90,7 @@ pub(crate) fn cached_environment() -> WdaEnvironment {
             has_xctestrun: find_xctestrun().is_some(),
         };
     }
-    let g = manager().lock().unwrap_or_else(PoisonError::into_inner);
+    let g = manager().lock();
     if let Some((_, env)) = &g.env_cache {
         return env.clone();
     }
@@ -108,7 +109,7 @@ pub(crate) fn cached_environment() -> WdaEnvironment {
 /// main thread and cache the result for [`ENV_CACHE_TTL`].
 pub(crate) fn probe_environment(force: bool) -> WdaEnvironment {
     if !force && !xcode::no_xcode_override() {
-        let g = manager().lock().unwrap_or_else(PoisonError::into_inner);
+        let g = manager().lock();
         if let Some((at, env)) = &g.env_cache
             && at.elapsed() < ENV_CACHE_TTL
         {
@@ -128,10 +129,7 @@ pub(crate) fn probe_environment(force: bool) -> WdaEnvironment {
         team_id,
         has_xctestrun: find_xctestrun().is_some(),
     };
-    manager()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .env_cache = Some((Instant::now(), env.clone()));
+    manager().lock().env_cache = Some((Instant::now(), env.clone()));
     env
 }
 
@@ -139,7 +137,6 @@ pub(crate) fn probe_environment(force: bool) -> WdaEnvironment {
 pub(crate) fn phase(udid: &str) -> WdaPhase {
     manager()
         .lock()
-        .unwrap_or_else(PoisonError::into_inner)
         .runners
         .get(udid)
         .map(|r| r.phase.clone())
@@ -148,7 +145,7 @@ pub(crate) fn phase(udid: &str) -> WdaPhase {
 
 /// Diagnostics snapshot for `debugPhones`.
 pub(crate) fn debug_state() -> serde_json::Value {
-    let g = manager().lock().unwrap_or_else(PoisonError::into_inner);
+    let g = manager().lock();
     let runners: serde_json::Map<String, serde_json::Value> = g
         .runners
         .iter()
@@ -183,7 +180,7 @@ pub(super) fn set_phase(
     on_change: &(dyn Fn() + Send + Sync),
 ) {
     let changed = {
-        let mut g = manager().lock().unwrap_or_else(PoisonError::into_inner);
+        let mut g = manager().lock();
         let entry = g.runners.entry(udid.to_string()).or_default();
         if entry.generation != generation {
             return;
@@ -200,14 +197,13 @@ pub(super) fn set_phase(
 pub(super) fn generation_current(udid: &str, generation: u64) -> bool {
     manager()
         .lock()
-        .unwrap_or_else(PoisonError::into_inner)
         .runners
         .get(udid)
         .is_some_and(|r| r.generation == generation)
 }
 
 pub(super) fn clear_active_if_current(udid: &str, generation: u64) -> bool {
-    let mut g = manager().lock().unwrap_or_else(PoisonError::into_inner);
+    let mut g = manager().lock();
     let Some(entry) = g.runners.get_mut(udid) else {
         return false;
     };
@@ -220,10 +216,10 @@ pub(super) fn clear_active_if_current(udid: &str, generation: u64) -> bool {
 
 /// Start (and build/sign if needed) `WebDriverAgentRunner` on a WDA-routed USB
 /// iPhone in a background thread. Accepting [`WdaTarget`] guarantees an iOS 27+
-/// `IosCoreDevice` phone can never invoke WDA setup (ADR 0037).
+/// `IosCoreDevice` phone can never invoke WDA setup.
 pub(crate) fn start_async(target: WdaTarget, on_change: impl Fn() + Send + Sync + 'static) {
     if target.is_remote() {
-        log::warn!(
+        tracing::warn!(
             "wda: ignoring start_async for remote WDA endpoint {}",
             target.serial()
         );
@@ -231,7 +227,7 @@ pub(crate) fn start_async(target: WdaTarget, on_change: impl Fn() + Send + Sync 
     }
     let udid = target.serial().to_string();
     let (generation, prev) = {
-        let mut g = manager().lock().unwrap_or_else(PoisonError::into_inner);
+        let mut g = manager().lock();
         let entry = g.runners.entry(udid.clone()).or_default();
         if entry.phase.is_busy() {
             return;
@@ -255,7 +251,7 @@ pub(crate) fn start_async(target: WdaTarget, on_change: impl Fn() + Send + Sync 
             run_for_device(&target, generation, &on_change_bg);
         })
     {
-        log::warn!("wda {udid}: failed to spawn runner thread: {err}");
+        tracing::warn!("wda {udid}: failed to spawn runner thread: {err}");
         set_phase(
             &udid,
             generation,
@@ -270,7 +266,7 @@ pub(crate) fn start_async(target: WdaTarget, on_change: impl Fn() + Send + Sync 
 /// Stop any managed WDA runner (`idevice` `XCTest` or `xcodebuild`) for `udid`.
 pub(crate) fn stop_for_device(udid: &str) {
     let active = {
-        let mut g = manager().lock().unwrap_or_else(PoisonError::into_inner);
+        let mut g = manager().lock();
         let Some(entry) = g.runners.get_mut(udid) else {
             return;
         };
@@ -286,7 +282,7 @@ pub(crate) fn stop_for_device(udid: &str) {
 /// Stop every managed WDA runner when Agent Screen quits.
 pub(crate) fn shutdown_all() {
     let active: Vec<ActiveRunner> = {
-        let mut g = manager().lock().unwrap_or_else(PoisonError::into_inner);
+        let mut g = manager().lock();
         g.runners
             .values_mut()
             .filter_map(|r| {

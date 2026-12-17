@@ -1,10 +1,10 @@
-//! place_window and launch_app with a Chromium browser that already runs,
-//! on a throwaway profile. place_window reported "the app rejected the
+//! `place_window` and `launch_app` with a Chromium browser that already runs,
+//! on a throwaway profile. `place_window` reported "the app rejected the
 //! change" for a Dia window that had moved and resized (#167); Chrome
 //! answers these frame writes without an error, and placesize covers an
 //! app that answers with one. A running browser opened a file path as a tab
-//! of its front window, which may be the user's, and launch_app said
-//! existing_window or still_opening (#168): a browser now gets a window of
+//! of its front window, which may be the user's, and `launch_app` said
+//! `existing_window` or `still_opening` (#168): a browser now gets a window of
 //! its own for a file, as for a URL.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e placebrowser
@@ -34,7 +34,6 @@ fn main() -> ExitCode {
     })
 }
 
-/// The `window` frame place_window returned, as [x, y, width, height].
 fn frame(result: &ToolResult) -> Option<[f64; 4]> {
     let w = result.get("window");
     Some([
@@ -50,7 +49,7 @@ fn near(a: f64, b: f64) -> bool {
 }
 
 fn test(profile: &std::path::Path) -> Result<()> {
-    let _ = std::fs::remove_dir_all(profile);
+    fs_err::remove_dir_all(profile).ok();
     let client = McpClient::start(&[])?;
     let made = client.call("create_display", json!({ "width": 1280, "height": 800 }))?;
     let id = made.display_id().context("display id")?;

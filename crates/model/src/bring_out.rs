@@ -15,6 +15,8 @@
 
 use crate::model::Rect;
 use crate::placement::PutAway;
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// The window server's layer for status items (`kCGStatusWindowLevel`).
 pub const STATUS_LAYER: i64 = 25;
@@ -35,6 +37,10 @@ pub fn is_menu_extra(layer: i64, frame: Rect, displays: &[Rect]) -> bool {
 
 /// Another window of the app than the one coming out, as macOS reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts the shell reports, each read on its own"
+)]
 pub struct OtherWindow {
     /// The window server lists it on screen, at any level and any size,
     /// on any display.
@@ -110,16 +116,16 @@ impl Refusal {
     /// only: what Agent Screen won't change on the user's screen.
     pub fn reason(self) -> &'static str {
         match self {
-            Refusal::AppHidden => {
+            Self::AppHidden => {
                 "its app is hidden with other windows, and showing it would bring them back onto the user's screen"
             }
-            Refusal::NotMinimized => {
+            Self::NotMinimized => {
                 "it is off screen but not minimized: on another macOS Space, or closed"
             }
-            Refusal::AppInFront => {
+            Self::AppInFront => {
                 "it is minimized and its app is the user's front app, where taking it out of the Dock would take the user's typing"
             }
-            Refusal::OtherWindows => {
+            Self::OtherWindows => {
                 "it is minimized and its app has other windows the user can see, which taking it out of the Dock unseen would hide for a moment"
             }
         }
@@ -214,15 +220,15 @@ pub enum Step {
 
 impl Step {
     /// Every step, in the order they are tried.
-    pub const ORDER: [Step; 4] = [Step::HidApp, Step::LeftDock, Step::Moved, Step::Shown];
+    pub const ORDER: [Self; 4] = [Self::HidApp, Self::LeftDock, Self::Moved, Self::Shown];
 
     /// What undoes this step alone, up to the move.
     fn inverse(self) -> Option<Undo> {
         match self {
-            Step::HidApp => Some(Undo::ShowApp),
-            Step::LeftDock => Some(Undo::Minimize),
-            Step::Moved => Some(Undo::RestoreFrame),
-            Step::Shown => None,
+            Self::HidApp => Some(Undo::ShowApp),
+            Self::LeftDock => Some(Undo::Minimize),
+            Self::Moved => Some(Undo::RestoreFrame),
+            Self::Shown => None,
         }
     }
 }
@@ -344,7 +350,7 @@ pub fn after_failed(plan: &[Undo], failed: usize, on_agent_display: bool) -> Vec
     }
 }
 
-/// The windows off screen place_window may take, by window id and why
+/// The windows off screen `place_window` may take, by window id and why
 /// each is off screen, best first: those it can bring out, the oldest
 /// first, an app's main window before the ones it opened from it. The
 /// window server lists windows off screen in no useful order.

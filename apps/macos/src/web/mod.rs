@@ -12,11 +12,13 @@ use crate::mac::capture::Latest;
 use crate::model::DisplayId;
 use agent_screen_model::web_preview::TOKEN_BYTES;
 use futures::channel::mpsc;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::ffi::c_void;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -33,7 +35,7 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_CONNECTIONS: usize = 32;
 const MAX_REQUEST_BYTES: usize = 8192;
 
-pub enum Event {
+pub(crate) enum Event {
     Subscribe {
         display: DisplayId,
         fps: i32,
@@ -60,56 +62,71 @@ unsafe extern "C" {
 
 fn random_token_bytes() -> [u8; TOKEN_BYTES] {
     let mut out = [0u8; TOKEN_BYTES];
+    // SAFETY: the pointer and length describe `out`, which is writable for exactly that many bytes.
     unsafe { arc4random_buf(out.as_mut_ptr().cast(), out.len()) };
     out
+}
+
+#[derive(Serialize)]
+struct WebStateFile {
+    port: u16,
+    pid: u32,
+}
+
+#[derive(Deserialize)]
+struct WebStateOwner {
+    pid: u32,
+}
+
+fn owns_state_file(contents: &str, pid: u32) -> bool {
+    let Ok(value @ Value::Object(_)) = serde_json::from_str::<Value>(contents) else {
+        return false;
+    };
+    serde_json::from_value::<WebStateOwner>(value).is_ok_and(|state| state.pid == pid)
 }
 
 fn write_state_file(port: u16) -> std::io::Result<()> {
     let path = agent_screen_mcp::endpoint::web_state_path();
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        fs_err::create_dir_all(parent)?;
+        fs_err::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).ok();
     }
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    let body = json!({
-        "port": port,
-        "pid": std::process::id(),
+    let body = serde_json::to_string(&WebStateFile {
+        port,
+        pid: std::process::id(),
     })
-    .to_string();
-    std::fs::write(&tmp, body)?;
-    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    std::fs::rename(&tmp, &path)?;
+    .map_err(std::io::Error::other)?;
+    fs_err::write(&tmp, body)?;
+    fs_err::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).ok();
+    fs_err::rename(&tmp, &path)?;
     Ok(())
 }
 
 /// Write the state file again, after a panic the app lived through
 /// removed it.
-pub fn restore_state() {
+pub(crate) fn restore_state() {
     if let Some(state) = SERVER.get()
         && let Err(error) = write_state_file(state.port)
     {
-        log::warn!("web preview: couldn't write its state file again: {error}");
+        tracing::warn!("web preview: couldn't write its state file again: {error}");
     }
 }
 
 /// Remove this process's web preview state file on shutdown or panic.
-pub fn delete_state() {
+pub(crate) fn delete_state() {
     let path = agent_screen_mcp::endpoint::web_state_path();
-    let Ok(contents) = std::fs::read_to_string(&path) else {
+    let Ok(contents) = fs_err::read_to_string(&path) else {
         return;
     };
-    let owns = serde_json::from_str::<Value>(&contents)
-        .ok()
-        .and_then(|v| v.get("pid")?.as_u64())
-        .is_none_or(|pid| pid == std::process::id() as u64);
-    if owns {
-        let _ = std::fs::remove_file(path);
+    if owns_state_file(&contents, std::process::id()) {
+        fs_err::remove_file(path).ok();
     }
 }
 
 /// Start listening on `127.0.0.1:0`, write the per-instance state file, and
 /// return the stream subscription events for the main thread.
-pub fn start() -> anyhow::Result<mpsc::UnboundedReceiver<Event>> {
+pub(crate) fn start() -> anyhow::Result<mpsc::UnboundedReceiver<Event>> {
     let std_listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
     std_listener.set_nonblocking(true)?;
     let port = std_listener.local_addr()?.port();
@@ -134,14 +151,14 @@ pub fn start() -> anyhow::Result<mpsc::UnboundedReceiver<Event>> {
                 registry: Mutex::new(Registry::default()),
                 runtime: handle,
             });
-            let _ = SERVER.set(state.clone());
-            let _ = ready_tx.send(());
+            SERVER.set(state.clone()).ok();
+            ready_tx.send(()).ok();
 
             runtime.block_on(async move {
                 let listener = match TcpListener::from_std(std_listener) {
                     Ok(listener) => listener,
                     Err(error) => {
-                        log::warn!("web preview listener failed: {error}");
+                        tracing::warn!("web preview listener failed: {error}");
                         return;
                     }
                 };
@@ -149,24 +166,26 @@ pub fn start() -> anyhow::Result<mpsc::UnboundedReceiver<Event>> {
                 // each connection holds a descriptor the control socket and
                 // the display records also need (#288).
                 let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+                let mut connections = tokio::task::JoinSet::new();
                 loop {
+                    while connections.try_join_next().is_some() {}
                     match listener.accept().await {
                         Ok((stream, _)) => {
                             let Ok(slot) = slots.clone().try_acquire_owned() else {
-                                log::debug!(
+                                tracing::debug!(
                                     "web preview: {MAX_CONNECTIONS} connections open; closing another"
                                 );
                                 drop(stream);
                                 continue;
                             };
                             let state = state.clone();
-                            tokio::spawn(async move {
-                                let _ = http::serve_connection(state, stream).await;
+                            connections.spawn(async move {
+                                http::serve_connection(state, stream).await.ok();
                                 drop(slot);
                             });
                         }
                         Err(error) => {
-                            log::debug!("web preview accept failed: {error}");
+                            tracing::debug!("web preview accept failed: {error}");
                             tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                         }
                     }
@@ -174,24 +193,31 @@ pub fn start() -> anyhow::Result<mpsc::UnboundedReceiver<Event>> {
             });
         })?;
 
-    let _ = ready_rx.recv();
-    log::info!("web preview listening on 127.0.0.1:{port}");
+    ready_rx.recv().ok();
+    tracing::info!("web preview listening on 127.0.0.1:{port}");
     Ok(events_rx)
+}
+
+fn doubled(points: f64) -> u32 {
+    crate::num::trunc_u32(points * 2.0)
 }
 
 /// Issue a fresh 128-bit token for `display` (`points` in display points) and
 /// return its loopback URL.
-pub fn register_display(
+pub(crate) fn register_display(
     display: DisplayId,
     label: impl Into<String>,
     points: (f64, f64),
 ) -> Option<String> {
     let state = SERVER.get()?;
-    let pixels = ((points.0 * 2.0) as u32, (points.1 * 2.0) as u32);
-    let mut reg = state.registry.lock().unwrap();
+    let pixels = (doubled(points.0), doubled(points.1));
+    let mut reg = state.registry.lock();
     if let Some(old_feed) = reg.feeds.remove(&display) {
         old_feed.expire();
-        let _ = state.events.unbounded_send(Event::Unsubscribe { display });
+        state
+            .events
+            .unbounded_send(Event::Unsubscribe { display })
+            .ok();
     }
     let token = reg
         .tokens
@@ -200,25 +226,31 @@ pub fn register_display(
 }
 
 /// Expire `display`'s token and stop any active web preview feed immediately.
-pub fn expire_display(display: DisplayId) {
-    let Some(state) = SERVER.get() else {
-        return;
-    };
-    let mut reg = state.registry.lock().unwrap();
-    let _ = reg.tokens.expire(display);
-    if let Some(feed) = reg.feeds.remove(&display) {
-        feed.expire();
-        let _ = state.events.unbounded_send(Event::Unsubscribe { display });
+pub(crate) fn expire_display(display: DisplayId) {
+    if let Some(state) = SERVER.get() {
+        expire_preview(state, display);
     }
 }
 
-pub fn preview_url(display: DisplayId) -> Option<String> {
+fn expire_preview(state: &ServerState, display: DisplayId) {
+    let mut reg = state.registry.lock();
+    let _ = reg.tokens.expire(display);
+    if let Some(feed) = reg.feeds.remove(&display) {
+        feed.expire();
+        state
+            .events
+            .unbounded_send(Event::Unsubscribe { display })
+            .ok();
+    }
+}
+
+pub(crate) fn preview_url(display: DisplayId) -> Option<String> {
     let state = SERVER.get()?;
-    let reg = state.registry.lock().unwrap();
+    let reg = state.registry.lock();
     reg.tokens.url_of(display, state.port)
 }
 
-pub fn debug_status() -> Value {
+pub(crate) fn debug_status() -> Value {
     let state_path = agent_screen_mcp::endpoint::web_state_path();
     let (encoded_frames, main_thread_encodes) = encode::counts();
     let Some(state) = SERVER.get() else {
@@ -232,7 +264,7 @@ pub fn debug_status() -> Value {
             "feedGeneration": Value::Null,
         });
     };
-    let reg = state.registry.lock().unwrap();
+    let reg = state.registry.lock();
     let active_clients: usize = reg
         .feeds
         .values()

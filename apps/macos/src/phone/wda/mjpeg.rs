@@ -21,7 +21,7 @@ pub(crate) async fn ensure_mjpeg_tuned_async(serial: &str) {
     let (provider, ports) = match resolve_provider(serial, route, PROBE_TIMEOUT).await {
         Ok(resolved) => resolved,
         Err(err) => {
-            log::warn!(
+            tracing::warn!(
                 "ios_usb {serial}: skipping WDA MJPEG tuning because resolve_provider failed: {err}"
             );
             return;
@@ -49,7 +49,7 @@ pub(crate) async fn ensure_mjpeg_tuned_async(serial: &str) {
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned),
             Err(err) => {
-                log::warn!(
+                tracing::warn!(
                     "ios_usb {serial}: GET /status failed before MJPEG tuning ({err}); creating fresh WDA session"
                 );
                 None
@@ -70,7 +70,7 @@ pub(crate) async fn ensure_mjpeg_tuned_async(serial: &str) {
             {
                 Ok(sid) => sid,
                 Err(err) => {
-                    log::warn!(
+                    tracing::warn!(
                         "ios_usb {serial}: failed to create WDA session for MJPEG tuning: {err}"
                     );
                     return;
@@ -89,7 +89,7 @@ pub(crate) async fn ensure_mjpeg_tuned_async(serial: &str) {
     )
     .await
     {
-        log::warn!(
+        tracing::warn!(
             "ios_usb {serial}: failed to apply WDA session settings for {sid} before MJPEG stream: {err}"
         );
     }

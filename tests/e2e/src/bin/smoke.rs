@@ -7,7 +7,7 @@
 
 use std::process::ExitCode;
 
-use agent_screen_tests::{McpClient, ToolResult, fail, json, now_ms, run, sleep_ms};
+use agent_screen_tests::{McpClient, ToolResult, e2e_println, fail, json, now_ms, run, sleep_ms};
 use anyhow::{Context, Result};
 use regex::Regex;
 
@@ -58,7 +58,7 @@ fn test(app: &str) -> Result<()> {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap_or(""))
         .collect();
-    println!("tools: {}", names.join(", "));
+    e2e_println!("tools: {}", names.join(", "));
 
     let created = client.call("create_display", json!({ "title": "Smoke test" }))?;
     let display_id = created.get("display_id").clone();
@@ -107,14 +107,14 @@ fn test(app: &str) -> Result<()> {
         state = press(&state, label)?;
     }
     let result = shown(&state);
-    println!(
+    e2e_println!(
         "act_on_element 2 × 3 → {} {}",
         result.as_deref().unwrap_or("none"),
         verdict(result.as_deref() == Some("6")),
     );
     let two = element(&before, "2");
     let now = element(&state, "2");
-    println!(
+    e2e_println!(
         "button 2 keeps its number: {} → {} {}",
         json!(two),
         json!(now),
@@ -135,7 +135,7 @@ fn test(app: &str) -> Result<()> {
         "get_window_state",
         json!({ "display_id": display_id, "window_id": window_id }),
     )?);
-    println!(
+    e2e_println!(
         "clicking the tree's center of 5 → {} {}",
         clicked.as_deref().unwrap_or("none"),
         verdict(clicked.as_deref() == Some("5")),

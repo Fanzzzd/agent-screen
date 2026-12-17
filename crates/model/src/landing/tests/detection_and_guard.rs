@@ -127,7 +127,7 @@ fn the_next_unit_is_five_plus_the_virtual_displays_online() {
     assert_eq!(next_unit(&[0, 5]), 6);
 }
 
-/// Replays the logs' create_display calls of 2026-11-18 under the new
+/// Replays the logs' `create_display` calls of 2026-11-18 under the new
 /// rules: each instance has its own guard, and mirrors go through one
 /// shared record, as the app's file. The units online are tracked from
 /// the logs, and every logged display got the unit `next_unit` gives.

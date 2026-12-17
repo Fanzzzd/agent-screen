@@ -11,7 +11,7 @@ use agent_screen_store::{FileSealer, Sealer, Store};
 use std::sync::OnceLock;
 
 /// This instance's store.
-pub fn store() -> &'static Store {
+pub(crate) fn store() -> &'static Store {
     static STORE: OnceLock<Store> = OnceLock::new();
     STORE.get_or_init(|| {
         let dir = agent_screen_mcp::endpoint::state_dir();
@@ -22,7 +22,7 @@ pub fn store() -> &'static Store {
 
 /// Which sealer keeps this instance's seal key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SealerKind {
+pub(crate) enum SealerKind {
     /// `seal.key` in the state folder: debug and unsigned builds.
     File,
     /// The login keychain: a release signed by a team.
@@ -30,10 +30,10 @@ pub enum SealerKind {
 }
 
 impl SealerKind {
-    pub fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
-            SealerKind::File => "file",
-            SealerKind::Keychain => "keychain",
+            Self::File => "file",
+            Self::Keychain => "keychain",
         }
     }
 }
@@ -43,12 +43,12 @@ impl SealerKind {
 /// team signed, keeps its key in a file and never calls Security.framework;
 /// a signed release keeps it in the login keychain, and rejects a file
 /// key's seals.
-pub fn sealer() -> &'static dyn Sealer {
+pub(crate) fn sealer() -> &'static dyn Sealer {
     static SEALER: OnceLock<Box<dyn Sealer>> = OnceLock::new();
     SEALER.get_or_init(make_sealer).as_ref()
 }
 
-pub fn sealer_kind() -> SealerKind {
+pub(crate) fn sealer_kind() -> SealerKind {
     if signing_team().is_some() {
         SealerKind::Keychain
     } else {
@@ -59,17 +59,17 @@ pub fn sealer_kind() -> SealerKind {
 /// The team that signed this release, which its keychain item must name;
 /// None in a debug build, which never asks Security.framework.
 fn signing_team() -> Option<&'static str> {
+    static TEAM: OnceLock<Option<String>> = OnceLock::new();
     if cfg!(debug_assertions) {
         return None;
     }
-    static TEAM: OnceLock<Option<String>> = OnceLock::new();
     TEAM.get_or_init(crate::mac::keychain::team_id).as_deref()
 }
 
 fn make_sealer() -> Box<dyn Sealer> {
     let instance = agent_screen_mcp::endpoint::instance();
     let kind = sealer_kind();
-    log::info!("state: seal key in the {}", kind.as_str());
+    tracing::info!("state: seal key in the {}", kind.as_str());
     match signing_team() {
         None => Box::new(FileSealer::open(
             &agent_screen_mcp::endpoint::state_dir(),
@@ -92,80 +92,38 @@ fn make_sealer() -> Box<dyn Sealer> {
 /// `AgentScreen state dump [--instance <name>]`: every record of the
 /// instance's and the Mac's databases, with their health, as JSON. Reads
 /// only: a database that isn't there stays so.
-pub fn dump_command(args: &[String]) -> i32 {
-    let instance = match dump_instance(args, agent_screen_mcp::endpoint::instance()) {
-        Ok(instance) => instance,
-        Err(message) => {
-            eprintln!("{message}");
-            return 2;
-        }
-    };
+pub(crate) fn dump_command(instance: Option<String>) -> i32 {
+    let instance = instance.or_else(agent_screen_mcp::endpoint::instance);
     let dir = agent_screen_mcp::endpoint::state_dir();
     let dump = Store::open(&dir, instance.as_deref()).dump();
     match serde_json::to_string_pretty(&dump.to_json()) {
-        Ok(text) => {
-            println!("{text}");
-            0
-        }
+        Ok(text) => cli_out!("{text}\n").map_or_else(|c| c, |()| 0),
         Err(error) => {
-            eprintln!("{error}");
+            cli_err!("{error}\n");
             1
         }
     }
 }
 
-/// The instance `state dump` reads: `--instance <name>` as
-/// `AGENTSCREEN_INSTANCE=<name>` names it, so `--instance default` is the
-/// instance named `default`, not the user's app; without it, this
-/// process's instance (`current`), None for the user's app.
-fn dump_instance(args: &[String], current: Option<String>) -> Result<Option<String>, String> {
-    let mut instance = current;
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--instance" => match args.next() {
-                Some(name) if valid_instance(name) => instance = Some(name.clone()),
-                _ => return Err("--instance takes letters, digits and dashes".into()),
-            },
-            other => {
-                return Err(format!(
-                    "usage: AgentScreen state dump [--instance <name>] (not {other})"
-                ));
-            }
-        }
+/// Validates `--instance <name>` (letters, digits, and dashes).
+pub(crate) fn parse_instance(name: &str) -> Result<String, String> {
+    if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        Ok(name.to_string())
+    } else {
+        Err("--instance takes letters, digits and dashes".into())
     }
-    Ok(instance)
-}
-
-fn valid_instance(name: &str) -> bool {
-    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
 #[cfg(test)]
 mod tests {
-    use super::dump_instance;
-
-    fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| s.to_string()).collect()
-    }
+    use super::parse_instance;
 
     #[test]
-    fn state_dump_names_instances_as_the_environment_does() {
-        assert_eq!(dump_instance(&args(&[]), None), Ok(None));
-        assert_eq!(
-            dump_instance(&args(&[]), Some("e2e".into())),
-            Ok(Some("e2e".into()))
-        );
-        assert_eq!(
-            dump_instance(&args(&["--instance", "default"]), None),
-            Ok(Some("default".into()))
-        );
-        assert_eq!(
-            dump_instance(&args(&["--instance", "Default"]), None),
-            Ok(Some("Default".into()))
-        );
-        assert!(dump_instance(&args(&["--instance"]), None).is_err());
-        assert!(dump_instance(&args(&["--instance", "a/b"]), None).is_err());
-        assert!(dump_instance(&args(&["--other"]), None).is_err());
+    fn state_dump_validates_instance_names() {
+        assert_eq!(parse_instance("default").as_deref(), Ok("default"));
+        assert_eq!(parse_instance("Default").as_deref(), Ok("Default"));
+        assert_eq!(parse_instance("e2e-1").as_deref(), Ok("e2e-1"));
+        assert!(parse_instance("").is_err());
+        assert!(parse_instance("a/b").is_err());
     }
 }

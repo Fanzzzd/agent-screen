@@ -175,7 +175,7 @@ fn perform_on(wire: &impl Wire, source: (u32, u32), action: &PhoneAction) -> Per
     if let Some(finger) = tracked.finger.get()
         && let Err(lift_err) = wire.touch(TouchAction::Up, finger.point, finger.source)
     {
-        log::debug!("scrcpy: cleanup finger-up after partial failure did not send: {lift_err}");
+        tracing::debug!("scrcpy: cleanup finger-up after partial failure did not send: {lift_err}");
     }
     PerformOutcome::PartialFailure(e)
 }

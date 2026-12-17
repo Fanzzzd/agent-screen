@@ -6,7 +6,8 @@ use crate::mac::input::Forwarder;
 use crate::mac::windows;
 use crate::model::{DisplayId, Displays, EndReason, Owner, WindowId, WindowTarget};
 use gpui::Context;
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 const DISCONNECT_GRACE: Duration = Duration::from_millis(2000);
@@ -25,30 +26,35 @@ fn disconnect_grace() -> Duration {
 impl Core {
     /// The user left the Viewer: each display hands key focus back to the
     /// user's windows its keys took it from.
-    pub fn hand_back_keys(&self) {
+    pub(crate) fn hand_back_keys(&self) {
         for forwarder in self.forwarders.values() {
             forwarder.hand_back();
         }
     }
 
     /// The display's input queue, if it has one yet.
-    pub fn existing_forwarder(&self, id: DisplayId) -> Option<Forwarder> {
+    pub(crate) fn existing_forwarder(&self, id: DisplayId) -> Option<Forwarder> {
         self.forwarders.get(&id).cloned()
     }
 
     /// One input queue per display, so each display remembers its own
     /// focused window. The Viewer and the Agent Session of a display share it.
-    pub fn forwarder(&mut self, id: DisplayId) -> Forwarder {
+    pub(crate) fn forwarder(&mut self, id: DisplayId) -> Forwarder {
+        let takeover = self.displays.takeover(id);
         self.forwarders
             .entry(id)
-            .or_insert_with(|| Forwarder::for_display(id))
+            .or_insert_with(|| {
+                let forwarder = Forwarder::for_display(id);
+                forwarder.takeover(takeover);
+                forwarder
+            })
             .clone()
     }
 
     /// Lifetime-scoped atomic flag that stays `true` only while `(id, lifetime)`
     /// remains the same live display (never turned back on if the display ends,
     /// enters Review, or is replaced by a Spare with the same `DisplayId`).
-    pub fn live_flag(
+    pub(crate) fn live_flag(
         &mut self,
         id: DisplayId,
         lifetime: u64,
@@ -77,7 +83,7 @@ impl Core {
 
     /// Take on a display only after its position is verified. New displays
     /// arrive parked; a reused or resized spare must still be safe.
-    pub fn adopt(
+    pub(crate) fn adopt(
         &mut self,
         handle: VirtualDisplay,
         name: String,
@@ -89,7 +95,7 @@ impl Core {
         let mut virtual_ids = self.virtual_ids();
         virtual_ids.push(id);
         if !display::is_tucked(id, &virtual_ids) {
-            log::warn!("display {id}: refusing to adopt an unverified position");
+            tracing::warn!("display {id}: refusing to adopt an unverified position");
             crate::lifecycle::note("released", id, "unsafe at adoption");
             return None;
         }
@@ -122,7 +128,7 @@ impl Core {
         clippy::too_many_arguments,
         reason = "user-display attachment registers display metadata, bounds, and session identity"
     )]
-    pub fn attach_user_display(
+    pub(crate) fn attach_user_display(
         &mut self,
         id: DisplayId,
         name: String,
@@ -158,8 +164,8 @@ impl Core {
                     }
                     if let Some(o) = &mut d.owner {
                         o.connection = connection;
-                        o.title = owner.title.clone();
-                        o.client = owner.client.clone();
+                        o.title.clone_from(&owner.title);
+                        o.client.clone_from(&owner.client);
                     }
                 }
                 self.displays
@@ -196,7 +202,7 @@ impl Core {
     pub(crate) fn rebind_session_in<H>(
         displays: &mut Displays<H>,
         input_queue: &mut agent_screen_model::input_queue::InputQueue,
-        closed: &HashSet<u64>,
+        closed: &FxHashSet<u64>,
         key: &str,
         connection: u64,
         now_ms: u64,
@@ -212,7 +218,7 @@ impl Core {
     /// Track an incoming non-debug request on `connection`, rebinding any
     /// disconnect-grace displays when `named_key` is given while rejecting
     /// closed connections (`M1`, `L3`). Returns `(resolved_key, rebound_any)`.
-    pub fn begin_session_call(
+    pub(crate) fn begin_session_call(
         &mut self,
         connection: u64,
         named_key: Option<&str>,
@@ -238,8 +244,8 @@ impl Core {
     pub(crate) fn begin_session_call_in<H>(
         displays: &mut Displays<H>,
         input_queue: &mut agent_screen_model::input_queue::InputQueue,
-        closed: &HashSet<u64>,
-        sessions: &mut HashMap<u64, String>,
+        closed: &FxHashSet<u64>,
+        sessions: &mut FxHashMap<u64, String>,
         connection: u64,
         named_key: Option<&str>,
         shown: Option<DisplayId>,
@@ -267,7 +273,7 @@ impl Core {
 
     /// Look up and rebind `key`'s latest live display for `createDisplay`
     /// reuse on open `connection`, rejecting closed connections (`M1`, `L3`).
-    pub fn reuse_session_display(
+    pub(crate) fn reuse_session_display(
         &mut self,
         connection: u64,
         key: &str,
@@ -286,7 +292,7 @@ impl Core {
     pub(crate) fn reuse_session_display_in<H>(
         displays: &mut Displays<H>,
         input_queue: &mut agent_screen_model::input_queue::InputQueue,
-        closed: &HashSet<u64>,
+        closed: &FxHashSet<u64>,
         connection: u64,
         key: &str,
         now_ms: u64,
@@ -299,16 +305,16 @@ impl Core {
         Some(id)
     }
 
-    /// The Agent Session stops using display `id`: by end_display, or the
+    /// The Agent Session stops using display `id`: by `end_display`, or the
     /// user closing it. Its other displays go on.
-    pub fn end(&mut self, id: DisplayId, reason: EndReason, cx: &mut Context<Self>) {
+    pub(crate) fn end(&mut self, id: DisplayId, reason: EndReason, cx: &mut Context<Self>) {
         if self.displays.end(id, reason) {
             self.finished(&[id], cx);
         }
     }
 
     /// What the platform does once for each display the model just ended,
-    /// whichever way it ended: end_display, the user closing it, or the
+    /// whichever way it ended: `end_display`, the user closing it, or the
     /// session's connection closing, which ends all of its displays
     /// (ADR 0004, ADR 0016).
     fn finished(&mut self, ended: &[DisplayId], cx: &mut Context<Self>) {
@@ -337,8 +343,8 @@ impl Core {
             if let Some(forwarder) = self.forwarders.get(&id) {
                 forwarder.stop_agent(true);
             }
-            crate::control::agent::release_hold(id);
-            crate::control::agent::forget_display(id);
+            super::hooks::release_hold(id);
+            super::hooks::forget_display(id);
             stop_recording(id, cx);
             if !enters_review {
                 // Physical User Displays detach cleanly without Review Display,
@@ -353,7 +359,7 @@ impl Core {
             // An ended display takes no more windows, from catches either.
             // An app it handed to a live display of the session is caught
             // there instead.
-            let mut handed: std::collections::BTreeMap<DisplayId, Vec<i32>> = Default::default();
+            let mut handed = std::collections::BTreeMap::<DisplayId, Vec<i32>>::new();
             for (display, catch) in &self.kept_catches {
                 if *display == id
                     && let Some(to) = self.displays.starter_of(catch.pid())
@@ -363,18 +369,18 @@ impl Core {
             }
             self.kept_catches.retain(|(display, _)| *display != id);
             for (to, pids) in handed {
-                crate::control::agent::catch_again(cx.entity(), to, pids, cx);
+                super::hooks::catch_again(cx.entity(), to, pids, cx);
             }
             // A window it took on a visit goes back, and one a session
             // waits for goes on, instead of home (ADR 0030).
-            let moving = crate::control::turn::display_ended(self, id);
+            let moving = super::hooks::display_ended_turn(self, id);
             if !moving.is_empty() {
                 let core = cx.entity();
-                cx.spawn(async move |_, cx| crate::control::turn::kick(&core, cx))
+                cx.spawn(async move |_, cx| super::hooks::kick_turn(&core, cx))
                     .detach();
             }
             self.return_handovers(id, &moving, cx);
-            crate::control::turn::reconcile_ended_handovers(self, cx);
+            super::hooks::reconcile_ended_handovers(self, cx);
         }
         cx.notify();
         schedule_sweep(cx);
@@ -382,7 +388,12 @@ impl Core {
 
     /// The user took the display over, or handed it back: an agent's
     /// typing or drag in flight stops while they're in control.
-    pub fn stop_agent_input(&self, id: DisplayId, stop: bool) {
+    pub(crate) fn stop_agent_input(
+        &self,
+        id: DisplayId,
+        takeover: agent_screen_model::takeover_end::Takeover,
+    ) {
+        let stop = takeover.on;
         // Before anything renders or a card takes the keyboard: the
         // Viewer's composition ends with the Takeover.
         crate::mac::viewer_input::takeover_changed(id, stop);
@@ -391,14 +402,14 @@ impl Core {
             serde_json::json!({ "action": if stop { "takeoverStart" } else { "takeoverEnd" } }),
         );
         if let Some(forwarder) = self.forwarders.get(&id) {
-            forwarder.stop_agent(stop);
+            forwarder.takeover(takeover);
         }
         if stop {
-            crate::control::agent::release_hold(id);
+            super::hooks::release_hold(id);
         }
     }
 
-    pub fn connection_closed(&mut self, connection: u64, cx: &mut Context<Self>) {
+    pub(crate) fn connection_closed(&mut self, connection: u64, cx: &mut Context<Self>) {
         self.drain_dropped_calls();
         #[cfg(debug_assertions)]
         crate::mac::cg::clear_user_stage_connection(connection);
@@ -421,15 +432,16 @@ impl Core {
         }
         if marked > 0 {
             cx.notify();
-            let grace_ms = grace.as_millis() as u64;
+            let grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(grace).await;
-                let _ = this.update(cx, |core, cx| {
+                this.update(cx, |core, cx| {
                     let ended = core
                         .displays
                         .expire_disconnected(core.elapsed_ms(), grace_ms);
                     core.finished(&ended, cx);
-                });
+                })
+                .ok();
             })
             .detach();
         }
@@ -438,9 +450,9 @@ impl Core {
     pub(crate) fn disconnect_connection_in<H>(
         displays: &mut Displays<H>,
         input_queue: &mut agent_screen_model::input_queue::InputQueue,
-        closed: &mut HashSet<u64>,
+        closed: &mut FxHashSet<u64>,
         closed_order: &mut std::collections::VecDeque<u64>,
-        sessions: &mut HashMap<u64, String>,
+        sessions: &mut FxHashMap<u64, String>,
         connection: u64,
         now_ms: u64,
     ) -> usize {
@@ -464,7 +476,12 @@ impl Core {
     /// Drop a display using an off-thread `SpareSnapshot` (L3). An empty one
     /// stays connected as a spare while there is room; otherwise macOS removes
     /// it with its handle.
-    pub fn remove_with(&mut self, id: DisplayId, snap: &SpareSnapshot, cx: &mut Context<Self>) {
+    pub(crate) fn remove_with(
+        &mut self,
+        id: DisplayId,
+        snap: &SpareSnapshot,
+        cx: &mut Context<Self>,
+    ) {
         crate::web::expire_display(id);
         self.input_queue.end_display(id);
         #[cfg(debug_assertions)]
@@ -472,7 +489,7 @@ impl Core {
         stop_recording(id, cx);
         // Here too, not only in `finished`: a call that was waiting as
         // the display ended may have kept one since. A Spare has none.
-        crate::control::agent::forget_display(id);
+        super::hooks::forget_display(id);
         // Asked now, while the display still has its session: the probe is
         // from before, and the user may have changed the side since.
         let old = self.old_side();
@@ -568,7 +585,7 @@ impl Core {
     }
 
     /// The Transit Display closes once its last window left (ADR 0031).
-    pub fn close_transit_if_empty(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn close_transit_if_empty(&mut self, cx: &mut Context<Self>) {
         if self.displays.transit.closes() {
             self.sweep_ended(cx);
         }
@@ -577,7 +594,7 @@ impl Core {
     /// Ended displays with no window left close by themselves, and so
     /// does the Transit Display once its last window has left (ADR 0031).
     /// Window and display probes run off the UI thread (L3).
-    pub fn sweep_ended(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sweep_ended(&mut self, cx: &mut Context<Self>) {
         // Each ended display's recorded windows, less those the user took
         // back or gave away, as end_display lists them: one minimized, of a
         // hidden app or on another Space shows nowhere and still holds it
@@ -594,12 +611,8 @@ impl Core {
             .collect();
         let ended: Vec<DisplayId> = held.iter().map(|(id, _, _)| *id).collect();
         let transit = self.displays.transit.display;
-        let waiting: Vec<WindowId> = self
-            .displays
-            .transit
-            .windows()
-            .map(|w| w.target.window_id)
-            .collect();
+        let waiting: Vec<WindowTarget> =
+            self.displays.transit.windows().map(|w| w.target).collect();
         if ended.is_empty() && transit.is_none() {
             return;
         }
@@ -614,16 +627,18 @@ impl Core {
             let (snap, closed, away) = cx
                 .background_executor()
                 .spawn(async move {
-                    // A window its app closed has left the Transit Display.
+                    // A failed return may still be on a hidden Space with
+                    // no bounds. Use the same evidence as give-back.
                     let closed: Vec<WindowId> = waiting
                         .into_iter()
-                        .filter(|&w| crate::mac::cg::window_bounds(w).is_none())
+                        .filter(|&target| crate::dismissal::window_gone(target))
+                        .map(|target| target.window_id)
                         .collect();
                     let snap = Self::probe_spares(&probe_ids, &scope);
                     // Asked only of a display that shows nothing: one
                     // SkyLight call per recorded window off screen.
                     let shown = HashSet::new();
-                    let away: HashMap<DisplayId, usize> = held
+                    let away: FxHashMap<DisplayId, usize> = held
                         .into_iter()
                         .filter(|(id, _, _)| snap.counts.get(id) == Some(&0))
                         .map(|(id, recorded, not_its)| {
@@ -634,18 +649,18 @@ impl Core {
                     (snap, closed, away)
                 })
                 .await;
-            let _ = this.update(cx, |core, cx| {
+            this.update(cx, |core, cx| {
                 for id in ended {
                     let held_away = away.get(&id).copied().unwrap_or(0);
                     // Asked on every tick while it waits: debug only.
                     if held_away > 0 {
-                        log::debug!(
+                        tracing::debug!(
                             "display {id}: ended, still holding {held_away} window(s) off screen; it stays for review"
                         );
                     }
                     // Still ended: the user may have taken it back meanwhile.
                     if agent_screen_model::ended::sweepable(snap.counts.get(&id).copied(), held_away)
-                        && core.displays.get(id).is_some_and(|d| d.is_ended())
+                        && core.displays.get(id).is_some_and(agent_screen_model::model::Display::is_ended)
                         && !core.displays.turn_waits_on(id)
                     {
                         core.remove_with(id, &snap, cx);
@@ -655,8 +670,8 @@ impl Core {
                     return;
                 };
                 for w in closed {
-                    log::info!("transit: window {w} closed or its app quit");
-                    crate::control::agent::forget_reopened(w);
+                    tracing::info!("transit: window {w} closed or its app quit");
+                    super::hooks::forget_reopened(w);
                     core.displays.forget_on(t, w);
                     core.displays.transit.leave(w);
                     cx.notify();
@@ -665,10 +680,10 @@ impl Core {
                 // record left, keeps it: the sweep after its move closes it.
                 if core.displays.transit.closes() && snap.counts.get(&t) == Some(&0)
                 {
-                    log::info!("transit: display {t} is empty and closes");
+                    tracing::info!("transit: display {t} is empty and closes");
                     core.remove_with(t, &snap, cx);
                 }
-            });
+            }).ok();
         })
         .detach();
     }
@@ -680,7 +695,7 @@ fn schedule_sweep(cx: &mut Context<Core>) {
         cx.background_executor()
             .timer(Duration::from_millis(600))
             .await;
-        let _ = this.update(cx, |core, cx| core.sweep_ended(cx));
+        this.update(cx, Core::sweep_ended).ok();
     })
     .detach();
 }
@@ -702,19 +717,15 @@ fn stop_recording(id: DisplayId, cx: &mut Context<Core>) {
 /// Bounded O(1) wake signal for event-driven observers. Pushing into a
 /// bounded channel with `try_send` coalesces notifications while active so
 /// memory never grows between idle drains.
-pub(crate) struct WakeTx(std::sync::Mutex<futures::channel::mpsc::Sender<()>>);
+pub(crate) struct WakeTx(parking_lot::Mutex<futures::channel::mpsc::Sender<()>>);
 
 impl WakeTx {
     pub(crate) fn notify(&self) {
-        let _ = self
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .try_send(());
+        self.0.lock().try_send(()).ok();
     }
 }
 
 pub(crate) fn wake_channel() -> (WakeTx, futures::channel::mpsc::Receiver<()>) {
     let (tx, rx) = futures::channel::mpsc::channel(1);
-    (WakeTx(std::sync::Mutex::new(tx)), rx)
+    (WakeTx(parking_lot::Mutex::new(tx)), rx)
 }

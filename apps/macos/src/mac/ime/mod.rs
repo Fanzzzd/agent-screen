@@ -10,15 +10,15 @@
 //! `agent_screen_model::ime`.
 
 mod borrow;
-mod bounded;
+pub(crate) mod bounded;
 mod desk;
-mod handback;
+pub(crate) mod handback;
 mod idle;
-mod source;
-pub use borrow::{may_borrow, type_keys};
-pub use handback::return_front_unless;
-pub use idle::{note_posted, user_idle};
-pub use source::{current_kind, input_method_bundle, secure_input};
+pub(crate) mod source;
+pub(crate) use borrow::{may_borrow, type_keys};
+pub(crate) use handback::return_front_unless;
+pub(crate) use idle::{note_posted, tidy_user_idle, user_idle};
+pub(crate) use source::{current_kind, input_method_bundle, secure_input};
 
 #[cfg(test)]
 mod tests;
@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicI32, AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// The user must have left the keyboard and pointer alone this long.
-pub const QUIET: Duration = Duration::from_secs(2);
+pub(crate) const QUIET: Duration = Duration::from_secs(2);
 
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
@@ -59,16 +59,27 @@ unsafe extern "C" {
 
 /// The agent's app this module brought to the front, 0 for none. The guard
 /// that gives the front back to the user's app leaves it alone (issue #67).
+fn set_holding(pid: i32) {
+    use crate::mac::activation_hold::{Slot, set_slot};
+    if pid != 0 {
+        set_slot(Slot::Ime, true);
+    }
+    HOLDING.store(pid, Ordering::SeqCst);
+    if pid == 0 {
+        set_slot(Slot::Ime, false);
+    }
+}
+
 static HOLDING: AtomicI32 = AtomicI32::new(0);
 
 /// Whether a call here holds the front for `pid` now.
-pub fn holding(pid: i32) -> bool {
+pub(crate) fn holding(pid: i32) -> bool {
     HOLDING.load(Ordering::Relaxed) == pid
 }
 
 /// How a borrow ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Typed {
+pub(crate) enum Typed {
     All,
     /// The user pressed Stop on the Input Bar, menu, or Stop chord.
     Halted(usize),
@@ -96,7 +107,7 @@ pub enum Typed {
 /// stopped) and whether the user's previous app and window were confirmed
 /// back in front afterward.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BorrowOutcome {
+pub(crate) struct BorrowOutcome {
     pub typed: Typed,
     pub restored: bool,
 }
@@ -150,7 +161,7 @@ static STOP: AtomicU8 = AtomicU8::new(STOP_NONE);
 /// The user pressed Stop: no key goes after the one going now. Serializes
 /// under `armed_hold::STATE` so Stop can never land between a key-down
 /// authorization read and `CGEvent::post`.
-pub fn stop_typing() {
+pub(crate) fn stop_typing() {
     super::armed_hold::with_state_lock(|| {
         STOP.store(STOP_USER, Ordering::SeqCst);
     });
@@ -160,15 +171,17 @@ pub fn stop_typing() {
 /// switched out: stop the borrow without blaming it on a user Stop press.
 /// Never overwrites a user Stop press. `clear_stop` resets it for the next
 /// borrow.
-pub fn stop_typing_revoked() {
+pub(crate) fn stop_typing_revoked() {
     super::armed_hold::with_state_lock(|| {
-        let _ = STOP.compare_exchange(STOP_NONE, STOP_REVOKED, Ordering::SeqCst, Ordering::SeqCst);
+        // A user's Stop already there stays: the exchange then fails on purpose.
+        STOP.compare_exchange(STOP_NONE, STOP_REVOKED, Ordering::SeqCst, Ordering::SeqCst)
+            .ok();
     });
 }
 
 /// A borrow begins, before the bar shows its Stop: a Stop from an earlier
 /// one doesn't stop it.
-pub fn clear_stop() {
+pub(crate) fn clear_stop() {
     super::armed_hold::with_state_lock(|| {
         STOP.store(STOP_NONE, Ordering::SeqCst);
     });
@@ -187,11 +200,11 @@ fn stop_signal() -> Option<BorrowStop> {
 static BORROWS: AtomicUsize = AtomicUsize::new(0);
 
 /// One Keyboard Borrow, counted until dropped.
-pub struct Borrow(());
+pub(crate) struct Borrow(());
 
 impl Borrow {
     /// A borrow starts. Whether no other one was running.
-    pub fn start() -> (Self, bool) {
+    pub(crate) fn start() -> (Self, bool) {
         let before = BORROWS.fetch_add(1, Ordering::SeqCst);
         (Self(()), before == 0)
     }
@@ -204,6 +217,6 @@ impl Drop for Borrow {
 }
 
 /// A Keyboard Borrow's worker still has the user's keyboard.
-pub fn borrowing() -> bool {
+pub(crate) fn borrowing() -> bool {
     BORROWS.load(Ordering::SeqCst) > 0
 }

@@ -2,21 +2,14 @@
 //! while another process holds the write lock, and its writes land in
 //! order once the lock is free.
 
+mod common;
+
 use agent_screen_model::model::SerialSizes;
 use agent_screen_store::records::Identities;
 use agent_screen_store::{Record, Scope, Store, Unreadable};
+use common::folder;
 use rusqlite::Connection;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
-
-fn folder(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("as-later-{name}-{}", std::process::id()));
-    if dir.exists() {
-        assert!(std::fs::remove_dir_all(&dir).is_ok());
-    }
-    assert!(std::fs::create_dir_all(&dir).is_ok());
-    dir
-}
 
 #[derive(Default, Debug, PartialEq)]
 struct Log(String);
@@ -34,10 +27,12 @@ impl Record for Log {
 
 fn remember(store: &Store, serial: &str, uuid: &str) {
     let (serial, uuid) = (serial.to_string(), uuid.to_string());
-    store.update(|Identities(mut all)| {
-        all.insert(serial, uuid);
-        ((), Some(Identities(all)))
-    });
+    store
+        .update(|Identities(mut all)| {
+            all.insert(serial, uuid);
+            ((), Some(Identities(all)))
+        })
+        .expect("the identity update commits");
 }
 
 /// The hang: another process (the e2e instance, a second app) holds
@@ -60,7 +55,6 @@ fn an_update_waits_for_another_process_holding_the_write_lock() {
         let waited = writer.join().unwrap();
         assert!(waited >= Duration::from_millis(500), "{waited:?}");
     });
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -98,7 +92,6 @@ fn an_update_later_never_waits_for_another_processs_write_lock() {
     // In the order they were queued.
     assert_eq!(all.get("2").map(String::as_str), Some("C"));
     assert_eq!(all.get("3").map(String::as_str), Some("D"));
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

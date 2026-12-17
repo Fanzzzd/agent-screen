@@ -25,10 +25,8 @@ pub(in crate::control) fn display(
     live: bool,
     cx: &mut AsyncApp,
 ) -> Result<DisplayId, ControlError> {
-    let id = p
-        .int("displayId")
-        .ok_or_else(|| ControlError::invalid("displayId is required"))? as DisplayId;
-    let named = p.string("sessionKey").filter(|k| !k.is_empty());
+    let id = super::super::wire::display_id_arg(p)?;
+    let named = super::super::wire::session_key_arg(p);
     let own = |key: Option<&String>| named.is_some() && key == named.as_ref();
     core.read_with(cx, |c, _| match c.displays.get(id) {
         None => match c.displays.endings.get(id) {
@@ -142,20 +140,18 @@ pub(in crate::control) fn ended_during_lifetime_in(
     id: DisplayId,
     initial: Option<(crate::model::DisplayKind, u64)>,
 ) -> ControlError {
-    let found = match initial {
-        Some((kind, lifetime)) => c
-            .displays
+    let found = if let Some((kind, lifetime)) = initial {
+        c.displays
             .ended_reason_for_lifetime(id, lifetime)
-            .map(|r| (kind, r)),
-        None => {
-            let kind = c
-                .displays
-                .get(id)
-                .map(|d| d.kind)
-                .or_else(|| c.displays.endings.get(id).map(|e| e.kind))
-                .unwrap_or(crate::model::DisplayKind::Virtual);
-            c.displays.ended_reason(id).map(|r| (kind, r))
-        }
+            .map(|r| (kind, r))
+    } else {
+        let kind = c
+            .displays
+            .get(id)
+            .map(|d| d.kind)
+            .or_else(|| c.displays.endings.get(id).map(|e| e.kind))
+            .unwrap_or(crate::model::DisplayKind::Virtual);
+        c.displays.ended_reason(id).map(|r| (kind, r))
     };
     match found {
         Some((kind, reason)) => ended_error(id, kind, reason, true),

@@ -1,18 +1,38 @@
 use super::{args as object, scripted, shot};
 use crate::control::{Control, ControlError, Object};
 use crate::session::Session;
-use crate::tools::args::{Args, duration};
+use crate::tools::args::{decode, duration};
 use crate::tools::computer::computer;
 use crate::tools::displays::use_display;
 use crate::tools::elements::{WindowState, act_on_element, closed_window_text, wait_output};
+use crate::tools::schema::computer::ComputerParams;
+use crate::tools::schema::elements::GetWindowStateParams;
 use crate::tools::{Output, run, text, with_turns};
 use serde_json::{Value, json};
 
 #[test]
+fn every_element_action_has_a_user_display_classification() {
+    let tools = crate::tools::definitions();
+    let tool = tools
+        .iter()
+        .find(|t| t["name"] == "act_on_element")
+        .unwrap();
+    let actions = tool["inputSchema"]["properties"]["action"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(!actions.is_empty());
+    for action in actions {
+        let action = action.as_str().unwrap();
+        assert!(
+            agent_screen_model::direct_input::classify_element_action(action).is_some(),
+            "unclassified act_on_element action {action}"
+        );
+    }
+}
+
+#[test]
 fn durations_past_their_limit_fail_with_it() {
-    let args = |d: Value| json!({ "duration": d }).as_object().unwrap().clone();
-    let long = args(json!(45));
-    let error = duration(&Args(&long), "wait", 30.0).unwrap_err();
+    let error = duration(Some(45.0), "wait", 30.0).unwrap_err();
     assert!(
         error.message.contains("0 to 30 seconds"),
         "{}",
@@ -23,12 +43,9 @@ fn durations_past_their_limit_fail_with_it() {
         "{}",
         error.message
     );
-    let held = args(json!(12));
-    assert!(duration(&Args(&held), "hold_key", 10.0).is_err());
-    let fine = args(json!(2.5));
-    assert_eq!(duration(&Args(&fine), "wait", 30.0).unwrap(), 2.5);
-    let none = Object::new();
-    assert_eq!(duration(&Args(&none), "wait", 30.0).unwrap(), 1.0);
+    assert!(duration(Some(12.0), "hold_key", 10.0).is_err());
+    assert!((duration(Some(2.5), "wait", 30.0).unwrap() - 2.5).abs() < f64::EPSILON);
+    assert!((duration(None, "wait", 30.0).unwrap() - 1.0).abs() < f64::EPSILON);
 }
 
 fn state(before: Option<&str>, tree: &str) -> WindowState {
@@ -36,12 +53,11 @@ fn state(before: Option<&str>, tree: &str) -> WindowState {
         window: 7,
         root: None,
         depth_limited: false,
-        app_cut: false,
         header: "Window 7: {} 3 elements.".into(),
         strayed: String::new(),
         tree: tree.into(),
         before: before.map(String::from),
-        image: json!({ "type": "image", "data": "AAAA" }),
+        image: Some(json!({ "type": "image", "data": "AAAA" })),
         app_note: None,
     }
 }
@@ -51,29 +67,15 @@ fn first_text(content: &[Value]) -> &str {
 }
 
 #[test]
-fn window_state_cuts_at_max_depth_and_says_so() {
-    let tree = "[0] group \"A\"\n  [1] button \"B\"\n[2] button \"C\"";
-    let full = state(None, tree).content(None);
-    assert!(first_text(&full).ends_with(tree));
-    assert!(!first_text(&full).contains("left out"));
-    let cut = state(None, tree).content(Some(0));
-    let text = first_text(&cut);
-    assert!(text.contains("  … 1 more inside\n[2]"), "{text}");
-    assert!(text.contains("larger max_depth"), "{text}");
-    assert_eq!(cut[1]["type"], "image");
-    // Deep enough for the whole tree: no note.
-    assert!(!first_text(&state(None, tree).content(Some(3))).contains("left out"));
-}
-
-#[test]
 fn a_tree_the_app_cut_keeps_its_marks() {
     let tree = "[0] group \"List\"\n  … more inside: 800 children not read\n[1] group \"Pane\"\n  … more inside: 1 child not read";
     let mut cut = state(None, tree);
-    cut.app_cut = true;
     cut.depth_limited = true;
-    let text = first_text(&cut.content(Some(0))).to_string();
+    let content = cut.content(Some(0));
+    let text = first_text(&content).to_string();
     assert!(text.ends_with(tree), "{text}");
     assert!(text.contains("Deeper elements were not read"), "{text}");
+    assert_eq!(content[1]["type"], "image");
 }
 
 #[test]
@@ -207,13 +209,6 @@ fn wait_output_summarizes_a_timeout_and_says_why_nothing_could_fire() {
     ] {
         assert!(wait_output(3, 5, None, &reply(outcome)).starts_with(start));
     }
-    let closed = wait_output(
-        3,
-        5,
-        None,
-        &reply(json!({ "outcome": "displayEnded", "closedByUser": true })),
-    );
-    assert!(closed.contains("the user closed display 3"), "{closed}");
     // An app that says why: the agent reads its words.
     let why = wait_output(
         3,
@@ -285,36 +280,119 @@ fn turns_ride_on_every_kind_of_answer_once() {
         panic!("error")
     };
     assert!(error.message.contains("\nturns: ["));
-    let none = with_turns(Ok(Output::Object(json!({}))), &Default::default());
+    let none = with_turns(
+        Ok(Output::Object(json!({}))),
+        &crate::control::Turns::default(),
+    );
     assert!(matches!(none, Ok(Output::Object(o)) if o.get("turns").is_none()));
 }
 
 #[test]
-fn argument_errors_name_the_field() {
-    let args = json!({ "display_id": "one", "coordinate": [1, "x"] });
-    let a = Args(args.as_object().unwrap());
-    assert_eq!(
-        a.require_int("display_id").unwrap_err().message,
-        "display_id must be an integer"
-    );
-    assert!(a.coordinate("coordinate").is_err());
-    assert_eq!(
-        a.require_int("window_id").unwrap_err().message,
-        "window_id is required"
-    );
+fn argument_errors_name_the_field_path() {
+    let bad_display = object(json!({ "display_id": "one", "action": "screenshot" }));
+    let err = decode::<ComputerParams>(&bad_display)
+        .err()
+        .expect("bad display_id");
+    assert!(err.message.contains("display_id"), "{}", err.message);
+
+    let bad_coord =
+        object(json!({ "display_id": 1, "action": "left_click", "coordinate": [1, "x"] }));
+    let err = decode::<ComputerParams>(&bad_coord)
+        .err()
+        .expect("bad coordinate");
+    assert!(err.message.contains("coordinate[1]"), "{}", err.message);
+
+    for (field, args) in [
+        (
+            "purpose",
+            json!({ "display_id": 1, "action": "screenshot", "purpose": 1 }),
+        ),
+        (
+            "in_seconds",
+            json!({ "display_id": 1, "action": "screenshot", "in_seconds": "x" }),
+        ),
+        (
+            "turn",
+            json!({ "display_id": 1, "action": "screenshot", "turn": "bad" }),
+        ),
+        (
+            "at_step_end",
+            json!({ "display_id": 1, "action": "screenshot", "at_step_end": 1 }),
+        ),
+    ] {
+        let err = decode::<ComputerParams>(&object(args)).err().expect(field);
+        assert!(err.message.contains(field), "{field}: {}", err.message);
+    }
+
+    for (field, args) in [
+        (
+            "root",
+            json!({ "display_id": 1, "window_id": 2, "root": "x" }),
+        ),
+        (
+            "max_depth",
+            json!({ "display_id": 1, "window_id": 2, "max_depth": "bad" }),
+        ),
+        (
+            "purpose",
+            json!({ "display_id": 1, "window_id": 2, "purpose": 1 }),
+        ),
+    ] {
+        let err = decode::<GetWindowStateParams>(&object(args))
+            .err()
+            .expect(field);
+        assert!(err.message.contains(field), "{field}: {}", err.message);
+    }
+
+    let bad_call = object(json!({
+        "title": "t",
+        "expected": "e",
+        "actual": "a",
+        "calls": [{ "tool": 42 }]
+    }));
+    let err = decode::<crate::tools::ReportIssueParams>(&bad_call)
+        .err()
+        .expect("bad call tool");
+    assert!(err.message.contains("calls[0].tool"), "{}", err.message);
+
+    let missing_window = object(json!({ "display_id": 1 }));
+    let err = decode::<GetWindowStateParams>(&missing_window)
+        .err()
+        .expect("missing window_id");
+    assert!(err.message.contains("window_id"), "{}", err.message);
 }
 
 fn click_args(extra: Value) -> Object {
     let mut args =
         object(json!({ "display_id": 7, "action": "left_click", "coordinate": [10, 10] }));
-    for (k, v) in extra.as_object().unwrap() {
-        args.insert(k.clone(), v.clone());
+    if let Value::Object(extra) = extra {
+        args.extend(extra);
     }
     args
 }
 
 fn only_text(content: &[Value]) -> String {
     content[0]["text"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn mouse_move_on_empty_space_keeps_the_strayed_window_hint() {
+    let note = "No window received a move event at that point.";
+    let (control, _) = scripted(vec![
+        ("move", Ok(json!({ "note": note }))),
+        (
+            "screenshot",
+            Ok(json!({ "strayed": [{ "app": "TextEdit", "windowId": 12 }] })),
+        ),
+    ]);
+    let args = click_args(json!({ "action": "mouse_move" }));
+    let out = computer(decode(&args).unwrap(), None, &control)
+        .await
+        .unwrap();
+    let said = only_text(&out);
+    assert!(said.contains(note), "{said}");
+    assert!(said.contains("call place_window with that id"), "{said}");
+    assert!(!said.contains("Input route:"), "{said}");
 }
 
 /// as-ee5: the click ran, so a failed screenshot afterwards is not an
@@ -325,7 +403,7 @@ async fn a_click_whose_screenshot_fails_reports_that_it_ran() {
         ("click", Ok(json!({ "route": "background" }))),
         ("screenshot", Err("display 7 ended")),
     ]);
-    let out = computer(&Args(&click_args(json!({}))), &control)
+    let out = computer(decode(&click_args(json!({}))).unwrap(), None, &control)
         .await
         .unwrap();
     let said = only_text(&out);
@@ -344,7 +422,9 @@ async fn a_click_whose_settle_fails_reports_that_it_ran() {
         ("settle", Err("display 7 ended")),
     ]);
     let args = click_args(json!({ "screenshot": false }));
-    let out = computer(&Args(&args), &control).await.unwrap();
+    let out = computer(decode(&args).unwrap(), None, &control)
+        .await
+        .unwrap();
     let said = only_text(&out);
     assert!(said.contains("action ran"), "{said}");
     assert!(said.contains("settle failed: display 7 ended"), "{said}");
@@ -354,15 +434,31 @@ async fn a_click_whose_settle_fails_reports_that_it_ran() {
 async fn a_bad_screenshot_argument_fails_before_the_click() {
     let (control, called) = scripted(vec![("click", Ok(json!({})))]);
     let args = click_args(json!({ "screenshot": "yes" }));
-    assert!(computer(&Args(&args), &control).await.is_err());
-    assert!(called.lock().unwrap().is_empty());
+    assert!(
+        run(
+            "computer",
+            &args,
+            &Session {
+                key: "k".into(),
+                client: "test".into(),
+                folder: "proj".into(),
+            },
+            &control,
+            Box::pin(std::future::pending()),
+        )
+        .await
+        .is_err()
+    );
+    assert!(called.lock().is_empty());
 }
 
 #[tokio::test]
 async fn a_failed_screenshot_action_is_still_an_error() {
     let (control, _) = scripted(vec![("screenshot", Err("capture failed"))]);
     let args = object(json!({ "display_id": 7, "action": "screenshot" }));
-    let error = computer(&Args(&args), &control).await.unwrap_err();
+    let error = computer(decode(&args).unwrap(), None, &control)
+        .await
+        .unwrap_err();
     assert!(
         error.message.contains("capture failed"),
         "{}",
@@ -391,7 +487,7 @@ async fn an_element_action_whose_settle_fails_reports_that_it_ran() {
         ("elementAction", Ok(json!({ "note": "pressed it" }))),
         ("settle", Err("display 7 ended")),
     ]);
-    let out = act_on_element(&Args(&press_args()), &control)
+    let out = act_on_element(decode(&press_args()).unwrap(), None, &control)
         .await
         .unwrap();
     let said = content_text(out);
@@ -407,7 +503,7 @@ async fn an_element_action_whose_state_read_fails_reports_that_it_ran() {
         ("settle", Ok(json!({}))),
         ("windowState", Err("capture_failed|capture failed")),
     ]);
-    let out = act_on_element(&Args(&press_args()), &control)
+    let out = act_on_element(decode(&press_args()).unwrap(), None, &control)
         .await
         .unwrap();
     let said = content_text(out);
@@ -423,7 +519,7 @@ async fn a_closed_window_action_keeps_its_note_when_list_windows_fails() {
         ("windowState", Err("not_found|window 3 is gone")),
         ("listWindows", Err("display 7 ended")),
     ]);
-    let out = act_on_element(&Args(&press_args()), &control)
+    let out = act_on_element(decode(&press_args()).unwrap(), None, &control)
         .await
         .unwrap();
     let said = content_text(out);
@@ -448,7 +544,7 @@ async fn a_closed_window_action_keeps_list_and_note_when_screenshot_fails() {
         ),
         ("screenshot", Err("capture timed out")),
     ]);
-    let out = act_on_element(&Args(&press_args()), &control)
+    let out = act_on_element(decode(&press_args()).unwrap(), None, &control)
         .await
         .unwrap();
     let said = content_text(out);
@@ -460,32 +556,62 @@ async fn a_closed_window_action_keeps_list_and_note_when_screenshot_fails() {
     assert!(said.contains("Do not repeat"), "{said}");
 }
 
-/// as-ee5: a malformed window_id on a tool that ignores it must not
-/// discard the outcome of a tool that already ran.
+/// ADR 0030: `computer` applies to the whole display, so passing `window_id`
+/// fails upfront rather than silently broadening `turn: "done"` to other windows.
 #[tokio::test]
-async fn a_bad_window_id_after_the_tool_ran_keeps_its_outcome() {
-    let (control, _) = scripted(vec![("screenshot", shot())]);
-    let args =
-        object(json!({ "display_id": 7, "action": "screenshot", "turn": "use", "window_id": "x" }));
-    let out = run(
-        "computer",
-        &args,
-        &Session {
-            key: "k".into(),
-            client: "test".into(),
-            folder: "proj".into(),
-        },
-        &control,
-        Box::pin(std::future::pending()),
-    )
-    .await;
-    assert!(out.is_ok(), "{:?}", out.err());
+async fn computer_rejects_window_id_instead_of_releasing_whole_display() {
+    let session = Session {
+        key: "k".into(),
+        client: "test".into(),
+        folder: "proj".into(),
+    };
+    for bad in [
+        json!({ "display_id": 7, "action": "screenshot", "window_id": 12, "turn": "done" }),
+        json!({ "display_id": 7, "action": "screenshot", "window_id": "x", "turn": "use" }),
+    ] {
+        let (control, called) = scripted(vec![
+            ("screenshot", Ok(shot())),
+            ("setDisposition", Ok(json!({}))),
+        ]);
+        let err = run(
+            "computer",
+            &object(bad),
+            &session,
+            &control,
+            Box::pin(std::future::pending()),
+        )
+        .await
+        .err()
+        .expect("computer with window_id must be rejected");
+        assert!(err.message.contains("set_disposition"), "{}", err.message);
+        assert!(called.lock().is_empty(), "{:?}", *called.lock());
+    }
+
+    for ok_args in [
+        json!({ "display_id": 7, "action": "screenshot", "turn": "done" }),
+        json!({ "display_id": 7, "action": "screenshot", "window_id": null, "turn": "done" }),
+    ] {
+        let (control, called) = scripted(vec![
+            ("screenshot", Ok(shot())),
+            ("setDisposition", Ok(json!({}))),
+        ]);
+        let ok = run(
+            "computer",
+            &object(ok_args),
+            &session,
+            &control,
+            Box::pin(std::future::pending()),
+        )
+        .await;
+        assert!(ok.is_ok(), "{:?}", ok.err());
+        assert_eq!(*called.lock(), ["screenshot", "setDisposition"]);
+    }
 }
 
 #[tokio::test]
 async fn use_display_and_act_on_element_forward_intent_fields() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+    let received = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<(String, Value)>::new()));
     let seen = received.clone();
     let link = crate::control::AppLink::InProcess(std::sync::Arc::new(move || {
         let (host_writes, app_reads) = tokio::io::duplex(1 << 16);
@@ -498,15 +624,11 @@ async fn use_display_and_act_on_element_forward_intent_fields() {
                 let method = request["method"].as_str().unwrap().to_string();
                 let result = match method.as_str() {
                     "useDisplay" => {
-                        seen.lock()
-                            .unwrap()
-                            .push((method, request["params"].clone()));
+                        seen.lock().push((method, request["params"].clone()));
                         json!({ "displayId": 1, "displayKind": "user", "name": "Main", "isMain": true, "width": 1440, "height": 900, "scale": 2.0, "reused": false, "screens": [] })
                     }
                     "elementAction" => {
-                        seen.lock()
-                            .unwrap()
-                            .push((method, request["params"].clone()));
+                        seen.lock().push((method, request["params"].clone()));
                         json!({})
                     }
                     _ => json!({}),
@@ -525,21 +647,33 @@ async fn use_display_and_act_on_element_forward_intent_fields() {
             Box::new(host_writes) as crate::endpoint::Writer,
         )
     }));
-    let control = Control::new(link, Default::default());
+    let control = Control::new(link, std::sync::Arc::default());
     let session = Session {
         key: "s1".into(),
         client: "Codex".into(),
         folder: "repo".into(),
     };
     let ud_args = json!({ "screen": "main", "purpose": "1 Dock click", "expect_seconds": 10 });
-    use_display(&Args(ud_args.as_object().unwrap()), &session, &control)
-        .await
-        .unwrap();
-    let act_args = json!({ "display_id": 1, "window_id": 9, "element": 3, "action": "press", "result": "none", "purpose": "press button", "expect_seconds": 5 });
-    act_on_element(&Args(act_args.as_object().unwrap()), &control)
-        .await
-        .unwrap();
-    let calls = received.lock().unwrap();
+    use_display(
+        decode(ud_args.as_object().unwrap()).unwrap(),
+        &session,
+        &control,
+    )
+    .await
+    .unwrap();
+    let act_args = object(
+        json!({ "display_id": 1, "window_id": 9, "element": 3, "action": "press", "result": "none", "purpose": "press button", "expect_seconds": 5 }),
+    );
+    run(
+        "act_on_element",
+        &act_args,
+        &session,
+        &control,
+        Box::pin(std::future::pending()),
+    )
+    .await
+    .unwrap();
+    let calls = received.lock();
     assert_eq!(calls[0].0, "useDisplay");
     assert_eq!(calls[0].1["purpose"], "1 Dock click");
     assert_eq!(calls[0].1["expectSeconds"], 10);

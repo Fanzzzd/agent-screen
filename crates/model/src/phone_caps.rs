@@ -3,6 +3,8 @@
 //! drift apart. Nothing here touches the OS.
 
 use crate::phone::{PhoneKey, PhonePlatform, PhoneRoute};
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// Bitset of supported [`PhoneKey`]s for a phone route or live connection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -87,7 +89,7 @@ pub enum WheelMode {
 }
 
 /// Capabilities of a connected phone connection, computed from one source of
-/// truth per route (ADR 0037).
+/// truth per route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PhoneCaps {
     pub keys: KeySet,
@@ -97,7 +99,7 @@ pub struct PhoneCaps {
     pub unlock_hint: bool,
     /// The route connects inside `capture()` rather than before it, so an
     /// unavailable phone still takes `use_display` and display operations
-    /// and the capture reports what the user must do (ADR 0037).
+    /// and the capture reports what the user must do.
     pub prepares_on_capture: bool,
 }
 
@@ -709,6 +711,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::float_cmp,
+        reason = "exact pixel coordinates and input deltas are part of this test"
+    )]
     fn ios_edge_back_path_swipes_from_left_edge_at_vertical_midpoint() {
         let ((x1, y1), (x2, y2)) = ios_edge_back_path((1179, 2556));
         assert_eq!(x1, 6.0);

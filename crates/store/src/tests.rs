@@ -4,17 +4,15 @@ use crate::part::{prune_set_aside, quarantine, set_aside_exists};
 
 #[test]
 fn markers_match_without_case() {
-    let dir = std::env::temp_dir().join(format!("as-store-icase-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("State-Work.sqlite3.corrupt-3.marker"), b"").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    fs_err::write(dir.join("State-Work.sqlite3.corrupt-3.marker"), b"").unwrap();
     assert!(set_aside_exists(&dir.join("state-work.sqlite3")));
     assert!(!set_aside_exists(&dir.join("state-other.sqlite3")));
-    std::fs::write(dir.join("State-Work.sqlite3.corrupt-1"), b"").unwrap();
+    fs_err::write(dir.join("State-Work.sqlite3.corrupt-1"), b"").unwrap();
     prune_set_aside(&dir.join("state-work.sqlite3"), 3);
     assert!(!dir.join("State-Work.sqlite3.corrupt-1").exists());
     assert!(dir.join("State-Work.sqlite3.corrupt-3.marker").exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -50,39 +48,37 @@ fn health_reports_the_worst_database() {
 
 #[test]
 fn a_failed_set_aside_still_leaves_a_mark_and_the_earlier_copy() {
-    let dir = std::env::temp_dir().join(format!("as-store-mark-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
     let path = dir.join("state.sqlite3");
-    std::fs::write(&path, b"garbage").unwrap();
-    std::fs::write(dir.join("state.sqlite3.corrupt-1"), b"older").unwrap();
+    fs_err::write(&path, b"garbage").unwrap();
+    fs_err::write(dir.join("state.sqlite3.corrupt-1"), b"older").unwrap();
     // The copy's name is taken by a folder that isn't empty: the
     // database can't move there and is deleted instead.
     let taken = dir.join("state.sqlite3.corrupt-42");
-    std::fs::create_dir_all(taken.join("in")).unwrap();
+    fs_err::create_dir_all(taken.join("in")).unwrap();
 
     assert!(quarantine(&path, 42));
     assert!(!path.exists());
     assert!(dir.join("state.sqlite3.corrupt-42.marker").exists());
     // Nothing earlier goes before the replacement opens.
     assert!(dir.join("state.sqlite3.corrupt-1").exists());
-    std::fs::remove_dir_all(&taken).unwrap();
-    std::fs::remove_file(dir.join("state.sqlite3.corrupt-1")).unwrap();
+    fs_err::remove_dir_all(&taken).unwrap();
+    fs_err::remove_file(dir.join("state.sqlite3.corrupt-1")).unwrap();
     // The marker alone says a database was here.
     assert!(set_aside_exists(&path));
 
     // Once the replacement works, only this copy's files stay.
-    std::fs::write(dir.join("state.sqlite3.corrupt-7"), b"old").unwrap();
-    std::fs::write(dir.join("state.sqlite3-wal.corrupt-7"), b"old").unwrap();
+    fs_err::write(dir.join("state.sqlite3.corrupt-7"), b"old").unwrap();
+    fs_err::write(dir.join("state.sqlite3-wal.corrupt-7"), b"old").unwrap();
     prune_set_aside(&path, 42);
-    let mut left: Vec<String> = std::fs::read_dir(&dir)
+    let mut left: Vec<String> = fs_err::read_dir(dir)
         .unwrap()
         .flatten()
         .filter_map(|e| e.file_name().into_string().ok())
         .collect();
     left.sort();
     assert_eq!(left, ["state.sqlite3.corrupt-42.marker"]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

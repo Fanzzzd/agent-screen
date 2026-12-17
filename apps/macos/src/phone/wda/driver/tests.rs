@@ -1,26 +1,56 @@
 use super::*;
+use crate::phone::Scroll;
 use crate::phone::wda::state::{SnapshotMode, with_state};
 use crate::phone::wda::stop_tunnels;
 use crate::phone::wda::test_support::{
     read_http_request, remote_test_phone, seed_session, write_json_reply,
 };
-use crate::phone::{ActionKind, ActionRequest};
 use agent_screen_model::phone::{PhonePlatform, PhoneRoute, ScrollDirection};
+use parking_lot::Mutex;
 use std::net::TcpListener;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Perform `req` through the hub, as an agent's action does.
-fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, String> {
-    crate::phone::hub::perform(info, req).map_err(Into::into)
+fn perform(info: &PhoneInfo, req: &PhoneAction) -> Result<ActionOutput, String> {
+    crate::phone::hub::perform(info, req, false).map_err(Into::into)
 }
 
 fn ui_tree(info: &PhoneInfo) -> Result<PhoneTree, String> {
     IosWdaDriver.ui_tree(info).map_err(Into::into)
 }
 
-fn empty_req(kind: ActionKind) -> ActionRequest {
-    ActionRequest::new(kind)
+#[test]
+fn attachment_requires_the_original_wda_route_after_the_first_frame() {
+    use crate::phone::{FirstShotError, capture_for_attach};
+    use base64::Engine;
+
+    for still_connected in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (info, route) = remote_test_phone(listener.local_addr().unwrap().port());
+        seed_session(&info, route, "first", None);
+        let png = frame::solid_test_png(8, 8).unwrap();
+        let value = base64::engine::general_purpose::STANDARD.encode(&png);
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let (line, _) = read_http_request(&mut conn);
+            assert!(line.starts_with("GET /session/first/screenshot "), "{line}");
+            write_json_reply(&mut conn, "200 OK", &json!({"value": value}).to_string());
+            if still_connected {
+                let (line, _) = read_http_request(&mut conn);
+                assert!(line.starts_with("GET /status "), "{line}");
+                write_json_reply(&mut conn, "200 OK", r#"{"value":{"ready":true}}"#);
+            }
+        });
+        let (_, result) = capture_for_attach(&info);
+        server.join().unwrap();
+        stop_tunnels(&info.serial);
+        if still_connected {
+            assert!(matches!(result, Ok(shot) if shot.png == png));
+        } else {
+            assert!(matches!(result, Err(FirstShotError::Unavailable(_))));
+        }
+    }
 }
 
 #[test]
@@ -57,7 +87,7 @@ fn launch_app_posts_wda_apps_launch_and_preserves_session_cache() {
     let server = std::thread::spawn(move || {
         let (mut conn, _) = listener.accept().unwrap();
         let req = read_http_request(&mut conn);
-        seen_srv.lock().unwrap().push(req);
+        seen_srv.lock().push(req);
         write_json_reply(
             &mut conn,
             "200 OK",
@@ -68,13 +98,12 @@ fn launch_app_posts_wda_apps_launch_and_preserves_session_cache() {
     let (info, route) = remote_test_phone(port);
     seed_session(&info, route, "s-launch", None);
 
-    let mut req = empty_req(ActionKind::LaunchApp);
-    req.app = Some("com.apple.Preferences".into());
+    let req = PhoneAction::LaunchApp("com.apple.Preferences".into());
     let out = perform(&info, &req).expect("launch_app should succeed");
     server.join().unwrap();
 
     assert_eq!(out.note.as_deref(), Some("launched com.apple.Preferences"));
-    let requests = seen.lock().unwrap();
+    let requests = seen.lock();
     assert_eq!(requests.len(), 1, "{requests:?}");
     assert!(
         requests[0]
@@ -102,7 +131,7 @@ fn swipe_and_scroll_use_w3c_actions_with_zero_pre_drag_hold() {
         for _ in 0..2 {
             let (mut conn, _) = listener.accept().unwrap();
             let req = read_http_request(&mut conn);
-            seen_srv.lock().unwrap().push(req);
+            seen_srv.lock().push(req);
             write_json_reply(
                 &mut conn,
                 "200 OK",
@@ -114,19 +143,22 @@ fn swipe_and_scroll_use_w3c_actions_with_zero_pre_drag_hold() {
     let (info, route) = remote_test_phone(port);
     seed_session(&info, route, "s-swipe", Some((393.0, 852.0, 3.0)));
 
-    let mut swipe_req = empty_req(ActionKind::Swipe);
-    swipe_req.start_coordinate = Some((300.0, 1800.0));
-    swipe_req.coordinate = Some((300.0, 600.0));
-    swipe_req.duration_ms = Some(420);
+    let swipe_req = PhoneAction::Swipe {
+        from: (300.0, 1800.0),
+        to: (300.0, 600.0),
+        duration_ms: Some(420),
+    };
     perform(&info, &swipe_req).expect("swipe should succeed");
 
-    let mut scroll_req = empty_req(ActionKind::Scroll);
-    scroll_req.scroll_direction = Some(ScrollDirection::Down);
-    scroll_req.scroll_amount = Some(3);
+    let scroll_req = PhoneAction::Scroll(Scroll {
+        at: None,
+        direction: ScrollDirection::Down,
+        amount: Some(3),
+    });
     perform(&info, &scroll_req).expect("scroll should succeed");
     server.join().unwrap();
 
-    let requests = seen.lock().unwrap();
+    let requests = seen.lock();
     assert_eq!(requests.len(), 2);
     for (idx, (line, body)) in requests.iter().enumerate() {
         assert!(
@@ -179,7 +211,7 @@ fn tap_is_single_shot_and_retries_stale_session_but_not_code_41() {
         for (status, body) in replies {
             let (mut conn, _) = listener.accept().unwrap();
             let (line, _) = read_http_request(&mut conn);
-            seen_srv.lock().unwrap().push(line);
+            seen_srv.lock().push(line);
             write_json_reply(&mut conn, status, body);
         }
     });
@@ -187,8 +219,7 @@ fn tap_is_single_shot_and_retries_stale_session_but_not_code_41() {
     let (info, route) = remote_test_phone(port);
     seed_session(&info, route, "s1", Some((393.0, 852.0, 3.0)));
 
-    let mut tap = empty_req(ActionKind::Tap);
-    tap.coordinate = Some((300.0, 600.0));
+    let tap = PhoneAction::Tap((300.0, 600.0));
 
     // 1-shot tap
     perform(&info, &tap).expect("direct tap should succeed in 1 request");
@@ -199,7 +230,7 @@ fn tap_is_single_shot_and_retries_stale_session_but_not_code_41() {
     server.join().unwrap();
 
     assert!(locked_err.contains("locked"), "{locked_err}");
-    let paths = seen.lock().unwrap();
+    let paths = seen.lock();
     assert_eq!(paths.len(), 6, "{paths:?}");
     assert!(paths[0].starts_with("POST /session/s1/actions "));
     assert!(paths[1].starts_with("POST /session/s1/actions "));
@@ -226,7 +257,6 @@ fn ui_tree_does_not_reset_session_or_retry_on_code_41() {
         let (l1, b1) = read_http_request(&mut conn);
         seen_srv
             .lock()
-            .unwrap()
             .push((l1, serde_json::from_slice(&b1).unwrap_or(Value::Null)));
         write_json_reply(&mut conn, "200 OK", r#"{"value":{}}"#);
 
@@ -234,7 +264,6 @@ fn ui_tree_does_not_reset_session_or_retry_on_code_41() {
         let (l2, b2) = read_http_request(&mut conn);
         seen_srv
             .lock()
-            .unwrap()
             .push((l2, serde_json::from_slice(&b2).unwrap_or(Value::Null)));
         write_json_reply(
             &mut conn,
@@ -246,7 +275,6 @@ fn ui_tree_does_not_reset_session_or_retry_on_code_41() {
         let (l3, b3) = read_http_request(&mut conn);
         seen_srv
             .lock()
-            .unwrap()
             .push((l3, serde_json::from_slice(&b3).unwrap_or(Value::Null)));
         write_json_reply(&mut conn, "200 OK", r#"{"value":{}}"#);
     });
@@ -257,7 +285,7 @@ fn ui_tree_does_not_reset_session_or_retry_on_code_41() {
     let err = ui_tree(&info).expect_err("locked ui_tree must fail");
     server.join().unwrap();
     assert!(err.contains("locked"), "{err}");
-    let reqs = seen.lock().unwrap();
+    let reqs = seen.lock();
     assert_eq!(reqs.len(), 3, "{reqs:?}");
     assert!(
         reqs[0]
@@ -291,8 +319,7 @@ fn empty_type_is_noop_without_wda_request() {
     let port = listener.local_addr().unwrap().port();
     listener.set_nonblocking(true).unwrap();
     let (info, _) = remote_test_phone(port);
-    let mut req = empty_req(ActionKind::Type);
-    req.text = Some(String::new());
+    let req = PhoneAction::Type(String::new());
     let out = perform(&info, &req).expect("empty Type must be a no-op");
     assert!(out.note.is_none());
     assert!(
@@ -329,10 +356,9 @@ fn perform_succeeds_with_none_shot_when_post_action_screenshot_fails() {
     let (info, route) = remote_test_phone(port);
     seed_session(&info, route, "s-shot", Some((393.0, 852.0, 3.0)));
 
-    let mut req = empty_req(ActionKind::Tap);
-    req.coordinate = Some((300.0, 600.0));
-    req.screenshot = true;
-    let out = perform(&info, &req).expect("tap must succeed even if post-action capture fails");
+    let req = PhoneAction::Tap((300.0, 600.0));
+    let out = crate::phone::perform(&info, &req, true)
+        .expect("tap must succeed even if post-action capture fails");
     server.join().unwrap();
     assert!(out.shot.is_none());
     stop_tunnels(&info.serial);
@@ -350,7 +376,6 @@ fn wda_tap_double_tap_and_long_press_use_w3c_actions_only() {
             let (line, body) = read_http_request(&mut conn);
             seen_srv
                 .lock()
-                .unwrap()
                 .push((line, serde_json::from_slice(&body).unwrap_or(Value::Null)));
             write_json_reply(&mut conn, "200 OK", r#"{"value":null}"#);
         }
@@ -359,21 +384,20 @@ fn wda_tap_double_tap_and_long_press_use_w3c_actions_only() {
     let (info, route) = remote_test_phone(port);
     seed_session(&info, route, "s-act", Some((393.0, 852.0, 3.0)));
 
-    let mut tap = empty_req(ActionKind::Tap);
-    tap.coordinate = Some((300.0, 600.0));
+    let tap = PhoneAction::Tap((300.0, 600.0));
     perform(&info, &tap).expect("tap via /actions");
 
-    let mut dbl = empty_req(ActionKind::DoubleTap);
-    dbl.coordinate = Some((300.0, 600.0));
+    let dbl = PhoneAction::DoubleTap((300.0, 600.0));
     perform(&info, &dbl).expect("double tap via /actions");
 
-    let mut hold = empty_req(ActionKind::LongPress);
-    hold.coordinate = Some((300.0, 600.0));
-    hold.duration_ms = Some(450);
+    let hold = PhoneAction::LongPress {
+        at: (300.0, 600.0),
+        duration_ms: Some(450),
+    };
     perform(&info, &hold).expect("long press via /actions");
     server.join().unwrap();
 
-    let reqs = seen.lock().unwrap();
+    let reqs = seen.lock();
     assert_eq!(reqs.len(), 3, "{reqs:?}");
     for (line, _) in reqs.iter() {
         assert!(line.starts_with("POST /session/s-act/actions "), "{line}");
@@ -401,14 +425,12 @@ fn ui_tree_raises_snapshot_limits_for_source_and_restores_interactive_limits() {
         let (l1, b1) = read_http_request(&mut conn);
         seen_srv
             .lock()
-            .unwrap()
             .push((l1, serde_json::from_slice(&b1).unwrap_or(Value::Null)));
         write_json_reply(&mut conn, "200 OK", r#"{"value":{}}"#);
 
         let (l2, b2) = read_http_request(&mut conn);
         seen_srv
             .lock()
-            .unwrap()
             .push((l2, serde_json::from_slice(&b2).unwrap_or(Value::Null)));
         write_json_reply(
             &mut conn,
@@ -419,7 +441,6 @@ fn ui_tree_raises_snapshot_limits_for_source_and_restores_interactive_limits() {
         let (l3, b3) = read_http_request(&mut conn);
         seen_srv
             .lock()
-            .unwrap()
             .push((l3, serde_json::from_slice(&b3).unwrap_or(Value::Null)));
         write_json_reply(&mut conn, "200 OK", r#"{"value":{}}"#);
     });
@@ -431,7 +452,7 @@ fn ui_tree_raises_snapshot_limits_for_source_and_restores_interactive_limits() {
     server.join().unwrap();
     assert!(!tree.roots.is_empty());
 
-    let reqs = seen.lock().unwrap();
+    let reqs = seen.lock();
     assert_eq!(reqs.len(), 3, "{reqs:?}");
     assert!(reqs[0].0.starts_with("POST /session/s-ok/appium/settings "));
     assert_eq!(reqs[0].1["settings"]["snapshotMaxDepth"], 50);
@@ -451,12 +472,12 @@ fn ui_tree_raises_snapshot_limits_for_source_and_restores_interactive_limits() {
 #[ignore = "needs a connected iPhone running WebDriverAgent"]
 fn live() {
     let Ok(wanted) = std::env::var("AGENTSCREEN_IOS_USB_UDIDS") else {
-        log::info!("SKIP AGENTSCREEN_IOS_USB_UDIDS is not set");
+        tracing::info!("SKIP AGENTSCREEN_IOS_USB_UDIDS is not set");
         return;
     };
     let started = Instant::now();
     let found = crate::phone::ios_usb::discover();
-    log::info!("discover took {:?}", started.elapsed());
+    tracing::info!("discover took {:?}", started.elapsed());
     for udid in wanted.split(',').filter(|s| !s.is_empty()) {
         let phone = found
             .iter()
@@ -469,6 +490,6 @@ fn live() {
         );
         let shot = IosWdaDriver.capture(phone).expect("screenshot");
         assert!(shot.width > 0 && shot.height > 0 && !shot.png.is_empty());
-        log::info!("ok {udid}: {}x{} screenshot", shot.width, shot.height);
+        tracing::info!("ok {udid}: {}x{} screenshot", shot.width, shot.height);
     }
 }

@@ -13,7 +13,7 @@ use agent_screen_model::settings::{Confirm, RiskyPress, press_risky};
 use gpui::{AnyElement, IntoElement, ParentElement, Styled, div, prelude::FluentBuilder, px};
 
 /// The mode's name, in the menu and Peek.
-pub fn mode_name(mode: Mode) -> &'static str {
+pub(crate) fn mode_name(mode: Mode) -> &'static str {
     match mode {
         Mode::Ask => t("Ask", "询问"),
         Mode::Auto => t("Auto", "自动"),
@@ -189,8 +189,8 @@ impl Setup {
             theme,
             move |mode, cx| {
                 tell(&shell, cx, move |shell, cx| {
-                    shell.choose_autonomy(mode, Source::Settings, cx)
-                })
+                    shell.choose_autonomy(mode, Source::Settings, cx);
+                });
             },
         );
         let glow = {
@@ -199,7 +199,7 @@ impl Setup {
                 "setup-autonomy-glow",
                 t("Show the Red Glow", "预览红光"),
                 theme,
-                move |cx| tell(&shell, cx, |shell, cx| shell.show_red_glow(cx)),
+                move |cx| tell(&shell, cx, super::super::shell::Shell::show_red_glow),
             )
         };
         let confirm = (self.confirm == Some(Confirm::Yolo)).then(|| {
@@ -215,7 +215,7 @@ impl Setup {
                 t("Turn On YOLO", "开启 YOLO"),
                 false,
                 theme,
-                move |cx| tell(&cancel, cx, |shell, cx| shell.cancel_yolo(cx)),
+                move |cx| tell(&cancel, cx, super::super::shell::Shell::close_confirm),
                 move |cx| tell(&go, cx, |shell, cx| shell.confirm_yolo(Source::Settings, cx)),
             )
         });
@@ -272,7 +272,7 @@ impl Setup {
                 tell(&shell, cx, move |shell, cx| match press_risky(on) {
                     RiskyPress::TurnOff => shell.choose_user_displays(false, Source::Settings, cx),
                     RiskyPress::Ask => shell.choose_user_displays(true, Source::Settings, cx),
-                })
+                });
             },
         );
         let confirm = (self.confirm == Some(Confirm::UserDisplays) && !on).then(|| {
@@ -291,11 +291,11 @@ impl Setup {
                 t("Turn On", "开启"),
                 true,
                 theme,
-                move |cx| tell(&cancel, cx, |shell, cx| shell.close_confirm(cx)),
+                move |cx| tell(&cancel, cx, super::super::shell::Shell::close_confirm),
                 move |cx| {
                     tell(&go, cx, |shell, cx| {
-                        shell.confirm_user_displays(Source::Settings, cx)
-                    })
+                        shell.confirm_user_displays(Source::Settings, cx);
+                    });
                 },
             )
         });
@@ -332,8 +332,8 @@ impl Setup {
                         press_risky(on) == RiskyPress::Ask,
                         Source::Settings,
                         cx,
-                    )
-                })
+                    );
+                });
             },
         );
         let confirm = (self.confirm == Some(Confirm::Unrestricted) && !on).then(|| {
@@ -352,11 +352,11 @@ impl Setup {
                 t("Turn On", "开启"),
                 true,
                 theme,
-                move |cx| tell(&cancel, cx, |shell, cx| shell.cancel_unrestricted(cx)),
+                move |cx| tell(&cancel, cx, super::super::shell::Shell::close_confirm),
                 move |cx| {
                     tell(&go, cx, |shell, cx| {
-                        shell.confirm_unrestricted(Source::Settings, cx)
-                    })
+                        shell.confirm_unrestricted(Source::Settings, cx);
+                    });
                 },
             )
         });

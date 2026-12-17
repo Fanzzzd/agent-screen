@@ -5,9 +5,11 @@ use crate::model::Owner;
 use crate::phone::PhoneId;
 use crate::phone::PhoneInfo;
 use crate::phone::PhonePlatform;
+#[cfg(not(test))]
+use crate::prelude::*;
+use alloc::collections::BTreeSet;
 use serde_json::Value;
 use serde_json::json;
-use std::collections::BTreeSet;
 
 /// Where the Agent Session last tapped or dragged on a phone, in screenshot pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -43,6 +45,7 @@ pub struct PhoneSession {
     /// detached or from another session) and cleared on `detach`, so an
     /// in-flight call can detect a detach+reattach even by the same session.
     pub attachment_id: u64,
+    pub(super) attempts: super::attachment::Attempts,
 }
 
 impl PhoneSession {
@@ -60,6 +63,7 @@ impl PhoneSession {
             purpose: None,
             expect_secs: None,
             attachment_id: 0,
+            attempts: super::attachment::Attempts::default(),
         }
     }
 
@@ -86,6 +90,17 @@ impl PhoneSession {
 
     pub fn is_live(&self) -> bool {
         self.owner.is_some()
+    }
+
+    pub fn held_by(&self, session_key: &str, connection: u64) -> bool {
+        self.owner.as_ref().is_some_and(|owner| {
+            super::owner_matches(
+                &owner.session_key,
+                owner.connection,
+                session_key,
+                connection,
+            )
+        })
     }
 
     pub fn session_key(&self) -> Option<&str> {
@@ -129,7 +144,7 @@ impl PhoneSession {
     }
 }
 
-/// Pick the phone `use_display` with `phone` names (ADR 0033): its
+/// Pick the phone `use_display` with `phone` names: its
 /// phone id, a platform (`android`, `ios_usb`, `iphone_mirroring`,
 /// `ios_simulator`), part of its name, or `any`. Among several matches the
 /// caller's own phone wins, then the only available one. The error lists

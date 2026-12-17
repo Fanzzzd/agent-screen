@@ -30,7 +30,7 @@ fn connector(down: Arc<Mutex<Option<String>>>) -> (impl Fn() -> Connecting, Acce
     let (tx, rx): (UnboundedSender<DuplexStream>, _) = unbounded_channel();
     let connect = move || {
         let tx = tx.clone();
-        let down = down.lock().unwrap().clone();
+        let down = down.lock().clone();
         Box::pin(async move {
             if let Some(message) = down {
                 return Err(message);
@@ -71,13 +71,13 @@ struct FakeApp {
 }
 
 impl FakeApp {
-    async fn accept(accepted: &mut Accepted) -> FakeApp {
+    async fn accept(accepted: &mut Accepted) -> Self {
         let stream = tokio::time::timeout(Duration::from_secs(5), accepted.recv())
             .await
             .expect("a connection")
             .unwrap();
         let (r, w) = tokio::io::split(stream);
-        FakeApp {
+        Self {
             lines: BufReader::new(r).lines(),
             out: w,
         }
@@ -106,13 +106,7 @@ impl FakeApp {
     }
 }
 
-fn start(
-    down: Arc<Mutex<Option<String>>>,
-) -> (
-    Client,
-    Accepted,
-    tokio::task::JoinHandle<std::io::Result<()>>,
-) {
+fn start(down: Arc<Mutex<Option<String>>>) -> (Client, Accepted, JoinHandle<std::io::Result<()>>) {
     let (client_end, pipe_end) = duplex(1 << 16);
     let (pipe_in, pipe_out) = tokio::io::split(pipe_end);
     let (connect, accepted) = connector(down);
@@ -216,13 +210,13 @@ async fn a_restarted_app_gets_the_handshake_again_and_requests_in_flight_fail() 
 /// deterministically proves the connection is marked closed.
 struct DropSignalReader<R> {
     inner: R,
-    on_drop: Option<tokio::sync::oneshot::Sender<()>>,
+    on_drop: Option<oneshot::Sender<()>>,
 }
 
 impl<R> Drop for DropSignalReader<R> {
     fn drop(&mut self) {
         if let Some(tx) = self.on_drop.take() {
-            let _ = tx.send(());
+            tx.send(()).ok();
         }
     }
 }
@@ -243,8 +237,8 @@ impl<R: AsyncRead + Unpin> AsyncRead for DropSignalReader<R> {
 struct PauseOnReplayWrite<W> {
     inner: W,
     seen_hello: bool,
-    on_replay: Option<tokio::sync::oneshot::Sender<()>>,
-    wait_closed: Option<tokio::sync::oneshot::Receiver<()>>,
+    on_replay: Option<oneshot::Sender<()>>,
+    wait_closed: Option<oneshot::Receiver<()>>,
 }
 
 impl<W: AsyncWrite + Unpin> AsyncWrite for PauseOnReplayWrite<W> {
@@ -258,7 +252,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for PauseOnReplayWrite<W> {
             return std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
         }
         if let Some(tx) = self.on_replay.take() {
-            let _ = tx.send(());
+            tx.send(()).ok();
         }
         if let Some(rx) = self.wait_closed.as_mut() {
             match std::pin::Pin::new(rx).poll(cx) {
@@ -287,12 +281,12 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for PauseOnReplayWrite<W> {
 /// as-9uf: both the existing connection and the reopened retry connection
 /// close and finish their `forward()` teardown before the request registers
 /// in `inflight`. The request is never written, the client gets one CLOSED
-/// reply (not MAY_HAVE_RUN), and the next request recovers cleanly.
+/// reply (not `MAY_HAVE_RUN`), and the next request recovers cleanly.
 #[tokio::test]
 async fn a_request_whose_retry_connection_also_closes_is_still_answered() {
-    let (first_done_tx, first_done_rx) = tokio::sync::oneshot::channel();
-    let (retry_done_tx, retry_done_rx) = tokio::sync::oneshot::channel();
-    let (retry_replay_tx, retry_replay_rx) = tokio::sync::oneshot::channel();
+    let (first_done_tx, first_done_rx) = oneshot::channel();
+    let (retry_done_tx, retry_done_rx) = oneshot::channel();
+    let (retry_replay_tx, retry_replay_rx) = oneshot::channel();
     let (conn_tx, mut accepted): (UnboundedSender<DuplexStream>, _) = unbounded_channel();
 
     let state = Arc::new(Mutex::new((
@@ -309,7 +303,7 @@ async fn a_request_whose_retry_connection_also_closes_is_still_answered() {
             let (pipe_end, app_end) = duplex(1 << 16);
             conn_tx.send(app_end).unwrap();
             let (r, w) = tokio::io::split(pipe_end);
-            let mut guard = state.lock().unwrap();
+            let mut guard = state.lock();
             let index = guard.0;
             guard.0 += 1;
             match index {
@@ -477,7 +471,7 @@ async fn an_app_that_wont_start_or_predates_the_pipe_fails_the_request() {
 
     // The app is up now, but an old one: it answers the hello as an
     // unknown method.
-    *down.lock().unwrap() = None;
+    *down.lock() = None;
     client.send(initialize()).await;
     let mut app = FakeApp::accept(&mut accepted).await;
     let hello = app.next().await;
@@ -490,6 +484,22 @@ async fn an_app_that_wont_start_or_predates_the_pipe_fails_the_request() {
             .as_str()
             .unwrap()
             .contains("older than this MCP server")
+    );
+
+    // A non-legacy refusal surfaces the app's actual reason instead of TOO_OLD.
+    client.send(initialize()).await;
+    let mut app = FakeApp::accept(&mut accepted).await;
+    assert_eq!(app.next().await["method"], HELLO_METHOD);
+    app.send(
+        json!({ "id": 0, "error": { "code": "invalid", "message": "bad hello: no connection" } }),
+    )
+    .await;
+    let refused = client.next().await;
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("bad hello: no connection")
     );
 }
 
@@ -550,4 +560,233 @@ fn the_app_tells_a_hello_from_a_v1_request_and_an_unknown_version() {
     };
     let reply: Value = serde_json::from_slice(&reply).unwrap();
     assert_eq!(reply["error"]["code"], "invalid");
+}
+
+#[tokio::test]
+async fn stopping_the_pipe_aborts_its_forwarder_task() {
+    let (client_end, pipe_end) = duplex(1 << 16);
+    let (pipe_in, pipe_out) = tokio::io::split(pipe_end);
+    let (accepted_tx, mut accepted_rx) = unbounded_channel();
+    let (drop_tx, drop_rx) = oneshot::channel();
+    let drop_tx = Arc::new(Mutex::new(Some(drop_tx)));
+    let connect = move || {
+        let accepted_tx = accepted_tx.clone();
+        let drop_tx = drop_tx.clone();
+        async move {
+            let (pipe_side, app_side) = duplex(1 << 16);
+            accepted_tx.send(app_side).unwrap();
+            let (r, w) = tokio::io::split(pipe_side);
+            let reader = DropSignalReader {
+                inner: r,
+                on_drop: drop_tx.lock().take(),
+            };
+            Ok((Box::new(reader) as Reader, Box::new(w) as Writer))
+        }
+    };
+    let task = tokio::spawn(async move { run(pipe_in, pipe_out, hello(), connect).await });
+    let (client_r, mut client_w) = tokio::io::split(client_end);
+    let mut client_lines = BufReader::new(client_r).lines();
+    client_w
+        .write_all(format!("{}\n", initialize()).as_bytes())
+        .await
+        .unwrap();
+    let mut app = FakeApp::accept(&mut accepted_rx).await;
+    app.hello().await;
+    app.next().await;
+    app.send(json!({ "jsonrpc": "2.0", "id": 1, "result": {} }))
+        .await;
+    let _ = client_lines.next_line().await.unwrap().unwrap();
+    // Even while `app` stays open, closing stdin ends the pipe and drops the
+    // forwarder's reader immediately rather than waiting on EOF.
+    client_w.shutdown().await.unwrap();
+    drop(client_w);
+    tokio::time::timeout(Duration::from_millis(500), task)
+        .await
+        .expect("pipe exits promptly without 1s writer timeout")
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_millis(500), drop_rx)
+        .await
+        .expect("forwarder task aborted and dropped its reader")
+        .unwrap();
+    drop(app);
+}
+
+#[tokio::test]
+async fn write_error_with_delayed_eof_and_immediate_stdin_close_still_fails_request() {
+    struct FailAfterHello<W> {
+        inner: W,
+        seen_hello: bool,
+        on_fail: Option<oneshot::Sender<()>>,
+    }
+    impl<W: AsyncWrite + Unpin> AsyncWrite for FailAfterHello<W> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if !self.seen_hello {
+                self.seen_hello = true;
+                return std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+            }
+            if let Some(tx) = self.on_fail.take() {
+                tx.send(()).ok();
+            }
+            std::task::Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)))
+        }
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    let (client_end, pipe_end) = duplex(1 << 16);
+    let (pipe_in, pipe_out) = tokio::io::split(pipe_end);
+    let (accepted_tx, mut accepted_rx) = unbounded_channel();
+    let (failed_tx, failed_rx) = oneshot::channel();
+    let failed_tx = Arc::new(Mutex::new(Some(failed_tx)));
+    let connect = move || {
+        let accepted_tx = accepted_tx.clone();
+        let failed_tx = failed_tx.clone();
+        async move {
+            let (pipe_side, app_side) = duplex(1 << 16);
+            accepted_tx.send(app_side).unwrap();
+            let (r, w) = tokio::io::split(pipe_side);
+            let writer = FailAfterHello {
+                inner: w,
+                seen_hello: false,
+                on_fail: failed_tx.lock().take(),
+            };
+            Ok((Box::new(r) as Reader, Box::new(writer) as Writer))
+        }
+    };
+    let task = tokio::spawn(async move { run(pipe_in, pipe_out, hello(), connect).await });
+    let (client_r, mut client_w) = tokio::io::split(client_end);
+    let mut client_lines = BufReader::new(client_r).lines();
+
+    // Send a single tool call and close stdin immediately after it, before the
+    // app end finishes closing its write half.
+    client_w
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"list_windows\"}}\n",
+        )
+        .await
+        .unwrap();
+    client_w.shutdown().await.unwrap();
+    drop(client_w);
+
+    let mut app = FakeApp::accept(&mut accepted_rx).await;
+    app.hello().await;
+    tokio::time::timeout(Duration::from_secs(2), failed_rx)
+        .await
+        .expect("write failed")
+        .unwrap();
+    // Simulate delayed EOF from the app side after `write_all` already failed
+    // and stdin already closed (`app` is now `None` inside `pipe::run`).
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    drop(app);
+
+    let line = tokio::time::timeout(Duration::from_secs(2), client_lines.next_line())
+        .await
+        .expect("client gets failure reply")
+        .unwrap()
+        .expect("reply line present");
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["id"], 9);
+    assert_eq!(reply["result"]["isError"], true);
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("pipe finishes cleanly")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn truncated_eof_fragment_is_discarded_while_complete_final_object_forwards() {
+    let (mut client, mut accepted, _task) = start(Arc::default());
+    client
+        .send(json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }))
+        .await;
+    let mut app = FakeApp::accept(&mut accepted).await;
+    app.hello().await;
+    assert_eq!(app.next().await["id"], 1);
+    app.out
+        .write_all(br#"{"jsonrpc":"2.0","id":1,"result":{"data":"abc"#)
+        .await
+        .unwrap();
+    drop(app);
+    // Only the clean JSON-RPC error arrives; the broken fragment is dropped.
+    let err = client.next().await;
+    assert_eq!(err["id"], 1);
+    assert_eq!(err["error"]["code"], -32000);
+
+    // A complete JSON object without a trailing newline at EOF still forwards.
+    client
+        .send(json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }))
+        .await;
+    let mut app = FakeApp::accept(&mut accepted).await;
+    app.hello().await;
+    assert_eq!(app.next().await["id"], 2);
+    app.out
+        .write_all(br#"{"jsonrpc":"2.0","id":2,"result":{"ok":true}}"#)
+        .await
+        .unwrap();
+    drop(app);
+    let ok = client.next().await;
+    assert_eq!(ok["id"], 2);
+    assert_eq!(ok["result"]["ok"], true);
+}
+
+#[tokio::test]
+async fn client_request_using_replay_id_succeeds_on_ordinary_and_resumed_connections() {
+    let (mut client, mut accepted, _task) = start(Arc::default());
+    client.send(initialize()).await;
+    let mut app = FakeApp::accept(&mut accepted).await;
+    app.hello().await;
+    assert_eq!(app.next().await["method"], "initialize");
+    app.send(json!({ "jsonrpc": "2.0", "id": 1, "result": {} }))
+        .await;
+    assert_eq!(client.next().await["id"], 1);
+
+    // Ordinary connection (no replay pending): client id equal to REPLAY_ID forwards.
+    client
+        .send(json!({ "jsonrpc": "2.0", "id": REPLAY_ID, "method": "ping" }))
+        .await;
+    assert_eq!(app.next().await["id"], REPLAY_ID);
+    app.send(json!({ "jsonrpc": "2.0", "id": REPLAY_ID, "result": { "seq": 1 } }))
+        .await;
+    let reply = client.next().await;
+    assert_eq!(reply["id"], REPLAY_ID);
+    assert_eq!(reply["result"]["seq"], 1);
+
+    // Resumed connection: pipe waits for its replay reply before forwarding
+    // the colliding client request, then forwards the client's own reply.
+    drop(app);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    client
+        .send(json!({ "jsonrpc": "2.0", "id": REPLAY_ID, "method": "ping" }))
+        .await;
+    let mut resumed = FakeApp::accept(&mut accepted).await;
+    assert!(resumed.hello().await.resumed);
+    assert_eq!(resumed.next().await["method"], "initialize");
+    resumed
+        .send(json!({ "jsonrpc": "2.0", "id": REPLAY_ID, "result": { "replay": true } }))
+        .await;
+    let forwarded = resumed.next().await;
+    assert_eq!(forwarded["method"], "ping");
+    assert_eq!(forwarded["id"], REPLAY_ID);
+    resumed
+        .send(json!({ "jsonrpc": "2.0", "id": REPLAY_ID, "result": { "seq": 2 } }))
+        .await;
+    let reply2 = client.next().await;
+    assert_eq!(reply2["id"], REPLAY_ID);
+    assert_eq!(reply2["result"]["seq"], 2);
 }

@@ -366,7 +366,7 @@ impl CdInput {
                 Ok(true)
             }
             Err(err) => {
-                log::warn!(
+                tracing::warn!(
                     "ios_cd {}: create_main_keyboard failed ({err}); falling back to Indigo keyboard",
                     self.udid
                 );
@@ -551,7 +551,7 @@ impl CdInput {
     /// Cleanly lift any active touch and deregister `mainKeyboard` before releasing the lease.
     pub(crate) async fn shutdown(&mut self, size: (u32, u32)) {
         if let Err(err) = Box::pin(self.release_active_touches(size)).await {
-            log::debug!(
+            tracing::debug!(
                 "ios_cd {}: release_active_touches during shutdown failed: {err}",
                 self.udid
             );
@@ -559,7 +559,7 @@ impl CdInput {
         if let Some(mut kb) = self.main_keyboard.take()
             && let Err(err) = Box::pin(self.uhid.remove_main_keyboard(&mut kb)).await
         {
-            log::debug!(
+            tracing::debug!(
                 "ios_cd {}: remove_main_keyboard during shutdown failed: {err}",
                 self.udid
             );

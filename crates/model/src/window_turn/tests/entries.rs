@@ -6,7 +6,7 @@ use crate::held::Place;
 fn the_plans_examples_serialize_byte_for_byte() {
     let mut d = sessions();
     // Holder, someone waits.
-    d.turns.join(123, 7, 30, "WeCom", 8, 0);
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
     d.turns.call_start(7, Some(123), Call::Read, 0);
     assert_eq!(
         json(&d.turn_entries(7, None, 40_000)),
@@ -60,7 +60,7 @@ fn the_plans_examples_serialize_byte_for_byte() {
 fn notes_go_only_with_got_and_back() {
     let mut d = sessions();
     d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
-    d.turns.join(123, 7, 30, "WeCom", 8, 0);
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
     mv(&mut d, 8, Why::Free, 0);
     let taker = d.turn_entries(8, None, 0);
     assert_eq!(
@@ -75,7 +75,7 @@ fn notes_go_only_with_got_and_back() {
 fn only_names_one_window_but_changes_ride_on_any_reply() {
     let mut d = sessions();
     d.turns.set_turn(7, 123, 30, "WeCom", Turn::Done);
-    d.turns.join(123, 7, 30, "WeCom", 8, 0);
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
     assert!(d.turn_entries(7, Some(999), 0).is_empty());
     assert_eq!(d.turn_entries(7, Some(123), 0).len(), 1);
     mv(&mut d, 8, Why::Done, 0);
@@ -142,7 +142,7 @@ fn peer_cuts_the_title_at_forty_characters_and_escapes_text() {
     assert_eq!(peer("Codex", "Book flights  "), "Codex · Book flights");
     let mut entry = Entry::bare(1, "Say \"hi\"", St::Held);
     entry.peer = Some(peer("Codex", "任务"));
-    let parsed: Value = serde_json::from_str(&entry.json()).unwrap();
+    let parsed: Value = serde_json::from_str(&serde_json::to_string(&entry).unwrap()).unwrap();
     assert_eq!(parsed["app"], "Say \"hi\"");
     assert_eq!(parsed["peer"], "Codex · 任务");
     assert_eq!(value(&[entry])[0]["st"], "held");
@@ -193,7 +193,7 @@ fn structured_intent_and_holder_promise_ride_on_turns_entries() {
         waiter_entries[0].purpose.as_deref(),
         Some(holder_purpose.as_str())
     );
-    let waiter_json = waiter_entries[0].json();
+    let waiter_json = serde_json::to_string(&waiter_entries[0]).unwrap();
     assert!(waiter_json.contains(r#""eta":81"#), "{waiter_json}");
     assert!(waiter_json.contains(r#""purpose":"#), "{waiter_json}");
 
@@ -203,7 +203,7 @@ fn structured_intent_and_holder_promise_ride_on_turns_entries() {
     let want = holder_entries[0].want.as_ref().expect("want present");
     assert_eq!(want.purpose.as_deref(), Some("export quarterly report"));
     assert_eq!(want.s, Some(120));
-    let holder_json = holder_entries[0].json();
+    let holder_json = serde_json::to_string(&holder_entries[0]).unwrap();
     assert!(
         holder_json.contains(
             r#""want":{"peer":"Codex · Send report","purpose":"export quarterly report","s":120}"#
@@ -215,4 +215,26 @@ fn structured_intent_and_holder_promise_ride_on_turns_entries() {
     // though the holder touched it 1 s earlier.
     d.turns.touch(7, w, 90_000);
     assert_eq!(d.turn_next(w, 91_000), Next::To(8, Why::Free));
+}
+
+/// A later read of the same window keeps the change an earlier read told,
+/// once; a window only the later read has is added (#542).
+#[test]
+fn merging_a_later_read_keeps_the_news_once() {
+    let mut d = sessions();
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
+    d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
+    mv(&mut d, 8, Why::Free, 40_000);
+    let mut first = d.turn_entries(8, None, 40_000);
+    let later = d.turn_entries(8, None, 41_000);
+    assert!(later[0].ev.is_none());
+    merge(&mut first, &later);
+    assert_eq!(
+        json(&first),
+        r#""turns":[{"w":123,"app":"WeCom","st":"use","from":"Claude Code · Watch WeCom","ev":"got","why":"free"}]"#
+    );
+    let other = Entry::bare(456, "Notes", St::Use);
+    merge(&mut first, std::slice::from_ref(&other));
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[1], other);
 }

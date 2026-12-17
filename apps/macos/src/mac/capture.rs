@@ -1,5 +1,5 @@
 //! Live frames of one display through ScreenCaptureKit, as 420f
-//! CVPixelBuffers that GPUI's `surface` element draws without a copy.
+//! `CVPixelBuffers` that GPUI's `surface` element draws without a copy.
 //!
 //! ScreenCaptureKit tells displays apart by unit number. When two share one,
 //! a capture of either can show the other: AeroSpace's closet, with the
@@ -8,18 +8,21 @@
 //! frames of another screen are dropped.
 
 use core_foundation::base::TCFType;
-use core_video::pixel_buffer::{CVPixelBuffer, CVPixelBufferRef};
+use core_video::pixel_buffer::CVPixelBuffer;
+use parking_lot::Mutex;
 use screencapturekit::cm::{CMSampleBufferSCExt, SCFrameStatus};
+use screencapturekit::error::{SCError, SCStreamErrorCode};
 use screencapturekit::prelude::*;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
 /// The newest frame. Older ones are dropped: the Viewer only ever shows the
 /// latest.
 #[derive(Default)]
-pub struct Latest {
-    frame: Mutex<Option<Frame>>,
-    current: Mutex<Option<(Frame, u64)>>,
+pub(crate) struct Latest {
+    /// Shared across capture replacements until the display is dropped.
+    user_stopped: AtomicBool,
+    frames: Mutex<Frames>,
     pub notify: tokio::sync::Notify,
     pub delivered: AtomicU64,
     /// The serial of the capture that stored the newest frame.
@@ -39,26 +42,50 @@ pub struct Latest {
     /// sampling does zero heap allocations per frame.
     samples: Mutex<(Vec<u8>, Vec<u8>)>,
     /// Count changes: only while an agent waits for the display to settle.
-    /// Sampling locks each frame's IOSurface for the CPU, the largest cost of
+    /// Sampling locks each frame's `IOSurface` for the CPU, the largest cost of
     /// showing a 60 fps display in the Viewer.
-    counting: std::sync::atomic::AtomicBool,
+    counting: AtomicBool,
+}
+
+/// Publish and discard the UI and off-thread copies together.
+#[derive(Default)]
+struct Frames {
+    pending: Option<Frame>,
+    current: Option<(Frame, u64)>,
 }
 
 impl Latest {
+    pub(crate) fn note_stop(&self, error: &SCError) {
+        if matches!(
+            error,
+            SCError::SCStreamError {
+                code: SCStreamErrorCode::UserStopped,
+                ..
+            }
+        ) {
+            self.user_stopped.store(true, Ordering::Release);
+            self.clear();
+        }
+    }
+
+    pub(crate) fn user_stopped(&self) -> bool {
+        self.user_stopped.load(Ordering::Acquire)
+    }
+
     /// The changes counted so far, once counting compares frames: None
     /// while it is off, or before its first frame, which is what any
     /// change is compared with.
-    pub fn counted(&self) -> Option<u64> {
-        (self.counting.load(Ordering::Acquire) && !self.samples.lock().unwrap().0.is_empty())
+    pub(crate) fn counted(&self) -> Option<u64> {
+        (self.counting.load(Ordering::Acquire) && !self.samples.lock().0.is_empty())
             .then(|| self.changes.load(Ordering::Relaxed))
     }
 
     /// Whether changes are being counted, as while an agent acts.
-    pub fn counting(&self) -> bool {
+    pub(crate) fn counting(&self) -> bool {
         self.counting.load(Ordering::Acquire)
     }
 
-    pub fn count_changes(&self, on: bool) {
+    pub(crate) fn count_changes(&self, on: bool) {
         if on {
             // Seed the comparison baseline from the warm stream's current frame
             // before flipping `counting` on: ScreenCaptureKit sends no frame
@@ -66,7 +93,7 @@ impl Latest {
             // action's first changed frame would be treated as the baseline and
             // missed by `shared_app::Watcher`.
             let current = self.current();
-            let mut s = self.samples.lock().unwrap();
+            let mut s = self.samples.lock();
             if s.0.is_empty()
                 && let Some((frame, _)) = current
             {
@@ -76,7 +103,7 @@ impl Latest {
             self.counting.store(true, Ordering::Release);
         } else {
             self.counting.store(false, Ordering::Release);
-            let mut s = self.samples.lock().unwrap();
+            let mut s = self.samples.lock();
             s.0.clear();
             s.1.clear();
         }
@@ -84,10 +111,13 @@ impl Latest {
 
     /// Store a verified frame for `serial`, update change counting if enabled,
     /// record `good_serial`, and wake waiters.
-    fn record_frame(&self, serial: u64, buffer: CVPixelBuffer, skip: f64) {
+    fn record_frame(&self, serial: u64, buffer: CVPixelBuffer, skip: f64) -> bool {
         self.skip_bits.store(skip.to_bits(), Ordering::Relaxed);
         if self.counting.load(Ordering::Acquire) {
-            let mut guard = self.samples.lock().unwrap();
+            let mut guard = self.samples.lock();
+            if self.user_stopped() {
+                return false;
+            }
             let (before, now) = &mut *guard;
             luma_grid_into(&buffer, skip, now);
             if changed(before, now) {
@@ -95,12 +125,20 @@ impl Latest {
             }
             std::mem::swap(before, now);
         }
+        // Stop Sharing may have cleared both copies while this callback
+        // verified the frame. Check under the same lock as clear().
+        let mut frames = self.frames.lock();
+        if self.user_stopped() {
+            return false;
+        }
         self.good_serial.fetch_max(serial, Ordering::Relaxed);
         self.from.store(serial, Ordering::Relaxed);
         let seq = self.delivered.fetch_add(1, Ordering::AcqRel) + 1;
-        *self.current.lock().unwrap() = Some((Frame(buffer.clone()), seq));
-        *self.frame.lock().unwrap() = Some(Frame(buffer));
+        frames.current = Some((Frame(buffer.clone()), seq));
+        frames.pending = Some(Frame(buffer));
+        drop(frames);
         self.notify.notify_waiters();
+        true
     }
 }
 
@@ -114,14 +152,23 @@ const SAMPLES: usize = 3;
 /// Luma on a coarse grid below the top `skip` rows, written into `out` to
 /// avoid per-frame allocations. Locks the buffer.
 fn luma_grid_into(buffer: &CVPixelBuffer, skip: f64, out: &mut Vec<u8>) {
-    out.clear();
     const READ_ONLY: u64 = 1;
+    out.clear();
     if buffer.lock_base_address(READ_ONLY) != 0 {
         return;
     }
     let (width, height) = (buffer.get_width_of_plane(0), buffer.get_height_of_plane(0));
     let row_bytes = buffer.get_bytes_per_row_of_plane(0);
-    let base = unsafe { buffer.get_base_address_of_plane(0) } as *const u8;
+    // SAFETY: the base address is locked read-only just above and stays valid until `unlock_base_address` at the end of this function.
+    let base = unsafe { buffer.get_base_address_of_plane(0) }
+        .cast::<u8>()
+        .cast_const();
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "plane heights are far below 2^52 and skip is a small non-negative fraction"
+    )]
     let top = ((height as f64) * skip) as usize;
     let needed = GRID.0 * GRID.1;
     if out.capacity() < needed {
@@ -132,6 +179,7 @@ fn luma_grid_into(buffer: &CVPixelBuffer, skip: f64, out: &mut Vec<u8>) {
             let y = top + (height - top - 1) * gy / (GRID.1 - 1);
             for gx in 0..GRID.0 {
                 let x = (width - 1) * gx / (GRID.0 - 1);
+                // SAFETY: y < height and x < width of the locked plane, and row_bytes is its stride, so the offset stays inside the locked plane allocation.
                 out.push(unsafe { *base.add(y * row_bytes + x) });
             }
         }
@@ -158,36 +206,34 @@ fn changed(before: &[u8], now: &[u8]) -> bool {
         .is_some()
 }
 
-pub struct Frame(pub CVPixelBuffer);
-// CVPixelBuffer is a retained, immutable CF object; moving it between
-// threads is safe.
+pub(crate) struct Frame(pub CVPixelBuffer);
+// SAFETY: CVPixelBuffer is a retained, immutable CF object; moving it between threads is safe.
 unsafe impl Send for Frame {}
 
 impl Frame {
-    pub fn size(&self) -> (usize, usize) {
+    pub(crate) fn size(&self) -> (usize, usize) {
         (self.0.get_width(), self.0.get_height())
     }
 }
 
 impl Latest {
-    pub fn take(&self) -> Option<CVPixelBuffer> {
-        self.frame.lock().unwrap().take().map(|f| f.0)
+    pub(crate) fn take(&self) -> Option<CVPixelBuffer> {
+        self.frames.lock().pending.take().map(|f| f.0)
     }
 
     /// Retain the latest frame and its `delivered` sequence number without
     /// removing it from `Streams`.
-    pub fn current(&self) -> Option<(Frame, u64)> {
-        self.current
+    pub(crate) fn current(&self) -> Option<(Frame, u64)> {
+        self.frames
             .lock()
-            .unwrap()
+            .current
             .as_ref()
             .map(|(f, seq)| (Frame(f.0.clone()), *seq))
     }
 
-    pub fn clear(&self) {
-        *self.frame.lock().unwrap() = None;
-        *self.current.lock().unwrap() = None;
-        let mut s = self.samples.lock().unwrap();
+    pub(crate) fn clear(&self) {
+        *self.frames.lock() = Frames::default();
+        let mut s = self.samples.lock();
         s.0.clear();
         s.1.clear();
         self.notify.notify_waiters();
@@ -222,23 +268,22 @@ fn verify_frame_bounds(
     mut check: impl FnMut(crate::model::Rect) -> Result<(), CGRect>,
 ) -> Result<crate::model::Rect, CGRect> {
     let want = {
-        let mut guard = cached.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = cached.lock();
         if guard.0 != stamp {
             *guard = read_bounds();
         }
         guard.1
     };
-    match check(want) {
-        Ok(()) => Ok(want),
-        Err(_) => {
-            let fresh = read_bounds();
-            *cached.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
-            check(fresh.1).map(|()| fresh.1)
-        }
+    if let Ok(()) = check(want) {
+        Ok(want)
+    } else {
+        let fresh = read_bounds();
+        *cached.lock() = fresh;
+        check(fresh.1).map(|()| fresh.1)
     }
 }
 
-pub struct Capture {
+pub(crate) struct Capture {
     stream: SCStream,
     turn: Mutex<()>,
     /// Tells this capture from the one that replaced it.
@@ -251,7 +296,7 @@ pub struct Capture {
 
 static SERIAL: AtomicU64 = AtomicU64::new(1);
 
-/// Test builds in the e2e instance with AGENTSCREEN_TEST_MISROUTE set take
+/// Test builds in the e2e instance with `AGENTSCREEN_TEST_MISROUTE` set take
 /// every frame of a stream for another screen's once displays changed after
 /// it started, as ScreenCaptureKit's streams can do after an unlock. A
 /// stream started since passes.
@@ -266,7 +311,7 @@ impl Capture {
     /// ScreenCaptureKit's queue after each new frame is stored. `on_broken`
     /// runs there with the capture's serial once the stream shows another
     /// screen or macOS stops it: it needs starting again.
-    pub fn start(
+    pub(crate) fn start(
         display_id: u32,
         pixels: (u32, u32),
         fps: i32,
@@ -274,6 +319,7 @@ impl Capture {
         on_frame: impl Fn() + Send + Sync + 'static,
         on_broken: impl Fn(u64) + Send + Sync + 'static,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(!latest.user_stopped(), "user stopped sharing");
         // The menu bar strip, about 24 to 38 pt, is left out of the change
         // count: it shows the user's own menus and clock.
         let initial_bounds = super::cg::display_bounds(display_id);
@@ -289,13 +335,16 @@ impl Capture {
         let delegate = {
             let stopped = stopped.clone();
             let on_broken = on_broken.clone();
-            screencapturekit::stream::delegate_trait::StreamCallbacks::new().on_stop(move |error| {
-                let error = error.unwrap_or_default();
-                log::warn!("display {display_id}: macOS stopped its stream: {error}");
-                crate::lifecycle::note("stream-stopped", display_id, &error);
-                stopped.store(true, Ordering::Relaxed);
-                on_broken(serial);
-            })
+            let latest = latest.clone();
+            screencapturekit::stream::delegate_trait::StreamCallbacks::new().on_error(
+                move |error| {
+                    latest.note_stop(&error);
+                    tracing::warn!("display {display_id}: macOS stopped its stream: {error}");
+                    crate::lifecycle::note("stream-stopped", display_id, &error.to_string());
+                    stopped.store(true, Ordering::Relaxed);
+                    on_broken(serial);
+                },
+            )
         };
         let mut stream =
             SCStream::new_with_delegate(&filter, &configuration(pixels, fps), delegate)?;
@@ -304,11 +353,13 @@ impl Capture {
         let born = super::cg::display_change_stamp();
         let cached_bounds = Mutex::new((born, initial_bounds));
         let test = misroute_test();
+        let display = latest.clone();
         stream.add_output_handler(
             move |sample: CMSampleBuffer, kind: SCStreamOutputType| {
                 // Idle frames repeat the last image: the display did not
                 // change, so there is nothing to draw.
-                if kind != SCStreamOutputType::Screen
+                if latest.user_stopped()
+                    || kind != SCStreamOutputType::Screen
                     || sample.frame_status() != Some(SCFrameStatus::Complete)
                 {
                     return;
@@ -350,7 +401,7 @@ impl Capture {
                                 screen.size.height,
                                 super::cg::unit_twin(display_id),
                             );
-                            log::warn!(
+                            tracing::warn!(
                                 "display {display_id}: the stream {at}; its frames are dropped"
                             );
                             crate::lifecycle::note("misroute", display_id, &at);
@@ -360,20 +411,25 @@ impl Capture {
                     }
                 };
                 if flag.swap(false, Ordering::Relaxed) {
-                    log::info!("display {display_id}: the stream shows it again");
+                    tracing::info!("display {display_id}: the stream shows it again");
                 }
                 let raw = sample.image_buffer_ptr_borrowed();
                 if raw.is_null() {
                     return;
                 }
                 // Retain: the sample buffer goes away after this callback.
-                let buffer = unsafe { CVPixelBuffer::wrap_under_get_rule(raw as CVPixelBufferRef) };
+                // SAFETY: `raw` is non-null (checked above) and points at the sample's CVImageBuffer, which stays alive
+                // for this callback. The get rule retains it, so the wrapper owns its own +1.
+                let buffer = unsafe { CVPixelBuffer::wrap_under_get_rule(raw.cast()) };
                 let skip = 40.0 / want.height.max(1.0);
-                latest.record_frame(serial, buffer, skip);
-                on_frame();
+                if latest.record_frame(serial, buffer, skip) {
+                    on_frame();
+                }
             },
             SCStreamOutputType::Screen,
         )?;
+        // Looking up shareable content can outlive the previous stream.
+        anyhow::ensure!(!display.user_stopped(), "user stopped sharing");
         stream.start_capture()?;
         Ok(Self {
             stream,
@@ -384,27 +440,27 @@ impl Capture {
         })
     }
 
-    pub fn serial(&self) -> u64 {
+    pub(crate) fn serial(&self) -> u64 {
         self.serial
     }
 
     /// Whether the stream's last frame showed another screen.
-    pub fn misrouted(&self) -> bool {
+    pub(crate) fn misrouted(&self) -> bool {
         self.misrouted.load(Ordering::Relaxed)
     }
 
     /// Whether the stream needs starting again: it shows another screen,
     /// or macOS stopped it.
-    pub fn broken(&self) -> bool {
+    pub(crate) fn broken(&self) -> bool {
         self.misrouted() || self.stopped.load(Ordering::Relaxed)
     }
 
     /// Change the rate and size to `target` without restarting the
     /// stream. Calls run one at a time and read `target` when their turn
     /// comes, so the last one leaves the newest rate in place.
-    pub fn reconfigure(&self, target: &Mutex<(i32, (u32, u32))>) -> anyhow::Result<()> {
-        let _turn = self.turn.lock().unwrap();
-        let (fps, pixels) = *target.lock().unwrap();
+    pub(crate) fn reconfigure(&self, target: &Mutex<(i32, (u32, u32))>) -> anyhow::Result<()> {
+        let _turn = self.turn.lock();
+        let (fps, pixels) = *target.lock();
         if fps > 0 {
             self.stream
                 .update_configuration(&configuration(pixels, fps))?;
@@ -416,12 +472,12 @@ impl Capture {
 impl Capture {
     /// Leave out status items that appeared since the stream started.
     /// Blocking.
-    pub fn refresh_filter(&self, display_id: u32) {
-        let _turn = self.turn.lock().unwrap();
+    pub(crate) fn refresh_filter(&self, display_id: u32) {
+        let _turn = self.turn.lock();
         if let Ok(filter) = super::screenshot::filter(display_id, false, false)
             && let Err(error) = self.stream.update_content_filter(&filter)
         {
-            log::debug!("capture filter of display {display_id} stays: {error}");
+            tracing::debug!("capture filter of display {display_id} stays: {error}");
         }
     }
 }
@@ -439,14 +495,16 @@ fn configuration(pixels: (u32, u32), fps: i32) -> SCStreamConfiguration {
     if let Err(error) = configuration.set_capture_resolution_type(
         screencapturekit::stream::configuration::SCCaptureResolutionType::Best,
     ) {
-        log::debug!("capture resolution stays automatic: {error:?}");
+        tracing::debug!("capture resolution stays automatic: {error:?}");
     }
     configuration
 }
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        let _ = self.stream.stop_capture();
+        if let Err(error) = self.stream.stop_capture() {
+            tracing::debug!("capture: stopping the stream failed: {error:?}");
+        }
     }
 }
 
@@ -485,13 +543,36 @@ mod tests {
         assert_eq!(buffer.lock_base_address(0), 0);
         let height = buffer.get_height_of_plane(0);
         let row_bytes = buffer.get_bytes_per_row_of_plane(0);
-        let base = unsafe { buffer.get_base_address_of_plane(0) } as *mut u8;
+        // SAFETY: the buffer's base address is locked just above and stays valid until it is unlocked below.
+        let base = unsafe { buffer.get_base_address_of_plane(0) }.cast::<u8>();
         assert!(!base.is_null());
+        // SAFETY: `base` points at height * row_bytes writable bytes of the locked plane.
         unsafe {
             std::ptr::write_bytes(base, luma, height * row_bytes);
         }
         buffer.unlock_base_address(0);
         buffer
+    }
+
+    #[test]
+    fn user_stop_discards_both_copies_and_rejects_a_late_frame_and_start() {
+        let latest = Arc::new(Latest::default());
+        assert!(latest.record_frame(1, solid_luma_buffer(40), 0.2));
+        latest.note_stop(&SCStreamErrorCode::SystemStoppedStream.into());
+        assert!(latest.current().is_some());
+
+        latest.note_stop(&SCStreamErrorCode::UserStopped.into());
+        assert!(latest.current().is_none());
+        assert!(latest.take().is_none());
+        assert!(!latest.record_frame(2, solid_luma_buffer(200), 0.2));
+        assert_eq!(latest.delivered.load(Ordering::Acquire), 1);
+        assert!(latest.current().is_none());
+        assert!(latest.take().is_none());
+        let result = Capture::start(0, (320, 200), 1, latest, || {}, |_| {});
+        assert_eq!(
+            result.err().expect("a queued start must stop").to_string(),
+            "user stopped sharing"
+        );
     }
 
     #[test]

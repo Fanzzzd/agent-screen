@@ -9,8 +9,9 @@ use crate::phone::stream::slot::FrameSink;
 use crate::phone::wda::{self, WdaRoute};
 use crate::phone::{frame, runtime};
 use idevice::ReadWrite;
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
@@ -64,16 +65,12 @@ impl Pipeline {
     }
 
     fn record_error(&self, msg: impl Into<String>) {
-        *self
-            .last_error
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(msg.into());
+        *self.last_error.lock() = Some(msg.into());
     }
 
     pub(super) fn last_error_or(&self, default: &str) -> String {
         self.last_error
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -197,7 +194,7 @@ async fn read_stream(p: &Pipeline) {
         }
         if !session.published_any {
             empty_route_changes += 1;
-            log::warn!(
+            tracing::warn!(
                 "phone stream {}: WDA MJPEG route changed before any frame ({empty_route_changes}/3)",
                 p.udid
             );
@@ -216,14 +213,14 @@ async fn connect(p: &Pipeline, empty_route_changes: &mut u32) -> Connect {
         match wda::open_mjpeg_socket(udid, Duration::from_millis(800)).await {
             Ok(conn) => conn,
             Err(err) => {
-                log::warn!("phone stream {udid}: failed to open WDA MJPEG socket: {err}");
+                tracing::warn!("phone stream {udid}: failed to open WDA MJPEG socket: {err}");
                 p.record_error(err);
                 return Connect::Fail;
             }
         };
     if !p.route_valid(route) {
         *empty_route_changes += 1;
-        log::warn!(
+        tracing::warn!(
             "phone stream {udid}: WDA MJPEG route invalidated before HTTP request ({empty_route_changes}/3)"
         );
         if *empty_route_changes >= MAX_EMPTY_ROUTE_CHANGES {
@@ -236,12 +233,14 @@ async fn connect(p: &Pipeline, empty_route_changes: &mut u32) -> Connect {
     match tokio::time::timeout(READ_TIMEOUT, socket.write_all(req.as_bytes())).await {
         Ok(Ok(())) => Connect::Ready(socket, route),
         Ok(Err(err)) => {
-            log::warn!("phone stream {udid}: WDA MJPEG HTTP request write failed: {err}");
+            tracing::warn!("phone stream {udid}: WDA MJPEG HTTP request write failed: {err}");
             p.record_error(format!("MJPEG request write failed: {err}"));
             Connect::Fail
         }
         Err(_) => {
-            log::warn!("phone stream {udid}: WDA MJPEG HTTP request write timed out after 500ms");
+            tracing::warn!(
+                "phone stream {udid}: WDA MJPEG HTTP request write timed out after 500ms"
+            );
             p.record_error("WDA MJPEG HTTP request write timed out");
             Connect::Fail
         }
@@ -277,7 +276,7 @@ async fn read_session(
             Ok(Ok(0)) => {
                 session.route_changed |= !p.route_valid(route);
                 if !p.stopped() {
-                    log::warn!(
+                    tracing::warn!(
                         "phone stream {udid}: WDA MJPEG socket closed (EOF, route_changed={}, published_any={})",
                         session.route_changed,
                         session.published_any
@@ -323,7 +322,7 @@ async fn read_session(
             Ok(Err(err)) => {
                 session.route_changed |= !p.route_valid(route);
                 if !p.stopped() {
-                    log::warn!(
+                    tracing::warn!(
                         "phone stream {udid}: WDA MJPEG socket read error: {err} (route_changed={})",
                         session.route_changed
                     );
@@ -341,7 +340,7 @@ fn on_timeout(p: &Pipeline, consecutive_timeouts: u32) -> bool {
     match timeout_action(consecutive_timeouts, p.push_active.load(Ordering::Relaxed)) {
         TimeoutAction::Continue => true,
         TimeoutAction::MarkInactive => {
-            log::warn!(
+            tracing::warn!(
                 "phone stream {}: WDA MJPEG stalled for ~4s; marking push stream inactive",
                 p.udid
             );
@@ -349,7 +348,7 @@ fn on_timeout(p: &Pipeline, consecutive_timeouts: u32) -> bool {
             true
         }
         TimeoutAction::Break => {
-            log::warn!(
+            tracing::warn!(
                 "phone stream {}: WDA MJPEG stalled for ~10s; closing stream",
                 p.udid
             );

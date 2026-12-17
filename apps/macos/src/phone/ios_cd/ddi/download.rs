@@ -9,9 +9,10 @@ use agent_screen_model::ios_coredevice::{
     CdFailure, CdStage, DDI_27B52_FILES, DDI_BUILD, DDI_TOTAL_BYTES, PinnedDdiFile, SystemProxy,
     ddi_download_urls,
 };
+use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 const DOWNLOAD_SMALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -23,10 +24,7 @@ pub(super) fn download_pinned_ddi(
     static DOWNLOAD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     static DOWNLOAD_SEQ: AtomicU64 = AtomicU64::new(1);
 
-    let _guard = DOWNLOAD_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let _guard = DOWNLOAD_LOCK.get_or_init(|| Mutex::new(())).lock();
 
     let cache_root = ddi_cache_root();
     let dest = ddi_cache_dir();
@@ -36,7 +34,7 @@ pub(super) fn download_pinned_ddi(
         match verify_pinned_dir(&dest) {
             Ok(()) => return Ok(dest),
             Err(err) => {
-                log::warn!(
+                tracing::warn!(
                     "ios_cd: cached DDI failed check before download: {}",
                     err.summary_en()
                 );
@@ -45,14 +43,14 @@ pub(super) fn download_pinned_ddi(
         }
     }
 
-    std::fs::create_dir_all(&cache_root).map_err(|e| CdFailure::DdiDownload {
+    fs_err::create_dir_all(&cache_root).map_err(|e| CdFailure::DdiDownload {
         hosts: Vec::new(),
         detail: format!("failed to create cache dir {}: {e}", cache_root.display()),
     })?;
 
     let proxy = detect_system_proxy();
     if let Some(ref p) = proxy {
-        log::info!(
+        tracing::info!(
             "ios_cd: using macOS system proxy {} for DDI download",
             p.curl_arg()
         );
@@ -62,7 +60,7 @@ pub(super) fn download_pinned_ddi(
     let seq = DOWNLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
     let staging = cache_root.join(format!(".staging-{pid}-{seq}"));
     remove_dir_logged(&staging, "stale DDI staging dir");
-    std::fs::create_dir_all(&staging).map_err(|e| CdFailure::DdiDownload {
+    fs_err::create_dir_all(&staging).map_err(|e| CdFailure::DdiDownload {
         hosts: Vec::new(),
         detail: format!("failed to create staging dir {}: {e}", staging.display()),
     })?;
@@ -78,7 +76,7 @@ pub(super) fn download_pinned_ddi(
         }
 
         if let Err(hash_err) = verify_pinned_file(&target_path, pinned) {
-            log::warn!(
+            tracing::warn!(
                 "ios_cd: downloaded {} failed verification: {}",
                 pinned.name,
                 hash_err.summary_en()
@@ -103,7 +101,7 @@ pub(super) fn download_pinned_ddi(
     if dest.exists() {
         remove_dir_logged(&dest, "replacing existing DDI cache dir");
     }
-    std::fs::rename(&staging, &dest).map_err(|e| {
+    fs_err::rename(&staging, &dest).map_err(|e| {
         remove_dir_logged(&staging, "rename staging to cache failed");
         CdFailure::DdiDownload {
             hosts: Vec::new(),
@@ -114,7 +112,7 @@ pub(super) fn download_pinned_ddi(
             ),
         }
     })?;
-    log::info!(
+    tracing::info!(
         "ios_cd: verified and cached pinned DDI {DDI_BUILD} at {}",
         dest.display()
     );
@@ -137,7 +135,7 @@ fn fetch_file(
 
     for (host, url) in &ddi_download_urls(pinned.name) {
         tried_hosts.push((*host).to_string());
-        log::info!(
+        tracing::info!(
             "ios_cd: downloading {} ({} bytes) from {host}",
             pinned.name,
             pinned.bytes
@@ -169,14 +167,14 @@ fn fetch_file(
                 } else {
                     format!("{host}: {stderr}")
                 };
-                log::warn!(
+                tracing::warn!(
                     "ios_cd: download of {} from {host} failed: {last_err}",
                     pinned.name
                 );
             }
             Err(err) => {
                 last_err = format!("{host}: {err}");
-                log::warn!(
+                tracing::warn!(
                     "ios_cd: curl invocation for {} from {host} failed: {err}",
                     pinned.name
                 );

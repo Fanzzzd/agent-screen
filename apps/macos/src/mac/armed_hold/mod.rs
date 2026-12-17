@@ -4,7 +4,8 @@
 //! focused window are back. It holds nothing while nothing of the user's
 //! arrives. Their first key, modifier change or press is held, and ends
 //! the grant in Auto; once the user's window is confirmed key again, what
-//! it held goes out in order, a press at the pointer's saved position.
+//! it held goes out in order, a press at the nearest visible point to
+//! the pointer's saved position.
 //! Where that window can't be confirmed key, the key downs are dropped:
 //! losing what the user typed beats sending it to an agent's window.
 //!
@@ -15,29 +16,24 @@
 mod delivery;
 mod replay;
 mod tap;
-pub use delivery::{finish, finish_id, finish_id_checked};
+pub(crate) use delivery::{finish, finish_id, finish_id_checked};
 
 #[cfg(test)]
 mod tests;
 
 use self::delivery::{finish_matching_with_hooks, is_release};
 use self::tap::{TAP, install, seen, tap_still_enabled};
+use super::clock::Held;
 use agent_screen_model::autonomy::Mode;
 use agent_screen_model::key_hold::{Armed, Kind};
-use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{CGEvent, CGEventTapLocation, CGEventType};
+use parking_lot::Mutex;
 use std::ptr::NonNull;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Marks the user's events this module sends on: "ASAH".
-pub const TAG: i64 = 0x4153_4148;
-
-struct Held(CFRetained<CGEvent>);
-
-// A CGEvent is a CF object, used from one thread at a time here.
-unsafe impl Send for Held {}
+pub(crate) const TAG: i64 = 0x4153_4148;
 
 /// One event queued in `State::Armed` or `State::Draining`.
 ///
@@ -129,7 +125,7 @@ static TURN_WAIT: AtomicBool = AtomicBool::new(false);
 /// While it lives, a loan waits for an App Turn (ADR 0030) with the
 /// user's mouse attached: in YOLO their moves and scrolls pass, so they
 /// count as a touch, instead of being dropped.
-pub struct TurnWait(());
+pub(crate) struct TurnWait(());
 
 impl Drop for TurnWait {
     fn drop(&mut self) {
@@ -138,14 +134,14 @@ impl Drop for TurnWait {
 }
 
 /// Mark a loan waiting for an App Turn until the guard drops.
-pub fn turn_wait() -> TurnWait {
+pub(crate) fn turn_wait() -> TurnWait {
     TURN_WAIT.store(true, Ordering::SeqCst);
     TurnWait(())
 }
 
 /// What the last hold did, for `debugAutonomy`.
 #[derive(Clone, Copy, Debug)]
-pub struct Stats {
+pub(crate) struct Stats {
     pub events: usize,
     pub key_downs: usize,
     /// From the first held event to the release.
@@ -156,19 +152,19 @@ pub struct Stats {
 
 static LAST: Mutex<Option<Stats>> = Mutex::new(None);
 
-pub fn last() -> Option<Stats> {
-    *LAST.lock().unwrap_or_else(|e| e.into_inner())
+pub(crate) fn last() -> Option<Stats> {
+    *LAST.lock()
 }
 
 /// `debugAutonomy holdFails`, the e2e instance only: `start` fails as if
 /// the tap couldn't be made.
 static DEBUG_FAIL: AtomicBool = AtomicBool::new(false);
 
-pub fn debug_fail(on: bool) {
+pub(crate) fn debug_fail(on: bool) {
     DEBUG_FAIL.store(on, Ordering::Relaxed);
 }
 
-pub fn debug_failing() -> bool {
+pub(crate) fn debug_failing() -> bool {
     DEBUG_FAIL.load(Ordering::Relaxed)
 }
 
@@ -176,7 +172,7 @@ pub fn debug_failing() -> bool {
 /// press and release of `keycode` as its tap would see the user's, with
 /// nothing posted to the system. True when the hold kept the press; a key
 /// it didn't keep goes nowhere.
-pub fn debug_key(keycode: u16) -> bool {
+pub(crate) fn debug_key(keycode: u16) -> bool {
     if !armed() {
         return false;
     }
@@ -185,8 +181,7 @@ pub fn debug_key(keycode: u16) -> bool {
         let Some(event) = CGEvent::new_keyboard_event(None, keycode, down) else {
             return kept;
         };
-        // SAFETY: `seen` reads the event and keeps a copy of what it holds;
-        // the proxy and context are unused.
+        // SAFETY: `seen` reads the event and keeps a copy of what it holds; the proxy and context are unused.
         let passed = unsafe {
             seen(
                 std::ptr::null_mut(),
@@ -202,27 +197,27 @@ pub fn debug_key(keycode: u16) -> bool {
     kept
 }
 
-fn state() -> std::sync::MutexGuard<'static, State> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
+fn state() -> parking_lot::MutexGuard<'static, State> {
+    STATE.lock()
 }
 
 /// Arm the hold for a grant `mode` opened. False when the tap can't be
 /// installed: a mode then opens no grant, as nothing would hold the
 /// user's keys.
-pub fn start(mode: Mode) -> bool {
+pub(crate) fn start(mode: Mode) -> bool {
     start_id(mode).is_some()
 }
 
 /// Arm the hold and return its unique id, or None when the tap can't be
 /// installed or enabled, or while a previous hold is still armed or draining.
-pub fn start_id(mode: Mode) -> Option<u64> {
+pub(crate) fn start_id(mode: Mode) -> Option<u64> {
     start_id_inner(mode, false)
 }
 
 /// As `start_id`, for Keyboard Borrow (where the agent's window temporarily
 /// takes keyboard focus so an expired unconfirmed hold must never pass
 /// `KeyDown` straight through to the agent window).
-pub fn start_borrow_id(mode: Mode) -> Option<u64> {
+pub(crate) fn start_borrow_id(mode: Mode) -> Option<u64> {
     start_id_inner(mode, true)
 }
 
@@ -234,7 +229,10 @@ fn start_id_inner(mode: Mode, borrow: bool) -> Option<u64> {
     start_id_with(
         mode,
         borrow,
-        || {
+        |id| {
+            if !super::real_input::start_hold(id, borrow) {
+                return false;
+            }
             CGEvent::tap_enable(&tap.0, true);
             CGEvent::tap_is_enabled(&tap.0)
         },
@@ -245,16 +243,17 @@ fn start_id_inner(mode: Mode, borrow: bool) -> Option<u64> {
 fn start_id_with(
     mode: Mode,
     borrow: bool,
-    enable_and_check: impl FnOnce() -> bool,
+    enable_and_check: impl FnOnce(u64) -> bool,
     disable: impl FnOnce(),
 ) -> Option<u64> {
     let mut s = state();
     if !matches!(*s, State::Idle) {
         drop(s);
-        log::warn!("armed hold: previous hold is still armed or draining; refusing new grant");
+        tracing::warn!("armed hold: previous hold is still armed or draining; refusing new grant");
         return None;
     }
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    super::activation_hold::set_slot(super::activation_hold::Slot::ArmedHold, true);
     *s = State::Armed {
         id,
         mode,
@@ -270,15 +269,17 @@ fn start_id_with(
     // nothing holds the user's keys, and the mode opens no grant (#342).
     // Checking under `STATE` keeps `hold_active` and `seen` from observing a
     // half-armed hold or racing with tap enable/disable.
-    if !enable_and_check() {
+    if !enable_and_check(id) {
+        super::real_input::drained(id);
         *s = State::Idle;
+        super::activation_hold::set_slot(super::activation_hold::Slot::ArmedHold, false);
         disable();
         drop(s);
-        log::warn!("armed hold: the tap didn't turn on; no grant");
+        tracing::warn!("armed hold: the tap didn't turn on; no grant");
         return None;
     }
     drop(s);
-    log::info!("armed hold: on ({})", mode.as_str());
+    tracing::info!("armed hold: on ({})", mode.as_str());
     Some(id)
 }
 
@@ -286,14 +287,14 @@ fn start_id_with(
 /// a timed hold and from one that already expired, failed its tap, or returned
 /// to `Idle` (where hand-back must NOT invent a fresh focus-restore budget).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HoldBudget {
+pub(crate) enum HoldBudget {
     Unheld,
     Until(Instant),
     Ended,
 }
 
 /// Inspect hold `id`'s active hand-back budget under `STATE`.
-pub fn hold_budget(id: u64) -> HoldBudget {
+pub(crate) fn hold_budget(id: u64) -> HoldBudget {
     match &*state() {
         State::Armed {
             id: current,
@@ -334,7 +335,7 @@ pub fn hold_budget(id: u64) -> HoldBudget {
 /// lock so lock contention can never let an expired hold pass on a stale clock
 /// sample. Returns `false` immediately once the hold expires, suffers a tap
 /// failure, or returns to `Idle`.
-pub fn within_hold_budget(id: u64, fallback_deadline: Instant) -> bool {
+pub(crate) fn within_hold_budget(id: u64, fallback_deadline: Instant) -> bool {
     let s = state();
     let now = Instant::now();
     if now >= fallback_deadline {
@@ -364,9 +365,9 @@ pub fn within_hold_budget(id: u64, fallback_deadline: Instant) -> bool {
 }
 
 /// Whether hold `id` is still armed, has not suffered a tap-reenable
-/// failure, and its CGEventTap is still enabled. Returns false if the hard
+/// failure, and its `CGEventTap` is still enabled. Returns false if the hard
 /// timeout (`limit_later`) already released the hold or if the tap died.
-pub fn hold_active(id: u64) -> bool {
+pub(crate) fn hold_active(id: u64) -> bool {
     hold_active_with(id, || {
         TAP.get().is_some_and(|tap| CGEvent::tap_is_enabled(&tap.0))
     })
@@ -391,7 +392,7 @@ fn hold_active_with(id: u64, tap_enabled: impl FnOnce() -> bool) -> bool {
 /// Run `f` while holding `armed_hold::STATE` so `ime::STOP` writers serialize
 /// atomically against `post_while_armed` / `Mac::try_post_key_down` key-down
 /// authorization and `CGEvent::post`.
-pub fn with_state_lock<R>(f: impl FnOnce() -> R) -> R {
+pub(crate) fn with_state_lock<R>(f: impl FnOnce() -> R) -> R {
     let _s = state();
     f()
 }
@@ -401,7 +402,7 @@ pub fn with_state_lock<R>(f: impl FnOnce() -> R) -> R {
 /// watchdog expiry. Never fabricates `grace_over == true` when the tap fails
 /// or the hold ends with zero user events (which would misreport `HoldLost` as
 /// `UserTouched` in YOLO).
-pub fn hold_status(id: u64) -> (bool, bool, bool) {
+pub(crate) fn hold_status(id: u64) -> (bool, bool, bool) {
     hold_status_with(id, || {
         TAP.get().is_some_and(|tap| CGEvent::tap_is_enabled(&tap.0))
     })
@@ -422,7 +423,7 @@ fn hold_status_with(id: u64, tap_enabled: impl FnOnce() -> bool) -> (bool, bool,
             let active = !*tap_failed && !*tap_broken && tap_enabled();
             let grace = armed
                 .deadline(*mode)
-                .is_some_and(|deadline| millis(*started) >= deadline);
+                .is_some_and(|deadline| crate::num::elapsed_ms(*started) >= deadline);
             let is_holding = armed.first().is_some();
             (active, grace, is_holding)
         }
@@ -434,7 +435,7 @@ fn hold_status_with(id: u64, tap_enabled: impl FnOnce() -> bool) -> (bool, bool,
 /// `STATE`, invoke `allow`, and run `post` while STILL holding `STATE` so hold
 /// teardown (`finish_id`, watchdog expiry, or tap failure) cannot win the gap
 /// between hold authorization and posting a Keyboard Borrow key-down event.
-pub fn post_while_armed(
+pub(crate) fn post_while_armed(
     id: u64,
     allow: impl FnOnce(bool, bool, bool) -> bool,
     post: impl FnOnce(),
@@ -467,7 +468,7 @@ fn post_while_armed_with(
             let active = !*tap_failed && !*tap_broken && tap_enabled();
             let grace = armed
                 .deadline(*mode)
-                .is_some_and(|deadline| millis(*started) >= deadline);
+                .is_some_and(|deadline| crate::num::elapsed_ms(*started) >= deadline);
             let is_holding = armed.first().is_some();
             (active, grace, is_holding)
         }
@@ -481,18 +482,18 @@ fn post_while_armed_with(
 }
 
 /// Whether a hold is armed.
-pub fn armed() -> bool {
+pub(crate) fn armed() -> bool {
     matches!(*state(), State::Armed { .. })
 }
 
 /// Whether it holds anything: no new loan starts then.
-pub fn holding() -> bool {
+pub(crate) fn holding() -> bool {
     matches!(&*state(), State::Armed { armed, .. } if armed.first().is_some())
 }
 
 /// In YOLO, whether `HELD_GRACE_MS` passed since the first held event; in
 /// Auto, whether anything is held.
-pub fn grace_over() -> bool {
+pub(crate) fn grace_over() -> bool {
     match &*state() {
         State::Armed {
             armed,
@@ -501,13 +502,13 @@ pub fn grace_over() -> bool {
             ..
         } => armed
             .deadline(*mode)
-            .is_some_and(|deadline| millis(*started) >= deadline),
+            .is_some_and(|deadline| crate::num::elapsed_ms(*started) >= deadline),
         _ => false,
     }
 }
 
 /// How many events it holds.
-pub fn held() -> usize {
+pub(crate) fn held() -> usize {
     match &*state() {
         State::Armed { held, .. } => held.len(),
         _ => 0,
@@ -519,7 +520,7 @@ pub fn held() -> usize {
 /// when at least one user event is held (leaving the tap armed so later
 /// events queue behind it until `finish` replays them after focus is
 /// restored).
-pub fn disarm_if_empty() -> bool {
+pub(crate) fn disarm_if_empty() -> bool {
     let mut s = state();
     match &*s {
         State::Idle => {
@@ -528,21 +529,19 @@ pub fn disarm_if_empty() -> bool {
             }
             true
         }
-        State::Armed { held, .. } if held.is_empty() => {
+        State::Armed { id, held, .. } if held.is_empty() => {
+            super::real_input::drained(*id);
             *s = State::Idle;
+            super::activation_hold::set_slot(super::activation_hold::Slot::ArmedHold, false);
             if let Some(tap) = TAP.get() {
                 CGEvent::tap_enable(&tap.0, false);
             }
             super::real_input::clear_held_user_buttons();
-            log::info!("armed hold: off, nothing held");
+            tracing::info!("armed hold: off, nothing held");
             true
         }
         State::Armed { .. } | State::Draining { .. } => false,
     }
-}
-
-fn millis(since: Instant) -> u64 {
-    since.elapsed().as_millis() as u64
 }
 
 /// Mark a `State::Draining` hold expired at its 3 s hard limit and disable
@@ -581,7 +580,7 @@ fn expire_draining_at_limit(id: u64) -> bool {
 fn expire_at_limit_with(id: u64, post: impl FnMut(&CGEvent)) -> bool {
     let outcome = finish_matching_with_hooks(
         Some(id),
-        None,
+        replay::ReplayPointer::Fixed(None),
         false,
         None,
         |_| Instant::now(),
@@ -590,11 +589,11 @@ fn expire_at_limit_with(id: u64, post: impl FnMut(&CGEvent)) -> bool {
         |_| {},
     );
     if outcome.took_armed {
-        log::warn!("armed hold: held for the limit; letting go");
+        tracing::warn!("armed hold: held for the limit; letting go");
         return true;
     }
     if expire_draining_at_limit(id) {
-        log::warn!("armed hold: drain reached the limit; disabled tap");
+        tracing::warn!("armed hold: drain reached the limit; disabled tap");
         return true;
     }
     false
@@ -604,7 +603,7 @@ fn expire_at_limit_with(id: u64, post: impl FnMut(&CGEvent)) -> bool {
 /// (`MAX_HOLD_MS` after the first held event, never shifted by thread startup
 /// latency), dropping key downs and disabling the tap even if draining.
 fn limit_later(id: u64, deadline: Instant) {
-    let _ = std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("armed-hold-limit".into())
         .spawn(move || {
             let wait = deadline.saturating_duration_since(Instant::now());
@@ -615,11 +614,14 @@ fn limit_later(id: u64, deadline: Instant) {
                 CGEvent::post(CGEventTapLocation::SessionEventTap, Some(event));
             });
         });
+    if let Err(why) = spawned {
+        tracing::warn!("armed hold: could not start the limit timer for hold {id}: {why}");
+    }
 }
 
 /// In YOLO, the operation ends `HELD_GRACE_MS` after the first held event.
 fn grace_later(id: u64) {
-    let _ = std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("armed-hold-grace".into())
         .spawn(move || {
             std::thread::sleep(Duration::from_millis(
@@ -627,9 +629,12 @@ fn grace_later(id: u64) {
             ));
             let current = matches!(&*state(), State::Armed { id: now, .. } if *now == id);
             if current {
-                log::info!("armed hold: the grace after the user's first held input is over");
+                tracing::info!("armed hold: the grace after the user's first held input is over");
                 dispatch2::DispatchQueue::main()
                     .exec_async(|| super::native::send(super::native::Native::GraceOver));
             }
         });
+    if let Err(why) = spawned {
+        tracing::warn!("armed hold: could not start the grace timer for hold {id}: {why}");
+    }
 }

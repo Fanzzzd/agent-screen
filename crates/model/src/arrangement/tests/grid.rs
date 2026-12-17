@@ -11,7 +11,7 @@ fn one_display_touches_the_users_only_at_the_top_right_corner() {
 fn displays_fill_rows_as_wide_as_the_users_and_stack_upward() {
     let mut s = desk();
     for i in 0..5 {
-        s.push(ours(10 + i, i as u64, 1280., 800.));
+        s.push(ours(10 + i, u64::from(i), 1280., 800.));
     }
     let placed = rects(&s, &plan(&s, R));
     // Two to a row on a desk 2923 wide: three rows, not a strip 6400 wide.
@@ -100,7 +100,7 @@ fn where_macos_puts_a_display_on_unaligned_screens_is_parked_and_planned() {
 fn displays_on_unaligned_screens_stack_up_from_the_rightmost_corner() {
     let mut s = unaligned();
     for i in 0..5 {
-        s.push(ours(10 + i, i as u64, 1280., 800.));
+        s.push(ours(10 + i, u64::from(i), 1280., 800.));
     }
     assert_eq!(
         plan(&s, R).iter().map(|p| p.1).collect::<Vec<_>>(),
@@ -182,7 +182,7 @@ fn three_screens_use_the_rightmost_ones_corner() {
         user(3, 4480., 300., 1728., 1117.),
     ];
     for i in 0..4 {
-        s.push(ours(10 + i, i as u64, 1280., 800.));
+        s.push(ours(10 + i, u64::from(i), 1280., 800.));
     }
     assert_eq!(plan(&s, R)[0], (10, (6208., -500.)));
     assert_plan_safe(&s);
@@ -372,7 +372,6 @@ fn one_display_touches_the_users_only_at_the_top_left_corner() {
     let mut s = desk();
     s.push(ours(10, 1, 1280., 800.));
     // The built-in display is leftmost; its top-left corner is 0,0.
-    assert_eq!(corner(&s, L), Some((0., 0.)));
     assert_eq!(plan(&s, L), vec![(10, (-1280., -800.))]);
     let r = Rect::new(-1280., -800., 1280., 800.);
     assert!(out_of_the_way(&r, &s, L));

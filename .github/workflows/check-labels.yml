@@ -1,0 +1,56 @@
+# Detects drift between the repository's live GitHub labels and the allowlist
+# in .github/labels.json. Read-only: it never deletes or edits labels on its
+# own so historical associations can't be lost silently.
+name: Check labels
+
+on:
+  label:
+    types: [created, edited, deleted]
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: read
+
+concurrency:
+  group: check-labels-${{ github.event_name }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Compare live labels with manifest
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Do the live GitHub labels match .github/labels.json?
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          out="$(mktemp)"
+          trap 'rm -f "$out"' EXIT
+          if .github/scripts/check-labels.sh --live "$GITHUB_REPOSITORY" >"$out" 2>&1; then
+            cat "$out"
+            {
+              echo "### Labels check passed"
+              echo ""
+              cat "$out"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            cat "$out" >&2
+            {
+              echo "### Labels check failed"
+              echo ""
+              echo '```'
+              cat "$out"
+              echo '```'
+              echo ""
+              echo "Update \`.github/labels.json\` through a pull request or revert the GitHub label change."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi

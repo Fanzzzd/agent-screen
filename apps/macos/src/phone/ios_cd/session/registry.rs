@@ -2,15 +2,14 @@
 //! use and stopped on disconnect or quit.
 
 use super::command::CdSessionHandle;
+use parking_lot::{Mutex, MutexGuard};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::OnceLock;
 
 fn sessions() -> MutexGuard<'static, HashMap<String, CdSessionHandle>> {
     static MAP: OnceLock<Mutex<HashMap<String, CdSessionHandle>>> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+    MAP.get_or_init(|| Mutex::new(HashMap::new())).lock()
 }
 
 /// Get the existing session actor for `udid`, or spawn one lazily.
@@ -60,10 +59,7 @@ pub(crate) async fn stop_all() -> Vec<String> {
 
 /// Snapshot of every active `CoreDevice` session keyed by UDID (`debugPhones.coredevice`).
 pub(crate) fn debug_all() -> Value {
-    let handles: Vec<(String, CdSessionHandle)> = sessions()
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
+    let handles = sessions().clone();
     let map = handles
         .into_iter()
         .map(|(udid, handle)| (udid, handle.debug_state()))

@@ -6,4 +6,3 @@
 # - New and unratcheted source files must stay <= 800 lines.
 # - After splitting or shrinking a listed file, run:
 #     .github/scripts/check-file-lines.py --tighten
-861 crates/model/src/phone_tree.rs

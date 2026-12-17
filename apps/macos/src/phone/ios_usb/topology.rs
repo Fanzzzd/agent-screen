@@ -1,14 +1,15 @@
 //! The USB topology one discovery pass publishes: which iPhones usbmuxd
 //! reports, the route each plugged-in phone is pinned to, and the usbmuxd
 //! providers bound to them. Every iOS USB route reads it; no adapter owns it
-//! (ADR 0037).
+//!.
 
 use super::scan::DiscoveredIos;
 use agent_screen_model::phone::PhoneRoute;
 use agent_screen_model::wda::normalize_udid;
 use idevice::provider::UsbmuxdProvider;
+use parking_lot::{Mutex, MutexGuard};
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 const WARN_INTERVAL: Duration = Duration::from_secs(30);
@@ -88,7 +89,6 @@ fn topology() -> MutexGuard<'static, UsbTopology> {
     TOPOLOGY
         .get_or_init(|| Mutex::new(UsbTopology::default()))
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 pub(super) fn publish(seq: u64, devices: &[DiscoveredIos]) -> Option<TopologyChange> {

@@ -1,5 +1,5 @@
 //! One click on a page opened in a browser that already runs reaches the
-//! page (#79's comment, #28): launch_app opens the page in a new window of
+//! page (#79's comment, #28): `launch_app` opens the page in a new window of
 //! the running Chrome, and a single click on the page's button runs its
 //! script. Reported for Dia, where the first click only made the window
 //! active and the second did the work.
@@ -12,8 +12,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, fixture, json, out, quit_profile, run, running_headed, skip, sleep_ms,
-    start_test_app, stop_test_app,
+    Control, check, e2e_println, fixture, json, out, quit_profile, run, running_headed, skip,
+    sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -43,7 +43,7 @@ fn center(tree: &str, pattern: &str) -> Result<(f64, f64)> {
 fn test() -> Result<()> {
     let control = Control::connect()?;
     let profile = out().join("firstclick-profile");
-    let _ = std::fs::remove_dir_all(&profile);
+    fs_err::remove_dir_all(&profile).ok();
     let display = control.call(
         "createDisplay",
         json!({ "sessionKey": KEY, "title": "First click", "width": 1100, "height": 700 }),
@@ -63,7 +63,7 @@ fn test() -> Result<()> {
         "launchApp",
         json!({ "sessionKey": KEY, "displayId": id, "app": "Google Chrome", "open": page }),
     )?;
-    println!(
+    e2e_println!(
         "     launch_app answered {}",
         opened.to_string().chars().take(300).collect::<String>()
     );
@@ -94,7 +94,7 @@ fn test() -> Result<()> {
             json!({ "sessionKey": KEY, "displayId": id, "x": submit.0, "y": submit.1 }),
         )?;
         sleep_ms(700);
-        println!(
+        e2e_println!(
             "     a second click runs it: {}",
             state()?.contains("Enter a valid email address.")
         );

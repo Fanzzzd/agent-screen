@@ -1,5 +1,7 @@
-use super::forwarder::keys_target_now;
-use crate::model::{Rect, WindowTarget};
+use super::keyboard::keys_on_display;
+use super::routing::hits;
+use crate::model::Rect;
+use agent_screen_model::key_window::Focus as KeyFocus;
 use agent_screen_model::viewer_keys::{Focus, Look, Secrecy, look_again_unanswered, settled};
 use std::time::Duration;
 
@@ -7,7 +9,7 @@ use std::time::Duration;
 /// global points. They run on their own thread, never the one that posts
 /// input: a hung app answers each accessibility call only at its timeout.
 /// A lookup asked for while one is waiting replaces it.
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 pub(super) struct Probe {
     /// The point of the user's last press in the Viewer.
     pub(super) pressed: Option<(f64, f64)>,
@@ -45,7 +47,7 @@ pub(super) struct Probe {
     previous: Option<Look>,
     /// The lookup waiting to run: the window keys went to, the display,
     /// and its number.
-    pub(super) waiting: Option<(Option<WindowTarget>, Rect, u64)>,
+    pub(super) waiting: Option<(KeyFocus, Vec<u32>, Rect, u64)>,
 }
 
 impl Probe {
@@ -131,9 +133,7 @@ impl Probe {
         {
             note_lookup(at.elapsed());
         }
-        let ms = |at: Option<std::time::Instant>| {
-            at.map_or(u64::MAX, |at| at.elapsed().as_millis() as u64)
-        };
+        let ms = |at: Option<std::time::Instant>| at.map_or(u64::MAX, crate::num::elapsed_ms);
         // A transient failure: look again while keys may wait for it.
         if seen.focus == Focus::Unanswered {
             self.known = false;
@@ -165,7 +165,7 @@ impl Probe {
     }
 
     /// The reported caret, else a caret-sized rect at the press.
-    pub(super) fn rect(self) -> Option<Rect> {
+    pub(super) fn rect(&self) -> Option<Rect> {
         const HEIGHT: f64 = 18.0;
         self.reported.or_else(|| {
             self.pressed
@@ -210,10 +210,10 @@ pub(super) fn look_again_in(since: Option<Duration>) -> Duration {
 
 /// How long the latest focus lookups took, from asking to the answer, in
 /// milliseconds, for tests: keys wait for them.
-static LOOKUP_MS: std::sync::Mutex<Vec<f64>> = std::sync::Mutex::new(Vec::new());
+static LOOKUP_MS: parking_lot::Mutex<Vec<f64>> = parking_lot::Mutex::new(Vec::new());
 
 fn note_lookup(took: Duration) {
-    let mut list = LOOKUP_MS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut list = LOOKUP_MS.lock();
     if list.len() >= 256 {
         list.remove(0);
     }
@@ -221,36 +221,38 @@ fn note_lookup(took: Duration) {
 }
 
 /// How long the latest focus lookups took, in milliseconds.
-pub fn lookup_ms() -> Vec<f64> {
-    LOOKUP_MS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+pub(crate) fn lookup_ms() -> Vec<f64> {
+    LOOKUP_MS.lock().clone()
 }
 
 /// Run the lookups a display's Viewer asks for, the latest first, until
 /// its Forwarder is gone.
-pub(super) fn inspect_loop(probe: std::sync::Weak<(std::sync::Mutex<Probe>, std::sync::Condvar)>) {
+pub(super) fn inspect_loop(
+    probe: &std::sync::Weak<(parking_lot::Mutex<Probe>, parking_lot::Condvar)>,
+) {
     loop {
         let Some(shared) = probe.upgrade() else {
             return;
         };
         let (lock, changed) = &*shared;
         let waiting = {
-            let mut p = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut p = lock.lock();
             if p.waiting.is_none() {
-                p = changed
-                    .wait_timeout(p, Duration::from_secs(1))
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
+                changed.wait_for(&mut p, Duration::from_secs(1));
             }
             p.waiting.take()
         };
-        let Some((focused, within, ticket)) = waiting else {
+        let Some((focused, known, within, ticket)) = waiting else {
             continue;
         };
-        let target = keys_target_now(focused, within);
+        let target = keys_on_display(&hits(), within, &focused, &known)
+            .ok()
+            .flatten()
+            .map(|h| h.target);
         let (focus, reported, element, frame) =
             target.map_or((Focus::Other, None, None, None), crate::mac::ax::text_focus);
-        log::debug!("input: focus of {target:?} is {focus:?}, caret {reported:?}");
-        let mut p = lock.lock().unwrap_or_else(|e| e.into_inner());
+        tracing::debug!("input: focus of {target:?} is {focus:?}, caret {reported:?}");
+        let mut p = lock.lock();
         let seen = Seen {
             focus,
             element,
@@ -264,19 +266,19 @@ pub(super) fn inspect_loop(probe: std::sync::Weak<(std::sync::Mutex<Probe>, std:
             // Keys held for the answer go on, and a composition already
             // started must not reach a password field, committed or not.
             Answered::Kept => {
-                crate::mac::native::main_async(crate::mac::viewer_input::lookup_answered)
+                crate::mac::native::main_async(crate::mac::viewer_input::lookup_answered);
             }
             Answered::Again => {
                 let since = {
-                    let p = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let p = lock.lock();
                     p.moved_at.map(|at| at.elapsed())
                 };
                 std::thread::sleep(look_again_in(since));
-                let mut p = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut p = lock.lock();
                 // Unless a newer lookup was asked for meanwhile.
                 if p.waiting.is_none() && p.asked == ticket {
                     let again = p.ask_again();
-                    p.waiting = Some((focused, within, again));
+                    p.waiting = Some((focused, known, within, again));
                 }
             }
         }

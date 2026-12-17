@@ -192,13 +192,13 @@ impl ReopenState {
 /// Active windowless-reopen watches and reopened windows (#413).
 /// User activation and input events permanently latch `user_took = true` so
 /// neither transient activation nor `USER_INPUT` pruning can lose user intent.
-static REOPEN: std::sync::LazyLock<std::sync::Mutex<ReopenState>> =
+static REOPEN: std::sync::LazyLock<parking_lot::Mutex<ReopenState>> =
     std::sync::LazyLock::new(Default::default);
 
 /// Serializes off-thread resolution of `pending_clicks` so a concurrent move
 /// cannot observe an empty queue while an earlier resolver is still looking up
 /// window owners (#413).
-static REOPEN_CLICK_RESOLVE: std::sync::LazyLock<std::sync::Mutex<()>> =
+static REOPEN_CLICK_RESOLVE: std::sync::LazyLock<parking_lot::Mutex<()>> =
     std::sync::LazyLock::new(Default::default);
 
 pub(crate) struct ReopenHandoverGuard {
@@ -207,7 +207,7 @@ pub(crate) struct ReopenHandoverGuard {
 
 impl Drop for ReopenHandoverGuard {
     fn drop(&mut self) {
-        let mut state = REOPEN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = REOPEN.lock();
         if let Some(count) = state.in_flight_handover.get_mut(&self.window) {
             *count = count.saturating_sub(1);
             if *count == 0 {
@@ -217,8 +217,8 @@ impl Drop for ReopenHandoverGuard {
     }
 }
 
-pub(crate) fn begin_reopen_handover(window: u32) -> super::super::ReopenHandoverGuard {
-    let mut state = REOPEN.lock().unwrap_or_else(|e| e.into_inner());
+pub(crate) fn begin_reopen_handover(window: u32) -> ReopenHandoverGuard {
+    let mut state = REOPEN.lock();
     *state.in_flight_handover.entry(window).or_insert(0) += 1;
     ReopenHandoverGuard { window }
 }
@@ -229,7 +229,7 @@ pub(in crate::control::agent) struct ReopenWatchGuard {
 
 impl Drop for ReopenWatchGuard {
     fn drop(&mut self) {
-        let mut state = REOPEN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = REOPEN.lock();
         state.watches.remove(&self.id);
         if state.watches.is_empty() && state.windows.is_empty() {
             state.pending_clicks.clear();
@@ -238,10 +238,7 @@ impl Drop for ReopenWatchGuard {
 }
 
 pub(in crate::control::agent) fn begin_reopen_watch(pid: i32) -> ReopenWatchGuard {
-    let id = REOPEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .begin_watch(pid, Instant::now());
+    let id = REOPEN.lock().begin_watch(pid, Instant::now());
     ReopenWatchGuard { id }
 }
 
@@ -251,7 +248,7 @@ pub(in crate::control::agent) fn begin_reopen_watch(pid: i32) -> ReopenWatchGuar
 /// is no sign the user took it (#413).
 pub(crate) fn note_reopen_pid_activated(pid: i32) {
     let watched = {
-        let state = REOPEN.lock().unwrap_or_else(|e| e.into_inner());
+        let state = REOPEN.lock();
         state.watches.values().any(|w| w.pid == pid) || state.windows.values().any(|e| e.pid == pid)
     };
     if !watched {
@@ -262,13 +259,12 @@ pub(crate) fn note_reopen_pid_activated(pid: i32) {
         front,
         agent_screen_model::transit::Front::UserGesture { .. }
     ) {
-        log::info!("reopen: pid {pid} came to the front by itself ({front:?}); still the agent's");
+        tracing::info!(
+            "reopen: pid {pid} came to the front by itself ({front:?}); still the agent's"
+        );
         return;
     }
-    REOPEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .note_pid_activated(pid);
+    REOPEN.lock().note_pid_activated(pid);
 }
 
 /// The steps of a background reopen after the reopen event (#413).
@@ -315,7 +311,7 @@ pub(in crate::control::agent) async fn restore_reopen_front(
     })
     .await;
     if restored {
-        log::info!(
+        tracing::info!(
             "launch: {name} activated itself during its reopen; the user's front app {front} is back"
         );
     }
@@ -359,18 +355,13 @@ impl ReopenCascade {
 }
 
 pub(crate) fn note_reopen_user_input(towards: crate::mac::catch::Towards) {
-    REOPEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .note_user_input(towards, Instant::now());
+    REOPEN.lock().note_user_input(towards, Instant::now());
 }
 
 fn flush_pending_reopen_clicks() {
-    let _resolve_guard = REOPEN_CLICK_RESOLVE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _resolve_guard = REOPEN_CLICK_RESOLVE.lock();
     let clicks = {
-        let mut state = REOPEN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = REOPEN.lock();
         if state.pending_clicks.is_empty() {
             return;
         }
@@ -381,17 +372,14 @@ fn flush_pending_reopen_clicks() {
         .filter_map(|(at, wid)| cg::listed(wid).map(|w| (at, w.pid)))
         .collect();
     if !resolved.is_empty() {
-        REOPEN
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .apply_resolved_clicks(&resolved);
+        REOPEN.lock().apply_resolved_clicks(&resolved);
     }
 }
 
 pub(in crate::control::agent) fn reopen_watch_user_took(watch_id: u64) -> bool {
     flush_pending_reopen_clicks();
     let check = {
-        let state = REOPEN.lock().unwrap_or_else(|e| e.into_inner());
+        let state = REOPEN.lock();
         let Some(watch) = state.watches.get(&watch_id) else {
             return true;
         };
@@ -403,7 +391,7 @@ pub(in crate::control::agent) fn reopen_watch_user_took(watch_id: u64) -> bool {
     // Only the user's own input counts: an app that shows its reopened
     // window may activate itself, as WeChat does (#413).
     if user_acted_in(check.0, check.1) {
-        let mut state = REOPEN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = REOPEN.lock();
         if let Some(watch) = state.watches.get_mut(&watch_id) {
             watch.user_took = true;
         }
@@ -412,7 +400,7 @@ pub(in crate::control::agent) fn reopen_watch_user_took(watch_id: u64) -> bool {
     // Recheck after OS probes so a transient activation or resolved click
     // latched during the probe is never missed (#413).
     flush_pending_reopen_clicks();
-    let state = REOPEN.lock().unwrap_or_else(|e| e.into_inner());
+    let state = REOPEN.lock();
     state.watches.get(&watch_id).is_none_or(|w| w.user_took)
 }
 
@@ -421,54 +409,37 @@ pub(in crate::control::agent) fn promote_reopen_watch(
     target: WindowTarget,
 ) -> Option<u64> {
     if reopen_watch_user_took(watch_id) {
-        REOPEN
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .watches
-            .remove(&watch_id);
+        REOPEN.lock().watches.remove(&watch_id);
         return None;
     }
-    let prune_before_token = REOPEN.lock().unwrap_or_else(|e| e.into_inner()).next_token;
+    let prune_before_token = REOPEN.lock().next_token;
     let live_ids = cg::all_ids();
     flush_pending_reopen_clicks();
     REOPEN
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .promote_watch(watch_id, target, Some((&live_ids, prune_before_token)))
 }
 
 pub(crate) fn forget_reopened(window: u32) {
-    REOPEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .forget(window);
+    REOPEN.lock().forget(window);
 }
 
 pub(crate) fn forget_reopened_for_pid(target: WindowTarget) {
-    REOPEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .forget_for_pid(target);
+    REOPEN.lock().forget_for_pid(target);
 }
 
 pub(in crate::control::agent) fn forget_reopened_if_token(target: WindowTarget, token: u64) {
-    REOPEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .forget_if_token(target, token);
+    REOPEN.lock().forget_if_token(target, token);
 }
 
 pub(crate) fn reopened_token(target: WindowTarget) -> Option<u64> {
-    REOPEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .token_for(target)
+    REOPEN.lock().token_for(target)
 }
 
 /// Whether `token` still identifies `target`'s active reopen AND no explicit
 /// Hand Over is currently in flight for `target.window_id` (#413).
 pub(crate) fn reopened_can_return(target: WindowTarget, token: u64) -> bool {
-    let state = REOPEN.lock().unwrap_or_else(|e| e.into_inner());
+    let state = REOPEN.lock();
     state.token_for(target) == Some(token) && !state.handover_in_flight(target.window_id)
 }
 
@@ -478,7 +449,7 @@ pub(crate) fn reopened_can_return(target: WindowTarget, token: u64) -> bool {
 pub(crate) fn reopened_user_took_for(target: WindowTarget, expected_token: Option<u64>) -> bool {
     flush_pending_reopen_clicks();
     let entry = {
-        let state = REOPEN.lock().unwrap_or_else(|e| e.into_inner());
+        let state = REOPEN.lock();
         let Some(entry) = state.windows.get(&target.window_id).copied() else {
             return false;
         };
@@ -494,7 +465,7 @@ pub(crate) fn reopened_user_took_for(target: WindowTarget, expected_token: Optio
         entry
     };
     if user_acted_in(entry.pid, entry.started_at) {
-        let mut state = REOPEN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = REOPEN.lock();
         if let Some(current) = state.windows.get_mut(&target.window_id)
             && current.token == entry.token
             && current.pid == entry.pid
@@ -506,7 +477,7 @@ pub(crate) fn reopened_user_took_for(target: WindowTarget, expected_token: Optio
     // Recheck after OS probes so a transient activation or resolved click
     // latched during the probe is never missed (#413).
     flush_pending_reopen_clicks();
-    let state = REOPEN.lock().unwrap_or_else(|e| e.into_inner());
+    let state = REOPEN.lock();
     state
         .windows
         .get(&target.window_id)

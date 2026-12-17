@@ -15,25 +15,23 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, capture, check, debug_pid, instance, json, now_ms, open_stage, out, pixel, run,
-    sleep_ms, start_test_app, stop_test_app, windows_of,
+    Control, capture, card_margin, check, debug_pid, e2e_main, e2e_println, instance, json, now_ms,
+    open_stage, out, pixel, run, sleep_ms, windows_of, with_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    // The test app's own log, where GPUI says when it skipped a draw.
-    let app_log = out().join("displaychange-app.log");
-    // SAFETY: set before any thread starts.
-    unsafe { std::env::set_var("E2E_LOG", &app_log) };
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en"), ("AGENTSCREEN_LOG_ALL", "1")])?;
-        let result = test(&app_log);
-        stop_test_app();
-        result
+    e2e_main(|| {
+        // The test app's own log, where GPUI says when it skipped a draw.
+        let app_log = out().join("displaychange-app.log");
+        // SAFETY: set before any thread starts.
+        unsafe { std::env::set_var("E2E_LOG", &app_log) };
+        run(|| {
+            with_test_app(
+                &[("AGENTSCREEN_LANG", "en"), ("AGENTSCREEN_LOG_ALL", "1")],
+                || test(&app_log),
+            )
+        })
     })
 }
 
@@ -45,8 +43,11 @@ fn log_path() -> PathBuf {
 }
 
 fn read_from(file: &Path, at: u64) -> String {
-    let bytes = std::fs::read(file).unwrap_or_default();
-    String::from_utf8_lossy(&bytes[(at as usize).min(bytes.len())..]).to_string()
+    let bytes = fs_err::read(file).unwrap_or_default();
+    String::from_utf8_lossy(
+        &bytes[usize::try_from(at).map_or(bytes.len(), |at| at.min(bytes.len()))..],
+    )
+    .to_string()
 }
 
 fn test(app_log: &Path) -> Result<()> {
@@ -64,7 +65,7 @@ fn test(app_log: &Path) -> Result<()> {
         .find(|w| !before.contains(&w.id))
         .context("Peek didn't open")?;
 
-    let from = std::fs::metadata(log_path()).map(|m| m.len()).unwrap_or(0);
+    let from = fs_err::metadata(log_path()).map(|m| m.len()).unwrap_or(0);
     // A size no spare has, so the display is new; Peek grows a card.
     let width = 1000 + 8 * ((now_ms() / 1000 % 50) as u64);
     let made = control.call(
@@ -111,7 +112,7 @@ fn test(app_log: &Path) -> Result<()> {
         .iter()
         .filter(|l| l.contains("Drawable") || l.contains("semaphore"))
         .count();
-    println!(
+    e2e_println!(
         "     main thread waited for a drawable {waited} times, of {} stalls",
         stalls.len()
     );
@@ -134,7 +135,12 @@ fn test(app_log: &Path) -> Result<()> {
         card.len() >= 3 && card[2] - card[0] > 20.0,
         format!("pixel {card:?} in {}", shot.display()),
     );
-    let right = pixel(&shot, grown.width - 40.0, grown.height / 2.0);
+    // 12 pt inside the card's right edge, in from the shadow's margin.
+    let right = pixel(
+        &shot,
+        grown.width - card_margin()[3] - 12.0,
+        grown.height / 2.0,
+    );
     check(
         "Peek grew and draws out to its right edge",
         // Peek's gray, not black and not the wallpaper behind an empty

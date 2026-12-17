@@ -4,15 +4,17 @@
 use crate::phone::PhoneId;
 use crate::phone::android_id;
 use crate::phone::ios_usb_id;
+#[cfg(not(test))]
+use crate::prelude::*;
 use crate::remote_phone::DEFAULT_MJPEG_PORT;
 use crate::remote_phone::DEFAULT_WDA_PORT;
 use crate::remote_phone::RemoteKind;
 use crate::remote_phone::format_host_port;
 use crate::remote_phone::host::sanitize_host;
 use crate::remote_phone::host::split_host_port;
+use core::net::IpAddr;
 use serde_json::Value;
 use serde_json::json;
-use std::net::IpAddr;
 
 /// Which mesh/overlay carries a remote endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

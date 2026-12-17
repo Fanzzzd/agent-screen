@@ -4,7 +4,7 @@
 //! - Per-phone FIFO pointer/type/action worker threads ([`queue`])
 //! - Per-phone coalescing scroll worker threads ([`scroll`], [`scroll_queue`]),
 //!   including swipe-wheel scaling, debouncing, and momentum filtering for
-//!   `WheelMode::Swipe` routes, keeping `ui/viewer.rs` free of backend wheel
+//!   `WheelMode::Swipe` routes, keeping `ui/viewer/` free of backend wheel
 //!   scaling math.
 //!
 //! Every route goes through the hub; a held press on a window-backed phone

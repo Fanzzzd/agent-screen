@@ -2,8 +2,9 @@
 // redirects /download to the latest notarized DMG, and answers byte ranges for the films, which Safari needs to play MP4.
 // A /media/, /styles.css or /analytics.js URL with ?v= names one version of the file
 // (scripts/version-media.mjs writes them), so browsers may keep it for a year.
+// /blog and /blog/<slug> redirect to their slash form, and /blog/rss.xml is served as RSS.
 // /ingest/ forwards the site's cookie-free analytics to PostHog's EU region (public/analytics.js).
-const LATEST = "0.1.51";
+const LATEST = "0.1.56";
 const LATEST_DMG = `https://github.com/Fanzzzd/agent-screen/releases/download/v${LATEST}/AgentScreen-${LATEST}.dmg`;
 const VERSIONED = "public, max-age=31536000, immutable";
 const DAY_CACHE = "public, max-age=86400";
@@ -23,6 +24,9 @@ const GUIDE_SLUGS = new Set([
   "/autonomy",
   "/virtual-display",
 ]);
+// A blog post's path without its slash; /blog/rss.xml has a dot, so it never matches.
+const BLOG_POST = /^\/blog\/[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const RSS = "/blog/rss.xml";
 const POSTHOG_API = "eu.i.posthog.com";
 const POSTHOG_ASSETS = "eu-assets.i.posthog.com";
 
@@ -48,7 +52,7 @@ export default {
       url.pathname = "/";
       return finish(Response.redirect(url.toString(), 301));
     }
-    if (GUIDE_SLUGS.has(url.pathname)) {
+    if (GUIDE_SLUGS.has(url.pathname) || url.pathname === "/blog" || BLOG_POST.test(url.pathname)) {
       url.pathname = `${url.pathname}/`;
       return finish(Response.redirect(url.toString(), 301));
     }
@@ -81,7 +85,9 @@ export default {
         : DAY_CACHED_FILES.has(url.pathname)
           ? DAY_CACHE
           : null;
-      return finish(res, cache);
+      const out = finish(res, cache);
+      if (url.pathname === RSS && res.status === 200) out.headers.set("content-type", "application/rss+xml; charset=utf-8");
+      return out;
     }
     const range = request.headers.get("range");
     // Ask for the whole file, but keep the revalidation headers so a repeat visit gets a 304.

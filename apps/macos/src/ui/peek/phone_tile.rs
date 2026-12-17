@@ -28,82 +28,9 @@ pub(super) fn phone_tile(
     let phone_id = phone.info.id.clone();
     let group = format!("phone-tile-{phone_id}");
     let label = phone.label();
-    let platform = t(
-        phone.info.platform_label_en(),
-        phone.info.platform_label_zh(),
-    );
-    let (status_text, status_color) = if phone.takeover {
-        (
-            t("You're in control", "你正在操作").to_string(),
-            theme.accent,
-        )
-    } else if phone.help_reason.is_some() {
-        (t("Needs help", "需要帮助").to_string(), theme.orange)
-    } else if phone.owner.is_some() {
-        let client = crate::ui::shell::shown_client(phone.agent_name());
-        let line =
-            match crate::ui::status::intent_detail(phone.purpose.as_deref(), phone.expect_secs) {
-                Some(detail) => tf!("{client} active ({detail})", "{client} 使用中（{detail}）"),
-                None => tf!("{client} active", "{client} 使用中"),
-            };
-        (line, theme.accent)
-    } else if phone.info.available {
-        (
-            tf!("{platform} · Ready", "{platform} · 已连接"),
-            theme.secondary,
-        )
-    } else {
-        (t("Setup needed", "需要配置").to_string(), theme.orange)
-    };
-    let tooltip_text = match &phone.user_instruction {
-        _ if !phone.info.available && phone.owner.is_none() => tf!(
-            "{label}\n{platform}\nOpen it to see how to set it up",
-            "{label}\n{platform}\n打开查看配置方法"
-        ),
-        // The words the agent relayed when it took the phone or asked for
-        // control on the user's word, as a display's Viewer shows them.
-        Some(words) if phone.owner.is_some() => tf!(
-            "{label}\n{status_text}\nThe agent relayed: “{words}”",
-            "{label}\n{status_text}\nagent 转达：“{words}”"
-        ),
-        _ => format!("{label}\n{status_text}"),
-    };
-    // Like a portrait display's tile: the phone takes its own shape at the
-    // thumbnail's full height, centered, with the corners of its glass and
-    // a ring that follows them. The tile is only as wide as that picture
-    // (or its labels), not a display's slot.
-    let size = phone.info.logical_size();
+    let (status_text, status_color, tooltip_text, dot_color) = tile_status(phone, &label, theme);
     let thumb = thumb_height(tile);
-    let fit = (width / size.0 as f32).min(thumb / size.1 as f32);
-    let fit = (size.0 as f32 * fit, size.1 as f32 * fit);
-    let ratio = theme::phone_screen_ratio(phone.info.platform);
-    let radius = theme::phone_screen_radius(
-        ratio,
-        gpui::Bounds::new(
-            gpui::point(px(0.), px(0.)),
-            gpui::size(px(fit.0), px(fit.1)),
-        ),
-    );
-    let picture = match frame {
-        Some(frame) if phone.info.available => div()
-            .size_full()
-            .child(theme::phone_picture(frame, phone.info.screen_size))
-            .child(theme::round_phone_corners(radius, theme.card))
-            .into_any_element(),
-        _ => div()
-            .size_full()
-            .bg(theme.screen_empty)
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                svg()
-                    .path("icons/phone.svg")
-                    .size(px(16.))
-                    .text_color(gpui::white().opacity(0.7)),
-            )
-            .into_any_element(),
-    };
+    let (fit, radius, picture) = thumbnail(phone, frame, width, thumb, theme);
     let ring = if active {
         theme.accent
     } else if focused {
@@ -112,13 +39,6 @@ pub(super) fn phone_tile(
         gpui::transparent_black()
     };
     let ringed = active || focused;
-    let dot_color: gpui::Hsla = if phone.takeover || phone.owner.is_some() {
-        theme.accent
-    } else if phone.help_reason.is_some() || !phone.info.available {
-        theme.orange
-    } else {
-        theme.green
-    };
     let select = shell.clone();
     let select_id = phone_id.clone();
     let remove = shell.clone();
@@ -192,7 +112,7 @@ pub(super) fn phone_tile(
                                 .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
                                     let pid = remove_id.clone();
-                                    tell(&remove, cx, move |shell, cx| shell.remove_phone(pid, cx));
+                                    tell(&remove, cx, move |shell, cx| shell.remove_phone(&pid, cx));
                                 })
                                 .child(
                                     div()
@@ -215,39 +135,152 @@ pub(super) fn phone_tile(
                         ),
                 ),
         )
+        .child(tile_label(group, label, status_text, status_color, dot_color, theme))
+}
+
+fn tile_label(
+    group: String,
+    label: String,
+    status_text: String,
+    status_color: gpui::Hsla,
+    dot_color: gpui::Hsla,
+    theme: &Theme,
+) -> impl IntoElement {
+    div()
+        .h(px(LABEL_HEIGHT))
+        .flex()
+        .flex_col()
+        .justify_center()
+        .items_center()
+        .gap(px(1.))
         .child(
             div()
-                .h(px(LABEL_HEIGHT))
+                .max_w_full()
+                .truncate()
+                .text_size(px(11.))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme.secondary)
+                .group_hover(group, |s| s.text_color(theme.label))
+                .child(label),
+        )
+        .child(
+            div()
+                .max_w_full()
                 .flex()
-                .flex_col()
-                .justify_center()
                 .items_center()
-                .gap(px(1.))
+                .gap(px(4.))
+                .child(div().flex_none().size(px(5.5)).rounded_full().bg(dot_color))
                 .child(
                     div()
-                        .max_w_full()
+                        .min_w_0()
                         .truncate()
-                        .text_size(px(11.))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme.secondary)
-                        .group_hover(group, |s| s.text_color(theme.label))
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .max_w_full()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .child(div().flex_none().size(px(5.5)).rounded_full().bg(dot_color))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(10.5))
-                                .text_color(status_color)
-                                .child(status_text),
-                        ),
+                        .text_size(px(10.5))
+                        .text_color(status_color)
+                        .child(status_text),
                 ),
         )
+}
+
+fn tile_status(
+    phone: &PhoneSession,
+    label: &str,
+    theme: &Theme,
+) -> (String, gpui::Hsla, String, gpui::Hsla) {
+    let platform = t(
+        phone.info.platform_label_en(),
+        phone.info.platform_label_zh(),
+    );
+    let (status_text, status_color) = if phone.takeover {
+        (
+            t("You're in control", "你正在操作").to_string(),
+            theme.accent,
+        )
+    } else if phone.help_reason.is_some() {
+        (t("Needs help", "需要帮助").to_string(), theme.orange)
+    } else if phone.owner.is_some() {
+        let client = crate::ui::shell::shown_client(phone.agent_name());
+        let line =
+            match crate::ui::status::intent_detail(phone.purpose.as_deref(), phone.expect_secs) {
+                Some(detail) => tf!("{client} active ({detail})", "{client} 使用中（{detail}）"),
+                None => tf!("{client} active", "{client} 使用中"),
+            };
+        (line, theme.accent)
+    } else if phone.info.available {
+        (
+            tf!("{platform} · Ready", "{platform} · 已连接"),
+            theme.secondary,
+        )
+    } else {
+        (t("Setup needed", "需要配置").to_string(), theme.orange)
+    };
+    let tooltip_text = match &phone.user_instruction {
+        _ if !phone.info.available && phone.owner.is_none() => tf!(
+            "{label}\n{platform}\nOpen it to see how to set it up",
+            "{label}\n{platform}\n打开查看配置方法"
+        ),
+        // The words the agent relayed when it took the phone or asked for
+        // control on the user's word, as a display's Viewer shows them.
+        Some(words) if phone.owner.is_some() => tf!(
+            "{label}\n{status_text}\nThe agent relayed: “{words}”",
+            "{label}\n{status_text}\nagent 转达：“{words}”"
+        ),
+        _ => format!("{label}\n{status_text}"),
+    };
+    let dot_color: gpui::Hsla = if phone.takeover || phone.owner.is_some() {
+        theme.accent
+    } else if phone.help_reason.is_some() || !phone.info.available {
+        theme.orange
+    } else {
+        theme.green
+    };
+    (status_text, status_color, tooltip_text, dot_color)
+}
+
+fn thumbnail(
+    phone: &PhoneSession,
+    frame: Option<core_video::pixel_buffer::CVPixelBuffer>,
+    width: f32,
+    thumb: f32,
+    theme: &Theme,
+) -> ((f32, f32), f32, gpui::AnyElement) {
+    // Like a portrait display's tile: the phone takes its own shape at the
+    // thumbnail's full height, centered, with the corners of its glass and
+    // a ring that follows them. The tile is only as wide as that picture
+    // (or its labels), not a display's slot.
+    let size = phone.info.logical_size();
+
+    let fit = (width / crate::num::to_f32(size.0)).min(thumb / crate::num::to_f32(size.1));
+    let fit = (
+        crate::num::to_f32(size.0) * fit,
+        crate::num::to_f32(size.1) * fit,
+    );
+    let ratio = theme::phone_screen_ratio(phone.info.platform);
+    let radius = theme::phone_screen_radius(
+        ratio,
+        gpui::Bounds::new(
+            gpui::point(px(0.), px(0.)),
+            gpui::size(px(fit.0), px(fit.1)),
+        ),
+    );
+    let picture = match frame {
+        Some(frame) if phone.info.available => div()
+            .size_full()
+            .child(theme::phone_picture(frame, phone.info.screen_size))
+            .child(theme::round_phone_corners(radius, theme.card))
+            .into_any_element(),
+        _ => div()
+            .size_full()
+            .bg(theme.screen_empty)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                svg()
+                    .path("icons/phone.svg")
+                    .size(px(16.))
+                    .text_color(gpui::white().opacity(0.7)),
+            )
+            .into_any_element(),
+    };
+    (fit, radius, picture)
 }

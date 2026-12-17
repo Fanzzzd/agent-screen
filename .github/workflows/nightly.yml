@@ -1,28 +1,42 @@
-# Builds main every night and publishes it as the rolling `nightly`
-# pre-release, which Agent Screen reads on its Nightly update channel
-# (ADR 0012). A Nightly build is signed, notarized and EdDSA-signed as a
-# release is, with the same bundle id, so it updates in place and keeps
-# its privacy grants.
+# Builds main after CI passes on it and publishes it as the rolling
+# `nightly` pre-release, which Agent Screen reads on its Nightly update
+# channel (ADR 0012). A Nightly build is signed, notarized and
+# EdDSA-signed as a release is, with the same bundle id, so it updates in
+# place and keeps its privacy grants. Releases ship only code that ran as
+# a nightly first (ADR 0012, Promotion; .github/scripts/check-promoted.sh),
+# so each nightly also pushes an annotated tag `nightly-build/<version>`
+# at the built commit, dated when it published.
+#
+# Nightlies are at least 3 hours apart: Sparkle checks every 4 hours, so
+# a closer one reaches no one sooner. A commit the gap skipped is built by
+# the hourly schedule once the gap has passed, if CI passed on it.
 #
 # It never changes main, the changelog, the changesets or knope's
 # versions, never touches /releases/latest, and never pushes to the
 # Homebrew tap. The `nightly` release keeps one DMG and its appcast.xml.
 #
 # Run it from the Actions tab, on main, to cut a nightly at once; "force"
-# builds even if main hasn't changed since the last one.
+# builds even if main hasn't changed since the last one, and inside the
+# 3-hour gap.
 #
 # Secrets: those of release.yml, in the same `release` environment,
 # except TAP_DEPLOY_KEY.
 name: Nightly
 
 on:
+  # Only CI's push runs on main build, of the commit CI checked (see the
+  # decide job's if:); a pull request's run never does.
+  workflow_run:  # zizmor: ignore[dangerous-triggers] builds only main's own pushed commit, never a pull request's code
+    workflows: [CI]
+    branches: [main]
+    types: [completed]
   schedule:
-    # 20:00 UTC, 04:00 in China.
-    - cron: "0 20 * * *"
+    # Hourly, off the hour: builds main when CI's run fell inside the gap.
+    - cron: "41 * * * *"
   workflow_dispatch:
     inputs:
       force:
-        description: "Build even if main hasn't changed since the last nightly"
+        description: "Build even if main hasn't changed since the last nightly, or the last one is under 3 hours old"
         type: boolean
         default: true
 
@@ -30,12 +44,28 @@ on:
 permissions:
   contents: read
 
+# One run at a time, decide to publish, so a run decides only after the
+# one before it published, and the 3-hour gap reads its DMG. A newer
+# waiting run replaces an older one, which is fine: both build main's
+# head. A forced run skips the queue, as it skips the gap.
+concurrency:
+  group: ${{ github.event_name == 'workflow_dispatch' && inputs.force && format('nightly-forced-{0}', github.run_id) || 'nightly-run' }}
+  cancel-in-progress: false
+
 jobs:
   decide:
+    # CI's push runs on main that passed, nothing else of CI's.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
+      # CI's runs of the commit.
+      actions: read
     outputs:
       build: ${{ steps.decide.outputs.build }}
       sha: ${{ steps.decide.outputs.sha }}
@@ -55,6 +85,7 @@ jobs:
           FORCE: ${{ inputs.force }}
           REF: ${{ github.ref }}
           RUN: ${{ github.run_number }}
+          CHECKED: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
           # The release environment's secrets are for main only.
@@ -63,6 +94,34 @@ jobs:
             exit 1
           fi
           sha="$(git rev-parse HEAD)"
+          # After CI, build only the commit it checked, and only while it
+          # is still main's head: a newer commit's own CI run decides.
+          if [[ "$EVENT" == workflow_run && "$CHECKED" != "$sha" ]]; then
+            echo "CI checked $CHECKED, but main is now at $sha; that commit's CI run decides."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Without "force": only main's current head, a commit CI passed,
+          # at least 3 hours after the last nightly.
+          gated=true
+          if [[ "$EVENT" == workflow_dispatch && "$FORCE" == true ]]; then gated=false; fi
+          ci_passed=true
+          if [[ "$gated" == true ]]; then
+            # A run may have waited for the one before it: build only
+            # main's head as it is now, which a later run builds otherwise.
+            head="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
+            if [[ "$head" != "$sha" ]]; then
+              echo "main moved on from $sha to $head; a later run builds it."
+              echo "build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            # The schedule runs whatever main is; CI must have passed on it.
+            if [[ "$EVENT" != workflow_run ]]; then
+              ci="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$sha&event=push&branch=main&per_page=10" \
+                --jq '[.workflow_runs[] | select(.conclusion == "success")] | length')"
+              ((ci > 0)) || ci_passed=false
+            fi
+          fi
           # Only treat a commit as already published when the nightly release
           # carries BOTH the published SHA marker (written after uploads
           # succeed) AND appcast.xml, so a partial failure retries next time.
@@ -79,6 +138,7 @@ jobs:
             404)
               last=""
               has_appcast=false
+              : > "$RUNNER_TEMP/nightly-release.json"
               ;;
             *)
               echo "::error::Failed to query nightly release (HTTP $http_code)"
@@ -90,6 +150,14 @@ jobs:
           if [[ "$last" == "$sha" && "$has_appcast" == true && ( "$EVENT" == schedule || "$FORCE" != true ) ]]; then
             echo "main is still at $sha, and the published nightly already has appcast.xml."
             build=false
+          fi
+          if [[ "$build" == true && "$gated" == true ]]; then
+            if [[ "$ci_passed" != true ]]; then
+              echo "CI hasn't passed on $sha; a nightly waits for a commit CI passed."
+              build=false
+            elif ! .github/scripts/nightly-gap.sh "$RUNNER_TEMP/nightly-release.json"; then
+              build=false
+            fi
           fi
           released="$(awk -F'"' '/^version/ { print $2; exit }' apps/macos/Cargo.toml)"
           day="$(date -u +%Y%m%d)"
@@ -155,7 +223,7 @@ jobs:
 
       # As in release.yml, so CI's cache fits.
       - name: Build for LSMinimumSystemVersion
-        run: echo "MACOSX_DEPLOYMENT_TARGET=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' apps/macos/resources/Info.plist)" >> "$GITHUB_ENV"
+        run: echo "MACOSX_DEPLOYMENT_TARGET=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' apps/macos/resources/Info.plist)" >> "$GITHUB_ENV"  # zizmor: ignore[github-env] main's own commit, never a pull request's
       - run: rustup show active-toolchain
       - name: Keep only the pinned toolchain
         run: |
@@ -246,6 +314,7 @@ jobs:
           VERSION: ${{ needs.decide.outputs.version }}
           RELEASED: ${{ needs.decide.outputs.released }}
           RUN: ${{ github.run_number }}
+          FORCED: ${{ github.event_name == 'workflow_dispatch' && inputs.force }}
         run: |
           set -euo pipefail
           dmg="AgentScreen-$VERSION.dmg"
@@ -276,6 +345,24 @@ jobs:
             existing_run="$(jq -r '.body // ""' "$RUNNER_TEMP/nightly-release.json" | sed -n 's/.*<!-- nightly-run: \([0-9][0-9]*\) -->.*/\1/p' | head -n 1)"
             if [[ -n "$existing_run" && "$existing_run" -gt "$RUN" ]]; then
               echo "Existing nightly run #$existing_run is newer than #$RUN; refusing rollback."
+              exit 0
+            fi
+          fi
+
+          # A forced run skips the queue, so one may have published since
+          # decide: under the publish lock, an unforced run checks again,
+          # unless the last upload is its own, from an earlier attempt.
+          if [[ "$release_exists" == true && "$FORCED" != true && "${existing_run:-}" != "$RUN" ]]; then
+            last="$(jq -r '.body // ""' "$RUNNER_TEMP/nightly-release.json" | sed -n 's/.*<!-- nightly-sha: \([0-9a-f]\{40\}\) -->.*/\1/p' | head -n 1)"
+            # As decide: a published commit whose feed went missing is
+            # published again.
+            has_appcast="$(jq -r '[.assets[]?.name] | index("appcast.xml") != null' "$RUNNER_TEMP/nightly-release.json")"
+            if [[ "$last" == "$SHA" && "$has_appcast" == true ]]; then
+              echo "A nightly of $SHA published since this run decided; nothing to publish."
+              exit 0
+            fi
+            if ! .github/scripts/nightly-gap.sh "$RUNNER_TEMP/nightly-release.json"; then
+              echo "A nightly published since this run decided; this one waits for a later run."
               exit 0
             fi
           fi
@@ -350,6 +437,18 @@ jobs:
           # release notes with the SHA and run-number markers.
           git tag -f nightly "$SHA"
           git push -f origin refs/tags/nightly
+
+          # The record a release is promoted from (check-promoted.sh): an
+          # annotated tag, since its date is when this nightly published.
+          # Not nightly/<version>: Git can't keep refs/tags/nightly and
+          # refs/tags/nightly/... at once. Pushed before the nightly-sha
+          # marker below, so a failed push leaves the commit unpublished
+          # and the next run retries it. knope and release-decision.sh
+          # read only v<version> tags.
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            tag -f -a -m "Agent Screen Nightly $VERSION" "nightly-build/$VERSION" "$SHA"
+          git push -f origin "refs/tags/nightly-build/$VERSION"
 
           # Embed the signed nightly-only appcast in the release body (single
           # writer: this workflow) so release.yml's refresh-nightly always reads

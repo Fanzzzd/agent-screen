@@ -1,13 +1,24 @@
 use super::ffi::{application, element_attribute, elements_attribute, string_attribute};
 use super::focus::{
-    FocusedElementOwner, ResetOnDrop, resolve_focused_window_or_sheet,
-    strict_enclosing_window_id_walk, strict_owner_walk,
+    AttachedSheet, FocusedElementOwner, resolve_focused_window_or_sheet,
+    strict_enclosing_window_id_walk,
 };
 use super::menus::{Cancel, cancel_walk, collect_new_window_entries, shortcut};
 use super::text::{SelectAllTarget, classify_select_all_focus, select_all_target};
 use super::window::collect_minimized_for;
 use super::{Element, MenuEntry, pick_new_window};
 use objc2_application_services::{AXError, AXUIElement};
+
+type RoleSpec = Result<Option<&'static str>, AXError>;
+
+fn sheet_chain_enclosing(ids: [Option<u32>; 3], roles: [RoleSpec; 3]) -> Option<u32> {
+    strict_enclosing_window_id_walk(
+        0usize,
+        |&n| ids[n],
+        |&n| roles[n].map(|r| r.map(str::to_owned)),
+        |&n| Ok((n < 2).then_some(n + 1)),
+    )
+}
 
 #[test]
 fn a_slow_menu_is_never_cached_as_a_non_menu() {
@@ -151,103 +162,32 @@ mod batch_tests {
 
     #[test]
     fn focused_window_or_sheet_prefers_focused_element_sheet_over_host_window() {
-        // When AXFocusedWindow names host 10, but AXFocusedUIElement lives in
-        // sheet 99, the sheet ID wins instead of being hidden by host 10.
-        assert_eq!(
-            resolve_focused_window_or_sheet(FocusedElementOwner::Window(99), Some(10), None),
-            Some(99)
-        );
-        // When AXFocusedUIElement sits in an unreadable sheet (or AX errored),
-        // never fall back to host 10.
-        assert_eq!(
-            resolve_focused_window_or_sheet(FocusedElementOwner::Unresolved, Some(10), None),
-            None
-        );
-        // When no AXFocusedUIElement exists, an attached sheet on the focused
-        // window still takes precedence over the host window.
-        assert_eq!(
-            resolve_focused_window_or_sheet(FocusedElementOwner::Absent, Some(10), Some(Some(99))),
-            Some(99)
-        );
-        assert_eq!(
-            resolve_focused_window_or_sheet(FocusedElementOwner::Absent, Some(10), Some(None)),
-            None
-        );
-        // With no focused element and no attached sheet, return the focused window.
-        assert_eq!(
-            resolve_focused_window_or_sheet(FocusedElementOwner::Absent, Some(10), None),
-            Some(10)
-        );
-    }
-
-    #[test]
-    fn strict_owner_walk_stops_at_sheet_or_role_error_instead_of_returning_host_window() {
-        // 0 (button) -> 1 (AXSheet, id 99) -> 2 (AXWindow host, id 10).
-        let got = strict_owner_walk(
-            0usize,
-            |&n| match n {
-                1 => Some(99),
-                2 => Some(10),
-                _ => None,
-            },
-            |&n| {
-                Ok(Some(
-                    match n {
-                        1 => "AXSheet",
-                        2 => "AXWindow",
-                        _ => "AXButton",
-                    }
-                    .into(),
-                ))
-            },
-            |&n| Ok((n < 2).then_some(n + 1)),
-        );
-        assert_eq!(got, Some(99));
-
-        // Sheet without a CGWindowID returns None instead of climbing to host 10.
-        let got = strict_owner_walk(
-            0usize,
-            |&n| (n == 2).then_some(10),
-            |&n| {
-                Ok(Some(
-                    match n {
-                        1 => "AXSheet",
-                        2 => "AXWindow",
-                        _ => "AXButton",
-                    }
-                    .into(),
-                ))
-            },
-            |&n| Ok((n < 2).then_some(n + 1)),
-        );
-        assert_eq!(got, None);
-
-        // Sheet whose CGWindowID AND AXRole reads fail while AXParent succeeds
-        // must stop and return None instead of climbing to host 10.
-        let got = strict_owner_walk(
-            0usize,
-            |&n| (n == 2).then_some(10),
-            |&n| match n {
-                1 => Err(AXError::CannotComplete),
-                2 => Ok(Some("AXWindow".into())),
-                _ => Ok(Some("AXButton".into())),
-            },
-            |&n| Ok((n < 2).then_some(n + 1)),
-        );
-        assert_eq!(got, None);
-
-        // Missing AXRole (Ok(None)) also stops rather than climbing to host 10.
-        let got = strict_owner_walk(
-            0usize,
-            |&n| (n == 2).then_some(10),
-            |&n| match n {
-                1 => Ok(None),
-                2 => Ok(Some("AXWindow".into())),
-                _ => Ok(Some("AXButton".into())),
-            },
-            |&n| Ok((n < 2).then_some(n + 1)),
-        );
-        assert_eq!(got, None);
+        // Sheet owner beats host 10; unresolved never falls back to host 10;
+        // when absent, an attached sheet beats host 10, else host 10 wins.
+        for (owner, sheet, want) in [
+            (
+                FocusedElementOwner::Window(99),
+                AttachedSheet::None,
+                Some(99),
+            ),
+            (FocusedElementOwner::Unresolved, AttachedSheet::None, None),
+            (
+                FocusedElementOwner::Absent,
+                AttachedSheet::Sheet(Some(99)),
+                Some(99),
+            ),
+            (
+                FocusedElementOwner::Absent,
+                AttachedSheet::Sheet(None),
+                None,
+            ),
+            (FocusedElementOwner::Absent, AttachedSheet::None, Some(10)),
+        ] {
+            assert_eq!(
+                resolve_focused_window_or_sheet(owner, Some(10), sheet),
+                want
+            );
+        }
     }
 }
 
@@ -258,127 +198,47 @@ mod focus_tests {
 
     #[test]
     fn select_all_preserves_focus_on_non_text_unknown_owner_errors_and_front_other_window() {
-        // Text field in target window (or sheet whose strict parent walk matches target).
-        assert_eq!(
-            select_all_target(classify_select_all_focus(
-                Ok(true),
-                Some(20),
-                20,
-                false,
-                true
-            )),
-            SelectAllTarget::Focused
-        );
-        // Non-text element (list, table, button, canvas) in target window -> Key.
-        assert_eq!(
-            select_all_target(classify_select_all_focus(
-                Ok(true),
-                Some(20),
-                20,
-                false,
-                false
-            )),
-            SelectAllTarget::Key
-        );
-        // Failed AXFocusedUIElement read (timeout / CannotComplete) -> Key (no hijack).
-        assert_eq!(
-            select_all_target(classify_select_all_focus(Err(()), None, 20, false, false)),
-            SelectAllTarget::Key
-        );
-        // Focused element exists, but its owning window is unreadable -> Key (no hijack).
-        assert_eq!(
-            select_all_target(classify_select_all_focus(Ok(true), None, 20, false, false)),
-            SelectAllTarget::Key
-        );
-        // Another window or no focused element in a frontmost app -> Key (no hijack).
-        assert_eq!(
-            select_all_target(classify_select_all_focus(
-                Ok(true),
-                Some(10),
-                20,
-                true,
-                true
-            )),
-            SelectAllTarget::Key
-        );
-        assert_eq!(
-            select_all_target(classify_select_all_focus(Ok(false), None, 20, true, false)),
-            SelectAllTarget::Key
-        );
-        // Background app with confirmed no focused element, or focused in another background window -> FirstText.
-        assert_eq!(
-            select_all_target(classify_select_all_focus(Ok(false), None, 20, false, false)),
-            SelectAllTarget::FirstText
-        );
-        assert_eq!(
-            select_all_target(classify_select_all_focus(
-                Ok(true),
-                Some(10),
-                20,
-                false,
-                true
-            )),
-            SelectAllTarget::FirstText
-        );
+        // Text in target -> Focused; non-text, AX error, unreadable owner, or
+        // frontmost other/absent -> Key (no hijack); background absent or other -> FirstText.
+        for (focused, owner, front, is_text, want) in [
+            (Ok(true), Some(20), false, true, SelectAllTarget::Focused),
+            (Ok(true), Some(20), false, false, SelectAllTarget::Key),
+            (Err(()), None, false, false, SelectAllTarget::Key),
+            (Ok(true), None, false, false, SelectAllTarget::Key),
+            (Ok(true), Some(10), true, true, SelectAllTarget::Key),
+            (Ok(false), None, true, false, SelectAllTarget::Key),
+            (Ok(false), None, false, false, SelectAllTarget::FirstText),
+            (Ok(true), Some(10), false, true, SelectAllTarget::FirstText),
+        ] {
+            assert_eq!(
+                select_all_target(classify_select_all_focus(
+                    focused, owner, 20, front, is_text
+                )),
+                want
+            );
+        }
     }
 
     #[test]
     fn strict_enclosing_window_never_falls_back_past_sheet_or_ax_error() {
-        // Element inside a sheet with its own CGWindowID returns the sheet ID, not host.
-        // Nodes: 0 (text field) -> 1 (AXSheet, id 99) -> 2 (AXWindow host, id 20).
-        let got = strict_enclosing_window_id_walk(
-            0usize,
-            |&n| match n {
-                1 => Some(99),
-                2 => Some(20),
-                _ => None,
-            },
-            |&n| {
-                Ok(Some(
-                    match n {
-                        1 => "AXSheet",
-                        2 => "AXWindow",
-                        _ => "AXTextField",
-                    }
-                    .into(),
-                ))
-            },
-            |&n| Ok((n < 2).then_some(n + 1)),
+        // 0 (text field) -> 1 (AXSheet / error) -> 2 (AXWindow host, id 20).
+        let (field, sheet, win) = (
+            Ok(Some("AXTextField")),
+            Ok(Some("AXSheet")),
+            Ok(Some("AXWindow")),
         );
-        assert_eq!(got, Some(99));
-
-        // Element inside a sheet whose CGWindowID is unreadable stops at the sheet
-        // and returns None instead of walking up to the host window (20).
-        let got = strict_enclosing_window_id_walk(
-            0usize,
-            |&n| (n == 2).then_some(20),
-            |&n| {
-                Ok(Some(
-                    match n {
-                        1 => "AXSheet",
-                        2 => "AXWindow",
-                        _ => "AXTextField",
-                    }
-                    .into(),
-                ))
-            },
-            |&n| Ok((n < 2).then_some(n + 1)),
-        );
-        assert_eq!(got, None);
-
-        // Sheet whose AXRole read fails while AXParent succeeds stops instead
-        // of climbing to the host window (20).
-        let got = strict_enclosing_window_id_walk(
-            0usize,
-            |&n| (n == 2).then_some(20),
-            |&n| match n {
-                1 => Err(AXError::CannotComplete),
-                2 => Ok(Some("AXWindow".into())),
-                _ => Ok(Some("AXTextField".into())),
-            },
-            |&n| Ok((n < 2).then_some(n + 1)),
-        );
-        assert_eq!(got, None);
+        for (ids, roles, want) in [
+            ([None, Some(99), Some(20)], [field, sheet, win], Some(99)),
+            ([None, None, Some(20)], [field, sheet, win], None),
+            (
+                [None, None, Some(20)],
+                [field, Err(AXError::CannotComplete), win],
+                None,
+            ),
+            ([None, None, Some(20)], [field, Ok(None), win], None),
+        ] {
+            assert_eq!(sheet_chain_enclosing(ids, roles), want);
+        }
 
         // Parent walk AX error returns None instead of falling back to AXWindow.
         let got = strict_enclosing_window_id_walk(
@@ -400,7 +260,7 @@ mod focus_tests {
     }
 
     fn early(resets: &Cell<u32>, bail: bool) -> Option<u32> {
-        let _reset = ResetOnDrop(|| resets.set(resets.get() + 1));
+        scopeguard::defer! { resets.set(resets.get() + 1); }
         if bail {
             return None;
         }
@@ -420,10 +280,20 @@ mod focus_tests {
     fn timeout_guard_runs_on_panic() {
         let resets = Cell::new(0);
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _reset = ResetOnDrop(|| resets.set(resets.get() + 1));
+            scopeguard::defer! { resets.set(resets.get() + 1); }
             panic!("unwinds");
         }));
         assert!(caught.is_err());
         assert_eq!(resets.get(), 1);
     }
+}
+
+/// A slider whose step is far below `f64::EPSILON` still reads as moved
+/// after one step, so stepping continues to the target.
+#[test]
+fn a_slider_step_below_epsilon_counts_as_moved() {
+    let step = 2f64.powi(-54);
+    let before = 2f64.powi(-52);
+    assert!(super::actions::moved(before + step, before));
+    assert!(!super::actions::moved(before, before));
 }

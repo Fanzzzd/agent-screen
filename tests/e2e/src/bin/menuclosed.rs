@@ -58,7 +58,7 @@ fn open_menu(pid: i64) -> Option<(f64, f64)> {
 fn test() -> Result<()> {
     let control = Control::connect()?;
     let profile = out().join("menuclosed-profile");
-    let _ = std::fs::remove_dir_all(&profile);
+    fs_err::remove_dir_all(&profile).ok();
     let page = format!("file://{}", fixture("web/dropdowns.html").display());
     let display = control.call(
         "createDisplay",
@@ -160,6 +160,8 @@ fn test() -> Result<()> {
         after.is_ok(),
         format!("{after:?}"),
     );
-    let _ = control.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }));
+    control
+        .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+        .ok();
     Ok(())
 }

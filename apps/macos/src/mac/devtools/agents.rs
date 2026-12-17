@@ -1,24 +1,24 @@
 use super::{AgentsHold, channel};
 use crate::model::WindowTarget;
+use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// The agents' own browser instances (ADR 0022), shared by every session:
 /// each pid with when it started and its `--user-data-dir=` argument.
-fn agents() -> std::sync::MutexGuard<'static, HashMap<i32, (Instant, String)>> {
+fn agents() -> parking_lot::MutexGuard<'static, HashMap<i32, (Instant, String)>> {
     static AGENTS: std::sync::LazyLock<Mutex<HashMap<i32, (Instant, String)>>> =
         std::sync::LazyLock::new(Default::default);
-    AGENTS.lock().unwrap_or_else(|e| e.into_inner())
+    AGENTS.lock()
 }
 
 /// Launches and quits of the agents' instances (ADR 0022).
 static USE: Mutex<agent_screen_model::agent_browser::AgentsUse> =
     Mutex::new(agent_screen_model::agent_browser::AgentsUse::new());
-static USE_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
+static USE_CHANGED: parking_lot::Condvar = parking_lot::Condvar::new();
 
-fn using() -> std::sync::MutexGuard<'static, agent_screen_model::agent_browser::AgentsUse> {
-    USE.lock().unwrap_or_else(|e| e.into_inner())
+fn using() -> parking_lot::MutexGuard<'static, agent_screen_model::agent_browser::AgentsUse> {
+    USE.lock()
 }
 
 impl Drop for AgentsHold {
@@ -31,22 +31,19 @@ impl Drop for AgentsHold {
 /// Hold the agents' instances for a launch that may open a window in one.
 /// Waits for a quit that started to end, up to 10 s, so the launch then
 /// finds the instance gone and starts a new one.
-pub fn hold_agents() -> AgentsHold {
+pub(crate) fn hold_agents() -> AgentsHold {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut state = using();
     while !state.hold() {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            log::warn!(
+            tracing::warn!(
                 "devtools: a quit of the agents' browser still runs after 10 s; launching anyway"
             );
             state.force_hold();
             break;
         }
-        state = USE_CHANGED
-            .wait_timeout(state, left)
-            .unwrap_or_else(|e| e.into_inner())
-            .0;
+        USE_CHANGED.wait_for(&mut state, left);
     }
     AgentsHold(())
 }
@@ -66,15 +63,18 @@ fn quitting<T>(force: bool, quit: impl FnOnce() -> T) -> Option<T> {
 /// Note that `pid` is an agents' browser instance Agent Screen started with
 /// `profile_argument`, its `--user-data-dir=` switch. A watch quits it once
 /// its pipe counts no page.
-pub fn mark_agents(pid: i32, profile_argument: &str) {
-    agents().insert(pid, (Instant::now(), profile_argument.to_string()));
-    std::thread::spawn(move || match channel(pid, Duration::from_secs(15)) {
-        Some(c) => c.discover(),
-        None => log::warn!(
-            "devtools: the agents' instance {pid} gave no pipe within 15 s; links that reach it stay there"
-        ),
-    });
+pub(crate) fn mark_agents(pid: i32, profile_argument: &str) {
     static WATCH: std::sync::Once = std::sync::Once::new();
+    agents().insert(pid, (Instant::now(), profile_argument.to_string()));
+    std::thread::spawn(move || {
+        if let Some(c) = channel(pid, Duration::from_secs(15)) {
+            c.discover();
+        } else {
+            tracing::warn!(
+                "devtools: the agents' instance {pid} gave no pipe within 15 s; links that reach it stay there"
+            );
+        }
+    });
     WATCH.call_once(|| {
         std::thread::spawn(|| {
             loop {
@@ -86,12 +86,12 @@ pub fn mark_agents(pid: i32, profile_argument: &str) {
 }
 
 /// Whether `pid` is an agents' browser instance Agent Screen started.
-pub fn is_agents(pid: i32) -> bool {
+pub(crate) fn is_agents(pid: i32) -> bool {
     agents().contains_key(&pid)
 }
 
 /// Whether any agents' browser instance Agent Screen started may run.
-pub fn any_agents() -> bool {
+pub(crate) fn any_agents() -> bool {
     !agents().is_empty()
 }
 
@@ -109,7 +109,7 @@ fn still_agents(pid: i32) -> bool {
 
 /// Close the agents' window `target` through its instance's pipe: Dia's
 /// close button takes no accessibility press. Whether it asked.
-pub fn close_agents_window(target: WindowTarget) -> bool {
+pub(crate) fn close_agents_window(target: WindowTarget) -> bool {
     if !is_agents(target.pid) {
         return false;
     }
@@ -125,8 +125,13 @@ pub fn close_agents_window(target: WindowTarget) -> bool {
 /// by its command line before any signal.
 /// Skipped while a launch holds the agents' instances, which may be
 /// opening a window in this one.
-pub fn quit_agents(pid: i32) -> bool {
+pub(crate) fn quit_agents(pid: i32) -> bool {
     quitting(false, || quit_now(pid)).unwrap_or(false)
+}
+
+fn kill_failed(pid: i32, signal: libc::c_int) -> bool {
+    // SAFETY: `kill` takes a pid and a signal number by value and touches no memory of ours.
+    unsafe { libc::kill(pid, signal) != 0 }
 }
 
 fn quit_now(pid: i32) -> bool {
@@ -136,7 +141,7 @@ fn quit_now(pid: i32) -> bool {
     let ended = |ms: u64| {
         (0..ms / 100).any(|_| {
             std::thread::sleep(Duration::from_millis(100));
-            (unsafe { libc::kill(pid, 0) }) != 0
+            kill_failed(pid, 0)
         })
     };
     // Hidden first: Dia moves a window it closes to the middle of the main
@@ -150,11 +155,11 @@ fn quit_now(pid: i32) -> bool {
     }
     let closed = channel(pid, Duration::from_secs(1)).is_some_and(|c| c.close_browser());
     let gone = ended(1000)
-        || (unsafe { libc::kill(pid, libc::SIGTERM) }) != 0
+        || kill_failed(pid, libc::SIGTERM)
         || ended(2000)
-        || (unsafe { libc::kill(pid, libc::SIGKILL) }) != 0
+        || kill_failed(pid, libc::SIGKILL)
         || ended(1000);
-    log::info!(
+    tracing::info!(
         "devtools: quit the agents' browser instance {pid}: asked through its pipe {closed}, ended {gone}"
     );
     agents().remove(&pid);
@@ -163,7 +168,7 @@ fn quit_now(pid: i32) -> bool {
 
 /// What to do now that the agents' instance `pid` came to the front by
 /// something other than Agent Screen, from the user's latest input.
-pub fn on_agents_activated(pid: i32) -> agent_screen_model::agent_browser::AgentsActivated {
+pub(crate) fn on_agents_activated(pid: i32) -> agent_screen_model::agent_browser::AgentsActivated {
     let users_running = crate::mac::app::bundle_of(pid).is_some_and(|bundle| {
         crate::mac::app::running_pids(&bundle)
             .iter()
@@ -178,7 +183,7 @@ pub fn on_agents_activated(pid: i32) -> agent_screen_model::agent_browser::Agent
 /// Start the user's own browser of the agents' instance `pid`, a new
 /// instance on its normal profile, through LaunchServices. A plain launch
 /// would hand it to the agents' instance again. Whether it asked.
-pub fn start_users_browser(pid: i32) -> bool {
+pub(crate) fn start_users_browser(pid: i32) -> bool {
     let Some(bundle) = crate::mac::app::bundle_of(pid) else {
         return false;
     };
@@ -189,11 +194,11 @@ pub fn start_users_browser(pid: i32) -> bool {
         c.settle();
     }
     if forwarded_recently() {
-        log::info!("devtools: a link already opened the user's browser");
+        tracing::info!("devtools: a link already opened the user's browser");
         return false;
     }
     let opened = crate::mac::app::open_new_instance(&bundle, None, &users_browser_arguments());
-    log::info!(
+    tracing::info!(
         "devtools: the user launched their browser and the agents' instance {pid} got it; opening theirs, {}: {opened:?}",
         bundle.display()
     );
@@ -206,7 +211,6 @@ pub(super) static FORWARDED: Mutex<Option<Instant>> = Mutex::new(None);
 fn forwarded_recently() -> bool {
     FORWARDED
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .is_some_and(|at| at.elapsed() < Duration::from_secs(3))
 }
 
@@ -237,7 +241,7 @@ pub(super) fn forward_link(pid: i32, target: &str, url: &str) {
     let opened = crate::mac::app::open_new_instance(&bundle, Some(url), &users_browser_arguments());
     let closed = opened.is_ok()
         && channel(pid, Duration::from_secs(1)).is_some_and(|c| c.close_target(target));
-    log::info!(
+    tracing::info!(
         "devtools: a link reached the agents' instance {pid}; opened it in the user's browser: {opened:?}, closed its page: {closed}"
     );
 }
@@ -247,10 +251,10 @@ pub(super) fn forward_link(pid: i32, target: &str, url: &str) {
 /// running, it would take the user's Dock click, `open -a` and links once
 /// the user's own browser isn't running, since macOS hands those to any
 /// running instance.
-pub fn end_agents(all: bool) {
+pub(crate) fn end_agents(all: bool) {
     let pids: Vec<(i32, Instant)> = agents().iter().map(|(p, (at, _))| (*p, *at)).collect();
     for (pid, started) in pids {
-        if unsafe { libc::kill(pid, 0) } != 0 {
+        if kill_failed(pid, 0) {
             agents().remove(&pid);
             continue;
         }

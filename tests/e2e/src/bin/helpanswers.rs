@@ -1,11 +1,11 @@
-//! Every answer to a Help Request, as the agent's request_help hears it
+//! Every answer to a Help Request, as the agent's `request_help` hears it
 //! (ADR 0015). The user answers from the Help Card or its notification,
 //! through the debug hooks the card's buttons and the notification's
 //! actions call: Continue, Reply with their words, Give a Window (their
 //! own Handover of a Field window from a user stand-in stage), and Take
 //! Over with its hand-back. Also: an empty reply changes nothing, the
 //! agent's own withdrawal never reads as the user's hand-back, an answer
-//! that came after the call timed out reaches the next wait_for_control,
+//! that came after the call timed out reaches the next `wait_for_control`,
 //! Later puts off one request and a new one with the same reason shows the
 //! card again, and the user's answer in chat closes the request. Also the
 //! review's rules: an older agent's card offers Take Over and Later only, a
@@ -25,15 +25,16 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Frame, McpClient, capture, card_of, check, debug_pid, field_app, instance, json,
-    now_ms, open_user_stage, out, run, sh_lenient, sleep_ms, start_test_app,
+    Control, Frame, McpClient, capture, card_of, check, debug_pid, e2e_eprintln, e2e_println,
+    field_app, instance, json, now_ms, open_user_stage, out, run, sh_lenient, sleep_ms,
+    start_test_app,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("set AGENTSCREEN_INSTANCE");
+        e2e_eprintln!("set AGENTSCREEN_INSTANCE");
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -53,13 +54,18 @@ fn main() -> ExitCode {
         if let Some(field) = field {
             sh_lenient("/bin/kill", &["-TERM", &field.to_string()]);
         }
-        let _ = client.call("end_display", json!({ "display_id": display_id }));
-        let _ = stage.call("endDisplay", json!({ "displayId": stage_id }));
+        client
+            .call("end_display", json!({ "display_id": display_id }))
+            .ok();
+        stage
+            .call("endDisplay", json!({ "displayId": stage_id }))
+            .ok();
         client.close();
         result
     })
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn test(
     stage: &Control,
     stage_id: u64,
@@ -141,7 +147,7 @@ fn test(
             &format!("helpanswers-{lang}-card"),
             [s.x, s.y, s.width, s.height],
         )?;
-        println!("     card: {}", file.display());
+        e2e_println!("     card: {}", file.display());
     }
     let painted = stage.call("debugCard", json!({}))?;
     let width = painted["width"].as_f64().unwrap_or(0.0);
@@ -189,7 +195,7 @@ fn test(
             &format!("helpanswers-{lang}-reply"),
             [s.x, s.y, s.width, s.height],
         )?;
-        println!("     reply field: {}", file.display());
+        e2e_println!("     reply field: {}", file.display());
     }
     let painted = stage.call("debugCard", json!({}))?;
     check(
@@ -276,7 +282,7 @@ fn test(
             &format!("helpanswers-{lang}-reply-long"),
             [s.x, s.y, s.width, s.height],
         )?;
-        println!("     long reply: {}", file.display());
+        e2e_println!("     long reply: {}", file.display());
     }
     show("card-reply-cancel")?;
     let painted = stage.call("debugCard", json!({}))?;

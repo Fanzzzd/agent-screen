@@ -6,16 +6,17 @@ use super::topology;
 use idevice::provider::{IdeviceProvider, UsbmuxdProvider};
 use idevice::usbmuxd::UsbmuxdAddr;
 use idevice::{Idevice, IdeviceError, pairing_file::PairingFile};
+use parking_lot::Mutex;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub(super) fn usbmuxd_addr() -> UsbmuxdAddr {
     match UsbmuxdAddr::from_env_var() {
         Ok(addr) => addr,
         Err(err) => {
-            log::warn!(
+            tracing::warn!(
                 "ios_usb: invalid USBMUXD_SOCKET_ADDRESS ({err}); falling back to default usbmuxd socket"
             );
             UsbmuxdAddr::default()
@@ -106,7 +107,7 @@ impl IdeviceProvider for CachedUsbProvider {
         let current = Arc::clone(&self.current);
         let from_cache = self.from_cache;
         Box::pin(async move {
-            let initial = Arc::clone(&current.lock().unwrap_or_else(PoisonError::into_inner));
+            let initial = Arc::clone(&current.lock());
             let err = match initial.connect(port).await {
                 Ok(idev) => return Ok(idev),
                 Err(err) => err,
@@ -122,7 +123,7 @@ impl IdeviceProvider for CachedUsbProvider {
             let fresh = match query_usb_provider_at(&addr, &udid, timeout).await {
                 Ok(fresh) => fresh,
                 Err(refresh_err) => {
-                    log::warn!(
+                    tracing::warn!(
                         "ios_usb {udid}: usbmuxd connect on port {port} failed ({err}); provider refresh also failed ({refresh_err})"
                     );
                     return Err(err);
@@ -130,17 +131,17 @@ impl IdeviceProvider for CachedUsbProvider {
             };
             topology::cache_provider(&udid, epoch_before, Arc::clone(&fresh));
             let same_device = fresh.device_id == initial.device_id;
-            *current.lock().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&fresh);
+            *current.lock() = Arc::clone(&fresh);
             if is_conn_refused && same_device {
                 return Err(err);
             }
             if same_device {
-                log::warn!(
+                tracing::warn!(
                     "ios_usb {udid}: usbmuxd connect on port {port} failed ({err}); retrying on device_id {}",
                     fresh.device_id
                 );
             } else {
-                log::info!(
+                tracing::info!(
                     "ios_usb {udid}: usbmuxd device_id updated {} -> {} after connect error ({err}); retrying port {port}",
                     initial.device_id,
                     fresh.device_id
@@ -161,7 +162,7 @@ impl IdeviceProvider for CachedUsbProvider {
     fn get_pairing_file(
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<PairingFile, IdeviceError>> + Send>> {
-        let provider = Arc::clone(&self.current.lock().unwrap_or_else(PoisonError::into_inner));
+        let provider = Arc::clone(&self.current.lock());
         provider.get_pairing_file()
     }
 }

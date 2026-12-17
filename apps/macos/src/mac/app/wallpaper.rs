@@ -8,14 +8,13 @@ use std::path::Path;
 
 /// Where Agent Screen keeps the picture the user chose for Agent Displays.
 pub(super) fn support_folder() -> Option<std::path::PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(Path::new(&home).join("Library/Application Support/Agent Screen"))
+    Some(dirs::data_dir()?.join("Agent Screen"))
 }
 
 /// The picture the user chose for Agent Displays, if any: a copy, so moving
 /// or deleting the original changes nothing.
-pub fn custom_wallpaper() -> Option<std::path::PathBuf> {
-    std::fs::read_dir(support_folder()?)
+pub(crate) fn custom_wallpaper() -> Option<std::path::PathBuf> {
+    fs_err::read_dir(support_folder()?)
         .ok()?
         .flatten()
         .map(|entry| entry.path())
@@ -29,12 +28,12 @@ pub fn custom_wallpaper() -> Option<std::path::PathBuf> {
 /// Keep a copy of `picture` as the user's picture for Agent Displays and
 /// choose it. Each copy gets a new name: macOS skips setting a picture
 /// whose URL it already shows.
-pub fn set_custom_wallpaper(picture: &Path) -> Result<(), String> {
+pub(crate) fn set_custom_wallpaper(picture: &Path) -> Result<(), String> {
     let folder = support_folder().ok_or("no home folder")?;
     if let Some(old) = custom_wallpaper() {
-        std::fs::remove_file(&old).map_err(|e| format!("{}: {e}", old.display()))?;
+        fs_err::remove_file(&old).map_err(|e| format!("{}: {e}", old.display()))?;
     }
-    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    fs_err::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let extension = picture
         .extension()
         .and_then(|e| e.to_str())
@@ -45,14 +44,14 @@ pub fn set_custom_wallpaper(picture: &Path) -> Result<(), String> {
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let copy = folder.join(format!("wallpaper-{stamp}.{extension}"));
-    std::fs::copy(picture, &copy).map_err(|e| format!("{}: {e}", picture.display()))?;
+    fs_err::copy(picture, &copy).map_err(|e| format!("{}: {e}", picture.display()))?;
     choose_wallpaper(Choice::Custom)
 }
 
 /// The built-in pictures, `wallpaper::BUILT_IN`'s ids with each picture and
 /// its Settings thumbnail. Inside the binary, so they work wherever the app
 /// runs from, as `own_picture` does.
-pub const BUILT_IN_PICTURES: [(&str, &[u8], &[u8]); 5] = [
+pub(crate) const BUILT_IN_PICTURES: [(&str, &[u8], &[u8]); 5] = [
     (
         "indigo",
         include_bytes!("../../../assets/wallpapers/indigo.png"),
@@ -83,14 +82,14 @@ pub const BUILT_IN_PICTURES: [(&str, &[u8], &[u8]); 5] = [
 /// The picture Agent Displays wear (`wallpaper::Choice::load`), kept in
 /// the instance's store: the e2e instance has its own, so a test never
 /// changes the user's.
-pub fn wallpaper_choice() -> Choice {
+pub(crate) fn wallpaper_choice() -> Choice {
     use agent_screen_store::records::DesktopPicture;
     let stored = crate::state::store().get::<DesktopPicture>().map(|p| p.0);
     Choice::load(stored.as_deref(), custom_wallpaper().is_some())
 }
 
 /// Keep `choice` for Agent Displays. Showing it is `label_display`'s job.
-pub fn choose_wallpaper(choice: Choice) -> Result<(), String> {
+pub(crate) fn choose_wallpaper(choice: Choice) -> Result<(), String> {
     use agent_screen_store::records::DesktopPicture;
     if crate::state::store().put(&DesktopPicture(choice.as_str().into())) {
         Ok(())
@@ -123,18 +122,18 @@ fn built_in_picture(id: &str) -> Option<std::path::PathBuf> {
         return Some(path);
     }
     let (_, bytes, _) = BUILT_IN_PICTURES.iter().find(|(i, _, _)| *i == id)?;
-    std::fs::create_dir_all(&folder).ok()?;
-    for old in std::fs::read_dir(&folder).ok()?.flatten() {
+    fs_err::create_dir_all(&folder).ok()?;
+    for old in fs_err::read_dir(&folder).ok()?.flatten() {
         let stale = old
             .file_name()
             .to_str()
             .is_some_and(|n| wallpaper::is_copy_of(n, id));
-        if stale {
-            let _ = std::fs::remove_file(old.path());
+        if stale && let Err(error) = fs_err::remove_file(old.path()) {
+            tracing::warn!("wallpaper: removing {}: {error}", old.path().display());
         }
     }
-    if let Err(error) = std::fs::write(&path, bytes) {
-        log::warn!("wallpaper: {}: {error}", path.display());
+    if let Err(error) = fs_err::write(&path, bytes) {
+        tracing::warn!("wallpaper: {}: {error}", path.display());
         return None;
     }
     Some(path)
@@ -168,8 +167,8 @@ fn own_picture(screen: &NSScreen, display: DisplayId) -> Option<std::path::PathB
     let frame = screen.frame();
     let scale = screen.backingScaleFactor().max(1.0);
     let (width, height) = (
-        (frame.size.width * scale).round() as u32,
-        (frame.size.height * scale).round() as u32,
+        crate::num::trunc_u32((frame.size.width * scale).round()),
+        crate::num::trunc_u32((frame.size.height * scale).round()),
     );
     if width == 0 || height == 0 {
         return None;
@@ -183,10 +182,10 @@ fn own_picture(screen: &NSScreen, display: DisplayId) -> Option<std::path::PathB
     if path.exists() {
         return Some(path);
     }
-    std::fs::create_dir_all(&folder).ok()?;
+    fs_err::create_dir_all(&folder).ok()?;
     let drawing = std::time::Instant::now();
     let drawn = draw_picture(&name, width, height, &path);
-    log::info!(
+    tracing::info!(
         "drew the desktop picture for {name} at {width}x{height} in {} ms: {drawn}",
         drawing.elapsed().as_millis()
     );
@@ -206,12 +205,19 @@ fn draw_picture(name: &str, width: u32, height: u32, path: &Path) -> bool {
     };
     use objc2_foundation::{NSAttributedStringKey, NSDictionary, NSPoint, NSRect, NSSize};
 
+    let (Ok(pixels_wide), Ok(pixels_high)) = (isize::try_from(width), isize::try_from(height))
+    else {
+        return false;
+    };
+    // SAFETY: `alloc()` gives a fresh object that `init` consumes. A null planes pointer makes the rep allocate its own
+    // pixel buffer. 8 bits for each of 4 samples with alpha is a valid RGBA layout in the device RGB colour space, and
+    // 0 for bytes-per-row and bits-per-pixel lets AppKit work them out.
     let Some(rep) = (unsafe {
         NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
             NSBitmapImageRep::alloc(),
             std::ptr::null_mut(),
-            width as isize,
-            height as isize,
+            pixels_wide,
+            pixels_high,
             8,
             4,
             true,
@@ -254,14 +260,20 @@ fn draw_picture(name: &str, width: u32, height: u32, path: &Path) -> bool {
             };
             let color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, alpha);
             let (font, color): (&AnyObject, &AnyObject) = (&font, &color);
+            // SAFETY: the two statics are AppKit's attribute-name constants, initialised when the framework loads and never mutated.
             let keys: [&NSAttributedStringKey; 2] =
                 unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
             NSDictionary::<NSAttributedStringKey, AnyObject>::from_slices(&keys, &[font, color])
         };
+        // SAFETY: `text` is a valid NSString and the dictionary maps AppKit's font and colour attribute names to an
+        // NSFont and an NSColor, as the call requires.
         let measured = unsafe { text.sizeWithAttributes(Some(&attributes(size))) };
         let size = display_picture::fit(size, measured.width, layout.max_width);
         let attributes = attributes(size);
+        // SAFETY: as for `measured`: a valid NSString and font and colour attributes.
         let fitted = unsafe { text.sizeWithAttributes(Some(&attributes)) };
+        // SAFETY: `context` was made current above and stays current until `restoreGraphicsState`, so there is a
+        // context to draw into; the attributes are as for `measured`.
         unsafe {
             text.drawAtPoint_withAttributes(
                 NSPoint::new(
@@ -269,7 +281,7 @@ fn draw_picture(name: &str, width: u32, height: u32, path: &Path) -> bool {
                     (center - fitted.height / 2.0).round(),
                 ),
                 Some(&attributes),
-            )
+            );
         };
     };
     line(name, layout.title_size, true, 1.0, layout.title_center);
@@ -285,6 +297,7 @@ fn draw_picture(name: &str, width: u32, height: u32, path: &Path) -> bool {
     );
     context.flushGraphics();
     NSGraphicsContext::restoreGraphicsState_class();
+    // SAFETY: the empty properties dictionary is valid for PNG, and `rep` is a fully initialised bitmap representation.
     let Some(png) = (unsafe {
         rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
     }) else {
@@ -299,7 +312,7 @@ fn draw_picture(name: &str, width: u32, height: u32, path: &Path) -> bool {
 /// False when its screen isn't listed yet or the picture couldn't be set.
 /// Main thread only (`NSWorkspace.setDesktopImageURL` requires the main
 /// thread).
-pub fn label_display(display: DisplayId, mtm: MainThreadMarker) -> bool {
+pub(crate) fn label_display(display: DisplayId, mtm: MainThreadMarker) -> bool {
     label(display, mtm, |labels, picture| {
         !labels.wears(display, picture)
     })
@@ -351,12 +364,10 @@ pub(crate) struct Look {
     stamp: u64,
 }
 
-// SAFETY: objc2 marks `NSScreen` MainThreadOnly, and this overrides it.
-// It relies on AppKit behaviour Apple doesn't document: that
-// `NSWorkspace.desktopImageURLForScreen:` is safe off the main thread, and
-// that a screen which is only retained and read there (its display id)
-// stays valid. `wears` does nothing else with it; `finish` takes the
-// screen back to the main thread to set a picture, and drops it there.
+// SAFETY: objc2 marks `NSScreen` MainThreadOnly, and this overrides it. It relies on AppKit behaviour Apple doesn't
+// document: that `NSWorkspace.desktopImageURLForScreen:` is safe off the main thread, and that a screen which is only
+// retained and read there (its display id) stays valid. `wears` does nothing else with it; `finish` takes the screen
+// back to the main thread to set a picture, and drops it there.
 unsafe impl Send for Look {}
 
 impl Look {
@@ -385,18 +396,22 @@ pub(crate) fn finish_label(look: Look, wears: bool, mtm: MainThreadMarker) -> bo
     finish(look, wears, mtm)
 }
 
+fn screen_number(screen: &NSScreen) -> Option<u32> {
+    let number = screen
+        .deviceDescription()
+        .objectForKey(&NSString::from_str("NSScreenNumber"))?;
+    Some(number.downcast::<NSNumber>().ok()?.unsignedIntValue())
+}
+
 fn start(
     display: DisplayId,
     mtm: MainThreadMarker,
     due: impl Fn(&agent_screen_model::wallpaper::Labels, &str) -> bool,
 ) -> Step {
-    let Some(screen) = NSScreen::screens(mtm).iter().find(|screen| {
-        screen
-            .deviceDescription()
-            .objectForKey(&NSString::from_str("NSScreenNumber"))
-            .and_then(|n| n.downcast::<NSNumber>().ok())
-            .is_some_and(|n| n.unsignedIntValue() == display)
-    }) else {
+    let Some(screen) = NSScreen::screens(mtm)
+        .iter()
+        .find(|screen| screen_number(screen) == Some(display))
+    else {
         return Step::Done(false);
     };
     let Some(picture) = chosen_picture(&screen, display) else {
@@ -444,12 +459,15 @@ fn finish(look: Look, wears: bool, _mtm: MainThreadMarker) -> bool {
     let stale = LABELS.with(|l| l.borrow().stamp(display)) != stamp
         || chosen_picture(&screen, display)
             .is_none_or(|chosen| chosen.to_string_lossy() != picture);
+    let display_id = display;
     if stale {
-        log::debug!("display {display}: picture changed while macOS was asked; starting over");
+        tracing::debug!(
+            "display {display_id}: picture changed while macOS was asked; starting over"
+        );
         return false;
     }
     if wears {
-        log::debug!("display {display}: desktop picture already set");
+        tracing::debug!("display {display_id}: desktop picture already set");
         LABELS.with(|l| l.borrow_mut().note(display, &picture));
         return true;
     }
@@ -458,14 +476,16 @@ fn finish(look: Look, wears: bool, _mtm: MainThreadMarker) -> bool {
     let url = objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(&picture));
     let options = objc2_foundation::NSDictionary::new();
     let workspace = NSWorkspace::sharedWorkspace();
+    // SAFETY: `url` is a file URL, `screen` a live NSScreen and `options` an empty dictionary, as the call takes. It
+    // must run on the main thread, where `finish` is run (`NSWorkspace.setDesktopImageURL` requires it).
     match unsafe { workspace.setDesktopImageURL_forScreen_options_error(&url, &screen, &options) } {
         Ok(()) => {
             LABELS.with(|l| l.borrow_mut().note(display, &picture));
             true
         }
         Err(error) => {
-            log::warn!(
-                "display {display}: macOS refused the desktop picture {picture}: {}",
+            tracing::warn!(
+                "display {display_id}: macOS refused the desktop picture {picture}: {}",
                 error.localizedDescription()
             );
             false
@@ -491,7 +511,7 @@ thread_local! {
         std::cell::RefCell::new((0, std::collections::HashMap::new()));
 }
 
-pub fn forget_screen_names() {
+pub(crate) fn forget_screen_names() {
     SCREEN_NAMES.with(|c| c.borrow_mut().1.clear());
 }
 
@@ -500,13 +520,12 @@ pub fn forget_screen_names() {
 /// changes, which clear `SCREEN_NAMES`: every new display is one, and the
 /// next agent request asked `NSScreen` again on the main thread, 160 ms in
 /// a 10-agent run (#478).
-static MADE_NAMES: std::sync::LazyLock<std::sync::Mutex<agent_screen_model::wallpaper::MadeNames>> =
-    std::sync::LazyLock::new(Default::default);
+static MADE_NAMES: std::sync::LazyLock<
+    parking_lot::Mutex<agent_screen_model::wallpaper::MadeNames>,
+> = std::sync::LazyLock::new(Default::default);
 
-fn made_names() -> std::sync::MutexGuard<'static, agent_screen_model::wallpaper::MadeNames> {
-    MADE_NAMES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+fn made_names() -> parking_lot::MutexGuard<'static, agent_screen_model::wallpaper::MadeNames> {
+    MADE_NAMES.lock()
 }
 
 /// `display` was made with `name`, the name macOS shows for its screen
@@ -525,7 +544,7 @@ pub(crate) fn forget_screen_name(display: DisplayId) {
 /// a live twin shares it (`MadeNames::name`). Others
 /// are cached per `cg::display_change_stamp()` and cleared on screen
 /// parameter changes to avoid repeated `SLSCopyDisplayInfoDictionary` IPCs.
-pub fn screen_name(display: DisplayId, mtm: MainThreadMarker) -> Option<String> {
+pub(crate) fn screen_name(display: DisplayId, mtm: MainThreadMarker) -> Option<String> {
     if let Some(name) = made_names().name(display) {
         return Some(name.to_owned());
     }
@@ -542,11 +561,7 @@ pub fn screen_name(display: DisplayId, mtm: MainThreadMarker) -> Option<String> 
         return Some(name);
     }
     let found = NSScreen::screens(mtm).iter().find_map(|screen| {
-        let number = screen
-            .deviceDescription()
-            .objectForKey(&NSString::from_str("NSScreenNumber"))?;
-        let number = number.downcast::<NSNumber>().ok()?;
-        (number.unsignedIntValue() == display).then(|| screen.localizedName().to_string())
+        (screen_number(&screen) == Some(display)).then(|| screen.localizedName().to_string())
     });
     if let Some(ref name) = found {
         SCREEN_NAMES.with(|c| {

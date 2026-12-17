@@ -15,7 +15,7 @@ pub struct Slider {
 
 /// The value a drag that ends at `to` gives the slider: where `to` falls
 /// along its track, held to the ends. A vertical slider's minimum is at the
-/// bottom, as AppKit's and the web's are. None when the element doesn't say
+/// bottom, as `AppKit`'s and the web's are. None when the element doesn't say
 /// enough.
 pub fn slider_value(slider: Slider, to: (f64, f64)) -> Option<f64> {
     let Slider {
@@ -98,6 +98,10 @@ pub fn step_closer(wanted: f64, at: f64, step: Option<f64>) -> bool {
 
 /// Confirmation seam for a value write, separate from source-geometry
 /// matching. The caller supplies the value read before the write too.
+#[expect(
+    clippy::float_cmp,
+    reason = "exact match: the slider reads back the value it was given"
+)]
 pub fn confirmed(slider: Slider, before: f64, wanted: f64, read: f64) -> bool {
     if !before.is_finite() || !landed(slider, wanted, read) {
         return false;

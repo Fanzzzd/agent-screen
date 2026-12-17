@@ -10,7 +10,7 @@
 //!   the harness is in front again. With `composing` set it waits.
 //!
 //! The second part needs an Electron.app (`target/e2e/Electron.app`, or
-//! E2E_ELECTRON) and is skipped without one, saying so.
+//! `E2E_ELECTRON`) and is skipped without one, saying so.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e autofront
 //!
@@ -22,9 +22,9 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use agent_screen_tests::{
-    Control, Value, allow_on_your_screen, check, field_app, fixture, instance, json, kill_ours,
-    locked, our_binary, out, probe, put_back_autonomy, run, set_autonomy_file, sh_lenient, skip,
-    sleep_ms, start_test_app, stop_test_app,
+    Control, Value, allow_on_your_screen, check, e2e_only_main, e2e_println, field_app, fixture,
+    json, kill_ours, locked, our_binary, out, probe, put_back_autonomy, run, set_autonomy_file,
+    sh_lenient, skip, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result, ensure};
 
@@ -32,60 +32,64 @@ const KEY: &str = "autofront";
 const PINYIN: &str = "com.apple.inputmethod.SCIM.ITABC";
 
 fn main() -> ExitCode {
-    if instance().as_deref() != Some("e2e") {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if locked() {
-        skip("the screen is locked, and this test uses the real keyboard");
-    }
-    run(|| {
-        allow_on_your_screen(
-            "Electron",
-            120_000,
-            "the harness's user window stands in for your own browser window, on your screen on purpose",
-        );
-        stop_test_app();
-        let before = set_autonomy_file(&json!({ "mode": "ask" }))?;
-        let front = probe(&["frontpid"])?;
-        let source = probe(&["source"])?;
-        let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| {
-            let control = Control::connect()?;
-            let made = control.call(
+    e2e_only_main(|| {
+        if locked() {
+            skip("the screen is locked, and this test uses the real keyboard");
+        }
+        run(|| {
+            allow_on_your_screen(
+                "Electron",
+                120_000,
+                "the harness's user window stands in for your own browser window, on your screen on purpose",
+            );
+            stop_test_app();
+            let before = set_autonomy_file(&json!({ "mode": "ask" }))?;
+            let front = probe(&["frontpid"])?;
+            let source = probe(&["source"])?;
+            let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| {
+                let control = Control::connect()?;
+                let made = control.call(
                 "createDisplay",
                 json!({ "sessionKey": KEY, "title": "Auto front", "width": 1280, "height": 800 }),
             )?;
-            let id = made["displayId"].clone();
-            agent_screen_tests::countdown();
-            let result = borrow(&control, &id).and_then(|()| front_request(&control, &id));
-            let _ = control.call("debugActivity", json!({ "clear": true }));
-            let _ = control.call("debugShow", json!({ "surface": "autonomy-ask" }));
-            let _ = control.call(
-                "inputQueue",
-                json!({ "sessionKey": KEY, "displayId": id, "action": "done" }),
-            );
-            kill_ours(our_binary("Field"));
-            quit_harness();
-            let _ = control.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }));
+                let id = made["displayId"].clone();
+                agent_screen_tests::countdown();
+                let result = borrow(&control, &id).and_then(|()| front_request(&control, &id));
+                control.call("debugActivity", json!({ "clear": true })).ok();
+                control
+                    .call("debugShow", json!({ "surface": "autonomy-ask" }))
+                    .ok();
+                control
+                    .call(
+                        "inputQueue",
+                        json!({ "sessionKey": KEY, "displayId": id, "action": "done" }),
+                    )
+                    .ok();
+                kill_ours(our_binary("Field"));
+                quit_harness();
+                control
+                    .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+                    .ok();
+                result
+            });
+            if probe(&["source"]).unwrap_or_default() != source {
+                probe(&["source", source.trim()]).ok();
+            }
+            if probe(&["frontpid"]).unwrap_or_default() != front {
+                probe(&["activate", front.trim()]).ok();
+            }
+            stop_test_app();
+            put_back_autonomy(before);
             result
-        });
-        if probe(&["source"]).unwrap_or_default() != source {
-            let _ = probe(&["source", source.trim()]);
-        }
-        if probe(&["frontpid"]).unwrap_or_default() != front {
-            let _ = probe(&["activate", front.trim()]);
-        }
-        stop_test_app();
-        put_back_autonomy(before);
-        result
+        })
     })
 }
 
 /// A Keyboard Borrow in Auto waits for rest and for the composition to end.
 fn borrow(control: &Control, id: &Value) -> Result<()> {
     let saved = out().join("autofront-field.txt");
-    let _ = std::fs::remove_file(&saved);
-    let read = || std::fs::read_to_string(&saved).unwrap_or_default();
+    fs_err::remove_file(&saved).ok();
+    let read = || fs_err::read_to_string(&saved).unwrap_or_default();
     control.call(
         "launchApp",
         json!({ "sessionKey": KEY, "displayId": id, "app": field_app()?.to_str(),
@@ -115,14 +119,16 @@ fn borrow(control: &Control, id: &Value) -> Result<()> {
             let started = Instant::now();
             let releaser = scope.spawn(|| {
                 sleep_ms(1500);
-                let _ = Control::connect().and_then(|c| c.call("debugActivity", release.clone()));
+                Control::connect()
+                    .and_then(|c| c.call("debugActivity", release.clone()))
+                    .ok();
             });
             let typed = control.call(
                 "type",
                 json!({ "sessionKey": KEY, "displayId": id, "text": text,
                         "viaInputMethod": true, "inputSource": PINYIN }),
             );
-            let _ = releaser.join();
+            releaser.join().ok();
             (typed, started.elapsed().as_millis())
         })
     };
@@ -174,7 +180,7 @@ fn quit_harness() {
 }
 
 fn lines(log: &std::path::Path) -> Vec<String> {
-    std::fs::read_to_string(log)
+    fs_err::read_to_string(log)
         .unwrap_or_default()
         .lines()
         .map(|l| l.split_once(' ').map_or(l, |(_, rest)| rest).to_string())
@@ -193,13 +199,13 @@ fn front_request(control: &Control, id: &Value) -> Result<()> {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| out().join("Electron.app"));
     if !electron.exists() {
-        println!(
+        e2e_println!(
             "skip the front request: no Electron.app; copy one to target/e2e or set E2E_ELECTRON"
         );
         return Ok(());
     }
     let log = out().join("autofront-keys.log");
-    let _ = std::fs::remove_file(&log);
+    fs_err::remove_file(&log).ok();
     sh_lenient(
         "/usr/bin/open",
         &[
@@ -291,8 +297,9 @@ fn front_request(control: &Control, id: &Value) -> Result<()> {
         let releaser = scope.spawn(|| {
             sleep_ms(2500);
             let ran = agent_key(&lines(&log), "y");
-            let _ = Control::connect()
-                .and_then(|c| c.call("debugActivity", json!({ "composing": false })));
+            Control::connect()
+                .and_then(|c| c.call("debugActivity", json!({ "composing": false })))
+                .ok();
             ran
         });
         let reply = key("y");

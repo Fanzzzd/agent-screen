@@ -7,7 +7,8 @@
 
 use crate::i18n::t;
 use crate::ui::kit::{
-    self, BUTTONS, GAP, PADDING, RADIUS, REASON, TITLE, Tone, card_button, reason_text, title_row,
+    self, BUTTONS, GAP, PADDING, RADIUS, REASON, TITLE, Tone, button_row, card_button, dialog,
+    reason_text, title_row,
 };
 use crate::ui::shell::{Shell, tell};
 use crate::ui::theme;
@@ -25,7 +26,7 @@ const BODY: f32 = 260.;
 
 /// The card's height, folded or with the report shown: fixed, so the panel
 /// can be placed before it paints.
-pub fn height(expanded: bool) -> f32 {
+pub(crate) fn height(expanded: bool) -> f32 {
     let folded = PADDING * 2. + TITLE + REASON + NOTE + TOGGLE + BUTTONS + GAP * 4.;
     if expanded {
         folded + BODY + GAP
@@ -37,7 +38,7 @@ pub fn height(expanded: bool) -> f32 {
 /// What the card shows: the report waiting, who filed it, how many more
 /// wait behind it, and whether the whole report shows.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Shown {
+pub(crate) struct Shown {
     pub id: u64,
     pub agent: String,
     pub title: String,
@@ -50,13 +51,39 @@ pub struct Shown {
     pub relay: bool,
 }
 
-pub struct ReportCard {
+pub(crate) struct ReportCard {
     shell: WeakEntity<Shell>,
     pub shown: Option<Shown>,
 }
 
+fn title_text(more: usize) -> String {
+    if more > 0 {
+        tf!(
+            "Report {} Agent Screen bugs?",
+            "报告 {} 个 Agent Screen 问题？",
+            more + 1
+        )
+    } else {
+        t("Report an Agent Screen bug?", "报告 Agent Screen 的问题？").to_string()
+    }
+}
+
+fn privacy_note(relay: bool) -> &'static str {
+    if relay {
+        t(
+            "Files this as a public GitHub issue, and later reports without asking. Agent Screen redacts known patterns, not every private word: review the report first.",
+            "将此报告提交为 GitHub 公开问题，之后的报告不再询问。Agent Screen 按已知模式脱敏，无法识别所有隐私内容，请先检查报告。",
+        )
+    } else {
+        t(
+            "Opens a prefilled public issue on GitHub for you to submit. Agent Screen redacts known patterns, not every private word: review the report first.",
+            "在 GitHub 打开预填的公开问题，由你提交。Agent Screen 按已知模式脱敏，无法识别所有隐私内容，请先检查报告。",
+        )
+    }
+}
+
 impl ReportCard {
-    pub fn new(shell: WeakEntity<Shell>) -> Self {
+    pub(crate) fn new(shell: WeakEntity<Shell>) -> Self {
         Self { shell, shown: None }
     }
 }
@@ -65,7 +92,7 @@ impl Render for ReportCard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // One outline, the card's border, and one shadow, the card's own
         // (`native::own_shadow`).
-        theme::shadowed(RADIUS, self.card(window, cx))
+        theme::shadowed(kit::Panel::Floating, RADIUS, self.card(window, cx))
     }
 }
 
@@ -83,27 +110,9 @@ impl ReportCard {
             self.shell.clone(),
             self.shell.clone(),
         );
-        let title = if shown.more > 0 {
-            tf!(
-                "Report {} Agent Screen bugs?",
-                "报告 {} 个 Agent Screen 问题？",
-                shown.more + 1
-            )
-        } else {
-            t("Report an Agent Screen bug?", "报告 Agent Screen 的问题？").to_string()
-        };
+        let title = title_text(shown.more);
         let reason = format!("{}: {}", shown.agent, shown.title);
-        let note = if shown.relay {
-            t(
-                "Files this as a public GitHub issue, and later reports without asking. Agent Screen redacts known patterns, not every private word: review the report first.",
-                "将此报告提交为 GitHub 公开问题，之后的报告不再询问。Agent Screen 按已知模式脱敏，无法识别所有隐私内容，请先检查报告。",
-            )
-        } else {
-            t(
-                "Opens a prefilled public issue on GitHub for you to submit. Agent Screen redacts known patterns, not every private word: review the report first.",
-                "在 GitHub 打开预填的公开问题，由你提交。Agent Screen 按已知模式脱敏，无法识别所有隐私内容，请先检查报告。",
-            )
-        };
+        let note = privacy_note(shown.relay);
         let toggle = if shown.expanded {
             t("Hide Report", "收起报告")
         } else {
@@ -124,22 +133,9 @@ impl ReportCard {
                 .text_color(theme.label)
                 .child(shown.body.clone())
         });
-        div()
-            .id("report-card")
-            .role(Role::Dialog)
-            .aria_label(SharedString::from(title.clone()))
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap(px(GAP))
-            .p(px(PADDING - 1.))
-            .bg(theme.card)
-            .border_2()
-            .border_color(theme.card_border)
-            .rounded(px(RADIUS))
-            .text_color(theme.label)
+        dialog("report-card", title.clone(), false, &theme)
             .child(title_row("icons/alert.svg", theme.accent, title, None))
-            .child(reason_text(reason, zh).h(px(REASON)))
+            .child(reason_text("report-reason", reason, zh).h(px(REASON)))
             .child(
                 div()
                     .h(px(NOTE))
@@ -164,17 +160,13 @@ impl ReportCard {
                         .cursor_pointer()
                         .child(toggle)
                         .on_click(move |_, _, cx| {
-                            tell(&more, cx, |shell, cx| shell.toggle_report_details(cx))
+                            tell(&more, cx, Shell::toggle_report_details);
                         }),
                 ),
             )
             .children(body)
             .child(
-                div()
-                    .h(px(BUTTONS))
-                    .flex_none()
-                    .flex()
-                    .gap(px(8.))
+                button_row()
                     .child(
                         card_button(
                             "report-open",
@@ -184,21 +176,21 @@ impl ReportCard {
                         )
                         .flex_1()
                         .on_click(move |_, _, cx| {
-                            tell(&open, cx, move |shell, cx| shell.allow_report(id, cx))
+                            tell(&open, cx, move |shell, cx| shell.allow_report(id, cx));
                         }),
                     )
                     .child(
                         card_button("report-later", t("Not Now", "暂不"), Tone::Plain, &theme)
                             .px(px(14.))
                             .on_click(move |_, _, cx| {
-                                tell(&later, cx, move |shell, cx| shell.decline_report(id, cx))
+                                tell(&later, cx, move |shell, cx| shell.decline_report(id, cx));
                             }),
                     )
                     .child(
                         card_button("report-off", t("Turn Off", "关闭报告"), Tone::Plain, &theme)
                             .px(px(14.))
                             .on_click(move |_, _, cx| {
-                                tell(&off, cx, |shell, cx| shell.set_reports_automatic(false, cx))
+                                tell(&off, cx, |shell, cx| shell.set_reports_automatic(false, cx));
                             }),
                     ),
             )

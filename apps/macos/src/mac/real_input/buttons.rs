@@ -1,3 +1,4 @@
+use crate::mac::clock::{Stamp, ns};
 use agent_screen_model::key_hold::UserButtons;
 use objc2_core_graphics::{CGEvent, CGEventField, CGEventType};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,35 +37,44 @@ impl UserButtonState {
         (ts << 2) | if held { Self::HELD } else { 0 } | if delivered { Self::DELIVERED } else { 0 }
     }
 
-    fn update_slot(&self, slot: usize, timestamp: Option<u64>, change: impl Fn(&mut UserButtons)) {
+    fn update_slot(
+        &self,
+        slot: usize,
+        timestamp: Option<Stamp>,
+        change: impl Fn(&mut UserButtons),
+    ) {
         if slot >= self.slots.len() {
             return;
         }
         let bit = Self::slot_bit(slot);
-        let ts = timestamp.map(|t| t.min(Self::MAX_TS));
-        let _ = self.slots[slot].fetch_update(Ordering::SeqCst, Ordering::SeqCst, |raw| {
-            let prev_ts = raw >> 2;
-            let new_ts = match ts {
-                Some(t) if t != 0 && t < prev_ts => return None,
-                Some(t) => t.max(prev_ts),
-                None => prev_ts,
-            };
-            let mut buttons = UserButtons {
-                delivered: if (raw & Self::DELIVERED) != 0 { bit } else { 0 },
-                held: if (raw & Self::HELD) != 0 { bit } else { 0 },
-            };
-            change(&mut buttons);
-            Some(Self::pack(
-                new_ts,
-                (buttons.delivered & bit) != 0,
-                (buttons.held & bit) != 0,
-            ))
-        });
+        let ts = timestamp.map(|t| ns(t).min(Self::MAX_TS));
+        // The closure returns None to leave a newer timestamp alone: that refusal is
+        // the expected `Err`.
+        self.slots[slot]
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |raw| {
+                let prev_ts = raw >> 2;
+                let new_ts = match ts {
+                    Some(t) if t < prev_ts => return None,
+                    Some(t) => t.max(prev_ts),
+                    None => prev_ts,
+                };
+                let mut buttons = UserButtons {
+                    delivered: if (raw & Self::DELIVERED) != 0 { bit } else { 0 },
+                    held: if (raw & Self::HELD) != 0 { bit } else { 0 },
+                };
+                change(&mut buttons);
+                Some(Self::pack(
+                    new_ts,
+                    (buttons.delivered & bit) != 0,
+                    (buttons.held & bit) != 0,
+                ))
+            })
+            .ok();
     }
 
-    pub(super) fn on_delivered_at(&self, slot: usize, down: bool, timestamp: u64) {
+    pub(super) fn on_delivered_at(&self, slot: usize, down: bool, timestamp: Option<Stamp>) {
         let bit = Self::slot_bit(slot);
-        self.update_slot(slot, Some(timestamp), |b| b.on_delivered(bit, down));
+        self.update_slot(slot, timestamp, |b| b.on_delivered(bit, down));
     }
 
     pub(super) fn on_held(&self, slot: usize, down: bool) {
@@ -72,9 +82,9 @@ impl UserButtonState {
         self.update_slot(slot, None, |b| b.on_held(bit, down));
     }
 
-    pub(super) fn on_replayed(&self, slot: usize, down: bool) {
+    pub(super) fn on_replayed(&self, slot: usize, down: bool, timestamp: Option<Stamp>) {
         let bit = Self::slot_bit(slot);
-        self.update_slot(slot, None, |b| b.on_replayed(bit, down));
+        self.update_slot(slot, timestamp, |b| b.on_replayed(bit, down));
     }
 
     pub(super) fn clear_held(&self) {
@@ -118,21 +128,20 @@ pub(super) fn buttons() -> UserButtons {
 
 /// The user holds a mouse button, as the observer saw it or the armed hold
 /// swallowed it.
-pub fn user_button_down() -> bool {
+pub(crate) fn user_button_down() -> bool {
     buttons().any_down()
 }
 
 /// Test helper: note one delivered mouse button transition by event type alone.
 #[cfg(test)]
-pub fn user_buttons(kind: CGEventType) {
-    user_buttons_at(kind, default_button_number(kind), 0);
+pub(crate) fn user_buttons(kind: CGEventType) {
+    user_buttons_at(kind, default_button_number(kind), None);
 }
 
 /// Note the button transition carried by a real or held `CGEvent`, preserving
 /// its physical `MouseEventButtonNumber` and HID timestamp.
-pub fn user_buttons_event(event: &CGEvent) {
+pub(crate) fn user_buttons_event(event: &CGEvent, timestamp: Option<Stamp>) {
     if let Some((down, slot)) = event_button_slot(event) {
-        let timestamp = CGEvent::timestamp(Some(event));
         USER_DOWN.on_delivered_at(slot, down, timestamp);
     }
 }
@@ -147,7 +156,7 @@ pub(super) fn default_button_number(kind: CGEventType) -> i64 {
     }
 }
 
-pub(super) fn user_buttons_at(kind: CGEventType, button_number: i64, timestamp: u64) {
+pub(super) fn user_buttons_at(kind: CGEventType, button_number: i64, timestamp: Option<Stamp>) {
     if let Some((down, slot)) = button_slot_change(kind, button_number) {
         USER_DOWN.on_delivered_at(slot, down, timestamp);
     }
@@ -166,8 +175,14 @@ fn button_slot_change(kind: CGEventType, button_number: i64) -> Option<(bool, us
         CGEventType::LeftMouseUp => (false, 0),
         CGEventType::RightMouseDown => (true, 1),
         CGEventType::RightMouseUp => (false, 1),
-        CGEventType::OtherMouseDown => (true, (button_number.max(2) as usize).min(31)),
-        CGEventType::OtherMouseUp => (false, (button_number.max(2) as usize).min(31)),
+        CGEventType::OtherMouseDown => (
+            true,
+            usize::try_from(button_number.clamp(2, 31)).unwrap_or(2),
+        ),
+        CGEventType::OtherMouseUp => (
+            false,
+            usize::try_from(button_number.clamp(2, 31)).unwrap_or(2),
+        ),
         _ => return None,
     })
 }
@@ -175,20 +190,27 @@ fn button_slot_change(kind: CGEventType, button_number: i64) -> Option<(bool, us
 /// Note a button change the armed hold swallowed: macOS has not seen it, so
 /// a loan still releases its own button. Lock-free so callers invoke it inside
 /// `armed_hold`'s `STATE` critical section alongside `held.push`.
-pub fn held_user_buttons(event: &CGEvent) {
+pub(crate) fn held_user_buttons(event: &CGEvent) {
     if let Some((down, slot)) = event_button_slot(event) {
         USER_DOWN.on_held(slot, down);
     }
 }
 
+/// Does macOS still need this specific button's release?
+pub(crate) fn owes_release(event: &CGEvent) -> bool {
+    event_button_slot(event).is_some_and(|(down, slot)| {
+        !down && USER_DOWN.slots[slot].load(Ordering::SeqCst) & UserButtonState::DELIVERED != 0
+    })
+}
+
 /// The armed hold posted a held button change to macOS.
-pub fn replayed_user_buttons(event: &CGEvent) {
+pub(crate) fn replayed_user_buttons(event: &CGEvent, timestamp: Option<Stamp>) {
     if let Some((down, slot)) = event_button_slot(event) {
-        USER_DOWN.on_replayed(slot, down);
+        USER_DOWN.on_replayed(slot, down, timestamp);
     }
 }
 
 /// The armed hold is over: presses it never replayed are gone.
-pub fn clear_held_user_buttons() {
+pub(crate) fn clear_held_user_buttons() {
     USER_DOWN.clear_held();
 }

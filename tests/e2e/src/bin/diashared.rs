@@ -6,7 +6,7 @@
 //! same routes on an owned Electron fixture; this is the acceptance run in
 //! the browser the issue names.
 //!
-//! Dia is your own browser, so the script skips unless E2E_DIA=1, and it
+//! Dia is your own browser, so the script skips unless `E2E_DIA=1`, and it
 //! never quits, moves, focuses or navigates a window of yours. It serves
 //! two pages from a loopback server and prints their address:
 //!
@@ -32,18 +32,19 @@
 //!
 //! Makes 1 display.
 
+use parking_lot::Mutex;
 use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
-    Control, Value, check, cut, instance, json, probe, run, sh_lenient, sign_step, skip, sleep_ms,
-    start_test_app, stop_test_app,
+    Control, Value, check, cut, e2e_eprintln, e2e_main, e2e_println, element_center as element,
+    exact_pid, focused_window, front_pid, json, mark_log as mark, percent_decode as decode, probe,
+    read_http_path, run, said_reply as said, serve_loopback, sign_step, skip, sleep_ms,
+    start_test_app, stop_test_app, write_http_ok,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 
 const KEY: &str = "diashared";
 /// The agent's text: you won't type it, so it in your box means the agent's
@@ -56,60 +57,53 @@ const SLOW_SECS: u64 = 4;
 type Log = Arc<Mutex<Vec<(String, String, Instant)>>>;
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if std::env::var("E2E_DIA").as_deref() != Ok("1") {
-        skip(
-            "Dia is your own browser: set E2E_DIA=1 and keep typing in a Dia window of yours while it runs",
-        );
-    }
-    let Some(pid) = dia_pid() else {
-        skip("Dia isn't running: open it and work in one of its windows");
-    };
-    let log: Log = Arc::default();
-    let port = match serve(log.clone()) {
-        Ok(port) => port,
-        Err(e) => {
-            eprintln!("no loopback server: {e:#}");
-            return ExitCode::FAILURE;
+    e2e_main(|| {
+        if std::env::var("E2E_DIA").as_deref() != Ok("1") {
+            skip(
+                "Dia is your own browser: set E2E_DIA=1 and keep typing in a Dia window of yours while it runs",
+            );
         }
-    };
-    run(|| {
-        let user_url = format!("http://127.0.0.1:{port}/user");
-        println!(
-            "open {user_url} in one of your Dia windows, click its text box and keep typing there until the script ends"
-        );
-        sign_step(&format!("Dia: open {user_url} and keep typing"));
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let control = Control::connect()?;
-        // A refused key waits in the Input Queue for Dia to leave the
-        // front (#219); a short wait keeps the run short.
-        control.call("debugFrontWait", json!({ "ms": 1500 }))?;
-        let made = control.call(
-            "createDisplay",
-            json!({ "sessionKey": KEY, "title": "Dia shared", "width": 1280, "height": 800 }),
-        )?;
-        let id = made["displayId"].clone();
-        let mut opened = None;
-        // After the app starts, which may take the front for a moment.
-        let result = wait_for_user(&log, pid)
-            .and_then(|()| test(&control, &id, pid, port, &log, &mut opened));
-        if let Some(window) = opened {
-            close(pid, window);
-        }
-        let _ = control.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }));
-        stop_test_app();
-        result
+        let Some(pid) = exact_pid("Dia") else {
+            skip("Dia isn't running: open it and work in one of its windows");
+        };
+        let log: Log = Arc::default();
+        let port = match serve(log.clone()) {
+            Ok(port) => port,
+            Err(e) => {
+                e2e_eprintln!("no loopback server: {e:#}");
+                return ExitCode::FAILURE;
+            }
+        };
+        run(|| {
+            let user_url = format!("http://127.0.0.1:{port}/user");
+            e2e_println!(
+                "open {user_url} in one of your Dia windows, click its text box and keep typing there until the script ends"
+            );
+            sign_step(&format!("Dia: open {user_url} and keep typing"));
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let control = Control::connect()?;
+            // A refused key waits in the Input Queue for Dia to leave the
+            // front (#219); a short wait keeps the run short.
+            control.call("debugFrontWait", json!({ "ms": 1500 }))?;
+            let made = control.call(
+                "createDisplay",
+                json!({ "sessionKey": KEY, "title": "Dia shared", "width": 1280, "height": 800 }),
+            )?;
+            let id = made["displayId"].clone();
+            let mut opened = None;
+            // After the app starts, which may take the front for a moment.
+            let result = wait_for_user(&log, pid)
+                .and_then(|()| test(&control, &id, pid, port, &log, &mut opened));
+            if let Some(window) = opened {
+                close(pid, window);
+            }
+            control
+                .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+                .ok();
+            stop_test_app();
+            result
+        })
     })
-}
-
-fn dia_pid() -> Option<i32> {
-    sh_lenient("/usr/bin/pgrep", &["-x", "Dia"])
-        .lines()
-        .next()
-        .and_then(|l| l.trim().parse().ok())
 }
 
 // MARK: The loopback server
@@ -180,113 +174,53 @@ log('loaded');
 
 /// Serve the pages on a free loopback port, logging what they report.
 fn serve(log: Log) -> Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0").context("bind")?;
-    let port = listener.local_addr()?.port();
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let log = log.clone();
-            std::thread::spawn(move || {
-                let _ = answer(stream, &log);
-            });
-        }
-    });
-    Ok(port)
-}
-
-fn answer(mut stream: TcpStream, log: &Log) -> Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut first = String::new();
-    reader.read_line(&mut first)?;
-    // The rest of the head; GET requests have no body.
-    let mut line = String::new();
-    while reader.read_line(&mut line)? > 2 {
-        line.clear();
-    }
-    let path = first.split_whitespace().nth(1).unwrap_or("/");
-    let (body, kind) = match path.split_once('?').map_or(path, |(p, _)| p) {
-        "/agent" => (AGENT_PAGE.to_string(), "text/html"),
-        "/next" => {
-            note(log, "agent", "GET /next");
-            (NEXT_PAGE.to_string(), "text/html")
-        }
-        "/user" => (USER_PAGE.replace("TOKEN", TOKEN), "text/html"),
-        // Holds the agent page's load event back for a few seconds, so its
-        // URL shows well before the page has loaded.
-        "/slow" => {
-            std::thread::sleep(Duration::from_secs(SLOW_SECS));
-            note(log, "agent", "slow answered");
-            (String::new(), "image/gif")
-        }
-        "/log" => {
-            let query = path.split_once('?').map_or("", |(_, q)| q);
-            let field = |name: &str| {
-                query
-                    .split('&')
-                    .find_map(|kv| kv.strip_prefix(&format!("{name}=")))
-                    .map(decode)
-                    .unwrap_or_default()
-            };
-            note(log, &field("w"), &field("e"));
-            (String::new(), "text/plain")
-        }
-        _ => (String::new(), "text/plain"),
-    };
-    write!(
-        stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: {kind}; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )?;
-    Ok(())
+    serve_loopback(move |mut stream| {
+        let path = read_http_path(&stream)?;
+        let (body, kind) = match path.split_once('?').map_or(path.as_str(), |(p, _)| p) {
+            "/agent" => (AGENT_PAGE.to_string(), "text/html"),
+            "/next" => {
+                note(&log, "agent", "GET /next");
+                (NEXT_PAGE.to_string(), "text/html")
+            }
+            "/user" => (USER_PAGE.replace("TOKEN", TOKEN), "text/html"),
+            // Holds the agent page's load event back for a few seconds, so its
+            // URL shows well before the page has loaded.
+            "/slow" => {
+                std::thread::sleep(Duration::from_secs(SLOW_SECS));
+                note(&log, "agent", "slow answered");
+                (String::new(), "image/gif")
+            }
+            "/log" => {
+                let query = path.split_once('?').map_or("", |(_, q)| q);
+                let field = |name: &str| {
+                    query
+                        .split('&')
+                        .find_map(|kv| kv.strip_prefix(&format!("{name}=")))
+                        .map(decode)
+                        .unwrap_or_default()
+                };
+                note(&log, &field("w"), &field("e"));
+                (String::new(), "text/plain")
+            }
+            _ => (String::new(), "text/plain"),
+        };
+        write_http_ok(&mut stream, kind, &body)
+    })
 }
 
 fn note(log: &Log, page: &str, event: &str) {
-    log.lock().unwrap_or_else(|e| e.into_inner()).push((
-        page.to_string(),
-        event.to_string(),
-        Instant::now(),
-    ));
-}
-
-/// A query value, percent-decoded.
-fn decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
-                match u8::from_str_radix(hex, 16) {
-                    Ok(b) => {
-                        out.push(b);
-                        i += 3;
-                        continue;
-                    }
-                    Err(_) => out.push(b'%'),
-                }
-            }
-            b'+' => out.push(b' '),
-            b => out.push(b),
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    log.lock()
+        .push((page.to_string(), event.to_string(), Instant::now()));
 }
 
 /// What `page` reported from entry `from` on.
 fn events(log: &Log, page: &str, from: usize) -> Vec<String> {
     log.lock()
-        .unwrap_or_else(|e| e.into_inner())
         .iter()
         .skip(from)
         .filter(|(p, _, _)| p == page)
         .map(|(_, e, _)| e.clone())
         .collect()
-}
-
-fn mark(log: &Log) -> usize {
-    log.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
 /// Wait up to `ms` for `page` to report `event` after `from`.
@@ -315,7 +249,7 @@ fn wait_for_user(log: &Log, pid: i32) -> Result<()> {
             && front_pid() == Some(pid)
             && focused_window(pid) != 0
         {
-            println!("your Dia window is ready");
+            e2e_println!("your Dia window is ready");
             return Ok(());
         }
         sleep_ms(500);
@@ -324,18 +258,6 @@ fn wait_for_user(log: &Log, pid: i32) -> Result<()> {
 }
 
 // MARK: Dia, read only
-
-fn front_pid() -> Option<i32> {
-    probe(&["frontpid"]).ok()?.trim().parse().ok()
-}
-
-/// Dia's focused window, as Accessibility names it, 0 for none.
-fn focused_window(pid: i32) -> u64 {
-    probe(&["focused", &pid.to_string()])
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0)
-}
 
 /// Dia's windows on any screen.
 fn windows(pid: i32) -> BTreeSet<u64> {
@@ -361,36 +283,12 @@ fn close(pid: i32, window: u64) {
 
 // MARK: The checks
 
-/// The line of a labelled element in a window state's tree, and its
-/// middle.
-fn element(tree: &str, label: &str) -> Result<(i64, i64)> {
-    let line = tree
-        .lines()
-        .find(|l| l.contains(&format!("\"{label}\"")))
-        .with_context(|| format!("no {label} in the tree:\n{}", cut(tree, 2000)))?;
-    let at = line
-        .split(" at (")
-        .nth(1)
-        .and_then(|rest| rest.split(')').next())
-        .with_context(|| format!("no position in {line}"))?;
-    let (x, y) = at.split_once(',').context("x,y")?;
-    Ok((x.trim().parse()?, y.trim().parse()?))
-}
-
 fn tree(control: &Control, id: &Value, window: u64) -> Result<String> {
     let state = control.call(
         "windowState",
         json!({ "sessionKey": KEY, "displayId": id, "windowId": window }),
     )?;
     Ok(state["tree"].as_str().unwrap_or_default().to_string())
-}
-
-/// An answer, or the error's text.
-fn said(reply: &Result<Value>) -> String {
-    match reply {
-        Ok(v) => v.to_string(),
-        Err(e) => format!("error: {e}"),
-    }
 }
 
 /// Went through accessibility, and says it can't tell whether the press
@@ -407,7 +305,7 @@ fn unclear(reply: &Result<Value>) -> bool {
 
 fn note_unclear(what: &str, reply: &Result<Value>) {
     if unclear(reply) {
-        println!(
+        e2e_println!(
             "note: Dia ignored the accessibility press on {what}, and the answer says it can't tell"
         );
     }
@@ -448,6 +346,7 @@ fn user_touched(log: &Log, from: usize) -> Vec<String> {
         .collect()
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn test(
     control: &Control,
     id: &Value,
@@ -518,7 +417,7 @@ fn test(
     // loading: every call hands focus back as it ends, so a hand-back only
     // after the call's own wait for the page would come after the image.
     let launch_events: Vec<(String, String, Instant)> = {
-        let all = log.lock().unwrap_or_else(|e| e.into_inner());
+        let all = log.lock();
         all.iter().skip(launch_mark).cloned().collect()
     };
     let at = |page: &str, event: &str, after: usize| {
@@ -545,7 +444,7 @@ fn test(
         .filter(|(_, e, _)| e != "typing" && e != "key")
         .map(|(p, e, t)| format!("{} {p} {e}", ms(t)))
         .collect();
-    println!("launch_app answered at {replied} ms; pages: {timeline:?}");
+    e2e_println!("launch_app answered at {replied} ms; pages: {timeline:?}");
     let key_window_ms = match (lost, regained) {
         (Some(l), Some(r)) => Some(ms(&launch_events[r].2) - ms(&launch_events[l].2)),
         _ => None,
@@ -574,16 +473,21 @@ fn test(
     // Your keys typed while the new window had Dia's key focus were held
     // and sent on to your window once it had its focus back.
     let held = control.call("debugKeyHold", json!({})).unwrap_or_default();
-    let held_downs = held["keyDowns"].as_u64().unwrap_or(0) as usize;
-    let until = launch_started + Duration::from_millis(replied as u64 + 500);
+    let held_downs = usize::try_from(held["keyDowns"].as_u64().unwrap_or(0)).unwrap_or(usize::MAX);
+    let until = launch_started
+        + Duration::from_millis(
+            u64::try_from(replied)
+                .unwrap_or(u64::MAX)
+                .saturating_add(500),
+        );
     let reached = {
-        let all = log.lock().unwrap_or_else(|e| e.into_inner());
+        let all = log.lock();
         all.iter()
             .skip(launch_mark)
             .filter(|(p, e, t)| p == "user" && e == "key" && *t <= until)
             .count()
     };
-    println!(
+    e2e_println!(
         "your keys were held for {} ms: {held}",
         held["ms"].as_u64().unwrap_or(0)
     );
@@ -690,7 +594,7 @@ fn test(
         cut(&refusal, 400),
     );
 
-    let _ = click(query);
+    click(query).ok();
     let return_mark = mark(log);
     let returned = key("Return");
     sleep_ms(500);

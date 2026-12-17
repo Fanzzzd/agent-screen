@@ -6,7 +6,7 @@ use gpui::{
 };
 
 /// How long the pointer rests on a control before its hint shows.
-pub const HINT_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+pub(crate) const HINT_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// A hover hint.
 struct Hint(SharedString);
@@ -28,6 +28,6 @@ impl Render for Hint {
     }
 }
 
-pub fn hint(text: impl Into<SharedString>, cx: &mut App) -> AnyView {
+pub(crate) fn hint(text: impl Into<SharedString>, cx: &mut App) -> AnyView {
     cx.new(|_| Hint(text.into())).into()
 }

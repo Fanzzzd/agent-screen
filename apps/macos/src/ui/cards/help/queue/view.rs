@@ -18,13 +18,13 @@ thread_local! {
 }
 
 /// Show the current grant as if its second step ran, for screenshots.
-pub fn preview_running() {
+pub(crate) fn preview_running() {
     RUN_PREVIEW.with(|p| p.set(true));
 }
 
 /// Show `steps` after the queue's own, for screenshots: a session waits on
 /// one request at a time, so one display has one request.
-pub fn preview_steps(steps: Vec<(DisplayId, Plan)>) {
+pub(crate) fn preview_steps(steps: Vec<(DisplayId, Plan)>) {
     PREVIEW_STEPS.with(|p| *p.borrow_mut() = steps);
 }
 
@@ -55,7 +55,7 @@ fn previewed(
 /// What a request says: the menu item a click will choose, or the drag,
 /// in the user's language, or the agent's reason for a request that only
 /// asks.
-pub fn request_text(
+pub(crate) fn request_text(
     input: &agent_screen_model::input_queue::InputQueue,
     request: &agent_screen_model::input_queue::Request,
 ) -> String {
@@ -85,8 +85,8 @@ fn plan_text(plan: &Plan) -> String {
             let at = |p: (f64, f64)| {
                 format!(
                     "({}, {})",
-                    (p.0 - drag.area.x).round() as i64,
-                    (p.1 - drag.area.y).round() as i64
+                    crate::num::round_i64(p.0 - drag.area.x),
+                    crate::num::round_i64(p.1 - drag.area.y)
                 )
             };
             let (from, to) = (at(drag.from), at(drag.to));
@@ -97,20 +97,25 @@ fn plan_text(plan: &Plan) -> String {
     }
 }
 
+fn verb_label(verb: agent_screen_model::real_click::Verb) -> &'static str {
+    use agent_screen_model::real_click::Verb;
+    match verb {
+        Verb::Click => t("Click", "点击"),
+        Verb::DoubleClick => t("Double-click", "双击"),
+        Verb::TripleClick => t("Triple-click", "三击"),
+        Verb::RightClick => t("Right-click", "右键点击"),
+        Verb::MiddleClick => t("Middle-click", "中键点击"),
+    }
+}
+
 fn direct_text(direct: &agent_screen_model::input_queue::Direct) -> String {
     use agent_screen_model::input_queue::DirectAction;
-    use agent_screen_model::real_click::{self, Verb};
+    use agent_screen_model::real_click;
     let screen = &direct.display_name;
     match &direct.action {
         DirectAction::Click { at, click, .. } => {
             let (x, y) = real_click::display_point(*at, direct.area);
-            let verb = match click.verb() {
-                Verb::Click => t("Click", "点击"),
-                Verb::DoubleClick => t("Double-click", "双击"),
-                Verb::TripleClick => t("Triple-click", "三击"),
-                Verb::RightClick => t("Right-click", "右键点击"),
-                Verb::MiddleClick => t("Middle-click", "中键点击"),
-            };
+            let verb = verb_label(click.verb());
             tf!(
                 "{verb} at ({x}, {y}) on {screen}",
                 "在 {screen} 上{verb} ({x}, {y})"
@@ -166,16 +171,10 @@ const TITLE_CHARS: usize = 20;
 /// A click the user is asked to allow: what it does, where, and in which
 /// app and window.
 fn click_text(click: &agent_screen_model::input_queue::Click) -> String {
-    use agent_screen_model::real_click::{self, Verb};
+    use agent_screen_model::real_click;
     let (x, y) = real_click::display_point(click.at, click.area);
     let app = &click.app;
-    let verb = match click.click.verb() {
-        Verb::Click => t("Click", "点击"),
-        Verb::DoubleClick => t("Double-click", "双击"),
-        Verb::TripleClick => t("Triple-click", "三击"),
-        Verb::RightClick => t("Right-click", "右键点击"),
-        Verb::MiddleClick => t("Middle-click", "中键点击"),
-    };
+    let verb = verb_label(click.click.verb());
     // A long title gives way, so the card's two lines keep the reason.
     let title = click
         .title
@@ -195,14 +194,14 @@ fn click_text(click: &agent_screen_model::input_queue::Click) -> String {
 
 /// Where a step of the queue stands.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Step {
+pub(crate) enum Step {
     Done,
     Now,
     Pending,
 }
 
 /// One request on the card: whose, what it does and where it stands.
-pub struct Item {
+pub(crate) struct Item {
     pub display: DisplayId,
     pub agent: String,
     pub text: String,
@@ -212,7 +211,7 @@ pub struct Item {
     pub takeover: bool,
 }
 
-pub enum Phase {
+pub(crate) enum Phase {
     /// Waiting for the user's answer; a Takeover of every asking display
     /// holds approval back.
     Asking { can_approve: bool },
@@ -225,7 +224,7 @@ pub enum Phase {
 }
 
 /// What the queue's card and the Input Bar show.
-pub struct QueueView {
+pub(crate) struct QueueView {
     pub phase: Phase,
     /// The agent asking or using the mouse, or None when several agents
     /// ask.
@@ -300,7 +299,7 @@ pub(super) fn one_reason(item: &Item) -> String {
 /// The queue as the card shows it. `display` is the card's display, whose
 /// agent speaks when no request names one; None takes the one the card
 /// would show.
-pub fn queue_view(core: &Core, display: Option<DisplayId>) -> QueueView {
+pub(crate) fn queue_view(core: &Core, display: Option<DisplayId>) -> QueueView {
     let input = &core.input_queue;
     let agent_of = |id: DisplayId| {
         core.displays
@@ -348,7 +347,7 @@ pub fn queue_view(core: &Core, display: Option<DisplayId>) -> QueueView {
 
 /// The running/waiting view of an open grant, used by the Input Bar even
 /// while the card asks about a Protected App request beside a mode grant.
-pub fn running_view(core: &Core, display: Option<DisplayId>) -> QueueView {
+pub(crate) fn running_view(core: &Core, display: Option<DisplayId>) -> QueueView {
     let input = &core.input_queue;
     let agent_of = |id: DisplayId| {
         core.displays
@@ -462,7 +461,7 @@ fn one_agent(items: &[Item], fallback: String) -> (Option<String>, usize) {
 }
 
 /// The card's title, which the Input Bar shares during a grant.
-pub fn queue_title(view: &QueueView) -> String {
+pub(crate) fn queue_title(view: &QueueView) -> String {
     let n = view.items.len();
     let k = view.agents;
     let kind = view.kind();

@@ -4,7 +4,8 @@
 # Usage: scripts/bundle.sh [debug|release]
 #
 # Signing: macOS ties Screen Recording and Accessibility grants, as well as the
-# Autonomy Mode keychain seal, to the code signature and bundle id. Release
+# Autonomy Mode keychain seal, to the code signature and bundle id. install.sh reuses
+# the installed identity when available. Otherwise release
 # builds prefer the first Developer ID Application identity, else Apple
 # Development; debug builds prefer Apple Development, else Developer ID
 # Application.
@@ -175,6 +176,7 @@ cp resources/Assets.car "$app/Contents/Resources/Assets.car"
 scrcpy_server="$(scripts/scrcpy.sh)"
 cp "$scrcpy_server" "$app/Contents/Resources/scrcpy-server"
 cp resources/scrcpy-LICENSE.txt "$app/Contents/Resources/scrcpy-LICENSE.txt"
+cp resources/webpki-roots-LICENSE.txt "$app/Contents/Resources/"
 # Official Android Debug Bridge (`adb`) for zero-setup Android USB/wireless
 # control. Placed in Contents/MacOS/ so codesign and Apple notarization treat
 # it as a nested executable under the hardened runtime, alongside NOTICE.txt.

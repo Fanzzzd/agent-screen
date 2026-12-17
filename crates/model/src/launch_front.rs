@@ -6,7 +6,9 @@
 //! the front back to the app the user had in front, unless the user
 //! brought the launched app forward themselves.
 
-use std::time::Duration;
+#[cfg(not(test))]
+use crate::prelude::*;
+use core::time::Duration;
 
 /// How long after a launch returns an activation of its app is still the
 /// launch's: an app given a file may show its window, and activate, after
@@ -97,7 +99,7 @@ impl<T> Guards<T> {
 
 impl<T> Guards<T>
 where
-    T: Copy + Ord + std::ops::Add<Duration, Output = T>,
+    T: Copy + Ord + core::ops::Add<Duration, Output = T>,
 {
     /// Guard a launch of `pid` beginning at `now`. Returns the launch's id.
     pub fn begin(&mut self, pid: i32, now: T) -> u64 {
@@ -163,7 +165,7 @@ pub const RETURN_FRONT_WITHIN: Duration = Duration::from_millis(2_000);
 /// activated as well, as `launch_front::give_back` does.
 pub fn return_front_stale<T>(activated_at: T, now: T, pid: i32, previous: i32, front: i32) -> bool
 where
-    T: Copy + Ord + std::ops::Add<Duration, Output = T>,
+    T: Copy + Ord + core::ops::Add<Duration, Output = T>,
 {
     now > activated_at + RETURN_FRONT_WITHIN || (front > 0 && front != pid && front != previous)
 }
@@ -221,7 +223,7 @@ pub fn panel_give_back_to<T>(
     now: T,
 ) -> Option<i32>
 where
-    T: Copy + Ord + std::ops::Add<Duration, Output = T>,
+    T: Copy + Ord + core::ops::Add<Duration, Output = T>,
 {
     let agents = agent_at + PANEL_AFTER_ACTION >= now;
     let user_pressed = user_at.is_some_and(|u| u + PANEL_AFTER_ACTION >= now);

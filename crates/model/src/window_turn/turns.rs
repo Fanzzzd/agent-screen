@@ -2,7 +2,9 @@ use super::{
     Avail, Call, DisplayId, Event, Holder, IDLE_MS, Intent, MAX_NEGOTIATION_SECS, Promise, Slot,
     Turn, Usage, Waiter, WindowId, clean_purpose,
 };
-use std::collections::BTreeMap;
+#[cfg(not(test))]
+use crate::prelude::*;
+use alloc::collections::{BTreeMap, BTreeSet};
 
 /// Every window's turn, visit and line, and what each session has yet to
 /// hear.
@@ -22,6 +24,19 @@ pub struct Turns {
     /// (`front_queue::look_kept`) invalidate only when a Window Turn crossed
     /// that display while probing (#412).
     move_epochs: BTreeMap<DisplayId, u64>,
+    /// Windows being placed, with each placement's token until it lands or
+    /// rolls back. Kept apart from the slots so a turn that starts or ends
+    /// meanwhile still sees them (#501).
+    placing: BTreeMap<WindowId, BTreeSet<u64>>,
+}
+
+/// What a window lookup saw of a window's turn when it started
+/// ([`Turns::look_start`]). A negative lookup counts only while the turn
+/// still matches it ([`Turns::forget_unseen`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Look {
+    slot_id: u64,
+    moves: u64,
 }
 
 /// One saved turn: the holder, the window, its state and the session key
@@ -123,7 +138,7 @@ impl Turns {
     }
 
     /// A call named the window without reading or acting on it, as
-    /// place_window or launch_app: it counts as use (rule 1).
+    /// `place_window` or `launch_app`: it counts as use (rule 1).
     pub fn touch(&mut self, display: DisplayId, window: WindowId, now_ms: u64) {
         self.usage
             .entry((display, window))
@@ -267,8 +282,8 @@ impl Turns {
 
     /// Ensure a turn slot exists for `window` held by `holder` without touching
     /// `waiters` or rotating any in-flight waiter's `call_token` (used when
-    /// `turn_transfer` starts a move for a waiter that already called `join`,
-    /// or for a return move where `to` is not a waiter).
+    /// `turn_transfer_on_review` starts a move for a waiter that already called
+    /// `join_with_intent`, or for a return move where `to` is not a waiter).
     pub fn ensure_slot(&mut self, window: WindowId, holder: DisplayId, pid: i32, app: &str) {
         let next_slot_id = &mut self.next_slot_id;
         let slot = self.slots.entry(window).or_insert_with(|| {
@@ -284,26 +299,13 @@ impl Turns {
     }
 
     /// Display `waiter` asks for `window`, which `holder` has: a place in
-    /// line, first come first served, one per session (rule 8). Returns a
-    /// monotonic call token so only this wait/transfer's cleanup can clear
-    /// its `in_flight` flag (`leave_call_token`).
-    pub fn join(
-        &mut self,
-        window: WindowId,
-        holder: DisplayId,
-        pid: i32,
-        app: &str,
-        waiter: DisplayId,
-        now_ms: u64,
-    ) -> u64 {
-        self.join_with_intent(window, holder, pid, app, waiter, Intent::default(), now_ms)
-    }
-
-    /// Like [`Turns::join`], storing the asking session's structured [`Intent`]
-    /// (`purpose`, `expect_secs`) (#412).
+    /// line, first come first served, one per session (rule 8), storing the
+    /// asking session's structured [`Intent`] (`purpose`, `expect_secs`, #412).
+    /// Returns a monotonic call token so only this wait/transfer's cleanup can
+    /// clear its `in_flight` flag (`leave_call_token`).
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirrors join with structured asker intent"
+        reason = "takes window, holder, waiter, structured intent, and clock"
     )]
     pub fn join_with_intent(
         &mut self,
@@ -356,18 +358,6 @@ impl Turns {
         call_token
     }
 
-    /// The waiter's call returned: its place is kept for [`super::PLACE_MS`].
-    pub fn leave_call(&mut self, window: WindowId, waiter: DisplayId, now_ms: u64) {
-        if let Some(w) = self
-            .slots
-            .get_mut(&window)
-            .and_then(|s| s.waiters.iter_mut().find(|w| w.display == waiter))
-        {
-            w.in_flight = false;
-            w.last_call_ms = now_ms;
-        }
-    }
-
     /// Mark `waiter` inactive ONLY if its active `call_token` still matches
     /// `expected_token`, so stale cleanup after Take Back or a newer call
     /// never clears a newer waiter's `in_flight` flag.
@@ -391,6 +381,30 @@ impl Turns {
         }
     }
 
+    /// The display of the same session that took the place of the running
+    /// call `token` in `window`'s line (#500). That call no longer waits:
+    /// the window goes to the other display.
+    pub fn replaced_by(&self, window: WindowId, token: u64) -> Option<DisplayId> {
+        self.slot(window)?
+            .replaced
+            .iter()
+            .find(|&&(t, _)| t == token)
+            .map(|&(_, by)| by)
+    }
+
+    /// The call `token` returned: nothing more to tell it.
+    pub fn call_done(&mut self, window: WindowId, token: u64) {
+        if let Some(slot) = self.slots.get_mut(&window) {
+            slot.replaced.retain(|&(t, _)| t != token);
+        }
+    }
+
+    /// A move of `window` to `display` runs: the window is arriving there.
+    pub fn moving_to(&self, window: WindowId, display: DisplayId) -> bool {
+        self.slot(window)
+            .is_some_and(|s| s.moving && s.moving_to == Some(display))
+    }
+
     pub fn waiter_token(&self, window: WindowId, waiter: DisplayId) -> Option<u64> {
         self.slots
             .get(&window)?
@@ -398,6 +412,15 @@ impl Turns {
             .iter()
             .find(|w| w.display == waiter)
             .map(|w| w.call_token)
+    }
+
+    /// Whether display `waiter`'s call for `window`, at its timeout, says
+    /// the window is arriving (ADR 0030): the mover is moving it to
+    /// `waiter`. The call answers `window_pending` and applies no frame;
+    /// the repeat by `window_id` does. A move that already finished is
+    /// judged by its commit time ([`crate::model::Displays::turn_landed_by`]).
+    pub fn arriving(&self, window: WindowId, waiter: DisplayId) -> bool {
+        self.moving_to(window, waiter)
     }
 
     pub fn slot_id(&self, window: WindowId) -> Option<u64> {
@@ -415,55 +438,32 @@ impl Turns {
             .retain(|w, slot| !slot.is_plain() || heard.contains(w));
     }
 
-    /// A move of the window starts, or stopped without happening.
-    pub fn set_moving(&mut self, window: WindowId, moving: bool) {
-        if let Some(slot) = self.slots.get_mut(&window) {
-            slot.moving = moving;
-            if !moving {
-                slot.moving_to = None;
-                slot.moving_short_visit = false;
-                slot.move_token = None;
-            }
-        }
-    }
-
-    /// Mark `window` as moving and return a unique token so only this transfer's
-    /// cleanup can clear its `moving` flag.
-    pub fn start_moving(&mut self, window: WindowId) -> Option<u64> {
-        self.start_moving_inner(window, None)
-    }
-
-    /// Like [`Self::start_moving`], recording the destination display `to` so
-    /// incoming transfers block overlapping input replay on `to` (#412).
+    /// Mark `window` as moving to `to` and return a unique token so only this
+    /// transfer's cleanup can clear its `moving` flag. Recording `to` also
+    /// blocks overlapping input replay on `to` (#412).
     pub fn start_moving_to(&mut self, window: WindowId, to: DisplayId) -> Option<u64> {
-        self.start_moving_inner(window, Some(to))
-    }
-
-    pub(super) fn bump_move_epoch(&mut self, display: DisplayId) {
-        let entry = self.move_epochs.entry(display).or_insert(0);
-        *entry += 1;
-    }
-
-    fn start_moving_inner(&mut self, window: WindowId, to: Option<DisplayId>) -> Option<u64> {
         let holder = self.slots.get(&window)?.holder;
         self.next_move_token += 1;
         let token = self.next_move_token;
         {
             let slot = self.slots.get_mut(&window)?;
             slot.moving = true;
-            slot.moving_to = to;
-            slot.moving_short_visit = to.is_some_and(|dest| {
-                slot.waiters
-                    .iter()
-                    .any(|w| w.display == dest && w.is_short_visit())
-            });
+            slot.moves += 1;
+            slot.moving_to = Some(to);
+            slot.moving_short_visit = slot
+                .waiters
+                .iter()
+                .any(|w| w.display == to && w.is_short_visit());
             slot.move_token = Some(token);
         }
         self.bump_move_epoch(holder);
-        if let Some(dest) = to {
-            self.bump_move_epoch(dest);
-        }
+        self.bump_move_epoch(to);
         Some(token)
+    }
+
+    pub(super) fn bump_move_epoch(&mut self, display: DisplayId) {
+        let entry = self.move_epochs.entry(display).or_insert(0);
+        *entry += 1;
     }
 
     /// Monotonic Window Turn movement epoch for `display` (bumped on every
@@ -550,11 +550,86 @@ impl Turns {
     }
 
     /// Display `from` moved the window to `to`, another of its session's
-    /// displays: `to` has it now.
+    /// displays: `to` has it now. The window may be off screen meanwhile,
+    /// so this counts as a move for window lookups (#501).
     pub fn moved_within(&mut self, window: WindowId, from: DisplayId, to: DisplayId) {
-        if let Some(slot) = self.slots.get_mut(&window).filter(|s| s.holder == from) {
-            slot.holder = to;
+        if let Some(slot) = self.slots.get_mut(&window) {
+            // Whoever holds the turn, the window moved.
+            slot.moves += 1;
+            if slot.holder == from {
+                slot.holder = to;
+            }
         }
+    }
+
+    /// Like [`Self::moved_within`], for a placement that starts now: until
+    /// [`Self::placed`] with the token returned, no window lookup for the
+    /// window starts (#501), whether or not it has a turn yet.
+    pub fn placing_within(&mut self, window: WindowId, from: DisplayId, to: DisplayId) -> u64 {
+        self.moved_within(window, from, to);
+        self.mark_placement(window)
+    }
+
+    /// A stray claim or guard retry moves the window without transferring
+    /// the turn. Invalidate a lookup already in progress as well (#517, #520).
+    pub fn placing(&mut self, window: WindowId) -> u64 {
+        if let Some(slot) = self.slots.get_mut(&window) {
+            slot.moves += 1;
+        }
+        self.mark_placement(window)
+    }
+
+    fn mark_placement(&mut self, window: WindowId) -> u64 {
+        self.next_move_token += 1;
+        let token = self.next_move_token;
+        self.placing.entry(window).or_default().insert(token);
+        token
+    }
+
+    /// A minimized window or a hidden app still owns its window id (#521).
+    pub fn forget_if_missing(
+        &mut self,
+        window: WindowId,
+        look: Look,
+        listed_pid: Option<i32>,
+    ) -> bool {
+        self.slot(window).is_some_and(|s| Some(s.pid) != listed_pid)
+            && self.forget_unseen(window, look)
+    }
+
+    /// The placement `token` landed or rolled back. Other placements of
+    /// the window that still run keep their marks.
+    pub fn placed(&mut self, window: WindowId, token: u64) {
+        if let Some(tokens) = self.placing.get_mut(&window) {
+            tokens.remove(&token);
+            if tokens.is_empty() {
+                self.placing.remove(&window);
+            }
+        }
+    }
+
+    /// A window lookup for `window` starts: what it must still find when it
+    /// ends for a miss to count. `None` while the window moves or is being
+    /// placed, as it may be off screen (#501, #502), or when it has no turn.
+    pub fn look_start(&self, window: WindowId) -> Option<Look> {
+        if self.placing.contains_key(&window) {
+            return None;
+        }
+        self.slots.get(&window).filter(|s| !s.moving).map(|s| Look {
+            slot_id: s.slot_id,
+            moves: s.moves,
+        })
+    }
+
+    /// The lookup `look` didn't find `window`: it closed. Forget its turn
+    /// only if the same turn is still there and nothing moved the window
+    /// since the lookup started, nor moves it now. Returns whether it did.
+    pub fn forget_unseen(&mut self, window: WindowId, look: Look) -> bool {
+        if self.look_start(window) != Some(look) {
+            return false;
+        }
+        self.forget(window);
+        true
     }
 
     pub(super) fn tell(&mut self, event: Event) {
@@ -564,21 +639,9 @@ impl Turns {
     }
 }
 
-/// Rules 2 to 6, 19: what the holder's turn and calls leave to a taker.
+/// Rules 2 to 6, 19: what the holder's turn, calls, and structured yield
+/// promise (`yield_at_ms` or `at_step_end`, #412) leave to a taker.
 /// `released`: a call carried `turn: "free"` after the last input.
-pub fn avail(
-    turn: Turn,
-    u: &Usage,
-    released: bool,
-    holder: Holder,
-    idle_ms: u64,
-    now_ms: u64,
-) -> Avail {
-    avail_with_promise(turn, u, released, None, false, holder, idle_ms, now_ms)
-}
-
-/// Like [`avail`], honoring a holder's structured yield promise (`yield_at_ms`
-/// or `at_step_end`) (#412).
 #[expect(
     clippy::too_many_arguments,
     reason = "pure turn-availability rule takes all slot and promise inputs explicitly"

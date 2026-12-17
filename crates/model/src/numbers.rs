@@ -5,21 +5,23 @@
 //! names the same element or none, never a different one: an agent acting
 //! on a number from before a dialog opened can't press the wrong button.
 
-use std::collections::HashMap;
-use std::hash::Hash;
+#[cfg(not(test))]
+use crate::prelude::*;
+use core::hash::Hash;
+use rustc_hash::FxHashMap;
 
 #[derive(Debug)]
 pub struct Numbers<E> {
-    known: HashMap<E, usize>,
-    elements: HashMap<usize, E>,
+    known: FxHashMap<E, usize>,
+    elements: FxHashMap<usize, E>,
     next: usize,
 }
 
 impl<E> Default for Numbers<E> {
     fn default() -> Self {
-        Numbers {
-            known: HashMap::new(),
-            elements: HashMap::new(),
+        Self {
+            known: FxHashMap::default(),
+            elements: FxHashMap::default(),
             next: 0,
         }
     }
@@ -29,7 +31,7 @@ impl<E: Hash + Eq + Clone> Numbers<E> {
     /// Number a new snapshot of the whole window, in walk order. Elements
     /// no longer in the window lose their numbers for good.
     pub fn renumber(&mut self, snapshot: Vec<E>) -> Vec<usize> {
-        let mut before = std::mem::take(&mut self.known);
+        let mut before = core::mem::take(&mut self.known);
         self.elements.clear();
         snapshot
             .into_iter()

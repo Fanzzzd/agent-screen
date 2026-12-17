@@ -4,12 +4,13 @@ use super::warn_throttle;
 use agent_screen_model::phone::{
     AdbSource, adb_resolution_warning, is_app_bundle_exe_path, select_adb_candidate,
 };
+use parking_lot::Mutex;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::OnceLock;
 
 pub(crate) fn check_executable_file(path: &Path) -> Result<(), String> {
-    let meta = std::fs::metadata(path).map_err(|e| match e.kind() {
+    let meta = fs_err::metadata(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => "not found".to_string(),
         _ => e.to_string(),
     })?;
@@ -136,12 +137,9 @@ pub(super) fn adb_resolved() -> Option<(AdbSource, PathBuf)> {
 
     if let Some((src, ref path)) = resolved {
         static LAST_SELECTED: OnceLock<Mutex<Option<(AdbSource, PathBuf)>>> = OnceLock::new();
-        let mut last = LAST_SELECTED
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut last = LAST_SELECTED.get_or_init(|| Mutex::new(None)).lock();
         if last.as_ref() != Some(&(src, path.clone())) {
-            log::info!("adb: using {} adb at {}", src.as_str(), path.display());
+            tracing::info!("adb: using {} adb at {}", src.as_str(), path.display());
             *last = Some((src, path.clone()));
         }
     }
@@ -218,25 +216,25 @@ mod tests {
 
         let root =
             std::env::temp_dir().join(format!("agent-screen-adb-test-{}", std::process::id()));
-        std::fs::remove_dir_all(&root).ok();
+        fs_err::remove_dir_all(&root).ok();
         let path_dir = root.join("bin");
         let sdk_home = root.join("sdk-home");
         let sdk_root = root.join("sdk-root");
-        std::fs::create_dir_all(&path_dir).unwrap();
-        std::fs::create_dir_all(sdk_home.join("platform-tools")).unwrap();
-        std::fs::create_dir_all(sdk_root.join("platform-tools")).unwrap();
+        fs_err::create_dir_all(&path_dir).unwrap();
+        fs_err::create_dir_all(sdk_home.join("platform-tools")).unwrap();
+        fs_err::create_dir_all(sdk_root.join("platform-tools")).unwrap();
 
         let non_exec = path_dir.join("adb");
-        std::fs::write(&non_exec, b"not executable").unwrap();
-        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        fs_err::write(&non_exec, b"not executable").unwrap();
+        fs_err::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
 
         let home_adb = sdk_home.join("platform-tools/adb");
-        std::fs::write(&home_adb, b"#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&home_adb, std::fs::Permissions::from_mode(0o755)).unwrap();
+        fs_err::write(&home_adb, b"#!/bin/sh\n").unwrap();
+        fs_err::set_permissions(&home_adb, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let root_adb = sdk_root.join("platform-tools/adb");
-        std::fs::write(&root_adb, b"#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&root_adb, std::fs::Permissions::from_mode(0o755)).unwrap();
+        fs_err::write(&root_adb, b"#!/bin/sh\n").unwrap();
+        fs_err::set_permissions(&root_adb, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         // Skips non-executable PATH entry and resolves ANDROID_HOME.
         let found = find_system_adb_in(
@@ -287,6 +285,6 @@ mod tests {
             "not a regular file"
         );
 
-        std::fs::remove_dir_all(&root).ok();
+        fs_err::remove_dir_all(&root).ok();
     }
 }

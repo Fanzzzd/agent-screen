@@ -13,17 +13,13 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    McpClient, allow_on_your_screen, check, field_app, instance, json, run, sh_lenient, sleep_ms,
+    McpClient, allow_on_your_screen, check, field_app, json, run_e2e, sh_lenient, sleep_ms,
     start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         allow_on_your_screen(
             "Field",
             200,
@@ -32,7 +28,7 @@ fn main() -> ExitCode {
         let field = field_app()?;
         start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
         // Field's new window may show on the user's screen.
-        let result = test(field.to_str().unwrap());
+        let result = test(&field.to_string_lossy());
         let _ = sh_lenient("/usr/bin/pkill", &["-f", "Field.app/Contents/MacOS/Field"]);
         stop_test_app();
         result

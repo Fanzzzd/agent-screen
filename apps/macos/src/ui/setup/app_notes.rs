@@ -95,10 +95,8 @@ impl Setup {
                 theme,
                 move |cx| {
                     let id = id.clone();
-                    local(&this, cx, move |setup, cx| {
-                        let _ = crate::app_notes::change(|notes| Ok(notes.delete(&id)));
-                        setup.app_notes = crate::app_notes::all();
-                        cx.notify();
+                    mutate_notes(&this, cx, move |notes| {
+                        notes.delete(&id);
                     });
                 },
             ))
@@ -130,10 +128,8 @@ impl Setup {
                 None,
                 theme,
                 move |cx| {
-                    local(&this, cx, |setup, cx| {
-                        let _ = crate::app_notes::change(|notes| Ok(notes.clear_learned()));
-                        setup.app_notes = crate::app_notes::all();
-                        cx.notify();
+                    mutate_notes(&this, cx, |notes| {
+                        notes.clear_learned();
                     });
                 },
             ))
@@ -155,13 +151,30 @@ impl Setup {
                 None,
                 theme,
                 move |cx| {
-                    local(&this, cx, |setup, cx| {
-                        let _ = crate::app_notes::change(|notes| Ok(notes.restore_built_in()));
-                        setup.app_notes = crate::app_notes::all();
-                        cx.notify();
-                    });
+                    mutate_notes(
+                        &this,
+                        cx,
+                        agent_screen_model::app_notes::AppNotes::restore_built_in,
+                    );
                 },
             ))
             .render(theme, false)
     }
+}
+
+fn mutate_notes<T>(
+    this: &gpui::WeakEntity<Setup>,
+    cx: &mut gpui::App,
+    mutate: impl FnOnce(&mut agent_screen_model::app_notes::AppNotes) -> T + 'static,
+) {
+    local(this, cx, move |setup, cx| {
+        if let Err(error) = crate::app_notes::change(|notes| {
+            mutate(notes);
+            Ok(())
+        }) {
+            tracing::warn!("app notes: {error}");
+        }
+        setup.app_notes = crate::app_notes::all();
+        cx.notify();
+    });
 }

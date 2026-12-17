@@ -1,7 +1,7 @@
 //! Retries that wait longer after each failure instead of giving up.
 //!
 //! Re-parking a display and giving it its mode back run when the displays
-//! change. WindowServer ignores configurations while it is still
+//! change. `WindowServer` ignores configurations while it is still
 //! reconfiguring, so a burst of changes, as when a dock is unplugged, can
 //! fail several tries in a row. A cap on tries left a display where macOS
 //! put it, maybe next to the user's screen, until another change happened
@@ -9,8 +9,8 @@
 //! `MAX_DELAY_MS` apart. Each try moves displays, which every app on the
 //! Mac handles, so one that keeps failing tries only every few minutes.
 
-use std::collections::HashMap;
-use std::hash::Hash;
+use core::hash::Hash;
+use rustc_hash::FxHashMap;
 
 /// The wait after the first failure; it doubles after each next one.
 pub const FIRST_DELAY_MS: u64 = 500;
@@ -20,13 +20,13 @@ pub const MAX_DELAY_MS: u64 = 300_000;
 #[derive(Clone, Debug)]
 pub struct Backoff<K> {
     /// Failures in a row and when the next try is due, by key.
-    failed: HashMap<K, (u32, u64)>,
+    failed: FxHashMap<K, (u32, u64)>,
 }
 
 impl<K> Default for Backoff<K> {
     fn default() -> Self {
         Self {
-            failed: HashMap::new(),
+            failed: FxHashMap::default(),
         }
     }
 }

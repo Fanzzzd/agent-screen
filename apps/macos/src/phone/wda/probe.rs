@@ -19,7 +19,7 @@ pub(crate) async fn usb_status(udid: &str) -> (bool, Option<String>, (u32, u32))
     match probe_for_discovery_detailed_async(&target).await {
         Ok(size) => (true, None, size),
         Err(err) => {
-            log::debug!("ios_usb {udid}: WDA discovery probe failed: {err}");
+            tracing::debug!("ios_usb {udid}: WDA discovery probe failed: {err}");
             (
                 false,
                 Some(
@@ -45,33 +45,30 @@ fn pixels(pw: f64, ph: f64, scale: f64) -> (u32, u32) {
 /// Fast async liveness check for a WDA-routed target (bypasses discovery probe
 /// cache). Safe to `.await` from inside `rt().block_on(...)` (e.g. `share-ios`).
 pub(crate) async fn probe_now_async(target: &WdaTarget) -> bool {
-    let serial = target.serial();
-    let route = resolve_wda_route(target);
-    let (provider, ports) = match resolve_provider(serial, route, PROBE_TIMEOUT).await {
-        Ok(resolved) => resolved,
-        Err(err) => {
-            log::debug!("ios_usb {serial}: probe_now resolve_provider failed: {err}");
-            return false;
-        }
-    };
+    probe_route(target.serial(), resolve_wda_route(target), PROBE_TIMEOUT)
+        .await
+        .is_ok()
+}
+
+pub(crate) async fn probe_route(
+    serial: &str,
+    route: WdaRoute,
+    timeout: Duration,
+) -> Result<(), String> {
+    let (provider, ports) = resolve_provider(serial, route, timeout).await?;
     let pool = http_conn_slot(serial, route, ports.http);
-    match raw_wda_json_pooled(
+    raw_wda_json_pooled(
         &*provider,
         pool.as_ref(),
         ports.http,
         "GET",
         "/status",
         None,
-        PROBE_TIMEOUT,
+        timeout,
     )
     .await
-    {
-        Ok(_) => true,
-        Err(err) => {
-            log::debug!("ios_usb {serial}: probe_now GET /status failed: {err}");
-            false
-        }
-    }
+    .map_err(|e| e.to_string())?;
+    super::state::ensure_route_valid(serial, route)
 }
 
 /// Fast synchronous liveness check for a WDA-routed target (bypasses discovery
@@ -103,7 +100,7 @@ pub(crate) fn probe_remote_endpoint_detailed(
 
 async fn probe_for_discovery_detailed_async(target: &WdaTarget) -> Result<(u32, u32), String> {
     let serial = target.serial();
-    let epoch = match with_state(|st| st.fresh_probe(serial).ok_or(st.epoch())) {
+    let epoch = match with_state(|st| st.fresh_probe(serial).ok_or_else(|| st.epoch())) {
         Ok(cached) => return cached,
         Err(epoch) => epoch,
     };
@@ -153,7 +150,7 @@ async fn probe_wda_dimensions_detailed(
                 with_state(|st| st.record_session(serial, route, sid.to_string()));
             }
             Err(err) => {
-                log::warn!(
+                tracing::warn!(
                     "ios_usb {serial}: failed to apply WDA session settings during discovery probe for {sid}: {err}"
                 );
             }
@@ -175,7 +172,7 @@ async fn probe_wda_dimensions_detailed(
             Ok(pixels(pw, ph, scale))
         }
         Err(err) => {
-            log::warn!("ios_usb {serial}: GET /wda/screens failed during discovery: {err}");
+            tracing::warn!("ios_usb {serial}: GET /wda/screens failed during discovery: {err}");
             Err(format!("WDA /wda/screens failed: {err}"))
         }
     }
@@ -186,8 +183,9 @@ mod tests {
     use super::*;
     use crate::phone::wda::test_support::{read_http_request, write_json_reply};
     use crate::phone::wda::{invalidate_probe, stop_tunnels};
+    use parking_lot::Mutex;
     use std::net::TcpListener;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     fn probe_remote(serial: &str) -> Option<(u32, u32)> {
         rt().block_on(probe_for_discovery_detailed_async(&WdaTarget::remote_wda(
@@ -231,7 +229,7 @@ mod tests {
             let (mut conn, _) = listener.accept().unwrap();
             for _ in 0..3 {
                 let (line, _) = read_http_request(&mut conn);
-                seen_srv.lock().unwrap().push(line.clone());
+                seen_srv.lock().push(line.clone());
                 if line.starts_with("GET /status ") {
                     write_json_reply(
                         &mut conn,
@@ -265,7 +263,7 @@ mod tests {
 
         assert_eq!(dims1, Some((1179, 2556)));
         assert_eq!(dims2, Some((1179, 2556)));
-        let paths = seen.lock().unwrap();
+        let paths = seen.lock();
         assert_eq!(paths.len(), 3, "{paths:?}");
         assert!(paths[0].starts_with("GET /status "));
         assert!(paths[1].starts_with("GET /wda/screens "));
@@ -284,7 +282,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut conn, _) = listener.accept().unwrap();
             let (l1, _) = read_http_request(&mut conn);
-            seen_srv.lock().unwrap().push(l1);
+            seen_srv.lock().push(l1);
             write_json_reply(
                 &mut conn,
                 "200 OK",
@@ -292,7 +290,7 @@ mod tests {
             );
 
             let (l2, _) = read_http_request(&mut conn);
-            seen_srv.lock().unwrap().push(l2);
+            seen_srv.lock().push(l2);
             write_json_reply(
                 &mut conn,
                 "500 Internal Server Error",
@@ -307,7 +305,7 @@ mod tests {
             .expect_err("failed /wda/screens must propagate error without hardcoded (1179, 2556)");
         server.join().unwrap();
         assert!(err.contains("screens unavailable"), "{err}");
-        let paths = seen.lock().unwrap();
+        let paths = seen.lock();
         assert_eq!(paths.len(), 2, "{paths:?}");
         assert!(paths[0].starts_with("GET /status "));
         assert!(paths[1].starts_with("GET /wda/screens "));

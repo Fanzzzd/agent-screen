@@ -1,17 +1,20 @@
 use super::super::Shell;
 use crate::i18n::t;
-use crate::phone::{self, ActionKind, ActionRequest};
+use crate::phone::{self, PhoneAction};
 use agent_screen_model::phone::{PhoneId, PhoneKey, ViewerGesture};
 use gpui::{Context, SharedString};
 
 impl Shell {
-    pub fn phone_direct_input(
+    pub(crate) fn phone_direct_input(
         &mut self,
         id: PhoneId,
         input: phone::DirectInput,
         cx: &mut Context<Self>,
     ) {
         let is_up = matches!(input, phone::DirectInput::PointerUp { .. });
+        if !self.viewer_takes_input(&id, is_up, cx) {
+            return;
+        }
         let Some(info) = self.core.update(cx, |core, cx| {
             if core.phones.is_dismissed(&id) {
                 return None;
@@ -36,7 +39,7 @@ impl Shell {
                 // starting a new Takeover or flashing an error notice.
                 phone::enqueue_viewer_job(&id, move || {
                     if let Err(err) = phone::dispatch_direct(&info, input) {
-                        log::debug!(
+                        tracing::debug!(
                             "phone {}: best-effort lift after unavailable failed: {err}",
                             info.id
                         );
@@ -58,7 +61,7 @@ impl Shell {
             cx.spawn(async move |this, cx| {
                 if let Ok(Err(why)) = rx.await {
                     this.update(cx, |shell, cx| {
-                        shell.phone_refused(&id, "pointer input", why, cx);
+                        shell.phone_refused(&id, "pointer input", &why, cx);
                     })
                     .ok();
                 }
@@ -74,7 +77,7 @@ impl Shell {
             cx.spawn(async move |this, cx| {
                 if let Ok(Err(why)) = rx.await {
                     this.update(cx, |shell, cx| {
-                        shell.phone_refused(&id, "pointer input", why, cx);
+                        shell.phone_refused(&id, "pointer input", &why, cx);
                     })
                     .ok();
                 }
@@ -82,7 +85,7 @@ impl Shell {
             .detach();
             return;
         }
-        self.phone_viewer_job(id, "pointer input", cx, move || {
+        Self::phone_viewer_job(id, "pointer input", cx, move || {
             phone::dispatch_direct(&info, input)
         });
     }
@@ -90,7 +93,6 @@ impl Shell {
     /// Run the user's input from the phone's Viewer on the phone's input
     /// queue. When the phone refuses it, the log and the Viewer say why.
     fn phone_viewer_job(
-        &mut self,
         id: PhoneId,
         what: &'static str,
         cx: &mut Context<Self>,
@@ -102,7 +104,7 @@ impl Shell {
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Err(why)) = rx.await {
-                this.update(cx, |shell, cx| shell.phone_refused(&id, what, why, cx))
+                this.update(cx, |shell, cx| shell.phone_refused(&id, what, &why, cx))
                     .ok();
             }
         })
@@ -115,10 +117,10 @@ impl Shell {
         &mut self,
         id: &str,
         what: &str,
-        why: String,
+        why: &str,
         cx: &mut Context<Self>,
     ) {
-        log::warn!("phone {id}: the Viewer's {what} failed: {why}");
+        tracing::warn!("phone {id}: the Viewer's {what} failed: {why}");
         let notice: SharedString = tf!(
             "The phone didn't take that: {why}",
             "手机未执行此操作：{why}"
@@ -133,7 +135,7 @@ impl Shell {
         info: &agent_screen_model::phone::PhoneInfo,
         cx: &mut Context<Self>,
     ) {
-        log::info!(
+        tracing::info!(
             "phone {}: the Viewer's input skipped, the phone is not available",
             info.id
         );
@@ -155,16 +157,17 @@ impl Shell {
         }
     }
 
-    pub fn phone_gesture(&mut self, id: PhoneId, gesture: ViewerGesture, cx: &mut Context<Self>) {
-        let req = match gesture {
-            ViewerGesture::Tap { x, y } => ActionRequest {
-                coordinate: Some((x, y)),
-                ..ActionRequest::new(ActionKind::Tap)
-            },
-            ViewerGesture::LongPress { x, y, duration_ms } => ActionRequest {
-                coordinate: Some((x, y)),
+    pub(crate) fn phone_gesture(
+        &mut self,
+        id: PhoneId,
+        gesture: ViewerGesture,
+        cx: &mut Context<Self>,
+    ) {
+        let action = match gesture {
+            ViewerGesture::Tap { x, y } => PhoneAction::Tap((x, y)),
+            ViewerGesture::LongPress { x, y, duration_ms } => PhoneAction::LongPress {
+                at: (x, y),
                 duration_ms: Some(duration_ms),
-                ..ActionRequest::new(ActionKind::LongPress)
             },
             ViewerGesture::Swipe {
                 x1,
@@ -172,44 +175,32 @@ impl Shell {
                 x2,
                 y2,
                 duration_ms,
-            } => ActionRequest {
-                coordinate: Some((x2, y2)),
-                start_coordinate: Some((x1, y1)),
+            } => PhoneAction::Swipe {
+                from: (x1, y1),
+                to: (x2, y2),
                 duration_ms: Some(duration_ms),
-                ..ActionRequest::new(ActionKind::Swipe)
             },
         };
-        self.run_phone_viewer_action(id, req, cx);
+        self.run_phone_viewer_action(id, action, cx);
     }
 
-    pub fn phone_key(&mut self, id: PhoneId, key: PhoneKey, cx: &mut Context<Self>) {
-        self.run_phone_viewer_action(
-            id,
-            ActionRequest {
-                key: Some(key.as_str().to_string()),
-                ..ActionRequest::new(ActionKind::Key)
-            },
-            cx,
-        );
+    pub(crate) fn phone_key(&mut self, id: PhoneId, key: PhoneKey, cx: &mut Context<Self>) {
+        self.run_phone_viewer_action(id, PhoneAction::Key(key), cx);
     }
 
-    pub fn phone_type(&mut self, id: PhoneId, text: String, cx: &mut Context<Self>) {
-        self.run_phone_viewer_action(
-            id,
-            ActionRequest {
-                text: Some(text),
-                ..ActionRequest::new(ActionKind::Type)
-            },
-            cx,
-        );
+    pub(crate) fn phone_type(&mut self, id: PhoneId, text: String, cx: &mut Context<Self>) {
+        self.run_phone_viewer_action(id, PhoneAction::Type(text), cx);
     }
 
     fn run_phone_viewer_action(
         &mut self,
         id: PhoneId,
-        mut req: ActionRequest,
+        action: PhoneAction,
         cx: &mut Context<Self>,
     ) {
+        if !self.viewer_takes_input(&id, false, cx) {
+            return;
+        }
         let Some(info) = self.core.update(cx, |core, cx| {
             if core.phones.is_dismissed(&id) {
                 return None;
@@ -235,45 +226,42 @@ impl Shell {
             && !has_live
             && caps.unlock_hint
             && caps.pointer != agent_screen_model::phone_caps::PointerMode::Live;
-        req.screenshot = needs_shot;
-        let what = match req.kind {
-            ActionKind::Key => "key",
-            ActionKind::Type => "typing",
-            ActionKind::Scroll => "scroll",
+        let what = match &action {
+            PhoneAction::Key(_) => "key",
+            PhoneAction::Type(_) => "typing",
+            PhoneAction::Scroll(_) => "scroll",
             _ => "gesture",
         };
         if !needs_shot {
-            if req.kind == ActionKind::Type
-                && let Some(text) = req.text.take()
-            {
+            if let PhoneAction::Type(text) = action {
                 let (tx, rx) = futures::channel::oneshot::channel();
                 phone::enqueue_viewer_type(info, text, false, move |res| {
                     tx.send(res.map(|_| ())).ok();
                 });
                 cx.spawn(async move |this, cx| {
                     if let Ok(Err(why)) = rx.await {
-                        this.update(cx, |shell, cx| shell.phone_refused(&id, what, why, cx))
+                        this.update(cx, |shell, cx| shell.phone_refused(&id, what, &why, cx))
                             .ok();
                     }
                 })
                 .detach();
                 return;
             }
-            self.phone_viewer_job(id, what, cx, move || {
-                phone::perform(&info, &req).map(|_| ())
+            Self::phone_viewer_job(id, what, cx, move || {
+                phone::perform(&info, &action, false).map(|_| ())
             });
             return;
         }
         let (tx, rx) = futures::channel::oneshot::channel();
         phone::enqueue_viewer_job(&id, move || {
-            tx.send(phone::perform(&info, &req).map(|out| out.shot))
+            tx.send(phone::perform(&info, &action, true).map(|out| out.shot))
                 .ok();
         });
         cx.spawn(async move |this, cx| {
             let shot = match rx.await {
                 Ok(Ok(shot)) => shot,
                 Ok(Err(why)) => {
-                    this.update(cx, |shell, cx| shell.phone_refused(&id, what, why, cx))
+                    this.update(cx, |shell, cx| shell.phone_refused(&id, what, &why, cx))
                         .ok();
                     return;
                 }

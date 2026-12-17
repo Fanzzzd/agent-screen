@@ -115,7 +115,7 @@ pub(super) fn setup_view(
                 btn.primary,
                 btn.busy,
                 theme,
-                move |shell, cx| shell.run_phone_setup_action(pid.clone(), action, cx),
+                move |shell, cx| shell.run_phone_setup_action(&pid, action, cx),
                 shell.clone(),
             )
             .into_any_element()

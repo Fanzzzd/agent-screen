@@ -3,17 +3,45 @@
 //! release build). `agent_screen_model::debug_gate` decides which method
 //! each build and instance answers: a release build only reads.
 
-use super::agent::{Args, display};
+mod args;
+#[cfg(test)]
+mod tests;
+pub(super) use args::DebugArgs;
+
+use self::DebugArgs as Args;
+use super::agent::Params;
 use super::off;
 use super::server::ControlError;
 use super::shared_app;
+use crate::control::server::cast;
 use crate::core::Core;
+use crate::mac::relocate::{MoveError, move_to};
 use crate::mac::{ax, devtools, windows};
-use crate::model::WindowTarget;
+use crate::model::{DisplayId, WindowTarget};
 use agent_screen_model::debug_gate;
 use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
 use std::time::Duration;
+
+fn display(
+    core: &Entity<Core>,
+    p: &DebugArgs<'_>,
+    live: bool,
+    cx: &mut AsyncApp,
+) -> Result<DisplayId, ControlError> {
+    super::agent::display(core, &p.as_args(), live, cx)
+}
+
+fn usable(
+    core: &Entity<Core>,
+    connection: u64,
+    p: &DebugArgs<'_>,
+    id: DisplayId,
+    method: Option<agent_screen_mcp::protocol::ControlMethod>,
+    cx: &mut AsyncApp,
+) -> Result<(), ControlError> {
+    super::agent::usable(core, connection, &p.as_args(), id, method, cx)
+}
 
 /// `?` for `handle`, which answers `Option<Result>`: a missing required
 /// parameter ends the call with its error.
@@ -59,12 +87,13 @@ pub(super) async fn handle(
     core: &Entity<Core>,
     connection: u64,
     method: &str,
-    p: &Args<'_>,
+    raw: &Params,
     cx: &mut AsyncApp,
 ) -> Option<Result<Value, ControlError>> {
     if !enabled() {
         return None;
     }
+    let p = &DebugArgs::new(raw);
     let debug_build = cfg!(debug_assertions);
     let surface =
         (method == "debugShow").then(|| p.string("surface").unwrap_or_else(|| "viewer".into()));
@@ -118,15 +147,22 @@ pub(super) async fn handle(
             };
             let signal = required!(p.require_str("signal"));
             let now = std::time::Instant::now();
-            let ago = Duration::from_millis(p.int("agoMs").unwrap_or(0).max(0) as u64);
+            let ago = Duration::from_millis(cast::ms(p.int("agoMs").unwrap_or(0)));
             let at = now.checked_sub(ago).unwrap_or(now);
             core.update(cx, |c, cx| {
                 let d = &mut c.displays;
-                match signal {
-                    "input" => d.note_takeover_input(id, at),
-                    "press" | "release" => d.note_takeover_press(id, at, signal == "press"),
+                let held = match signal {
+                    "input" => d.takeover_press_held(id),
+                    "press" | "release" => signal == "press",
                     _ => return Err(ControlError::invalid("signal is input, press or release")),
-                }
+                };
+                let input = agent_screen_model::takeover_end::UserInput {
+                    at,
+                    epoch: d.takeover(id).epoch,
+                    takes_over: false,
+                    held,
+                };
+                d.user_input(id, input);
                 cx.notify();
                 let current = d.done_signal(id, now);
                 Ok(json!({
@@ -149,8 +185,8 @@ pub(super) async fn handle(
         // system alert on an agent display with it.
         "debugMoveWindow" => {
             let target = WindowTarget {
-                pid: required!(p.require_int("pid")) as i32,
-                window_id: required!(p.require_int("windowId")) as u32,
+                pid: cast::pid(required!(p.require_int("pid"))),
+                window_id: cast::id32(required!(p.require_int("windowId"))),
             };
             let (x, y) = (p.number("x").unwrap_or(0.0), p.number("y").unwrap_or(0.0));
             let moved = off(cx, move || {
@@ -182,13 +218,28 @@ pub(super) async fn handle(
             let (generation, running) = status.unwrap_or((0, false));
             Ok(json!({ "generation": generation, "running": running }))
         }
+        _ => return space_methods(core, connection, method, p, cx).await,
+    };
+    Some(result)
+}
+
+async fn space_methods(
+    core: &Entity<Core>,
+    connection: u64,
+    method: &str,
+    p: &Args<'_>,
+    cx: &mut AsyncApp,
+) -> Option<Result<Value, ControlError>> {
+    let result = match method {
         // What a Space switch does (Native::SpaceChanged): move windows of
         // live Agent Displays off Spaces their display doesn't show.
         "debugSpaceChanged" => {
             let ran = cx.update(|cx| {
                 crate::ui::shell::current()
                     .and_then(|shell| shell.upgrade())
-                    .map(|shell| shell.update(cx, |shell, cx| shell.gather_stray_spaces(cx)))
+                    .map(|shell| {
+                        shell.update(cx, super::super::ui::shell::Shell::gather_stray_spaces);
+                    })
                     .is_some()
             });
             Ok(json!({ "ran": ran }))
@@ -196,8 +247,8 @@ pub(super) async fn handle(
         // Move any window to a Space by id, as the Space gather does, so a
         // test can strand a window on a Space no display shows.
         "debugMoveToSpace" => {
-            let window = required!(p.require_int("windowId")) as u32;
-            let space = required!(p.require_int("space")) as u64;
+            let window = cast::id32(required!(p.require_int("windowId")));
+            let space = cast::id64(required!(p.require_int("space")));
             let moved = off(cx, move || {
                 crate::mac::cg::move_window_to_space(window, space)
             })
@@ -222,9 +273,14 @@ pub(super) async fn handle(
         }
         // The Spaces holding a window, as the Space gather reads them.
         "debugWindowSpaces" => {
-            let window = required!(p.require_int("windowId")) as u32;
+            let window = cast::id32(required!(p.require_int("windowId")));
             let spaces = off(cx, move || crate::mac::cg::window_spaces(window)).await;
             Ok(json!({ "spaces": spaces }))
+        }
+        "debugReleasePointer" => {
+            let ms = cast::ms(required!(p.require_int("ms")).clamp(0, 120));
+            let samples = crate::mac::real_input::set_release_cap(ms);
+            Ok(json!({ "ms": ms, "samples": samples }))
         }
         "debugViewerInput" => debug_viewer_input(p, cx).await,
         // Test hook: the front app's focused window reads as unknown, as
@@ -237,7 +293,7 @@ pub(super) async fn handle(
         // Test hook: how long a call waits for an action the user's front
         // app blocks before it answers input_pending; 0 restores 30 s.
         "debugFrontWait" => {
-            let ms = p.int("ms").unwrap_or(0).max(0) as u64;
+            let ms = cast::ms(p.int("ms").unwrap_or(0));
             super::front_queue::set_wait_for_tests(ms);
             // The waiting line shows as soon as the call answers.
             core.update(cx, |c, cx| {
@@ -250,10 +306,11 @@ pub(super) async fn handle(
         // thread before its press, so a script can close the pop-up after
         // the click's first look (#348); 0 restores none.
         "debugPressDelay" => {
-            let ms = p.int("ms").unwrap_or(0).clamp(0, 5000) as u64;
+            let ms = cast::ms(p.int("ms").unwrap_or(0).clamp(0, 5000));
             crate::mac::input::set_press_delay_for_tests(ms);
             Ok(json!({ "ms": ms }))
         }
+        "debugActivationHold" => Ok(crate::mac::activation_hold::stats()),
         // Test hook: what the last hold of the user's keys during a launch
         // did (#110): how many events and key downs, how long, and why it
         // ended. Counts only, never which keys.
@@ -273,11 +330,11 @@ pub(super) async fn handle(
         // off first; with `windowId`, each element of that window's page
         // with the actions it lists.
         "debugEnhancedUi" => {
-            let pid = required!(p.require_int("pid")) as i32;
+            let pid = cast::pid(required!(p.require_int("pid")));
             let on = p.bool("on");
             let window = p.int("windowId").map(|w| WindowTarget {
                 pid,
-                window_id: w as u32,
+                window_id: cast::id32(w),
             });
             Ok(off(cx, move || {
                 let answered = on.map(|on| ax::set_enhanced_ui(pid, on));
@@ -305,6 +362,19 @@ pub(super) async fn handle(
             shared_app::set_press_check(on);
             Ok(json!({ "on": on }))
         }
+        _ => return window_methods(core, connection, method, p, cx).await,
+    };
+    Some(result)
+}
+
+async fn window_methods(
+    core: &Entity<Core>,
+    connection: u64,
+    method: &str,
+    p: &Args<'_>,
+    cx: &mut AsyncApp,
+) -> Option<Result<Value, ControlError>> {
+    let result = match method {
         // Test hook: the user hands a window over from the Give menu.
         "debugHandOver" => debug_hand_over(core, p, cx),
         // Test hook: the user answers the display's Window Request, as the
@@ -326,9 +396,8 @@ pub(super) async fn handle(
         "debugUserWindow" => debug_user_window(core, connection, p, cx).await,
         // Test hook: which agent the setup window says loaded the tools.
         "debugAgentReady" => {
-            let shell = match crate::ui::shell::current() {
-                Some(shell) => shell,
-                None => return Some(Err(ControlError::failed("no UI"))),
+            let Some(shell) = crate::ui::shell::current() else {
+                return Some(Err(ControlError::failed("no UI")));
             };
             let agent = match shell
                 .read_with(cx, |shell, _| shell.last_agent_ready())
@@ -342,11 +411,11 @@ pub(super) async fn handle(
         // Test hook: only an Input Loan's focus step on `windowId`, which
         // takes the front app and gives it back, watched for `watchMs`.
         "debugLoanFocus" => {
-            let Some(window) = p.int("windowId").and_then(|w| windows::find(w as u32)) else {
+            let Some(window) = p.int("windowId").and_then(|w| windows::find(cast::id32(w))) else {
                 return Some(Err(ControlError::not_found("no window with that id")));
             };
             let target = window.target;
-            let watch = Duration::from_millis(p.int("watchMs").unwrap_or(2000) as u64);
+            let watch = Duration::from_millis(cast::ms(p.int("watchMs").unwrap_or(2000)));
             off(cx, move || {
                 crate::mac::real_input::debug_forward(target, watch)
             })
@@ -356,7 +425,7 @@ pub(super) async fn handle(
         // Test hook: macOS last named `pid` the front app, as when the user
         // had just used it, without making it active.
         "debugFront" => {
-            crate::mac::input::note_activation(p.int("pid").map(|pid| pid as i32));
+            crate::mac::input::note_activation(p.int("pid").map(cast::pid));
             Ok(json!({}))
         }
         // Test hook: the user brought `pid` to the front, as from the Dock:
@@ -407,7 +476,7 @@ pub(super) async fn handle(
         // instance `pid` came to the front by another app, from the user's
         // latest input, without doing it (ADR 0022).
         "debugAgentsActivated" => {
-            let pid = required!(p.require_int("pid")) as i32;
+            let pid = cast::pid(required!(p.require_int("pid")));
             let agents = devtools::is_agents(pid);
             let decided = off(cx, move || devtools::on_agents_activated(pid)).await;
             Ok(json!({ "agents": agents, "decision": format!("{decided:?}") }))
@@ -416,7 +485,7 @@ pub(super) async fn handle(
         // `pid`, in the page `target` when given, for verifying a browser
         // (ADR 0022).
         "debugDevtools" => {
-            let pid = required!(p.require_int("pid")) as i32;
+            let pid = cast::pid(required!(p.require_int("pid")));
             let method = required!(p.require_str("method")).to_string();
             let params = p.0.get("params").cloned().unwrap_or(json!({}));
             let target = p.string("target");
@@ -436,13 +505,26 @@ pub(super) async fn handle(
         "debugUserKey" => {
             match p.int("pid") {
                 Some(pid) => {
-                    let pid = pid as i32;
+                    let pid = cast::pid(pid);
                     off(cx, move || crate::mac::catch::user_key_to(pid)).await;
                 }
                 None => off(cx, crate::mac::catch::user_pressed_key).await,
             }
             Ok(json!({}))
         }
+        _ => return app_methods(core, connection, method, p, cx).await,
+    };
+    Some(result)
+}
+
+async fn app_methods(
+    core: &Entity<Core>,
+    connection: u64,
+    method: &str,
+    p: &Args<'_>,
+    cx: &mut AsyncApp,
+) -> Option<Result<Value, ControlError>> {
+    let result = match method {
         // A panic on the main thread after the reply, as one in an AppKit
         // callback: the app aborts.
         "debugPanic" => {
@@ -487,7 +569,6 @@ pub(super) async fn handle(
                     "debugMoveApp needs absolute paths outside Applications",
                 )));
             }
-            use crate::mac::relocate::{MoveError, move_to};
             Ok(match off(cx, move || move_to(&from, &to, replace)).await {
                 Ok(dest) => json!({ "moved": dest.display().to_string() }),
                 Err(MoveError::Exists(dest)) => json!({ "exists": dest.display().to_string() }),
@@ -509,7 +590,7 @@ pub(super) async fn handle(
             }
             let id = required!(p.require_str("bundleId"));
             let bundle = std::path::PathBuf::from(required!(p.require_str("bundlePath")));
-            let pid = required!(p.require_int("pid")) as u32;
+            let pid = cast::id32(required!(p.require_int("pid")));
             reset_tools()
                 .and_then(|tools| {
                     reset_commands(id, &bundle, pid, &tools).map_err(|e| e.to_string())
@@ -518,9 +599,9 @@ pub(super) async fn handle(
                 .map(|steps| json!({ "steps": steps }))
                 .map_err(ControlError::invalid)
         }
-        "debugInputObserver" => debug_input_observer(p, cx),
+        "debugInputObserver" => debug_input_observer(p, cx).await,
         // The Help Card's width and its buttons' bounds at the last paint.
-        "debugCard" => debug_card(cx),
+        "debugCard" => Ok(debug_card(cx)),
         // Which picture the menu bar icon shows: idle, working, asking or setup.
         "debugIcon" => debug_icon(cx),
         // The Displays window's snapshot: every display's class, the
@@ -540,9 +621,13 @@ pub(super) async fn handle(
             Ok(json!({ "override": crate::mac::activity::overridden() }))
         }
         // The e2e instance only: Window Turn's idle line, shortened for a
-        // script, and every window's turn, visit and line (ADR 0030).
+        // script, failures for the mover's next moves (`failMoves`, 0 to
+        // 10), and every window's turn, visit and line (ADR 0030).
         "debugTurn" => {
-            let idle = p.int("idleMs").map(|ms| ms.max(0) as u64);
+            let idle = p.int("idleMs").map(cast::ms);
+            if let Some(n) = p.int("failMoves") {
+                crate::control::turn::fail_moves(u32::try_from(n.clamp(0, 10)).unwrap_or(0));
+            }
             Ok(core.update(cx, |c, _| {
                 if let Some(ms) = idle {
                     c.displays.turns.idle_ms = ms;

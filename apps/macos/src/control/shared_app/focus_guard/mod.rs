@@ -124,18 +124,18 @@ pub(super) struct FocusGuard {
     /// (initialized from capture and never advanced past observed user input)
     /// so user input during an AX write, readback poll, or watch interval stays
     /// visible to subsequent checks.
-    last_read_started: std::sync::Arc<std::sync::Mutex<Instant>>,
+    last_read_started: std::sync::Arc<parking_lot::Mutex<Instant>>,
     /// True if user key/click input arrived during capture's live-focus read
     /// (even after one re-read), so `current_user_window` may be stale and
     /// restoration must refuse (`Unknown`) rather than raising an abandoned window.
     capture_ambiguous: bool,
     /// Newly opened agent/stolen windows persisted across immediate and
     /// post-watch checks on this guard.
-    known_stolen_new: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
+    known_stolen_new: std::sync::Arc<parking_lot::Mutex<Vec<u32>>>,
     /// New windows first observed overlapping user input, persisted across
     /// immediate and post-watch checks (and guard refreshes) so a later calm
     /// check never loses overlap history and adopts an ambiguous window.
-    known_ambiguous_new: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
+    known_ambiguous_new: std::sync::Arc<parking_lot::Mutex<Vec<u32>>>,
 }
 
 /// Resolve the pre-write user window and ambiguity flag from a live focus read
@@ -235,10 +235,25 @@ impl FocusGuard {
             agent_host,
             user_windows_before,
             activity_since: captured_at,
-            last_read_started: std::sync::Arc::new(std::sync::Mutex::new(captured_at)),
+            last_read_started: std::sync::Arc::new(parking_lot::Mutex::new(captured_at)),
             capture_ambiguous,
-            known_stolen_new: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            known_ambiguous_new: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            known_stolen_new: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
+            known_ambiguous_new: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
+        }
+    }
+
+    fn remember(&self, known_stolen: Vec<u32>, known_ambiguous: Vec<u32>) {
+        let mut stolen = self.known_stolen_new.lock();
+        for w in known_stolen {
+            if !stolen.contains(&w) {
+                stolen.push(w);
+            }
+        }
+        let mut ambiguous = self.known_ambiguous_new.lock();
+        for w in known_ambiguous {
+            if !ambiguous.contains(&w) {
+                ambiguous.push(w);
+            }
         }
     }
 
@@ -259,16 +274,8 @@ impl FocusGuard {
             .current_user_window
             .load(std::sync::atomic::Ordering::Relaxed);
         let activity_since = self.activity_since;
-        let mut known_stolen = self
-            .known_stolen_new
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let mut known_ambiguous = self
-            .known_ambiguous_new
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let mut known_stolen = self.known_stolen_new.lock().clone();
+        let mut known_ambiguous = self.known_ambiguous_new.lock().clone();
         let last_read_started = self.last_read_started.clone();
         let outcome = check_and_restore_with_history(
             current_user,
@@ -278,47 +285,8 @@ impl FocusGuard {
             self.capture_ambiguous,
             &mut known_stolen,
             &mut known_ambiguous,
-            || {
-                // Capture `read_started` BEFORE querying `acted_since_prev` so
-                // the `[prev, ...]` and `[read_started, ...]` intervals overlap
-                // with zero gap, and only advance `last_read_started` when no
-                // user input was observed in `[prev, end_of_read]`.
-                let read_started = Instant::now();
-                let prev = *last_read_started.lock().unwrap_or_else(|e| e.into_inner());
-                let acted_before = user_key_or_click_since(activity_since);
-                let acted_since_prev = user_key_or_click_since(prev);
-                let window = ax::strict_focused_window_or_sheet_id(pid);
-                let acted_during_read = user_key_or_click_since(read_started);
-                {
-                    let mut slot = last_read_started.lock().unwrap_or_else(|e| e.into_inner());
-                    advance_last_read_started(
-                        &mut slot,
-                        read_started,
-                        acted_since_prev,
-                        acted_during_read,
-                    );
-                }
-                FocusedSample {
-                    window,
-                    acted_before,
-                    acted_during_read,
-                    acted_since_prev,
-                }
-            },
-            |w| {
-                if crate::mac::input::on_agent_display(w) {
-                    return WindowPlacement::AgentDisplay;
-                }
-                match crate::mac::cg::window_bounds(w) {
-                    Some(bounds) if crate::mac::input::on_agent_display_at(bounds) => {
-                        WindowPlacement::AgentDisplay
-                    }
-                    Some(_) => WindowPlacement::UserDisplay {
-                        standard: ax::window_is_standard(WindowTarget { pid, window_id: w }),
-                    },
-                    None => WindowPlacement::Unlisted,
-                }
-            },
+            || read_focus(pid, activity_since, &last_read_started),
+            |w| placement_of(pid, w),
             |target_user, allowed| {
                 if stopped() {
                     return;
@@ -331,66 +299,28 @@ impl FocusGuard {
                     || !stopped() && allowed() && !stopped(),
                 );
             },
-            |target_user| {
-                let start = Instant::now();
-                loop {
-                    if stopped() {
-                        return false;
-                    }
-                    if ax::strict_focused_window_or_sheet_id(pid) == Some(target_user) {
-                        return true;
-                    }
-                    if start.elapsed() >= Duration::from_millis(100) {
-                        return false;
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            },
+            |target_user| confirm_focused(pid, target_user, stopped),
         );
         if stopped() {
             return Err(stopped_err());
         }
-        {
-            let mut stolen = self
-                .known_stolen_new
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            for w in known_stolen {
-                if !stolen.contains(&w) {
-                    stolen.push(w);
-                }
-            }
-            let mut ambiguous = self
-                .known_ambiguous_new
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            for w in known_ambiguous {
-                if !ambiguous.contains(&w) {
-                    ambiguous.push(w);
-                }
-            }
-        }
-        match outcome {
+        self.remember(known_stolen, known_ambiguous);
+        let outcome = match outcome {
             Ok(Some(new_user_window)) => {
                 self.current_user_window
                     .store(new_user_window, std::sync::atomic::Ordering::Relaxed);
                 return Ok(());
             }
             Ok(None) => return Ok(()),
-            Err(FocusOutcome::Stolen { user_window, .. })
-            | Err(FocusOutcome::Unknown { user_window }) => {
-                self.current_user_window
-                    .store(user_window, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        let Err(outcome) = outcome else {
-            return Ok(());
+            Err(outcome) => outcome,
         };
         let reported_user = match outcome {
             FocusOutcome::Stolen { user_window, .. } | FocusOutcome::Unknown { user_window } => {
                 user_window
             }
         };
+        self.current_user_window
+            .store(reported_user, std::sync::atomic::Ordering::Relaxed);
         let current_beside = Beside {
             focused: reported_user,
             ..self.beside
@@ -398,11 +328,12 @@ impl FocusGuard {
         let n = names(current_beside);
         match outcome {
             FocusOutcome::Stolen { took, restored, .. } => {
-                let took_name = match took == self.beside.target.window_id {
-                    true => format!("your window {}", n.agent),
-                    false => format!("its window {}", title_of(took)),
+                let took_name = if took == self.beside.target.window_id {
+                    format!("your window {}", n.agent)
+                } else {
+                    format!("its window {}", title_of(took))
                 };
-                log::warn!(
+                tracing::warn!(
                     "shared app: {what} moved {}'s focus to window {took}, restored: {restored}",
                     n.app
                 );
@@ -411,7 +342,7 @@ impl FocusGuard {
                 )))
             }
             FocusOutcome::Unknown { .. } => {
-                log::warn!(
+                tracing::warn!(
                     "shared app: {what} finished in {} but Accessibility could not verify focused window",
                     n.app
                 );
@@ -456,51 +387,33 @@ fn classify_focus(
     if now == agent_target || agent_host == Some(now) {
         return FocusStatus::Stolen(now);
     }
-    match placement {
-        WindowPlacement::AgentDisplay => FocusStatus::Stolen(now),
-        WindowPlacement::UserDisplay { standard } => {
-            if now_in_user_windows_before {
-                match user_activity {
-                    UserActivity::ActedDuringRead => FocusStatus::Unknown,
-                    UserActivity::IdleThroughout | UserActivity::ActedBefore => {
-                        FocusStatus::UserSwitched(now)
-                    }
-                }
-            } else {
-                // Any brand-new standard (or unknown-subrole) window on the
-                // user's display after user input since capture is strictly
-                // ambiguous between a user's `Cmd+N` and an agent-opened
-                // window coinciding with earlier user input (e.g. typing or
-                // clicking another window): `CGEventSourceSecondsSinceLastEventType`
-                // cannot tell which key/click happened or whether it opened the
-                // window. Returning `Unknown` neither silently adopts an
-                // agent-opened window as `UserSwitched` nor raises an older
-                // window over the user's `Cmd+N` window.
-                match (standard, user_activity) {
-                    (Some(false), _) => FocusStatus::Stolen(now),
-                    (Some(true) | None, UserActivity::IdleThroughout) => FocusStatus::Stolen(now),
-                    (
-                        Some(true) | None,
-                        UserActivity::ActedBefore | UserActivity::ActedDuringRead,
-                    ) => FocusStatus::Unknown,
-                }
+    let standard = match placement {
+        WindowPlacement::AgentDisplay => return FocusStatus::Stolen(now),
+        WindowPlacement::UserDisplay { standard } => standard,
+        WindowPlacement::Unlisted => None,
+    };
+    if now_in_user_windows_before {
+        match user_activity {
+            UserActivity::ActedDuringRead => FocusStatus::Unknown,
+            UserActivity::IdleThroughout | UserActivity::ActedBefore => {
+                FocusStatus::UserSwitched(now)
             }
         }
-        WindowPlacement::Unlisted => {
-            if now_in_user_windows_before {
-                match user_activity {
-                    UserActivity::ActedDuringRead => FocusStatus::Unknown,
-                    UserActivity::IdleThroughout | UserActivity::ActedBefore => {
-                        FocusStatus::UserSwitched(now)
-                    }
-                }
-            } else {
-                match user_activity {
-                    UserActivity::IdleThroughout => FocusStatus::Stolen(now),
-                    UserActivity::ActedBefore | UserActivity::ActedDuringRead => {
-                        FocusStatus::Unknown
-                    }
-                }
+    } else {
+        // Any brand-new standard (or unknown-subrole) window on the user's
+        // display after user input since capture is strictly ambiguous between
+        // a user's `Cmd+N` and an agent-opened window coinciding with earlier
+        // user input (e.g. typing or clicking another window):
+        // `CGEventSourceSecondsSinceLastEventType` cannot tell which key/click
+        // happened or whether it opened the window. Returning `Unknown` neither
+        // silently adopts an agent-opened window as `UserSwitched` nor raises
+        // an older window over the user's `Cmd+N` window.
+        match (standard, user_activity) {
+            (Some(false), _) | (Some(true) | None, UserActivity::IdleThroughout) => {
+                FocusStatus::Stolen(now)
+            }
+            (Some(true) | None, UserActivity::ActedBefore | UserActivity::ActedDuringRead) => {
+                FocusStatus::Unknown
             }
         }
     }
@@ -508,9 +421,10 @@ fn classify_focus(
 
 /// What the agent is told when the app moved focus off the user's window.
 fn focus_stolen_message(what: &str, app: &str, user: &str, took: &str, restored: bool) -> String {
-    let after = match restored {
-        true => format!("so Agent Screen gave it back to {user}"),
-        false => format!("and Agent Screen could not give focus back to {user}"),
+    let after = if restored {
+        format!("so Agent Screen gave it back to {user}")
+    } else {
+        format!("and Agent Screen could not give focus back to {user}")
     };
     format!(
         "{what} went in, but {app} then moved its focus from the user's window {user} to {took}, {after}. Take a screenshot before you go on."
@@ -565,4 +479,62 @@ where
     let seen = watch.await;
     check().await?;
     Ok(Some(seen))
+}
+
+fn read_focus(
+    pid: i32,
+    activity_since: Instant,
+    last_read_started: &parking_lot::Mutex<Instant>,
+) -> FocusedSample {
+    // Capture `read_started` BEFORE querying `acted_since_prev` so
+    // the `[prev, ...]` and `[read_started, ...]` intervals overlap
+    // with zero gap, and only advance `last_read_started` when no
+    // user input was observed in `[prev, end_of_read]`.
+    let read_started = Instant::now();
+    let prev = *last_read_started.lock();
+    let acted_before = user_key_or_click_since(activity_since);
+    let acted_since_prev = user_key_or_click_since(prev);
+    let window = ax::strict_focused_window_or_sheet_id(pid);
+    let acted_during_read = user_key_or_click_since(read_started);
+    {
+        let mut slot = last_read_started.lock();
+        advance_last_read_started(&mut slot, read_started, acted_since_prev, acted_during_read);
+    }
+    FocusedSample {
+        window,
+        acted_before,
+        acted_during_read,
+        acted_since_prev,
+    }
+}
+
+fn placement_of(pid: i32, w: u32) -> WindowPlacement {
+    if crate::mac::input::on_agent_display(w) {
+        return WindowPlacement::AgentDisplay;
+    }
+    match crate::mac::cg::window_bounds(w) {
+        Some(bounds) if crate::mac::input::on_agent_display_at(bounds) => {
+            WindowPlacement::AgentDisplay
+        }
+        Some(_) => WindowPlacement::UserDisplay {
+            standard: ax::window_is_standard(WindowTarget { pid, window_id: w }),
+        },
+        None => WindowPlacement::Unlisted,
+    }
+}
+
+fn confirm_focused(pid: i32, target_user: u32, stopped: &dyn Fn() -> bool) -> bool {
+    let start = Instant::now();
+    loop {
+        if stopped() {
+            return false;
+        }
+        if ax::strict_focused_window_or_sheet_id(pid) == Some(target_user) {
+            return true;
+        }
+        if start.elapsed() >= Duration::from_millis(100) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

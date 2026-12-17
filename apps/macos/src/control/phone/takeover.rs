@@ -1,10 +1,8 @@
-//! Help Requests and Takeover on a phone: `requestHelp`, `requestControl`
-//! and `waitForControl` (ADR 0033).
+//! Help Request and Takeover handover handlers for Connected Phone Screens.
 
-use crate::control::agent::Args;
+use crate::control::agent::{Args, wire};
 use crate::control::server::ControlError;
 use crate::core::Core;
-use agent_screen_model::access;
 use agent_screen_model::phone::PhoneInfo;
 use futures::FutureExt;
 use gpui::{AsyncApp, Entity};
@@ -17,20 +15,7 @@ pub(super) fn request_help(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    let reason = p
-        .string("reason")
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| ControlError::invalid("reason is required"))?;
-    let steps: Vec<String> =
-        p.0.get("steps")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
+    let wire::RequestHelpParams { reason, steps, .. } = wire::request_help_params(p)?;
     // As on a display, the Help Request opens without a Takeover: the
     // user takes over from the Help Card or the Viewer, or lets the agent
     // continue (ADR 0033).
@@ -41,8 +26,8 @@ pub(super) fn request_help(
     Ok(json!({}))
 }
 
-/// As for a display: the request goes, a Takeover stays.
 pub(super) fn withdraw_help(core: &Entity<Core>, info: &PhoneInfo, cx: &mut AsyncApp) -> Value {
+    // As for a display: the request goes, a Takeover stays.
     let withdrawn = core.update(cx, |c, cx| {
         let had = c.phones.clear_help(&info.id);
         if had {
@@ -53,27 +38,20 @@ pub(super) fn withdraw_help(core: &Entity<Core>, info: &PhoneInfo, cx: &mut Asyn
     json!({ "withdrawn": withdrawn })
 }
 
-/// The agent continues on the user's relayed words, ending the Help Request.
 pub(super) fn answer_help(
     core: &Entity<Core>,
     info: &PhoneInfo,
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    let words = p
-        .string("userInstruction")
-        .map(|w| access::user_instruction(&w))
-        .transpose()
-        .map_err(ControlError::invalid)?;
-    if let Some(words) = &words {
-        log::info!(
-            "phone {}: help answered on the user's words as the agent relayed them: {words:?}",
-            info.id
-        );
-    }
+    let words = wire::answer_help_params(p)?;
+    tracing::info!(
+        "phone {}: help answered on the user's words as the agent relayed them: {words:?}",
+        info.id
+    );
     core.update(cx, |c, cx| {
         c.continue_phone(&info.id, cx);
-        if let (Some(words), Some(phone)) = (words, c.phones.get_mut(&info.id)) {
+        if let Some(phone) = c.phones.get_mut(&info.id) {
             phone.user_instruction = Some(words);
         }
         cx.notify();
@@ -87,58 +65,52 @@ pub(super) fn request_control(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    if let Some(words) = p.string("userInstruction") {
-        let words = access::user_instruction(&words).map_err(ControlError::invalid)?;
-        let to_user = match p.string("control").as_deref() {
-            None | Some("agent") => false,
-            Some("user") => true,
-            Some(_) => return Err(ControlError::invalid("control must be agent or user")),
-        };
-        let changed = core.update(cx, |c, cx| {
-            let changed = if to_user {
-                c.take_over_phone(&info.id, cx)
-            } else {
-                c.hand_back_phone(&info.id, cx)
-            };
-            if let Some(phone) = c.phones.get_mut(&info.id) {
-                phone.user_instruction = Some(words.clone());
-            }
-            cx.notify();
-            changed
-        });
-        log::info!(
-            "phone {}: {} on the user's words as the agent relayed them: {words:?} (changed: {changed})",
-            info.id,
-            if to_user { "pause" } else { "handBack" }
-        );
-        return Ok(json!({ "changed": changed }));
-    }
-    if p.string("resume").is_some() {
-        // A phone's Takeover has no Done Signals: only the user's hand-back
-        // or their words end it.
-        return Ok(json!({ "resumed": false, "refused": "noSignal" }));
-    }
-    let reason = p
-        .string("reason")
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| ControlError::invalid("reason is required"))?;
-    let (in_takeover, asked) = core.update(cx, |c, cx| {
-        let in_takeover = c.phones.get(&info.id).is_some_and(|p| p.takeover);
-        let already = c
-            .phones
-            .get(&info.id)
-            .is_some_and(|p| p.control_request.is_some());
-        let asked = c.phones.request_control(&info.id, reason);
-        if asked {
-            cx.notify();
+    match wire::request_control_params(p)? {
+        wire::RequestControlParams::Chat { words, to_user } => {
+            let changed = core.update(cx, |c, cx| {
+                let changed = if to_user {
+                    c.take_over_phone(&info.id, cx)
+                } else {
+                    c.hand_back_phone(&info.id, cx)
+                };
+                if let Some(phone) = c.phones.get_mut(&info.id) {
+                    phone.user_instruction = Some(words.clone());
+                }
+                cx.notify();
+                changed
+            });
+            tracing::info!(
+                "phone {}: {} on the user's words as the agent relayed them: {words:?} (changed: {changed})",
+                info.id,
+                if to_user { "pause" } else { "handBack" }
+            );
+            Ok(json!({ "changed": changed }))
         }
-        (in_takeover, already)
-    });
-    let mut out = json!({});
-    if in_takeover && asked {
-        out["alreadyAsked"] = json!(true);
+        wire::RequestControlParams::Resume { .. } => {
+            // A phone's Takeover has no Done Signals: only the user's hand-back
+            // or their words end it.
+            Ok(json!({ "resumed": false, "refused": "noSignal" }))
+        }
+        wire::RequestControlParams::Ask { reason } => {
+            let (in_takeover, asked) = core.update(cx, |c, cx| {
+                let in_takeover = c.phones.get(&info.id).is_some_and(|p| p.takeover);
+                let already = c
+                    .phones
+                    .get(&info.id)
+                    .is_some_and(|p| p.control_request.is_some());
+                let asked = c.phones.request_control(&info.id, reason);
+                if asked {
+                    cx.notify();
+                }
+                (in_takeover, already)
+            });
+            let mut out = json!({});
+            if in_takeover && asked {
+                out["alreadyAsked"] = json!(true);
+            }
+            Ok(out)
+        }
     }
-    Ok(out)
 }
 
 /// Wait until the user hands the phone back, in the reply shape
@@ -149,8 +121,8 @@ pub(super) async fn wait_for_control(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    let timeout = p
-        .number("timeoutSeconds")
+    let timeout = wire::wait_for_control_params(p)
+        .timeout_seconds
         .unwrap_or(100.0)
         .clamp(0.0, 600.0);
     let (in_takeover, help, asked) = core.read_with(cx, |c, _| {

@@ -1,4 +1,4 @@
-use super::{AutonomyItems, Shell, shown_client};
+use super::{AutonomyItems, Shell, open_with, shown_client};
 use crate::i18n::t;
 use crate::mac::aerospace;
 use crate::mac::native::{self, MenuAction};
@@ -6,14 +6,11 @@ use crate::mac::{menubar, update};
 use crate::model::{EndReason, WindowTarget};
 use crate::ui::peek;
 use gpui::{App, AppContext, Context};
+use objc2_app_kit::NSEventModifierFlags;
 
 /// "Safari — Flights", or just the app when the title adds nothing.
 pub(super) fn name(app: &str, title: &str) -> String {
-    if title.is_empty() || title == app {
-        app.to_string()
-    } else {
-        format!("{app} — {title}")
-    }
+    crate::ui::window_picker::window_label(app, title)
 }
 
 impl Shell {
@@ -22,21 +19,20 @@ impl Shell {
     /// overflowing ones, and while an app on an Agent Display is frontmost,
     /// macOS draws the icon in that display's menu bar.
     /// Which picture the menu bar icon shows.
-    pub fn icon_state(&self) -> &'static str {
+    pub(crate) fn icon_state(&self) -> &'static str {
         self.icon.state()
     }
 
-    pub fn icon_tint(&self) -> Option<&'static str> {
+    pub(crate) fn icon_tint(&self) -> Option<&'static str> {
         self.icon.tint()
     }
 
     /// The update the icon's tooltip names, for `debugIcon`.
-    pub fn icon_update(&self) -> Option<String> {
+    pub(crate) fn icon_update(&self) -> Option<String> {
         self.icon.update()
     }
 
-    pub(super) fn status_menu(&self, cx: &App) {
-        let menu = native::Menu::new("Agent Screen");
+    fn status_menu_setup(&self, menu: &native::Menu) {
         let missing = self.permissions.missing();
         if !missing.is_empty() {
             let names: Vec<&str> = missing.iter().map(|p| p.name()).collect();
@@ -99,6 +95,11 @@ impl Shell {
             },
         };
         menu.separator();
+    }
+
+    pub(super) fn status_menu(&self, cx: &App) {
+        let menu = native::Menu::new("Agent Screen");
+        self.status_menu_setup(&menu);
         let core = self.core.read(cx);
         let ordered = peek::ordered(core);
         let user_displays: Vec<_> = core.displays.user_displays().collect();
@@ -138,14 +139,14 @@ impl Shell {
         }
         self.autonomy_menu(&menu, cx);
         let create = menu.action(t("New Display", "新建显示器"), MenuAction::CreateDisplay);
-        native::set_key_equivalent(&create, "n", true, false, false, false);
+        native::set_key_equivalent(&create, "n", NSEventModifierFlags::Command);
         menu.action(t("Add Device…", "添加设备…"), MenuAction::AddDevice);
         menu.action(t("Recordings…", "录制列表…"), MenuAction::OpenRecordings);
         menu.action(t("Displays…", "显示器…"), MenuAction::OpenDisplays);
         menu.separator();
         // Agents, wallpaper, AeroSpace and the optional helpers.
         let settings = menu.action(t("Settings…", "设置…"), MenuAction::OpenSettings);
-        native::set_key_equivalent(&settings, ",", true, false, false, false);
+        native::set_key_equivalent(&settings, ",", NSEventModifierFlags::Command);
         menu.action(
             t("Report a Problem…", "报告问题…"),
             MenuAction::ReportProblem,
@@ -170,19 +171,19 @@ impl Shell {
             t("Quit Agent Screen", "退出 Agent Screen"),
             MenuAction::Quit,
         );
-        native::set_key_equivalent(&quit, "q", true, false, false, false);
+        native::set_key_equivalent(&quit, "q", NSEventModifierFlags::Command);
         self.icon.pop_up(menu.into_native());
     }
 
-    pub(super) fn menu(&mut self, action: MenuAction, cx: &mut Context<Self>) {
-        match action {
+    pub(super) fn menu(&mut self, action: &MenuAction, cx: &mut Context<Self>) {
+        match *action {
             MenuAction::CreateDisplay => self.create_display(cx),
             MenuAction::AddDevice => self.open_device_card(cx),
             MenuAction::AllowNewDisplays => crate::mac::display::allow_new_displays(),
             MenuAction::OpenSettings => self.open_setup(cx),
             MenuAction::OpenRecordings => self.open_recordings(cx),
             MenuAction::OpenDisplays => self.open_displays(None, true, cx),
-            MenuAction::ReportProblem => self.report_problem(cx),
+            MenuAction::ReportProblem => Self::report_problem(cx),
             MenuAction::OpenReported { index } => {
                 if let Some(report) = self.reports.reported().nth(index) {
                     crate::reports::open(&report.url);
@@ -198,7 +199,7 @@ impl Shell {
             }
             MenuAction::StopAutonomy => self.stop_autonomy(crate::autonomy::Source::Menu, cx),
             MenuAction::ChooseAutonomy { mode } => {
-                self.choose_autonomy(mode, crate::autonomy::Source::Menu, cx)
+                self.choose_autonomy(mode, crate::autonomy::Source::Menu, cx);
             }
             MenuAction::ToggleUserDisplays => {
                 let on = !crate::autonomy::user_displays();
@@ -234,9 +235,7 @@ impl Shell {
                     t("Open Config", "打开配置"),
                 );
                 if go && let Some(config) = aerospace::config_path() {
-                    let _ = std::process::Command::new("/usr/bin/open")
-                        .arg(config)
-                        .spawn();
+                    open_with(&[config.as_os_str()]);
                 }
             }
             MenuAction::IgnoreInAeroSpace => self.ignore_in_aerospace(cx),
@@ -292,7 +291,9 @@ impl Shell {
                     {
                         element.perform("AXPress");
                     } else {
-                        log::info!("menu strip: no window of the app on the display, not pressed");
+                        tracing::info!(
+                            "menu strip: no window of the app on the display, not pressed"
+                        );
                     }
                 })
                 .detach();
@@ -306,7 +307,13 @@ impl Shell {
         let items = self.autonomy_items(cx);
         if let Some(stop) = &items.stop {
             let stop = menu.action(stop, MenuAction::StopAutonomy);
-            native::set_key_equivalent(&stop, ".", true, false, true, true);
+            native::set_key_equivalent(
+                &stop,
+                ".",
+                NSEventModifierFlags::Command
+                    | NSEventModifierFlags::Option
+                    | NSEventModifierFlags::Control,
+            );
         }
         let sub = native::Menu::new("Autonomy");
         for (mode, title, checked) in &items.modes {
@@ -343,7 +350,7 @@ impl Shell {
         menu.separator();
     }
 
-    pub fn autonomy_items(&self, cx: &App) -> AutonomyItems {
+    pub(crate) fn autonomy_items(&self, cx: &App) -> AutonomyItems {
         use agent_screen_model::autonomy::Mode;
         let autonomy = &self.core.read(cx).autonomy;
         let current = autonomy.mode();

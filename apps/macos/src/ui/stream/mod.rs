@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 /// A display has a new frame.
-pub struct NewFrame(pub DisplayId);
+pub(crate) struct NewFrame(pub DisplayId);
 
 thread_local! {
     static GLOBAL: std::cell::RefCell<Option<gpui::WeakEntity<Streams>>> =
@@ -29,12 +29,12 @@ thread_local! {
 }
 
 /// The app's streams, for the control socket's settle wait.
-pub fn global() -> Option<Entity<Streams>> {
-    GLOBAL.with(|g| g.borrow().as_ref().and_then(|w| w.upgrade()))
+pub(crate) fn global() -> Option<Entity<Streams>> {
+    GLOBAL.with(|g| g.borrow().as_ref().and_then(gpui::WeakEntity::upgrade))
 }
 
-pub struct Streams {
-    streams: HashMap<DisplayId, Stream>,
+pub(crate) struct Streams {
+    active: HashMap<DisplayId, Stream>,
     frames: HashMap<DisplayId, CVPixelBuffer>,
     wake: mpsc::UnboundedSender<DisplayId>,
     /// A capture, by display and serial, needs starting again.
@@ -44,11 +44,11 @@ pub struct Streams {
 impl EventEmitter<NewFrame> for Streams {}
 
 impl Streams {
-    pub fn new(cx: &mut App) -> Entity<Streams> {
+    pub(crate) fn new(cx: &mut App) -> Entity<Self> {
         let (wake, mut woken) = mpsc::unbounded::<DisplayId>();
         let (broken, mut breaks) = mpsc::unbounded::<(DisplayId, u64)>();
-        let entity = cx.new(|_| Streams {
-            streams: HashMap::new(),
+        let entity = cx.new(|_| Self {
+            active: HashMap::new(),
             frames: HashMap::new(),
             wake,
             broken,
@@ -60,16 +60,13 @@ impl Streams {
             while let Some(id) = woken.next().await {
                 let Some(this) = weak.upgrade() else { break };
                 this.update(cx, |streams, cx| {
-                    let Some(stream) = streams.streams.get_mut(&id) else {
+                    let Some(stream) = streams.active.get_mut(&id) else {
                         return;
                     };
                     // Clear before `take()` so any frame arriving concurrently
                     // queues another wake rather than being missed.
                     stream.wake_pending.store(false, Ordering::SeqCst);
-                    let from = stream
-                        .latest
-                        .from
-                        .load(std::sync::atomic::Ordering::Relaxed);
+                    let from = stream.latest.from.load(Ordering::Relaxed);
                     if let Some(frame) = stream.latest.take() {
                         // Only the current capture's frame shows that it
                         // works: the one it replaced may still deliver.
@@ -100,14 +97,14 @@ impl Streams {
 
     /// The display's latest frame and change count, to watch off the main
     /// thread.
-    pub fn latest(&self, id: DisplayId) -> Option<Arc<Latest>> {
-        self.streams.get(&id).map(|s| s.latest.clone())
+    pub(crate) fn latest(&self, id: DisplayId) -> Option<Arc<Latest>> {
+        self.active.get(&id).map(|s| s.latest.clone())
     }
 
     /// Leave out of every running capture the status items that appeared
     /// since it started. Lists shareable content off the main thread.
-    pub fn refresh_filters(&self, cx: &mut Context<Self>) {
-        for (&id, stream) in &self.streams {
+    pub(crate) fn refresh_filters(&self, cx: &mut Context<Self>) {
+        for (&id, stream) in &self.active {
             if let Some(capture) = stream.capture.clone() {
                 cx.background_spawn(async move { capture.refresh_filter(id) })
                     .detach();
@@ -116,22 +113,22 @@ impl Streams {
     }
 
     /// Whether the display's stream showed another display last.
-    pub fn misrouted(&self, id: DisplayId) -> bool {
-        self.streams
+    pub(crate) fn misrouted(&self, id: DisplayId) -> bool {
+        self.active
             .get(&id)
             .and_then(|s| s.capture.as_ref())
             .is_some_and(|c| c.misrouted())
     }
 
     /// The newest frame of a display.
-    pub fn frame(&self, id: DisplayId) -> Option<CVPixelBuffer> {
+    pub(crate) fn frame(&self, id: DisplayId) -> Option<CVPixelBuffer> {
         self.frames.get(&id).cloned()
     }
 
     /// `who` wants frames of `id` at `fps` and `pixels`; 0 fps stops
     /// wanting them. The capture runs at the highest rate and the largest
     /// size anyone wants: a thumbnail alone needs a fraction of the pixels.
-    pub fn want(
+    pub(crate) fn want(
         &mut self,
         id: DisplayId,
         who: &'static str,
@@ -140,7 +137,7 @@ impl Streams {
         cx: &mut Context<Self>,
     ) {
         let has_frame = self.frames.contains_key(&id);
-        let stream = self.streams.entry(id).or_insert_with(Stream::new);
+        let stream = self.active.entry(id).or_insert_with(Stream::new);
         let has_capture = stream.capture.is_some();
         let plan = stream.apply_want(
             who,
@@ -166,7 +163,7 @@ impl Streams {
             WantPlan::NoOp => {}
             WantPlan::Start => self.start(id, cx),
             WantPlan::Stop => {
-                if let Some(capture) = self.streams.get_mut(&id).and_then(|s| s.capture.take()) {
+                if let Some(capture) = self.active.get_mut(&id).and_then(|s| s.capture.take()) {
                     cx.background_spawn(async move { drop(capture) }).detach();
                 }
             }
@@ -175,7 +172,7 @@ impl Streams {
                 // resized in place, or running with no cached frame yet, a still
                 // display would keep showing the small or missing picture. A new
                 // stream sends one at once.
-                if let Some(capture) = self.streams.get_mut(&id).and_then(|s| s.capture.take()) {
+                if let Some(capture) = self.active.get_mut(&id).and_then(|s| s.capture.take()) {
                     cx.background_spawn(async move { drop(capture) }).detach();
                 }
                 if start_now {
@@ -183,13 +180,13 @@ impl Streams {
                 }
             }
             WantPlan::Reconfigure => {
-                if let Some(stream) = self.streams.get(&id)
+                if let Some(stream) = self.active.get(&id)
                     && let Some(capture) = stream.capture.clone()
                 {
                     let target = stream.target.clone();
                     cx.background_spawn(async move {
                         if let Err(error) = capture.reconfigure(&target) {
-                            log::warn!("capture for display {id} kept its old rate: {error}");
+                            tracing::warn!("capture for display {id} kept its old rate: {error}");
                         }
                     })
                     .detach();
@@ -201,9 +198,12 @@ impl Streams {
     /// Start capturing at the rate the stream should run at. When the
     /// start lands, the stream may want another rate, or none.
     fn start(&mut self, id: DisplayId, cx: &mut Context<Self>) {
-        let Some(stream) = self.streams.get_mut(&id) else {
+        let Some(stream) = self.active.get_mut(&id) else {
             return;
         };
+        if stream.latest.user_stopped() {
+            return;
+        }
         stream.starting = true;
         let (fps, pixels) = stream.running;
         let latest = stream.latest.clone();
@@ -213,6 +213,7 @@ impl Streams {
             pending: stream.wake_pending.clone(),
             min_interval_ns: stream.ui_min_interval_ns.clone(),
         };
+        let display = latest.clone();
         let broken = self.broken.clone();
         let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
@@ -220,8 +221,11 @@ impl Streams {
                 .background_executor()
                 .spawn(async move { capture::start(id, pixels, fps, latest, wake, broken, bg) })
                 .await;
-            let _ = this.update(cx, |streams, cx| {
-                let stream = streams.streams.get_mut(&id);
+            this.update(cx, |streams, cx| {
+                let stream = streams
+                    .active
+                    .get_mut(&id)
+                    .filter(|s| Arc::ptr_eq(&s.latest, &display));
                 match (stream, result) {
                     (Some(stream), Ok(capture)) => {
                         stream.starting = false;
@@ -229,7 +233,7 @@ impl Streams {
                         stream.retry_at = None;
                         let capture = Arc::new(capture);
                         let running = stream.running;
-                        if running.0 == 0 {
+                        if running.0 == 0 || stream.latest.user_stopped() {
                             cx.background_spawn(async move { drop(capture) }).detach();
                             return;
                         }
@@ -249,18 +253,21 @@ impl Streams {
                         if running != (fps, pixels) {
                             let target = stream.target.clone();
                             cx.background_spawn(async move {
-                                let _ = capture.reconfigure(&target);
+                                capture.reconfigure(&target).ok();
                             })
                             .detach();
                         }
                     }
                     (Some(stream), Err(error)) => {
-                        if stream.failures == 0 {
-                            log::warn!("capture for display {id} failed: {error}");
-                        } else {
-                            log::debug!("capture for display {id} failed again: {error}");
-                        }
                         stream.starting = false;
+                        if stream.latest.user_stopped() {
+                            return;
+                        }
+                        if stream.failures == 0 {
+                            tracing::warn!("capture for display {id} failed: {error}");
+                        } else {
+                            tracing::debug!("capture for display {id} failed again: {error}");
+                        }
                         // A display macOS mixes up with another, or a stream
                         // that keeps failing to start, drops any old cached
                         // frame so the surfaces say they wait for a picture
@@ -284,7 +291,8 @@ impl Streams {
                     }
                     (None, Err(_)) => {}
                 }
-            });
+            })
+            .ok();
         })
         .detach();
     }
@@ -293,9 +301,9 @@ impl Streams {
     /// stopped, and every stream waiting out a restart: after a display
     /// change, an unlock or a wake, a new stream may get the right picture
     /// at once.
-    pub fn restart_misrouted(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn restart_misrouted(&mut self, cx: &mut Context<Self>) {
         let broken: Vec<(DisplayId, u64)> = self
-            .streams
+            .active
             .iter()
             .filter_map(|(&id, s)| {
                 s.capture
@@ -308,13 +316,13 @@ impl Streams {
             self.repair(id, serial, cx);
         }
         let waiting: Vec<DisplayId> = self
-            .streams
+            .active
             .iter()
             .filter(|(_, s)| s.idle())
             .map(|(&id, _)| id)
             .collect();
         for id in waiting {
-            if let Some(stream) = self.streams.get_mut(&id) {
+            if let Some(stream) = self.active.get_mut(&id) {
                 stream.breaks = 0;
             }
             self.start(id, cx);
@@ -327,9 +335,23 @@ impl Streams {
     /// the first restart, a moment old and of the right display; after
     /// that the surfaces say they wait for a picture.
     fn repair(&mut self, id: DisplayId, serial: u64, cx: &mut Context<Self>) {
-        let Some(stream) = self.streams.get_mut(&id) else {
+        let Some(stream) = self.active.get_mut(&id) else {
             return;
         };
+        // A user stop applies to this display even during resize or startup.
+        if stream.latest.user_stopped() {
+            if let Some(capture) = stream.capture.take() {
+                cx.background_spawn(async move { drop(capture) }).detach();
+            }
+            stream.stop_sharing();
+            // A feed can serve a cached JPEG or take its own first
+            // screenshot even when the shared stream has no frame.
+            crate::web::expire_display(id);
+            self.frames.remove(&id);
+            cx.emit(NewFrame(id));
+            cx.notify();
+            return;
+        }
         if stream.capture.as_ref().map(|c| c.serial()) != Some(serial) {
             return;
         }
@@ -340,7 +362,7 @@ impl Streams {
         if drop_cached_frame && self.frames.remove(&id).is_some() {
             cx.notify();
         }
-        log::info!(
+        tracing::info!(
             "display {id}: its stream starts again in {wait:?} ({} in a row)",
             stream.breaks
         );
@@ -354,11 +376,12 @@ impl Streams {
             if !wait.is_zero() {
                 cx.background_executor().timer(wait).await;
             }
-            let _ = this.update(cx, |streams, cx| {
-                if streams.streams.get(&id).is_some_and(Stream::idle) {
+            this.update(cx, |streams, cx| {
+                if streams.active.get(&id).is_some_and(Stream::idle) {
                     streams.start(id, cx);
                 }
-            });
+            })
+            .ok();
         })
         .detach();
     }
@@ -366,21 +389,22 @@ impl Streams {
     /// Each stream's state, for `debugStreams`: whether it runs, shows
     /// another screen, or needs starting again, its frames delivered, and
     /// how often it was started again.
-    pub fn debug(&self) -> Vec<serde_json::Value> {
-        let mut ids: Vec<_> = self.streams.keys().copied().collect();
+    pub(crate) fn debug(&self) -> Vec<serde_json::Value> {
+        let mut ids: Vec<_> = self.active.keys().copied().collect();
         ids.sort_unstable();
         ids.iter()
             .map(|id| {
-                let s = &self.streams[id];
+                let s = &self.active[id];
                 let mut wants: Vec<&str> = s.wants.keys().copied().collect();
                 wants.sort_unstable();
                 serde_json::json!({
                     "displayId": id,
                     "running": s.capture.is_some(),
+                    "userStopped": s.latest.user_stopped(),
                     "starting": s.starting,
                     "misrouted": s.capture.as_ref().is_some_and(|c| c.misrouted()),
                     "broken": s.capture.as_ref().is_some_and(|c| c.broken()),
-                    "delivered": s.latest.delivered.load(std::sync::atomic::Ordering::Relaxed),
+                    "delivered": s.latest.delivered.load(Ordering::Relaxed),
                     "hasFrame": self.frames.contains_key(id),
                     "breaks": s.breaks,
                     "repairs": s.repairs,
@@ -393,7 +417,7 @@ impl Streams {
 
     /// Subscribe `"web"` to `id` at `fps` and `pixels`, returning the shared
     /// `Latest` handle for off-thread JPEG encoding.
-    pub fn subscribe_web(
+    pub(crate) fn subscribe_web(
         &mut self,
         id: DisplayId,
         fps: i32,
@@ -401,14 +425,14 @@ impl Streams {
         cx: &mut Context<Self>,
     ) -> Arc<Latest> {
         self.want(id, "web", fps, pixels, cx);
-        self.streams
+        self.active
             .get(&id)
             .map(|s| s.latest.clone())
             .unwrap_or_default()
     }
 
-    pub fn drop_display(&mut self, id: DisplayId, cx: &mut Context<Self>) {
-        if let Some(stream) = self.streams.remove(&id) {
+    pub(crate) fn drop_display(&mut self, id: DisplayId, cx: &mut Context<Self>) {
+        if let Some(stream) = self.active.remove(&id) {
             stream.latest.clear();
             if let Some(capture) = stream.capture {
                 cx.background_spawn(async move { drop(capture) }).detach();

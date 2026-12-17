@@ -11,7 +11,7 @@ use agent_screen_model::shared_app::Front;
 use gpui::{AsyncApp, Entity};
 use std::time::{Duration, Instant};
 
-/// set_value's AX and input calls on one element, each off the main
+/// `set_value`'s AX and input calls on one element, each off the main
 /// thread, as an app may take up to the 1 s timeout to answer.
 pub(in crate::control::agent) struct AxValues<'a> {
     /// Whether the element is a password field (by role or subrole), known once
@@ -95,12 +95,7 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
         facts
     }
 
-    async fn choose_in_page(
-        &mut self,
-        title: &str,
-        shown: &str,
-    ) -> crate::control::values::PageChoice {
-        use crate::control::values::PageChoice;
+    async fn choose_in_page(&mut self, title: &str, shown: &str) -> devtools::SelectChoice {
         use devtools::SelectChoice;
         let item = ax::Sendable(self.element.clone());
         let fallback = self.window;
@@ -110,30 +105,20 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
         let within = self.bounds;
         off(self.cx, move || {
             let Some(target) = popup_window(item.get(), fallback) else {
-                return PageChoice::Unpiped;
+                return SelectChoice::Unpiped;
             };
             let (Some(bounds), Some(frame)) =
                 (cg::window_bounds(target.window_id), ax::frame(item.get()))
             else {
-                return PageChoice::Unpiped;
+                return SelectChoice::Unpiped;
             };
             let at = frame.mid();
             if !within.contains(at) {
-                return PageChoice::Unpiped;
+                return SelectChoice::Unpiped;
             }
-            match devtools::choose_option(target, bounds, at, &title, &shown, || {
+            devtools::choose_option(target, bounds, at, &title, &shown, || {
                 forwarder.agent_stopped()
-            }) {
-                SelectChoice::Unpiped => PageChoice::Unpiped,
-                SelectChoice::NotSelect => PageChoice::NotSelect,
-                SelectChoice::Elsewhere => PageChoice::Elsewhere,
-                SelectChoice::Chosen => PageChoice::Chosen,
-                SelectChoice::Already => PageChoice::Already,
-                SelectChoice::Missing { shown, near } => PageChoice::Missing { shown, near },
-                SelectChoice::Disabled => PageChoice::Disabled,
-                SelectChoice::Unknown(why) => PageChoice::Unknown(why),
-                SelectChoice::Stopped => PageChoice::Stopped,
-            }
+            })
         })
         .await
     }
@@ -267,7 +252,7 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
                     }
                     return value;
                 }
-                futures::future::Either::Right((_, _)) => continue,
+                futures::future::Either::Right(((), _)) => {}
             }
         }
     }
@@ -309,8 +294,12 @@ async fn gcd_timer(delay: Duration) {
     let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
         DispatchQueueGlobalPriority::High,
     ));
-    let _ = queue.after(when, move || {
-        let _ = tx.send(());
-    });
-    let _ = rx.await;
+    if let Err(e) = queue.after(when, move || {
+        // The waiter already left when this send fails.
+        tx.send(()).ok();
+    }) {
+        tracing::warn!("control: couldn't schedule the GCD timer: {e:?}");
+    }
+    // A dropped sender means the timer never ran; either way the wait is over.
+    rx.await.ok();
 }

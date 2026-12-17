@@ -1,6 +1,8 @@
 //! `EraMesh` and Tailscale: peers and forwards parsed from their status JSON,
 //! and SOCKS5 routing through the `EraMesh` proxy.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 use crate::remote_phone::DEFAULT_ADB_PORT;
 use crate::remote_phone::DEFAULT_MJPEG_PORT;
 use crate::remote_phone::DEFAULT_WDA_PORT;
@@ -10,9 +12,9 @@ use crate::remote_phone::RemoteKind;
 use crate::remote_phone::classify_host_network;
 use crate::remote_phone::host::sanitize_host;
 use crate::remote_phone::host::split_host_port;
+use alloc::collections::BTreeMap;
+use core::net::IpAddr;
 use serde_json::Value;
-use std::collections::BTreeMap;
-use std::net::IpAddr;
 
 /// One discovered peer from `EraMesh` or Tailscale.
 #[derive(Clone, Debug, PartialEq, Eq)]

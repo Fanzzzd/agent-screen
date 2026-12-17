@@ -3,10 +3,12 @@
 //! Keeps the user's real pointer off Hidden Displays owned by Agent Screen
 //! (active Agent Displays, Spares, retiring displays, fillers, and other
 //! instances' virtual displays), while leaving physical User Displays,
-//! Universal Control peer Macs, and AeroSpace's closet untouched — and never
-//! remembering a Hidden Display or AeroSpace's closet as a safe return point.
+//! Universal Control peer Macs, and `AeroSpace`'s closet untouched — and never
+//! remembering a Hidden Display or `AeroSpace`'s closet as a safe return point.
 
 use crate::model::{DisplayId, Rect};
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// How the cursor guard treats an active display.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -16,12 +18,16 @@ pub enum GuardRole {
     /// Agent Screen virtual display (live, Spare, retiring, filler, or another
     /// instance's). The pointer must not stay here.
     Guarded,
-    /// Display the guard neither blocks nor treats as a user screen (AeroSpace's
-    /// closet, or a display temporarily allowed for Viewer Passthrough).
+    /// Display the guard neither blocks nor treats as a user screen (`AeroSpace`'s
+    /// closet, or a display temporarily allowed for Release Pointer).
     Ignored,
 }
 
 /// Classify a display for cursor guarding.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "independent facts the shell reports, each named at the call site"
+)]
 pub fn classify_display(
     is_agent_screen: bool,
     is_closet: bool,
@@ -64,7 +70,7 @@ pub enum Decision {
     /// Cursor is on a physical User Display: remember `last_good`.
     Keep { last_good: (f64, f64) },
     /// Cursor is off guarded displays and off User Displays (e.g. Universal
-    /// Control or AeroSpace's closet), or no User Display is awake: do nothing
+    /// Control or `AeroSpace`'s closet), or no User Display is awake: do nothing
     /// and preserve the prior `last_good`.
     Ignore,
     /// Cursor is on a guarded Hidden Display: move it back to `to`.

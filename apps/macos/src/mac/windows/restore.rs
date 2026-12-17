@@ -3,31 +3,21 @@ use crate::mac::{ax, cg};
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::bring_out;
 use agent_screen_model::bring_out::{AppState, Undo};
+use agent_screen_model::stranding::ReturnFrame;
 use objc2_application_services::AXUIElement;
 
 /// Why putting a window back into the Dock did not fully succeed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PutBackError {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum PutBackError {
     /// Accessibility couldn't reach the window.
+    #[error("its window is gone, or on a Space Accessibility can't reach")]
     Unavailable,
     /// The window did not minimize; it stays on the Agent Display.
+    #[error("it didn't go back into the Dock")]
     NotMinimized,
     /// The window minimized into the Dock, but restoring its old frame failed.
+    #[error("it went back into the Dock, but its old frame couldn't be restored")]
     FrameNotRestored,
-}
-
-impl std::fmt::Display for PutBackError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            PutBackError::Unavailable => {
-                f.write_str("its window is gone, or on a Space Accessibility can't reach")
-            }
-            PutBackError::NotMinimized => f.write_str("it didn't go back into the Dock"),
-            PutBackError::FrameNotRestored => {
-                f.write_str("it went back into the Dock, but its old frame couldn't be restored")
-            }
-        }
-    }
 }
 
 pub(super) struct UndoOutcome {
@@ -38,7 +28,7 @@ pub(super) struct UndoOutcome {
 /// Put a window `bring_out` took out of the Dock back there, at `home`,
 /// its frame there: hidden with its app when the app may hide
 /// (`bring_out::put_back`). Blocking.
-pub fn put_back(target: WindowTarget, home: Rect) -> Result<(), PutBackError> {
+pub(crate) fn put_back(target: WindowTarget, home: ReturnFrame) -> Result<(), PutBackError> {
     let window = ax::window_element(target).ok_or(PutBackError::Unavailable)?;
     let leaving = crate::mac::claims::display_of(target.window_id).map(cg::display_bounds);
     let state = app_state(target, leaving);
@@ -50,7 +40,7 @@ pub fn put_back(target: WindowTarget, home: Rect) -> Result<(), PutBackError> {
             ..state.clone()
         });
     }
-    log::info!(
+    tracing::info!(
         "putting window {} back in the Dock: {undo:?}; app hidden {}, in front {}, other windows {:?}",
         target.window_id,
         state.hidden,
@@ -74,7 +64,7 @@ pub fn put_back(target: WindowTarget, home: Rect) -> Result<(), PutBackError> {
 pub(super) fn run_undo(
     target: WindowTarget,
     window: &AXUIElement,
-    home: Rect,
+    home: ReturnFrame,
     undo: &[Undo],
     agent_display: Option<Rect>,
 ) -> UndoOutcome {
@@ -94,7 +84,9 @@ pub(super) fn run_undo(
                 ok
             }
             Undo::RestoreFrame => {
-                let ok = ax::restore_frame(window, home) || ax::restore_frame(window, home);
+                let ok = home.restore_docked(cg::still_clear, |frame, allowed| {
+                    ax::restore_frame(window, frame, allowed)
+                });
                 if ok {
                     frame_restored = true;
                 }
@@ -127,21 +119,26 @@ pub(super) fn run_undo(
             at += 1;
             continue;
         }
-        log::warn!("window {}: {step:?} didn't take", target.window_id);
+        tracing::warn!("window {}: {step:?} didn't take", target.window_id);
         let on_agent_display =
             agent_display.is_some_and(|b| ax::frame(window).is_some_and(|f| b.contains(f.mid())));
         plan = bring_out::after_failed(&plan, at, on_agent_display);
         at = 0;
     }
-    // In the Dock it is on no display, and the window list gives a
-    // minimized window no frame to see it leave by: its claim goes now.
+    // The window list gives a minimized window no frame. Read back the
+    // actual AX frame after a failed fallback, once the undo has settled.
     let minimized = ax::is_minimized(window);
-    if minimized && crate::mac::claims::display_of(target.window_id).is_some() {
+    let release =
+        minimized && home.may_release_docked(frame_restored, || ax::frame(window), cg::still_clear);
+    if release && crate::mac::claims::display_of(target.window_id).is_some() {
         crate::mac::claims::release(target.window_id);
     }
     UndoOutcome {
         minimized,
-        frame_restored,
+        frame_restored: match home {
+            ReturnFrame::Home(_) => frame_restored,
+            ReturnFrame::Placed(_) => release,
+        },
     }
 }
 

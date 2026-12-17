@@ -1,22 +1,41 @@
 use super::ViewerDragGuard;
 use super::routing::{Hit, hits, topmost_hit_in};
-use super::stamping::{deliver, stamp_routing};
+use super::stamping::stamp_routing;
 use super::{Button, Refused, SSEventSetIntegerField};
 use crate::mac::click_diagnostics as diagnostics;
 use crate::mac::click_diagnostics::Event as ClickEvent;
 use crate::mac::windows::Grab;
 use crate::model::WindowTarget;
+use agent_screen_model::key_window::{Focus, Lost};
+use agent_screen_model::viewer_gesture::GrabProgress;
 use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{
     CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventType,
 };
 use std::time::{Duration, Instant};
 
-pub(super) struct Gesture {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Press {
+    SingleCall,
+    Viewer(agent_screen_model::viewer_gesture::Token),
+    AgentHeld,
+    ReleaseOnly,
+    TakeoverRelease,
+}
+
+impl Press {
+    pub(super) fn split(self) -> bool {
+        matches!(
+            self,
+            Self::AgentHeld | Self::ReleaseOnly | Self::TakeoverRelease
+        )
+    }
+}
+
+pub(super) struct PostedDown {
     pub(super) target: WindowTarget,
     pub(super) group: i64,
-    /// Pressed by an agent's left_mouse_down, which holds it across calls.
-    pub(super) agent: bool,
+    pub(super) press: Press,
     /// Where the pointer last was in this gesture.
     pub(super) at: (f64, f64),
     /// Whether the button moved since the press.
@@ -25,9 +44,10 @@ pub(super) struct Gesture {
 
 pub(super) struct Worker {
     pub(super) source: Option<CFRetained<CGEventSource>>,
-    pub(super) focused: Option<WindowTarget>,
+    pub(super) focused: Focus,
+    pub(super) lost: Option<Lost>,
     /// `ACTIVATIONS` when `focused` was focused.
-    pub(super) focused_at: u64,
+    pub(super) focused_at: Option<u64>,
     /// The window that last had a click, and `ACTIVATIONS` then.
     pub(super) woken: Option<(u32, u64)>,
     /// The user's window in a shared app whose key focus the agent's keys
@@ -44,15 +64,13 @@ pub(super) struct Worker {
     /// the Agent Displays.
     pub(super) refused: Option<Refused>,
 
-    pub(super) gesture: Option<Gesture>,
+    pub(super) posted: Option<PostedDown>,
     /// The window the user holds by its title bar in the Viewer, and
     /// whether it has moved since the press.
     pub(super) grab: Option<Grab>,
-    pub(super) grab_moved: bool,
-    pub(super) grab_watch: bool,
+    pub(super) grab_progress: GrabProgress,
     /// The window the user's press in the Viewer went to, as it was then.
     pub(super) pressed: Option<Grab>,
-    pub(super) pressed_moved: bool,
     pub(super) last_escape_check: Option<Instant>,
     pub(super) drag_guard: Option<ViewerDragGuard>,
     pub(super) cache: Option<(Vec<Hit>, Instant)>,
@@ -85,10 +103,11 @@ pub(super) struct Worker {
 
 impl Worker {
     pub(super) fn new() -> Self {
-        Worker {
+        Self {
             source: CGEventSource::new(CGEventSourceStateID::HIDSystemState),
-            focused: None,
-            focused_at: 0,
+            focused: Focus::Never,
+            lost: None,
+            focused_at: None,
             woken: None,
             restore: Vec::new(),
             retry_at: None,
@@ -96,12 +115,10 @@ impl Worker {
             pressed_panels: Vec::new(),
             refused: None,
 
-            gesture: None,
+            posted: None,
             grab: None,
-            grab_moved: false,
-            grab_watch: false,
+            grab_progress: GrabProgress::Stationary,
             pressed: None,
-            pressed_moved: false,
             last_escape_check: None,
             drag_guard: None,
             cache: None,
@@ -111,7 +128,7 @@ impl Worker {
             closed: false,
             front_took: None,
             moved: false,
-            seed: std::process::id() as u64 ^ 0x9e37_79b9_7f4a_7c15,
+            seed: u64::from(std::process::id()) ^ 0x9e37_79b9_7f4a_7c15,
             last_key: None,
         }
     }
@@ -122,31 +139,11 @@ impl Worker {
         self.seed ^= self.seed << 13;
         self.seed ^= self.seed >> 7;
         self.seed ^= self.seed << 17;
-        (self.seed % (i32::MAX as u64 - 1)) as i64 + 1
+        let range = u64::from(i32::MAX.unsigned_abs()) - 1;
+        i64::try_from(self.seed % range).unwrap_or(0) + 1
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "SkyLight pointer event poster takes target, coordinates, event type, and flags"
-    )]
-    pub(super) fn post(
-        &self,
-        kind: CGEventType,
-        at: (f64, f64),
-        target: WindowTarget,
-        button: Button,
-        click_state: i64,
-        group: i64,
-        flags: CGEventFlags,
-    ) {
-        if let Some(event) = self.mouse_event(kind, at, target, button, click_state, group, flags) {
-            // One route only: posting through SkyLight and the public API
-            // both delivers every event twice to AppKit targets.
-            deliver(&event, target.pid, false);
-        }
-    }
-
-    /// The mouse event `post` sends, stamped for `target`, not sent.
+    /// Build a mouse event stamped for `target` without sending it.
     #[expect(
         clippy::too_many_arguments,
         reason = "CGEvent builder takes target, coordinates, event type, button, click count, and flags"
@@ -168,9 +165,10 @@ impl Worker {
             button.cg(),
         )?;
         CGEvent::set_flags(Some(&event), flags);
+        // SAFETY: `event` is a live CGEvent owned here; the fields and values are plain integers, and the native side checks SkyLight's symbols.
         unsafe {
             SSEventSetIntegerField(&event, 1, click_state); // kCGMouseEventClickState
-            SSEventSetIntegerField(&event, 3, button.cg().0 as i64); // kCGMouseEventButtonNumber
+            SSEventSetIntegerField(&event, 3, i64::from(button.cg().0)); // kCGMouseEventButtonNumber
             SSEventSetIntegerField(&event, 7, 3); // kCGMouseEventSubtype: touch
             if group != 0 {
                 SSEventSetIntegerField(&event, 58, group); // click group: coalesces one gesture

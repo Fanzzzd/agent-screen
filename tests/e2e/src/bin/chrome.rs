@@ -45,7 +45,7 @@ fn center(tree: &str, pattern: &str) -> Result<(f64, f64)> {
 fn test() -> Result<()> {
     let control = Control::connect()?;
     let profile = out().join("chrome-profile");
-    let _ = std::fs::remove_dir_all(&profile);
+    fs_err::remove_dir_all(&profile).ok();
     let page = format!("file://{}", fixture("web/signup.html").display());
     let display = control.call(
         "createDisplay",
@@ -71,8 +71,8 @@ fn test() -> Result<()> {
         json!({ "sessionKey": "other", "title": "Other", "width": 1100, "height": 700 }),
     )?;
     let firefox = out().join("chrome-firefox-profile");
-    let _ = std::fs::remove_dir_all(&firefox);
-    std::fs::create_dir_all(&firefox)?;
+    fs_err::remove_dir_all(&firefox).ok();
+    fs_err::create_dir_all(&firefox)?;
     other.call(
         "launchApp",
         json!({ "sessionKey": "other", "displayId": elsewhere["displayId"], "app": "Firefox", "arguments": [

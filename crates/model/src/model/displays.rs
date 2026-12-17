@@ -1,7 +1,11 @@
 use super::{Display, DisplayId, WindowId};
 use crate::ended::Endings;
+#[cfg(not(test))]
+use crate::prelude::*;
 use crate::session::Sessions;
-use std::collections::BTreeMap;
+use crate::transit::Transit;
+use crate::window_turn::Turns;
+use alloc::collections::BTreeMap;
 
 /// Canonical owners of windows eligible for Space regather (`window_id -> (display_id, pid)`).
 pub type SpaceEligibleMap = BTreeMap<WindowId, (DisplayId, i32)>;
@@ -10,6 +14,9 @@ pub type SpaceEligibleMap = BTreeMap<WindowId, (DisplayId, i32)>;
 /// record_serial, handing_over_serial)` so off-thread move lanes can reject
 /// stale ownership or newer Hand Overs atomically (#413).
 pub type RecordSerialsMap = BTreeMap<(DisplayId, WindowId), (u64, u64, Option<u64>)>;
+
+/// Live unheld Agent Displays and their creation lifetimes.
+pub type UnheldMap = BTreeMap<DisplayId, u64>;
 
 pub struct Displays<H> {
     pub list: Vec<Display<H>>,
@@ -24,23 +31,23 @@ pub struct Displays<H> {
     /// Optional shared snapshot updated automatically whenever window records
     /// or display states change (L3).
     pub(super) owners_sink:
-        Option<std::sync::Arc<std::sync::RwLock<BTreeMap<WindowId, DisplayId>>>>,
+        Option<alloc::sync::Arc<crate::host::RwLock<BTreeMap<WindowId, DisplayId>>>>,
     /// Optional shared snapshot of windows eligible for Space regather:
     /// canonical owner is a live virtual display not in Takeover, record not
     /// returned/given/left (`window_id -> (display_id, pid)`).
-    pub(super) space_eligible_sink: Option<std::sync::Arc<std::sync::RwLock<SpaceEligibleMap>>>,
+    pub(super) space_eligible_sink: Option<alloc::sync::Arc<crate::host::RwLock<SpaceEligibleMap>>>,
     /// Optional shared snapshot of active per-display record serials and
     /// handover markers (`(display_id, window_id) -> (lifetime, record_serial,
     /// handing_over_serial)`).
-    pub(super) record_serials_sink: Option<std::sync::Arc<std::sync::RwLock<RecordSerialsMap>>>,
+    pub(super) record_serials_sink: Option<alloc::sync::Arc<crate::host::RwLock<RecordSerialsMap>>>,
     /// Optional shared snapshot of `unheld_ids`, for code off the main
     /// thread that returns a window to one of them.
-    pub(super) unheld_sink: Option<std::sync::Arc<std::sync::RwLock<Vec<DisplayId>>>>,
+    pub(super) unheld_sink: Option<alloc::sync::Arc<crate::host::RwLock<UnheldMap>>>,
     /// Every window's Window Turn: its holder's state, the session it goes
     /// back to and the sessions in line for it (ADR 0030).
-    pub turns: crate::window_turn::Turns,
+    pub turns: Turns,
     /// The Transit Display and the user's windows waiting on it (ADR 0031).
-    pub transit: crate::transit::Transit,
+    pub transit: Transit,
 }
 
 impl<H> Default for Displays<H> {
@@ -54,8 +61,8 @@ impl<H> Default for Displays<H> {
             space_eligible_sink: None,
             record_serials_sink: None,
             unheld_sink: None,
-            turns: Default::default(),
-            transit: Default::default(),
+            turns: Turns::default(),
+            transit: Transit::default(),
         }
     }
 }

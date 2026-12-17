@@ -7,6 +7,7 @@ use crate::mac::windows;
 use crate::model::{DisplayId, EndReason, GivenBack, WindowTarget};
 use crate::ui::peek;
 use crate::ui::viewer::Sheet;
+use agent_screen_model::stranding::{Placement, Return};
 use gpui::{Context, Task};
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use std::time::Duration;
 /// display ends: back to the session they were taken from, or to one
 /// waiting (`Displays::turn_leaving`, ADR 0030). Dismissing neither closes
 /// them nor sends them home.
-fn without_turns(mut items: Vec<dismissal::Item>, leaving: &[u32]) -> Vec<dismissal::Item> {
+fn without_turns(mut items: Vec<Item>, leaving: &[u32]) -> Vec<Item> {
     items.retain(|i| !leaving.contains(&i.target.window_id));
     items
 }
@@ -22,7 +23,7 @@ fn without_turns(mut items: Vec<dismissal::Item>, leaving: &[u32]) -> Vec<dismis
 impl Shell {
     /// Close a display: ask on the Viewer what happens to its windows,
     /// unless there is nothing to ask.
-    pub fn dismiss(&mut self, id: DisplayId, cx: &mut Context<Self>) {
+    pub(crate) fn dismiss(&mut self, id: DisplayId, cx: &mut Context<Self>) {
         // Asked again while the question is up: keep the user's choices.
         let asking = self.viewer.as_ref().is_some_and(|(viewer, _)| {
             viewer
@@ -55,29 +56,33 @@ impl Shell {
             return;
         };
         native::make_key(&window);
-        let _ = viewer.update(cx, |viewer, window, cx| {
-            viewer.sheet = Some(sheet);
-            window.focus(&viewer.focus, cx);
-            cx.notify();
-        });
+        viewer
+            .update(cx, |viewer, window, cx| {
+                viewer.sheet = Some(sheet);
+                window.focus(&viewer.focus, cx);
+                cx.notify();
+            })
+            .ok();
     }
 
     /// The sheet's answer: the adjusted plan, or None for cancel.
-    pub fn answer_dismiss(&mut self, items: Option<Vec<Item>>, cx: &mut Context<Self>) {
+    pub(crate) fn answer_dismiss(&mut self, items: Option<Vec<Item>>, cx: &mut Context<Self>) {
         let Some((viewer, _)) = self.viewer.clone() else {
             return;
         };
         let sheet = viewer.update(cx, |viewer, _, cx| {
             cx.notify();
             let sheet = viewer.sheet.take();
-            viewer.leaving = sheet.clone();
+            viewer.leaving.clone_from(&sheet);
             sheet
         });
         self.after(crate::ui::viewer::SHEET_OUT, cx, move |_, cx| {
-            let _ = viewer.update(cx, |viewer, _, cx| {
-                viewer.leaving = None;
-                cx.notify();
-            });
+            viewer
+                .update(cx, |viewer, _, cx| {
+                    viewer.leaving = None;
+                    cx.notify();
+                })
+                .ok();
         });
         if let (Ok(Some(sheet)), Some(items)) = (sheet, items) {
             self.dismiss_now(sheet.display, items, cx);
@@ -124,7 +129,8 @@ impl Shell {
             // those windows have closed. One left open without a sheet, as
             // after Cancel, stays on the display, which waits for review.
             if !asking.is_empty() {
-                let _ = this.update(cx, |shell, cx| shell.open_viewer(id, By::App, cx));
+                this.update(cx, |shell, cx| shell.open_viewer(id, By::App, cx))
+                    .ok();
                 let mut calm = 0;
                 loop {
                     cx.background_executor()
@@ -147,7 +153,7 @@ impl Shell {
                     }
                     calm = if sheets { 0 } else { calm + 1 };
                     if calm >= 6 {
-                        log::info!(
+                        tracing::info!(
                             "display {id}: a window stayed open without asking; keeping the display"
                         );
                         return;
@@ -155,11 +161,12 @@ impl Shell {
                 }
             }
             if !stayed.is_empty() {
-                log::warn!(
+                tracing::warn!(
                     "display {id}: {} window(s) couldn't leave; keeping the display",
                     stayed.len()
                 );
-                let _ = this.update(cx, |shell, cx| shell.open_viewer(id, By::App, cx));
+                this.update(cx, |shell, cx| shell.open_viewer(id, By::App, cx))
+                    .ok();
                 return;
             }
             let Ok((mut probe_ids, scope)) = this.update(cx, |shell, cx| {
@@ -179,18 +186,21 @@ impl Shell {
                     snap
                 })
                 .await;
-            let _ = this.update(cx, |shell, cx| {
+            this.update(cx, |shell, cx| {
                 shell.core.update(cx, |core, cx| {
                     // A window going on by turn is still on it: the display
                     // stays until the mover has taken it off, and the sweep
                     // removes it once empty (ADR 0030).
                     if core.displays.turn_waits_on(id) {
-                        log::info!("display {id}: stays until its windows have moved on by turn");
+                        tracing::info!(
+                            "display {id}: stays until its windows have moved on by turn"
+                        );
                         return;
                     }
-                    core.remove_with(id, &snap, cx)
-                })
-            });
+                    core.remove_with(id, &snap, cx);
+                });
+            })
+            .ok();
         })
         .detach();
     }
@@ -199,7 +209,7 @@ impl Shell {
     /// main display otherwise. No Window Access covers it again until the
     /// user says so for it. False when the window couldn't leave the
     /// display: it shows there again, for another try.
-    pub fn take_back(
+    pub(crate) fn take_back(
         &mut self,
         target: WindowTarget,
         id: DisplayId,
@@ -309,7 +319,7 @@ impl Shell {
     /// before can't follow it. Done when the window is home, or when it
     /// couldn't leave the display: then false, and `given`, what the
     /// give-back changed, is put back so the window shows there again.
-    pub fn send_home(
+    pub(crate) fn send_home(
         &mut self,
         target: WindowTarget,
         id: DisplayId,
@@ -322,7 +332,7 @@ impl Shell {
     /// As `send_home`, but a window no longer on display `id` stays where it
     /// is: the agent ending its display must not move a window the user
     /// already works in elsewhere (#161).
-    pub fn send_home_if_there(
+    pub(crate) fn send_home_if_there(
         &mut self,
         target: WindowTarget,
         id: DisplayId,
@@ -359,22 +369,30 @@ impl Shell {
         // Keys typed in the Viewer must not follow the window home.
         let forwarder = self.core.update(cx, |core, _| core.forwarder(id));
         let main_name = main_screen_name();
-        // The app's new windows go to the screen this window came from.
-        let screen = home
-            .as_ref()
-            .and_then(|h| {
-                crate::mac::cg::active_displays()
-                    .into_iter()
-                    .map(crate::mac::cg::display_bounds)
-                    .find(|b| b.contains(h.frame.mid()))
-            })
-            .unwrap_or_else(|| crate::mac::cg::display_bounds(crate::mac::cg::main_display()));
         cx.spawn(async move |this, cx| {
             // After the agent's input already queued for the display.
             forwarder.forget_target(target).await;
-            let left = cx
+            let (left, screen) = cx
                 .background_executor()
                 .spawn(async move {
+                    // The app's new windows go to the screen this window came
+                    // from (`cg::return_to`). It is the catch's hint only: the
+                    // catch lays each window itself.
+                    let placement = home.as_ref().map_or(
+                        Placement::Centered {
+                            size: agent_screen_model::stranding::DEFAULT_SIZE,
+                            near: None,
+                        },
+                        crate::model::Home::placement,
+                    );
+                    let screen = match crate::mac::cg::return_to(placement) {
+                        Return::Home { screen, .. } | Return::Placed { screen, .. } => {
+                            screen.bounds
+                        }
+                        Return::Stay => {
+                            crate::mac::cg::display_bounds(crate::mac::cg::main_display())
+                        }
+                    };
                     // Only on evidence it left: on screen, off the display.
                     // A minimized window, or one of a hidden app, is off the
                     // on-screen list and still moves home.
@@ -382,27 +400,26 @@ impl Shell {
                         && windows::find(target.window_id).is_some()
                         && !windows::physically_on_display(id, target)
                     {
-                        log::info!(
+                        tracing::info!(
                             "display {id}: window {} already left the display; it stays where it is",
                             target.window_id
                         );
-                        return true;
+                        return (true, screen);
                     }
                     let left = windows::return_home(target.window_id, || {
                         dismissal::give_back(target, home.as_ref(), main_name.as_deref())
                     });
-                    // A window that closed meanwhile has left too: nothing
-                    // to show again. Minimized and hidden windows are off
-                    // the on-screen list, so ask for this one by id.
-                    left || crate::mac::cg::window_bounds(target.window_id).is_none()
+                    // A live window on a hidden Space may have no bounds.
+                    let left = left || dismissal::window_gone(target);
+                    (left, screen)
                 })
                 .await;
             if !left {
-                log::warn!(
+                tracing::warn!(
                     "display {id}: window {} didn't leave the display; it shows there again",
                     target.window_id
                 );
-                let _ = this.update(cx, |shell, cx| {
+                this.update(cx, |shell, cx| {
                     shell.core.update(cx, |core, cx| {
                         if let Some(given) = given {
                             core.displays.give_back_failed_on(id, given);
@@ -411,20 +428,20 @@ impl Shell {
                             core.end_returning_handover(id, lt, target.window_id);
                         }
                         cx.notify();
-                    })
-                });
+                    });
+                }).ok();
             } else if let Some(lt) = return_lt {
-                let _ = this.update(cx, |shell, cx| {
+                this.update(cx, |shell, cx| {
                     shell.core.update(cx, |core, _| {
                         core.end_returning_handover(id, lt, target.window_id);
-                    })
-                });
+                    });
+                }).ok();
             }
             // The app is the user's either way. Armed once the window is
             // back, on the catch thread: registering asks the app, which
             // may be slow. A failed registration still completes its ticket.
             let catch = crate::mac::catch::Catch::returning(target.pid, id, screen).await;
-            let _ = this.update(cx, |shell, cx| {
+            this.update(cx, |shell, cx| {
                 shell.core.update(cx, |core, cx| {
                     // Still wanted: no Handover or later Take Back of the
                     // app, and the display still there. Otherwise the catch
@@ -444,8 +461,8 @@ impl Shell {
                         core.sweep_ended(cx);
                     }
                 });
-                shell.refresh_counts(cx)
-            });
+                shell.refresh_counts(cx);
+            }).ok();
             left
         })
     }

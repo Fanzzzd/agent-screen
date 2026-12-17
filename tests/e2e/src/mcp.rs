@@ -1,11 +1,12 @@
 //! A minimal MCP client over stdio: JSON-RPC lines to `AgentScreen mcp`.
 
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
@@ -49,7 +50,7 @@ pub struct ToolResult {
     pub is_error: bool,
 }
 
-/// A window as launch_app and list_windows report it; the control socket's
+/// A window as `launch_app` and `list_windows` report it; the control socket's
 /// listWindows too.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -65,8 +66,8 @@ pub struct Window {
 }
 
 impl ToolResult {
-    fn error(error: &Value) -> ToolResult {
-        ToolResult {
+    fn error(error: &Value) -> Self {
+        Self {
             content: vec![Content {
                 kind: "text".into(),
                 text: Some(error.to_string()),
@@ -183,10 +184,10 @@ impl Call<'_> {
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(item.data.as_deref().unwrap_or(""))
                     .unwrap_or_default();
-                std::fs::write(&file, bytes)?;
-                println!("  {name}: image → {file}");
+                fs_err::write(&file, bytes)?;
+                crate::e2e_println!("  {name}: image → {file}");
             } else {
-                println!("  {name}{error}: {}", item.text.as_deref().unwrap_or(""));
+                crate::e2e_println!("  {name}{error}: {}", item.text.as_deref().unwrap_or(""));
             }
         }
         Ok(result)
@@ -211,7 +212,7 @@ impl McpClient {
     /// `E2E_CLIENT_NAME` in `env` is the name the client gives in
     /// `initialize`, which names the agent in the UI when no Claude Code
     /// or Codex session says otherwise. "smoke" without it.
-    pub fn start(env: &[(&str, &str)]) -> Result<McpClient> {
+    pub fn start(env: &[(&str, &str)]) -> Result<Self> {
         let client_name = env
             .iter()
             .find(|(k, _)| *k == "E2E_CLIENT_NAME")
@@ -239,7 +240,7 @@ impl McpClient {
     /// Start this build's MCP server as a v1 process, the way `AgentScreen
     /// mcp` ran before the pipe: the tools in the process, calling the app
     /// with control protocol v1 (ADR 0021).
-    pub fn start_v1(env: &[(&str, &str)]) -> Result<McpClient> {
+    pub fn start_v1(env: &[(&str, &str)]) -> Result<Self> {
         if locked() {
             skip("the screen is locked");
         }
@@ -251,7 +252,7 @@ impl McpClient {
 
     /// The server's pid.
     pub fn pid(&self) -> u32 {
-        self.server.lock().unwrap().id()
+        self.server.lock().id()
     }
 
     fn spawn(
@@ -259,7 +260,7 @@ impl McpClient {
         args: &[String],
         env: &[(&str, &str)],
         client_name: &str,
-    ) -> Result<McpClient> {
+    ) -> Result<Self> {
         let mut server = crate::command(command)
             .args(args)
             .env("CLAUDE_PROJECT_DIR", "/tmp/smoke")
@@ -269,7 +270,10 @@ impl McpClient {
             .stderr(Stdio::inherit())
             .spawn()
             .with_context(|| format!("starting {command}"))?;
-        let stdout = server.stdout.take().unwrap();
+        let stdout = server
+            .stdout
+            .take()
+            .context("the MCP server has no piped stdout")?;
         let pending: Pending = Arc::default();
         let replies = pending.clone();
         std::thread::spawn(move || {
@@ -279,13 +283,13 @@ impl McpClient {
                     continue;
                 };
                 let Some(id) = reply.id else { continue };
-                if let Some(to) = replies.lock().unwrap().remove(&id) {
-                    let _ = to.send(reply);
+                if let Some(to) = replies.lock().remove(&id) {
+                    to.send(reply).ok();
                 }
             }
-            replies.lock().unwrap().clear();
+            replies.lock().clear();
         });
-        let client = McpClient {
+        let client = Self {
             stdin: Mutex::new(server.stdin.take()),
             server: Mutex::new(server),
             pending,
@@ -305,13 +309,13 @@ impl McpClient {
             .as_ref()
             .and_then(|r| r["protocolVersion"].as_str())
             .unwrap_or("none");
-        println!("protocol: {version}");
+        crate::e2e_println!("protocol: {version}");
         client.write(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))?;
         Ok(client)
     }
 
     fn write(&self, message: &Value) -> Result<()> {
-        let mut stdin = self.stdin.lock().unwrap();
+        let mut stdin = self.stdin.lock();
         let stdin = stdin
             .as_mut()
             .ok_or_else(|| anyhow!("the server is closed"))?;
@@ -320,22 +324,30 @@ impl McpClient {
     }
 
     /// Write a JSON-RPC request; its reply comes on the receiver.
-    fn send(&self, method: &str, params: Value) -> Result<Receiver<Reply>> {
+    fn send(&self, method: &str, params: &Value) -> Result<Receiver<Reply>> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (to, from) = channel();
-        self.pending.lock().unwrap().insert(id, to);
+        self.pending.lock().insert(id, to);
         self.write(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
         Ok(from)
     }
 
     /// A JSON-RPC request; the reply, error included.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "callers build the params inline with `json!`; the signature is shared by every script"
+    )]
     pub fn request(&self, method: &str, params: Value) -> Result<Reply> {
-        self.send(method, params)?
+        self.send(method, &params)?
             .recv()
             .map_err(|_| anyhow!("{method}: the server closed"))
     }
 
     /// Write a tools/call and go on; its result comes with [`Call::wait`].
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "callers build the arguments inline with `json!`; the signature is shared by every script"
+    )]
     pub fn begin(&self, name: &str, args: Value) -> Result<Call<'_>> {
         crate::countdown_before(name);
         if name == "create_display" {
@@ -345,7 +357,7 @@ impl McpClient {
         Ok(Call {
             client: self,
             name: name.into(),
-            reply: self.send("tools/call", json!({ "name": name, "arguments": args }))?,
+            reply: self.send("tools/call", &json!({ "name": name, "arguments": args }))?,
         })
     }
 
@@ -361,10 +373,10 @@ impl McpClient {
     }
 
     pub fn close(&self) {
-        self.stdin.lock().unwrap().take();
-        let mut server = self.server.lock().unwrap();
-        let _ = server.kill();
-        let _ = server.wait();
+        self.stdin.lock().take();
+        let mut server = self.server.lock();
+        server.kill().ok();
+        server.wait().ok();
     }
 }
 

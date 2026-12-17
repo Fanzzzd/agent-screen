@@ -1,4 +1,4 @@
-//! Recording library and AVPlayer controls. Pointer replay is visual only.
+//! Recording library and `AVPlayer` controls. Pointer replay is visual only.
 
 use super::theme::{self, Theme};
 use super::{kit, pointer};
@@ -17,10 +17,16 @@ use gpui::{
 
 /// How far the arrow keys move the playhead.
 const ARROW_SEEK: f64 = 5.0;
+use crate::num::to_f32;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Duration;
 
-pub struct Recordings {
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent view flags, each set by a different event"
+)]
+pub(crate) struct Recordings {
     files: Vec<playback::Video>,
     selected: Option<usize>,
     player: Option<playback::Player>,
@@ -45,7 +51,7 @@ pub struct Recordings {
 }
 
 impl Recordings {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(cx: &mut Context<Self>) -> Self {
         let mut this = Self {
             files: Vec::new(),
             selected: None,
@@ -113,10 +119,10 @@ impl Recordings {
     /// Where `x` falls along the progress bar, 0 to 1.
     fn fraction_at(&self, x: Pixels) -> Option<f64> {
         let bounds = self.seek_bounds.get()?;
-        Some(
-            (f32::from(x - bounds.origin.x) / f32::from(bounds.size.width).max(1.0)).clamp(0.0, 1.0)
-                as f64,
-        )
+        Some(f64::from(
+            (f32::from(x - bounds.origin.x) / f32::from(bounds.size.width).max(1.0))
+                .clamp(0.0, 1.0),
+        ))
     }
 
     /// Space plays or pauses, ←/→ seek, ↑/↓ pick the neighbouring
@@ -152,11 +158,27 @@ impl Recordings {
 
     fn reveal_selected(&self) {
         if let Some(video) = self.selected.and_then(|i| self.files.get(i)) {
-            let _ = std::process::Command::new("/usr/bin/open")
-                .arg("-R")
-                .arg(&video.path)
-                .spawn();
+            crate::ui::shell::open_with(&[std::ffi::OsStr::new("-R"), video.path.as_os_str()]);
         }
+    }
+
+    fn reset_playback(&mut self, loading_timeline: bool) {
+        self.timeline = Timeline::unavailable(Support::Missing);
+        self.loading_timeline = loading_timeline;
+        self.scrub = Scrub::default();
+        self.frame = None;
+        self.seconds = 0.0;
+        self.duration = 0.0;
+        self.playing = false;
+        self.status = playback::Status::Loading;
+        self.seeking = false;
+        self.selection_generation += 1;
+    }
+
+    fn release_scrub(&mut self, cx: &mut Context<Self>) {
+        let commands = self.scrub.release();
+        self.apply(commands);
+        cx.notify();
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -174,7 +196,7 @@ impl Recordings {
             let result = cx
                 .background_spawn(async move { playback::library(&folder) })
                 .await;
-            let _ = this.update(cx, |this, cx| {
+            this.update(cx, |this, cx| {
                 if this.catalog_generation != generation {
                     return;
                 }
@@ -196,21 +218,15 @@ impl Recordings {
                         } else {
                             this.player = None;
                             this.selected = None;
-                            this.frame = None;
-                            this.selection_generation += 1;
-                            this.loading_timeline = false;
-                            this.timeline = Timeline::unavailable(Support::Missing);
-                            this.seconds = 0.0;
-                            this.duration = 0.0;
-                            this.playing = false;
                             this.error = false;
-                            this.status = playback::Status::Loading;
+                            this.reset_playback(false);
                         }
                     }
                     Err(_) => this.library_error = true,
                 }
                 cx.notify();
-            });
+            })
+            .ok();
         })
         .detach();
     }
@@ -222,40 +238,28 @@ impl Recordings {
         let path = video.path.clone();
         self.player = playback::Player::open(&path).ok();
         self.error = self.player.is_none();
-        self.timeline = Timeline::unavailable(Support::Missing);
-        self.loading_timeline = true;
         self.selected = Some(index);
-        self.scrub = Scrub::default();
-        self.frame = None;
-        self.seconds = 0.0;
-        self.duration = 0.0;
-        self.playing = false;
-        self.status = playback::Status::Loading;
-        self.seeking = false;
-        self.selection_generation += 1;
+        self.reset_playback(true);
         let generation = self.selection_generation;
         cx.spawn(async move |this, cx| {
             let timeline = cx
                 .background_spawn(async move { playback::timeline(&path) })
                 .await;
-            let _ = this.update(cx, |this, cx| {
+            this.update(cx, |this, cx| {
                 if this.selection_generation == generation {
                     this.timeline = timeline;
                     this.loading_timeline = false;
                     cx.notify();
                 }
-            });
+            })
+            .ok();
         })
         .detach();
     }
 }
 
 fn time(seconds: f64) -> String {
-    let seconds = if seconds.is_finite() {
-        seconds.max(0.0) as u64
-    } else {
-        0
-    };
+    let seconds = Duration::try_from_secs_f64(seconds.max(0.0)).map_or(0, |d| d.as_secs());
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
@@ -285,8 +289,8 @@ impl Recordings {
         self.frame
             .as_ref()
             .map(|frame| Size {
-                width: frame.get_width_of_plane(0) as f64,
-                height: frame.get_height_of_plane(0) as f64,
+                width: theme::count_f64(frame.get_width_of_plane(0)),
+                height: theme::count_f64(frame.get_height_of_plane(0)),
             })
             .or(self.timeline.video)
             .unwrap_or(Size {
@@ -340,10 +344,11 @@ impl Recordings {
             None,
             theme,
             move |cx| {
-                let _ = weak.update(cx, |this, cx| {
+                weak.update(cx, |this, cx| {
                     this.refresh(cx);
                     cx.notify();
-                });
+                })
+                .ok();
             },
         );
         let rows = self
@@ -453,7 +458,7 @@ impl Recordings {
     ) -> gpui::Stateful<gpui::Div> {
         let layout = self.seek_bounds.clone();
         let fraction = if self.duration > 0.0 {
-            (shown / self.duration).clamp(0.0, 1.0) as f32
+            to_f32((shown / self.duration).clamp(0.0, 1.0))
         } else {
             0.0
         };
@@ -495,24 +500,16 @@ impl Recordings {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    let commands = this.scrub.release();
-                    this.apply(commands);
-                    cx.notify();
-                }),
+                cx.listener(|this, _, _, cx| this.release_scrub(cx)),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    let commands = this.scrub.release();
-                    this.apply(commands);
-                    cx.notify();
-                }),
+                cx.listener(|this, _, _, cx| this.release_scrub(cx)),
             )
             .child(
                 canvas(
                     |_, _, _| {},
-                    move |bounds: Bounds<Pixels>, _, _, _| {
+                    move |bounds: Bounds<Pixels>, (), _, _| {
                         layout.set(Some(bounds));
                     },
                 )
@@ -550,10 +547,11 @@ impl Recordings {
             Some(theme.accent),
             theme,
             move |cx| {
-                let _ = weak.update(cx, |this, cx| {
+                weak.update(cx, |this, cx| {
                     this.toggle_play();
                     cx.notify();
-                });
+                })
+                .ok();
             },
         );
         let weak = cx.entity().downgrade();
@@ -563,7 +561,7 @@ impl Recordings {
             None,
             theme,
             move |cx| {
-                let _ = weak.update(cx, |this, _| this.reveal_selected());
+                weak.update(cx, |this, _| this.reveal_selected()).ok();
             },
         );
         let weak = cx.entity().downgrade();
@@ -588,13 +586,14 @@ impl Recordings {
             (self.show_pointer && pointer_enabled).then_some(theme.accent),
             theme,
             move |cx| {
-                let _ = weak.update(cx, |this, cx| {
+                weak.update(cx, |this, cx| {
                     if this.timeline.support == Support::Ready {
                         this.show_pointer = !this.show_pointer;
                     }
                     // Do not seek, pause, replace or recreate the AVPlayer here.
                     cx.notify();
-                });
+                })
+                .ok();
             },
         );
         div()
@@ -660,7 +659,7 @@ impl Render for Recordings {
             .id("recordings")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                this.key(event, window, cx)
+                this.key(event, window, cx);
             }))
             .flex()
             .size_full()

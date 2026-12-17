@@ -18,8 +18,8 @@ struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
         let path = PathBuf::from("/tmp").join(format!("as-notes-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir(&path).unwrap();
+        fs_err::remove_dir_all(&path).ok();
+        fs_err::create_dir(&path).expect("create the fixture home directory");
         Self(path)
     }
 
@@ -28,8 +28,9 @@ impl Fixture {
         let base = self.0.join("Library/Application Support/Agent Screen");
         #[cfg(not(target_os = "macos"))]
         let base = self.0.join("agent-screen");
-        std::fs::create_dir_all(&base).unwrap();
-        tokio::net::UnixListener::bind(base.join("control-notes.sock")).unwrap()
+        fs_err::create_dir_all(&base).expect("create the app socket directory");
+        tokio::net::UnixListener::bind(base.join("control-notes.sock"))
+            .expect("bind the fake app socket")
     }
 
     fn child(&self) -> Client {
@@ -45,14 +46,14 @@ impl Fixture {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
-                .unwrap(),
+                .expect("start agent-screen-mcp"),
         )
     }
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        fs_err::remove_dir_all(&self.0).ok();
     }
 }
 
@@ -60,8 +61,8 @@ struct Client(Child);
 
 impl Drop for Client {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        self.0.kill().ok();
+        self.0.wait().ok();
     }
 }
 
@@ -69,86 +70,97 @@ fn note(bundle: &str, text: &str, source: &str) -> Value {
     json!({ "bundleId": bundle, "note": text, "source": source, "bytes": text.len() })
 }
 
+/// The app's side: answers each control method the tools call, and returns
+/// the calls it served that matter, in order.
+#[expect(
+    clippy::panic,
+    reason = "a mock app that gets a method it never scripted fails the test"
+)]
+async fn serve_notes(listener: tokio::net::UnixListener) -> Vec<String> {
+    let (stream, _) = listener.accept().await.expect("accept the pipe");
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
+    let mut calls = Vec::new();
+    let mut wechat = "WeChat tip.".to_string();
+    while let Some(line) = lines.next_line().await.expect("read a request line") {
+        let request: Value = serde_json::from_str(&line).expect("the host writes JSON lines");
+        let p = &request["params"];
+        let method = request["method"]
+            .as_str()
+            .expect("a request has a method")
+            .to_string();
+        let result = match method.as_str() {
+            "agentReady" | "settle" => json!({}),
+            "placeWindow" => json!({
+                "windowId": 8,
+                "window": { "windowId": 8, "app": "WeCom", "x": 0, "y": 30, "width": 800, "height": 600 },
+                "bundleId": WECOM,
+                "appNote": note(WECOM, "WeCom tip.", "builtIn"),
+            }),
+            "windowState" => {
+                let (app, bundle, text) = match p["windowId"].as_i64() {
+                    Some(8) => ("WeCom", WECOM, "WeCom tip.".to_string()),
+                    _ => ("WeChat", WECHAT, wechat.clone()),
+                };
+                json!({
+                    "window": { "windowId": p["windowId"], "app": app, "bundleId": bundle },
+                    "tree": "[0] window",
+                    "elements": 1,
+                    "depthLimited": false,
+                    "appNote": note(bundle, &text, "learned"),
+                })
+            }
+            "appNotesGet" if p.get("bundleId").is_none() => json!({
+                "notes": [note(WECOM, "WeCom tip.", "builtIn"), note(WECHAT, &wechat, "learned")],
+                "maxBytes": 2048,
+                "maxApps": 64,
+            }),
+            "appNotesGet" => note(WECHAT, &wechat, "learned"),
+            "appNotesSet" => {
+                assert_eq!(p["bundleId"], WECHAT);
+                wechat = if p["append"] == true {
+                    format!("{wechat}\n{}", p["note"].as_str().expect("a note"))
+                } else {
+                    p["note"].as_str().expect("a note").to_string()
+                };
+                let mut reply = note(WECHAT, &wechat, "learned");
+                reply["changed"] = json!(true);
+                reply
+            }
+            "appNotesDelete" => {
+                assert_eq!(p["bundleId"], WECOM);
+                json!({ "bundleId": WECOM, "removed": true, "now": note(WECOM, "WeCom tip.", "builtIn") })
+            }
+            other => panic!("unexpected control method {other}"),
+        };
+        if method != "agentReady" && method != "settle" {
+            let mut call = method.clone();
+            if let Some(action) = p.get("append").and_then(Value::as_bool) {
+                call.push_str(if action { ":append" } else { ":set" });
+            }
+            if p.get("resetDefaults") == Some(&json!(true)) {
+                call.push_str(":reset");
+            }
+            calls.push(call);
+        }
+        let reply = json!({ "id": request["id"], "result": result });
+        write
+            .write_all(format!("{reply}\n").as_bytes())
+            .await
+            .expect("write the reply");
+        if method == "appNotesDelete" {
+            // The next windowState sees a note another session wrote.
+            wechat = "WeChat tip, changed elsewhere.".into();
+        }
+    }
+    calls
+}
+
 #[tokio::test]
 async fn app_notes_forward_refuse_credentials_and_show_once_per_session() {
     let fixture = Fixture::new();
     let listener = fixture.listener();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let (read, mut write) = stream.into_split();
-        let mut lines = BufReader::new(read).lines();
-        let mut calls = Vec::new();
-        let mut wechat = "WeChat tip.".to_string();
-        while let Some(line) = lines.next_line().await.unwrap() {
-            let request: Value = serde_json::from_str(&line).unwrap();
-            let p = &request["params"];
-            let method = request["method"].as_str().unwrap().to_string();
-            let result = match method.as_str() {
-                "agentReady" | "settle" => json!({}),
-                "placeWindow" => json!({
-                    "windowId": 8,
-                    "window": { "windowId": 8, "app": "WeCom", "x": 0, "y": 30, "width": 800, "height": 600 },
-                    "bundleId": WECOM,
-                    "appNote": note(WECOM, "WeCom tip.", "builtIn"),
-                }),
-                "windowState" => {
-                    let (app, bundle, text) = match p["windowId"].as_i64() {
-                        Some(8) => ("WeCom", WECOM, "WeCom tip.".to_string()),
-                        _ => ("WeChat", WECHAT, wechat.clone()),
-                    };
-                    json!({
-                        "window": { "windowId": p["windowId"], "app": app, "bundleId": bundle },
-                        "tree": "[0] window",
-                        "elements": 1,
-                        "depthLimited": false,
-                        "appNote": note(bundle, &text, "learned"),
-                    })
-                }
-                "appNotesGet" if p.get("bundleId").is_none() => json!({
-                    "notes": [note(WECOM, "WeCom tip.", "builtIn"), note(WECHAT, &wechat, "learned")],
-                    "maxBytes": 2048,
-                    "maxApps": 64,
-                }),
-                "appNotesGet" => note(WECHAT, &wechat, "learned"),
-                "appNotesSet" => {
-                    assert_eq!(p["bundleId"], WECHAT);
-                    wechat = if p["append"] == true {
-                        format!("{wechat}\n{}", p["note"].as_str().unwrap())
-                    } else {
-                        p["note"].as_str().unwrap().to_string()
-                    };
-                    let mut reply = note(WECHAT, &wechat, "learned");
-                    reply["changed"] = json!(true);
-                    reply
-                }
-                "appNotesDelete" => {
-                    assert_eq!(p["bundleId"], WECOM);
-                    json!({ "bundleId": WECOM, "removed": true, "now": note(WECOM, "WeCom tip.", "builtIn") })
-                }
-                other => panic!("unexpected control method {other}"),
-            };
-            if method != "agentReady" && method != "settle" {
-                let mut call = method.clone();
-                if let Some(action) = p.get("append").and_then(Value::as_bool) {
-                    call.push_str(if action { ":append" } else { ":set" });
-                }
-                if p.get("resetDefaults") == Some(&json!(true)) {
-                    call.push_str(":reset");
-                }
-                calls.push(call);
-            }
-            let reply = json!({ "id": request["id"], "result": result });
-            write
-                .write_all(format!("{reply}\n").as_bytes())
-                .await
-                .unwrap();
-            if method == "appNotesDelete" {
-                // The next windowState sees a note another session wrote.
-                wechat = "WeChat tip, changed elsewhere.".into();
-            }
-        }
-        calls
-    });
+    let server = tokio::spawn(serve_notes(listener));
     let mut client = fixture.child();
     tokio::task::spawn_blocking(move || {
         let mut input = client.0.stdin.take().unwrap();
@@ -162,7 +174,7 @@ async fn app_notes_forward_refuse_credentials_and_show_once_per_session() {
             }
             let mut line = String::new();
             output.read_line(&mut line).unwrap();
-            serde_json::from_str(&line).unwrap()
+            serde_json::from_str(&line).expect("the host writes JSON lines")
         };
         exchange("initialize", json!({ "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": { "name": "notes-test", "version": "1" } }));
         let tools = exchange("tools/list", json!({}));

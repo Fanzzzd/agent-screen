@@ -1,5 +1,5 @@
 use super::{args, scripted, shot};
-use crate::tools::args::Args;
+use crate::tools::args::decode;
 use crate::tools::takeover::{
     chat_control_output, describe_wait, request_control, resumed_output, wait_for_control,
 };
@@ -93,15 +93,6 @@ fn a_help_request_says_how_the_user_answered() {
     // In a Takeover the user is still at the display.
     let busy = wait(json!({ "resolution": "timedOut", "request": null }));
     assert!(note(&busy).contains("still operating"), "{busy}");
-
-    // An app built before resolutions still reads right.
-    let old = wait(json!({ "outcome": "timedOut", "helpOpen": true, "controlAsked": false }));
-    assert!(
-        note(&old).contains("hasn't answered your Help Request"),
-        "{old}"
-    );
-    let old = wait(json!({ "outcome": "returned" }));
-    assert!(note(&old).contains("You have control"), "{old}");
 }
 
 #[test]
@@ -251,15 +242,15 @@ fn chat_paths_are_only_for_the_users_explicit_words() {
     assert!(text.contains("display_id only"), "{text}");
 }
 
-fn may_be_done(id: u64) -> Result<Value, &'static str> {
-    Ok(json!({
+fn may_be_done(id: u64) -> Value {
+    json!({
         "resolution": "userMayBeDone",
         "request": "help",
         "outcome": "timedOut",
         "signal": "viewerClosed",
         "signalId": id,
         "signalReason": "the user collapsed the Viewer"
-    }))
+    })
 }
 
 /// GH#352 reviews 1 and 3: the wait is one call. The app looks and
@@ -267,27 +258,27 @@ fn may_be_done(id: u64) -> Result<Value, &'static str> {
 /// screenshot, rechecks nothing and waits no second time.
 #[tokio::test]
 async fn a_done_signal_comes_from_one_call_with_its_id_and_screenshot() {
-    let mut reply = may_be_done(3).unwrap();
-    reply["screenshot"] = shot().unwrap();
+    let mut reply = may_be_done(3);
+    reply["screenshot"] = shot();
     let (control, called) = scripted(vec![
         ("waitForControl", Ok(reply)),
-        ("screenshot", shot()),
-        ("waitForControl", may_be_done(4)),
+        ("screenshot", Ok(shot())),
+        ("waitForControl", Ok(may_be_done(4))),
     ]);
     let (out, image) = wait_for_control(&control, 7, Some(20.0)).await.unwrap();
     assert_eq!(out["state"], "user_may_be_done");
     assert_eq!(out["signal_id"], 3);
     assert_eq!(image.unwrap()["type"], "image");
-    assert_eq!(*called.lock().unwrap(), ["waitForControl"]);
+    assert_eq!(*called.lock(), ["waitForControl"]);
 }
 
 #[tokio::test]
 async fn a_done_signal_without_a_screenshot_still_tells_the_news() {
-    let (control, called) = scripted(vec![("waitForControl", may_be_done(3))]);
+    let (control, called) = scripted(vec![("waitForControl", Ok(may_be_done(3)))]);
     let (out, image) = wait_for_control(&control, 7, Some(20.0)).await.unwrap();
     assert_eq!(out["state"], "user_may_be_done");
     assert!(image.is_none());
-    assert_eq!(*called.lock().unwrap(), ["waitForControl"]);
+    assert_eq!(*called.lock(), ["waitForControl"]);
 }
 
 /// GH#352 review 5: the display ended while the app's wait looked;
@@ -306,7 +297,7 @@ async fn a_display_that_ends_during_the_wait_is_not_user_may_be_done() {
 #[tokio::test]
 async fn a_keep_is_the_waits_answer_and_carries_no_screenshot() {
     let mut kept = json!({ "resolution": "kept", "request": "control", "outcome": "kept" });
-    kept["screenshot"] = shot().unwrap();
+    kept["screenshot"] = shot();
     let (control, _) = scripted(vec![("waitForControl", Ok(kept))]);
     let (out, image) = wait_for_control(&control, 7, Some(20.0)).await.unwrap();
     assert_eq!(out["control"], "user");
@@ -330,40 +321,37 @@ async fn a_refused_resume_asks_the_user_nothing() {
                 Ok(json!({ "resumed": false, "refused": refused })),
             ),
             ("requestControl", Ok(json!({ "requested": true }))),
-            ("waitForControl", may_be_done(9)),
+            ("waitForControl", Ok(may_be_done(9))),
         ]);
         let args = json!({ "display_id": 7, "resume": "The inbox shows.", "signal_id": 3 });
-        let Output::Object(out) = request_control(&Args(args.as_object().unwrap()), &control)
-            .await
-            .unwrap()
+        let Output::Object(out) =
+            request_control(decode(args.as_object().unwrap()).unwrap(), &control)
+                .await
+                .unwrap()
         else {
             panic!("an object");
         };
         assert_eq!(out["control"], "user", "{out}");
         assert_eq!(out["resumed"], false);
         assert!(out["note"].as_str().unwrap().contains(said), "{out}");
-        assert_eq!(*called.lock().unwrap(), ["requestControl"], "{refused}");
+        assert_eq!(*called.lock(), ["requestControl"], "{refused}");
     }
 }
 
-/// An app from before ADR 0027 reads resume as a Control Request: the
-/// call waits for the answer as reason does.
 #[tokio::test]
-async fn a_resume_to_an_old_app_waits_as_a_request_does() {
-    let (control, called) = scripted(vec![
-        ("requestControl", Ok(json!({ "requested": true }))),
-        ("waitForControl", Ok(json!({ "resolution": "handedBack" }))),
-    ]);
+async fn resume_never_falls_through_to_wait_for_control() {
+    let (control, called) = scripted(vec![(
+        "requestControl",
+        Ok(json!({ "resumed": false, "refused": "notInTakeover" })),
+    )]);
     let args = json!({ "display_id": 7, "resume": "The inbox shows.", "signal_id": 3 });
-    let Output::Object(out) = request_control(&Args(args.as_object().unwrap()), &control)
+    let Output::Object(out) = request_control(decode(args.as_object().unwrap()).unwrap(), &control)
         .await
         .unwrap()
     else {
         panic!("an object");
     };
     assert_eq!(out["control"], "agent", "{out}");
-    assert_eq!(
-        *called.lock().unwrap(),
-        ["requestControl", "waitForControl"]
-    );
+    assert_eq!(out["resumed"], false);
+    assert_eq!(*called.lock(), ["requestControl"]);
 }

@@ -1,11 +1,21 @@
 use super::Shell;
 use super::bootstrap::watch_input;
+use crate::core::Core;
 use crate::i18n::t;
 use crate::mac::permissions::{self, Permission};
 use crate::mac::{assist, notify};
 use crate::ui::setup;
 use agent_screen_model::wallpaper::Choice;
 use gpui::{AppContext, Context};
+
+/// What the Screen Recording list scan found on one watcher tick.
+#[derive(Clone, Copy)]
+pub(super) enum ListScan {
+    /// No scan ran: its conditions did not hold.
+    Skipped,
+    /// A scan ran: the list it read, or `None` when it could not be read.
+    Done(Option<agent_screen_model::assist::ListSnapshot>),
+}
 
 fn step_for_stuck(reason: agent_screen_model::assist::StuckReason) -> assist::Step {
     match reason {
@@ -29,19 +39,22 @@ impl Shell {
             let works = cx
                 .background_spawn(async { crate::mac::screenshot::can_capture() })
                 .await;
-            let _ = shell.update(cx, |shell, cx| {
-                shell.rechecking = false;
-                if works && shell.restart {
-                    permissions::NEEDS_REOPEN.store(false, std::sync::atomic::Ordering::Relaxed);
-                    shell.capture_works(cx);
-                }
-            });
+            shell
+                .update(cx, |shell, cx| {
+                    shell.rechecking = false;
+                    if works && shell.restart {
+                        permissions::NEEDS_REOPEN
+                            .store(false, std::sync::atomic::Ordering::Relaxed);
+                        shell.capture_works(cx);
+                    }
+                })
+                .ok();
         })
         .detach();
     }
 
     /// Capture works after all: no reopen needed.
-    pub fn capture_works(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn capture_works(&mut self, cx: &mut Context<Self>) {
         self.restart = false;
         self.push_setup(cx);
     }
@@ -61,7 +74,7 @@ impl Shell {
     }
 
     /// Ask for a picture for Agent Displays with an Open panel.
-    pub fn choose_wallpaper(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn choose_wallpaper(&mut self, cx: &mut Context<Self>) {
         let Some(mtm) = objc2::MainThreadMarker::new() else {
             return;
         };
@@ -80,6 +93,7 @@ impl Shell {
                 .collect();
         let types = objc2_foundation::NSArray::from_retained_slice(&types);
         // allowedContentTypes needs UTType; the file-type list still works.
+        // SAFETY: `panel` is a live NSOpenPanel and `types` an NSArray of NSString; `setAllowedFileTypes:` takes such an array and returns void.
         let _: () = unsafe { objc2::msg_send![&panel, setAllowedFileTypes: &*types] };
         cx.activate(true);
         let modal = crate::mac::hang::Modal::open();
@@ -93,21 +107,21 @@ impl Shell {
         };
         let picture = std::path::PathBuf::from(path.to_string());
         if let Err(error) = crate::mac::app::set_custom_wallpaper(&picture) {
-            log::warn!("wallpaper: {error}");
+            tracing::warn!("wallpaper: {error}");
             return;
         }
-        log::info!("Agent Display wallpaper: {}", picture.display());
+        tracing::info!("Agent Display wallpaper: {}", picture.display());
         self.show_wallpaper(cx);
     }
 
     /// Settings' wallpaper pictures: keep `choice` for Agent Displays and
     /// show it on the displays there are.
-    pub fn pick_wallpaper(&mut self, choice: Choice, cx: &mut Context<Self>) {
+    pub(crate) fn pick_wallpaper(&mut self, choice: Choice, cx: &mut Context<Self>) {
         if let Err(error) = crate::mac::app::choose_wallpaper(choice) {
-            log::warn!("wallpaper: {error}");
+            tracing::warn!("wallpaper: {error}");
             return;
         }
-        log::info!("Agent Display wallpaper: {}", choice.as_str());
+        tracing::info!("Agent Display wallpaper: {}", choice.as_str());
         self.show_wallpaper(cx);
     }
 
@@ -134,7 +148,7 @@ impl Shell {
                     }
                     if let Some(mtm) = objc2::MainThreadMarker::new() {
                         let shown = crate::mac::app::label_display(id, mtm);
-                        log::debug!("display {id}: desktop picture {shown}");
+                        tracing::debug!("display {id}: desktop picture {shown}");
                     }
                     true
                 });
@@ -151,7 +165,7 @@ impl Shell {
 
     /// The setup window's button for the ColorSync helper: macOS's
     /// administrator prompt, then a run (ADR 0009).
-    pub fn set_up_colorsync(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn set_up_colorsync(&mut self, cx: &mut Context<Self>) {
         if self.colorsync_busy {
             return;
         }
@@ -170,29 +184,31 @@ impl Shell {
                     (result, crate::mac::colorsync::helper())
                 })
                 .await;
-            let _ = shell.update(cx, |shell, cx| {
-                shell.colorsync_busy = false;
-                shell.colorsync = Some(helper);
-                match result {
-                    Ok(()) => {
-                        crate::lifecycle::line("colorsync helper set up");
-                        shell.core.update(cx, |core, cx| core.reclaim_soon(cx));
+            shell
+                .update(cx, |shell, cx| {
+                    shell.colorsync_busy = false;
+                    shell.colorsync = Some(helper);
+                    match result {
+                        Ok(()) => {
+                            crate::lifecycle::line("colorsync helper set up");
+                            shell.core.update(cx, Core::reclaim_soon);
+                        }
+                        Err(error) if error == "cancelled" => {}
+                        Err(error) => {
+                            tracing::warn!("setting up the ColorSync helper: {error}");
+                            shell.colorsync_error = Some(error);
+                        }
                     }
-                    Err(error) if error == "cancelled" => {}
-                    Err(error) => {
-                        log::warn!("setting up the ColorSync helper: {error}");
-                        shell.colorsync_error = Some(error);
-                    }
-                }
-                shell.push_setup(cx);
-            });
+                    shell.push_setup(cx);
+                })
+                .ok();
         })
         .detach();
     }
 
     /// The setup window's button for notifications: macOS's prompt, or its
     /// Notifications pane once the user has answered.
-    pub fn allow_notifications(&mut self) {
+    pub(crate) fn allow_notifications(&mut self) {
         match self.notifications {
             notify::Auth::Denied => {
                 permissions::open_settings_url(
@@ -231,10 +247,10 @@ impl Shell {
 
     /// The user clicked 开启… for `p`: open its System Settings pane with the
     /// helper pinned to it, without invoking macOS's separate consent alert.
-    pub fn grant(&mut self, p: Permission, cx: &mut Context<Self>) {
+    pub(crate) fn grant(&mut self, p: Permission, cx: &mut Context<Self>) {
         self.perm_wait.return_focus.cancel();
         let preflight = permissions::tcc_preflight_raw(p);
-        log::info!("{p:?}: opening System Settings (preflight={preflight:?})");
+        tracing::info!("{p:?}: opening System Settings (preflight={preflight:?})");
         let now_ms = assist::now_ms();
         self.perm_wait.since_ms = now_ms;
         self.perm_wait.last_list = None;
@@ -259,7 +275,7 @@ impl Shell {
         &mut self,
         now: permissions::Status,
         settings: Option<assist::Settings>,
-        list_scan: Option<Option<agent_screen_model::assist::ListSnapshot>>,
+        list_scan: ListScan,
     ) {
         let Some(p) = self.perm_wait.permission else {
             return;
@@ -270,7 +286,7 @@ impl Shell {
         let Some(settings) = settings else { return };
         if !settings.front || !settings.running {
             self.perm_wait.last_list = None;
-        } else if let Some(scanned) = list_scan {
+        } else if let ListScan::Done(scanned) = list_scan {
             self.perm_wait.last_list = scanned;
             self.perm_wait.last_list_scan_ms = assist::now_ms();
         }
@@ -282,7 +298,7 @@ impl Shell {
             self.perm_wait.last_list,
             assist::now_ms(),
         ) {
-            log::info!(
+            tracing::info!(
                 "{p:?} still off after opening System Settings ({reason:?}, list={:?}); suggesting reset",
                 self.perm_wait.last_list,
             );
@@ -292,7 +308,7 @@ impl Shell {
         }
     }
 
-    pub fn relaunch(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn relaunch(&mut self, cx: &mut Context<Self>) {
         permissions::relaunch();
         self.quit(cx);
     }
@@ -300,13 +316,13 @@ impl Shell {
     /// Move to Applications: copy the bundle there off the main thread,
     /// then open the copy at Settings and quit. With an Agent Screen there
     /// already, the banner asks first; `replace` is its answer.
-    pub fn move_to_applications(&mut self, replace: bool, cx: &mut Context<Self>) {
+    pub(crate) fn move_to_applications(&mut self, replace: bool, cx: &mut Context<Self>) {
         use crate::mac::relocate::{self, MoveError};
         if self.moving == setup::MoveStep::Copying {
             return;
         }
         // A preview never copies: the test app is a development build.
-        if self.location_preview || self.location.temporary().is_none() {
+        if self.previews.location || self.location.temporary().is_none() {
             self.moving = if replace {
                 setup::MoveStep::Copying
             } else {
@@ -326,28 +342,30 @@ impl Shell {
                     relocate::move_to(&source, std::path::Path::new("/Applications"), replace)
                 })
                 .await;
-            let _ = shell.update(cx, |shell, cx| match moved {
-                Ok(dest) => {
-                    permissions::relaunch_bundle(&dest);
-                    shell.quit(cx);
-                }
-                Err(MoveError::Exists(_)) => {
-                    shell.moving = setup::MoveStep::AskReplace;
-                    shell.push_setup(cx);
-                }
-                Err(MoveError::Failed(error)) => {
-                    log::warn!("move to Applications: {error}");
-                    shell.moving = setup::MoveStep::Failed(error);
-                    shell.push_setup(cx);
-                }
-            });
+            shell
+                .update(cx, |shell, cx| match moved {
+                    Ok(dest) => {
+                        permissions::relaunch_bundle(&dest);
+                        shell.quit(cx);
+                    }
+                    Err(MoveError::Exists(_)) => {
+                        shell.moving = setup::MoveStep::AskReplace;
+                        shell.push_setup(cx);
+                    }
+                    Err(MoveError::Failed(error)) => {
+                        tracing::warn!("move to Applications: {error}");
+                        shell.moving = setup::MoveStep::Failed(error);
+                        shell.push_setup(cx);
+                    }
+                })
+                .ok();
         })
         .detach();
     }
 
     /// Reset Permissions… or the stuck row's button: ask first, in the
     /// Permissions section (or in place while on Wizard Step 1).
-    pub fn ask_reset(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn ask_reset(&mut self, cx: &mut Context<Self>) {
         self.reset = setup::ResetStep::Confirm;
         self.confirm = None;
         let in_wizard_step_1 = self.setup.is_some_and(|handle| {
@@ -363,12 +381,12 @@ impl Shell {
 
     /// `AgentScreen permissions reset` from Terminal: Settings in front,
     /// asking, as its own Reset Permissions… does.
-    pub fn ask_reset_in_settings(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn ask_reset_in_settings(&mut self, cx: &mut Context<Self>) {
         self.open_setup(cx);
         self.ask_reset(cx);
     }
 
-    pub fn cancel_reset(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn cancel_reset(&mut self, cx: &mut Context<Self>) {
         self.reset = setup::ResetStep::Idle;
         self.push_setup(cx);
     }
@@ -376,22 +394,22 @@ impl Shell {
     /// Reset & Reopen: start the helper that clears this bundle's privacy
     /// entries once the app has quit and opens it at Settings, then quit,
     /// which ends every Agent Display. A preview never resets.
-    pub fn reset_permissions(&mut self, cx: &mut Context<Self>) {
-        if self.reset_preview || self.setup_preview || self.location_preview {
-            log::info!("reset permissions: preview, nothing reset");
+    pub(crate) fn reset_permissions(&mut self, cx: &mut Context<Self>) {
+        if self.previews.reset || self.previews.setup || self.previews.location {
+            tracing::info!("reset permissions: preview, nothing reset");
             return;
         }
         match permissions::reset_and_relaunch() {
             Ok(()) => self.quit(cx),
             Err(error) => {
-                log::warn!("reset permissions: {error}");
+                tracing::warn!("reset permissions: {error}");
                 self.reset = setup::ResetStep::Failed(error);
                 self.push_setup(cx);
             }
         }
     }
 
-    pub fn cancel_move(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn cancel_move(&mut self, cx: &mut Context<Self>) {
         self.moving = setup::MoveStep::Idle;
         self.push_setup(cx);
     }
@@ -400,7 +418,7 @@ impl Shell {
         &mut self,
         now: permissions::Status,
         settings: Option<assist::Settings>,
-        list_scan: Option<Option<agent_screen_model::assist::ListSnapshot>>,
+        list_scan: ListScan,
         cx: &mut Context<Self>,
     ) {
         if let Some(settings) = settings
@@ -456,7 +474,7 @@ impl Shell {
             }
         }
         if now.screen && !before.screen && !permissions::screen_recording_at_launch() {
-            log::info!(
+            tracing::info!(
                 "ScreenRecording granted mid-session (preflight={:?})",
                 permissions::tcc_preflight_raw(Permission::ScreenRecording)
             );
@@ -466,16 +484,19 @@ impl Shell {
                     .background_executor()
                     .spawn(async { crate::mac::screenshot::can_capture() })
                     .await;
-                let _ = shell.update(cx, |shell, cx| {
-                    shell.restart = !works;
-                    permissions::NEEDS_REOPEN.store(!works, std::sync::atomic::Ordering::Relaxed);
-                    shell.push_setup(cx);
-                });
+                shell
+                    .update(cx, |shell, cx| {
+                        shell.restart = !works;
+                        permissions::NEEDS_REOPEN
+                            .store(!works, std::sync::atomic::Ordering::Relaxed);
+                        shell.push_setup(cx);
+                    })
+                    .ok();
             })
             .detach();
         }
         if !now.complete() && before.complete() {
-            log::info!("permission turned off: {:?}", now.missing());
+            tracing::info!("permission turned off: {:?}", now.missing());
         }
         self.push_setup(cx);
     }

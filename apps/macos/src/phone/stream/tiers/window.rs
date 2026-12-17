@@ -36,17 +36,17 @@ fn window_stream_config(
         .with_shows_cursor(false)
         .with_queue_depth(4);
     if let Err(err) = config.set_ignores_shadows_single_window(true) {
-        log::warn!("phone window stream: set_ignores_shadows_single_window failed: {err}");
+        tracing::warn!("phone window stream: set_ignores_shadows_single_window failed: {err}");
     }
     if let Err(err) = config.set_capture_resolution_type(
         screencapturekit::stream::configuration::SCCaptureResolutionType::Best,
     ) {
-        log::warn!("phone window stream: set_capture_resolution_type(Best) failed: {err}");
+        tracing::warn!("phone window stream: set_capture_resolution_type(Best) failed: {err}");
     }
     config.set_background_color(0.0, 0.0, 0.0);
     let (sx, sy, sw, sh) = source_rect;
     if sw > 20.0 && sh > 20.0 {
-        config.set_source_rect(screencapturekit::cg::CGRect::new(sx, sy, sw, sh));
+        config.set_source_rect(CGRect::new(sx, sy, sw, sh));
     }
     config
 }
@@ -191,9 +191,9 @@ impl WindowCapture {
         let delegate =
             screencapturekit::stream::delegate_trait::StreamCallbacks::new().on_stop(move |err| {
                 if let Some(err) = err {
-                    log::warn!("phone window stream {window_id} stopped with error: {err}");
+                    tracing::warn!("phone window stream {window_id} stopped with error: {err}");
                 } else {
-                    log::debug!("phone window stream {window_id} stopped");
+                    tracing::debug!("phone window stream {window_id} stopped");
                 }
                 broken_flag.store(true, Ordering::Release);
             });
@@ -253,7 +253,7 @@ impl WindowCapture {
         if !self.stopped.swap(true, Ordering::AcqRel)
             && let Err(err) = self.stream.stop_capture()
         {
-            log::warn!(
+            tracing::warn!(
                 "phone window stream {} stop_capture failed{when}: {err}",
                 self.window_id
             );
@@ -331,7 +331,7 @@ impl WindowTransport {
         match self.cap.reconfigure(source_rect, self.mode) {
             Ok(()) => StreamHealth::Live,
             Err(err) => {
-                log::warn!(
+                tracing::warn!(
                     "phone stream {}: SCStream reconfigure failed ({err}); tearing down to recover",
                     self.info.id
                 );
@@ -351,7 +351,7 @@ impl WindowTransport {
                 StreamHealth::Live
             }
             Err(err) => {
-                log::warn!(
+                tracing::warn!(
                     "phone stream {}: SCStream retarget failed ({err}); falling back to polling",
                     self.info.id
                 );
@@ -387,7 +387,7 @@ impl StreamTransport for WindowTransport {
                     StreamWindow::NotFound => "window disappeared after SCStream broke".into(),
                     StreamWindow::Unique(_, _) => "window capture stopped".into(),
                 };
-                log::warn!(
+                tracing::warn!(
                     "phone stream {}: stopping SCStream and falling back to polling ({reason})",
                     self.info.id
                 );
@@ -407,7 +407,7 @@ impl StreamTransport for WindowTransport {
                     return false;
                 }
                 if let Err(err) = self.cap.reconfigure(source_rect, mode) {
-                    log::warn!(
+                    tracing::warn!(
                         "phone stream {}: live SCStream reconfigure failed ({err}); reopening",
                         self.info.id
                     );
@@ -416,7 +416,7 @@ impl StreamTransport for WindowTransport {
                 true
             }
             StreamWindow::Invalid(reason) => {
-                log::warn!(
+                tracing::warn!(
                     "phone stream {}: window lookup became invalid during refit ({reason}); reopening",
                     self.info.id
                 );

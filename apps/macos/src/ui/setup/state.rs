@@ -8,7 +8,7 @@ use gpui::Hsla;
 
 /// Reset Permissions: asked inline in the Permissions pane first.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub enum ResetStep {
+pub(crate) enum ResetStep {
     #[default]
     Idle,
     Confirm,
@@ -17,7 +17,7 @@ pub enum ResetStep {
 
 /// The update Sparkle downloaded, and whether it runs at all.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct UpdateState {
+pub(crate) struct UpdateState {
     pub available: bool,
     pub pending: Option<String>,
     /// Agent Displays agents use, which a restart ends.
@@ -26,7 +26,7 @@ pub struct UpdateState {
 
 /// The agent clients as the shell last read them.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Agents {
+pub(crate) struct Agents {
     /// None until the first probe ends.
     pub rows: Option<Vec<AgentRow>>,
     /// The client a Connect or Disconnect runs for, or "all".
@@ -39,7 +39,7 @@ pub struct Agents {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct AgentRow {
+pub(crate) struct AgentRow {
     pub id: &'static str,
     pub name: &'static str,
     /// It loads servers only when it starts.
@@ -51,7 +51,7 @@ pub struct AgentRow {
 
 /// A client's pill from its config's state, and whether one of its
 /// sessions loaded the tools from this copy.
-pub fn pill_of(state: &agent_screen_mcp::install::State, live: bool) -> Pill {
+pub(crate) fn pill_of(state: &agent_screen_mcp::install::State, live: bool) -> Pill {
     use agent_screen_mcp::install::State;
     match state {
         State::Connected if live => Pill::Live,
@@ -64,7 +64,7 @@ pub fn pill_of(state: &agent_screen_mcp::install::State, live: bool) -> Pill {
 
 /// The line under a client: why its last Connect failed, else why its
 /// config can't be read.
-pub fn row_error(
+pub(crate) fn row_error(
     state: &agent_screen_mcp::install::State,
     action: Option<String>,
 ) -> Option<String> {
@@ -77,13 +77,13 @@ pub fn row_error(
 
 /// AeroSpace leaves Agent Displays to it: not set up, whether its build
 /// has the option or not (Set Up… explains either).
-pub fn aerospace_unset(ignoring: Option<Ignoring>) -> bool {
+pub(crate) fn aerospace_unset(ignoring: Option<Ignoring>) -> bool {
     matches!(ignoring, Some(Ignoring::Available | Ignoring::Unsupported))
 }
 
 /// The test prompt, before or after an agent loads the tools.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub enum Prompt {
+pub(crate) enum Prompt {
     #[default]
     Hidden,
     Waiting {
@@ -96,7 +96,7 @@ pub enum Prompt {
 /// An Agent Display as Overview lists it: its label and its state in
 /// Peek's words.
 #[derive(Clone, Debug, PartialEq)]
-pub struct LiveDisplay {
+pub(crate) struct LiveDisplay {
     pub label: String,
     pub status: String,
     pub tone: StatusTone,
@@ -104,7 +104,7 @@ pub struct LiveDisplay {
 
 /// A state's color, picked by the window's theme.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StatusTone {
+pub(crate) enum StatusTone {
     Green,
     Orange,
     Accent,
@@ -127,7 +127,7 @@ impl StatusTone {
     non_snake_case,
     reason = "localized constant-like helper retains historical TEST_PROMPT name across callers"
 )]
-pub fn TEST_PROMPT() -> &'static str {
+pub(crate) fn TEST_PROMPT() -> &'static str {
     t(
         "Use Agent Screen to open Calculator and compute 12 × 34",
         "用 Agent Screen 打开计算器算 12 × 34",
@@ -136,7 +136,7 @@ pub fn TEST_PROMPT() -> &'static str {
 
 /// `debugShow setup-agents-…`: made-up rows, one of each state for
 /// `setup-agents-mixed`, configured ones for the test prompt.
-pub fn preview_rows(surface: &str) -> Vec<AgentRow> {
+pub(crate) fn preview_rows(surface: &str) -> Vec<AgentRow> {
     let row = |id: &'static str, pill: Pill, error: Option<&str>| {
         let client = agent_screen_mcp::install::client(id).expect("a client in the registry");
         AgentRow {
@@ -170,7 +170,7 @@ pub fn preview_rows(surface: &str) -> Vec<AgentRow> {
 
 /// Move to Applications, while the bundle runs from a temporary place.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub enum MoveStep {
+pub(crate) enum MoveStep {
     #[default]
     Idle,
     /// Applications has an Agent Screen: replace it?

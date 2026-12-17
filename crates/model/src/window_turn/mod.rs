@@ -5,8 +5,8 @@
 //! call it makes anyway: [`Turn::Use`] (the default), [`Turn::Free`] (not
 //! using it now, others may take it between its steps; it comes back) or
 //! [`Turn::Done`] (finished with it). Its calls on the window count as use
-//! ([`Usage`]). [`avail`] turns the two into what a session that asks with
-//! place_window may do: wait ([`Avail::Busy`], [`Avail::User`]), take it
+//! ([`Usage`]). [`avail_with_promise`] turns the two into what a session that asks with
+//! `place_window` may do: wait ([`Avail::Busy`], [`Avail::User`]), take it
 //! for a visit that ends back with the holder ([`Avail::Visit`]), or take
 //! it for good ([`Avail::Keep`]). [`crate::model::Displays::turn_next`] picks where the
 //! window goes next: to the first session waiting with a call in flight,
@@ -35,21 +35,28 @@
 //! `turns: [...]` line ([`line`]).
 
 use crate::model::{DisplayId, Record, WindowId};
+#[cfg(not(test))]
+use crate::prelude::*;
 use crate::session::Liveness;
+use serde::Serialize;
 use serde_json::Value;
 
 mod displays;
 mod entries;
 mod turns;
+pub mod wait;
 
-pub use turns::{Saved, Turns, avail, avail_with_promise};
+pub use turns::{Look, Saved, Turns, avail_with_promise};
 
 /// A holder with no call on a window for this long has stopped using it.
 pub const IDLE_MS: u64 = 30_000;
 
-/// A waiter's place outlives its place_window call by this long; repeating
+/// A waiter's place outlives its `place_window` call by this long; repeating
 /// the call keeps it.
 pub const PLACE_MS: u64 = 120_000;
+
+/// `place_window`'s wait in line when the call gives no `timeout_seconds`.
+pub const QUEUE_SECS: f64 = 120.0;
 
 /// The most characters of a task title in `peer`.
 pub const TITLE_MAX: usize = 40;
@@ -69,13 +76,16 @@ pub const MAX_NEGOTIATION_SECS: u64 = 3600;
 pub const SHORT_VISIT_STARVATION_MS: u64 = 60_000;
 
 /// Normalize a short structured `purpose` string: collapse whitespace, drop
-/// empty input, and cap at [`PURPOSE_MAX`] Unicode characters (#412).
+/// empty input, and cap at [`PURPOSE_MAX`] Unicode characters without leaving
+/// a trailing space when truncation lands on a word boundary (#412).
 pub fn clean_purpose(raw: &str) -> Option<String> {
     let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
         return None;
     }
-    Some(collapsed.chars().take(PURPOSE_MAX).collect())
+    let truncated: String = collapsed.chars().take(PURPOSE_MAX).collect();
+    let trimmed = truncated.trim_end();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 /// Clamp an optional duration in seconds into `1..=MAX_NEGOTIATION_SECS`.
@@ -106,18 +116,16 @@ impl Intent {
             expect_secs: expect_secs.and_then(clean_expect_secs),
         }
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.purpose.is_none() && self.expect_secs.is_none()
-    }
 }
 
 /// Compact representation of the first waiter's intent on the holder's `turns`
 /// entry (`want: {peer, purpose?, s?}`) (#412).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Want {
     pub peer: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub s: Option<u64>,
 }
 
@@ -135,20 +143,20 @@ pub enum Turn {
 }
 
 impl Turn {
-    pub fn parse(text: &str) -> Option<Turn> {
+    pub fn parse(text: &str) -> Option<Self> {
         match text {
-            "use" => Some(Turn::Use),
-            "free" => Some(Turn::Free),
-            "done" => Some(Turn::Done),
+            "use" => Some(Self::Use),
+            "free" => Some(Self::Free),
+            "done" => Some(Self::Done),
             _ => None,
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Turn::Use => "use",
-            Turn::Free => "free",
-            Turn::Done => "done",
+            Self::Use => "use",
+            Self::Free => "free",
+            Self::Done => "done",
         }
     }
 }
@@ -160,7 +168,7 @@ pub enum Call {
     Input,
     /// Reads it: a screenshot, its element tree.
     Read,
-    /// Waits for it to change (wait_for_change).
+    /// Waits for it to change (`wait_for_change`).
     Wait,
 }
 
@@ -209,9 +217,10 @@ impl Usage {
     }
 
     /// Both together: a window's own calls and its display's.
-    pub fn merged(&self, other: &Usage) -> Usage {
+    #[must_use]
+    pub fn merged(&self, other: &Self) -> Self {
         let later = |a: Option<u64>, b: Option<u64>| a.max(b);
-        Usage {
+        Self {
             inputs: self.inputs + other.inputs,
             reads: self.reads + other.reads,
             waits: self.waits + other.waits,
@@ -269,7 +278,7 @@ pub struct Away {
 pub struct Waiter {
     pub display: DisplayId,
     pub since_ms: u64,
-    /// Its place_window call is running: only then does the window move to
+    /// Its `place_window` call is running: only then does the window move to
     /// it, so nothing arrives unasked.
     pub in_flight: bool,
     pub last_call_ms: u64,
@@ -299,6 +308,10 @@ impl Waiter {
 
 /// One window that has a turn, a visit or a line.
 #[derive(Clone, Debug, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent state flags of one turn slot"
+)]
 pub struct Slot {
     /// Monotonic identity for this turn slot (changes if forgotten by Take Back
     /// and recreated later).
@@ -320,7 +333,7 @@ pub struct Slot {
     pub waiters: Vec<Waiter>,
     /// A move runs: one at a time per window.
     pub moving: bool,
-    /// Destination display of the active move, when known (`turn_transfer`).
+    /// Destination display of the active move, when known (`turn_transfer_on_review`).
     pub moving_to: Option<DisplayId>,
     /// Whether the active move's destination waiter was a short visit when the
     /// transfer started, preserved even if `display_ended` removes the waiter
@@ -329,14 +342,25 @@ pub struct Slot {
     /// Monotonic token for the active move so stale transfer cleanup cannot
     /// clear a newer turn slot's `moving` flag after Take Back.
     move_token: Option<u64>,
+    /// Moves of the window this slot has seen: Window Turn transfers and
+    /// placements between one session's displays. A window lookup that
+    /// spans a move can miss a window that was off screen for it (#501,
+    /// #502).
+    moves: u64,
+    /// Commit time of the most recent Window Turn transfer, on the same
+    /// clock as the waiting call's deadline (#526).
+    landed_ms: u64,
     /// After a restart, the session key of the session it goes back to,
     /// until that session has a live display again.
     pub from_key: Option<String>,
+    /// Running calls whose place another display of their session took, by
+    /// call token, with that display (#500).
+    replaced: Vec<(u64, DisplayId)>,
 }
 
 impl Slot {
     fn new(slot_id: u64, holder: DisplayId, pid: i32, app: &str) -> Self {
-        Slot {
+        Self {
             slot_id,
             holder,
             pid,
@@ -352,7 +376,10 @@ impl Slot {
             moving_to: None,
             moving_short_visit: false,
             move_token: None,
+            moves: 0,
+            landed_ms: 0,
             from_key: None,
+            replaced: Vec::new(),
         }
     }
 
@@ -364,6 +391,7 @@ impl Slot {
             && self.away.is_none()
             && self.from_key.is_none()
             && self.waiters.is_empty()
+            && self.replaced.is_empty()
             && !self.moving
     }
 
@@ -379,7 +407,8 @@ impl Slot {
 }
 
 /// What just happened to a window, from the reader's side.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Ev {
     /// It arrived.
     Got,
@@ -391,19 +420,9 @@ pub enum Ev {
     Left,
 }
 
-impl Ev {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Ev::Got => "got",
-            Ev::Went => "went",
-            Ev::Back => "back",
-            Ev::Left => "left",
-        }
-    }
-}
-
 /// Why it moved.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Why {
     /// Its holder made no call on it for [`IDLE_MS`].
     Idle,
@@ -422,18 +441,18 @@ pub enum Why {
 impl Why {
     pub fn as_str(self) -> &'static str {
         match self {
-            Why::Idle => "idle",
-            Why::Free => "free",
-            Why::ShortVisit => "short_visit",
-            Why::Done => "done",
-            Why::End => "end",
-            Why::User => "user",
+            Self::Idle => "idle",
+            Self::Free => "free",
+            Self::ShortVisit => "short_visit",
+            Self::Done => "done",
+            Self::End => "end",
+            Self::User => "user",
         }
     }
 
     /// A visit: the window goes back after.
     fn visits(self) -> bool {
-        matches!(self, Why::Idle | Why::Free | Why::ShortVisit)
+        matches!(self, Self::Idle | Self::Free | Self::ShortVisit)
     }
 }
 
@@ -459,8 +478,73 @@ pub enum Next {
     Back(DisplayId, Why),
 }
 
-/// How the reader stands to the window.
+/// Why a display has no say in a window's turn
+/// ([`crate::model::Displays::turn_say`]): a `turn` it names for the
+/// window would change nothing, so the call fails instead (#542).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoSay {
+    /// Display `holder` has the window.
+    Elsewhere { holder: DisplayId, whose: Whose },
+    /// A move of the window runs, to display `to` when known: the display
+    /// that has it is the one it lands on.
+    Moving { to: Option<DisplayId> },
+    /// No Agent Display has it.
+    Nowhere,
+}
+
+/// Whose the display that has a window is, to the asking display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Whose {
+    /// Another display of the asking session.
+    Ours,
+    /// A live display of another Agent Session.
+    Theirs,
+    /// A display no live session uses: a Review Display, or one with no
+    /// session.
+    Nobodys,
+}
+
+impl NoSay {
+    /// The error display `id`'s call naming window `w` answers.
+    pub fn message(self, w: WindowId, id: DisplayId) -> String {
+        match self {
+            Self::Elsewhere {
+                holder,
+                whose: Whose::Ours,
+            } => format!(
+                "window {w} is on your display {holder}, not on display {id}, so nothing changed. Say its turn with display_id {holder}"
+            ),
+            Self::Elsewhere {
+                holder,
+                whose: Whose::Theirs,
+            } => format!(
+                "window {w} is on display {holder}, another agent session's, not on display {id}, so nothing changed. Only the display that has a window says its turn"
+            ),
+            Self::Elsewhere {
+                holder,
+                whose: Whose::Nobodys,
+            } => format!(
+                "window {w} is on display {holder}, not on display {id}, so nothing changed. Only the display that has a window says its turn"
+            ),
+            Self::Moving { to: Some(to) } if to == id => format!(
+                "window {w} is moving to display {id} now, so nothing changed. Say its turn again once it has landed, in about 3 s"
+            ),
+            Self::Moving { to: Some(to) } => format!(
+                "window {w} is moving to display {to} now, not to display {id}, so nothing changed. Only the display that has a window says its turn"
+            ),
+            Self::Moving { to: None } => format!(
+                "window {w} is moving between displays now, so nothing changed. In about 3 s, call list_windows and say its turn on the display that has it"
+            ),
+            Self::Nowhere => format!(
+                "no window with that id on display {id}, so nothing changed; call list_windows for its windows"
+            ),
+        }
+    }
+}
+
+/// How the reader stands to the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum St {
     Use,
     Free,
@@ -472,29 +556,18 @@ pub enum St {
 }
 
 impl St {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            St::Use => "use",
-            St::Free => "free",
-            St::Done => "done",
-            St::Away => "away",
-            St::Wait => "wait",
-            St::Held => "held",
-            St::Gone => "gone",
-        }
-    }
-
-    fn of(turn: Turn) -> St {
+    fn of(turn: Turn) -> Self {
         match turn {
-            Turn::Use => St::Use,
-            Turn::Free => St::Free,
-            Turn::Done => St::Done,
+            Turn::Use => Self::Use,
+            Turn::Free => Self::Free,
+            Turn::Done => Self::Done,
         }
     }
 }
 
 /// What the holder is doing with it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Pst {
     Use,
     Idle,
@@ -503,42 +576,48 @@ pub enum Pst {
     User,
 }
 
-impl Pst {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Pst::Use => "use",
-            Pst::Idle => "idle",
-            Pst::Free => "free",
-            Pst::Done => "done",
-            Pst::User => "user",
-        }
-    }
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &T"
+)]
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
-/// One window, as the reader sees it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One window, as the reader sees it. Field order fixes wire key order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Entry {
     pub w: WindowId,
     pub app: String,
     pub st: St,
+    #[serde(skip_serializing_if = "is_zero")]
     pub n: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub peer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pst: Option<Pst>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub s: Option<u64>,
-    pub from: Option<String>,
-    pub ev: Option<Ev>,
-    pub why: Option<Why>,
     /// Holder's declared purpose (shown to waiting/checking sessions, #412).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
     /// Holder's promised yield ETA in seconds (shown to waiting/checking sessions, #412).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub eta: Option<u64>,
     /// First waiter's declared intent (shown to the holder, #412).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub want: Option<Want>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ev: Option<Ev>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<Why>,
 }
 
 impl Entry {
     fn bare(w: WindowId, app: &str, st: St) -> Self {
-        Entry {
+        Self {
             w,
             app: app.to_string(),
             st,
@@ -546,63 +625,13 @@ impl Entry {
             peer: None,
             pst: None,
             s: None,
-            from: None,
-            ev: None,
-            why: None,
             purpose: None,
             eta: None,
             want: None,
+            from: None,
+            ev: None,
+            why: None,
         }
-    }
-
-    /// The entry as compact JSON, keys in their fixed order.
-    pub fn json(&self) -> String {
-        let text = |s: &str| Value::String(s.to_string()).to_string();
-        let mut out = format!(
-            r#"{{"w":{},"app":{},"st":"{}""#,
-            self.w,
-            text(&self.app),
-            self.st.as_str()
-        );
-        if self.n > 0 {
-            out.push_str(&format!(r#","n":{}"#, self.n));
-        }
-        if let Some(peer) = &self.peer {
-            out.push_str(&format!(r#","peer":{}"#, text(peer)));
-        }
-        if let Some(pst) = self.pst {
-            out.push_str(&format!(r#","pst":"{}""#, pst.as_str()));
-        }
-        if let Some(s) = self.s {
-            out.push_str(&format!(r#","s":{s}"#));
-        }
-        if let Some(purpose) = &self.purpose {
-            out.push_str(&format!(r#","purpose":{}"#, text(purpose)));
-        }
-        if let Some(eta) = self.eta {
-            out.push_str(&format!(r#","eta":{eta}"#));
-        }
-        if let Some(want) = &self.want {
-            out.push_str(&format!(r#","want":{{"peer":{}"#, text(&want.peer)));
-            if let Some(purpose) = &want.purpose {
-                out.push_str(&format!(r#","purpose":{}"#, text(purpose)));
-            }
-            if let Some(s) = want.s {
-                out.push_str(&format!(r#","s":{s}"#));
-            }
-            out.push('}');
-        }
-        if let Some(from) = &self.from {
-            out.push_str(&format!(r#","from":{}"#, text(from)));
-        }
-        if let Some(ev) = self.ev {
-            out.push_str(&format!(r#","ev":"{}""#, ev.as_str()));
-        }
-        if let Some(why) = self.why {
-            out.push_str(&format!(r#","why":"{}""#, why.as_str()));
-        }
-        out.push('}');
-        out
     }
 
     /// The fixed note that goes with `ev`, if any.
@@ -621,17 +650,34 @@ impl Entry {
 
 /// The `turns` array, for an object reply's `turns` key.
 pub fn value(entries: &[Entry]) -> Value {
-    serde_json::from_str(&array(entries)).unwrap_or(Value::Null)
+    serde_json::to_value(entries).expect("Entry serializes to JSON")
+}
+
+/// Entries `later` read after `earlier`, into one list: a later entry for
+/// a window replaces the earlier one, and keeps the earlier `ev` and `why`
+/// when it has none, since a session hears a change once (#542).
+pub fn merge(earlier: &mut Vec<Entry>, later: &[Entry]) {
+    for entry in later {
+        match earlier.iter_mut().find(|e| e.w == entry.w) {
+            Some(old) => {
+                let mut new = entry.clone();
+                if new.ev.is_none() {
+                    new.ev = old.ev;
+                    new.why = old.why;
+                }
+                *old = new;
+            }
+            None => earlier.push(entry.clone()),
+        }
+    }
 }
 
 /// The `turns` line for a reply made of text, or an error's text.
 pub fn line(entries: &[Entry]) -> String {
-    format!("turns: {}", array(entries))
-}
-
-fn array(entries: &[Entry]) -> String {
-    let items: Vec<String> = entries.iter().map(Entry::json).collect();
-    format!("[{}]", items.join(","))
+    format!(
+        "turns: {}",
+        serde_json::to_string(entries).expect("Entry serializes to JSON")
+    )
 }
 
 /// The notes of entries that carry `ev`, joined.
@@ -649,7 +695,7 @@ pub fn peer(client: &str, title: &str) -> String {
 
 /// The holder's state and its seconds in it, from its session's liveness
 /// and whether the user has taken over its display: for a `held` entry,
-/// which launch_app gives before anyone asks.
+/// which `launch_app` gives before anyone asks.
 pub fn holder_state(liveness: &Liveness, takeover: bool) -> (Pst, u64) {
     let (busy, secs) = match *liveness {
         Liveness::InFlight { busy_secs } => (true, busy_secs),

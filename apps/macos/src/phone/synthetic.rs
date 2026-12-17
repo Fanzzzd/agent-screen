@@ -1,4 +1,4 @@
-//! Synthetic test-phone adapter for isolated debug/e2e testing (ADR 0037).
+//! Synthetic test-phone adapter for isolated debug/e2e testing.
 //!
 //! Eliminates `is_test_phone` branches from `phone/mod.rs` by serving
 //! `PhoneRoute::Synthetic` through the same [`PhoneDriver`] seam as real
@@ -10,8 +10,9 @@ use super::{ActionOutput, DirectInput, PhoneAction, PhoneShot, frame, window};
 use agent_screen_model::phone::{PhoneId, PhoneInfo, PhoneRoute};
 use agent_screen_model::phone_caps::{PhoneCaps, base_caps};
 use agent_screen_model::phone_tree::{PhoneNode, PhoneTree};
+use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 #[derive(Default)]
 struct TestPhones {
@@ -39,9 +40,7 @@ pub(crate) fn register_test_phone(
     fail: Option<String>,
 ) {
     info.route = PhoneRoute::Synthetic;
-    let mut g = test_phones()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut g = test_phones().lock();
     let id = info.id.clone();
     g.devices.insert(id.clone(), info);
     match window {
@@ -55,9 +54,7 @@ pub(crate) fn register_test_phone(
 }
 
 pub(crate) fn remove_test_phone(id: &str) {
-    let mut g = test_phones()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut g = test_phones().lock();
     g.devices.remove(id);
     g.last_actions.remove(id);
     g.last_keys.remove(id);
@@ -69,9 +66,7 @@ pub(crate) fn remove_test_phone(id: &str) {
 /// What a synthetic phone received: its actions, the keys among them, and its
 /// Viewer direct pointer and scroll input.
 pub(crate) fn test_phone_record(id: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let g = test_phones()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let g = test_phones().lock();
     let list = |m: &HashMap<PhoneId, Vec<String>>| m.get(id).cloned().unwrap_or_default();
     (
         list(&g.last_actions),
@@ -81,37 +76,25 @@ pub(crate) fn test_phone_record(id: &str) -> (Vec<String>, Vec<String>, Vec<Stri
 }
 
 fn test_phone_setup(id: &str) -> (Option<crate::model::WindowTarget>, Option<String>) {
-    let g = test_phones()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let g = test_phones().lock();
     (g.windows.get(id).copied(), g.failures.get(id).cloned())
 }
 
 pub(crate) fn is_test_phone(id: &str) -> bool {
-    test_phones()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .devices
-        .contains_key(id)
+    test_phones().lock().devices.contains_key(id)
 }
 
 fn simulated_route(info: &PhoneInfo) -> PhoneRoute {
     PhoneRoute::default_for(info.platform, &info.serial)
 }
 
+pub(crate) fn discover() -> Vec<PhoneInfo> {
+    test_phones().lock().devices.values().cloned().collect()
+}
+
 pub(crate) struct SyntheticDriver;
 
 impl PhoneDriver for SyntheticDriver {
-    fn discover(&self) -> Vec<PhoneInfo> {
-        test_phones()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .devices
-            .values()
-            .cloned()
-            .collect()
-    }
-
     fn caps(&self, info: &PhoneInfo) -> PhoneCaps {
         base_caps(simulated_route(info))
     }
@@ -198,9 +181,7 @@ impl PhoneDriver for SyntheticDriver {
             return Err(PhoneError::refused(fail));
         }
         {
-            let mut g = test_phones()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut g = test_phones().lock();
             g.last_actions
                 .entry(info.id.clone())
                 .or_default()
@@ -235,9 +216,7 @@ impl PhoneDriver for SyntheticDriver {
             DirectInput::PointerUp { .. } => "PointerUp",
             DirectInput::Scroll { .. } => "Scroll",
         };
-        let mut g = test_phones()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut g = test_phones().lock();
         g.last_direct
             .entry(info.id.clone())
             .or_default()

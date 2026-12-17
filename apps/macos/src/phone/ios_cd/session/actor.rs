@@ -16,8 +16,9 @@ use crate::phone::stream::SendPixelBuffer;
 use agent_screen_model::ios_coredevice::{
     CdFailure, CdStage, LEASE_IDLE_TIMEOUT, missing_required_services,
 };
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -96,12 +97,12 @@ pub(super) fn spawn(
                     local.block_on(&runtime, actor.run());
                 }
                 Err(err) => {
-                    log::error!("ios_cd: failed to start session runtime: {err}");
+                    tracing::error!("ios_cd: failed to start session runtime: {err}");
                 }
             }
         });
     if let Err(err) = spawned {
-        log::error!("ios_cd {udid}: failed to spawn session actor thread: {err}");
+        tracing::error!("ios_cd {udid}: failed to spawn session actor thread: {err}");
     }
 }
 
@@ -219,7 +220,7 @@ impl CdSessionActor {
         if let Some(ref mut input) = self.input {
             let dims = self.telemetry.current_dims();
             if let Err(err) = Box::pin(input.release_active_touches(dims)).await {
-                log::debug!(
+                tracing::debug!(
                     "ios_cd {}: release_active_touches on viewer close failed: {err}",
                     self.udid
                 );
@@ -239,7 +240,7 @@ impl CdSessionActor {
             return;
         };
         if let Err(err) = Box::pin(self.run_hid_action(action, monotonic_now())).await {
-            log::warn!("ios_cd {}: pointer move failed: {err}", self.udid);
+            tracing::warn!("ios_cd {}: pointer move failed: {err}", self.udid);
         }
     }
 
@@ -251,7 +252,7 @@ impl CdSessionActor {
             let res = Box::pin(input.on_scroll_tick(monotonic_now(), dims)).await;
             self.telemetry.sync_hid(input);
             if let Err(err) = res {
-                log::warn!("ios_cd {}: scroll tick lift failed: {err}", self.udid);
+                tracing::warn!("ios_cd {}: scroll tick lift failed: {err}", self.udid);
                 Box::pin(self.fail_transport(err)).await;
                 return;
             }
@@ -264,7 +265,7 @@ impl CdSessionActor {
                 .last_agent_action
                 .is_none_or(|t| t.elapsed() >= LEASE_IDLE_TIMEOUT)
         {
-            log::info!(
+            tracing::info!(
                 "ios_cd {}: releasing CoreDevice media/HID lease after {}s idle (tunnel stays up)",
                 self.udid,
                 LEASE_IDLE_TIMEOUT.as_secs()
@@ -307,7 +308,7 @@ impl CdSessionActor {
         };
         self.telemetry.sync_hid(input);
         if let Err(ref err) = res {
-            log::warn!("ios_cd {}: HID send failed: {err}", self.udid);
+            tracing::warn!("ios_cd {}: HID send failed: {err}", self.udid);
             Box::pin(self.fail_transport(err.clone())).await;
         }
         res
@@ -330,7 +331,7 @@ impl CdSessionActor {
         let res = Box::pin(input.type_text(&mut tunnel.handle, &mut tunnel.handshake, text)).await;
         self.telemetry.sync_hid(input);
         if let Err(ref err) = res {
-            log::warn!("ios_cd {}: pasteboard type_text failed: {err}", self.udid);
+            tracing::warn!("ios_cd {}: pasteboard type_text failed: {err}", self.udid);
             Box::pin(self.fail_transport(err.clone())).await;
         }
         res
@@ -362,7 +363,7 @@ impl CdSessionActor {
                 }
             }
             Err(err) => {
-                log::warn!("ios_cd {}: take_screenshot failed: {err}", self.udid);
+                tracing::warn!("ios_cd {}: take_screenshot failed: {err}", self.udid);
                 Box::pin(self.fail_transport(err.clone())).await;
             }
         }
@@ -421,7 +422,7 @@ impl CdSessionActor {
         };
         self.telemetry.set_ddi(report.installed_version.clone());
 
-        // Phase 1 Fact #3 (NON-NEGOTIABLE): same-tunnel RsdHandshake fails after DDI mount.
+        // An RSD handshake on the same tunnel fails after mounting the DDI.
         // Always close and open a fresh tunnel (`mss = 1440`) + RsdHandshake.
         if report.installed_fresh {
             self.close_tunnel().await;
@@ -457,7 +458,7 @@ impl CdSessionActor {
                 Err(msg)
             }
             DevModeStatus::Failed(detail) => {
-                log::warn!(
+                tracing::warn!(
                     "ios_cd {}: AMFI status check failed ({detail}); continuing to tunnel probe",
                     self.udid
                 );
@@ -577,7 +578,7 @@ impl CdSessionActor {
                 // is tried again (`retry_media_busy`) until the phone frees
                 // its microphone or camera.
                 if self.media_busy_at.is_none() {
-                    log::info!(
+                    tracing::info!(
                         "ios_cd {}: the phone's microphone or camera is in use; no stream until it is free",
                         self.udid
                     );
@@ -610,7 +611,7 @@ impl CdSessionActor {
         if let Err(err) = Box::pin(self.ensure_lease()).await
             && self.media_busy_at.is_none()
         {
-            log::info!("ios_cd {}: stream retry failed: {err}", self.udid);
+            tracing::info!("ios_cd {}: stream retry failed: {err}", self.udid);
         }
     }
 
@@ -619,8 +620,7 @@ impl CdSessionActor {
         let cb = self.frame_cb.clone()?;
         let latest = self.latest_frame.clone();
         Some(Arc::new(move |pb| {
-            *latest.lock().unwrap_or_else(PoisonError::into_inner) =
-                Some(SendPixelBuffer(pb.clone()));
+            *latest.lock() = Some(SendPixelBuffer(pb.clone()));
             cb(pb);
         }))
     }
@@ -667,7 +667,7 @@ impl CdSessionActor {
     /// back up by itself, with the Viewer's stream when the Viewer holds it.
     async fn on_usb_changed(&mut self, present: bool) {
         if self.tunnel.is_some() || self.video.is_some() || self.input.is_some() {
-            log::info!(
+            tracing::info!(
                 "ios_cd {}: USB attachment changed (present: {present}); dropping the old tunnel",
                 self.udid
             );
@@ -676,14 +676,14 @@ impl CdSessionActor {
         if !present {
             return;
         }
-        log::info!("ios_cd {}: iPhone is back on USB; reconnecting", self.udid);
+        tracing::info!("ios_cd {}: iPhone is back on USB; reconnecting", self.udid);
         let res = if self.viewer_held {
             Box::pin(self.ensure_lease()).await
         } else {
             Box::pin(self.ensure_prepared()).await
         };
         if let Err(err) = res {
-            log::info!("ios_cd {}: reconnect after replug failed: {err}", self.udid);
+            tracing::info!("ios_cd {}: reconnect after replug failed: {err}", self.udid);
         }
     }
 

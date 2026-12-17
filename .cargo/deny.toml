@@ -37,7 +37,10 @@ allow = [
     "Zlib",
     "bzip2-1.0.6",
 ]
-exceptions = []
+exceptions = [
+    # idevice's TLS trust store. bundle.sh ships the data license beside the roots.
+    { crate = "webpki-roots@1.0.12", allow = ["CDLA-Permissive-2.0"] },
+]
 
 # Vulnerabilities and unsound code always fail. An unmaintained crate is
 # listed here only when no maintained release exists and it reaches us
@@ -45,7 +48,7 @@ exceptions = []
 # the parent moves off it. .github/workflows/audit.yml runs this weekly.
 [advisories]
 ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no successor release; used by gpui and app timestamps (move app code to jiff)" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no successor release; transitive via gpui only (no direct workspace dependency)" },
     { id = "RUSTSEC-2024-0436", reason = "paste unmaintained; reaches us through metal and core-video" },
     { id = "RUSTSEC-2026-0206", reason = "rustybuzz unmaintained; reaches us through gpui -> usvg" },
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser unmaintained; reaches us through gpui -> usvg/fontdb" },

@@ -3,7 +3,7 @@
 //! reach shows the same focus ring.
 
 use crate::i18n::t;
-use crate::ui::kit::{Keyboard, key_button};
+use crate::ui::kit::{Keyboard, elevation, key_button, small_key_button};
 use crate::ui::theme::Theme;
 use gpui::{
     AnyElement, App, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
@@ -12,54 +12,19 @@ use gpui::{
 };
 use std::rc::Rc;
 
-fn inset_shadow(color: Hsla, width: f32) -> gpui::BoxShadow {
-    gpui::BoxShadow {
-        color,
-        offset: gpui::point(px(0.), px(0.)),
-        blur_radius: px(0.),
-        spread_radius: px(width),
-        inset: true,
-    }
-}
-
 /// A list row's button: 24 pt.
-pub fn small_button(
+pub(super) fn small_button(
     id: impl Into<ElementId>,
     title: impl Into<SharedString>,
     prominent: Option<Hsla>,
     theme: &Theme,
     action: impl Fn(&mut App) + 'static,
 ) -> AnyElement {
-    let title = title.into();
-    let (bg, hover, fg) = match prominent {
-        Some(color) => (color.opacity(0.9), color, gpui::white()),
-        None => (theme.control, theme.control_hover, theme.label),
-    };
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(title.clone())
-        .flex_none()
-        .h(px(24.))
-        .px(px(11.))
-        .flex()
-        .items_center()
-        .rounded_full()
-        .bg(bg)
-        .hover(move |s| s.bg(hover))
-        .active(|s| s.opacity(0.7))
-        .text_size(px(11.5))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(fg)
-        .whitespace_nowrap()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .keyboard(action, theme)
-        .child(title)
-        .into_any_element()
+    small_key_button(id, title, prominent, theme, action).into_any_element()
 }
 
 /// A text button.
-pub fn link(
+pub(super) fn link(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     theme: &Theme,
@@ -85,7 +50,7 @@ pub fn link(
 
 /// A two-state setting the app owns: a 38 × 22 pt track with an 18 pt
 /// knob, `color` while on. Space or Return flips it as a click does.
-pub fn toggle(
+pub(super) fn toggle(
     id: impl Into<ElementId>,
     label: &'static str,
     on: bool,
@@ -112,13 +77,7 @@ pub fn toggle(
                 .size(px(18.))
                 .rounded_full()
                 .bg(gpui::white())
-                .shadow(vec![gpui::BoxShadow {
-                    color: gpui::black().opacity(0.3),
-                    offset: gpui::point(px(0.), px(1.)),
-                    blur_radius: px(2.),
-                    spread_radius: px(0.),
-                    inset: false,
-                }])
+                .shadow(elevation::raised())
                 .when(on, |d| d.ml(px(16.))),
         )
         .into_any_element()
@@ -126,7 +85,7 @@ pub fn toggle(
 
 /// Two or three choices in a pill, the chosen one filled: `id-<name>` for
 /// each segment's element id. `red` names the choice filled red.
-pub fn segmented<T: Copy + PartialEq + 'static, const N: usize>(
+pub(super) fn segmented<T: Copy + PartialEq + 'static, const N: usize>(
     id: &str,
     options: [(T, &str, &'static str); N],
     chosen: T,
@@ -177,7 +136,7 @@ pub fn segmented<T: Copy + PartialEq + 'static, const N: usize>(
 }
 
 /// A green check and `label`: on, and nothing to do.
-pub fn done(label: &'static str, theme: &Theme) -> AnyElement {
+pub(super) fn done(label: &'static str, theme: &Theme) -> AnyElement {
     div()
         .flex()
         .flex_none()
@@ -198,7 +157,7 @@ pub fn done(label: &'static str, theme: &Theme) -> AnyElement {
 }
 
 /// What a row says while something runs, or a quiet count.
-pub fn busy(label: impl Into<SharedString>, theme: &Theme) -> AnyElement {
+pub(super) fn busy(label: impl Into<SharedString>, theme: &Theme) -> AnyElement {
     div()
         .flex_none()
         .text_size(px(12.))
@@ -209,7 +168,7 @@ pub fn busy(label: impl Into<SharedString>, theme: &Theme) -> AnyElement {
 }
 
 /// A state in words, in its color.
-pub fn state(label: impl Into<SharedString>, color: Hsla) -> AnyElement {
+pub(super) fn state(label: impl Into<SharedString>, color: Hsla) -> AnyElement {
     div()
         .flex_none()
         .text_size(px(12.))
@@ -220,12 +179,12 @@ pub fn state(label: impl Into<SharedString>, color: Hsla) -> AnyElement {
         .into_any_element()
 }
 
-pub fn dot(size: f32, color: Hsla) -> gpui::Div {
+pub(super) fn dot(size: f32, color: Hsla) -> gpui::Div {
     div().flex_none().size(px(size)).rounded_full().bg(color)
 }
 
 /// A row's title, for rows whose title is more than words.
-pub fn title(text: impl Into<SharedString>) -> AnyElement {
+pub(super) fn title(text: impl Into<SharedString>) -> AnyElement {
     div()
         .text_size(px(13.))
         .font_weight(FontWeight::SEMIBOLD)
@@ -237,7 +196,7 @@ pub fn title(text: impl Into<SharedString>) -> AnyElement {
 /// One row of a section: a title, what it does, notes under it in their
 /// colors, more under those, and its control on the right. A row with a
 /// `nav` action is clicked whole and ends in an arrow.
-pub struct Row {
+pub(super) struct Row {
     id: Option<ElementId>,
     lead: Option<AnyElement>,
     title: Option<AnyElement>,
@@ -252,7 +211,7 @@ pub struct Row {
 
 type Action = Rc<dyn Fn(&mut App)>;
 
-pub fn row() -> Row {
+pub(super) fn row() -> Row {
     Row {
         id: None,
         lead: None,
@@ -268,60 +227,64 @@ pub fn row() -> Row {
 }
 
 impl Row {
-    pub fn title(mut self, text: impl Into<SharedString>) -> Self {
+    pub(super) fn title(mut self, text: impl Into<SharedString>) -> Self {
         self.title = Some(title(text));
         self
     }
-    pub fn title_el(mut self, el: AnyElement) -> Self {
+    pub(super) fn title_el(mut self, el: AnyElement) -> Self {
         self.title = Some(el);
         self
     }
-    pub fn detail(mut self, text: impl Into<SharedString>) -> Self {
+    pub(super) fn detail(mut self, text: impl Into<SharedString>) -> Self {
         let text = text.into();
         if !text.is_empty() {
             self.detail = Some(text);
         }
         self
     }
-    pub fn note(mut self, text: impl Into<SharedString>, color: Hsla) -> Self {
+    pub(super) fn note(mut self, text: impl Into<SharedString>, color: Hsla) -> Self {
         self.notes.push((text.into(), color));
         self
     }
-    pub fn note_opt(self, note: Option<(String, Hsla)>) -> Self {
+    pub(super) fn note_opt(self, note: Option<(String, Hsla)>) -> Self {
         match note {
             Some((text, color)) => self.note(text, color),
             None => self,
         }
     }
-    pub fn extra(mut self, el: impl IntoElement) -> Self {
+    pub(super) fn extra(mut self, el: impl IntoElement) -> Self {
         self.extra.push(el.into_any_element());
         self
     }
-    pub fn action(mut self, el: AnyElement) -> Self {
+    pub(super) fn action(mut self, el: AnyElement) -> Self {
         self.action = Some(el);
         self
     }
-    pub fn lead(mut self, el: impl IntoElement) -> Self {
+    pub(super) fn lead(mut self, el: impl IntoElement) -> Self {
         self.lead = Some(el.into_any_element());
         self
     }
-    pub fn top(mut self) -> Self {
+    pub(super) fn top(mut self) -> Self {
         self.top = true;
         self
     }
     /// The whole row clicks: to a pane, or to the row a fault belongs to.
-    pub fn nav(mut self, id: impl Into<ElementId>, action: impl Fn(&mut App) + 'static) -> Self {
+    pub(super) fn nav(
+        mut self,
+        id: impl Into<ElementId>,
+        action: impl Fn(&mut App) + 'static,
+    ) -> Self {
         self.id = Some(id.into());
         self.nav = Some(Rc::new(action));
         self
     }
     /// Highlighted: a click in Needs You brought the user here.
-    pub fn flash(mut self, on: bool) -> Self {
+    pub(super) fn flash(mut self, on: bool) -> Self {
         self.flash = on;
         self
     }
 
-    pub fn render(self, theme: &Theme, chevron: bool) -> AnyElement {
+    pub(super) fn render(self, theme: &Theme, chevron: bool) -> AnyElement {
         let col = div()
             .flex_1()
             .min_w_0()
@@ -352,11 +315,11 @@ impl Row {
             .px(px(14.))
             .py(px(10.))
             .rounded(px(12.))
-            .when(self.top, |d| d.items_start())
-            .when(!self.top, |d| d.items_center())
+            .when(self.top, Styled::items_start)
+            .when(!self.top, Styled::items_center)
             .when(self.flash, |d| {
                 d.bg(theme.accent.opacity(0.15))
-                    .shadow(vec![inset_shadow(theme.accent, 1.5)])
+                    .shadow(vec![elevation::inset_ring(theme.accent, 1.5)])
             })
             .children(self.lead)
             .child(col)
@@ -378,7 +341,7 @@ impl Row {
     }
 }
 
-pub fn chevron_icon(theme: &Theme) -> AnyElement {
+pub(super) fn chevron_icon(theme: &Theme) -> AnyElement {
     svg()
         .path("icons/chevron-right.svg")
         .flex_none()
@@ -388,15 +351,15 @@ pub fn chevron_icon(theme: &Theme) -> AnyElement {
 }
 
 /// A section's style: its title's color and its card's tint and outline.
-#[derive(Default)]
-pub struct Frame {
+#[derive(Clone, Copy, Default)]
+pub(super) struct Frame {
     pub title_color: Option<Hsla>,
     pub tint: Option<(Hsla, f32, f32)>,
 }
 
 /// A titled group of rows, with an action at the title's right and a
 /// line under it. An empty group draws nothing.
-pub fn section(
+pub(super) fn section(
     name: impl Into<SharedString>,
     trailing: Option<AnyElement>,
     rows: Vec<AnyElement>,
@@ -414,7 +377,7 @@ pub fn section(
         .flex_col()
         .when_some(frame.tint, |d, (color, bg, border)| {
             d.bg(color.opacity(bg))
-                .shadow(vec![inset_shadow(color.opacity(border), 1.)])
+                .shadow(vec![elevation::inset_ring(color.opacity(border), 1.)])
         })
         .children(rows.into_iter().enumerate().map(|(i, row)| {
             div()
@@ -459,7 +422,10 @@ pub fn section(
 }
 
 /// A pane's title, with an action at its right.
-pub fn pane_header(name: impl Into<SharedString>, trailing: Option<AnyElement>) -> AnyElement {
+pub(super) fn pane_header(
+    name: impl Into<SharedString>,
+    trailing: Option<AnyElement>,
+) -> AnyElement {
     div()
         .flex()
         .items_center()
@@ -477,7 +443,7 @@ pub fn pane_header(name: impl Into<SharedString>, trailing: Option<AnyElement>) 
 }
 
 /// The line under a pane's title.
-pub fn pane_status(text: impl Into<SharedString>, theme: &Theme) -> AnyElement {
+pub(super) fn pane_status(text: impl Into<SharedString>, theme: &Theme) -> AnyElement {
     div()
         .mt(px(2.))
         .text_size(px(12.))
@@ -493,7 +459,7 @@ pub fn pane_status(text: impl Into<SharedString>, theme: &Theme) -> AnyElement {
     clippy::too_many_arguments,
     reason = "GPUI confirm-box widget takes id, copy strings, accent color, theme, and callbacks"
 )]
-pub fn confirm_box(
+pub(super) fn confirm_box(
     id: &'static str,
     color: Hsla,
     question: &'static str,
@@ -510,7 +476,7 @@ pub fn confirm_box(
         .p(px(12.))
         .rounded(px(10.))
         .bg(color.opacity(0.08))
-        .shadow(vec![inset_shadow(color.opacity(0.25), 1.)])
+        .shadow(vec![elevation::inset_ring(color.opacity(0.25), 1.)])
         .flex()
         .flex_col()
         .gap(px(4.))

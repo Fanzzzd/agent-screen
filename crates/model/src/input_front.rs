@@ -13,7 +13,9 @@
 //! not as the user acting on the app (ADR 0007). Read as theirs, they left
 //! the search window on the user's screen.
 
-use std::time::Duration;
+#[cfg(not(test))]
+use crate::prelude::*;
+use core::time::Duration;
 
 use crate::launch_front::{GIVE_BACK, RETURN_FRONT_WITHIN, give_back_to};
 
@@ -139,7 +141,7 @@ pub enum Brought {
 /// have moved on (`launch_front::return_front_stale`).
 pub fn give_back_after_input<T>(a: &AfterInput<T>, now: T) -> Option<i32>
 where
-    T: Copy + Ord + std::ops::Add<Duration, Output = T>,
+    T: Copy + Ord + core::ops::Add<Duration, Output = T>,
 {
     let input = a
         .input_at
@@ -195,7 +197,7 @@ impl<T, W> Inputs<T, W> {
 
 impl<T, W> Inputs<T, W>
 where
-    T: Copy + Ord + std::ops::Add<Duration, Output = T>,
+    T: Copy + Ord + core::ops::Add<Duration, Output = T>,
     W: Clone,
 {
     /// Whether an input to `pid` at `now` needs a new list of windows
@@ -289,7 +291,7 @@ impl<T> Taken<T> {
 
 impl<T> Taken<T>
 where
-    T: Copy + Ord + std::ops::Add<Duration, Output = T>,
+    T: Copy + Ord + core::ops::Add<Duration, Output = T>,
 {
     /// `pid` came to the front at `from` by an agent's doing, and the front
     /// goes back to `previous`.
@@ -505,7 +507,7 @@ mod tests {
             Some(false),
             "never past FOCUS_ANSWER_LATE"
         );
-        assert!(FOCUS_SETTLES + FOCUS_ANSWER_LATE < crate::launch_front::RETURN_FRONT_WITHIN);
+        assert!(FOCUS_SETTLES + FOCUS_ANSWER_LATE < RETURN_FRONT_WITHIN);
     }
 
     #[test]

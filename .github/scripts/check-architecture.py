@@ -5,8 +5,9 @@ Two levels:
 
 1. Crates (hard rules, no ratchet). `cargo metadata` must show each
    workspace crate depending only on the workspace crates CRATE_DEPS allows.
-   `crates/model` may use only MODEL_EXTERNAL; `crates/{model,store,mcp}`
-   may use no macOS binding crate (MACOS_CRATES).
+   `crates/model` may not depend (directly or transitively) on OS/IO/runtime
+   crates (MODEL_TRANSITIVE_FORBIDDEN); `crates/{model,store,mcp}` may use no
+   macOS binding crate (MACOS_CRATES).
 2. App modules (ratcheted). Inside apps/macos/src a lower layer must not
    reach up: `mac/` is the OS bridge and names no runtime or UI module,
    `control/` names no `ui/` module, and so on (FORBIDDEN). Existing
@@ -26,7 +27,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ratchet_lib import (  # noqa: E402
@@ -67,14 +68,56 @@ CRATE_DEPS: Dict[str, Set[str]] = {
     },
 }
 
-# crates/model holds OS-free rules: its normal dependencies stay this small.
-MODEL_EXTERNAL = {"futures", "serde_json"}
+# crates/model holds OS-free domain rules: pure crates (serde, thiserror,
+# rustc-hash, hex, bitflags, strum, smol_str, ...) are allowed, while
+# OS/syscall/FFI (`*-sys`), I/O, terminal, async-runtime, storage, logging,
+# network, GPU/windowing, and CLI crates are forbidden both directly and
+# transitively through `cargo metadata`'s resolved normal dependency graph.
+MODEL_TRANSITIVE_FORBIDDEN = re.compile(
+    r"^(.*[-_]sys|libc|rustix|nix|errno|mach2|redox_syscall|redox_users|"
+    r"libredox|ntapi|windows.*|winapi.*|winreg|wio|uds_windows|wasi.*|"
+    r"android_system_properties|hermit-abi|getrandom|num_cpus|backtrace|"
+    r"console|anstyle-wincon|anstyle-query|anstream|termcolor|"
+    r"is_terminal_polyfill|fs[-_]err|dunce|same-file|dirs|home|tempfile|"
+    r"walkdir|glob|plist|memmap2|libloading|dlib|which|notify.*|fsevent.*|"
+    r"signal-hook.*|ctrlc|sysinfo|sys-locale|iana-time-zone.*|web-time|"
+    r"tauri-winrt-notification|oo7|ashpd|zbus.*|atspi.*|"
+    r"accesskit_(macos|unix|windows|atspi_common)|x11|xcb|wayland.*|dwrote|"
+    r"calloop|async-(fs|io|net|process|signal|executor|std|global-executor)|"
+    r"smol|tokio.*|pollster|blocking|futures|futures-executor|scheduler|mio|"
+    r"polling|socket2|rusqlite|rsqlite-vfs|sqlite.*|sqlx.*|sled|redb|reqwest|"
+    r"hyper.*|http_client|tungstenite|rmcp|clap.*|log|zlog|tracing.*|"
+    r"ztracing.*|env_logger|fern|slog.*|wgpu.*|ash|glow|khronos-egl|"
+    r"raw-window-handle|winit.*)$"
+)
 
 PORTABLE_CRATES = {"agent-screen-model", "agent-screen-store", "agent-screen-mcp"}
 MACOS_CRATES = re.compile(
-    r"^(objc2.*|block2?|cocoa.*|core-foundation.*|core-graphics.*|core-video.*|"
-    r"core-media.*|dispatch2?|screencapturekit.*|gpui.*|metal.*|io-surface)$"
+    r"^(objc.*|block2?|cocoa.*|core-foundation.*|core-graphics.*|core-text.*|"
+    r"core-video.*|core-media.*|dispatch2?|screencapturekit.*|gpui|"
+    r"gpui_(apple|linux|macos|macros|platform|util|web|wgpu|windows)|metal.*|"
+    r"io-surface|mach2|accesskit_macos|apple-.*|cgl|raw-window-metal|"
+    r"zed-.*|wgpu-core-deps-apple)$"
 )
+
+MODEL_SRC = "crates/model/src"
+MODEL_NO_STD_ATTR = re.compile(r"#!\[\s*cfg_attr\(\s*not\(\s*test\s*\)\s*,\s*no_std\s*\)\s*\]")
+EXTERN_STD = re.compile(r"\b(?:(pub(?:\([^)]*\))?)\s+)?extern\s+crate\s+std\b")
+HOST_USE_SINGLE = re.compile(r"^pub\(crate\)\s+use\s+(std::[A-Za-z0-9_:]+)$")
+HOST_USE_GROUP = re.compile(r"^pub\(crate\)\s+use\s+(std::[A-Za-z0-9_:]+)::\{([^}]+)\}$")
+ALLOWED_HOST_STD_ITEMS = frozenset({
+    "std::collections::HashMap",
+    "std::collections::HashSet",
+    "std::ffi::OsStr",
+    "std::path::Component",
+    "std::path::Path",
+    "std::path::PathBuf",
+    "std::sync::Mutex",
+    "std::sync::MutexGuard",
+    "std::sync::PoisonError",
+    "std::sync::RwLock",
+    "std::time::Instant",
+})
 
 APP_SRC = "apps/macos/src"
 
@@ -95,13 +138,16 @@ FORBIDDEN: Dict[str, Set[str]] = {
     "i18n": RUNTIME,
     "lifecycle": RUNTIME,
     "logger": RUNTIME,
+    "num": RUNTIME | {"mac", "phone", "web", "loan", "transit"},
     "park_side": RUNTIME,
     "reports": RUNTIME,
     "state": RUNTIME,
     "try_once": RUNTIME,
     "transit": {"ui"},
-    # Runtime: the shared Core and the control socket serve the UI, never
-    # the other way round.
+    # Runtime: the shared Core and production control socket serve the UI,
+    # never the other way round. `control/debug` (ADR 0036 test-only UI
+    # inspection & preview hooks) sits above `ui` by design and is routed as
+    # its own module in `module_of`.
     "core": {"ui", "control"},
     "control": {"ui"},
 }
@@ -146,6 +192,8 @@ def grouped_heads(text: str, start: int) -> List[str]:
 
 def module_of(rel: str) -> str:
     inner = rel[len(APP_SRC) + 1 :]
+    if inner.startswith("control/debug/") or inner == "control/debug_visual.rs":
+        return "control/debug"
     head = inner.split("/", 1)[0]
     return head[:-3] if head.endswith(".rs") else head
 
@@ -182,18 +230,141 @@ def scan_modules(root: Path) -> Set[Site]:
     return sites
 
 
+def check_model_transitive(meta: Dict[str, Any]) -> List[str]:
+    resolve = meta.get("resolve")
+    if not resolve:
+        return []
+    pkgs = {p["id"]: p["name"] for p in meta["packages"] if "id" in p}
+    nodes = {n["id"]: n for n in resolve.get("nodes", [])}
+    member_ids = set(meta["workspace_members"]) if "workspace_members" in meta else None
+    model_id = next(
+        (
+            pid
+            for pid, pname in pkgs.items()
+            if pname == "agent-screen-model"
+            and (member_ids is None or pid in member_ids)
+        ),
+        None,
+    )
+    if model_id is None or model_id not in nodes:
+        return []
+    seen: Set[str] = {model_id}
+    stack: List[Tuple[str, List[str]]] = [(model_id, ["agent-screen-model"])]
+    errors: List[str] = []
+    while stack:
+        cur, chain = stack.pop()
+        for dep in nodes.get(cur, {}).get("deps", []):
+            kinds = dep.get("dep_kinds")
+            if kinds is not None and not any(dk.get("kind") is None for dk in kinds):
+                continue
+            pid = dep["pkg"]
+            if pid in seen:
+                continue
+            seen.add(pid)
+            dname = pkgs.get(pid, pid)
+            path = chain + [dname]
+            if MACOS_CRATES.match(dname) or MODEL_TRANSITIVE_FORBIDDEN.match(dname):
+                errors.append(
+                    f"agent-screen-model must stay OS-free; transitive dependency "
+                    f"{' -> '.join(path)} is forbidden ({SCRIPT})"
+                )
+            else:
+                stack.append((pid, path))
+    return errors
+
+
+def check_host_facade(host_path: Path, host_rel: str) -> List[str]:
+    """Ensure `crates/model/src/host.rs` contains only private `extern crate std` and allowlisted re-exports."""
+    if not host_path.is_file():
+        return []
+    errors: List[str] = []
+    # Strip line/doc comments and collapse whitespace to parse semicolon-delimited items.
+    cleaned = " ".join(
+        strip_comment(line).strip() for line in host_path.read_text().splitlines()
+    ).strip()
+    if not cleaned:
+        return errors
+    if not cleaned.endswith(";"):
+        return [f"{host_rel}: only `extern crate std;` and allowlisted `pub(crate) use std::...;` items are permitted ({SCRIPT})"]
+    for raw_stmt in cleaned[:-1].split(";"):
+        stmt = " ".join(raw_stmt.split())
+        if not stmt:
+            continue
+        if stmt == "extern crate std":
+            continue
+        m_single = HOST_USE_SINGLE.match(stmt)
+        if m_single:
+            item = m_single.group(1)
+            if item not in ALLOWED_HOST_STD_ITEMS:
+                errors.append(f"{host_rel}: disallowed std facade export `{item}` ({SCRIPT})")
+            continue
+        m_group = HOST_USE_GROUP.match(stmt)
+        if m_group:
+            prefix = m_group.group(1)
+            names = [part.strip() for part in m_group.group(2).split(",") if part.strip()]
+            if not names:
+                errors.append(f"{host_rel}: empty std facade import `{stmt}` ({SCRIPT})")
+                continue
+            for name in names:
+                item = f"{prefix}::{name}"
+                if item not in ALLOWED_HOST_STD_ITEMS:
+                    errors.append(f"{host_rel}: disallowed std facade export `{item}` ({SCRIPT})")
+            continue
+        errors.append(
+            f"{host_rel}: unexpected item `{stmt}` in std facade (only `extern crate std;` and allowlisted `pub(crate) use std::...;` are permitted) ({SCRIPT})"
+        )
+    return errors
+
+
+def check_model_no_std(root: Path) -> List[str]:
+    """Enforce `#![cfg_attr(not(test), no_std)]` and a single private `extern crate std` facade."""
+    src = root / MODEL_SRC
+    lib = src / "lib.rs"
+    if not lib.is_file():
+        return []
+    errors: List[str] = []
+    lib_text = "\n".join(strip_comment(line) for line in lib.read_text().splitlines())
+    if not MODEL_NO_STD_ATTR.search(lib_text):
+        errors.append(
+            f"{MODEL_SRC}/lib.rs must declare `#![cfg_attr(not(test), no_std)]` ({SCRIPT})"
+        )
+    host_rel = f"{MODEL_SRC}/host.rs"
+    for path in sorted(src.rglob("*.rs")):
+        rel = path.relative_to(root).as_posix()
+        for lineno, raw in enumerate(path.read_text().splitlines(), 1):
+            m = EXTERN_STD.search(strip_comment(raw))
+            if not m:
+                continue
+            if rel != host_rel:
+                errors.append(
+                    f"{rel}:{lineno}: `extern crate std` is only allowed privately in {host_rel} ({SCRIPT})"
+                )
+            elif m.group(1) is not None:
+                errors.append(
+                    f"{rel}:{lineno}: `extern crate std` in {host_rel} must be private ({SCRIPT})"
+                )
+    errors.extend(check_host_facade(src / "host.rs", host_rel))
+    return errors
+
+
 def check_crates(root: Path, metadata: Optional[Path]) -> List[str]:
     if metadata is not None:
         raw = metadata.read_text()
     else:
         raw = subprocess.run(
-            ["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked"],
+            ["cargo", "metadata", "--format-version", "1", "--locked"],
             cwd=root,
             stdout=subprocess.PIPE,
             text=True,
             check=True,
         ).stdout
-    packages = json.loads(raw)["packages"]
+    meta = json.loads(raw)
+    all_packages = meta["packages"]
+    if "workspace_members" in meta:
+        member_ids = set(meta["workspace_members"])
+        packages = [p for p in all_packages if p.get("id") in member_ids]
+    else:
+        packages = all_packages
     names = {p["name"] for p in packages}
     errors: List[str] = []
     for pkg in packages:
@@ -203,18 +374,18 @@ def check_crates(root: Path, metadata: Optional[Path]) -> List[str]:
             continue
         for dep in pkg["dependencies"]:
             dname = dep["name"]
-            if dname in names:
+            if dname in names or dname in CRATE_DEPS:
                 if dname not in CRATE_DEPS[name]:
                     errors.append(f"{name} must not depend on {dname} (ARCHITECTURE.md layers)")
                 continue
             if name in PORTABLE_CRATES and MACOS_CRATES.match(dname):
                 errors.append(f"{name} must stay portable but depends on {dname}")
             if name == "agent-screen-model" and dep.get("kind") is None:
-                if dname not in MODEL_EXTERNAL:
+                if MODEL_TRANSITIVE_FORBIDDEN.match(dname):
                     errors.append(
-                        f"agent-screen-model must stay OS-free and small; {dname} is not in "
-                        f"MODEL_EXTERNAL ({SCRIPT})"
+                        f"agent-screen-model must stay OS-free; {dname} is forbidden ({SCRIPT})"
                     )
+    errors.extend(check_model_transitive(meta))
     return errors
 
 
@@ -233,7 +404,7 @@ def main() -> int:
     root = args.root.resolve()
     ratchet_path = args.ratchet or (root / ".config/architecture-ratchet.txt")
     ratchet, parse_errors = load_ratchet(ratchet_path)
-    crate_errors = check_crates(root, args.metadata)
+    crate_errors = check_crates(root, args.metadata) + check_model_no_std(root)
     if args.base_ratchet is not None:
         base, base_errors = load_ratchet(args.base_ratchet)
         parse_errors += base_errors + check_base(ratchet, base)

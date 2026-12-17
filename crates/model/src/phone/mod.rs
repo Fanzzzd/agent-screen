@@ -6,9 +6,10 @@
 //! info. Each other concept lives in its own submodule, re-exported here so
 //! callers keep using `phone::...` paths.
 
+use alloc::string::String;
 mod access;
 mod adb;
-mod first_shot;
+mod attachment;
 mod keys;
 mod registry;
 mod session;
@@ -24,7 +25,7 @@ pub use self::adb::{
     classify_android_setup, is_adb_not_connected_error, is_adb_transport_error,
     is_app_bundle_exe_path, select_adb_candidate, sh_single_quote,
 };
-pub use self::first_shot::{FirstShotFailure, first_shot_failure};
+pub use self::attachment::{AttachAttempt, UsbAttachError};
 pub use self::keys::PhoneKey;
 pub use self::registry::Phones;
 pub use self::registry::owner_matches;
@@ -47,7 +48,7 @@ pub use crate::wda::{
 /// Canonical identifier for a connected phone or mobile simulator.
 pub type PhoneId = String;
 
-/// First display handle a phone gets (ADR 0033). Agents address a phone
+/// First display handle a phone gets. Agents address a phone
 /// by a `display_id` like any display; CoreGraphics display ids are small
 /// counters or vendor hashes, and a real display with the same id still
 /// wins at the control seam.
@@ -138,7 +139,7 @@ pub fn ios_sim_id(udid: &str) -> PhoneId {
     format!("ios-sim:{udid}")
 }
 
-/// Specific transport/backend route selected for a discovered phone (ADR 0037).
+/// Specific transport/backend route selected for a discovered phone.
 ///
 /// Unlike [`PhonePlatform`], which names the user-facing device family and
 /// identity prefix (`android:`, `ios-usb:`, `ios-mirror:`, `ios-sim:`),
@@ -276,6 +277,7 @@ impl PhoneInfo {
 
 #[cfg(test)]
 mod tests {
+    mod attachment;
     use super::*;
 
     #[test]

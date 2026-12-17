@@ -9,24 +9,24 @@ This file is for agents working on Agent Screen's code. `docs/agents/AGENTS.md` 
 | Task                                                      | Read                                                |
 | --------------------------------------------------------- | --------------------------------------------------- |
 | Anything that names a domain concept (display, Takeover…) | `CONTEXT.md`                                        |
-| Finding which folder/module owns a feature                | `ARCHITECTURE.md`                                   |
-| Input, display lifecycle, window ownership, AeroSpace     | the matching ADR in `docs/adr/`                     |
+| Which module owns a feature, and the core trade-offs      | `ARCHITECTURE.md`                                   |
 | Building, tests, debug control methods, releases          | `docs/DEVELOPMENT.md`                               |
 | User-visible behavior                                     | `README.md`, which describes it and changes with it |
 
 ## Constraints
 
-- Agent Screen exists so agents never take the user's pointer, keyboard or focus. Agent input goes to the target process through SkyLight (ADR 0001). The exceptions are the user-approved Input Queue and Keyboard Borrow (ADR 0013, ADR 0008) what the user's Autonomy Mode permits (ADR 0025), and User Displays the user switched on (ADR 0032). Outside those exceptions, nothing in the app warps the cursor, activates an app, or raises a window on the user's screen to get a job done.
-- Displays are addressed by the handle `create_display` or `use_display` returns (ADR 0002, ADR 0032, ADR 0033). The control socket's NDJSON protocol is the contract between `AgentScreen mcp` and the app (ADR 0005).
-- `crates/model` holds domain rules with no OS calls (enforced by `#![forbid(unsafe_code)]`, `crates/model/clippy.toml`, and Linux CI). Put a rule there when it can be tested without macOS.
-- A display ends in review, and a Takeover ends only when the user hands control back (ADR 0004), or when the agent ends it after a checked Done Signal (ADR 0027). A new window belongs to the agent only under ADR 0007's rule.
+- Agent Screen exists so agents never take the user's pointer, keyboard or focus. Agent input goes to the target process through SkyLight. The exceptions are the user-approved Input Queue and Keyboard Borrow, what the user's Autonomy Mode permits, Popup Hold, User Displays the user switched on (and `No restrictions`), the user's own pointer through the Viewer (Release Pointer), and Phone Screens, which take no Mac input. Outside those exceptions, nothing in the app warps the cursor, activates an app, or raises a window on the user's screen to get a job done.
 - Agent Screen ignores AeroSpace's closet display (vendor 0x4145, model 1) everywhere it lists displays (`mac::cg::is_closet`).
 - UI copy: `t("English", "中文")` or `tf!(…)` at the call site, both languages every time. Text sent to agents and log lines are English only.
-- Test-only control methods (`debugShow`, `debugTakeover`, …) sit behind `debug_methods()`. Give every new UI surface a `debugShow` entry so scripts can drive it without a real click. List each new method in `debug_gate::METHODS`, and each new surface in its preview or consent list, with its reach (ADR 0036); an unlisted one answers only on `e2e`.
-- App state is a `Record` in `crates/store` (ADR 0035); add no JSON state file. Settings that grant agents more are sealed (ADR 0036), and no CLI or debug method outside the `e2e` instance writes them.
-- Source files outside `vendor/` must stay at or below 800 lines, enforced by `.github/scripts/check-file-lines.py` (with `rustfmt.toml`, `clippy.toml`, and `[workspace.lints]` at the repo root). Use `#[expect(..., reason = "...")]` instead of bare `#[allow(...)]` for justified lint suppressions. Split growing files along `CONTEXT.md` domain seams rather than slicing mechanically by line count, and extract large `#[cfg(test)]` suites into dedicated test modules. Never add entries to or raise budgets in `.github/scripts/file-lines-ratchet.txt`; after shrinking or finishing a ratcheted file, run `.github/scripts/check-file-lines.py --tighten`.
-- Lints the code is migrating to (`unreachable_pub`, pedantic, `unwrap_used`, `let_underscore_must_use`, `undocumented_unsafe_blocks`, `print_*`, `use_self`, …) live in `RATCHET_FLAGS` of `.github/scripts/check-lint-ratchet.py`, with per-file counts in `.config/lint-ratchet.txt`. New code passes them all; never add entries or raise counts. When you touch a listed file, clear its warnings if it is cheap, then run `.github/scripts/check-lint-ratchet.py --tighten`. A lint with no entries left moves to `[workspace.lints]` as `deny`.
-- Layering is checked by `.github/scripts/check-architecture.py`: workspace crates depend only along `CRATE_DEPS` (`model` has no internal deps and only `futures`/`serde_json`; `model`, `store`, `mcp` take no macOS binding crate), and inside `apps/macos/src` a lower layer never names a higher one (`mac/` and `phone/` name no `control`/`core`/`ui`, `core` names no `ui`/`control`, `control` names no `ui`). Legacy references sit in `.config/architecture-ratchet.txt` and only shrink; invert them (pass a callback, emit an event, move the type down) rather than adding entries.
+- Test-only control methods (`debugShow`, `debugTakeover`, …) sit behind `debug_methods()`. Give every new UI surface a `debugShow` entry so scripts can drive it without a real click. List each new method in `debug_gate::METHODS`, and each new surface in its preview or consent list, with its reach; an unlisted one answers only on `e2e`.
+- App state is a `Record` in `crates/store`; add no JSON state file. Settings that grant agents more are sealed, and no CLI or debug method outside the `e2e` instance writes them.
+
+## Docs and comments
+
+- Encode a recurring rule in a type, lint, test or `.github/scripts/` check, and delete the prose it replaces.
+- Add no `docs/adr/` files. A hard-to-reverse system choice gets one row in `ARCHITECTURE.md`'s Core trade-offs table.
+- Comment only public API contracts, lint suppressions, and external platform, vendor or OS constraints we cannot reshape. When our own code surprises, rename, retype or test it instead.
+- Write comments in the present tense so they make sense without the diff: no conversation history, iteration chronology or "used to".
 
 ## Testing on this Mac
 
@@ -43,36 +43,25 @@ The developer's Agent Screen, AeroSpace and apps are running while you work.
 
 ## Checks
 
-Before committing, run what CI runs:
+Before committing, run what CI runs: `pnpm check` and `pnpm check:tools`. Their checks enforce file length, layering, lints and doc links; read a failing check's message rather than a copy of its rule here.
 
-```sh
-pnpm check        # <= 800-line check, architecture, cargo fmt --all --check, clippy -D warnings, lint ratchet, cargo test --workspace
-pnpm check:tools  # cargo deny (licenses/sources/bans), cargo shear, typos, shellcheck, actionlint, zizmor
-```
-
-The test scripts are Rust too, in `tests/e2e` (see `docs/DEVELOPMENT.md`, Test). Clippy covers them; CI doesn't run them, since they need a Mac with the app's grants.
-
-For a change under `apps/macos` or `crates`, run `AGENTSCREEN_INSTANCE=e2e cargo suite --changed` and say which scripts ran. It picks the scripts that cover the changed files.
+The test scripts are Rust too, in `tests/e2e` (see `docs/DEVELOPMENT.md`, Test). Clippy covers them; CI doesn't run them, since they need a Mac with the app's grants. For a change under `apps/macos` or `crates`, run `AGENTSCREEN_INSTANCE=e2e cargo suite --changed` and say which scripts ran.
 
 ## Delivery
 
 - A change users will notice gets a changeset, `.changeset/<slug>.md`, written for users: front matter `default: patch`, `minor` or `major`, then what users saw before and what happens now (see `docs/DEVELOPMENT.md`, Release). A pull request that changes the shipped sources of `apps/macos` or `crates/{mcp,model,store}` without one needs `- [x] Not needed` checked in its description.
-- Commits follow Conventional Commits: `type(scope): summary`, at most 72 characters, imperative, lowercase after the colon, no period. The body, wrapped at 72, says what changed for users and why. A footer `Fixes #N` closes an issue. Types, scopes and breaking changes are in `CONTRIBUTING.md`, Commits and pull requests.
-- Pull requests merge by squash. The commit on `main` takes its subject from the title (from the one commit's subject when the branch has one) and its body from the branch's commit messages. The description stays on GitHub. So the title and every commit on the branch follow the same rule (CI checks the title).
-- A pull request that changes `apps/macos/src/ui` or `apps/macos/assets` shows the change in its description: a `| Surface | Before | After |` table with a row per changed surface. Write the table into a body file with `![before](./before.png)` references and run `gh pr edit <number> --body-file body.md --attach ./before.png --attach ./after.png`, which uploads the PNGs and points the references at them. Write `new` under Before for a new surface. When nothing on screen changed, add a line `Visual-exempt: <reason>` instead. `.github/workflows/pr-evidence.yml` checks both rules.
+- Commits follow Conventional Commits: `type(scope): summary`, at most 72 characters, imperative, lowercase after the colon, no period. The body, wrapped at 72, says what changed for users and why. A footer `Fixes #N` closes an issue. Types and scopes are in `CONTRIBUTING.md`.
+- Pull requests merge by squash. The commit on `main` takes its subject from the title and its body from the branch's commit messages, so the title and every commit follow the same rule (CI checks the title).
+- A pull request that changes `apps/macos/src/ui` or `apps/macos/assets` shows the change in its description: a `| Surface | Before | After |` table with a row per changed surface. Write the table into a body file with `![before](./before.png)` references and run `gh pr edit <number> --body-file body.md --attach ./before.png --attach ./after.png`. Write `new` under Before for a new surface. When nothing on screen changed, add a line `Visual-exempt: <reason>` instead.
 - knope ignores commit messages: versions and the changelog come from changesets only.
 - A new test script gets an entry in `tests/e2e/src/manifest.rs` and a line under its first area in `docs/DEVELOPMENT.md`'s test list. A new or renamed debug surface goes in its `debugShow` list.
 
-## Agent skills
+## Issues
 
-### Issue tracker
+Issues live in GitHub Issues of the public repo `Fanzzzd/agent-screen`, via the `gh` CLI: see `docs/agents/issue-tracker.md`.
 
-Issues live in GitHub Issues of the public repo `Fanzzzd/agent-screen`, via the `gh` CLI. See `docs/agents/issue-tracker.md`.
-
-### Triage labels
-
-The five default labels, unchanged. See `docs/agents/triage-labels.md`.
-
-### Domain docs
-
-Single-context: one `CONTEXT.md` plus `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+- Use GitHub Issue Types for `Bug`, `Feature` and `Task`.
+- Apply only existing labels listed in `.github/labels.json`.
+- Never create, rename or delete labels during triage.
+- Propose taxonomy changes through a pull request.
+- See `docs/agents/triage-labels.md` for triage transitions.

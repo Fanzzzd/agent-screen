@@ -42,8 +42,10 @@ fn format_wda_capture_err(err: impl std::fmt::Display) -> String {
 
 /// Capture a PNG screenshot from a WDA-routed USB or remote TCP iPhone.
 fn capture_target(target: &WdaTarget) -> Result<PhoneShot, String> {
-    let serial = target.serial();
-    let route = resolve_wda_route(target);
+    capture_on_route(target.serial(), resolve_wda_route(target))
+}
+
+pub(crate) fn capture_on_route(serial: &str, route: WdaRoute) -> Result<PhoneShot, String> {
     rt().block_on(async {
         let (provider, ports) = resolve_provider(serial, route, HTTP_TIMEOUT).await?;
         let pool = http_conn_slot(serial, route, ports.http);
@@ -62,7 +64,7 @@ fn capture_target(target: &WdaTarget) -> Result<PhoneShot, String> {
                 if first_err.is_code_41() || first_err.timed_out {
                     return Err(format_wda_capture_err(first_err));
                 }
-                log::warn!(
+                tracing::warn!(
                     "ios_usb {serial}: WDA screenshot failed on session {sid} ({first_err}); clearing session and retrying once"
                 );
                 clear_session(serial, route);
@@ -304,7 +306,7 @@ fn list_apps(serial: &str, route: WdaRoute) -> Result<ActionNote, String> {
                     Err(e) => Err(format!("installation_proxy list failed: {e}")),
                 },
                 Err(err) => {
-                    log::warn!(
+                    tracing::warn!(
                         "ios_usb {serial}: installation_proxy connect failed while listing apps: {err}"
                     );
                     Ok((
@@ -326,12 +328,6 @@ fn list_apps(serial: &str, route: WdaRoute) -> Result<ActionNote, String> {
 pub(crate) struct IosWdaDriver;
 
 impl PhoneDriver for IosWdaDriver {
-    fn discover(&self) -> Vec<PhoneInfo> {
-        // USB iPhones come from `phone::ios_usb::discover` and remote
-        // endpoints from `phone::remote`; this route discovers nothing itself.
-        Vec::new()
-    }
-
     fn caps(&self, info: &PhoneInfo) -> PhoneCaps {
         base_caps(info.route)
     }
@@ -453,7 +449,7 @@ fn perform_via_wda(
                         return Err(format_wda_capture_err(err));
                     }
                     if err.is_stale_session() && attempt == 0 {
-                        log::warn!(
+                        tracing::warn!(
                             "ios_usb {serial}: WDA action {:?} failed with stale session {sid} ({err}); recreating session and retrying once",
                             action.kind()
                         );

@@ -5,8 +5,9 @@
 //! developer directory is selected, unlike `/usr/bin/xcrun` which can trigger
 //! the macOS "install command line developer tools" modal on a clean Mac.
 
+use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const CACHE_TTL: Duration = Duration::from_secs(10);
@@ -45,9 +46,7 @@ pub(crate) fn full_xcode() -> Option<PathBuf> {
         return None;
     }
     {
-        let guard = cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = cache().lock();
         if let Some((at, ref found)) = *guard
             && at.elapsed() < CACHE_TTL
         {
@@ -55,9 +54,7 @@ pub(crate) fn full_xcode() -> Option<PathBuf> {
         }
     }
     let found = probe_xcode_select();
-    *cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Instant::now(), found.clone()));
+    *cache().lock() = Some((Instant::now(), found.clone()));
     found
 }
 
@@ -68,10 +65,7 @@ pub(crate) fn cached_has_xcode() -> bool {
     if no_xcode_override() {
         return false;
     }
-    if let Some((_, ref found)) = *cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-    {
+    if let Some((_, ref found)) = *cache().lock() {
         return found.is_some();
     }
     Path::new("/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild").is_file()
@@ -85,13 +79,13 @@ fn probe_xcode_select() -> Option<PathBuf> {
     ) {
         Ok(out) => out,
         Err(err) => {
-            log::warn!("xcode: xcode-select -p failed: {err}");
+            tracing::warn!("xcode: xcode-select -p failed: {err}");
             return None;
         }
     };
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        log::debug!(
+        tracing::debug!(
             "xcode: xcode-select -p exited with {} ({})",
             out.status,
             stderr.trim()

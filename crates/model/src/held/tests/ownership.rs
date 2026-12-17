@@ -66,7 +66,10 @@ fn keep_and_timeout_leave_the_window_with_its_holder() {
         .claim(wechat(1), Origin::Launched, None);
     let held = d.held_by(8, wechat(1), Some(7)).unwrap();
     let (_, mut rx) = d.request_window(8, named(1), Some(held.clone())).unwrap();
-    assert_eq!(d.answer(8, Kind::Window, None, Answer::Keep), Ok(vec![]));
+    assert_eq!(
+        d.answer(8, Kind::Window, None, Answer::Keep, crate::test_instant()),
+        Ok(vec![])
+    );
     assert_eq!(rx.try_recv().unwrap(), Some(Resolution::Declined));
     let (request, mut rx) = d.request_window(8, named(1), Some(held)).unwrap();
     assert!(d.time_out_window(8, request));
@@ -261,7 +264,15 @@ fn two_sessions_asking_for_the_same_window_resolve_first_and_reprompt_second_wit
     let (req2, mut rx2) = d.request_window(8, named(77), None).unwrap();
 
     // User approves s1 first; s1 receives HandOver and claims the window.
-    let effects1 = d.answer(7, Kind::Window, Some(req1), Answer::Give).unwrap();
+    let effects1 = d
+        .answer(
+            7,
+            Kind::Window,
+            Some(req1),
+            Answer::Give,
+            crate::test_instant(),
+        )
+        .unwrap();
     assert_eq!(effects1.len(), 1);
     assert!(matches!(
         rx1.try_recv().unwrap(),
@@ -273,7 +284,15 @@ fn two_sessions_asking_for_the_same_window_resolve_first_and_reprompt_second_wit
 
     // User then clicks Give on s2's card: s2 gets Resolution::Claimed with no
     // silent transfer, and held_by_at names s1 so s2 re-prompts naming s1.
-    let effects2 = d.answer(8, Kind::Window, Some(req2), Answer::Give).unwrap();
+    let effects2 = d
+        .answer(
+            8,
+            Kind::Window,
+            Some(req2),
+            Answer::Give,
+            crate::test_instant(),
+        )
+        .unwrap();
     assert!(effects2.is_empty());
     assert_eq!(rx2.try_recv().unwrap(), Some(Resolution::Claimed));
     let now_held = d.held_by_at(8, target, Some(7), 12_000).unwrap();
@@ -410,7 +429,13 @@ fn two_sessions_asking_for_window_held_by_another_session() {
     // User approves `asker` first; `decide_after_hand_over` confirms the
     // holder on 7 still matches `held_for_b`, so `asker` transfers 7 -> 8.
     let _ = d
-        .answer(8, Kind::Window, Some(req_b), Answer::Give)
+        .answer(
+            8,
+            Kind::Window,
+            Some(req_b),
+            Answer::Give,
+            crate::test_instant(),
+        )
         .unwrap();
     assert!(matches!(
         rx_b.try_recv().unwrap(),
@@ -429,7 +454,13 @@ fn two_sessions_asking_for_window_held_by_another_session() {
     // `decide_after_hand_over` compares `now` (display 8, `asker`) against
     // `held_for_c` (display 7, `holder`) and returns `AskAgain` naming `asker`.
     let _ = d
-        .answer(9, Kind::Window, Some(req_c), Answer::Give)
+        .answer(
+            9,
+            Kind::Window,
+            Some(req_c),
+            Answer::Give,
+            crate::test_instant(),
+        )
         .unwrap();
     assert!(matches!(
         rx_c.try_recv().unwrap(),

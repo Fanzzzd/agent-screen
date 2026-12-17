@@ -20,30 +20,38 @@ struct PolicyCalls {
 
 fn policy_calls() -> Option<&'static PolicyCalls> {
     static CALLS: std::sync::OnceLock<Option<PolicyCalls>> = std::sync::OnceLock::new();
-    CALLS
-        .get_or_init(|| unsafe {
-            let path = c"/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight";
-            let lib = libc::dlopen(path.as_ptr(), libc::RTLD_LAZY);
-            if lib.is_null() {
-                return None;
-            }
-            let find = |name: &std::ffi::CStr| {
-                let f = libc::dlsym(lib, name.as_ptr());
-                (!f.is_null()).then_some(f)
-            };
-            Some(PolicyCalls {
-                main_connection: std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> i32>(
-                    find(c"SLSMainConnectionID")?,
-                ),
-                get: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(i32, *mut i32) -> i32>(
-                    find(c"SLSGetTVConnectDefaultPolicy")?,
-                ),
-                set: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(i32, i32) -> i32>(
-                    find(c"SLSSetTVConnectDefaultPolicy")?,
-                ),
-            })
+    CALLS.get_or_init(load_policy_calls).as_ref()
+}
+
+fn load_policy_calls() -> Option<PolicyCalls> {
+    let path = c"/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight";
+    // SAFETY: `path` is a NUL-terminated C string literal.
+    let lib = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_LAZY) };
+    if lib.is_null() {
+        return None;
+    }
+    let find = |name: &std::ffi::CStr| {
+        // SAFETY: `lib` is the live handle `dlopen` returned and is never closed; `name` is a NUL-terminated C string.
+        let f = unsafe { libc::dlsym(lib, name.as_ptr()) };
+        (!f.is_null()).then_some(f)
+    };
+    // SAFETY: each symbol is the SkyLight function of that name, and the function pointer types are its C signatures:
+    // `SLSMainConnectionID()` returns the connection id, and `SLSGetTVConnectDefaultPolicy` and
+    // `SLSSetTVConnectDefaultPolicy` take that id and the policy (by pointer for the getter) and return a status. A
+    // failed lookup returns early, so no null pointer is transmuted.
+    unsafe {
+        Some(PolicyCalls {
+            main_connection: std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> i32>(
+                find(c"SLSMainConnectionID")?,
+            ),
+            get: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(i32, *mut i32) -> i32>(
+                find(c"SLSGetTVConnectDefaultPolicy")?,
+            ),
+            set: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(i32, i32) -> i32>(find(
+                c"SLSSetTVConnectDefaultPolicy",
+            )?),
         })
-        .as_ref()
+    }
 }
 
 /// `connect-policy.json` and the policy itself, for `connect_policy`'s
@@ -57,7 +65,8 @@ impl PolicySystem for MacPolicy {
     fn read(&mut self) -> Option<i32> {
         let calls = policy_calls()?;
         let mut policy = -1;
-        let error = unsafe { (calls.get)((calls.main_connection)(), &mut policy) };
+        // SAFETY: the calls were looked up from SkyLight with these signatures; `policy` is a live `i32` the getter writes through.
+        let error = unsafe { (calls.get)((calls.main_connection)(), &raw mut policy) };
         (error == 0 && policy >= 0).then_some(policy)
     }
 
@@ -65,12 +74,13 @@ impl PolicySystem for MacPolicy {
         let Some(calls) = policy_calls() else {
             return false;
         };
+        // SAFETY: the calls were looked up from SkyLight with these signatures; the setter takes the connection id and the policy value.
         unsafe { (calls.set)((calls.main_connection)(), policy) == 0 }
     }
 
     fn save(&mut self, hold: &PolicyHold) -> bool {
         if hold.is_empty() {
-            return match std::fs::remove_file(&self.path) {
+            return match fs_err::remove_file(&self.path) {
                 Ok(()) => true,
                 Err(e) => e.kind() == std::io::ErrorKind::NotFound,
             };
@@ -78,10 +88,10 @@ impl PolicySystem for MacPolicy {
         let temp = self
             .path
             .with_extension(format!("json.{}", std::process::id()));
-        let written = std::fs::write(&temp, hold.to_json().to_string())
-            .and_then(|()| std::fs::rename(&temp, &self.path));
+        let written = fs_err::write(&temp, hold.to_json().to_string())
+            .and_then(|()| fs_err::rename(&temp, &self.path));
         if let Err(e) = &written {
-            log::warn!("couldn't write {}: {e}", self.path.display());
+            tracing::warn!("couldn't write {}: {e}", self.path.display());
         }
         written.is_ok()
     }
@@ -98,8 +108,10 @@ impl PolicySystem for MacPolicy {
 /// When process `pid` started, in microseconds since 1970. None for a
 /// process that isn't running.
 fn started_us(pid: i32) -> Option<u64> {
+    // SAFETY: `proc_bsdinfo` is a plain C struct of integers and byte arrays, for which all-zero bytes is a valid value.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    let size = crate::num::buffer_len_i32(size_of::<libc::proc_bsdinfo>());
+    // SAFETY: `info` is writable for the `size` bytes passed, and the call fills it with a `proc_bsdinfo`, returning a different size on failure.
     let got =
         unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
     (got == size).then(|| info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
@@ -128,10 +140,12 @@ fn connect_policy_path() -> std::path::PathBuf {
 fn with_policy<T>(wait: bool, job: impl FnOnce(&mut PolicyHold, &mut MacPolicy) -> T) -> Option<T> {
     use std::os::fd::AsRawFd;
     let path = connect_policy_path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    if let Some(dir) = path.parent()
+        && let Err(error) = fs_err::create_dir_all(dir)
+    {
+        tracing::warn!("connect policy: creating {}: {error}", dir.display());
     }
-    let lock = std::fs::OpenOptions::new()
+    let lock = fs_err::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
@@ -142,11 +156,12 @@ fn with_policy<T>(wait: bool, job: impl FnOnce(&mut PolicyHold, &mut MacPolicy) 
     } else {
         libc::LOCK_EX | libc::LOCK_NB
     };
+    // SAFETY: `lock` is an open file for the whole call, so its descriptor is valid; `flock` takes only the descriptor and the operation flags.
     if unsafe { libc::flock(lock.as_raw_fd(), how) } != 0 {
-        log::warn!("couldn't lock {}", path.with_extension("lock").display());
+        tracing::warn!("couldn't lock {}", path.with_extension("lock").display());
         return None;
     }
-    let mut hold = std::fs::read(&path)
+    let mut hold = fs_err::read(&path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .and_then(|v| PolicyHold::from_json(&v))
@@ -164,22 +179,18 @@ fn with_policy<T>(wait: bool, job: impl FnOnce(&mut PolicyHold, &mut MacPolicy) 
 /// How many `Extending` of this process are live. The record holds the
 /// process once, from the first to the last: a display released while
 /// another is made holds it too.
-#[expect(
-    clippy::mutex_atomic,
-    reason = "mutex serializes extend/restore policy I/O across threads, not just the refcount"
-)]
-static HOLDS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+static HOLDS: parking_lot::Mutex<usize> = parking_lot::Mutex::new(0);
 
 /// Have WindowServer extend the desktop onto a new set of displays, not
 /// mirror the user's displays onto it, until the returned value drops
 /// (#220). The user's policy comes back then, unless they changed it
 /// meanwhile. `AGENTSCREEN_KEEP_CONNECT_POLICY` leaves it, for a test of
 /// the unmirror.
-pub fn extend_new_displays() -> Extending {
+pub(crate) fn extend_new_displays() -> Extending {
     if std::env::var_os("AGENTSCREEN_KEEP_CONNECT_POLICY").is_some() {
         return Extending(false);
     }
-    let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut holds = HOLDS.lock();
     if *holds > 0 {
         *holds += 1;
         return Extending(true);
@@ -204,9 +215,11 @@ fn hold_extend() -> bool {
             "new displays extend: TV connect policy {EXTEND}, was {was}"
         )),
         Some(Extend::Unconfirmed { was }) => {
-            log::warn!("TV connect policy {EXTEND} not confirmed, was {was}; held anyway")
+            tracing::warn!("TV connect policy {EXTEND} not confirmed, was {was}; held anyway");
         }
-        Some(Extend::Unsaved) => log::warn!("couldn't record the TV connect policy; left as it is"),
+        Some(Extend::Unsaved) => {
+            tracing::warn!("couldn't record the TV connect policy; left as it is");
+        }
         _ => {}
     }
     extended.is_some_and(Extend::held)
@@ -215,10 +228,10 @@ fn hold_extend() -> bool {
 /// After a panic the app lived through: the hook set the policy back while
 /// another thread's `Extending` still holds it, and later displays would
 /// only count on it (#288). Hold it again while any does.
-pub fn hold_again_after_panic() {
-    let holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+pub(crate) fn hold_again_after_panic() {
+    let holds = HOLDS.lock();
     if *holds > 0 && !hold_extend() {
-        log::warn!("couldn't hold the extend policy again after a panic");
+        tracing::warn!("couldn't hold the extend policy again after a panic");
     }
 }
 
@@ -227,7 +240,7 @@ impl Drop for Extending {
         if !self.0 {
             return;
         }
-        let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut holds = HOLDS.lock();
         *holds = holds.saturating_sub(1);
         if *holds == 0
             && let Some(me) = this_holder()
@@ -239,7 +252,7 @@ impl Drop for Extending {
 
 /// Set back the policy a process that died while holding it left
 /// (`connect_policy`). At start-up.
-pub fn restore_connect_policy() {
+pub(crate) fn restore_connect_policy() {
     if connect_policy_path().exists() {
         end_policy_hold(None, true);
     }
@@ -249,8 +262,8 @@ pub fn restore_connect_policy() {
 /// waits for the lock, since the panic may have come while this process
 /// held it. What this misses, and an abort or kill, the next start or the
 /// next display restores.
-pub fn restore_connect_policy_after_panic() {
-    let holding = HOLDS.try_lock().is_ok_and(|holds| *holds > 0);
+pub(crate) fn restore_connect_policy_after_panic() {
+    let holding = HOLDS.try_lock().is_some_and(|holds| *holds > 0);
     if holding && let Some(me) = this_holder() {
         end_policy_hold(Some(&me), false);
     }
@@ -261,13 +274,15 @@ fn end_policy_hold(me: Option<&Holder>, wait: bool) {
         connect_policy::release(hold, me, system)
     }) {
         Some(Release::Restored(policy)) => {
-            crate::lifecycle::line(&format!("TV connect policy back to {policy}"))
+            crate::lifecycle::line(&format!("TV connect policy back to {policy}"));
         }
         Some(Release::RestoreFailed(policy)) => {
-            log::warn!("couldn't set the TV connect policy back to {policy}; next start retries")
+            tracing::warn!(
+                "couldn't set the TV connect policy back to {policy}; next start retries"
+            );
         }
         Some(Release::Unread | Release::Unsaved) | None => {
-            log::warn!("couldn't release the TV connect policy; next start retries")
+            tracing::warn!("couldn't release the TV connect policy; next start retries");
         }
         Some(Release::StillHeld | Release::Nothing) => {}
     }
@@ -275,15 +290,7 @@ fn end_policy_hold(me: Option<&Holder>, wait: bool) {
 
 /// How this process's last new displays ended. Mirrors this instance
 /// recorded before a restart come from its file at each decision.
-static GUARD: std::sync::Mutex<CreationGuard> = std::sync::Mutex::new(CreationGuard::new());
-
-/// Run `job` on the instance's `bad-units` record (ADR 0035): one per
-/// instance, so a test instance's refusal doesn't refuse the user's
-/// agents. Another instance's landing is unmirrored before it could refuse
-/// anything (`unmirror`). A record `job` returns replaces it.
-fn with_bad_units<T>(job: impl FnOnce(BadUnits) -> (T, Option<BadUnits>)) -> T {
-    crate::state::store().update(job)
-}
+static GUARD: parking_lot::Mutex<CreationGuard> = parking_lot::Mutex::new(CreationGuard::new());
 
 /// The login session's unique id, which a logout or restart changes along
 /// with WindowServer. Empty when CoreGraphics doesn't say: then no record
@@ -323,32 +330,33 @@ pub(super) fn wall() -> u64 {
 
 /// Whether new displays are paused because one landed on the user's
 /// screen, for the menu and the "+" button to say so.
-pub fn paused_by_mirror() -> bool {
+pub(crate) fn paused_by_mirror() -> bool {
     let now = now();
-    with_bad_units(|file| {
-        let guard = GUARD.lock().unwrap_or_else(|e| e.into_inner());
-        (guard.paused_by_mirror(&file, &now), None)
-    })
+    crate::state::store()
+        .update(|file: BadUnits| (GUARD.lock().paused_by_mirror(&file, &now), None))
+        .unwrap_or_else(|_| GUARD.lock().paused_by_mirror(&BadUnits::new(), &now))
 }
 
 /// The user's Allow New Displays: forget where displays landed on their
 /// screen, in this instance.
-pub fn allow_new_displays() {
-    GUARD
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear_bad_units();
-    with_bad_units(|_| ((), Some(BadUnits::new())));
-    crate::state::store().update(|_: RecentMirrors| ((), Some(RecentMirrors::new())));
+pub(crate) fn allow_new_displays() {
+    GUARD.lock().clear_bad_units();
+    let store = crate::state::store();
+    let units = store.update(|_: BadUnits| ((), Some(BadUnits::new())));
+    let mirrors = store.update(|_: RecentMirrors| ((), Some(RecentMirrors::new())));
+    if let Err(error) = units.and(mirrors) {
+        tracing::warn!("could not save Allow New Displays: {error}");
+        return;
+    }
     crate::lifecycle::line("new displays allowed again by the user");
 }
 
 /// A record that a display landed on the user's screen now, as a test
 /// would see one, in this instance only (`debugShow displays-paused`).
 #[cfg(debug_assertions)]
-pub fn debug_pause_new_displays() {
+pub(crate) fn debug_pause_new_displays() {
     let now = now();
-    GUARD.lock().unwrap_or_else(|e| e.into_inner()).record(
+    GUARD.lock().record(
         Outcome::Mirrored {
             unit: now.next_unit,
             online: now.online,
@@ -362,29 +370,27 @@ pub fn debug_pause_new_displays() {
 /// display of this instance landed on the user's screen with these
 /// displays online or this unit next, or parking failed twice. None while
 /// it may.
-pub fn creation_refusal() -> Option<String> {
+pub(crate) fn creation_refusal() -> Option<String> {
     let now = now();
-    with_bad_units(|file| {
-        let guard = GUARD.lock().unwrap_or_else(|e| e.into_inner());
-        (guard.refusal(&file, &now), None)
-    })
+    crate::state::store()
+        .update(|file: BadUnits| (GUARD.lock().refusal(&file, &now), None))
+        .unwrap_or_else(|_| GUARD.lock().refusal(&BadUnits::new(), &now))
 }
 
 pub(super) fn record(outcome: Outcome) {
-    GUARD
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .record(outcome, session());
+    GUARD.lock().record(outcome, session());
     if let Outcome::Mirrored { unit, online, at } = outcome {
         crate::lifecycle::line(&format!(
             "landed on the user's screen: unit {unit} with {online} displays online; no display is made while either repeats, for 30 min"
         ));
         // A test's injected landing stays in this instance.
-        if !landing_refused() {
-            with_bad_units(|mut file| {
+        if !landing_refused()
+            && let Err(error) = crate::state::store().update(|mut file: BadUnits| {
                 file.add(session(), unit, online, at);
                 ((), Some(file))
-            });
+            })
+        {
+            tracing::warn!("could not save display landing: {error}");
         }
     }
 }

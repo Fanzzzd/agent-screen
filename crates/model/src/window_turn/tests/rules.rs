@@ -5,7 +5,7 @@ use super::*;
 fn rule_1_a_new_holder_starts_at_use_and_arrival_counts_as_use() {
     let mut d = sessions();
     d.turns.set_turn(7, 123, 30, "WeCom", Turn::Done);
-    d.turns.join(123, 7, 30, "WeCom", 8, 0);
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
     mv(&mut d, 8, Why::Done, 1_000);
     let slot = d.turns.slot(123).unwrap();
     assert_eq!((slot.holder, slot.turn), (8, Turn::Use));
@@ -19,7 +19,7 @@ fn rule_1_a_new_holder_starts_at_use_and_arrival_counts_as_use() {
 fn rule_1_a_call_that_names_the_window_counts_as_use() {
     let mut d = sessions();
     d.turns.set_turn(7, 123, 30, "WeCom", Turn::Use);
-    d.turns.join(123, 7, 30, "WeCom", 8, 0);
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
     assert_eq!(d.turn_avail(123, IDLE), Some(Avail::Visit));
     d.turns.touch(7, 123, IDLE);
     assert_eq!(d.turn_avail(123, 2 * IDLE - 1), Some(Avail::Busy));
@@ -114,7 +114,7 @@ fn rule_5_done_is_keep_input_reverts_done_and_free_stays_free() {
 fn rule_6_a_takeover_of_the_holder_reads_user() {
     let mut d = sessions();
     d.turns.set_turn(7, 123, 30, "WeCom", Turn::Done);
-    d.turns.join(123, 7, 30, "WeCom", 8, 0);
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
     d.get_mut(7).unwrap().takeover = true;
     assert_eq!(d.turn_avail(123, 0), Some(Avail::User));
     assert_eq!(d.turn_next(123, 0), Next::Stay);
@@ -141,14 +141,14 @@ fn rule_7_a_display_wide_call_counts_for_every_window() {
 fn rule_8_first_come_one_place_in_flight_only_and_places_last_120_s() {
     let mut d = sessions();
     d.turns.set_turn(7, 123, 30, "WeCom", Turn::Done);
-    d.turns.join(123, 7, 30, "WeCom", 8, 0);
-    d.turns.join(123, 7, 30, "WeCom", 9, 10);
-    d.turns.join(123, 7, 30, "WeCom", 8, 20);
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
+    d.turn_join(123, 7, 30, "WeCom", 9, 10);
+    d.turn_join(123, 7, 30, "WeCom", 8, 20);
     assert_eq!(d.turns.slot(123).unwrap().waiters.len(), 2);
     assert_eq!(d.turn_next(123, 30), Next::To(8, Why::Done));
-    d.turns.leave_call(123, 8, 40);
+    leave_waiter(&mut d.turns, 123, 8, 40);
     assert_eq!(d.turn_next(123, 50), Next::To(9, Why::Done));
-    d.turns.leave_call(123, 9, 40);
+    leave_waiter(&mut d.turns, 123, 9, 40);
     assert_eq!(d.turn_next(123, 50), Next::Stay);
     d.turns.prune(40 + PLACE_MS);
     assert_eq!(d.turns.slot(123).unwrap().waiters.len(), 2);
@@ -165,8 +165,8 @@ fn rule_8_a_retry_after_the_place_expired_starts_a_new_wait() {
     let short = Intent::from_raw(Some("read status"), Some(10));
     // A (7) holds the window with an operation in flight.
     d.turns.call_start(7, Some(123), Call::Input, 0);
-    d.turn_join_with_intent(123, 7, 30, "WeCom", 8, long(), 0);
-    d.turns.leave_call(123, 8, 1_000);
+    let tok = d.turn_join_with_intent(123, 7, 30, "WeCom", 8, long(), 0);
+    assert!(d.turns.leave_call_token(123, 8, tok, 1_000));
     // 121 s away, then B (8) asks again; C (9) asks a second later.
     d.turn_join_with_intent(123, 7, 30, "WeCom", 8, long(), 122_000);
     d.turn_join_with_intent(123, 7, 30, "WeCom", 9, short, 123_000);
@@ -178,14 +178,14 @@ fn rule_8_a_retry_after_the_place_expired_starts_a_new_wait() {
 }
 
 // Rule 8, #481: a place expires one millisecond past PLACE_MS, through
-// Turns::join as well as Displays::turn_join.
+// Turns::join_with_intent as well as Displays::turn_join.
 #[test]
 fn rule_8_a_place_expires_one_ms_past_place_ms_without_prune() {
     let mut t = Turns::default();
     t.set_turn(7, 123, 30, "WeCom", Turn::Done);
-    t.join(123, 7, 30, "WeCom", 8, 0);
-    t.leave_call(123, 8, 1_000);
-    t.join(123, 7, 30, "WeCom", 8, 1_001 + PLACE_MS);
+    let tok = t.join_with_intent(123, 7, 30, "WeCom", 8, Intent::default(), 0);
+    assert!(t.leave_call_token(123, 8, tok, 1_000));
+    t.join_with_intent(123, 7, 30, "WeCom", 8, Intent::default(), 1_001 + PLACE_MS);
     assert_eq!(t.slot(123).unwrap().waiters[0].since_ms, 1_001 + PLACE_MS);
 }
 
@@ -195,8 +195,8 @@ fn rule_8_a_retry_within_120_s_keeps_its_place() {
     let mut d = sessions();
     d.turns.set_turn(7, 123, 30, "WeCom", Turn::Done);
     d.turns.call_start(7, Some(123), Call::Input, 0);
-    d.turn_join(123, 7, 30, "WeCom", 8, 0);
-    d.turns.leave_call(123, 8, 1_000);
+    let tok = d.turn_join(123, 7, 30, "WeCom", 8, 0);
+    assert!(d.turns.leave_call_token(123, 8, tok, 1_000));
     d.turn_join(123, 7, 30, "WeCom", 9, 2_000);
     d.turn_join(123, 7, 30, "WeCom", 8, 1_000 + PLACE_MS);
     let line: Vec<_> = d
@@ -219,10 +219,10 @@ fn rule_8_a_retry_within_120_s_keeps_its_place() {
 fn rule_9_a_visit_records_one_from() {
     let mut d = sessions();
     d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
-    d.turns.join(123, 7, 30, "WeCom", 8, 0);
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
     assert_eq!(d.turn_next(123, 0), Next::To(8, Why::Free));
     mv(&mut d, 8, Why::Free, 0);
-    d.turns.join(123, 8, 30, "WeCom", 9, IDLE);
+    d.turn_join(123, 8, 30, "WeCom", 9, IDLE);
     assert_eq!(d.turn_next(123, IDLE), Next::To(9, Why::Idle));
     mv(&mut d, 9, Why::Idle, IDLE);
     assert_eq!(d.turns.slot(123).unwrap().away.as_ref().unwrap().from, 7);
@@ -234,13 +234,13 @@ fn rule_9_a_visit_records_one_from() {
 fn rule_10_after_the_taker_it_goes_to_a_waiter_else_back() {
     let mut d = sessions();
     d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
-    d.turns.join(123, 7, 30, "WeCom", 8, 0);
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
     mv(&mut d, 8, Why::Free, 0);
     assert_eq!(d.turn_next(123, IDLE - 1), Next::Stay);
     assert_eq!(d.turn_next(123, IDLE), Next::Back(7, Why::Idle));
     d.turns.set_turn(8, 123, 30, "WeCom", Turn::Done);
     assert_eq!(d.turn_next(123, 1), Next::Back(7, Why::Done));
-    d.turns.join(123, 8, 30, "WeCom", 9, 1);
+    d.turn_join(123, 8, 30, "WeCom", 9, 1);
     assert_eq!(d.turn_next(123, 1), Next::To(9, Why::Done));
 }
 
@@ -249,13 +249,13 @@ fn rule_10_after_the_taker_it_goes_to_a_waiter_else_back() {
 fn rule_11_from_asking_takes_a_place_and_gets_it_back() {
     let mut d = sessions();
     d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
-    d.turns.join(123, 7, 30, "WeCom", 8, 0);
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
     mv(&mut d, 8, Why::Free, 0);
-    d.turns.join(123, 8, 30, "WeCom", 9, 1);
-    d.turns.join(123, 8, 30, "WeCom", 7, 2);
+    d.turn_join(123, 8, 30, "WeCom", 9, 1);
+    d.turn_join(123, 8, 30, "WeCom", 7, 2);
     d.turns.set_turn(8, 123, 30, "WeCom", Turn::Done);
     assert_eq!(d.turn_next(123, 3), Next::To(9, Why::Done));
-    d.turns.leave_call(123, 9, 3);
+    leave_waiter(&mut d.turns, 123, 9, 3);
     assert_eq!(d.turn_next(123, 3), Next::To(7, Why::Done));
     mv(&mut d, 7, Why::Done, 3);
     let slot = d.turns.slot(123).unwrap();
@@ -273,7 +273,7 @@ fn rule_12_done_alone_stays_and_from_done_clears_from() {
     d.turns.set_turn(7, 123, 30, "WeCom", Turn::Done);
     assert_eq!(d.turn_next(123, 0), Next::Stay);
     d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
-    d.turns.join(123, 7, 30, "WeCom", 8, 0);
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
     mv(&mut d, 8, Why::Free, 0);
     assert!(d.turns.set_turn(7, 123, 30, "WeCom", Turn::Done));
     assert!(d.turns.slot(123).unwrap().away.is_none());
@@ -285,7 +285,7 @@ fn rule_12_done_alone_stays_and_from_done_clears_from() {
 fn rule_13_froms_display_ending_clears_from() {
     let mut d = sessions();
     d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
-    d.turns.join(123, 7, 30, "WeCom", 8, 0);
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
     mv(&mut d, 8, Why::Free, 0);
     d.end(7, EndReason::Finished);
     d.turns.display_ended(7);
@@ -298,7 +298,7 @@ fn rule_13_froms_display_ending_clears_from() {
 #[test]
 fn rule_14_the_holders_end_passes_it_to_a_waiter_unless_kept() {
     let mut d = sessions();
-    d.turns.join(123, 7, 30, "WeCom", 8, 0);
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
     d.end(7, EndReason::Finished);
     assert_eq!(d.turn_next(123, 0), Next::To(8, Why::End));
     d.get_mut(7)
@@ -315,7 +315,7 @@ fn rule_14_the_holders_end_passes_it_to_a_waiter_unless_kept() {
 fn rule_10_the_takers_end_sends_it_back() {
     let mut d = sessions();
     d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
-    d.turns.join(123, 7, 30, "WeCom", 8, 0);
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
     mv(&mut d, 8, Why::Free, 0);
     d.end(8, EndReason::Finished);
     d.turns.display_ended(8);
@@ -328,9 +328,15 @@ fn rule_15_from_gets_its_record_back() {
     let mut d = sessions();
     let record = d.get(7).unwrap().records.get(&123).cloned();
     d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
-    d.turns.join(123, 7, 30, "WeCom", 8, 0);
-    d.turn_moved(123, 8, Why::Free, record.clone(), 0);
-    assert_eq!(d.turn_record(123), record);
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
+    assert!(d.turn_moved_if(123, 8, Why::Free, record.clone(), 0, None, None));
+    assert_eq!(
+        d.turns
+            .slot(123)
+            .and_then(|s| s.away.as_ref())
+            .and_then(|a| a.record.clone()),
+        record
+    );
     assert_eq!(record.unwrap().origin, Origin::Launched);
 }
 
@@ -339,7 +345,7 @@ fn rule_15_from_gets_its_record_back() {
 fn rule_17_the_users_words_leave_no_from() {
     let mut d = sessions();
     d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
-    d.turns.join(123, 7, 30, "WeCom", 8, 0);
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
     mv(&mut d, 8, Why::Free, 0);
     mv(&mut d, 9, Why::User, 1);
     assert!(d.turns.slot(123).unwrap().away.is_none());
@@ -350,9 +356,9 @@ fn rule_17_the_users_words_leave_no_from() {
 fn rule_18_no_pulling_without_end() {
     let mut d = sessions();
     d.turns.set_turn(7, 123, 30, "WeCom", Turn::Done);
-    d.turns.join(123, 7, 30, "WeCom", 8, 0);
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
     mv(&mut d, 8, Why::Done, 0);
-    d.turns.join(123, 8, 30, "WeCom", 7, 1);
+    d.turn_join(123, 8, 30, "WeCom", 7, 1);
     assert_eq!(d.turn_next(123, 1), Next::Stay);
 }
 
@@ -361,7 +367,7 @@ fn rule_18_no_pulling_without_end() {
 #[test]
 fn rule_19_an_ended_waiter_leaves_and_a_holder_in_grace_is_busy() {
     let mut d = sessions();
-    d.turns.join(123, 7, 30, "WeCom", 8, 0);
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
     d.turns.display_ended(8);
     assert!(d.turns.slot(123).unwrap().waiters.is_empty());
     let grace = Holder {
@@ -379,10 +385,10 @@ fn rule_19_an_ended_waiter_leaves_and_a_holder_in_grace_is_busy() {
 fn rule_20_one_move_at_a_time() {
     let mut d = sessions();
     d.turns.set_turn(7, 123, 30, "WeCom", Turn::Done);
-    d.turns.join(123, 7, 30, "WeCom", 8, 0);
-    d.turns.set_moving(123, true);
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
+    let tok = d.turns.start_moving_to(123, 8).unwrap();
     assert_eq!(d.turn_next(123, 0), Next::Stay);
-    d.turns.set_moving(123, false);
+    d.turns.stop_moving(123, tok);
     assert_eq!(d.turn_next(123, 0), Next::To(8, Why::Done));
 }
 
@@ -427,7 +433,7 @@ fn avail_over_every_turn_and_usage() {
 fn rule_20_a_move_checks_again_in_its_own_step() {
     let mut d = sessions();
     d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
-    d.turns.join(123, 7, 30, "WeCom", 8, 0);
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
     let due = d.turn_next(123, IDLE);
     assert_eq!(due, Next::To(8, Why::Free));
     assert_eq!(d.turn_still_due(123, 7, Some(due), IDLE), Ok(()));
@@ -447,7 +453,7 @@ fn rule_20_a_move_checks_again_in_its_own_step() {
 fn rule_15_dismissal_leaves_a_visit_to_go_back() {
     let mut d = sessions();
     d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
-    d.turns.join(123, 7, 30, "WeCom", 8, 0);
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
     mv(&mut d, 8, Why::Free, 0);
     d.turns.set_turn(8, 456, 31, "Notes", Turn::Done);
     assert_eq!(d.turn_leaving(8), vec![123]);
@@ -464,10 +470,10 @@ fn rule_15_dismissal_leaves_a_visit_to_go_back() {
 fn rule_15_dismissal_leaves_a_window_mid_move() {
     let mut d = sessions();
     d.turns.set_turn(7, 123, 30, "WeCom", Turn::Use);
-    d.turns.set_moving(123, true);
+    let tok = d.turns.start_moving_to(123, 8).unwrap();
     assert_eq!(d.turn_leaving(7), vec![123]);
     assert!(d.turn_waits_on(7));
-    d.turns.set_moving(123, false);
+    d.turns.stop_moving(123, tok);
     assert!(d.turn_leaving(7).is_empty());
     assert!(!d.turn_waits_on(7));
 }

@@ -5,6 +5,8 @@
 //! run in the background; it asks for the user's pointer instead.
 
 use crate::model::{Rect, WindowTarget};
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// Why a drag between two windows enters the Input Queue.
 pub const BETWEEN_WINDOWS: &str = "A drag from one window to another, such as a file onto a web page, needs a system drag session, which follows only the user's pointer, so it can't run in the background.";
@@ -61,12 +63,17 @@ pub const MAX_STEPS: usize = 24;
 /// Points of travel per event between the two limits.
 const SPACING: f64 = 24.0;
 /// How far from the press the source must see the pointer before the drag
-/// waits for its system drag session: past AppKit's few points of drag
+/// waits for its system drag session: past `AppKit`'s few points of drag
 /// threshold, which Finder's icons and the filedrag fixture use.
 pub const SESSION_AFTER: f64 = 6.0;
 
 /// How many events carry a drag of `distance` points from the press to
 /// the release.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a positive step count bounded by the clamp"
+)]
 pub fn steps(distance: f64) -> usize {
     if distance <= 0.0 || !distance.is_finite() {
         return 1;
@@ -79,7 +86,7 @@ pub fn steps(distance: f64) -> usize {
 pub const MOVES_OVER_DROP: usize = 3;
 /// The pointer is over the drop window at least this long before the
 /// release, from its first move there. Chromium answers each dragover
-/// from the page's process a moment later, and AppKit drops nothing when
+/// from the page's process a moment later, and `AppKit` drops nothing when
 /// the last answer it had was a refusal, which is what a page's answer is
 /// until it has heard the drag.
 pub const OVER_DROP_MS: u64 = 200;
@@ -93,6 +100,7 @@ pub const REST_MS: u64 = 50;
 /// ones land close to `to`. When fewer than `MOVES_OVER_DROP` land on
 /// `drop`, as on a small drop window, the moves from where the path enters
 /// it are spread evenly to `to` instead.
+#[expect(clippy::cast_precision_loss, reason = "step counts are tiny")]
 pub fn travel(from: (f64, f64), to: (f64, f64), drop: Rect) -> Vec<(f64, f64)> {
     let (dx, dy) = (to.0 - from.0, to.1 - from.1);
     let n = steps(dx.hypot(dy));
@@ -272,8 +280,8 @@ mod tests {
         assert!(eased.iter().filter(|p| drop.contains(**p)).count() < MOVES_OVER_DROP);
         let points = travel(from, to, drop);
         assert_eq!(*points.last().unwrap(), to);
-        let over: Vec<_> = points.iter().filter(|p| drop.contains(**p)).collect();
-        assert_eq!(over.len(), MOVES_OVER_DROP);
+        let over = points.iter().filter(|p| drop.contains(**p)).count();
+        assert_eq!(over, MOVES_OVER_DROP);
         // Still ever further from the press, and the ones over the window
         // come last.
         let far: Vec<f64> = points.iter().map(|p| length(from, *p)).collect();

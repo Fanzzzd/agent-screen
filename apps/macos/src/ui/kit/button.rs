@@ -11,14 +11,14 @@ use std::rc::Rc;
 
 /// A button the keyboard reaches: Tab stops on it, Return or Space
 /// presses it, and a ring shows it has the keyboard.
-pub trait Keyboard: StatefulInteractiveElement + Styled + Sized {
+pub(crate) trait Keyboard: StatefulInteractiveElement + Styled + Sized {
     fn keyboard(self, action: impl Fn(&mut App) + 'static, theme: &Theme) -> Self {
         let action = Rc::new(action);
         let press = action.clone();
         let ring = theme.accent;
         self.tab_index(0)
             // A ring outside the control, so the layout doesn't move.
-            .focus_visible(move |s| s.shadow(vec![ring_shadow(ring)]))
+            .focus_visible(move |s| s.shadow(vec![super::elevation::focus_ring(ring)]))
             .on_click(move |_, _, cx| action(cx))
             .on_key_down(move |e: &KeyDownEvent, _, cx| {
                 if matches!(e.keystroke.key.as_str(), "enter" | "space")
@@ -33,17 +33,8 @@ pub trait Keyboard: StatefulInteractiveElement + Styled + Sized {
 
 impl Keyboard for gpui::Stateful<gpui::Div> {}
 
-pub fn ring_shadow(color: Hsla) -> gpui::BoxShadow {
-    gpui::BoxShadow {
-        color,
-        offset: gpui::point(px(0.), px(0.)),
-        blur_radius: px(0.),
-        spread_radius: px(2.),
-        inset: false,
-    }
-}
-
 /// A pill's resting color, its hover and its text.
+#[derive(Clone, Copy)]
 struct Fill {
     bg: Hsla,
     hover: Hsla,
@@ -86,12 +77,15 @@ impl Fill {
     }
 }
 
-/// The two sizes of pill.
+/// The three sizes of pill.
+#[derive(Clone, Copy)]
 enum Size {
     /// A card's: 30 pt, with an optional mark (path, size) before the title.
     Card(Option<(&'static str, f32)>),
     /// A Settings button's: 28 pt.
     Compact,
+    /// A list row's button: 24 pt.
+    Small,
 }
 
 fn pill(
@@ -103,10 +97,12 @@ fn pill(
     let height = match size {
         Size::Card(_) => BUTTONS,
         Size::Compact => 28.,
+        Size::Small => 24.,
     };
     let text = match size {
         Size::Card(_) => 13.,
         Size::Compact => 12.,
+        Size::Small => 11.5,
     };
     let pill = div()
         .id(id)
@@ -143,11 +139,16 @@ fn pill(
             .px(px(14.))
             .whitespace_nowrap()
             .child(title),
+        Size::Small => pill
+            .flex_none()
+            .px(px(11.))
+            .whitespace_nowrap()
+            .child(title),
     }
 }
 
 /// A card's pill button, with the mark its tone carries.
-pub fn button(
+pub(crate) fn button(
     id: &'static str,
     title: impl Into<SharedString>,
     tone: Tone,
@@ -162,7 +163,7 @@ pub fn button(
 }
 
 /// A Settings pill button for the mouse: plain, or filled with `prominent`.
-pub fn click_button(
+pub(crate) fn click_button(
     id: &'static str,
     title: SharedString,
     prominent: Option<Hsla>,
@@ -176,7 +177,7 @@ pub fn click_button(
 /// A Settings button: 28 pt, filled with `prominent` (blue for the next
 /// step, orange for a fix, red for a dangerous confirmation), and the
 /// keyboard reaches it.
-pub fn key_button(
+pub(crate) fn key_button(
     id: impl Into<ElementId>,
     title: impl Into<SharedString>,
     prominent: Option<Hsla>,
@@ -192,8 +193,25 @@ pub fn key_button(
     .keyboard(action, theme)
 }
 
+/// A compact list-row button: 24 pt, keyboard-reachable.
+pub(crate) fn small_key_button(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    prominent: Option<Hsla>,
+    theme: &Theme,
+    action: impl Fn(&mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    pill(
+        id,
+        title.into(),
+        Size::Small,
+        Fill::prominent(prominent, theme),
+    )
+    .keyboard(action, theme)
+}
+
 /// As `key_button`, greyed out and inert while `enabled` is false.
-pub fn key_button_if(
+pub(crate) fn key_button_if(
     id: impl Into<ElementId>,
     title: impl Into<SharedString>,
     prominent: Option<Hsla>,

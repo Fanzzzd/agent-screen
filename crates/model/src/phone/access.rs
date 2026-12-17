@@ -5,6 +5,8 @@ use crate::autonomy::Mode;
 use crate::model::Owner;
 use crate::phone::PhoneId;
 use crate::phone::PhonePlatform;
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// An unanswered request from an Agent Session to attach to a connected phone.
 #[derive(Clone, Debug, PartialEq)]
@@ -93,7 +95,7 @@ pub fn decide_access(
     }
 }
 
-/// What the Help Card shows for a phone (ADR 0033).
+/// What the Help Card shows for a phone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PhoneCard {
     /// A Phone Access Request, by its id.

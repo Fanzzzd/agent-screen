@@ -8,16 +8,15 @@
 //! through the write, across processes, so two instances never write back
 //! what the other replaced.
 //!
-//! The store never fails its caller: a record it can't read is `None`, a
-//! write it can't make returns false, and an `update` it can't run gets
-//! the record's default and drops the write. A database that is corrupt is
+//! A record the store can't read is `None`, a failed `put` returns false,
+//! and a failed `update` returns an error. A database that is corrupt is
 //! set aside as `*.corrupt-<unix>` and made anew from the JSON files the
 //! app kept before, except the records that grant agents permissions; one
 //! that can't be made at all lives in memory for this launch
 //! (`Health::Volatile`).
 //!
 //! A record only the app may write, such as the Autonomy Mode, is sealed
-//! (`put_sealed`, `get_sealed`, `take_sealed`; ADR 0036): its row carries
+//! (`put_sealed`, `get_sealed`, ADR 0036): its row carries
 //! a seal a `Sealer` makes, and a row whose seal doesn't check reads as
 //! `Sealed::Rejected`.
 //!
@@ -35,7 +34,6 @@ pub mod records;
 pub mod seal;
 
 pub use dump::{Dump, Row, ScopeDump};
-pub use migration::VERSION;
 pub use seal::{Check, FileSealer, Sealed, Sealer};
 
 use rusqlite::TransactionBehavior;
@@ -43,7 +41,7 @@ use std::cell::Cell;
 use std::path::Path;
 
 use later::Later;
-use part::{Part, read, read_sealed, write};
+use part::{Part, read, write};
 
 /// Which database a record lives in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,8 +58,8 @@ pub enum Scope {
 impl Scope {
     pub fn as_str(self) -> &'static str {
         match self {
-            Scope::Instance => "instance",
-            Scope::Machine => "machine",
+            Self::Instance => "instance",
+            Self::Machine => "machine",
         }
     }
 }
@@ -93,11 +91,11 @@ pub enum Health {
 impl Health {
     pub fn as_str(self) -> &'static str {
         match self {
-            Health::Missing => "missing",
-            Health::Ok => "ok",
-            Health::Recovered => "recovered",
-            Health::Volatile => "volatile",
-            Health::Unreadable => "unreadable",
+            Self::Missing => "missing",
+            Self::Ok => "ok",
+            Self::Recovered => "recovered",
+            Self::Volatile => "volatile",
+            Self::Unreadable => "unreadable",
         }
     }
 }
@@ -105,6 +103,15 @@ impl Health {
 /// A record `try_get` couldn't read or decode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unreadable;
+
+/// An update that couldn't be saved for the next launch.
+#[derive(Debug, thiserror::Error)]
+pub enum UpdateError {
+    #[error("update transaction failed: {0}")]
+    Transaction(#[from] rusqlite::Error),
+    #[error("update saved in memory only")]
+    Volatile,
+}
 
 /// The app's state, in two SQLite databases opened on first use.
 pub struct Store {
@@ -125,9 +132,9 @@ thread_local! {
 struct InJob;
 
 impl InJob {
-    fn enter() -> InJob {
+    fn enter() -> Self {
         IN_JOB.with(|f| f.set(true));
-        InJob
+        Self
     }
 }
 
@@ -156,12 +163,12 @@ impl Store {
     /// `dir`. Opens nothing yet, so it never fails. An instance named
     /// `default` is not the user's app: it has its own database, as it has
     /// its own socket.
-    pub fn open(dir: &Path, instance: Option<&str>) -> Store {
+    pub fn open(dir: &Path, instance: Option<&str>) -> Self {
         let name = match instance {
             Some(instance) => format!("state-{instance}.sqlite3"),
             None => "state.sqlite3".to_string(),
         };
-        Store {
+        Self {
             instance: Part::disk(Scope::Instance, dir, dir.join(name), instance),
             machine: Part::disk(Scope::Machine, dir, dir.join("machine.sqlite3"), instance),
             label: seal::instance_label(instance),
@@ -170,8 +177,8 @@ impl Store {
     }
 
     /// Databases in memory, for tests.
-    pub fn open_in_memory() -> Store {
-        Store {
+    pub fn open_in_memory() -> Self {
+        Self {
             instance: Part::memory(Scope::Instance),
             machine: Part::memory(Scope::Machine),
             label: "memory".into(),
@@ -250,13 +257,14 @@ impl Store {
             Some(seal) => sealer.check(&self.domain::<R>(), text.as_bytes(), &seal),
         };
         match why {
-            Check::Good => match R::decode(&text) {
-                Some(record) => Sealed::Good(record),
-                None => {
-                    log::warn!("store: sealed {} can't be read", R::KEY);
+            Check::Good => {
+                if let Some(record) = R::decode(&text) {
+                    Sealed::Good(record)
+                } else {
+                    tracing::warn!("store: sealed {} can't be read", R::KEY);
                     Sealed::Missing
                 }
-            },
+            }
             why => Sealed::Rejected { why, raw: text },
         }
     }
@@ -274,73 +282,13 @@ impl Store {
             .with_durable(R::KEY, |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let Some(seal) = sealer.seal(&domain, value.as_bytes()) else {
-                    log::warn!("store: no key to seal {}; nothing written", R::KEY);
+                    tracing::warn!("store: no key to seal {}; nothing written", R::KEY);
                     return Ok(false);
                 };
                 write(&tx, R::KEY, &value, Some(&seal))?;
                 tx.commit()?;
                 Ok(true)
             })
-            .unwrap_or(false)
-    }
-
-    /// Read and remove the sealed record, at most once. One `BEGIN
-    /// IMMEDIATE` transaction holds the database's write lock while the
-    /// row is read, deleted, checked and its domain retired, so no
-    /// `put_sealed` lands between them. A record whose domain couldn't be
-    /// retired, or whose removal didn't commit, never reads `Good`: the
-    /// same row put back would check again.
-    pub fn take_sealed<R: Record>(&self, sealer: &dyn Sealer) -> Sealed<R> {
-        not_in_job();
-        debug_assert!(valid_key(R::KEY), "bad key {}", R::KEY);
-        let domain = self.domain::<R>();
-        let taken = self.part(R::SCOPE).with_durable(R::KEY, |conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let Some((text, seal)) = read_sealed(&tx, R::KEY)? else {
-                return Ok(Sealed::Missing);
-            };
-            tx.execute("DELETE FROM record WHERE key = ?1", [R::KEY])?;
-            let sealed = self.judge(sealer, text.clone(), seal);
-            let retired = sealer.retire(&domain);
-            if !retired {
-                log::warn!("store: couldn't retire {}", R::KEY);
-            }
-            let sealed = match sealed {
-                Sealed::Good(_) if !retired => Sealed::Rejected {
-                    why: Check::NoKey,
-                    raw: text,
-                },
-                sealed => sealed,
-            };
-            tx.commit()?;
-            Ok(sealed)
-        });
-        taken.unwrap_or(Sealed::Missing)
-    }
-
-    /// Remove the sealed record and retire its domain, in one `BEGIN
-    /// IMMEDIATE` transaction, so no seal made earlier checks again, even
-    /// on a copy of the row put back, and no `put_sealed` or `take_sealed`
-    /// lands between them. False when the row couldn't be removed or the
-    /// domain couldn't be retired.
-    pub fn retire_sealed<R: Record>(&self, sealer: &dyn Sealer) -> bool {
-        not_in_job();
-        debug_assert!(valid_key(R::KEY), "bad key {}", R::KEY);
-        let domain = self.domain::<R>();
-        self.part(R::SCOPE)
-            .with_durable(R::KEY, |conn| {
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                tx.execute("DELETE FROM record WHERE key = ?1", [R::KEY])?;
-                let retired = sealer.retire(&domain);
-                if !retired {
-                    log::warn!("store: couldn't retire {}", R::KEY);
-                }
-                tx.commit()?;
-                Ok(retired)
-            })
-            // Never retire outside the write lock: a writer that got it
-            // meanwhile may have sealed a newer record, which a retire now
-            // would invalidate. The caller tries again.
             .unwrap_or(false)
     }
 
@@ -358,7 +306,7 @@ impl Store {
         debug_assert!(valid_key(R::KEY), "bad key {}", R::KEY);
         let retired = sealer.retire(&self.domain::<R>());
         if !retired {
-            log::warn!("store: couldn't void the seal of {}", R::KEY);
+            tracing::warn!("store: couldn't void the seal of {}", R::KEY);
         }
         retired
     }
@@ -377,36 +325,34 @@ impl Store {
     /// Run `job` on the record, its default without one, holding the
     /// database's write lock, across processes, until the record `job`
     /// returns is written. None writes nothing. `job` must not use the
-    /// store. When the store can't be used, `job` gets the default and
-    /// what it returns is not written.
-    pub fn update<R: Record + Default, T>(&self, job: impl FnOnce(R) -> (T, Option<R>)) -> T {
+    /// store. Return its answer only after commit. A write to a volatile
+    /// database takes effect for this launch but returns `UpdateError::Volatile`.
+    pub fn update<R: Record + Default, T>(
+        &self,
+        job: impl FnOnce(R) -> (T, Option<R>),
+    ) -> Result<T, UpdateError> {
         not_in_job();
         debug_assert!(valid_key(R::KEY), "bad key {}", R::KEY);
-        let mut job = Some(job);
-        let mut out = None;
-        self.part(R::SCOPE).with(R::KEY, |conn| {
+        let ((value, wrote), health) = self.part(R::SCOPE).with(R::KEY, |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let record = read(&tx, R::KEY)?
                 .and_then(|text| R::decode(&text))
                 .unwrap_or_default();
             let (value, record) = {
                 let _in_job = InJob::enter();
-                (job.take().expect("runs once"))(record)
+                job(record)
             };
-            out = Some(value);
+            let wrote = record.is_some();
             if let Some(record) = record {
                 write(&tx, R::KEY, &record.encode(), None)?;
             }
-            tx.commit()
-        });
-        match (out, job) {
-            (Some(out), _) => out,
-            (None, Some(job)) => {
-                let _in_job = InJob::enter();
-                job(R::default()).0
-            }
-            (None, None) => unreachable!("the job ran without an answer"),
+            tx.commit()?;
+            Ok((value, wrote))
+        })?;
+        if wrote && health == Health::Volatile {
+            return Err(UpdateError::Volatile);
         }
+        Ok(value)
     }
 
     /// `update`, on the store's own thread, after every write queued
@@ -419,8 +365,11 @@ impl Store {
         job: impl FnOnce(R) -> Option<R> + Send + 'static,
     ) {
         not_in_job();
-        self.later
-            .push(Box::new(move || self.update(|record| ((), job(record)))));
+        self.later.push(Box::new(move || {
+            if let Err(error) = self.update(|record| ((), job(record))) {
+                tracing::warn!("store: queued {}: {error}", R::KEY);
+            }
+        }));
     }
 
     /// Wait until every write `update_later` queued so far is done, at

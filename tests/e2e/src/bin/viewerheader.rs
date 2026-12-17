@@ -12,13 +12,14 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, McpClient, capture, check, instance, json, now_ms, run, sleep_ms, start_test_app,
+    Control, McpClient, capture, card_rect, check, e2e_eprintln, e2e_println, instance, json,
+    now_ms, run, sleep_ms, start_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("set AGENTSCREEN_INSTANCE");
+        e2e_eprintln!("set AGENTSCREEN_INSTANCE");
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -34,9 +35,13 @@ fn main() -> ExitCode {
             .display_id()
             .context("create_display gave no display_id")?;
         let result = test(&control, &client, id);
-        let _ = control.call("debugTakeover", json!({ "displayId": id, "active": false }));
-        let _ = client.call("end_display", json!({ "display_id": id }));
-        let _ = control.call("debugShow", json!({ "surface": "collapse" }));
+        control
+            .call("debugTakeover", json!({ "displayId": id, "active": false }))
+            .ok();
+        client.call("end_display", json!({ "display_id": id })).ok();
+        control
+            .call("debugShow", json!({ "surface": "collapse" }))
+            .ok();
         client.close();
         result
     })
@@ -49,17 +54,21 @@ fn test(control: &Control, client: &McpClient, id: u64) -> Result<()> {
         sleep_ms(500);
         let viewer = control.call("debugViewer", json!({}))?;
         let frame = rect(&viewer["frame"]).context("no Viewer frame")?;
+        // The card, the window less the margin its shadow takes.
+        let card = card_rect([frame[0], frame[1], frame[2], frame[3]]);
         let file = capture(
             &format!("viewerheader-{lang}-{kind}"),
-            [frame[0], frame[1], frame[2], 60.0],
+            [card[0], card[1], card[2], 60.0],
         )?;
-        println!("     {kind}: {} ({} pt wide)", file.display(), frame[2]);
+        e2e_println!("     {kind}: {} ({} pt wide)", file.display(), card[2]);
         // Give | Take Back is the header's last text button. After it come
-        // two 28-pt icon buttons, 8-pt gaps and 12 pt of padding: 84 pt.
+        // two 28-pt icon buttons, 8-pt gaps and 12 pt of padding: 84 pt
+        // inside the card's right edge, in the window's coordinates.
         if let Some(menu) = rect(&viewer["takeBack"]) {
+            let card_right = card[0] - frame[0] + card[2];
             check(
                 &format!("{kind}: the header's buttons fit the Viewer"),
-                menu[0] + menu[2] <= frame[2] - 84.0 + 0.5,
+                menu[0] + menu[2] <= card_right - 84.0 + 0.5,
                 format!("button {menu:?}, Viewer {frame:?}"),
             );
         }
@@ -78,7 +87,11 @@ fn test(control: &Control, client: &McpClient, id: u64) -> Result<()> {
 
 /// `[x, y, w, h]` from an array or an object with those keys.
 fn rect(v: &serde_json::Value) -> Option<[f64; 4]> {
-    let at = |i: usize, k: &str| v.get(i).or_else(|| v.get(k)).and_then(|n| n.as_f64());
+    let at = |i: usize, k: &str| {
+        v.get(i)
+            .or_else(|| v.get(k))
+            .and_then(agent_screen_tests::Value::as_f64)
+    };
     Some([
         at(0, "x")?,
         at(1, "y")?,

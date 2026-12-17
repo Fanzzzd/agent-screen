@@ -9,7 +9,7 @@ fn names(scripts: &[&'static Script]) -> Vec<&'static str> {
 
 fn for_change(files: &[&str]) -> Selection {
     select(&Wanted {
-        changed: Some(files.iter().map(|f| f.to_string()).collect()),
+        changed: Some(files.iter().map(ToString::to_string).collect()),
         ..Wanted::default()
     })
 }
@@ -71,7 +71,7 @@ fn a_file_lands_in_its_areas() {
 #[test]
 fn every_glob_matches_a_file() {
     fn walk(dir: &std::path::Path, root: &std::path::Path, files: &mut Vec<String>) {
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        for entry in fs_err::read_dir(dir).into_iter().flatten().flatten() {
             let path = entry.path();
             if path.is_dir() {
                 walk(&path, root, files);
@@ -109,7 +109,7 @@ fn every_glob_matches_a_file() {
 #[test]
 fn every_source_file_is_mapped() {
     fn walk_sources(dir: &std::path::Path, root: &std::path::Path, files: &mut Vec<String>) {
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        for entry in fs_err::read_dir(dir).into_iter().flatten().flatten() {
             let path = entry.path();
             if path
                 .file_name()
@@ -178,7 +178,7 @@ fn a_viewer_input_change_runs_the_viewer_and_input_method_scripts() {
             "viewerwetype"
         ]
     );
-    assert_eq!(names(&picked.by_hand), ["run"]);
+    assert_eq!(names(&picked.by_hand), ["run", "viewerchatlist"]);
     assert_eq!(picked.notes, ["Areas changed: viewer-input, input-method."]);
 }
 

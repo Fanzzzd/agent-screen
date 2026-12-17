@@ -1,6 +1,7 @@
 //! Reads accessibility trees and routes actions on numbered elements.
 
 pub(super) mod act;
+mod insert_text;
 mod values_adapter;
 pub(super) mod watch;
 
@@ -16,7 +17,8 @@ use super::user_display::{
 };
 use super::windows::strays::add_strayed;
 use super::{Args, Params, reply};
-use crate::control::server::ControlError;
+use crate::control::server::cast;
+use crate::control::server::{ControlError, Reply};
 use crate::control::{off, shared_app};
 use crate::core::Core;
 use crate::mac::{app, ax, cg, screenshot, windows};
@@ -26,6 +28,7 @@ use agent_screen_model::app_turn::What;
 use agent_screen_model::shared_app::Center;
 use gpui::{AsyncApp, Entity};
 use serde_json::{Map, Value, json};
+use std::ops::ControlFlow;
 use std::time::Instant;
 
 pub(super) async fn window_state_action(
@@ -33,8 +36,9 @@ pub(super) async fn window_state_action(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    let scope = read_scope(p)?;
-    let want_image = p.0.get("image") != Some(&Value::Bool(false));
+    let super::wire::WindowStateParams {
+        scope, want_image, ..
+    } = super::wire::window_state_params(p)?;
     let id = display(core, p, false, cx)?;
     let binding = display_binding(core, id, cx);
     let window = window_on(core, id, p, cx).await?;
@@ -60,7 +64,7 @@ pub(super) async fn window_state_action(
     let shot_task = want_image.then(|| {
         cx.background_executor().spawn(async move {
             let shot = screenshot::window(target, size)?;
-            Ok::<_, String>(encode_shot(shot))
+            Ok::<_, String>(encode_shot(&shot))
         })
     });
     let ((snapshot, walked), shot) = match shot_task {
@@ -96,7 +100,7 @@ pub(super) async fn window_state_action(
         Some(shot) => shot.map_err(ControlError::failed)?.into_json(),
         None => json!({}),
     };
-    log::debug!(
+    tracing::debug!(
         "windowState {}: {count} elements in {} ms, picture by {} ms",
         target.window_id,
         walked.as_millis(),
@@ -151,7 +155,7 @@ pub(super) async fn element_action(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Arm, ControlError> {
-    let scope = read_scope(p)?;
+    let scope = super::wire::read_scope(p)?;
     let id = input_display(core, p, cx).await?;
     // Bind display kind, lifetime, session ownership, and Forwarder BEFORE any
     // await so detaching or tearing down the display mid-call stops this
@@ -170,47 +174,12 @@ pub(super) async fn element_action(
     }
     // Validate the requested result root before any action occurs.
     read_root(core, id, window.target, scope.root, cx).await?;
-    let index = p
-        .int("element")
-        .ok_or_else(|| ControlError::invalid("element is required"))?;
-    let element = core.read_with(cx, |c, _| {
-        let numbers = c.elements.get(&(id, window.target.window_id));
-        numbers.map(|n| (n.get(index as usize).cloned(), n.issued(index as usize)))
-    });
-    let element = match element {
-        None => {
-            return Err(ControlError::invalid(
-                "call get_window_state for this window first",
-            ));
-        }
-        Some((None, true)) => {
-            return Err(ControlError::not_found(format!(
-                "element {index} is no longer in the window; call get_window_state again"
-            )));
-        }
-        Some((None, false)) => {
-            return Err(ControlError::not_found(format!(
-                "no element {index}; call get_window_state again"
-            )));
-        }
-        Some((Some(element), _)) => element,
-    };
-    let current = ax::Sendable(element.clone());
-    let target = window.target;
-    match off(cx, move || ax::belongs(current.get(), target, true)).await {
-        Some(true) => {}
-        Some(false) => {
-            return Err(ControlError::not_found(format!(
-                "element {index} is no longer in this window; call get_window_state again"
-            )));
-        }
-        None => {
-            return Err(ControlError::failed(
-                "the app didn't answer accessibility in time; it may be busy. Nothing was done; try again shortly",
-            ));
-        }
-    }
-    let action = p.string("action").unwrap_or_else(|| "press".into());
+    let super::wire::ElementActionBody {
+        element: index,
+        action,
+        value: body_value,
+    } = super::wire::element_action_body(p)?;
+    let element = numbered_element(core, id, window.target, index, cx).await?;
     if binding.kind == crate::model::DisplayKind::User {
         live_user_display_guard(core, &binding, cx)?;
         return Ok(Arm::Early(
@@ -220,10 +189,10 @@ pub(super) async fn element_action(
                 &binding,
                 p,
                 window.target,
-                index as u64,
+                cast::id64(index),
                 &action,
                 &element,
-                p.string("value"),
+                body_value,
                 cx,
             )
             .await,
@@ -231,19 +200,10 @@ pub(super) async fn element_action(
     }
     // A menu bar title lists its items rather than opening a menu
     // on the user's own menu bar.
-    if matches!(action.as_str(), "press" | "click" | "show_menu") {
-        let item = ax::Sendable(element.clone());
-        let menu = cx
-            .background_executor()
-            .spawn(async move { ax::menu_items(item.get(), 0) })
-            .await;
-        if let Some(menu) = menu {
-            let tree = core.update(cx, |c, _| {
-                let numbers = c.elements.entry((id, window.target.window_id)).or_default();
-                numbers::relabel(&menu.tree, &numbers.extend(menu.elements))
-            });
-            return Ok(Arm::Early(reply(json!({ "menu": tree }))));
-        }
+    if matches!(action.as_str(), "press" | "click" | "show_menu")
+        && let Some(tree) = menu_bar_items(core, id, window.target, &element, cx).await
+    {
+        return Ok(Arm::Early(reply(json!({ "menu": tree }))));
     }
     // Beside the user's window of the same app, a menu would open
     // in their front app and take their keyboard (#110).
@@ -252,23 +212,7 @@ pub(super) async fn element_action(
         return Err(refusal);
     }
     if action == "read_text" {
-        let item = ax::Sendable(element.clone());
-        let (value, selected) = cx
-            .background_executor()
-            .spawn(async move {
-                let e = item.get();
-                (
-                    ax::string_attribute(e, "AXValue"),
-                    ax::string_attribute(e, "AXSelectedText"),
-                )
-            })
-            .await;
-        if value.is_none() && selected.is_none() {
-            return Err(ControlError::not_found("the element has no text to read"));
-        }
-        return Ok(Arm::Early(reply(
-            json!({ "text": value, "selected": selected.filter(|s| !s.is_empty()) }),
-        )));
+        return Ok(Arm::Early(read_text(&element, cx).await));
     }
     // Electron takes a menu item pressed through accessibility for
     // its shortcut: AppKit runs the press with no current event, and
@@ -276,99 +220,20 @@ pub(super) async fn element_action(
     // its menu bar goes through the Input Queue as a real click
     // while a text field has focus, where apps ignore shortcuts, or
     // when the agent asks with real_input.
-    let real_input = match p.0.get("realInput") {
-        None | Some(Value::Null) => None,
-        Some(Value::Bool(value)) => Some(*value),
-        Some(_) => return Err(ControlError::invalid("realInput must be true or false")),
-    };
-    if real_input.is_some() && action != "press" {
-        return Err(ControlError::invalid(
-            "real_input applies to press on a menu item of an Electron app's menu bar",
-        ));
-    }
+    let real_input = super::wire::real_input_param(p, &action)?;
     // A press on a menu item takes the app's turn (ADR 0030).
-    let mut menu_item = false;
-    let mut opens_menu = action == "show_menu";
-    let menu_note = if action == "press" {
-        let (item, target) = (ax::Sendable(element.clone()), window.target);
-        let pid = target.pid;
-        let (press, path, menu_button) = off(cx, move || {
-            let e = item.get();
-            let role = ax::string_attribute(e, "AXRole");
-            if role.as_deref() != Some("AXMenuItem") {
-                let button = role
-                    .as_deref()
-                    .is_some_and(agent_screen_model::shared_app::may_open_menu);
-                return (None, None, button);
-            }
-            let electron = app::is_electron(pid);
-            let path = electron
-                .then(|| ax::menu_bar_path(e))
-                .flatten()
-                .filter(|(owner, _)| *owner == pid)
-                .map(|(_, path)| path);
-            let enabled = ax::attribute(e, "AXEnabled")
-                .and_then(|v| {
-                    v.downcast_ref::<objc2_core_foundation::CFBoolean>()
-                        .map(|b| b.as_bool())
-                })
-                .unwrap_or(true);
-            let press = agent_screen_model::menu_press::Press {
-                in_menu_bar: path.is_some() && enabled,
-                apple_menu: path
-                    .as_ref()
-                    .and_then(|p| p.first())
-                    .is_some_and(|(index, _)| *index == 0),
-                electron,
-                editing: electron && ax::editing(target),
-                real_input,
-            };
-            (Some((press, app::is_vs_code_based(pid))), path, false)
-        })
-        .await;
-        opens_menu = menu_button;
-        menu_item = press.is_some();
-        if let (Some((press, _)), Some(path)) = (press, &path)
-            && press.route() == agent_screen_model::menu_press::Route::RealClick
-        {
-            let path = path.clone();
-            return Ok(Arm::Early(
-                queued_menu_press(core, connection, id, p, window.target, path, cx).await,
-            ));
-        }
-        // While a real click on the item waits or runs, a press
-        // through accessibility would choose it a second time.
-        if let Some(path) = &path {
-            let operation = menu_operation(window.target, path);
-            let outstanding = core.read_with(cx, |c, _| {
-                c.input_queue.owner(id, connection).is_ok_and(|owner| {
-                    c.input_queue.queue.requests().any(|r| {
-                        r.owner == owner && r.operation == operation && !r.status.terminal()
-                    })
-                })
-            });
-            if outstanding {
-                return Err(ControlError::invalid(
-                    "a real click on this menu item still waits for the user's approval or runs; use input_queue to withdraw it before pressing the item through accessibility",
-                ));
-            }
-        }
-        if real_input == Some(true) {
-            return Err(ControlError::invalid(
-                "real_input applies to press on an enabled menu item of an Electron app's own menu bar, not the Apple menu",
-            ));
-        }
-        press
-            .filter(|(press, _)| press.electron)
-            .map(|(_, vs_code)| {
-                if vs_code {
-                    VS_CODE_MENU_NOTE
-                } else {
-                    ELECTRON_MENU_NOTE
-                }
-            })
-    } else {
-        None
+    let menu = MenuAsk {
+        core,
+        connection,
+        id,
+        p,
+        target: window.target,
+        element: &element,
+        real_input,
+    };
+    let (menu_item, opens_menu, menu_note) = match menu.route(&action, &binding, cx).await? {
+        ControlFlow::Break(arm) => return Ok(arm),
+        ControlFlow::Continue(m) => (m.item, m.opens_menu, m.note),
     };
     // A menu bar command acts on the app's key window, the user's
     // while they work in another window of it (#110).
@@ -377,27 +242,12 @@ pub(super) async fn element_action(
     }
     // Held through the press and the focus after it: another session's
     // keys or click can't move the app's key window in between.
-    let menu_turn = match menu_item {
-        true => Some(app_turn(core, id, window.target.pid, What::Menu, cx).await?),
-        false => None,
+    let menu_turn = if menu_item {
+        Some(app_turn(core, id, window.target.pid, What::Menu, cx).await?)
+    } else {
+        None
     };
-    if matches!(action.as_str(), "focus" | "set_value" | "press") {
-        if forwarder.agent_stopped() {
-            return Err(ControlError::takeover(format!(
-                "the user took over display {id} during {action}, and nothing was sent. Call wait_for_control to wait until they hand it back."
-            )));
-        }
-        forwarder.remember_user_window(window.target.pid).await;
-    }
-    // A press or focus may make the app activate itself (#466). Its list of
-    // windows asks WindowServer, off the main thread.
-    let pid = window.target.pid;
-    off(cx, move || crate::mac::launch_front::note_input(pid)).await;
-    // A press or show_menu may open a menu, which takes the user's keys
-    // while it is open (`menu_guard`).
-    if matches!(action.as_str(), "press" | "click" | "show_menu") {
-        crate::mac::menu_guard::after_input(pid);
-    }
+    before_action(id, window.target, &action, &forwarder, cx).await?;
     let action_note = match act(
         core,
         id,
@@ -405,7 +255,7 @@ pub(super) async fn element_action(
         &action,
         opens_menu,
         &element,
-        p.string("value"),
+        body_value,
         forwarder.clone(),
         cx,
     )
@@ -416,29 +266,7 @@ pub(super) async fn element_action(
         // (#219). Element numbers go stale, so the click holds a point.
         Err(e) if e.code == "front_blocked" => {
             drop(menu_turn);
-            let params =
-                match element_click(core, id, window.target, &action, &element, p, cx).await {
-                    Ok(params) => params,
-                    Err(None) => return Err(ControlError::failed(e.message)),
-                    Err(Some(why)) => {
-                        return Err(ControlError::failed(format!(
-                            "{}. It can't wait for the user to leave the app either: {why}.",
-                            e.message.trim_end_matches('.')
-                        )));
-                    }
-                };
-            return Ok(Arm::Early(
-                crate::control::front_queue::queue_if_blocked(
-                    core,
-                    connection,
-                    "click",
-                    &Args(&params),
-                    Err(e),
-                    Some(element_operation(p)),
-                    cx,
-                )
-                .await,
-            ));
+            return menu.queue_blocked_click(&action, e, cx).await;
         }
         other => other?,
     };
@@ -459,30 +287,351 @@ pub(super) async fn element_action(
     Ok(Arm::Finish(Ok(json!({}))))
 }
 
-/// The windows a queued element action's click may go to (`element_click`):
-/// None for an agent's own click, which goes wherever its point is.
-pub(in crate::control) fn own_windows(p: &Args<'_>) -> Option<Vec<u32>> {
-    let own = p.0.get("ownWindows")?.as_array()?;
-    Some(
-        own.iter()
-            .filter_map(|w| w.as_u64().map(|w| w as u32))
-            .collect(),
-    )
+/// Look up a numbered element without clamping negative indices onto element `0`.
+pub(super) fn lookup_numbered<T: Clone + Eq + std::hash::Hash>(
+    numbers: &numbers::Numbers<T>,
+    index: i64,
+) -> (Option<T>, bool) {
+    usize::try_from(index).ok().map_or((None, false), |idx| {
+        (numbers.get(idx).cloned(), numbers.issued(idx))
+    })
 }
 
-/// What names an element action in the Input Queue, so the same call
-/// again finds the click it waits as (`front_queue::rejoin`).
-pub(super) fn element_operation(p: &Args<'_>) -> String {
-    let field = |key: &str| p.0.get(key).cloned().unwrap_or(Value::Null);
-    let call = json!({
-        "displayId": field("displayId"),
-        "windowId": field("windowId"),
-        "element": field("element"),
-        "action": field("action"),
-        "value": field("value"),
-        "realInput": field("realInput"),
+async fn numbered_element(
+    core: &Entity<Core>,
+    id: DisplayId,
+    target: WindowTarget,
+    index: i64,
+    cx: &mut AsyncApp,
+) -> Result<ax::Element, ControlError> {
+    let element = core.read_with(cx, |c, _| {
+        c.elements
+            .get(&(id, target.window_id))
+            .map(|n| lookup_numbered(n, index))
     });
-    format!("elementAction {call}")
+    let element = match element {
+        None => {
+            return Err(ControlError::invalid(
+                "call get_window_state for this window first",
+            ));
+        }
+        Some((None, true)) => {
+            return Err(ControlError::not_found(format!(
+                "element {index} is no longer in the window; call get_window_state again"
+            )));
+        }
+        Some((None, false)) => {
+            return Err(ControlError::not_found(format!(
+                "no element {index}; call get_window_state again"
+            )));
+        }
+        Some((Some(element), _)) => element,
+    };
+    let current = ax::Sendable(element.clone());
+    match off(cx, move || ax::belongs(current.get(), target, true)).await {
+        Some(true) => Ok(element),
+        Some(false) => Err(ControlError::not_found(format!(
+            "element {index} is no longer in this window; call get_window_state again"
+        ))),
+        None => Err(ControlError::failed(
+            "the app didn't answer accessibility in time; it may be busy. Nothing was done; try again shortly",
+        )),
+    }
+}
+
+async fn menu_bar_items(
+    core: &Entity<Core>,
+    id: DisplayId,
+    target: WindowTarget,
+    element: &ax::Element,
+    cx: &mut AsyncApp,
+) -> Option<String> {
+    let item = ax::Sendable(element.clone());
+    let menu = cx
+        .background_executor()
+        .spawn(async move { ax::menu_items(item.get(), 0) })
+        .await?;
+    Some(core.update(cx, |c, _| {
+        let numbers = c.elements.entry((id, target.window_id)).or_default();
+        numbers::relabel(&menu.tree, &numbers.extend(menu.elements))
+    }))
+}
+
+pub(super) async fn read_element_text(
+    element: &ax::Element,
+    cx: &mut AsyncApp,
+) -> (Option<String>, Option<String>) {
+    let item = ax::Sendable(element.clone());
+    off(cx, move || {
+        let e = item.get();
+        (
+            ax::string_attribute(e, "AXValue"),
+            ax::string_attribute(e, "AXSelectedText"),
+        )
+    })
+    .await
+}
+
+pub(super) fn format_read_text(value: Option<&str>, selected: Option<&str>) -> Reply {
+    if value.is_none() && selected.is_none() {
+        return Err(ControlError::not_found("the element has no text to read"));
+    }
+    reply(json!({ "text": value, "selected": selected.filter(|s| !s.is_empty()) }))
+}
+
+async fn read_text(element: &ax::Element, cx: &mut AsyncApp) -> Reply {
+    let (value, selected) = read_element_text(element, cx).await;
+    format_read_text(value.as_deref(), selected.as_deref())
+}
+
+async fn before_action(
+    id: DisplayId,
+    target: WindowTarget,
+    action: &str,
+    forwarder: &crate::mac::input::Forwarder,
+    cx: &mut AsyncApp,
+) -> Result<(), ControlError> {
+    if matches!(action, "focus" | "set_value" | "press") {
+        if forwarder.agent_stopped() {
+            return Err(ControlError::takeover(format!(
+                "the user took over display {id} during {action}, and nothing was sent. Call wait_for_control to wait until they hand it back."
+            )));
+        }
+        forwarder.remember_user_window(target.pid).await;
+    }
+    // A press or focus may make the app activate itself (#466). Its list of
+    // windows asks WindowServer, off the main thread.
+    let pid = target.pid;
+    off(cx, move || crate::mac::launch_front::note_input(pid, true)).await;
+    // A press or show_menu may open a menu, which takes the user's keys
+    // while it is open (`menu_guard`).
+    if matches!(action, "press" | "click" | "show_menu") {
+        crate::mac::menu_guard::after_input(pid);
+    }
+    Ok(())
+}
+
+struct MenuAsk<'a> {
+    core: &'a Entity<Core>,
+    connection: u64,
+    id: DisplayId,
+    p: &'a Args<'a>,
+    target: WindowTarget,
+    element: &'a ax::Element,
+    real_input: Option<bool>,
+}
+
+struct MenuPress {
+    /// A menu item, whose press takes the app's turn.
+    item: bool,
+    /// A button that opens a menu.
+    opens_menu: bool,
+    /// What the agent hears about Electron menus.
+    note: Option<&'static str>,
+}
+
+impl MenuAsk<'_> {
+    async fn route(
+        &self,
+        action: &str,
+        binding: &super::user_display::DisplayBinding,
+        cx: &mut AsyncApp,
+    ) -> Result<ControlFlow<Arm, MenuPress>, ControlError> {
+        match action {
+            "press" => self.press(cx).await,
+            "right_click" if self.real_input == Some(true) => {
+                self.right_click(binding, cx).await.map(ControlFlow::Break)
+            }
+            _ => Ok(ControlFlow::Continue(MenuPress {
+                item: false,
+                opens_menu: action == "show_menu",
+                note: None,
+            })),
+        }
+    }
+
+    async fn press(&self, cx: &mut AsyncApp) -> Result<ControlFlow<Arm, MenuPress>, ControlError> {
+        let Self {
+            core,
+            connection,
+            id,
+            p,
+            target,
+            element,
+            real_input,
+            ..
+        } = *self;
+        let item = ax::Sendable(element.clone());
+        let pid = target.pid;
+        let (press, path, menu_button) = off(cx, move || {
+            let e = item.get();
+            let role = ax::string_attribute(e, "AXRole");
+            if role.as_deref() != Some("AXMenuItem") {
+                let button = role
+                    .as_deref()
+                    .is_some_and(agent_screen_model::shared_app::may_open_menu);
+                return (None, None, button);
+            }
+            let electron = app::is_electron(pid);
+            let path = electron
+                .then(|| ax::menu_bar_path(e))
+                .flatten()
+                .filter(|(owner, _)| *owner == pid)
+                .map(|(_, path)| path);
+            let enabled = ax::attribute(e, "AXEnabled")
+                .and_then(|v| {
+                    v.downcast_ref::<objc2_core_foundation::CFBoolean>()
+                        .map(objc2_core_foundation::CFBoolean::as_bool)
+                })
+                .unwrap_or(true);
+            let press = agent_screen_model::menu_press::Press {
+                in_menu_bar: path.is_some() && enabled,
+                apple_menu: path
+                    .as_ref()
+                    .and_then(|p| p.first())
+                    .is_some_and(|(index, _)| *index == 0),
+                electron,
+                editing: electron && ax::editing(target),
+                real_input,
+            };
+            (Some((press, app::is_vs_code_based(pid))), path, false)
+        })
+        .await;
+        let item_pressed = press.is_some();
+        if let (Some((press, _)), Some(path)) = (press, &path)
+            && press.route() == agent_screen_model::menu_press::Route::RealClick
+        {
+            let path = path.clone();
+            return Ok(ControlFlow::Break(Arm::Early(
+                queued_menu_press(core, connection, id, p, target, path, cx).await,
+            )));
+        }
+        // While a real click on the item waits or runs, a press
+        // through accessibility would choose it a second time.
+        if let Some(path) = &path {
+            let operation = menu_operation(target, path);
+            let outstanding = core.read_with(cx, |c, _| {
+                c.input_queue.owner(id, connection).is_ok_and(|owner| {
+                    c.input_queue.queue.requests().any(|r| {
+                        r.owner == owner && r.operation == operation && !r.status.terminal()
+                    })
+                })
+            });
+            if outstanding {
+                return Err(ControlError::invalid(
+                    "a real click on this menu item still waits for the user's approval or runs; use input_queue to withdraw it before pressing the item through accessibility",
+                ));
+            }
+        }
+        if real_input == Some(true) {
+            return Err(ControlError::invalid(
+                "real_input applies to press on an enabled menu item of an Electron app's own menu bar, not the Apple menu",
+            ));
+        }
+        let note = press
+            .filter(|(press, _)| press.electron)
+            .map(|(_, vs_code)| {
+                if vs_code {
+                    VS_CODE_MENU_NOTE
+                } else {
+                    ELECTRON_MENU_NOTE
+                }
+            });
+        Ok(ControlFlow::Continue(MenuPress {
+            item: item_pressed,
+            opens_menu: menu_button,
+            note,
+        }))
+    }
+}
+
+impl MenuAsk<'_> {
+    async fn right_click(
+        &self,
+        binding: &super::user_display::DisplayBinding,
+        cx: &mut AsyncApp,
+    ) -> Result<Arm, ControlError> {
+        use super::input::popups::popup_still_open;
+        use agent_screen_mcp::protocol::ControlMethod;
+        use agent_screen_model::real_click::{Button, Click};
+
+        let params = element_click(
+            self.core,
+            self.id,
+            self.target,
+            "right_click",
+            self.element,
+            self.p,
+            cx,
+        )
+        .await
+        .map_err(|why| ControlError::failed(why.unwrap_or_else(|| "no click target".into())))?;
+        let p = Args::new(&params);
+        let (id, point) = super::input::target(self.core, &p, cx).await?;
+        super::input::outside_menu_bar(id, point)?;
+        super::input::guard_agent_point(self.core, id, point, cx).await?;
+        let aim = popup_still_open(self.core, id, ControlMethod::Click, &p, cx).await?;
+        Ok(Arm::Early(
+            super::queue::gestures::queued_click(
+                self.core,
+                self.connection,
+                id,
+                Some((binding.kind, binding.lifetime)),
+                point,
+                Click {
+                    button: Button::Right,
+                    count: 1,
+                },
+                crate::keychord::Modifiers::default(),
+                aim,
+                &p,
+                cx,
+            )
+            .await,
+        ))
+    }
+
+    /// Only the user's front app refused the action, before anything was
+    /// sent: it waits in the Input Queue as a click at the element's center
+    /// (#219). Element numbers go stale, so the click holds a point.
+    async fn queue_blocked_click(
+        &self,
+        action: &str,
+        refused: ControlError,
+        cx: &mut AsyncApp,
+    ) -> Result<Arm, ControlError> {
+        let Self {
+            core,
+            connection,
+            id,
+            p,
+            target,
+            element,
+            ..
+        } = *self;
+        let params = match element_click(core, id, target, action, element, p, cx).await {
+            Ok(params) => params,
+            Err(None) => return Err(ControlError::failed(refused.message)),
+            Err(Some(why)) => {
+                return Err(ControlError::failed(format!(
+                    "{}. It can't wait for the user to leave the app either: {why}.",
+                    refused.message.trim_end_matches('.')
+                )));
+            }
+        };
+        Ok(Arm::Early(
+            crate::control::front_queue::queue_if_blocked(
+                core,
+                connection,
+                agent_screen_model::input_queue::FrontMethod::Click,
+                &Args::new(&params),
+                Err(refused),
+                Some(super::wire::element_operation(p)),
+                cx,
+            )
+            .await,
+        ))
+    }
 }
 
 /// What is at an element's center: the window there, by the window its
@@ -567,15 +716,7 @@ async fn element_click(
     // The queue keeps the window at the point only if it is one of these,
     // and the click goes out only to one of them (`own_windows`).
     params.insert("ownWindows".into(), json!(own));
-    if let Some(key) = p.0.get("sessionKey") {
-        params.insert("sessionKey".into(), key.clone());
-    }
-    if let Some(purpose) = p.0.get("purpose") {
-        params.insert("purpose".into(), purpose.clone());
-    }
-    if let Some(expect_secs) = p.0.get("expectSeconds") {
-        params.insert("expectSeconds".into(), expect_secs.clone());
-    }
+    super::wire::copy_element_click_context(p, &mut params);
     Ok(params)
 }
 
@@ -585,8 +726,7 @@ pub(super) async fn window_on(
     p: &Args<'_>,
     cx: &AsyncApp,
 ) -> Result<windows::Window, ControlError> {
-    let window = p
-        .int("windowId")
+    let window = super::wire::window_id_arg(p)
         .ok_or_else(|| ControlError::invalid("windowId is required"))?;
     let user = is_user_display(core, id, cx);
     let (found, presence) = off(cx, move || {
@@ -597,7 +737,7 @@ pub(super) async fn window_on(
         };
         let found = list
             .into_iter()
-            .find(|w| w.target.window_id as i64 == window);
+            .find(|w| i64::from(w.target.window_id) == window);
         // A window the display listed that shows nowhere now may still be
         // open: say why, and what to ask the user. Asked only when it isn't
         // on the display; any other window id stays a plain not_found.
@@ -619,22 +759,6 @@ pub(super) async fn window_on(
             "no window {window} on display {id}; see list_windows"
         ))),
     }
-}
-
-/// Optional traversal scope is strict even on the raw control socket.
-pub(super) fn read_scope(p: &Args<'_>) -> Result<agent_screen_model::tree::Scope, ControlError> {
-    let number = |key: &str| match p.0.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => value
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .map(Some)
-            .ok_or_else(|| ControlError::invalid(format!("{key} must be a non-negative integer"))),
-    };
-    Ok(agent_screen_model::tree::Scope {
-        root: number("root")?,
-        max_depth: number("maxDepth")?,
-    })
 }
 
 /// A number retained from this window, checked against its live AX parent

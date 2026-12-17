@@ -31,8 +31,8 @@
 <link rel="icon" href="/favicon.ico" sizes="32x32">
 <link rel="icon" href="/favicon-64.png" type="image/png" sizes="64x64">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="stylesheet" href="/styles.css?v=d08dd339b5">
-<script defer src="/analytics.js?v=5352d39d38"></script>
+<link rel="stylesheet" href="/styles.css?v=5527177b16">
+<script defer src="/analytics.js?v=c770b54da0"></script>
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -52,7 +52,7 @@
       "mainEntityOfPage": "https://agentscreen.app/codex/",
       "image": "https://agentscreen.app/og.png?v=84fb39608e",
       "datePublished": "2026-12-08",
-      "dateModified": "2026-12-10",
+      "dateModified": "2026-12-16",
       "author": { "@type": "Person", "name": "Fanzzzd", "url": "https://github.com/Fanzzzd" },
       "publisher": { "@type": "Organization", "name": "Agent Screen", "url": "https://agentscreen.app/", "logo": "https://agentscreen.app/apple-touch-icon.png" }
     },
@@ -138,7 +138,7 @@
         <span>macOS 15 (Sequoia) or later</span>
         <span>Codex CLI, IDE extension and app</span>
         <span>Free, MIT licensed</span>
-        <span>By <a href="https://github.com/Fanzzzd">Fanzzzd</a> &middot; Updated <time datetime="2026-12-10">Dec 10, 2026</time></span>
+        <span>By <a href="https://github.com/Fanzzzd">Fanzzzd</a> &middot; Updated <time datetime="2026-12-16">Dec 16, 2026</time></span>
       </div>
     </header>
 
@@ -211,11 +211,11 @@ startup_timeout_sec = 30</code></pre>
 
       <section id="turns">
         <h2>5. Parallel Codex threads in one app</h2>
-        <p>Two Codex threads can need the same app: one watches WeCom or Slack for hours while the other sends a report. They take turns with no card, in every Autonomy Mode (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0030-sessions-take-turns-at-a-window.md">ADR 0030</a>):</p>
+        <p>Two Codex threads can need the same app: one watches WeCom or Slack for hours while the other sends a report. They take turns with no card, in every Autonomy Mode:</p>
         <ul>
           <li><strong>Window Turn.</strong> A thread that wants another thread's window waits in line. It moves when the holder says it is done, marks it free because it is only watching, promises a yield (<code>in_seconds</code> or <code>at_step_end</code>), or makes no call on it for 30 seconds. Typing is never cut short, and a window taken from a thread that wasn't done goes back to it by itself. Two windows still ask: a Protected App's window, while No restrictions is off, and a window on a Review Display, which asks in Ask and Auto and moves at once in YOLO.</li>
           <li><strong>App Turn.</strong> Threads that each have their own window of one app, such as two WeCom chat windows, send it input one at a time. A thread that finds the app busy waits up to 15 seconds, then hears which session is using it and that nothing was sent.</li>
-          <li><strong>Google Chrome.</strong> <code>launch_app</code> starts a separate Chrome instance for agents on its own profile, in <code>~/Library/Application Support/Agent Screen/Browser Profiles</code>. All agent sessions share that profile and its sign-ins; your own Chrome profile stays untouched (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0022-agents-get-their-own-browser-instance.md">ADR 0022</a>).</li>
+          <li><strong>Google Chrome.</strong> <code>launch_app</code> starts a separate Chrome instance for agents on its own profile, in <code>~/Library/Application Support/Agent Screen/Browser Profiles</code>. All agent sessions share that profile and its sign-ins; your own Chrome profile stays untouched.</li>
         </ul>
         <p>On <code>place_window</code> or <code>launch_app</code>, a closed, minimized, hidden or other-Space window comes to the thread's display by itself, with no card, in every Autonomy Mode. A Protected App's window (while No restrictions is off), a Kept Window and a window you took back still ask. The front app's minimized window and a hidden app with other visible windows stay where they are. Your Autonomy Mode sets how far Codex may go with your windows, mouse and keyboard; see <a href="/autonomy/">Ask, Auto and YOLO</a>. Codex can also attach to a connected phone with <code>use_display</code>; see <a href="/phone-screens/">phone screens</a>.</p>
       </section>
@@ -274,7 +274,7 @@ startup_timeout_sec = 30</code></pre>
           <a class="guide-card" href="/mcp-clients/">
             <div>
               <span class="guide-kicker">MCP Setup</span>
-              <h3>MCP computer use on macOS for 14 clients</h3>
+              <h3>MCP computer use on macOS for 16 clients</h3>
               <p>Config files and entries for every supported client, session rules, and the full tool list.</p>
             </div>
             <span class="guide-more">Read MCP client guide &rarr;</span>

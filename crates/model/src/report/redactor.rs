@@ -1,3 +1,5 @@
+#[cfg(not(test))]
+use crate::prelude::*;
 use serde_json::{Map, Value, json};
 
 // MARK: Redaction
@@ -117,6 +119,7 @@ impl Redactor {
     /// letters or more as a word of its own, and each Chinese, Japanese or
     /// Korean word of two characters or more wherever it appears, since
     /// that prose has no spaces: "张伟" in "我和张伟一起".
+    #[must_use]
     pub fn with_name(mut self, name: &str) -> Self {
         let words: Vec<&str> = name
             .split(|c: char| !c.is_alphanumeric())
@@ -131,11 +134,12 @@ impl Redactor {
         let cjk_words = words
             .iter()
             .filter(|w| w.chars().all(cjk))
-            .map(|w| w.to_string());
-        self.with(std::iter::once(name.to_string()).chain(cjk_words), PRIVATE)
+            .map(ToString::to_string);
+        self.with(core::iter::once(name.to_string()).chain(cjk_words), PRIVATE)
     }
 
     /// Other text that is the user's: a task title, a folder, a name.
+    #[must_use]
     pub fn with_private(self, private: impl IntoIterator<Item = String>) -> Self {
         self.with(private, PRIVATE)
     }
@@ -153,7 +157,7 @@ impl Redactor {
                 .map(|s| (s, marker)),
         );
         self.secrets
-            .sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
+            .sort_by_key(|(s, _)| core::cmp::Reverse(s.len()));
         self.secrets.dedup_by(|a, b| a.0 == b.0);
         self
     }
@@ -218,47 +222,19 @@ impl Redactor {
         let mut out = String::with_capacity(input.len());
         let mut i = 0;
         while i < chars.len() {
-            let c = chars[i];
-            let close = match c {
-                '"' => Some('"'),
-                '`' => Some('`'),
-                '“' => Some('”'),
-                '‘' => Some('’'),
-                '「' => Some('」'),
-                '『' => Some('』'),
-                '«' => Some('»'),
-                // An apostrophe inside a word, as in "didn't", opens nothing.
-                '\'' if i == 0 || !chars[i - 1].is_alphanumeric() => Some('\''),
-                _ => None,
-            };
-            let end = close.and_then(|close| {
-                chars[i + 1..]
-                    .iter()
-                    .take(1000)
-                    .position(|&d| d == close || d == '\n')
-                    .map(|p| i + 1 + p)
-                    .filter(|&e| chars[e] == close)
-                    // A closing apostrophe ends a word, as in "the users' ".
-                    .filter(|&e| {
-                        close != '\'' || chars.get(e + 1).is_none_or(|n| !n.is_alphanumeric())
-                    })
-            });
-            match end {
-                Some(end) => {
-                    let inner: String = chars[i + 1..end].iter().collect();
-                    out.push(c);
-                    if self.known_word(inner.trim()) {
-                        out.push_str(&inner);
-                    } else if !inner.is_empty() {
-                        out.push_str(TEXT);
-                    }
-                    out.push(chars[end]);
-                    i = end + 1;
+            if let Some(end) = quoted_span_end(&chars, i) {
+                let inner: String = chars[i + 1..end].iter().collect();
+                out.push(chars[i]);
+                if self.known_word(inner.trim()) {
+                    out.push_str(&inner);
+                } else if !inner.is_empty() {
+                    out.push_str(TEXT);
                 }
-                None => {
-                    out.push(c);
-                    i += 1;
-                }
+                out.push(chars[end]);
+                i = end + 1;
+            } else {
+                out.push(chars[i]);
+                i += 1;
             }
         }
         out
@@ -287,13 +263,38 @@ impl Redactor {
         match value {
             Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
             Value::String(s) if kept && plain(s) => value.clone(),
-            Value::Array(items) if items.len() <= 8 && items.iter().all(|v| v.is_number()) => {
+            Value::Array(items) if items.len() <= 8 && items.iter().all(Value::is_number) => {
                 value.clone()
             }
             Value::Object(object) => Value::Object(self.arguments(object)),
             _ => json!(REMOVED),
         }
     }
+}
+
+/// Closing index of a single-line quoted span (up to 999 inner chars)
+/// starting at `i`, matching the spans `Redactor::quotes` replaces.
+pub(super) fn quoted_span_end(chars: &[char], i: usize) -> Option<usize> {
+    let close = match chars[i] {
+        '"' => '"',
+        '`' => '`',
+        '“' => '”',
+        '‘' => '’',
+        '「' => '」',
+        '『' => '』',
+        '«' => '»',
+        // An apostrophe inside a word, as in "didn't", opens nothing.
+        '\'' if i == 0 || !chars[i - 1].is_alphanumeric() => '\'',
+        _ => return None,
+    };
+    chars[i + 1..]
+        .iter()
+        .take(1000)
+        .position(|&d| d == close || d == '\n')
+        .map(|p| i + 1 + p)
+        .filter(|&e| chars[e] == close)
+        // A closing apostrophe ends a word, as in "the users' ".
+        .filter(|&e| close != '\'' || chars.get(e + 1).is_none_or(|n| !n.is_alphanumeric()))
 }
 
 /// A short value with no room for the user's words: `left_click`, `cmd+c`.
@@ -458,7 +459,7 @@ const SECRET_KEYS: &[&str] = &[
     "signature",
 ];
 
-/// How secrets start: GitHub, OpenAI and Anthropic, Slack, AWS, GitLab,
+/// How secrets start: GitHub, `OpenAI` and Anthropic, Slack, AWS, GitLab,
 /// npm, Stripe and Google keys.
 const SECRET_PREFIXES: &[&str] = &[
     "ghp_",
@@ -573,7 +574,7 @@ fn classify(core: &str) -> Option<&'static str> {
 /// character that isn't a letter or digit, as in "key:ghp_…" or
 /// "(sk-…)": a known prefix, an AWS access key id, a JSON Web Token.
 fn secret(core: &str) -> bool {
-    let starts = std::iter::once(0).chain(
+    let starts = core::iter::once(0).chain(
         core.char_indices()
             .filter(|(_, c)| !c.is_alphanumeric())
             .map(|(i, c)| i + c.len_utf8()),

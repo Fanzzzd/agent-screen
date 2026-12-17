@@ -1,9 +1,9 @@
-//! wait_for_change returns when a window changes, with the change in
-//! act_on_element's + / ~ / - form, or times out (#163). The Watch fixture
+//! `wait_for_change` returns when a window changes, with the change in
+//! `act_on_element`'s + / ~ / - form, or times out (#163). The Watch fixture
 //! changes itself seconds after a button press, which the script sends
-//! through act_on_element as an agent would: no pointer, no keyboard.
+//! through `act_on_element` as an agent would: no pointer, no keyboard.
 //! Its Hide hides the app for a few seconds: a window out of sight is
-//! reported as hidden, not closed, and list_windows keeps it.
+//! reported as hidden, not closed, and `list_windows` keeps it.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e waitchange
 //!
@@ -13,19 +13,15 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use agent_screen_tests::{
-    McpClient, ToolResult, check, instance, json, kill_ours, out, run, running, skip, sleep_ms,
-    start_test_app, stop_test_app, watch_app,
+    McpClient, ToolResult, check, e2e_println, json, kill_ours, out, run_e2e, running, skip,
+    sleep_ms, start_test_app, stop_test_app, watch_app,
 };
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde_json::Value;
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         if running("Watch") {
             skip("a Watch app is already running");
         }
@@ -76,9 +72,9 @@ fn test(app: &std::path::Path) -> Result<()> {
         .window_id;
     let at = |extra: Value| {
         let mut args = json!({ "display_id": id, "window_id": window });
-        args.as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
+        if let (Some(base), Some(extra)) = (args.as_object_mut(), extra.as_object()) {
+            base.extend(extra.clone());
+        }
         args
     };
     let wait = |extra: Value| -> Result<(String, f64)> {
@@ -86,7 +82,7 @@ fn test(app: &std::path::Path) -> Result<()> {
         let result = client.tool("wait_for_change", at(extra))?;
         let took = started.elapsed().as_secs_f64();
         let text = result.first_text().to_string();
-        println!("  wait_for_change in {took:.1} s: {text}");
+        e2e_println!("  wait_for_change in {took:.1} s: {text}");
         Ok((text, took))
     };
     let state = client.tool("get_window_state", at(json!({})))?;
@@ -182,6 +178,20 @@ fn test(app: &std::path::Path) -> Result<()> {
         &text,
     );
 
+    check_hide_and_close(&client, id, window, (hide, close), &wait, &at, &press)?;
+    client.call("end_display", json!({ "display_id": id }))?;
+    Ok(())
+}
+
+fn check_hide_and_close(
+    client: &McpClient,
+    id: u64,
+    window: u64,
+    (hide, close): (u64, u64),
+    wait: &dyn Fn(Value) -> Result<(String, f64)>,
+    at: &dyn Fn(Value) -> Value,
+    press: &dyn Fn(u64, &str) -> Result<ToolResult>,
+) -> Result<()> {
     // Hide hides Watch 1.5 s later and shows it again 6 s after that,
     // without activating it. The window is off screen, not closed: the wait
     // says its app hid it, list_windows keeps it with offScreen, and
@@ -201,7 +211,7 @@ fn test(app: &std::path::Path) -> Result<()> {
             .and_then(|ws| ws.iter().find(|w| w["windowId"] == window).cloned())
     };
     let listed = client.tool("list_windows", json!({ "display_id": id }))?;
-    println!("  list_windows while hidden: {}", listed.structured_content);
+    e2e_println!("  list_windows while hidden: {}", listed.structured_content);
     let hidden = entry(&listed);
     check(
         "list_windows keeps the hidden window, marked offScreen hidden",
@@ -209,7 +219,7 @@ fn test(app: &std::path::Path) -> Result<()> {
         format!("{hidden:?}"),
     );
     let state = client.tool("get_window_state", at(json!({ "image": false })))?;
-    println!("  get_window_state while hidden: {}", state.first_text());
+    e2e_println!("  get_window_state while hidden: {}", state.first_text());
     check(
         "get_window_state says the app is hidden, not that there is no window",
         state.is_error && state.first_text().contains("hidden"),
@@ -240,6 +250,5 @@ fn test(app: &std::path::Path) -> Result<()> {
         text.starts_with("window_closed") && took < 6.0,
         format!("{took:.1} s: {text}"),
     );
-    client.call("end_display", json!({ "display_id": id }))?;
     Ok(())
 }

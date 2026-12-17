@@ -1,3 +1,5 @@
+#![expect(clippy::float_cmp, reason = "exact float equality in repark tests")]
+
 use super::super::repark::window_shifts_with_owner;
 use super::*;
 

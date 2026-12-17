@@ -6,8 +6,9 @@ use crate::phone::ios_usb::TopologyChange;
 use agent_screen_model::phone::allow_shared_wda_port;
 use agent_screen_model::remote_phone::parse_remote_ios_serial;
 use idevice::Idevice;
+use parking_lot::{Mutex, MutexGuard};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// How long discovery caches a probe answer before checking again.
@@ -279,10 +280,7 @@ impl WdaState {
 
 fn state() -> MutexGuard<'static, WdaState> {
     static STATE: OnceLock<Mutex<WdaState>> = OnceLock::new();
-    STATE
-        .get_or_init(|| Mutex::new(WdaState::default()))
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+    STATE.get_or_init(|| Mutex::new(WdaState::default())).lock()
 }
 
 /// Run `f` on the shared WDA state under its lock.

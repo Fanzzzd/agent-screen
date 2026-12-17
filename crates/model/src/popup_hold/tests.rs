@@ -100,26 +100,27 @@ fn only_a_grant_the_mode_opened_is_held_and_only_for_a_pop_up() {
 
 #[test]
 fn the_next_input_is_one_that_acts_not_a_hover_or_a_look() {
-    for method in [
-        "click",
-        "key",
-        "type",
-        "scroll",
-        "drag",
-        "mouseUp",
-        "elementAction",
+    for op in [
+        ControlOp::Click,
+        ControlOp::Key,
+        ControlOp::HoldKey,
+        ControlOp::Type,
+        ControlOp::Scroll,
+        ControlOp::Drag,
+        ControlOp::MouseUp,
+        ControlOp::ElementAction,
     ] {
-        assert!(is_next_input(method), "{method}");
+        assert!(is_next_input(op), "{op:?}");
     }
-    for method in [
-        "move",
-        "mouseDown",
-        "screenshot",
-        "windowState",
-        "listWindows",
-        "settle",
+    for op in [
+        ControlOp::Move,
+        ControlOp::MouseDown,
+        ControlOp::Screenshot,
+        ControlOp::WindowState,
+        ControlOp::ListWindows,
+        ControlOp::Settle,
     ] {
-        assert!(!is_next_input(method), "{method}");
+        assert!(!is_next_input(op), "{op:?}");
     }
 }
 
@@ -196,15 +197,15 @@ fn an_input_that_sent_something_ends_the_hold_and_one_that_sent_nothing_keeps_it
 fn typing_into_the_field_keeps_the_hold_so_its_results_can_show() {
     // A search box whose results show only while the app is in front:
     // Select All, then the query, then a look at the results.
-    for (method, keys, text) in [
-        ("key", Some("cmd+a"), None),
-        ("type", None, Some("Atticus")),
-        ("key", Some("down down"), None),
-        ("key", Some("backspace"), None),
-        ("holdKey", Some("shift"), None),
+    for (op, keys, text) in [
+        (ControlOp::Key, Some("cmd+a"), None),
+        (ControlOp::Type, None, Some("Atticus")),
+        (ControlOp::Key, Some("down down"), None),
+        (ControlOp::Key, Some("backspace"), None),
+        (ControlOp::HoldKey, Some("shift"), None),
     ] {
-        let next = Next::of(method, keys, text);
-        assert_eq!(next, Next::Typing, "{method} {keys:?} {text:?}");
+        let next = Next::of(Some(op), keys, text);
+        assert_eq!(next, Next::Typing, "{op:?} {keys:?} {text:?}");
         // Whether the app's pop-up is still open does not matter: its
         // results may come later.
         assert_eq!(after_next_input(next, Input::Sent, false), Held::Stays);
@@ -214,18 +215,18 @@ fn typing_into_the_field_keeps_the_hold_so_its_results_can_show() {
 
 #[test]
 fn return_escape_and_tab_end_the_hold_unless_a_pop_up_is_still_open() {
-    for (method, keys, text) in [
-        ("key", Some("Return"), None),
-        ("key", Some("enter"), None),
-        ("key", Some("kp_enter"), None),
-        ("key", Some("Escape"), None),
-        ("key", Some("shift+tab"), None),
-        ("key", Some("cmd+a Return"), None),
-        ("type", None, Some("Atticus\n")),
-        ("type", None, Some("a\tb")),
+    for (op, keys, text) in [
+        (ControlOp::Key, Some("Return"), None),
+        (ControlOp::Key, Some("enter"), None),
+        (ControlOp::Key, Some("kp_enter"), None),
+        (ControlOp::Key, Some("Escape"), None),
+        (ControlOp::Key, Some("shift+tab"), None),
+        (ControlOp::Key, Some("cmd+a Return"), None),
+        (ControlOp::Type, None, Some("Atticus\n")),
+        (ControlOp::Type, None, Some("a\tb")),
     ] {
-        let next = Next::of(method, keys, text);
-        assert_eq!(next, Next::MovesOn, "{method} {keys:?} {text:?}");
+        let next = Next::of(Some(op), keys, text);
+        assert_eq!(next, Next::MovesOn, "{op:?} {keys:?} {text:?}");
         // It chose a result, or closed the results: the user's front
         // app comes back.
         assert_eq!(after_next_input(next, Input::Sent, false), Held::Ends);
@@ -237,12 +238,22 @@ fn return_escape_and_tab_end_the_hold_unless_a_pop_up_is_still_open() {
 
 #[test]
 fn clicks_scrolls_drags_and_element_actions_are_not_typing() {
-    for method in ["click", "mouseUp", "drag", "scroll", "elementAction"] {
-        assert_eq!(Next::of(method, None, None), Next::Other, "{method}");
+    for op in [
+        ControlOp::Click,
+        ControlOp::MouseUp,
+        ControlOp::Drag,
+        ControlOp::Scroll,
+        ControlOp::ElementAction,
+    ] {
+        assert_eq!(Next::of(Some(op), None, None), Next::Other, "{op:?}");
     }
+    assert_eq!(Next::of(None, Some("a"), Some("a")), Next::Other);
     // Keys that do not parse are refused before they send anything.
-    assert_eq!(Next::of("key", Some("cmd+nosuchkey"), None), Next::Other);
-    assert_eq!(Next::of("type", None, None), Next::Other);
+    assert_eq!(
+        Next::of(Some(ControlOp::Key), Some("cmd+nosuchkey"), None),
+        Next::Other
+    );
+    assert_eq!(Next::of(Some(ControlOp::Type), None, None), Next::Other);
 }
 
 #[test]

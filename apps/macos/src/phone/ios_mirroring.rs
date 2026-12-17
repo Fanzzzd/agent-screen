@@ -18,9 +18,10 @@ use agent_screen_model::phone_caps::{
 };
 use agent_screen_model::phone_tree::PhoneTree;
 use objc2_core_graphics::CGEventFlags;
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const APP_PATH: &str = "/System/Applications/iPhone Mirroring.app";
@@ -37,17 +38,13 @@ fn last_capture_scale() -> &'static Mutex<Option<(u32, f64)>> {
 fn cached_scale_for(window_id: u32) -> f64 {
     last_capture_scale()
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .filter(|(wid, _)| *wid == window_id)
         .map_or(1.0, |(_, scale)| scale)
 }
 
 fn remember_scale_for(window_id: u32, scale: f64) {
     if scale.is_finite() {
-        *last_capture_scale()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some((window_id, scale.clamp(1.0, 4.0)));
+        *last_capture_scale().lock() = Some((window_id, scale.clamp(1.0, 4.0)));
     }
 }
 
@@ -58,8 +55,8 @@ fn scaled_screen_size(content: Rect, scale: f64) -> (u32, u32) {
         1.0
     };
     (
-        (content.width.max(1.0) * s).round().max(1.0) as u32,
-        (content.height.max(1.0) * s).round().max(1.0) as u32,
+        crate::num::round_u32(content.width.max(1.0) * s).max(1),
+        crate::num::round_u32(content.height.max(1.0) * s).max(1),
     )
 }
 
@@ -140,7 +137,7 @@ pub(crate) fn run_open_app_setup(changed: Changed) -> Result<(), PhoneError> {
         .name("phone-open-mirroring".into())
         .spawn(move || {
             if let Err(err) = open_app() {
-                log::warn!("phone: open iPhone Mirroring failed: {err}");
+                tracing::warn!("phone: open iPhone Mirroring failed: {err}");
                 changed();
                 return;
             }
@@ -205,7 +202,7 @@ pub(crate) fn discover() -> Vec<PhoneInfo> {
             vec![PhoneInfo {
                 id: iphone_mirroring_id("default"),
                 platform: PhonePlatform::IphoneMirroring,
-                route: agent_screen_model::phone::PhoneRoute::IphoneMirroring,
+                route: PhoneRoute::IphoneMirroring,
                 name,
                 serial: BUNDLE_ID.to_string(),
                 os_version: None,
@@ -218,7 +215,7 @@ pub(crate) fn discover() -> Vec<PhoneInfo> {
         None => vec![PhoneInfo {
             id: iphone_mirroring_id("default"),
             platform: PhonePlatform::IphoneMirroring,
-            route: agent_screen_model::phone::PhoneRoute::IphoneMirroring,
+            route: PhoneRoute::IphoneMirroring,
             name: "iPhone Mirroring".to_string(),
             serial: BUNDLE_ID.to_string(),
             os_version: None,
@@ -246,12 +243,7 @@ fn require_window() -> Result<windows::Window, String> {
 pub(crate) fn phone_window(info: &PhoneInfo) -> Result<PhoneWindow, String> {
     type Cached = (WindowTarget, Rect, Rect, Instant);
     static CACHE: OnceLock<Mutex<HashMap<PhoneId, Cached>>> = OnceLock::new();
-    let cache = || {
-        CACHE
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    };
+    let cache = || CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock();
     let now = Instant::now();
     let found = cache()
         .get(&info.id)
@@ -299,8 +291,8 @@ pub(crate) fn capture() -> Result<PhoneShot, String> {
     remember_scale_for(win.target.window_id, observed_scale);
     Ok(PhoneShot {
         png: shot.data,
-        width: shot.width as u32,
-        height: shot.height as u32,
+        width: u32::try_from(shot.width).map_err(|_| "phone picture exceeds coordinate range")?,
+        height: u32::try_from(shot.height).map_err(|_| "phone picture exceeds coordinate range")?,
     })
 }
 
@@ -315,8 +307,8 @@ pub(crate) fn perform(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOu
     let win = require_window()?;
     let content = global_content_rect(win.bounds);
     let screen = (
-        content.width.round().max(1.0) as u32,
-        content.height.round().max(1.0) as u32,
+        crate::num::round_u32(content.width).max(1),
+        crate::num::round_u32(content.height).max(1),
     );
     let screen = if info.screen_size.0 > 0 && info.screen_size.1 > 0 {
         info.screen_size
@@ -345,7 +337,7 @@ pub(crate) fn perform(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOu
         PhoneAction::Scroll(scroll) => {
             let center = scroll
                 .at
-                .unwrap_or((screen.0 as f64 * 0.5, screen.1 as f64 * 0.5));
+                .unwrap_or_else(|| (f64::from(screen.0) * 0.5, f64::from(screen.1) * 0.5));
             // Continuous phased scroll-wheel events scroll lists and switch
             // pages cleanly without ever grabbing Home Screen icons.
             let amount = scroll.amount.unwrap_or(5);
@@ -397,10 +389,6 @@ pub(crate) fn perform(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOu
 pub(crate) struct IosMirroringDriver;
 
 impl PhoneDriver for IosMirroringDriver {
-    fn discover(&self) -> Vec<PhoneInfo> {
-        discover()
-    }
-
     fn caps(&self, _info: &PhoneInfo) -> PhoneCaps {
         base_caps(PhoneRoute::IphoneMirroring)
     }
@@ -457,6 +445,10 @@ mod tests {
     use super::*;
 
     #[test]
+    #[expect(
+        clippy::float_cmp,
+        reason = "exact pixel coordinates and input deltas are part of this test"
+    )]
     fn mirroring_content_rect_crops_titlebar_and_bezel_margin() {
         let win = Rect::new(3010.0, 1147.0, 446.0, 978.0);
         let local = local_content_rect(win);

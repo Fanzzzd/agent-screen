@@ -72,4 +72,10 @@ expect "--base-only passes an unchanged ratchet" pass "$check" --ratchet "$tmp/r
 printf 'two clippy::unwrap_used src/a.rs\n' > "$tmp/r.txt"
 expect "malformed ratchet line fails" fail run
 
+printf '{"reason":"compiler-message","message":{"code":{"code":"clippy::float_cmp"},"level":"warning","message":"m","spans":[{"is_primary":true,"file_name":"/rust/core/src/macros/mod.rs","line_start":46,"column_start":1,"expansion":{"span":{"file_name":"src/m.rs","line_start":12,"column_start":5}}}]}}\n' > "$tmp/d.json"
+printf '1 clippy::float_cmp src/m.rs\n' > "$tmp/r.txt"
+expect "macro-expanded warning attributes to call-site file" pass run
+: > "$tmp/r.txt"
+expect "macro-expanded warning in unlisted file fails" fail run
+
 exit "$failed"

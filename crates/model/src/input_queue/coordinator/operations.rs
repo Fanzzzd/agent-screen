@@ -1,17 +1,26 @@
 use super::status::peer_label;
 use super::{
-    Direct, DirectAction, Front, InputQueue, OPERATION_CHARS, Outcome, Plan, REASON_CHARS,
-    WAITING_LINE_MS, compact_front_operation,
+    Direct, DirectAction, Front, FrontMethod, InputQueue, OPERATION_CHARS, Outcome, Plan,
+    REASON_CHARS, WAITING_LINE_MS, compact_front_operation, compact_front_operation_owned,
 };
 use crate::front_hold;
 use crate::input_queue::{EnqueueError, Owner, RequestId, Status};
 use crate::model::{DisplayId, Displays, Owner as DisplayOwner};
+#[cfg(not(test))]
+use crate::prelude::*;
+use alloc::collections::BTreeSet;
 use serde_json::json;
-use std::collections::BTreeSet;
+
+fn trim_owned(mut text: String) -> String {
+    text.truncate(text.trim_end().len());
+    let lead = text.len() - text.trim_start().len();
+    text.drain(..lead);
+    text
+}
 
 impl InputQueue {
     pub fn now(&self) -> u64 {
-        self.clock.elapsed().as_millis().min(u64::MAX as u128) as u64
+        (self.gate.mono_ms)().saturating_sub(self.epoch_ms)
     }
 
     /// Called by display adoption, not by a tool that happens to name a
@@ -41,7 +50,7 @@ impl InputQueue {
     /// Drain `DirectAction::Element` stash tokens whose plans were retired
     /// so the macOS loan module can drop their `AXUIElement` references.
     pub fn drain_retired_element_tokens(&mut self) -> Vec<u64> {
-        std::mem::take(&mut self.retired_element_tokens)
+        core::mem::take(&mut self.retired_element_tokens)
     }
 
     /// The front request a retry of `operation` by `owner` joins
@@ -66,7 +75,7 @@ impl InputQueue {
         reason: String,
         plan: Option<Plan>,
     ) -> Result<RequestId, String> {
-        let reason = reason.trim();
+        let reason = trim_owned(reason);
         if reason.is_empty() || reason.chars().count() > REASON_CHARS {
             return Err(format!(
                 "reason must contain 1 to {REASON_CHARS} characters"
@@ -86,6 +95,15 @@ impl InputQueue {
         let protected = plan
             .as_ref()
             .is_some_and(|p| p.involves_pid(self.gate.protected));
+        // Allow never holds the app in front. Don't ask the user to
+        // approve a right click that cannot leave its menu open.
+        if plan.as_ref().is_some_and(Plan::needs_popup_hold)
+            && (protected
+                || !(self.gate.mode)().acts()
+                || (self.queue.grant().is_some() && self.queue.mode_grant().is_none()))
+        {
+            return Err(crate::real_click::NO_MENU_CLICK.into());
+        }
         let each = protected || matches!(&plan, Some(Plan::Direct(d)) if d.needs_allow);
         let upgraded_to_each = each
             && self
@@ -94,11 +112,9 @@ impl InputQueue {
                 .and_then(|rid| self.queue.request(rid))
                 .is_some_and(|r| !r.each);
         let enqueued = if each {
-            self.queue
-                .enqueue_each(owner, operation, reason.into(), now)
+            self.queue.enqueue_each(owner, operation, reason, now)
         } else {
-            self.queue
-                .enqueue_for(owner, operation, reason.into(), false, now)
+            self.queue.enqueue_for(owner, operation, reason, false, now)
         };
         let id = enqueued.map_err(|why| {
             match why {
@@ -112,10 +128,10 @@ impl InputQueue {
         // only asks, and must not hold a grant.
         match plan {
             Some(plan) => match self.plans.entry(id) {
-                std::collections::btree_map::Entry::Vacant(e) => {
+                alloc::collections::btree_map::Entry::Vacant(e) => {
                     e.insert(plan);
                 }
-                std::collections::btree_map::Entry::Occupied(_) => {
+                alloc::collections::btree_map::Entry::Occupied(_) => {
                     if let Plan::Direct(Direct {
                         action: DirectAction::Element { token, .. },
                         ..
@@ -144,8 +160,11 @@ impl InputQueue {
         reason: String,
         front: Front,
     ) -> Result<RequestId, String> {
-        let reason: String = reason.trim().chars().take(REASON_CHARS).collect();
-        let operation = compact_front_operation(&operation);
+        let mut reason = trim_owned(reason);
+        if let Some((end, _)) = reason.char_indices().nth(REASON_CHARS) {
+            reason.truncate(end);
+        }
+        let operation = compact_front_operation_owned(operation);
         let now = self.now();
         let id = self
             .queue
@@ -344,7 +363,7 @@ impl InputQueue {
         self.fronts.insert(
             id,
             Front {
-                method: "click".into(),
+                method: FrontMethod::Click,
                 params: json!({}),
                 pid: 0,
                 app,
@@ -457,7 +476,7 @@ impl InputQueue {
         });
         let keep = waiting && (running || !expired);
         if !keep
-            && std::mem::take(registered)
+            && core::mem::take(registered)
             && let Some(r) = id
         {
             self.detach(r);

@@ -10,6 +10,9 @@ use agent_screen_model::phone::PhoneCard;
 use agent_screen_model::request::Kind;
 use agent_screen_model::takeover_end::Notice;
 use gpui::{Context, WindowHandle};
+use objc2::rc::Retained;
+use objc2_app_kit::NSWindow;
+use objc2_foundation::NSRect;
 use std::time::Duration;
 
 impl Shell {
@@ -54,7 +57,7 @@ impl Shell {
         if self.notices.dismiss(id).is_none() {
             return;
         }
-        log::info!("display {id}: the user took the display over again from the Resumed card");
+        tracing::info!("display {id}: the user took the display over again from the Resumed card");
         self.open_for_help(id, cx);
         self.sync_card(cx);
     }
@@ -96,12 +99,13 @@ impl Shell {
                 agent: n.agent.clone(),
                 reason: n.reason.clone(),
             });
-        let _ = card.update(cx, |card, _, cx| {
+        card.update(cx, |card, _, cx| {
             if card.shown != shown {
                 card.shown = shown;
                 cx.notify();
             }
-        });
+        })
+        .ok();
         if want == self.resumed_card_shown {
             return;
         }
@@ -111,7 +115,7 @@ impl Shell {
             return;
         }
         let Some((screen, _)) = self.host_screen() else {
-            log::debug!("resumed card: no screen to show it on");
+            tracing::debug!("resumed card: no screen to show it on");
             self.resumed_card_shown = false;
             return;
         };
@@ -318,55 +322,18 @@ impl Shell {
         // The card hides or shows something else: a reply being typed goes,
         // and the keyboard goes back to the user's app, before the window
         // leaves the screen.
-        let _ = card.update(cx, HelpCard::close_reply);
+        card.update(cx, HelpCard::close_reply).ok();
         if want.is_none() {
-            let Some(phone) = want_phone else {
-                let _ = card.update(cx, |card, _, cx| {
+            if let Some(phone) = want_phone {
+                self.show_phone_card(&card, window, phone, phone_help, cx);
+            } else {
+                card.update(cx, |card, _, cx| {
                     card.phone = None;
                     cx.notify();
-                });
+                })
+                .ok();
                 native::order_out(&window);
-                return;
-            };
-            let Some((screen, _)) = self.host_screen() else {
-                return;
-            };
-            let shown_phone = phone.clone();
-            let _ = card.update(cx, |card, _, cx| {
-                card.display = None;
-                card.input_queue = false;
-                card.phone = Some(shown_phone);
-                cx.notify();
-            });
-            // A Help Request shows the phone's picture, as a display's.
-            let h = match phone_help {
-                Some(info) => {
-                    let size = info.logical_size();
-                    self.phone_streams
-                        .update(cx, |s, cx| s.want(info, "card", 250, cx));
-                    help::height(size, false)
-                }
-                None => help::REQUEST_HEIGHT,
-            };
-            let (w, h) = (f64::from(help::WIDTH), f64::from(h));
-            let anchor = self.anchor();
-            let (mid, top) = (
-                anchor.origin.x + anchor.size.width / 2.0,
-                anchor.origin.y - 6.0,
-            );
-            let x = (mid - w / 2.0)
-                .min(screen.origin.x + screen.size.width - w - 8.0)
-                .max(screen.origin.x + 8.0);
-            let frame = rect(x.round(), (top - h).round(), w, h);
-            native::later(move || {
-                native::set_alpha(&window, 0.0);
-                native::set_frame(&window, offset(frame, 10.0));
-                native::order_front(&window);
-                native::animate(&window, frame, 1.0, 0.24);
-            });
-            self.card_phone = Some(phone);
-            self.card_input = false;
-            self.card_frame = Some(frame);
+            }
             return;
         }
         let Some((id, request, answers, size)) = want else {
@@ -377,14 +344,15 @@ impl Shell {
             return;
         };
         let max_height = queue_max_height(visible);
-        let _ = card.update(cx, |card, _, cx| {
+        card.update(cx, |card, _, cx| {
             card.display = Some(id);
             card.phone = None;
             card.input_queue = input;
             cx.notify();
-        });
+        })
+        .ok();
         self.streams.update(cx, |s, cx| {
-            s.want(id, "card", 4, thumbnail_pixels(size), cx)
+            s.want(id, "card", 4, thumbnail_pixels(size), cx);
         });
         // The queue card's height is its content's, as last painted; a
         // change after the next paint refits it (`fit_card`).
@@ -403,6 +371,14 @@ impl Shell {
                 }),
             )
         };
+        let frame = self.drop_card(window, screen, w, h);
+        self.card_shown = Some((id, request, answers));
+        self.card_input = input;
+        self.card_frame = Some(frame);
+        self.open_reply_draft(cx);
+    }
+
+    fn drop_card(&self, window: Retained<NSWindow>, screen: NSRect, w: f64, h: f64) -> NSRect {
         let anchor = self.anchor();
         let (mid, top) = (
             anchor.origin.x + anchor.size.width / 2.0,
@@ -418,10 +394,42 @@ impl Shell {
             native::order_front(&window);
             native::animate(&window, frame, 1.0, 0.24);
         });
-        self.card_shown = Some((id, request, answers));
-        self.card_input = input;
+        frame
+    }
+
+    fn show_phone_card(
+        &mut self,
+        card: &WindowHandle<HelpCard>,
+        window: Retained<NSWindow>,
+        phone: PhoneCard,
+        phone_help: Option<agent_screen_model::phone::PhoneInfo>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((screen, _)) = self.host_screen() else {
+            return;
+        };
+        let shown_phone = phone.clone();
+        card.update(cx, |card, _, cx| {
+            card.display = None;
+            card.input_queue = false;
+            card.phone = Some(shown_phone);
+            cx.notify();
+        })
+        .ok();
+        // A Help Request shows the phone's picture, as a display's.
+        let h = match phone_help {
+            Some(info) => {
+                let size = info.logical_size();
+                self.phone_streams
+                    .update(cx, |s, cx| s.want(info, "card", 250, cx));
+                help::height(size, false)
+            }
+            None => help::REQUEST_HEIGHT,
+        };
+        let frame = self.drop_card(window, screen, f64::from(help::WIDTH), f64::from(h));
+        self.card_phone = Some(phone);
+        self.card_input = false;
         self.card_frame = Some(frame);
-        self.open_reply_draft(cx);
     }
 
     /// The card shows the Help Request a too long reply from a
@@ -451,9 +459,10 @@ impl Shell {
             return;
         };
         let draft = self.reply_draft.take().map(|d| d.2);
-        let _ = card.update(cx, |card, window, cx| {
+        card.update(cx, |card, window, cx| {
             card.open_reply(id, draft, false, window, cx)
-        });
+        })
+        .ok();
     }
 
     /// The queue card painted at a new height: its window follows, its top
@@ -527,7 +536,7 @@ impl Shell {
         }
         self.card_phone = None;
         self.card_input = false;
-        let _ = card.update(cx, HelpCard::close_reply);
+        card.update(cx, HelpCard::close_reply).ok();
         native::order_out(&window);
     }
 }

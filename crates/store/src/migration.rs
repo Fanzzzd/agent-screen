@@ -8,7 +8,7 @@ use crate::part::now_ms;
 
 /// The schema this version writes. Later versions only add to it, so an
 /// older app reads a newer database.
-pub const VERSION: i64 = 1;
+const VERSION: i64 = 1;
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS record (
     key TEXT PRIMARY KEY,
@@ -121,14 +121,14 @@ fn import_legacy(conn: &Connection, legacy: &[Legacy], import: Import) -> rusqli
         if file.grants && import == Import::NoGrants {
             continue;
         }
-        let Some(text) = std::fs::read_to_string(&file.path).ok() else {
+        let Some(text) = fs_err::read_to_string(&file.path).ok() else {
             continue;
         };
-        let at = std::fs::metadata(&file.path)
+        let at = fs_err::metadata(&file.path)
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or_else(now_ms, |d| d.as_millis() as i64);
+            .map_or_else(now_ms, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
         let text = match serde_json::from_str::<Value>(&text) {
             Ok(list @ Value::Array(_)) if file.stamp => {
                 json!({ "savedMs": at, "displays": list }).to_string()

@@ -11,11 +11,12 @@ pub mod ledger;
 pub mod line;
 pub mod pipe;
 pub mod process;
+pub mod protocol;
 pub mod report;
 mod session;
 mod tools;
 
-pub use control::AppLink;
+pub use control::{AbortOnDrop, Abortable, AppLink};
 pub use session::ClientEnv;
 
 /// Run the pipe until the client closes stdin or the parent exits.
@@ -48,6 +49,6 @@ pub fn run_v1() -> anyhow::Result<()> {
         tokio::io::stdout(),
         host::Client::this_process(),
         AppLink::Socket,
-        Default::default(),
+        std::sync::Arc::default(),
     ))
 }

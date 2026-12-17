@@ -3,6 +3,7 @@
 #![cfg(unix)]
 
 use agent_screen_mcp::diagnostics::control_reply;
+use agent_screen_mcp::protocol::ControlMethod;
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -20,7 +21,7 @@ impl Fixture {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir(&dir).unwrap();
+        fs_err::create_dir(&dir).expect("create the fixture home directory");
         Self(dir)
     }
 
@@ -38,29 +39,45 @@ impl Fixture {
         let base = self.0.join("Library/Application Support/Agent Screen");
         #[cfg(not(target_os = "macos"))]
         let base = self.0.join("agent-screen");
-        std::fs::create_dir_all(&base).unwrap();
-        tokio::net::UnixListener::bind(base.join("control-diagnostics-test.sock")).unwrap()
+        fs_err::create_dir_all(&base).expect("create the app socket directory");
+        tokio::net::UnixListener::bind(base.join("control-diagnostics-test.sock"))
+            .expect("bind the fake app socket")
     }
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        fs_err::remove_dir_all(&self.0).ok();
     }
 }
 
 async fn cli(mut command: Command) -> Value {
     let output = tokio::task::spawn_blocking(move || {
-        command.args(["diagnostics", "--json"]).output().unwrap()
+        command
+            .args(["diagnostics", "--json"])
+            .output()
+            .expect("run the diagnostics command")
     })
     .await
-    .unwrap();
+    .expect("the command thread finished");
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    serde_json::from_slice(&output.stdout).unwrap()
+    serde_json::from_slice(&output.stdout).expect("diagnostics prints JSON")
+}
+
+fn call(input: &mut impl Write, output: &mut impl BufRead, request: &Value) -> Value {
+    writeln!(input, "{request}").expect("write the request");
+    input.flush().expect("flush the request");
+    let mut line = String::new();
+    output.read_line(&mut line).expect("read the reply");
+    let reply: Value = serde_json::from_str(&line).expect("the server writes JSON lines");
+    assert_eq!(reply["id"], request["id"]);
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+    reply["result"].clone()
 }
 
 #[tokio::test]
@@ -74,7 +91,7 @@ async fn cli_and_current_mcp_share_reports_without_creating_a_display() {
             let mut lines = BufReader::new(r).lines();
             let line = lines.next_line().await.unwrap().unwrap();
             let request: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(request["method"], "getDiagnostics");
+            assert_eq!(request["method"], ControlMethod::GetDiagnostics.as_ref());
             assert_eq!(request["params"], json!({}));
             let reply = control_reply(
                 request["id"].clone(),
@@ -92,8 +109,8 @@ async fn cli_and_current_mcp_share_reports_without_creating_a_display() {
     let mut command = fixture.command();
     command.arg("--v1");
     let mcp_report = tokio::task::spawn_blocking(move || {
-        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-        let mut input = child.stdin.take().unwrap();
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("start agent-screen-mcp");
+        let mut input = child.stdin.take().expect("stdin is piped");
         let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
         writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"diagnostics-test","version":"1"}}})).unwrap();
         let mut line = String::new();
@@ -139,7 +156,7 @@ async fn absent_app_is_reported_without_launching_or_creating_endpoint_directori
     let report = cli(fixture.command()).await;
     assert_eq!(report["app"]["status"], "unavailable");
     assert_eq!(report["comparison"], "unknown");
-    assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(), 0);
+    assert_eq!(fs_err::read_dir(&fixture.0).unwrap().count(), 0);
     for args in [
         ["diagnostics", "--help"].as_slice(),
         ["--version"].as_slice(),
@@ -149,6 +166,17 @@ async fn absent_app_is_reported_without_launching_or_creating_endpoint_directori
         assert!(out.status.success());
         let text = String::from_utf8(out.stdout).unwrap();
         assert!(text.contains("get_diagnostics"), "{text}");
+        if args == ["--version"] {
+            assert!(
+                text.starts_with(concat!(
+                    "agent-screen-mcp ",
+                    env!("CARGO_PKG_VERSION"),
+                    " ("
+                )),
+                "{text}"
+            );
+            assert!(!text.contains("Agent Screen"), "{text}");
+        }
     }
     assert!(
         !fixture
@@ -159,7 +187,7 @@ async fn absent_app_is_reported_without_launching_or_creating_endpoint_directori
             .status
             .success()
     );
-    assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(), 0);
+    assert_eq!(fs_err::read_dir(&fixture.0).unwrap().count(), 0);
 }
 
 #[tokio::test]
@@ -186,7 +214,7 @@ async fn legacy_and_timeout_diagnostics_leave_the_existing_mcp_transport_open() 
             let request: Value =
                 serde_json::from_str(&diagnostic_lines.next_line().await.unwrap().unwrap())
                     .unwrap();
-            assert_eq!(request["method"], "getDiagnostics");
+            assert_eq!(request["method"], ControlMethod::GetDiagnostics.as_ref());
             if status == "legacy" {
                 let legacy = json!({"id":request["id"],"error":{"code":"invalid","message":"unknown method getDiagnostics"}});
                 diagnostic_writer
@@ -208,28 +236,17 @@ async fn legacy_and_timeout_diagnostics_leave_the_existing_mcp_transport_open() 
     let mut command = fixture.command();
     command.arg("--v1");
     tokio::task::spawn_blocking(move || {
-        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-        let mut input = child.stdin.take().unwrap();
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("start agent-screen-mcp");
+        let mut input = child.stdin.take().expect("stdin is piped");
         let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
-        fn call(input: &mut impl Write, output: &mut impl BufRead, request: Value) -> Value {
-            writeln!(input, "{request}").unwrap();
-            input.flush().unwrap();
-            let mut line = String::new();
-            output.read_line(&mut line).unwrap();
-            let reply: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(reply["id"], request["id"]);
-            assert!(reply.get("error").is_none(), "{reply}");
-            assert_ne!(reply["result"]["isError"], true, "{reply}");
-            reply["result"].clone()
-        }
-        call(&mut input, &mut output, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"diagnostics-test","version":"1"}}}));
+        call(&mut input, &mut output, &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"diagnostics-test","version":"1"}}}));
         writeln!(input, "{}", json!({"jsonrpc":"2.0","method":"notifications/initialized"})).unwrap();
-        let created = call(&mut input, &mut output, json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_display","arguments":{}}}));
+        let created = call(&mut input, &mut output, &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_display","arguments":{}}}));
         assert_eq!(created["structuredContent"]["display_id"], 7);
         for (id, expected) in [(3,"unsupported"),(5,"timeout")] {
-            let report = call(&mut input, &mut output, json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"get_diagnostics","arguments":{}}}));
+            let report = call(&mut input, &mut output, &json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"get_diagnostics","arguments":{}}}));
             assert_eq!(report["structuredContent"]["app"]["status"], expected);
-            let listed = call(&mut input, &mut output, json!({"jsonrpc":"2.0","id":id+1,"method":"tools/call","params":{"name":"list_windows","arguments":{"display_id":7}}}));
+            let listed = call(&mut input, &mut output, &json!({"jsonrpc":"2.0","id":id+1,"method":"tools/call","params":{"name":"list_windows","arguments":{"display_id":7}}}));
             assert_eq!(listed["structuredContent"]["windows"], json!([]));
         }
         drop(input);

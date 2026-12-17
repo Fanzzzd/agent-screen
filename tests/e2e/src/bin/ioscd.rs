@@ -188,7 +188,7 @@ fn main() -> ExitCode {
             // A spawn anywhere in the run shows in the monitor, even one that
             // lives for less than a check's poll.
             let spawned = Arc::new(AtomicBool::new(false));
-            let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let seen = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
             let stop = Arc::new(AtomicBool::new(false));
             let monitor = debug_pid().map(|pid| {
                 let (stop, seen, spawned) = (stop.clone(), seen.clone(), spawned.clone());
@@ -197,9 +197,7 @@ fn main() -> ExitCode {
                         let found = forbidden_children(pid);
                         if !found.is_empty() {
                             spawned.store(true, Ordering::Relaxed);
-                            seen.lock()
-                                .expect("the monitor holds the lock only to extend it")
-                                .extend(found);
+                            seen.lock().extend(found);
                         }
                         sleep_ms(200);
                     }
@@ -219,11 +217,7 @@ fn main() -> ExitCode {
             check(
                 "Agent Screen spawned no xcodebuild, xcrun, iproxy, brew, codesign or idevice_id",
                 !spawned.load(Ordering::Relaxed),
-                format!(
-                    "{:?}",
-                    seen.lock()
-                        .expect("the monitor holds the lock only to extend it")
-                ),
+                format!("{:?}", seen.lock()),
             );
             check(
                 "the run left the real pointer where it was",
@@ -235,7 +229,7 @@ fn main() -> ExitCode {
         // Read the log once the app has flushed it.
         stop_test_app();
         if !skipped {
-            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            let text = fs_err::read_to_string(&log).unwrap_or_default();
             let execs = forbidden_execs(&text);
             check(
                 "the app's log shows no forbidden exec: line",

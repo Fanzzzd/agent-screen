@@ -104,7 +104,7 @@ impl TreeReader<'_> {
             Ok(applied) => session.full_tree = applied,
             Err(err) if err.is_code_41() => return Err(format_wda_capture_err(err)),
             Err(err) if err.is_stale_session() => {
-                log::warn!(
+                tracing::warn!(
                     "ios_usb {serial}: WDA snapshot limit update failed with stale session {} ({err}); recreating session",
                     session.sid
                 );
@@ -116,7 +116,7 @@ impl TreeReader<'_> {
                 {
                     Ok(applied) => session.full_tree = applied,
                     Err(err2) => {
-                        log::warn!(
+                        tracing::warn!(
                             "ios_usb {serial}: failed to raise WDA snapshot limits for fresh session {} ({err2}); proceeding with current settings",
                             session.sid
                         );
@@ -124,7 +124,7 @@ impl TreeReader<'_> {
                 }
             }
             Err(err) => {
-                log::warn!(
+                tracing::warn!(
                     "ios_usb {serial}: failed to raise WDA snapshot limits before /source ({err}); proceeding with current settings"
                 );
             }
@@ -150,7 +150,7 @@ impl TreeReader<'_> {
         if first_err.timed_out || !first_err.is_stale_session() || session.retried_stale {
             return Err(format!("WDA source failed: {first_err}"));
         }
-        log::warn!(
+        tracing::warn!(
             "ios_usb {serial}: WDA /source failed with stale session {} ({first_err}); recreating session and retrying once",
             session.sid
         );
@@ -161,7 +161,7 @@ impl TreeReader<'_> {
         {
             Ok(applied) => applied,
             Err(err) => {
-                log::warn!(
+                tracing::warn!(
                     "ios_usb {serial}: failed to raise WDA snapshot limits for retried session {} ({err}); proceeding with current settings",
                     session.sid
                 );
@@ -187,7 +187,7 @@ impl TreeReader<'_> {
             .set_mode(&session.sid, SnapshotMode::Interactive, PROBE_TIMEOUT)
             .await
         {
-            log::warn!(
+            tracing::warn!(
                 "ios_usb {}: failed to restore interactive WDA snapshot limits (1/1) after /source ({err}); will re-apply on next action",
                 self.serial
             );

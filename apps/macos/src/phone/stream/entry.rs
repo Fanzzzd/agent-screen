@@ -93,7 +93,7 @@ impl PhoneEntry {
         if let Some(tx) = &self.signal_tx
             && tx.unbounded_send(()).is_err()
         {
-            log::debug!("phone stream: supervisor already exited before wake");
+            tracing::debug!("phone stream: supervisor already exited before wake");
         }
     }
 

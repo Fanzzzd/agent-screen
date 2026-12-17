@@ -36,7 +36,7 @@ pub(crate) async fn connect_via_socks5(
             .await
             .map_err(|e| format!("EraMesh local proxy {proxy} is unreachable: {e}"))?;
         if let Err(err) = stream.set_nodelay(true) {
-            log::warn!("remote: failed to enable TCP_NODELAY on SOCKS5 proxy {proxy}: {err}");
+            tracing::warn!("remote: failed to enable TCP_NODELAY on SOCKS5 proxy {proxy}: {err}");
         }
         // SOCKS5 greeting: VER=5, NMETHODS=1, NO AUTHENTICATION (0x00).
         stream
@@ -124,7 +124,7 @@ pub(crate) async fn connect_tcp_maybe_proxy(
             _ => format!("TCP connect to {host}:{port} failed: {err}"),
         })?;
     if let Err(err) = stream.set_nodelay(true) {
-        log::warn!("remote: failed to enable TCP_NODELAY on {host}:{port}: {err}");
+        tracing::warn!("remote: failed to enable TCP_NODELAY on {host}:{port}: {err}");
     }
     Ok(stream)
 }

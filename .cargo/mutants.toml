@@ -1,0 +1,13 @@
+# Offline mutation-testing configuration for pure domain rules (`crates/model`).
+# Run: `pnpm check:mutants` or `git diff origin/main > /tmp/diff.patch && cargo mutants --package agent-screen-model --in-diff /tmp/diff.patch`
+
+test_tool = "nextest"
+timeout_multiplier = 3.0
+minimum_test_timeout = 20
+exclude_globs = [
+  "crates/model/tests/**",
+]
+exclude_re = [
+  "impl (std::fmt::)?Debug for",
+  "impl (std::fmt::)?Display for",
+]

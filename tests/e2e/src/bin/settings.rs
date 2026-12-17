@@ -9,11 +9,16 @@
 //!
 //!     AGENTSCREEN_INSTANCE=e2e E2E_NOW=1 cargo e2e settings
 
+#![expect(
+    clippy::float_cmp,
+    reason = "window frames are whole points read back from the system, so exact equality is the check"
+)]
+
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Frame, capture_window, check, debug_pid, instance, json, run, sleep_ms,
-    start_test_app, stop_test_app, windows_of,
+    Control, Frame, capture_window, check, debug_pid, e2e_eprintln, e2e_println, instance, json,
+    run, sleep_ms, start_test_app, stop_test_app, windows_of,
 };
 use anyhow::{Context, Result};
 
@@ -28,7 +33,9 @@ const PANES: [&str; 6] = [
 
 fn main() -> ExitCode {
     if instance().is_none() || std::env::var_os("E2E_NOW").is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e E2E_NOW=1: the window shows on your screen");
+        e2e_eprintln!(
+            "run with AGENTSCREEN_INSTANCE=e2e E2E_NOW=1: the window shows on your screen"
+        );
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -39,7 +46,8 @@ fn main() -> ExitCode {
             if i == 0 {
                 agent_screen_tests::countdown();
             }
-            result = result.and(test(lang));
+            let this = test(lang);
+            result = result.and(this);
         }
         stop_test_app();
         result
@@ -69,7 +77,7 @@ fn test(lang: &str) -> Result<()> {
                     format!("{} × {}", w.width, w.height),
                 );
                 let file = capture_window(&format!("settings-{tag}-{name}"), w.id)?;
-                println!("     {name}: {}", file.display());
+                e2e_println!("     {name}: {}", file.display());
             }
             None => {
                 let _ = check(&format!("{tag} {name}: Settings is open"), false, "");

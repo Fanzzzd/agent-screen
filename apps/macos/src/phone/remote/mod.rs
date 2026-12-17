@@ -24,9 +24,10 @@ mod share_ios;
 
 use crate::phone::WarnThrottle;
 use agent_screen_model::remote_phone::{MeshSnapshot, RemoteEndpoint, RemotePhones};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 pub(crate) use endpoints::{
@@ -35,7 +36,7 @@ pub(crate) use endpoints::{
 };
 pub(crate) use mesh_merge::merge_remote_android;
 pub(crate) use net::connect_tcp_maybe_proxy;
-pub(crate) use share_ios::share_ios_cli;
+pub(crate) use share_ios::{ShareIosConfig, share_ios_cli};
 
 const REMOTE_PROBE_WORKERS: usize = 6;
 
@@ -84,20 +85,17 @@ where
             let results = &results;
             scope.spawn(move || {
                 loop {
-                    let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
+                    let next = queue.lock().next();
                     let Some((idx, item)) = next else {
                         break;
                     };
                     let out = f_ref(item);
-                    results
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push((idx, out));
+                    results.lock().push((idx, out));
                 }
             });
         }
     });
-    let mut out = results.into_inner().unwrap_or_else(PoisonError::into_inner);
+    let mut out = results.into_inner();
     out.sort_by_key(|(idx, _)| *idx);
     out.into_iter().map(|(_, r)| r).collect()
 }

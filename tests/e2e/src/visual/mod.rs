@@ -8,6 +8,7 @@
 //! language of `LANGS` and each appearance of `APPEARANCES`.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -176,7 +177,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = sha2::Sha256::digest(bytes);
     let mut out = String::with_capacity(digest.len() * 2);
     for b in digest {
-        let _ = write!(out, "{b:02x}");
+        write!(out, "{b:02x}").ok();
     }
     out
 }
@@ -202,10 +203,10 @@ pub struct Entry {
 }
 
 impl Manifest {
-    pub fn read(dir: &Path) -> Result<Manifest> {
+    pub fn read(dir: &Path) -> Result<Self> {
         let path = dir.join("manifest.json");
         let text =
-            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+            fs_err::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
         serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))
     }
 
@@ -214,10 +215,10 @@ impl Manifest {
     pub fn write(&self, dir: &Path) -> Result<()> {
         let path = dir.join("manifest.json");
         let partial = dir.join(format!(".manifest.json.{}.partial", std::process::id()));
-        std::fs::write(&partial, serde_json::to_string_pretty(self)? + "\n")
+        fs_err::write(&partial, serde_json::to_string_pretty(self)? + "\n")
             .with_context(|| format!("write {}", partial.display()))?;
-        std::fs::rename(&partial, &path).with_context(|| {
-            let _ = std::fs::remove_file(&partial);
+        fs_err::rename(&partial, &path).with_context(|| {
+            fs_err::remove_file(&partial).ok();
             format!("rename {} to {}", partial.display(), path.display())
         })
     }
@@ -233,7 +234,7 @@ impl Manifest {
                 problems.push(format!("{name}: not a shot file name"));
                 continue;
             }
-            match std::fs::read(dir.join(name)) {
+            match fs_err::read(dir.join(name)) {
                 Ok(bytes) => {
                     let sum = sha256_hex(&bytes);
                     if sum != entry.sha256 {
@@ -262,14 +263,14 @@ impl Manifest {
     }
 
     /// Why two runs' pictures can't be compared pixel for pixel, if so.
-    pub fn incomparable(&self, other: &Manifest) -> Option<String> {
+    pub fn incomparable(&self, other: &Self) -> Option<String> {
         if self.macos_build != other.macos_build {
             return Some(format!(
                 "macOS builds differ ({} and {}): take both on one Mac",
                 self.macos_build, other.macos_build
             ));
         }
-        if self.scale != other.scale {
+        if !crate::same_pt(self.scale, other.scale) {
             return Some(format!(
                 "scales differ ({} and {})",
                 self.scale, other.scale
@@ -281,7 +282,7 @@ impl Manifest {
 
 /// Every top-level `*.png` in `dir`, shot-shaped or not, sorted.
 pub fn png_files(dir: &Path) -> Result<Vec<String>> {
-    let mut names: Vec<String> = std::fs::read_dir(dir)
+    let mut names: Vec<String> = fs_err::read_dir(dir)
         .with_context(|| format!("read {}", dir.display()))?
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -300,7 +301,7 @@ pub struct Image {
 }
 
 impl Image {
-    pub fn decode(bytes: &[u8]) -> Result<Image> {
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
         decoder.set_transformations(png::Transformations::normalize_to_color8());
         let mut reader = decoder.read_info()?;
@@ -324,16 +325,16 @@ impl Image {
             png::ColorType::Grayscale => buf.iter().flat_map(|&g| [g, g, g, 255]).collect(),
             png::ColorType::Indexed => bail!("an indexed PNG after expansion"),
         };
-        Ok(Image {
+        Ok(Self {
             width: info.width,
             height: info.height,
             rgba,
         })
     }
 
-    pub fn read(path: &Path) -> Result<Image> {
-        let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
-        Image::decode(&bytes).with_context(|| format!("decode {}", path.display()))
+    pub fn read(path: &Path) -> Result<Self> {
+        let bytes = fs_err::read(path).with_context(|| format!("read {}", path.display()))?;
+        Self::decode(&bytes).with_context(|| format!("decode {}", path.display()))
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
@@ -390,14 +391,17 @@ pub fn diff(before: &Image, after: &Image) -> Delta {
             } else {
                 // A fifth of the picture's brightness, so red stands out.
                 let p = b.or(a).unwrap_or(&[0, 0, 0, 0]);
-                let gray = ((p[0] as u32 * 3 + p[1] as u32 * 6 + p[2] as u32) / 10 / 5) as u8;
+                let gray = u8::try_from(
+                    (u32::from(p[0]) * 3 + u32::from(p[1]) * 6 + u32::from(p[2])) / 10 / 5,
+                )
+                .unwrap_or(u8::MAX);
                 rgba.extend_from_slice(&[gray, gray, gray, 255]);
             }
         }
     }
     Delta {
         changed,
-        total: width as u64 * height as u64,
+        total: u64::from(width) * u64::from(height),
         highlight: Image {
             width,
             height,
@@ -418,10 +422,10 @@ pub enum Status {
 impl Status {
     pub fn name(self) -> &'static str {
         match self {
-            Status::Same => "same",
-            Status::Changed => "changed",
-            Status::New => "new",
-            Status::Removed => "removed",
+            Self::Same => "same",
+            Self::Changed => "changed",
+            Self::New => "new",
+            Self::Removed => "removed",
         }
     }
 }
@@ -495,7 +499,7 @@ pub fn report_markdown(rows: &[Row], base: &str, head: &str) -> String {
             || row.status.name().to_string(),
             |d| format!("![]({d}) {} px", row.changed_pixels),
         );
-        text.push_str(&format!("| {} | {before} | {after} | {diff} |\n", row.file));
+        writeln!(text, "| {} | {before} | {after} | {diff} |", row.file).ok();
     }
     text
 }

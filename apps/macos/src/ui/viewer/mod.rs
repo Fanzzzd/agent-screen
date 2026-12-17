@@ -1,6 +1,7 @@
 //! The Viewer: the large panel that mirrors one Agent Display and forwards
 //! the user's input to it.
 
+mod collapse;
 mod controls;
 mod display;
 mod ime;
@@ -24,7 +25,7 @@ use crate::ui::stream::{NewFrame, Streams};
 use crate::ui::theme;
 use agent_screen_model::phone::{PhoneId, ViewerPointer};
 use gpui::{
-    App, Bounds, Context, Entity, FocusHandle, IntoElement, Pixels, Render, SharedString, Styled,
+    App, Bounds, Context, Entity, FocusHandle, IntoElement, Pixels, SharedString, Styled,
     WeakEntity, Window, canvas,
 };
 use std::cell::Cell;
@@ -141,6 +142,10 @@ pub(crate) fn title_at(x: f64) -> Option<(usize, [f64; 4])> {
 
 type PhoneRect = Rc<Cell<Option<(f32, f32, f32, f32)>>>;
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "drop targeting, animation and phone setup are independent UI states"
+)]
 pub(crate) struct Viewer {
     /// The menu bar of the display's front app, drawn over the strip where
     /// macOS shows the user's own app.
@@ -152,6 +157,7 @@ pub(crate) struct Viewer {
     pub(crate) display: Option<DisplayId>,
     /// Connected phone open in the Viewer (mutually exclusive with `display`).
     pub(crate) phone: Option<PhoneId>,
+    pub(crate) collapsing: bool,
     phone_focus: FocusHandle,
     phone_press: Option<(PhoneId, Instant, (f32, f32))>,
     phone_pointer: ViewerPointer<PhoneId>,
@@ -250,6 +256,7 @@ impl Viewer {
             phone_streams,
             display: None,
             phone: None,
+            collapsing: false,
             phone_focus: cx.focus_handle(),
             phone_press: None,
             phone_pointer: ViewerPointer::default(),
@@ -343,7 +350,7 @@ impl Viewer {
 
     /// Why the phone didn't take the user's last input, while it shows.
     pub(crate) fn phone_notice(&self) -> Option<&str> {
-        self.phone_notice.as_ref().map(std::convert::AsRef::as_ref)
+        self.phone_notice.as_ref().map(AsRef::as_ref)
     }
 
     /// Show why the phone didn't take the user's input, in place of the
@@ -377,8 +384,8 @@ impl Viewer {
     }
 }
 
-impl Render for Viewer {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl Viewer {
+    fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = theme::theme(window);
         if let Some(held) = self.phone_pointer.target().cloned() {
             let live = self.phone.as_ref() == Some(&held)

@@ -6,13 +6,15 @@
 //!     app.agentscreen.colorsync reclaim [--keep UUID]...
 
 use std::collections::BTreeSet;
+use std::io::Write;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--version") if args.len() == 1 => {
-            println!("{}", agent_screen_colorsync::VERSION);
+            // A closed stdout leaves nobody to tell.
+            writeln!(std::io::stdout(), "{}", agent_screen_colorsync::VERSION).ok();
             ExitCode::SUCCESS
         }
         Some("reclaim") => match keep(&args[1..]) {
@@ -24,7 +26,11 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: app.agentscreen.colorsync --version | reclaim [--keep UUID]...");
+    writeln!(
+        std::io::stderr(),
+        "usage: app.agentscreen.colorsync --version | reclaim [--keep UUID]..."
+    )
+    .ok();
     ExitCode::from(2)
 }
 
@@ -44,18 +50,24 @@ fn keep(args: &[String]) -> Option<BTreeSet<String>> {
 #[cfg(target_os = "macos")]
 fn reclaim(keep: &BTreeSet<String>) -> ExitCode {
     use agent_screen_colorsync::reclaim;
+    // SAFETY: `geteuid` takes no arguments, touches no memory and cannot fail.
     if unsafe { libc::geteuid() } != 0 {
-        eprintln!("reclaim runs as root, through sudo");
+        writeln!(std::io::stderr(), "reclaim runs as root, through sudo").ok();
         return ExitCode::from(1);
     }
     let result = reclaim::lock().and_then(|_lock| reclaim::run(keep));
     match result {
         Ok(report) => {
-            println!("{}", report.json());
+            writeln!(std::io::stdout(), "{}", report.json()).ok();
             ExitCode::SUCCESS
         }
         Err(error) => {
-            println!("{}", serde_json::json!({ "error": error }));
+            writeln!(
+                std::io::stdout(),
+                "{}",
+                serde_json::json!({ "error": error })
+            )
+            .ok();
             ExitCode::from(1)
         }
     }
@@ -63,6 +75,6 @@ fn reclaim(keep: &BTreeSet<String>) -> ExitCode {
 
 #[cfg(not(target_os = "macos"))]
 fn reclaim(_: &BTreeSet<String>) -> ExitCode {
-    eprintln!("only macOS has ColorSync");
+    writeln!(std::io::stderr(), "only macOS has ColorSync").ok();
     ExitCode::from(1)
 }

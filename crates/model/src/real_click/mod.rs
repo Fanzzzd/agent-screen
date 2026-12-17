@@ -1,11 +1,28 @@
 //! A click with the user's real pointer (ADR 0013, "Clicks"). Some apps
-//! take a click sent in the background only partway: WeCom selects a
+//! take a click sent in the background only partway: `WeCom` selects a
 //! sidebar row and never opens the conversation (issue #134). Agent Screen
 //! can't tell that a click had no effect; the agent sees it in a
 //! screenshot and asks again with `real_input: true`. That click goes
 //! through the Input Queue like a drag, and only once the user allows it.
 
-use crate::model::Rect;
+use crate::model::{Rect, WindowTarget};
+#[cfg(not(test))]
+use crate::prelude::*;
+use core::time::Duration;
+
+/// The host under the pointer must still be the exact window the agent
+/// aimed at. A second window of that app can be a transient search result.
+pub fn check_host(expected: WindowTarget, live: WindowTarget) -> Result<(), &'static str> {
+    if live == expected {
+        Ok(())
+    } else if live.pid == expected.pid {
+        Err(
+            "another window of the same app covered the click point. Close any pop-up or clear the search field, then take a screenshot and verify the target before retrying",
+        )
+    } else {
+        Err("another app's window covered the click point")
+    }
+}
 
 /// How long a loan holds each press, and waits after each release, in ms.
 pub const HOLD_MS: u64 = 50;
@@ -14,24 +31,24 @@ pub const GAP_MS: u64 = 40;
 // double-click speed setting goes down to about 0.15 s between presses.
 const _: () = assert!(HOLD_MS + GAP_MS < 150);
 
-/// How long a loan waits for its app to take AXFrontmost before it
+/// How long a loan waits for its app to take `AXFrontmost` before it
 /// activates the app, and how long it then waits for the activation.
-pub const FRONT_WRITE_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
-pub const FRONT_ACTIVATE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+pub const FRONT_WRITE_WAIT: Duration = Duration::from_millis(200);
+pub const FRONT_ACTIVATE_WAIT: Duration = Duration::from_secs(1);
 
 /// What a loan does while its app is not in front yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForwardStep {
     Wait,
-    /// The app took the AXFrontmost write and stayed behind, as Dia does
-    /// (issue #255): bring it through NSRunningApplication.
+    /// The app took the `AXFrontmost` write and stayed behind, as Dia does
+    /// (issue #255): bring it through `NSRunningApplication`.
     Activate,
     GiveUp,
 }
 
-/// The loan's step `elapsed` after its AXFrontmost write, with the app still
+/// The loan's step `elapsed` after its `AXFrontmost` write, with the app still
 /// behind; `activated` says whether it activated the app already.
-pub fn forward_step(elapsed: std::time::Duration, activated: bool) -> ForwardStep {
+pub fn forward_step(elapsed: Duration, activated: bool) -> ForwardStep {
     if !activated {
         if elapsed > FRONT_WRITE_WAIT {
             ForwardStep::Activate
@@ -45,26 +62,94 @@ pub fn forward_step(elapsed: std::time::Duration, activated: bool) -> ForwardSte
     }
 }
 
+/// While `AeroSpace` runs: how long after a loan's AX writes it keeps
+/// touching the claim file, and how long the window must then keep its
+/// frame before anything is pressed.
+pub const TOUCHING: Duration = Duration::from_millis(500);
+const SETTLED: Duration = Duration::from_millis(300);
+/// How long a loan waits for `AeroSpace` to settle before giving up.
+const SETTLE_LIMIT: Duration = Duration::from_millis(1500);
+
+pub struct ForwardChecks<'a> {
+    pub aerospace: bool,
+    pub loan_ok: &'a dyn Fn() -> Result<(), &'static str>,
+    pub target_ok: &'a dyn Fn() -> Result<(), &'static str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SettleStep {
+    PutBack(Rect),
+    Wait,
+    Ready,
+}
+
+impl ForwardChecks<'_> {
+    /// `AeroSpace` can move the window between `AXMain` and `AXFrontmost`.
+    pub fn activation_ok(&self) -> Result<(), &'static str> {
+        if self.aerospace {
+            (self.loan_ok)()
+        } else {
+            (self.target_ok)()
+        }
+    }
+
+    /// Defer `target_ok` during `AeroSpace`'s settle window so transient
+    /// Space transitions or a move between `moved_from` and `target_ok`'s
+    /// hit-test cannot abort before `PutBack`. `loan_ok` still runs on every
+    /// tick and `target_ok` must pass before `Ready`.
+    pub fn settle(
+        &self,
+        moved_from: impl Fn() -> Option<Rect>,
+        since_activation: Duration,
+        still: Duration,
+    ) -> Result<SettleStep, &'static str> {
+        let put_back = |frame| {
+            if since_activation > SETTLE_LIMIT {
+                Err("a window manager kept moving the window off the Agent Display")
+            } else {
+                Ok(SettleStep::PutBack(frame))
+            }
+        };
+        if !self.aerospace {
+            (self.target_ok)()?;
+            return Ok(SettleStep::Ready);
+        }
+        (self.loan_ok)()?;
+        if let Some(frame) = moved_from() {
+            return put_back(frame);
+        }
+        if since_activation < TOUCHING || still < SETTLED {
+            return if since_activation > SETTLE_LIMIT {
+                Err("a window manager kept moving the window off the Agent Display")
+            } else {
+                Ok(SettleStep::Wait)
+            };
+        }
+        match (self.target_ok)() {
+            Ok(()) => Ok(SettleStep::Ready),
+            Err(why) => match moved_from() {
+                Some(frame) => {
+                    (self.loan_ok)()?;
+                    put_back(frame)
+                }
+                None => Err(why),
+            },
+        }
+    }
+}
+
 /// The `computer` actions that accept `real_input`: a complete drag, a
-/// split press, which only asks, and a complete left click. A right or
-/// middle click is refused with `NO_MENU_CLICK`.
+/// split press, which only asks, and complete clicks. The Input Queue
+/// checks whether a right click can hold its menu (ADR 0028).
 pub fn takes_real_input(action: &str) -> bool {
     matches!(action, "left_click_drag" | "left_mouse_down")
-        || Click::of_action(action).is_some_and(|c| c.button == Button::Left)
+        || Click::of_action(action).is_some_and(|c| c.supported_on_agent_display(false))
 }
 
-/// Why a right, middle or Control click can't use the user's pointer.
-/// The menu or popover it opens belongs to the app the loan brings to the
-/// front, and closes as soon as the user's front app comes back at the
-/// grant's end. The agent would never see it, and might ask the user
-/// again.
-pub const NO_MENU_CLICK: &str = "real_input takes left clicks without Control only: left_click, double_click and triple_click. A menu or popover that a real right, middle or Control click opens closes as soon as the user's front app comes back, so you would never see it. Nothing was sent. For a context menu, use act_on_element's show_menu on the element; for a menu bar item, act_on_element's press, which asks for the user's pointer by itself when an Electron app needs it.";
+/// Manual Allow restores the front without holding a context menu.
+pub const NO_MENU_CLICK: &str = "A real right click on an Agent Display requires Auto or YOLO to open the grant. Ask and manual Allow (including for a Protected App) cannot keep the app in front for your next call, so the menu may close. Nothing was sent. Try act_on_element show_menu on a listed element or request_help.";
 
-/// Whether a click with these held modifiers would open a context menu:
-/// macOS takes a Control-held left click for a right click.
-pub fn opens_menu(button: Button, control: bool) -> bool {
-    button != Button::Left || control
-}
+pub const UNSUPPORTED_CLICK: &str = "real_input supports left clicks and a single right click without Control. Nothing was sent. For a context menu, try act_on_element show_menu on a listed element.";
 
 /// The region a real click compares, just before the loan clicks, with
 /// what it showed when the agent asked: the element at the point, or its
@@ -297,6 +382,10 @@ pub fn same_element(before: Option<&Identity>, now: Option<&Identity>) -> bool {
 }
 
 /// What the success reply says of the wait, in tenths of a second.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "tenths of a second since the ask"
+)]
 pub fn waited_seconds(asked_ms: u64, now_ms: u64) -> f64 {
     (now_ms.saturating_sub(asked_ms) / 100) as f64 / 10.0
 }
@@ -309,20 +398,20 @@ pub enum Button {
 }
 
 impl Button {
-    pub fn parse(name: &str) -> Option<Button> {
+    pub fn parse(name: &str) -> Option<Self> {
         match name {
-            "left" => Some(Button::Left),
-            "right" => Some(Button::Right),
-            "middle" => Some(Button::Middle),
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            "middle" => Some(Self::Middle),
             _ => None,
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
-            Button::Left => "left",
-            Button::Right => "right",
-            Button::Middle => "middle",
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Middle => "middle",
         }
     }
 }
@@ -357,14 +446,21 @@ pub struct Click {
 }
 
 impl Click {
+    /// Control-left is another way to open a menu. Require an explicit
+    /// single right click so the queue can apply the hold rule.
+    pub fn supported_on_agent_display(self, control: bool) -> bool {
+        !control
+            && (self.button == Button::Left || (self.button == Button::Right && self.count == 1))
+    }
+
     /// A click the queue can run: one to three presses of one button.
-    pub fn new(button: Button, count: i64) -> Option<Click> {
+    pub fn new(button: Button, count: i64) -> Option<Self> {
         let count = u8::try_from(count).ok().filter(|c| (1..=3).contains(c))?;
-        Some(Click { button, count })
+        Some(Self { button, count })
     }
 
     /// The click a `computer` action makes.
-    pub fn of_action(action: &str) -> Option<Click> {
+    pub fn of_action(action: &str) -> Option<Self> {
         let (button, count) = match action {
             "left_click" => (Button::Left, 1),
             "right_click" => (Button::Right, 1),
@@ -373,7 +469,7 @@ impl Click {
             "triple_click" => (Button::Left, 3),
             _ => return None,
         };
-        Click::new(button, count)
+        Self::new(button, count)
     }
 
     /// The pointer moves to the point first. Then each press is released
@@ -401,6 +497,10 @@ impl Click {
 
 /// The queue's token for a click: the same click on the same window, at
 /// the same whole point with the same modifiers, finds its request again.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a rounded screen point fits i64"
+)]
 pub fn operation(window: u32, at: (f64, f64), click: Click, modifiers: i64) -> String {
     format!(
         "click:{window}:{},{}:{}:{}:{modifiers}",
@@ -419,6 +519,10 @@ pub fn contained(at: (f64, f64), display: Rect, window: Rect) -> bool {
 
 /// The point as the card shows it, in whole points from the display's
 /// top-left corner.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a rounded screen point fits i64"
+)]
 pub fn display_point(at: (f64, f64), display: Rect) -> (i64, i64) {
     (
         (at.0 - display.x).round() as i64,

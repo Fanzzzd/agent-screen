@@ -503,7 +503,7 @@ pub(super) async fn raw_wda_json_pooled(
 
         let (idev, res) = match send_and_recv_wda_json(&mut idev, &wire, path).await {
             Err(WdaRoundtripError::Io(io_err)) if from_pool => {
-                log::debug!(
+                tracing::debug!(
                     "ios_usb: pooled WDA keep-alive socket closed on {path} ({io_err}); reconnecting once"
                 );
                 drop(idev);

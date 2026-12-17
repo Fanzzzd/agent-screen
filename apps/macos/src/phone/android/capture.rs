@@ -100,7 +100,7 @@ pub(super) fn ui_tree(serial: &str) -> Result<PhoneTree, String> {
 
     // Fallback: dump to /data/local/tmp, read back, and clean up.
     let remote = "/data/local/tmp/agent-screen-ui.xml";
-    log::warn!(
+    tracing::warn!(
         "android {serial}: uiautomator /dev/tty dump failed ({}); falling back to {remote}",
         last_fast_err.as_deref().unwrap_or("unknown error")
     );
@@ -117,7 +117,7 @@ pub(super) fn ui_tree(serial: &str) -> Result<PhoneTree, String> {
                 if e.to_ascii_lowercase().contains("idle state") {
                     idle_state_hit = true;
                 }
-                log::warn!(
+                tracing::warn!(
                     "android {serial}: uiautomator --compressed dump to {remote} failed ({e}); retrying uncompressed"
                 );
                 run_adb_checked(
@@ -134,7 +134,9 @@ pub(super) fn ui_tree(serial: &str) -> Result<PhoneTree, String> {
             &["shell", "rm", "-f", remote],
             Duration::from_secs(2),
         ) {
-            log::debug!("android {serial}: cleanup rm -f {remote} after dump failure: {rm_err}");
+            tracing::debug!(
+                "android {serial}: cleanup rm -f {remote} after dump failure: {rm_err}"
+            );
         }
         if idle_state_hit || e.to_ascii_lowercase().contains("idle state") {
             return Err(format!(
@@ -149,7 +151,7 @@ pub(super) fn ui_tree(serial: &str) -> Result<PhoneTree, String> {
         &["shell", "rm", "-f", remote],
         Duration::from_secs(2),
     ) {
-        log::warn!("android {serial}: failed to remove temporary UI dump {remote}: {rm_err}");
+        tracing::warn!("android {serial}: failed to remove temporary UI dump {remote}: {rm_err}");
     }
     let text = String::from_utf8_lossy(&bytes?).into_owned();
     parse_android_xml(&text)

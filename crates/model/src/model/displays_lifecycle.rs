@@ -1,6 +1,9 @@
 use super::{Display, DisplayId, DisplayKind, Displays, EndReason, Owner};
+#[cfg(not(test))]
+use crate::prelude::*;
 use crate::request::Requests;
-use std::collections::BTreeMap;
+use crate::takeover_end::Watch;
+use alloc::collections::{BTreeMap, BTreeSet};
 
 impl<H> Displays<H> {
     /// Re-register `ids` in `queue` using each display's current `Owner` after
@@ -46,23 +49,24 @@ impl<H> Displays<H> {
             disconnected_at_ms: None,
             ended: None,
             records: BTreeMap::new(),
-            started: Default::default(),
-            returned: Default::default(),
+            started: BTreeSet::new(),
+            returned: BTreeSet::new(),
             returned_records: BTreeMap::new(),
-            user_made: Default::default(),
-            released: Default::default(),
+            user_made: BTreeSet::new(),
+            released: BTreeSet::new(),
             takeover: false,
-            takeover_watch: Default::default(),
+            takeover_watch: Watch::default(),
             requests: Requests::default(),
             keyboard_borrows: 0,
             pointer: None,
+            reported_popup: None,
             handover_serial: 0,
             record_serial: BTreeMap::new(),
             next_record_serial: 0,
             given_back: BTreeMap::new(),
             give_back_serial: 0,
             handing_over: BTreeMap::new(),
-            given: Default::default(),
+            given: BTreeSet::new(),
             handle,
         });
         self.publish_recorded_owners();
@@ -96,23 +100,24 @@ impl<H> Displays<H> {
             disconnected_at_ms: None,
             ended: None,
             records: BTreeMap::new(),
-            started: Default::default(),
-            returned: Default::default(),
+            started: BTreeSet::new(),
+            returned: BTreeSet::new(),
             returned_records: BTreeMap::new(),
-            user_made: Default::default(),
-            released: Default::default(),
+            user_made: BTreeSet::new(),
+            released: BTreeSet::new(),
             takeover: false,
-            takeover_watch: Default::default(),
+            takeover_watch: Watch::default(),
             requests: Requests::default(),
             keyboard_borrows: 0,
             pointer: None,
+            reported_popup: None,
             handover_serial: 0,
             record_serial: BTreeMap::new(),
             next_record_serial: 0,
             given_back: BTreeMap::new(),
             give_back_serial: 0,
             handing_over: BTreeMap::new(),
-            given: Default::default(),
+            given: BTreeSet::new(),
             handle,
         });
     }
@@ -202,33 +207,10 @@ impl<H> Displays<H> {
         if !taken.contains(&title) {
             return title.to_string();
         }
-        (2..)
+        (2..=taken.len() + 2)
             .map(|n| format!("{title} {n}"))
             .find(|t| !taken.contains(&t.as_str()))
             .unwrap_or_else(|| title.to_string())
-    }
-
-    /// Each live display, by id, with its session and the apps it started
-    /// that are still its own: what the app's ledger keeps for the next run
-    /// (ADR 0021). A Review Display, a display the user closed, and an app
-    /// the user took back are left out, so none is handed on after a
-    /// restart (ADR 0016).
-    pub fn live_apps(&self) -> Vec<(DisplayId, String, Vec<i32>)> {
-        let mut out: Vec<_> = self
-            .list
-            .iter()
-            .filter(|d| d.is_virtual())
-            .filter_map(|d| {
-                let session = d.session()?;
-                Some((
-                    d.id,
-                    session.to_string(),
-                    d.started.iter().copied().collect(),
-                ))
-            })
-            .collect();
-        out.sort_by_key(|(id, _, _)| *id);
-        out
     }
 
     /// Each live display for the app's crash/restart ledger, including both
@@ -258,15 +240,6 @@ impl<H> Displays<H> {
         self.list.iter().filter(|d| d.is_virtual())
     }
 
-    /// Ids of live virtual Agent Displays.
-    pub fn live_virtual_ids(&self) -> Vec<DisplayId> {
-        self.list
-            .iter()
-            .filter(|d| d.is_virtual() && d.is_live())
-            .map(|d| d.id)
-            .collect()
-    }
-
     /// Ids of displays that participate in parking / arrangement.
     pub fn parkable_ids(&self) -> Vec<DisplayId> {
         self.list
@@ -293,7 +266,7 @@ impl<H> Displays<H> {
     pub fn for_session(&self, session_key: &str) -> Option<&Display<H>> {
         self.sessions
             .get(session_key)
-            .and_then(|s| s.current())
+            .and_then(crate::session::Session::current)
             .and_then(|id| self.get(id))
     }
 
@@ -337,20 +310,24 @@ impl<H> Displays<H> {
         true
     }
 
-    /// Display `id` of session `key` ended by end_display while the session goes on: the
+    /// Display `id` of session `key` ended by `end_display` while the session goes on: the
     /// apps it started become its latest live display's, with what the
     /// user said of their windows, so their next windows are the session's
     /// strays there and no display holds them against it (ADR 0016). The
     /// windows on `id` keep their records for review; the ones the user
     /// gave to another session stay given (ADR 0017).
     fn hand_on_apps(&mut self, id: DisplayId, key: &str) {
-        let Some(to) = self.sessions.get(key).and_then(|s| s.current()) else {
+        let Some(to) = self
+            .sessions
+            .get(key)
+            .and_then(crate::session::Session::current)
+        else {
             return;
         };
         let Some(from) = self.get_mut(id) else {
             return;
         };
-        let started = std::mem::take(&mut from.started);
+        let started = core::mem::take(&mut from.started);
         let returned = from.returned.clone();
         let user_made = from.user_made.clone();
         let released = from.released.clone();
@@ -516,12 +493,5 @@ impl<H> Displays<H> {
         ids.into_iter()
             .filter(|&id| self.end(id, EndReason::Disconnected))
             .collect()
-    }
-
-    /// End every display a closed connection owned immediately. Each session's
-    /// Window Access ends once, with its last display.
-    pub fn connection_closed(&mut self, connection: u64) -> Vec<DisplayId> {
-        self.connection_disconnected(connection, 0);
-        self.expire_disconnected(0, 0)
     }
 }

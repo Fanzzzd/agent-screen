@@ -3,9 +3,11 @@
 
 use crate::ios_coredevice::REMOUNT_GUARD_MAX_REPLACEMENTS;
 use crate::ios_coredevice::REMOUNT_GUARD_WINDOW;
-use std::collections::BTreeMap;
-use std::collections::VecDeque;
-use std::time::Duration;
+#[cfg(not(test))]
+use crate::prelude::*;
+use alloc::collections::BTreeMap;
+use alloc::collections::VecDeque;
+use core::time::Duration;
 
 /// Verdict from [`RemountGuard::try_replace`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

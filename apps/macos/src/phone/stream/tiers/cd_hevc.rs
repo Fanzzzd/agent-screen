@@ -42,7 +42,7 @@ impl Drop for CdHevcTransport {
         let frame_cb = self.frame_cb.clone();
         runtime::rt().spawn(async move {
             if let Err(err) = handle.set_viewer_held(false, Some(frame_cb)).await {
-                log::debug!("phone stream {udid}: release cd-hevc viewer hold failed: {err}");
+                tracing::debug!("phone stream {udid}: release cd-hevc viewer hold failed: {err}");
             }
         });
     }
@@ -72,11 +72,11 @@ pub(super) fn open(
             ever_live: false,
         })),
         Ok(Err(detail)) => {
-            log::warn!("phone stream {udid}: cd-hevc open failed: {detail}");
+            tracing::warn!("phone stream {udid}: cd-hevc open failed: {detail}");
             Err(StreamFault::plain(detail))
         }
         Err(_) => {
-            log::warn!("phone stream {udid}: cd-hevc open timed out");
+            tracing::warn!("phone stream {udid}: cd-hevc open timed out");
             Err(StreamFault::plain(
                 "CoreDevice display stream timed out starting",
             ))

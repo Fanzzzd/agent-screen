@@ -7,41 +7,42 @@
 
 use crate::i18n::t;
 use crate::ui::kit::{
-    self, BUTTONS, GAP, PADDING, RADIUS, REASON, TITLE, Tone, card_button, reason_text, title_row,
+    self, BUTTONS, GAP, PADDING, RADIUS, REASON, TITLE, Tone, button_row, card_button, dialog,
+    reason_text, title_row,
 };
 use crate::ui::shell::{Shell, tell};
 use crate::ui::theme;
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, Render, Role, SharedString,
-    StatefulInteractiveElement, Styled, WeakEntity, Window, div, px,
+    Context, InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement,
+    Styled, WeakEntity, Window, div, px,
 };
 
 /// The card's height: fixed, so the panel can be placed before it paints.
-pub fn height() -> f32 {
+pub(crate) fn height() -> f32 {
     PADDING * 2. + TITLE + REASON + BUTTONS + GAP * 2.
 }
 
 /// What the card shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Shown {
+pub(crate) struct Shown {
     pub version: String,
     /// Restart to Update was pressed while agents use this many displays.
     pub warn: Option<usize>,
 }
 
-pub struct UpdateCard {
+pub(crate) struct UpdateCard {
     shell: WeakEntity<Shell>,
     pub shown: Option<Shown>,
 }
 
 impl UpdateCard {
-    pub fn new(shell: WeakEntity<Shell>) -> Self {
+    pub(crate) fn new(shell: WeakEntity<Shell>) -> Self {
         Self { shell, shown: None }
     }
 }
 
 /// The one line Restart to Update shows while agents use `n` displays.
-pub fn warning(n: usize) -> String {
+pub(crate) fn warning(n: usize) -> String {
     if n == 1 {
         t(
             "Restarting ends the display an agent is using.",
@@ -60,7 +61,7 @@ impl Render for UpdateCard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // One outline, the card's border, and one shadow, the card's own
         // (`native::own_shadow`).
-        theme::shadowed(RADIUS, self.card(window, cx))
+        theme::shadowed(kit::Panel::Floating, RADIUS, self.card(window, cx))
     }
 }
 
@@ -89,6 +90,7 @@ impl UpdateCard {
                 .child(warning(n)),
             None => div().child(
                 reason_text(
+                    "update-reason",
                     t(
                         "Restart now, or it installs by itself once no display is in use or waiting for review.",
                         "现在重启即可更新。否则会在没有显示器使用中或待查看时自动安装。",
@@ -100,28 +102,11 @@ impl UpdateCard {
                 .text_color(theme.secondary),
             ),
         };
-        div()
-            .id("update-card")
-            .role(Role::Dialog)
-            .aria_label(SharedString::from(title.clone()))
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap(px(GAP))
-            .p(px(PADDING - 1.))
-            .bg(theme.card)
-            .border_2()
-            .border_color(theme.card_border)
-            .rounded(px(RADIUS))
-            .text_color(theme.label)
+        dialog("update-card", title.clone(), false, &theme)
             .child(title_row("icons/check.svg", theme.accent, title, None))
             .child(line)
             .child(
-                div()
-                    .h(px(BUTTONS))
-                    .flex_none()
-                    .flex()
-                    .gap(px(8.))
+                button_row()
                     .child(
                         card_button(
                             "update-restart",
@@ -135,14 +120,14 @@ impl UpdateCard {
                         )
                         .flex_1()
                         .on_click(move |_, _, cx| {
-                            tell(&restart, cx, |shell, cx| shell.update_restart(cx))
+                            tell(&restart, cx, Shell::update_restart);
                         }),
                     )
                     .child(
                         card_button("update-later", t("Later", "稍后"), Tone::Plain, &theme)
                             .px(px(14.))
                             .on_click(move |_, _, cx| {
-                                tell(&later, cx, |shell, cx| shell.update_later(cx))
+                                tell(&later, cx, Shell::update_later);
                             }),
                     ),
             )

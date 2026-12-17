@@ -22,7 +22,7 @@ pub(super) async fn report_context(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    let key = p.string("sessionKey").unwrap_or_default();
+    let key = super::wire::report_context_session_key(p);
     let (ids, labels) = core.read_with(cx, |c, _| {
         let ids = c.displays.of_session(&key);
         let labels: Vec<String> = ids
@@ -32,16 +32,11 @@ pub(super) async fn report_context(
             .collect();
         (ids, labels)
     });
-    let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
-    let (automatic, consent, aerospace) = shell
-        .update(cx, |shell, _| {
-            (
-                shell.reports.automatic,
-                shell.reports.consent,
-                shell.aerospace_running(),
-            )
-        })
-        .map_err(|e| ControlError::failed(e.to_string()))?;
+    let crate::control::ui_bridge::ReportContextSnapshot {
+        automatic,
+        consent,
+        aerospace,
+    } = crate::control::ui_bridge::report_context(cx)?;
     let (titles, log, (name, who)) = cx
         .background_executor()
         .spawn(async move {
@@ -79,37 +74,9 @@ pub(super) async fn report_context(
 /// Queue a redacted bug report for the menu bar (ADR 0024). A relay may
 /// submit immediately when the user has already agreed on the card.
 pub(super) async fn file_report(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Value, ControlError> {
-    use agent_screen_model::report::{self as model, Filed, Via};
-    let prefix = format!(
-        "https://github.com/{}/issues/new?template={}&",
-        model::REPO,
-        model::TEMPLATE
-    );
-    let filing = model::Filing {
-        agent: p.string("agent").unwrap_or_else(|| "An agent".into()),
-        title: p
-            .string("title")
-            .ok_or_else(|| ControlError::invalid("title is required"))?,
-        fingerprint: p.string("fingerprint").unwrap_or_default(),
-        url: p
-            .string("url")
-            .filter(|u| u.starts_with(&prefix) && u.len() <= model::MAX_URL)
-            .ok_or_else(|| ControlError::invalid(format!("url must start with {prefix}")))?,
-        body: p
-            .string("body")
-            .unwrap_or_default()
-            .chars()
-            .take(20_000)
-            .collect(),
-    };
-    let via = match p.string("via").as_deref() {
-        Some("relay") => Via::Relay,
-        _ => Via::Form,
-    };
-    let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
-    let filed = shell
-        .update(cx, |shell, cx| shell.file_report(filing, via, cx))
-        .map_err(|e| ControlError::failed(e.to_string()))?;
+    use agent_screen_model::report::Filed;
+    let (filing, via) = super::wire::file_report_params(p)?;
+    let filed = crate::control::ui_bridge::file_report(filing, via, cx)?;
     Ok(match filed {
         Filed::Off => json!({ "status": "off" }),
         Filed::Send => json!({ "status": "send" }),
@@ -126,7 +93,7 @@ pub(super) async fn reset_permissions(
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     use agent_screen_model::tcc_reset::{SocketReset, socket_reset};
-    let confirmed = p.0.get("confirmed").and_then(Value::as_bool) == Some(true);
+    let confirmed = super::wire::reset_permissions_confirmed(p);
     let script = crate::mac::permissions::reset_script().map_err(ControlError::failed)?;
     let skip_settings = agent_screen_model::debug_gate::allow_socket_reset(
         cfg!(debug_assertions),
@@ -137,9 +104,7 @@ pub(super) async fn reset_permissions(
             "resetPermissions needs the user's confirmation",
         )),
         SocketReset::Ask => {
-            if let Some(shell) = crate::ui::shell::current() {
-                let _ = shell.update(cx, |shell, cx| shell.ask_reset_in_settings(cx));
-            }
+            crate::control::ui_bridge::ask_reset_in_settings(cx);
             Ok(json!({ "status": "confirm" }))
         }
         SocketReset::Run => {
@@ -150,7 +115,7 @@ pub(super) async fn reset_permissions(
                     .await;
                 match crate::mac::permissions::spawn_reset_and_clear(&script) {
                     Ok(()) => cx.update(|cx| cx.quit()),
-                    Err(error) => log::warn!("reset permissions: {error}"),
+                    Err(error) => tracing::warn!("reset permissions: {error}"),
                 }
             })
             .detach();
@@ -159,16 +124,12 @@ pub(super) async fn reset_permissions(
     }
 }
 
-pub(super) fn agent_ready(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Value, ControlError> {
+pub(super) fn agent_ready(p: &Args<'_>, cx: &mut AsyncApp) -> Value {
     // Stored and logged in English; `shell::shown_client` says it
     // in the UI's language.
-    let client = p
-        .string("client")
-        .unwrap_or_else(|| crate::ui::shell::UNNAMED_CLIENT.into());
-    if let Some(shell) = crate::ui::shell::current() {
-        let _ = shell.update(cx, |shell, cx| shell.agent_ready(client, cx));
-    }
-    Ok(json!({}))
+    let client = super::wire::agent_ready_client(p);
+    crate::control::ui_bridge::agent_ready(client, cx);
+    json!({})
 }
 
 pub(super) async fn request_help(
@@ -177,26 +138,11 @@ pub(super) async fn request_help(
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let id = display(core, p, true, cx)?;
-    let reason = p
-        .string("reason")
-        .filter(|r| !r.is_empty())
-        .ok_or_else(|| ControlError::invalid("reason is required"))?;
-    let steps = match p.0.get("steps") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|v| {
-                v.as_str()
-                    .map(String::from)
-                    .ok_or_else(|| ControlError::invalid("steps are strings"))
-            })
-            .collect::<Result<_, _>>()?,
-        Some(_) => return Err(ControlError::invalid("steps is a list of strings")),
-    };
-    let steps = agent_screen_model::model::help_steps(steps).map_err(ControlError::invalid)?;
-    // The asker's MCP server understands answers other than a
-    // Takeover (ADR 0015). One built earlier doesn't say so.
-    let answers = p.flag("answers");
+    let super::wire::RequestHelpParams {
+        reason,
+        steps,
+        answers,
+    } = super::wire::request_help_params(p)?;
     let asked = core.update(cx, |c, cx| {
         let asked = c.displays.request_help(id, reason, steps, answers);
         cx.notify();
@@ -233,16 +179,13 @@ pub(super) fn answer_help(
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let id = display(core, p, true, cx)?;
-    let words = p
-        .string("userInstruction")
-        .filter(|w| !w.trim().is_empty())
-        .ok_or_else(|| ControlError::invalid("userInstruction is required"))?;
+    let words = super::wire::answer_help_params(p)?;
     core.update(cx, |c, cx| {
         c.answer(id, Kind::Help, None, Answer::Continue, cx)
             .map_err(|why| ControlError::failed(why.message()))?;
         // The agent relayed it: its next wait needn't hear it.
         c.displays.forget_unheard(id);
-        log::info!("display {id}: Help Request answered in the conversation");
+        tracing::info!("display {id}: Help Request answered in the conversation");
         crate::mac::recording::note(
             id,
             json!({ "action": "helpAnswered", "by": "chat", "instruction": words }),
@@ -258,36 +201,31 @@ pub(super) fn request_control(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    if let Some(words) = p.string("userInstruction") {
-        let id = display(core, p, true, cx)?;
-        return chat_control(core, id, &words, p.string("control").as_deref(), cx);
-    }
-    let id = display(core, p, false, cx)?;
-    // The agent saw its step done after a Done Signal and ends the
-    // Takeover itself (ADR 0027). Refused, it says why and asks
-    // the user nothing.
-    if let Some(why) = p.string("resume").filter(|r| !r.trim().is_empty()) {
-        let signal = p
-            .int("signalId")
-            .and_then(|n| u64::try_from(n).ok())
-            .ok_or_else(|| ControlError::invalid("signalId is required with resume"))?;
-        return resume_control(core, id, signal, why, cx);
-    }
-    let reason = p
-        .string("reason")
-        .filter(|r| !r.is_empty())
-        .ok_or_else(|| ControlError::invalid("reason is required"))?;
-    let asked = core.update(cx, |c, cx| {
-        let asked = c.displays.request_control(id, reason);
-        if asked == ControlAsk::Asked {
-            cx.notify();
+    let id = display(core, p, super::wire::request_control_is_chat(p), cx)?;
+    match super::wire::request_control_params(p)? {
+        super::wire::RequestControlParams::Chat { words, to_user } => {
+            Ok(chat_control(core, id, &words, to_user, cx))
         }
-        asked
-    });
-    Ok(json!({
-        "requested": asked != ControlAsk::NotNeeded,
-        "alreadyAsked": asked == ControlAsk::AlreadyAsked,
-    }))
+        // The agent saw its step done after a Done Signal and ends the
+        // Takeover itself (ADR 0027). Refused, it says why and asks
+        // the user nothing.
+        super::wire::RequestControlParams::Resume { signal, reason } => {
+            Ok(resume_control(core, id, signal, reason, cx))
+        }
+        super::wire::RequestControlParams::Ask { reason } => {
+            let asked = core.update(cx, |c, cx| {
+                let asked = c.displays.request_control(id, reason);
+                if asked == ControlAsk::Asked {
+                    cx.notify();
+                }
+                asked
+            });
+            Ok(json!({
+                "requested": asked != ControlAsk::NotNeeded,
+                "alreadyAsked": asked == ControlAsk::AlreadyAsked,
+            }))
+        }
+    }
 }
 
 pub(super) fn withdraw_control_request(
@@ -312,14 +250,14 @@ pub(super) async fn wait_for_control(
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let id = display(core, p, false, cx)?;
+    let super::wire::WaitForControlParams {
+        timeout_seconds,
+        done_signals,
+    } = super::wire::wait_for_control_params(p);
     // The MCP server tells the agent when the user may be done
     // with a Takeover (ADR 0027). One built earlier doesn't know
     // that answer, and hears only the hand-back.
-    let hearing = Hearing::new(
-        std::time::Instant::now(),
-        p.number("timeoutSeconds"),
-        p.flag("doneSignals"),
-    );
+    let hearing = Hearing::new(std::time::Instant::now(), timeout_seconds, done_signals);
     let wait = core.update(cx, |c, _| c.displays.wait_for_control(id));
     // What still waits for the user, when the wait ends unanswered.
     let unanswered = |cx: &mut AsyncApp| {
@@ -335,8 +273,9 @@ pub(super) async fn wait_for_control(
         // while it looks, a hand-back or a Keep, is the answer.
         Wait::Later(rx) => {
             let mut rx = rx.fuse();
-            let answered =
-                |woken: Result<Woken, _>| woken.unwrap_or(Woken::of(None, Resolution::Ended));
+            let answered = |woken: Result<Woken, _>| {
+                woken.unwrap_or_else(|_| Woken::of(None, Resolution::Ended))
+            };
             loop {
                 let step = core.read_with(cx, |c, _| {
                     c.displays
@@ -349,7 +288,7 @@ pub(super) async fn wait_for_control(
                         futures::pin_mut!(sleep);
                         futures::select_biased! {
                             woken = rx => break answered(woken),
-                            _ = sleep => {}
+                            () = sleep => {}
                         }
                     }
                     Step::Look(found) => {
@@ -361,16 +300,17 @@ pub(super) async fn wait_for_control(
                         let shot = futures::select_biased! {
                             woken = rx => break answered(woken),
                             shot = look => shot,
-                            _ = limit => None,
+                            () = limit => None,
                         };
                         // Told only if it still stands: the user
                         // may have come back meanwhile.
-                        let heard = core.update(cx, |c, _| {
+                        let heard = core.update(cx, |c, cx| {
+                            c.user_input(cx);
                             c.displays
                                 .hear_done_signal(id, found.id, std::time::Instant::now())
                         });
                         if let Some(signal) = heard {
-                            log::info!(
+                            tracing::info!(
                                 "display {id}: a wait for control hears Done Signal {}: {}",
                                 signal.id,
                                 signal.signal.tag()
@@ -378,7 +318,7 @@ pub(super) async fn wait_for_control(
                             done = Some((signal, shot));
                             break unanswered(cx);
                         }
-                        log::info!(
+                        tracing::info!(
                             "display {id}: Done Signal {} was withdrawn while the wait looked",
                             found.id
                         );
@@ -406,7 +346,7 @@ pub(super) async fn wait_for_control(
     // hand-back, as after a passkey that ended in seconds.
     let idle = core
         .read_with(cx, |c, _| c.displays.get(id).is_some_and(|d| d.takeover))
-        .then(|| crate::mac::ime::user_idle().floor() as u64);
+        .then(|| crate::num::round_u64(crate::mac::ime::user_idle().floor()));
     let mut out = woken.to_json(closed);
     if let Some(reason) = ended {
         let kind = core.read_with(cx, |c, _| {

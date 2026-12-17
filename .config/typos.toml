@@ -14,8 +14,6 @@ extend-exclude = [
     "crates/model/src/typing.rs",
     # Intentional truncated JSONC parser error fixture (`{"a": tru}`).
     "crates/mcp/src/install/jsonc.rs",
-    # Local HTML prototype fixture.
-    "docs/prototypes/",
 ]
 
 [default]
@@ -33,8 +31,14 @@ extend-ignore-re = [
 
 [default.extend-words]
 # Apple / macOS / Linux / OpenSSL domain terms.
+# Numerator field of Apple's mach_timebase_info.
+numer = "numer"
 udid = "udid"
 UDID = "UDID"
+# usbmuxd ReadBUID and the Core Audio transport FourCC.
+buid = "buid"
+BUID = "BUID"
+othr = "othr"
 replayd = "replayd"
 EIS = "EIS"
 caf = "caf"

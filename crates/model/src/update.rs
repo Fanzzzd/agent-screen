@@ -19,6 +19,8 @@
 //!    and below that patch's release, and later nightlies rank above
 //!    earlier ones, as Sparkle compares them.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 /// How often Sparkle checks the feed while the app runs: every 4 hours.
 /// A release then reaches a user who keeps the app running within half a
 /// working day, where the daily check took up to a day, and the feed is
@@ -47,22 +49,22 @@ pub enum Channel {
 }
 
 impl Channel {
-    pub const ALL: [Channel; 2] = [Channel::Stable, Channel::Nightly];
+    pub const ALL: [Self; 2] = [Self::Stable, Self::Nightly];
 
     /// The name the setting's file and the control socket use.
     pub fn as_str(self) -> &'static str {
         match self {
-            Channel::Stable => "stable",
-            Channel::Nightly => "nightly",
+            Self::Stable => "stable",
+            Self::Nightly => "nightly",
         }
     }
 
     /// A channel from `as_str`'s names. None for anything else, such as a
     /// value a later version writes; the caller reads that as Stable.
-    pub fn parse(text: &str) -> Option<Channel> {
+    pub fn parse(text: &str) -> Option<Self> {
         match text.trim() {
-            "stable" => Some(Channel::Stable),
-            "nightly" => Some(Channel::Nightly),
+            "stable" => Some(Self::Stable),
+            "nightly" => Some(Self::Nightly),
             _ => None,
         }
     }
@@ -70,10 +72,10 @@ impl Channel {
     /// The feed Sparkle reads on this channel, for `repo` ("owner/name").
     pub fn feed_url(self, repo: &str) -> String {
         match self {
-            Channel::Stable => {
+            Self::Stable => {
                 format!("https://github.com/{repo}/releases/latest/download/appcast.xml")
             }
-            Channel::Nightly => {
+            Self::Nightly => {
                 format!("https://github.com/{repo}/releases/download/{NIGHTLY_TAG}/appcast.xml")
             }
         }
@@ -155,6 +157,10 @@ pub fn sparkle_version(version: &str) -> String {
 /// One Agent Display or Phone Display, as the install gate sees it.
 /// Spares aren't Agent Displays and never get here.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts of one display's use"
+)]
 pub struct DisplayUse {
     /// An Agent Session uses it: live, Takeover or not.
     pub agent: bool,

@@ -168,10 +168,10 @@ impl Script {
     }
 
     /// The borrow's `Watch`, read as `type_keys` reads it.
-    fn watch(&self, mode: agent_screen_model::autonomy::Mode) -> Watch {
+    fn watch(&self, mode: Mode) -> Watch {
         let hold_id = (mode.acts() && self.hold).then_some(1);
         Watch {
-            yolo: hold_id.is_some() && mode == agent_screen_model::autonomy::Mode::Yolo,
+            yolo: hold_id.is_some() && mode == Mode::Yolo,
             hold_id,
             started_token: self
                 .observer_state()
@@ -247,7 +247,7 @@ impl Desk for Script {
         self.paused_at.is_some_and(|at| self.clock >= at)
     }
 
-    fn post(&mut self, _chord: &KeyChord, down: bool) {
+    fn post(&mut self, _chord: KeyChord, down: bool) {
         self.note_and_post();
         self.posts.push((self.clock, down));
     }
@@ -260,7 +260,7 @@ impl Desk for Script {
 fn keys(count: usize) -> Vec<KeyChord> {
     let key = KeyChord {
         code: 0,
-        modifiers: Default::default(),
+        modifiers: crate::keychord::Modifiers::default(),
     };
     vec![key; count]
 }

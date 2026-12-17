@@ -35,16 +35,23 @@ fn test() -> Result<()> {
         .display_id()
         .context("create_display gave no display_id")?;
     let result = panel(&client, display_id);
-    let _ = client.tool("end_display", json!({ "display_id": display_id }));
+    client
+        .tool("end_display", json!({ "display_id": display_id }))
+        .ok();
     if !quit_app("Preview") {
-        let _ = Command::new("/usr/bin/pkill")
+        Command::new("/usr/bin/pkill")
             .args(["-x", "Preview"])
-            .status();
+            .status()
+            .ok();
     }
     client.close();
     result
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "screen points scaled to pixels are far inside i64"
+)]
 fn panel(client: &McpClient, display_id: u64) -> Result<()> {
     let computer = |mut args: Value| {
         args["display_id"] = json!(display_id);
@@ -126,7 +133,7 @@ fn panel(client: &McpClient, display_id: u64) -> Result<()> {
         let image = computer(json!({ "action": "screenshot" }))?.image();
         let wanted = std::env::var("SNAP").is_ok_and(|v| !v.is_empty());
         if let Some(image) = image.filter(|i| wanted && !i.is_empty()) {
-            std::fs::write(format!("/tmp/op-{name}.png"), image)?;
+            fs_err::write(format!("/tmp/op-{name}.png"), image)?;
         }
         Ok(())
     };

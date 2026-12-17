@@ -3,9 +3,10 @@
 //! apps are known to close them in the background. The rules are in
 //! `agent_screen_model::popup_hold`.
 
+use parking_lot::{Condvar, Mutex};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use agent_screen_model::open_menu::Listed;
@@ -79,15 +80,14 @@ impl Clicked {
     }
 
     /// One look of the watcher's: `now` is the window list, front to back,
-    /// and `front` the front app read with it, None when no watch had
-    /// asked for it before the read.
-    fn look(&mut self, now: &[Listed], front: Option<Option<i32>>) {
+    /// and `front` the front app read with it.
+    fn look(&mut self, now: &[Listed], front: FrontRead) {
         let late = self.late();
         let in_front = match front {
-            Some(front) => front == Some(self.pid),
+            FrontRead::Read(front) => front == Some(self.pid),
             // This watch asks only since the read: its next look has it.
-            None if late || self.asks_front() => return,
-            None => false,
+            FrontRead::Unread if late || self.asks_front() => return,
+            FrontRead::Unread => false,
         };
         self.watch
             .look(&self.before, now, self.pid, self.area, || in_front);
@@ -105,7 +105,7 @@ impl Clicked {
     }
 
     fn log(&self) {
-        log::debug!(
+        tracing::debug!(
             "popups: the watch of app {} on display {} ended after {} looks in {} ms, {} ms apart at most, {} us of reads, {} us of CPU: opened {}, closed {}, elsewhere {}",
             self.pid,
             self.display,
@@ -122,27 +122,25 @@ impl Clicked {
 }
 
 /// One click's watch, for the click to say what came of it.
-pub struct Watching(u64);
+pub(crate) struct Watching(u64);
 
 /// The longest a watch runs whose click never reports itself sent.
 const WATCH_LIMIT: Duration = Duration::from_secs(5);
 
 /// App `pid` closes its pop-ups when it leaves the front.
-pub fn learn(pid: i32) {
-    if let Ok(mut learned) = LEARNED.lock()
-        && learned.insert(pid)
-    {
-        log::info!("popups: app {pid} shows its pop-ups only while in front");
+pub(crate) fn learn(pid: i32) {
+    if LEARNED.lock().insert(pid) {
+        tracing::info!("popups: app {pid} shows its pop-ups only while in front");
     }
 }
 
-pub fn learned(pid: i32) -> bool {
-    LEARNED.lock().is_ok_and(|learned| learned.contains(&pid))
+pub(crate) fn learned(pid: i32) -> bool {
+    LEARNED.lock().contains(&pid)
 }
 
 /// The on-screen windows before a click, for `watch` and
 /// `popup_hold::opened`.
-pub fn before() -> Vec<Listed> {
+pub(crate) fn before() -> Vec<Listed> {
     cg::on_screen_listed()
 }
 
@@ -154,10 +152,11 @@ pub fn before() -> Vec<Listed> {
 ///
 /// One thread watches for every click (`watcher`), and sleeps while there
 /// is none.
-pub fn watch(display: DisplayId, pid: i32, before: Vec<Listed>) -> Watching {
+pub(crate) fn watch(display: DisplayId, pid: i32, before: Vec<Listed>) -> Watching {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let area = cg::display_bounds(display);
-    if let Ok(mut watches) = WATCHES.lock() {
+    {
+        let mut watches = WATCHES.lock();
         // The oldest of a display's goes when it has too many.
         let kept = watches.iter().filter(|c| c.display == display).count();
         if kept >= KEPT
@@ -194,7 +193,7 @@ fn watcher() {
             .name("popup-watch".into())
             .spawn(watching);
         if let Err(why) = spawned {
-            log::warn!("popups: no thread to watch pop-ups with: {why}");
+            tracing::warn!("popups: no thread to watch pop-ups with: {why}");
         }
     });
 }
@@ -210,6 +209,7 @@ fn watcher() {
 fn watching() {
     // The looks must come on time while the Mac is busy, as during a
     // build: a late one is a pop-up missed.
+    // SAFETY: sets the calling thread's own QoS class; the arguments are a valid class and a zero relative priority, and nothing is shared with other threads.
     unsafe {
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
     }
@@ -218,15 +218,10 @@ fn watching() {
         // Sleep until a click is watched. Then, under the lock: whose
         // windows to read anew, and whether to read the front app.
         let (pids, asks_front) = {
-            let Ok(mut watches) = WATCHES.lock() else {
-                return;
-            };
+            let mut watches = WATCHES.lock();
             while !watches.iter().any(|c| !c.watch.finished()) {
                 scene = Scene::default();
-                watches = match WAKE.wait(watches) {
-                    Ok(watches) => watches,
-                    Err(_) => return,
-                };
+                WAKE.wait(&mut watches);
             }
             let active = || watches.iter().filter(|c| !c.watch.finished());
             // A new watch's list is the newest reading of those windows.
@@ -241,14 +236,16 @@ fn watching() {
         // pop-up gone.
         let (began, cpu) = (Instant::now(), thread_cpu());
         let now = scene.look(&pids);
-        let front = asks_front.then(|| objc2::rc::autoreleasepool(|_| super::app::frontmost_pid()));
+        let front = if asks_front {
+            FrontRead::Read(objc2::rc::autoreleasepool(|_| super::app::frontmost_pid()))
+        } else {
+            FrontRead::Unread
+        };
         let (took, used) = (began.elapsed(), thread_cpu().saturating_sub(cpu));
         // The next look comes as soon as the watch that needs it soonest
         // asks (`Watch::look_in_ms`).
         let mut pause = popup_hold::WATCH_OPEN_LOOK_MS;
-        let Ok(mut watches) = WATCHES.lock() else {
-            return;
-        };
+        let mut watches = WATCHES.lock();
         for clicked in watches.iter_mut().filter(|c| !c.watch.finished()) {
             clicked.spent += took;
             clicked.cpu += used;
@@ -256,12 +253,7 @@ fn watching() {
             pause = pause.min(clicked.watch.look_in_ms());
         }
         // A new click's watch ends the pause: its first look comes at once.
-        if WAKE
-            .wait_timeout(watches, Duration::from_millis(pause))
-            .is_err()
-        {
-            return;
-        }
+        WAKE.wait_for(&mut watches, Duration::from_millis(pause));
     }
 }
 
@@ -271,8 +263,23 @@ fn thread_cpu() -> Duration {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
-    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+    // SAFETY: `&raw mut time` points to a live, writable `timespec`, and the clock id is a valid per-thread CPU-time clock.
+    let status = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut time) };
+    if status != 0 {
+        return Duration::ZERO;
+    }
+    Duration::new(
+        u64::try_from(time.tv_sec).unwrap_or(0),
+        u32::try_from(time.tv_nsec).unwrap_or(0),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum FrontRead {
+    /// No watch had asked for it before the read.
+    Unread,
+    /// The front app's pid, None when there is none.
+    Read(Option<i32>),
 }
 
 /// What the watcher knows of the windows on screen, so that a look reads
@@ -300,7 +307,7 @@ impl Scene {
     /// seen before, and of one of the apps watched (`pids`) that came on
     /// screen while watching, which may still fade in or move.
     fn look(&mut self, pids: &[i32]) -> Vec<Listed> {
-        let me = std::process::id() as i32;
+        let me = crate::num::own_pid();
         let ids = cg::on_screen_ids_ordered();
         let mut unlisted = false;
         for &id in &ids {
@@ -340,10 +347,8 @@ impl Scene {
 /// earlier clicks there look no more, since this input may close a pop-up
 /// itself, as a choice in a menu does. What they saw stays for the next
 /// reply (`Watch::cut`).
-pub fn acted(display: DisplayId) {
-    let Ok(mut watches) = WATCHES.lock() else {
-        return;
-    };
+pub(crate) fn acted(display: DisplayId) {
+    let mut watches = WATCHES.lock();
     for clicked in watches.iter_mut().filter(|c| c.display == display) {
         if !clicked.watch.finished() {
             clicked.watch.cut();
@@ -354,19 +359,16 @@ pub fn acted(display: DisplayId) {
 
 impl Watching {
     /// The click went out just now.
-    pub fn sent(&self) {
-        if let Ok(mut watches) = WATCHES.lock()
-            && let Some(clicked) = watches.iter_mut().find(|c| c.id == self.0)
-        {
+    pub(crate) fn sent(&self) {
+        let mut watches = WATCHES.lock();
+        if let Some(clicked) = watches.iter_mut().find(|c| c.id == self.0) {
             clicked.sent = Some(Instant::now());
         }
     }
 
     /// The click sent nothing after all: no note for it.
-    pub fn forget(self) {
-        if let Ok(mut watches) = WATCHES.lock() {
-            watches.retain(|c| c.id != self.0);
-        }
+    pub(crate) fn forget(self) {
+        WATCHES.lock().retain(|c| c.id != self.0);
     }
 }
 
@@ -378,10 +380,10 @@ impl Watching {
 /// what the watch read with the change (`Watch::note`), not what is in
 /// front as the reply comes. A pop-up that opened and closed in the
 /// background teaches that the app shows them only in front.
-pub fn take_note(display: DisplayId) -> Option<BackgroundNote> {
+pub(crate) fn take_note(display: DisplayId) -> Option<BackgroundNote> {
     // Take the finished watches out.
     let mut seen = Vec::new();
-    WATCHES.lock().ok()?.retain(|clicked| {
+    WATCHES.lock().retain(|clicked| {
         let taken = clicked.display == display && clicked.watch.finished();
         if taken {
             seen.push((clicked.pid, clicked.watch.clone()));
@@ -396,9 +398,7 @@ pub fn take_note(display: DisplayId) -> Option<BackgroundNote> {
         let Some(note) = watch.note(learned(pid)) else {
             continue;
         };
-        let first = TOLD
-            .lock()
-            .is_ok_and(|mut told| told.insert((display, pid)));
+        let first = TOLD.lock().insert((display, pid));
         // What a click showed comes before what its app is known for.
         if popup_hold::tells(note, first) && (told.is_none() || note != BackgroundNote::Known) {
             told = Some(note);
@@ -408,7 +408,7 @@ pub fn take_note(display: DisplayId) -> Option<BackgroundNote> {
 }
 
 /// Whether window `window` is on screen and visible.
-pub fn open(window: u32) -> bool {
+pub(crate) fn open(window: u32) -> bool {
     cg::on_screen_ids_ordered().contains(&window)
         && cg::listed(window).is_some_and(|w| w.alpha > 0.0)
 }
@@ -416,7 +416,7 @@ pub fn open(window: u32) -> bool {
 /// A pop-up the grant was held for, as the hold ends: read before
 /// anything is put back, for `learned_from_hold`.
 #[derive(Clone, Copy, Debug)]
-pub struct Held {
+pub(crate) struct Held {
     pub pid: i32,
     pub window: u32,
     /// The session acted on the display since the pop-up opened.
@@ -428,8 +428,8 @@ pub struct Held {
 impl Held {
     /// Pop-up `window` of app `pid`, as the hold ends. Call it before the
     /// user's front app is put back.
-    pub fn at_end(pid: i32, window: u32, acted: bool) -> Held {
-        Held {
+    pub(crate) fn at_end(pid: i32, window: u32, acted: bool) -> Self {
+        Self {
             pid,
             window,
             acted,
@@ -446,7 +446,7 @@ impl Held {
     /// was not confirmed, and when the app to put back is not known. On a
     /// thread of its own: the pop-up gets `OPENS_WAIT_MS` to close, and
     /// the user's held keys must not wait for it.
-    pub fn learn_after(self, restored_to: Option<i32>) {
+    pub(crate) fn learn_after(self, restored_to: Option<i32>) {
         let end = move |open_after| HoldEnd {
             acted: self.acted,
             open_before: self.open_before,
@@ -473,7 +473,7 @@ impl Held {
 /// until it shows, for `OPENS_WAIT_MS` at most, and not after `ok` went
 /// false: the user took their pointer back. `before` is the window list
 /// from before the click. Blocks.
-pub fn opened_by_click(
+pub(crate) fn opened_by_click(
     display: DisplayId,
     pid: i32,
     before: &[Listed],
@@ -486,8 +486,8 @@ pub fn opened_by_click(
         if let Some(found) = popup_hold::opened(before, &listed, pid, area) {
             return Some(found);
         }
-        if Instant::now() >= until || !ok.load(std::sync::atomic::Ordering::Relaxed) {
-            log::debug!(
+        if Instant::now() >= until || !ok.load(Ordering::Relaxed) {
+            tracing::debug!(
                 "popups: no pop-up of app {pid} after the real click; its windows: {:?}",
                 listed
                     .iter()
@@ -520,14 +520,12 @@ static HOLD: Mutex<Option<HoldBase>> = Mutex::new(None);
 /// Real click `request` in app `pid` on `display` opened a pop-up that
 /// holds the grant; `before` is the window list from before the click.
 pub(crate) fn hold_began(request: u64, display: DisplayId, pid: i32, before: Vec<Listed>) {
-    if let Ok(mut hold) = HOLD.lock() {
-        *hold = Some(HoldBase {
-            request,
-            display,
-            pid,
-            before,
-        });
-    }
+    *HOLD.lock() = Some(HoldBase {
+        request,
+        display,
+        pid,
+        before,
+    });
 }
 
 /// A pop-up of the held app open on its display, for the hold of real
@@ -537,7 +535,6 @@ pub(crate) fn hold_began(request: u64, display: DisplayId, pid: i32, before: Vec
 pub(crate) fn held_open(request: u64, window: u32) -> Option<u32> {
     let (display, pid, before) = HOLD
         .lock()
-        .ok()?
         .as_ref()
         .filter(|hold| hold.request == request)
         .map(|hold| (hold.display, hold.pid, hold.before.clone()))?;

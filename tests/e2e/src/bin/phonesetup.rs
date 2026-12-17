@@ -21,7 +21,7 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, check, debug_pid, instance, json, run, sleep_ms, start_test_app, stop_test_app,
+    Control, Value, check, debug_pid, json, run_e2e_only, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::Result;
 
@@ -30,16 +30,14 @@ const MIRRORING: &str = "ios-mirror:default";
 const NOTE: &str = "Connected via USB. Start WebDriverAgent on port 8100 (or set AGENTSCREEN_WDA_URL), or use iPhone Mirroring.";
 
 fn main() -> ExitCode {
-    if instance().as_deref() != Some("e2e") {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e_only(|| {
         stop_test_app();
         let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test());
         if let Ok(control) = Control::connect() {
             for id in [USB, MIRRORING] {
-                let _ = control.call("debugRemovePhone", json!({ "phoneId": id }));
+                control
+                    .call("debugRemovePhone", json!({ "phoneId": id }))
+                    .ok();
             }
         }
         stop_test_app();

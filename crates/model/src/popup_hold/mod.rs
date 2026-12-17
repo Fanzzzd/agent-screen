@@ -18,10 +18,13 @@
 //! pop-up closes as it opens, or never shows. The reply then says why, and
 //! to make the click that opens one with `real_input`.
 
+use crate::display_policy::ControlOp;
 use crate::input_queue::Opened;
 use crate::keychord::KeyChord;
 use crate::model::Rect;
 use crate::open_menu::{Listed, MENU_LAYER, Menu};
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// The longest a held grant keeps the agent's app in front, in ms, from
 /// the click that began the hold or from the session's last typing.
@@ -107,14 +110,21 @@ pub fn after_click(transient: Option<&Transient>, opened_by: Opened, now: u64) -
     }
 }
 
-/// Whether control method `method` is an input that, once it has run for
+/// Whether display-scoped operation `op` is an input that, once it has run for
 /// the holding session on the held display, ends the hold: it chose in the
 /// pop-up, or went elsewhere. A pointer move and a press still held end
 /// nothing: a hover opens a submenu, and the release follows.
-pub fn is_next_input(method: &str) -> bool {
+pub const fn is_next_input(op: ControlOp) -> bool {
     matches!(
-        method,
-        "click" | "mouseUp" | "drag" | "scroll" | "key" | "holdKey" | "type" | "elementAction"
+        op,
+        ControlOp::Click
+            | ControlOp::MouseUp
+            | ControlOp::Drag
+            | ControlOp::Scroll
+            | ControlOp::Key
+            | ControlOp::HoldKey
+            | ControlOp::Type
+            | ControlOp::ElementAction
     )
 }
 
@@ -137,21 +147,21 @@ pub enum Next {
 }
 
 impl Next {
-    /// What control method `method` is, with its `keys` for a key and its
+    /// What display-scoped operation `op` is, with its `keys` for a key and its
     /// `text` for typed text. Keys that do not parse are `Other`: the call
     /// is refused before it sends anything.
-    pub fn of(method: &str, keys: Option<&str>, text: Option<&str>) -> Self {
+    pub fn of(op: Option<ControlOp>, keys: Option<&str>, text: Option<&str>) -> Self {
         /// Return, keypad Enter, Tab and Escape.
         const MOVE_ON: [u16; 4] = [36, 76, 48, 53];
-        match method {
-            "key" | "holdKey" => match keys.map(KeyChord::parse_sequence) {
+        match op {
+            Some(ControlOp::Key | ControlOp::HoldKey) => match keys.map(KeyChord::parse_sequence) {
                 Some(Ok(chords)) if chords.iter().any(|c| MOVE_ON.contains(&c.code)) => {
                     Self::MovesOn
                 }
                 Some(Ok(_)) => Self::Typing,
                 _ => Self::Other,
             },
-            "type" => match text {
+            Some(ControlOp::Type) => match text {
                 Some(text) if text.contains(['\n', '\r', '\t']) => Self::MovesOn,
                 Some(_) => Self::Typing,
                 None => Self::Other,
@@ -250,6 +260,10 @@ impl BackgroundNote {
 /// it, the app is in front or not (`app_front`), and its pop-ups are known
 /// to close when it leaves the front (`learned`). An app in front shows
 /// its pop-ups, and one that closed there closed for another reason.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "public API: each flag is one independent fact"
+)]
 pub fn background_note(
     seen_open: bool,
     seen_closed: bool,
@@ -281,6 +295,10 @@ pub fn learns(seen_open: bool, seen_closed: bool, app_front: bool) -> bool {
 
 /// How a hold ended, for `learned_from_hold`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about how a hold ended"
+)]
 pub struct HoldEnd {
     /// The session acted on the display after the click that opened the
     /// pop-up: that input may have closed it, as a choice in a menu does.
@@ -322,6 +340,10 @@ pub fn learned_from_hold(owner: i32, end: HoldEnd) -> bool {
 /// What happened to the app's pop-ups after a background click, from looks
 /// at the window list.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent sightings of the app's pop-ups, read by the macOS side"
+)]
 pub struct Watch {
     pub seen_open: bool,
     pub seen_closed: bool,

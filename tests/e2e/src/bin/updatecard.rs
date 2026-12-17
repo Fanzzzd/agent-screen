@@ -24,7 +24,7 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_screen_tests::{
-    Control, McpClient, check, instance, json, open_stage, quit_app, run, running, skip, sleep_ms,
+    Control, McpClient, check, e2e_main, json, open_stage, quit_app, run, running, skip, sleep_ms,
     start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
@@ -37,19 +37,17 @@ const ENV: &[(&str, &str)] = &[
 ];
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if running("Calculator") {
-        skip("Calculator is running and may be yours");
-    }
-    run(|| {
-        start_test_app(ENV)?;
-        let result = test();
-        quit_app("Calculator");
-        stop_test_app();
-        result
+    e2e_main(|| {
+        if running("Calculator") {
+            skip("Calculator is running and may be yours");
+        }
+        run(|| {
+            start_test_app(ENV)?;
+            let result = test();
+            quit_app("Calculator");
+            stop_test_app();
+            result
+        })
     })
 }
 

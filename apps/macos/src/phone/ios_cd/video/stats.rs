@@ -1,9 +1,9 @@
 //! What a running stream counts: packets, feedback, decoded frames and
 //! their rate, first-frame time, and what the phone answered at setup.
 
+use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Live atomic metrics for a running [`super::CdVideoStream`].
@@ -55,10 +55,7 @@ impl VideoStats {
                 // Another frame won the race.
             }
         }
-        let mut recent = self
-            .recent_frames
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut recent = self.recent_frames.lock();
         recent.push_back(at);
         let cutoff = at.checked_sub(Duration::from_secs(1)).unwrap_or(at);
         while recent.front().is_some_and(|&t| t < cutoff) {
@@ -73,10 +70,7 @@ impl VideoStats {
     pub(crate) fn fps(&self) -> f64 {
         let now = Instant::now();
         let cutoff = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
-        let mut recent = self
-            .recent_frames
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut recent = self.recent_frames.lock();
         while recent.front().is_some_and(|&t| t < cutoff) {
             recent.pop_front();
         }

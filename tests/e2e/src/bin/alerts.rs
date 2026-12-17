@@ -1,9 +1,9 @@
 //! A system alert that lands on an Agent Display goes to the main display
 //! (issue #22). The script shows two alerts in turn and moves each onto the
 //! display; Agent Screen moves it back within 2 s. The first is its own
-//! alert, drawn by UserNotificationCenter as macOS's prompts are. The second
-//! stands in for the Apple Account sign-in alert, which FollowUpUI draws:
-//! `tools/followup.swift` run as a binary named FollowUpUI. Each alert shows
+//! alert, drawn by `UserNotificationCenter` as macOS's prompts are. The second
+//! stands in for the Apple Account sign-in alert, which `FollowUpUI` draws:
+//! `tools/followup.swift` run as a binary named `FollowUpUI`. Each alert shows
 //! on the user's screen for a moment at the start and the end, after a
 //! countdown there.
 //!
@@ -12,27 +12,20 @@
 use std::process::{Child, ExitCode};
 
 use agent_screen_tests::{
-    Control, allow_on_your_screen, check, command, instance, json, out, pid_of, probe, run,
-    sign_step, sleep_ms, start_test_app, stop_test_app, tool,
+    Control, allow_on_your_screen, check, command, json, out, pid_of, probe, run_e2e, sign_step,
+    sleep_ms, tool, with_test_app,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         allow_on_your_screen(
             "FollowUpUI",
             u64::MAX,
             "the stand-in alert shows there by design: Agent Screen sends system alerts to your screen",
         );
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test();
-        stop_test_app();
-        result
+        with_test_app(&[("AGENTSCREEN_LANG", "en")], test)
     })
 }
 
@@ -59,11 +52,10 @@ fn alert_window(pid: u32) -> Option<Alert> {
         })
 }
 
-/// The stand-in for FollowUpUI: tools/followup.swift under that name.
 fn follow_up() -> Result<Child> {
     let built = tool("followup")?;
     let named = out().join("FollowUpUI");
-    std::fs::copy(&built, &named)?;
+    fs_err::copy(&built, &named)?;
     Ok(command(&named).arg("20").spawn()?)
 }
 
@@ -97,7 +89,7 @@ fn test() -> Result<()> {
             pid.context("the test alert didn't show")?,
         )
     })();
-    let _ = alert.kill();
+    alert.kill().ok();
     result?;
 
     sign_step("an Apple Account sign-in alert from FollowUpUI");
@@ -110,11 +102,13 @@ fn test() -> Result<()> {
         sleep_ms(100);
     }
     let result = sent_home(&control, &bounds, "FollowUpUI", pid);
-    let _ = follow.kill();
-    let _ = control.call(
-        "endDisplay",
-        json!({ "sessionKey": "alerts", "displayId": id }),
-    );
+    follow.kill().ok();
+    control
+        .call(
+            "endDisplay",
+            json!({ "sessionKey": "alerts", "displayId": id }),
+        )
+        .ok();
     result
 }
 

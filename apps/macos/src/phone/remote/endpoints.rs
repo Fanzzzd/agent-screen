@@ -13,7 +13,7 @@ use agent_screen_model::remote_phone::{
     MeshSnapshot, RemoteEndpoint, RemoteKind, RemotePhones, parse_eramesh_status,
     parse_remote_input, parse_tailscale_status,
 };
-use std::sync::PoisonError;
+
 use std::time::{Duration, Instant};
 
 const MESH_CACHE_TTL: Duration = Duration::from_secs(10);
@@ -21,7 +21,7 @@ const MESH_CACHE_TTL: Duration = Duration::from_secs(10);
 /// Load persisted remote phones from `crates/store` (ADR 0035). Safe to call
 /// multiple times; only hits SQLite once.
 pub(crate) fn load_from_store() {
-    let mut g = state().lock().unwrap_or_else(PoisonError::into_inner);
+    let mut g = state().lock();
     if g.loaded {
         return;
     }
@@ -33,7 +33,7 @@ pub(crate) fn load_from_store() {
 
 fn save_to_store(saved: &RemotePhones) {
     if !crate::state::store().put(saved) {
-        log::warn!("phone: failed to persist remote-phones record");
+        tracing::warn!("phone: failed to persist remote-phones record");
     }
 }
 
@@ -65,12 +65,7 @@ fn env_endpoints() -> Vec<RemoteEndpoint> {
 /// All active remote endpoints (saved in store + any `AGENTSCREEN_REMOTE_PHONES`).
 pub(crate) fn endpoints() -> Vec<RemoteEndpoint> {
     load_from_store();
-    let mut list = state()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .saved
-        .endpoints
-        .clone();
+    let mut list = state().lock().saved.endpoints.clone();
     for ep in env_endpoints() {
         let id = ep.phone_id();
         if !list.iter().any(|existing| existing.phone_id() == id) {
@@ -93,12 +88,12 @@ pub(crate) fn add_endpoint(endpoint: RemoteEndpoint) -> RemoteEndpoint {
     let mut normalized = RemotePhones::default();
     normalized.upsert(endpoint.clone());
     let saved_ep = normalized.endpoints.pop().unwrap_or(endpoint);
-    let mut g = state().lock().unwrap_or_else(PoisonError::into_inner);
+    let mut g = state().lock();
     g.saved.upsert(saved_ep.clone());
     let snapshot = g.saved.clone();
     drop(g);
     {
-        let mut b = adb_backoff().lock().unwrap_or_else(PoisonError::into_inner);
+        let mut b = adb_backoff().lock();
         b.reset(&raw_addr);
         if saved_ep.addr_string() != raw_addr {
             b.reset(&saved_ep.addr_string());
@@ -119,14 +114,11 @@ pub(crate) fn add_endpoint(endpoint: RemoteEndpoint) -> RemoteEndpoint {
 /// caller can run [`disconnect_remote`] before refreshing discovery.
 pub(crate) fn remove_endpoint_returning(phone_id: &str) -> Option<RemoteEndpoint> {
     load_from_store();
-    let mut g = state().lock().unwrap_or_else(PoisonError::into_inner);
+    let mut g = state().lock();
     let ep = g.saved.take_by_id(phone_id)?;
     let snapshot = g.saved.clone();
     drop(g);
-    adb_backoff()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(&ep.addr_string());
+    adb_backoff().lock().remove(&ep.addr_string());
     save_to_store(&snapshot);
     Some(ep)
 }
@@ -138,10 +130,7 @@ pub(crate) fn disconnect_remote(ep: &RemoteEndpoint) {
     match ep.kind {
         RemoteKind::Android => {
             let pid = ep.phone_id();
-            android_last_errors()
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&pid);
+            android_last_errors().lock().remove(&pid);
             if let Some(bridge_addr) = stop_android_proxy_bridge(&pid) {
                 disconnect_wireless_logged(&bridge_addr);
             }
@@ -161,10 +150,7 @@ pub(crate) fn retry_endpoint(phone_id: &str) {
     if let Some(ep) = endpoint_for_phone_id(phone_id) {
         match ep.kind {
             RemoteKind::Android => {
-                adb_backoff()
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .reset(&ep.addr_string());
+                adb_backoff().lock().reset(&ep.addr_string());
             }
             RemoteKind::IosWda => {
                 wda::invalidate_probe(&ep.serial());
@@ -177,7 +163,6 @@ pub(crate) fn retry_endpoint(phone_id: &str) {
 pub(crate) fn cached_mesh() -> MeshSnapshot {
     state()
         .lock()
-        .unwrap_or_else(PoisonError::into_inner)
         .mesh_cache
         .as_ref()
         .map(|(_, s)| s.clone())
@@ -188,11 +173,7 @@ pub(crate) fn cached_mesh() -> MeshSnapshot {
 /// is none yet (for example during background discovery before Add Device
 /// has been opened).
 pub(super) fn current_mesh() -> MeshSnapshot {
-    let has_cache = state()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .mesh_cache
-        .is_some();
+    let has_cache = state().lock().mesh_cache.is_some();
     if has_cache {
         cached_mesh()
     } else {
@@ -203,7 +184,7 @@ pub(super) fn current_mesh() -> MeshSnapshot {
 /// Probe EraMesh and Tailscale status off the main thread, caching for 10 s.
 pub(crate) fn refresh_mesh(force: bool) -> MeshSnapshot {
     if !force {
-        let g = state().lock().unwrap_or_else(PoisonError::into_inner);
+        let g = state().lock();
         if let Some((at, snap)) = &g.mesh_cache
             && at.elapsed() < MESH_CACHE_TTL
         {
@@ -218,18 +199,15 @@ pub(crate) fn refresh_mesh(force: bool) -> MeshSnapshot {
     match h_era.join() {
         Ok(Some(json)) => parse_eramesh_status(&json, &mut snap),
         Ok(None) => {}
-        Err(_) => log::warn!("remote: EraMesh status probe thread panicked"),
+        Err(_) => tracing::warn!("remote: EraMesh status probe thread panicked"),
     }
     match h_ts.join() {
         Ok(Some(json)) => parse_tailscale_status(&json, &mut snap),
         Ok(None) => {}
-        Err(_) => log::warn!("remote: Tailscale status probe thread panicked"),
+        Err(_) => tracing::warn!("remote: Tailscale status probe thread panicked"),
     }
 
-    state()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .mesh_cache = Some((Instant::now(), snap.clone()));
+    state().lock().mesh_cache = Some((Instant::now(), snap.clone()));
     snap
 }
 

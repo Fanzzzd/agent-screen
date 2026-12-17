@@ -13,12 +13,13 @@ use crate::phone::runtime;
 use crate::phone::wda::probe::probe_now;
 use crate::phone::wda::{WdaTarget, invalidate_probe};
 use agent_screen_model::wda::{WdaFailure, WdaPhase, classify_xcodebuild_error};
+use parking_lot::Mutex;
 use std::future::Future;
 use std::io::{BufRead, BufReader, Read};
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -37,7 +38,7 @@ where
 {
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
     let phase_changed = {
-        let mut g = manager().lock().unwrap_or_else(PoisonError::into_inner);
+        let mut g = manager().lock();
         let Some(entry) = g.runners.get_mut(&udid) else {
             drop(g);
             if let Some(h) = abort {
@@ -107,7 +108,7 @@ fn rebuild_and_launch(
             if let LaunchOutcome::Failed(f2) =
                 launch_and_watch(udid, generation, &rebuilt, on_change)
             {
-                log::warn!(
+                tracing::warn!(
                     "wda {udid}: launch after auto-rebuild failed ({f2:?}): {}",
                     f2.summary_en()
                 );
@@ -115,7 +116,7 @@ fn rebuild_and_launch(
             }
         }
         Err(build_fail) => {
-            log::warn!(
+            tracing::warn!(
                 "wda {udid}: auto-rebuild failed ({build_fail:?}): {}",
                 build_fail.summary_en()
             );
@@ -136,7 +137,7 @@ fn handle_idevice_exit(
     }
     invalidate_probe(udid);
     let failure = classify_xcodebuild_error(err_msg);
-    log::warn!("wda {udid}: idevice XCTest runner exited ({err_msg}) -> {failure:?}");
+    tracing::warn!("wda {udid}: idevice XCTest runner exited ({err_msg}) -> {failure:?}");
     if allow_xcode_rebuild && failure.should_auto_rebuild() {
         let udid_owned = udid.to_string();
         let on_change_bg = Arc::clone(on_change);
@@ -149,7 +150,7 @@ fn handle_idevice_exit(
                 }
                 let env = probe_environment(true);
                 if !env.has_xcode {
-                    log::warn!(
+                    tracing::warn!(
                         "wda {udid_owned}: signing profile expired after idevice exit, but Xcode is unavailable; cannot auto-rebuild"
                     );
                     set_phase(
@@ -160,13 +161,13 @@ fn handle_idevice_exit(
                     );
                     return;
                 }
-                log::info!(
+                tracing::info!(
                     "wda {udid_owned}: signing profile expired after idevice exit, rebuilding via Xcode"
                 );
                 rebuild_and_launch(&udid_owned, generation, &env, on_change_bg.as_ref());
             })
         {
-            log::warn!("wda {udid}: failed to spawn auto-rebuild thread: {err}");
+            tracing::warn!("wda {udid}: failed to spawn auto-rebuild thread: {err}");
             set_phase(
                 udid,
                 generation,
@@ -217,18 +218,20 @@ fn start_installed(
                 Arc::clone(on_change),
                 true,
             ) {
-                log::info!("wda {udid}: started installed runner directly via idevice XCTest");
+                tracing::info!("wda {udid}: started installed runner directly via idevice XCTest");
             }
             ControlFlow::Break(())
         }
         ManagedIdeviceWdaStart::NotInstalled => {
-            log::info!("wda {udid}: no installed WDA runner found on device; trying Xcode setup");
+            tracing::info!(
+                "wda {udid}: no installed WDA runner found on device; trying Xcode setup"
+            );
             ControlFlow::Continue(None)
         }
         ManagedIdeviceWdaStart::Failed(err) => {
             let classified = classify_xcodebuild_error(&err);
             if should_skip_xcode_fallback(&classified) {
-                log::warn!(
+                tracing::warn!(
                     "wda {udid}: idevice XCTest launch failed ({err} -> {classified:?}); skipping Xcode fallback"
                 );
                 set_phase(
@@ -239,7 +242,7 @@ fn start_installed(
                 );
                 return ControlFlow::Break(());
             }
-            log::warn!(
+            tracing::warn!(
                 "wda {udid}: idevice XCTest launch failed ({err} -> {classified:?}); falling back to Xcode"
             );
             ControlFlow::Continue(Some(classified))
@@ -271,7 +274,7 @@ pub(super) fn run_for_device(
     let env = probe_environment(true);
     if !env.has_xcode {
         let failure = idevice_failure.unwrap_or(WdaFailure::NoXcode);
-        log::warn!(
+        tracing::warn!(
             "wda {udid}: Xcode is unavailable; reporting WDA startup failure ({failure:?}): {}",
             failure.summary_en()
         );
@@ -287,12 +290,12 @@ pub(super) fn run_for_device(
         .as_ref()
         .is_some_and(WdaFailure::should_auto_rebuild);
     let xctestrun = if force_rebuild {
-        log::info!("wda {udid}: signing profile expired; rebuilding WebDriverAgent via Xcode");
+        tracing::info!("wda {udid}: signing profile expired; rebuilding WebDriverAgent via Xcode");
         remove_stale_xctestruns();
         match ensure_built(udid, generation, &env, on_change.as_ref()) {
             Ok(path) => path,
             Err(failure) => {
-                log::warn!(
+                tracing::warn!(
                     "wda {udid}: Xcode rebuild failed ({failure:?}): {}",
                     failure.summary_en()
                 );
@@ -311,7 +314,7 @@ pub(super) fn run_for_device(
             None => match ensure_built(udid, generation, &env, on_change.as_ref()) {
                 Ok(path) => path,
                 Err(failure) => {
-                    log::warn!(
+                    tracing::warn!(
                         "wda {udid}: Xcode build failed ({failure:?}): {}",
                         failure.summary_en()
                     );
@@ -334,12 +337,12 @@ pub(super) fn run_for_device(
     match launch_and_watch(udid, generation, &xctestrun, on_change.as_ref()) {
         LaunchOutcome::Stopped => {}
         LaunchOutcome::Failed(failure) if failure.should_auto_rebuild() => {
-            log::info!("wda {udid}: signing profile expired, rebuilding automatically");
+            tracing::info!("wda {udid}: signing profile expired, rebuilding automatically");
             let fresh_env = probe_environment(true);
             rebuild_and_launch(udid, generation, &fresh_env, on_change.as_ref());
         }
         LaunchOutcome::Failed(failure) => {
-            log::warn!(
+            tracing::warn!(
                 "wda {udid}: xcodebuild launch failed ({failure:?}): {}",
                 failure.summary_en()
             );
@@ -371,14 +374,14 @@ fn drain_pipe_lines(pipe: Box<dyn Read + Send>, logs: &Arc<Mutex<Vec<String>>>, 
                 if trimmed.is_empty() {
                     continue;
                 }
-                let mut buf = logs.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut buf = logs.lock();
                 if buf.len() >= 160 {
                     buf.remove(0);
                 }
                 buf.push(trimmed.to_string());
             }
             Err(err) => {
-                log::warn!("wda: error reading xcodebuild {stream} pipe: {err}");
+                tracing::warn!("wda: error reading xcodebuild {stream} pipe: {err}");
                 break;
             }
         }
@@ -441,7 +444,9 @@ fn spawn_xcodebuild(udid: &str, xctestrun: &Path) -> Result<(Child, Logs), WdaFa
             .name(format!("wda-xcodebuild-{stream_name}"))
             .spawn(move || drain_pipe_lines(pipe, &logs, stream_name))
         {
-            log::warn!("wda {udid}: failed to spawn xcodebuild {stream_name} reader thread: {err}");
+            tracing::warn!(
+                "wda {udid}: failed to spawn xcodebuild {stream_name} reader thread: {err}"
+            );
         }
     }
     Ok((child, logs))
@@ -450,7 +455,7 @@ fn spawn_xcodebuild(udid: &str, xctestrun: &Path) -> Result<(Child, Logs), WdaFa
 /// Make the spawned `xcodebuild` this phone's active runner, or kill it
 /// when the run was cancelled meanwhile.
 fn adopt_xcodebuild(udid: &str, generation: u64, child_slot: &Arc<Mutex<Option<Child>>>) -> bool {
-    let mut g = manager().lock().unwrap_or_else(PoisonError::into_inner);
+    let mut g = manager().lock();
     let Some(entry) = g.runners.get_mut(udid) else {
         drop(g);
         kill_slot(child_slot);
@@ -472,7 +477,7 @@ fn launch_and_watch(
     on_change: &(dyn Fn() + Send + Sync),
 ) -> LaunchOutcome {
     set_phase(udid, generation, WdaPhase::Starting, on_change);
-    log::info!(
+    tracing::info!(
         "wda {udid}: starting xcodebuild test-without-building ({})",
         xctestrun.display()
     );
@@ -493,7 +498,7 @@ fn launch_and_watch(
             return LaunchOutcome::Stopped;
         }
         let exited = {
-            let mut guard = child_slot.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut guard = child_slot.lock();
             match guard.as_mut() {
                 Some(c) => match c.try_wait() {
                     Ok(status) => Ok(status),
@@ -505,7 +510,7 @@ fn launch_and_watch(
         let exited = match exited {
             Ok(status) => status,
             Err(err) => {
-                log::warn!("wda {udid}: failed to poll xcodebuild process state: {err}");
+                tracing::warn!("wda {udid}: failed to poll xcodebuild process state: {err}");
                 kill_slot(&child_slot);
                 if !clear_active_if_current(udid, generation) {
                     return LaunchOutcome::Stopped;
@@ -523,12 +528,9 @@ fn launch_and_watch(
             invalidate_probe(udid);
             // Brief settle for log reader threads to flush the last error lines.
             std::thread::sleep(Duration::from_millis(120));
-            let combined = logs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .join("\n");
+            let combined = logs.lock().join("\n");
             let classified = classify_xcodebuild_error(&combined);
-            log::warn!(
+            tracing::warn!(
                 "wda {udid}: xcodebuild exited ({status}) -> {classified:?}: {}",
                 classified.summary_en()
             );
@@ -538,7 +540,7 @@ fn launch_and_watch(
         let usb_target = WdaTarget::usb_wda(udid);
         if !announced_running && probe_now(&usb_target) {
             announced_running = true;
-            log::info!(
+            tracing::info!(
                 "wda {udid}: WebDriverAgent answering in {} ms",
                 started.elapsed().as_millis()
             );
@@ -550,12 +552,9 @@ fn launch_and_watch(
                 return LaunchOutcome::Stopped;
             }
             invalidate_probe(udid);
-            let combined = logs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .join("\n");
+            let combined = logs.lock().join("\n");
             let classified = classify_xcodebuild_error(&combined);
-            log::warn!(
+            tracing::warn!(
                 "wda {udid}: xcodebuild did not start WebDriverAgent within {}s ({classified:?})",
                 STARTUP_TIMEOUT.as_secs()
             );
@@ -584,16 +583,16 @@ fn launch_and_watch(
 }
 
 pub(super) fn kill_slot(slot: &Arc<Mutex<Option<Child>>>) {
-    let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut guard = slot.lock();
     if let Some(mut child) = guard.take() {
         let pid = child.id();
         if let Err(err) = child.kill()
             && err.kind() != std::io::ErrorKind::InvalidInput
         {
-            log::warn!("wda: failed to kill xcodebuild child (pid {pid}): {err}");
+            tracing::warn!("wda: failed to kill xcodebuild child (pid {pid}): {err}");
         }
         if let Err(err) = child.wait() {
-            log::warn!("wda: failed to reap xcodebuild child (pid {pid}): {err}");
+            tracing::warn!("wda: failed to reap xcodebuild child (pid {pid}): {err}");
         }
     }
 }
@@ -609,7 +608,7 @@ mod tests {
     fn idevice_watcher_transitions_running_to_failed_and_clears_active_on_exit() {
         let udid = format!("test-wda-exit-{}", std::process::id());
         {
-            let mut g = manager().lock().unwrap_or_else(PoisonError::into_inner);
+            let mut g = manager().lock();
             g.runners.insert(
                 udid.clone(),
                 DeviceRunner {
@@ -651,7 +650,7 @@ mod tests {
         assert_eq!(phase(&udid), WdaPhase::Failed(WdaFailure::Locked));
         assert_eq!(changes.load(Ordering::SeqCst), 2);
         {
-            let mut g = manager().lock().unwrap_or_else(PoisonError::into_inner);
+            let mut g = manager().lock();
             assert!(g.runners.get(&udid).is_some_and(|r| r.active.is_none()));
             g.runners.remove(&udid);
         }
@@ -661,7 +660,7 @@ mod tests {
     fn idevice_watcher_is_noop_after_generation_bump_and_stop_aborts_task() {
         let udid = format!("test-wda-gen-{}", std::process::id());
         {
-            let mut g = manager().lock().unwrap_or_else(PoisonError::into_inner);
+            let mut g = manager().lock();
             g.runners.insert(
                 udid.clone(),
                 DeviceRunner {
@@ -710,11 +709,7 @@ mod tests {
         assert_eq!(phase(&udid), WdaPhase::Idle);
         assert_eq!(changes.load(Ordering::SeqCst), 1);
 
-        manager()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .runners
-            .remove(&udid);
+        manager().lock().runners.remove(&udid);
     }
 
     #[test]
@@ -741,7 +736,7 @@ mod tests {
             &logs,
             "stderr",
         );
-        let lines = logs.lock().unwrap();
+        let lines = logs.lock();
         assert_eq!(lines.len(), 3, "{lines:?}");
         assert_eq!(lines[0], "first line");
         assert!(lines[1].contains("invalid utf8"), "{lines:?}");

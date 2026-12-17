@@ -11,8 +11,9 @@ use super::{ChangedCallback, SessionState, actor};
 use agent_screen_model::ios_coredevice::UsbChange;
 use agent_screen_model::phone::PhoneKey;
 use agent_screen_model::touch_scroll::WheelEvent;
+use parking_lot::Mutex;
 use serde_json::Value;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use tokio::sync::{Notify, mpsc, oneshot};
 
 /// Where a request's answer goes.
@@ -87,20 +88,17 @@ pub(super) struct PendingMove {
 
 impl PendingMove {
     fn put(&self, pt: (f64, f64), size: (u32, u32)) {
-        *self.slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(HidAction::Move(pt, size));
+        *self.slot.lock() = Some(HidAction::Move(pt, size));
         self.notify.notify_one();
     }
 
     /// The waiting move as a HID action, leaving none.
     pub(super) fn take(&self) -> Option<HidAction> {
-        self.slot
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
+        self.slot.lock().take()
     }
 
     pub(super) fn clear(&self) {
-        *self.slot.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *self.slot.lock() = None;
     }
 
     pub(super) async fn notified(&self) {
@@ -192,13 +190,13 @@ impl CdSessionHandle {
 
     pub(crate) async fn release(&self) {
         if let Err(err) = self.request(|reply| SessionCmd::Release { reply }).await {
-            log::debug!("ios_cd {}: release not finished: {err}", self.udid);
+            tracing::debug!("ios_cd {}: release not finished: {err}", self.udid);
         }
     }
 
     pub(super) async fn shutdown(&self) {
         if let Err(err) = self.request(|reply| SessionCmd::Shutdown { reply }).await {
-            log::debug!("ios_cd {}: shutdown not finished: {err}", self.udid);
+            tracing::debug!("ios_cd {}: shutdown not finished: {err}", self.udid);
         }
     }
 
@@ -209,7 +207,7 @@ impl CdSessionHandle {
         };
         let present = change == UsbChange::Replugged;
         if let Err(err) = self.tx.try_send(SessionCmd::UsbChanged { present }) {
-            log::debug!("ios_cd {}: USB change not delivered: {err}", self.udid);
+            tracing::debug!("ios_cd {}: USB change not delivered: {err}", self.udid);
         }
     }
 
@@ -268,6 +266,6 @@ impl CdSessionHandle {
 /// Answer a request; the caller may have stopped waiting.
 pub(super) fn send_reply<T>(tx: Reply<T>, val: Result<T, String>) {
     if tx.send(val).is_err() {
-        log::debug!("ios_cd: session command caller dropped before receiving reply");
+        tracing::debug!("ios_cd: session command caller dropped before receiving reply");
     }
 }

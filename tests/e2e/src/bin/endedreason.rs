@@ -1,55 +1,39 @@
 //! An agent that names a display that ended is told why (#326), and the
-//! end leaves one line in displays.log and an entry in get_diagnostics.
+//! end leaves one line in displays.log and an entry in `get_diagnostics`.
 //!
 //! A client that sends no session ID (not Claude Code, no Codex `_meta`)
 //! is one session per `AgentScreen mcp` process:
 //!
-//! - it creates a display and ends it with end_display; the next call on
+//! - it creates a display and ends it with `end_display`; the next call on
 //!   it, and one after the sweep removed the empty display, says this
-//!   session ended it with end_display;
+//!   session ended it with `end_display`;
 //! - it creates a display again, which reuses the spare, and closes its
 //!   connection, as a client that restarts its MCP server does. Past the
 //!   Disconnect Grace a new process of the same client names the display
 //!   and hears that the session that made it disconnected, and that a
 //!   restarted MCP server was its own earlier session;
 //! - displays.log has an `ended display=N reason=…` line for each end, and
-//!   get_diagnostics lists both ends.
+//!   `get_diagnostics` lists both ends.
 //!
-//!     AGENTSCREEN_INSTANCE=e2e cargo e2e endedreason
+//!     `AGENTSCREEN_INSTANCE=e2e` cargo e2e endedreason
 //!
-//! Makes 1 display; the second create_display reuses it as a spare. No
+//! Makes 1 display; the second `create_display` reuses it as a spare. No
 //! windows, no real pointer or keyboard input, nothing on the user's
 //! screens moves.
 
 use std::process::ExitCode;
 
-use agent_screen_tests::{
-    McpClient, check, instance, json, run, sleep_ms, start_test_app, stop_test_app,
-};
+use agent_screen_tests::{McpClient, check, e2e_log_text as log, json, run_e2e_app, sleep_ms};
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
-        start_test_app(&[
+    run_e2e_app(
+        &[
             ("AGENTSCREEN_LANG", "en"),
             ("AGENTSCREEN_DISCONNECT_GRACE_MS", "800"),
-        ])?;
-        let result = test();
-        stop_test_app();
-        result
-    })
-}
-
-fn log() -> String {
-    std::fs::read_to_string(
-        std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
-            .join("Library/Logs/Agent Screen/displays-e2e.log"),
+        ],
+        test,
     )
-    .unwrap_or_default()
 }
 
 /// A client with no session hint, as omp and most clients are.

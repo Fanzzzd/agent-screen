@@ -7,45 +7,30 @@
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e barleak
 //!
-//! Needs an Electron.app: `target/e2e/Electron.app`, or E2E_ELECTRON.
-//! Makes 1 display. Nothing shows on your screen. BARLEAK_ROUNDS sets how
+//! Needs an Electron.app: `target/e2e/Electron.app`, or `E2E_ELECTRON`.
+//! Makes 1 display. Nothing shows on your screen. `BARLEAK_ROUNDS` sets how
 //! many times the harness starts and quits (default 6).
 
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, check, fixture, instance, json, out, probe, run, sh_lenient, skip, sleep_ms,
-    start_test_app, stop_test_app, tool,
+    Control, Value, check, e2e_main, e2e_println, fixture, json, out, probe, quit_electron_harness,
+    require_electron, run, sh_lenient, sleep_ms, start_test_app, stop_test_app, tool,
 };
 use anyhow::{Context, Result};
 use base64::Engine;
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let electron = std::env::var("E2E_ELECTRON")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| out().join("Electron.app"));
-    if !electron.exists() {
-        skip("no Electron.app; copy one to target/e2e or set E2E_ELECTRON");
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test(&electron);
-        quit_harness();
-        stop_test_app();
-        result
+    e2e_main(|| {
+        let electron = require_electron();
+        run(|| {
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let result = test(&electron);
+            quit_electron_harness(0);
+            stop_test_app();
+            result
+        })
     })
-}
-
-/// This checkout's harness only: another worktree may run its own.
-fn quit_harness() {
-    let _ = sh_lenient(
-        "/usr/bin/pkill",
-        &["-f", fixture("electron").to_str().unwrap()],
-    );
 }
 
 /// Pixels in the top 24 rows of a screenshot unlike its corner.
@@ -54,10 +39,14 @@ fn leaked(control: &Control, id: &Value, n: usize) -> Result<usize> {
     let data = base64::engine::general_purpose::STANDARD
         .decode(shot["data"].as_str().context("image data")?)?;
     let path = out().join(format!("barleak-{n}.png"));
-    std::fs::write(&path, data)?;
-    Ok(probe(&["strip", path.to_str().unwrap(), "24"])?
-        .trim()
-        .parse()?)
+    fs_err::write(&path, data)?;
+    Ok(probe(&[
+        "strip",
+        path.to_str().expect("e2e paths are valid UTF-8"),
+        "24",
+    ])?
+    .trim()
+    .parse()?)
 }
 
 fn test(electron: &std::path::Path) -> Result<()> {
@@ -105,14 +94,14 @@ fn test(electron: &std::path::Path) -> Result<()> {
                         .lines()
                         .filter(|l| l.contains("\"layer\":25") || l.contains("\"layer\":24"))
                         .collect();
-                    println!(
+                    e2e_println!(
                         "round {round} shot {i}: {n} px in the strip\n  {}",
                         bar.join("\n  ")
                     );
                     leaks.push(format!("round {round} shot {i}: {n} px"));
                 }
             }
-            quit_harness();
+            quit_electron_harness(0);
             sleep_ms(500);
         }
         check(
@@ -122,6 +111,8 @@ fn test(electron: &std::path::Path) -> Result<()> {
         );
         Ok(())
     })();
-    let _ = control.call("endDisplay", json!({ "sessionKey": key, "displayId": id }));
+    control
+        .call("endDisplay", json!({ "sessionKey": key, "displayId": id }))
+        .ok();
     result
 }

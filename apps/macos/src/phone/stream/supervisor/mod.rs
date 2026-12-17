@@ -236,7 +236,7 @@ impl Supervisor {
                         }
                     }
                     Err(fault) => {
-                        log::debug!(
+                        tracing::debug!(
                             "phone stream {}: tier {} reopen fault: {}",
                             self.id,
                             tier.name,
@@ -297,7 +297,7 @@ impl Supervisor {
                     self.run.opened(req.role, slot, health, self.now())
                 }
                 Err(fault) => {
-                    log::debug!(
+                    tracing::debug!(
                         "phone stream {}: {} {} open fault: {}",
                         self.id,
                         role_label(req.role),
@@ -314,7 +314,7 @@ impl Supervisor {
 
     fn log_ended(&self, role: Role, tier_name: &str, health: &StreamHealth, what: &str) {
         if let StreamHealth::Ended(fault) = health {
-            log::debug!(
+            tracing::debug!(
                 "phone stream {}: {} {tier_name} {what}: {}",
                 self.id,
                 role_label(role),

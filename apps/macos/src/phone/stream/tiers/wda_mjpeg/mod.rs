@@ -9,9 +9,10 @@ use super::{StreamCtx, StreamFault, StreamHealth, StreamTransport, SurfaceMode};
 use crate::phone::stream::PhoneStreamNotice;
 use crate::phone::stream::slot::FrameSink;
 use agent_screen_model::phone::{PhoneInfo, mjpeg_max_dim};
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use reader::Pipeline;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 const MJPEG_RECYCLE_CAP: usize = 3;
@@ -49,14 +50,13 @@ impl LatestJpeg {
     }
 
     fn lock_state(&self) -> MutexGuard<'_, LatestJpegSlot> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock()
     }
 
     fn take_buf(&self, min_cap: usize) -> Vec<u8> {
         let mut buf = self
             .recycle
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .pop()
             .unwrap_or_else(|| Vec::with_capacity(min_cap.max(128 * 1024)));
         buf.clear();
@@ -71,7 +71,7 @@ impl LatestJpeg {
         if buf.capacity() > MJPEG_MAX_RECYCLE_BYTES {
             return;
         }
-        let mut pool = self.recycle.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut pool = self.recycle.lock();
         if pool.len() < MJPEG_RECYCLE_CAP {
             pool.push(buf);
         }
@@ -104,7 +104,7 @@ impl LatestJpeg {
             if st.closed {
                 return None;
             }
-            st = self.cv.wait(st).unwrap_or_else(PoisonError::into_inner);
+            self.cv.wait(&mut st);
         }
     }
 
@@ -146,7 +146,7 @@ pub(super) fn open(info: &PhoneInfo, ctx: StreamCtx) -> Box<dyn StreamTransport>
 impl WdaMjpegTransport {
     /// End the stream with `reason` as a user-visible unavailable notice.
     fn unavailable(&self, what: &str, reason: String) -> StreamHealth {
-        log::warn!(
+        tracing::warn!(
             "phone stream {}: WDA MJPEG {what} ({reason}); backing off 15s (HTTP /screenshot polling disabled)",
             self.pipeline.udid
         );

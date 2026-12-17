@@ -146,10 +146,12 @@ impl Viewer {
                 let (rect, clamped) = clamp_to_rect(ev.position, r);
                 map_viewer_point(clamped, rect, screen_size)
             })
-            .unwrap_or((
-                f64::from(screen_size.0) * 0.5,
-                f64::from(screen_size.1) * 0.5,
-            ));
+            .unwrap_or_else(|| {
+                (
+                    f64::from(screen_size.0) * 0.5,
+                    f64::from(screen_size.1) * 0.5,
+                )
+            });
         let pid = pid.clone();
         tell(&self.shell, cx, move |shell, cx| {
             shell.phone_direct_input(

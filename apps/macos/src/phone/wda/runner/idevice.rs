@@ -47,7 +47,7 @@ impl XCUITestListener for WdaBootstrapListener {
     fn initialization_for_ui_testing_did_fail(
         &mut self,
         description: &str,
-    ) -> impl std::future::Future<Output = Result<(), IdeviceError>> {
+    ) -> impl Future<Output = Result<(), IdeviceError>> {
         std::future::ready(Err(IdeviceError::UnexpectedResponse(format!(
             "UI testing initialization failed: {description}"
         ))))
@@ -93,7 +93,7 @@ async fn prepare_installed_wda(udid: &str) -> PreparedWda {
     let Some(runner_bundle_id) = select_installed_wda_bundle(&refs).map(ToOwned::to_owned) else {
         return PreparedWda::NotInstalled;
     };
-    log::info!(
+    tracing::info!(
         "wda {udid}: found installed runner {runner_bundle_id}; launching via idevice XCTest"
     );
     let cfg = match TestConfig::from_installation_proxy(&mut install_proxy, &runner_bundle_id, None)

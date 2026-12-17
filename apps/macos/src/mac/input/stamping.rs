@@ -20,11 +20,17 @@ pub(super) fn stamp_routing(
         at,
         target,
         |_| cg::routing_window_bounds(target),
-        |field, value| unsafe {
-            SSEventSetIntegerField(event, field, value);
+        |field, value| {
+            // SAFETY: `event` is a live CGEvent borrowed for this call; the field and value are plain integers, and the native side checks SkyLight's symbols.
+            unsafe {
+                SSEventSetIntegerField(event, field, value);
+            }
         },
-        |local| unsafe {
-            SSEventSetWindowLocation(event, CGPoint::new(local.0, local.1));
+        |local| {
+            // SAFETY: `event` is a live CGEvent borrowed for this call, and the point is passed by value; the native side checks SkyLight's symbols.
+            unsafe {
+                SSEventSetWindowLocation(event, CGPoint::new(local.0, local.1));
+            }
         },
     )
 }
@@ -38,8 +44,8 @@ pub(super) fn stamp_routing_using(
 ) -> (Option<Rect>, (f64, f64)) {
     let bounds = lookup(target.window_id);
     let local = diagnostics::local_point(at, bounds);
-    let window = target.window_id as i64;
-    field(40, target.pid as i64); // target pid
+    let window = i64::from(target.window_id);
+    field(40, i64::from(target.pid)); // target pid
     field(51, window); // window number
     field(91, window); // window under pointer
     field(92, window); // window under pointer that can handle it
@@ -49,8 +55,8 @@ pub(super) fn stamp_routing_using(
 
 /// Post an event to `pid` in this display's turn at it (ADR 0030): an
 /// event refused the turn is dropped.
-pub(super) fn deliver(event: &CGEvent, pid: i32, authenticate: bool) {
-    deliver_if(event, pid, authenticate, || true);
+pub(super) fn deliver(event: &CGEvent, pid: i32, authenticate: bool) -> bool {
+    deliver_if(event, pid, authenticate, || true)
 }
 
 /// The permission check also runs during a wait for another display.
@@ -72,7 +78,7 @@ pub(super) fn deliver_if(
         _ => What::Pointer,
     };
     if !crate::mac::app_turn::take_while(pid, what, &allowed) {
-        log::debug!("input: no turn for pid {pid}, event dropped");
+        tracing::debug!("input: no turn for pid {pid}, event dropped");
         return false;
     }
     post_now_if(event, pid, authenticate, allowed)
@@ -91,12 +97,31 @@ pub(super) fn post_now_if(
     authenticate: bool,
     allowed: impl FnOnce() -> bool,
 ) -> bool {
+    prepare_post(event, pid);
+    if !allowed() {
+        return false;
+    }
+    send_event(event, pid, authenticate);
+    true
+}
+
+fn activation_press(kind: CGEventType) -> bool {
+    matches!(
+        kind,
+        CGEventType::KeyDown
+            | CGEventType::LeftMouseDown
+            | CGEventType::RightMouseDown
+            | CGEventType::OtherMouseDown
+    )
+}
+
+fn prepare_post(event: &CGEvent, pid: i32) {
     crate::mac::ime::note_posted();
     // A key or click may make the app activate itself (#466); a hover
     // doesn't.
     let kind = CGEvent::r#type(Some(event));
     if kind != CGEventType::MouseMoved {
-        crate::mac::launch_front::note_input(pid);
+        crate::mac::launch_front::note_input(pid, activation_press(kind));
     }
     // A press may open a menu, which takes the user's keys while it is
     // open (`menu_guard`).
@@ -106,14 +131,34 @@ pub(super) fn post_now_if(
     ) {
         crate::mac::menu_guard::after_input(pid);
     }
-    if !allowed() {
+}
+
+/// Wait for the App Turn and do all window lookups before taking Pointer Turn.
+pub(super) fn viewer_post(
+    event: &CGEvent,
+    target: WindowTarget,
+    post: agent_screen_model::viewer_gesture::Post,
+) -> bool {
+    // A drag step already has the turn for the whole interpolation.
+    if post.phase == agent_screen_model::viewer_press::Phase::Up
+        && !crate::mac::app_turn::take(target.pid, What::Pointer)
+    {
+        crate::mac::real_input::release_log::refused(post.token, "app_turn_denied");
         return false;
     }
+    prepare_post(event, target.pid);
+    crate::mac::real_input::post_viewer(post, target, CGEvent::location(Some(event)), || {
+        send_event(event, target.pid, false);
+    })
+}
+
+fn send_event(event: &CGEvent, pid: i32, authenticate: bool) {
     stamp_time(event);
+    // SAFETY: `event` is a live CGEvent borrowed for the call; the pid and flag are
+    // plain values, and the native side checks SkyLight's symbols and the process.
     if !unsafe { SSPostEventToPid(pid, event, authenticate) } {
         CGEvent::post_to_pid(pid, Some(event));
     }
-    true
 }
 
 /// Give an event the time it is sent, as hardware input has. A new event's
@@ -125,6 +170,7 @@ pub(super) fn stamp_time(event: &CGEvent) {
         fn clock_gettime_nsec_np(clock: libc::clockid_t) -> u64;
     }
     // Nanoseconds of uptime, which AppKit reads as the event's time.
+    // SAFETY: `CLOCK_UPTIME_RAW` is a valid clock id, and the call takes no pointers; it returns 0 only if the clock id were invalid.
     let now = unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW) };
     CGEvent::set_timestamp(Some(event), now);
 }
@@ -158,7 +204,7 @@ pub(super) fn scroll_event(
     CGEvent::set_integer_value_field(
         e,
         CGEventField::ScrollWheelEventIsContinuous,
-        continuous as i64,
+        i64::from(continuous),
     );
     CGEvent::set_integer_value_field(e, CGEventField::ScrollWheelEventScrollPhase, phase);
     CGEvent::set_integer_value_field(e, CGEventField::ScrollWheelEventMomentumPhase, momentum);
@@ -170,3 +216,30 @@ pub(super) fn scroll_event(
 }
 
 pub(super) const WHEEL_GAP: Duration = Duration::from_millis(12);
+
+#[test]
+fn only_presses_arm_the_activation_hold() {
+    use CGEventType as T;
+    for kind in [
+        T::KeyDown,
+        T::LeftMouseDown,
+        T::RightMouseDown,
+        T::OtherMouseDown,
+    ] {
+        assert!(activation_press(kind));
+    }
+    for kind in [
+        T::KeyUp,
+        T::FlagsChanged,
+        T::LeftMouseUp,
+        T::RightMouseUp,
+        T::OtherMouseUp,
+        T::LeftMouseDragged,
+        T::RightMouseDragged,
+        T::OtherMouseDragged,
+        T::ScrollWheel,
+        T::MouseMoved,
+    ] {
+        assert!(!activation_press(kind));
+    }
+}

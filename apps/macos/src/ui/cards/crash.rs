@@ -6,25 +6,27 @@
 //! Report Card or Peek shows.
 
 use crate::i18n::t;
-use crate::ui::kit::{BUTTONS, GAP, PADDING, RADIUS, TITLE, Tone, card_button, title_row};
+use crate::ui::kit::{
+    BUTTONS, GAP, PADDING, RADIUS, TITLE, Tone, button_row, card_button, dialog, title_row,
+};
 use crate::ui::shell::{Shell, tell};
 use crate::ui::theme;
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, Render, Role, SharedString,
-    StatefulInteractiveElement, Styled, WeakEntity, Window, div, px,
+    Context, IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, WeakEntity,
+    Window, px,
 };
 
 /// The card's height: fixed, so the panel can be placed before it paints.
-pub fn height() -> f32 {
+pub(crate) fn height() -> f32 {
     PADDING * 2. + TITLE + BUTTONS + GAP
 }
 
-pub struct CrashCard {
+pub(crate) struct CrashCard {
     shell: WeakEntity<Shell>,
 }
 
 impl CrashCard {
-    pub fn new(shell: WeakEntity<Shell>) -> Self {
+    pub(crate) fn new(shell: WeakEntity<Shell>) -> Self {
         Self { shell }
     }
 }
@@ -33,7 +35,11 @@ impl Render for CrashCard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // One outline, the card's border, and one shadow, the card's own
         // (`native::own_shadow`).
-        theme::shadowed(RADIUS, self.card(window, cx))
+        theme::shadowed(
+            crate::ui::kit::Panel::Floating,
+            RADIUS,
+            self.card(window, cx),
+        )
     }
 }
 
@@ -45,20 +51,7 @@ impl CrashCard {
             "Agent Screen quit unexpectedly.",
             "Agent Screen 意外退出了。",
         );
-        div()
-            .id("crash-card")
-            .role(Role::Dialog)
-            .aria_label(SharedString::from(title))
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap(px(GAP))
-            .p(px(PADDING - 1.))
-            .bg(theme.card)
-            .border_2()
-            .border_color(theme.card_border)
-            .rounded(px(RADIUS))
-            .text_color(theme.label)
+        dialog("crash-card", title, false, &theme)
             .child(title_row(
                 "icons/alert.svg",
                 theme.orange,
@@ -66,23 +59,19 @@ impl CrashCard {
                 None,
             ))
             .child(
-                div()
-                    .h(px(BUTTONS))
-                    .flex_none()
-                    .flex()
-                    .gap(px(8.))
+                button_row()
                     .child(
                         card_button("crash-report", t("Report…", "报告…"), Tone::Accent, &theme)
                             .flex_1()
                             .on_click(move |_, _, cx| {
-                                tell(&report, cx, |shell, cx| shell.report_crash(cx))
+                                tell(&report, cx, Shell::report_crash);
                             }),
                     )
                     .child(
                         card_button("crash-dismiss", t("Dismiss", "忽略"), Tone::Plain, &theme)
                             .px(px(14.))
                             .on_click(move |_, _, cx| {
-                                tell(&dismiss, cx, |shell, cx| shell.dismiss_crash(cx))
+                                tell(&dismiss, cx, Shell::dismiss_crash);
                             }),
                     ),
             )

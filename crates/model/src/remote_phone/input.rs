@@ -1,5 +1,7 @@
 //! Parsing the address a user types to add a remote phone.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 use crate::remote_phone::DEFAULT_ADB_PORT;
 use crate::remote_phone::DEFAULT_WDA_PORT;
 use crate::remote_phone::RemoteEndpoint;

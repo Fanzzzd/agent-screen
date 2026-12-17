@@ -1,6 +1,6 @@
 # Agent Screen
 
-> Give every AI agent its own screen. Agents run your real apps on separate virtual displays while you keep using your desktop. Watch from the side, or click straight in to take over. Ships on macOS 15+ today with Linux and Windows on the roadmap. Current release: 0.1.51 (2026-12-10).
+> Give every AI agent its own screen. Agents run your real apps on separate virtual displays while you keep using your desktop. Watch from the side, or click straight in to take over. Current release: 0.1.56 (2026-12-17).
 
 - Website: https://agentscreen.app/
 - Full reference for agents and AI search: https://agentscreen.app/llms-full.txt
@@ -17,10 +17,13 @@
 - [Home](https://agentscreen.app/): Overview, comparison with foreground computer use, background host drivers (cua-driver, Codex App), and VMs (Cua Spaces, UTM, Tart), platforms and roadmap, live Peek preview, install steps, privacy, limits, and FAQ.
 - [Claude Code on macOS in the background](https://agentscreen.app/claude-code/): Let Claude Code drive Mac apps without taking your mouse or keyboard: Connect All Detected or mcp install, the skill or plugin, Peek, Help Cards, parallel sessions, Autonomy Modes, and phones.
 - [Codex on macOS in the background](https://agentscreen.app/codex/): Connect the Codex CLI, IDE extension, and app; ~/.codex/config.toml with tool_timeout_sec = 700 and startup_timeout_sec = 30; one display per Codex conversation through x-codex-turn-metadata; Window Turn between parallel threads.
-- [MCP clients setup](https://agentscreen.app/mcp-clients/): Config files and entries for 14 MCP clients, mcp status / install / uninstall, session isolation, protocol versions, and all 19 MCP tools.
+- [MCP clients setup](https://agentscreen.app/mcp-clients/): Config files and entries for 16 MCP clients, mcp status / install / uninstall, session isolation, protocol versions, and all 20 MCP tools.
 - [Phone screens](https://agentscreen.app/phone-screens/): Agents operate Android devices and emulators (ADB), USB iPhones (WebDriverAgent), iPhone Mirroring, and booted Xcode iOS Simulators through use_display, with Peek, the Viewer, and Takeover.
 - [Autonomy Modes](https://agentscreen.app/autonomy/): Ask, Auto, and YOLO; what stays with the user in every mode; the red glow and the Control-Option-Command-Period Stop chord; Allow agents on your screens and No restrictions; the keychain-sealed setting.
-- [AI agent virtual display architecture](https://agentscreen.app/virtual-display/): CGVirtualDisplay, SkyLight background input (ADR 0001), window ownership (ADR 0007), window recovery, Window Turn and App Turn (ADR 0030), display parking (ADR 0026, ADR 0034), the SQLite store (ADR 0035), the Autonomy seal (ADR 0036), and ColorSync cleanup (ADR 0009).
+- [AI agent virtual display architecture](https://agentscreen.app/virtual-display/): CGVirtualDisplay, SkyLight background input, window ownership, window recovery, Window Turn and App Turn, display parking, the SQLite store, the Autonomy seal, and ColorSync cleanup.
+
+<!-- blog:start -->
+<!-- blog:end -->
 
 ## Install
 
@@ -38,7 +41,7 @@ Connect every supported agent client found on the Mac (or press Connect All Dete
 "/Applications/Agent Screen.app/Contents/MacOS/AgentScreen" mcp install
 ```
 
-Supported clients (14): Claude Code, Codex, Cursor, Claude Desktop, Antigravity, Gemini CLI, OpenCode, VS Code and Copilot CLI, Windsurf, Devin, Zed, Cline, Roo Code, Goose. The command also writes the Agent Screen skill to ~/.agents/skills/agent-screen and ~/.claude/skills/agent-screen. Any other MCP client adds a stdio server with that command and the argument mcp.
+Supported clients (16): Claude Code, Codex, Cursor, Claude Desktop, Antigravity, Gemini CLI, OpenCode, VS Code and Copilot CLI, Windsurf, Devin, Zed, Cline, Roo Code, Goose, Kiro, LM Studio. The command also writes the Agent Screen skill to ~/.agents/skills/agent-screen and ~/.claude/skills/agent-screen. Any other MCP client adds a stdio server with that command and the argument mcp.
 
 ## Key capabilities
 
@@ -72,5 +75,5 @@ Supported clients (14): Claude Code, Codex, Cursor, Claude Desktop, Antigravity,
 - [README](https://github.com/Fanzzzd/agent-screen/blob/main/README.md)
 - [MCP client setup](https://github.com/Fanzzzd/agent-screen/blob/main/docs/clients.md)
 - [Domain glossary](https://github.com/Fanzzzd/agent-screen/blob/main/CONTEXT.md)
-- [Architecture Decision Records](https://github.com/Fanzzzd/agent-screen/tree/main/docs/adr)
+- [Architecture and core trade-offs](https://github.com/Fanzzzd/agent-screen/blob/main/ARCHITECTURE.md#core-trade-offs)
 - [Changelog](https://github.com/Fanzzzd/agent-screen/blob/main/CHANGELOG.md)

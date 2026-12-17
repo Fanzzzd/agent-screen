@@ -9,7 +9,7 @@ use gpui::{AppContext, Context};
 impl Shell {
     /// The user answers a Window Request from the card: a window given
     /// goes over as a Handover. False when there was no matching request.
-    pub fn answer_window(
+    pub(crate) fn answer_window(
         &mut self,
         id: DisplayId,
         lifetime: Option<u64>,
@@ -20,7 +20,7 @@ impl Shell {
         let answer = if give { Answer::Give } else { Answer::Keep };
         self.core.update(cx, |core, cx| {
             if let Some(lt) = lifetime
-                && !core.displays.get(id).is_some_and(|d| d.lifetime == lt)
+                && core.displays.get(id).is_none_or(|d| d.lifetime != lt)
             {
                 return false;
             }
@@ -31,7 +31,12 @@ impl Shell {
     /// The user answers a Control Request from the card: Continue hands
     /// the display back as the Viewer's button does, Keep Control leaves
     /// the Takeover. False when there was no request.
-    pub fn answer_control(&mut self, id: DisplayId, give: bool, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn answer_control(
+        &mut self,
+        id: DisplayId,
+        give: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let answer = if give { Answer::Continue } else { Answer::Keep };
         self.core
             .update(cx, |core, cx| {
@@ -43,7 +48,7 @@ impl Shell {
     /// The user answers a Help Request without taking over: Continue, or
     /// Reply with their words, from the card or the notification, for the
     /// `request` they saw.
-    pub fn answer_help(
+    pub(crate) fn answer_help(
         &mut self,
         id: DisplayId,
         request: Option<RequestId>,
@@ -61,7 +66,7 @@ impl Shell {
     /// display that asked, dropping from the card's button at `button`.
     /// The window the user picks goes over as a Handover, which answers
     /// the Help Request (ADR 0015).
-    pub fn card_give(
+    pub(crate) fn card_give(
         &mut self,
         id: DisplayId,
         button: Option<gpui::Bounds<gpui::Pixels>>,
@@ -102,7 +107,8 @@ impl Shell {
         if helping && request.is_some() && request != open {
             // Posted for a request the agent replaced since: the new one's
             // notification and card stand, and this answer goes nowhere.
-            log::info!("display {display}: notification answer for a replaced Help Request");
+            let display_id = display;
+            tracing::info!("display {display_id}: notification answer for a replaced Help Request");
             return;
         }
         let (answered, draft) = match action {
@@ -128,8 +134,9 @@ impl Shell {
         let Err(why) = answered else {
             return;
         };
-        log::info!(
-            "display {display}: notification answer not taken: {}",
+        let display_id = display;
+        tracing::info!(
+            "display {display_id}: notification answer not taken: {}",
             why.message()
         );
         // Too long to send: the card opens the field with what they typed,
@@ -150,7 +157,7 @@ impl Shell {
 
     /// Test hook: answer the display's Help Request as a click on the card
     /// or a notification's action would. True when it was answered.
-    pub fn debug_answer_help(
+    pub(crate) fn debug_answer_help(
         &mut self,
         id: DisplayId,
         answer: &str,
@@ -195,12 +202,12 @@ impl Shell {
 
     /// The user's own revoke, from the Viewer or Peek: the agent takes no
     /// more of their windows without asking. Nothing moves.
-    pub fn revoke_access(&mut self, id: DisplayId, cx: &mut Context<Self>) {
+    pub(crate) fn revoke_access(&mut self, id: DisplayId, cx: &mut Context<Self>) {
         self.core.update(cx, |core, cx| {
             if let Some(access) = core.displays.access_mut(id)
                 && access.revoke(None).unwrap_or(false)
             {
-                log::info!("display {id}: the user revoked window access");
+                tracing::info!("display {id}: the user revoked window access");
                 crate::mac::recording::note(
                     id,
                     serde_json::json!({ "action": "windowAccess", "revoke": "user" }),
@@ -221,7 +228,9 @@ impl Shell {
             let counts = cx
                 .background_spawn(async move { windows::counts(&ids) })
                 .await;
-            let _ = shell.update(cx, |shell, cx| shell.show_counts(counts, cx));
+            shell
+                .update(cx, |shell, cx| shell.show_counts(counts, cx))
+                .ok();
         })
         .detach();
     }
@@ -232,7 +241,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if counts != self.window_counts {
-            self.window_counts = counts.clone();
+            self.window_counts.clone_from(&counts);
             if self.setup.is_some() {
                 self.push_setup(cx);
             }
@@ -242,24 +251,27 @@ impl Shell {
             .and_then(|id| counts.get(&id).copied())
             .unwrap_or(0);
         if let Some(peek) = self.peek.handle() {
-            let _ = peek.update(cx, |peek, _, cx| {
+            peek.update(cx, |peek, _, cx| {
                 if peek.counts != counts {
                     peek.counts = counts;
                     cx.notify();
                 }
-            });
+            })
+            .ok();
         }
         if let Some((viewer, _)) = &self.viewer {
-            let _ = viewer.update(cx, |viewer, _, cx| {
-                if viewer.count != viewer_count {
-                    viewer.count = viewer_count;
-                    cx.notify();
-                }
-            });
+            viewer
+                .update(cx, |viewer, _, cx| {
+                    if viewer.count != viewer_count {
+                        viewer.count = viewer_count;
+                        cx.notify();
+                    }
+                })
+                .ok();
         }
     }
 
-    pub fn asking_count(&self) -> usize {
+    pub(crate) fn asking_count(&self) -> usize {
         self.icon.asking_count()
     }
 }

@@ -8,7 +8,7 @@
 //! The fixture is tools/popups.swift, twice, as two apps a stage session
 //! starts on a user stand-in stage and gives to the user. The agent, over
 //! MCP, takes both main windows with the user's words. "Popups" closes its
-//! pop-ups once it is not the front app; "PopupsCursor" never closes them
+//! pop-ups once it is not the front app; "`PopupsCursor`" never closes them
 //! and opens its menu at the real pointer.
 //!
 //! Part A, background input only:
@@ -16,7 +16,7 @@
 //! - A1: with Popups in the background, a background click on its avatar
 //!   opens the card, which the app closes at once. The reply says the app
 //!   shows pop-ups only while in front, and to use `real_input`.
-//! - A2: PopupsCursor's card, opened by a background click and in the
+//! - A2: `PopupsCursor`'s card, opened by a background click and in the
 //!   agent's screenshot, closes behind the agent's back (SIGUSR1). A click
 //!   aimed at the card's "more" is refused and nothing is sent: it would
 //!   have landed on the main window under the card.
@@ -29,9 +29,7 @@
 //!   so is a drag that starts there.
 //! - A2: with the card open again, a background click on "more" opens the
 //!   menu at the real pointer, off the display. The reply says so.
-//! - A3, printed only: whether a click in the main window after the card
-//!   closed makes the hidden card the app's main window (the hand-back gap
-//!   of the issue's analysis, not fixed here).
+//! - A right click reaches the inactive app but opens no context menu.
 //!
 //! Part B, your real pointer, in Auto with the hands at rest
 //! (`debugActivity`) and keyholder as your front app:
@@ -43,6 +41,7 @@
 //!   held the same way.
 //! - B2: a background click on the menu's second item chooses it. The hold
 //!   ends with that input: your pointer and front app come back.
+//! - A real right click holds a context menu for a real left click.
 //! - B3: the card opens again with `real_input`; once it closes (SIGUSR1)
 //!   the hold ends by itself.
 //! - B4: a `real_input` click on the search box opens its results pop-up,
@@ -65,39 +64,42 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Holder, McpClient, ToolResult, Value, allow_on_your_screen, at_rest, check, hid,
-    instance, json, kill_ours, locked, our_binary, probe, put_back_autonomy, run,
-    set_autonomy_file, sleep_ms, start_test_app, stop_test_app, tool_app_as,
+    Control, Holder, McpClient, ToolResult, Value, allow_on_your_screen, at_rest, check,
+    e2e_only_main, e2e_println, hid, json, kill_ours, locked, our_binary, probe, put_back_autonomy,
+    run, set_autonomy_file, sleep_ms, start_test_app, stop_test_app, tool_app_as,
 };
 use anyhow::{Context, Result, ensure};
 
+#[path = "handoverpopups/context_menu.rs"]
+mod context_menu;
+
 fn main() -> ExitCode {
-    if instance().as_deref() != Some("e2e") {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let part = std::env::var("HANDOVERPOPUPS_PART").unwrap_or_default();
-    let (part_a, mut part_b) = (part != "b", part != "a");
-    if part_b && locked() {
-        println!("skip: part B moves the real pointer, and the screen is locked");
-        part_b = false;
-    }
-    run(|| {
-        stop_test_app();
-        let before = set_autonomy_file(&json!({ "mode": "ask", "protected": [] }))?;
-        let result =
-            start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test(part_a, part_b));
-        if let Ok(control) = Control::connect() {
-            let _ = control.call("debugActivity", json!({ "clear": true }));
-            let _ = control.call("debugShow", json!({ "surface": "autonomy-ask" }));
+    e2e_only_main(|| {
+        let part = std::env::var("HANDOVERPOPUPS_PART").unwrap_or_default();
+        let (part_a, mut part_b) = (part != "b", part != "a");
+        if part_b && locked() {
+            e2e_println!("skip: part B moves the real pointer, and the screen is locked");
+            part_b = false;
         }
-        for name in ["Popups", "PopupsCursor"] {
-            kill_ours(our_binary(name));
-        }
-        sleep_ms(500);
-        stop_test_app();
-        put_back_autonomy(before);
-        result
+        run(|| {
+            stop_test_app();
+            let before = set_autonomy_file(&json!({ "mode": "ask", "protected": [] }))?;
+            let result =
+                start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test(part_a, part_b));
+            if let Ok(control) = Control::connect() {
+                control.call("debugActivity", json!({ "clear": true })).ok();
+                control
+                    .call("debugShow", json!({ "surface": "autonomy-ask" }))
+                    .ok();
+            }
+            for name in ["Popups", "PopupsCursor"] {
+                kill_ours(our_binary(name));
+            }
+            sleep_ms(500);
+            stop_test_app();
+            put_back_autonomy(before);
+            result
+        })
     })
 }
 
@@ -118,12 +120,12 @@ impl Fixture {
         app: &'static str,
         id: &str,
         env: &[(&str, &str)],
-    ) -> Result<Fixture> {
+    ) -> Result<Self> {
         let dir = std::env::temp_dir().join(format!("handoverpopups-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
+        fs_err::create_dir_all(&dir)?;
         let log = dir.join(format!("{id}.log"));
         let state = dir.join(format!("{id}.json"));
-        let _ = std::fs::remove_file(&log);
+        fs_err::remove_file(&log).ok();
         let mut environment = serde_json::Map::new();
         environment.insert("POPUPS_LOG".into(), json!(log));
         environment.insert("POPUPS_STATE".into(), json!(state));
@@ -139,7 +141,7 @@ impl Fixture {
         let window = launched["window"]["windowId"]
             .as_u64()
             .context("the fixture's window")?;
-        Ok(Fixture {
+        Ok(Self {
             app,
             pid,
             window,
@@ -148,7 +150,6 @@ impl Fixture {
         })
     }
 
-    /// The main window on the agent's display, as list_windows gives it.
     fn main(&self, client: &McpClient, id: u64) -> Result<agent_screen_tests::Window> {
         client
             .call("list_windows", json!({ "display_id": id }))?
@@ -164,14 +165,14 @@ impl Fixture {
     }
 
     fn state(&self) -> Value {
-        std::fs::read_to_string(&self.state)
+        fs_err::read_to_string(&self.state)
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default()
     }
 
     fn log(&self) -> String {
-        std::fs::read_to_string(&self.log).unwrap_or_default()
+        fs_err::read_to_string(&self.log).unwrap_or_default()
     }
 
     /// A point in the screenshot: `(dx, dy)` into the frame the fixture's
@@ -189,9 +190,10 @@ impl Fixture {
     /// Close its pop-ups from outside, as when something other than the
     /// agent closes them.
     fn close_popups(&self) {
-        let _ = std::process::Command::new("/bin/kill")
+        std::process::Command::new("/bin/kill")
             .args(["-USR1", &self.pid.to_string()])
-            .status();
+            .status()
+            .ok();
     }
 }
 
@@ -274,18 +276,23 @@ fn test(part_a: bool, part_b: bool) -> Result<()> {
         Ok(())
     })();
 
-    let _ = client.tool("input_queue", json!({ "display_id": id, "action": "done" }));
+    client
+        .tool("input_queue", json!({ "display_id": id, "action": "done" }))
+        .ok();
     for name in ["Popups", "PopupsCursor"] {
         kill_ours(our_binary(name));
     }
     sleep_ms(500);
-    let _ = client.call("end_display", json!({ "display_id": id }));
+    client.call("end_display", json!({ "display_id": id })).ok();
     client.close();
-    let _ = stage.call("endDisplay", json!({ "displayId": stage_id }));
+    stage
+        .call("endDisplay", json!({ "displayId": stage_id }))
+        .ok();
     result
 }
 
 /// Part A: background input only.
+#[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn background(
     stage: &Control,
     client: &McpClient,
@@ -311,6 +318,7 @@ fn background(
         format!("{title:?} / {}", reply.first_text()),
     );
 
+    context_menu::background(client, id, popups, avatar)?;
     // A2. A card in the agent's screenshot closes behind its back.
     let avatar = cursor.point(client, id, "avatar", (40.0, 40.0))?;
     let opened = click(client, id, avatar, false)?;
@@ -357,14 +365,15 @@ fn background(
     let pid = cursor.pid.to_string();
     let closer = std::thread::spawn(move || {
         sleep_ms(500);
-        let _ = std::process::Command::new("/bin/kill")
+        std::process::Command::new("/bin/kill")
             .args(["-USR1", &pid])
-            .status();
+            .status()
+            .ok();
     });
     let asked = std::time::Instant::now();
     let late = click(client, id, spot, false);
     let took = asked.elapsed();
-    let _ = closer.join();
+    closer.join().ok();
     stage.call("debugPressDelay", json!({ "ms": 0 }))?;
     let late = late?;
     sleep_ms(300);
@@ -413,7 +422,7 @@ fn background(
     );
     let press = computer(client, id, json!({ "action": "left_mouse_down" }))?;
     if !press.is_error {
-        let _ = computer(client, id, json!({ "action": "left_mouse_up" }));
+        computer(client, id, json!({ "action": "left_mouse_up" })).ok();
     }
     sleep_ms(300);
     let title = cursor.title(client, id);
@@ -504,7 +513,7 @@ fn background(
         .lines()
         .skip(before)
         .any(|line| line.contains("main window=") && line.ends_with(" card"));
-    println!(
+    e2e_println!(
         "note: A3, a click in the main window after the card closed {} the hidden card the app's main window (the hand-back gap; not fixed here)",
         if card_main { "made" } else { "did not make" }
     );
@@ -550,13 +559,17 @@ fn real_pointer(stage: &Control, client: &McpClient, id: u64, popups: &Fixture) 
         // B4. A search box whose results show only while the app is in front.
         .and_then(|()| search_steps(stage, client, id, popups, &front, &holder, pointer));
     // Whatever happened, your pointer and front app go back.
-    let _ = stage.call("debugShow", json!({ "surface": "autonomy-ask" }));
-    let _ = client.tool("input_queue", json!({ "display_id": id, "action": "done" }));
+    stage
+        .call("debugShow", json!({ "surface": "autonomy-ask" }))
+        .ok();
+    client
+        .tool("input_queue", json!({ "display_id": id, "action": "done" }))
+        .ok();
     sleep_ms(800);
     let (x, y) = (pointer.0.to_string(), pointer.1.to_string());
     let back = where_now();
     if (back.0 - pointer.0).abs() > 1.5 || (back.1 - pointer.1).abs() > 1.5 {
-        let _ = hid(&["warp", &x, &y]);
+        hid(&["warp", &x, &y]).ok();
     }
     drop(holder);
     result
@@ -641,13 +654,12 @@ fn real_steps(
     );
 
     // B2. A background click chooses the item; the hold ends with it.
-    let item = match popups.point(client, id, "menu", (130.0, 45.0)) {
-        Ok(at) => at,
+    let item = if let Ok(at) = popups.point(client, id, "menu", (130.0, 45.0)) {
+        at
+    } else {
         // The menu closed: where its second item was.
-        Err(_) => {
-            let more = popups.point(client, id, "more", (0.0, 0.0))?;
-            [more[0] + 130.0, more[1] + 30.0 + 45.0]
-        }
+        let more = popups.point(client, id, "more", (0.0, 0.0))?;
+        [more[0] + 130.0, more[1] + 30.0 + 45.0]
     };
     let chosen = click(client, id, item, false)?;
     sleep_ms(300);
@@ -669,6 +681,7 @@ fn real_steps(
         ),
     );
 
+    context_menu::choose(stage, client, id, popups, avatar, back)?;
     // B3. The card opens again, and the hold ends once it closes.
     stage.call("debugActivity", json!({ "idleMs": 9000 }))?;
     sleep_ms(1200);
@@ -779,7 +792,7 @@ fn search_steps(
 }
 
 fn tail(file: &Path, lines: usize) -> String {
-    let text = std::fs::read_to_string(file).unwrap_or_default();
+    let text = fs_err::read_to_string(file).unwrap_or_default();
     let all: Vec<&str> = text.lines().collect();
     all[all.len().saturating_sub(lines)..].join("\n")
 }

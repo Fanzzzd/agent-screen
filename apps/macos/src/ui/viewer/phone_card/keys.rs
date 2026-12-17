@@ -103,8 +103,8 @@ impl Viewer {
                     .px(px(8.))
                     // GPUI clips to rectangles, so the end segments round
                     // their outer side for the hover to match the capsule.
-                    .when(index == 0, gpui::Styled::rounded_l_full)
-                    .when(index + 1 == count, gpui::Styled::rounded_r_full)
+                    .when(index == 0, Styled::rounded_l_full)
+                    .when(index + 1 == count, Styled::rounded_r_full)
                     .flex()
                     .items_center()
                     .justify_center()

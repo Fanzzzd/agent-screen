@@ -2,6 +2,7 @@ use super::RealClickHit;
 use super::routing::{Hit, hits, hits_fresh, topmost_hit_in};
 use crate::mac::cg;
 use crate::model::{Rect, WindowTarget};
+use agent_screen_model::open_menu::{AIM_GONE, Listed, Menu, press_reaches};
 use objc2_core_graphics::{CGWindowLevelForKey, CGWindowLevelKey};
 
 /// The app window at a global point, as a press there would hit it, and
@@ -9,11 +10,11 @@ use objc2_core_graphics::{CGWindowLevelForKey, CGWindowLevelKey};
 /// The window at `at` by the window that hosts it, and the frame of what is
 /// there: the window a press at `at` goes to belongs to it. The rule for a
 /// click bound to an element's windows (`bound_click_reaches`).
-pub fn host_at(at: (f64, f64)) -> Option<(WindowTarget, Rect)> {
+pub(crate) fn host_at(at: (f64, f64)) -> Option<(WindowTarget, Rect)> {
     topmost_hit_in(&hits(), at).map(|h| (h.host, h.bounds))
 }
 
-pub fn window_at(at: (f64, f64)) -> Option<(WindowTarget, Rect)> {
+pub(crate) fn window_at(at: (f64, f64)) -> Option<(WindowTarget, Rect)> {
     topmost_hit_in(&hits(), at)
         .filter(|h| h.layer == 0 && h.target == h.host)
         .map(|h| (h.target, h.bounds))
@@ -23,7 +24,7 @@ pub fn window_at(at: (f64, f64)) -> Option<(WindowTarget, Rect)> {
 /// panels (levels 0..=8) by their host window (#205), plus the live receiving
 /// process (`hit.target.pid`, resolved at `at` via `Hit::at`) so protected
 /// hosted views inside an unprotected host ask for approval at submission time.
-pub fn real_drag_window_at(at: (f64, f64)) -> Option<(WindowTarget, Rect, i32)> {
+pub(crate) fn real_drag_window_at(at: (f64, f64)) -> Option<(WindowTarget, Rect, i32)> {
     topmost_hit_in(&hits_fresh(), at)
         .filter(|h| (0..=8).contains(&h.layer))
         .map(|h| (h.host, h.bounds, h.target.pid))
@@ -32,7 +33,7 @@ pub fn real_drag_window_at(at: (f64, f64)) -> Option<(WindowTarget, Rect, i32)> 
 /// If a remote view panel owned by another process draws inside `host` at `at`
 /// (e.g. a hosted file panel or popover inside an unprotected host window),
 /// return that remote process's PID using live `cg::remote_panels()`.
-pub fn remote_panel_pid_at(at: (f64, f64), host: WindowTarget) -> Option<i32> {
+pub(crate) fn remote_panel_pid_at(at: (f64, f64), host: WindowTarget) -> Option<i32> {
     hits_fresh()
         .into_iter()
         .find(|h| h.host == host && h.bounds.contains(at))
@@ -42,8 +43,13 @@ pub fn remote_panel_pid_at(at: (f64, f64), host: WindowTarget) -> Option<i32> {
         })
 }
 
-pub fn real_click_at(at: (f64, f64), display_windows: &[WindowTarget]) -> Option<RealClickHit> {
-    let popup_menu = CGWindowLevelForKey(CGWindowLevelKey::PopUpMenuWindowLevelKey) as i64;
+pub(crate) fn real_click_at(
+    at: (f64, f64),
+    display_windows: &[WindowTarget],
+) -> Option<RealClickHit> {
+    let popup_menu = i64::from(CGWindowLevelForKey(
+        CGWindowLevelKey::PopUpMenuWindowLevelKey,
+    ));
     resolve_real_click(
         &hits_fresh(),
         display_windows,
@@ -58,18 +64,77 @@ pub fn real_click_at(at: (f64, f64), display_windows: &[WindowTarget]) -> Option
 /// receiving PID (`topmost_hit_in(&hits_fresh(), at).target.pid`) so hosted
 /// view replacements cannot bypass containment while popover arrows/borders
 /// stay aligned with `resolve_real_click`.
-pub fn real_click_hit_pid(
+pub(crate) fn real_click_hit_pid(
     at: (f64, f64),
     window: WindowTarget,
     menu: Option<WindowTarget>,
-) -> Option<i32> {
-    let popup_menu = CGWindowLevelForKey(CGWindowLevelKey::PopUpMenuWindowLevelKey) as i64;
-    let hit = topmost_hit_in(&hits_fresh(), at)?;
-    let matches = match menu {
-        Some(menu) => hit.layer == popup_menu && hit.host == menu,
-        None => (0..=8).contains(&hit.layer) && hit.host == window,
+    aim: Option<u32>,
+    right_release: Option<(&[Listed], Rect)>,
+) -> Result<i32, &'static str> {
+    checked_click_hit(&hits_fresh(), at, window, menu, aim, right_release)
+}
+
+/// Classify the covering window against the same live list that will
+/// verify the original hit. The hit list already excludes zero alpha.
+fn is_popup(top: Hit, behind: &[Hit]) -> bool {
+    let listed = |hit: &Hit| Listed {
+        window: hit.host.window_id,
+        pid: hit.host.pid,
+        layer: hit.layer,
+        alpha: 1.0,
+        bounds: hit.bounds,
     };
-    matches.then_some(hit.target.pid)
+    let under: Vec<_> = behind.iter().map(listed).collect();
+    Menu::of(&listed(&top), &under).is_some()
+}
+
+pub(super) fn checked_click_hit(
+    hits: &[Hit],
+    at: (f64, f64),
+    window: WindowTarget,
+    menu: Option<WindowTarget>,
+    aim: Option<u32>,
+    right_release: Option<(&[Listed], Rect)>,
+) -> Result<i32, &'static str> {
+    let (mut hit, behind) = hits
+        .iter()
+        .position(|h| h.bounds.contains(at))
+        .map_or((None, &hits[..0]), |i| {
+            (Some(hits[i].at(at)), &hits[i + 1..])
+        });
+    // Only a new, local menu of the clicked app can cover the right
+    // button's release. Check the original hit immediately beneath it in
+    // the same fresh window list, including its hosted view and aim.
+    if let (Some(top), Some((before, area))) = (hit, right_release)
+        && top.target == top.host
+        && top.host.pid == window.pid
+        && top.bounds.kept_inside(&area) == top.bounds
+        && before
+            .iter()
+            .any(|w| w.window == window.window_id && w.pid == window.pid)
+        && !before.iter().any(|w| w.window == top.host.window_id)
+        && is_popup(top, behind)
+    {
+        hit = topmost_hit_in(behind, at);
+    }
+    if let Some(aim) = aim
+        && !press_reaches(aim, hit.map(|h| (h.target.window_id, h.host.window_id)))
+    {
+        return Err(AIM_GONE);
+    }
+    let hit = hit.ok_or("no window was found at the click point")?;
+    agent_screen_model::real_click::check_host(menu.unwrap_or(window), hit.host)?;
+    let level_ok = if menu.is_some() {
+        hit.layer
+            == i64::from(CGWindowLevelForKey(
+                CGWindowLevelKey::PopUpMenuWindowLevelKey,
+            ))
+    } else {
+        (0..=8).contains(&hit.layer)
+    };
+    level_ok
+        .then_some(hit.target.pid)
+        .ok_or("the target window level changed")
 }
 
 pub(super) fn resolve_real_click(

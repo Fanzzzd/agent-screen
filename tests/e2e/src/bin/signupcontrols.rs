@@ -1,6 +1,6 @@
 //! A Google-style signup page's controls in Chrome (#79): a custom
 //! combobox whose listbox options take a click, and radio buttons. Each is
-//! operated as the report did: act_on_element press, a click at the
+//! operated as the report did: `act_on_element` press, a click at the
 //! option's point, and focus then the space key. The page writes what it
 //! holds into its title: tests/e2e/fixtures/web/dropdowns.html.
 //!
@@ -45,7 +45,7 @@ fn find(tree: &str, pattern: &str) -> Result<(i64, (f64, f64))> {
 fn test() -> Result<()> {
     let control = Control::connect()?;
     let profile = out().join("signupcontrols-profile");
-    let _ = std::fs::remove_dir_all(&profile);
+    fs_err::remove_dir_all(&profile).ok();
     let display = control.call(
         "createDisplay",
         json!({ "sessionKey": KEY, "title": "Signup", "width": 1100, "height": 700 }),

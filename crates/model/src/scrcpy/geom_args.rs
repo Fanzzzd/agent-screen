@@ -1,6 +1,8 @@
 //! Mapping phone points into the video frame, and the server's launch
 //! arguments and socket name.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 use crate::scrcpy::Position;
 use crate::scrcpy::SERVER_VERSION;
 
@@ -16,7 +18,7 @@ pub fn to_video_position(point: (f64, f64), source: (u32, u32), video: (u32, u32
     let (vw, vh) = (video.0.max(1), video.1.max(1));
     let (mut sw, mut sh) = (source.0.max(1), source.1.max(1));
     if (sw > sh) != (vw > vh) && sw != sh && vw != vh {
-        std::mem::swap(&mut sw, &mut sh);
+        core::mem::swap(&mut sw, &mut sh);
     }
     let x = (point.0 * f64::from(vw) / f64::from(sw)).round();
     let y = (point.1 * f64::from(vh) / f64::from(sh)).round();

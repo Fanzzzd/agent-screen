@@ -1,6 +1,9 @@
 use super::Shell;
+use super::handover::Source;
+use crate::core::Core;
 use crate::mac::{app, ax, cg, windows};
 use crate::model::{DisplayId, WindowTarget};
+use agent_screen_model::stranding::HomePosition;
 use gpui::{App, Context};
 use std::time::Duration;
 
@@ -19,7 +22,7 @@ impl Shell {
         if crate::mac::real_input::holding(pid) {
             return;
         }
-        let own = std::process::id() as i32;
+        let own = crate::num::own_pid();
         let instance = crate::mac::devtools::is_agents(pid);
         let displays = &self.core.read(cx).displays;
         let started = |p: i32| displays.virtual_displays().any(|d| d.started.contains(&p));
@@ -54,7 +57,8 @@ impl Shell {
             {
                 return;
             }
-            let _ = this.update(cx, |shell, cx| shell.remind_where(pid, false, cx).detach());
+            this.update(cx, |shell, cx| shell.remind_where(pid, false, cx).detach())
+                .ok();
         })
         .detach();
         if after_input {
@@ -76,7 +80,7 @@ impl Shell {
         let Some(previous) =
             agent_screen_model::launch_front::return_front_to(previous, previous_agents)
         else {
-            log::info!(
+            tracing::info!(
                 "pid {pid}, an app on an Agent Display, came to the front after pid {previous}, an agent's app too; no give-back"
             );
             return;
@@ -103,7 +107,7 @@ impl Shell {
                 if crate::mac::devtools::is_agents(pid) {
                     use agent_screen_model::agent_browser::AgentsActivated;
                     let decided = crate::mac::devtools::on_agents_activated(pid);
-                    log::info!(
+                    tracing::info!(
                         "pid {pid}, the agents' browser instance, came to the front: {decided:?}"
                     );
                     if decided != AgentsActivated::Leave {
@@ -120,13 +124,13 @@ impl Shell {
                     return;
                 }
                 if stale() {
-                    log::info!(
+                    tracing::info!(
                         "pid {pid} came to the front {} ms ago, or another app did since; the front stays",
                         at.elapsed().as_millis()
                     );
                     return;
                 }
-                log::info!(
+                tracing::info!(
                     "pid {pid}, an app on an Agent Display, made itself the front app; giving the front back to pid {previous}"
                 );
                 crate::mac::ime::return_front_unless(previous, stale);
@@ -138,7 +142,7 @@ impl Shell {
     /// user's gesture, its windows waiting on the Transit Display go home,
     /// each with one Accessibility move, as Take Back sends it. Agent Screen
     /// activates and raises nothing. Returns the windows sent.
-    pub fn transit_activated(
+    pub(crate) fn transit_activated(
         &mut self,
         pid: i32,
         front: agent_screen_model::transit::Front,
@@ -150,33 +154,52 @@ impl Shell {
         };
         let windows = transit.on_activated(pid, front);
         if !windows.is_empty() {
-            log::info!(
+            tracing::info!(
                 "transit: pid {pid} came to the front by {front:?}; windows {windows:?} go home"
             );
         }
         for &window_id in &windows {
-            let target = WindowTarget { pid, window_id };
-            let given = self.core.update(cx, |core, cx| {
-                cx.notify();
-                core.displays.give_back(t, target)
-            });
-            let task = self.send_home(target, t, given, cx);
-            let core = self.core.clone();
-            cx.spawn(async move |_, cx| {
-                let home = task.await;
-                log::info!(
-                    "transit: window {window_id} went home on the user's activation: {home}"
-                );
-                core.update(cx, |core, cx| core.sweep_ended(cx));
-            })
-            .detach();
+            self.send_transit_home(
+                WindowTarget { pid, window_id },
+                t,
+                true,
+                "on the user's activation",
+                cx,
+            );
         }
         windows
     }
 
+    fn send_transit_home(
+        &mut self,
+        target: WindowTarget,
+        display: DisplayId,
+        notify_core: bool,
+        reason: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let given = self.core.update(cx, |core, cx| {
+            if notify_core {
+                cx.notify();
+            }
+            core.displays.give_back(display, target)
+        });
+        let task = self.send_home(target, display, given, cx);
+        let core = self.core.clone();
+        cx.spawn(async move |_, cx| {
+            let home = task.await;
+            tracing::info!(
+                "transit: window {} went home {reason}: {home}",
+                target.window_id
+            );
+            core.update(cx, Core::sweep_ended);
+        })
+        .detach();
+    }
+
     /// The Transit Display's setting, as Settings' row turns it (ADR
     /// 0031). Off sends every window waiting there home first.
-    pub fn set_transit(&mut self, on: bool, cx: &mut Context<Self>) {
+    pub(crate) fn set_transit(&mut self, on: bool, cx: &mut Context<Self>) {
         crate::transit::save(on);
         let t = self.core.read(cx).displays.transit.display;
         let waiting: Vec<WindowTarget> = self
@@ -187,23 +210,10 @@ impl Shell {
             .windows()
             .map(|w| w.target)
             .collect();
-        log::info!("transit: setting {}", if on { "on" } else { "off" });
+        tracing::info!("transit: setting {}", if on { "on" } else { "off" });
         if let (false, Some(t)) = (on, t) {
             for target in waiting {
-                let given = self
-                    .core
-                    .update(cx, |core, _| core.displays.give_back(t, target));
-                let task = self.send_home(target, t, given, cx);
-                let core = self.core.clone();
-                cx.spawn(async move |_, cx| {
-                    let home = task.await;
-                    log::info!(
-                        "transit: window {} went home as the setting went off: {home}",
-                        target.window_id
-                    );
-                    core.update(cx, |core, cx| core.sweep_ended(cx));
-                })
-                .detach();
+                self.send_transit_home(target, t, false, "as the setting went off", cx);
             }
         }
         self.core.update(cx, |core, cx| {
@@ -218,7 +228,7 @@ impl Shell {
         let Some(display) = self.viewer.as_ref().and(self.viewer_display) else {
             return;
         };
-        if crate::mac::input::front() != Some(std::process::id() as i32) {
+        if crate::mac::input::front() != Some(crate::num::own_pid()) {
             return;
         }
         let now = std::time::Instant::now();
@@ -229,8 +239,9 @@ impl Shell {
         if watching {
             return;
         }
-        log::info!(
-            "launcher typed in from the Viewer of display {display}: its new windows go there"
+        let display_id = display;
+        tracing::info!(
+            "launcher typed in from the Viewer of display {display_id}: its new windows go there"
         );
         let ids = || -> std::collections::HashSet<u32> {
             windows::all()
@@ -248,7 +259,7 @@ impl Shell {
                 // it meanwhile. A list of windows takes a few ms, for at
                 // most 10 s after a key typed into a launcher.
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(16))
+                    .timer(Duration::from_millis(16))
                     .await;
                 let Ok(Some((d, until))) = this.read_with(cx, |shell, _| shell.launch_here) else {
                     return;
@@ -257,49 +268,68 @@ impl Shell {
                     return;
                 }
                 let seen = known.clone();
-                let fresh: Vec<windows::Window> = cx
+                let fresh: Vec<_> = cx
                     .background_executor()
                     .spawn(async move {
+                        let mut layout = None;
                         windows::all()
                             .into_iter()
-                            .filter(|w| {
-                                w.layer == 0
-                                    && !seen.contains(&w.target.window_id)
-                                    && !windows::on_virtual_display(w.target.window_id)
-                                    && !app::is_launcher(w.target.pid)
+                            .filter(|w| w.layer == 0 && !seen.contains(&w.target.window_id))
+                            // Capture the initial layout before any blocking
+                            // lookups or AX moves for this batch of windows.
+                            .map(|w| {
+                                let start = HomePosition::capture(
+                                    w.bounds,
+                                    layout.get_or_insert_with(cg::screens),
+                                    windows::unheld_lifetime,
+                                );
+                                (w.target, w.app, start)
+                            })
+                            .filter(|(target, _, _)| {
+                                !windows::on_virtual_display(target.window_id)
+                                    && !app::is_launcher(target.pid)
                             })
                             .collect()
                     })
                     .await;
-                for window in fresh {
-                    known.insert(window.target.window_id);
-                    if opened.is_some_and(|pid| pid != window.target.pid) {
+                for (target, app, start) in fresh {
+                    known.insert(target.window_id);
+                    if opened.is_some_and(|pid| pid != target.pid) {
                         continue;
                     }
                     if opened.is_none() {
-                        opened = Some(window.target.pid);
-                        let _ = this.update(cx, |shell, _| {
+                        opened = Some(target.pid);
+                        this.update(cx, |shell, _| {
                             shell.launch_here =
                                 Some((display, std::time::Instant::now() + Duration::from_secs(2)));
-                        });
+                        })
+                        .ok();
                     }
-                    log::info!(
-                        "window {} of {} opened from the launcher: to display {display}",
-                        window.target.window_id,
-                        window.app
+                    tracing::info!(
+                        "window {} of {app} opened from the launcher: to display {display_id}",
+                        target.window_id
                     );
                     // Off the user's screen first: the Handover below asks
                     // AeroSpace where the window was before it moves it,
                     // and each question to AeroSpace takes a while.
-                    let target = window.target;
                     cx.background_executor()
                         .spawn(async move {
-                            let _ = ax::move_into(target, cg::display_bounds(display));
+                            if let Err(error) = ax::move_into(target, cg::display_bounds(display)) {
+                                tracing::info!("transit: the window did not move: {error:?}");
+                            }
                         })
                         .await;
-                    let _ = this.update(cx, |shell, cx| {
-                        shell.hand_over(window.target, Some(window.bounds), display, false, cx)
-                    });
+                    this.update(cx, |_, cx| {
+                        Self::hand_over_from(
+                            target,
+                            Source::Captured(start),
+                            display,
+                            false,
+                            None,
+                            cx,
+                        );
+                    })
+                    .ok();
                 }
             }
         })
@@ -310,7 +340,7 @@ impl Shell {
     /// it as session `stage` on an isolated instance, and the agent hasn't
     /// ended it. None for anything else.
     #[cfg(debug_assertions)]
-    pub fn stage_display(&self, cx: &App) -> Option<DisplayId> {
+    pub(crate) fn stage_display(&self, cx: &App) -> Option<DisplayId> {
         let id = self.test_stage(cx)?;
         let core = self.core.read(cx);
         core.displays

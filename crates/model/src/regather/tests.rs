@@ -3,6 +3,10 @@ use super::*;
 const D: DisplayId = 1;
 const OWN: Rect = Rect::new(8128.0, -2240.0, 1280.0, 800.0);
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "call sites pass the Option the API takes"
+)]
 fn at(x: f64, y: f64) -> Option<Rect> {
     Some(Rect::new(x, y, 600.0, 400.0))
 }
@@ -357,7 +361,7 @@ fn a_mark_dropped_mid_regather_can_be_made_again() {
 }
 
 /// A placement that fails puts the mark back on the record
-/// (`Displays::restore_record_on`): the window is left alone again,
+/// (`Displays::restore_record_on_if`): the window is left alone again,
 /// though this regather saw it unmarked and off for a look.
 #[test]
 fn a_mark_put_back_mid_regather_is_heeded_at_the_next_look() {

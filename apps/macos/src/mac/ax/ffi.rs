@@ -10,78 +10,76 @@ use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType};
 use std::ptr::NonNull;
 
 unsafe extern "C" {
-    /// _AXUIElementGetWindow, through the shim: the CGWindowID behind an AX window.
     fn SSAXWindowID(element: &AXUIElement, out: *mut u32) -> bool;
 }
 
-pub fn is_trusted() -> bool {
+pub(crate) fn is_trusted() -> bool {
+    // SAFETY: `AXIsProcessTrusted` takes no arguments and only reads this process's accessibility grant.
     unsafe { objc2_application_services::AXIsProcessTrusted() }
 }
 
 /// Wait at most 1 s for any app to answer, not the default 6 s. Set on
 /// the system-wide element, the timeout applies to every element.
-pub fn set_global_timeout() {
+pub(crate) fn set_global_timeout() {
+    // SAFETY: `AXUIElementCreateSystemWide` returns an owned element, and setting its messaging timeout only stores the value on it.
     unsafe { AXUIElement::new_system_wide().set_messaging_timeout(1.0) };
 }
 
 /// The pid of the app with keyboard focus, which may not be the frontmost
 /// one: a launcher panel such as Spotlight's takes keys from behind it.
-pub fn focused_app_pid() -> Option<i32> {
+pub(crate) fn focused_app_pid() -> Option<i32> {
+    // SAFETY: `AXUIElementCreateSystemWide` takes no arguments and returns an owned element.
     let system = unsafe { AXUIElement::new_system_wide() };
     let app = element_attribute(&system, "AXFocusedApplication")?;
     let mut pid = 0;
+    // SAFETY: `pid` is a live local, so the out-pointer is valid; AX writes it only on success.
     let ok = unsafe { app.pid(NonNull::from(&mut pid)) } == AXError::Success;
     ok.then_some(pid)
 }
 
 /// An app's root element. A busy or modal app would otherwise hold each call
 /// for 6 s.
-pub fn application(pid: i32) -> Element {
+pub(crate) fn application(pid: i32) -> Element {
+    // SAFETY: `AXUIElementCreateApplication` accepts any pid and returns an owned element without messaging the app.
     let app = unsafe { AXUIElement::new_application(pid) };
+    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value on it.
     unsafe { app.set_messaging_timeout(1.0) };
     app
 }
 
-pub fn attribute(element: &AXUIElement, name: &str) -> Option<CFRetained<CFType>> {
+pub(crate) fn attribute(element: &AXUIElement, name: &str) -> Option<CFRetained<CFType>> {
     let name = CFString::from_str(name);
     let mut value: *const CFType = std::ptr::null();
+    // SAFETY: `name` is a live CFString and `value` a live local out-pointer that starts null; AX writes an owned CFType into it on success.
     let error = unsafe { element.copy_attribute_value(&name, NonNull::from(&mut value)) };
     if error != AXError::Success || value.is_null() {
         return None;
     }
-    Some(unsafe { CFRetained::from_raw(NonNull::new_unchecked(value as *mut CFType)) })
+    // SAFETY: `value` was checked non-null above, and AX wrote an owned (+1) CFType there, which the `CFRetained` now releases.
+    Some(unsafe { CFRetained::from_raw(NonNull::new_unchecked(value.cast_mut())) })
 }
 
-pub fn element_attribute(element: &AXUIElement, name: &str) -> Option<Element> {
+pub(crate) fn element_attribute(element: &AXUIElement, name: &str) -> Option<Element> {
     attribute(element, name)?.downcast::<AXUIElement>().ok()
 }
 
 /// Read an element attribute, distinguishing genuine absence (`Ok(None)` for
 /// `AXError::NoValue` / `AXError::AttributeUnsupported`) from AX read errors
 /// such as timeouts or `CannotComplete` (`Err(error)`).
-pub fn try_element_attribute(
+pub(crate) fn try_element_attribute(
     element: &AXUIElement,
     name: &str,
 ) -> Result<Option<Element>, AXError> {
-    let name = CFString::from_str(name);
-    let mut value: *const CFType = std::ptr::null();
-    let error = unsafe { element.copy_attribute_value(&name, NonNull::from(&mut value)) };
-    if matches!(error, AXError::NoValue | AXError::AttributeUnsupported)
-        || (error == AXError::Success && value.is_null())
-    {
-        return Ok(None);
-    }
-    if error != AXError::Success {
-        return Err(error);
-    }
-    let value = unsafe { CFRetained::from_raw(NonNull::new_unchecked(value as *mut CFType)) };
-    value
-        .downcast::<AXUIElement>()
-        .map(Some)
-        .map_err(|_| AXError::Failure)
+    try_attribute(element, name)?
+        .map(|value| {
+            value
+                .downcast::<AXUIElement>()
+                .map_err(|_| AXError::Failure)
+        })
+        .transpose()
 }
 
-pub fn elements_attribute(element: &AXUIElement, name: &str) -> Vec<Element> {
+pub(crate) fn elements_attribute(element: &AXUIElement, name: &str) -> Vec<Element> {
     attribute(element, name)
         .map(|v| elements(&v))
         .unwrap_or_default()
@@ -89,26 +87,22 @@ pub fn elements_attribute(element: &AXUIElement, name: &str) -> Vec<Element> {
 
 /// The elements, or the error when the app gave no answer, as a busy one
 /// doesn't within the messaging timeout. An attribute without a value is
-/// an empty list.
-pub fn try_elements_attribute(element: &AXUIElement, name: &str) -> Result<Vec<Element>, AXError> {
-    let name = CFString::from_str(name);
-    let mut value: *const CFType = std::ptr::null();
-    let error = unsafe { element.copy_attribute_value(&name, NonNull::from(&mut value)) };
-    if error == AXError::NoValue || error == AXError::Success && value.is_null() {
-        return Ok(Vec::new());
-    }
-    if error != AXError::Success {
-        return Err(error);
-    }
-    let value = unsafe { CFRetained::from_raw(NonNull::new_unchecked(value as *mut CFType)) };
-    Ok(elements(&value))
+/// an empty list; `AXError::AttributeUnsupported` is preserved as `Err`.
+pub(crate) fn try_elements_attribute(
+    element: &AXUIElement,
+    name: &str,
+) -> Result<Vec<Element>, AXError> {
+    Ok(copy_attribute(element, name)?.map_or_else(Vec::new, |value| elements(&value)))
 }
 
 pub(super) fn elements(value: &CFType) -> Vec<Element> {
     let Some(array) = value.downcast_ref::<CFArray>() else {
         return Vec::new();
     };
-    let array: &CFArray<CFType> = unsafe { &*(array as *const CFArray as *const CFArray<CFType>) };
+    let array: &CFArray<CFType> =
+        // SAFETY: `CFArray<T>` is a typed view of the same object for every `T`, and AX array
+        // attributes hold CFTypes; the view lives no longer than the array it borrows.
+        unsafe { &*std::ptr::from_ref::<CFArray>(array).cast::<CFArray<CFType>>() };
     array
         .to_vec()
         .into_iter()
@@ -116,7 +110,7 @@ pub(super) fn elements(value: &CFType) -> Vec<Element> {
         .collect()
 }
 
-pub fn string_attribute(element: &AXUIElement, name: &str) -> Option<String> {
+pub(crate) fn string_attribute(element: &AXUIElement, name: &str) -> Option<String> {
     Some(
         attribute(element, name)?
             .downcast_ref::<CFString>()?
@@ -128,22 +122,14 @@ pub(super) fn try_string_attribute(
     element: &AXUIElement,
     name: &str,
 ) -> Result<Option<String>, AXError> {
-    let name = CFString::from_str(name);
-    let mut value: *const CFType = std::ptr::null();
-    let error = unsafe { element.copy_attribute_value(&name, NonNull::from(&mut value)) };
-    if matches!(error, AXError::NoValue | AXError::AttributeUnsupported)
-        || (error == AXError::Success && value.is_null())
-    {
-        return Ok(None);
-    }
-    if error != AXError::Success {
-        return Err(error);
-    }
-    let value = unsafe { CFRetained::from_raw(NonNull::new_unchecked(value as *mut CFType)) };
-    value
-        .downcast_ref::<CFString>()
-        .map(|s| Some(s.to_string()))
-        .ok_or(AXError::Failure)
+    try_attribute(element, name)?
+        .map(|value| {
+            value
+                .downcast_ref::<CFString>()
+                .map(ToString::to_string)
+                .ok_or(AXError::Failure)
+        })
+        .transpose()
 }
 
 /// Outcome of reading a string Accessibility attribute with a bounded timeout.
@@ -152,7 +138,7 @@ pub(super) fn try_string_attribute(
 /// be mistaken for an unreadable element and turn an unverified write into
 /// success.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum StringRead {
+pub(crate) enum StringRead {
     Text(String),
     /// Confirmed no string value (`AXError::NoValue`, `AttributeUnsupported`,
     /// null, or non-string attribute).
@@ -166,7 +152,18 @@ pub enum StringRead {
 /// (since `0.0` resets to the 1 s global default). Callers check remaining
 /// budget against this floor and skip the read instead of rounding up past
 /// their deadline.
-pub const MIN_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(10);
+pub(crate) const MIN_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(10);
+
+fn decode_string_read(result: Result<Option<CFRetained<CFType>>, AXError>) -> StringRead {
+    match result {
+        Ok(Some(value)) => match value.downcast_ref::<CFString>() {
+            Some(s) => StringRead::Text(s.to_string()),
+            None => StringRead::NoValue,
+        },
+        Ok(None) => StringRead::NoValue,
+        Err(_) => StringRead::Unavailable,
+    }
+}
 
 /// Read a string attribute bounded by an absolute `deadline` without mutating
 /// the messaging timeout on `element` (which may be shared across overlapping
@@ -174,60 +171,61 @@ pub const MIN_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_mill
 /// off-thread via `deadline` while the global 1 s AX timeout caps any hung IPC.
 /// Returns `StringRead::Unavailable` immediately without calling Accessibility
 /// when less than `MIN_READ_TIMEOUT` remains.
-pub fn try_string_attribute_until(
+pub(crate) fn try_string_attribute_until(
     element: &AXUIElement,
     name: &str,
     deadline: std::time::Instant,
 ) -> StringRead {
-    let name = CFString::from_str(name);
     let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
         return StringRead::Unavailable;
     };
     if remaining < MIN_READ_TIMEOUT {
         return StringRead::Unavailable;
     }
+    let result = try_attribute(element, name);
     if std::time::Instant::now() >= deadline {
         return StringRead::Unavailable;
     }
-    let mut value: *const CFType = std::ptr::null();
-    let error = unsafe { element.copy_attribute_value(&name, NonNull::from(&mut value)) };
-    if std::time::Instant::now() >= deadline {
-        if error == AXError::Success && !value.is_null() {
-            let _ = unsafe { CFRetained::from_raw(NonNull::new_unchecked(value as *mut CFType)) };
-        }
+    decode_string_read(result)
+}
+
+/// Read a string attribute on a private (unshared) `element` with a bounded
+/// per-element Accessibility messaging timeout (`timeout >= MIN_READ_TIMEOUT`),
+/// restoring the system default (`0.0`) before returning.
+pub(crate) fn try_string_attribute_with_timeout(
+    element: &AXUIElement,
+    name: &str,
+    timeout: std::time::Duration,
+) -> StringRead {
+    if timeout < MIN_READ_TIMEOUT {
         return StringRead::Unavailable;
     }
-    if matches!(error, AXError::NoValue | AXError::AttributeUnsupported)
-        || (error == AXError::Success && value.is_null())
-    {
-        return StringRead::NoValue;
+    // SAFETY: `element` is a live AX element, and setting its messaging timeout only stores the value on it.
+    unsafe { element.set_messaging_timeout(timeout.as_secs_f32()) };
+    scopeguard::defer! {
+        // SAFETY: `element` is a live AX element, and setting its messaging timeout only stores the value on it.
+        unsafe { element.set_messaging_timeout(0.0) };
     }
-    if error != AXError::Success {
-        return StringRead::Unavailable;
-    }
-    let value = unsafe { CFRetained::from_raw(NonNull::new_unchecked(value as *mut CFType)) };
-    match value.downcast_ref::<CFString>() {
-        Some(s) => StringRead::Text(s.to_string()),
-        None => StringRead::NoValue,
-    }
+    decode_string_read(try_attribute(element, name))
 }
 
 /// Whether the app lets clients change the attribute.
-pub fn settable(element: &AXUIElement, name: &str) -> bool {
+pub(crate) fn settable(element: &AXUIElement, name: &str) -> bool {
     let name = CFString::from_str(name);
     let mut settable: u8 = 0;
+    // SAFETY: `name` is a live CFString and `settable` a live local byte that AX writes a Boolean into.
     let error = unsafe { element.is_attribute_settable(&name, NonNull::from(&mut settable)) };
     error == AXError::Success && settable != 0
 }
 
-pub fn set_attribute(element: &AXUIElement, name: &str, value: &CFType) -> bool {
+pub(crate) fn set_attribute(element: &AXUIElement, name: &str, value: &CFType) -> bool {
     write_attribute(element, name, value, || true) == Outcome::Done
 }
 
 /// Take the process's App Turn, re-check `allowed`, and set the attribute
 /// only if `allowed` still returns `true`. Returns `None` when nothing was
 /// sent: the turn was missed or `allowed` said no.
-pub fn set_attribute_if(
+pub(crate) fn set_attribute_if(
     element: &AXUIElement,
     name: &str,
     value: &CFType,
@@ -247,6 +245,7 @@ pub(super) fn set_computed_attribute_if<T: AsRef<CFType>>(
     let name = CFString::from_str(name);
     guarded(element, || {
         let value = compute()?;
+        // SAFETY: `name` and `value` are live CF objects and the element is live; a busy or gone app only makes the request return an error.
         Some(unsafe { element.set_attribute_value(&name, value.as_ref()) })
     })
     .succeeded()
@@ -256,7 +255,7 @@ pub(super) fn set_computed_attribute_if<T: AsRef<CFType>>(
 /// only if `allowed` still returns `true`, preserving the distinction between
 /// a definite refusal (`Action::NotTaken`) and an uncertain error or timeout
 /// (`Action::Unsure`) where the write may still have applied.
-pub fn set_attribute_result_if(
+pub(crate) fn set_attribute_result_if(
     element: &AXUIElement,
     name: &str,
     value: &CFType,
@@ -277,28 +276,29 @@ pub(super) fn set_attribute_answer_if(
     write_attribute(element, name, value, allowed).answer()
 }
 
-pub fn window_id(element: &AXUIElement) -> Option<u32> {
+pub(crate) fn window_id(element: &AXUIElement) -> Option<u32> {
     let mut id = 0u32;
-    unsafe { SSAXWindowID(element, &mut id) }.then_some(id)
+    // SAFETY: `element` is a live reference and `id` a live local; the shim writes a window id only when it returns true.
+    unsafe { SSAXWindowID(element, &raw mut id) }.then_some(id)
 }
 
 /// Chromium and Electron publish a page's elements only once an assistive
-/// app asks. Electron and Dia take AXManualAccessibility; Chrome refuses
-/// it and takes AXEnhancedUserInterface, as VoiceOver sets it. The page
+/// app asks. Electron and Dia take `AXManualAccessibility`; Chrome refuses
+/// it and takes `AXEnhancedUserInterface`, as `VoiceOver` sets it. The page
 /// tree comes up to 2 s later: the first time per process, wait for it,
 /// at most 3 s, so the first read isn't the toolbar alone.
 /// Have a Chromium or Electron app publish its web pages' elements, once,
 /// so a hit test finds them.
-pub fn ensure_web_tree(target: WindowTarget) {
+pub(crate) fn ensure_web_tree(target: WindowTarget) {
     if let Some(window) = window_element(target) {
         ask_for_web_tree(target.pid, &window);
     }
 }
 
 pub(super) fn ask_for_web_tree(pid: i32, window: &AXUIElement) {
-    static ASKED: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+    static ASKED: parking_lot::Mutex<Vec<i32>> = parking_lot::Mutex::new(Vec::new());
     {
-        let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut asked = ASKED.lock();
         if asked.contains(&pid) {
             return;
         }
@@ -316,7 +316,7 @@ pub(super) fn ask_for_web_tree(pid: i32, window: &AXUIElement) {
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    log::debug!(
+    tracing::debug!(
         "web tree of {pid} after {} ms",
         started.elapsed().as_millis()
     );
@@ -338,7 +338,7 @@ struct Published {
 /// again: a busy app would hold it for `application`'s whole timeout.
 const REPUBLISH_TIMEOUT: f32 = 0.1;
 
-static PUBLISHED: std::sync::Mutex<Vec<(i32, Published)>> = std::sync::Mutex::new(Vec::new());
+static PUBLISHED: parking_lot::Mutex<Vec<(i32, Published)>> = parking_lot::Mutex::new(Vec::new());
 
 /// How long a page tree takes to come up after it's asked for, at most.
 const WEB_TREE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -348,7 +348,7 @@ const WEB_TREE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 pub(super) fn publish_once(pid: i32) -> bool {
     // Known: whether it is a web app, and whether to ask it again.
     let known = {
-        let mut published = PUBLISHED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut published = PUBLISHED.lock();
         published.iter_mut().find(|(p, _)| *p == pid).map(|(_, p)| {
             let again = p.web
                 && !p.set
@@ -364,7 +364,7 @@ pub(super) fn publish_once(pid: i32) -> bool {
         Some((web, false)) => return web,
         Some((_, true)) => {
             if publish_web_tree(pid, REPUBLISH_TIMEOUT) {
-                let mut published = PUBLISHED.lock().unwrap_or_else(|e| e.into_inner());
+                let mut published = PUBLISHED.lock();
                 if let Some((_, p)) = published.iter_mut().find(|(p, _)| *p == pid) {
                     // Its page tree comes up from now.
                     p.set = true;
@@ -377,7 +377,7 @@ pub(super) fn publish_once(pid: i32) -> bool {
     }
     let set = publish_web_tree(pid, 1.0);
     let now = std::time::Instant::now();
-    let mut published = PUBLISHED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut published = PUBLISHED.lock();
     if let Some((_, p)) = published.iter().find(|(p, _)| *p == pid) {
         return p.web;
     }
@@ -409,7 +409,7 @@ fn chromium(bundle: &std::path::Path) -> bool {
 }
 
 pub(super) fn web_tree_ready(pid: i32) {
-    let mut published = PUBLISHED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut published = PUBLISHED.lock();
     if let Some((_, p)) = published.iter_mut().find(|(p, _)| *p == pid) {
         p.ready = true;
     }
@@ -418,7 +418,7 @@ pub(super) fn web_tree_ready(pid: i32) {
 /// Whether `pid` is a Chromium or Electron app whose page tree may not be
 /// up yet: asked for less than `WEB_TREE_WAIT` ago and not seen since.
 pub(super) fn web_tree_pending(pid: i32) -> bool {
-    let published = PUBLISHED.lock().unwrap_or_else(|e| e.into_inner());
+    let published = PUBLISHED.lock();
     published
         .iter()
         .find(|(p, _)| *p == pid)
@@ -427,10 +427,11 @@ pub(super) fn web_tree_pending(pid: i32) -> bool {
 
 /// Ask a Chromium or Electron app to publish its pages' elements: whether
 /// it took the request. Dia 1.58 answers kAXErrorNotImplemented to
-/// AXEnhancedUserInterface and keeps it false, and its page elements list
-/// no AXPress either way (`diapress`, #222).
+/// `AXEnhancedUserInterface` and keeps it false, and its page elements list
+/// no `AXPress` either way (`diapress`, #222).
 fn publish_web_tree(pid: i32, timeout: f32) -> bool {
     let app = application(pid);
+    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value on it.
     unsafe { app.set_messaging_timeout(timeout) };
     set_attribute(&app, "AXManualAccessibility", CFBoolean::new(true))
         || (crate::mac::app::bundle_of(pid).is_some_and(|b| crate::mac::app::handles_web(&b))
@@ -441,16 +442,16 @@ fn publish_web_tree(pid: i32, timeout: f32) -> bool {
             })
 }
 
-/// An app's boolean attribute such as AXEnhancedUserInterface: None where
+/// An app's boolean attribute such as `AXEnhancedUserInterface`: None where
 /// it doesn't say.
-pub fn app_flag(pid: i32, name: &str) -> Option<bool> {
+pub(crate) fn app_flag(pid: i32, name: &str) -> Option<bool> {
     attribute(&application(pid), name)
-        .and_then(|v| v.downcast_ref::<CFBoolean>().map(|b| b.as_bool()))
+        .and_then(|v| v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))
 }
 
-/// Set an app's AXEnhancedUserInterface: whether it answered success.
+/// Set an app's `AXEnhancedUserInterface`: whether it answered success.
 /// Chrome applies it and answers an error, so read it back to know.
-pub fn set_enhanced_ui(pid: i32, on: bool) -> bool {
+pub(crate) fn set_enhanced_ui(pid: i32, on: bool) -> bool {
     set_attribute(
         &application(pid),
         "AXEnhancedUserInterface",
@@ -469,6 +470,7 @@ impl Budget {
         if left.is_zero() {
             return false;
         }
+        // SAFETY: `element` is a live AX element, and setting its messaging timeout only stores the value on it.
         unsafe { element.set_messaging_timeout(left.as_secs_f32().max(0.01)) };
         true
     }
@@ -487,32 +489,45 @@ pub(super) const NEW_WINDOW_NAMES: [&str; 4] = [
     "AXMenuItemCmdModifiers",
 ];
 pub(super) const DOCK_NAMES: [&str; 4] = ["AXRole", "AXSubrole", "AXTitle", "AXParent"];
+fn copy_attribute(
+    element: &AXUIElement,
+    name: &str,
+) -> Result<Option<CFRetained<CFType>>, AXError> {
+    let name = CFString::from_str(name);
+    let mut value: *const CFType = std::ptr::null();
+    // SAFETY: `name` is a live CFString and `value` a live local out-pointer that starts null; AX writes an owned CFType into it on success.
+    let error = unsafe { element.copy_attribute_value(&name, NonNull::from(&mut value)) };
+    match error {
+        // SAFETY: `value` was checked non-null above, and AX wrote an owned (+1) CFType there, which the `CFRetained` now releases.
+        AXError::Success if !value.is_null() => Ok(Some(unsafe {
+            CFRetained::from_raw(NonNull::new_unchecked(value.cast_mut()))
+        })),
+        AXError::Success | AXError::NoValue => Ok(None),
+        error => Err(error),
+    }
+}
+
 /// An attribute's value: None when the app says it has none, the error
 /// when it gave no answer, as one that times out.
 pub(super) fn try_attribute(
     element: &AXUIElement,
     name: &str,
 ) -> Result<Option<CFRetained<CFType>>, AXError> {
-    let name = CFString::from_str(name);
-    let mut value: *const CFType = std::ptr::null();
-    let error = unsafe { element.copy_attribute_value(&name, NonNull::from(&mut value)) };
-    match error {
-        AXError::Success if !value.is_null() => Ok(Some(unsafe {
-            CFRetained::from_raw(NonNull::new_unchecked(value as *mut CFType))
-        })),
-        AXError::Success | AXError::NoValue | AXError::AttributeUnsupported => Ok(None),
-        error => Err(error),
+    match copy_attribute(element, name) {
+        Err(AXError::AttributeUnsupported) => Ok(None),
+        other => other,
     }
 }
 
-pub fn same(a: &AXUIElement, b: &AXUIElement) -> bool {
+pub(crate) fn same(a: &AXUIElement, b: &AXUIElement) -> bool {
     let (a, b): (&CFType, &CFType) = (a, b);
     a == b
 }
 
 /// The process that owns an accessibility element.
-pub fn pid_of(element: &AXUIElement) -> Option<i32> {
+pub(crate) fn pid_of(element: &AXUIElement) -> Option<i32> {
     let mut pid = 0;
+    // SAFETY: `pid` is a live local, so the out-pointer is valid; AX writes it only on success.
     (unsafe { element.pid(NonNull::from(&mut pid)) } == AXError::Success).then_some(pid)
 }
 
@@ -528,37 +543,19 @@ const NAMES: [&str; 10] = [
     "AXSize",
     "AXChildren",
 ];
+fn cf_string_array(names: &[&'static str]) -> CFRetained<CFArray<CFString>> {
+    let strings: Vec<CFRetained<CFString>> =
+        names.iter().map(|n| CFString::from_static_str(n)).collect();
+    CFArray::from_retained_objects(&strings)
+}
+
 thread_local! {
-    static NAMES_ARRAY: CFRetained<CFArray<CFString>> = {
-        let names: Vec<CFRetained<CFString>> =
-            NAMES.iter().map(|n| CFString::from_static_str(n)).collect();
-        CFArray::from_retained_objects(&names)
-    };
-    pub(super) static MENU_NAMES_ARRAY: CFRetained<CFArray<CFString>> = {
-        let names: Vec<CFRetained<CFString>> =
-            MENU_NAMES.iter().map(|n| CFString::from_static_str(n)).collect();
-        CFArray::from_retained_objects(&names)
-    };
-    pub(super) static ITEM_NAMES_ARRAY: CFRetained<CFArray<CFString>> = {
-        let names: Vec<CFRetained<CFString>> =
-            ITEM_NAMES.iter().map(|n| CFString::from_static_str(n)).collect();
-        CFArray::from_retained_objects(&names)
-    };
-    pub(super) static BELONGS_NAMES_ARRAY: CFRetained<CFArray<CFString>> = {
-        let names: Vec<CFRetained<CFString>> =
-            BELONGS_NAMES.iter().map(|n| CFString::from_static_str(n)).collect();
-        CFArray::from_retained_objects(&names)
-    };
-    pub(super) static NEW_WINDOW_NAMES_ARRAY: CFRetained<CFArray<CFString>> = {
-        let names: Vec<CFRetained<CFString>> =
-            NEW_WINDOW_NAMES.iter().map(|n| CFString::from_static_str(n)).collect();
-        CFArray::from_retained_objects(&names)
-    };
-    pub(super) static DOCK_NAMES_ARRAY: CFRetained<CFArray<CFString>> = {
-        let names: Vec<CFRetained<CFString>> =
-            DOCK_NAMES.iter().map(|n| CFString::from_static_str(n)).collect();
-        CFArray::from_retained_objects(&names)
-    };
+    static NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&NAMES);
+    pub(super) static MENU_NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&MENU_NAMES);
+    pub(super) static ITEM_NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&ITEM_NAMES);
+    pub(super) static BELONGS_NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&BELONGS_NAMES);
+    pub(super) static NEW_WINDOW_NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&NEW_WINDOW_NAMES);
+    pub(super) static DOCK_NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&DOCK_NAMES);
 }
 
 pub(super) fn multiple_values(element: &AXUIElement) -> Option<Vec<CFRetained<CFType>>> {
@@ -579,6 +576,8 @@ pub(super) fn multiple_values_result(
     cache: &'static std::thread::LocalKey<CFRetained<CFArray<CFString>>>,
 ) -> Result<Vec<CFRetained<CFType>>, AXError> {
     let mut raw: *const CFArray = std::ptr::null();
+    // SAFETY: `names` is a live CFArray of CFStrings, the options are plain flags, and `raw` is a
+    // live local out-pointer that starts null; AX writes an owned CFArray into it.
     let error = cache.with(|names| unsafe {
         element.copy_multiple_attribute_values(
             names.as_opaque(),
@@ -593,9 +592,11 @@ pub(super) fn multiple_values_result(
         return Err(AXError::Failure);
     }
     let array: CFRetained<CFArray> =
-        unsafe { CFRetained::from_raw(NonNull::new_unchecked(raw as *mut CFArray)) };
-    let array: &CFArray<CFType> =
-        unsafe { &*(&*array as *const CFArray as *const CFArray<CFType>) };
+        // SAFETY: `raw` was checked non-null above, and AX wrote an owned (+1) CFArray there, which the `CFRetained` now releases.
+        unsafe { CFRetained::from_raw(NonNull::new_unchecked(raw.cast_mut())) };
+    // SAFETY: `CFArray<T>` is a typed view of the same object for every `T`, and AX array
+    // attributes hold CFTypes; the view lives no longer than the array it borrows.
+    let array: &CFArray<CFType> = unsafe { &*(&raw const *array).cast::<CFArray<CFType>>() };
     let values = array.to_vec();
     if values.len() == expected.len() {
         Ok(values)

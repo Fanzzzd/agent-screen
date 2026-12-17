@@ -1,15 +1,17 @@
 use super::{
     Display, DisplayId, Displays, GivenBack, Home, Origin, Record, RecordSerialsMap,
-    SpaceEligibleMap, WindowId, WindowTarget,
+    SpaceEligibleMap, UnheldMap, WindowId, WindowTarget,
 };
-use std::collections::BTreeMap;
+#[cfg(not(test))]
+use crate::prelude::*;
+use alloc::collections::BTreeMap;
 
 impl<H> Displays<H> {
     /// Bind a shared `recorded_owners` map that `Displays` updates automatically
     /// on every record or display lifecycle mutation (L3).
     pub fn bind_recorded_owners(
         &mut self,
-        sink: std::sync::Arc<std::sync::RwLock<BTreeMap<WindowId, DisplayId>>>,
+        sink: alloc::sync::Arc<crate::host::RwLock<BTreeMap<WindowId, DisplayId>>>,
     ) {
         self.owners_sink = Some(sink);
         self.publish_recorded_owners();
@@ -19,7 +21,7 @@ impl<H> Displays<H> {
     /// synchronously on every record, leave, Takeover, or lifecycle mutation.
     pub fn bind_space_eligible(
         &mut self,
-        sink: std::sync::Arc<std::sync::RwLock<SpaceEligibleMap>>,
+        sink: alloc::sync::Arc<crate::host::RwLock<SpaceEligibleMap>>,
     ) {
         self.space_eligible_sink = Some(sink);
         self.publish_recorded_owners();
@@ -29,15 +31,15 @@ impl<H> Displays<H> {
     /// handover markers, updated synchronously on every ownership mutation (#413).
     pub fn bind_record_serials(
         &mut self,
-        sink: std::sync::Arc<std::sync::RwLock<RecordSerialsMap>>,
+        sink: alloc::sync::Arc<crate::host::RwLock<RecordSerialsMap>>,
     ) {
         self.record_serials_sink = Some(sink);
         self.publish_recorded_owners();
     }
 
-    /// Bind a shared list of `unheld_ids`, updated with every display
+    /// Bind a shared map of unheld lifetimes, updated with every display
     /// lifecycle mutation.
-    pub fn bind_unheld(&mut self, sink: std::sync::Arc<std::sync::RwLock<Vec<DisplayId>>>) {
+    pub fn bind_unheld(&mut self, sink: alloc::sync::Arc<crate::host::RwLock<UnheldMap>>) {
         self.unheld_sink = Some(sink);
         self.publish_recorded_owners();
     }
@@ -46,11 +48,13 @@ impl<H> Displays<H> {
     /// other than the Transit Display, which has its own rules (ADR 0031).
     /// `place_window` offers their windows as the user's (ADR 0017).
     pub fn unheld_ids(&self) -> Vec<DisplayId> {
+        self.unheld().map(|d| d.id).collect()
+    }
+
+    fn unheld(&self) -> impl Iterator<Item = &Display<H>> {
         self.list
             .iter()
             .filter(|d| d.is_unheld() && self.transit.display != Some(d.id))
-            .map(|d| d.id)
-            .collect()
     }
 
     pub(crate) fn publish_recorded_owners(&self) {
@@ -72,7 +76,7 @@ impl<H> Displays<H> {
         if let Some(sink) = &self.unheld_sink
             && let Ok(mut guard) = sink.write()
         {
-            *guard = self.unheld_ids();
+            *guard = self.unheld().map(|d| (d.id, d.lifetime)).collect();
         }
     }
 
@@ -188,16 +192,10 @@ impl<H> Displays<H> {
         })
     }
 
-    /// A placement of `window` on `id` failed: put its record back as it
-    /// was before, `record`. A mark a regather put on the record while the
-    /// placement ran stays: the window left on its own meanwhile, and that
-    /// regather may be over.
-    pub fn restore_record_on(&mut self, id: DisplayId, window: WindowId, record: Option<Record>) {
-        self.restore_record_on_if(id, window, None, record);
-    }
-
-    /// Like `restore_record_on`, but refuses to overwrite a record whose
-    /// serial changed or that has a Hand Over in flight (#413).
+    /// A placement of `window` on `id` failed: put its record back as it was
+    /// before (`record`), keeping any `left` mark set by a regather while the
+    /// placement ran, and refusing to overwrite a record whose serial changed
+    /// or that has a Hand Over in flight (#413).
     pub fn restore_record_on_if(
         &mut self,
         id: DisplayId,

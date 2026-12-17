@@ -1,12 +1,14 @@
 //! Whether every display shares one macOS Space: "Displays have separate
 //! Spaces" off in System Settings > Desktop & Dock > Mission Control, as
-//! many AeroSpace users run it. Then a desktop switch on the user's screen
+//! many `AeroSpace` users run it. Then a desktop switch on the user's screen
 //! switches every Agent Display too, and the agents' windows would leave
-//! their displays. Agent Screen says so, to the agent at create_display
+//! their displays. Agent Screen says so, to the agent at `create_display`
 //! and to the user once, on a card, and moves the windows to the desktop
 //! now shown (`stray_moves`). It never changes the setting, which takes a
 //! logout, and never switches a Space.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 /// What macOS says of its Spaces, read without changing anything: the
 /// window server's Space management mode (1 with separate Spaces, 0
 /// without), the display identifiers of its managed Spaces list, and the
@@ -48,6 +50,26 @@ pub struct DisplaySpaces {
     pub user_spaces: Vec<u64>,
 }
 
+/// Desktop Spaces eligible for a return. macOS can move an unplugged
+/// monitor's desktops onto an Agent Display. Only a lone "Main" entry
+/// represents a shared desktop across all displays.
+pub fn user_desktops(displays: &[DisplaySpaces], active_users: &[String]) -> Vec<u64> {
+    if let [only] = displays
+        && only.uuid.eq_ignore_ascii_case("main")
+    {
+        return only.user_spaces.clone();
+    }
+    displays
+        .iter()
+        .filter(|d| {
+            active_users
+                .iter()
+                .any(|uuid| uuid.eq_ignore_ascii_case(&d.uuid))
+        })
+        .flat_map(|d| d.user_spaces.iter().copied())
+        .collect()
+}
+
 /// A window recorded on a live Agent Display: the display's UUID and the
 /// Spaces that hold the window now.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,7 +89,7 @@ pub struct Candidate {
 /// agent can see it: neither moves. Nor does a window whose display shows
 /// a fullscreen Space or one an app made, where it would be lost.
 pub fn stray_moves(displays: &[DisplaySpaces], candidates: &[Candidate]) -> Vec<(u32, u64)> {
-    let shown: std::collections::HashSet<u64> = displays.iter().map(|d| d.current).collect();
+    let shown: rustc_hash::FxHashSet<u64> = displays.iter().map(|d| d.current).collect();
     candidates
         .iter()
         .filter(|c| !c.window_spaces.is_empty())
@@ -100,7 +122,7 @@ pub fn target_space(displays: &[DisplaySpaces], display_uuid: &str) -> Option<u6
 /// move is asked once per target Space, not at every look.
 #[derive(Clone, Debug, Default)]
 pub struct MoveTracker {
-    asked: std::collections::HashMap<u32, u64>,
+    asked: rustc_hash::FxHashMap<u32, u64>,
 }
 
 impl MoveTracker {
@@ -135,7 +157,7 @@ mod tests {
     fn facts(mode: Option<i32>, entries: Option<&[&str]>, spans: Option<bool>) -> Facts {
         Facts {
             mode,
-            entries: entries.map(|e| e.iter().map(|s| s.to_string()).collect()),
+            entries: entries.map(|e| e.iter().map(ToString::to_string).collect()),
             spans_displays: spans,
         }
     }
@@ -161,6 +183,21 @@ mod tests {
             display("BUILTIN-UUID", 1, &[1, 2]),
             display("AGENT-UUID", 10, &[10, 11]),
         ]
+    }
+
+    #[test]
+    fn a_return_skips_a_desktop_migrated_to_an_agent_display() {
+        let users = ["builtin-uuid".into()];
+        let migrated = [
+            display("BUILTIN-UUID", 1, &[1, 2]),
+            display("AGENT-UUID", 10, &[10, 42]),
+            display("OFFLINE-UUID", 9, &[9]),
+        ];
+        assert_eq!(user_desktops(&migrated, &users), vec![1, 2]);
+        let shared = [display("Main", 1, &[1, 42])];
+        assert_eq!(user_desktops(&shared, &users), vec![1, 42]);
+        let mixed = [display("Main", 42, &[42]), migrated[0].clone()];
+        assert_eq!(user_desktops(&mixed, &users), vec![1, 2]);
     }
 
     #[test]

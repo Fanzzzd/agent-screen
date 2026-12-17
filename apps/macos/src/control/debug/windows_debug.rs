@@ -1,12 +1,11 @@
-use super::{Args, AsyncApp, ControlError, Core, Entity, Value, display, json, off};
 #[cfg(debug_assertions)]
-use crate::control::agent::usable;
+use super::usable;
+use super::{Args, AsyncApp, ControlError, Core, Entity, Value, display, json, off};
+use crate::control::server::cast;
 #[cfg(debug_assertions)]
 use crate::mac::cg;
 use crate::mac::windows;
-#[cfg(debug_assertions)]
-use crate::model::DisplayId;
-use agent_screen_model::request::{Kind, RequestId};
+use agent_screen_model::request::Kind;
 use std::time::Duration;
 
 pub(super) fn debug_hand_over(
@@ -19,12 +18,12 @@ pub(super) fn debug_hand_over(
     let gave = p.bool("gave") != Some(false);
     let window = p
         .int("windowId")
-        .and_then(|w| windows::find(w as u32))
+        .and_then(|w| windows::find(cast::id32(w)))
         .ok_or_else(|| ControlError::not_found("no window with that id"))?;
     let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
     shell
-        .update(cx, |shell, cx| {
-            shell.hand_over(window.target, Some(window.bounds), id, gave, cx)
+        .update(cx, |_, cx| {
+            crate::ui::shell::Shell::hand_over(window.target, Some(window.bounds), id, gave, cx);
         })
         .map_err(|e| ControlError::failed(e.to_string()))?;
     Ok(json!({}))
@@ -68,7 +67,7 @@ pub(super) fn debug_answer_help(
     let answer = p.require_str("answer")?;
     let text = p.string("text").unwrap_or_default();
     let via_notification = p.string("via").as_deref() == Some("notification");
-    let request = p.int("requestId").map(|r| r as RequestId);
+    let request = p.int("requestId").map(cast::id64);
     let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
     // Typed into the card's field, then Send: the card tells the
     // Shell, as a click does, so the Shell isn't updating here.
@@ -101,7 +100,7 @@ pub(super) async fn debug_take_back(
     let id = display(core, p, false, cx)?;
     let target = p
         .int("windowId")
-        .and_then(|w| windows::find(w as u32))
+        .and_then(|w| windows::find(cast::id32(w)))
         .ok_or_else(|| ControlError::not_found("no window with that id"))?
         .target;
     let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
@@ -122,16 +121,17 @@ pub(super) async fn debug_user_window(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    let id = p.require_int("displayId")? as DisplayId;
-    usable(core, connection, p, id, "debugUserWindow", cx)?;
+    let id = cast::display_id(p.require_int("displayId")?);
+    usable(core, connection, p, id, None, cx)?;
     if !cg::window_display_role(id).accepts_window_request() {
         return Err(ControlError::invalid(
             "debugUserWindow needs this session's user stand-in stage (debugShow userStage)",
         ));
     }
-    let window = p
-        .int("windowId")
-        .ok_or_else(|| ControlError::invalid("windowId is required"))? as u32;
+    let window = cast::id32(
+        p.int("windowId")
+            .ok_or_else(|| ControlError::invalid("windowId is required"))?,
+    );
     let here = off(cx, move || {
         windows::on_display(id)
             .iter()
@@ -164,7 +164,7 @@ pub(super) async fn debug_activated(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    let pid = p.require_int("pid")? as i32;
+    let pid = cast::pid(p.require_int("pid")?);
     let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
     let front = match (p.bool("user"), p.bool("observed")) {
         (_, Some(true)) => Some(off(cx, move || crate::mac::catch::activation_front(pid)).await),

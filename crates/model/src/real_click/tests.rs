@@ -1,6 +1,133 @@
 use super::*;
 
 #[test]
+fn an_activation_move_between_ax_writes_is_repaired_before_the_target_is_checked() {
+    let home = Rect::new(1710.0, 984.0, 500.0, 400.0);
+    let moved = std::cell::Cell::new(false);
+    let checked = std::cell::Cell::new(0);
+    let checks = ForwardChecks {
+        aerospace: true,
+        loan_ok: &|| Ok(()),
+        target_ok: &|| {
+            checked.set(checked.get() + 1);
+            if moved.get() {
+                Err("the window geometry changed")
+            } else {
+                Ok(())
+            }
+        },
+    };
+    let now = Duration::ZERO;
+    assert_eq!(checks.activation_ok(), Ok(()));
+    moved.set(true);
+    assert_eq!(checks.activation_ok(), Ok(()));
+    assert_eq!(
+        checks.settle(|| Some(home), now, now),
+        Ok(SettleStep::PutBack(home))
+    );
+    assert_eq!(checked.get(), 0);
+    moved.set(false);
+    // Transient target error while still settling does not abort before TOUCHING/SETTLED.
+    assert_eq!(checks.settle(|| None, TOUCHING, now), Ok(SettleStep::Wait));
+    assert_eq!(checked.get(), 0);
+    assert_eq!(
+        checks.settle(|| None, TOUCHING, SETTLED),
+        Ok(SettleStep::Ready)
+    );
+    assert_eq!(checked.get(), 1);
+}
+
+#[test]
+fn a_move_between_bounds_read_and_target_check_retriggers_put_back() {
+    let home = Rect::new(1710.0, 984.0, 500.0, 400.0);
+    let moved = std::cell::Cell::new(false);
+    let checks = ForwardChecks {
+        aerospace: true,
+        loan_ok: &|| Ok(()),
+        target_ok: &|| {
+            moved.set(true);
+            Err("no window was found at the click point")
+        },
+    };
+    assert_eq!(
+        checks.settle(|| moved.get().then_some(home), TOUCHING, SETTLED),
+        Ok(SettleStep::PutBack(home))
+    );
+}
+
+#[test]
+fn a_stopped_loan_never_puts_a_window_back() {
+    let home = Rect::new(10.0, 10.0, 40.0, 40.0);
+    for why in [
+        "the loan was cancelled",
+        "the user touched the mouse",
+        "the observer stopped",
+        "the display geometry changed",
+    ] {
+        let checks = ForwardChecks {
+            aerospace: true,
+            loan_ok: &|| Err(why),
+            target_ok: &|| Err("the window geometry changed"),
+        };
+        assert_eq!(checks.activation_ok(), Err(why));
+        assert_eq!(
+            checks.settle(|| Some(home), Duration::ZERO, Duration::ZERO),
+            Err(why)
+        );
+        assert_eq!(
+            checks.settle(|| None, Duration::ZERO, Duration::ZERO),
+            Err(why)
+        );
+    }
+}
+
+#[test]
+fn only_an_aerospace_move_can_defer_the_target_check_and_only_until_the_deadline() {
+    let home = Rect::new(10.0, 10.0, 40.0, 40.0);
+    let now = Duration::ZERO;
+    let mut checks = ForwardChecks {
+        aerospace: false,
+        loan_ok: &|| Ok(()),
+        target_ok: &|| Err("the window geometry changed"),
+    };
+    assert_eq!(checks.activation_ok(), Err("the window geometry changed"));
+    assert_eq!(
+        checks.settle(|| Some(home), now, now),
+        Err("the window geometry changed")
+    );
+    checks.aerospace = true;
+    checks.target_ok = &|| Err("the menu closed or moved");
+    assert_eq!(checks.settle(|| None, now, now), Ok(SettleStep::Wait));
+    assert_eq!(
+        checks.settle(|| None, TOUCHING, SETTLED),
+        Err("the menu closed or moved")
+    );
+    assert_eq!(
+        checks.settle(|| Some(home), SETTLE_LIMIT + Duration::from_millis(1), now),
+        Err("a window manager kept moving the window off the Agent Display")
+    );
+}
+
+#[test]
+fn a_search_popup_cannot_replace_the_chat_window_even_in_the_same_process() {
+    let chat = WindowTarget {
+        pid: 7,
+        window_id: 1,
+    };
+    let popup = WindowTarget {
+        window_id: 2,
+        ..chat
+    };
+    assert_eq!(check_host(chat, chat), Ok(()));
+    let reason = check_host(chat, popup).expect_err("covered row");
+    assert!(reason.contains("same app") && reason.contains("clear the search field"));
+    assert!(
+        check_host(chat, WindowTarget { pid: 8, ..popup })
+            .is_err_and(|why| why.contains("another app"))
+    );
+}
+
+#[test]
 fn an_app_that_stays_behind_after_axfrontmost_is_activated_once_then_given_up() {
     use std::time::Duration;
     let ms = Duration::from_millis;
@@ -16,7 +143,7 @@ fn an_app_that_stays_behind_after_axfrontmost_is_activated_once_then_given_up() 
 }
 
 #[test]
-fn left_clicks_take_real_input_and_others_do_not() {
+fn left_and_right_clicks_take_real_input() {
     for action in [
         "left_click",
         "right_click",
@@ -29,8 +156,7 @@ fn left_clicks_take_real_input_and_others_do_not() {
     for action in ["left_click", "double_click", "triple_click"] {
         assert!(takes_real_input(action), "{action}");
     }
-    // The menu they open would close when the user's app comes back.
-    assert!(!takes_real_input("right_click"));
+    assert!(takes_real_input("right_click"));
     assert!(!takes_real_input("middle_click"));
     assert!(takes_real_input("left_click_drag"));
     assert!(takes_real_input("left_mouse_down"));
@@ -182,8 +308,15 @@ fn without_a_usable_frame_a_band_surrounds_the_point() {
     );
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a whole, positive pixel side"
+)]
+const LOOK_SIDE_PX: usize = LOOK_SIDE as usize;
+
 fn band(width: usize, rgb: [u8; 3]) -> Vec<u8> {
-    rgb.repeat(width * LOOK_SIDE as usize)
+    rgb.repeat(width * LOOK_SIDE_PX)
 }
 
 fn paint(
@@ -229,7 +362,7 @@ fn a_caret_blink_looks_the_same_and_another_row_does_not() {
         Some(width * 64)
     );
     // Just past the limit, and at it.
-    let limit = width * LOOK_SIDE as usize * LOOK_PERCENT / 100;
+    let limit = width * LOOK_SIDE_PX * LOOK_PERCENT / 100;
     let mut edge = before.clone();
     for v in edge.iter_mut().take((limit + 1) * 3) {
         *v = 0;
@@ -313,7 +446,7 @@ fn a_web_row_s_link_compares_its_name_not_its_badge() {
 
 #[test]
 fn a_row_s_name_skips_times_days_and_counts() {
-    let texts = |t: &[&str]| t.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let texts = |t: &[&str]| t.iter().map(ToString::to_string).collect::<Vec<_>>();
     // A name with a digit, before a preview without one.
     assert_eq!(
         item_name(&texts(&["项目组2024", "收到"])),
@@ -390,14 +523,24 @@ fn times_dates_and_counts_never_name_a_row() {
 }
 
 #[test]
-fn control_and_other_buttons_open_menus() {
-    assert!(!opens_menu(Button::Left, false));
-    assert!(opens_menu(Button::Left, true));
-    assert!(opens_menu(Button::Right, false));
-    assert!(opens_menu(Button::Middle, false));
+fn only_explicit_single_right_clicks_can_request_a_context_menu() {
+    for count in 1..=3 {
+        for button in [Button::Left, Button::Middle, Button::Right] {
+            let click = Click::new(button, count).unwrap();
+            assert!(!click.supported_on_agent_display(true));
+            assert_eq!(
+                click.supported_on_agent_display(false),
+                button == Button::Left || (button == Button::Right && count == 1)
+            );
+        }
+    }
 }
 
 #[test]
+#[expect(
+    clippy::float_cmp,
+    reason = "exact float equality in wait rounding test"
+)]
 fn the_wait_is_reported_in_tenths_of_a_second() {
     assert_eq!(waited_seconds(1_000, 13_470), 12.4);
     assert_eq!(waited_seconds(5_000, 4_000), 0.0);

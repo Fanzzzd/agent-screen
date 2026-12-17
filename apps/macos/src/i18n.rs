@@ -11,7 +11,7 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Lang {
+pub(crate) enum Lang {
     En,
     ZhHans,
 }
@@ -19,24 +19,24 @@ pub enum Lang {
 impl Lang {
     #[cfg(any(debug_assertions, test))]
     /// `en` or `zh`, as `AGENTSCREEN_LANG` and `debugLocale` take them.
-    pub fn code(self) -> &'static str {
+    pub(crate) fn code(self) -> &'static str {
         match self {
-            Lang::En => "en",
-            Lang::ZhHans => "zh",
+            Self::En => "en",
+            Self::ZhHans => "zh",
         }
     }
 
     fn bits(self) -> u8 {
         match self {
-            Lang::En => 1,
-            Lang::ZhHans => 2,
+            Self::En => 1,
+            Self::ZhHans => 2,
         }
     }
 
-    fn from_bits(bits: u8) -> Option<Lang> {
+    fn from_bits(bits: u8) -> Option<Self> {
         match bits {
-            1 => Some(Lang::En),
-            2 => Some(Lang::ZhHans),
+            1 => Some(Self::En),
+            2 => Some(Self::ZhHans),
             _ => None,
         }
     }
@@ -47,7 +47,7 @@ impl Lang {
 static LANG: AtomicU8 = AtomicU8::new(0);
 
 /// The app's language.
-pub fn lang() -> Lang {
+pub(crate) fn lang() -> Lang {
     if let Some(lang) = Lang::from_bits(LANG.load(Ordering::Relaxed)) {
         return lang;
     }
@@ -57,7 +57,8 @@ pub fn lang() -> Lang {
         .and_then(parse)
         .unwrap_or_else(|| choose(&preferred_languages()));
     // Another thread may have set it meanwhile: its choice stands.
-    let _ = LANG.compare_exchange(0, first.bits(), Ordering::Relaxed, Ordering::Relaxed);
+    LANG.compare_exchange(0, first.bits(), Ordering::Relaxed, Ordering::Relaxed)
+        .ok();
     Lang::from_bits(LANG.load(Ordering::Relaxed)).unwrap_or(first)
 }
 
@@ -65,7 +66,7 @@ pub fn lang() -> Lang {
 /// Switch the language from here on; whether it changed. Text already
 /// drawn keeps its words until it draws again, and windows keep their
 /// titles: `debugLocale` closes them first.
-pub fn set(lang: Lang) -> bool {
+pub(crate) fn set(lang: Lang) -> bool {
     LANG.swap(lang.bits(), Ordering::Relaxed) != lang.bits()
 }
 
@@ -73,8 +74,8 @@ pub fn set(lang: Lang) -> bool {
 /// the first pin on a test's thread waits for the last test that pinned
 /// to end, and the language goes back to the default when this one ends.
 #[cfg(test)]
-pub fn set_for_test(lang: Lang) {
-    use std::sync::{Mutex, MutexGuard};
+pub(crate) fn set_for_test(lang: Lang) {
+    use parking_lot::{Mutex, MutexGuard};
     static PINNED: Mutex<()> = Mutex::new(());
     struct Pin(
         #[expect(
@@ -94,14 +95,14 @@ pub fn set_for_test(lang: Lang) {
     PIN.with(|pin| {
         let mut pin = pin.borrow_mut();
         if pin.is_none() {
-            *pin = Some(Pin(PINNED.lock().unwrap_or_else(|e| e.into_inner())));
+            *pin = Some(Pin(PINNED.lock()));
         }
     });
     set(lang);
 }
 
 /// `AGENTSCREEN_LANG` and `debugLocale`: `en` or `zh`.
-pub fn parse(value: &str) -> Option<Lang> {
+pub(crate) fn parse(value: &str) -> Option<Lang> {
     match value.trim().to_ascii_lowercase().as_str() {
         "en" => Some(Lang::En),
         "zh" | "zh-hans" => Some(Lang::ZhHans),
@@ -111,14 +112,13 @@ pub fn parse(value: &str) -> Option<Lang> {
 
 /// The language for a preferred-languages list, most preferred first:
 /// Chinese if that is the first entry, English otherwise.
-pub fn choose<S: AsRef<str>>(preferred: &[S]) -> Lang {
+pub(crate) fn choose<S: AsRef<str>>(preferred: &[S]) -> Lang {
     match preferred.first() {
         Some(first) if first.as_ref().to_ascii_lowercase().starts_with("zh") => Lang::ZhHans,
         _ => Lang::En,
     }
 }
 
-#[cfg(target_os = "macos")]
 fn preferred_languages() -> Vec<String> {
     objc2_foundation::NSLocale::preferredLanguages()
         .iter()
@@ -126,13 +126,8 @@ fn preferred_languages() -> Vec<String> {
         .collect()
 }
 
-#[cfg(not(target_os = "macos"))]
-fn preferred_languages() -> Vec<String> {
-    Vec::new()
-}
-
 /// One of the two forms of a fixed string.
-pub fn t(en: &'static str, zh: &'static str) -> &'static str {
+pub(crate) fn t(en: &'static str, zh: &'static str) -> &'static str {
     match lang() {
         Lang::En => en,
         Lang::ZhHans => zh,
@@ -153,17 +148,21 @@ macro_rules! tf {
 
 /// A local calendar day, given in seconds since 1970: "Nov 18" or
 /// "11月18日".
-pub fn day(seconds: f64) -> String {
-    let seconds = seconds as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe { libc::localtime_r(&seconds, &mut tm) };
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "seconds since 1970 fit i64 for any real date, and the cast saturates"
+)]
+pub(crate) fn day(seconds: f64) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let month = tm.tm_mon.clamp(0, 11) as usize;
+    let ts = jiff::Timestamp::from_second(seconds as i64).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+    let date = jiff::ZonedDateTime::new(ts, jiff::tz::TimeZone::system()).date();
+    let month = usize::from(date.month().unsigned_abs().saturating_sub(1)).min(11);
+    let day = date.day();
     match lang() {
-        Lang::En => format!("{} {}", MONTHS[month], tm.tm_mday),
-        Lang::ZhHans => format!("{}月{}日", month + 1, tm.tm_mday),
+        Lang::En => format!("{} {day}", MONTHS[month]),
+        Lang::ZhHans => format!("{}月{day}日", month + 1),
     }
 }
 

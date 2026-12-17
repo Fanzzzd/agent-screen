@@ -7,7 +7,9 @@ use crate::phone::PhonePlatform;
 use crate::phone::PhoneSession;
 use crate::phone::Phones;
 use crate::phone::hidden_duplicates;
-use std::collections::BTreeSet;
+#[cfg(not(test))]
+use crate::prelude::*;
+use alloc::collections::BTreeSet;
 
 impl Phones {
     /// Load persisted dismissed phone IDs (e.g. from the `dismissed-phones` record).

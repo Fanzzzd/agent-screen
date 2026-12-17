@@ -1,4 +1,4 @@
-use super::Shell;
+use super::{Shell, open_with};
 use crate::i18n::t;
 use crate::mac::aerospace::{self, AeroSpace};
 use crate::mac::app;
@@ -6,7 +6,17 @@ use crate::mac::native;
 use gpui::Context;
 use objc2::MainThreadMarker;
 use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::path::Path;
 use std::time::Duration;
+
+fn shorten_home(path: &Path) -> String {
+    let text = path.display().to_string();
+    match std::env::var("HOME") {
+        Ok(home) if !home.is_empty() => text.replacen(&home, "~", 1),
+        _ => text,
+    }
+}
 
 #[derive(Debug, PartialEq)]
 enum Guarded {
@@ -43,8 +53,10 @@ fn guard(aerospace: &AeroSpace, name: &str, ours: &HashSet<u32>) -> Guarded {
         if windows.iter().all(|w| ours.contains(w)) {
             break;
         }
-        let home = aerospace.home_of(&workspace);
-        log::info!("aerospace: workspace {workspace} took {name}; back to monitor {home}");
+        let Ok(home) = aerospace.home_of(&workspace) else {
+            break;
+        };
+        tracing::info!("aerospace: workspace {workspace} took {name}; back to monitor {home}");
         if let Err(error) = aerospace.move_workspace(&workspace, &home) {
             // A slow AeroSpace isn't a pin; the next pass tries again.
             if error.contains("timed out") {
@@ -59,20 +71,21 @@ fn guard(aerospace: &AeroSpace, name: &str, ours: &HashSet<u32>) -> Guarded {
 
 impl Shell {
     /// Whether AeroSpace runs, for a bug report.
-    pub fn aerospace_running(&self) -> bool {
+    pub(crate) fn aerospace_running(&self) -> bool {
         self.aerospace.is_some()
     }
 
-    pub(super) fn check_aerospace(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn check_aerospace(cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let ignoring = cx
                 .background_executor()
                 .spawn(async { aerospace::ignoring() })
                 .await;
-            let _ = this.update(cx, |shell, cx| {
+            this.update(cx, |shell, cx| {
                 shell.aerospace = ignoring;
                 shell.push_setup(cx);
-            });
+            })
+            .ok();
         })
         .detach();
     }
@@ -85,40 +98,11 @@ impl Shell {
             "AeroSpace 会管理所有显示器，包括 Agent Screen 的显示器。每新建一块显示器，它会把你的一个工作区放上去，其中的窗口会离开你的屏幕，出现在 agent 的截图中。它还会把 agent 新开的窗口归入你的工作区，使其先在你的屏幕上闪过。",
         );
         if self.aerospace == Some(aerospace::Ignoring::Unsupported) {
-            let commands = "brew tap fanzzzd/agent-screen
-brew trust fanzzzd/agent-screen
-brew uninstall --cask aerospace
-brew install --cask aerospace-agent-screen
-tccutil reset Accessibility bobko.aerospace
-open -a AeroSpace";
-            let go = native::confirm(
-                t(
-                    "This AeroSpace can't leave displays alone",
-                    "此版本的 AeroSpace 无法忽略显示器",
-                ),
-                &format!(
-                    "{why}\n\n{}",
-                    t(
-                        "Agent Screen's build of AeroSpace adds the option it needs and keeps your config. The guide shows the five Terminal commands; they're on your clipboard.",
-                        "Agent Screen 版 AeroSpace 已加入所需选项，并保留你的配置。说明页列出了 5 条终端命令，已复制到剪贴板。",
-                    ),
-                ),
-                t("Copy Commands and Open Guide", "复制命令并打开说明"),
-            );
-            if go {
-                native::copy(commands);
-                let _ = std::process::Command::new("/usr/bin/open")
-                    .arg("https://github.com/Fanzzzd/agent-screen/blob/main/docs/aerospace.md")
-                    .spawn();
-            }
+            explain_aerospace_build(why);
             return;
         }
         let path = aerospace::config_path()
-            .map(|p| {
-                p.display()
-                    .to_string()
-                    .replacen(&std::env::var("HOME").unwrap_or_default(), "~", 1)
-            })
+            .map(|p| shorten_home(&p))
             .unwrap_or_else(|| "~/.config/aerospace/aerospace.toml".into());
         let go = native::confirm(
             t(
@@ -145,19 +129,14 @@ open -a AeroSpace";
                 .background_executor()
                 .spawn(async { aerospace::ignore_agent_displays() })
                 .await;
-            let short = |p: &std::path::Path| {
-                p.display()
-                    .to_string()
-                    .replacen(&std::env::var("HOME").unwrap_or_default(), "~", 1)
-            };
             match result {
                 Ok(done) => {
-                    log::info!("AeroSpace now ignores Agent Displays");
+                    tracing::info!("AeroSpace now ignores Agent Displays");
                     let old = match &done.backup {
                         Some(backup) => tf!(
                             "Your old config is at {}.",
                             "旧配置在 {}。",
-                            short(backup)
+                            shorten_home(backup)
                         ),
                         None => t(
                             "You had no config; this one is AeroSpace's default plus that line.",
@@ -175,13 +154,13 @@ open -a AeroSpace";
                             tf!(
                                 "Added ignored-monitors = ['^Agent Screen'] to {}.",
                                 "已在 {} 里加上 ignored-monitors = ['^Agent Screen']。",
-                                short(&done.config)
+                                shorten_home(&done.config)
                             )
                         ),
                     );
                 }
                 Err(failed) => {
-                    log::warn!("AeroSpace refused ignored-monitors: {}", failed.reason);
+                    tracing::warn!("AeroSpace refused ignored-monitors: {}", failed.reason);
                     let state = if failed.unchanged {
                         t("Your config is as it was.", "配置未改动。")
                     } else {
@@ -196,10 +175,10 @@ open -a AeroSpace";
                     );
                 }
             }
-            let _ = this.update(cx, |shell, cx| {
-                shell.check_aerospace(cx);
+            this.update(cx, |shell, cx| {
+                Self::check_aerospace(cx);
                 shell.schedule_guard(cx);
-            });
+            }).ok();
         })
         .detach();
     }
@@ -276,17 +255,47 @@ open -a AeroSpace";
                             .collect::<Vec<_>>()
                     })
                     .await;
-                let _ = this.update(cx, |shell, cx| {
-                    for (workspace, display) in &conflicts {
-                        log::warn!("AeroSpace pins workspace {workspace} to {display}");
+                this.update(cx, |shell, cx| {
+                    for (workspace, display_name) in &conflicts {
+                        tracing::warn!("AeroSpace pins workspace {workspace} to {display_name}");
                     }
                     if shell.conflicts != conflicts {
                         shell.conflicts = conflicts;
                         shell.push_setup(cx);
                     }
-                });
+                })
+                .ok();
             }
         })
         .detach();
+    }
+}
+
+fn explain_aerospace_build(why: &str) {
+    let commands = "brew tap fanzzzd/agent-screen
+brew trust fanzzzd/agent-screen
+brew uninstall --cask aerospace
+brew install --cask aerospace-agent-screen
+tccutil reset Accessibility bobko.aerospace
+open -a AeroSpace";
+    let go = native::confirm(
+        t(
+            "This AeroSpace can't leave displays alone",
+            "此版本的 AeroSpace 无法忽略显示器",
+        ),
+        &format!(
+            "{why}\n\n{}",
+            t(
+                "Agent Screen's build of AeroSpace adds the option it needs and keeps your config. The guide shows the five Terminal commands; they're on your clipboard.",
+                "Agent Screen 版 AeroSpace 已加入所需选项，并保留你的配置。说明页列出了 5 条终端命令，已复制到剪贴板。",
+            ),
+        ),
+        t("Copy Commands and Open Guide", "复制命令并打开说明"),
+    );
+    if go {
+        native::copy(commands);
+        open_with(&[OsStr::new(
+            "https://github.com/Fanzzzd/agent-screen/blob/main/docs/aerospace.md",
+        )]);
     }
 }

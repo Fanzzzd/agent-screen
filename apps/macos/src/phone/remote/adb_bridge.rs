@@ -9,8 +9,9 @@ use agent_screen_model::remote_phone::{
     MeshNetwork, MeshSnapshot, RemoteEndpoint, RemoteKind,
     eramesh_socks5_proxy_for as select_eramesh_socks5_proxy, parse_remote_input,
 };
+use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::copy_bidirectional;
 use tokio::net::TcpListener;
@@ -40,9 +41,9 @@ fn adb_proxy_bridges() -> &'static Mutex<HashMap<String, AdbProxyBridge>> {
 pub(super) fn disconnect_wireless_logged(addr: &str) {
     if let Err(err) = android::disconnect_wireless(addr) {
         if is_adb_not_connected_error(&err) {
-            log::debug!("remote: adb disconnect {addr}: {err}");
+            tracing::debug!("remote: adb disconnect {addr}: {err}");
         } else {
-            log::warn!("remote: adb disconnect {addr} failed: {err}");
+            tracing::warn!("remote: adb disconnect {addr} failed: {err}");
         }
     }
 }
@@ -50,9 +51,7 @@ pub(super) fn disconnect_wireless_logged(addr: &str) {
 fn ensure_android_proxy_bridge(ep: &RemoteEndpoint, proxy_addr: &str) -> Result<String, String> {
     let phone_id = ep.phone_id();
     {
-        let g = adb_proxy_bridges()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let g = adb_proxy_bridges().lock();
         if let Some(existing) = g.get(&phone_id)
             && existing.proxy_addr == proxy_addr
             && existing.target_host == ep.host
@@ -82,7 +81,7 @@ fn ensure_android_proxy_bridge(ep: &RemoteEndpoint, proxy_addr: &str) -> Result<
                         stream
                     }
                     Err(err) => {
-                        log::warn!(
+                        tracing::warn!(
                             "remote: EraMesh ADB bridge accept error for {target_host}:{target_port}: {err}; backing off {}ms",
                             accept_backoff.as_millis()
                         );
@@ -92,7 +91,7 @@ fn ensure_android_proxy_bridge(ep: &RemoteEndpoint, proxy_addr: &str) -> Result<
                     }
                 };
                 let Ok(permit) = sem.clone().try_acquire_owned() else {
-                    log::warn!(
+                    tracing::warn!(
                         "remote: EraMesh ADB bridge connection limit reached for {target_host}:{target_port}; dropping connection"
                     );
                     continue;
@@ -102,7 +101,7 @@ fn ensure_android_proxy_bridge(ep: &RemoteEndpoint, proxy_addr: &str) -> Result<
                 tokio::spawn(async move {
                     let _permit = permit;
                     if let Err(err) = inbound.set_nodelay(true) {
-                        log::warn!(
+                        tracing::warn!(
                             "remote: EraMesh ADB bridge TCP_NODELAY failed for {host}:{target_port}: {err}"
                         );
                     }
@@ -118,11 +117,11 @@ fn ensure_android_proxy_bridge(ep: &RemoteEndpoint, proxy_addr: &str) -> Result<
                                         | std::io::ErrorKind::ConnectionReset
                                         | std::io::ErrorKind::UnexpectedEof
                                 ) {
-                                    log::debug!(
+                                    tracing::debug!(
                                         "remote: EraMesh ADB bridge relay closed for {host}:{target_port}: {err}"
                                     );
                                 } else {
-                                    log::warn!(
+                                    tracing::warn!(
                                         "remote: EraMesh ADB bridge relay error for {host}:{target_port}: {err}"
                                     );
                                 }
@@ -142,9 +141,7 @@ fn ensure_android_proxy_bridge(ep: &RemoteEndpoint, proxy_addr: &str) -> Result<
         });
         Ok::<(String, tokio::task::AbortHandle), String>((local_addr, task.abort_handle()))
     })?;
-    let mut g = adb_proxy_bridges()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let mut g = adb_proxy_bridges().lock();
     if let Some(old) = g.insert(
         phone_id,
         AdbProxyBridge {
@@ -161,10 +158,7 @@ fn ensure_android_proxy_bridge(ep: &RemoteEndpoint, proxy_addr: &str) -> Result<
 }
 
 pub(super) fn stop_android_proxy_bridge(phone_id: &str) -> Option<String> {
-    let old = adb_proxy_bridges()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(phone_id)?;
+    let old = adb_proxy_bridges().lock().remove(phone_id)?;
     old.abort.abort();
     Some(old.local_addr)
 }
@@ -193,7 +187,6 @@ pub(super) fn adb_route(ep: &RemoteEndpoint, mesh: &MeshSnapshot) -> AdbRoute {
     let record = |msg: &str| {
         android_last_errors()
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .insert(pid.clone(), msg.to_string());
     };
     let preflight = runtime::rt().block_on(connect_via_socks5(
@@ -219,10 +212,7 @@ pub(super) fn adb_route(ep: &RemoteEndpoint, mesh: &MeshSnapshot) -> AdbRoute {
         return AdbRoute::Failed(reason);
     }
     warn_throttle().clear(&warn_key);
-    android_last_errors()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(&pid);
+    android_last_errors().lock().remove(&pid);
     let local_addr = match ensure_android_proxy_bridge(ep, proxy_addr) {
         Ok(local_addr) => local_addr,
         Err(bridge_err) => {

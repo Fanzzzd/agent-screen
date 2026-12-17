@@ -4,7 +4,7 @@ use super::*;
 fn six_displays_beside_a_narrow_built_in_pack_into_two_columns() {
     let mut s = vec![built_in()];
     for i in 0..6 {
-        s.push(ours(10 + i, i as u64, 1280., 800.));
+        s.push(ours(10 + i, u64::from(i), 1280., 800.));
     }
     // A row as wide as the built-in holds one display: a column six
     // high. The audit's numbers for two and three columns.
@@ -32,7 +32,7 @@ fn six_displays_beside_a_narrow_built_in_pack_into_two_columns() {
 fn on_the_left_the_packed_grid_is_the_mirror_image() {
     let mut s = vec![built_in()];
     for i in 0..6 {
-        s.push(ours(10 + i, i as u64, 1280., 800.));
+        s.push(ours(10 + i, u64::from(i), 1280., 800.));
     }
     let left = plan(&s, L);
     assert_eq!(
@@ -187,4 +187,64 @@ fn the_users_outer_edge_holds_for_every_plan_and_every_row_width() {
             }
         }
     }
+}
+
+#[test]
+fn narrower_display_above_shorter_left_neighbor_settles_flush_instead_of_floating() {
+    // Row 1 has a shorter display on the left (1280x800) and a taller one on
+    // the right (1280x1080); row 2 starts with a narrower display (800x600)
+    // that does not reach the taller display's x edge. Without settling onto
+    // the shorter display below it, it would float 280 pt in mid-air.
+    let s = vec![
+        user(1, 0., 0., 2560., 1440.),
+        ours(10, 1, 1280., 800.),
+        ours(11, 2, 1280., 1080.),
+        ours(12, 3, 800., 600.),
+    ];
+    let planned = plan(&s, R);
+    assert_eq!(
+        planned,
+        vec![
+            (10, (2560., -800.)),
+            (11, (3840., -1080.)),
+            (12, (2560., -1400.)),
+        ]
+    );
+    assert_plan_safe(&s);
+
+    // Exact five-display mixed-height layout discovered by proptest.
+    let five = vec![
+        user(1, 0., 0., 1692., 720.),
+        user(2, 1692., 0., 2075., 720.),
+        ours(100, 1, 640., 480.),
+        ours(101, 2, 1722., 480.),
+        ours(102, 3, 1406., 480.),
+        ours(103, 4, 1617., 481.),
+        ours(104, 5, 745., 480.),
+    ];
+    assert_plan_safe(&five);
+}
+
+#[test]
+fn fixed_overhang_above_narrower_base_keeps_new_displays_connected() {
+    // Another instance's second row overhangs its first row at the corner; a
+    // short display of ours attaches to the first row under the overhang, and
+    // a taller one clears the overhang and attaches to its right edge.
+    let short = vec![
+        user(1, 0., 0., 2560., 1440.),
+        fixed(50, 2560., -800., 800., 800.),
+        fixed(51, 2560., -1600., 1280., 800.),
+        ours(10, 1, 800., 600.),
+    ];
+    assert_eq!(plan(&short, R), vec![(10, (3360., -600.))]);
+    assert_plan_safe(&short);
+
+    let tall = vec![
+        user(1, 0., 0., 2560., 1440.),
+        fixed(50, 2560., -800., 800., 800.),
+        fixed(51, 2560., -1600., 1280., 800.),
+        ours(10, 1, 800., 1000.),
+    ];
+    assert_eq!(plan(&tall, R), vec![(10, (3840., -1000.))]);
+    assert_plan_safe(&tall);
 }

@@ -1,7 +1,9 @@
-use super::{EXECUTOR_AVAILABLE, InputQueue};
+use super::{EXECUTOR_AVAILABLE, InputQueue, Plan};
 use crate::input_queue::{Owner, RequestId, Status};
 use crate::model::{DisplayId, Displays};
 use crate::popup_hold;
+#[cfg(not(test))]
+use crate::prelude::*;
 use serde_json::{Value, json};
 
 const LAPSED_NEXT: &str = "The user allowed this request, but the approval ended before it ran and they will not be asked about it again. Waiting or retrying the same operation returns at once. Make a new request to ask again, use a background alternative or request_help, then withdraw this one.";
@@ -25,6 +27,7 @@ impl InputQueue {
         let mode_grant = self.queue.mode_grant().is_some();
         (self.queue.grant().is_none() || mode_grant)
             && !self.approved.contains(&id)
+            && !self.plans.get(&id).is_some_and(Plan::needs_popup_hold)
             && self.queue.request(id).is_some_and(|r| {
                 r.status == Status::Queued
                     && !self.queue.grant_covers(r)
@@ -46,13 +49,15 @@ impl InputQueue {
 
     /// In Auto, whether real input on display `display` has waited
     /// `HANDS_LINE_MS` for the user's hands: its tile says so, with "Let
-    /// the agent continue", which is the user's Allow.
+    /// the agent continue", which is the user's Allow. A click that needs
+    /// a pop-up hold must keep waiting for Auto, so it cannot offer Allow.
     pub fn hands_line(&self, display: DisplayId) -> bool {
         self.hands_preview.contains(&display)
             || ((self.gate.mode)() == crate::autonomy::Mode::Auto
                 && self.queue.waiting().any(|r| {
                     r.owner.display == display
                         && self.mode_waits(r.id)
+                        && !self.plans.get(&r.id).is_some_and(Plan::needs_popup_hold)
                         && r.times.elapsed_ms(self.now()) >= crate::user_activity::HANDS_LINE_MS
                 }))
     }
@@ -92,7 +97,11 @@ impl InputQueue {
                 self.ran
                     .last()
                     .map(|(_, display, _)| *display)
-                    .filter(|id| displays.get(*id).is_some_and(|d| d.is_live()))
+                    .filter(|id| {
+                        displays
+                            .get(*id)
+                            .is_some_and(crate::model::Display::is_live)
+                    })
             })
             .or_else(|| displays.list.iter().find(|d| d.is_live()).map(|d| d.id))
             .filter(|id| displays.get(*id).is_some())
@@ -120,7 +129,7 @@ impl InputQueue {
     }
 
     /// How long the grant has had nothing to run, which ends it at
-    /// IDLE_MS. None while a request runs or waits to run.
+    /// `IDLE_MS`. None while a request runs or waits to run.
     pub fn idle_seconds(&self) -> Option<u64> {
         self.queue
             .grant()
@@ -137,25 +146,12 @@ impl InputQueue {
     }
 
     /// Only this owner's requests cross the agent protocol. Other agents'
-    /// raw reasons and operation tokens stay in the user's UI; `status_with_queue`
-    /// adds the compact shared `queue` summary (peer, opt-in purpose <=40 chars, s, state).
-    pub fn status(&self, owner: &Owner, request_id: Option<RequestId>, paused: bool) -> Value {
-        self.status_inner::<()>(None, owner, request_id, paused)
-    }
-
+    /// raw reasons and operation tokens stay in the user's UI; the compact
+    /// shared `queue` summary exposes only peer, opt-in purpose (<=40 chars),
+    /// elapsed seconds, and state.
     pub fn status_with_queue<H>(
         &self,
         displays: &Displays<H>,
-        owner: &Owner,
-        request_id: Option<RequestId>,
-        paused: bool,
-    ) -> Value {
-        self.status_inner(Some(displays), owner, request_id, paused)
-    }
-
-    fn status_inner<H>(
-        &self,
-        displays: Option<&Displays<H>>,
         owner: &Owner,
         request_id: Option<RequestId>,
         paused: bool,
@@ -230,7 +226,7 @@ impl InputQueue {
                 "secondsLeft": seconds(hold.until_ms.saturating_sub(self.now())),
             })),
             "waiting": self.queue.waiting().count(),
-            "queue": displays.map(|d| self.queue_summary(d)).unwrap_or_default(),
+            "queue": self.queue_summary(displays),
             "requests": requests,
             "note": "Only completed means the action ran: with the user's pointer, or for waiting_for_app through the background route once the user's window of that app no longer had focus. waiting_for_app waits for that, for up to 10 minutes from its ask, and keeps its result for wait. approved means allowed and waiting its turn; a request made with input_queue's request action is then answered: retry the drag or click with real_input while the approval lasts. elapsedSeconds at the top is how long the current approval has lasted, null with none; popupHold names the pop-up a real_input click opened while Agent Screen keeps its app in front for it, until the next input on that display, null with none; a request's elapsedSeconds runs from your ask to its end, or to now. timing gives when it was asked, allowed, started and ended, in milliseconds since 1970: approvalMs is the user's time, turnMs the wait for its turn, runMs the run with the user's pointer. In Auto or YOLO, waitingOn of a queued request says what keeps the mode from running it: userActive, composing, secureInput, systemPrompt or locked from the last look at the user's hands; observerUnavailable, armedHoldUnavailable or inputBusy while Agent Screen can't open a grant yet, and it looks again by itself; pending before the first look; detached when no call waits on it, so nothing runs it until you call input_queue wait or retry the same action.",
         })
@@ -238,6 +234,10 @@ impl InputQueue {
 }
 
 /// Milliseconds as seconds with one decimal.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "tenths of a second stay far below 2^52"
+)]
 pub(super) fn seconds(ms: u64) -> f64 {
     (ms / 100) as f64 / 10.0
 }

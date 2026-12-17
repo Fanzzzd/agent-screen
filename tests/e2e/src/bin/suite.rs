@@ -28,24 +28,24 @@ use agent_screen_tests::manifest::{Area, SCRIPTS, Script, Tier};
 use agent_screen_tests::plan::{self, Options, Outcome, Row};
 use agent_screen_tests::select::{self, Selection, Wanted};
 use agent_screen_tests::{
-    build_debug_bundle, command, field_app, instance, out, prebuild_tools, root, sh, sleep_ms,
+    build_debug_bundle, command, e2e_eprintln, e2e_println, field_app, instance, out,
+    prebuild_tools, root, sh, sleep_ms,
 };
 use anyhow::{Context, Result, bail};
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let options = match plan::parse(&args) {
+    let options = match plan::parse_env() {
         Ok(options) => options,
-        Err(why) => {
-            eprintln!("{why}\n\n{}", plan::USAGE);
-            return ExitCode::from(2);
+        Err(err) => {
+            err.print().ok();
+            return ExitCode::from(u8::try_from(err.exit_code()).unwrap_or(2));
         }
     };
     match suite(&options) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(e) => {
-            eprintln!("{e:#}");
+            e2e_eprintln!("{e:#}");
             ExitCode::from(2)
         }
     }
@@ -64,14 +64,14 @@ fn suite(options: &Options) -> Result<bool> {
         while_you_work: options.while_you_work,
     });
     for note in &picked.notes {
-        println!("{note}");
+        e2e_println!("{note}");
     }
     if options.list {
         list(&picked, &took);
         return Ok(true);
     }
     let order = select::ordered(&picked.scripts);
-    describe(&order, &picked, &took, options.limits);
+    describe(&order, &picked, &took, options.limits());
     if options.dry_run || order.is_empty() {
         return Ok(true);
     }
@@ -82,38 +82,40 @@ fn suite(options: &Options) -> Result<bool> {
     }
     let mut prebuilt_app = order.iter().any(|s| s.app);
     if prebuilt_app {
-        println!("\nBuilding Agent Screen Dev.app once for this suite run...");
+        e2e_println!("\nBuilding Agent Screen Dev.app once for this suite run...");
         if let Err(e) = build_debug_bundle() {
-            println!("note: upfront Dev.app build failed ({e:#}); scripts will build individually");
+            e2e_println!(
+                "note: upfront Dev.app build failed ({e:#}); scripts will build individually"
+            );
             prebuilt_app = false;
         }
     }
     prebuild_tools();
     // Several scripts start Field.app and fail without it.
     if let Err(e) = field_app() {
-        println!("note: Field.app didn't build, so scripts that need it will fail: {e:#}");
+        e2e_println!("note: Field.app didn't build, so scripts that need it will fail: {e:#}");
     }
     if options.while_you_work && std::env::var_os("AGENTSCREEN_KEEP_CONNECT_POLICY").is_some() {
-        println!(
+        e2e_println!(
             "note: ignoring AGENTSCREEN_KEEP_CONNECT_POLICY under --while-you-work so virtual displays do not mirror onto your screen"
         );
     }
-    println!("Building {} script binary(ies) once...", order.len());
+    e2e_println!("Building {} script binary(ies) once...", order.len());
     let executables = prebuild_scripts(&order);
     let rows = run_all(
         &order,
-        options.limits,
+        options.limits(),
         took,
         &executables,
         prebuilt_app,
         options.while_you_work,
     )?;
-    println!("\n{}", plan::table(&rows));
-    println!("Each script's output is in {}.", logs().display());
-    println!("{}", plan::verified(&rows));
+    e2e_println!("\n{}", plan::table(&rows));
+    e2e_println!("Each script's output is in {}.", logs().display());
+    e2e_println!("{}", plan::verified(&rows));
     let passed = plan::passed(&rows, options.require_all);
     if !passed && plan::passed(&rows, false) {
-        println!("--require-all: a skipped script checked nothing, so the run fails");
+        e2e_println!("--require-all: a skipped script checked nothing, so the run fails");
     }
     Ok(passed)
 }
@@ -126,7 +128,7 @@ fn logs() -> PathBuf {
 
 /// How long each script took the last time it ran, in seconds.
 fn durations() -> BTreeMap<String, u64> {
-    std::fs::read_to_string(logs().join("durations.json"))
+    fs_err::read_to_string(logs().join("durations.json"))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
@@ -134,7 +136,7 @@ fn durations() -> BTreeMap<String, u64> {
 
 fn keep_durations(took: &BTreeMap<String, u64>) {
     if let Ok(text) = serde_json::to_string_pretty(took) {
-        let _ = std::fs::write(logs().join("durations.json"), text);
+        fs_err::write(logs().join("durations.json"), text).ok();
     }
 }
 
@@ -155,7 +157,7 @@ fn changed(base: &str) -> Result<Vec<String>> {
         .collect();
     files.sort();
     files.dedup();
-    println!("{} files changed since {base}.", files.len());
+    e2e_println!("{} files changed since {base}.", files.len());
     Ok(files)
 }
 
@@ -165,9 +167,14 @@ fn areas(script: &Script) -> String {
 }
 
 fn list(picked: &Selection, took: &BTreeMap<String, u64>) {
-    println!(
+    e2e_println!(
         "{:<15} {:<7} {:<6} {:<10} {:>8} {:>8}  areas",
-        "script", "tier", "drive", "hands off", "displays", "last run"
+        "script",
+        "tier",
+        "drive",
+        "hands off",
+        "displays",
+        "last run"
     );
     let mut shown: Vec<&Script> = picked
         .scripts
@@ -177,18 +184,19 @@ fn list(picked: &Selection, took: &BTreeMap<String, u64>) {
         .collect();
     shown.sort_by_key(|s| s.name);
     for script in &shown {
-        println!(
+        e2e_println!(
             "{:<15} {:<7} {:<6} {:<10} {:>8} {:>8}  {}",
             script.name,
             script.tier.name(),
             script.drive.name(),
             if script.hands_off { "yes" } else { "-" },
             script.displays,
-            took.get(script.name).map_or("-".into(), |&s| plan::span(s)),
+            took.get(script.name)
+                .map_or_else(|| "-".into(), |&s| plan::span(s)),
             areas(script)
         );
     }
-    println!("\nAreas, with the scripts the suite runs for each:");
+    e2e_println!("\nAreas, with the scripts the suite runs for each:");
     for &area in Area::ALL {
         let count = |tier: Tier| {
             SCRIPTS
@@ -196,7 +204,7 @@ fn list(picked: &Selection, took: &BTreeMap<String, u64>) {
                 .filter(|s| s.covers(area) && s.tier == tier)
                 .count()
         };
-        println!(
+        e2e_println!(
             "  {:<14} {:>2}, {} of them core: {}",
             area.name(),
             count(Tier::Core) + count(Tier::Full),
@@ -216,9 +224,9 @@ fn by_hand(scripts: &[&Script]) {
     if scripts.is_empty() {
         return;
     }
-    println!("\nThe suite never runs these. Run one yourself when it fits:");
+    e2e_println!("\nThe suite never runs these. Run one yourself when it fits:");
     for script in scripts {
-        println!("  {}: {}", script.name, script.note);
+        e2e_println!("  {}: {}", script.name, script.note);
     }
 }
 
@@ -229,13 +237,13 @@ fn describe(order: &[&Script], picked: &Selection, took: &BTreeMap<String, u64>,
         let names: Vec<&str> = scripts.iter().map(|s| s.name).collect();
         names.join(" ")
     };
-    println!("\n{} scripts to run:", order.len());
+    e2e_println!("\n{} scripts to run:", order.len());
     if !quiet.is_empty() {
-        println!("  while you work ({}): {}", quiet.len(), names(&quiet));
+        e2e_println!("  while you work ({}): {}", quiet.len(), names(&quiet));
     }
     if !hands_off.is_empty() {
         let (secs, _) = plan::estimate(&hands_off, took);
-        println!(
+        e2e_println!(
             "  hands off ({}, about {}): {}",
             hands_off.len(),
             plan::span(secs),
@@ -250,19 +258,20 @@ fn describe(order: &[&Script], picked: &Selection, took: &BTreeMap<String, u64>,
             plan::span(plan::UNTIMED)
         ),
     };
-    println!("Estimated time: {}{guess}.", plan::span(secs));
+    e2e_println!("Estimated time: {}{guess}.", plan::span(secs));
     let displays: usize = order.iter().map(|s| budget::need(s.displays)).sum();
-    println!(
+    e2e_println!(
         "Displays: up to {displays}. The suite waits while more than {} were made in the last 10 minutes, and stops at {} in this run.",
-        limits.budget, limits.cap
+        limits.budget,
+        limits.cap
     );
     if displays > limits.budget {
-        println!(
+        e2e_println!(
             "That is more than 10 minutes' budget, so the run will wait for room along the way."
         );
     }
     if displays > limits.cap {
-        println!(
+        e2e_println!(
             "This plan can pass the cap, and the scripts past it won't run. Narrow the choice, or run the rest later."
         );
     }
@@ -292,10 +301,10 @@ fn displays_made() -> Vec<i64> {
     let texts: Vec<String> = names
         .iter()
         .flat_map(|name| ["old", "log"].map(|kind| folder.join(format!("{name}.{kind}"))))
-        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .filter_map(|path| fs_err::read_to_string(path).ok())
         .collect();
     if texts.is_empty() && !NO_LOG.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        println!(
+        e2e_println!(
             "No display log in {}, so the suite can't count the displays made before it. It counts the ones its scripts make from now on.",
             folder.display()
         );
@@ -343,13 +352,15 @@ fn prebuild_scripts(order: &[&'static Script]) -> BTreeMap<String, PathBuf> {
     {
         Ok(output) => output,
         Err(e) => {
-            println!("note: batch prebuild could not start ({e}); compiling scripts individually");
+            e2e_println!(
+                "note: batch prebuild could not start ({e}); compiling scripts individually"
+            );
             return BTreeMap::new();
         }
     };
     let built = plan::built_executables(&String::from_utf8_lossy(&output.stdout));
     if !output.status.success() {
-        println!(
+        e2e_println!(
             "note: batch prebuild finished with errors ({}/{} built); unbuilt scripts will compile individually",
             built.len(),
             order.len()
@@ -366,7 +377,7 @@ fn run_all(
     prebuilt_app: bool,
     while_you_work: bool,
 ) -> Result<Vec<Row>> {
-    std::fs::create_dir_all(logs())?;
+    fs_err::create_dir_all(logs())?;
     let began = now()?;
     let mut rows: Vec<Row> = Vec::new();
     let mut warned = false;
@@ -390,9 +401,10 @@ fn run_all(
                 continue;
             }
             Verdict::Capped { made } => {
-                println!(
+                e2e_println!(
                     "\nStopping: this run made {made} displays, and {} would take it past its cap of {}. Wait a while, then run the rest.",
-                    script.name, limits.cap
+                    script.name,
+                    limits.cap
                 );
                 rows.extend(order[i..].iter().map(|s| {
                     left_out(
@@ -407,15 +419,15 @@ fn run_all(
         if script.hands_off && !warned {
             warned = true;
             let rest = &order[i..];
-            println!(
+            e2e_println!(
                 "\nThe next {} scripts take your pointer, keyboard or focus. Keep your hands off the Mac until the suite ends, about {}.",
                 rest.len(),
                 plan::span(plan::estimate(rest, &took).0)
             );
         }
-        println!("[{}/{}] {}", i + 1, order.len(), script.name);
+        e2e_println!("[{}/{}] {}", i + 1, order.len(), script.name);
         let row = run(script, executables, prebuilt_app, while_you_work)?;
-        println!(
+        e2e_println!(
             "        {} in {}{}",
             row.outcome.name(),
             plan::span(row.secs),
@@ -433,7 +445,7 @@ fn run_all(
         rows.push(row);
     }
     if warned {
-        println!("\nYou can use the Mac again.");
+        e2e_println!("\nYou can use the Mac again.");
     }
     Ok(rows)
 }
@@ -456,7 +468,7 @@ fn wait_for_room(script: &Script, began: i64, limits: Limits) -> Result<Verdict>
         };
         if !said {
             said = true;
-            println!(
+            e2e_println!(
                 "Waiting about {} before {}: {recent} displays were made in the last 10 minutes, {} needs {} with the app's spare, and the budget is {}.",
                 plan::span(secs),
                 script.name,
@@ -478,7 +490,7 @@ fn run(
     while_you_work: bool,
 ) -> Result<Row> {
     let log = logs().join(format!("{}.log", script.name));
-    let file = std::fs::File::create(&log)?;
+    let file = fs_err::File::create(&log)?.into_file();
     let started = Instant::now();
     let mut cmd = if let Some(exe) = executables.get(script.name) {
         command(exe)
@@ -506,7 +518,7 @@ fn run(
         .status()
         .with_context(|| format!("can't start {}", script.name))?;
     let secs = started.elapsed().as_secs();
-    let output = String::from_utf8_lossy(&std::fs::read(&log)?).into_owned();
+    let output = String::from_utf8_lossy(&fs_err::read(&log)?).into_owned();
     let (outcome, detail) = plan::outcome(status.success(), &output);
     Ok(Row {
         name: script.name,

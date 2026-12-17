@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>macOS MCP Server Setup for 14 AI Clients | Agent Screen</title>
-<meta name="description" content="Connect Claude Code, Codex, Cursor, Antigravity, Gemini CLI, VS Code, Zed, Goose and 6 more MCP clients to Agent Screen's local stdio server on macOS 15+.">
+<title>macOS MCP Server Setup for 16 AI Clients | Agent Screen</title>
+<meta name="description" content="Connect Claude Code, Codex, Cursor, Antigravity, Gemini CLI, VS Code, Zed, Goose and 8 more MCP clients to Agent Screen's local stdio server on macOS 15+.">
 <link rel="canonical" href="https://agentscreen.app/mcp-clients/">
 <link rel="alternate" type="text/plain" title="LLMs summary" href="https://agentscreen.app/llms.txt">
 <link rel="alternate" type="text/plain" title="LLMs full reference" href="https://agentscreen.app/llms-full.txt">
@@ -14,15 +14,15 @@
 <meta property="og:type" content="article">
 <meta property="og:site_name" content="Agent Screen">
 <meta property="og:url" content="https://agentscreen.app/mcp-clients/">
-<meta property="og:title" content="MCP computer use on macOS in the background: setup for 14 clients">
-<meta property="og:description" content="One command connects Claude Code, Codex, Cursor, Claude Desktop, Antigravity, Gemini CLI, OpenCode, VS Code, Windsurf, Devin, Zed, Cline, Roo Code and Goose on macOS 15+.">
+<meta property="og:title" content="MCP computer use on macOS in the background: setup for 16 clients">
+<meta property="og:description" content="One command connects Claude Code, Codex, Cursor, Claude Desktop, Antigravity, Gemini CLI, OpenCode, VS Code, Windsurf, Devin, Zed, Cline, Roo Code, Goose, Kiro and LM Studio on macOS 15+.">
 <meta property="og:image" content="https://agentscreen.app/og.png?v=84fb39608e">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="Agent Screen: Agent Displays working around your own screen.">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="MCP computer use on macOS in the background: setup for 14 clients">
-<meta name="twitter:description" content="One command connects Claude Code, Codex, Cursor, Claude Desktop, Antigravity, Gemini CLI, OpenCode, VS Code, Windsurf, Devin, Zed, Cline, Roo Code and Goose on macOS 15+.">
+<meta name="twitter:title" content="MCP computer use on macOS in the background: setup for 16 clients">
+<meta name="twitter:description" content="One command connects Claude Code, Codex, Cursor, Claude Desktop, Antigravity, Gemini CLI, OpenCode, VS Code, Windsurf, Devin, Zed, Cline, Roo Code, Goose, Kiro and LM Studio on macOS 15+.">
 <meta name="twitter:image" content="https://agentscreen.app/og.png?v=84fb39608e">
 <meta name="twitter:site" content="@fanzzzd_x">
 <meta name="twitter:creator" content="@fanzzzd_x">
@@ -31,9 +31,9 @@
 <link rel="icon" href="/favicon.ico" sizes="32x32">
 <link rel="icon" href="/favicon-64.png" type="image/png" sizes="64x64">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="stylesheet" href="/styles.css?v=d08dd339b5">
+<link rel="stylesheet" href="/styles.css?v=5527177b16">
 <noscript><style>.mcp-tabs { display: none; } .mcp-panel[hidden] { display: block; margin-top: 16px; }</style></noscript>
-<script defer src="/analytics.js?v=5352d39d38"></script>
+<script defer src="/analytics.js?v=c770b54da0"></script>
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -47,13 +47,13 @@
     },
     {
       "@type": "TechArticle",
-      "headline": "MCP computer use on macOS in the background: setup for 14 clients",
-      "description": "Configuration reference for connecting 14 MCP clients (Claude Code, Codex, Cursor, Claude Desktop, Antigravity, Gemini CLI, OpenCode, VS Code and Copilot CLI, Windsurf, Devin, Zed, Cline, Roo Code, and Goose) to Agent Screen's local stdio MCP server, with session rules, protocol versions, and all 19 tools.",
+      "headline": "MCP computer use on macOS in the background: setup for 16 clients",
+      "description": "Configuration reference for connecting 16 MCP clients (Claude Code, Codex, Cursor, Claude Desktop, Antigravity, Gemini CLI, OpenCode, VS Code and Copilot CLI, Windsurf, Devin, Zed, Cline, Roo Code, Goose, Kiro, and LM Studio) to Agent Screen's local stdio MCP server, with session rules, protocol versions, and all 20 tools.",
       "url": "https://agentscreen.app/mcp-clients/",
       "mainEntityOfPage": "https://agentscreen.app/mcp-clients/",
       "image": "https://agentscreen.app/og.png?v=84fb39608e",
       "datePublished": "2026-11-20",
-      "dateModified": "2026-12-10",
+      "dateModified": "2026-12-16",
       "author": { "@type": "Person", "name": "Fanzzzd", "url": "https://github.com/Fanzzzd" },
       "publisher": { "@type": "Organization", "name": "Agent Screen", "url": "https://agentscreen.app/", "logo": "https://agentscreen.app/apple-touch-icon.png" }
     },
@@ -65,7 +65,7 @@
           "name": "How do I connect Claude Code, Codex, Cursor, or another MCP client to Agent Screen?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Click Connect All Detected in Agent Screen Settings, or run \"/Applications/Agent Screen.app/Contents/MacOS/AgentScreen\" mcp install. It configures up to 14 supported clients while preserving existing MCP servers. Any other MCP client adds a local stdio server with that binary and the argument mcp."
+            "text": "Click Connect All Detected in Agent Screen Settings, or run \"/Applications/Agent Screen.app/Contents/MacOS/AgentScreen\" mcp install. It configures up to 16 supported clients while preserving existing MCP servers. Any other MCP client adds a local stdio server with that binary and the argument mcp."
           }
         },
         {
@@ -124,8 +124,8 @@
         <span aria-hidden="true">/</span>
         <span aria-current="page">MCP</span>
       </nav>
-      <h1>Connect 14 MCP clients on macOS.</h1>
-      <p class="doc-lede">One local stdio server inside the Mac app. No API keys, no cloud proxy, works with 14 clients.</p>
+      <h1>Connect 16 MCP clients on macOS.</h1>
+      <p class="doc-lede">One local stdio server inside the Mac app. No API keys, no cloud proxy, works with 16 clients.</p>
       <div class="ai-bar">
         <button class="button primary ai-copy copy" type="button" data-copy-from="ai-prompt-text" data-copy-kind="ai_prompt" data-copy-label="Hero: prompt" data-done="Copied prompt"><svg class="i i-idle" viewBox="0 0 16 16" aria-hidden="true"><rect x="5.25" y="5.25" width="8.5" height="8.5" rx="2"/><path d="M10.75 5.25V4A1.75 1.75 0 0 0 9 2.25H4A1.75 1.75 0 0 0 2.25 4v5c0 .97.78 1.75 1.75 1.75h1.25"/></svg><svg class="i i-done" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.25 8.5l3 3 6.5-7"/></svg><span class="copy-label">Copy prompt for your agent</span></button>
         <button class="button ai-md copy" type="button" data-copy-kind="markdown_page" data-copy-label="Hero: Markdown page" data-done="Copied Markdown"><svg class="i i-idle" viewBox="0 0 16 16" aria-hidden="true"><path d="M9.25 1.75H4.5A1.75 1.75 0 0 0 2.75 3.5v9c0 .97.78 1.75 1.75 1.75h7c.97 0 1.75-.78 1.75-1.75V5.25z"/><path d="M9.25 1.75v3.5h3.5M5.5 9h5M5.5 11.5h3.5"/></svg><svg class="i i-done" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.25 8.5l3 3 6.5-7"/></svg><span class="copy-label">Copy page as Markdown</span></button>
@@ -139,8 +139,8 @@
         <span>Local stdio</span>
         <span>No API keys</span>
         <span>Command: <code>AgentScreen mcp</code></span>
-        <span>19 tools</span>
-        <span>By <a href="https://github.com/Fanzzzd">Fanzzzd</a> &middot; Updated <time datetime="2026-12-10">Dec 10, 2026</time></span>
+        <span>20 tools</span>
+        <span>By <a href="https://github.com/Fanzzzd">Fanzzzd</a> &middot; Updated <time datetime="2026-12-16">Dec 16, 2026</time></span>
       </div>
     </header>
 
@@ -200,6 +200,8 @@
           <button class="mcp-tab" type="button" role="tab" id="tab-cline" aria-controls="client-cline" aria-selected="false" tabindex="-1">Cline</button>
           <button class="mcp-tab" type="button" role="tab" id="tab-roo-code" aria-controls="client-roo-code" aria-selected="false" tabindex="-1">Roo Code</button>
           <button class="mcp-tab" type="button" role="tab" id="tab-goose" aria-controls="client-goose" aria-selected="false" tabindex="-1">Goose</button>
+          <button class="mcp-tab" type="button" role="tab" id="tab-kiro" aria-controls="client-kiro" aria-selected="false" tabindex="-1">Kiro</button>
+          <button class="mcp-tab" type="button" role="tab" id="tab-lm-studio" aria-controls="client-lm-studio" aria-selected="false" tabindex="-1">LM Studio</button>
           <button class="mcp-tab" type="button" role="tab" id="tab-other" aria-controls="client-other" aria-selected="false" tabindex="-1">Other</button>
         </div>
         <div class="mcp-panel" role="tabpanel" id="client-claude-code" aria-labelledby="tab-claude-code" tabindex="0">
@@ -508,6 +510,48 @@ startup_timeout_sec = 30</code></pre>
             <pre><code>"/Applications/Agent Screen.app/Contents/MacOS/AgentScreen" mcp install --client goose</code></pre>
           </div>
         </div>
+        <div class="mcp-panel" role="tabpanel" id="client-kiro" aria-labelledby="tab-kiro" tabindex="0" hidden>
+          <div class="mcp-panel-head">
+            <h3>Kiro</h3>
+            <p class="mcp-path"><code>~/.kiro/settings/mcp.json</code></p>
+          </div>
+          <div class="code">
+            <div class="code-bar"><span>mcp.json</span><button class="copy" type="button" data-copy="{&#10;  &quot;mcpServers&quot;: {&#10;    &quot;agent-screen&quot;: {&#10;      &quot;command&quot;: &quot;/Applications/Agent Screen.app/Contents/MacOS/AgentScreen&quot;,&#10;      &quot;args&quot;: [&quot;mcp&quot;]&#10;    }&#10;  }&#10;}">Copy</button></div>
+            <pre><code>{
+  "mcpServers": {
+    "agent-screen": {
+      "command": "/Applications/Agent Screen.app/Contents/MacOS/AgentScreen",
+      "args": ["mcp"]
+    }
+  }
+}</code></pre>
+          </div>
+          <div class="code mcp-one">
+            <div class="code-bar"><span>Install just this client</span><button class="copy" type="button" data-copy="&quot;/Applications/Agent Screen.app/Contents/MacOS/AgentScreen&quot; mcp install --client kiro">Copy</button></div>
+            <pre><code>"/Applications/Agent Screen.app/Contents/MacOS/AgentScreen" mcp install --client kiro</code></pre>
+          </div>
+        </div>
+        <div class="mcp-panel" role="tabpanel" id="client-lm-studio" aria-labelledby="tab-lm-studio" tabindex="0" hidden>
+          <div class="mcp-panel-head">
+            <h3>LM Studio</h3>
+            <p class="mcp-path"><code>~/.lmstudio/mcp.json</code></p>
+          </div>
+          <div class="code">
+            <div class="code-bar"><span>mcp.json</span><button class="copy" type="button" data-copy="{&#10;  &quot;mcpServers&quot;: {&#10;    &quot;agent-screen&quot;: {&#10;      &quot;command&quot;: &quot;/Applications/Agent Screen.app/Contents/MacOS/AgentScreen&quot;,&#10;      &quot;args&quot;: [&quot;mcp&quot;]&#10;    }&#10;  }&#10;}">Copy</button></div>
+            <pre><code>{
+  "mcpServers": {
+    "agent-screen": {
+      "command": "/Applications/Agent Screen.app/Contents/MacOS/AgentScreen",
+      "args": ["mcp"]
+    }
+  }
+}</code></pre>
+          </div>
+          <div class="code mcp-one">
+            <div class="code-bar"><span>Install just this client</span><button class="copy" type="button" data-copy="&quot;/Applications/Agent Screen.app/Contents/MacOS/AgentScreen&quot; mcp install --client lm-studio">Copy</button></div>
+            <pre><code>"/Applications/Agent Screen.app/Contents/MacOS/AgentScreen" mcp install --client lm-studio</code></pre>
+          </div>
+        </div>
         <div class="mcp-panel" role="tabpanel" id="client-other" aria-labelledby="tab-other" tabindex="0" hidden>
           <div class="mcp-panel-head">
             <h3>Other clients</h3>
@@ -539,7 +583,7 @@ startup_timeout_sec = 30</code></pre>
       </section>
 
       <section id="tools">
-        <h2>19 tools</h2>
+        <h2>20 tools</h2>
         <p class="mcp-sub">Every tool runs locally over stdio. Each session can only see and drive its own displays.</p>
         <div class="tools-grid">
           <div class="tool-card">
@@ -563,16 +607,17 @@ startup_timeout_sec = 30</code></pre>
             <p>Click, type, drag, read accessibility trees, act by element number, wait without polling, or queue real-pointer input.</p>
           </div>
           <div class="tool-card">
-            <h3>Windows &amp; recording <span class="tool-count">6</span></h3>
+            <h3>Windows, notes &amp; recording <span class="tool-count">7</span></h3>
             <ul class="tool-names">
               <li><code>launch_app</code></li>
               <li><code>place_window</code></li>
               <li><code>list_windows</code></li>
               <li><code>set_disposition</code></li>
               <li><code>window_access</code></li>
+              <li><code>app_notes</code></li>
               <li><code>record_display</code></li>
             </ul>
-            <p>Launch apps (Chrome on its own profile), recover and place windows, coordinate Window Turn, manage handed-over windows, and record MP4 with audio.</p>
+            <p>Launch apps (Chrome on its own profile), recover and place windows, coordinate Window Turn, manage handed-over windows, read and record per-app notes on what works, and record MP4 with audio.</p>
           </div>
           <div class="tool-card">
             <h3>Takeover &amp; diagnostics <span class="tool-count">5</span></h3>
@@ -593,7 +638,7 @@ startup_timeout_sec = 30</code></pre>
           <summary>Sessions, timeouts and MCP protocol details</summary>
           <div class="doc-fold-body">
             <ul>
-              <li><strong>Sessions:</strong> Agent Screen keys a session on the call's Codex <code>_meta</code> (<code>x-codex-turn-metadata</code>), then Claude Code's <code>CLAUDE_CODE_SESSION_ID</code> (only when the client is <code>claude-code</code>), else one session per <code>AgentScreen mcp</code> stdio process. Displays end 2 s after the client disconnects. Concurrent sessions take turns with Window Turn and App Turn (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0030-sessions-take-turns-at-a-window.md">ADR 0030</a>).</li>
+              <li><strong>Sessions:</strong> Agent Screen keys a session on the call's Codex <code>_meta</code> (<code>x-codex-turn-metadata</code>), then Claude Code's <code>CLAUDE_CODE_SESSION_ID</code> (only when the client is <code>claude-code</code>), else one session per <code>AgentScreen mcp</code> stdio process. Displays end 2 s after the client disconnects. Concurrent sessions take turns with Window Turn and App Turn.</li>
               <li><strong>Timeouts:</strong> <code>wait_for_control</code>, <code>request_help</code>, <code>request_control</code> and <code>place_window</code> can wait up to 600 s. Clients with shorter defaults (Codex, Gemini CLI, Cline, Roo Code, Goose) get 700 s.</li>
               <li><strong>Protocol:</strong> MCP <code>2024-11-05</code> through <code>2026-07-28</code> (rmcp 3.5), including headerless <code>2026-07-28</code>: <code>server/discover</code>, <code>resultType: "complete"</code>, and <code>tools/list</code> cache hints.</li>
             </ul>
@@ -609,7 +654,7 @@ startup_timeout_sec = 30</code></pre>
           <details class="faq-item">
             <summary>How do I connect Claude Code, Codex, Cursor, or another MCP client to Agent Screen?</summary>
             <div class="faq-body">
-              <p>Click <strong>Connect All Detected</strong> in Agent Screen Settings, or run <code>"/Applications/Agent Screen.app/Contents/MacOS/AgentScreen" mcp install</code>. It configures up to 14 supported clients while preserving existing MCP servers. Any other MCP client adds a local stdio server with that binary and the argument <code>mcp</code>.</p>
+              <p>Click <strong>Connect All Detected</strong> in Agent Screen Settings, or run <code>"/Applications/Agent Screen.app/Contents/MacOS/AgentScreen" mcp install</code>. It configures up to 16 supported clients while preserving existing MCP servers. Any other MCP client adds a local stdio server with that binary and the argument <code>mcp</code>.</p>
             </div>
           </details>
           <details class="faq-item">

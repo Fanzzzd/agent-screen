@@ -153,7 +153,7 @@ impl Setup {
                                                     agent_screen_model::arrangement::ParkChoice::Auto,
                                                     cx,
                                                 );
-                                            })
+                                            });
                                         },
                                     )
                                     .into_any_element(),
@@ -223,12 +223,12 @@ impl Setup {
 
     fn clients_summary(&self, theme: &Theme) -> AnyElement {
         let rows = self.rows();
-        let connected: Vec<_> = rows.iter().filter(|r| r.pill.connected()).collect();
+        let any_connected = rows.iter().any(|r| r.pill.connected());
         let others = rows
             .iter()
             .filter(|r| r.pill == super::Pill::NotConnected)
             .count();
-        let action = if !connected.is_empty() {
+        let action = if any_connected {
             if others > 0 {
                 widgets::busy(
                     tf!("{others} not connected", "另有 {others} 个未接入"),

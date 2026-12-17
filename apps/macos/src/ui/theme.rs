@@ -1,67 +1,57 @@
 //! Colors and the icon set. Light and dark follow the system appearance.
 
+use crate::ui::kit::Panel;
 use core_video::pixel_buffer::CVPixelBuffer;
 use gpui::{
-    App, AssetSource, Bounds, BoxShadow, ContentMask, Div, Hsla, IntoElement, ParentElement,
-    PathBuilder, Pixels, Result, SharedString, Styled, Window, WindowAppearance, canvas, div,
-    point, px, rgb, rgba,
+    App, AssetSource, Bounds, ContentMask, Div, Hsla, IntoElement, ParentElement, PathBuilder,
+    Pixels, Result, SharedString, Styled, Window, WindowAppearance, canvas, div, point, px, rgb,
+    rgba,
 };
 use std::borrow::Cow;
 use std::cell::Cell;
 
-/// Room around a floating card in its window, top, left, bottom, right,
-/// where the app draws the card's shadow (`native::own_shadow`). On macOS
-/// 26 WindowServer draws a panel's shadow and a light outline around the
-/// whole window, at its own corner radius and a frame behind the card, so
-/// a card that draws its own border showed two outlines. Every floating
-/// card draws one outline, its border, and one shadow, this one.
-pub(crate) const PANEL_MARGIN: [f64; 4] = [8., 28., 40., 28.];
-const PANEL_SHADOW: [(f32, f32, f32); 2] = [
-    // Opacity, drop, blur: a tight contact shadow and a soft wide one.
-    (0.12, 1., 2.5),
-    (0.28, 10., 28.),
-];
-
-/// A floating card's shadow, as Peek's.
-pub(crate) fn panel_shadow() -> Vec<BoxShadow> {
-    PANEL_SHADOW
-        .iter()
-        .map(|&(opacity, drop, blur)| BoxShadow {
-            color: gpui::black().opacity(opacity),
-            offset: point(px(0.), px(drop)),
-            blur_radius: px(blur),
-            spread_radius: px(0.),
-            inset: false,
-        })
-        .collect()
+/// A small count (rows, steps, tiles) as `f32`; counts past `u16::MAX`
+/// saturate, far beyond anything laid out.
+pub(crate) fn count_f32(count: usize) -> f32 {
+    f32::from(u16::try_from(count).unwrap_or(u16::MAX))
 }
 
-/// `PANEL_MARGIN` in GPUI pixels.
+/// A count as `f64`; counts past `u32::MAX` saturate.
+pub(crate) fn count_f64(count: usize) -> f64 {
+    f64::from(u32::try_from(count).unwrap_or(u32::MAX))
+}
+
+/// A measure rounded up to a whole count, at least zero.
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "the margins are small whole numbers, exact in f32"
+    clippy::cast_sign_loss,
+    reason = "clamped to zero or more and bounded by screen geometry"
 )]
-fn margin_px() -> [Pixels; 4] {
-    PANEL_MARGIN.map(|m| px(m as f32))
+pub(crate) fn ceil_count(value: f32) -> usize {
+    value.max(0.).ceil() as usize
 }
 
 /// A window's root for a floating card with corners of `radius`: the card
-/// fills the window less `PANEL_MARGIN`, with its shadow behind it. The
-/// card keeps its own border, the one outline.
-pub(crate) fn shadowed(radius: f32, card: impl IntoElement) -> Div {
-    let [top, left, bottom, right] = margin_px();
+/// fills the window less `panel`'s margin, with its shadow behind it. On
+/// macOS 26 WindowServer draws a panel's shadow and a light outline around
+/// the whole window, at its own corner radius and a frame behind the card,
+/// so a card that draws its own border showed two outlines. Every floating
+/// card draws one outline, its border, and one shadow, this one
+/// (`native::own_shadow`).
+pub(crate) fn shadowed(panel: Panel, radius: f32, card: impl IntoElement) -> Div {
+    let [top, left, bottom, right] = panel.margin().map(|m| px(crate::num::to_f32(m)));
     let place = |d: Div| d.absolute().top(top).left(left).bottom(bottom).right(right);
     div()
         .size_full()
         .relative()
-        .child(place(div()).rounded(px(radius)).shadow(panel_shadow()))
+        .child(place(div()).rounded(px(radius)).shadow(panel.shadows()))
         .child(place(div()).child(card))
 }
 
-/// The window's root around content that draws its own shadow: the content
-/// fills the window less `PANEL_MARGIN`.
+/// The window's root around a floating panel that draws its own shadow:
+/// the panel fills the window less its margin.
 pub(crate) fn in_margin(content: impl IntoElement) -> Div {
-    let [top, left, bottom, right] = margin_px();
+    let [top, left, bottom, right] = Panel::Floating.margin().map(|m| px(crate::num::to_f32(m)));
     div().size_full().relative().child(
         div()
             .absolute()
@@ -76,87 +66,87 @@ pub(crate) fn in_margin(content: impl IntoElement) -> Div {
 #[derive(Clone, Copy)]
 pub(crate) struct Theme {
     /// The card behind the Viewer and Peek.
-    pub(crate) card: Hsla,
-    pub(crate) card_border: Hsla,
+    pub card: Hsla,
+    pub card_border: Hsla,
     /// Warm amber-tinted card surface and border while an approval waits (#206).
-    pub(crate) asking_card: Hsla,
-    pub(crate) asking_border: Hsla,
+    pub asking_card: Hsla,
+    pub asking_border: Hsla,
     /// Between the rows of a list on a card.
-    pub(crate) hairline: Hsla,
-    pub(crate) label: Hsla,
-    pub(crate) secondary: Hsla,
+    pub hairline: Hsla,
+    pub label: Hsla,
+    pub secondary: Hsla,
     /// Resting fill of a plain button.
-    pub(crate) control: Hsla,
-    pub(crate) control_hover: Hsla,
-    pub(crate) accent: Hsla,
-    pub(crate) orange: Hsla,
-    pub(crate) red: Hsla,
+    pub control: Hsla,
+    pub control_hover: Hsla,
+    pub accent: Hsla,
+    pub orange: Hsla,
+    pub red: Hsla,
     /// On, connected, running.
-    pub(crate) green: Hsla,
+    pub green: Hsla,
     /// Behind Settings' sidebar, and its selected row.
-    pub(crate) sidebar: Hsla,
-    pub(crate) sidebar_selected: Hsla,
+    pub sidebar: Hsla,
+    pub sidebar_selected: Hsla,
     /// Behind a display image that has no frame yet.
-    pub(crate) screen_empty: Hsla,
+    pub screen_empty: Hsla,
     /// Covers the user's menu bar on an Agent Display's picture.
-    pub(crate) menu_strip: Hsla,
+    pub menu_strip: Hsla,
     /// The chosen segment of a segmented control, raised off its track.
-    pub(crate) segment: Hsla,
+    pub segment: Hsla,
     /// The dimmed layer under a sheet.
-    pub(crate) scrim: Hsla,
-    pub(crate) sheet: Hsla,
+    pub scrim: Hsla,
+    pub sheet: Hsla,
 }
 
 /// The palettes, built from hex values.
 pub(crate) fn palette(dark: bool) -> Theme {
     if dark {
         Theme {
-            card: rgb(0x1e1e20).into(),
-            card_border: rgba(0xffffff26).into(),
-            asking_card: rgb(0x282219).into(),
-            asking_border: rgba(0xff9f0ab3).into(),
-            hairline: rgba(0xffffff14).into(),
-            label: rgb(0xf5f5f7).into(),
-            secondary: rgb(0x98989d).into(),
-            control: rgba(0xffffff1f).into(),
-            control_hover: rgba(0xffffff33).into(),
-            accent: rgb(0x0a84ff).into(),
-            orange: rgb(0xff9f0a).into(),
-            red: rgb(0xff453a).into(),
-            green: rgb(0x30d158).into(),
-            sidebar: rgba(0xffffff09).into(),
-            sidebar_selected: rgba(0xffffff1c).into(),
-            screen_empty: rgba(0x00000059).into(),
-            menu_strip: rgb(0x323236).into(),
-            segment: rgba(0xffffff38).into(),
-            scrim: rgba(0x00000073).into(),
-            sheet: rgba(0x2c2c2ef8).into(),
+            card: rgb(0x001e_1e20).into(),
+            card_border: rgba(0xffff_ff26).into(),
+            asking_card: rgb(0x0028_2219).into(),
+            asking_border: rgba(0xff9f_0ab3).into(),
+            hairline: rgba(0xffff_ff14).into(),
+            label: rgb(0x00f5_f5f7).into(),
+            secondary: rgb(0x0098_989d).into(),
+            control: rgba(0xffff_ff1f).into(),
+            control_hover: rgba(0xffff_ff33).into(),
+            accent: rgb(0x000a_84ff).into(),
+            orange: rgb(0x00ff_9f0a).into(),
+            red: rgb(0x00ff_453a).into(),
+            green: rgb(0x0030_d158).into(),
+            sidebar: rgba(0xffff_ff09).into(),
+            sidebar_selected: rgba(0xffff_ff1c).into(),
+            screen_empty: rgba(0x0000_0059).into(),
+            menu_strip: rgb(0x0032_3236).into(),
+            segment: rgba(0xffff_ff38).into(),
+            scrim: rgba(0x0000_0073).into(),
+            sheet: rgba(0x2c2c_2ef8).into(),
         }
     } else {
         Theme {
-            card: rgb(0xf6f6f8).into(),
-            card_border: rgba(0x0000001f).into(),
-            asking_card: rgb(0xfffaf0).into(),
-            asking_border: rgba(0xff950099).into(),
-            hairline: rgba(0x00000012).into(),
-            label: rgb(0x1d1d1f).into(),
-            secondary: rgb(0x6e6e73).into(),
-            control: rgba(0x0000000f).into(),
-            control_hover: rgba(0x0000001f).into(),
-            accent: rgb(0x007aff).into(),
-            orange: rgb(0xff9500).into(),
-            red: rgb(0xff3b30).into(),
+            card: rgb(0x00f6_f6f8).into(),
+            card_border: rgba(0x0000_001f).into(),
+            asking_card: rgb(0x00ff_faf0).into(),
+            asking_border: rgba(0xff95_0099).into(),
+            hairline: rgba(0x0000_0012).into(),
+            label: rgb(0x001d_1d1f).into(),
+            secondary: rgb(0x006e_6e73).into(),
+            control: rgba(0x0000_000f).into(),
+            control_hover: rgba(0x0000_001f).into(),
+            accent: rgb(0x0000_7aff).into(),
+            orange: rgb(0x00ff_9500).into(),
+            red: rgb(0x00ff_3b30).into(),
             // Darker than dark mode's: #30d158 on the light card reads at 2:1.
-            green: rgb(0x1f9d45).into(),
-            sidebar: rgba(0x00000008).into(),
-            sidebar_selected: rgba(0x00000013).into(),
+            green: rgb(0x001f_9d45).into(),
+            sidebar: rgba(0x0000_0008).into(),
+            sidebar_selected: rgba(0x0000_0013).into(),
             // Darker than the + tile, so an empty screen never reads as one,
             // and dark enough for the white "Waiting for picture…".
-            screen_empty: rgba(0x0000008c).into(),
-            menu_strip: rgb(0xe8e8ed).into(),
-            segment: rgb(0xffffff).into(),
-            scrim: rgba(0x00000059).into(),
-            sheet: rgba(0xfbfbfdf8).into(),
+            screen_empty: rgba(0x0000_008c).into(),
+            menu_strip: rgb(0x00e8_e8ed).into(),
+            segment: rgb(0x00ff_ffff).into(),
+            scrim: rgba(0x0000_0059).into(),
+            sheet: rgba(0xfbfb_fdf8).into(),
         }
     }
 }
@@ -545,12 +535,6 @@ pub(crate) fn round_phone_corners(radius: f32, color: Hsla) -> impl IntoElement 
 
 /// Paints `color` outside a quarter circle of radius `r` at each corner of
 /// `bounds`, so a rectangular surface under it reads as a rounded one.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the step count is clamped to 12..=32"
-)]
-#[expect(clippy::cast_precision_loss, reason = "step counts are tiny")]
 pub(crate) fn paint_corners(window: &mut Window, bounds: Bounds<Pixels>, r: f32, color: Hsla) {
     let (l, t) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
     let (rr, b) = (
@@ -558,7 +542,7 @@ pub(crate) fn paint_corners(window: &mut Window, bounds: Bounds<Pixels>, r: f32,
         t + f32::from(bounds.size.height),
     );
     // Large radii (a phone's glass) need more segments to stay smooth.
-    let steps = ((r / 2.0).ceil() as usize).clamp(12, 32);
+    let steps = ceil_count(r / 2.0).clamp(12, 32);
     // Each corner: the corner point and the center of its arc, plus
     // the quarter of the circle that faces the corner.
     let corners = [
@@ -571,7 +555,7 @@ pub(crate) fn paint_corners(window: &mut Window, bounds: Bounds<Pixels>, r: f32,
         let mut path = PathBuilder::fill();
         path.move_to(point(px(corner.0), px(corner.1)));
         for step in 0..=steps {
-            let angle = (start + step as f32 * 90.0 / steps as f32).to_radians();
+            let angle = (start + count_f32(step) * 90.0 / count_f32(steps)).to_radians();
             path.line_to(point(
                 px(center.0 + r * angle.cos()),
                 px(center.1 + r * angle.sin()),
@@ -585,6 +569,7 @@ pub(crate) fn paint_corners(window: &mut Window, bounds: Bounds<Pixels>, r: f32,
 }
 
 #[cfg(test)]
+#[expect(clippy::float_cmp, reason = "exact float equality in theme tests")]
 mod tests {
     use super::*;
 
@@ -603,33 +588,5 @@ mod tests {
         assert_eq!(phone_screen_radius(0.122, screen(8., 100.)), 3.6);
         assert_eq!(phone_screen_radius(0.122, screen(20., 100.)), 4.0);
         assert!((phone_screen_radius(0.122, screen(428., 930.)) - 52.216).abs() < 0.01);
-    }
-
-    #[test]
-    fn a_continuous_corner_meets_both_edges_smoothly() {
-        let r = 50.;
-        let pts = continuous_corner((0., 0.), (1., 1.), r);
-        let (first, last) = (pts[0], *pts.last().unwrap());
-        assert!((first.0 - CONTINUOUS_REACH * r).abs() < 1e-3 && first.1 == 0.);
-        assert!(last.0 == 0. && (last.1 - CONTINUOUS_REACH * r).abs() < 1e-3);
-        // Mirror-symmetric about the diagonal, and close to a circle's
-        // 45° point there (0.2929 r from each edge).
-        let mid = pts[pts.len() / 2];
-        assert!((mid.0 - mid.1).abs() < 0.01, "{mid:?}");
-        assert!((mid.0 / r - 0.2915).abs() < 0.002, "{mid:?}");
-        // Each step moves away from the first edge.
-        assert!(pts.windows(2).all(|w| w[1].1 >= w[0].1));
-        // A radius too big for the box shrinks so corners never overlap.
-        let r = continuous_radius(screen(100., 300.), 60.);
-        assert!(r * CONTINUOUS_REACH * 2. <= 100.001);
-    }
-
-    #[test]
-    fn the_padding_of_a_frame_falls_outside_the_picture() {
-        // 1290 x 2796 of a 1296 x 2816 frame, fitted into a 430 x 1000 box.
-        let fit = fit_contain(screen(430., 1000.), (1290, 2796));
-        let scale = f32::from(fit.size.width) / 1290.;
-        assert!((f32::from(fit.size.height) - 2796. * scale).abs() < 0.01);
-        assert!(f32::from(fit.size.height) <= 1000.);
     }
 }

@@ -19,3 +19,10 @@ node_modules/
 
 # Python bytecode from the .github/scripts checkers
 __pycache__/
+
+# Offline mutation testing and fuzzing artifacts
+mutants.out*/
+fuzz/Cargo.lock
+fuzz/artifacts/
+fuzz/corpus/
+fuzz/target/

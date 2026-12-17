@@ -11,24 +11,28 @@
 //! ⇄ MCP JSON-RPC lines, unchanged
 //! ```
 
+use crate::control::AbortOnDrop;
 use crate::diagnostics::BuildIdentity;
 use crate::endpoint::{Reader, Writer};
 use crate::session::ClientEnv;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::io::Write as _;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::{JoinHandle, JoinSet};
 
 /// The control protocol version of a pipe's connection. Version 1 is the
 /// app-level NDJSON protocol a v1 MCP process speaks (ADR 0005).
 pub const PIPE_PROTOCOL_VERSION: u32 = 2;
 
 /// The method of a pipe's first line.
-pub const HELLO_METHOD: &str = "pipe";
+const HELLO_METHOD: &str = "pipe";
 
 /// The id the pipe gives the client's `initialize` when it replays it to a
 /// restarted app; the app's reply to it never reaches the client.
@@ -107,13 +111,13 @@ pub fn first_line(line: &str) -> FirstLine {
         Ok(hello)
             if hello.version == PIPE_PROTOCOL_VERSION && hello.client.connection.is_none() =>
         {
-            FirstLine::Refused(reply_line(json!({
+            FirstLine::Refused(reply_line(&json!({
                 "id": id,
                 "error": { "code": "invalid", "message": "bad hello: no connection" }
             })))
         }
         Ok(hello) if hello.version == PIPE_PROTOCOL_VERSION => FirstLine::Pipe(hello),
-        Ok(hello) => FirstLine::Refused(reply_line(json!({
+        Ok(hello) => FirstLine::Refused(reply_line(&json!({
             "id": id,
             "error": {
                 "code": "unsupported",
@@ -121,7 +125,7 @@ pub fn first_line(line: &str) -> FirstLine {
                 "version": PIPE_PROTOCOL_VERSION,
             }
         }))),
-        Err(error) => FirstLine::Refused(reply_line(json!({
+        Err(error) => FirstLine::Refused(reply_line(&json!({
             "id": id,
             "error": { "code": "invalid", "message": format!("bad hello: {error}") }
         }))),
@@ -130,11 +134,11 @@ pub fn first_line(line: &str) -> FirstLine {
 
 /// The app's answer to a hello it serves.
 pub fn accept_line() -> Vec<u8> {
-    reply_line(json!({ "id": 0, "result": { "version": PIPE_PROTOCOL_VERSION } }))
+    reply_line(&json!({ "id": 0, "result": { "version": PIPE_PROTOCOL_VERSION } }))
 }
 
-fn reply_line(value: Value) -> Vec<u8> {
-    let mut line = serde_json::to_vec(&value).expect("reply");
+fn reply_line(value: &Value) -> Vec<u8> {
+    let mut line = serde_json::to_vec(value).expect("reply");
     line.push(b'\n');
     line
 }
@@ -178,11 +182,15 @@ struct Pending {
 /// app's connection closed.
 type Inflight = Arc<Mutex<Option<HashMap<String, Pending>>>>;
 
+/// Pending synthetic `initialize` replay on one connection, cleared as soon as
+/// `forward` consumes its reply (or exits on EOF).
+type ReplayPending = Arc<Mutex<Option<oneshot::Sender<()>>>>;
+
 /// An answer to a request the app can't serve: an error result the model
 /// can read for a tool call, a JSON-RPC error for anything else.
 fn failure(id: &Value, method: &str, message: &str) -> Vec<u8> {
     let message = format!("unavailable: {message}");
-    reply_line(if method == "tools/call" {
+    reply_line(&if method == "tools/call" {
         json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -212,6 +220,27 @@ const TOO_OLD: &str = "The running Agent Screen app is older than this MCP serve
 struct App {
     writer: Writer,
     inflight: Inflight,
+    replay: ReplayPending,
+    replay_done: Option<oneshot::Receiver<()>>,
+}
+
+/// If a client request uses the same JSON-RPC id as an in-flight synthetic
+/// `initialize` replay on this connection, wait for the app's replay reply to
+/// arrive first so the two replies can never collide or be swapped.
+async fn await_colliding_replay(
+    current: &mut App,
+    request_id: Option<&Value>,
+) -> Result<(), &'static str> {
+    if request_id != Some(&json!(REPLAY_ID)) {
+        return Ok(());
+    }
+    let Some(done) = current.replay_done.take() else {
+        return Ok(());
+    };
+    match tokio::time::timeout(HELLO_TIMEOUT, done).await {
+        Ok(Ok(()) | Err(_)) => Ok(()),
+        Err(_) => Err(NO_ANSWER),
+    }
 }
 
 /// Forward lines between the client and the app until the client closes its
@@ -232,20 +261,22 @@ where
     // Lines to the client come from here and from the app's reader, in one
     // task so they never interleave.
     let (to_client, mut outgoing) = mpsc::unbounded_channel::<Vec<u8>>();
-    let writer = tokio::spawn(async move {
+    let mut writer = AbortOnDrop(tokio::spawn(async move {
         let mut client_out = client_out;
         while let Some(line) = outgoing.recv().await {
             if client_out.write_all(&line).await.is_err() || client_out.flush().await.is_err() {
                 break;
             }
         }
-    });
+    }));
+    let mut forwarders = JoinSet::new();
 
     let mut client_in = BufReader::new(client_in);
     let mut initialize: Option<Value> = None;
     let mut initialized = false;
     let mut connected_before = false;
     let mut app: Option<App> = None;
+    let mut pending_sets: Vec<Inflight> = Vec::new();
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -281,21 +312,23 @@ where
                 // A client that starts over with initialize needs no replay.
                 let replaying = method.as_deref() != Some("initialize");
                 hello.resumed = connected_before && replaying && initialize.is_some();
-                match open(&connect, &hello, &to_client).await {
+                match open(&connect, &hello, &to_client, &mut forwarders).await {
                     Ok(mut opened) => {
                         connected_before = true;
-                        if hello.resumed {
-                            // The line about to go is the client's own
-                            // notifications/initialized: send it once.
-                            let notify = initialized
-                                && method.as_deref() != Some("notifications/initialized");
-                            replay(&mut opened.writer, initialize.as_ref(), notify).await;
+                        if hello.resumed
+                            && let Some(init) = initialize.as_ref()
+                            && !start_replay(&mut opened, init, initialized, method.as_deref())
+                                .await
+                        {
+                            continue;
                         }
+                        pending_sets.retain(|set| set.lock().is_some());
+                        pending_sets.push(opened.inflight.clone());
                         app = Some(opened);
                     }
                     Err(message) => {
                         if let Some((id, method)) = &request {
-                            let _ = to_client.send(failure(id, method, &message));
+                            to_client.send(failure(id, method, &message)).ok();
                         }
                         replied = true;
                         break;
@@ -303,8 +336,16 @@ where
                 }
             }
             let current = app.as_mut().expect("connected");
+            if let Err(message) = await_colliding_replay(current, id.as_ref()).await {
+                if let Some((id, method)) = &request {
+                    to_client.send(failure(id, method, message)).ok();
+                }
+                app = None;
+                replied = true;
+                break;
+            }
             {
-                let mut inflight = current.inflight.lock().unwrap();
+                let mut inflight = current.inflight.lock();
                 if let Some(map) = inflight.as_mut() {
                     if let Some((id, method)) = &request {
                         let tool = (method == "tools/call").then(|| tool.clone()).flatten();
@@ -337,21 +378,31 @@ where
             && !replied
             && let Some((id, method)) = &request
         {
-            let _ = to_client.send(failure(id, method, CLOSED));
+            to_client.send(failure(id, method, CLOSED)).ok();
         }
     }
 
-    // The client is done. Let the app finish what it was asked, briefly,
-    // as a client that closes stdin after its last request expects.
-    if let Some(inflight) = app.as_ref().map(|app| app.inflight.clone()) {
+    shutdown_pipe(app, &pending_sets, &mut forwarders, to_client, &mut writer).await;
+    Ok(())
+}
+
+async fn shutdown_pipe(
+    app: Option<App>,
+    pending_sets: &[Inflight],
+    forwarders: &mut JoinSet<()>,
+    to_client: mpsc::UnboundedSender<Vec<u8>>,
+    writer: &mut AbortOnDrop<JoinHandle<()>>,
+) {
+    // The client is done. Let every connection with in-flight requests finish
+    // (or observe EOF and fail them) within one shared grace window, even if a
+    // failed write cleared `app` or a reconnect replaced it.
+    let waiting = || {
+        pending_sets
+            .iter()
+            .any(|set| set.lock().as_ref().is_some_and(|m| !m.is_empty()))
+    };
+    if waiting() {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let waiting = || {
-            inflight
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|m| !m.is_empty())
-        };
         while tokio::time::Instant::now() < deadline && waiting() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -359,24 +410,45 @@ where
     // The app sees the connection close and starts the session's
     // Disconnect Grace.
     if let Some(mut app) = app {
-        let _ = app.writer.shutdown().await;
+        app.writer.shutdown().await.ok();
+    }
+    // Stop lingering forwarders before draining any requests that outlived the
+    // grace window, then release `to_client` so `writer` flushes and exits.
+    forwarders.abort_all();
+    while forwarders.join_next().await.is_some() {}
+    for set in pending_sets {
+        fail_leftover(set, &to_client);
     }
     drop(to_client);
-    let _ = tokio::time::timeout(Duration::from_secs(1), writer).await;
-    Ok(())
+    tokio::time::timeout(Duration::from_secs(1), &mut writer.0)
+        .await
+        .ok();
+}
+
+fn fail_leftover(inflight: &Inflight, to_client: &mpsc::UnboundedSender<Vec<u8>>) {
+    let left = inflight.lock().take().unwrap_or_default();
+    let mut left: Vec<_> = left.into_values().collect();
+    left.sort_by_key(|p| p.id.to_string());
+    for pending in left {
+        to_client
+            .send(failure(&pending.id, &pending.method, unanswered(&pending)))
+            .ok();
+    }
 }
 
 /// Connect, send the hello and read the app's answer; then forward the
-/// app's lines to the client from a task of their own.
+/// app's lines to the client from a task tracked in `forwarders`.
 async fn open<F, Fut>(
     connect: &F,
     hello: &Hello,
     to_client: &mpsc::UnboundedSender<Vec<u8>>,
+    forwarders: &mut JoinSet<()>,
 ) -> Result<App, String>
 where
     F: Fn() -> Fut,
     Fut: Future<Output = Result<(Reader, Writer), String>>,
 {
+    while forwarders.try_join_next().is_some() {}
     let (reader, mut writer) = connect().await?;
     writer
         .write_all(&hello.line())
@@ -389,29 +461,70 @@ where
         Ok(_) => return Err(CLOSED.into()),
         Err(_) => return Err(NO_ANSWER.into()),
     }
-    let answer: Value = serde_json::from_str(answer.trim_end()).unwrap_or_default();
-    if answer["result"]["version"].as_u64() != Some(PIPE_PROTOCOL_VERSION as u64) {
+    let Ok(answer) = serde_json::from_str::<Value>(answer.trim_end()) else {
+        return Err("Agent Screen sent a malformed handshake reply.".into());
+    };
+    if answer["result"]["version"].as_u64() != Some(u64::from(PIPE_PROTOCOL_VERSION)) {
+        if let Some(error) = answer.get("error") {
+            let code = error.get("code").and_then(Value::as_str);
+            let message = error.get("message").and_then(Value::as_str).unwrap_or("");
+            if code == Some("invalid") && message.starts_with("unknown method") {
+                return Err(TOO_OLD.into());
+            }
+            if !message.is_empty() {
+                return Err(message.to_string());
+            }
+        }
         return Err(TOO_OLD.into());
     }
     let inflight: Inflight = Arc::new(Mutex::new(Some(HashMap::new())));
-    tokio::spawn(forward(reader, inflight.clone(), to_client.clone()));
-    Ok(App { writer, inflight })
+    let replay: ReplayPending = Arc::new(Mutex::new(None));
+    forwarders.spawn(forward(
+        reader,
+        inflight.clone(),
+        replay.clone(),
+        to_client.clone(),
+    ));
+    Ok(App {
+        writer,
+        inflight,
+        replay,
+        replay_done: None,
+    })
+}
+
+/// Send the synthetic `initialize` replay on a resumed connection and arm the
+/// per-connection filter. Leaves `opened.replay` intact on write failure so the
+/// abandoned forwarder still swallows any late synthetic reply.
+async fn start_replay(
+    opened: &mut App,
+    initialize: &Value,
+    initialized: bool,
+    current_method: Option<&str>,
+) -> bool {
+    let notify = initialized && current_method != Some("notifications/initialized");
+    let (done_tx, done_rx) = oneshot::channel();
+    *opened.replay.lock() = Some(done_tx);
+    if replay(&mut opened.writer, initialize, notify).await {
+        opened.replay_done = Some(done_rx);
+        true
+    } else {
+        false
+    }
 }
 
 /// The client's handshake again, for a restarted app, under the pipe's own
-/// id.
-async fn replay(writer: &mut Writer, initialize: Option<&Value>, initialized: bool) {
-    let Some(mut initialize) = initialize.cloned() else {
-        return;
-    };
+/// id. Returns whether the replay write succeeded.
+async fn replay(writer: &mut Writer, initialize: &Value, initialized: bool) -> bool {
+    let mut initialize = initialize.clone();
     initialize["id"] = json!(REPLAY_ID);
-    let mut lines = reply_line(initialize);
+    let mut lines = reply_line(&initialize);
     if initialized {
         lines.extend(reply_line(
-            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
         ));
     }
-    let _ = writer.write_all(&lines).await;
+    writer.write_all(&lines).await.is_ok()
 }
 
 /// The app's lines to the client, until the app closes the connection;
@@ -419,6 +532,7 @@ async fn replay(writer: &mut Writer, initialize: Option<&Value>, initialized: bo
 async fn forward(
     mut reader: BufReader<Reader>,
     inflight: Inflight,
+    replay: ReplayPending,
     to_client: mpsc::UnboundedSender<Vec<u8>>,
 ) {
     let mut line = Vec::new();
@@ -428,30 +542,35 @@ async fn forward(
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
+        if line.last() != Some(&b'\n') {
+            // EOF arrived mid-line: forward only if the final bytes form a
+            // complete JSON object; discard truncated fragments so
+            // `fail_leftover` emits a single clean JSON-RPC error.
+            if !matches!(serde_json::from_slice::<Value>(&line), Ok(Value::Object(_))) {
+                break;
+            }
+            line.push(b'\n');
+        }
         let Head { id, method, .. } = head(&line);
         if method.is_none()
             && let Some(id) = id
         {
-            if id == json!(REPLAY_ID) {
+            if id == json!(REPLAY_ID)
+                && let Some(done) = replay.lock().take()
+            {
+                done.send(()).ok();
                 continue;
             }
-            if let Some(map) = inflight.lock().unwrap().as_mut() {
+            if let Some(map) = inflight.lock().as_mut() {
                 map.remove(&id.to_string());
             }
-        }
-        if line.last() != Some(&b'\n') {
-            line.push(b'\n');
         }
         if to_client.send(line.clone()).is_err() {
             break;
         }
     }
-    let left = inflight.lock().unwrap().take().unwrap_or_default();
-    let mut left: Vec<_> = left.into_values().collect();
-    left.sort_by_key(|p| p.id.to_string());
-    for pending in left {
-        let _ = to_client.send(failure(&pending.id, &pending.method, unanswered(&pending)));
-    }
+    replay.lock().take();
+    fail_leftover(&inflight, &to_client);
 }
 
 /// The pid of this process's parent.
@@ -468,6 +587,13 @@ pub fn parent_pid() -> u32 {
 
 /// End this process when the parent it started under exits, even if stdin
 /// stays open in another process (ADR 0021).
+#[cfg_attr(
+    unix,
+    expect(
+        clippy::exit,
+        reason = "the watcher thread has no caller to return to: the process must end when the client's parent does"
+    )
+)]
 pub fn exit_with_parent() {
     let parent = parent_pid();
     // Already adopted by launchd or init: no client to wait for.
@@ -475,30 +601,39 @@ pub fn exit_with_parent() {
         return;
     }
     #[cfg(target_os = "macos")]
-    {
-        let _ = std::thread::Builder::new()
-            .name("parent-watch".into())
-            .spawn(move || {
-                if watch_exit(parent as i32).is_err() {
-                    poll_parent(parent);
-                }
-                std::process::exit(0);
-            });
-    }
+    spawn_parent_watch(move || {
+        let watched = i32::try_from(parent).is_ok_and(|pid| watch_exit(pid).is_ok());
+        if !watched {
+            poll_parent(parent);
+        }
+        std::process::exit(0);
+    });
     #[cfg(all(unix, not(target_os = "macos")))]
+    spawn_parent_watch(move || {
+        poll_parent(parent);
+        std::process::exit(0);
+    });
+}
+
+#[cfg(unix)]
+fn spawn_parent_watch(watch: impl FnOnce() + Send + 'static) {
+    if let Err(error) = std::thread::Builder::new()
+        .name("parent-watch".into())
+        .spawn(watch)
     {
-        let _ = std::thread::Builder::new()
-            .name("parent-watch".into())
-            .spawn(move || {
-                poll_parent(parent);
-                std::process::exit(0);
-            });
+        writeln!(
+            std::io::stderr(),
+            "agent-screen-mcp: cannot watch the parent process: {error}"
+        )
+        .ok();
     }
 }
 
 /// Block until `pid` exits, through kqueue.
 #[cfg(target_os = "macos")]
 fn watch_exit(pid: i32) -> std::io::Result<()> {
+    let ident =
+        usize::try_from(pid).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
     // SAFETY: plain kqueue calls on a descriptor this function owns.
     unsafe {
         let queue = libc::kqueue();
@@ -506,14 +641,22 @@ fn watch_exit(pid: i32) -> std::io::Result<()> {
             return Err(std::io::Error::last_os_error());
         }
         let change = libc::kevent {
-            ident: pid as usize,
+            ident,
             filter: libc::EVFILT_PROC,
             flags: libc::EV_ADD | libc::EV_ONESHOT,
             fflags: libc::NOTE_EXIT,
             data: 0,
             udata: std::ptr::null_mut(),
         };
-        if libc::kevent(queue, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) < 0 {
+        if libc::kevent(
+            queue,
+            &raw const change,
+            1,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+        ) < 0
+        {
             let error = std::io::Error::last_os_error();
             libc::close(queue);
             // ESRCH: it exited before the watch began.
@@ -525,7 +668,14 @@ fn watch_exit(pid: i32) -> std::io::Result<()> {
         }
         let mut event: libc::kevent = std::mem::zeroed();
         loop {
-            let n = libc::kevent(queue, std::ptr::null(), 0, &mut event, 1, std::ptr::null());
+            let n = libc::kevent(
+                queue,
+                std::ptr::null(),
+                0,
+                &raw mut event,
+                1,
+                std::ptr::null(),
+            );
             if n > 0 {
                 break;
             }

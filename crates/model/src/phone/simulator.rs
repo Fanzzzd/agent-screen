@@ -1,6 +1,8 @@
 //! Matching iOS Simulator windows to booted devices by their title's device
 //! name and runtime version.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SimulatorTitleMatch {
     /// Window title includes a dash-separated OS suffix matching `os_version`.

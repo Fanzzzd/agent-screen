@@ -69,7 +69,7 @@ pub(crate) async fn inspect_installed_ddi(
     match ImageMounter::connect(provider).await {
         Ok(mut mounter) => match mounter.copy_devices().await {
             Ok(devs) if !devs.is_empty() => {
-                log::info!(
+                tracing::info!(
                     "ios_cd {}: legacy mobile_image_mounter reports {} mounted image(s)",
                     provider.udid,
                     devs.len()
@@ -83,7 +83,7 @@ pub(crate) async fn inspect_installed_ddi(
                 Err(DdiOpError::Locked)
             }
             Err(err) => {
-                log::warn!(
+                tracing::warn!(
                     "ios_cd {}: ImageMounter::copy_devices failed (continuing as unmounted): {err}",
                     provider.udid
                 );
@@ -94,7 +94,7 @@ pub(crate) async fn inspect_installed_ddi(
             Err(DdiOpError::Locked)
         }
         Err(err) => {
-            log::warn!(
+            tracing::warn!(
                 "ios_cd {}: ImageMounter::connect failed (continuing as unmounted): {err}",
                 provider.udid
             );
@@ -169,7 +169,7 @@ pub(super) async fn remove_old(
             identifier,
             old_version,
         } => {
-            log::info!(
+            tracing::info!(
                 "ios_cd {udid}: uninstalling older cryptex DDI {identifier} ({old_version})"
             );
             let client = Box::pin(connect_cryptexd(handle, handshake))
@@ -180,7 +180,7 @@ pub(super) async fn remove_old(
                 .map_err(map_device_err)?;
         }
         OldDdi::Legacy { .. } => {
-            log::info!(
+            tracing::info!(
                 "ios_cd {udid}: unmounting legacy mobile_image_mounter image at {LEGACY_MOUNT_PATH}"
             );
             let mut mounter = ImageMounter::connect(provider)
@@ -241,19 +241,19 @@ pub(super) async fn install(
     if !is_mount_eexist {
         return Err(mapped);
     }
-    log::warn!(
+    tracing::warn!(
         "ios_cd {udid}: cryptexd install hit /System/Developer EEXIST; clearing conflicting mount and retrying once"
     );
     if let Ok(Some(existing)) = Box::pin(query_installed_cryptex_ddi(handle, handshake)).await
         && let Ok(client) = Box::pin(connect_cryptexd(handle, handshake)).await
         && let Err(e) = Box::pin(client.uninstall(&existing.identifier, None)).await
     {
-        log::debug!("ios_cd {udid}: retry uninstall cryptex ignored error: {e}");
+        tracing::debug!("ios_cd {udid}: retry uninstall cryptex ignored error: {e}");
     }
     if let Ok(mut mounter) = ImageMounter::connect(provider).await
         && let Err(e) = mounter.unmount_image(LEGACY_MOUNT_PATH).await
     {
-        log::debug!("ios_cd {udid}: retry unmount legacy DDI ignored error: {e}");
+        tracing::debug!("ios_cd {udid}: retry unmount legacy DDI ignored error: {e}");
     }
     Box::pin(
         Box::pin(connect_cryptexd(handle, handshake))

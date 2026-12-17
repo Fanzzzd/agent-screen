@@ -8,22 +8,23 @@ mod picture;
 mod view;
 
 use super::HelpCard;
+use crate::core::Core;
 use crate::i18n::t;
 use crate::ui::kit::{
-    BUTTONS, Badge, GAP, PADDING, RADIUS, Tone, card_button, clock, label_row, painted,
+    Badge, GAP, PADDING, Panel, RADIUS, Tone, button_row, card_button, clock, label_row, painted,
     reason_text, title_row, zh,
 };
 use crate::ui::shell::{hint, tell};
-use crate::ui::theme::Theme;
+use crate::ui::theme::{self, Theme};
 use gpui::{
     Context, HighlightStyle, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
     StatefulInteractiveElement, Styled, StyledText, canvas, div, prelude::FluentBuilder, px,
 };
 use picture::{list_row, queue_picture, waiting_rows};
 use std::cell::Cell;
-use view::{Kind, Step, one_reason};
+use view::{Kind, QueueView, Step, one_reason};
 
-pub use view::{
+pub(crate) use view::{
     Phase, preview_running, preview_steps, queue_title, queue_view, request_text, running_view,
 };
 
@@ -39,9 +40,10 @@ impl HelpCard {
         let zh = zh();
         let shell = self.shell.clone();
         let title = queue_title(&view);
-        let count = view.items.len();
         let shown = self.display.and_then(|id| core.displays.get(id));
-        let label = shown.map(|d| d.label()).unwrap_or_default();
+        let label = shown
+            .map(agent_screen_model::model::Display::label)
+            .unwrap_or_default();
         let picture = shown.filter(|d| d.is_virtual()).map(|d| {
             let size = (d.width, d.height);
             let frame = self.streams.read(cx).frame(d.id);
@@ -68,7 +70,7 @@ impl HelpCard {
             .when(!asking, |d| d.border_1().border_color(theme.card_border))
             .rounded(px(RADIUS))
             // The one shadow, at the card's height as it paints.
-            .shadow(super::theme::panel_shadow())
+            .shadow(Panel::Floating.shadows())
             .text_color(theme.label)
             // The window takes the card's height once it is painted. The
             // card has its content's height, wherever the window is.
@@ -79,10 +81,10 @@ impl HelpCard {
                         let height = f32::from(bounds.size.height).ceil() + border_pad;
                         if (height - QUEUE_FIT.with(Cell::get)).abs() > 0.5 {
                             QUEUE_FIT.with(|f| f.set(height));
-                            tell(&shell, cx, |shell, cx| shell.fit_card(cx));
+                            tell(&shell, cx, crate::ui::shell::Shell::fit_card);
                         }
                     },
-                    |_, _, _, _| {},
+                    |_, (), _, _| {},
                 )
                 .absolute()
                 .top_0()
@@ -90,143 +92,133 @@ impl HelpCard {
                 .size_full(),
             );
 
+        let parts = QueueParts {
+            title,
+            label,
+            picture,
+            waiting,
+            zh,
+        };
         if let Phase::Asking { can_approve } = view.phase {
-            let reason = match (count, view.kind()) {
-                (0 | 1, _) => view.items.first().map(one_reason).unwrap_or_default(),
-                (n, Kind::Drags) => tf!(
-                    "These {n} drags can’t run in the background.",
-                    "这 {n} 次拖拽无法在后台完成。"
-                ),
-                (n, Kind::Clicks) => tf!(
-                    "These {n} clicks had no effect in the background.",
-                    "这 {n} 次点击在后台未生效。"
-                ),
-                (n, _) => tf!(
-                    "These {n} actions need your mouse.",
-                    "这 {n} 个操作需要你的鼠标。"
-                ),
-            };
-            let several = view.agent.is_none();
-            let rows = view.items.iter().enumerate().map(|(i, item)| {
-                let row = list_row(i, item, several, zh, theme).relative();
-                // The first and last rows report where they were
-                // painted, as buttons do.
-                let row = row.when(i == 0, |d| d.child(painted("input-request")));
-                row.when(i + 1 == count, |d| d.child(painted("input-request-last")))
-            });
-            let (allow, decline) = (self.shell.clone(), self.shell.clone());
-            let approval = core.input_queue.queue.approval();
-            let scope = if can_approve {
-                let (strong, rest) = if count > 1 {
-                    (
-                        t("Allow", "允许"),
-                        t(
-                            " runs them and any new requests in turn.",
-                            "后依次执行，之后的新请求也会执行。",
-                        ),
-                    )
-                } else {
-                    (
-                        t("Allow", "允许"),
-                        t(
-                            " runs it and any new requests in turn.",
-                            "后依次执行，之后的新请求也会执行。",
-                        ),
-                    )
-                };
-                scope_lines(
-                    Some((strong, rest)),
-                    t(
-                        "Ends after 30 s idle. Mouse or keyboard stops it.",
-                        "空闲 30 秒后自动结束，动鼠标或按键即可停止。",
-                    ),
-                    zh,
-                    theme,
-                )
-            } else {
-                scope_lines(
-                    None,
-                    t(
-                        "You are using this display. Hand it back to allow.",
-                        "你正在操作此显示器，交还后才能允许。",
-                    ),
-                    zh,
-                    theme,
-                )
-            };
-            return queue_window(
-                root.child(title_row(
-                    "icons/hand.svg",
-                    theme.orange,
-                    title,
-                    Some(Badge::Approval),
-                ))
-                // With one request, the reason is the request.
-                .child(
-                    reason_text(reason, zh).when(count == 1, |d| d.child(painted("input-request"))),
-                )
-                .children(picture)
-                .when(count <= 1, |d| {
-                    d.child(label_row(label.clone(), None, theme))
-                })
-                .when(count > 1, |d| {
-                    d.child(
-                        div()
-                            .id("input-requests")
-                            .flex_none()
-                            .flex()
-                            .flex_col()
-                            .when(count > LIST_ROWS, |d| {
-                                d.h(px(LIST_ROWS as f32 * list_row_height(zh)))
-                                    .overflow_y_scroll()
-                            })
-                            .children(rows),
-                    )
-                })
-                .children(waiting)
-                .child(scope)
-                .child(
-                    div()
-                        .flex_none()
-                        .h(px(BUTTONS))
-                        .mt(px(if zh { 3. } else { 2. }))
-                        .flex()
-                        .gap(px(8.))
-                        .child(
-                            card_button("input-allow", t("Allow", "允许"), Tone::Orange, theme)
-                                .flex_1()
-                                .when(!can_approve, |d| {
-                                    // Dimmed while the user holds the display: say why
-                                    // to VoiceOver and on hover.
-                                    let why = t(
-                                        "Unavailable. Hand control back first.",
-                                        "暂不可用。请先交还控制。",
-                                    );
-                                    d.opacity(0.5)
-                                        .aria_description(why)
-                                        .tooltip(move |_, cx| hint(why, cx))
-                                })
-                                .on_click(move |_, _, cx| {
-                                    if can_approve {
-                                        tell(&allow, cx, move |shell, cx| {
-                                            shell.answer_input(approval, true, cx)
-                                        });
-                                    }
-                                }),
-                        )
-                        .child(
-                            card_button("input-decline", t("Not Now", "暂不"), Tone::Plain, theme)
-                                .px(px(16.))
-                                .on_click(move |_, _, cx| {
-                                    tell(&decline, cx, move |shell, cx| {
-                                        shell.answer_input(approval, false, cx)
-                                    })
-                                }),
-                        ),
-                ),
-            );
+            return self.asking_card(root, &view, parts, can_approve, core, theme);
         }
+        self.running_card(root, &view, parts, theme)
+    }
 
+    fn asking_card(
+        &self,
+        root: gpui::Stateful<gpui::Div>,
+        view: &QueueView,
+        parts: QueueParts,
+        can_approve: bool,
+        core: &Core,
+        theme: &Theme,
+    ) -> gpui::AnyElement {
+        let QueueParts {
+            title,
+            label,
+            picture,
+            waiting,
+            zh,
+        } = parts;
+        let count = view.items.len();
+        let reason = approval_reason(view, count);
+        let several = view.agent.is_none();
+        let rows = view.items.iter().enumerate().map(|(i, item)| {
+            let row = list_row(i, item, several, zh, theme).relative();
+            // The first and last rows report where they were
+            // painted, as buttons do.
+            let row = row.when(i == 0, |d| d.child(painted("input-request")));
+            row.when(i + 1 == count, |d| d.child(painted("input-request-last")))
+        });
+        let (allow, decline) = (self.shell.clone(), self.shell.clone());
+        let approval = core.input_queue.queue.approval();
+        let scope = approval_scope(can_approve, count, zh, theme);
+        queue_window(
+            root.child(title_row(
+                "icons/hand.svg",
+                theme.orange,
+                title,
+                Some(Badge::Approval),
+            ))
+            // With one request, the reason is the request.
+            .child(
+                reason_text("help-reason", reason, zh)
+                    .when(count == 1, |d| d.child(painted("input-request"))),
+            )
+            .children(picture)
+            .when(count <= 1, |d| {
+                d.child(label_row(label.clone(), None, theme))
+            })
+            .when(count > 1, |d| {
+                d.child(
+                    div()
+                        .id("input-requests")
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .when(count > LIST_ROWS, |d| {
+                            d.h(px(theme::count_f32(LIST_ROWS) * list_row_height(zh)))
+                                .overflow_y_scroll()
+                        })
+                        .children(rows),
+                )
+            })
+            .children(waiting)
+            .child(scope)
+            .child(
+                button_row()
+                    .mt(px(if zh { 3. } else { 2. }))
+                    .child(
+                        card_button("input-allow", t("Allow", "允许"), Tone::Orange, theme)
+                            .flex_1()
+                            .when(!can_approve, |d| {
+                                // Dimmed while the user holds the display: say why
+                                // to VoiceOver and on hover.
+                                let why = t(
+                                    "Unavailable. Hand control back first.",
+                                    "暂不可用。请先交还控制。",
+                                );
+                                d.opacity(0.5)
+                                    .aria_description(why)
+                                    .tooltip(move |_, cx| hint(why, cx))
+                            })
+                            .on_click(move |_, _, cx| {
+                                if can_approve {
+                                    tell(&allow, cx, move |shell, cx| {
+                                        shell.answer_input(approval, true, cx);
+                                    });
+                                }
+                            }),
+                    )
+                    .child(
+                        card_button("input-decline", t("Not Now", "暂不"), Tone::Plain, theme)
+                            .px(px(16.))
+                            .on_click(move |_, _, cx| {
+                                tell(&decline, cx, move |shell, cx| {
+                                    shell.answer_input(approval, false, cx);
+                                });
+                            }),
+                    ),
+            ),
+        )
+    }
+
+    fn running_card(
+        &self,
+        root: gpui::Stateful<gpui::Div>,
+        view: &QueueView,
+        parts: QueueParts,
+        theme: &Theme,
+    ) -> gpui::AnyElement {
+        let QueueParts {
+            title,
+            label,
+            picture,
+            waiting,
+            zh,
+        } = parts;
+        let count = view.items.len();
         let (reason, right) = match view.phase {
             Phase::Running { step } => (
                 view.items
@@ -242,17 +234,14 @@ impl HelpCard {
             ),
             Phase::Waiting { idle, limit, popup } => (
                 if popup {
-                    t(
-                        "A pop-up is open for the agent's next step. Ends after 20 seconds.",
-                        "弹出窗口在等 agent 的下一步，20 秒后自动结束。",
-                    )
+                    popup_wait_reason()
                 } else {
                     t(
                         "Nothing running. Ends after 30 seconds idle.",
                         "当前无操作，空闲 30 秒后自动结束。",
                     )
-                }
-                .to_string(),
+                    .to_string()
+                },
                 Some(tf!(
                     "Idle {} / {}",
                     "空闲 {} / {}",
@@ -265,25 +254,95 @@ impl HelpCard {
         let revoke = self.shell.clone();
         queue_window(
             root.child(title_row("icons/pointer.svg", theme.red, title, None))
-                .child(reason_text(reason, zh))
+                .child(reason_text("help-reason", reason, zh))
                 .children(picture)
                 .child(label_row(label, right, theme))
                 .children(waiting)
                 .child(scope_lines(None, stop_hint(), zh, theme))
                 .child(
-                    div()
-                        .flex_none()
-                        .h(px(BUTTONS))
-                        .mt(px(if zh { 3. } else { 2. }))
-                        .flex()
-                        .child(
-                            card_button("input-revoke", t("Stop", "停止"), Tone::Stop, theme)
-                                .flex_1()
-                                .on_click(move |_, _, cx| {
-                                    tell(&revoke, cx, |shell, cx| shell.revoke_input(cx))
-                                }),
-                        ),
+                    button_row().mt(px(if zh { 3. } else { 2. })).child(
+                        card_button("input-revoke", t("Stop", "停止"), Tone::Stop, theme)
+                            .flex_1()
+                            .on_click(move |_, _, cx| {
+                                tell(&revoke, cx, crate::ui::shell::Shell::revoke_input);
+                            }),
+                    ),
                 ),
+        )
+    }
+}
+
+fn popup_wait_reason() -> String {
+    let max = agent_screen_model::popup_hold::POPUP_HOLD_MAX_MS / 1000;
+    tf!(
+        "The pop-up waits for the agent. Typing resets the timer, up to {max} s from the click.",
+        "弹窗等待 agent 操作。每次键入会重新计时，从点击起最多 {max} 秒。"
+    )
+}
+
+struct QueueParts {
+    title: String,
+    label: String,
+    picture: Option<gpui::AnyElement>,
+    waiting: Vec<gpui::Stateful<gpui::Div>>,
+    zh: bool,
+}
+
+fn approval_reason(view: &QueueView, count: usize) -> String {
+    match (count, view.kind()) {
+        (0 | 1, _) => view.items.first().map(one_reason).unwrap_or_default(),
+        (n, Kind::Drags) => tf!(
+            "These {n} drags can’t run in the background.",
+            "这 {n} 次拖拽无法在后台完成。"
+        ),
+        (n, Kind::Clicks) => tf!(
+            "These {n} clicks had no effect in the background.",
+            "这 {n} 次点击在后台未生效。"
+        ),
+        (n, _) => tf!(
+            "These {n} actions need your mouse.",
+            "这 {n} 个操作需要你的鼠标。"
+        ),
+    }
+}
+
+fn approval_scope(can_approve: bool, count: usize, zh: bool, theme: &Theme) -> gpui::Div {
+    if can_approve {
+        let (strong, rest) = if count > 1 {
+            (
+                t("Allow", "允许"),
+                t(
+                    " runs them and any new requests in turn.",
+                    "后依次执行，之后的新请求也会执行。",
+                ),
+            )
+        } else {
+            (
+                t("Allow", "允许"),
+                t(
+                    " runs it and any new requests in turn.",
+                    "后依次执行，之后的新请求也会执行。",
+                ),
+            )
+        };
+        scope_lines(
+            Some((strong, rest)),
+            t(
+                "Ends after 30 s idle. Mouse or keyboard stops it.",
+                "空闲 30 秒后自动结束，动鼠标或按键即可停止。",
+            ),
+            zh,
+            theme,
+        )
+    } else {
+        scope_lines(
+            None,
+            t(
+                "You are using this display. Hand it back to allow.",
+                "你正在操作此显示器，交还后才能允许。",
+            ),
+            zh,
+            theme,
         )
     }
 }
@@ -323,7 +382,7 @@ thread_local! {
 }
 
 /// The height the queue card's window should have.
-pub fn queue_height() -> f32 {
+pub(crate) fn queue_height() -> f32 {
     QUEUE_FIT.with(Cell::get)
 }
 
@@ -354,4 +413,19 @@ fn scope_lines(
             )])))
         })
         .child(div().child(last))
+}
+
+#[test]
+fn popup_hold_copy_explains_renewal_in_both_languages() {
+    use crate::i18n::{Lang, set_for_test};
+
+    set_for_test(Lang::En);
+    let en = popup_wait_reason();
+    assert!(en.contains("Typing resets the timer"), "{en}");
+    assert!(en.contains("60 s from the click"), "{en}");
+
+    set_for_test(Lang::ZhHans);
+    let zh = popup_wait_reason();
+    assert!(zh.contains("键入会重新计时"), "{zh}");
+    assert!(zh.contains("从点击起最多 60 秒"), "{zh}");
 }

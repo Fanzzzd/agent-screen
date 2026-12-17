@@ -51,6 +51,29 @@ if [[ "$open_displays" != 0 ]]; then
   echo "install.sh: ending $open_displays Agent Display(s)"
 fi
 
+installed="/Applications/Agent Screen.app"
+
+# Match the leaf certificate by fingerprint. Renewed certificates can share
+# the same Authority name, and codesign accepts the hash from find-identity.
+installed_identity() (
+  certs="$(mktemp -d)" || return 1
+  trap 'rm -rf "$certs"' EXIT
+  codesign -dvv --extract-certificates="$certs/cert" "$installed" 2>/dev/null || return 1
+  [[ -f "$certs/cert0" ]] || return 1
+  leaf="$(shasum -a 1 < "$certs/cert0")" || return 1
+  security find-identity -v -p codesigning |
+    awk -v hash="${leaf%% *}" '!found && tolower($2) == hash { print $2; found = 1 }'
+)
+
+if [[ -z "${AGENTSCREEN_SIGN_IDENTITY:-}" ]]; then
+  if [[ -d "$installed" ]] && identity="$(installed_identity)" && [[ -n "$identity" ]]; then
+    export AGENTSCREEN_SIGN_IDENTITY="$identity"
+  else
+    echo "warning: no installed app or matching signing identity. Using default signing." >&2
+    echo "macOS will ask for Accessibility and Screen Recording access. Switching signing identities resets Autonomy Mode to Ask." >&2
+  fi
+fi
+
 if [[ "$local_install" == 1 ]]; then
   echo "install.sh: local install mode (AGENTSCREEN_LOCAL_INSTALL=1): Sparkle auto-update disabled in installed bundle (set AGENTSCREEN_LOCAL_INSTALL=0 to keep Sparkle enabled)"
 else
@@ -62,7 +85,6 @@ AGENTSCREEN_REQUIRE_SIGNING=1 \
 scripts/bundle.sh release
 
 built="$ROOT/target/Agent Screen.app"
-installed="/Applications/Agent Screen.app"
 
 # Exact PIDs of the GUI app process for a bundle path (never matches
 # `AgentScreen mcp`, `AgentScreen share-ios`, etc.).

@@ -4,26 +4,26 @@
 //! don't set, so a page saw every move of an agent's drag with no button
 //! held.
 //!
-//! The Electron harness, started by launch_app with a pipe: its splitter,
+//! The Electron harness, started by `launch_app` with a pipe: its splitter,
 //! which captures the pointer and follows pointermove only while `buttons`
 //! has the left button, as react-resizable-panels does, follows a whole
 //! drag and one sent as press, moves and release; an HTML5 drag of a row
 //! drops on the page's drop target.
 //!
-//! The same harness started with `open`, without launch_app and so without
+//! The same harness started with `open`, without `launch_app` and so without
 //! a pipe: a drag on its range input sets the value through accessibility
 //! (ADR 0013); a drag or a press on the splitter queues an Input Request,
 //! is declined as with Not Now, and nothing reaches the page.
 //!
 //! The same page in Chrome on a throwaway profile, below its tab strip and
-//! toolbar, started by launch_app with a pipe: the splitter and the drop.
+//! toolbar, started by `launch_app` with a pipe: the splitter and the drop.
 //!
 //! Throughout, a sampler reads the session's left button every 2 ms, as
 //! `[NSEvent pressedMouseButtons]` reads it in every app, and the cursor:
 //! the button must never read down, and the cursor never go onto the Agent
 //! Display.
 //!
-//! Needs an Electron.app: `target/e2e/Electron.app`, or E2E_ELECTRON.
+//! Needs an Electron.app: `target/e2e/Electron.app`, or `E2E_ELECTRON`.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e webdrag
 //!
@@ -36,43 +36,22 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use agent_screen_tests::{
-    Control, Value, check, fixture, instance, json, out, quit_profile, run, running_headed,
-    sh_lenient, skip, sleep_ms, start_test_app, stop_test_app, tool,
+    Control, Point, Value, check, cursor, e2e_main, e2e_println, fixture,
+    harness_window as harness, json, out, quit_electron_harness, quit_profile, require_electron,
+    run, running_headed, sh_lenient, sleep_ms, start_test_app, stop_test_app, tool,
 };
 use anyhow::{Context, Result};
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Point {
-    x: f64,
-    y: f64,
-}
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
-    fn CGEventCreate(source: *const std::ffi::c_void) -> *mut std::ffi::c_void;
-    fn CGEventGetLocation(event: *mut std::ffi::c_void) -> Point;
-}
-
-#[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {
-    fn CFRelease(object: *mut std::ffi::c_void);
 }
 
 /// Whether the session's left button reads held, as `[NSEvent
 /// pressedMouseButtons]` reads it in every app (combined session state).
 fn left_held() -> bool {
+    // SAFETY: `CGEventSourceButtonState` only reads the session's button state.
     unsafe { CGEventSourceButtonState(0, 0) }
-}
-
-fn cursor() -> Point {
-    unsafe {
-        let event = CGEventCreate(std::ptr::null());
-        let at = CGEventGetLocation(event);
-        CFRelease(event);
-        at
-    }
 }
 
 /// The Agent Display's frame in global points: x, y, width, height.
@@ -85,7 +64,7 @@ struct Sampler {
 }
 
 impl Sampler {
-    fn start() -> Sampler {
+    fn start() -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let thread = std::thread::spawn({
             let stop = stop.clone();
@@ -106,7 +85,7 @@ impl Sampler {
                 (samples, held, places)
             }
         });
-        Sampler { stop, thread }
+        Self { stop, thread }
     }
 
     fn finish(self) -> (usize, usize, Vec<Point>) {
@@ -116,68 +95,42 @@ impl Sampler {
 }
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let electron = std::env::var("E2E_ELECTRON")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| out().join("Electron.app"));
-    if !electron.exists() {
-        skip("no Electron.app; copy one to target/e2e or set E2E_ELECTRON");
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let sampler = Sampler::start();
-        let result = test(&electron);
-        quit_harness();
-        let (samples, held, places) = sampler.finish();
-        check(
-            "the session's left button never read down, for any app",
-            samples > 1000 && held == 0,
-            format!("{held} of {samples} samples held"),
-        );
-        // The cursor is the user's: it may move a little under their hand,
-        // but never onto the Agent Display.
-        let display = DISPLAY.get().copied().unwrap_or_default();
-        let on_display = places.iter().filter(|p| {
-            p.x >= display[0]
-                && p.x < display[0] + display[2]
-                && p.y >= display[1]
-                && p.y < display[1] + display[3]
-        });
-        check(
-            "the cursor never went onto the Agent Display",
-            display[2] > 0.0 && on_display.count() == 0,
-            format!(
-                "display {display:?}; cursor at {} places, first {:?}, last {:?}",
-                places.len(),
-                places.first(),
-                places.last()
-            ),
-        );
-        stop_test_app();
-        result
+    e2e_main(|| {
+        let electron = require_electron();
+        run(|| {
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let sampler = Sampler::start();
+            let result = test(&electron);
+            quit_electron_harness(1000);
+            let (samples, held, places) = sampler.finish();
+            check(
+                "the session's left button never read down, for any app",
+                samples > 1000 && held == 0,
+                format!("{held} of {samples} samples held"),
+            );
+            // The cursor is the user's: it may move a little under their hand,
+            // but never onto the Agent Display.
+            let display = DISPLAY.get().copied().unwrap_or_default();
+            let on_display = places.iter().filter(|p| {
+                p.x >= display[0]
+                    && p.x < display[0] + display[2]
+                    && p.y >= display[1]
+                    && p.y < display[1] + display[3]
+            });
+            check(
+                "the cursor never went onto the Agent Display",
+                display[2] > 0.0 && on_display.count() == 0,
+                format!(
+                    "display {display:?}; cursor at {} places, first {:?}, last {:?}",
+                    places.len(),
+                    places.first(),
+                    places.last()
+                ),
+            );
+            stop_test_app();
+            result
+        })
     })
-}
-
-/// This checkout's harness only: another worktree may run its own.
-fn quit_harness() {
-    let _ = sh_lenient(
-        "/usr/bin/pkill",
-        &["-f", fixture("electron").to_str().unwrap()],
-    );
-    sleep_ms(1000);
-}
-
-/// The harness window, title included.
-fn harness(control: &Control, id: &Value) -> Result<Option<Value>> {
-    let list = control.call("listWindows", json!({ "displayId": id }))?;
-    Ok(list["windows"].as_array().and_then(|w| {
-        w.iter()
-            .find(|w| w["app"].as_str() == Some("Electron") && w["kind"] == "window")
-            .cloned()
-    }))
 }
 
 /// A number the page put in its title, as in "held=12"; 0 when absent.
@@ -214,7 +167,7 @@ fn splitter(control: &Control, id: &Value) -> Result<(i64, i64)> {
     Ok((x + 346, y + 28 + 280))
 }
 
-/// Run `launch`, a launch_app call, while watching the front app and the
+/// Run `launch`, a `launch_app` call, while watching the front app and the
 /// windows of `owner` on the main screen. The launched app may take the
 /// front for a moment, as Electron does to show a window, whoever started
 /// it; Agent Screen gives it back (#67), as for an app `open` started.
@@ -269,14 +222,13 @@ fn watched(owner: &str, launch: impl FnOnce() -> Result<Value>) -> Result<Value>
     );
     // Not a check: an app `open -g -j` starts shows the harness's window
     // on the main screen for a moment too, before Agent Screen moves it.
-    println!(
+    e2e_println!(
         "     {owner}'s windows on your main screen while it started: {} samples",
         shown.len()
     );
     Ok(launched)
 }
 
-/// Start the harness through launch_app, which gives it a pipe.
 fn start(control: &Control, id: &Value, electron: &std::path::Path) -> Result<(i64, i64)> {
     watched("Electron", || {
         control.call(
@@ -301,22 +253,24 @@ fn test(electron: &std::path::Path) -> Result<()> {
         .filter_map(|n| n.parse().ok())
         .collect();
     if let [x, y, w, h] = bounds[..] {
-        let _ = DISPLAY.set([x, y, w, h]);
+        DISPLAY.set([x, y, w, h]).ok();
     }
     let result = (|| -> Result<()> {
         piped(&control, key, &id, electron)?;
-        quit_harness();
+        quit_electron_harness(1000);
         unpiped(&control, key, &id, electron)?;
-        quit_harness();
+        quit_electron_harness(1000);
         if running_headed("Google Chrome") {
-            println!("     Chrome is running: its part is left out");
+            e2e_println!("     Chrome is running: its part is left out");
             return Ok(());
         }
         let result = chrome(&control, key, &id);
         quit_profile(&out().join("webdrag-chrome"));
         result
     })();
-    let _ = control.call("endDisplay", json!({ "sessionKey": key, "displayId": id }));
+    control
+        .call("endDisplay", json!({ "sessionKey": key, "displayId": id }))
+        .ok();
     result
 }
 
@@ -338,7 +292,7 @@ fn piped(control: &Control, key: &str, id: &Value, electron: &std::path::Path) -
             && seen(&now, "split") >= 70,
         format!("{} {dragged:?}", now["title"].as_str().unwrap_or_default()),
     );
-    quit_harness();
+    quit_electron_harness(1000);
 
     // left_mouse_down, two mouse_move, left_mouse_up.
     let (sx, sy) = start(control, id, electron)?;
@@ -353,7 +307,7 @@ fn piped(control: &Control, key: &str, id: &Value, electron: &std::path::Path) -
     let now = harness(control, id)?.context("window")?;
     check(
         "moves between mouse_down and mouse_up have the left button held, and the splitter follows",
-        steps.iter().all(|s| s.is_ok())
+        steps.iter().all(std::result::Result::is_ok)
             && seen(&now, "free") == 0
             && seen(&now, "held") > 0
             && seen(&now, "split") >= 50,
@@ -383,7 +337,6 @@ fn piped(control: &Control, key: &str, id: &Value, electron: &std::path::Path) -
     Ok(())
 }
 
-/// The harness started with `open`, not launch_app: no pipe.
 fn unpiped(control: &Control, key: &str, id: &Value, electron: &std::path::Path) -> Result<()> {
     // Right on the display, without taking the front, as an accessory app
     // whose saved bounds are there.
@@ -409,10 +362,12 @@ fn unpiped(control: &Control, key: &str, id: &Value, electron: &std::path::Path)
         window["y"].as_i64().context("y")?,
     );
     // Accessibility reads the page only once it is turned on.
-    let _ = control.call(
-        "windowState",
-        json!({ "sessionKey": key, "displayId": id, "windowId": window["windowId"] }),
-    );
+    control
+        .call(
+            "windowState",
+            json!({ "sessionKey": key, "displayId": id, "windowId": window["windowId"] }),
+        )
+        .ok();
 
     // The range input: 380 to 580 pt across, 250 to 270 down, value 20 of
     // 0 to 100, so its thumb is about 44 pt in. A drag from the thumb 60 pt
@@ -459,7 +414,7 @@ fn unpiped(control: &Control, key: &str, id: &Value, electron: &std::path::Path)
     let message = dragged
         .as_ref()
         .err()
-        .map(|e| e.to_string())
+        .map(ToString::to_string)
         .unwrap_or_default();
     check(
         "a drag in a page with no pipe queues an Input Request, waits for an answer, and sends nothing",
@@ -504,10 +459,12 @@ fn unpiped(control: &Control, key: &str, id: &Value, electron: &std::path::Path)
             now["title"].as_str().unwrap_or_default()
         ),
     );
-    let _ = control.call(
-        "inputQueue",
-        json!({ "sessionKey": key, "displayId": id, "action": "done" }),
-    );
+    control
+        .call(
+            "inputQueue",
+            json!({ "sessionKey": key, "displayId": id, "action": "done" }),
+        )
+        .ok();
     Ok(())
 }
 
@@ -526,11 +483,11 @@ fn center(tree: &str, label: &str) -> Result<(i64, i64)> {
     Ok((x.trim().parse()?, y.trim().parse()?))
 }
 
-/// Chrome on a throwaway profile, started by launch_app with a pipe, below
+/// Chrome on a throwaway profile, started by `launch_app` with a pipe, below
 /// its tab strip and toolbar: the same splitter and HTML5 drop.
 fn chrome(control: &Control, key: &str, id: &Value) -> Result<()> {
     let profile = out().join("webdrag-chrome");
-    let _ = std::fs::remove_dir_all(&profile);
+    fs_err::remove_dir_all(&profile).ok();
     let page = format!("file://{}", fixture("web/drag.html").display());
     let launched = watched("Google Chrome", || {
         control.call(

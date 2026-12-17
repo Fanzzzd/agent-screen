@@ -4,7 +4,6 @@ use super::actions::perform_adb;
 use super::adb_exec::restart_server;
 use super::adb_path::adb_resolved;
 use super::capture::{capture, ui_tree};
-use super::devices::discover;
 use crate::phone::driver::{Changed, PhoneDriver, PhoneError};
 use crate::phone::scrcpy::PerformOutcome;
 use crate::phone::setup::{SetupAction, SetupPlan, plan_for_android};
@@ -36,12 +35,6 @@ fn perform_action(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput
 pub(crate) struct AndroidDriver;
 
 impl PhoneDriver for AndroidDriver {
-    fn discover(&self) -> Vec<PhoneInfo> {
-        let mut devs = discover();
-        crate::phone::remote::merge_remote_android(&mut devs);
-        devs
-    }
-
     fn caps(&self, info: &PhoneInfo) -> PhoneCaps {
         let mut caps = base_caps(info.route);
         if crate::phone::scrcpy::is_live(&info.serial) {
@@ -67,7 +60,7 @@ impl PhoneDriver for AndroidDriver {
                     .name("phone-restart-adb".into())
                     .spawn(move || {
                         if let Err(err) = restart_server() {
-                            log::warn!("android: restart adb failed: {err}");
+                            tracing::warn!("android: restart adb failed: {err}");
                         }
                         changed();
                     })
@@ -128,12 +121,16 @@ fn settle(
         PerformOutcome::Done => Ok(()),
         PerformOutcome::Unavailable => adb(),
         PerformOutcome::FailedBeforeSend(e) => {
-            log::warn!("scrcpy input on {serial} failed before it sent anything, using adb: {e}");
+            tracing::warn!(
+                "scrcpy input on {serial} failed before it sent anything, using adb: {e}"
+            );
             adb()
         }
         PerformOutcome::Invalid(e) => Err(e),
         PerformOutcome::PartialFailure(e) => {
-            log::warn!("scrcpy input on {serial} stopped partway, not repeating it over adb: {e}");
+            tracing::warn!(
+                "scrcpy input on {serial} stopped partway, not repeating it over adb: {e}"
+            );
             Err(format!(
                 "scrcpy input stopped partway through the action ({e}); check the phone screen before retrying"
             ))

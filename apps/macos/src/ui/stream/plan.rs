@@ -1,9 +1,10 @@
 //! Per-Agent-Display stream state and the pure plans for what `Streams::want` should do.
 
 use crate::mac::capture::{Capture, Latest};
+use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Subscribers that read frames off the main thread (`Latest`) and do not need
@@ -23,7 +24,7 @@ pub(super) fn ui_wake_interval_ns(running_fps: i32, ui_fps: i32) -> u64 {
     } else if ui_fps >= running_fps {
         0
     } else {
-        1_000_000_000 / (ui_fps as u64)
+        1_000_000_000 / u64::from(ui_fps.unsigned_abs())
     }
 }
 
@@ -71,7 +72,7 @@ impl Stream {
             starting: false,
             failures: 0,
             retry_at: None,
-            target: Default::default(),
+            target: Arc::default(),
             latest: Arc::new(Latest::default()),
             wake_pending: Arc::new(AtomicBool::new(false)),
             ui_min_interval_ns: Arc::new(AtomicU64::new(u64::MAX)),
@@ -82,9 +83,22 @@ impl Stream {
         }
     }
 
+    /// Cancel demand, including reconfigurations waiting off the UI thread.
+    pub(super) fn stop_sharing(&mut self) {
+        self.wants.clear();
+        self.running = (0, (0, 0));
+        *self.target.lock() = self.running;
+        self.retry_at = None;
+        self.latest.count_changes(false);
+        self.ui_min_interval_ns.store(u64::MAX, Ordering::Relaxed);
+    }
+
     /// The stream should run, yet no capture runs or is starting.
     pub(super) fn idle(&self) -> bool {
-        self.running.0 > 0 && self.capture.is_none() && !self.starting
+        !self.latest.user_stopped()
+            && self.running.0 > 0
+            && self.capture.is_none()
+            && !self.starting
     }
 
     /// Update subscriber desires and return the platform capture transition
@@ -98,6 +112,9 @@ impl Stream {
         has_frame: bool,
         now: Instant,
     ) -> WantPlan {
+        if self.latest.user_stopped() {
+            return WantPlan::NoOp;
+        }
         let newly_wanted = fps > 0 && !self.wants.contains_key(who);
         if fps > 0 {
             self.wants.insert(who, (fps, pixels));
@@ -133,7 +150,7 @@ impl Stream {
         }
         let before = self.running;
         self.running = wanted;
-        *self.target.lock().unwrap() = wanted;
+        *self.target.lock() = wanted;
         if wanted.0 == 0 {
             if has_capture {
                 WantPlan::Stop

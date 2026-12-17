@@ -1,4 +1,6 @@
 use crate::model::{DisplayId, Rect};
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// Reconciles geometric display placement with explicit placement/handover
 /// records (#204). While a window sits on any virtual display (`on_virtual`),

@@ -33,10 +33,12 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-pub(crate) use driver::IosWdaDriver;
+pub(crate) use driver::{IosWdaDriver, capture_on_route};
 pub(crate) use mjpeg::{ensure_mjpeg_tuned_async, mjpeg_route_is_valid, open_mjpeg_socket};
+pub(crate) use probe::probe_route;
 pub(crate) use probe::{probe_now_async, probe_remote_endpoint_detailed, usb_status};
 pub(crate) use route::WdaRoute;
+pub(crate) use route::resolve_wda_route;
 pub(crate) use runner::{
     IdeviceWdaStart, cached_environment, phase, probe_environment, shutdown_all,
     start_installed_wda_async,
@@ -49,7 +51,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Type-level proof that an iPhone is on a WebDriverAgent route (`IosWda` or
 /// `IosWdaEndpoint`), preventing iOS 27+ `IosCoreDevice` or `IosUsbPending`
-/// phones from ever reaching WDA probing, routing, or managed startup (ADR 0037).
+/// phones from ever reaching WDA probing, routing, or managed startup.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WdaTarget {
     serial: String,
@@ -142,11 +144,11 @@ pub(crate) fn reap_leftover_tunnels() {
     let path = PathBuf::from(home)
         .join("Library/Application Support/Agent Screen")
         .join(name);
-    let text = match std::fs::read_to_string(&path) {
+    let text = match fs_err::read_to_string(&path) {
         Ok(text) => text,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return,
         Err(err) => {
-            log::warn!(
+            tracing::warn!(
                 "ios_usb: failed to read legacy tunnel ledger {}: {err}",
                 path.display()
             );
@@ -161,7 +163,7 @@ pub(crate) fn reap_leftover_tunnels() {
         {
             Ok(out) => out,
             Err(err) => {
-                log::warn!(
+                tracing::warn!(
                     "ios_usb: failed to invoke /bin/ps while checking legacy pid {}: {err}",
                     record.pid
                 );
@@ -176,10 +178,10 @@ pub(crate) fn reap_leftover_tunnels() {
         // SAFETY: kill(2) on a pid > 1 verified to be a leftover iproxy from this instance.
         unsafe { libc::kill(record.pid, libc::SIGKILL) };
     }
-    if let Err(err) = std::fs::remove_file(&path)
+    if let Err(err) = fs_err::remove_file(&path)
         && err.kind() != io::ErrorKind::NotFound
     {
-        log::warn!(
+        tracing::warn!(
             "ios_usb: failed to remove legacy tunnel ledger {}: {err}",
             path.display()
         );

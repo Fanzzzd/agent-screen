@@ -6,6 +6,8 @@
 //! cells the stream lacks becomes a rectangle the Viewer paints from the
 //! screenshot over the live picture.
 
+use alloc::vec::Vec;
+
 /// Mean luma difference that marks a cell as lacking content. A blanked
 /// passcode key differs by 40 to 90; a cell in step with the screenshot by
 /// under 5.

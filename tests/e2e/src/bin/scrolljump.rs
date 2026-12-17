@@ -12,8 +12,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, fixture, json, out, quit_profile, run, running_headed, skip, sleep_ms,
-    start_test_app, stop_test_app,
+    Control, check, e2e_println, fixture, json, out, quit_profile, run, running_headed, skip,
+    sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
@@ -35,7 +35,7 @@ fn main() -> ExitCode {
 fn test() -> Result<()> {
     let control = Control::connect()?;
     let profile = out().join("scrolljump-profile");
-    let _ = std::fs::remove_dir_all(&profile);
+    fs_err::remove_dir_all(&profile).ok();
     let display = control.call(
         "createDisplay",
         json!({ "sessionKey": KEY, "title": "Scroll", "width": 1100, "height": 700 }),
@@ -84,7 +84,7 @@ fn test() -> Result<()> {
         )?;
         sleep_ms(1200);
         let to = top(&title()?);
-        println!("     {amount} clicks: top {from} -> {to}");
+        e2e_println!("     {amount} clicks: top {from} -> {to}");
         moved.push((amount, to - from));
     }
     for (amount, by) in &moved {

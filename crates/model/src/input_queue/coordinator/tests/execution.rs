@@ -1,23 +1,80 @@
 use super::*;
 
+#[test]
+fn real_input_keeps_display_geometry_from_submission_through_cleanup() {
+    let (mut input, a) = one();
+    let worker = input.display_geometry();
+    let may_tidy = |input: &InputQueue| {
+        let allowed =
+            crate::spares::tidy_may_change(60.0, 60.0, false, input.holds_geometry(), || true);
+        assert_eq!(worker.begin_change().is_some(), allowed);
+        allowed
+    };
+    assert!(may_tidy(&input));
+    let id = submit(&mut input, &a, "drag", "Drag", Some(plan(1.0)));
+    assert!(!may_tidy(&input));
+    approve(&mut input);
+    assert_eq!(start_id(&mut input), Some(id));
+    assert!(!may_tidy(&input));
+    input.finish_loan(id, None, true);
+    assert!(input.queue.grant().is_some());
+    assert!(!may_tidy(&input));
+    idle_out(&mut input);
+    assert!(input.ending().is_some());
+    assert!(!may_tidy(&input));
+    settle(&mut input);
+    assert!(may_tidy(&input));
+}
+
+#[test]
+fn a_loan_waits_for_a_display_change_already_in_progress() {
+    let (mut input, a) = one();
+    let change = input.display_geometry().begin_change().unwrap();
+    let id = submit(&mut input, &a, "drag", "Drag", Some(plan(1.0)));
+    approve(&mut input);
+    assert_eq!(start_id(&mut input), None);
+    drop(change);
+    assert_eq!(start_id(&mut input), Some(id));
+    input.revoke();
+    assert!(input.holds_geometry());
+}
+
+#[test]
+fn detached_plans_do_not_pin_geometry_and_waiting_for_an_app_does_not() {
+    for plan in [
+        click_plan(1, None, 1, "left_click", "Notes"),
+        plan(1.0),
+        menu_item(1, "Notes"),
+        direct_click(1, (1.0, 1.0), false),
+    ] {
+        let (mut input, a) = one();
+        let id = submit(&mut input, &a, "op", "Input", Some(plan));
+        assert!(input.holds_geometry());
+        input.detach(id);
+        assert!(!input.holds_geometry());
+        assert!(input.display_geometry().begin_change().is_some());
+        input.withdraw(&a, id).unwrap();
+        assert!(!input.holds_geometry());
+    }
+    let (mut input, a) = one();
+    submit_front(
+        &mut input,
+        &a,
+        "type",
+        "Typing",
+        front(FrontMethod::Type, serde_json::json!({}), 1, "Notes"),
+    );
+    assert!(!input.holds_geometry());
+}
+
 /// The executor gets each loan in turn, only during a grant and only while
 /// the agent's call waits; how it ended is what the agent sees.
 #[test]
 fn the_executor_runs_allowed_drags_in_order_and_reports_how_they_ended() {
-    let mut input = queue();
-    input.register(1, &owner(1));
-    input.register(2, &owner(2));
-    let a = input.owner(1, 1).unwrap();
-    let b = input.owner(2, 2).unwrap();
-    let a_id = input
-        .submit(a.clone(), "a".into(), "Drag A".into(), Some(plan(1.0)))
-        .unwrap();
-    let b_id = input
-        .submit(b.clone(), "b".into(), "Drag B".into(), Some(plan(2.0)))
-        .unwrap();
-    let ask = input
-        .submit(a.clone(), "ask".into(), "Ask only".into(), None)
-        .unwrap();
+    let (mut input, a, b) = two();
+    let a_id = submit(&mut input, &a, "a", "Drag A", Some(plan(1.0)));
+    let b_id = submit(&mut input, &b, "b", "Drag B", Some(plan(2.0)));
+    let ask_id = ask(&mut input, &a, "ask", "Ask only");
     assert_eq!(
         state(&input, &a, a_id),
         "stopped",
@@ -28,14 +85,13 @@ fn the_executor_runs_allowed_drags_in_order_and_reports_how_they_ended() {
         "nothing runs before the user allows it"
     );
     assert!(input.awaits(b_id, false));
-    assert!(input.approve(input.queue.approval()));
+    approve(&mut input);
     assert!(
-        !input.awaits(ask, false),
+        !input.awaits(ask_id, false),
         "an approval-only request has its answer"
     );
     assert!(input.awaits(b_id, false), "a drag waits for its turn");
-    let (id, p) = input.start_loan().unwrap();
-    assert_eq!((id, p), (b_id, plan(2.0)));
+    assert_eq!(input.start_loan().unwrap(), (b_id, plan(2.0)));
     assert!(input.loan_ok.load(Ordering::Relaxed));
     assert!(input.start_loan().is_none(), "one loan at a time");
     assert_eq!(state(&input, &b, b_id), "running");
@@ -49,10 +105,8 @@ fn the_executor_runs_allowed_drags_in_order_and_reports_how_they_ended() {
     );
 
     // A new drag joins the open grant; the user's touch stops it.
-    let c_id = input
-        .submit(b.clone(), "c".into(), "Drag C".into(), Some(plan(3.0)))
-        .unwrap();
-    assert_eq!(input.start_loan().map(|l| l.0), Some(c_id));
+    let c_id = submit(&mut input, &b, "c", "Drag C", Some(plan(3.0)));
+    assert_eq!(start_id(&mut input), Some(c_id));
     input.revoke();
     assert!(
         !input.loan_ok.load(Ordering::Relaxed),
@@ -76,22 +130,18 @@ fn the_executor_runs_allowed_drags_in_order_and_reports_how_they_ended() {
 
 #[test]
 fn a_detached_drag_does_not_run_until_its_call_waits_again() {
-    let mut input = queue();
-    input.register(1, &owner(1));
-    let a = input.owner(1, 1).unwrap();
-    let id = input
-        .submit(a.clone(), "a".into(), "Drag".into(), Some(plan(1.0)))
-        .unwrap();
+    let (mut input, a) = one();
+    let id = submit(&mut input, &a, "a", "Drag", Some(plan(1.0)));
     input.detach(id);
-    assert!(input.approve(input.queue.approval()));
+    approve(&mut input);
     assert!(input.start_loan().is_none());
     input.attach(id);
-    assert_eq!(input.start_loan().map(|l| l.0), Some(id));
+    assert_eq!(start_id(&mut input), Some(id));
     input.finish_loan(id, Some("the window left the display".into()), false);
-    let s = input.status(&a, Some(id), false);
-    assert_eq!(s["requests"][0]["state"], "stopped");
-    assert_eq!(s["requests"][0]["stopReason"], "Failed");
-    assert_eq!(s["requests"][0]["failure"], "the window left the display");
+    let r = req_status(&input, &a, id);
+    assert_eq!(r["state"], "stopped");
+    assert_eq!(r["stopReason"], "Failed");
+    assert_eq!(r["failure"], "the window left the display");
     // Nothing left to run: the grant idles out and ends normally.
     idle_out(&mut input);
     let end = input.ending().unwrap();
@@ -104,13 +154,9 @@ fn a_detached_drag_does_not_run_until_its_call_waits_again() {
 
 #[test]
 fn a_takeover_or_an_ended_display_stops_the_running_loan() {
-    let mut input = queue();
-    input.register(1, &owner(1));
-    let a = input.owner(1, 1).unwrap();
-    let id = input
-        .submit(a.clone(), "a".into(), "Drag".into(), Some(plan(1.0)))
-        .unwrap();
-    assert!(input.approve(input.queue.approval()));
+    let (mut input, a) = one();
+    let id = submit(&mut input, &a, "a", "Drag", Some(plan(1.0)));
+    approve(&mut input);
     input.start_loan().unwrap();
     input.takeover(1, true);
     assert!(!input.loan_ok.load(Ordering::Relaxed));
@@ -120,9 +166,7 @@ fn a_takeover_or_an_ended_display_stops_the_running_loan() {
         "Takeover"
     );
     input.takeover(1, false);
-    let id = input
-        .submit(a, "b".into(), "Drag".into(), Some(plan(2.0)))
-        .unwrap();
+    let id = submit(&mut input, &a, "b", "Drag", Some(plan(2.0)));
     input.start_loan().unwrap();
     input.end_display(1);
     assert!(!input.loan_ok.load(Ordering::Relaxed));
@@ -143,36 +187,15 @@ fn a_takeover_or_an_ended_display_stops_the_running_loan() {
 /// back. Another session's waiting drag keeps the grant open.
 #[test]
 fn a_menu_item_loan_ends_its_grant_when_nothing_else_waits() {
-    let mut input = queue();
-    input.register(1, &owner(1));
-    input.register(2, &owner(2));
-    let a = input.owner(1, 1).unwrap();
-    let b = input.owner(2, 2).unwrap();
-    let item = Plan::MenuItem(MenuItem {
-        target: model::WindowTarget {
-            pid: 1,
-            window_id: 7,
-        },
-        area: model::Rect::new(0.0, 0.0, 800.0, 600.0),
-        app: "Electron".into(),
-        path: vec![(3, "Go".into()), (0, "Previous view".into())],
-    });
+    let (mut input, a, b) = two();
+    let item = menu_item(1, "Electron");
     if let Plan::MenuItem(menu) = &item {
         assert_eq!(menu.titles(), ["Go", "Previous view"]);
     }
-    let id = input
-        .submit(
-            a.clone(),
-            "menu".into(),
-            "Choose".into(),
-            Some(item.clone()),
-        )
-        .unwrap();
-    let drag = input
-        .submit(b.clone(), "drag".into(), "Drag".into(), Some(plan(1.0)))
-        .unwrap();
+    let id = submit(&mut input, &a, "menu", "Choose", Some(item.clone()));
+    let drag = submit(&mut input, &b, "drag", "Drag", Some(plan(1.0)));
     assert_eq!(input.plan(id), Some(&item));
-    assert!(input.approve(input.queue.approval()));
+    approve(&mut input);
     assert_eq!(input.start_loan(), Some((id, item.clone())));
     input.finish_loan(id, None, true);
     assert_eq!(state(&input, &a, id), "completed");
@@ -185,15 +208,11 @@ fn a_menu_item_loan_ends_its_grant_when_nothing_else_waits() {
         input.queue.grant().is_some(),
         "the other session's drag still waits"
     );
-    assert_eq!(input.start_loan().map(|l| l.0), Some(drag));
-    input.finish_loan(drag, None, true);
+    run_loan(&mut input, drag);
 
     // Alone, the menu loan ends the grant as soon as its call is done.
-    let id = input
-        .submit(a.clone(), "menu".into(), "Choose".into(), Some(item))
-        .unwrap();
-    assert_eq!(input.start_loan().map(|l| l.0), Some(id));
-    input.finish_loan(id, None, true);
+    let id = submit(&mut input, &a, "menu", "Choose", Some(item));
+    run_loan(&mut input, id);
     input.done(&b);
     input.loan_done(&a, id);
     let end = input.ending().expect("the grant ends with nothing waiting");
@@ -211,44 +230,17 @@ fn a_menu_item_loan_ends_its_grant_when_nothing_else_waits() {
 #[test]
 fn a_click_loan_runs_only_when_allowed_and_ends_its_grant() {
     use crate::real_click;
-    let mut input = queue();
-    input.register(1, &owner(1));
-    let a = input.owner(1, 1).unwrap();
-    let click = Plan::Click(Click {
-        target: model::WindowTarget {
-            pid: 1,
-            window_id: 7,
-        },
-        frame: model::Rect::new(100.0, 100.0, 400.0, 300.0),
-        menu: None,
-        ax_pid: 1,
-        area: model::Rect::new(0.0, 0.0, 800.0, 600.0),
-        at: (300.0, 250.0),
-        click: real_click::Click::of_action("double_click").unwrap(),
-        flags: 0,
-        app: "WeCom".into(),
-        title: None,
-        region: model::Rect::new(0.0, 0.0, 4.0, 4.0),
-        look: vec![0; 48],
-        element: None,
-        asked_ms: 0,
-        aim: None,
-    });
-    let token = || {
-        real_click::operation(
-            7,
-            (300.0, 250.0),
-            real_click::Click::of_action("double_click").unwrap(),
-            0,
-        )
-    };
-    let declined = input
-        .submit(a.clone(), token(), "Click".into(), Some(click.clone()))
-        .unwrap();
+    let (mut input, a) = one();
+    let click = click_plan(1, None, 1, "double_click", "WeCom");
+    let token = real_click::operation(
+        7,
+        (300.0, 250.0),
+        real_click::Click::of_action("double_click").unwrap(),
+        0,
+    );
+    let declined = submit(&mut input, &a, &token, "Click", Some(click.clone()));
     input.decline(input.queue.approval());
-    let again = input
-        .submit(a.clone(), token(), "Click".into(), Some(click.clone()))
-        .unwrap();
+    let again = submit(&mut input, &a, &token, "Click", Some(click.clone()));
     assert_eq!(again, declined, "the same click finds its declined request");
     assert_eq!(state(&input, &a, again), "declined");
     assert_eq!(input.start_loan(), None, "nothing runs once declined");
@@ -259,12 +251,10 @@ fn a_click_loan_runs_only_when_allowed_and_ends_its_grant() {
         real_click::Click::of_action("left_click").unwrap(),
         0,
     );
-    let id = input
-        .submit(a.clone(), other, "Click".into(), Some(click.clone()))
-        .unwrap();
+    let id = submit(&mut input, &a, &other, "Click", Some(click.clone()));
     assert_ne!(id, declined);
     assert_eq!(input.start_loan(), None, "nothing runs before approval");
-    assert!(input.approve(input.queue.approval()));
+    approve(&mut input);
     assert_eq!(input.start_loan(), Some((id, click)));
     input.finish_loan(id, None, true);
     assert_eq!(state(&input, &a, id), "completed");
@@ -275,13 +265,78 @@ fn a_click_loan_runs_only_when_allowed_and_ends_its_grant() {
     input.ended(end);
 }
 
+#[test]
+fn an_unsent_click_reports_the_covering_window_and_recovery_advice() {
+    let (mut input, owner) = one();
+    let click = click_plan(1, None, 1, "left_click", "WeCom");
+    let id = submit(&mut input, &owner, "click", "Click", Some(click));
+    approve(&mut input);
+    let Some((_, Plan::Click(plan))) = input.start_loan() else {
+        panic!("expected an approved click")
+    };
+    let popup = WindowTarget {
+        window_id: 8,
+        ..plan.target
+    };
+    let failure = crate::real_click::check_host(plan.target, popup)
+        .err()
+        .map(str::to_owned);
+    input.finish_loan(id, failure, false);
+    let status = req_status(&input, &owner, id);
+    assert_eq!(status["state"], "stopped");
+    let why = status["failure"].as_str().expect("click refusal");
+    assert!(why.contains("same app") && why.contains("screenshot"));
+}
+
+#[test]
+fn a_popup_veto_after_the_first_click_does_not_report_nothing_sent() {
+    use crate::open_menu::{AIM_GONE, AIM_GONE_AFTER_PRESS, press_reaches};
+    use crate::real_click::Event::{Down, Move, Up};
+
+    for (veto_at, expected) in [(1, AIM_GONE), (2, AIM_GONE_AFTER_PRESS)] {
+        let (mut input, owner) = one();
+        let Plan::Click(mut click) = click_plan(1, Some(1), 1, "double_click", "App") else {
+            panic!("expected a click")
+        };
+        click.aim = Some(8);
+        let id = submit(
+            &mut input,
+            &owner,
+            "double",
+            "Click",
+            Some(Plan::Click(click)),
+        );
+        approve(&mut input);
+        let Some((_, Plan::Click(plan))) = input.start_loan() else {
+            panic!("expected an approved click")
+        };
+        let mut sent = Vec::new();
+        for event in plan.click.events() {
+            let hit = if event == Down(veto_at) {
+                (7, 7)
+            } else {
+                (8, 8)
+            };
+            if !press_reaches(plan.aim.unwrap(), Some(hit)) {
+                input.finish_loan(id, Some(AIM_GONE.into()), sent.contains(&Down(1)));
+                break;
+            }
+            sent.push(event);
+        }
+        if veto_at == 2 {
+            assert_eq!(sent, [Move, Down(1), Up(1)]);
+        }
+        let status = req_status(&input, &owner, id);
+        assert_eq!(status["state"], "stopped");
+        assert_eq!(status["failure"], expected);
+    }
+}
+
 /// A click refused twice in a row because what was under its point
 /// changed is counted, so the agent hears that the area keeps changing.
 #[test]
 fn a_click_refused_for_changing_content_counts_its_repeats() {
-    let mut input = queue();
-    input.register(1, &owner(1));
-    let a = input.owner(1, 1).unwrap();
+    let (mut input, a) = one();
     assert_eq!(input.content_changed(&a, Some("click:7:1,2:left:1:0")), 1);
     assert_eq!(input.content_changed(&a, Some("click:7:1,2:left:1:0")), 2);
     assert_eq!(input.content_changed(&a, Some("click:7:9,9:left:1:0")), 1);
@@ -291,53 +346,35 @@ fn a_click_refused_for_changing_content_counts_its_repeats() {
 
 #[test]
 fn a_retried_element_action_finds_its_queued_click_even_past_the_operation_cut() {
-    let mut input = queue();
-    input.register(1, &owner(1));
-    let a = input.owner(1, 1).unwrap();
-    let front = Front {
-        method: "click".into(),
-        params: serde_json::json!({ "displayId": 1, "x": 10, "y": 20 }),
-        pid: 42,
-        app: "Dia".into(),
-        look: None,
-    };
+    let (mut input, a) = one();
+    let req = front(
+        FrontMethod::Click,
+        serde_json::json!({ "displayId": 1, "x": 10, "y": 20 }),
+        42,
+        "Dia",
+    );
     // A set_value-sized call, longer than the queue keeps of an operation.
     let operation = format!("elementAction {}", "x".repeat(4000));
     assert_eq!(input.retry_front(&a, &operation), None);
-    let id = input
-        .submit_front(a.clone(), operation.clone(), "Press in Dia".into(), front)
-        .unwrap();
+    let id = submit_front(&mut input, &a, &operation, "Press in Dia", req);
     assert_eq!(input.retry_front(&a, &operation), Some(id));
     assert_eq!(input.retry_front(&a, "elementAction {}"), None);
 }
 
 #[test]
 fn a_front_request_runs_when_its_app_leaves_the_front_without_asking() {
-    let mut input = queue();
-    input.register(1, &owner(1));
-    let a = input.owner(1, 1).unwrap();
-    let front = Front {
-        method: "click".into(),
-        params: serde_json::json!({ "displayId": 1, "x": 10, "y": 20 }),
-        pid: 42,
-        app: "Dia".into(),
-        look: None,
-    };
-    let id = input
-        .submit_front(
-            a.clone(),
-            "click 10 20".into(),
-            "Click in Dia".into(),
-            front.clone(),
-        )
-        .unwrap();
+    let (mut input, a) = one();
+    let req = front(
+        FrontMethod::Click,
+        serde_json::json!({ "displayId": 1, "x": 10, "y": 20 }),
+        42,
+        "Dia",
+    );
+    let id = submit_front(&mut input, &a, "click 10 20", "Click in Dia", req.clone());
     // No card asks and no notification: it needs no approval.
     assert_eq!(input.approval_count(), 0);
-    assert_eq!(input.front(id), Some(&front));
-    assert_eq!(
-        input.status(&a, Some(id), false)["requests"][0]["state"],
-        "waiting_for_app"
-    );
+    assert_eq!(input.front(id), Some(&req));
+    assert_eq!(state(&input, &a, id), "waiting_for_app");
     assert!(input.awaits(id, false));
     // Not yet 30 s: no line on the card.
     assert_eq!(input.waiting_line(1), None);
@@ -346,19 +383,14 @@ fn a_front_request_runs_when_its_app_leaves_the_front_without_asking() {
     input.requeue_front(id);
     assert!(input.start_front(id));
     input.finish_front(id, None);
-    assert_eq!(
-        input.status(&a, Some(id), false)["requests"][0]["state"],
-        "completed"
-    );
+    assert_eq!(state(&input, &a, id), "completed");
     input.forget(id);
     assert!(input.front(id).is_none());
 }
 
 #[test]
 fn a_waiting_line_shows_after_30_s_and_goes_with_the_next_action() {
-    let mut input = queue();
-    input.register(1, &owner(1));
-    let a = input.owner(1, 1).unwrap();
+    let (mut input, a) = one();
     assert_eq!(WAITING_LINE_MS, 30_000);
     input.preview_waiting(a.clone(), "Dia".into()).unwrap();
     assert_eq!(input.waiting_line(1).as_deref(), Some("Dia"));
@@ -372,44 +404,31 @@ fn a_waiting_line_shows_after_30_s_and_goes_with_the_next_action() {
 
 #[test]
 fn a_failed_front_request_says_why() {
-    let mut input = queue();
-    input.register(1, &owner(1));
-    let a = input.owner(1, 1).unwrap();
-    let front = Front {
-        method: "key".into(),
-        params: serde_json::json!({ "displayId": 1, "keys": "cmd+l" }),
-        pid: 42,
-        app: "Dia".into(),
-        look: None,
-    };
-    let id = input
-        .submit_front(a.clone(), "key cmd+l".into(), "Keys in Dia".into(), front)
-        .unwrap();
+    let (mut input, a) = one();
+    let req = front(
+        FrontMethod::Key,
+        serde_json::json!({ "displayId": 1, "keys": "cmd+l" }),
+        42,
+        "Dia",
+    );
+    let id = submit_front(&mut input, &a, "key cmd+l", "Keys in Dia", req);
     assert!(input.start_front(id));
     input.finish_front(id, Some("the window left the display".into()));
-    let state = input.status(&a, Some(id), false);
-    assert_eq!(state["requests"][0]["state"], "stopped");
-    assert_eq!(
-        state["requests"][0]["failure"],
-        "the window left the display"
-    );
+    let r = req_status(&input, &a, id);
+    assert_eq!(r["state"], "stopped");
+    assert_eq!(r["failure"], "the window left the display");
 }
 
 #[test]
 fn a_background_run_keeps_its_outcome_for_the_next_call() {
-    let mut input = queue();
-    input.register(1, &owner(1));
-    let a = input.owner(1, 1).unwrap();
-    let front = Front {
-        method: "key".into(),
-        params: serde_json::json!({ "displayId": 1, "keys": "x" }),
-        pid: 42,
-        app: "Dia".into(),
-        look: None,
-    };
-    let id = input
-        .submit_front(a.clone(), "key x".into(), "Keys in Dia".into(), front)
-        .unwrap();
+    let (mut input, a) = one();
+    let req = front(
+        FrontMethod::Key,
+        serde_json::json!({ "displayId": 1, "keys": "x" }),
+        42,
+        "Dia",
+    );
+    let id = submit_front(&mut input, &a, "key x", "Keys in Dia", req);
     assert!(input.age(id).is_some());
     input.detach(id);
     // One background run per request.
@@ -432,28 +451,21 @@ fn a_background_run_keeps_its_outcome_for_the_next_call() {
 
 #[test]
 fn a_front_hold_counts_the_actions_on_its_app_and_stops_new_ones_as_it_ends() {
-    let mut input = queue();
-    input.register(1, &owner(1));
-    input.register(2, &owner(2));
-    let front = |pid: i32| Front {
-        method: "key".into(),
-        params: serde_json::json!({ "keys": "x" }),
-        pid,
-        app: "Dia".into(),
-        look: None,
+    let (mut input, a, b) = two();
+    let dia = |pid| {
+        front(
+            FrontMethod::Key,
+            serde_json::json!({ "keys": "x" }),
+            pid,
+            "Dia",
+        )
     };
-    let a = input.owner(1, 1).unwrap();
-    let b = input.owner(2, 2).unwrap();
-    let on_dia = input
-        .submit_front(a, "key x".into(), "Keys in Dia".into(), front(42))
-        .unwrap();
-    input
-        .submit_front(b, "key y".into(), "Keys in Notes".into(), front(43))
-        .unwrap();
+    let on_dia = submit_front(&mut input, &a, "key x", "Keys in Dia", dia(42));
+    submit_front(&mut input, &b, "key y", "Keys in Notes", dia(43));
     // Scripts see the waiting line at once.
     assert_eq!(input.waiting_line(1), None);
     input.set_line_ms_for_tests(1);
-    std::thread::sleep(std::time::Duration::from_millis(5));
+    gate::advance_ms(5);
     assert_eq!(input.waiting_line(1).as_deref(), Some("Dia"));
     input.set_line_ms_for_tests(0);
     assert_eq!(input.waiting_line(1), None);

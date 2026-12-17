@@ -23,7 +23,7 @@ pub(super) struct PendingScroll {
 
 /// Pixel-to-swipe-unit divisor for `WheelMode::Swipe` routes (WDA and
 /// non-scrcpy Android), matching the previous Viewer trackpad feel without
-/// leaking WDA constants into `ui/viewer.rs`.
+/// leaking WDA constants into `ui/viewer/`.
 pub(super) const SWIPE_WHEEL_PX_SCALE: f64 = 18.0;
 /// Sub-threshold scaled delta dropped during `ScrollPhase::Changed` on
 /// `WheelMode::Swipe` routes.

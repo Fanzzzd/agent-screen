@@ -7,18 +7,18 @@ use crate::core::{Core, DisplayHandle};
 use crate::i18n::t;
 use crate::model::Display;
 use crate::ui::kit::{
-    self, BUTTONS, Badge, GAP, HINT_DELAY, LABEL, PADDING, RADIUS, REASON, Tone, card_button, hint,
-    reason_text, title_row,
+    self, Badge, HINT_DELAY, LABEL, REASON, Tone, button_row, card_button, dialog, display_thumb,
+    hint, reason_text, title_row,
 };
+use crate::ui::pointer;
 use crate::ui::reply_field::ReplyField;
 use crate::ui::shell::tell;
-use crate::ui::theme::{self, Theme};
-use crate::ui::{peek, pointer};
+use crate::ui::theme::Theme;
 use agent_screen_model::held::Place;
 use agent_screen_model::request::{Answer, Kind as RequestKind, NamedWindow, REPLY_CHARS};
 use gpui::{
-    Context, Entity, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Role,
-    SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, surface,
+    Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement, Role,
+    SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 
 type Shown = Display<DisplayHandle>;
@@ -30,27 +30,14 @@ pub(super) fn card(
     badge: Badge,
     theme: &Theme,
 ) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id("help-card")
-        .role(Role::Dialog)
-        .aria_label(SharedString::from(title.clone()))
-        .size_full()
-        .flex()
-        .flex_col()
-        .gap(px(GAP))
-        .p(px(PADDING - 1.))
-        .bg(theme.asking_card)
-        .border_2()
-        .border_color(theme.asking_border)
-        .rounded(px(RADIUS))
-        .text_color(theme.label)
+    dialog("help-card", title.clone(), true, theme)
         .child(title_row(
             "icons/hand.svg",
             theme.orange,
             title,
             Some(badge),
         ))
-        .child(reason_text(reason, kit::zh()).h(px(REASON)))
+        .child(reason_text("help-reason", reason, kit::zh()).h(px(REASON)))
 }
 
 /// The line under the picture, or under the reason when there is none.
@@ -65,7 +52,7 @@ pub(super) fn caption(label: impl Into<SharedString>, theme: &Theme) -> gpui::Di
 
 /// A row of the card's buttons.
 pub(super) fn buttons() -> gpui::Div {
-    div().h(px(BUTTONS)).flex().gap(px(8.))
+    button_row()
 }
 
 /// Why the Autonomy Mode left a window to the user (ADR 0025, #414).
@@ -167,7 +154,7 @@ impl HelpCard {
                             .on_click(move |_, _, cx| {
                                 tell(&give, cx, move |shell, cx| {
                                     shell.answer_window(id, Some(lifetime), request_id, true, cx);
-                                })
+                                });
                             }),
                     )
                     .child(
@@ -180,7 +167,7 @@ impl HelpCard {
                             .on_click(move |_, _, cx| {
                                 tell(&keep, cx, move |shell, cx| {
                                     shell.answer_window(id, Some(lifetime), request_id, false, cx);
-                                })
+                                });
                             }),
                     ),
             )
@@ -232,7 +219,7 @@ impl HelpCard {
                         .on_click(move |_, _, cx| {
                             tell(&give, cx, move |shell, cx| {
                                 shell.answer_control(id, true, cx);
-                            })
+                            });
                         }),
                     )
                     .child(
@@ -246,7 +233,7 @@ impl HelpCard {
                         .on_click(move |_, _, cx| {
                             tell(&keep, cx, move |shell, cx| {
                                 shell.answer_control(id, false, cx);
-                            })
+                            });
                         }),
                     ),
             )
@@ -313,13 +300,7 @@ impl HelpCard {
         let fit = picture(size);
         let takeover = display.kind.capabilities().help_card_takeover;
         let open = self.shell.clone();
-        let live = match self.streams.read(cx).frame(id) {
-            Some(frame) if crate::mac::permissions::last().screen => surface(frame)
-                .object_fit(ObjectFit::Contain)
-                .size_full()
-                .into_any_element(),
-            _ => peek::waiting(id, 10.5).into_any_element(),
-        };
+        let frame = self.streams.read(cx).frame(id);
         div()
             .id("help-picture")
             .flex()
@@ -331,19 +312,11 @@ impl HelpCard {
                     .tooltip_show_delay(HINT_DELAY)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| {
-                        tell(&open, cx, move |shell, cx| shell.card_open(id, cx))
+                        tell(&open, cx, move |shell, cx| shell.card_open(id, cx));
                     })
             })
             .child(
-                div()
-                    .relative()
-                    .w(px(fit.0))
-                    .h(px(fit.1))
-                    .rounded(px(9.))
-                    .overflow_hidden()
-                    .bg(theme.screen_empty)
-                    .child(live)
-                    .child(theme::round_corners(9., theme.card))
+                display_thumb(id, frame, fit, theme)
                     .child(pointer::layer(id, display.pointer, size, theme.accent))
                     .when(takeover, |d| {
                         d.child(
@@ -379,7 +352,7 @@ impl HelpCard {
                     )
                     .flex_1()
                     .on_click(move |_, _, cx| {
-                        tell(&take_over, cx, move |shell, cx| shell.open_for_help(id, cx))
+                        tell(&take_over, cx, move |shell, cx| shell.open_for_help(id, cx));
                     }),
                 )
             })
@@ -388,8 +361,8 @@ impl HelpCard {
                     .map(|b| if takeover { b.px(px(16.)) } else { b.flex_1() });
                 row.child(go.on_click(move |_, _, cx| {
                     tell(&go_on, cx, move |shell, cx| {
-                        let _ = shell.answer_help(id, request, Answer::Continue, cx);
-                    })
+                        shell.answer_help(id, request, Answer::Continue, cx).ok();
+                    });
                 }))
             })
             .when(!answers, |row| {
@@ -397,7 +370,7 @@ impl HelpCard {
                     card_button("help-later", t("Later", "稍后"), Tone::Plain, theme)
                         .px(px(16.))
                         .on_click(move |_, _, cx| {
-                            tell(&later, cx, move |shell, cx| shell.card_later(id, cx))
+                            tell(&later, cx, move |shell, cx| shell.card_later(id, cx));
                         }),
                 )
             })

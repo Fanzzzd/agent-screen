@@ -1,37 +1,40 @@
-//! record_display: a video of the display at its full size, and a timeline
+//! `record_display`: a video of the display at its full size, and a timeline
 //! of the agent's actions and the Takeovers with their offsets into it. A
 //! second start is refused, and ending the display stops the recording.
 //! The files go to ~/Movies/Agent Screen and are deleted at the end.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e recording
 
+#![expect(
+    clippy::float_cmp,
+    reason = "window frames are whole points read back from the system, so exact equality is the check"
+)]
+
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, instance, json, probe, quit_app, run, running, skip, sleep_ms, start_test_app,
+    Control, check, e2e_main, json, probe, quit_app, run, running, skip, sleep_ms, start_test_app,
     stop_test_app,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if running("Calculator") {
-        skip("Calculator is running, and may be the user's");
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let mut made = Vec::new();
-        let result = test(&mut made);
-        quit_app("Calculator");
-        stop_test_app();
-        for file in made {
-            let _ = std::fs::remove_file(file);
+    e2e_main(|| {
+        if running("Calculator") {
+            skip("Calculator is running, and may be the user's");
         }
-        result
+        run(|| {
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let mut made = Vec::new();
+            let result = test(&mut made);
+            quit_app("Calculator");
+            stop_test_app();
+            for file in made {
+                fs_err::remove_file(file).ok();
+            }
+            result
+        })
     })
 }
 
@@ -90,7 +93,7 @@ fn test(made: &mut Vec<String>) -> Result<()> {
 
     // The sidecar also has a header, pointer lines and an end line; the
     // action lines are the ones checked here.
-    let lines: Vec<Value> = std::fs::read_to_string(&timeline)?
+    let lines: Vec<Value> = fs_err::read_to_string(&timeline)?
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .filter(|l| l["action"].is_string())

@@ -20,11 +20,12 @@ use agent_screen_model::phone_caps::{
 };
 use agent_screen_model::phone_tree::PhoneTree;
 use objc2_core_graphics::CGEventFlags;
+use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const XCRUN: &str = "/usr/bin/xcrun";
@@ -100,7 +101,7 @@ fn live_booted_simulators() -> Option<Vec<BootedSimulator>> {
 }
 
 /// Discover all currently booted iOS Simulators.
-pub fn discover() -> Vec<PhoneInfo> {
+pub(crate) fn discover() -> Vec<PhoneInfo> {
     let Some(entries) = query_booted_simulators() else {
         return Vec::new();
     };
@@ -112,7 +113,7 @@ pub fn discover() -> Vec<PhoneInfo> {
             PhoneInfo {
                 id: ios_sim_id(&e.udid),
                 platform: PhonePlatform::IosSimulator,
-                route: agent_screen_model::phone::PhoneRoute::IosSimulator,
+                route: PhoneRoute::IosSimulator,
                 name: format!("{} (Simulator)", e.name),
                 serial: e.udid,
                 os_version: e.os_version,
@@ -133,17 +134,14 @@ fn screen_size(udid: &str) -> (u32, u32) {
     type Sizes = HashMap<String, Result<(u32, u32), Instant>>;
     static SIZES: OnceLock<Mutex<Sizes>> = OnceLock::new();
     let sizes = SIZES.get_or_init(Default::default);
-    match sizes.lock().unwrap_or_else(|e| e.into_inner()).get(udid) {
+    match sizes.lock().get(udid) {
         Some(Ok(size)) => return *size,
         Some(Err(at)) if at.elapsed() < SIZE_RETRY => return FALLBACK,
         _ => {}
     }
     let measured = capture(udid).map(|shot| (shot.width, shot.height));
     let entry = measured.as_ref().copied().map_err(|_| Instant::now());
-    sizes
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(udid.to_string(), entry);
+    sizes.lock().insert(udid.to_string(), entry);
     measured.unwrap_or(FALLBACK)
 }
 
@@ -178,7 +176,7 @@ fn parse_runtime_version(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SimulatorWindowError {
+pub(crate) enum SimulatorWindowError {
     NotFound,
     Ambiguous(usize),
     PeersUnavailable,
@@ -206,16 +204,19 @@ fn find_simulator_window(
         .map(|(idx, w)| (w.title.as_str(), idx))
         .collect();
     let Some(booted) = live_booted_simulators() else {
-        log::warn!(
+        tracing::warn!(
             "ios_sim: refusing Simulator.app window lookup for {device_name:?} ({os_version:?}, udid={udid}): could not verify booted simulators via simctl"
         );
         return Err(SimulatorWindowError::PeersUnavailable);
     };
     match lookup_simulator_window_for_device(&entries, udid, device_name, os_version, &booted) {
-        SimulatorWindowLookup::Unique(&idx) => Ok(candidates.into_iter().nth(idx).unwrap()),
+        SimulatorWindowLookup::Unique(&idx) => candidates
+            .into_iter()
+            .nth(idx)
+            .ok_or(SimulatorWindowError::NotFound),
         SimulatorWindowLookup::NotFound => Err(SimulatorWindowError::NotFound),
         SimulatorWindowLookup::Ambiguous(count) => {
-            log::warn!(
+            tracing::warn!(
                 "ios_sim: refusing ambiguous Simulator.app window lookup for {device_name:?} ({os_version:?}, udid={udid}): {count} matching simulators/windows"
             );
             Err(SimulatorWindowError::Ambiguous(count))
@@ -265,7 +266,7 @@ pub(crate) fn phone_window(info: &PhoneInfo) -> Result<PhoneWindow, String> {
 /// window so `PhoneStreams` can attach a native 60 FPS `SCStream` to it,
 /// reporting `Ambiguous` / `PeersUnavailable` separately so running streams
 /// tear down and fall back to UDID-based `simctl` capture.
-pub fn stream_window_checked(
+pub(crate) fn stream_window_checked(
     udid: &str,
     device_name: &str,
     os_version: Option<&str>,
@@ -274,8 +275,8 @@ pub fn stream_window_checked(
     Ok((
         win.target.window_id,
         (
-            win.bounds.width.round().max(2.0) as u32,
-            win.bounds.height.round().max(2.0) as u32,
+            crate::num::round_u32(win.bounds.width).max(2),
+            crate::num::round_u32(win.bounds.height).max(2),
         ),
     ))
 }
@@ -284,7 +285,7 @@ pub fn stream_window_checked(
 ///
 /// Writes to a unique temporary file instead of `-` because `simctl io` treats
 /// `-` as a literal filename rather than stdout.
-pub fn capture(udid: &str) -> Result<PhoneShot, String> {
+pub(crate) fn capture(udid: &str) -> Result<PhoneShot, String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -303,8 +304,8 @@ pub fn capture(udid: &str) -> Result<PhoneShot, String> {
         tmp.as_os_str().to_os_string(),
     ];
     let out = super::run_cmd_with_timeout(Path::new(XCRUN), &args, CAPTURE_TIMEOUT);
-    let bytes = std::fs::read(&tmp);
-    let _ = std::fs::remove_file(&tmp);
+    let bytes = fs_err::read(&tmp);
+    fs_err::remove_file(&tmp).ok();
     let out = out.map_err(|e| format!("failed to run xcrun simctl: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -320,14 +321,14 @@ pub fn capture(udid: &str) -> Result<PhoneShot, String> {
     Ok(PhoneShot { png, width, height })
 }
 
-pub fn ui_tree(_udid: &str) -> Result<PhoneTree, String> {
+pub(crate) fn ui_tree(_udid: &str) -> Result<PhoneTree, String> {
     Err(
         "iOS Simulator does not expose a native UI hierarchy over simctl without WebDriverAgent. Use computer with screenshot and coordinates."
             .to_string(),
     )
 }
 
-pub fn perform(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, String> {
+pub(crate) fn perform(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, String> {
     let udid = &info.serial;
     let mut note = None;
     let mut apps = None;
@@ -434,10 +435,6 @@ pub fn perform(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, S
 pub(crate) struct IosSimDriver;
 
 impl PhoneDriver for IosSimDriver {
-    fn discover(&self) -> Vec<PhoneInfo> {
-        discover()
-    }
-
     fn caps(&self, _info: &PhoneInfo) -> PhoneCaps {
         base_caps(PhoneRoute::IosSimulator)
     }
@@ -483,7 +480,7 @@ impl PhoneDriver for IosSimDriver {
 
     fn disconnect(&self, _id: &PhoneId) {}
 
-    fn debug(&self) -> serde_json::Value {
+    fn debug(&self) -> Value {
         serde_json::json!({})
     }
 }

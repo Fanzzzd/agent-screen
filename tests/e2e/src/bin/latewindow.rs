@@ -1,5 +1,5 @@
-//! An app launch_app starts shows a small loading window, then, seconds
-//! after launch_app answered with it, closes it and opens its main window
+//! An app `launch_app` starts shows a small loading window, then, seconds
+//! after `launch_app` answered with it, closes it and opens its main window
 //! on the main screen, where it keeps a saved frame. WeCom does this. The
 //! main window belongs on the agent's display and in the claim file. Run
 //! three times: once with the app idle, once with its main thread busy for
@@ -22,8 +22,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    McpClient, ToolResult, Value, Window, allow_on_your_screen, check, debug_pid, instance, json,
-    kill_ours, late_window_app, our_binary, run, sleep_ms, start_test_app, stop_test_app,
+    McpClient, ToolResult, Value, Window, allow_on_your_screen, check, debug_pid, e2e_println,
+    json, kill_ours, late_window_app, our_binary, run_e2e, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
@@ -32,11 +32,7 @@ use anyhow::{Context, Result};
 const CASES: [(u64, bool); 3] = [(0, false), (1500, false), (1500, true)];
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         let app = late_window_app()?;
         start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
         kill_ours(our_binary("LateWindow"));
@@ -55,7 +51,7 @@ fn claimed() -> Vec<u64> {
     let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(format!(
         "Library/Application Support/AeroSpace/claims/{pid}.json"
     ));
-    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let text = fs_err::read_to_string(path).unwrap_or_default();
     let value: Value = serde_json::from_str(&text).unwrap_or_default();
     value["windows"]
         .as_array()
@@ -68,7 +64,9 @@ fn test(app: &str) -> Result<()> {
     let made = client.call("create_display", json!({ "width": 1280, "height": 800 }))?;
     let id = made.display_id().context("display id")?;
     for (busy, flush) in CASES {
-        println!("main thread busy for {busy} ms as the main window opens, shown first: {flush}");
+        e2e_println!(
+            "main thread busy for {busy} ms as the main window opens, shown first: {flush}"
+        );
         if flush {
             allow_on_your_screen(
                 "LateWindow",
@@ -92,7 +90,7 @@ fn test(app: &str) -> Result<()> {
         kill_ours(our_binary("LateWindow"));
         sleep_ms(500);
     }
-    println!("hidden after its window showed");
+    e2e_println!("hidden after its window showed");
     hidden_app_stays_hidden(&client, id, app)?;
     kill_ours(our_binary("LateWindow"));
     sleep_ms(500);
@@ -131,7 +129,7 @@ fn main_window_lands(client: &McpClient, id: u64, app: &str, busy: u64, flush: b
         sleep_ms(250);
         let here = client.call("list_windows", json!({ "display_id": id }))?;
         let strays = client.call("list_windows", json!({ "display_id": id, "strays": true }))?;
-        main = named_main(&here).or(named_main(&strays));
+        main = named_main(&here).or_else(|| named_main(&strays));
         if main.is_some() {
             break;
         }
@@ -176,10 +174,11 @@ fn hidden_app_stays_hidden(client: &McpClient, id: u64, app: &str) -> Result<()>
         launched.text(),
     );
     sleep_ms(500);
-    let _ = std::process::Command::new("/usr/bin/pkill")
+    std::process::Command::new("/usr/bin/pkill")
         .args(["-USR1", "-f"])
         .arg(our_binary("LateWindow"))
-        .status();
+        .status()
+        .ok();
     // The watch looks every 150 ms.
     sleep_ms(2000);
     let listed = client.call("list_windows", json!({ "display_id": id }))?;

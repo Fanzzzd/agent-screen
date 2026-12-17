@@ -168,7 +168,7 @@ impl<'a> StreamDecoder<'a> {
         if width > 0 && height > 0 {
             self.control.set_video_size((width, height));
         } else {
-            log::warn!(
+            tracing::warn!(
                 "scrcpy: ignoring invalid session frame size {width}x{height} on {}",
                 self.control.serial
             );
@@ -228,7 +228,7 @@ impl<'a> StreamDecoder<'a> {
         self.param_sets.reset();
         self.errors += 1;
         let errors = self.errors;
-        log::warn!("H.264 decoder setup failed ({status}), {errors} in a row");
+        tracing::warn!("H.264 decoder setup failed ({status}), {errors} in a row");
         if errors >= MAX_DECODE_ERRORS {
             return Err(format!(
                 "H.264 decoder setup failed {errors} times in a row ({status})"
@@ -236,7 +236,7 @@ impl<'a> StreamDecoder<'a> {
         }
         self.resync.arm();
         if let Err(reset_err) = self.control.reset_video() {
-            log::warn!(
+            tracing::warn!(
                 "scrcpy: reset_video after decoder setup error failed on {}: {reset_err}",
                 self.control.serial
             );
@@ -284,7 +284,7 @@ impl<'a> StreamDecoder<'a> {
         self.errors += 1;
         let errors = self.errors;
         if errors == 1 || errors.is_power_of_two() {
-            log::warn!("H.264 decode failed ({status}), {errors} in a row");
+            tracing::warn!("H.264 decode failed ({status}), {errors} in a row");
         }
         // A new key frame resynchronizes the decoder; persistent failures end
         // the session so polling takes over.
@@ -296,7 +296,7 @@ impl<'a> StreamDecoder<'a> {
         if status == VT_INVALID_SESSION || errors == 3 {
             self.resync.arm();
             if let Err(reset_err) = self.control.reset_video() {
-                log::warn!(
+                tracing::warn!(
                     "scrcpy: reset_video after decode error ({status}) failed on {}: {reset_err}",
                     self.control.serial
                 );

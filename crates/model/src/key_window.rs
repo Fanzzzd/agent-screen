@@ -4,6 +4,82 @@
 //! same app has key focus. The app's focused window, as Accessibility
 //! reports it, is checked before any key goes out.
 
+use crate::model::WindowTarget;
+use alloc::string::String;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyTarget {
+    pub target: WindowTarget,
+    pub host: WindowTarget,
+    pub app: String,
+    pub title: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Loss {
+    Left,
+    Closed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lost {
+    pub window: KeyTarget,
+    pub reason: Loss,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Focus {
+    #[default]
+    Never,
+    Window(KeyTarget),
+    Lost(Lost),
+}
+
+impl Focus {
+    pub fn target(&self) -> Option<WindowTarget> {
+        match self {
+            Self::Window(w) => Some(w.target),
+            Self::Never | Self::Lost(_) => None,
+        }
+    }
+
+    pub fn forget_target(&mut self, target: WindowTarget) {
+        if let Self::Window(w) = self
+            && (w.host == target || w.target == target)
+        {
+            *self = Self::Lost(Lost {
+                window: w.clone(),
+                reason: Loss::Left,
+            });
+        }
+    }
+}
+
+/// `current` includes a newly opened window of the focused app.
+/// `documents` lists this display's layer-zero windows front to back by host pid.
+pub fn keys_fallback<T>(
+    focus: &Focus,
+    current: Option<T>,
+    elsewhere: bool,
+    mut documents: impl Iterator<Item = (i32, T)>,
+) -> Result<Option<T>, Lost> {
+    let window = match focus {
+        Focus::Never => return Ok(documents.next().map(|(_, w)| w)),
+        Focus::Lost(lost) => return Err(lost.clone()),
+        Focus::Window(w) => w,
+    };
+    if current.is_some() {
+        return Ok(current);
+    }
+    if !elsewhere && let Some((_, sibling)) = documents.find(|(pid, _)| *pid == window.host.pid) {
+        return Ok(Some(sibling));
+    }
+    Err(Lost {
+        window: window.clone(),
+        reason: if elsewhere { Loss::Left } else { Loss::Closed },
+    })
+}
+
 /// One of the app's windows, as the window list shows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AppWindow {
@@ -35,7 +111,83 @@ pub enum KeyWindow {
 
 impl KeyWindow {
     pub fn safe(self) -> bool {
-        !matches!(self, KeyWindow::Elsewhere(_) | KeyWindow::OtherSession(_))
+        !matches!(self, Self::Elsewhere(_) | Self::OtherSession(_))
+    }
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+
+    fn focused(pid: i32) -> Focus {
+        Focus::Window(KeyTarget {
+            target: WindowTarget { pid, window_id: 1 },
+            host: WindowTarget {
+                pid: 10,
+                window_id: 2,
+            },
+            app: "TextEdit".into(),
+            title: "a.txt".into(),
+        })
+    }
+
+    const DOCS: [(i32, u32); 2] = [(20, 3), (10, 4)];
+
+    #[test]
+    fn only_initial_focus_picks_the_topmost_app() {
+        assert_eq!(
+            keys_fallback(&Focus::Never, None, false, DOCS.into_iter()),
+            Ok(Some(3))
+        );
+        assert_eq!(
+            keys_fallback(&focused(10), Some(1), false, DOCS.into_iter()),
+            Ok(Some(1))
+        );
+    }
+
+    #[test]
+    fn a_window_elsewhere_never_falls_back_even_to_its_sibling() {
+        assert_eq!(
+            keys_fallback(&focused(10), None, true, DOCS.into_iter())
+                .unwrap_err()
+                .reason,
+            Loss::Left
+        );
+    }
+
+    #[test]
+    fn a_closed_document_or_remote_panel_returns_to_its_host() {
+        for pid in [10, 99] {
+            assert_eq!(
+                keys_fallback(&focused(pid), None, false, DOCS.into_iter()),
+                Ok(Some(4))
+            );
+        }
+    }
+
+    #[test]
+    fn another_app_cannot_replace_a_closed_window() {
+        assert_eq!(
+            keys_fallback(&focused(10), None, false, [(20, 3)].into_iter())
+                .unwrap_err()
+                .reason,
+            Loss::Closed
+        );
+    }
+
+    #[test]
+    fn taking_back_the_host_invalidates_the_panel() {
+        let mut focus = focused(99);
+        focus.forget_target(WindowTarget {
+            pid: 10,
+            window_id: 2,
+        });
+        assert_eq!(
+            keys_fallback(&focus, None, false, DOCS.into_iter())
+                .unwrap_err()
+                .reason,
+            Loss::Left
+        );
     }
 }
 

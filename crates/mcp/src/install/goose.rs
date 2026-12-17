@@ -3,6 +3,7 @@
 //! change, the file is left alone.
 
 use super::{State, server_name};
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use yaml_rust2::{Yaml, YamlLoader, yaml::Hash};
 
@@ -30,7 +31,7 @@ fn extensions(doc: &Yaml) -> Result<Option<&Hash>, String> {
     }
 }
 
-pub fn state(text: &str, exe: &str) -> State {
+pub(super) fn state(text: &str, exe: &str) -> State {
     let doc = match load(text) {
         Ok(doc) => doc,
         Err(e) => return State::InvalidConfig(e),
@@ -124,7 +125,7 @@ fn emit(name: &str, fields: &[(Yaml, Yaml)], indent: usize) -> Result<String, St
     let pad = " ".repeat(indent);
     let mut out = format!("{pad}{}:\n", scalar(name));
     for (k, v) in fields {
-        out.push_str(&format!("{pad}  {}: {}\n", flow(k)?, flow(v)?));
+        writeln!(out, "{pad}  {}: {}", flow(k)?, flow(v)?).ok();
     }
     Ok(out)
 }
@@ -410,7 +411,7 @@ fn edit_in_place(
                 eol => eol,
             };
             for (k, new) in &added {
-                out.push_str(&format!("{pad}{}: {new}{eol}", scalar(k)));
+                write!(out, "{pad}{}: {new}{eol}", scalar(k)).ok();
             }
         }
     }
@@ -418,7 +419,7 @@ fn edit_in_place(
     Some(out)
 }
 
-pub fn with_entry(text: &str, exe: &str) -> Result<String, String> {
+pub(super) fn with_entry(text: &str, exe: &str) -> Result<String, String> {
     let name = server_name(exe);
     let doc = load(text)?;
     let existing = extensions(&doc)?.and_then(|e| e.get(&key(name)));
@@ -479,7 +480,7 @@ pub fn with_entry(text: &str, exe: &str) -> Result<String, String> {
             // After the block's last line with content.
             let last = lines[h..found.block_end]
                 .iter()
-                .rposition(|l| l.content())
+                .rposition(Line::content)
                 .map_or(h, |i| h + i);
             let at = lines[last].end;
             let sep = if text[..at].ends_with('\n') { "" } else { "\n" };
@@ -494,7 +495,7 @@ pub fn with_entry(text: &str, exe: &str) -> Result<String, String> {
     checked(edited, &expected)
 }
 
-pub fn without_entry(text: &str, exe: &str) -> Result<String, String> {
+pub(super) fn without_entry(text: &str, exe: &str) -> Result<String, String> {
     let name = server_name(exe);
     let doc = load(text)?;
     if extensions(&doc)?.is_none_or(|e| e.get(&key(name)).is_none()) {

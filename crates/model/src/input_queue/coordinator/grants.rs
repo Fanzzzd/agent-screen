@@ -1,8 +1,10 @@
-use super::{Direct, DirectAction, HeldPopup, InputQueue, Plan, wall_now};
+use super::{Direct, DirectAction, HeldPopup, InputQueue, Plan};
 use crate::input_queue::{GrantEnd, Owner, RequestId, Status};
 use crate::model::DisplayId;
 use crate::popup_hold::{self, Transient};
-use std::sync::atomic::Ordering;
+#[cfg(not(test))]
+use crate::prelude::*;
+use core::sync::atomic::Ordering;
 
 impl InputQueue {
     /// The loan `id` of `owner` ran, and its call read how it ended. The
@@ -32,11 +34,23 @@ impl InputQueue {
 
     /// The next loan to run, if the grant allows one now.
     pub fn start_loan(&mut self) -> Option<(RequestId, Plan)> {
-        if self.queue.pending_end().is_some() {
+        if self.queue.pending_end().is_some() || self.geometry.changing() {
             return None;
         }
         let now = self.now();
-        let id = self.queue.start(now)?;
+        // Allow can replace a mode grant while a right click waits.
+        let can_hold = self.grant_can_hold_popup();
+        let Some(id) = self.queue.start_if(now, |id| {
+            if !can_hold && self.plans.get(&id).is_some_and(Plan::needs_popup_hold) {
+                self.failures
+                    .insert(id, crate::real_click::NO_MENU_CLICK.into());
+                return false;
+            }
+            true
+        }) else {
+            self.tick();
+            return None;
+        };
         // In a held grant this is its session's next input, and may close
         // the pop-up.
         if let Some(held) = self.held.as_mut() {
@@ -63,6 +77,13 @@ impl InputQueue {
     pub fn finish_loan(&mut self, id: RequestId, failure: Option<String>, sent: bool) {
         if let Some(why) = failure {
             self.queue.fail(id);
+            // AIM_GONE tells the caller that nothing was sent. A pop-up
+            // can also disappear between clicks of a double-click.
+            let why = if sent && why == crate::open_menu::AIM_GONE {
+                crate::open_menu::AIM_GONE_AFTER_PRESS.into()
+            } else {
+                why
+            };
             self.failures.insert(id, why);
         }
         let now = self.now();
@@ -110,7 +131,7 @@ impl InputQueue {
 
     /// The session sent an input to the display whose pop-up real click
     /// `request` opened: from now on the pop-up may have closed by it.
-    pub fn popup_acted(&mut self, request: RequestId) {
+    fn popup_acted(&mut self, request: RequestId) {
         if let Some(held) = self.held.as_mut().filter(|held| held.request == request) {
             held.acted = true;
         }
@@ -204,6 +225,25 @@ impl InputQueue {
         changed
     }
 
+    /// Ask rules out a hold for every waiting click, even before a grant
+    /// opens. In Auto or YOLO a manual Allow rules it out only for the
+    /// requests it admits. Neither case can wait for dispatch: a later
+    /// mode grant must not revive the click.
+    fn stop_clicks_without_popup_hold(&mut self) -> bool {
+        let ask = !(self.gate.mode)().acts();
+        if !ask && (self.queue.grant().is_none() || self.queue.mode_grant().is_some()) {
+            return false;
+        }
+        self.queue.refuse_waiting(self.now(), |id, admitted| {
+            if (ask || admitted) && self.plans.get(&id).is_some_and(Plan::needs_popup_hold) {
+                self.failures
+                    .insert(id, crate::real_click::NO_MENU_CLICK.into());
+                return true;
+            }
+            false
+        })
+    }
+
     pub fn decline(&mut self, approval: u64) {
         let approved = &self.approved;
         self.queue
@@ -276,6 +316,7 @@ impl InputQueue {
     /// open the once-a-second shell tick updates elapsed time too.
     pub fn tick(&mut self) -> bool {
         let was = self.queue.grant().map(|grant| grant.id);
+        let stopped = self.stop_clicks_without_popup_hold();
         let admitted: Vec<_> = self
             .queue
             .waiting()
@@ -284,6 +325,7 @@ impl InputQueue {
             .collect();
         self.approved.extend(admitted);
         self.queue.tick(self.now());
+        self.geometry.set_held(self.holds_geometry());
         let queue = &self.queue;
         self.approved.retain(|id| {
             queue
@@ -325,7 +367,7 @@ impl InputQueue {
         self.walls.retain(|id, _| requests.request(*id).is_some());
         // Every change to the queue ends here, so what the queue noted
         // just now gets the wall clock's time now.
-        let now = wall_now();
+        let now = (self.gate.wall_ms)();
         for r in requests.requests() {
             let walls = self.walls.entry(r.id).or_default();
             let stamp = |wall: &mut Option<u64>, noted: Option<u64>| {
@@ -340,13 +382,19 @@ impl InputQueue {
             stamp(&mut walls.started, r.times.started);
             stamp(&mut walls.ended, r.times.ended);
         }
-        let ok = self
-            .queue
-            .active()
-            .is_some_and(|r| self.queue.may_send(r.id, &r.owner));
+        let ok = self.queue.active().is_some_and(|r| {
+            self.queue.may_send(r.id, &r.owner)
+                && (!self.plans.get(&r.id).is_some_and(Plan::needs_popup_hold)
+                    || self.grant_can_hold_popup())
+        });
         self.loan_ok.store(ok, Ordering::Relaxed);
         self.follow_grant();
-        was.is_some() || self.queue.grant().is_some()
+        stopped || was.is_some() || self.queue.grant().is_some()
+    }
+
+    /// Recheck on each grant change, even after the executor took the loan.
+    fn grant_can_hold_popup(&self) -> bool {
+        self.queue.mode_grant().is_some() && (self.gate.mode)().acts()
     }
 
     /// A new grant, or none, starts with no loans run.
@@ -371,7 +419,7 @@ impl InputQueue {
     /// read once when ending a mode-opened grant so focus stays where the
     /// agent clicked on the user's screen (ADR 0032).
     pub fn take_ended_only_direct(&mut self) -> bool {
-        std::mem::take(&mut self.ended_only_direct)
+        core::mem::take(&mut self.ended_only_direct)
     }
 
     /// The loans this grant started, oldest first: the last one may still

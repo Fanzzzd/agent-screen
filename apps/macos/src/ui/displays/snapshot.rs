@@ -8,7 +8,7 @@ use agent_screen_model::model::Rect;
 use agent_screen_model::uc::{self, Diagnosis};
 
 /// The snapshot as JSON: classes, tiles and the diagnosis, in English.
-pub fn snapshot_json(s: &Snapshot) -> serde_json::Value {
+pub(crate) fn snapshot_json(s: &Snapshot) -> serde_json::Value {
     let rect = |r: &Rect| serde_json::json!([r.x, r.y, r.width, r.height]);
     let classes: Vec<_> = s
         .inventory
@@ -53,13 +53,13 @@ pub fn snapshot_json(s: &Snapshot) -> serde_json::Value {
         "tiles": tiles,
         "diagnosis": s.diagnoses.iter().map(|d| d.line(&s.inventory)).collect::<Vec<_>>(),
         "fix": s.diagnoses.iter().any(Diagnosis::needs_fix),
-        "recommended": uc::recommended_side(&s.diagnoses).map(|s| s.as_str()),
+        "recommended": uc::recommended_side(&s.diagnoses).map(agent_screen_model::arrangement::Side::as_str),
     })
 }
 
 impl Displays {
     /// What the window shows and holds, for `debugDisplaysState`.
-    pub fn debug_state(&self) -> serde_json::Value {
+    pub(crate) fn debug_state(&self) -> serde_json::Value {
         let mut state = match &self.snapshot {
             Some(s) => snapshot_json(s),
             None => serde_json::json!({}),
@@ -97,8 +97,8 @@ impl Displays {
             "park": {
                 "mode": park.0.mode.as_str(),
                 "side": park.0.side.as_str(),
-                "recommended": park.1.map(|s| s.as_str()),
-                "offer": self.park_offer(park).map(|s| s.as_str()),
+                "recommended": park.1.map(agent_screen_model::arrangement::Side::as_str),
+                "offer": self.park_offer(park).map(agent_screen_model::arrangement::Side::as_str),
             },
         });
         state

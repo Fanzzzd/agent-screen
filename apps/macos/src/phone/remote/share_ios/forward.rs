@@ -16,7 +16,7 @@ fn configure_tcp_keepalive(stream: &tokio::net::TcpStream) {
     let interval_secs: libc::c_int = 10;
     let count: libc::c_int = 3;
     #[expect(clippy::cast_possible_truncation, reason = "size_of::<c_int>() is 4")]
-    let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let len = size_of::<libc::c_int>() as libc::socklen_t;
     // SAFETY: `fd` is an open TCP socket owned by `stream`, and each option
     // value is a stack `c_int` of length `size_of::<libc::c_int>()`.
     unsafe {
@@ -37,7 +37,7 @@ fn configure_tcp_keepalive(stream: &tokio::net::TcpStream) {
             ("TCP_KEEPCNT", libc::IPPROTO_TCP, libc::TCP_KEEPCNT, count),
         ] {
             if libc::setsockopt(fd, level, opt, (&raw const val).cast(), len) != 0 {
-                log::warn!(
+                tracing::warn!(
                     "share-ios: setsockopt({name}) failed: {}",
                     std::io::Error::last_os_error()
                 );
@@ -62,11 +62,13 @@ pub(super) async fn forward_loop(
             Ok((mut client, peer_addr)) => {
                 accept_backoff = Duration::from_millis(50);
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
-                    log::warn!("share-ios: connection limit reached; dropping {peer_addr}");
+                    tracing::warn!("share-ios: connection limit reached; dropping {peer_addr}");
                     continue;
                 };
                 if let Err(err) = client.set_nodelay(true) {
-                    log::warn!("share-ios: failed to enable TCP_NODELAY for {peer_addr}: {err}");
+                    tracing::warn!(
+                        "share-ios: failed to enable TCP_NODELAY for {peer_addr}: {err}"
+                    );
                 }
                 configure_tcp_keepalive(&client);
                 let provider = provider.clone();
@@ -80,13 +82,13 @@ pub(super) async fn forward_loop(
                     {
                         Ok(Ok(idev)) => idev,
                         Ok(Err(err)) => {
-                            log::warn!(
+                            tracing::warn!(
                                 "share-ios: device:{device_port} connect failed for {peer_addr}: {err}"
                             );
                             return;
                         }
                         Err(_) => {
-                            log::warn!(
+                            tracing::warn!(
                                 "share-ios: device:{device_port} connect timed out after {}ms for {peer_addr}",
                                 connect_timeout.as_millis()
                             );
@@ -94,20 +96,20 @@ pub(super) async fn forward_loop(
                         }
                     };
                     let Some(mut sock) = idev.get_socket() else {
-                        log::warn!(
+                        tracing::warn!(
                             "share-ios: device:{device_port} returned no socket for {peer_addr}"
                         );
                         return;
                     };
                     if let Err(err) = copy_bidirectional(&mut client, sock.as_mut()).await {
-                        log::debug!(
+                        tracing::debug!(
                             "share-ios: relay closed for {peer_addr} -> device:{device_port}: {err}"
                         );
                     }
                 });
             }
             Err(err) => {
-                log::warn!(
+                tracing::warn!(
                     "share-ios: accept error on device:{device_port} listener: {err}; backing off {}ms",
                     accept_backoff.as_millis()
                 );

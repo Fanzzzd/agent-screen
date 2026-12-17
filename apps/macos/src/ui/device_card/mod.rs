@@ -141,7 +141,7 @@ impl DeviceCard {
                     release_window_keys(window, cx);
                     cx.notify();
                     let shell = card.shell.clone();
-                    tell(&shell, cx, super::shell::Shell::sync_device_card_size);
+                    tell(&shell, cx, Shell::sync_device_card_size);
                 }
                 ReplyEvent::Focus => card.focus_remote_input(window, cx),
             },
@@ -151,7 +151,7 @@ impl DeviceCard {
             if card.remote_error.is_some() {
                 card.remote_error = None;
                 let shell = card.shell.clone();
-                tell(&shell, cx, super::shell::Shell::sync_device_card_size);
+                tell(&shell, cx, Shell::sync_device_card_size);
             }
             cx.notify();
         })
@@ -198,7 +198,7 @@ impl DeviceCard {
                 .to_string(),
             );
             let shell = self.shell.clone();
-            tell(&shell, cx, super::shell::Shell::sync_device_card_size);
+            tell(&shell, cx, Shell::sync_device_card_size);
             cx.notify();
         }
     }
@@ -206,7 +206,11 @@ impl DeviceCard {
 
 impl Render for DeviceCard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        theme::shadowed(RADIUS, self.card(window, cx))
+        theme::shadowed(
+            crate::ui::kit::Panel::Floating,
+            RADIUS,
+            self.card(window, cx),
+        )
     }
 }
 
@@ -416,7 +420,7 @@ impl DeviceCard {
                         label: t("Open", "打开"),
                         on_click: Box::new(move |cx: &mut gpui::App| {
                             tell(&open_shell, cx, |_, cx| {
-                                super::shell::Shell::open_iphone_mirroring(cx);
+                                Shell::open_iphone_mirroring(cx);
                             });
                         }),
                     }
@@ -506,7 +510,7 @@ impl DeviceCard {
                     .px(px(14.))
                     .on_click(move |_, window, cx| {
                         release_window_keys(window, cx);
-                        tell(&close_shell, cx, super::shell::Shell::dismiss_device_card);
+                        tell(&close_shell, cx, Shell::dismiss_device_card);
                     }),
             )
     }

@@ -19,25 +19,23 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
-    Control, McpClient, check, instance, json, out, probe, quit_app, run, running, skip, sleep_ms,
+    Control, McpClient, check, e2e_main, json, out, probe, quit_app, run, running, skip, sleep_ms,
     start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result, anyhow, bail};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if running("Calculator") {
-        skip("Calculator is running, and may be the user's");
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test();
-        quit_app("Calculator");
-        stop_test_app();
-        result
+    e2e_main(|| {
+        if running("Calculator") {
+            skip("Calculator is running, and may be the user's");
+        }
+        run(|| {
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let result = test();
+            quit_app("Calculator");
+            stop_test_app();
+            result
+        })
     })
 }
 
@@ -119,7 +117,7 @@ impl MjpegClient {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             if let Err(err) = read_mjpeg_parts(&mut reader, &tx) {
-                let _ = tx.send(Err(err));
+                tx.send(Err(err)).ok();
             }
         });
 
@@ -143,7 +141,7 @@ impl MjpegClient {
                 bail!("MJPEG stream stayed open past {timeout:?}");
             };
             match self.parts.recv_timeout(remaining) {
-                Ok(Ok(_)) => continue,
+                Ok(Ok(_)) => {}
                 Ok(Err(err)) => {
                     // Cutting an active stream mid-part surfaces an EOF or
                     // connection reset immediately before the reader exits.
@@ -163,7 +161,7 @@ impl MjpegClient {
 
 impl Drop for MjpegClient {
     fn drop(&mut self) {
-        let _ = self.socket.shutdown(Shutdown::Both);
+        self.socket.shutdown(Shutdown::Both).ok();
     }
 }
 
@@ -250,14 +248,14 @@ fn parse_preview_url(url: &str) -> Result<(u16, String)> {
 }
 
 fn save_jpeg(name: &str, bytes: &[u8]) -> Result<PathBuf> {
-    std::fs::create_dir_all(out())?;
+    fs_err::create_dir_all(out())?;
     let path = out().join(name);
-    std::fs::write(&path, bytes)?;
+    fs_err::write(&path, bytes)?;
     Ok(path)
 }
 
 fn decode_size(path: &Path) -> Result<(u32, u32)> {
-    let raw = probe(&["imagesize", path.to_str().unwrap()])?;
+    let raw = probe(&["imagesize", &path.to_string_lossy()])?;
     let mut parts = raw.split_whitespace();
     let w: u32 = parts.next().context("width")?.parse()?;
     let h: u32 = parts.next().context("height")?.parse()?;
@@ -265,7 +263,7 @@ fn decode_size(path: &Path) -> Result<(u32, u32)> {
 }
 
 fn pixel_diff(a: &Path, b: &Path) -> Result<(u64, u64)> {
-    let raw = probe(&["pixeldiff", a.to_str().unwrap(), b.to_str().unwrap()])?;
+    let raw = probe(&["pixeldiff", &a.to_string_lossy(), &b.to_string_lossy()])?;
     let mut parts = raw.split_whitespace();
     let changed_pixels: u64 = parts.next().context("changed_pixels")?.parse()?;
     let settle_samples: u64 = parts.next().context("settle_samples")?.parse()?;
@@ -280,17 +278,21 @@ fn debug_stream_for(control: &Control, id: u64) -> Result<Option<serde_json::Val
         .cloned())
 }
 
-fn stream_has_want(stream: &Option<serde_json::Value>, who: &str) -> bool {
+fn stream_has_want(stream: Option<&serde_json::Value>, who: &str) -> bool {
     stream
-        .as_ref()
         .and_then(|s| s["wants"].as_array())
         .is_some_and(|wants| wants.iter().any(|w| w.as_str() == Some(who)))
 }
 
-fn test() -> Result<()> {
-    let control = Control::connect()?;
-    let client = McpClient::start(&[])?;
+struct Rig<'a> {
+    control: &'a Control,
+    client: &'a McpClient,
+    id: u64,
+    port: u16,
+    token: String,
+}
 
+fn open_preview<'a>(control: &'a Control, client: &'a McpClient) -> Result<Rig<'a>> {
     let made = client.call(
         "create_display",
         json!({ "title": "Web Preview", "width": 1600, "height": 1000 }),
@@ -304,7 +306,7 @@ fn test() -> Result<()> {
     let parsed = parse_preview_url(&preview_url);
     let state_path = PathBuf::from(std::env::var("HOME").unwrap_or_default())
         .join("Library/Application Support/Agent Screen/web-e2e.json");
-    let state_port = std::fs::read_to_string(&state_path)
+    let state_port = fs_err::read_to_string(&state_path)
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .and_then(|v| v["port"].as_u64())
@@ -315,8 +317,17 @@ fn test() -> Result<()> {
         format!("preview_url={preview_url}, state_port={state_port:?}"),
     );
     let (port, token) = parsed?;
+    Ok(Rig {
+        control,
+        client,
+        id,
+        port,
+        token,
+    })
+}
 
-    // Before any HTTP client connects, the warm stream runs without encoding.
+fn check_idle_without_clients(rig: &Rig) -> Result<()> {
+    let control = rig.control;
     sleep_ms(300);
     let idle_before = control.call("debugWebPreview", json!({}))?;
     let before_count = idle_before["encodedFrames"].as_u64().unwrap_or(u64::MAX);
@@ -331,7 +342,11 @@ fn test() -> Result<()> {
             && idle_after["activeFeeds"].as_u64() == Some(0),
         format!("before={idle_before}, after={idle_after}"),
     );
+    Ok(())
+}
 
+fn check_wrong_token_404(rig: &Rig) -> Result<HttpResponse> {
+    let port = rig.port;
     let wrong = "00000000000000000000000000000000";
     let wrong_page = http_get(port, &format!("/d/{wrong}"))?;
     let wrong_stream = http_get(port, &format!("/d/{wrong}/stream"))?;
@@ -344,7 +359,12 @@ fn test() -> Result<()> {
             wrong_page.status, wrong_stream.status, wrong_frame.status
         ),
     );
+    Ok(wrong_page)
+}
 
+fn check_preview_page(rig: &Rig) -> Result<()> {
+    let port = rig.port;
+    let token = &rig.token;
     let page = http_get(port, &format!("/d/{token}"))?;
     let page_html = String::from_utf8_lossy(&page.body);
     let has_csp_header = page.headers.contains(
@@ -364,14 +384,17 @@ fn test() -> Result<()> {
             page.body.len()
         ),
     );
+    Ok(())
+}
 
-    // Connect a plain HTTP client to /stream and collect the initial frame, then
-    // open and move Calculator so at least 3 distinct JPEG frames stream.
-    let mjpeg = MjpegClient::connect(port, &format!("/d/{token}/stream"))?;
+fn check_stream_parts(rig: &Rig, mjpeg: &MjpegClient) -> Result<(PathBuf, PathBuf, u64)> {
+    let control = rig.control;
+    let client = rig.client;
+    let id = rig.id;
     let first_jpeg = mjpeg.next_part(Duration::from_secs(5))?;
     let first_path = save_jpeg("webpreview-part-1.jpg", &first_jpeg)?;
-    let stream_while_connected = debug_stream_for(&control, id)?;
-    let connected_has_web_want = stream_has_want(&stream_while_connected, "web");
+    let stream_while_connected = debug_stream_for(control, id)?;
+    let connected_has_web_want = stream_has_want(stream_while_connected.as_ref(), "web");
 
     client.call(
         "launch_app",
@@ -433,21 +456,26 @@ fn test() -> Result<()> {
             parts.len()
         ),
     );
+    Ok((first_path, last_path, calc.window_id))
+}
 
+fn check_frame_changes(rig: &Rig, first_path: &Path, last_path: &Path) -> Result<()> {
+    let port = rig.port;
+    let token = &rig.token;
     let single = http_get(port, &format!("/d/{token}/frame.jpg"))?;
     let single_path = save_jpeg("webpreview-frame.jpg", &single.body)?;
     let single_size = decode_size(&single_path).unwrap_or((0, 0));
     let changed_cells: i64 = probe(&[
         "imagediff",
-        first_path.to_str().unwrap(),
-        last_path.to_str().unwrap(),
+        &first_path.to_string_lossy(),
+        &last_path.to_string_lossy(),
     ])?
     .parse()
     .context("imagediff")?;
     let single_diff: i64 = probe(&[
         "imagediff",
-        first_path.to_str().unwrap(),
-        single_path.to_str().unwrap(),
+        &first_path.to_string_lossy(),
+        &single_path.to_string_lossy(),
     ])?
     .parse()
     .context("imagediff single")?;
@@ -461,11 +489,13 @@ fn test() -> Result<()> {
             "stream_changed_cells={changed_cells}, frame_changed_cells={single_diff}, frame_size={single_size:?}"
         ),
     );
+    Ok(())
+}
 
-    // Small change check: type "." into Calculator (falling back to "1" if locale
-    // uses a non-dot decimal separator) and verify /stream delivers the update
-    // even when the changed region is below the 3-sample settle heuristic.
-    let mut baseline_bytes = std::fs::read(&last_path)?;
+fn check_small_change(rig: &Rig, mjpeg: &MjpegClient, last_path: &Path) -> Result<()> {
+    let client = rig.client;
+    let id = rig.id;
+    let mut baseline_bytes = fs_err::read(last_path)?;
     while let Ok(part) = mjpeg.next_part(Duration::from_millis(200)) {
         baseline_bytes = part;
     }
@@ -504,37 +534,41 @@ fn test() -> Result<()> {
         small_changed_pixels > 0 && small_changed_pixels < 15_000,
         format!("changed_pixels={small_changed_pixels}, settle_samples={small_settle_samples}"),
     );
+    Ok(())
+}
 
-    // Disconnect the last client and verify encoding stops and the "web" stream
-    // want is removed from Streams.
+fn check_disconnect_drops_want(rig: &Rig, mjpeg: MjpegClient, window_id: u64) -> Result<()> {
+    let control = rig.control;
+    let client = rig.client;
+    let id = rig.id;
     drop(mjpeg);
     let settle_until = Instant::now() + Duration::from_secs(2);
     let mut disconnected = control.call("debugWebPreview", json!({}))?;
-    let mut stream_after_disconnect = debug_stream_for(&control, id)?;
+    let mut stream_after_disconnect = debug_stream_for(control, id)?;
     while Instant::now() < settle_until
         && (disconnected["activeClients"].as_u64() != Some(0)
             || disconnected["activeFeeds"].as_u64() != Some(0)
-            || stream_has_want(&stream_after_disconnect, "web"))
+            || stream_has_want(stream_after_disconnect.as_ref(), "web"))
     {
         sleep_ms(50);
         disconnected = control.call("debugWebPreview", json!({}))?;
-        stream_after_disconnect = debug_stream_for(&control, id)?;
+        stream_after_disconnect = debug_stream_for(control, id)?;
     }
     let stopped_count = disconnected["encodedFrames"].as_u64().unwrap_or(0);
     client.call(
         "place_window",
-        json!({ "display_id": id, "window_id": calc.window_id, "x": 340, "y": 190 }),
+        json!({ "display_id": id, "window_id": window_id, "x": 340, "y": 190 }),
     )?;
     sleep_ms(900);
     let after_disconnect = control.call("debugWebPreview", json!({}))?;
-    let final_stream = debug_stream_for(&control, id)?;
-    let web_want_gone = !stream_has_want(&final_stream, "web");
+    let final_stream = debug_stream_for(control, id)?;
+    let web_want_gone = !stream_has_want(final_stream.as_ref(), "web");
     // Other wants (the agent's own 30 fps settle wait after place_window, the
     // warm stream) may keep the capture running; with none left it must stop.
     let capture_matches_wants = match &final_stream {
         None => true,
         Some(s) => {
-            let other_wants = s["wants"].as_array().map(|w| w.len()).unwrap_or(0);
+            let other_wants = s["wants"].as_array().map(Vec::len).unwrap_or(0);
             other_wants > 0
                 || (s["running"].as_bool() == Some(false) && s["fps"].as_i64() == Some(0))
         }
@@ -549,9 +583,13 @@ fn test() -> Result<()> {
             && capture_matches_wants,
         format!("web={after_disconnect}, stream={final_stream:?}"),
     );
+    Ok(())
+}
 
-    // Polling /frame.jpg with no /stream open keeps a short grace lease so
-    // back-to-back requests reuse the same feed generation instead of cycling.
+fn check_poll_reuses_feed(rig: &Rig) -> Result<()> {
+    let control = rig.control;
+    let port = rig.port;
+    let token = &rig.token;
     let poll_1 = http_get(port, &format!("/d/{token}/frame.jpg"))?;
     let poll_1_status = control.call("debugWebPreview", json!({}))?;
     let gen_1 = poll_1_status["feedGeneration"].as_u64();
@@ -571,8 +609,14 @@ fn test() -> Result<()> {
             && poll_2_status["activeFeeds"].as_u64() == Some(1),
         format!("gen_1={gen_1:?}, gen_2={gen_2:?}, status={poll_2_status}"),
     );
+    Ok(())
+}
 
-    // With /stream open, end_display cuts the stream within a few seconds.
+fn check_end_display(rig: &Rig, wrong_page: &HttpResponse) -> Result<()> {
+    let client = rig.client;
+    let id = rig.id;
+    let port = rig.port;
+    let token = &rig.token;
     quit_app("Calculator");
     let mjpeg_on_end = MjpegClient::connect(port, &format!("/d/{token}/stream"))?;
     let _ = mjpeg_on_end.next_part(Duration::from_secs(5))?;
@@ -598,6 +642,21 @@ fn test() -> Result<()> {
             ended_page.status, ended_stream.status, ended_frame.status
         ),
     );
-
     Ok(())
+}
+
+fn test() -> Result<()> {
+    let control = Control::connect()?;
+    let client = McpClient::start(&[])?;
+    let rig = open_preview(&control, &client)?;
+    check_idle_without_clients(&rig)?;
+    let wrong_page = check_wrong_token_404(&rig)?;
+    check_preview_page(&rig)?;
+    let mjpeg = MjpegClient::connect(rig.port, &format!("/d/{}/stream", rig.token))?;
+    let (first_path, last_path, window_id) = check_stream_parts(&rig, &mjpeg)?;
+    check_frame_changes(&rig, &first_path, &last_path)?;
+    check_small_change(&rig, &mjpeg, &last_path)?;
+    check_disconnect_drops_want(&rig, mjpeg, window_id)?;
+    check_poll_reuses_feed(&rig)?;
+    check_end_display(&rig, &wrong_page)
 }

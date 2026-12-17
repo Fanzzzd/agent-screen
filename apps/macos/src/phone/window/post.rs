@@ -8,8 +8,9 @@ use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventType,
     CGMouseButton, CGScrollEventUnit,
 };
+use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 unsafe extern "C" {
@@ -111,12 +112,11 @@ impl ClickGroups {
     }
 }
 
-fn click_groups() -> std::sync::MutexGuard<'static, ClickGroups> {
+fn click_groups() -> parking_lot::MutexGuard<'static, ClickGroups> {
     static GROUPS: OnceLock<Mutex<ClickGroups>> = OnceLock::new();
     GROUPS
         .get_or_init(|| Mutex::new(ClickGroups::default()))
         .lock()
-        .unwrap_or_else(PoisonError::into_inner)
 }
 
 pub(super) fn alloc_click_group() -> i64 {
@@ -203,7 +203,6 @@ pub(super) fn resolve_scroll_bounds(
         CACHE
             .get_or_init(|| Mutex::new(ScrollBoundsCache::default()))
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
     };
     let key = (target.pid, target.window_id);
     match phase {

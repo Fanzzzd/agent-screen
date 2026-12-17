@@ -1,5 +1,7 @@
 //! Local recording timelines. Pure media-time sampling, never input replay.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_EVENTS: usize = 100_000;
 
@@ -56,6 +58,7 @@ impl Timeline {
             return Self::unavailable(Support::TooLarge);
         }
         let mut result = Self::unavailable(Support::Legacy);
+        let mut saw_legacy = false;
         let mut invalid = false;
         let mut end_required = false;
         let mut ended = false;
@@ -73,19 +76,8 @@ impl Timeline {
                 invalid = true;
                 continue;
             }
-            match value["event"].as_str() {
-                Some("recording") => {
-                    let size = |key: &str| -> Option<Size> {
-                        let a = value[key].as_array()?;
-                        if a.len() != 2 {
-                            return None;
-                        }
-                        let size = Size {
-                            width: a[0].as_f64()?,
-                            height: a[1].as_f64()?,
-                        };
-                        size.valid().then_some(size)
-                    };
+            match value.get("event").map(serde_json::Value::as_str) {
+                Some(Some("recording")) => {
                     if result.logical.is_some()
                         || value["version"] != 1
                         || value["pointerClock"] != "recorded_duration"
@@ -98,15 +90,15 @@ impl Timeline {
                         invalid = true;
                         continue;
                     }
-                    result.logical = size("logicalSize");
-                    result.video = size("videoSize");
+                    result.logical = size_in(&value, "logicalSize");
+                    result.video = size_in(&value, "videoSize");
                     if result.logical.is_none() || result.video.is_none() {
                         invalid = true;
                     }
                     result.support = Support::Ready;
                     end_required = value["completeAtEnd"] == true;
                 }
-                Some("recordingEnd") => {
+                Some(Some("recordingEnd")) => {
                     if result.logical.is_none()
                         || ended
                         || value["pointerTimelineComplete"] != true
@@ -118,7 +110,7 @@ impl Timeline {
                     }
                     ended = true;
                 }
-                Some("pointer") => {
+                Some(Some("pointer")) => {
                     if ended {
                         invalid = true;
                         continue;
@@ -163,10 +155,18 @@ impl Timeline {
                         click: value["click"] == true,
                     });
                 }
-                _ => {} // Old actions remain readable but are never replayed.
+                None if value["action"].is_string() => {
+                    // Old action sidecars and v1 action notes remain readable
+                    // without replaying pointer coordinates.
+                    saw_legacy = true;
+                }
+                _ => {
+                    invalid = true;
+                }
             }
         }
-        if invalid || (end_required && !ended) {
+        if invalid || (end_required && !ended) || (result.support == Support::Legacy && !saw_legacy)
+        {
             return Self::unavailable(Support::Invalid);
         }
         result.events.sort_by(|a, b| a.time.total_cmp(&b.time));
@@ -279,6 +279,10 @@ impl Scrub {
     }
 
     /// A move while held. Nothing when the position hasn't changed.
+    #[expect(
+        clippy::float_cmp,
+        reason = "exact match: the scrub target has not moved"
+    )]
     pub fn drag(&mut self, fraction: f64, duration: f64) -> Option<ScrubCommand> {
         let current = self.target?;
         let at = position(fraction, duration)?;
@@ -294,7 +298,7 @@ impl Scrub {
             return Vec::new();
         };
         let mut commands = vec![ScrubCommand::Seek(at)];
-        if std::mem::take(&mut self.resume) {
+        if core::mem::take(&mut self.resume) {
             commands.push(ScrubCommand::Play);
         }
         commands
@@ -304,6 +308,18 @@ impl Scrub {
     pub fn shown(&self, player_seconds: f64) -> f64 {
         self.target.unwrap_or(player_seconds)
     }
+}
+
+fn size_in(value: &serde_json::Value, key: &str) -> Option<Size> {
+    let pair = value[key].as_array()?;
+    if pair.len() != 2 {
+        return None;
+    }
+    let size = Size {
+        width: pair[0].as_f64()?,
+        height: pair[1].as_f64()?,
+    };
+    size.valid().then_some(size)
 }
 
 fn position(fraction: f64, duration: f64) -> Option<f64> {
@@ -434,6 +450,7 @@ pub fn pointer_event(
 }
 
 #[cfg(test)]
+#[expect(clippy::float_cmp, reason = "exact float equality in playback tests")]
 mod tests {
     use super::*;
 
@@ -516,6 +533,21 @@ mod tests {
     #[test]
     fn old_and_missing_sidecars_do_not_invent_pointer_coordinates() {
         assert_eq!(Timeline::parse(None).support, Support::Missing);
+        for bad in [
+            "",
+            "   \n\t",
+            r#"{"foo":"bar"}"#,
+            r#"{"event":"unknown"}"#,
+            r#"{"event":42,"action":"click"}"#,
+            r#"{"event":null,"action":"click"}"#,
+            r#"{"event":"unknown","action":"click"}"#,
+        ] {
+            assert_eq!(
+                Timeline::parse(Some(bad)).support,
+                Support::Invalid,
+                "{bad}"
+            );
+        }
         let old = Timeline::parse(Some(r#"{"action":"click","x":500,"y":200,"t":1}"#));
         assert_eq!(old.support, Support::Legacy);
         assert!(old.sample(2.0, true).is_none());
@@ -685,7 +717,7 @@ mod capture_tests {
             width: 1280.0,
             height: 800.0,
         };
-        let takeover = std::cell::Cell::new(true);
+        let takeover = core::cell::Cell::new(true);
         // Control can return while asynchronous recording startup runs.
         takeover.set(false);
         assert!(

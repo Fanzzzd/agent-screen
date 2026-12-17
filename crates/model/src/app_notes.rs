@@ -16,9 +16,10 @@
 //!    never secrets, personal data or message contents.
 //! 6. Every built-in note fits the limit and passes the credential check.
 
+#[cfg(not(test))]
+use crate::prelude::*;
+use alloc::collections::{BTreeMap, BTreeSet};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 
 /// The most UTF-8 bytes one app's note holds.
 pub const NOTE_MAX_BYTES: usize = 2048;
@@ -39,8 +40,8 @@ pub enum Source {
 impl Source {
     pub fn as_str(self) -> &'static str {
         match self {
-            Source::BuiltIn => "builtIn",
-            Source::Learned => "learned",
+            Self::BuiltIn => "builtIn",
+            Self::Learned => "learned",
         }
     }
 }
@@ -65,46 +66,29 @@ impl AppNote {
 }
 
 /// Why a note or a bundle id was refused. The text goes to agents.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum NoteError {
+    #[error("bundle_id is required")]
     EmptyBundleId,
+    #[error("bundle_id must be at most {BUNDLE_ID_MAX_BYTES} bytes")]
     BundleIdTooLong,
+    #[error(
+        "bundle_id must be a macOS bundle identifier such as com.apple.Safari: letters, digits, '.', '-' and '_'"
+    )]
     BadBundleId,
+    #[error("note is required and must not be blank")]
     EmptyNote,
+    #[error(
+        "the note would be {bytes} bytes, over the {NOTE_MAX_BYTES}-byte limit per app; call app_notes with action set and a shorter note that keeps what still matters"
+    )]
     TooLong { bytes: usize },
+    #[error("app notes are kept for at most {MAX_APPS} apps; delete one you no longer need first")]
     TooManyApps,
+    #[error(
+        "the note looks like it holds a credential ({0}). App notes keep UI behavior, shortcuts and workarounds only: never credentials, personal data or message contents"
+    )]
     Credential(&'static str),
 }
-
-impl fmt::Display for NoteError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            NoteError::EmptyBundleId => write!(f, "bundle_id is required"),
-            NoteError::BundleIdTooLong => {
-                write!(f, "bundle_id must be at most {BUNDLE_ID_MAX_BYTES} bytes")
-            }
-            NoteError::BadBundleId => write!(
-                f,
-                "bundle_id must be a macOS bundle identifier such as com.apple.Safari: letters, digits, '.', '-' and '_'"
-            ),
-            NoteError::EmptyNote => write!(f, "note is required and must not be blank"),
-            NoteError::TooLong { bytes } => write!(
-                f,
-                "the note would be {bytes} bytes, over the {NOTE_MAX_BYTES}-byte limit per app; call app_notes with action set and a shorter note that keeps what still matters"
-            ),
-            NoteError::TooManyApps => write!(
-                f,
-                "app notes are kept for at most {MAX_APPS} apps; delete one you no longer need first"
-            ),
-            NoteError::Credential(kind) => write!(
-                f,
-                "the note looks like it holds a credential ({kind}). App notes keep UI behavior, shortcuts and workarounds only: never credentials, personal data or message contents"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for NoteError {}
 
 /// The bundle id `raw` names, trimmed (rule 1).
 pub fn bundle_id(raw: &str) -> Result<String, NoteError> {
@@ -215,7 +199,9 @@ pub const BUILT_IN: &[(&str, &str)] = &[
         "WeCom (AppKit):
 - Accessibility exposes a rich tree: get_window_state with max_depth 4 lists the chat rows and the search textfield; max_depth 2 shows the chat textarea at the bottom without truncation.
 - In the background, computer left_click and act_on_element click on chat-list NSTableView rows do not switch chats while WeCom is unfocused.
-- Switch chats: if the target row is visible in the left chat list and autonomy permits, computer left_click with real_input: true switches reliably. Background search via act_on_element focus + set_value on the search textfield only opens the results dropdown when focus freshly enters an unfocused field with a changed value (it does not open if the field is already focused with stale text); verify the dropdown opened in a screenshot before pressing Return.
+- To forward one message, locate its bubble in a screenshot. It may be missing from the tree. Try computer right_click on the bubble. If no menu appears, retry with real_input: true in Auto or YOLO. In the returned screenshot, find the Forward command and immediately use computer left_click with real_input: true on that item. If the menu is missing or closes, do not click the old coordinates. Verify the message and recipient before confirming.
+- Before a real_input click on a chat-list row, dismiss search with Escape and clear the search field with act_on_element set_value \"\". Take a fresh screenshot, verify the row, then use computer left_click with real_input: true if permitted.
+- Search results may stay hidden in the background until WeCom comes forward, then cover the chat list. For background search, focus a previously unfocused search field and set_value to a new query. Verify the dropdown and selected result in a screenshot before pressing Return.
 - Send a message: find the chat textarea with get_window_state (max_depth 2, image false), act_on_element insert_text, read_text to check it, focus, then computer key Return.",
     ),
 ];
@@ -393,11 +379,6 @@ impl AppNotes {
         self.learned.len()
     }
 
-    /// Whether any built-in note is deleted.
-    pub fn any_dismissed(&self) -> bool {
-        !self.dismissed.is_empty()
-    }
-
     pub fn to_json(&self) -> Value {
         json!({
             "v": 1,
@@ -408,8 +389,8 @@ impl AppNotes {
 
     /// The notes `value` holds. Entries that break the rules are dropped,
     /// so a hand edit can't smuggle in an oversized note or a credential.
-    pub fn from_json(value: &Value) -> Option<AppNotes> {
-        let mut notes = AppNotes::default();
+    pub fn from_json(value: &Value) -> Option<Self> {
+        let mut notes = Self::default();
         for (id, text) in value.get("notes")?.as_object()? {
             let (Ok(id), Some(Ok(text))) = (bundle_id(id), text.as_str().map(note_text)) else {
                 continue;
@@ -534,7 +515,7 @@ mod tests {
         notes.set("a.b", "tip").unwrap();
         assert_eq!(notes.clear_learned(), 1);
         assert_eq!(notes.get(WECHAT), None);
-        assert!(notes.any_dismissed());
+        assert!(!notes.dismissed.is_empty());
         notes.reset_all();
         assert_eq!(notes.get(WECHAT).unwrap().source, Source::BuiltIn);
         assert_eq!(notes, AppNotes::default());

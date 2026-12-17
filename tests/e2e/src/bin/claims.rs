@@ -16,33 +16,31 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, allow_on_your_screen, check, debug_pid, instance, json, kill_ours, our_binary,
-    out, run, sh_lenient, sleep_ms, start_test_app, stop_test_app,
+    Control, Value, allow_on_your_screen, check, debug_pid, e2e_eprintln, e2e_main, json,
+    kill_ours, our_binary, out, run, sh_lenient, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if !out().join("Field.app").exists() {
-        eprintln!("no Field.app; run `cargo e2e ime` once to make it");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let own = debug_pid().context("no test app")?;
-        let result = test(own);
-        kill_ours(our_binary("Field"));
-        stop_test_app();
-        sleep_ms(500);
-        check(
-            "the claim file is gone once the app quits",
-            !claim_path(own).exists(),
-            claim_path(own).display().to_string(),
-        );
-        result
+    e2e_main(|| {
+        if !out().join("Field.app").exists() {
+            e2e_eprintln!("no Field.app; run `cargo e2e ime` once to make it");
+            return ExitCode::FAILURE;
+        }
+        run(|| {
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let own = debug_pid().context("no test app")?;
+            let result = test(own);
+            kill_ours(our_binary("Field"));
+            stop_test_app();
+            sleep_ms(500);
+            check(
+                "the claim file is gone once the app quits",
+                !claim_path(own).exists(),
+                claim_path(own).display().to_string(),
+            );
+            result
+        })
     })
 }
 
@@ -54,7 +52,7 @@ fn claim_path(pid: u32) -> std::path::PathBuf {
 
 /// The claimed display and window ids.
 fn claims(pid: u32) -> (Vec<u64>, Vec<u64>) {
-    let text = std::fs::read_to_string(claim_path(pid)).unwrap_or_default();
+    let text = fs_err::read_to_string(claim_path(pid)).unwrap_or_default();
     let value: Value = serde_json::from_str(&text).unwrap_or_default();
     let ids = |key: &str| {
         value[key]

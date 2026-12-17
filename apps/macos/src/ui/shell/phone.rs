@@ -55,12 +55,11 @@ impl Shell {
             .into_iter()
             .map(|(id, rect)| (id.to_string(), serde_json::json!(rect)))
             .collect();
-        let notice = self.viewer.as_ref().and_then(|(viewer, _)| {
-            viewer
-                .read(cx)
-                .ok()
-                .and_then(|v| v.phone_notice().map(str::to_string))
-        });
+        let drawn = self
+            .viewer
+            .as_ref()
+            .and_then(|(viewer, _)| viewer.read(cx).ok());
+        let notice = drawn.and_then(|v| v.phone_notice().map(str::to_string));
         let stream_notice = self.viewer.as_ref().and_then(|(viewer, _)| {
             viewer
                 .read(cx)
@@ -81,8 +80,7 @@ impl Shell {
             .iter()
             .map(|p| p.info.clone())
             .collect();
-        let phone_debug =
-            crate::phone::debug_state(&shown_infos, &self.phone_streams.read(cx).debug());
+        let phone_debug = phone::debug_state(&shown_infos, &self.phone_streams.read(cx).debug());
         let mut out = serde_json::json!({
             "viewerPhone": viewer_phone,
             "viewerFrame": frame,
@@ -91,6 +89,8 @@ impl Shell {
             "viewerNotice": notice,
             "viewerStreamNotice": stream_notice,
             "viewerSetupCode": setup_code,
+            "viewerDrawnPhone": drawn.and_then(|v| v.phone.clone()),
+            "viewerCollapsing": drawn.is_some_and(|v| v.collapsing),
             "peekShown": self.peek.shown(),
             "peekTile": tile,
             "peekPhoneTiles": phone_tiles,
@@ -118,7 +118,7 @@ impl Shell {
         let (Some(phone_id), Some((_, window))) = (&self.viewer_phone, &self.viewer) else {
             return Err("the Viewer shows no phone".into());
         };
-        if !crate::phone::is_test_phone(phone_id) {
+        if !phone::is_test_phone(phone_id) {
             return Err("debugPhoneViewerClick only targets synthetic test phones".into());
         }
         let [x, y, w, h] = viewer::phone_controls()
@@ -248,6 +248,7 @@ impl Shell {
                     viewer.clear_phone_stream_notice_state();
                 }
                 viewer.phone = Some(id.clone());
+                viewer.collapsing = false;
                 viewer.switches += 1;
                 cx.notify();
             })
@@ -330,7 +331,7 @@ impl Shell {
                 shell.phone_discovering = false;
                 // Peek's phone tiles: which phones, and their sizes. One
                 // phone seen two ways swaps tiles with no change in count.
-                let tiles = |shell: &Shell, cx: &Context<Shell>| -> Vec<(PhoneId, (u32, u32))> {
+                let tiles = |shell: &Self, cx: &Context<Self>| -> Vec<(PhoneId, (u32, u32))> {
                     shell
                         .core
                         .read(cx)
@@ -399,14 +400,14 @@ impl Shell {
         self.sync_card(cx);
     }
 
-    pub(crate) fn phone_take_over(&mut self, id: PhoneId, cx: &mut Context<Self>) {
+    pub(crate) fn phone_take_over(&mut self, id: &str, cx: &mut Context<Self>) {
         self.core
-            .update(cx, |core, cx| core.take_over_phone(&id, cx));
+            .update(cx, |core, cx| core.take_over_phone(id, cx));
     }
 
-    pub(crate) fn phone_hand_back(&mut self, id: PhoneId, cx: &mut Context<Self>) {
+    pub(crate) fn phone_hand_back(&mut self, id: &str, cx: &mut Context<Self>) {
         self.core
-            .update(cx, |core, cx| core.hand_back_phone(&id, cx));
+            .update(cx, |core, cx| core.hand_back_phone(id, cx));
     }
 
     /// `who` (Peek, the Viewer or the Help Card) stops showing phones. A
@@ -432,9 +433,9 @@ impl Shell {
     }
 
     /// Keep Control on a phone's Control Request card: the Takeover stays.
-    pub(crate) fn phone_keep_control(&mut self, id: PhoneId, cx: &mut Context<Self>) {
+    pub(crate) fn phone_keep_control(&mut self, id: &str, cx: &mut Context<Self>) {
         self.core.update(cx, |core, cx| {
-            if core.phones.keep_control(&id) {
+            if core.phones.keep_control(id) {
                 cx.notify();
             }
         });
@@ -443,48 +444,47 @@ impl Shell {
 
     /// Take Over on a phone's Help Card: the Viewer opens on the phone in
     /// a Takeover, as for a display.
-    pub(crate) fn phone_open_for_help(&mut self, id: PhoneId, cx: &mut Context<Self>) {
+    pub(crate) fn phone_open_for_help(&mut self, id: &str, cx: &mut Context<Self>) {
         self.hide_peek(cx);
-        self.open_phone_viewer(id.clone(), None, cx);
+        self.open_phone_viewer(id.to_owned(), None, cx);
         self.core
-            .update(cx, |core, cx| core.take_over_phone(&id, cx));
+            .update(cx, |core, cx| core.take_over_phone(id, cx));
         self.sync_card(cx);
     }
 
     /// Continue on a phone's Help Card: the agent goes on without a
     /// Takeover.
-    pub(crate) fn phone_continue(&mut self, id: PhoneId, cx: &mut Context<Self>) {
-        self.core
-            .update(cx, |core, cx| core.continue_phone(&id, cx));
+    pub(crate) fn phone_continue(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.core.update(cx, |core, cx| core.continue_phone(id, cx));
         self.sync_card(cx);
     }
 
     /// Later on a phone's Help Card: the card steps aside until the agent
     /// asks again; the orange icon and Peek still show it.
-    pub(crate) fn phone_help_later(&mut self, id: PhoneId, cx: &mut Context<Self>) {
+    pub(crate) fn phone_help_later(&mut self, id: &str, cx: &mut Context<Self>) {
         self.core.update(cx, |core, cx| {
-            if core.phones.put_off_help(&id) {
+            if core.phones.put_off_help(id) {
                 cx.notify();
             }
         });
         self.sync_card(cx);
     }
 
-    pub(crate) fn phone_disconnect(&mut self, id: PhoneId, cx: &mut Context<Self>) {
+    pub(crate) fn phone_disconnect(&mut self, id: &str, cx: &mut Context<Self>) {
         self.core
-            .update(cx, |core, cx| core.disconnect_phone(&id, true, cx));
+            .update(cx, |core, cx| core.disconnect_phone(id, true, cx));
     }
 
     /// Remove a phone/device from Peek and Agent Screen until the user adds it
     /// back from Add Device. Closes its Viewer if open, detaches any live
     /// agent, stops streaming, and persists the removal.
-    pub(crate) fn remove_phone(&mut self, id: PhoneId, cx: &mut Context<Self>) {
-        if let Some(ep) = phone::endpoints::remove_endpoint_returning(&id) {
-            if self.viewer_open && self.viewer_phone.as_ref() == Some(&id) {
+    pub(crate) fn remove_phone(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(ep) = phone::endpoints::remove_endpoint_returning(id) {
+            if self.viewer_open && self.viewer_phone.as_deref() == Some(id) {
                 self.close_viewer(By::User, cx);
             }
             self.phone_streams.update(cx, |s, _| {
-                s.drop_phone(&id);
+                s.drop_phone(id);
             });
             // Detach any live agent session, cancel pending access waiters,
             // wake control waiters, and evict from `core.phones` immediately
@@ -500,12 +500,12 @@ impl Shell {
                 for req_id in pending_reqs {
                     core.cancel_phone_access(req_id, cx);
                 }
-                core.disconnect_phone(&id, true, cx);
-                core.wake_phone_control(&id, serde_json::json!({ "event": "disconnectedByUser" }));
-                core.phones.devices.remove(&id);
-                core.phones.kept.remove(&id);
-                core.phone_trees.remove(&id);
-                phone::disconnected(&id);
+                core.disconnect_phone(id, true, cx);
+                core.wake_phone_control(id, &serde_json::json!({ "event": "disconnectedByUser" }));
+                core.phones.devices.remove(id);
+                core.phones.kept.remove(id);
+                core.phone_trees.remove(id);
+                phone::disconnected(id);
                 cx.notify();
             });
             if let Some((card, _)) = &self.device_card {
@@ -532,7 +532,7 @@ impl Shell {
             .detach();
             return;
         }
-        let affected = self.core.update(cx, |core, cx| core.dismiss_phone(&id, cx));
+        let affected = self.core.update(cx, |core, cx| core.dismiss_phone(id, cx));
         if self.viewer_open
             && self
                 .viewer_phone
@@ -553,8 +553,8 @@ impl Shell {
     }
 
     /// Re-add a previously removed phone/device and refresh Peek/DeviceCard.
-    pub(crate) fn restore_phone(&mut self, id: PhoneId, cx: &mut Context<Self>) {
-        let restored = self.core.update(cx, |core, cx| core.restore_phone(&id, cx));
+    pub(crate) fn restore_phone(&mut self, id: &str, cx: &mut Context<Self>) {
+        let restored = self.core.update(cx, |core, cx| core.restore_phone(id, cx));
         if restored {
             if self.peek.shown() {
                 self.show_peek(cx);

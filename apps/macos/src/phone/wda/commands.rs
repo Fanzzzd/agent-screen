@@ -326,7 +326,7 @@ pub(super) async fn toggle_lock_or_wake(
         Ok(true) => unlock_wda(provider, pool, port, timeout).await,
         Ok(false) => raw_wda_post_pooled(provider, pool, port, "/wda/lock", None, timeout).await,
         Err(err) => {
-            log::warn!(
+            tracing::warn!(
                 "ios_usb: GET /wda/locked failed ({err}); defaulting lock toggle to POST /wda/lock"
             );
             raw_wda_post_pooled(provider, pool, port, "/wda/lock", None, timeout).await
@@ -339,9 +339,10 @@ mod tests {
     use super::*;
     use crate::phone::runtime::rt;
     use crate::phone::wda::test_support::{read_http_request, tcp_provider, write_json_reply};
+    use parking_lot::Mutex;
     use std::net::TcpListener;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex};
 
     #[test]
     fn power_lock_key_toggles_unlock_when_locked_and_lock_when_unlocked() {
@@ -359,7 +360,7 @@ mod tests {
             ] {
                 let (mut conn, _) = listener.accept().unwrap();
                 let (first_line, _) = read_http_request(&mut conn);
-                seen_srv.lock().unwrap().push(first_line);
+                seen_srv.lock().push(first_line);
                 write_json_reply(&mut conn, "200 OK", reply);
             }
         });
@@ -375,7 +376,7 @@ mod tests {
         });
         server.join().unwrap();
 
-        let paths = seen.lock().unwrap();
+        let paths = seen.lock();
         assert_eq!(paths.len(), 4);
         assert!(paths[0].starts_with("GET /wda/locked "), "{paths:?}");
         assert!(paths[1].starts_with("POST /wda/unlock "), "{paths:?}");

@@ -36,10 +36,8 @@ const HOME_BINS: [&str; 7] = [
 
 impl Env {
     /// This process's home and variables.
-    pub fn current() -> Env {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default();
+    pub fn current() -> Self {
+        let home = dirs::home_dir().unwrap_or_default();
         let vars = VARS
             .iter()
             .filter_map(|k| Some((k.to_string(), std::env::var_os(k)?)))
@@ -49,7 +47,7 @@ impl Env {
             .unwrap_or_default();
         bin_dirs.extend(HOME_BINS.iter().map(|d| home.join(d)));
         bin_dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
-        Env {
+        Self {
             app_dirs: vec![PathBuf::from("/Applications"), home.join("Applications")],
             bin_dirs,
             vars,
@@ -59,9 +57,9 @@ impl Env {
 
     /// Only `home`: apps in its Applications folder, commands in its usual
     /// folders, no variables.
-    pub fn for_home(home: impl Into<PathBuf>) -> Env {
+    pub fn for_home(home: impl Into<PathBuf>) -> Self {
         let home = home.into();
-        Env {
+        Self {
             app_dirs: vec![home.join("Applications")],
             bin_dirs: HOME_BINS.iter().map(|d| home.join(d)).collect(),
             vars: Vec::new(),
@@ -69,7 +67,8 @@ impl Env {
         }
     }
 
-    pub fn with_var(mut self, key: &str, value: impl Into<OsString>) -> Env {
+    #[must_use]
+    pub fn with_var(mut self, key: &str, value: impl Into<OsString>) -> Self {
         self.vars.retain(|(k, _)| k != key);
         self.vars.push((key.to_string(), value.into()));
         self

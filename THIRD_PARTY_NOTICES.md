@@ -43,7 +43,9 @@ The app bundles `scrcpy-server` v5.0.1 from [Genymobile/scrcpy](https://github.c
 
 The app bundles `adb` from Android SDK Platform-Tools r37.0.0 (`Contents/MacOS/adb`) alongside its full third-party notice file (`Contents/Resources/adb-NOTICE.txt`), so Android devices work over USB and wireless ADB without installing `android-platform-tools` separately. AOSP `adb` is licensed under the Apache License, Version 2.0 (with bundled third-party library notices in `adb-NOTICE.txt`).
 
-The app links [`idevice`](https://github.com/jkcoxson/idevice) for pure-Rust iOS `usbmuxd`, `lockdownd`, `installation_proxy`, XCTest/RSD runner launch, and WebDriverAgent control (`apps/macos/src/phone/ios_usb.rs`). `idevice` is used under the MIT License:
+TLS trust anchors from webpki-roots 1.0.12 use CDLA-Permissive-2.0. The app includes the agreement in `Contents/Resources/webpki-roots-LICENSE.txt`.
+
+The app links [`idevice`](https://github.com/jkcoxson/idevice) for pure-Rust iOS `usbmuxd`, `lockdownd`, `installation_proxy`, XCTest/RSD runner launch, and WebDriverAgent control (`apps/macos/src/phone/ios_usb/`). `idevice` is used under the MIT License:
 
 > MIT License
 >

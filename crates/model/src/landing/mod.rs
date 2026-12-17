@@ -5,14 +5,14 @@
 //! lands at the main display's origin, and the main display switches to
 //! the new display's size until the new display goes. On 2026-11-18 every
 //! display that got unit 9 did, in both instances and across a restart.
-//! WindowServer does that when it has no stored arrangement that fits the
+//! `WindowServer` does that when it has no stored arrangement that fits the
 //! new set of displays, and only then (`StoredSets`). So a new display that
 //! lands over a user display, or whose arrival changed a user display's
 //! size to its own, has its mirror turned off, is parked, and that
 //! arrangement is stored for the set: the user's screen flashes once per
 //! set and size, and the display stays (`OnLanding::Unmirror`).
 //!
-//! WindowServer keeps one arrangement per set of displays, whatever their
+//! `WindowServer` keeps one arrangement per set of displays, whatever their
 //! sizes: a set stored at another size since mirrors again, and is
 //! unmirrored and stored again like a new one. When unmirroring fails, or
 //! the same set at the same sizes mirrors again soon after Agent Screen
@@ -23,6 +23,8 @@
 //! would resize the user's screen again.
 
 use crate::arrangement::{Role, Screen};
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// What a new display's arrival did to the user's displays.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -44,7 +46,7 @@ pub enum Landing {
 impl Landing {
     /// Whether the new display has to go at once.
     pub fn takes_user_display(&self) -> bool {
-        !matches!(self, Landing::Clear)
+        !matches!(self, Self::Clear)
     }
 }
 
@@ -90,13 +92,13 @@ pub fn landing(new: u32, before: &[Screen], after: &[Screen], mirrored: &[u32]) 
     Landing::Clear
 }
 
-/// The unit number WindowServer gives the next virtual display: 5 plus
+/// The unit number `WindowServer` gives the next virtual display: 5 plus
 /// the virtual displays online, the ones numbered 5 or more. Every display
 /// in the #220 logs got that number, the closet's 5 included. Other apps'
 /// virtual displays may shift it, so a mirror also refuses by the number
 /// of displays online (`BadUnits::counts`).
 pub fn next_unit(units_online: &[u32]) -> u32 {
-    5 + units_online.iter().filter(|&&u| u >= 5).count() as u32
+    5 + u32::try_from(units_online.iter().filter(|&&u| u >= 5).count()).unwrap_or(u32::MAX - 5)
 }
 
 /// What a decision to make a display reads from the Mac.
@@ -129,16 +131,16 @@ pub const BAD_UNIT_SECS: u64 = 1800;
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct BadUnits {
     pub session: String,
-    pub units: std::collections::BTreeMap<u32, u64>,
-    pub counts: std::collections::BTreeMap<usize, u64>,
+    pub units: alloc::collections::BTreeMap<u32, u64>,
+    pub counts: alloc::collections::BTreeMap<usize, u64>,
 }
 
 impl BadUnits {
     pub const fn new() -> Self {
         Self {
             session: String::new(),
-            units: std::collections::BTreeMap::new(),
-            counts: std::collections::BTreeMap::new(),
+            units: alloc::collections::BTreeMap::new(),
+            counts: alloc::collections::BTreeMap::new(),
         }
     }
 
@@ -155,10 +157,11 @@ impl BadUnits {
     }
 
     /// Both records' entries for session `session`, the later time of each.
-    pub fn merged(&self, other: &BadUnits, session: &str) -> BadUnits {
-        let mut out = BadUnits {
+    #[must_use]
+    pub fn merged(&self, other: &Self, session: &str) -> Self {
+        let mut out = Self {
             session: session.to_string(),
-            ..BadUnits::new()
+            ..Self::new()
         };
         for record in [self, other] {
             if !session.is_empty() && record.session == session {
@@ -249,7 +252,7 @@ pub enum Outcome {
     Mirrored { unit: u32, online: usize, at: u64 },
     /// Parking never verified a safe position with `online` displays
     /// online, at `secs`, and the display was released. A display
-    /// WindowServer refused to make changed nothing and isn't one.
+    /// `WindowServer` refused to make changed nothing and isn't one.
     Failed { online: usize, secs: u64 },
     /// Parking failed while none of the user's displays was awake, so no
     /// spot could be checked against them. Display sleep says nothing of
@@ -336,8 +339,8 @@ impl CreationGuard {
     }
 }
 
-/// An arrangement as WindowServer stores it: each online display's
-/// identity (its UUID) with its size in points, sorted. WindowServer keeps
+/// An arrangement as `WindowServer` stores it: each online display's
+/// identity (its UUID) with its size in points, sorted. `WindowServer` keeps
 /// one arrangement per set of identities (`display_set`), the last one
 /// stored, and applies it only while every display can run at its stored
 /// size ("validation: no available match for persisted mode" otherwise).
@@ -351,7 +354,7 @@ pub fn arrangement_key(displays: &[(String, (u32, u32))]) -> String {
 }
 
 /// The identities in `arrangement_key` `key`, without sizes: what
-/// WindowServer keys its stored arrangements by. On 2026-11-18 its 851
+/// `WindowServer` keys its stored arrangements by. On 2026-11-18 its 851
 /// stored arrangements had 851 different sets.
 pub fn display_set(key: &str) -> String {
     let mut words: Vec<&str> = key
@@ -457,20 +460,30 @@ pub fn unmirror_plan(before: &[UserBefore], now: &[(u32, u32)], new: &[u32]) -> 
 pub enum OnLanding {
     /// Turn the mirror off, park the display and store that arrangement
     /// for this set (`kCGConfigurePermanently`), then keep the display.
-    /// WindowServer applies a stored arrangement that fits instead of its
+    /// `WindowServer` applies a stored arrangement that fits instead of its
     /// default, so the same set at the same size lands parked next time.
     Unmirror,
-    /// Release it at once and refuse new displays (`BadUnits`): Agent
-    /// Screen stored this very arrangement less than `FRESH_STORE_SECS`
-    /// ago, and macOS mirrored it anyway.
+    /// Release it at once and refuse new displays (`BadUnits`).
     Release,
+}
+
+impl OnLanding {
+    /// Each landing flashes the user's screen. Only unmirror when both
+    /// the arrangement and the saved instance history allow another try.
+    /// A failed check or a write that lasts only this launch is an error.
+    pub fn after_checks<E>(arrangement: Result<Self, E>, history: Result<Self, E>) -> Self {
+        match (arrangement, history) {
+            (Ok(Self::Unmirror), Ok(Self::Unmirror)) => Self::Unmirror,
+            _ => Self::Release,
+        }
+    }
 }
 
 /// Most sets `StoredSets` remembers; the oldest go first.
 pub const STORED_SETS_MAX: usize = 256;
 
 /// How long after Agent Screen stored an arrangement a mirror of that same
-/// arrangement means WindowServer doesn't apply it (`OnLanding::Release`).
+/// arrangement means `WindowServer` doesn't apply it (`OnLanding::Release`).
 /// Later, something else has replaced it in between, the user's System
 /// Settings or another app, and it is stored again. Also the window in
 /// which `UNMIRRORS_PER_SET` counts.
@@ -502,9 +515,9 @@ impl RecentMirrors {
         Self { times: Vec::new() }
     }
 
-    /// The set's decision `set` for a landing at `now`, made a release when
-    /// this landing is the instance's `MIRRORS_PER_INSTANCE`th in the window.
-    pub fn on_landing(&self, set: OnLanding, now: u64) -> OnLanding {
+    /// Release when this is the instance's `MIRRORS_PER_INSTANCE`th landing
+    /// in the window, independently of the arrangement check.
+    pub fn on_landing(&self, now: u64) -> OnLanding {
         let recent = self
             .times
             .iter()
@@ -513,7 +526,7 @@ impl RecentMirrors {
         if recent + 1 >= MIRRORS_PER_INSTANCE {
             OnLanding::Release
         } else {
-            set
+            OnLanding::Unmirror
         }
     }
 
@@ -556,12 +569,12 @@ impl StoredSet {
 
 /// The arrangements (`arrangement_key`) Agent Screen stored after macOS
 /// mirrored a new display, one per set of displays (`display_set`) as
-/// WindowServer keeps them. WindowServer keeps stored arrangements across
+/// `WindowServer` keeps them. `WindowServer` keeps stored arrangements across
 /// logins, so the app keeps this in a file all instances share.
 ///
-/// Why: since 2026-11-17 17:05 this Mac's WindowServer gives a set it has
+/// Why: since 2026-11-17 17:05 this Mac's `WindowServer` gives a set it has
 /// no fitting arrangement for a default that mirrors the built-in display
-/// onto the new one ("Applying default configuration … is_mirror: 0x1").
+/// onto the new one ("Applying default configuration … `is_mirror`: 0x1").
 /// A set with one never mirrored: at 13:38 serial 3 came up parked at
 /// 1728,-2400, where it had been before. A set stored at another size
 /// since did: at 16:44 a 1280x800 display mirrored, its set stored at
@@ -569,13 +582,13 @@ impl StoredSet {
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct StoredSets {
     /// `display_set` → what Agent Screen stored for it.
-    pub sets: std::collections::BTreeMap<String, StoredSet>,
+    pub sets: alloc::collections::BTreeMap<String, StoredSet>,
 }
 
 impl StoredSets {
     pub const fn new() -> Self {
         Self {
-            sets: std::collections::BTreeMap::new(),
+            sets: alloc::collections::BTreeMap::new(),
         }
     }
 
@@ -598,7 +611,7 @@ impl StoredSets {
     }
 
     /// Agent Screen unmirrored and stored arrangement `key` at `at`,
-    /// replacing what its set had, as WindowServer does.
+    /// replacing what its set had, as `WindowServer` does.
     pub fn stored(&mut self, key: &str, at: u64) {
         let set = display_set(key);
         let mut unmirrors: Vec<u64> = self.sets.get(&set).map_or(Vec::new(), |s| {

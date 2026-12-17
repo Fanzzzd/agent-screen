@@ -14,7 +14,7 @@ pub(crate) fn restart_server() -> Result<(), String> {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
             let detail = if !stderr.is_empty() { stderr } else { stdout };
-            log::warn!(
+            tracing::warn!(
                 "adb: kill-server exited {} before restart{}",
                 out.status,
                 if detail.is_empty() {
@@ -26,7 +26,7 @@ pub(crate) fn restart_server() -> Result<(), String> {
         }
         Ok(_) => {}
         Err(err) => {
-            log::warn!("adb: kill-server failed before restart: {err}");
+            tracing::warn!("adb: kill-server failed before restart: {err}");
         }
     }
     let out = run_adb(&["start-server"], Duration::from_secs(8))?;

@@ -16,7 +16,7 @@ pub fn instance() -> Option<String> {
 }
 
 /// The debug app's socket. A build in the "Agent Screen Dev" bundle is the
-/// `dev` instance unless AGENTSCREEN_INSTANCE names another.
+/// `dev` instance unless `AGENTSCREEN_INSTANCE` names another.
 pub fn socket_path() -> PathBuf {
     socket_of(Some(&instance().unwrap_or_else(|| "dev".into())))
 }
@@ -24,13 +24,13 @@ pub fn socket_path() -> PathBuf {
 /// The socket of an instance; `None` is the installed app's, and that of
 /// any bundle not named "Agent Screen Dev", such as the ungranted copy.
 pub fn socket_of(instance: Option<&str>) -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_default();
     let name = match instance {
         Some(i) => format!("control-{i}.sock"),
         None => "control.sock".into(),
     };
-    Path::new(&home)
-        .join("Library/Application Support/Agent Screen")
+    dirs::data_dir()
+        .unwrap_or_default()
+        .join("Agent Screen")
         .join(name)
 }
 
@@ -122,11 +122,11 @@ pub fn bundle_debug() -> Result<()> {
 }
 
 /// Start the debug app's binary. Started from here, it borrows this
-/// terminal's privacy grants. E2E_LOG=FILE keeps its log.
+/// terminal's privacy grants. `E2E_LOG=FILE` keeps its log.
 fn spawn_debug(env: &[(&str, &str)]) -> Result<()> {
     let (stdout, stderr): (Stdio, Stdio) = match std::env::var("E2E_LOG") {
         Ok(file) => {
-            let log = std::fs::File::create(file)?;
+            let log = fs_err::File::create(file)?.into_file();
             (log.try_clone()?.into(), log.into())
         }
         Err(_) => (Stdio::null(), Stdio::null()),
@@ -162,7 +162,6 @@ pub fn stop_debug_app() {
 /// displays under it.
 const DEFAULT_IDLE_SECS: &str = "1000000";
 
-/// The AGENTSCREEN_IDLE_SECS a script's env asks for, else the default.
 fn idle_secs_of(env: &[(&str, &str)]) -> String {
     env.iter()
         .find(|(k, _)| *k == "AGENTSCREEN_IDLE_SECS")
@@ -170,7 +169,7 @@ fn idle_secs_of(env: &[(&str, &str)]) -> String {
         .to_string()
 }
 
-/// `env` with AGENTSCREEN_IDLE_SECS set, and AGENTSCREEN_TEST_UC_PEER
+/// `env` with `AGENTSCREEN_IDLE_SECS` set, and `AGENTSCREEN_TEST_UC_PEER`
 /// `none` unless the script sets it: Auto then keeps the e2e instance's
 /// side whatever Universal Control has stored on this Mac (ADR 0026).
 fn with_idle_secs(env: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -208,15 +207,15 @@ fn started_with(env: &[(String, String)]) -> bool {
     let Some(pid) = debug_pid() else {
         return false;
     };
-    std::fs::read_to_string(env_marker()).is_ok_and(|note| note == env_note(pid, env))
+    fs_err::read_to_string(env_marker()).is_ok_and(|note| note == env_note(pid, env))
 }
 
 /// The debug app as a second instance beside the user's Agent Screen, which
-/// keeps running with its displays. Needs AGENTSCREEN_INSTANCE. Agent-side
+/// keeps running with its displays. Needs `AGENTSCREEN_INSTANCE`. Agent-side
 /// tests run this way at any time: their input goes to app processes, not
 /// to the user's pointer and keyboard.
 ///
-/// The app starts with AGENTSCREEN_IDLE_SECS=1000000 unless `env` sets it,
+/// The app starts with `AGENTSCREEN_IDLE_SECS=1000000` unless `env` sets it,
 /// so the idle tidy never moves displays mid-script. A running instance is
 /// kept only when the marker beside its socket shows it started with this
 /// very env, and is current and the process the marker names; otherwise it
@@ -239,20 +238,20 @@ pub fn start_test_app(env: &[(&str, &str)]) -> Result<()> {
         if current_instance() && started_with(&all) {
             return Ok(());
         }
-        let _ = std::fs::remove_file(env_marker());
+        fs_err::remove_file(env_marker()).ok();
         stop_test_app();
         if listening() {
             bail!("the running test app didn't quit, so the script's build and env can't apply");
         }
     }
-    let _ = std::fs::remove_file(env_marker());
+    fs_err::remove_file(env_marker()).ok();
     let envs: Vec<(&str, &str)> = all.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     spawn_debug(&envs)?;
     if !wait_listening() {
         bail!("the test app didn't start");
     }
     let pid = debug_pid().context("find the test app's pid")?;
-    std::fs::write(env_marker(), env_note(pid, &all)).context("note the test app's env")?;
+    fs_err::write(env_marker(), env_note(pid, &all)).context("note the test app's env")?;
     Ok(())
 }
 
@@ -283,7 +282,7 @@ fn started_at(pid: u32) -> Option<u64> {
     .ok()
 }
 
-/// With AGENTSCREEN_INSTANCE, run `body` in the test app beside the user's,
+/// With `AGENTSCREEN_INSTANCE`, run `body` in the test app beside the user's,
 /// started for it and quit after it; without, in the app that runs.
 pub fn in_test_app(body: impl FnOnce() -> Result<()>) -> Result<()> {
     if instance().is_some() {
@@ -296,7 +295,7 @@ pub fn in_test_app(body: impl FnOnce() -> Result<()>) -> Result<()> {
     result
 }
 
-/// Quit the test instance through its socket; AppleScript would find the
+/// Quit the test instance through its socket; `AppleScript` would find the
 /// user's app by bundle id.
 pub fn stop_test_app() {
     if !listening() {
@@ -304,7 +303,7 @@ pub fn stop_test_app() {
     }
     if let Ok(control) = Control::connect() {
         // The app can quit before it answers; the loop below waits either way.
-        let _ = control.send("debugQuit", json!({}));
+        control.send("debugQuit", json!({})).ok();
     }
     for _ in 0..50 {
         if !listening() {
@@ -318,9 +317,15 @@ pub fn stop_test_app() {
 pub fn start_ungranted_app() -> Result<PathBuf> {
     bundle_debug()?;
     let copy = out().join("Ungranted.app");
-    let copy_str = copy.to_str().unwrap();
+    let copy_str = copy.to_str().expect("e2e paths are valid UTF-8");
     sh("/bin/rm", &["-rf", copy_str])?;
-    sh("/usr/bin/ditto", &[debug_app().to_str().unwrap(), copy_str])?;
+    sh(
+        "/usr/bin/ditto",
+        &[
+            debug_app().to_str().expect("e2e paths are valid UTF-8"),
+            copy_str,
+        ],
+    )?;
     sh(
         "/usr/libexec/PlistBuddy",
         &[

@@ -1,6 +1,8 @@
 //! The `Phones` registry: discovered phones, their display handles, and the
 //! order the user sees them in. Dismissal and attachment live in submodules.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 mod attachment;
 mod dismissal;
 
@@ -14,9 +16,9 @@ use crate::phone::PhoneInfo;
 use crate::phone::PhoneSession;
 use crate::phone::hidden_duplicates;
 use crate::phone::mirrored_usb;
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
-use std::collections::VecDeque;
+use alloc::collections::BTreeMap;
+use alloc::collections::BTreeSet;
+use alloc::collections::VecDeque;
 
 /// Pure state registry for discovered phones, claims, Takeover, Kept phones,
 /// dismissed phones, and pending access requests.
@@ -87,19 +89,17 @@ impl Phones {
     pub fn sync_with_grace(&mut self, discovered: Vec<PhoneInfo>, max_misses: u8) -> Vec<PhoneId> {
         let max_misses = max_misses.max(1);
         let mut seen = BTreeSet::new();
-        for info in discovered {
+        for mut info in discovered {
             seen.insert(info.id.clone());
             self.miss_counts.remove(&info.id);
             if let Some(existing) = self.devices.get_mut(&info.id) {
-                let preserved_size = if info.screen_size.0 > 0 && info.screen_size.1 > 0 {
-                    info.screen_size
-                } else {
-                    existing.info.screen_size
-                };
-                existing.info = PhoneInfo {
-                    screen_size: preserved_size,
-                    ..info
-                };
+                if info.screen_size.0 == 0 || info.screen_size.1 == 0 {
+                    info.screen_size = existing.info.screen_size;
+                }
+                if info.platform == crate::phone::PhonePlatform::IosUsb && !info.available {
+                    existing.attempts.note_probe_miss();
+                }
+                existing.info = info;
             } else {
                 self.devices
                     .insert(info.id.clone(), PhoneSession::new(info));
@@ -124,6 +124,7 @@ impl Phones {
             if *misses >= max_misses {
                 gone.push(id);
             } else if let Some(session) = self.devices.get_mut(&id) {
+                session.attempts.note_probe_miss();
                 session.info.available = false;
                 session.info.status_note =
                     Some("Device temporarily unreachable; reconnecting…".into());
@@ -229,19 +230,6 @@ impl Phones {
 
     pub fn get_mut(&mut self, id: &str) -> Option<&mut PhoneSession> {
         self.devices.get_mut(id)
-    }
-
-    /// A live check found `id`'s connection gone: list it as not ready with
-    /// `note` until discovery sees it ready again. Returns whether it was
-    /// listed as available.
-    pub fn mark_unavailable(&mut self, id: &str, note: &str) -> bool {
-        let Some(session) = self.devices.get_mut(id) else {
-            return false;
-        };
-        let was = session.info.available;
-        session.info.available = false;
-        session.info.status_note = Some(note.to_string());
-        was
     }
 
     /// All discovered phones sorted by live/available/name/id, including

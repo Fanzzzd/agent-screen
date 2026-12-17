@@ -1,16 +1,10 @@
 use super::super::status::seconds;
 use super::*;
 use crate::input_queue::Status;
-use crate::model::Owner as DisplayOwner;
 use crate::popup_hold::Next;
 
-fn display_owner(connection: u64) -> DisplayOwner {
-    DisplayOwner {
-        session_key: format!("session{connection}"),
-        client: "Test".into(),
-        title: "Queue".into(),
-        connection,
-    }
+fn drag(x: f64) -> Plan {
+    drag_plan(1, x)
 }
 
 /// Ask's reference for crossing (d), from 0.1.44: a request asks for
@@ -18,30 +12,20 @@ fn display_owner(connection: u64) -> DisplayOwner {
 /// user's, which a touch ends without restoring (ADR 0013).
 #[test]
 fn in_ask_a_request_asks_and_no_mode_opens_a_grant() {
-    assert_eq!((gate::THREAD.mode)(), crate::autonomy::Mode::Ask);
-    let mut input = queue();
-    input.register(1, &display_owner(1));
-    let owner = input.owner(1, 1).unwrap();
-    let id = input
-        .submit(owner.clone(), "drag".into(), "Move a card".into(), None)
-        .unwrap();
+    assert_eq!((gate::THREAD.mode)(), Mode::Ask);
+    let (mut input, owner) = one();
+    let id = ask(&mut input, &owner, "drag", "Move a card");
     assert!(input.asks(id));
     assert!(!input.mode_waits(id));
     assert!(!input.mode_wanted());
-    assert_eq!(
-        input.status(&owner, Some(id), false)["requests"][0]["waitingOn"],
-        "approval"
-    );
+    assert_eq!(req_status(&input, &owner, id)["waitingOn"], "approval");
     // A look left from Auto or YOLO doesn't outlive the switch to
     // Ask: the request asks for approval.
     input.waiting_on = Some(crate::autonomy::ModeWait::Hands(
         crate::autonomy::Busy::Active,
     ));
-    assert_eq!(
-        input.status(&owner, Some(id), false)["requests"][0]["waitingOn"],
-        "approval"
-    );
-    assert!(input.approve(input.queue.approval()));
+    assert_eq!(req_status(&input, &owner, id)["waitingOn"], "approval");
+    approve(&mut input);
     assert_eq!(input.queue.mode_grant(), None);
     input.revoke();
     assert_eq!(
@@ -52,16 +36,12 @@ fn in_ask_a_request_asks_and_no_mode_opens_a_grant() {
 
 #[test]
 fn approval_never_reports_an_unexecuted_action_as_completed() {
-    let mut input = queue();
-    input.register(1, &display_owner(1));
-    let owner = input.owner(1, 1).unwrap();
-    let id = input
-        .submit(owner.clone(), "drag".into(), "Move a card".into(), None)
-        .unwrap();
-    assert!(input.approve(input.queue.approval()));
-    let state = input.status(&owner, Some(id), false);
-    assert_eq!(state["executorAvailable"], true);
-    assert_eq!(state["requests"][0]["state"], "approved");
+    let (mut input, owner) = one();
+    let id = ask(&mut input, &owner, "drag", "Move a card");
+    approve(&mut input);
+    let status = input.status(&owner, Some(id), false);
+    assert_eq!(status["executorAvailable"], true);
+    assert_eq!(status["requests"][0]["state"], "approved");
     assert!(input.queue.active().is_none());
 }
 
@@ -72,13 +52,9 @@ fn approval_never_reports_an_unexecuted_action_as_completed() {
 #[test]
 fn an_each_request_in_an_open_grant_asks_for_its_own_allow() {
     use crate::input_queue::IDLE_MS;
-    let mut input = queue();
-    input.register(1, &display_owner(1));
-    let owner = input.owner(1, 1).unwrap();
-    input
-        .submit(owner.clone(), "click".into(), "Click Save".into(), None)
-        .unwrap();
-    assert!(input.approve(input.queue.approval()));
+    let (mut input, owner) = one();
+    ask(&mut input, &owner, "click", "Click Save");
+    approve(&mut input);
     let now = input.now();
     let prompt = input
         .queue
@@ -94,57 +70,37 @@ fn an_each_request_in_an_open_grant_asks_for_its_own_allow() {
     let r = input.queue.request(prompt).unwrap();
     assert!(!input.queue.grant_covers(r));
     assert!(!input.approved.contains(&prompt));
-    assert_eq!(
-        input.status(&owner, Some(prompt), false)["requests"][0]["state"],
-        "queued"
-    );
+    assert_eq!(state(&input, &owner, prompt), "queued");
     assert_eq!(input.queue.start(now), None);
     // The grant ends by itself: the prompt's click asks, not lapses.
     assert!(input.queue.tick(now + IDLE_MS + 1));
     let end = input.ending().unwrap();
     input.ended(end);
     assert!(input.asks(prompt));
-    let state = input.status(&owner, Some(prompt), false);
-    assert_eq!(state["requests"][0]["state"], "queued");
-    assert_eq!(state["requests"][0]["waitingOn"], "approval");
-    assert!(input.approve(input.queue.approval()));
+    let req = req_status(&input, &owner, prompt);
+    assert_eq!(req["state"], "queued");
+    assert_eq!(req["waitingOn"], "approval");
+    approve(&mut input);
     assert!(input.queue.request(prompt).unwrap().approved);
     assert_eq!(input.queue.start(input.now()), Some(prompt));
 }
 
 #[test]
 fn an_agent_cannot_see_or_withdraw_another_sessions_request() {
-    let mut input = queue();
-    input.register(1, &display_owner(1));
-    input.register(2, &display_owner(2));
-    let a = input.owner(1, 1).unwrap();
-    let b = input.owner(2, 2).unwrap();
-    let id = input
-        .submit(a, "drag".into(), "Private reason".into(), None)
-        .unwrap();
+    let (mut input, a, b) = two();
+    let id = ask(&mut input, &a, "drag", "Private reason");
     assert!(input.withdraw(&b, id).is_err());
-    assert!(
-        input.status(&b, None, false)["requests"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        !input
-            .status(&b, None, false)
-            .to_string()
-            .contains("Private reason")
-    );
+    let b_status = input.status(&b, None, false);
+    assert!(b_status["requests"].as_array().unwrap().is_empty());
+    assert!(!b_status.to_string().contains("Private reason"));
     assert!(input.owner(1, 2).is_err());
 }
 
 #[test]
 fn a_closed_connection_cannot_submit_work_after_a_display_is_reused() {
-    let mut input = queue();
-    input.register(1, &display_owner(1));
-    let old = input.owner(1, 1).unwrap();
+    let (mut input, old) = one();
     input.disconnect(1);
-    input.register(1, &display_owner(2));
+    input.register(1, &owner(2));
     assert!(
         input
             .submit(old, "late".into(), "Drag".into(), None)
@@ -155,66 +111,32 @@ fn a_closed_connection_cannot_submit_work_after_a_display_is_reused() {
 
 #[test]
 fn done_and_closed_owners_do_not_permanently_fill_the_queue() {
-    let mut input = queue();
-    input.register(1, &display_owner(1));
-    let owner = input.owner(1, 1).unwrap();
+    let (mut input, who) = one();
     for i in 0..crate::input_queue::MAX_SESSION_REQUESTS {
-        input
-            .submit(owner.clone(), format!("drag{i}"), "Drag".into(), None)
-            .unwrap();
+        ask(&mut input, &who, &format!("drag{i}"), "Drag");
     }
     assert!(
         input
-            .submit(owner.clone(), "overflow".into(), "Drag".into(), None)
+            .submit(who.clone(), "overflow".into(), "Drag".into(), None)
             .is_err()
     );
-    input.done(&owner);
+    input.done(&who);
     assert_eq!(input.queue.requests().count(), 0);
-    input
-        .submit(owner, "new".into(), "Drag".into(), None)
-        .unwrap();
+    ask(&mut input, &who, "new", "Drag");
     input.disconnect(1);
     assert_eq!(input.queue.requests().count(), 0);
-    input.register(1, &display_owner(2));
-    let owner = input.owner(1, 2).unwrap();
-    input
-        .submit(owner, "other".into(), "Drag".into(), None)
-        .unwrap();
+    let who = reg(&mut input, 1, 2);
+    ask(&mut input, &who, "other", "Drag");
     input.end_display(1);
     assert_eq!(input.queue.requests().count(), 0);
 }
 
-fn drag(x: f64) -> Plan {
-    let target = WindowTarget {
-        pid: 1,
-        window_id: 1,
-    };
-    let area = Rect::new(0.0, 0.0, 1280.0, 800.0);
-    Plan::Drag(Drag {
-        target,
-        frame: area,
-        drop: target,
-        drop_frame: area,
-        from_pid: target.pid,
-        to_pid: target.pid,
-        area,
-        from: (x, 100.0),
-        to: (x + 50.0, 200.0),
-        flags: 0,
-        aim: None,
-    })
-}
-
 /// A grant Auto opened, with one loan of display 1's session running.
 fn loan_in_auto() -> (InputQueue, Owner, RequestId) {
-    let mut input = queue();
-    input.register(1, &display_owner(1));
-    let owner = input.owner(1, 1).unwrap();
-    let click = input
-        .submit(owner.clone(), "a".into(), "Click".into(), Some(drag(10.0)))
-        .unwrap();
-    assert!(input.open_by_mode(crate::autonomy::Mode::Auto));
-    assert_eq!(input.start_loan().map(|(id, _)| id), Some(click));
+    let (mut input, owner) = one();
+    let click = submit(&mut input, &owner, "a", "Click", Some(drag(10.0)));
+    assert!(input.open_by_mode(Mode::Auto));
+    assert_eq!(start_id(&mut input), Some(click));
     (input, owner, click)
 }
 
@@ -223,11 +145,215 @@ const CARD: Transient = Transient {
     bounds: Rect::new(300.0, 150.0, 240.0, 180.0),
 };
 
-#[test]
-fn a_pop_up_a_real_click_opened_holds_the_modes_grant_past_the_clicks_reply() {
+fn opened_popup() -> (InputQueue, Owner, RequestId) {
     let (mut input, owner, click) = loan_in_auto();
     assert!(input.popup_opened(click, 7, CARD));
     input.finish_loan(click, None, true);
+    (input, owner, click)
+}
+
+fn held_popup() -> (InputQueue, Owner, RequestId) {
+    let (mut input, owner, click) = opened_popup();
+    input.loan_done(&owner, click);
+    (input, owner, click)
+}
+
+fn right_click() -> Plan {
+    click_plan(7, None, 8, "right_click", "Chat")
+}
+
+#[test]
+fn a_real_right_click_needs_a_grant_that_can_hold_the_menu() {
+    for mode in [Mode::Ask, Mode::Auto, Mode::Yolo] {
+        set_mode(mode);
+        for protected in [false, true] {
+            protect(if protected { &[8] } else { &[] });
+            let (mut input, owner) = one();
+            let result = input.submit(
+                owner.clone(),
+                "open".into(),
+                "Menu".into(),
+                Some(right_click()),
+            );
+            if protected || mode == Mode::Ask {
+                assert_eq!(result, Err(crate::real_click::NO_MENU_CLICK.into()));
+                assert_eq!(input.queue.requests().count(), 0);
+                continue;
+            }
+            let open = result.unwrap();
+            assert!(input.open_by_mode(mode));
+            assert_eq!(start_id(&mut input), Some(open));
+            assert!(input.popup_opened(open, 7, CARD));
+            input.finish_loan(open, None, true);
+            input.loan_done(&owner, open);
+            assert_eq!(input.queue.mode_grant(), Some(mode));
+            let pick = click_plan(7, Some(7), 7, "left_click", "Chat");
+            let choose = submit(&mut input, &owner, "pick", "Item", Some(pick));
+            assert_eq!(start_id(&mut input), Some(choose));
+            input.finish_loan(choose, None, true);
+            assert!(input.ending().is_some_and(|end| end.restore));
+        }
+    }
+}
+
+#[test]
+fn allow_before_or_after_a_real_right_click_queues_never_runs_it() {
+    set_mode(Mode::Auto);
+    let (mut input, owner) = one();
+    let open = submit(&mut input, &owner, "open", "Menu", Some(right_click()));
+    approve(&mut input);
+    let next = input.submit(
+        owner.clone(),
+        "other".into(),
+        "Menu".into(),
+        Some(right_click()),
+    );
+    assert_eq!(next, Err(crate::real_click::NO_MENU_CLICK.into()));
+    assert!(input.start_loan().is_none());
+    assert!(input.queue.active().is_none());
+    assert_eq!(
+        req_status(&input, &owner, open)["failure"],
+        crate::real_click::NO_MENU_CLICK
+    );
+    input.loan_done(&owner, open);
+    let end = input.ending().expect("no other request needs the grant");
+    assert!(!end.restore, "a refused right click never took the pointer");
+    assert!(!end.loaned);
+}
+
+#[test]
+fn revoked_allow_cannot_revive_a_waiting_right_click_in_a_later_mode_grant() {
+    for mode in [Mode::Auto, Mode::Yolo] {
+        set_mode(mode);
+        let (mut input, a, b) = two();
+        let first = submit(&mut input, &a, "first", "Drag", Some(drag(1.0)));
+        let open = submit(&mut input, &b, "open", "Menu", Some(right_click()));
+        approve(&mut input);
+        assert_eq!(start_id(&mut input), Some(first));
+        input.revoke();
+        input.finish_loan(first, None, false);
+        settle(&mut input);
+        let fresh = submit(&mut input, &a, "fresh", "Drag", Some(drag(2.0)));
+        assert!(input.open_by_mode(mode));
+        assert_eq!(start_id(&mut input), Some(fresh));
+        assert_eq!(
+            req_status(&input, &b, open)["failure"],
+            crate::real_click::NO_MENU_CLICK
+        );
+        assert!(input.queue.request(open).unwrap().times.started.is_none());
+    }
+}
+
+#[test]
+fn converting_a_mode_grant_stops_a_right_click_behind_the_running_loan() {
+    set_mode(Mode::Auto);
+    protect(&[99]);
+    let (mut input, a, b) = two();
+    let c = reg(&mut input, 3, 3);
+    let first = submit(&mut input, &a, "first", "Drag", Some(drag(1.0)));
+    assert!(input.open_by_mode(Mode::Auto));
+    assert_eq!(start_id(&mut input), Some(first));
+    let open = submit(&mut input, &b, "open", "Menu", Some(right_click()));
+    let protected = click_plan(99, None, 99, "left_click", "Protected");
+    submit(&mut input, &c, "protected", "Click", Some(protected));
+    approve(&mut input);
+    assert_eq!(
+        req_status(&input, &b, open)["failure"],
+        crate::real_click::NO_MENU_CLICK
+    );
+    assert!(input.loan_ok.load(Ordering::Relaxed));
+    input.revoke();
+    input.finish_loan(first, None, false);
+    settle(&mut input);
+    assert!(!input.open_by_mode(Mode::Auto));
+}
+
+#[test]
+fn switching_to_ask_before_a_grant_stops_only_the_waiting_right_click() {
+    set_mode(Mode::Auto);
+    let (mut input, a, b) = two();
+    input.waiting_on = Some(crate::autonomy::ModeWait::Hands(
+        crate::autonomy::Busy::Active,
+    ));
+    let open = submit(&mut input, &a, "open", "Menu", Some(right_click()));
+    let ordinary = submit(&mut input, &b, "drag", "Drag", Some(drag(1.0)));
+    assert_eq!(req_status(&input, &a, open)["waitingOn"], "userActive");
+    assert!(input.queue.grant().is_none());
+
+    set_mode(Mode::Ask);
+    assert!(!input.asks(open));
+    assert!(input.tick());
+    assert_eq!(state(&input, &a, open), "stopped");
+    assert_eq!(
+        req_status(&input, &a, open)["failure"],
+        crate::real_click::NO_MENU_CLICK
+    );
+    assert!(input.queue.request(open).unwrap().times.started.is_none());
+    assert_eq!(input.approval_count(), 1);
+    assert!(input.asks(ordinary));
+    approve(&mut input);
+    run_loan(&mut input, ordinary);
+}
+
+#[test]
+fn hands_line_offers_allow_only_for_work_that_can_run_without_a_popup_hold() {
+    set_mode(Mode::Auto);
+    let (mut input, a, b) = two();
+    let open = submit(&mut input, &a, "open", "Menu", Some(right_click()));
+    gate::advance_ms(30_000);
+    assert!(!input.hands_line(a.display));
+    assert!(input.mode_waits(open));
+
+    let move_item = submit(&mut input, &b, "move", "Drag", Some(drag(1.0)));
+    gate::advance_ms(29_999);
+    assert!(!input.hands_line(b.display));
+    gate::advance_ms(1);
+    assert!(!input.hands_line(a.display));
+    assert!(input.hands_line(b.display));
+    assert!(input.approve_hands(b.display, input.queue.approval()));
+    run_loan(&mut input, move_item);
+    input.loan_done(&b, move_item);
+    settle(&mut input);
+
+    assert!(input.open_by_mode(Mode::Auto));
+    assert_eq!(start_id(&mut input), Some(open));
+}
+
+#[test]
+fn hands_approval_stops_only_right_clicks_on_its_display_even_before_dispatch() {
+    set_mode(Mode::Auto);
+    let (mut input, a, b) = two();
+    let here = submit(&mut input, &a, "here", "Menu", Some(right_click()));
+    let there = submit(&mut input, &b, "there", "Menu", Some(right_click()));
+    assert!(input.approve_hands(a.display, input.queue.approval()));
+    input.revoke();
+    settle(&mut input);
+    assert!(input.open_by_mode(Mode::Auto));
+    assert_eq!(start_id(&mut input), Some(there));
+    assert_eq!(
+        req_status(&input, &a, here)["failure"],
+        crate::real_click::NO_MENU_CLICK
+    );
+}
+
+#[test]
+fn converting_a_running_right_click_to_allow_stops_further_events() {
+    set_mode(Mode::Yolo);
+    protect(&[1]);
+    let (mut input, a, b) = two();
+    let id = submit(&mut input, &a, "open", "Menu", Some(right_click()));
+    assert!(input.open_by_mode(Mode::Yolo));
+    assert_eq!(start_id(&mut input), Some(id));
+    assert!(input.loan_ok.load(Ordering::Relaxed));
+    submit(&mut input, &b, "drag", "Drag", Some(drag(1.0)));
+    approve(&mut input);
+    assert!(!input.loan_ok.load(Ordering::Relaxed));
+    assert!(!input.popup_opened(id, 7, CARD));
+}
+
+#[test]
+fn a_pop_up_a_real_click_opened_holds_the_modes_grant_past_the_clicks_reply() {
+    let (mut input, owner, click) = opened_popup();
     assert_eq!(input.popup_of(click), Some((CARD, true)));
     // The click's call read its result and declared the session done:
     // the grant stays, for the agent's next action in the pop-up.
@@ -249,10 +375,7 @@ fn a_pop_up_a_real_click_opened_holds_the_modes_grant_past_the_clicks_reply() {
 
 #[test]
 fn input_queue_done_ends_the_hold() {
-    let (mut input, owner, click) = loan_in_auto();
-    assert!(input.popup_opened(click, 7, CARD));
-    input.finish_loan(click, None, true);
-    input.loan_done(&owner, click);
+    let (mut input, owner, _) = held_popup();
     input.done(&owner);
     assert!(input.queue.grant().is_none());
     assert!(input.ending().is_some_and(|end| end.restore));
@@ -260,14 +383,10 @@ fn input_queue_done_ends_the_hold() {
 
 #[test]
 fn a_pop_up_in_a_grant_the_user_opened_is_named_and_not_held() {
-    let mut input = queue();
-    input.register(1, &display_owner(1));
-    let owner = input.owner(1, 1).unwrap();
-    let click = input
-        .submit(owner, "a".into(), "Click".into(), Some(drag(10.0)))
-        .unwrap();
-    assert!(input.approve(input.queue.approval()));
-    assert_eq!(input.start_loan().map(|(id, _)| id), Some(click));
+    let (mut input, owner) = one();
+    let click = submit(&mut input, &owner, "a", "Click", Some(drag(10.0)));
+    approve(&mut input);
+    assert_eq!(start_id(&mut input), Some(click));
     assert!(!input.popup_opened(click, 7, CARD));
     input.finish_loan(click, None, true);
     assert_eq!(input.popup_of(click), Some((CARD, false)));
@@ -280,10 +399,7 @@ fn a_pop_up_in_a_grant_the_user_opened_is_named_and_not_held() {
 fn the_grants_end_reads_the_held_pop_up_and_whether_the_session_acted() {
     // The cap, the user's touch or the closed pop-up ended the hold:
     // the session sent nothing since.
-    let (mut input, owner, click) = loan_in_auto();
-    assert!(input.popup_opened(click, 7, CARD));
-    input.finish_loan(click, None, true);
-    input.loan_done(&owner, click);
+    let (mut input, _, click) = held_popup();
     assert!(input.popup_gone(click, None));
     let held = input.take_held().unwrap();
     assert_eq!((held.pid, held.window, held.acted), (7, 77, false));
@@ -291,10 +407,7 @@ fn the_grants_end_reads_the_held_pop_up_and_whether_the_session_acted() {
     assert_eq!(input.take_held(), None);
 
     // The session's next input ran: it may have closed the pop-up.
-    let (mut input, owner, click) = loan_in_auto();
-    assert!(input.popup_opened(click, 7, CARD));
-    input.finish_loan(click, None, true);
-    input.loan_done(&owner, click);
+    let (mut input, _, click) = held_popup();
     // Another hold's input marks nothing, and ends nothing.
     assert!(!input.next_input(click + 1, Next::Other, true, true));
     assert!(!input.held.unwrap().acted);
@@ -304,22 +417,15 @@ fn the_grants_end_reads_the_held_pop_up_and_whether_the_session_acted() {
     assert!(input.take_held().unwrap().acted);
 
     // Its next real click, in the same grant, too.
-    let (mut input, owner, click) = loan_in_auto();
-    assert!(input.popup_opened(click, 7, CARD));
-    input.finish_loan(click, None, true);
-    let more = input
-        .submit(owner, "b".into(), "Click".into(), Some(drag(20.0)))
-        .unwrap();
-    assert_eq!(input.start_loan().map(|(id, _)| id), Some(more));
+    let (mut input, owner, _) = opened_popup();
+    let more = submit(&mut input, &owner, "b", "Click", Some(drag(20.0)));
+    assert_eq!(start_id(&mut input), Some(more));
     assert!(input.take_held().unwrap().acted);
 }
 
 #[test]
 fn typing_keeps_the_hold_and_it_follows_the_apps_results_window() {
-    let (mut input, owner, click) = loan_in_auto();
-    assert!(input.popup_opened(click, 7, CARD));
-    input.finish_loan(click, None, true);
-    input.loan_done(&owner, click);
+    let (mut input, owner, click) = held_popup();
     // Select All, then the query: the app stays in front.
     assert!(!input.next_input(click, Next::Typing, true, true));
     assert!(!input.next_input(click, Next::Typing, true, false));
@@ -344,10 +450,7 @@ fn typing_keeps_the_hold_and_it_follows_the_apps_results_window() {
 fn a_next_input_that_sent_nothing_leaves_the_hold_on() {
     // A background click, refused before its press: the hold stays for
     // the click the agent sends instead.
-    let (mut input, owner, click) = loan_in_auto();
-    assert!(input.popup_opened(click, 7, CARD));
-    input.finish_loan(click, None, true);
-    input.loan_done(&owner, click);
+    let (mut input, owner, click) = held_popup();
     assert!(!input.next_input(click, Next::Other, false, true));
     assert!(input.queue.grant().is_some());
     assert_eq!(
@@ -362,13 +465,9 @@ fn a_next_input_that_sent_nothing_leaves_the_hold_on() {
 
     // A real click, refused by the loan before its press, as when what
     // is under the point changed: the same.
-    let (mut input, owner, click) = loan_in_auto();
-    assert!(input.popup_opened(click, 7, CARD));
-    input.finish_loan(click, None, true);
-    let more = input
-        .submit(owner.clone(), "b".into(), "Click".into(), Some(drag(20.0)))
-        .unwrap();
-    assert_eq!(input.start_loan().map(|(id, _)| id), Some(more));
+    let (mut input, owner, click) = opened_popup();
+    let more = submit(&mut input, &owner, "b", "Click", Some(drag(20.0)));
+    assert_eq!(start_id(&mut input), Some(more));
     input.finish_loan(more, Some("the content changed".into()), false);
     input.loan_done(&owner, more);
     assert!(input.queue.grant().is_some());
@@ -378,21 +477,15 @@ fn a_next_input_that_sent_nothing_leaves_the_hold_on() {
     );
     assert!(input.ending().is_none());
     // One that ran, and opened no pop-up of its own, ends the grant.
-    let again = input
-        .submit(owner, "c".into(), "Click".into(), Some(drag(30.0)))
-        .unwrap();
-    assert_eq!(input.start_loan().map(|(id, _)| id), Some(again));
-    input.finish_loan(again, None, true);
+    let again = submit(&mut input, &owner, "c", "Click", Some(drag(30.0)));
+    run_loan(&mut input, again);
     assert!(input.queue.grant().is_none());
     assert!(input.ending().is_some_and(|end| end.restore));
 }
 
 #[test]
 fn a_grants_end_forgets_the_pop_up_it_was_held_for() {
-    let (mut input, owner, click) = loan_in_auto();
-    assert!(input.popup_opened(click, 7, CARD));
-    input.finish_loan(click, None, true);
-    input.loan_done(&owner, click);
+    let (mut input, _, click) = held_popup();
     assert!(input.popup_gone(click, None));
     let end = input.ending().unwrap();
     input.ended(end);
@@ -401,12 +494,8 @@ fn a_grants_end_forgets_the_pop_up_it_was_held_for() {
 
 #[test]
 fn giving_a_window_away_stops_the_requests_aimed_at_it() {
-    let mut input = queue();
-    input.register(1, &display_owner(1));
-    let owner = input.owner(1, 1).unwrap();
-    let on_it = input
-        .submit(owner, "a".into(), "Drag".into(), Some(drag(10.0)))
-        .unwrap();
+    let (mut input, owner) = one();
+    let on_it = submit(&mut input, &owner, "a", "Drag", Some(drag(10.0)));
     // Another window, or the same window id on another display, is
     // left alone.
     assert_eq!(input.window_given(1, 2), 0);
@@ -424,25 +513,16 @@ fn giving_a_window_away_stops_the_requests_aimed_at_it() {
 
 #[test]
 fn a_grant_keeps_the_loans_it_ran_in_order_until_it_ends() {
-    let mut input = queue();
-    input.register(1, &display_owner(1));
-    input.register(2, &display_owner(2));
-    let first = input.owner(1, 1).unwrap();
-    let second = input.owner(2, 2).unwrap();
-    let a = input
-        .submit(first.clone(), "a".into(), "Drag".into(), Some(drag(10.0)))
-        .unwrap();
-    let b = input
-        .submit(second, "b".into(), "Drag".into(), Some(drag(20.0)))
-        .unwrap();
+    let (mut input, first, second) = two();
+    let a = submit(&mut input, &first, "a", "Drag", Some(drag(10.0)));
+    let b = submit(&mut input, &second, "b", "Drag", Some(drag(20.0)));
     assert!(input.ran().is_empty());
-    assert!(input.approve(input.queue.approval()));
-    assert_eq!(input.start_loan().map(|(id, _)| id), Some(a));
-    input.finish_loan(a, None, true);
+    approve(&mut input);
+    run_loan(&mut input, a);
     // The agent read its result: the request goes, its step stays.
     input.loan_done(&first, a);
     assert!(input.queue.request(a).is_none());
-    assert_eq!(input.start_loan().map(|(id, _)| id), Some(b));
+    assert_eq!(start_id(&mut input), Some(b));
     let ran: Vec<_> = input
         .ran()
         .iter()
@@ -456,30 +536,32 @@ fn a_grant_keeps_the_loans_it_ran_in_order_until_it_ends() {
 }
 
 #[test]
+#[expect(clippy::float_cmp, reason = "exact float equality in timing test")]
 fn a_finished_request_reports_when_it_was_asked_allowed_started_and_ended() {
-    let mut input = queue();
-    input.register(1, &display_owner(1));
-    let owner = input.owner(1, 1).unwrap();
-    let id = input
-        .submit(owner.clone(), "a".into(), "Drag".into(), Some(drag(10.0)))
-        .unwrap();
-    let asked = &input.status(&owner, Some(id), false)["requests"][0];
-    let before = wall_now();
+    let (mut input, owner) = one();
+    let id = submit(&mut input, &owner, "a", "Drag", Some(drag(10.0)));
+    let asked = req_status(&input, &owner, id);
+    let before = gate::wall_ms();
     assert!(asked["timing"]["askedAt"].as_u64().unwrap() <= before);
     assert!(asked["timing"]["askedAt"].as_u64().unwrap() + 60_000 > before);
     assert!(asked["timing"]["allowedAt"].is_null());
     assert!(asked["elapsedSeconds"].as_f64().is_some());
-    assert!(input.approve(input.queue.approval()));
-    assert_eq!(input.start_loan().map(|(id, _)| id), Some(id));
-    input.finish_loan(id, None, true);
-    let state = input.status(&owner, Some(id), false);
-    let r = &state["requests"][0];
+    gate::advance_ms(10);
+    approve(&mut input);
+    gate::advance_ms(15);
+    run_loan(&mut input, id);
+    let r = req_status(&input, &owner, id);
     assert_eq!(r["state"], "completed");
     let timing = &r["timing"];
-    for key in ["askedAt", "allowedAt", "startedAt", "endedAt"] {
-        assert!(timing[key].as_u64().is_some(), "{key}: {timing}");
-    }
-    for key in ["approvalMs", "turnMs", "runMs"] {
+    for key in [
+        "askedAt",
+        "allowedAt",
+        "startedAt",
+        "endedAt",
+        "approvalMs",
+        "turnMs",
+        "runMs",
+    ] {
         assert!(timing[key].as_u64().is_some(), "{key}: {timing}");
     }
     assert!(
@@ -492,12 +574,8 @@ fn a_finished_request_reports_when_it_was_asked_allowed_started_and_ended() {
 
 #[test]
 fn a_call_that_leaves_for_a_takeover_leaves_its_request_detached() {
-    let mut input = queue();
-    input.register(1, &display_owner(1));
-    let owner = input.owner(1, 1).unwrap();
-    let id = input
-        .submit(owner, "a".into(), "Drag".into(), Some(drag(10.0)))
-        .unwrap();
+    let (mut input, owner) = one();
+    let id = submit(&mut input, &owner, "a", "Drag", Some(drag(10.0)));
     let mut registered = input.counts_submitter(id);
     assert!(registered);
     assert!(input.wait_look(Some(id), true, &mut registered, false, false));
@@ -512,19 +590,15 @@ fn a_call_that_leaves_for_a_takeover_leaves_its_request_detached() {
     assert_eq!(input.queue.request(id).unwrap().waiters, 0);
     // Handed back and allowed, the drag no call waits for doesn't run.
     input.takeover(1, false);
-    assert!(input.approve(input.queue.approval()));
+    approve(&mut input);
     assert_eq!(input.start_loan(), None);
     assert_eq!(input.queue.request(id).unwrap().status, Status::Queued);
 }
 
 #[test]
 fn a_click_runs_only_while_a_call_still_waits_for_it() {
-    let mut input = queue();
-    input.register(1, &display_owner(1));
-    let owner = input.owner(1, 1).unwrap();
-    let id = input
-        .submit(owner.clone(), "a".into(), "Drag".into(), Some(drag(10.0)))
-        .unwrap();
+    let (mut input, owner) = one();
+    let id = submit(&mut input, &owner, "a", "Drag", Some(drag(10.0)));
     let mut first = input.counts_submitter(id);
     let mut second = input.attach(id);
     assert!(first && second);
@@ -535,26 +609,20 @@ fn a_click_runs_only_while_a_call_still_waits_for_it() {
     // detaches, before its answer is read.
     assert!(!input.wait_look(Some(id), true, &mut first, true, false));
     assert!(!input.queue.request(id).unwrap().attached());
-    assert!(input.approve(input.queue.approval()));
+    approve(&mut input);
     assert_eq!(input.start_loan(), None);
     // A request with no plan never counted its caller.
-    let ask = input.submit(owner, "b".into(), "Ask".into(), None).unwrap();
-    assert!(!input.counts_submitter(ask) && !input.attach(ask));
+    let ask_id = ask(&mut input, &owner, "b", "Ask");
+    assert!(!input.counts_submitter(ask_id) && !input.attach(ask_id));
 }
 
 #[test]
 fn paused_displays_are_not_presented_as_approved() {
-    let mut input = queue();
-    input.register(1, &display_owner(1));
-    input.register(2, &display_owner(2));
-    let a = input.owner(1, 1).unwrap();
-    let b = input.owner(2, 2).unwrap();
-    let id = input
-        .submit(a.clone(), "a".into(), "Drag".into(), None)
-        .unwrap();
-    input.submit(b, "b".into(), "Drag".into(), None).unwrap();
+    let (mut input, a, b) = two();
+    let id = ask(&mut input, &a, "a", "Drag");
+    ask(&mut input, &b, "b", "Drag");
     input.takeover(1, true);
-    assert!(input.approve(input.queue.approval()));
+    approve(&mut input);
     assert_eq!(
         input.status(&a, Some(id), true)["requests"][0]["state"],
         "takeover"
@@ -565,38 +633,13 @@ fn paused_displays_are_not_presented_as_approved() {
 fn hidden_lapsed_protected_request_is_not_approved_beside_mode_grant() {
     use crate::input_queue::IDLE_MS;
 
-    let mut input = queue();
-    input.register(1, &display_owner(1));
-    input.register(2, &display_owner(2));
-    input.register(3, &display_owner(3));
-    let a = input.owner(1, 1).unwrap();
-    let b = input.owner(2, 2).unwrap();
-    let c = input.owner(3, 3).unwrap();
-    let protected_direct = |pid: i32, x: f64| {
-        Plan::Direct(Direct {
-            area: Rect::new(0.0, 0.0, 1280.0, 800.0),
-            display_name: "Built-in".into(),
-            target_pids: Some(EndpointPids::host_only(pid)),
-            to_pids: None,
-            action: DirectAction::Click {
-                at: (x, 100.0),
-                click: crate::real_click::Click::new(crate::real_click::Button::Left, 1).unwrap(),
-                flags: 0,
-            },
-            needs_allow: true,
-        })
-    };
+    let (mut input, a, b) = two();
+    let c = reg(&mut input, 3, 3);
+    let prot = |pid, x| Some(direct_click(pid, (x, 100.0), true));
     // 1. User approves protected request A (without starting it yet), then
     //    its grant expires on idle while A stays queued (lapsed).
-    let id_a = input
-        .submit(
-            a.clone(),
-            "a".into(),
-            "Protected A".into(),
-            Some(protected_direct(101, 10.0)),
-        )
-        .unwrap();
-    assert!(input.approve(input.queue.approval()));
+    let id_a = submit(&mut input, &a, "a", "Protected A", prot(101, 10.0));
+    approve(&mut input);
     assert!(input.approved.contains(&id_a));
     // Pause display 1 so A cannot start while the user grant times out on
     // idle, leaving A queued but lapsed (still present in `self.approved`).
@@ -604,9 +647,7 @@ fn hidden_lapsed_protected_request_is_not_approved_beside_mode_grant() {
     let now = input.now();
     assert!(!input.queue.tick(now));
     assert!(input.queue.tick(now + IDLE_MS + 1));
-    if let Some(end) = input.ending() {
-        input.ended(end);
-    }
+    settle(&mut input);
     input.takeover(1, false);
     assert!(input.queue.grant().is_none());
     assert!(!input.queue.request(id_a).unwrap().approved);
@@ -616,38 +657,24 @@ fn hidden_lapsed_protected_request_is_not_approved_beside_mode_grant() {
     //    SECOND protected request B arrives and is shown on the approval
     //    card (A is hidden from the card because `self.approved` still
     //    contains A).
-    let unprot = input
-        .submit(c, "u".into(), "Unprotected".into(), Some(drag(30.0)))
-        .unwrap();
-    assert!(input.open_by_mode(crate::autonomy::Mode::Auto));
-    assert_eq!(input.start_loan().map(|(id, _)| id), Some(unprot));
-    let id_b = input
-        .submit(
-            b,
-            "b".into(),
-            "Protected B".into(),
-            Some(protected_direct(202, 20.0)),
-        )
-        .unwrap();
+    let unprot = submit(&mut input, &c, "u", "Unprotected", Some(drag(30.0)));
+    assert!(input.open_by_mode(Mode::Auto));
+    assert_eq!(start_id(&mut input), Some(unprot));
+    let id_b = submit(&mut input, &b, "b", "Protected B", prot(202, 20.0));
     input.tick();
     assert!(input.asks(id_b));
     assert!(!input.asks(id_a));
 
     // Approving the card must approve B ONLY — never the hidden lapsed A.
-    assert!(input.approve(input.queue.approval()));
+    approve(&mut input);
     assert!(input.queue.request(id_b).unwrap().approved);
     assert!(!input.queue.request(id_a).unwrap().approved);
-    assert_eq!(
-        input.status(&a, Some(id_a), false)["requests"][0]["state"],
-        "approval_lapsed"
-    );
+    assert_eq!(state(&input, &a, id_a), "approval_lapsed");
 }
 
 #[test]
 fn long_front_operations_with_same_prefix_never_collide() {
-    let mut input = queue();
-    input.register(1, &display_owner(1));
-    let owner = input.owner(1, 1).unwrap();
+    let (mut input, owner) = one();
     let prefix = "a".repeat(OPERATION_CHARS + 100);
     let op1 = format!("type {{\"text\":\"{prefix}FIRST\"}}");
     let op2 = format!("type {{\"text\":\"{prefix}SECOND\"}}");
@@ -657,16 +684,13 @@ fn long_front_operations_with_same_prefix_never_collide() {
         sha256_hex(b"abc"),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
-    let front = Front {
-        method: "type".into(),
-        params: serde_json::json!({}),
-        pid: 100,
-        app: "Notes".into(),
-        look: None,
-    };
-    let req1 = input
-        .submit_front(owner.clone(), op1.clone(), "Typing".into(), front)
-        .unwrap();
+    let req1 = submit_front(
+        &mut input,
+        &owner,
+        &op1,
+        "Typing",
+        front(FrontMethod::Type, serde_json::json!({}), 100, "Notes"),
+    );
     assert_eq!(input.retry_front(&owner, &op1), Some(req1));
     assert_eq!(input.retry_front(&owner, &op2), None);
 }

@@ -7,7 +7,7 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, instance, json, probe, quit_app, run, running, skip, sleep_ms, start_test_app,
+    Control, check, e2e_main, json, probe, quit_app, run, running, skip, sleep_ms, start_test_app,
     stop_test_app,
 };
 use anyhow::{Context, Result};
@@ -16,19 +16,17 @@ use base64::Engine;
 const SAME: i64 = 12;
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if running("Calculator") {
-        skip("Calculator is running, and may be the user's");
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test();
-        quit_app("Calculator");
-        stop_test_app();
-        result
+    e2e_main(|| {
+        if running("Calculator") {
+            skip("Calculator is running, and may be the user's");
+        }
+        run(|| {
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let result = test();
+            quit_app("Calculator");
+            stop_test_app();
+            result
+        })
     })
 }
 
@@ -36,9 +34,9 @@ fn main() -> ExitCode {
 fn save(reply: &serde_json::Value, name: &str) -> Result<String> {
     let data = base64::engine::general_purpose::STANDARD
         .decode(reply["data"].as_str().context("image data")?)?;
-    std::fs::create_dir_all(agent_screen_tests::out())?;
+    fs_err::create_dir_all(agent_screen_tests::out())?;
     let path = agent_screen_tests::out().join(format!("{name}.png"));
-    std::fs::write(&path, data)?;
+    fs_err::write(&path, data)?;
     Ok(path.to_string_lossy().into_owned())
 }
 

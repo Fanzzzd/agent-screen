@@ -7,37 +7,38 @@
 
 use agent_screen_mcp::AppLink;
 use agent_screen_mcp::endpoint::{Reader, Writer};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-pub struct Fixture(pub PathBuf);
+pub(crate) struct Fixture(pub PathBuf);
 
 impl Fixture {
-    pub fn new(name: &str) -> Self {
+    pub(crate) fn new(name: &str) -> Self {
         let path = PathBuf::from("/tmp").join(format!("as-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir(&path).unwrap();
+        fs_err::remove_dir_all(&path).ok();
+        fs_err::create_dir(&path).expect("create the fixture home directory");
         Self(path)
     }
 
-    pub fn listener(&self, instance: &str) -> tokio::net::UnixListener {
-        tokio::net::UnixListener::bind(self.socket(instance)).unwrap()
+    pub(crate) fn listener(&self, instance: &str) -> tokio::net::UnixListener {
+        tokio::net::UnixListener::bind(self.socket(instance)).expect("bind the fake app socket")
     }
 
     /// Where a pipe started by `command` looks for the app's socket.
-    pub fn socket(&self, instance: &str) -> PathBuf {
+    pub(crate) fn socket(&self, instance: &str) -> PathBuf {
         #[cfg(target_os = "macos")]
         let base = self.0.join("Library/Application Support/Agent Screen");
         #[cfg(not(target_os = "macos"))]
         let base = self.0.join("agent-screen");
-        std::fs::create_dir_all(&base).unwrap();
+        fs_err::create_dir_all(&base).expect("create the app socket directory");
         base.join(format!("control-{instance}.sock"))
     }
 
-    pub fn command(&self, program: &str, instance: &str) -> Command {
+    pub(crate) fn command(&self, program: &str, instance: &str) -> Command {
         let mut command = Command::new(program);
         command
             .env("HOME", &self.0)
@@ -51,13 +52,13 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        fs_err::remove_dir_all(&self.0).ok();
     }
 }
 
 /// The app's v1 handler, in process: answers createDisplay and keeps every
 /// request it gets.
-pub fn fake_app(requests: Arc<Mutex<Vec<Value>>>) -> AppLink {
+pub(crate) fn fake_app(requests: Arc<Mutex<Vec<Value>>>) -> AppLink {
     AppLink::InProcess(Arc::new(move || {
         let (host_writes, app_reads) = tokio::io::duplex(1 << 16);
         let (mut app_writes, host_reads) = tokio::io::duplex(1 << 16);
@@ -65,19 +66,20 @@ pub fn fake_app(requests: Arc<Mutex<Vec<Value>>>) -> AppLink {
         tokio::spawn(async move {
             let mut lines = BufReader::new(app_reads).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                let request: Value = serde_json::from_str(&line).unwrap();
-                let result = match request["method"].as_str().unwrap() {
+                let request: Value =
+                    serde_json::from_str(&line).expect("the pipe writes JSON lines");
+                let result = match request["method"].as_str().expect("a request has a method") {
                     "createDisplay" => {
                         json!({ "displayId": 7, "width": 1280, "height": 800, "scale": 1 })
                     }
                     _ => json!({}),
                 };
-                requests.lock().unwrap().push(request.clone());
+                requests.lock().push(request.clone());
                 let reply = json!({ "id": request["id"], "result": result });
                 app_writes
                     .write_all(format!("{reply}\n").as_bytes())
                     .await
-                    .unwrap();
+                    .expect("write the reply");
             }
         });
         (

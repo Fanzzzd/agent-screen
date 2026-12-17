@@ -116,13 +116,13 @@ impl Viewer {
                     .child(div().size_full().child(screen).with_animation(
                         gpui::ElementId::NamedInteger("screen-in".into(), self.switches),
                         Animation::new(std::time::Duration::from_millis(200)),
-                        gpui::Styled::opacity,
+                        Styled::opacity,
                     ))
                     .when_some(self.sheet.as_ref(), |d, sheet| {
                         d.child(self.sheet_view(sheet, &theme, cx).with_animation(
                             "sheet-in",
                             Animation::new(SHEET_IN).with_easing(gpui::ease_out_quint()),
-                            gpui::Styled::opacity,
+                            Styled::opacity,
                         ))
                     })
                     .when(self.sheet.is_none(), |d| {
@@ -136,7 +136,7 @@ impl Viewer {
                     }),
             );
         // The card draws the one outline and the one shadow (`native::own_shadow`).
-        theme::shadowed(RADIUS, card).into_any_element()
+        theme::shadowed(crate::ui::kit::Panel::Floating, RADIUS, card).into_any_element()
     }
 
     /// The line under the display's name: a drop hint, a Help reason in
@@ -437,7 +437,7 @@ pub(super) fn denied_notice(shell: WeakEntity<Shell>, theme: &Theme) -> impl Int
             None,
             Some(theme.accent),
             theme,
-            move |cx| tell(&shell, cx, super::super::shell::Shell::open_setup),
+            move |cx| tell(&shell, cx, Shell::open_setup),
         )))
 }
 
@@ -481,7 +481,7 @@ pub(super) fn ax_notice(shell: WeakEntity<Shell>, theme: &Theme) -> impl IntoEle
             None,
             Some(theme.accent),
             theme,
-            move |cx| tell(&shell, cx, super::super::shell::Shell::open_setup),
+            move |cx| tell(&shell, cx, Shell::open_setup),
         ))
 }
 

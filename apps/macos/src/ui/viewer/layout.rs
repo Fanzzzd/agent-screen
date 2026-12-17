@@ -154,6 +154,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::float_cmp,
+        reason = "exact pixel coordinates and input deltas are part of this test"
+    )]
     fn card_fits_the_screen() {
         // A 16:10 display on a laptop screen: 62% of the width.
         let (w, h) = Viewer::card_size((1440., 900.), (1728., 1080.));
@@ -169,6 +173,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::float_cmp,
+        reason = "exact pixel coordinates and input deltas are part of this test"
+    )]
     fn phone_card_hugs_portrait_aspect_without_letterboxing() {
         // The screen area: inside the side keys' gutters, if any, the 1-pt
         // border, the side insets, the header and the dock.

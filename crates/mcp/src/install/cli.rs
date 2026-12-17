@@ -5,99 +5,125 @@ use super::{
     CLIENTS, Client, Done, Env, Options, Removed, Skill, State, client, install, server_name,
     skills, status, uninstall,
 };
+use clap::Subcommand;
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 use std::path::Path;
-
-pub const USAGE: &str = "  AgentScreen mcp status [--json]
-                          which agent clients this Mac has and whether they run this copy
-  AgentScreen mcp install [--client <id,...>] [--no-skill] [--dry-run] [--json]
-                          register the MCP server with every client found, or the ones named
-  AgentScreen mcp uninstall [--client <id,...>] [--dry-run] [--json]
-                          remove the server's entry, leaving other servers and settings
-";
 
 pub struct Output {
     pub text: String,
-    /// 0 done, 1 a client failed, 2 the arguments are wrong.
+    /// 0 done, 1 a client failed.
     pub code: i32,
 }
 
-#[derive(Default)]
-struct Args {
-    clients: Option<Vec<&'static Client>>,
-    no_skill: bool,
-    dry_run: bool,
-    json: bool,
+#[derive(Subcommand)]
+pub enum Command {
+    /// Which agent clients this Mac has and whether they run this copy
+    Status {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Register the MCP server with every client found, or the ones named
+    Install {
+        /// Comma-separated client ids to configure
+        #[arg(
+            long,
+            value_name = "id,...",
+            value_delimiter = ',',
+            value_parser = parse_client
+        )]
+        client: Vec<&'static Client>,
+        /// Skip installing the Agent Screen skill
+        #[arg(long)]
+        no_skill: bool,
+        /// Show what would change without writing files
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove the server's entry, leaving other servers and settings
+    Uninstall {
+        /// Comma-separated client ids to remove
+        #[arg(
+            long,
+            value_name = "id,...",
+            value_delimiter = ',',
+            value_parser = parse_client
+        )]
+        client: Vec<&'static Client>,
+        /// Show what would change without writing files
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
-fn parse(args: &[String], allowed: &[&str]) -> Result<Args, String> {
-    let mut parsed = Args::default();
-    let mut rest = args.iter();
-    while let Some(arg) = rest.next() {
-        let (flag, inline) = match arg.split_once('=') {
-            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
-            _ => (arg.as_str(), None),
-        };
-        if !allowed.contains(&flag) {
-            return Err(format!("unknown argument {arg}"));
-        }
-        match flag {
-            "--json" => parsed.json = true,
-            "--no-skill" => parsed.no_skill = true,
-            "--dry-run" => parsed.dry_run = true,
-            "--client" => {
-                let list = inline
-                    .or_else(|| rest.next().cloned())
-                    .ok_or("--client needs a list of clients")?;
-                let mut named = parsed.clients.take().unwrap_or_default();
-                for id in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    let found = client(id).ok_or_else(|| {
-                        let ids: Vec<&str> = CLIENTS.iter().map(|c| c.id).collect();
-                        format!("unknown client {id}; the clients are {}", ids.join(", "))
-                    })?;
-                    if !named.contains(&found) {
-                        named.push(found);
-                    }
-                }
-                if named.is_empty() {
-                    return Err("--client needs a list of clients".into());
-                }
-                parsed.clients = Some(named);
-            }
-            _ => unreachable!("allowed flags are handled"),
+fn parse_client(raw: &str) -> Result<&'static Client, String> {
+    let id = raw.trim();
+    if id.is_empty() {
+        return Err("--client needs a list of clients".into());
+    }
+    client(id).ok_or_else(|| {
+        let ids: Vec<&str> = CLIENTS.iter().map(|c| c.id).collect();
+        format!("unknown client {id}; the clients are {}", ids.join(", "))
+    })
+}
+
+fn dedup_clients(clients: Vec<&'static Client>) -> Option<Vec<&'static Client>> {
+    if clients.is_empty() {
+        return None;
+    }
+    let mut named = Vec::with_capacity(clients.len());
+    for c in clients {
+        if !named.contains(&c) {
+            named.push(c);
         }
     }
-    Ok(parsed)
+    Some(named)
 }
 
-/// Run `mcp <command> <args>` for `exe`. None when `command` isn't one of
-/// these, as for the pipe itself.
-pub fn run(command: &str, args: &[String], exe: &Path, env: &Env) -> Option<Output> {
-    let result = match command {
-        "status" => parse(args, &["--json"]).map(|a| status_output(exe, env, a.json)),
-        "install" => parse(args, &["--client", "--no-skill", "--dry-run", "--json"])
-            .map(|a| install_output(exe, env, a)),
-        "uninstall" => {
-            parse(args, &["--client", "--dry-run", "--json"]).map(|a| uninstall_output(exe, env, a))
-        }
-        _ => return None,
-    };
-    Some(result.unwrap_or_else(|e| Output {
-        text: format!("Agent Screen mcp {command}: {e}\n\nUsage:\n{USAGE}"),
-        code: 2,
-    }))
+/// Execute `AgentScreen mcp status | install | uninstall` for `exe`.
+pub fn run(command: Command, exe: &Path, env: &Env) -> Output {
+    match command {
+        Command::Status { json } => status_output(exe, env, json),
+        Command::Install {
+            client,
+            no_skill,
+            dry_run,
+            json,
+        } => install_output(
+            exe,
+            env,
+            &Options {
+                clients: dedup_clients(client),
+                skill: !no_skill,
+                dry_run,
+            },
+            json,
+        ),
+        Command::Uninstall {
+            client,
+            dry_run,
+            json,
+        } => uninstall_output(exe, env, dedup_clients(client).as_deref(), dry_run, json),
+    }
 }
 
-/// A path as JSON text. serde_json can't write a path that isn't UTF-8,
+/// A path as JSON text. `serde_json` can't write a path that isn't UTF-8,
 /// and `json!` would panic on one.
 fn lossy(path: &Path) -> Value {
     Value::String(path.to_string_lossy().into_owned())
 }
 
-fn pretty(value: Value) -> String {
+fn pretty(value: &Value) -> String {
     format!(
         "{}\n",
-        serde_json::to_string_pretty(&value).unwrap_or_default()
+        serde_json::to_string_pretty(value).unwrap_or_default()
     )
 }
 
@@ -153,7 +179,7 @@ fn status_output(exe: &Path, env: &Env, as_json: bool) -> Output {
             .map(|(who, path, copy)| json!({"for": who, "path": lossy(path), "state": skill_key(copy)}))
             .collect();
         return Output {
-            text: pretty(json!({
+            text: pretty(&json!({
                 "server": server_name(&exe_text),
                 "command": lossy(exe),
                 "args": ["mcp"],
@@ -176,23 +202,27 @@ fn status_output(exe: &Path, env: &Env, as_json: bool) -> Output {
             State::NotConnected => "not connected".to_string(),
             State::InvalidConfig(e) => format!("invalid config, left alone: {e}"),
         };
-        text.push_str(&format!(
-            "{} ({}): {state}, {}\n",
+        writeln!(
+            text,
+            "{} ({}): {state}, {}",
             s.client.name,
             s.client.id,
             s.config.display()
-        ));
+        )
+        .ok();
     }
     if !missing.is_empty() {
-        text.push_str(&format!("Not found on this Mac: {}\n", missing.join(", ")));
+        writeln!(text, "Not found on this Mac: {}", missing.join(", ")).ok();
     }
     for (who, path, copy) in &copies {
         if *copy != skills::Copy::Missing || *who == "shared" {
-            text.push_str(&format!(
-                "Skill ({who}): {}, {}\n",
+            writeln!(
+                text,
+                "Skill ({who}): {}, {}",
                 skill_key(copy),
                 path.display()
-            ));
+            )
+            .ok();
         }
     }
     Output { text, code: 0 }
@@ -233,17 +263,12 @@ fn skill_line(who: &str, skill: &Result<Skill, String>) -> String {
     }
 }
 
-fn install_output(exe: &Path, env: &Env, args: Args) -> Output {
-    let options = Options {
-        clients: args.clients,
-        skill: !args.no_skill,
-        dry_run: args.dry_run,
-    };
-    let report = install(exe, env, &options);
+fn install_output(exe: &Path, env: &Env, options: &Options, as_json: bool) -> Output {
+    let report = install(exe, env, options);
     let failed = report.outcomes.iter().any(|o| o.result.is_err())
-        || report.shared_skill.as_ref().is_some_and(|s| s.is_err());
+        || report.shared_skill.as_ref().is_some_and(Result::is_err);
     let code = i32::from(failed);
-    if args.json {
+    if as_json {
         let clients: Vec<Value> = report
             .outcomes
             .iter()
@@ -264,7 +289,7 @@ fn install_output(exe: &Path, env: &Env, args: Args) -> Output {
             .collect();
         let missing: Vec<&str> = report.missing.iter().map(|c| c.id).collect();
         return Output {
-            text: pretty(json!({
+            text: pretty(&json!({
                 "dry_run": options.dry_run,
                 "server": server_name(&exe.to_string_lossy()),
                 "clients": clients,
@@ -279,10 +304,12 @@ fn install_output(exe: &Path, env: &Env, args: Args) -> Output {
         text.push_str("Dry run: nothing is written.\n");
     }
     if report.outcomes.is_empty() {
-        text.push_str(&format!(
-            "No agent client found. For another MCP client, add a stdio server with command\n{}\nand arguments [\"mcp\"]. See docs/clients.md.\n",
+        writeln!(
+            text,
+            "No agent client found. For another MCP client, add a stdio server with command\n{}\nand arguments [\"mcp\"]. See docs/clients.md.",
             exe.display()
-        ));
+        )
+        .ok();
     }
     for o in &report.outcomes {
         let line = match &o.result {
@@ -293,25 +320,31 @@ fn install_output(exe: &Path, env: &Env, args: Args) -> Output {
             Ok(done) => done.to_string(),
             Err(error) => format!("failed: {error}"),
         };
-        text.push_str(&format!("{}: {line}\n", o.client.name));
+        writeln!(text, "{}: {line}", o.client.name).ok();
         if let Some(skill) = &o.skill {
-            text.push_str(&format!("{}\n", skill_line(o.client.name, skill)));
+            writeln!(text, "{}", skill_line(o.client.name, skill)).ok();
         }
     }
     if let Some(skill) = &report.shared_skill {
-        text.push_str(&format!("{}\n", skill_line("Shared", skill)));
+        writeln!(text, "{}", skill_line("Shared", skill)).ok();
     }
     if !report.missing.is_empty() {
         let names: Vec<&str> = report.missing.iter().map(|c| c.name).collect();
-        text.push_str(&format!("Not found on this Mac: {}\n", names.join(", ")));
+        writeln!(text, "Not found on this Mac: {}", names.join(", ")).ok();
     }
     Output { text, code }
 }
 
-fn uninstall_output(exe: &Path, env: &Env, args: Args) -> Output {
-    let removals = uninstall(exe, env, args.clients.as_deref(), args.dry_run);
+fn uninstall_output(
+    exe: &Path,
+    env: &Env,
+    clients: Option<&[&'static Client]>,
+    dry_run: bool,
+    as_json: bool,
+) -> Output {
+    let removals = uninstall(exe, env, clients, dry_run);
     let code = i32::from(removals.iter().any(|r| r.result.is_err()));
-    if args.json {
+    if as_json {
         let clients: Vec<Value> = removals
             .iter()
             .map(|r| {
@@ -327,8 +360,8 @@ fn uninstall_output(exe: &Path, env: &Env, args: Args) -> Output {
             })
             .collect();
         return Output {
-            text: pretty(json!({
-                "dry_run": args.dry_run,
+            text: pretty(&json!({
+                "dry_run": dry_run,
                 "server": server_name(&exe.to_string_lossy()),
                 "clients": clients,
             })),
@@ -336,7 +369,7 @@ fn uninstall_output(exe: &Path, env: &Env, args: Args) -> Output {
         };
     }
     let mut text = String::new();
-    if args.dry_run {
+    if dry_run {
         text.push_str("Dry run: nothing is written.\n");
     }
     if removals.is_empty() {
@@ -344,14 +377,14 @@ fn uninstall_output(exe: &Path, env: &Env, args: Args) -> Output {
     }
     for r in &removals {
         let line = match &r.result {
-            Ok(Removed::From(path)) if args.dry_run => {
+            Ok(Removed::From(path)) if dry_run => {
                 format!("would be removed from {}", path.display())
             }
             Ok(Removed::From(path)) => format!("removed from {}", path.display()),
             Ok(Removed::NotThere) => "not connected".to_string(),
             Err(error) => format!("failed: {error}"),
         };
-        text.push_str(&format!("{}: {line}\n", r.client.name));
+        writeln!(text, "{}: {line}", r.client.name).ok();
     }
     Output { text, code }
 }

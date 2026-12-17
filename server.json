@@ -1,0 +1,52 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Fanzzzd/agent-screen",
+  "title": "Agent Screen",
+  "description": "Computer use on dedicated virtual displays. Give every AI agent its own screen to run real apps.",
+  "repository": {
+    "url": "https://github.com/Fanzzzd/agent-screen",
+    "source": "github",
+    "id": "1412674402"
+  },
+  "version": "0.1.56",
+  "websiteUrl": "https://agentscreen.app/mcp-clients/",
+  "icons": [
+    {
+      "src": "https://agentscreen.app/apple-touch-icon.png",
+      "mimeType": "image/png",
+      "sizes": [
+        "180x180"
+      ]
+    },
+    {
+      "src": "https://agentscreen.app/logo.svg",
+      "mimeType": "image/svg+xml",
+      "sizes": [
+        "any"
+      ]
+    }
+  ],
+  "_meta": {
+    "io.modelcontextprotocol.registry/publisher-provided": {
+      "app.agentscreen": {
+        "install": {
+          "autoConfigure": "\"/Applications/Agent Screen.app/Contents/MacOS/AgentScreen\" mcp install",
+          "dmg": "https://agentscreen.app/download",
+          "homebrew": [
+            "brew tap fanzzzd/agent-screen",
+            "brew trust fanzzzd/agent-screen",
+            "brew install --cask agent-screen"
+          ]
+        },
+        "license": "MIT",
+        "platform": "macos-15+",
+        "stdio": {
+          "command": "/Applications/Agent Screen.app/Contents/MacOS/AgentScreen",
+          "args": [
+            "mcp"
+          ]
+        }
+      }
+    }
+  }
+}

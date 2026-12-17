@@ -1,5 +1,5 @@
-//! Pacing of type-ahead into a closed pop-up button (#219). AppKit's type
-//! select (CarbonCore's `UCTypeSelect`) and a Chromium select both end a
+//! Pacing of type-ahead into a closed pop-up button (#219). `AppKit`'s type
+//! select (`CarbonCore`'s `UCTypeSelect`) and a Chromium select both end a
 //! search about a second after its last key, measured between the keys'
 //! event times, and Agent Screen stamps each key as it goes out. Between
 //! two keys the app gets a moment to take the last one (the settle), then
@@ -12,7 +12,7 @@
 //! Times are readings of one monotonic clock, as durations since any fixed
 //! start, so tests can drive the pacing with a clock of their own.
 
-use std::time::Duration;
+use core::time::Duration;
 
 /// The longest gap between two keys of a title, from one key going out to
 /// the next. `UCTypeSelect` keeps a search going 1 s after a key and ends it

@@ -1,13 +1,16 @@
 //! Which Agent Session holds a phone, and the Takeover, help and control
-//! requests on it (ADR 0033).
+//! requests on it.
 
 use crate::model::Owner;
+use crate::phone::AttachAttempt;
 use crate::phone::PhoneAccessRequest;
 use crate::phone::PhoneCard;
 use crate::phone::PhoneId;
 use crate::phone::PhonePlatform;
 use crate::phone::PhonePointer;
 use crate::phone::Phones;
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// Whether `(caller_key, caller_conn)` matches `(owner_key, owner_conn)`.
 /// When both sides carry a non-empty `session_key`, session identity takes
@@ -30,25 +33,23 @@ impl Phones {
             .is_some_and(|(key, conn)| owner_matches(key, *conn, session_key, connection))
     }
 
-    /// Attach `owner` to `phone_id`, clearing any prior Kept mark. Returns the
-    /// phone's `attachment_id` (bumped whenever transitioning from detached or
-    /// another session).
+    /// Attach `owner`, clearing Kept. Same-session retries share a generation
+    /// but get distinct attempts so a late failure cannot undo a success.
     pub fn attach(
         &mut self,
         phone_id: &str,
         owner: Owner,
         user_instruction: Option<String>,
-    ) -> Result<u64, &'static str> {
+    ) -> Result<AttachAttempt, String> {
         if self.is_dismissed(phone_id) {
-            return Err("phone has been removed");
+            return Err("phone has been removed".into());
         }
         let Some(phone) = self.devices.get_mut(phone_id) else {
-            return Err("phone not found");
+            return Err("phone not found".into());
         };
-        let same_session = phone
-            .owner
-            .as_ref()
-            .is_some_and(|o| o.session_key == owner.session_key);
+        // Discovery can time out while the approval card is open. For a USB
+        // phone still listed, finish_usb_attach checks the live route.
+        let same_session = phone.held_by(&owner.session_key, owner.connection);
         self.last_owner.insert(
             phone_id.to_string(),
             (owner.session_key.clone(), owner.connection),
@@ -57,6 +58,7 @@ impl Phones {
         if !same_session || phone.attachment_id == 0 {
             self.next_attachment_id += 1;
             phone.attachment_id = self.next_attachment_id;
+            phone.attempts = crate::phone::attachment::Attempts::default();
         }
         if !same_session {
             phone.takeover = false;
@@ -73,7 +75,9 @@ impl Phones {
             phone.user_instruction = user_instruction;
         }
         self.kept.remove(phone_id);
-        Ok(phone.attachment_id)
+        Ok(phone
+            .attempts
+            .start(phone.attachment_id, phone.info.platform))
     }
 
     /// Update structured negotiation intent declared on `use_display` (#412).
@@ -102,6 +106,7 @@ impl Phones {
         };
         let had = phone.owner.take().is_some();
         phone.attachment_id = 0;
+        phone.attempts = crate::phone::attachment::Attempts::default();
         phone.takeover = false;
         phone.help_reason = None;
         phone.help_steps.clear();
@@ -235,7 +240,7 @@ impl Phones {
     /// What the Help Card shows for phones, if anything: the first Phone
     /// Access Request, then a Control Request, then a Help Request the user
     /// hasn't put off, whose phone the Viewer doesn't show and that no
-    /// Takeover answers yet, as for a display (ADR 0033).
+    /// Takeover answers yet, as for a display.
     pub fn card(&self, viewing: Option<&str>) -> Option<PhoneCard> {
         if let Some(request) = self.requests.front() {
             return Some(PhoneCard::Access(request.id));

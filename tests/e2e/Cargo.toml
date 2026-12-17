@@ -1,8 +1,8 @@
 [package]
 name = "agent-screen-tests"
 version = "0.0.0"
-edition = "2024"
-license = "MIT"
+edition.workspace = true
+license.workspace = true
 publish = false
 description = "Scripts that drive a running Agent Screen through its control socket and its MCP server."
 
@@ -10,18 +10,25 @@ description = "Scripts that drive a running Agent Screen through its control soc
 path = "src/lib.rs"
 
 [dependencies]
-agent-screen-model = { path = "../../crates/model" }
-agent-screen-store = { path = "../../crates/store" }
-anyhow = "1"
-libc = "0.2"
-base64 = "0.22"
+agent-screen-model.workspace = true
+agent-screen-store.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+dirs.workspace = true
+fs-err.workspace = true
+libc.workspace = true
+base64.workspace = true
 md-5 = "0.10"
+parking_lot.workspace = true
+percent-encoding = "2"
 png = "0.18"
-regex = "1"
-rusqlite = { version = "0.41", features = ["bundled"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
+regex.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+strum.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

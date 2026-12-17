@@ -6,6 +6,8 @@
 /// Returns `None` for non-ASCII text, control/newline characters, or strings
 /// containing `%` (Android's `input text` expands `%s` after shell unescaping,
 /// mangling literal `%` characters; callers fall back to IME/clipboard paste).
+#[cfg(not(test))]
+use crate::prelude::*;
 pub fn adb_escape_ascii(text: &str) -> Option<String> {
     if !text.is_ascii() {
         return None;

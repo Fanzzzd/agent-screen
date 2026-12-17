@@ -1,13 +1,13 @@
 //! Web pages in a browser on an Agent Display, through Safari, which it
 //! starts and quits:
-//! - the first click after launch_app lands, in an app just started (whose
+//! - the first click after `launch_app` lands, in an app just started (whose
 //!   first click only makes its window key) and on a page whose script
-//!   arrives late (launch_app waits for the page to load);
+//!   arrives late (`launch_app` waits for the page to load);
 //! - a URL opened while Safari runs goes to the new window, not the one
 //!   Safari had active;
 //! - a click on an item of a page's select menu chooses it.
 //!
-//!     AGENTSCREEN_INSTANCE=e2e cargo e2e browsers
+//!     `AGENTSCREEN_INSTANCE=e2e` cargo e2e browsers
 
 use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead, BufReader, Write};
@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use agent_screen_tests::{
     McpClient, Window, allow_on_your_screen, check, cut, in_test_app, instance, json, now_ms,
-    quit_app, run, running, skip, sleep_ms, wait_for_idle,
+    quit_app, round_i64, run, running, skip, sleep_ms, wait_for_idle,
 };
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -42,7 +42,7 @@ struct Server {
 }
 
 impl Server {
-    fn start() -> Result<Server> {
+    fn start() -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         let stopped = Arc::new(AtomicBool::new(false));
@@ -54,18 +54,18 @@ impl Server {
                 }
                 if let Ok(stream) = stream {
                     std::thread::spawn(move || {
-                        let _ = respond(stream);
+                        respond(stream).ok();
                     });
                 }
             }
         });
-        Ok(Server { port, stopped })
+        Ok(Self { port, stopped })
     }
 
     fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         // Wakes the accept loop so it sees the flag.
-        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        TcpStream::connect(("127.0.0.1", self.port)).ok();
     }
 }
 
@@ -114,8 +114,8 @@ fn main() -> ExitCode {
     run(|| {
         let server = Server::start()?;
         let dir = std::env::temp_dir().join(format!("agent-screen-browsers-{}", now_ms()));
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(
+        fs_err::create_dir_all(&dir)?;
+        fs_err::write(
             dir.join("select.html"),
             r#"<!doctype html><title>picked none</title>
 <style>body{margin:40px}select{font-size:24px;width:400px}</style>
@@ -137,12 +137,15 @@ fn test(port: u16, dir: &Path) -> Result<()> {
         .display_id()
         .context("create_display gave no display_id")?;
     let result = browse(&client, display_id, port, dir);
-    let _ = client.tool("end_display", json!({ "display_id": display_id }));
+    client
+        .tool("end_display", json!({ "display_id": display_id }))
+        .ok();
     quit_safari();
     client.close();
     result
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn browse(client: &McpClient, display_id: u64, port: u16, dir: &Path) -> Result<()> {
     let shot = client.tool(
         "computer",
@@ -181,8 +184,8 @@ fn browse(client: &McpClient, display_id: u64, port: u16, dir: &Path) -> Result<
                 "display_id": display_id,
                 "action": "left_click",
                 "coordinate": [
-                    ((w.x + w.width / 2.0) * scale).round() as i64,
-                    ((w.y + w.height * 0.6) * scale).round() as i64,
+                    round_i64((w.x + w.width / 2.0) * scale),
+                    round_i64((w.y + w.height * 0.6) * scale),
                 ],
             }),
         )
@@ -278,7 +281,7 @@ fn browse(client: &McpClient, display_id: u64, port: u16, dir: &Path) -> Result<
             json!({ "display_id": display_id, "action": "screenshot" }),
         )?;
         let rows = 4.0;
-        let item = [x, y + (rows * 24.0 * scale).round() as i64];
+        let item = [x, y + round_i64(rows * 24.0 * scale)];
         client.tool(
             "computer",
             json!({ "display_id": display_id, "action": "left_click", "coordinate": item }),

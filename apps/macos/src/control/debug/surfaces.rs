@@ -1,6 +1,6 @@
 use super::windows_debug::transit_state;
-use super::{Args, AsyncApp, ControlError, Core, Entity, Value, json, off};
-use crate::control::agent::{display, usable};
+use super::{Args, AsyncApp, ControlError, Core, Entity, Value, display, json, off, usable};
+use crate::control::server::cast;
 use crate::mac::cg;
 use crate::model::{DisplayId, WindowTarget};
 use agent_screen_model::held::{Held, Place};
@@ -22,7 +22,7 @@ fn park_state(
         "side": crate::mac::display::side().as_str(),
         "settingSide": park.side.as_str(),
         "mode": park.mode.as_str(),
-        "recommended": recommended.map(|s| s.as_str()),
+        "recommended": recommended.map(agent_screen_model::arrangement::Side::as_str),
         "saved": crate::park_side::saved(),
     }))
 }
@@ -53,7 +53,7 @@ pub(super) fn debug_displays_arrange(
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let action = p.require_str("action")?;
-    let id = p.int("id").map(|v| v as DisplayId);
+    let id = p.int("id").map(cast::display_id);
     let to = p.number("x").zip(p.number("y"));
     let fail = p.flag("fail");
     let hold = p.flag("hold");
@@ -75,7 +75,7 @@ pub(super) async fn debug_show(
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let surface = p.string("surface").unwrap_or_else(|| "viewer".into());
-    let id = p.int("displayId").unwrap_or(0) as DisplayId;
+    let id = cast::display_id(p.int("displayId").unwrap_or(0));
     // The glow and Input Bar previews show on the user's real screens, and
     // the Input Queue, Autonomy and saved-setting surfaces answer for the
     // user: `debug_gate` keeps them to the e2e instance.
@@ -94,9 +94,53 @@ pub(super) async fn debug_show(
         }
         None => surface,
     };
+    if let Some(shown) = on_stage_or_waiting(core, connection, p, id, &surface, cx)? {
+        return Ok(shown);
+    }
+    queue_previews(core, connection, p, id, &surface, cx)?;
+    if let Some(shown) = settings_surfaces(core, id, &surface, cx)? {
+        return Ok(shown);
+    }
+    if let Some(shown) = waiting_surfaces(core, p, id, &surface, cx)? {
+        return Ok(shown);
+    }
+    if let Some(shown) = window_request_card(core, p, id, &surface, cx).await? {
+        return Ok(shown);
+    }
+    // `x` and `y`, in global top-left points, open a Give or Take
+    // Back menu there instead of at the pointer.
+    let menu_at = p.number("x").zip(p.number("y"));
+    let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
+    shell
+        .update(cx, |shell, cx| {
+            shell.debug_menu_at = menu_at;
+            shell.debug_phone = p.string("phoneId").filter(|s| !s.is_empty());
+            let shown = shell.debug_show(&surface, id, cx);
+            // A surface that opened no menu leaves no point for
+            // the next real one.
+            shell.debug_menu_at = None;
+            shell.debug_phone = None;
+            shown
+        })
+        .map_err(|e| ControlError::failed(e.to_string()))?
+        .map_err(ControlError::invalid)?;
+    cx.background_executor()
+        .timer(Duration::from_millis(900))
+        .await;
+    Ok(json!({}))
+}
+
+fn on_stage_or_waiting(
+    core: &Entity<Core>,
+    connection: u64,
+    p: &Args<'_>,
+    id: DisplayId,
+    surface: &str,
+    cx: &mut AsyncApp,
+) -> Result<Option<Value>, ControlError> {
     #[cfg(debug_assertions)]
     if surface == "userStage" {
-        usable(core, connection, p, id, "debugShow", cx)?;
+        usable(core, connection, p, id, None, cx)?;
         let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
         let selected = shell
             .update(cx, |shell, cx| shell.stage_display(cx) == Some(id))
@@ -105,24 +149,25 @@ pub(super) async fn debug_show(
         if !held || !selected || !cg::is_agent_screen(id) || !cg::is_online(id) {
             return Err(ControlError::invalid(
                 "userStage requires this session's selected live stage display",
-            ));
+            ))
+            .map(Some);
         }
         cg::debug_user_stage(id, connection);
-        return Ok(json!({}));
+        return Ok(Some(json!({})));
     }
     // The display's Window Turn line on its tile (ADR 0030): who waits
     // for its window, or where its window is for now.
     if surface == "turn-line" {
         display(core, p, true, cx)?;
-        return Ok(core.read_with(
+        return Ok(Some(core.read_with(
             cx,
             |c, _| json!({ "line": crate::ui::status::turn_line(c, id) }),
-        ));
+        )));
     }
     // An action that has waited 30 s for the user to leave an app, as
     // its display's card and the Viewer header say. It never runs.
     if surface == "waiting-line" {
-        usable(core, connection, p, id, "debugShow", cx)?;
+        usable(core, connection, p, id, None, cx)?;
         let app = p.string("app").unwrap_or_else(|| "Dia".into());
         core.update(cx, |c, cx| -> Result<(), ControlError> {
             let owner = c
@@ -135,10 +180,48 @@ pub(super) async fn debug_show(
             cx.notify();
             Ok(())
         })?;
-        return Ok(json!({}));
+        return Ok(Some(json!({})));
     }
+    Ok(None)
+}
+
+fn submit_preview(
+    core: &Entity<Core>,
+    connection: u64,
+    id: DisplayId,
+    (op, reason): (String, &str),
+    detach: bool,
+    cx: &mut AsyncApp,
+    build: impl FnOnce(&Core) -> Option<agent_screen_model::input_queue::Plan>,
+) -> Result<(), ControlError> {
+    core.update(cx, |c, cx| {
+        let owner = c
+            .input_queue
+            .owner(id, connection)
+            .map_err(ControlError::invalid)?;
+        let plan = build(c);
+        let request = c
+            .input_queue
+            .submit(owner, op, reason.into(), plan)
+            .map_err(ControlError::invalid)?;
+        if detach {
+            c.input_queue.detach(request);
+        }
+        cx.notify();
+        Ok(())
+    })
+}
+
+fn queue_previews(
+    core: &Entity<Core>,
+    connection: u64,
+    p: &Args<'_>,
+    id: DisplayId,
+    surface: &str,
+    cx: &mut AsyncApp,
+) -> Result<(), ControlError> {
     if matches!(
-        surface.as_str(),
+        surface,
         "input-queue"
             | "input-queue-approved"
             | "input-queue-drags"
@@ -149,154 +232,173 @@ pub(super) async fn debug_show(
             | "input-queue-decline"
             | "input-bar-stop"
     ) {
-        usable(core, connection, p, id, "debugShow", cx)?;
+        usable(core, connection, p, id, None, cx)?;
         // A new preview's steps replace an earlier preview's.
         if !matches!(
-            surface.as_str(),
+            surface,
             "input-queue-allow" | "input-queue-decline" | "input-bar-stop"
         ) {
             crate::ui::cards::help::preview_steps(Vec::new());
         }
     }
-    // The card for a menu item an Electron app needs a real click
-    // for. Its call never waits, so the request never runs.
     if surface == "input-queue-menu" {
-        core.update(cx, |c, cx| -> Result<(), ControlError> {
-            let owner = c
-                .input_queue
-                .owner(id, connection)
-                .map_err(ControlError::invalid)?;
-            let item = agent_screen_model::input_queue::MenuItem {
-                target: WindowTarget {
-                    pid: 0,
-                    window_id: 0,
-                },
-                area: cg::display_bounds(id),
-                app: p.string("app").unwrap_or_else(|| "Slack".into()),
-                path: vec![(4, "Go".into()), (1, "Back".into())],
-            };
-            let request = c
-                .input_queue
-                .submit(
-                    owner,
-                    format!("preview-menu:{id}"),
-                    "Preview a menu item that needs a real click".into(),
-                    Some(agent_screen_model::input_queue::Plan::MenuItem(item)),
-                )
-                .map_err(ControlError::invalid)?;
-            c.input_queue.detach(request);
-            cx.notify();
-            Ok(())
-        })?;
+        let item = agent_screen_model::input_queue::MenuItem {
+            target: WindowTarget {
+                pid: 0,
+                window_id: 0,
+            },
+            area: cg::display_bounds(id),
+            app: p.string("app").unwrap_or_else(|| "Slack".into()),
+            path: vec![(4, "Go".into()), (1, "Back".into())],
+        };
+        submit_preview(
+            core,
+            connection,
+            id,
+            (
+                format!("preview-menu:{id}"),
+                "Preview a menu item that needs a real click",
+            ),
+            true,
+            cx,
+            |_| Some(agent_screen_model::input_queue::Plan::MenuItem(item)),
+        )?;
     }
-    // Drags across a board on the display, `count` of them (1 to
-    // 3, default 3): one request, whose call never waits, so it
-    // never runs, even allowed, and the rest shown after it, then
-    // a click with `presses` when given. `input-queue-running`
-    // allows it and shows the second as running.
-    if matches!(
-        surface.as_str(),
-        "input-queue-drags" | "input-queue-running"
-    ) {
-        let count = p.int("count").unwrap_or(3).clamp(1, 3) as usize;
-        core.update(cx, |c, cx| -> Result<(), ControlError> {
-            let owner = c
-                .input_queue
-                .owner(id, connection)
-                .map_err(ControlError::invalid)?;
-            let area = cg::display_bounds(id);
-            // The design's paths, on a 1280 by 800 board.
-            let paths = [
-                ((450.0, 179.0), (1094.0, 320.0)),
-                ((450.0, 269.0), (772.0, 232.0)),
-                ((260.0, 500.0), (340.0, 500.0)),
-            ];
-            let at = |(x, y): (f64, f64)| {
-                (
-                    area.x + x / 1280.0 * area.width,
-                    area.y + y / 800.0 * area.height,
-                )
-            };
-            let drags = paths.into_iter().take(count).map(|(from, to)| {
-                agent_screen_model::input_queue::Plan::Drag(agent_screen_model::input_queue::Drag {
-                    target: WindowTarget {
-                        pid: 0,
-                        window_id: 0,
-                    },
-                    frame: area,
-                    drop: WindowTarget {
-                        pid: 0,
-                        window_id: 0,
-                    },
-                    drop_frame: area,
-                    from_pid: 0,
-                    to_pid: 0,
-                    area,
-                    from: at(from),
-                    to: at(to),
-                    flags: 0,
-                    aim: None,
-                })
-            });
-            let click = p.int("presses").map(|presses| {
-                agent_screen_model::input_queue::Plan::Click(preview_click(
-                    area,
-                    presses,
-                    p,
-                    c.input_queue.now(),
-                ))
-            });
-            let mut plans = drags.chain(click);
-            // A session waits on one request at a time, so the
-            // first is a real request and the rest only show.
-            let first = plans.next().expect("one preview drag");
-            let request = c
-                .input_queue
-                .submit(
-                    owner,
-                    format!("preview-drag:{id}"),
-                    "Preview a drag that needs the real pointer".into(),
-                    Some(first),
-                )
-                .map_err(ControlError::invalid)?;
-            c.input_queue.detach(request);
-            crate::ui::cards::help::preview_steps(plans.map(|plan| (id, plan)).collect());
-            cx.notify();
-            Ok(())
-        })?;
+    if matches!(surface, "input-queue-drags" | "input-queue-running") {
+        preview_drags(core, connection, p, id, cx)?;
     }
     // A click with `presses` (1 to 3, default 1) in `app`'s window
     // `title` (default WeCom, Chats), on a chat list's row. Its
     // call never waits, so it never runs, even allowed.
     if surface == "input-queue-click" {
         let presses = p.int("presses").unwrap_or(1);
-        core.update(cx, |c, cx| -> Result<(), ControlError> {
-            let owner = c
-                .input_queue
-                .owner(id, connection)
-                .map_err(ControlError::invalid)?;
-            let plan = preview_click(cg::display_bounds(id), presses, p, c.input_queue.now());
-            let request = c
-                .input_queue
-                .submit(
-                    owner,
-                    format!("preview-click:{id}"),
-                    "Preview a click that needs the real pointer".into(),
-                    Some(agent_screen_model::input_queue::Plan::Click(plan)),
-                )
-                .map_err(ControlError::invalid)?;
-            c.input_queue.detach(request);
-            cx.notify();
-            Ok(())
-        })?;
+        submit_preview(
+            core,
+            connection,
+            id,
+            (
+                format!("preview-click:{id}"),
+                "Preview a click that needs the real pointer",
+            ),
+            true,
+            cx,
+            |c| {
+                Some(agent_screen_model::input_queue::Plan::Click(preview_click(
+                    cg::display_bounds(id),
+                    presses,
+                    p,
+                    c.input_queue.now(),
+                )))
+            },
+        )?;
     }
+    // Allow itself, through the shell, comes after this.
+    if matches!(surface, "input-queue" | "input-queue-approved") {
+        submit_preview(
+            core,
+            connection,
+            id,
+            (
+                format!("preview:{id}"),
+                "Preview a queued drag on this display",
+            ),
+            false,
+            cx,
+            |_| None,
+        )?;
+    }
+    Ok(())
+}
+
+fn preview_drags(
+    core: &Entity<Core>,
+    connection: u64,
+    p: &Args<'_>,
+    id: DisplayId,
+    cx: &mut AsyncApp,
+) -> Result<(), ControlError> {
+    let count = cast::count(p.int("count").unwrap_or(3).clamp(1, 3));
+    core.update(cx, |c, cx| -> Result<(), ControlError> {
+        let owner = c
+            .input_queue
+            .owner(id, connection)
+            .map_err(ControlError::invalid)?;
+        let area = cg::display_bounds(id);
+        // The design's paths, on a 1280 by 800 board.
+        let paths = [
+            ((450.0, 179.0), (1094.0, 320.0)),
+            ((450.0, 269.0), (772.0, 232.0)),
+            ((260.0, 500.0), (340.0, 500.0)),
+        ];
+        let at = |(x, y): (f64, f64)| {
+            (
+                area.x + x / 1280.0 * area.width,
+                area.y + y / 800.0 * area.height,
+            )
+        };
+        let drags = paths.into_iter().take(count).map(|(from, to)| {
+            agent_screen_model::input_queue::Plan::Drag(agent_screen_model::input_queue::Drag {
+                target: WindowTarget {
+                    pid: 0,
+                    window_id: 0,
+                },
+                frame: area,
+                drop: WindowTarget {
+                    pid: 0,
+                    window_id: 0,
+                },
+                drop_frame: area,
+                from_pid: 0,
+                to_pid: 0,
+                area,
+                from: at(from),
+                to: at(to),
+                flags: 0,
+                aim: None,
+            })
+        });
+        let click = p.int("presses").map(|presses| {
+            agent_screen_model::input_queue::Plan::Click(preview_click(
+                area,
+                presses,
+                p,
+                c.input_queue.now(),
+            ))
+        });
+        let mut plans = drags.chain(click);
+        // A session waits on one request at a time, so the
+        // first is a real request and the rest only show.
+        let first = plans.next().expect("one preview drag");
+        let request = c
+            .input_queue
+            .submit(
+                owner,
+                format!("preview-drag:{id}"),
+                "Preview a drag that needs the real pointer".into(),
+                Some(first),
+            )
+            .map_err(ControlError::invalid)?;
+        c.input_queue.detach(request);
+        crate::ui::cards::help::preview_steps(plans.map(|plan| (id, plan)).collect());
+        cx.notify();
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn settings_surfaces(
+    core: &Entity<Core>,
+    id: DisplayId,
+    surface: &str,
+    cx: &mut AsyncApp,
+) -> Result<Option<Value>, ControlError> {
     // The side Agent Displays park on (ADR 0026), as a click on that
     // segment of Settings' row, without opening Settings; or Settings
     // opened at the row. The e2e instance only: a test never moves the
     // developer's displays.
     // The Transit Display's tile in Peek, held open, or Settings at its
     // row; both answer what waits there (ADR 0031).
-    if matches!(surface.as_str(), "transitTile" | "transitSetting") {
+    if matches!(surface, "transitTile" | "transitSetting") {
         let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
         let shown = if surface == "transitTile" {
             "peek"
@@ -307,9 +409,9 @@ pub(super) async fn debug_show(
             .update(cx, |shell, cx| shell.debug_show(shown, id, cx))
             .map_err(|e| ControlError::failed(e.to_string()))?
             .map_err(ControlError::failed)?;
-        return Ok(core.read_with(cx, |c, _| transit_state(c)));
+        return Ok(Some(core.read_with(cx, |c, _| transit_state(c))));
     }
-    if let Some(choice) = match surface.as_str() {
+    if let Some(choice) = match surface {
         "setup-displays" => Some(None),
         "displays-auto" | "displays-left" | "displays-right" => {
             Some(agent_screen_model::arrangement::ParkChoice::parse(
@@ -320,21 +422,22 @@ pub(super) async fn debug_show(
     } {
         let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
         let changed = shell
-            .update(cx, |shell, cx| match choice {
-                Some(choice) => shell.choose_park(choice, cx),
-                None => {
+            .update(cx, |shell, cx| {
+                if let Some(choice) = choice {
+                    shell.choose_park(choice, cx)
+                } else {
                     shell.show_setup_pane(agent_screen_model::settings::Pane::Displays, cx);
                     false
                 }
             })
             .map_err(|e| ControlError::failed(e.to_string()))?;
-        return park_state(&shell, changed, cx);
+        return park_state(&shell, changed, cx).map(Some);
     }
     // The update channel (ADR 0012), as a click on that segment of
     // Settings' Updates row, without opening Settings; or Settings opened
     // at the row. The e2e instance only: it keeps its channel in
     // `update-channel-e2e.json`, never the user's file.
-    if let Some(channel) = match surface.as_str() {
+    if let Some(channel) = match surface {
         "setup-updates" => Some(None),
         "update-stable" => Some(Some(agent_screen_model::update::Channel::Stable)),
         "update-nightly" => Some(Some(agent_screen_model::update::Channel::Nightly)),
@@ -342,24 +445,24 @@ pub(super) async fn debug_show(
     } {
         let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
         let changed = shell
-            .update(cx, |shell, cx| match channel {
-                Some(channel) => shell.choose_update_channel(channel, cx),
-                None => {
+            .update(cx, |shell, cx| {
+                if let Some(channel) = channel {
+                    shell.choose_update_channel(channel, cx)
+                } else {
                     shell.show_setup_pane(agent_screen_model::settings::Pane::Updates, cx);
                     false
                 }
             })
             .map_err(|e| ControlError::failed(e.to_string()))?;
-        return Ok(json!({
+        return Ok(Some(json!({
             "changed": changed,
             "channel": crate::mac::update::channel().as_str(),
             "feed": crate::mac::update::feed(),
-        }));
+        })));
     }
     // The mode, as the user would change it, on the e2e instance only:
     // a test never changes the developer's mode (ADR 0025).
-    if let Some(change) = autonomy_surface(&surface) {
-        use crate::autonomy::Source;
+    if let Some(change) = autonomy_surface(surface) {
         let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
         let before = (
             crate::autonomy::mode(),
@@ -367,49 +470,7 @@ pub(super) async fn debug_show(
             crate::autonomy::unrestricted(),
         );
         let done = shell
-            .update(cx, |shell, cx| -> Result<(), ControlError> {
-                match change {
-                    AutonomyChange::Setup => {
-                        shell.show_setup_pane(agent_screen_model::settings::Pane::Autonomy, cx)
-                    }
-                    AutonomyChange::Choose(mode) => {
-                        shell.choose_autonomy(mode, Source::Settings, cx)
-                    }
-                    AutonomyChange::UserDisplays(on) => {
-                        shell.choose_user_displays(on, Source::Settings, cx)
-                    }
-                    AutonomyChange::Unrestricted(on) => {
-                        shell.choose_unrestricted(on, Source::Settings, cx)
-                    }
-                    AutonomyChange::Confirm if !shell.yolo_confirming() => {
-                        return Err(ControlError::invalid(
-                            "YOLO's confirmation is not showing: debugShow autonomy-yolo first",
-                        ));
-                    }
-                    AutonomyChange::Confirm => shell.confirm_yolo(Source::Settings, cx),
-                    AutonomyChange::Cancel => shell.cancel_yolo(cx),
-                    AutonomyChange::UnrestrictedConfirm if !shell.unrestricted_confirming() => {
-                        return Err(ControlError::invalid(
-                            "No restrictions' confirmation is not showing: debugShow autonomy-unrestricted-on first",
-                        ));
-                    }
-                    AutonomyChange::UnrestrictedConfirm => {
-                        shell.confirm_unrestricted(Source::Settings, cx)
-                    }
-                    AutonomyChange::UnrestrictedCancel => shell.cancel_unrestricted(cx),
-                    AutonomyChange::UserDisplaysConfirm if !shell.user_displays_confirming() => {
-                        return Err(ControlError::invalid(
-                            "Allow agents on your screens' confirmation is not showing: debugShow autonomy-user-displays-on first",
-                        ));
-                    }
-                    AutonomyChange::UserDisplaysConfirm => {
-                        shell.confirm_user_displays(Source::Settings, cx)
-                    }
-                    AutonomyChange::UserDisplaysCancel => shell.close_confirm(cx),
-                    AutonomyChange::Stop => shell.stop_autonomy(Source::Chord, cx),
-                }
-                Ok(())
-            })
+            .update(cx, |shell, cx| apply_autonomy(shell, change, cx))
             .map_err(|e| ControlError::failed(e.to_string()))?;
         done?;
         let (confirming, unrestricted_confirming, user_displays_confirming) = shell
@@ -424,7 +485,7 @@ pub(super) async fn debug_show(
         let mode = crate::autonomy::mode();
         let user_displays = crate::autonomy::user_displays();
         let unrestricted = crate::autonomy::unrestricted();
-        return Ok(json!({
+        return Ok(Some(json!({
             "changed": (mode, user_displays, unrestricted) != before,
             "mode": mode.as_str(),
             "allowUserDisplays": user_displays,
@@ -432,10 +493,20 @@ pub(super) async fn debug_show(
             "confirming": confirming,
             "unrestrictedConfirming": unrestricted_confirming,
             "userDisplaysConfirming": user_displays_confirming,
-        }));
+        })));
     }
+    Ok(None)
+}
+
+fn waiting_surfaces(
+    core: &Entity<Core>,
+    p: &Args<'_>,
+    id: DisplayId,
+    surface: &str,
+    cx: &mut AsyncApp,
+) -> Result<Option<Value>, ControlError> {
     // The display's waiting Window Request in Auto, and its buttons.
-    if let Some(answer) = match surface.as_str() {
+    if let Some(answer) = match surface {
         "window-wait-give" => Some(Some(crate::autonomy::WaitAnswer::HandOver)),
         "window-wait-keep" => Some(Some(crate::autonomy::WaitAnswer::Keep)),
         "window-wait" => Some(None),
@@ -444,45 +515,48 @@ pub(super) async fn debug_show(
         // Any session's display: a script reads an MCP session's line.
         display(core, p, true, cx)?;
         let app = p.string("app").unwrap_or_else(|| "Finder".into());
-        return core.update(cx, |c, cx| {
-            // With none waiting, a preview: window 0, which nothing moves.
-            if !c.window_waits.contains_key(&id) {
-                if answer.is_some() {
-                    return Err(ControlError::invalid(
-                        "no Window Request is waiting on this display",
-                    ));
+        return core
+            .update(cx, |c, cx| {
+                // With none waiting, a preview: window 0, which nothing moves.
+                if !c.window_waits.contains_key(&id) {
+                    if answer.is_some() {
+                        return Err(ControlError::invalid(
+                            "no Window Request is waiting on this display",
+                        ));
+                    }
+                    let named = NamedWindow {
+                        target: WindowTarget {
+                            pid: 0,
+                            window_id: 0,
+                        },
+                        app,
+                        title: String::new(),
+                    };
+                    let _ = c.wait_for_window(id, named, None, cx);
                 }
-                let named = agent_screen_model::request::NamedWindow {
-                    target: crate::model::WindowTarget {
-                        pid: 0,
-                        window_id: 0,
-                    },
-                    app,
-                    title: String::new(),
+                let Some(wait) = c.window_waits.get(&id) else {
+                    return Err(ControlError::invalid("no Window Request is waiting"));
                 };
-                let _ = c.wait_for_window(id, named, None, cx);
-            }
-            let Some(wait) = c.window_waits.get(&id) else {
-                return Err(ControlError::invalid("no Window Request is waiting"));
-            };
-            let preview = wait.window.target.window_id == 0;
-            let line = json!({
-                "windowId": wait.window.target.window_id,
-                "app": wait.window.app,
-                "sinceS": wait.since.elapsed().as_secs(),
-                "preview": preview,
-            });
-            let serial = wait.serial;
-            let answered = answer.is_some_and(|a| c.answer_window_wait(id, Some(serial), a, cx));
-            if answer.is_some() && preview {
-                c.end_window_wait(id, serial, cx);
-            }
-            Ok(json!({ "wait": line, "answered": answered }))
-        });
+                let preview = wait.window.target.window_id == 0;
+                let line = json!({
+                    "windowId": wait.window.target.window_id,
+                    "app": wait.window.app,
+                    "sinceS": wait.since.elapsed().as_secs(),
+                    "preview": preview,
+                });
+                let serial = wait.serial;
+                let answered =
+                    answer.is_some_and(|a| c.answer_window_wait(id, Some(serial), a, cx));
+                if answer.is_some() && preview {
+                    c.end_window_wait(id, serial, cx);
+                }
+                Ok(json!({ "wait": line, "answered": answered }))
+            })
+            .map(Some);
     }
     // In Auto, real input waiting for the user's hands: its line, and "Let
     // the agent continue", which is the user's Allow.
-    if matches!(surface.as_str(), "hands-wait" | "hands-wait-continue") {
+    if matches!(surface, "hands-wait" | "hands-wait-continue") {
         display(core, p, true, cx)?;
         if surface == "hands-wait" {
             core.update(cx, |c, cx| {
@@ -491,30 +565,23 @@ pub(super) async fn debug_show(
             });
         } else {
             let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
-            let _ = shell.update(cx, |shell, cx| shell.allow_hands(id, cx));
+            shell
+                .update(cx, |shell, cx| shell.allow_hands(id, cx))
+                .map_err(|e| ControlError::failed(e.to_string()))?;
         }
         let line = core.read_with(cx, |c, _| c.input_queue.hands_line(id));
-        return Ok(json!({ "line": line }));
+        return Ok(Some(json!({ "line": line })));
     }
-    // Allow itself, through the shell, comes after this.
-    if matches!(surface.as_str(), "input-queue" | "input-queue-approved") {
-        core.update(cx, |c, cx| -> Result<(), ControlError> {
-            let owner = c
-                .input_queue
-                .owner(id, connection)
-                .map_err(ControlError::invalid)?;
-            c.input_queue
-                .submit(
-                    owner,
-                    format!("preview:{id}"),
-                    "Preview a queued drag on this display".into(),
-                    None,
-                )
-                .map_err(ControlError::invalid)?;
-            cx.notify();
-            Ok(())
-        })?;
-    }
+    Ok(None)
+}
+
+async fn window_request_card(
+    core: &Entity<Core>,
+    p: &Args<'_>,
+    id: DisplayId,
+    surface: &str,
+    cx: &mut AsyncApp,
+) -> Result<Option<Value>, ControlError> {
     // A Window Request for no real window, so scripts can look at
     // the card with any `app` and `title`. Keep answers it.
     // `holder`, a Display Label, shows the card for a window another
@@ -551,29 +618,58 @@ pub(super) async fn debug_show(
         cx.background_executor()
             .timer(Duration::from_millis(900))
             .await;
-        return Ok(json!({}));
+        return Ok(Some(json!({})));
     }
-    // `x` and `y`, in global top-left points, open a Give or Take
-    // Back menu there instead of at the pointer.
-    let menu_at = p.number("x").zip(p.number("y"));
-    let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
-    shell
-        .update(cx, |shell, cx| {
-            shell.debug_menu_at = menu_at;
-            shell.debug_phone = p.string("phoneId").filter(|s| !s.is_empty());
-            let shown = shell.debug_show(&surface, id, cx);
-            // A surface that opened no menu leaves no point for
-            // the next real one.
-            shell.debug_menu_at = None;
-            shell.debug_phone = None;
-            shown
-        })
-        .map_err(|e| ControlError::failed(e.to_string()))?
-        .map_err(ControlError::invalid)?;
-    cx.background_executor()
-        .timer(Duration::from_millis(900))
-        .await;
-    Ok(json!({}))
+    Ok(None)
+}
+
+fn apply_autonomy(
+    shell: &mut crate::ui::shell::Shell,
+    change: AutonomyChange,
+    cx: &mut gpui::Context<crate::ui::shell::Shell>,
+) -> Result<(), ControlError> {
+    use crate::autonomy::Source;
+    match change {
+        AutonomyChange::Setup => {
+            shell.show_setup_pane(agent_screen_model::settings::Pane::Autonomy, cx);
+        }
+        AutonomyChange::Choose(mode) => {
+            shell.choose_autonomy(mode, Source::Settings, cx);
+        }
+        AutonomyChange::UserDisplays(on) => {
+            shell.choose_user_displays(on, Source::Settings, cx);
+        }
+        AutonomyChange::Unrestricted(on) => {
+            shell.choose_unrestricted(on, Source::Settings, cx);
+        }
+        AutonomyChange::Confirm if !shell.yolo_confirming() => {
+            return Err(ControlError::invalid(
+                "YOLO's confirmation is not showing: debugShow autonomy-yolo first",
+            ));
+        }
+        AutonomyChange::Confirm => shell.confirm_yolo(Source::Settings, cx),
+        AutonomyChange::Cancel => shell.close_confirm(cx),
+        AutonomyChange::UnrestrictedConfirm if !shell.unrestricted_confirming() => {
+            return Err(ControlError::invalid(
+                "No restrictions' confirmation is not showing: debugShow autonomy-unrestricted-on first",
+            ));
+        }
+        AutonomyChange::UnrestrictedConfirm => {
+            shell.confirm_unrestricted(Source::Settings, cx);
+        }
+        AutonomyChange::UnrestrictedCancel => shell.close_confirm(cx),
+        AutonomyChange::UserDisplaysConfirm if !shell.user_displays_confirming() => {
+            return Err(ControlError::invalid(
+                "Allow agents on your screens' confirmation is not showing: debugShow autonomy-user-displays-on first",
+            ));
+        }
+        AutonomyChange::UserDisplaysConfirm => {
+            shell.confirm_user_displays(Source::Settings, cx);
+        }
+        AutonomyChange::UserDisplaysCancel => shell.close_confirm(cx),
+        AutonomyChange::Stop => shell.stop_autonomy(Source::Chord, cx),
+    }
+    Ok(())
 }
 
 /// A debugShow surface that changes the Autonomy Mode as the user would.

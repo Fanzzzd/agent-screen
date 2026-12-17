@@ -2,10 +2,12 @@
 //! derivation, `.xctestrun` selection, `devicectl` USB device parsing, and
 //! structured `xcodebuild` / `idevice` failure classification. Zero OS calls.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 mod tunnel;
 
+use alloc::collections::BTreeSet;
 use serde_json::Value;
-use std::collections::BTreeSet;
 pub use tunnel::{
     MJPEG_PEEK_DIM, MJPEG_VIEWER_DIM, MjpegAction, TunnelRecord, allow_shared_wda_port,
     is_leftover_tunnel, mjpeg_action, mjpeg_max_dim, parse_tunnel_ledger, wda_type_timeout,

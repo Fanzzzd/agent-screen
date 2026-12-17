@@ -11,9 +11,10 @@
 //! point, cropped to Agent Screen's own windows there, once two captures
 //! in a row match. The script needs no Screen Recording grant.
 
-use super::agent::Args;
+use super::debug::DebugArgs as Args;
 use super::off;
 use super::server::ControlError;
+use crate::control::server::cast;
 use crate::i18n;
 use crate::mac::{cg, native, screenshot};
 use crate::model::{DisplayId, Rect};
@@ -28,7 +29,6 @@ const SHADOW_MARGIN: f64 = 40.0;
 const SETTLE_GAP: Duration = Duration::from_millis(120);
 /// How long a picture may take to settle.
 const SETTLE_LIMIT: Duration = Duration::from_secs(3);
-/// Pixels per point of every snapshot: the stage must be HiDPI.
 const SCALE: f64 = 2.0;
 
 /// Handle `method` if it is one of these. `None` for any other method.
@@ -71,7 +71,7 @@ fn close_all(cx: &mut AsyncApp) -> Result<(), ControlError> {
     stage(cx)?;
     let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
     shell
-        .update(cx, |shell, cx| shell.close_all_for_snapshot(cx))
+        .update(cx, super::super::ui::shell::Shell::close_all_for_snapshot)
         .map_err(|e| ControlError::failed(e.to_string()))
 }
 
@@ -85,7 +85,7 @@ async fn locale(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Value, ControlError> 
         .ok_or_else(|| ControlError::invalid("lang is en or zh"))?;
     close_all(cx)?;
     let changed = i18n::set(lang);
-    cx.update(|cx| cx.refresh_windows());
+    cx.update(gpui::App::refresh_windows);
     settle_closing(cx).await;
     Ok(json!({ "lang": lang.code(), "changed": changed }))
 }
@@ -102,7 +102,7 @@ async fn appearance(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Value, ControlErr
     }
     close_all(cx)?;
     let changed = native::set_appearance(&which).map_err(ControlError::invalid)?;
-    cx.update(|cx| cx.refresh_windows());
+    cx.update(gpui::App::refresh_windows);
     settle_closing(cx).await;
     let dark = native::draws_dark();
     if which != "system" && dark != (which == "dark") {
@@ -144,7 +144,7 @@ async fn settle_closing(cx: &mut AsyncApp) {
 /// `displayId`, the stage: a PNG of Agent Screen's windows on it, with
 /// the wallpaper behind them, once two captures `SETTLE_GAP` apart match.
 async fn snapshot(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Value, ControlError> {
-    let id = p.require_int("displayId")? as DisplayId;
+    let id = cast::display_id(p.require_int("displayId")?);
     if id == 0 || stage(cx)? != id {
         return Err(ControlError::invalid(
             "displayId must be the live stage display (debugShow stage)",

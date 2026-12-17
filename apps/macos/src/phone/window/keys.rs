@@ -24,7 +24,7 @@ pub(super) fn press_menu_shortcut(
     // ownership and focused-window identity so neither agent input nor a
     // Viewer click can fire a menu command on another window of the app.
     if let Err(reason) = guard(target) {
-        log::debug!(
+        tracing::debug!(
             "window_input: menu shortcut Cmd+{cmd_char} blocked for pid={} window={}: {reason}",
             target.pid,
             target.window_id
@@ -33,7 +33,7 @@ pub(super) fn press_menu_shortcut(
     }
     let app = ax::application(target.pid);
     let Some(menu_bar) = ax::element_attribute(&app, "AXMenuBar") else {
-        log::warn!(
+        tracing::warn!(
             "window_input: AXMenuBar unavailable for pid={} (Cmd+{cmd_char}); falling back to key_chord",
             target.pid
         );
@@ -50,12 +50,12 @@ pub(super) fn press_menu_shortcut(
         }
     }
     if matched_but_failed {
-        log::warn!(
+        tracing::warn!(
             "window_input: AXPress failed on menu shortcut Cmd+{cmd_char} (mods={cmd_modifiers}) for pid={}; falling back to key_chord",
             target.pid
         );
     } else {
-        log::warn!(
+        tracing::warn!(
             "window_input: menu shortcut Cmd+{cmd_char} (mods={cmd_modifiers}) not found in AXMenuBar for pid={}; falling back to key_chord",
             target.pid
         );

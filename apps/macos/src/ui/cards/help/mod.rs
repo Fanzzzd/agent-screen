@@ -17,12 +17,13 @@
 mod answers;
 mod body;
 mod phone;
-pub mod queue;
+pub(crate) mod queue;
 
 use crate::core::Core;
 use crate::i18n::t;
 use crate::mac::native;
 use crate::model::DisplayId;
+use crate::num::to_f32;
 use crate::phone::stream::{PhoneFrame, PhoneStreams};
 use crate::ui::kit::{self, BUTTONS, GAP, LABEL, PADDING, RADIUS, REASON, TITLE};
 use crate::ui::reply_field::{ReplyEvent, ReplyField};
@@ -34,19 +35,19 @@ use agent_screen_model::request::{Answer, Kind as RequestKind, RequestId, Unansw
 use gpui::{AppContext, Context, Entity, IntoElement, Render, WeakEntity, Window, div};
 use queue::{Phase, queue_view};
 
-pub use queue::{preview_running, preview_steps, queue_height, request_text};
+pub(crate) use queue::{preview_running, preview_steps, queue_height, request_text};
 
-pub const WIDTH: f32 = 320.;
+pub(crate) const WIDTH: f32 = 320.;
 const MAX_PICTURE: f32 = 184.;
 
 /// The card's height for a Window Request, which has no picture.
-pub const REQUEST_HEIGHT: f32 = PADDING * 2. + TITLE + REASON + LABEL + BUTTONS + GAP * 3.;
+pub(crate) const REQUEST_HEIGHT: f32 = PADDING * 2. + TITLE + REASON + LABEL + BUTTONS + GAP * 3.;
 
 /// The card's height for a display of `size`: everything but the picture is
 /// fixed, so the panel can be placed before it paints. A Help Request's
 /// answers take two rows of buttons, or one, Take Over and Later, for an
 /// agent that understands no others.
-pub fn height(size: (f64, f64), answers: bool) -> f32 {
+pub(crate) fn height(size: (f64, f64), answers: bool) -> f32 {
     let rows = if answers { 2. } else { 1. };
     PADDING * 2. + TITLE + REASON + LABEL + BUTTONS * rows + GAP * (3. + rows) + picture(size).1
 }
@@ -54,18 +55,18 @@ pub fn height(size: (f64, f64), answers: bool) -> f32 {
 /// The picture's size inside the card, aspect-fit.
 fn picture(size: (f64, f64)) -> (f32, f32) {
     let width = WIDTH - PADDING * 2.;
-    let fit = (width / size.0 as f32).min(MAX_PICTURE / size.1 as f32);
-    (size.0 as f32 * fit, size.1 as f32 * fit)
+    let fit = (width / to_f32(size.0)).min(MAX_PICTURE / to_f32(size.1));
+    (to_f32(size.0) * fit, to_f32(size.1) * fit)
 }
 
 /// The card's width and its buttons as last painted, with the queue card's
 /// reason (`input-request`): id and `[x, y, w, h]` in points from the card's
 /// corner.
-pub fn painted_buttons() -> (f32, Vec<(&'static str, [f32; 4])>) {
+pub(crate) fn painted_buttons() -> (f32, Vec<(&'static str, [f32; 4])>) {
     (WIDTH, kit::painted_buttons())
 }
 
-pub struct HelpCard {
+pub(crate) struct HelpCard {
     shell: WeakEntity<Shell>,
     core: Entity<Core>,
     streams: Entity<Streams>,
@@ -89,7 +90,7 @@ struct Reply {
 }
 
 impl HelpCard {
-    pub fn new(
+    pub(crate) fn new(
         shell: WeakEntity<Shell>,
         core: Entity<Core>,
         streams: Entity<Streams>,
@@ -100,7 +101,7 @@ impl HelpCard {
         cx.observe(&core, |_, _, cx| cx.notify()).detach();
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
-        cx.subscribe(&streams, |card: &mut HelpCard, _, frame: &NewFrame, cx| {
+        cx.subscribe(&streams, |card: &mut Self, _, frame: &NewFrame, cx| {
             if card.display == Some(frame.0) {
                 cx.notify();
             }
@@ -108,14 +109,14 @@ impl HelpCard {
         .detach();
         cx.subscribe(
             &phone_streams,
-            |card: &mut HelpCard, _, frame: &PhoneFrame, cx| {
+            |card: &mut Self, _, frame: &PhoneFrame, cx| {
                 if matches!(&card.phone, Some(PhoneCard::Help(id)) if *id == frame.0) {
                     cx.notify();
                 }
             },
         )
         .detach();
-        HelpCard {
+        Self {
             shell,
             core,
             streams,
@@ -132,7 +133,7 @@ impl HelpCard {
     /// the keyboard, as the user's click on Reply or the field does; test
     /// hooks and a draft from a notification leave it with the user's app.
     /// False when that request is gone or offers no Reply.
-    pub fn open_reply(
+    pub(crate) fn open_reply(
         &mut self,
         id: DisplayId,
         draft: Option<String>,
@@ -181,8 +182,8 @@ impl HelpCard {
             field.update(cx, |field, cx| field.set_text(&draft, cx));
         }
         if keys {
-            native::card_keys(true);
             if let Some(ns) = native::ns_window(window) {
+                native::card_keys_for(&ns, true);
                 native::make_key(&ns);
             }
             window.focus(&field.read(cx).focus.clone(), cx);
@@ -194,9 +195,9 @@ impl HelpCard {
     /// Put the field away, draft and all, and give the keyboard back to
     /// the user's app. The Shell calls it too whenever the card hides or
     /// shows something else, which it may do without a render.
-    pub fn close_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        native::card_keys(false);
+    pub(crate) fn close_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(ns) = native::ns_window(window) {
+            native::card_keys_for(&ns, false);
             native::give_up_keys(&ns);
         }
         if self.reply.take().is_some() {
@@ -238,7 +239,7 @@ impl HelpCard {
     }
 
     /// Test hook: open the field, type `text` into it and press Send.
-    pub fn debug_reply(
+    pub(crate) fn debug_reply(
         &mut self,
         id: DisplayId,
         text: &str,
@@ -252,7 +253,7 @@ impl HelpCard {
     }
 
     /// Whether this card currently displays an unanswered user approval (#206).
-    pub fn is_highlighted(&self, cx: &Context<Self>) -> bool {
+    pub(crate) fn is_highlighted(&self, cx: &Context<Self>) -> bool {
         let core = self.core.read(cx);
         match &self.phone {
             Some(PhoneCard::Access(id)) => {
@@ -280,11 +281,11 @@ impl HelpCard {
 
     /// Test hook: the reply field's state, and whether the card has the
     /// keyboard or may take it.
-    pub fn debug_state(&self, window: &Window, cx: &Context<Self>) -> serde_json::Value {
+    pub(crate) fn debug_state(&self, window: &Window, cx: &Context<Self>) -> serde_json::Value {
         let key = native::ns_window(window).is_some_and(|ns| native::is_key(&ns));
         serde_json::json!({
             "key": key,
-            "cardKeys": native::card_keys_on(),
+            "cardKeys": native::ns_window(window).is_some_and(|ns| native::card_keys_on(&ns)),
             "highlighted": self.is_highlighted(cx),
             "reply": self.reply.as_ref().map(|r| serde_json::json!({
                 "displayId": r.display,
@@ -314,7 +315,7 @@ impl Render for HelpCard {
         if queue {
             theme::in_margin(card)
         } else {
-            theme::shadowed(RADIUS, card)
+            theme::shadowed(kit::Panel::Floating, RADIUS, card)
         }
     }
 }
@@ -335,7 +336,7 @@ impl HelpCard {
         if stale {
             // Not during the render: closing gives up the keyboard, which
             // orders the card's own window out and in.
-            cx.defer_in(window, |card, window, cx| card.close_reply(window, cx));
+            cx.defer_in(window, Self::close_reply);
         }
         if self.input_queue {
             return self.render_queue(&theme, cx);

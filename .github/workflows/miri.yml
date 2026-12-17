@@ -1,0 +1,39 @@
+name: Miri
+
+# Nightly Miri checks pure-Rust model modules for UB and leaks on a weekly
+# schedule and on manual dispatch, outside the hot pull-request critical path.
+on:
+  schedule:
+    - cron: "23 7 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: miri-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  miri:
+    name: Miri model subset
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install nightly toolchain with Miri
+        run: rustup toolchain install nightly --profile minimal --component rust-src,miri
+      - name: Run bounded agent-screen-model tests under Miri
+        env:
+          CARGO_INCREMENTAL: "0"
+          MIRIFLAGS: "-Zmiri-disable-isolation"
+        run: |
+          INSTA_WORKSPACE_ROOT="$PWD" cargo +nightly miri test \
+            -p agent-screen-model --lib --locked -- \
+            keychord:: numbers:: tree:: web_preview::
+      - name: Compile standalone fuzz targets against current APIs
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: cargo +nightly check --manifest-path fuzz/Cargo.toml --bins

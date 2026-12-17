@@ -1,7 +1,7 @@
 //! Pure tier fallback, promotion, retry, and stale-generation policy for phone
 //! video streams. Nothing here touches the OS.
 
-use std::time::Duration;
+use core::time::Duration;
 
 /// Delay before retrying tier 0 while degraded on a lower tier, or after every
 /// tier has failed.

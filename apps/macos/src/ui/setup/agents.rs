@@ -6,7 +6,7 @@ use super::widgets::{self, Frame};
 use super::{AgentRow, Blocks, Pill, Prompt, Setup, TEST_PROMPT};
 use crate::i18n::t;
 use crate::mac::native::{self, MenuAction, Native};
-use crate::ui::kit::key_button;
+use crate::ui::kit::{elevation, key_button};
 use crate::ui::shell::tell;
 use crate::ui::theme::Theme;
 use agent_screen_model::settings::{self as rules, client_row};
@@ -16,10 +16,10 @@ use gpui::{
 };
 
 /// docs/clients.md: each client's config.
-pub fn open_client_guide() {
-    let _ = std::process::Command::new("/usr/bin/open")
-        .arg("https://github.com/Fanzzzd/agent-screen/blob/main/docs/clients.md")
-        .spawn();
+pub(super) fn open_client_guide() {
+    crate::ui::shell::open_with(&[std::ffi::OsStr::new(
+        "https://github.com/Fanzzzd/agent-screen/blob/main/docs/clients.md",
+    )]);
 }
 
 /// A client's state in words and its color.
@@ -203,8 +203,8 @@ impl Setup {
                 theme,
                 move |cx| {
                     tell(&shell, cx, move |shell, cx| {
-                        shell.connect_client(Some(id), cx)
-                    })
+                        shell.connect_client(Some(id), cx);
+                    });
                 },
             ),
             Pill::Invalid => widgets::small_button(
@@ -212,7 +212,7 @@ impl Setup {
                 t("Show File…", "显示文件…"),
                 Some(theme.orange),
                 theme,
-                move |cx| tell(&shell, cx, move |shell, _| shell.reveal_config(id)),
+                move |_| crate::ui::shell::Shell::reveal_config(id),
             ),
             pill => {
                 let on = pill.connected();
@@ -225,11 +225,11 @@ impl Setup {
                     move |cx| {
                         tell(&shell, cx, move |shell, cx| {
                             if on {
-                                shell.disconnect_client(id, cx)
+                                shell.disconnect_client(id, cx);
                             } else {
-                                shell.connect_client(Some(id), cx)
+                                shell.connect_client(Some(id), cx);
                             }
-                        })
+                        });
                     },
                 )
             }
@@ -249,13 +249,7 @@ impl Setup {
             .when(!action, |d| d.py(px(1.)))
             .when(flash, |d| {
                 d.bg(theme.accent.opacity(0.15))
-                    .shadow(vec![gpui::BoxShadow {
-                        color: theme.accent,
-                        offset: gpui::point(px(0.), px(0.)),
-                        blur_radius: px(0.),
-                        spread_radius: px(1.5),
-                        inset: true,
-                    }])
+                    .shadow(vec![elevation::inset_ring(theme.accent, 1.5)])
             })
             .child(
                 div()
@@ -384,7 +378,7 @@ impl Setup {
                     },
                     (!copied).then_some(theme.accent),
                     theme,
-                    move |cx| tell(&shell, cx, |shell, cx| shell.copy_test_prompt(cx)),
+                    move |cx| tell(&shell, cx, super::super::shell::Shell::copy_test_prompt),
                 )
                 .into_any_element(),
             ),

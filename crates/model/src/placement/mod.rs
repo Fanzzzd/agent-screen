@@ -5,6 +5,8 @@
 //! `not_found`.
 
 use crate::model::Rect;
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// An app as an agent named it for `place_window`, with the bundle id that
 /// name resolved to once, by a running app's name or bundle id, an
@@ -188,11 +190,6 @@ impl Holder {
     }
 }
 
-/// The `not_found` message for window `id`.
-pub fn no_window(id: i64, sighting: &WindowSighting) -> String {
-    no_window_named(id, sighting, None)
-}
-
 /// The `not_found` message for window `id`, naming `holder_label` when a
 /// single holding display is known (#189).
 pub fn no_window_named(id: i64, sighting: &WindowSighting, holder_label: Option<&str>) -> String {
@@ -263,6 +260,15 @@ pub enum AppSighting {
     /// Its document windows on screen are on other Agent Displays, which
     /// `Holder` has.
     OnAgentDisplay(Holder),
+}
+
+/// The window a `place_window` call only frames: the one it names by
+/// `window_id` when that window is on the display already. An app name
+/// never picks one, so a call repeated after a window arrived names the
+/// window by its id to get its frame (ADR 0030).
+pub fn frame_in_place(wanted: Option<i64>, here: impl IntoIterator<Item = u32>) -> Option<u32> {
+    let wanted = wanted?;
+    here.into_iter().find(|&w| i64::from(w) == wanted)
 }
 
 /// The `not_found` message for an app the agent named. It says what was

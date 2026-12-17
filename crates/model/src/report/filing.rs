@@ -1,6 +1,8 @@
 use super::REPO;
+#[cfg(not(test))]
+use crate::prelude::*;
+use alloc::collections::VecDeque;
 use serde_json::{Value, json};
-use std::collections::VecDeque;
 
 // MARK: Duplicates and fixes
 
@@ -16,7 +18,7 @@ pub struct Found {
     pub number: u64,
     pub state: State,
     /// Why a closed issue closed: "completed" when it was fixed, or
-    /// "not_planned" or "duplicate".
+    /// "`not_planned`" or "duplicate".
     pub reason: Option<String>,
     pub title: String,
     pub url: String,

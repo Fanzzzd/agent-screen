@@ -31,8 +31,8 @@
 <link rel="icon" href="/favicon.ico" sizes="32x32">
 <link rel="icon" href="/favicon-64.png" type="image/png" sizes="64x64">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="stylesheet" href="/styles.css?v=d08dd339b5">
-<script defer src="/analytics.js?v=5352d39d38"></script>
+<link rel="stylesheet" href="/styles.css?v=5527177b16">
+<script defer src="/analytics.js?v=c770b54da0"></script>
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -136,7 +136,6 @@
       <p class="doc-lede">An agent on its own display crosses into your territory in three ways: it takes one of your windows, it uses your mouse or keyboard, or it takes the front from the app you are in. One setting, the Autonomy Mode, decides whether it asks first. Only you change it, and the setting is sealed.</p>
       <div class="doc-meta">
         <span>Settings &gt; Autonomy, or the menu bar</span>
-        <span><a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0025-autonomy-modes.md">ADR 0025</a> and <a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0036-seal-autonomy-settings.md">ADR 0036</a></span>
         <span>By <a href="https://github.com/Fanzzzd">Fanzzzd</a> &middot; Updated <time datetime="2026-12-10">Dec 10, 2026</time></span>
       </div>
     </header>
@@ -196,7 +195,7 @@
             </tbody>
           </table>
         </div>
-        <p>A window that isn't on your screen is not a crossing. On <code>place_window</code> or <code>launch_app</code>, a closed, minimized, hidden or other-Space window comes to the agent's display by itself in every mode, Ask included, with no card. A Protected App's window (while No restrictions is off), a Kept Window and a window you took back skip automatic recovery and follow the mode's usual consent path. The front app's minimized window and a hidden app with other windows stay put, since taking them would take your typing or show windows on your screen. A window another session holds moves by Window Turn in every mode (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0030-sessions-take-turns-at-a-window.md">ADR 0030</a>), except a Protected App's window, which asks while No restrictions is off, and a Review Display's window, which asks in Ask and Auto and moves at once in YOLO.</p>
+        <p>A window that isn't on your screen is not a crossing. On <code>place_window</code> or <code>launch_app</code>, a closed, minimized, hidden or other-Space window comes to the agent's display by itself in every mode, Ask included, with no card. A Protected App's window (while No restrictions is off), a Kept Window and a window you took back skip automatic recovery and follow the mode's usual consent path. The front app's minimized window and a hidden app with other windows stay put, since taking them would take your typing or show windows on your screen. A window another session holds moves by Window Turn in every mode, except a Protected App's window, which asks while No restrictions is off, and a Review Display's window, which asks in Ask and Auto and moves at once in YOLO.</p>
       </section>
 
       <section id="auto">
@@ -241,7 +240,7 @@
 
       <section id="switches">
         <h2>6. Allow agents on your screens, and No restrictions</h2>
-        <p>Two switches under Autonomy extend the modes, both off by default (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0032-user-displays-and-unrestricted-mode.md">ADR 0032</a>).</p>
+        <p>Two switches under Autonomy extend the modes, both off by default.</p>
         <h3>Allow agents on your screens</h3>
         <p>Once you confirm, agents can attach to your main or external screen with <code>use_display</code> for a task that must happen there, such as a macOS permission dialog or a window that can't move. Every pointer, keyboard and changing <code>act_on_element</code> action there goes through the Input Queue under your Autonomy Mode. <code>end_display</code> detaches without moving or closing a window; turning the switch off detaches agents at once. Phones need no such switch; see <a href="/phone-screens/">phone screens</a>.</p>
         <h3>No restrictions</h3>
@@ -297,7 +296,7 @@
         <p>Agent Screen starts in Ask. Free, open source under the MIT license, signed and notarized for macOS 15 or later.</p>
         <div class="actions">
           <a class="button primary dmg" href="/download">Download the DMG</a>
-          <a class="button gh-button" href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0025-autonomy-modes.md">Read ADR 0025</a>
+          <a class="button gh-button" href="https://github.com/Fanzzzd/agent-screen/blob/main/ARCHITECTURE.md#core-trade-offs">Read the architecture</a>
         </div>
         <p class="on-mac">Agent Screen runs on a Mac. Star it on GitHub to find it later.</p>
       </div>

@@ -35,7 +35,7 @@ impl Shell {
         Some(menu)
     }
 
-    pub fn display_menu(&mut self, id: DisplayId, at: Option<(f64, f64)>, cx: &App) {
+    pub(crate) fn display_menu(&mut self, id: DisplayId, at: Option<(f64, f64)>, cx: &App) {
         let Some(menu) = Self::build_display_menu(self.core.read(cx), id) else {
             return;
         };
@@ -54,7 +54,7 @@ impl Shell {
     /// agent, the display's windows to take back, or closing the display.
     /// `button` is where its button is in the Viewer; the menu drops from
     /// its bottom-left corner, or from the pointer without one.
-    pub fn window_menu(
+    pub(crate) fn window_menu(
         &mut self,
         id: DisplayId,
         which: WindowMenu,
@@ -197,28 +197,31 @@ impl Shell {
                         .collect::<Vec<_>>()
                 })
                 .await;
-            let _ = this.update(cx, |shell, cx| {
+            this.update(cx, |shell, cx| {
                 if let Some((picker, _)) = &shell.picker {
-                    let _ = picker.update(cx, |picker, _, cx| {
-                        if picker.display == Some(id) {
-                            picker.set_rows(rows, cx);
-                        }
-                    });
+                    picker
+                        .update(cx, |picker, _, cx| {
+                            if picker.display == Some(id) {
+                                picker.set_rows(rows, cx);
+                            }
+                        })
+                        .ok();
                 }
-            });
+            })
+            .ok();
         })
         .detach();
     }
 
     /// What the Give menu shows, and its frame in global top-left points,
     /// for tests.
-    pub fn picker_debug(&self, cx: &App) -> serde_json::Value {
+    pub(crate) fn picker_debug(&self, cx: &App) -> serde_json::Value {
         let Some((picker, window)) = &self.picker else {
             return serde_json::Value::Null;
         };
         let mut out = picker
             .read(cx)
-            .map(|p| p.debug())
+            .map(window_picker::WindowPicker::debug)
             .unwrap_or(serde_json::Value::Null);
         let f = native::frame(window);
         let top = native::primary_height() - (f.origin.y + f.size.height);
@@ -235,7 +238,7 @@ impl Shell {
     }
 
     /// The Give menu's height changed: it grows down from where it hangs.
-    pub fn fit_picker(&mut self, height: f32) {
+    pub(crate) fn fit_picker(&mut self, height: f32) {
         let (Some((_, window)), Some(at)) = (&self.picker, self.picker_at) else {
             return;
         };
@@ -245,7 +248,7 @@ impl Shell {
     /// The Give menu closes. `keys_back`: on a pick or Escape, the Viewer
     /// gets the keyboard back if it had it; else the user's app keeps it.
     /// A click elsewhere already took it.
-    pub fn close_picker(&mut self, keys_back: bool, cx: &mut Context<Self>) {
+    pub(crate) fn close_picker(&mut self, keys_back: bool, cx: &mut Context<Self>) {
         let Some((picker, window)) = self.picker.clone() else {
             return;
         };
@@ -276,14 +279,19 @@ impl Shell {
 
     /// A window picked in the Give menu goes over to display `id`, as a
     /// Handover; a minimized one comes out of the Dock unseen.
-    pub fn pick_window(&mut self, id: DisplayId, target: WindowTarget, cx: &mut Context<Self>) {
+    pub(crate) fn pick_window(
+        &mut self,
+        id: DisplayId,
+        target: WindowTarget,
+        cx: &mut Context<Self>,
+    ) {
         self.close_picker(true, cx);
-        self.hand_over(target, None, id, true, cx);
+        Self::hand_over(target, None, id, true, cx);
     }
 
     /// A click on the Viewer's menu bar: open the menu under that title,
     /// right below it, as the real menu bar would.
-    pub fn menu_bar(&mut self, id: DisplayId, x: f64, cx: &mut Context<Self>) {
+    pub(crate) fn menu_bar(&mut self, id: DisplayId, x: f64, cx: &mut Context<Self>) {
         let Some((viewer, window)) = self.viewer.clone() else {
             return;
         };
@@ -296,10 +304,12 @@ impl Shell {
         // it doesn't look broken.
         let Some((bar, (index, bounds))) = hit else {
             if self.viewer_display == Some(id) {
-                let _ = viewer.update(cx, |viewer, _, cx| {
-                    viewer.refused += 1;
-                    cx.notify();
-                });
+                viewer
+                    .update(cx, |viewer, _, cx| {
+                        viewer.refused += 1;
+                        cx.notify();
+                    })
+                    .ok();
             }
             return;
         };
@@ -335,19 +345,22 @@ impl Shell {
                 .background_executor()
                 .spawn(async move { menubar::bar(id) })
                 .await;
-            let _ = this.update(cx, |shell, cx| {
+            this.update(cx, |shell, cx| {
                 if shell.viewer_display != Some(id) {
                     return;
                 }
                 if let Some((viewer, _)) = &shell.viewer {
-                    let _ = viewer.update(cx, |viewer, _, cx| {
-                        if viewer.menu_bar != bar {
-                            viewer.menu_bar = bar;
-                            cx.notify();
-                        }
-                    });
+                    viewer
+                        .update(cx, |viewer, _, cx| {
+                            if viewer.menu_bar != bar {
+                                viewer.menu_bar = bar;
+                                cx.notify();
+                            }
+                        })
+                        .ok();
                 }
-            });
+            })
+            .ok();
         })
         .detach();
     }

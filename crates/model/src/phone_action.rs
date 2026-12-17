@@ -1,11 +1,8 @@
-//! A phone action, parsed once from the request an agent or the Viewer
-//! builds, so each phone route only encodes it for its own wire protocol.
-//!
-//! The request keeps every parameter optional. [`PhoneAction::parse`] is the
-//! one place that says which parameter an action needs. Durations and scroll
-//! amounts stay optional: each route has its own defaults and clamps.
+//! Phone actions shared by the control socket, Viewer and device drivers.
 
 use crate::phone::{PhoneKey, ScrollDirection};
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// A point in phone screenshot pixels.
 pub type Point = (f64, f64);
@@ -23,41 +20,6 @@ pub enum ActionKind {
     LaunchApp,
     OpenUrl,
     ListApps,
-}
-
-/// The request shape agent tools and the Viewer fill in.
-#[derive(Clone, Debug)]
-pub struct ActionRequest {
-    pub kind: ActionKind,
-    pub coordinate: Option<Point>,
-    pub start_coordinate: Option<Point>,
-    pub duration_ms: Option<u64>,
-    pub scroll_direction: Option<ScrollDirection>,
-    pub scroll_amount: Option<u32>,
-    pub text: Option<String>,
-    pub key: Option<String>,
-    pub app: Option<String>,
-    pub url: Option<String>,
-    pub screenshot: bool,
-}
-
-impl ActionRequest {
-    /// A request of `kind` with no parameters and no screenshot.
-    pub const fn new(kind: ActionKind) -> Self {
-        Self {
-            kind,
-            coordinate: None,
-            start_coordinate: None,
-            duration_ms: None,
-            scroll_direction: None,
-            scroll_amount: None,
-            text: None,
-            key: None,
-            app: None,
-            url: None,
-            screenshot: false,
-        }
-    }
 }
 
 /// A scroll intent: a direction and an amount from `at` (the screen's middle
@@ -105,52 +67,21 @@ pub enum PhoneAction {
 }
 
 impl PhoneAction {
-    /// Check `req` for the parameters its kind needs. The error names the
-    /// missing one.
-    pub fn parse(req: &ActionRequest) -> Result<Self, String> {
-        let at = |what: &str| {
-            req.coordinate
-                .ok_or_else(|| format!("coordinate is required for {what}"))
-        };
-        Ok(match req.kind {
-            ActionKind::Tap => Self::Tap(at("tap")?),
-            ActionKind::DoubleTap => Self::DoubleTap(at("double_tap")?),
-            ActionKind::LongPress => Self::LongPress {
-                at: at("long_press")?,
-                duration_ms: req.duration_ms,
-            },
-            ActionKind::Swipe => Self::Swipe {
-                from: req
-                    .start_coordinate
-                    .ok_or("start_coordinate is required for swipe")?,
-                to: at("swipe")?,
-                duration_ms: req.duration_ms,
-            },
-            ActionKind::Scroll => Self::Scroll(Scroll {
-                at: req.coordinate,
-                direction: req
-                    .scroll_direction
-                    .ok_or("scroll_direction is required for scroll")?,
-                amount: req.scroll_amount,
-            }),
-            ActionKind::Type => Self::Type(req.text.clone().ok_or("text is required for type")?),
-            ActionKind::Key => {
-                let raw = req.key.as_deref().ok_or("key is required for key")?;
-                Self::Key(
-                    PhoneKey::parse(raw).ok_or_else(|| format!("unsupported phone key: {raw}"))?,
-                )
-            }
-            ActionKind::LaunchApp => {
-                Self::LaunchApp(req.app.clone().ok_or("app is required for launch_app")?)
-            }
-            ActionKind::OpenUrl => {
-                Self::OpenUrl(req.url.clone().ok_or("url is required for open_url")?)
-            }
-            ActionKind::ListApps => Self::ListApps,
-        })
+    pub const fn pointer_target(&self) -> Option<Point> {
+        match self {
+            Self::Tap(point)
+            | Self::DoubleTap(point)
+            | Self::LongPress { at: point, .. }
+            | Self::Swipe { to: point, .. } => Some(*point),
+            Self::Scroll(_)
+            | Self::Key(_)
+            | Self::Type(_)
+            | Self::LaunchApp(_)
+            | Self::OpenUrl(_)
+            | Self::ListApps => None,
+        }
     }
 
-    /// The kind this action was parsed from.
     pub const fn kind(&self) -> ActionKind {
         match self {
             Self::Tap(_) => ActionKind::Tap,
@@ -215,140 +146,6 @@ pub fn scroll_to_swipe(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn with(kind: ActionKind, fill: impl FnOnce(&mut ActionRequest)) -> ActionRequest {
-        let mut req = ActionRequest::new(kind);
-        fill(&mut req);
-        req
-    }
-
-    #[test]
-    fn complete_requests_parse_into_their_action() {
-        let at = (540.0, 1200.0);
-        let cases = [
-            (
-                with(ActionKind::Tap, |r| r.coordinate = Some(at)),
-                PhoneAction::Tap(at),
-            ),
-            (
-                with(ActionKind::DoubleTap, |r| r.coordinate = Some(at)),
-                PhoneAction::DoubleTap(at),
-            ),
-            (
-                with(ActionKind::LongPress, |r| {
-                    r.coordinate = Some(at);
-                    r.duration_ms = Some(900);
-                }),
-                PhoneAction::LongPress {
-                    at,
-                    duration_ms: Some(900),
-                },
-            ),
-            (
-                with(ActionKind::Swipe, |r| {
-                    r.start_coordinate = Some((1.0, 2.0));
-                    r.coordinate = Some(at);
-                }),
-                PhoneAction::Swipe {
-                    from: (1.0, 2.0),
-                    to: at,
-                    duration_ms: None,
-                },
-            ),
-            (
-                with(ActionKind::Scroll, |r| {
-                    r.scroll_direction = Some(ScrollDirection::Left);
-                    r.scroll_amount = Some(2);
-                }),
-                PhoneAction::Scroll(Scroll {
-                    at: None,
-                    direction: ScrollDirection::Left,
-                    amount: Some(2),
-                }),
-            ),
-            (
-                with(ActionKind::Type, |r| r.text = Some(String::new())),
-                PhoneAction::Type(String::new()),
-            ),
-            (
-                with(ActionKind::Key, |r| r.key = Some(" Return ".into())),
-                PhoneAction::Key(PhoneKey::Enter),
-            ),
-            (
-                with(ActionKind::LaunchApp, |r| r.app = Some("com.a".into())),
-                PhoneAction::LaunchApp("com.a".into()),
-            ),
-            (
-                with(ActionKind::OpenUrl, |r| {
-                    r.url = Some("https://a".into());
-                    r.app = Some("ignored".into());
-                }),
-                PhoneAction::OpenUrl("https://a".into()),
-            ),
-            (
-                ActionRequest::new(ActionKind::ListApps),
-                PhoneAction::ListApps,
-            ),
-        ];
-        for (req, want) in cases {
-            let got = PhoneAction::parse(&req).expect("complete request parses");
-            assert_eq!(got.kind(), req.kind);
-            assert_eq!(got, want);
-        }
-    }
-
-    #[test]
-    fn a_missing_parameter_is_named() {
-        let cases = [
-            (
-                ActionRequest::new(ActionKind::Tap),
-                "coordinate is required for tap",
-            ),
-            (
-                ActionRequest::new(ActionKind::DoubleTap),
-                "coordinate is required for double_tap",
-            ),
-            (
-                ActionRequest::new(ActionKind::LongPress),
-                "coordinate is required for long_press",
-            ),
-            (
-                with(ActionKind::Swipe, |r| r.coordinate = Some((1.0, 1.0))),
-                "start_coordinate is required for swipe",
-            ),
-            (
-                with(ActionKind::Swipe, |r| r.start_coordinate = Some((1.0, 1.0))),
-                "coordinate is required for swipe",
-            ),
-            (
-                with(ActionKind::Scroll, |r| r.scroll_amount = Some(3)),
-                "scroll_direction is required for scroll",
-            ),
-            (
-                ActionRequest::new(ActionKind::Type),
-                "text is required for type",
-            ),
-            (
-                ActionRequest::new(ActionKind::Key),
-                "key is required for key",
-            ),
-            (
-                with(ActionKind::Key, |r| r.key = Some("no_such_key".into())),
-                "unsupported phone key: no_such_key",
-            ),
-            (
-                ActionRequest::new(ActionKind::LaunchApp),
-                "app is required for launch_app",
-            ),
-            (
-                ActionRequest::new(ActionKind::OpenUrl),
-                "url is required for open_url",
-            ),
-        ];
-        for (req, why) in cases {
-            assert_eq!(PhoneAction::parse(&req), Err(why.to_string()));
-        }
-    }
 
     #[test]
     fn scroll_moves_the_finger_against_the_content() {
