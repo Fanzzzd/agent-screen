@@ -1,6 +1,7 @@
 name: Bug report
 description: Agent Screen did something wrong or broke.
-labels: [bug, needs-triage]
+type: Bug
+labels: [needs-triage]
 # Agent Screen prefills this form by field id (report_issue, ADR 0024, and
 # the crash card in crates/model/src/crash.rs). Keep every id unchanged.
 body:
