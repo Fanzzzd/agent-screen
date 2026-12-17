@@ -6,11 +6,22 @@ use gpui::{App, AsyncApp, Context, Entity, Task};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::time::{Duration, Instant};
 
+enum Parking {
+    Asleep,
+    Busy,
+    Done(Vec<DisplayId>, Vec<DisplayId>),
+}
+
 impl Core {
     /// The displays changed. Park any display of ours that left its verified
     /// arrangement immediately without waiting for in-flight Accessibility
     /// window writes (`M3`), then run a serialized window-shift pass (`H1`, `L2`).
     pub(crate) fn repark(&mut self, cx: &mut Context<Self>) {
+        if self.input_queue.holds_geometry() {
+            self.retry_in(true, 1000, cx);
+            return;
+        }
+        let geometry = self.input_queue.display_geometry();
         let virtual_ids = self.virtual_ids();
         // After a change of side, the old side stays frozen while a display
         // there has a session or windows (`arrangement::OldSide`).
@@ -38,7 +49,7 @@ impl Core {
                 .background_executor()
                 .spawn(async move {
                     if !crate::mac::cg::users_awake() || crate::mac::cg::screen_locked() {
-                        return None;
+                        return Parking::Asleep;
                     }
                     Self::probe_strays(&scope);
                     display::configure(move || {
@@ -46,8 +57,11 @@ impl Core {
                         // no spot can be verified out of their way and
                         // reconfiguring displays can stall CoreDisplay (#286, #423).
                         if !crate::mac::cg::users_awake() || crate::mac::cg::screen_locked() {
-                            return None;
+                            return Parking::Asleep;
                         }
+                        let Some(_change) = geometry.begin_change() else {
+                            return Parking::Busy;
+                        };
                         park_fillers(&virtual_ids);
                         let mut connected = display::arrangement_connected(&virtual_ids);
                         let mut tucked_ok = Vec::new();
@@ -66,18 +80,18 @@ impl Core {
                                 }
                             }
                         }
-                        Some((tucked_ok, retried))
+                        Parking::Done(tucked_ok, retried)
                     })
                     .await
                 })
                 .await;
-            let Some((tucked_ok, retried)) = outcome else {
-                // Parking was deferred while asleep or locked: do not re-arm
-                // the retry timer in a 50 ms loop; wake/unlock handlers call
-                // `repark` once the screen is back (#423).
-                return;
-            };
             this.update(cx, |core, cx| {
+                let (tucked_ok, retried) = match outcome {
+                    // Wake/unlock handlers call `repark` once the screen is back; do not re-arm here.
+                    Parking::Asleep => return,
+                    Parking::Busy => return core.retry_in(true, 1000, cx),
+                    Parking::Done(ok, retried) => (ok, retried),
+                };
                 for id in tucked_ok {
                     core.reparks.succeeded(&id);
                 }
@@ -106,13 +120,16 @@ impl Core {
         } else {
             &self.remodes
         };
+        if let Some(wait) = backoff.next_in(mono_ms()) {
+            self.retry_in(parking, wait, cx);
+        }
+    }
+
+    fn retry_in(&mut self, parking: bool, wait: u64, cx: &mut Context<Self>) {
         let set = if parking {
             &mut self.retry_set.0
         } else {
             &mut self.retry_set.1
-        };
-        let Some(wait) = backoff.next_in(mono_ms()) else {
-            return;
         };
         if *set {
             return;
@@ -141,6 +158,10 @@ impl Core {
     /// skip after their first AX timeout, total write time per pass is capped,
     /// and failed moves retry on subsequent passes.
     fn run_repark_shifts(&mut self, cx: &mut Context<Self>) {
+        if self.input_queue.holds_geometry() {
+            self.retry_in(true, 1000, cx);
+            return;
+        }
         let adopted = self.displays.parkable_ids();
         let has_retries = self.repark_state.has_pending_retries(&adopted);
         let Some((generation, recorded)) = self.repark_state.begin(&adopted) else {
@@ -153,8 +174,13 @@ impl Core {
                 .spawn(sample_for_shifts(recorded, virtual_ids, has_retries))
                 .await;
             let user_areas = stationary.clone();
-            let Ok((shifts, shift_guards)) = this.update(cx, |core, _| {
-                core.plan_shift_pass(generation, &settled_rects, &stationary, &raw_windows)
+            let Ok(Some((change, (shifts, shift_guards)))) = this.update(cx, |core, cx| {
+                let Some(change) = core.input_queue.display_geometry().begin_change() else {
+                    core.repark_state.finish_with_failures(generation, &[]);
+                    core.retry_in(true, 1000, cx);
+                    return None;
+                };
+                Some((change, core.plan_shift_pass(generation, &settled_rects, &stationary, &raw_windows)))
             }) else {
                 return;
             };
@@ -163,6 +189,7 @@ impl Core {
             } else {
                 cx.background_executor()
                     .spawn(async move {
+                        let _change = change;
                         let start = Instant::now();
                         execute_repark_writes(
                             &shifts,
@@ -294,6 +321,7 @@ impl Core {
     /// macOS lists for it, or recall an old mode stored for its serial, such
     /// as 800×500; screenshots and windows on it then no longer fit.
     pub(crate) fn hold_modes(&mut self, cx: &mut Context<Self>) {
+        let geometry = self.input_queue.display_geometry();
         let candidates: Vec<(DisplayId, u32, u32)> = self
             .displays
             .virtual_displays()
@@ -343,6 +371,10 @@ impl Core {
                     for id in matched {
                         core.remodes.succeeded(&id);
                     }
+                    if !wrong.is_empty() && core.input_queue.holds_geometry() {
+                        core.retry_in(false, 1000, cx);
+                        return Vec::new();
+                    }
                     // A wrong mode is tried again after a wait, however
                     // often it came back, until the display runs at its size.
                     let now = mono_ms();
@@ -365,6 +397,9 @@ impl Core {
             }
             cx.background_executor()
                 .spawn(display::configure(move || {
+                    let Some(_change) = geometry.begin_change() else {
+                        return;
+                    };
                     for (id, width, height) in restore {
                         let was = crate::mac::cg::display_bounds(id);
                         let back = display::restore_mode(id, width, height);

@@ -217,6 +217,7 @@ impl Core {
         let spare_ids = self.spare_ids();
         let live_ids = self.displays.parkable_ids();
         let scope = self.park_scope();
+        let geometry = self.input_queue.display_geometry();
         cx.spawn(async move |this, cx| {
             let (online, counts, physical, awake_and_unlocked) = cx
                 .background_executor()
@@ -224,7 +225,11 @@ impl Core {
                     if !crate::mac::cg::users_awake() || crate::mac::cg::screen_locked() {
                         return (Vec::new(), HashMap::new(), HashSet::new(), false);
                     }
+                    let Some(change) = geometry.begin_change() else {
+                        return (Vec::new(), HashMap::new(), HashSet::new(), false);
+                    };
                     evacuate_spare_windows(&spare_ids);
+                    drop(change);
                     let online = crate::mac::cg::active_displays();
                     let (counts, physical) = windows::counts_and_physical(&spare_ids);
                     Self::probe_strays(&scope);
@@ -331,6 +336,7 @@ impl Core {
             crate::mac::ime::tidy_user_idle(),
             idle().as_secs_f64(),
             !self.launching.is_empty(),
+            self.input_queue.holds_geometry(),
             || crate::mac::cg::users_awake() && !crate::mac::cg::screen_locked(),
         )
     }
@@ -350,6 +356,7 @@ impl Core {
         let (serial, name, slot) =
             self.next_name_held((crate::num::trunc_u32(size.0), crate::num::trunc_u32(size.1)));
         let others = self.virtual_ids();
+        let geometry = self.input_queue.display_geometry();
         cx.spawn(async move |this, cx| {
             let _slot = slot;
             let spare_name = name.clone();
@@ -365,6 +372,7 @@ impl Core {
                         crate::num::trunc_u32(size.1),
                         serial,
                         others,
+                        geometry,
                         || crate::mac::ime::tidy_user_idle() >= idle().as_secs_f64(),
                     )
                     .await

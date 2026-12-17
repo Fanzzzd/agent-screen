@@ -15,9 +15,11 @@ mod tests;
 use crate::autonomy::Mode;
 use crate::direct_input::EndpointPids;
 use crate::front_hold;
+use crate::host::Mutex;
 use crate::input_queue::{Owner, Queue, RequestId};
 use crate::model::{DisplayId, Rect, WindowTarget};
 use crate::popup_hold::Transient;
+use crate::sync::LockExt as _;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use core::sync::atomic::AtomicBool;
@@ -59,8 +61,47 @@ impl Gate {
     };
 }
 
+#[derive(Default)]
+struct GeometryState {
+    held: bool,
+    changes: usize,
+}
+
+#[derive(Clone, Default)]
+pub struct DisplayGeometry(Arc<Mutex<GeometryState>>);
+
+pub struct GeometryChange(Arc<Mutex<GeometryState>>);
+
+impl DisplayGeometry {
+    /// Reserve a display or window-layout change; returns `None` while real
+    /// input holds geometry. Loans wait until every reservation drops.
+    pub fn begin_change(&self) -> Option<GeometryChange> {
+        let mut state = self.0.locked();
+        if state.held {
+            return None;
+        }
+        state.changes += 1;
+        Some(GeometryChange(self.0.clone()))
+    }
+
+    fn changing(&self) -> bool {
+        self.0.locked().changes != 0
+    }
+
+    fn set_held(&self, held: bool) {
+        self.0.locked().held = held;
+    }
+}
+
+impl Drop for GeometryChange {
+    fn drop(&mut self) {
+        self.0.locked().changes -= 1;
+    }
+}
+
 pub struct InputQueue {
     gate: Gate,
+    geometry: DisplayGeometry,
     pub queue: Queue,
     epoch_ms: u64,
     /// When each request was asked, allowed, started and ended, read from
@@ -384,9 +425,24 @@ pub struct HeldPopup {
 }
 
 impl InputQueue {
+    pub fn display_geometry(&self) -> DisplayGeometry {
+        self.geometry.clone()
+    }
+
+    pub fn holds_geometry(&self) -> bool {
+        self.queue.grant().is_some()
+            || self.queue.active().is_some()
+            || self.queue.pending_end().is_some()
+            || self
+                .queue
+                .waiting()
+                .any(|r| r.attached() && self.plans.contains_key(&r.id))
+    }
+
     pub fn new(gate: Gate) -> Self {
         Self {
             gate,
+            geometry: DisplayGeometry::default(),
             queue: Queue::default(),
             epoch_ms: (gate.mono_ms)(),
             walls: BTreeMap::new(),

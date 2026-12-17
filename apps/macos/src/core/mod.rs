@@ -313,14 +313,22 @@ impl Core {
         self.reclaim.due = true;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(RECLAIM_DELAY).await;
-            this.update(cx, |core, _| {
+            let start = this.update(cx, |core, cx| {
                 core.reclaim.due = false;
+                let Some(change) = core.input_queue.display_geometry().begin_change() else {
+                    core.reclaim_soon(cx);
+                    return None;
+                };
                 core.reclaim.running = true;
-            })
-            .ok();
+                Some(change)
+            });
+            let Ok(Some(change)) = start else {
+                return;
+            };
             let (helper, result) = cx
                 .background_executor()
                 .spawn(async move {
+                    let _change = change;
                     let helper = colorsync::helper();
                     let result = match helper {
                         colorsync::Helper::Ready => colorsync::reclaim(),

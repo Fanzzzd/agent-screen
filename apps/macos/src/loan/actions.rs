@@ -165,11 +165,11 @@ pub(super) fn execute_click(
         click.at,
         click.click,
         objc2_core_graphics::CGEventFlags(click.flags),
-        |before_right_down| {
-            // As for a drag: a moved or covered window must not get the click.
-            check_containment(display, area, ok, || {
+        &real_input::Checks {
+            loan: || check_containment(display, area, ok, || None),
+            veto: |before_right_down: Option<&[Listed]>| {
                 click_veto(click, user_allowed, before_right_down)
-            })
+            },
         },
         || element_kept("as its window came forward"),
         |current_at| {
@@ -208,8 +208,9 @@ pub(super) fn execute_menu_item(
         item.target,
         area,
         &item.path,
-        |at| {
-            check_containment(display, area, ok, || {
+        &real_input::Checks {
+            loan: || check_containment(display, area, ok, || None),
+            veto: |at| {
                 if !area.contains(at) {
                     Some("the display geometry changed")
                 } else if protected(item.target.pid) {
@@ -223,7 +224,7 @@ pub(super) fn execute_menu_item(
                 } else {
                     None
                 }
-            })
+            },
         },
         // The release goes off the app's windows and menus, which the
         // closed menu no longer covers, and never onto a protected app or
@@ -315,13 +316,14 @@ pub(super) fn execute_drag(
         plan.from,
         plan.to,
         objc2_core_graphics::CGEventFlags(plan.flags),
-        |at| {
-            // Recheck geometry and the window under the point before every
-            // event. A moved or covered window must not receive input at its
-            // old coordinates. One read of the on-screen windows gives both
-            // frames and what lies under every point the check looks at.
-            let scene = sight.look(plan.target, plan.drop, area);
-            check_containment(display, area, ok, || {
+        &real_input::Checks {
+            loan: || check_containment(display, area, ok, || None),
+            veto: |at| {
+                // Recheck geometry and the window under the point before every
+                // event. A moved or covered window must not receive input at its
+                // old coordinates. One read of the on-screen windows gives both
+                // frames and what lies under every point the check looks at.
+                let scene = sight.look(plan.target, plan.drop, area);
                 if at == plan.from && !input::aimed_press_reaches(plan.aim, at) {
                     Some(AIM_GONE)
                 } else if cg::own_ui_at(at)
@@ -365,7 +367,7 @@ pub(super) fn execute_drag(
                         })
                     }
                 }
-            })
+            },
         },
         || {
             !unapproved_protected(plan.target.pid)

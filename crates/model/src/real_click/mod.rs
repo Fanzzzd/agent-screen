@@ -8,6 +8,7 @@
 use crate::model::{Rect, WindowTarget};
 #[cfg(not(test))]
 use crate::prelude::*;
+use core::time::Duration;
 
 /// The host under the pointer must still be the exact window the agent
 /// aimed at. A second window of that app can be a transient search result.
@@ -32,8 +33,8 @@ const _: () = assert!(HOLD_MS + GAP_MS < 150);
 
 /// How long a loan waits for its app to take `AXFrontmost` before it
 /// activates the app, and how long it then waits for the activation.
-pub const FRONT_WRITE_WAIT: core::time::Duration = core::time::Duration::from_millis(200);
-pub const FRONT_ACTIVATE_WAIT: core::time::Duration = core::time::Duration::from_secs(1);
+pub const FRONT_WRITE_WAIT: Duration = Duration::from_millis(200);
+pub const FRONT_ACTIVATE_WAIT: Duration = Duration::from_secs(1);
 
 /// What a loan does while its app is not in front yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,7 +48,7 @@ pub enum ForwardStep {
 
 /// The loan's step `elapsed` after its `AXFrontmost` write, with the app still
 /// behind; `activated` says whether it activated the app already.
-pub fn forward_step(elapsed: core::time::Duration, activated: bool) -> ForwardStep {
+pub fn forward_step(elapsed: Duration, activated: bool) -> ForwardStep {
     if !activated {
         if elapsed > FRONT_WRITE_WAIT {
             ForwardStep::Activate
@@ -58,6 +59,82 @@ pub fn forward_step(elapsed: core::time::Duration, activated: bool) -> ForwardSt
         ForwardStep::GiveUp
     } else {
         ForwardStep::Wait
+    }
+}
+
+/// While `AeroSpace` runs: how long after a loan's AX writes it keeps
+/// touching the claim file, and how long the window must then keep its
+/// frame before anything is pressed.
+pub const TOUCHING: Duration = Duration::from_millis(500);
+const SETTLED: Duration = Duration::from_millis(300);
+/// How long a loan waits for `AeroSpace` to settle before giving up.
+const SETTLE_LIMIT: Duration = Duration::from_millis(1500);
+
+pub struct ForwardChecks<'a> {
+    pub aerospace: bool,
+    pub loan_ok: &'a dyn Fn() -> Result<(), &'static str>,
+    pub target_ok: &'a dyn Fn() -> Result<(), &'static str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SettleStep {
+    PutBack(Rect),
+    Wait,
+    Ready,
+}
+
+impl ForwardChecks<'_> {
+    /// `AeroSpace` can move the window between `AXMain` and `AXFrontmost`.
+    pub fn activation_ok(&self) -> Result<(), &'static str> {
+        if self.aerospace {
+            (self.loan_ok)()
+        } else {
+            (self.target_ok)()
+        }
+    }
+
+    /// Defer `target_ok` during `AeroSpace`'s settle window so transient
+    /// Space transitions or a move between `moved_from` and `target_ok`'s
+    /// hit-test cannot abort before `PutBack`. `loan_ok` still runs on every
+    /// tick and `target_ok` must pass before `Ready`.
+    pub fn settle(
+        &self,
+        moved_from: impl Fn() -> Option<Rect>,
+        since_activation: Duration,
+        still: Duration,
+    ) -> Result<SettleStep, &'static str> {
+        let put_back = |frame| {
+            if since_activation > SETTLE_LIMIT {
+                Err("a window manager kept moving the window off the Agent Display")
+            } else {
+                Ok(SettleStep::PutBack(frame))
+            }
+        };
+        if !self.aerospace {
+            (self.target_ok)()?;
+            return Ok(SettleStep::Ready);
+        }
+        (self.loan_ok)()?;
+        if let Some(frame) = moved_from() {
+            return put_back(frame);
+        }
+        if since_activation < TOUCHING || still < SETTLED {
+            return if since_activation > SETTLE_LIMIT {
+                Err("a window manager kept moving the window off the Agent Display")
+            } else {
+                Ok(SettleStep::Wait)
+            };
+        }
+        match (self.target_ok)() {
+            Ok(()) => Ok(SettleStep::Ready),
+            Err(why) => match moved_from() {
+                Some(frame) => {
+                    (self.loan_ok)()?;
+                    put_back(frame)
+                }
+                None => Err(why),
+            },
+        }
     }
 }
 

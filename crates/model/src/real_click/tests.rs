@@ -1,6 +1,114 @@
 use super::*;
 
 #[test]
+fn an_activation_move_between_ax_writes_is_repaired_before_the_target_is_checked() {
+    let home = Rect::new(1710.0, 984.0, 500.0, 400.0);
+    let moved = std::cell::Cell::new(false);
+    let checked = std::cell::Cell::new(0);
+    let checks = ForwardChecks {
+        aerospace: true,
+        loan_ok: &|| Ok(()),
+        target_ok: &|| {
+            checked.set(checked.get() + 1);
+            if moved.get() {
+                Err("the window geometry changed")
+            } else {
+                Ok(())
+            }
+        },
+    };
+    let now = Duration::ZERO;
+    assert_eq!(checks.activation_ok(), Ok(()));
+    moved.set(true);
+    assert_eq!(checks.activation_ok(), Ok(()));
+    assert_eq!(
+        checks.settle(|| Some(home), now, now),
+        Ok(SettleStep::PutBack(home))
+    );
+    assert_eq!(checked.get(), 0);
+    moved.set(false);
+    // Transient target error while still settling does not abort before TOUCHING/SETTLED.
+    assert_eq!(checks.settle(|| None, TOUCHING, now), Ok(SettleStep::Wait));
+    assert_eq!(checked.get(), 0);
+    assert_eq!(
+        checks.settle(|| None, TOUCHING, SETTLED),
+        Ok(SettleStep::Ready)
+    );
+    assert_eq!(checked.get(), 1);
+}
+
+#[test]
+fn a_move_between_bounds_read_and_target_check_retriggers_put_back() {
+    let home = Rect::new(1710.0, 984.0, 500.0, 400.0);
+    let moved = std::cell::Cell::new(false);
+    let checks = ForwardChecks {
+        aerospace: true,
+        loan_ok: &|| Ok(()),
+        target_ok: &|| {
+            moved.set(true);
+            Err("no window was found at the click point")
+        },
+    };
+    assert_eq!(
+        checks.settle(|| moved.get().then_some(home), TOUCHING, SETTLED),
+        Ok(SettleStep::PutBack(home))
+    );
+}
+
+#[test]
+fn a_stopped_loan_never_puts_a_window_back() {
+    let home = Rect::new(10.0, 10.0, 40.0, 40.0);
+    for why in [
+        "the loan was cancelled",
+        "the user touched the mouse",
+        "the observer stopped",
+        "the display geometry changed",
+    ] {
+        let checks = ForwardChecks {
+            aerospace: true,
+            loan_ok: &|| Err(why),
+            target_ok: &|| Err("the window geometry changed"),
+        };
+        assert_eq!(checks.activation_ok(), Err(why));
+        assert_eq!(
+            checks.settle(|| Some(home), Duration::ZERO, Duration::ZERO),
+            Err(why)
+        );
+        assert_eq!(
+            checks.settle(|| None, Duration::ZERO, Duration::ZERO),
+            Err(why)
+        );
+    }
+}
+
+#[test]
+fn only_an_aerospace_move_can_defer_the_target_check_and_only_until_the_deadline() {
+    let home = Rect::new(10.0, 10.0, 40.0, 40.0);
+    let now = Duration::ZERO;
+    let mut checks = ForwardChecks {
+        aerospace: false,
+        loan_ok: &|| Ok(()),
+        target_ok: &|| Err("the window geometry changed"),
+    };
+    assert_eq!(checks.activation_ok(), Err("the window geometry changed"));
+    assert_eq!(
+        checks.settle(|| Some(home), now, now),
+        Err("the window geometry changed")
+    );
+    checks.aerospace = true;
+    checks.target_ok = &|| Err("the menu closed or moved");
+    assert_eq!(checks.settle(|| None, now, now), Ok(SettleStep::Wait));
+    assert_eq!(
+        checks.settle(|| None, TOUCHING, SETTLED),
+        Err("the menu closed or moved")
+    );
+    assert_eq!(
+        checks.settle(|| Some(home), SETTLE_LIMIT + Duration::from_millis(1), now),
+        Err("a window manager kept moving the window off the Agent Display")
+    );
+}
+
+#[test]
 fn a_search_popup_cannot_replace_the_chat_window_even_in_the_same_process() {
     let chat = WindowTarget {
         pid: 7,

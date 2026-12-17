@@ -34,7 +34,7 @@ impl InputQueue {
 
     /// The next loan to run, if the grant allows one now.
     pub fn start_loan(&mut self) -> Option<(RequestId, Plan)> {
-        if self.queue.pending_end().is_some() {
+        if self.queue.pending_end().is_some() || self.geometry.changing() {
             return None;
         }
         let now = self.now();
@@ -325,6 +325,7 @@ impl InputQueue {
             .collect();
         self.approved.extend(admitted);
         self.queue.tick(self.now());
+        self.geometry.set_held(self.holds_geometry());
         let queue = &self.queue;
         self.approved.retain(|id| {
             queue
