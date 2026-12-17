@@ -54,4 +54,36 @@ dir="$(repo web)"
 printf 'See https://github.com/o/r/tree/main/docs/adr\n' > "$dir/apps/website/public/llms.txt"
 expect "a website link into docs/adr" fail "$dir"
 
+dir="$(repo tilde)"
+printf '~~~~\n~~~\n[x](inner.md)\n~~~~\n' >> "$dir/docs/guide.md"
+expect "a 4-tilde fence with an inner 3-tilde line" pass "$dir"
+printf '[gone](after.md)\n' >> "$dir/docs/guide.md"
+expect "a dead link after a 4-tilde fence" fail "$dir"
+
+dir="$(repo parens)"
+mkdir -p "$dir/docs" && : > "$dir/docs/foo(bar).md"
+printf '[x](docs/foo(bar).md)\n' >> "$dir/README.md"
+expect "balanced parentheses in a destination" pass "$dir"
+printf '[x](docs/foo(baz).md)\n' >> "$dir/README.md"
+expect "a dead link with balanced parentheses" fail "$dir"
+
+dir="$(repo angle)"
+printf '[x](<missing file.md>)\n' >> "$dir/README.md"
+expect "a dead angle-bracket link" fail "$dir"
+
+dir="$(repo title)"
+printf "[x](missing.md 'title')\n" >> "$dir/README.md"
+expect "a dead link with a single-quoted title" fail "$dir"
+
+dir="$(repo unicode)"
+printf '[gone](missing.md)\n' > "$dir/docs/中文.md"
+(cd "$dir" && git init -q && git add -A)
+expect "a dead link in a non-ASCII filename" fail "$dir"
+
+dir="$(repo adrhref)"
+printf '<a href="/docs/adr">a</a>\n' > "$dir/apps/website/public/a.html"
+expect "an href to /docs/adr" fail "$dir"
+printf '<a href="/docs/adr#section">a</a>\n' > "$dir/apps/website/public/a.html"
+expect "an href to /docs/adr#section" fail "$dir"
+
 exit "$failed"

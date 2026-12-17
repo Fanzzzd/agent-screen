@@ -32,9 +32,11 @@ SKIP_DIRS = {"vendor", "node_modules", "target", ".git"}
 SKIP_FILES = {"CHANGELOG.md"}
 WEBSITE = "apps/website/public"
 
-FENCE = re.compile(r"^\s*(```|~~~)")
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 INLINE_CODE = re.compile(r"`+[^`]*`+")
-INLINE_LINK = re.compile(r"!?\[(?:[^\[\]]|\[[^\[\]]*\])*\]\(\s*<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\s*\)")
+LINK_OPEN = re.compile(r"!?\[(?:[^\[\]]|\[[^\[\]]*\])*\]\(")
+TITLE = re.compile(r"""\s+(?:"[^"]*"|'[^']*'|\([^)]*\))\s*$""")
+ADR_REF = re.compile(r"""(?<![A-Za-z0-9_-])docs/adr(?=$|[/#?"'\s>)])""")
 REF_LINK = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*<?(\S+?)>?(?:\s+.*)?$")
 SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 
@@ -47,13 +49,12 @@ def skipped(rel: str) -> bool:
 def repo_files(root: Path) -> List[str]:
     try:
         out = subprocess.run(
-            ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
             cwd=root,
             check=True,
             capture_output=True,
-            text=True,
-        ).stdout
-        files = [f for f in out.splitlines() if (root / f).is_file()]
+        ).stdout.decode("utf-8", errors="surrogateescape")
+        files = [f for f in out.split("\0") if f and (root / f).is_file()]
     except (OSError, subprocess.CalledProcessError):
         files = []
         for dirpath, dirnames, filenames in os.walk(root):
@@ -63,17 +64,54 @@ def repo_files(root: Path) -> List[str]:
     return sorted(f.replace(os.sep, "/") for f in files)
 
 
-def links(text: str) -> Iterator[tuple[int, str]]:
-    fenced = False
-    for number, line in enumerate(text.splitlines(), 1):
-        if FENCE.match(line):
-            fenced = not fenced
+def destination(line: str, start: int) -> str | None:
+    """Return the link destination whose `(` ends just before `start`."""
+    n = len(line)
+    i = start
+    while i < n and line[i] in " \t":
+        i += 1
+    if i < n and line[i] == "<":
+        end = line.find(">", i + 1)
+        if end < 0:
+            return None
+        return line[i + 1 : end]
+    depth = 0
+    j = i
+    while j < n:
+        c = line[j]
+        if c == "\\" and j + 1 < n:
+            j += 2
             continue
-        if fenced:
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            if depth == 0:
+                break
+            depth -= 1
+        elif c in " \t" and depth == 0:
+            break
+        j += 1
+    else:
+        return None
+    return line[i:j]
+
+
+def links(text: str) -> Iterator[tuple[int, str]]:
+    fence = None  # (character, length) of the open fence
+    for number, line in enumerate(text.splitlines(), 1):
+        m = FENCE.match(line)
+        if fence:
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= fence[1] and not m.group(2).strip():
+                fence = None
+            continue
+        if m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
+            fence = (m.group(1)[0], len(m.group(1)))
             continue
         line = INLINE_CODE.sub("", line)
-        for match in INLINE_LINK.finditer(line):
-            yield number, match.group(1)
+        for match in LINK_OPEN.finditer(line):
+            target = destination(line, match.end())
+            if target:
+                yield number, target
         ref = REF_LINK.match(line)
         if ref:
             yield number, ref.group(1)
@@ -110,7 +148,7 @@ def main() -> int:
             continue
         text = (root / rel).read_text(encoding="utf-8", errors="replace")
         for number, line in enumerate(text.splitlines(), 1):
-            if f"{ADR_DIR}/" in line or line.rstrip().endswith(ADR_DIR):
+            if ADR_REF.search(line):
                 errors.append(f"{rel}:{number}: links into {ADR_DIR}/. {ADR_MESSAGE}")
 
     for error in errors:

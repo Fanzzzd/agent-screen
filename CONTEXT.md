@@ -151,7 +151,7 @@ An Agent Session asking the user for one of their windows: Hand Over or Keep. A 
 _Avoid_: window permission, borrow
 
 **Window Recovery** (找回窗口):
-Bringing a window that isn't on the user's screen (minimized, hidden, on another Space or closed) onto an Agent Display with no request.
+Bringing a window that isn't on the user's screen (minimized, hidden, on another Space or closed) onto an Agent Display with no request. A Kept Window still needs a Window Request, even when No restrictions is on.
 _Avoid_: ask the user to open it, Dock click request
 
 **Window Turn** (轮用):
@@ -171,7 +171,7 @@ The Agent Session's verdict on one of its windows: keep for review, or close.
 _Avoid_: cleanup flag, keep/delete mark
 
 **Kept Window** (留下的窗口):
-A user window the user took back or answered Keep for. No Autonomy Mode takes it, unless No restrictions is on.
+A user window the user took back or answered Keep for. No Autonomy Mode takes it, and Window Recovery asks first, even when No restrictions is on.
 _Avoid_: excluded window, pinned, locked
 
 **App Note** (应用笔记):
@@ -181,11 +181,11 @@ _Avoid_: app memory, app tips, playbook
 ### Real input and autonomy
 
 **Autonomy Mode** (自主模式):
-The user's standing answer to how any Agent Session may take what they are using: Ask (询问) asks each time, Auto (自动) takes what is idle and stops at the user's touch, YOLO takes it at once. No mode covers a Protected App, a Kept Window, a Takeover or a Help Request, unless No restrictions is on.
+The user's standing answer to how any Agent Session may take what they are using: Ask (询问) asks each time, Auto (自动) takes what is idle and stops at the user's touch, YOLO takes it at once. No mode covers a Protected App, a Kept Window, a Takeover or a Help Request. No restrictions lifts only the Protected App and Kept Window blocks, and never a Takeover or a Help Request.
 _Avoid_: approval mode, permission mode, trust level, full access, unattended mode
 
 **No restrictions** (不拦截任何弹窗与 app):
-The setting that lifts Agent Screen's blocks on Protected Apps, Kept Windows, macOS prompts, Secure Input and password fields.
+The setting that lifts Agent Screen's blocks on Protected Apps, Kept Windows, macOS prompts, Secure Input and password fields. It never overrides a Takeover or a Help Request, and Window Recovery still asks for a Kept Window.
 _Avoid_: unrestricted mode, god mode
 
 **Protected App** (受保护的 app):
