@@ -27,7 +27,7 @@ pub(crate) fn language() -> Lang {
         .unwrap_or_else(|| select_language(""))
 }
 
-pub(crate) fn t(en: &'static str, zh: &'static str) -> &'static str {
+pub fn t(en: &'static str, zh: &'static str) -> &'static str {
     language().t(en, zh)
 }
 

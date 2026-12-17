@@ -4,6 +4,14 @@ use crate::phone::{self, PhoneAction};
 use agent_screen_model::phone::{PhoneId, PhoneKey, ViewerGesture};
 use gpui::{Context, SharedString};
 
+fn mirroring_closed_notice() -> SharedString {
+    t(
+        "Open iPhone Mirroring on this Mac to reconnect.",
+        "请在这台 Mac 上打开“iPhone 镜像”以重新连接。",
+    )
+    .into()
+}
+
 impl Shell {
     pub(crate) fn phone_direct_input(
         &mut self,
@@ -121,6 +129,10 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         tracing::warn!("phone {id}: the Viewer's {what} failed: {why}");
+        if why == phone::MIRRORING_WINDOW_CLOSED {
+            self.phone_notice(id, mirroring_closed_notice(), cx);
+            return;
+        }
         let notice: SharedString = tf!(
             "The phone didn't take that: {why}",
             "手机未执行此操作：{why}"
@@ -140,6 +152,7 @@ impl Shell {
             info.id
         );
         let notice: SharedString = match info.status_note.as_deref().filter(|n| !n.is_empty()) {
+            Some(phone::MIRRORING_WINDOW_CLOSED) => mirroring_closed_notice(),
             Some(note) => note.to_string().into(),
             None => t("The phone isn't available right now.", "手机当前不可用。").into(),
         };

@@ -33,6 +33,7 @@ pub(crate) use hub::{
 };
 pub(crate) use hub::{media_busy, secure_overlay};
 pub(crate) use hub::{on_surface_opened, run_setup, setup};
+pub(crate) use ios_mirroring::WINDOW_CLOSED as MIRRORING_WINDOW_CLOSED;
 pub(crate) use remote as endpoints;
 pub(crate) use synthetic::is_test_phone;
 pub(crate) use synthetic::{register_test_phone, remove_test_phone, test_phone_record};

@@ -26,6 +26,8 @@ use std::time::{Duration, Instant};
 
 const APP_PATH: &str = "/System/Applications/iPhone Mirroring.app";
 const BUNDLE_ID: &str = "com.apple.ScreenContinuity";
+pub(crate) const WINDOW_CLOSED: &str =
+    "iPhone Mirroring window is not open. Open iPhone Mirroring and unlock once on your Mac.";
 
 /// Backing pixel scale last observed from ScreenCaptureKit for a Mirroring
 /// window, so periodic `discover()` scans report `screen_size` in the same
@@ -221,20 +223,14 @@ pub(crate) fn discover() -> Vec<PhoneInfo> {
             os_version: None,
             screen_size: (390, 844),
             available: false,
-            status_note: Some(
-                "Open iPhone Mirroring on this Mac and authenticate once to stream your iPhone."
-                    .to_string(),
-            ),
+            status_note: Some(WINDOW_CLOSED.to_string()),
             is_physical: true,
         }],
     }
 }
 
 fn require_window() -> Result<windows::Window, String> {
-    find_mirroring_window().ok_or_else(|| {
-        "iPhone Mirroring window is not open. Open iPhone Mirroring and unlock once on your Mac."
-            .to_string()
-    })
+    find_mirroring_window().ok_or_else(|| WINDOW_CLOSED.to_string())
 }
 
 /// The live iPhone Mirroring window for zero-latency Viewer pointer/scroll
@@ -252,8 +248,7 @@ pub(crate) fn phone_window(info: &PhoneInfo) -> Result<PhoneWindow, String> {
     let (target, bounds, content) = if let Some((target, bounds, content, _)) = found {
         (target, bounds, content)
     } else {
-        let win = find_mirroring_window()
-            .ok_or_else(|| "phone window not available for direct input".to_string())?;
+        let win = require_window()?;
         let content = global_content_rect(win.bounds);
         cache().insert(info.id.clone(), (win.target, win.bounds, content, now));
         (win.target, win.bounds, content)

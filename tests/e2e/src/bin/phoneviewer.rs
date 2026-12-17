@@ -304,8 +304,12 @@ fn refused_input_says_why(control: &Control) -> Result<()> {
     let layout = control.call("debugPhones", json!({}))?;
     let notice = layout["viewerNotice"].as_str().unwrap_or_default();
     check(
-        "a refused Home says why in the Viewer",
-        notice.contains("iPhone Mirroring"),
+        "a closed mirroring window shows a localized recovery instruction",
+        notice
+            == agent_screen_tests::t(
+                "Open iPhone Mirroring on this Mac to reconnect.",
+                "请在这台 Mac 上打开“iPhone 镜像”以重新连接。",
+            ),
         layout["viewerNotice"].to_string(),
     );
     register(control, MIRRORING, &json!({}))?;
