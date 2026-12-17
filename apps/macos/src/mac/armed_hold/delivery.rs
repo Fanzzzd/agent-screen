@@ -1,6 +1,6 @@
 #[cfg(test)]
 use super::STATE;
-use super::replay::send_with;
+use super::replay::{ReplayPointer, send_with};
 use super::tap::{TAP, tap_still_enabled};
 use super::{LAST, Queued, State, Stats, state};
 use agent_screen_model::key_hold::Kind;
@@ -11,14 +11,17 @@ fn post_to_session(event: &CGEvent) {
     CGEvent::post(CGEventTapLocation::SessionEventTap, Some(event));
 }
 
-/// The pointer, front app and focused window are back: send what the hold
-/// kept, in order, and let go. `pointer` is where a held press goes out;
-/// `confirmed`, whether the user's window is key again, without which the
-/// key downs are dropped. Blocks only to post.
-pub(crate) fn finish(pointer: Option<(f64, f64)>, confirmed: bool) {
+/// Resolve the grant's pointer at each held mouse event. Drop key downs
+/// unless restoration was confirmed.
+pub(crate) fn finish(saved: Option<&crate::mac::real_input::Saved>, confirmed: bool) {
+    let resolve = || saved?.pointer();
     finish_matching_with_hooks(
         None,
-        pointer,
+        if saved.is_some() {
+            ReplayPointer::Grant(&resolve)
+        } else {
+            ReplayPointer::Fixed(None)
+        },
         confirmed,
         None,
         |_| Instant::now(),
@@ -33,7 +36,7 @@ pub(crate) fn finish(pointer: Option<(f64, f64)>, confirmed: bool) {
 pub(crate) fn finish_id(id: u64, pointer: Option<(f64, f64)>, confirmed: bool) {
     finish_matching_with_hooks(
         Some(id),
-        pointer,
+        ReplayPointer::Fixed(pointer),
         confirmed,
         None,
         |_| Instant::now(),
@@ -58,7 +61,7 @@ pub(crate) fn finish_id_checked(
 ) -> bool {
     finish_matching_with_hooks(
         Some(id),
-        pointer,
+        ReplayPointer::Fixed(pointer),
         confirmed,
         Some(&mut allow_key_down),
         |_| Instant::now(),
@@ -114,7 +117,7 @@ pub(super) fn finish_matching_with_clock(
 ) -> FinishOutcome {
     finish_matching_with_hooks(
         only_id,
-        pointer,
+        ReplayPointer::Fixed(pointer),
         confirmed,
         allow_key_down,
         now_instant,
@@ -213,7 +216,7 @@ fn take_armed_for_drain(
 )]
 pub(super) fn finish_matching_with_hooks(
     only_id: Option<u64>,
-    pointer: Option<(f64, f64)>,
+    pointer: ReplayPointer<'_>,
     confirmed: bool,
     mut allow_key_down: Option<&mut dyn FnMut(Instant) -> bool>,
     mut now_instant: impl FnMut(Instant) -> Instant,
@@ -315,7 +318,7 @@ pub(super) fn finish_matching_with_hooks(
         tracing::info!("armed hold: off, sent on {stats:?}");
     } else {
         tracing::warn!(
-            "armed hold: off; the user's window couldn't be confirmed key, so the held key downs were dropped rather than sent to the agent's window: {stats:?}"
+            "armed hold: off; restoration unconfirmed, held key downs dropped: {stats:?}"
         );
     }
     *LAST.lock() = Some(stats);

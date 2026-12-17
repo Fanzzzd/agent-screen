@@ -85,7 +85,7 @@ impl Drop for Detached {
     }
 }
 
-fn associate() -> bool {
+pub(super) fn associate() -> bool {
     // SAFETY: reconnect the session mouse under TURN, excluding other holders.
     unsafe { CGAssociateMouseAndMouseCursorPosition(true) == 0 }
 }
@@ -116,10 +116,12 @@ pub(crate) fn try_cursor_guard_turn<R>(at: (f64, f64), f: impl FnOnce() -> R) ->
     turn.guards(at).then(f)
 }
 
-pub(crate) fn with_cursor_guard_turn<R>(f: impl FnOnce((f64, f64)) -> Option<R>) -> Option<R> {
+pub(crate) fn with_cursor_guard_turn<R>(
+    f: impl FnOnce(&PointerTurn, (f64, f64)) -> Option<R>,
+) -> Option<R> {
     let turn = TURN.lock();
     let at = super::cursor_location()?;
-    if turn.guards(at) { f(at) } else { None }
+    if turn.guards(at) { f(&turn, at) } else { None }
 }
 
 #[test]

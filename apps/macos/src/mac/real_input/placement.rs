@@ -1,5 +1,6 @@
 //! Release Pointer (ADR 0029). Only the final warp and post share the
 //! turn. Neither AppKit nor the return timer waits with a lock held.
+use super::returning;
 use super::turn::{TURN, warp};
 use crate::mac::{
     activity, cg,
@@ -8,9 +9,13 @@ use crate::mac::{
     viewer_input::{GESTURE, private_press},
     windows,
 };
+#[cfg(test)]
+use agent_screen_model::model::Rect;
 use agent_screen_model::{
-    model::{DisplayRole, Rect, WindowTarget},
-    pointer_turn::{Pause, PointerAction, PointerTurn, ReleasePointer},
+    model::{DisplayRole, WindowTarget},
+    pointer_turn::{
+        Pause, PointerAction, PointerReturn, PointerTurn, ReleasePointer, ReturnResult,
+    },
     viewer_gesture::{PointerInput, Post, STALE, TapPoint, Token, global},
     viewer_press::Phase,
 };
@@ -197,7 +202,7 @@ fn target_time(
 enum Timer {
     Drag,
     Release,
-    Retry,
+    Retry(PointerReturn),
 }
 
 fn schedule(serial: ReleasePointer, delay: Duration, timer: Timer) -> bool {
@@ -222,8 +227,13 @@ fn schedule(serial: ReleasePointer, delay: Duration, timer: Timer) -> bool {
                         gesture.stop_tracking(token);
                     }
                 }
-                Timer::Retry if !turn.recovery(serial, false) => return,
-                Timer::Retry | Timer::Release => {}
+                Timer::Retry(retry) => {
+                    if turn.recovery(serial, false) {
+                        return_attempt(&mut turn, serial, retry);
+                    }
+                    return;
+                }
+                Timer::Release => {}
             }
             restore(&mut turn, serial);
         })
@@ -242,62 +252,36 @@ fn stop_locked(gesture: &mut agent_screen_model::viewer_gesture::ViewerGesture, 
     }
 }
 
-fn restore_position(
-    users: &[Rect],
-    current: Option<Point>,
-    home: Point,
-    move_to: impl FnOnce(Point) -> bool,
-) -> Option<Point> {
-    current
-        .filter(|at| users.iter().any(|screen| screen.contains(*at)))
-        .or_else(|| move_to(home).then_some(home))
-}
-
-#[test]
-fn a_pointer_already_on_a_user_display_never_warps_back_to_the_viewer() {
-    let users = [Rect::new(0., 0., 500., 500.)];
-    let current = Some((450., 400.));
-    let home = (10., 10.);
-    assert_eq!(
-        restore_position(&users, current, home, |_| panic!("unexpected warp")),
-        current
-    );
-    assert_eq!(
-        restore_position(&users, Some((520., 400.)), home, |point| point == home),
-        Some(home)
-    );
-}
-
 fn restore(turn: &mut PointerTurn, serial: ReleasePointer) -> Option<Point> {
     if !turn.recovery(serial, true) {
         return None;
     }
-    // Display geometry may have changed since the last tap sample. Keep
-    // the reservation and retry if no stable User Display is available.
-    let before = cg::display_change_state();
-    let restored = if before.reconfiguring {
-        None
-    } else {
-        let users: Vec<_> = cg::physical_displays()
-            .into_iter()
-            .map(cg::display_bounds)
-            .collect();
-        let current = super::cursor_location();
-        turn.return_point(serial, &users)
-            .filter(|_| cg::display_change_state() == before)
-            .and_then(|home| restore_position(&users, current, home, warp))
-    };
-    if let Some(point) = restored {
-        let end = now();
-        turn.released(serial, Some(end));
-        super::release_log::returned(serial, end);
-        cursor::hide();
-        return Some(point);
+    return_attempt(turn, serial, PointerReturn::viewer(serial))
+}
+
+fn return_attempt(
+    turn: &mut PointerTurn,
+    serial: ReleasePointer,
+    attempt: PointerReturn,
+) -> Option<Point> {
+    match returning::viewer(turn, attempt) {
+        ReturnResult::Returned(point) => {
+            let end = now();
+            turn.released(serial, Some(end));
+            super::release_log::returned(serial, end);
+            cursor::hide();
+            return Some(point);
+        }
+        ReturnResult::Retry(retry) => {
+            if schedule(serial, returning::RETRY_DELAY, Timer::Retry(retry)) {
+                return None;
+            }
+        }
+        ReturnResult::Failed => {}
     }
-    if !schedule(serial, Duration::from_millis(16), Timer::Retry) {
-        turn.recovery(serial, false);
-        tracing::error!("viewer: could not schedule pointer recovery");
-    }
+    turn.released(serial, None);
+    cursor::hide();
+    tracing::error!("viewer: could not return pointer");
     None
 }
 
@@ -370,12 +354,20 @@ fn queued_down_keeps_its_viewer_point_when_the_live_cursor_has_moved() {
     let live = (450., 400.);
     let mut turn = PointerTurn::default();
     let stamp = |ms| Stamp(Duration::from_millis(ms));
-    turn.place(display, viewer, stamp(10), layout).unwrap();
+    let serial = turn.place(display, viewer, stamp(10), layout).unwrap();
     let at = display.mid();
     let action = turn.pointer_input(PointerInput::Down, stamp(12), at, layout);
     let mut cursor = None;
     let event = apply_action(action.as_ref(), at, || {
-        cursor = restore_position(users, Some(live), viewer, |_| panic!("unexpected warp"));
+        if let ReturnResult::Returned(point) = PointerReturn::viewer(serial).execute(
+            &turn,
+            layout,
+            Some(live),
+            |_| panic!("unexpected warp"),
+            || unreachable!(),
+        ) {
+            cursor = Some(point);
+        }
     });
     assert_eq!(cursor, Some(live));
     assert_eq!(event.location(), viewer);

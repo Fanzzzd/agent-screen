@@ -196,6 +196,13 @@ pub(crate) fn held_user_buttons(event: &CGEvent) {
     }
 }
 
+/// Does macOS still need this specific button's release?
+pub(crate) fn owes_release(event: &CGEvent) -> bool {
+    event_button_slot(event).is_some_and(|(down, slot)| {
+        !down && USER_DOWN.slots[slot].load(Ordering::SeqCst) & UserButtonState::DELIVERED != 0
+    })
+}
+
 /// The armed hold posted a held button change to macOS.
 pub(crate) fn replayed_user_buttons(event: &CGEvent, timestamp: Option<Stamp>) {
     if let Some((down, slot)) = event_button_slot(event) {

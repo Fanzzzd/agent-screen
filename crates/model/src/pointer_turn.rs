@@ -5,6 +5,9 @@ use crate::model::{DisplayRole, Rect};
 use crate::viewer_gesture::{PointerInput, STALE, Stamp, Token};
 use alloc::vec::Vec;
 
+mod returning;
+pub use returning::{PointerReturn, ReturnResult};
+
 type Point = (f64, f64);
 
 /// Use the union of the screens, not its bounding box. Keep a valid
@@ -366,14 +369,14 @@ impl PointerTurn {
             .is_some_and(|t| !core::mem::replace(t, true))
     }
 
-    /// Replay always uses the grant's original point, even during recovery.
-    pub fn saved_position(&self, id: Grant) -> Option<Point> {
+    /// Resolve held input against the User Displays visible at replay time.
+    pub fn saved_position(&self, id: Grant, users: &[Rect]) -> Option<Point> {
         let (current, point) = self.grant?;
-        (current == id).then_some(point)
+        (current == id).then(|| visible(point, users))?
     }
 
-    pub fn restore(&self, id: Grant, by_mode: bool) -> Option<Point> {
-        self.saved_position(id).filter(|_| {
+    pub fn restore(&self, id: Grant, by_mode: bool, users: &[Rect]) -> Option<Point> {
+        self.saved_position(id, users).filter(|_| {
             self.session.is_none() && self.mouse != Mouse::Detached && (by_mode || !self.touched())
         })
     }
@@ -668,12 +671,12 @@ mod tests {
         assert_eq!(home, HOME);
         turns.released(viewer, Some(t(20)));
         let grant = turns.save(home).unwrap();
-        assert_eq!(turns.restore(grant, false), Some(HOME));
+        assert_eq!(turns.restore(grant, false, USERS), Some(HOME));
         turns.end(grant);
         let next = turns.save((3., 4.)).unwrap();
         turns.end(grant);
-        assert_eq!(turns.restore(grant, true), None);
-        assert_eq!(turns.restore(next, true), Some((3., 4.)));
+        assert_eq!(turns.restore(grant, true, USERS), None);
+        assert_eq!(turns.restore(next, true, USERS), Some((3., 4.)));
     }
 
     #[test]
@@ -724,7 +727,7 @@ mod tests {
         );
         assert_eq!(posted, 0);
         assert!(result.unwrap_err().contains("macOS refused"));
-        assert_eq!(turn.restore(grant, true), Some(home));
+        assert_eq!(turn.restore(grant, true, USERS), Some(home));
         turn.end(grant);
         assert!(turn.save(home).is_some());
     }
@@ -737,11 +740,11 @@ mod tests {
         turns.try_detach(|_| true).unwrap();
         turns.reconnecting();
         assert!(turns.touch());
-        assert_eq!(turns.restore(grant, true), Some(HOME));
-        assert_eq!(turns.saved_position(grant), Some(HOME));
+        assert_eq!(turns.restore(grant, true, USERS), Some(HOME));
+        assert_eq!(turns.saved_position(grant, USERS), Some(HOME));
         assert!(turns.start(Session::Input { loan: None }).is_none());
         turns.end(grant);
-        assert!(turns.saved_position(grant).is_none());
+        assert!(turns.saved_position(grant, USERS).is_none());
         assert!(!turns.guards(HOME));
         assert!(turns.save(HOME).is_none());
         turns.attached();
@@ -774,12 +777,12 @@ mod tests {
         assert!(turns.start(Session::Input { loan: None }).is_none());
         assert!(turns.touch());
         assert!(!turns.touch());
-        assert_eq!(turns.restore(grant, true), None);
+        assert_eq!(turns.restore(grant, true, USERS), None);
         turns.finish();
-        assert_eq!(turns.restore(grant, true), None);
+        assert_eq!(turns.restore(grant, true, USERS), None);
         turns.attached();
-        assert_eq!(turns.restore(grant, false), None);
-        assert_eq!(turns.restore(grant, true), Some(HOME));
+        assert_eq!(turns.restore(grant, false, USERS), None);
+        assert_eq!(turns.restore(grant, true, USERS), Some(HOME));
         turns.drained(7);
         turns.end(grant);
         assert!(turns.guards(HOME));

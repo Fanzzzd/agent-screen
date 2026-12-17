@@ -75,6 +75,8 @@ With foreground computer use, your real mouse and keyboard are driven while an a
 
 - **Autonomy modes.** Settings has three modes: **Ask** is the default, **Auto** waits until a window has been idle for 2 min and your input for 5 s and stops if you move or type, and **YOLO** acts right away with a red glow on the screen edge where `⌃⌥⌘.` stops it back to Ask. If macOS refuses to detach your mouse from the cursor, Agent Screen skips the YOLO action and tells the agent why.
 
+- **Pointer return.** If you unplug a monitor while an agent uses your mouse, Agent Screen returns the pointer and any held clicks to the nearest point on a remaining screen.
+
 - **Opt-in switches and keychain seal.** Settings has separate opt-in switches for physical screens and Protected Apps. In signed releases, the SQLite database where autonomy settings are stored is sealed with a key from your login keychain, so a shell script cannot raise them.
 
 ## Install

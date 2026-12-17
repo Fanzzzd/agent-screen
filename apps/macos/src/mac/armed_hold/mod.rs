@@ -4,7 +4,8 @@
 //! focused window are back. It holds nothing while nothing of the user's
 //! arrives. Their first key, modifier change or press is held, and ends
 //! the grant in Auto; once the user's window is confirmed key again, what
-//! it held goes out in order, a press at the pointer's saved position.
+//! it held goes out in order, a press at the nearest visible point to
+//! the pointer's saved position.
 //! Where that window can't be confirmed key, the key downs are dropped:
 //! losing what the user typed beats sending it to an agent's window.
 //!
@@ -576,7 +577,7 @@ fn expire_draining_at_limit(id: u64) -> bool {
 fn expire_at_limit_with(id: u64, post: impl FnMut(&CGEvent)) -> bool {
     let outcome = finish_matching_with_hooks(
         Some(id),
-        None,
+        replay::ReplayPointer::Fixed(None),
         false,
         None,
         |_| Instant::now(),

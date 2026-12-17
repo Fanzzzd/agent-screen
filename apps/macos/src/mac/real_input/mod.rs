@@ -13,6 +13,7 @@ mod observer;
 mod placement;
 pub(crate) mod release_log;
 mod restore;
+pub(super) mod returning;
 pub(crate) use menu::pick_menu_item;
 pub(crate) use observer::{
     ObserverToken, cached_observer_tapped_idle, debug_down, debug_is_down, debug_observer_timeout,
@@ -25,8 +26,8 @@ pub(crate) use placement::{
 };
 
 pub(crate) use buttons::{
-    clear_held_user_buttons, held_user_buttons, replayed_user_buttons, user_button_down,
-    user_buttons_event,
+    clear_held_user_buttons, held_user_buttons, owes_release, replayed_user_buttons,
+    user_button_down, user_buttons_event,
 };
 #[cfg(test)]
 pub(crate) use observer::{noted_here, observer_user_idle, user_event};
