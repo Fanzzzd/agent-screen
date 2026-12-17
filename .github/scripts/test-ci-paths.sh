@@ -20,7 +20,7 @@ expect() { # <name> <true|false> <changed paths, one per line>
 }
 
 # Skipped: documentation, the website, the issue forms.
-expect "an ADR" false "docs/adr/0001-skylight-input.md"
+expect "a research note" false "docs/research/ci-reliability.md"
 expect "a docs page" false "docs/aerospace.md"
 expect "a docs image" false "docs/media/hero.png"
 expect "the website's worker" false "apps/website/src/index.ts"

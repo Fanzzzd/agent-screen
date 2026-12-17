@@ -48,6 +48,10 @@ jobs:
         run: .github/scripts/check-architecture.py
       - name: Do the architecture rules hold?
         run: .github/scripts/test-architecture.sh
+      - name: Do the docs link only to files that exist, with no docs/adr?
+        run: .github/scripts/check-docs-links.py
+      - name: Do the docs link rules hold?
+        run: .github/scripts/test-docs-links.sh
       - name: Does crates/model reject OS, thread, and socket calls?
         run: .github/scripts/test-model-isolation.sh
       - name: Do the ratchet comparison rules hold?

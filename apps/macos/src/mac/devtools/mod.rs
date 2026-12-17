@@ -7,6 +7,11 @@
 //! opens, so no other process can connect. An app that strips the switch,
 //! or Chrome on its default profile, never answers, and gets no pipe.
 //!
+//! Chromium and `WebKit` take a mouse event's buttons from
+//! `[NSEvent pressedMouseButtons]`, WindowServer's state for the whole
+//! session, which events posted to one process never set: a posted drag
+//! reaches the page as moves with no button held.
+//!
 //! A drag in a web page goes through `Input.dispatchMouseEvent` with the
 //! button held, and an HTML5 drag through `Input.dispatchDragEvent`, inside
 //! the browser: nothing reaches WindowServer, so the session's button state

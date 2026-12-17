@@ -137,7 +137,6 @@
       <div class="doc-meta">
         <span>Android (ADB), USB iPhone (WebDriverAgent)</span>
         <span>iPhone Mirroring, Xcode iOS Simulator</span>
-        <span><a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0033-connected-phone-screens.md">ADR 0033</a></span>
         <span>By <a href="https://github.com/Fanzzzd">Fanzzzd</a> &middot; Updated <time datetime="2026-12-16">Dec 16, 2026</time></span>
       </div>
     </header>
@@ -287,7 +286,7 @@
           <li><strong>Auto</strong> attaches a simulator or emulator at once, and a physical phone only while your hands rest.</li>
           <li><strong>YOLO</strong> attaches at once.</li>
         </ul>
-        <p>A phone another live agent session holds always asks on the card, in every mode. A chat instruction can't skip it: only your answer moves the phone to the new session (<a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0033-connected-phone-screens.md">ADR 0033</a>). For any other phone, your explicit chat instruction, relayed as <code>user_instruction</code>, replaces the click, even for a phone you declined or disconnected; its Viewer and Peek tile show it on hover. Without one, a declined or disconnected phone asks again.</p>
+        <p>A phone another live agent session holds always asks on the card, in every mode. A chat instruction can't skip it: only your answer moves the phone to the new session. For any other phone, your explicit chat instruction, relayed as <code>user_instruction</code>, replaces the click, even for a phone you declined or disconnected; its Viewer and Peek tile show it on hover. Without one, a declined or disconnected phone asks again.</p>
       </section>
 
       <section id="faq">
@@ -325,7 +324,7 @@
         <p>Free, open source under the MIT license, signed and notarized for macOS 15 or later.</p>
         <div class="actions">
           <a class="button primary dmg" href="/download">Download the DMG</a>
-          <a class="button gh-button" href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0033-connected-phone-screens.md">Read ADR 0033</a>
+          <a class="button gh-button" href="https://github.com/Fanzzzd/agent-screen/blob/main/ARCHITECTURE.md#core-trade-offs">Read the architecture</a>
         </div>
         <p class="on-mac">Agent Screen runs on a Mac. Star it on GitHub to find it later.</p>
       </div>

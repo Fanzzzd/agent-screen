@@ -2,8 +2,6 @@
 
 A red CI on Agent Screen was usually not a defect. Of 36 failed CI attempts from 10 to 19 November, 32 were jobs that GitHub cancelled after 15 minutes because no macOS arm64 runner took them. Four were two test races and one was a runner that lost contact. None was a defect in the code under test. Pull request [#238](https://github.com/Fanzzzd/agent-screen/pull/238) acts on these numbers. This file records the measurements and what changed because of them.
 
-The earlier study of the release pipeline, in Chinese, is [macos-release-ci.zh.md](macos-release-ci.zh.md) (2026-11-14, sources cited). This file checks its conclusions against a larger sample.
-
 ## Method
 
 The data was read with `gh api` on 2026-11-20:

@@ -1,6 +1,6 @@
 # MCP clients
 
-Agent Screen works with any MCP client that starts a local stdio server. The server is `AgentScreen mcp`: the command `/Applications/Agent Screen.app/Contents/MacOS/AgentScreen` with the argument `mcp`. It forwards the client's messages to the app, which serves the tools (ADR 0021).
+Agent Screen works with any MCP client that starts a local stdio server. The server is `AgentScreen mcp`: the command `/Applications/Agent Screen.app/Contents/MacOS/AgentScreen` with the argument `mcp`. It forwards the client's messages to the app, which serves the tools.
 
 Some calls wait for the user: `wait_for_control`, `request_help`, `request_control` and `place_window` for a user's window wait up to 600 s. Give the client a tool timeout above that, such as 700 s, or those calls fail in the client while the request stays open in the app. When the app isn't running, the first call starts it and can take 15 s. The entries below set both where the client's default is shorter.
 
@@ -27,19 +27,19 @@ AS="/Applications/Agent Screen.app/Contents/MacOS/AgentScreen"
 
 | Client | `--client` id | Config file | Entry | Checked against |
 | :- | :- | :- | :- | :- |
-| Claude Code | `claude-code` | `~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json` | `mcpServers`: `type: "stdio"`, `command`, `args` | [Claude directory](https://code.claude.com/docs/en/claude-directory) |
+| Claude Code | `claude-code` (also `claude`) | `~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json` | `mcpServers`: `type: "stdio"`, `command`, `args` | [Claude directory](https://code.claude.com/docs/en/claude-directory) |
 | Codex (CLI, IDE extension, app) | `codex` | `$CODEX_HOME/config.toml`, default `~/.codex/config.toml` | `[mcp_servers.agent-screen]`: `command`, `args`, `tool_timeout_sec = 700`, `startup_timeout_sec = 30` | [Codex MCP docs](https://learn.chatgpt.com/docs/extend/mcp?surface=cli) |
 | Cursor (editor and CLI) | `cursor` | `~/.cursor/mcp.json` | `mcpServers`: `command`, `args` | this Mac's Cursor config |
 | Claude Desktop | `claude-desktop` | `~/Library/Application Support/Claude/claude_desktop_config.json` | `mcpServers`: `command`, `args`; quit and reopen | [Connect to local MCP servers](https://modelcontextprotocol.io/docs/develop/connect-local-servers) |
-| Antigravity (app and `agy` CLI) | `antigravity` (also `antigravity-ide`, `antigravity-cli`) | `~/.gemini/config/mcp_config.json`; Antigravity 1 used `~/.gemini/antigravity/mcp_config.json` | `mcpServers`: `command`, `args` | the MCP guide inside Antigravity 2.26 and `agy` |
-| Gemini CLI | `gemini-cli` | `~/.gemini/settings.json` | `mcpServers`: `command`, `args`, `timeout: 700000` | [Gemini CLI MCP docs](https://github.com/google-gemini/gemini-cli/blob/main/docs/tools/mcp-server.md) |
+| Antigravity (app and `agy` CLI) | `antigravity` (also `antigravity-ide`, `antigravity-cli`, `agy`) | `~/.gemini/config/mcp_config.json`; Antigravity 1 used `~/.gemini/antigravity/mcp_config.json` | `mcpServers`: `command`, `args` | the MCP guide inside Antigravity 2.26 and `agy` |
+| Gemini CLI | `gemini-cli` (also `gemini`) | `~/.gemini/settings.json` | `mcpServers`: `command`, `args`, `timeout: 700000` | [Gemini CLI MCP docs](https://github.com/google-gemini/gemini-cli/blob/main/docs/tools/mcp-server.md) |
 | OpenCode | `opencode` | `~/.config/opencode/opencode.jsonc` if it exists, else `opencode.json` (`$XDG_CONFIG_HOME` moves both) | `mcp.servers`: `type: "local"`, `command: [<path>, "mcp"]` | [OpenCode MCP docs](https://opencode.ai/docs/mcp-servers/), [config schema](https://opencode.ai/config.json) |
 | VS Code, VS Code Insiders and Copilot CLI | `vscode` (also `vscode-insiders`, `copilot`) | `~/.copilot/mcp-config.json`, or `$COPILOT_HOME/mcp-config.json` | `mcpServers`: `type: "stdio"`, `command`, `args`, `tools: ["*"]` | [VS Code MCP configuration](https://code.visualstudio.com/docs/agents/reference/mcp-configuration) |
 | Windsurf | `windsurf` | `~/.codeium/windsurf/mcp_config.json` | `mcpServers`: `command`, `args` | unverified: the current docs describe Devin instead |
 | Devin (Desktop and CLI) | `devin` | `~/.config/devin/mcp_config.json` | `mcpServers`: `command`, `args` | [Devin MCP configuration](https://docs.devin.ai/cli/extensibility/mcp/configuration) |
 | Zed | `zed` | `~/.config/zed/settings.json` | `context_servers`: `command`, `args`, `env` | [Zed MCP docs](https://zed.dev/docs/ai/mcp) |
 | Cline (VS Code extension) | `cline` | `~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json` | `mcpServers`: `command`, `args`, `timeout: 700` | [Cline MCP docs](https://docs.cline.bot/mcp/configuring-mcp-servers); path and `timeout` unverified |
-| Roo Code (VS Code extension) | `roo-code` | `~/Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json` | `mcpServers`: `command`, `args`, `timeout: 700` | [Roo Code MCP docs](https://roocodeinc.github.io/Roo-Code/features/mcp/using-mcp-in-roo); path unverified |
+| Roo Code (VS Code extension) | `roo-code` (also `roo`) | `~/Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json` | `mcpServers`: `command`, `args`, `timeout: 700` | [Roo Code MCP docs](https://roocodeinc.github.io/Roo-Code/features/mcp/using-mcp-in-roo); path unverified |
 | Goose | `goose` | `~/.config/goose/config.yaml` (`$XDG_CONFIG_HOME` moves it) | `extensions.agent-screen`: `type: stdio`, `name`, `cmd`, `args`, `enabled`, `envs`, `env_keys`, `timeout: 700` | [Goose config files](https://github.com/block/goose/blob/main/documentation/docs/guides/config-files.md) |
 | Kiro | `kiro` | `~/.kiro/settings/mcp.json` | `mcpServers`: `command`, `args` | [Kiro MCP configuration](https://kiro.dev/docs/mcp/configuration/) |
 | LM Studio | `lm-studio` | `~/.lmstudio/mcp.json` | `mcpServers`: `command`, `args` | [LM Studio MCP setup](https://lmstudio.ai/docs/app/mcp), [config path](https://lmstudio.ai/blog/lmstudio-v0.3.17) |
@@ -112,7 +112,7 @@ An Agent Session owns its Agent Displays, its Window Authorization and its Help 
 
 How many server processes a client starts decides how much its conversations share. Claude Code starts one per session, and Codex one per conversation. Claude Desktop starts its servers when it launches ([Connect to local MCP servers](https://modelcontextprotocol.io/docs/develop/connect-local-servers)), so all its conversations are one Agent Session with the same displays. For Cursor we have not confirmed whether it starts one per window; the [research](research/mcp-process-model.md) has what is known.
 
-When a client closes its server, by quitting or by restarting the connection, the session's displays wait 2 seconds for it to come back, then end (ADR 0016).
+When a client closes its server, by quitting or by restarting the connection, the session's displays wait 2 seconds for it to come back, then end.
 
 ## Protocol versions
 
