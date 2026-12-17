@@ -340,6 +340,7 @@ async fn open_url_in_window(
         pid: None,
         shared: false,
         turns: None,
+        tab: None,
         windows_on: Vec::new(),
     })
 }
@@ -427,6 +428,7 @@ async fn no_window_reply(
                 pid: None,
                 shared: false,
                 turns,
+                tab: None,
                 windows_on,
             })
         }
@@ -480,6 +482,7 @@ async fn recover_put_away(
                     pid: None,
                     shared: false,
                     turns: None,
+                    tab: None,
                     windows_on: Vec::new(),
                 })));
             }

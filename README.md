@@ -108,6 +108,8 @@ With foreground computer use, your real mouse and keyboard are driven while an a
 
 Each session only drives its own display. Agents are guided in their use of the tools by the bundled [skill](skills/agent-screen/SKILL.md).
 
+If the focused window leaves an Agent Display, keyboard input stops until the agent selects a window again. If the window closes, keys can return to another window of the same app on that display. When macOS opens a document as a tab in a window on another display, `launch_app` leaves that window in place and tries to close only the new tab.
+
 ## Known limits
 
 - **Display mirroring.** If macOS mirrors a new Agent Display, Agent Screen releases it when it cannot check the saved arrangement or save the mirror history.

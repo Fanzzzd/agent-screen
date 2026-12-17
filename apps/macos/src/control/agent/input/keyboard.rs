@@ -80,6 +80,7 @@ pub(in crate::control::agent) async fn type_action(
         _ => ControlError::failed(format!(
             "typed {done} of {total} characters, then stopped: {} If you retry, type only the rest, or replace the whole field with set_value.",
             e.message
+                .replace("Nothing was sent.", "Nothing more was sent.")
         )),
     };
     let _turn = keys_turn(core, id, &forwarder, bounds, cx).await?;
@@ -260,7 +261,9 @@ impl KeyRun<'_> {
             0 => e,
             _ => ControlError::failed(format!(
                 "pressed {pressed} of {} keys, then stopped: {} If you retry, press only the rest.",
-                self.total, e.message
+                self.total,
+                e.message
+                    .replace("Nothing was sent.", "Nothing more was sent.")
             )),
         }
     }
@@ -376,10 +379,7 @@ async fn keys_gate(
         if forwarder.agent_stopped() {
             return Err(stopped_input(id, "the keys", false));
         }
-        // Another display's App Turn kept the lookup out (ADR 0030).
-        return Err(app_busy(core, forwarder, cx)
-            .await
-            .unwrap_or_else(no_keyboard_target));
+        return Err(keys_refused(core, forwarder, id, cx).await);
     };
     if forwarder.agent_stopped() {
         return Err(stopped_input(id, "the keys", false));
@@ -426,7 +426,7 @@ pub(in crate::control::agent) fn forwarder_stopped(
 /// Why keys found nowhere to go: another display's App Turn kept them out
 /// (ADR 0030), their app's focused window was off the Agent Displays, so
 /// they were refused (#120), or no window on the display takes keys.
-async fn keys_refused(
+pub(super) async fn keys_refused(
     core: &Entity<Core>,
     forwarder: &crate::mac::input::Forwarder,
     id: DisplayId,
@@ -434,6 +434,41 @@ async fn keys_refused(
 ) -> ControlError {
     if let Some(busy) = app_busy(core, forwarder, cx).await {
         return busy;
+    }
+    if let Some(lost) = forwarder.take_lost().await {
+        use agent_screen_model::key_window::Loss;
+        let w = lost.window;
+        let title = if w.title.is_empty() {
+            String::new()
+        } else {
+            format!(" {:?}", w.title)
+        };
+        let (why, next) = match lost.reason {
+            Loss::Left => (
+                format!("moved off display {id}"),
+                "or call place_window to bring the window back",
+            ),
+            Loss::Closed => ("closed".into(), "or launch it again"),
+        };
+        let mut error = ControlError::not_found(format!(
+            "{} window{title} {why}. Nothing was sent. Click a window on display {id} {next}.",
+            w.app
+        ));
+        if lost.reason == Loss::Left
+            && let Some(turn) = core.read_with(cx, |c, _| {
+                let now = c.elapsed_ms();
+                let held = c.displays.held_by_at(
+                    id,
+                    w.host,
+                    windows::recorded_owner(w.host.window_id),
+                    now,
+                )?;
+                c.displays.turn_entry(&held, w.host.window_id, &w.app, now)
+            })
+        {
+            crate::control::turn::put_on_error(&mut error, &[turn]);
+        }
+        return error;
     }
     match forwarder.take_refused().await {
         Some(refused) => refused_error(&refused, id),

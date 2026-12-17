@@ -195,6 +195,7 @@ fn launch_output_says_why_and_whether_it_ran() {
     for reason in [
         "still_starting",
         "existing_window",
+        "opened_as_tab",
         "no_new_window",
         "app_busy",
         "menus_unreadable",
@@ -547,4 +548,27 @@ fn a_refused_turn_leaves_the_disposition_and_says_why() {
     );
     let kept = disposition_output(&serde_json::Map::new(), json!({ "turn": "done" }));
     assert_eq!(kept, json!({ "turn": "done" }));
+}
+
+#[test]
+fn launch_output_explains_native_tabs_even_with_a_turn() {
+    let reply = launch_output(
+        &json!({"reason": "opened_as_tab", "wasRunning": true, "tabOnAgentDisplay": true, "tabClosed": true, "turns": [{"w": 5}]}),
+    );
+    assert_eq!(reply["turns"][0]["w"], 5);
+    let note = reply["note"].as_str().unwrap();
+    for text in [
+        "tab",
+        "another Agent Display",
+        "Nothing was moved",
+        "closed only the extra tab",
+        "place_window",
+    ] {
+        assert!(note.contains(text), "{note}");
+    }
+    let unconfirmed = launch_output(
+        &json!({"reason": "opened_as_tab", "tabOnAgentDisplay": false, "tabClosed": false}),
+    );
+    let note = unconfirmed["note"].as_str().unwrap();
+    assert!(note.contains("user's screen") && note.contains("could not confirm"));
 }

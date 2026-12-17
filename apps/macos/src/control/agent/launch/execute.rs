@@ -8,7 +8,7 @@ use super::{Launched, already_running, open_in_background, user_key_window};
 use crate::control::off;
 use crate::control::server::ControlError;
 use crate::core::Core;
-use crate::mac::{app, ax, cg, devtools};
+use crate::mac::{app, ax, catch::TabGuard, cg, devtools};
 use crate::model::{DisplayId, WindowTarget};
 use gpui::{AsyncApp, Entity};
 use objc2::MainThreadMarker;
@@ -76,10 +76,7 @@ pub(super) async fn launch_now(
     // The agents' running instance is shared by every session: its window
     // is the one its pipe made for this page, found below, and a catch
     // could take another session's window first.
-    let catch = match s.running.filter(|_| !s.fresh && agents.is_none()) {
-        Some(pid) => s.catcher.start(pid).await,
-        None => None,
-    };
+    let catch = s.initial_catch(agents.is_some()).await;
 
     let Opened {
         document,
@@ -178,6 +175,7 @@ pub(super) async fn launch_now(
             start,
             agents,
             started,
+            tabs: s.catcher.tabs,
             before: s.before,
             all_before: s.all_before,
             instances_before: s.instances_before,
@@ -224,6 +222,13 @@ struct Surroundings {
     running: Option<i32>,
 }
 
+impl Surroundings {
+    async fn initial_catch(&self, piped: bool) -> Option<crate::mac::catch::Catch> {
+        let pid = self.running.filter(|_| !self.fresh && !piped)?;
+        self.catcher.start(pid).await
+    }
+}
+
 async fn before_launch(
     core: &Entity<Core>,
     id: DisplayId,
@@ -233,7 +238,6 @@ async fn before_launch(
     cx: &mut AsyncApp,
 ) -> Result<Surroundings, Box<Launched>> {
     let agents = start.agents.clone();
-    let (before, all_before) = windows_before(core, cx).await;
     // A new instance is a starting app, whatever else runs from the bundle.
     let fresh = start.new_instance();
     // The agents' instance of a browser the user runs is the only one this
@@ -257,6 +261,24 @@ async fn before_launch(
     // New windows go straight onto the display, before the user sees them
     // or AeroSpace files them in the user's workspace.
     let bounds = cg::display_bounds(id);
+    let (before, all_before, hosts) = windows_before(core, cx).await;
+    let tabs = if was_running && agents.is_none() {
+        let candidates = hosts
+            .into_iter()
+            .filter(|w| w.layer == 0 && instances_before.contains(&w.pid))
+            .map(|w| agent_screen_model::launch::TabHost {
+                target: WindowTarget {
+                    pid: w.pid,
+                    window_id: w.window,
+                },
+                bounds: w.bounds,
+                on_destination: bounds.contains(w.bounds.mid()),
+            })
+            .collect();
+        TabGuard::new(candidates, &all_before)
+    } else {
+        TabGuard::default()
+    };
     let screen = MainThreadMarker::new().and_then(|mtm| app::screen_name(id, mtm));
     // A starting app opens the URL or file in its first window. A running
     // one opens a file in a window of its own, but a URL as a tab of its
@@ -276,6 +298,7 @@ async fn before_launch(
     let limit = was_running.then_some(1);
     let start_paused = asked_for_window && agents.is_none();
     let catcher = Catcher {
+        tabs,
         id,
         screen: screen.clone(),
         limit,
@@ -309,15 +332,18 @@ async fn windows_before(
 ) -> (
     std::collections::HashSet<u32>,
     std::collections::HashSet<u32>,
+    Vec<agent_screen_model::open_menu::Listed>,
 ) {
-    let mut before: std::collections::HashSet<u32> = off(cx, || {
-        cg::on_screen_ids_where(|_, layer, bounds| {
-            (0..=8).contains(&layer) && bounds.width > 40.0 && bounds.height > 40.0
-        })
-        .into_iter()
-        .collect()
+    let hosts = off(cx, || {
+        cg::on_screen_listed()
+            .into_iter()
+            .filter(|w| {
+                (0..=8).contains(&w.layer) && w.bounds.width > 40.0 && w.bounds.height > 40.0
+            })
+            .collect::<Vec<_>>()
     })
     .await;
+    let mut before: std::collections::HashSet<u32> = hosts.iter().map(|w| w.window).collect();
     before.extend(core.read_with(cx, |c, _| {
         c.displays
             .list
@@ -327,10 +353,11 @@ async fn windows_before(
     }));
     let mut all_before = off(cx, cg::all_ids).await;
     all_before.extend(before.iter().copied());
-    (before, all_before)
+    (before, all_before, hosts)
 }
 
 struct Catcher {
+    tabs: TabGuard,
     id: DisplayId,
     screen: Option<String>,
     limit: Option<usize>,
@@ -340,11 +367,15 @@ struct Catcher {
 impl Catcher {
     async fn start(&self, pid: i32) -> Option<crate::mac::catch::Catch> {
         let (id, screen, limit) = (self.id, self.screen.clone(), self.limit);
-        if self.start_paused {
-            crate::mac::catch::Catch::start_paused(pid, id, screen, limit).await
-        } else {
-            crate::mac::catch::Catch::start(pid, id, screen, limit).await
-        }
+        crate::mac::catch::Catch::for_launch(
+            pid,
+            id,
+            screen,
+            limit,
+            self.start_paused,
+            self.tabs.clone(),
+        )
+        .await
     }
 }
 
@@ -491,6 +522,7 @@ impl Catching<'_> {
             }
             catch = self.catcher.start(pid).await;
             let seen = self.before.clone();
+            let tabs = self.catcher.tabs.clone();
             cx.background_executor()
                 .spawn(async move {
                     if hide && !app::is_hidden(pid) {
@@ -503,6 +535,7 @@ impl Catching<'_> {
                             p == pid && layer == 0 && bounds.width > 40.0 && bounds.height > 40.0
                         }) {
                             if !seen.contains(&window_id)
+                                && !tabs.blocks(WindowTarget { pid, window_id })
                                 && let Err(e) =
                                     ax::move_into(WindowTarget { pid, window_id }, bounds)
                             {

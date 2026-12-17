@@ -9,7 +9,141 @@ use crate::host::{Path, PathBuf};
 #[cfg(not(test))]
 use crate::prelude::*;
 
-use crate::model::Rect;
+use crate::model::{Rect, WindowTarget};
+
+#[derive(Clone, Copy, Debug)]
+pub struct TabHost {
+    pub target: WindowTarget,
+    pub bounds: Rect,
+    pub on_destination: bool,
+}
+
+pub fn native_tab_group<'a>(subroles: impl Iterator<Item = &'a str>) -> bool {
+    subroles
+        .filter(|role| *role == "AXTabButton")
+        .nth(1)
+        .is_some()
+}
+
+/// `AppKit` orders the inactive window out and may resize the frame for the tab bar.
+pub fn tab_host(
+    before: &[TabHost],
+    new: WindowTarget,
+    frame: Rect,
+    visible: impl Fn(u32) -> bool,
+    has_tabs: impl FnOnce() -> bool,
+) -> Option<WindowTarget> {
+    let close = |a: f64, b: f64| (a - b).abs() <= 2.0;
+    if before.iter().any(|w| w.target.window_id == new.window_id) {
+        return None;
+    }
+    let mut aligned = None;
+    for w in before {
+        let old = w.bounds;
+        if w.on_destination
+            || w.target.pid != new.pid
+            || !close(frame.x, old.x)
+            || !close(frame.width, old.width)
+        {
+            continue;
+        }
+        let same_top = close(frame.y, old.y);
+        if same_top && close(frame.height, old.height) && !visible(w.target.window_id) {
+            return Some(w.target);
+        }
+        if same_top || close(frame.max_y(), old.max_y()) {
+            aligned.get_or_insert(w.target);
+        }
+    }
+    aligned.filter(|_| has_tabs())
+}
+
+#[cfg(test)]
+mod tab_tests {
+    use super::*;
+
+    const NEW: WindowTarget = WindowTarget {
+        pid: 1,
+        window_id: 2,
+    };
+    const OLD: TabHost = TabHost {
+        target: WindowTarget {
+            pid: 1,
+            window_id: 1,
+        },
+        bounds: Rect::new(0., 30., 1297., 636.),
+        on_destination: false,
+    };
+
+    #[test]
+    fn a_tab_needs_another_window_of_this_app_off_the_destination() {
+        for before in [
+            &[][..],
+            &[TabHost {
+                on_destination: true,
+                ..OLD
+            }],
+            &[TabHost { target: NEW, ..OLD }],
+            &[TabHost {
+                target: WindowTarget {
+                    pid: 2,
+                    window_id: 1,
+                },
+                ..OLD
+            }],
+        ] {
+            assert_eq!(tab_host(before, NEW, OLD.bounds, |_| false, || true), None);
+        }
+    }
+
+    #[test]
+    fn native_buttons_allow_the_tab_bar_to_shift_the_top() {
+        let frame = Rect::new(1., 2., 1296., 664.);
+        assert_eq!(
+            tab_host(
+                &[OLD],
+                NEW,
+                frame,
+                |_| true,
+                || native_tab_group(["AXTabButton", "AXTabButton", "AXButton"].into_iter())
+            ),
+            Some(OLD.target)
+        );
+        assert_eq!(tab_host(&[OLD], NEW, frame, |_| false, || false), None);
+    }
+
+    #[test]
+    fn an_ordered_out_match_is_enough_without_accessibility() {
+        assert_eq!(
+            tab_host(&[OLD], NEW, OLD.bounds.offset(2., -1.), |_| false, || false),
+            Some(OLD.target)
+        );
+        assert_eq!(
+            tab_host(&[OLD], NEW, OLD.bounds.offset(3., 0.), |_| false, || true),
+            None
+        );
+    }
+
+    #[test]
+    fn stacked_windows_and_inspector_controls_do_not_count() {
+        for roles in [
+            vec![],
+            vec!["AXRadioButton", "AXRadioButton"],
+            vec!["AXTabButton", "AXButton"],
+        ] {
+            assert_eq!(
+                tab_host(
+                    &[OLD],
+                    NEW,
+                    OLD.bounds,
+                    |_| true,
+                    || native_tab_group(roles.into_iter())
+                ),
+                None
+            );
+        }
+    }
+}
 
 /// launchd's pid, the parent of an app `open` started.
 pub const LAUNCHD: i32 = 1;

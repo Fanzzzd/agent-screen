@@ -7,7 +7,7 @@ use crate::mac::click_diagnostics::Event as ClickEvent;
 use crate::mac::{cg, click_diagnostics as diagnostics};
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::app_turn::What;
-use agent_screen_model::key_window::KeyWindow;
+use agent_screen_model::key_window::{Focus, KeyTarget, KeyWindow, Lost, keys_fallback};
 use objc2_core_graphics::{CGEvent, CGEventField, CGEventFlags, CGEventType};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -44,18 +44,20 @@ impl Worker {
     /// `focus`, with `wake` false where a click there would get in the way,
     /// as in a drag by the title bar.
     pub(super) fn focus_waking(&mut self, target: WindowTarget, wake: bool) {
-        self.focus_waking_checked(target, wake, &|| false);
+        self.focus_waking_checked(target, target, wake, &|| false);
     }
 
     pub(super) fn focus_waking_checked(
         &mut self,
         target: WindowTarget,
+        host: WindowTarget,
         wake: bool,
         stopped: &dyn Fn() -> bool,
     ) {
         if stopped() {
             return;
         }
+        self.select_target(target, host);
         let read = crate::mac::ax::read_focused_window_id(target.pid);
         let answered = read.is_ok() && !focus_read_fails_test();
         let before = read.ok().flatten().filter(|_| answered);
@@ -81,7 +83,7 @@ impl Worker {
             // A focus record doesn't make another window of an app in the
             // background key again; a click does.
             self.woken = None;
-        } else if self.focused == Some(target) && self.focused_at == activations() {
+        } else if self.focused_at == Some(activations()) {
             return;
         }
         // Nor while the app names any window key, the target included:
@@ -116,7 +118,7 @@ impl Worker {
         if record {
             self.send_focus_checked(target, stopped);
         } else if answered {
-            self.mark_focused(target);
+            self.focused_at = Some(activations());
         } else {
             // Not marked: the next input reads the key window again.
             tracing::debug!(
@@ -149,14 +151,34 @@ impl Worker {
                 return false;
             }
         }
-        self.mark_focused(target);
+        self.focused_at = Some(activations());
         !stopped()
     }
 
-    /// `target` is the window keys go to from now on.
-    fn mark_focused(&mut self, target: WindowTarget) {
-        self.focused = Some(target);
-        self.focused_at = activations();
+    fn select_target(&mut self, target: WindowTarget, host: WindowTarget) {
+        self.lost = None;
+        if matches!(&self.focused, Focus::Window(w) if w.target == target && w.host == host) {
+            return;
+        }
+        let window = cg::on_screen_where(|pid, _, _| pid == host.pid)
+            .into_iter()
+            .find(|w| w.target == host);
+        let (app, title) = window.map_or_else(
+            || {
+                (
+                    crate::mac::app::name(host.pid).unwrap_or_else(|| "The app".into()),
+                    String::new(),
+                )
+            },
+            |w| (w.owner_name, w.title),
+        );
+        self.focused = Focus::Window(KeyTarget {
+            target,
+            host,
+            app,
+            title,
+        });
+        self.focused_at = None;
     }
 
     /// The user's window of an app to hand key focus back to: the latest,
@@ -204,6 +226,7 @@ impl Worker {
             // The window the agent's keys and clicks went to, in that app.
             let agent = self
                 .focused
+                .target()
                 .filter(|f| f.pid == window.pid && f.window_id != window.window_id);
             let agent_main = agent
                 .filter(|f| on_agent_display(f.window_id))
@@ -291,7 +314,7 @@ impl Worker {
             tracing::debug!("input: composed text dropped, no window on the display");
             return;
         };
-        let Some(target) = self.focused else {
+        let Some(target) = self.focused.target() else {
             return;
         };
         for character in text.chars() {
@@ -336,7 +359,7 @@ impl Worker {
     /// A key to the focused window, already picked and focused. `ansi` for
     /// an agent's chord, whose codes are ANSI key positions.
     pub(super) fn key(&mut self, code: u16, down: bool, flags: CGEventFlags, ansi: bool) {
-        let Some(target) = self.focused else {
+        let Some(target) = self.focused.target() else {
             tracing::debug!("input: key {code} dropped, no window focused");
             return;
         };
@@ -367,7 +390,9 @@ impl Worker {
     }
 
     pub(super) fn flags_changed(&mut self, code: u16, flags: CGEventFlags) {
-        let Some(target) = self.focused else { return };
+        let Some(target) = self.focused.target() else {
+            return;
+        };
         let Some(event) = CGEvent::new_keyboard_event(self.source.as_deref(), code, true) else {
             return;
         };
@@ -391,7 +416,7 @@ impl Worker {
             return;
         }
         tracing::debug!("input: waking file panel {:?}", panel.target);
-        if self.wake_checked(panel.target, panel.bounds, stopped) {
+        if self.wake_checked(panel.target, panel.host, panel.bounds, stopped) {
             self.pressed_panels.push(id);
         }
     }
@@ -403,6 +428,7 @@ impl Worker {
     pub(super) fn wake_checked(
         &mut self,
         target: WindowTarget,
+        host: WindowTarget,
         bounds: Rect,
         stopped: &dyn Fn() -> bool,
     ) -> bool {
@@ -414,6 +440,7 @@ impl Worker {
         if stopped() {
             return false;
         }
+        self.select_target(target, host);
         self.wake_at_checked(target, at, true, stopped)
     }
 
@@ -433,7 +460,7 @@ impl Worker {
                 return false;
             }
         } else {
-            self.mark_focused(target);
+            self.focused_at = Some(activations());
         }
         if stopped() {
             return false;
@@ -490,6 +517,7 @@ impl Worker {
             return None;
         }
         self.refused = None;
+        self.lost = None;
         // Keys from here to the end of the job are this display's turn at
         // the app: another session's keys or click can't make its own
         // window key in the middle. The pick is recorded only once the
@@ -504,12 +532,7 @@ impl Worker {
         if stopped() {
             return None;
         }
-        let Some(target) = self.pick_for_keys(within) else {
-            // The window left the display, as when the user took it back:
-            // keys must not follow it to the user's screen.
-            self.focused = None;
-            return None;
-        };
+        let target = self.pick_for_keys(within)?;
         if peeked.map(|p| p.host.pid) != Some(target.host.pid)
             && !crate::mac::app_turn::take_while(target.host.pid, What::Keys, || !stopped())
         {
@@ -527,7 +550,7 @@ impl Worker {
         if stopped() {
             return None;
         }
-        self.focus_waking_checked(target.target, wake, stopped);
+        self.focus_waking_checked(target.target, target.host, wake, stopped);
         if stopped() {
             return None;
         }
@@ -606,62 +629,75 @@ impl Worker {
         false
     }
 
-    /// The window on the display keys go to: the one last focused, or a
-    /// window its app opened on the display since, as a shortcut such as
-    /// cmd+n does, or else the topmost. Records the display's windows, so
-    /// the next call sees no window opened since this one.
     fn pick_for_keys(&mut self, within: Rect) -> Option<Hit> {
         let list = hits();
         // A panel shown again reuses its window, and needs waking again.
         self.pressed_panels
             .retain(|&id| list.iter().any(|h| h.target.window_id == id));
-        let picked = choose_for_keys(&list, within, self.focused, &self.known);
+        let picked = self.choose(&list, within)?;
         self.known = list
             .iter()
             .filter(|h| h.layer == 0 && within.contains(h.bounds.mid()))
             .map(|h| h.host.window_id)
             .collect();
-        picked
+        Some(picked)
     }
 
-    /// What `pick_for_keys` would pick, recording nothing: a later pick
-    /// still sees a window opened since the last one.
-    pub(super) fn peek_for_keys(&self, within: Rect) -> Option<Hit> {
-        choose_for_keys(&hits(), within, self.focused, &self.known)
+    pub(super) fn peek_for_keys(&mut self, within: Rect) -> Option<Hit> {
+        self.choose(&hits(), within)
+    }
+
+    pub(super) fn choose(&mut self, list: &[Hit], within: Rect) -> Option<Hit> {
+        match keys_on_display(list, within, &self.focused, &self.known) {
+            Ok(picked) => picked,
+            Err(lost) => {
+                self.focused = Focus::Lost(lost.clone());
+                self.lost = Some(lost);
+                None
+            }
+        }
     }
 }
 
-/// The hit of the window keys last went to, as it takes keys: a popover
-/// whose arrow was clicked is the app's window, not the view that draws
-/// its content (#306). A file panel takes them by its app's window.
-/// The window on `within` keys go to: the app's window opened since
-/// `known` was recorded, as cmd+n opens one, else the focused window, else
-/// the topmost.
+pub(super) fn keys_on_display(
+    list: &[Hit],
+    within: Rect,
+    focused: &Focus,
+    known: &[u32],
+) -> Result<Option<Hit>, Lost> {
+    choose_for_keys(list, within, focused, known, |host| {
+        crate::mac::windows::recorded_owner(host.window_id)
+            .is_some_and(|id| !within.intersects(&cg::display_bounds(id)))
+            || cg::routing_window_bounds(host).is_some_and(|f| !within.intersects(&f))
+    })
+}
+
 pub(super) fn choose_for_keys(
     list: &[Hit],
     within: Rect,
-    focused: Option<WindowTarget>,
+    focused: &Focus,
     known: &[u32],
-) -> Option<Hit> {
-    let on: Vec<_> = list
+    off_display: impl FnOnce(WindowTarget) -> bool,
+) -> Result<Option<Hit>, Lost> {
+    let on = list
         .iter()
-        .filter(|h| within.contains(h.bounds.mid()))
-        .collect();
-    let cached = focused_hit(list, focused).filter(|h| within.intersects(&h.bounds));
-    // Documents only: a suggestions popup or panel is no new window.
-    let opened = cached.and_then(|c| {
-        on.iter()
-            .find(|h| {
-                h.layer == 0 && h.host.pid == c.host.pid && !known.contains(&h.host.window_id)
-            })
-            .map(|h| **h)
+        .copied()
+        .filter(|h| h.layer == 0 && within.contains(h.bounds.mid()));
+    let cached = focused_hit(list, focused.target())
+        .filter(|h| matches!(focused, Focus::Window(w) if h.host.pid == w.host.pid));
+    let current = cached.filter(|h| within.intersects(&h.bounds));
+    let opened = current.and_then(|c| {
+        on.clone()
+            .find(|h| h.host.pid == c.host.pid && !known.contains(&h.host.window_id))
     });
-    opened.or(cached).or_else(|| {
-        on.iter()
-            .find(|h| h.layer == 0)
-            .or_else(|| on.first())
-            .map(|h| **h)
-    })
+    let elsewhere = current.is_none()
+        && (cached.is_some() || matches!(focused, Focus::Window(w) if off_display(w.host)));
+    keys_fallback(
+        focused,
+        opened.or(current),
+        elsewhere,
+        on.map(|h| (h.host.pid, h)),
+    )
 }
 
 pub(super) fn focused_hit(hits: &[Hit], focused: Option<WindowTarget>) -> Option<Hit> {

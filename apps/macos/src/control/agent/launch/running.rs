@@ -103,7 +103,7 @@ pub(in crate::control::agent) async fn spawn_piped_browser(
     } else {
         Vec::new()
     };
-    arguments.extend(start.open_arguments());
+    arguments.extend(start.process_arguments());
     // The agents' instance shows no window as it starts: Chromium shows
     // its startup window with activation, which takes the user's front
     // app. Its first window comes through the pipe, which opens windows

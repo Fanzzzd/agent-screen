@@ -1,5 +1,7 @@
-use super::forwarder::keys_target_now;
-use crate::model::{Rect, WindowTarget};
+use super::keyboard::keys_on_display;
+use super::routing::hits;
+use crate::model::Rect;
+use agent_screen_model::key_window::Focus as KeyFocus;
 use agent_screen_model::viewer_keys::{Focus, Look, Secrecy, look_again_unanswered, settled};
 use std::time::Duration;
 
@@ -7,7 +9,7 @@ use std::time::Duration;
 /// global points. They run on their own thread, never the one that posts
 /// input: a hung app answers each accessibility call only at its timeout.
 /// A lookup asked for while one is waiting replaces it.
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 pub(super) struct Probe {
     /// The point of the user's last press in the Viewer.
     pub(super) pressed: Option<(f64, f64)>,
@@ -45,7 +47,7 @@ pub(super) struct Probe {
     previous: Option<Look>,
     /// The lookup waiting to run: the window keys went to, the display,
     /// and its number.
-    pub(super) waiting: Option<(Option<WindowTarget>, Rect, u64)>,
+    pub(super) waiting: Option<(KeyFocus, Vec<u32>, Rect, u64)>,
 }
 
 impl Probe {
@@ -163,7 +165,7 @@ impl Probe {
     }
 
     /// The reported caret, else a caret-sized rect at the press.
-    pub(super) fn rect(self) -> Option<Rect> {
+    pub(super) fn rect(&self) -> Option<Rect> {
         const HEIGHT: f64 = 18.0;
         self.reported.or_else(|| {
             self.pressed
@@ -240,10 +242,13 @@ pub(super) fn inspect_loop(
             }
             p.waiting.take()
         };
-        let Some((focused, within, ticket)) = waiting else {
+        let Some((focused, known, within, ticket)) = waiting else {
             continue;
         };
-        let target = keys_target_now(focused, within);
+        let target = keys_on_display(&hits(), within, &focused, &known)
+            .ok()
+            .flatten()
+            .map(|h| h.target);
         let (focus, reported, element, frame) =
             target.map_or((Focus::Other, None, None, None), crate::mac::ax::text_focus);
         tracing::debug!("input: focus of {target:?} is {focus:?}, caret {reported:?}");
@@ -273,7 +278,7 @@ pub(super) fn inspect_loop(
                 // Unless a newer lookup was asked for meanwhile.
                 if p.waiting.is_none() && p.asked == ticket {
                     let again = p.ask_again();
-                    p.waiting = Some((focused, within, again));
+                    p.waiting = Some((focused, known, within, again));
                 }
             }
         }

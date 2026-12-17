@@ -79,6 +79,7 @@ struct LaunchAttempt<'a> {
     start: &'a Start,
     agents: Option<AgentsInstance>,
     started: Instant,
+    tabs: crate::mac::catch::TabGuard,
     before: std::collections::HashSet<u32>,
     all_before: std::collections::HashSet<u32>,
     instances_before: Vec<i32>,
@@ -404,6 +405,7 @@ pub(super) struct Launched {
     /// The running app's window another live Agent Session holds, when
     /// the launch opened none for that reason.
     turns: Option<window_turn::Entry>,
+    tab: Option<crate::mac::catch::BlockedTab>,
     /// When the launch opened none and none of the running app's windows
     /// is on the user's screen: the Agent Displays its windows are on, with
     /// who has each, so the reply doesn't send the agent to the user's
@@ -420,6 +422,7 @@ impl Launched {
             pid: None,
             shared: false,
             turns: None,
+            tab: None,
             windows_on: Vec::new(),
         }
     }
@@ -669,6 +672,7 @@ pub(super) async fn already_running(
             pid: None,
             shared: false,
             turns: None,
+            tab: None,
             windows_on: Vec::new(),
         }),
         None => Err(ControlError::failed(format!(
@@ -729,6 +733,10 @@ pub(super) async fn launch_app(
         }),
         None => json!({ "wasRunning": launched.was_running, "reason": launched.reason }),
     };
+    if let Some(tab) = launched.tab {
+        reply["tabClosed"] = json!(tab.closed);
+        reply["tabOnAgentDisplay"] = json!(tab.display.is_some());
+    }
     if launched.shared {
         reply["shared"] = json!(true);
     }

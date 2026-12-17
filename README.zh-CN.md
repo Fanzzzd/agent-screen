@@ -108,6 +108,8 @@ brew install --cask agent-screen
 
 每个会话只能操作自己的显示器。内置的 [skill](skills/agent-screen/SKILL.md) 会指导 agent 正确使用这些工具。
 
+焦点窗口移出 Agent 显示器后，键盘输入会暂停，直到 agent 重新选择窗口。如果窗口已关闭，按键仍可发送到该显示器上同一 app 的其他窗口。如果 macOS 把文稿作为新标签页打开在另一块显示器的现有窗口中，`launch_app` 会将窗口留在原处，并尝试只关闭新增的标签页。
+
 ## 已知限制
 
 - **显示器镜像。** 如果 macOS 将新建的 Agent 显示器设为镜像，而 Agent Screen 无法核对已保存的显示器排列或无法保存镜像记录，就会释放这块新显示器。

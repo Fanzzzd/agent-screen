@@ -66,7 +66,16 @@ impl Undescribed {
     }
 }
 
+#[derive(Default)]
+struct Options {
+    document: Option<std::path::PathBuf>,
+    home: Option<Rect>,
+    initially_paused: bool,
+    tabs: super::TabGuard,
+}
+
 struct Target {
+    tabs: super::TabGuard,
     pid: i32,
     display: DisplayId,
     bounds: Rect,
@@ -124,24 +133,45 @@ impl Catch {
         screen: Option<String>,
         limit: Option<usize>,
     ) -> Option<Self> {
-        Self::start_with(pid, display, screen, limit, None, None, false).await
+        Self::start_with(pid, display, screen, limit, Options::default()).await
     }
 
-    /// Like `start`, starting paused until the caller arms it right before
-    /// pressing a New Window command (#413).
-    pub(crate) async fn start_paused(
+    pub(crate) async fn for_launch(
         pid: i32,
         display: DisplayId,
         screen: Option<String>,
         limit: Option<usize>,
+        initially_paused: bool,
+        tabs: super::TabGuard,
     ) -> Option<Self> {
-        Self::start_with(pid, display, screen, limit, None, None, true).await
+        Self::start_with(
+            pid,
+            display,
+            screen,
+            limit,
+            Options {
+                initially_paused,
+                tabs,
+                ..Options::default()
+            },
+        )
+        .await
     }
 
     /// A catch for an app the user took back: it returns to `home` each new
     /// window that opens on the display while the agent isn't acting there.
     pub(crate) async fn returning(pid: i32, display: DisplayId, home: Rect) -> Option<Self> {
-        Self::start_with(pid, display, None, None, None, Some(home), false).await
+        Self::start_with(
+            pid,
+            display,
+            None,
+            None,
+            Options {
+                home: Some(home),
+                ..Options::default()
+            },
+        )
+        .await
     }
 
     /// A catch for the one window that shows `document`, for a running app
@@ -151,8 +181,20 @@ impl Catch {
         display: DisplayId,
         screen: Option<String>,
         document: std::path::PathBuf,
+        tabs: super::TabGuard,
     ) -> Option<Self> {
-        Self::start_with(pid, display, screen, Some(1), Some(document), None, false).await
+        Self::start_with(
+            pid,
+            display,
+            screen,
+            Some(1),
+            Options {
+                document: Some(document),
+                tabs,
+                ..Options::default()
+            },
+        )
+        .await
     }
 
     async fn start_with(
@@ -160,10 +202,14 @@ impl Catch {
         display: DisplayId,
         screen: Option<String>,
         limit: Option<usize>,
-        document: Option<std::path::PathBuf>,
-        home: Option<Rect>,
-        initially_paused: bool,
+        options: Options,
     ) -> Option<Self> {
+        let Options {
+            document,
+            home,
+            initially_paused,
+            tabs,
+        } = options;
         let bounds = crate::mac::cg::display_bounds(display);
         let lease = workers::lease(pid)?;
         let (observer, target) = lease
@@ -177,6 +223,7 @@ impl Catch {
                     return None;
                 }
                 let target = Box::into_raw(Box::new(Target {
+                    tabs,
                     pid,
                     display,
                     bounds,
@@ -492,6 +539,9 @@ extern "C" fn created(
             target.pid,
             ax::window_id(window)
         );
+        return;
+    }
+    if !target.kept.load(Ordering::Relaxed) && !target.tabs.allows(target.pid, window) {
         return;
     }
     *target.taken.lock() = ax::window_id(window);

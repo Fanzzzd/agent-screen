@@ -360,7 +360,9 @@ pub(super) fn launch_output(reply: &Value) -> Value {
         .filter(|t| out["window"].is_null() && t.as_array().is_some_and(|a| !a.is_empty()))
     {
         out["turns"] = turns.clone();
-        out["note"] = json!(HELD_NOTE);
+        if out["reason"] != "opened_as_tab" {
+            out["note"] = json!(HELD_NOTE);
+        }
     }
     if reply.get("shared") == Some(&Value::Bool(true)) {
         out["shared"] = json!(true);
@@ -450,6 +452,22 @@ fn launch_reason(reply: &Value) -> Value {
                 .get("reason")
                 .and_then(|r| r.as_str())
                 .unwrap_or("still_starting");
+            if reason == "opened_as_tab" {
+                let location = match reply.get("tabOnAgentDisplay").and_then(Value::as_bool) {
+                    Some(true) => "another Agent Display",
+                    Some(false) => "the user's screen",
+                    None => "another display",
+                };
+                let outcome = if reply.get("tabClosed") == Some(&Value::Bool(true)) {
+                    "Agent Screen closed only the extra tab. If allowed, call place_window to request the existing window, or tell the user."
+                } else {
+                    "Agent Screen could not confirm that the extra tab closed. Tell the user before continuing."
+                };
+                let note = format!(
+                    "The app opened the new document as a tab in an existing window on {location}. Nothing was moved. {outcome}"
+                );
+                return json!({ "window": null, "wasRunning": was_running, "reason": reason, "note": note });
+            }
             let note = match reason {
                 "existing_window" => {
                     "The app was already running and opened the file in a window it already had, which may be the user's; nothing moved. If you need that window, call place_window with its id: Agent Screen moves that window to your display or asks the user for it on a card, as the user's Autonomy Mode allows."
