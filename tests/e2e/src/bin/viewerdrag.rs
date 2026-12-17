@@ -189,18 +189,28 @@ fn check_sheet_window_drag(ctx: &Ctx) -> Result<()> {
             "toY": s_from.1 + s_by.1,
         }),
     )?;
-    sleep_ms(300);
-    let after_sheet = ctx.titled("SheetDrag")?;
-    let sheet_ok = after_sheet.as_ref().is_some_and(|after| {
+    let close = |after: &Window| {
         let moved = (
             (after.x - before_sheet.x) / w,
             (after.y - before_sheet.y) / h,
         );
         (moved.0 - s_by.0).abs() < 0.03 && (moved.1 - s_by.1).abs() < 0.03
-    });
+    };
+    let mut after_sheet = None;
+    for _ in 0..40 {
+        sleep_ms(50);
+        after_sheet = ctx.titled("SheetDrag")?;
+        if after_sheet.as_ref().is_none_or(close) {
+            break;
+        }
+    }
+    sleep_ms(500);
+    if after_sheet.is_some() {
+        after_sheet = ctx.titled("SheetDrag")?;
+    }
     check(
         "a window with an attached modal sheet drags cleanly and stays on the Agent Display",
-        sheet_ok,
+        after_sheet.as_ref().is_some_and(close),
         format!("{} -> {}", json!(before_sheet), json!(after_sheet)),
     );
     Ok(())
@@ -338,7 +348,7 @@ fn check_appex_menu_clicks(ctx: &Ctx, pane_state: &Path) -> Result<()> {
         state.clone(),
     );
 
-    // Reopen the `.appex` NSMenu and click empty space in the Viewer to dismiss it (#207).
+    // AppKit calls menuWillOpen before WindowServer maps the menu.
     control.call(
         "debugViewerInput",
         json!({ "kind": "click", "x": pop_pt.0, "y": pop_pt.1 }),
@@ -350,7 +360,9 @@ fn check_appex_menu_clicks(ctx: &Ctx, pane_state: &Path) -> Result<()> {
         }
         sleep_ms(50);
     }
-    let reopened = state.contains("paneMenu=1");
+    let menu_opened = state.contains("paneMenu=1");
+    let menu_mapped = menu_opened && menu_bounds(id).is_some();
+    let reopened = menu_mapped;
     if reopened {
         control.call(
             "debugViewerInput",
@@ -365,9 +377,9 @@ fn check_appex_menu_clicks(ctx: &Ctx, pane_state: &Path) -> Result<()> {
         }
     }
     check(
-        "Takeover Viewer click on empty space dismisses an open .appex NSMenu (#207)",
+        "Takeover Viewer click outside an open .appex NSMenu dismisses it (#207)",
         reopened && state.contains("pane=Manually") && state.contains("paneMenu=0"),
-        state,
+        format!("menu_opened={menu_opened} menu_mapped={menu_mapped} state={state}"),
     );
     Ok(())
 }
