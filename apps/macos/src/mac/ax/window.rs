@@ -228,15 +228,13 @@ pub(crate) struct QuickWindow {
 /// number it doesn't give is left out.
 pub(crate) fn windows_quick(pid: i32) -> Option<Vec<QuickWindow>> {
     let app = application(pid);
-    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value on it.
-    unsafe { app.set_messaging_timeout(0.15) };
+    input_timeout(&app);
     let windows = try_elements_attribute(&app, "AXWindows").ok()?;
     Some(
         windows
             .into_iter()
             .filter_map(|w| {
-                // SAFETY: `w` is a live AX element, and setting its messaging timeout only stores the value on it.
-                unsafe { w.set_messaging_timeout(0.15) };
+                input_timeout(&w);
                 Some(QuickWindow {
                     id: window_id(&w)?,
                     frame: frame(&w),
@@ -368,17 +366,17 @@ pub(crate) fn on_title_bar(target: WindowTarget, bounds: Rect, at: (f64, f64)) -
         return false;
     };
     // AppKit's AXUIElementCopyElementAtPosition includes a resizable sibling's
-    // roughly 4 pt resize apron outside its Core Graphics frame. Even a child
-    // control there describes the sibling, not the exposed target.
+    // outside resize apron (roughly 4 pt; bounded at 8 pt in the model) beyond
+    // its Core Graphics frame. Even a child control there describes the sibling,
+    // not the exposed target.
     if let Some(other) = super::enclosing_window_id(&element)
         && other != target.window_id
     {
+        let sibling = crate::mac::cg::on_screen_window_frame(other)
+            .filter(|(pid, _, _)| *pid == target.pid)
+            .map(|(_, _, frame)| frame);
         return pid_of(&element) == Some(target.pid)
-            && agent_screen_model::viewer_press::sibling_apron_title_bar(
-                bounds,
-                crate::mac::cg::window_bounds(other),
-                at,
-            )
+            && agent_screen_model::viewer_press::sibling_apron_title_bar(bounds, sibling, at)
             && input_window(&app, target.window_id).is_some_and(|w| plain_title_bar_at(&w, at));
     }
     let mut saw_tab_group = false;
@@ -449,10 +447,8 @@ fn plain_title_bar_at(window: &AXUIElement, at: (f64, f64)) -> bool {
             children.iter().all(|child| {
                 input_timeout(child);
                 match string_attribute(child, "AXRole").as_deref() {
-                    Some("AXToolbar" | "AXTabGroup") => {
-                        frame(child).is_some_and(|rect| !rect.contains(at))
-                    }
-                    Some(_) => true,
+                    Some("AXStaticText") => true,
+                    Some(_) => frame(child).is_some_and(|rect| !rect.contains(at)),
                     None => false,
                 }
             })

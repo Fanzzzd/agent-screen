@@ -119,12 +119,48 @@ pub fn can_grab_window(
         && crate::arrangement::window_belongs_to_area(&bounds, &area, others)
 }
 
-/// When a sibling's resize area can overlap the target's plain title bar.
-/// The caller still has to verify the target's native buttons and controls.
+const PLAIN_TITLE_BAR_HEIGHT: f64 = 28.0;
+const SIBLING_RESIZE_APRON: f64 = 8.0;
+
+/// When a point lies inside a resizable sibling's outside resize apron
+/// (within 8 pt of a finite, positive-area frame) over the target's half-open
+/// plain title strip. The caller still verifies that the sibling is on screen
+/// for the same process and checks the target's native buttons and controls.
 pub fn sibling_apron_title_bar(bounds: Rect, sibling: Option<Rect>, at: (f64, f64)) -> bool {
-    bounds.contains(at)
-        && at.1 - bounds.y <= 28.0
-        && sibling.is_some_and(|frame| !frame.contains(at))
+    if !at.0.is_finite()
+        || !at.1.is_finite()
+        || !bounds.contains(at)
+        || at.1 - bounds.y >= PLAIN_TITLE_BAR_HEIGHT
+    {
+        return false;
+    }
+    let Some(frame) = sibling else {
+        return false;
+    };
+    let valid_sibling = frame.x.is_finite()
+        && frame.y.is_finite()
+        && frame.width.is_finite()
+        && frame.height.is_finite()
+        && frame.width > 0.0
+        && frame.height > 0.0;
+    if !valid_sibling || frame.contains(at) {
+        return false;
+    }
+    let dx = if at.0 < frame.x {
+        frame.x - at.0
+    } else if at.0 >= frame.max_x() {
+        at.0 - frame.max_x()
+    } else {
+        0.0
+    };
+    let dy = if at.1 < frame.y {
+        frame.y - at.1
+    } else if at.1 >= frame.max_y() {
+        at.1 - frame.max_y()
+    } else {
+        0.0
+    };
+    dx <= SIBLING_RESIZE_APRON && dy <= SIBLING_RESIZE_APRON
 }
 
 /// Window target `keep_on_display` should watch after a Viewer press: when the
@@ -420,10 +456,22 @@ mod tests {
         let target = Rect::new(0.0, 0.0, 200.0, 100.0);
         let sibling = Some(Rect::new(100.0, 0.0, 200.0, 100.0));
         let eligible = |at| sibling_apron_title_bar(target, sibling, at);
-        assert!(eligible((98.0, 28.0)));
-        assert!(!eligible((98.0, 28.1)));
+        assert!(eligible((92.0, 27.9)));
+        assert!(!eligible((91.9, 27.9)));
+        assert!(!eligible((98.0, 28.0)));
         assert!(!eligible((98.0, -1.0)));
         assert!(!eligible((-1.0, 10.0)));
+        assert!(!sibling_apron_title_bar(
+            target,
+            Some(Rect::new(100.0, 0.0, 0.0, 100.0)),
+            (98.0, 10.0),
+        ));
+        assert!(!sibling_apron_title_bar(
+            target,
+            Some(Rect::new(f64::NAN, 0.0, 100.0, 100.0)),
+            (98.0, 10.0),
+        ));
+        assert!(!sibling_apron_title_bar(target, sibling, (f64::NAN, 10.0),));
     }
 
     fn window(pid: i32, x: f64, y: f64, w: f64, h: f64) -> Window {

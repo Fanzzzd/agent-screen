@@ -204,6 +204,10 @@ fn check_sheet_window_drag(ctx: &Ctx) -> Result<()> {
             break;
         }
     }
+    sleep_ms(500);
+    if after_sheet.is_some() {
+        after_sheet = ctx.titled("SheetDrag")?;
+    }
     check(
         "a window with an attached modal sheet drags cleanly and stays on the Agent Display",
         after_sheet.as_ref().is_some_and(close),
@@ -356,7 +360,9 @@ fn check_appex_menu_clicks(ctx: &Ctx, pane_state: &Path) -> Result<()> {
         }
         sleep_ms(50);
     }
-    let reopened = state.contains("paneMenu=1") && menu_bounds(id).is_some();
+    let menu_opened = state.contains("paneMenu=1");
+    let menu_mapped = menu_opened && menu_bounds(id).is_some();
+    let reopened = menu_mapped;
     if reopened {
         control.call(
             "debugViewerInput",
@@ -373,7 +379,7 @@ fn check_appex_menu_clicks(ctx: &Ctx, pane_state: &Path) -> Result<()> {
     check(
         "Takeover Viewer click outside an open .appex NSMenu dismisses it (#207)",
         reopened && state.contains("pane=Manually") && state.contains("paneMenu=0"),
-        state,
+        format!("menu_opened={menu_opened} menu_mapped={menu_mapped} state={state}"),
     );
     Ok(())
 }
