@@ -80,6 +80,7 @@ pub(in crate::control::agent) async fn type_action(
         _ => ControlError::failed(format!(
             "typed {done} of {total} characters, then stopped: {} If you retry, type only the rest, or replace the whole field with set_value.",
             e.message
+                .replace("Nothing was sent.", "Nothing more was sent.")
         )),
     };
     let _turn = keys_turn(core, id, &forwarder, bounds, cx).await?;
@@ -260,7 +261,9 @@ impl KeyRun<'_> {
             0 => e,
             _ => ControlError::failed(format!(
                 "pressed {pressed} of {} keys, then stopped: {} If you retry, press only the rest.",
-                self.total, e.message
+                self.total,
+                e.message
+                    .replace("Nothing was sent.", "Nothing more was sent.")
             )),
         }
     }
@@ -440,12 +443,15 @@ pub(super) async fn keys_refused(
         } else {
             format!(" {:?}", w.title)
         };
-        let why = match lost.reason {
-            Loss::Left => format!("moved off display {id}"),
-            Loss::Closed => "closed".into(),
+        let (why, next) = match lost.reason {
+            Loss::Left => (
+                format!("moved off display {id}"),
+                "or call place_window to bring the window back",
+            ),
+            Loss::Closed => ("closed".into(), "or launch it again"),
         };
         let mut error = ControlError::not_found(format!(
-            "{} window{title} {why}. Nothing was sent. Click a window on display {id} or call place_window to bring the window back.",
+            "{} window{title} {why}. Nothing was sent. Click a window on display {id} {next}.",
             w.app
         ));
         if lost.reason == Loss::Left

@@ -511,8 +511,8 @@ impl Forwarder {
         self.run(move |w| w.restore_focus(&stopped)).await;
     }
 
-    /// Forget the keyboard target if it is `target`, as when the user takes
-    /// that window back.
+    /// Mark the keyboard target lost (`Lost(Left)`) if it is `target`, as when
+    /// the user takes that window back.
     pub(crate) async fn forget_target(&self, target: WindowTarget) {
         self.run(move |w| {
             w.focused.forget_target(target);
