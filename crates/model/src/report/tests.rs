@@ -593,3 +593,69 @@ fn text_with_a_letter_before_a_wide_character_never_panics() {
         let _ = r.text(input);
     }
 }
+
+fn english_draft(title: &str, note: &str, call_result: &str) -> Draft {
+    Draft {
+        title: title.into(),
+        steps: vec![
+            Step::Note(note.into()),
+            Step::Call {
+                tool: "computer".into(),
+                arguments: serde_json::from_str(r#"{"text":"打开"}"#).unwrap(),
+                result: Some(call_result.into()),
+            },
+        ],
+        expected: "It works".into(),
+        actual: "Nothing happened".into(),
+        reproducible: Reproducible::Unknown,
+        tool: Some("computer".into()),
+        error: Some("窗口不存在".into()),
+    }
+}
+
+#[test]
+fn english_prose_with_symbols_and_latin_letters_passes() {
+    let d = english_draft(
+        "⌘× click on café — naïve… it’s 5 px off",
+        "Press ⌘V, then wait…",
+        "窗口不存在",
+    );
+    assert!(d.validate().is_ok());
+}
+
+#[test]
+fn non_english_prose_is_rejected_with_the_field_name() {
+    for text in [
+        "点击没有反应",
+        "クリック",
+        "클릭",
+        "Клик не работает",
+        "a 点 b",
+    ] {
+        let mut d = english_draft("t", "n", "r");
+        d.title = text.into();
+        let e = d.validate().unwrap_err();
+        assert!(e.starts_with("title ") && e.contains("English"), "{e}");
+        let mut d = english_draft("t", "n", "r");
+        d.expected = text.into();
+        assert!(d.validate().unwrap_err().starts_with("expected "));
+        let mut d = english_draft("t", "n", "r");
+        d.actual = text.into();
+        assert!(d.validate().unwrap_err().starts_with("actual "));
+        let d = english_draft("t", text, "r");
+        let e = d.validate().unwrap_err();
+        assert!(e.starts_with("steps ") && e.contains("English"), "{e}");
+    }
+}
+
+#[test]
+fn tool_output_and_quoted_literals_may_be_non_english() {
+    let d = english_draft(
+        r#"Typing "你好" drops text and `日本語` too"#,
+        r#"Type "say \"好\" now""#,
+        "错误：失败",
+    );
+    assert!(d.validate().is_ok());
+    let d = english_draft("Typing \"你好 drops text 点击", "n", "r");
+    assert!(d.validate().is_err());
+}

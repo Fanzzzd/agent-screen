@@ -104,9 +104,55 @@ impl Draft {
                 return Err(format!("{key} is required"));
             }
         }
+        let notes = self.steps.iter().filter_map(|s| match s {
+            Step::Note(n) => Some(("steps", n)),
+            Step::Call { .. } => None,
+        });
+        let prose = [
+            ("title", &self.title),
+            ("expected", &self.expected),
+            ("actual", &self.actual),
+        ];
+        for (key, value) in prose.into_iter().chain(notes) {
+            if !english(value) {
+                return Err(format!(
+                    "{key} must be written in English (this issue tracker is English-only), even when chatting with the user in another language; rewrite it in English (keep non-English literals inside quotes or backticks only if needed for an input/text bug)"
+                ));
+            }
+        }
         self.steps.truncate(MAX_STEPS);
         Ok(self)
     }
+}
+
+/// Whether the text outside quotes and backticks has only Latin letters.
+/// Quoted spans are redacted later; an unclosed quote hides nothing.
+fn english(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '"' || c == '`' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j] != c {
+                j += if c == '"' && chars[j] == '\\' { 2 } else { 1 };
+            }
+            if j < chars.len() {
+                i = j + 1;
+                continue;
+            }
+        }
+        if c.is_alphabetic() && !latin(c) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn latin(c: char) -> bool {
+    c.is_ascii_alphabetic()
+        || matches!(c, '\u{00C0}'..='\u{024F}' | '\u{1E00}'..='\u{1EFF}' | '\u{2C60}'..='\u{2C7F}' | '\u{A720}'..='\u{A7FF}' | 'ª' | 'º')
 }
 
 // MARK: The app's facts
