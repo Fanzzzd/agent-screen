@@ -75,6 +75,14 @@ dir="$(repo title)"
 printf "[x](missing.md 'title')\n" >> "$dir/README.md"
 expect "a dead link with a single-quoted title" fail "$dir"
 
+dir="$(repo dblcode)"
+printf 'Inline ``a ` [x](fake.md)`` is code.\n' >> "$dir/docs/guide.md"
+expect "double-backtick code with a single backtick" pass "$dir"
+
+dir="$(repo spacelink)"
+printf '[x](missing file.md)\n' >> "$dir/README.md"
+expect "a space in a bare destination is not a link" pass "$dir"
+
 dir="$(repo unicode)"
 printf '[gone](missing.md)\n' > "$dir/docs/中文.md"
 (cd "$dir" && git init -q && git add -A)

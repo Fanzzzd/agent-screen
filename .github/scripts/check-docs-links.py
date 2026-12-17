@@ -33,9 +33,9 @@ SKIP_FILES = {"CHANGELOG.md"}
 WEBSITE = "apps/website/public"
 
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-INLINE_CODE = re.compile(r"`+[^`]*`+")
+INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`)(?:(?!(?<!`)\1(?!`)).)+?(?<!`)\1(?!`)")
 LINK_OPEN = re.compile(r"!?\[(?:[^\[\]]|\[[^\[\]]*\])*\]\(")
-TITLE = re.compile(r"""\s+(?:"[^"]*"|'[^']*'|\([^)]*\))\s*$""")
+TITLE_TAIL = re.compile(r"""\s*(?:\s(?:"[^"]*"|'[^']*'|\([^()]*\))\s*)?\)""")
 ADR_REF = re.compile(r"""(?<![A-Za-z0-9_-])docs/adr(?=$|[/#?"'\s>)])""")
 REF_LINK = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*<?(\S+?)>?(?:\s+.*)?$")
 SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
@@ -74,7 +74,7 @@ def destination(line: str, start: int) -> str | None:
         end = line.find(">", i + 1)
         if end < 0:
             return None
-        return line[i + 1 : end]
+        return line[i + 1 : end] if TITLE_TAIL.match(line, end + 1) else None
     depth = 0
     j = i
     while j < n:
@@ -93,7 +93,7 @@ def destination(line: str, start: int) -> str | None:
         j += 1
     else:
         return None
-    return line[i:j]
+    return line[i:j] if TITLE_TAIL.match(line, j) else None
 
 
 def links(text: str) -> Iterator[tuple[int, str]]:
