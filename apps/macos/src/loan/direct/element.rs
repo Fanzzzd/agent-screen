@@ -8,6 +8,10 @@ use agent_screen_model::direct_input::{
 use agent_screen_model::real_click;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+const NO_FRAME: &str = "the element has no clickable frame on this screen";
+const AX_NO_FRAME: &str =
+    "Accessibility did not handle the action and the element has no clickable frame on this screen";
+
 #[expect(
     clippy::too_many_arguments,
     reason = "direct element execution threads display, target, token, action, and cancellation hooks"
@@ -52,7 +56,7 @@ pub(super) fn execute_direct_element(
         ok,
     };
     if let Some(ElementOpKind::Click(click)) = classify_element_action(action) {
-        return guard.click_element(element, click);
+        return guard.click_element(element, click, NO_FRAME);
     }
     match action {
         "scroll_into_view" => settled(
@@ -133,7 +137,7 @@ pub(super) fn execute_direct_element(
             } else {
                 real_click::Button::Left
             };
-            guard.click_element(element, real_click::Click { button, count: 1 })
+            guard.click_element(element, real_click::Click { button, count: 1 }, AX_NO_FRAME)
         }
         _ => Outcome::Refused("unsupported element action"),
     }
@@ -165,7 +169,12 @@ struct Guard<'a> {
 }
 
 impl Guard<'_> {
-    fn click_element(&self, element: &ax::Element, click: real_click::Click) -> Outcome {
+    fn click_element(
+        &self,
+        element: &ax::Element,
+        click: real_click::Click,
+        no_frame: &'static str,
+    ) -> Outcome {
         let Self {
             display,
             area,
@@ -182,7 +191,7 @@ impl Guard<'_> {
             .map(|f| f.mid())
             .filter(|p| area.contains(*p))
         else {
-            return Outcome::Refused("the element has no clickable frame on this screen");
+            return Outcome::Refused(no_frame);
         };
         let Some(hit) = cg::user_display_hit_at(at) else {
             return Outcome::Refused("the target window is no longer under the element");

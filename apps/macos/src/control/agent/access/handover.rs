@@ -80,7 +80,7 @@ pub(in crate::control::agent) async fn hand_over(
         ticket: &ticket,
         request_seq,
         app_name: &app_name,
-        mode_moved: mode_check.is_some(),
+        mode_moved: mode_check.is_some() || matches!(authority, Authority::Grant { .. }),
     };
     // Block any older reopen return from moving this window while this Hand Over
     // is in flight (#413).
@@ -389,7 +389,14 @@ impl Claim<'_> {
                 crate::autonomy::window_subject,
                 crate::autonomy::unrestricted(),
             )
-            .map_err(|r| ControlError::failed(r.message(app_name)))?;
+            .map_err(|r| match r {
+                // The grant covers the app, so a consent subject here is a
+                // Protected App or a Kept Window that needs the user.
+                Refusal::NotGranted => ControlError::failed(format!(
+                    "the {app_name} window is protected or kept, so it needs the user's answer: call place_window again"
+                )),
+                r => ControlError::failed(r.message(app_name)),
+            })?;
         let ticket = c
             .displays
             .hand_over(id, target, authority, home)

@@ -1,5 +1,3 @@
-//! Sealed records through the store's interface (ADR 0036).
-
 mod common;
 
 use agent_screen_store::{Check, FileSealer, Record, Scope, Sealed, Sealer, Store};
