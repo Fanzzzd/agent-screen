@@ -219,7 +219,7 @@ const CONSENT_SURFACES: &[&str] = &[
 ];
 
 /// The rows `setup-jump:` scrolls Settings to: navigation only.
-const JUMP_ROWS: &[&str] = &["aerospace", "colorsync", "notifications"];
+const JUMP_ROWS: &[&str] = &["aerospace", "colorsync", "notifications", "park"];
 
 /// Whether `row` is a Settings row `setup-jump:` may scroll to: a listed
 /// row, or a client's, `client-<id>` with a lowercase id.
@@ -590,6 +590,7 @@ mod tests {
             "setup-pane-autonomy",
             "setup-jump:notifications",
             "setup-jump:aerospace",
+            "setup-jump:park",
             "setup-jump:client-claude-code",
         ] {
             assert_eq!(

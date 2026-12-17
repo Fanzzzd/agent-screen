@@ -132,6 +132,20 @@ pub enum Authority {
 }
 
 impl Authority {
+    pub fn check_grant(
+        &self,
+        window: WindowId,
+        subject: impl FnOnce(WindowId, Option<&str>) -> crate::autonomy::Subject,
+        unrestricted: bool,
+    ) -> Result<(), Refusal> {
+        if let Self::Grant { bundle_id } = self
+            && subject(window, bundle_id.as_deref()).requires_consent(unrestricted)
+        {
+            return Err(Refusal::NotGranted);
+        }
+        Ok(())
+    }
+
     /// The reply's and the log's name for it.
     pub fn name(&self, words: bool) -> &'static str {
         match self {

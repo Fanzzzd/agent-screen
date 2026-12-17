@@ -480,6 +480,73 @@ fn a_take_back_during_the_move_outlasts_the_failure() {
 }
 
 #[test]
+fn a_continuing_grant_skips_protected_and_kept_windows_unless_unrestricted() {
+    use crate::autonomy::{Kept, Subject, protected};
+
+    let mut d = displays();
+    d.access_mut(7).unwrap().grant_all();
+    let mut kept = Kept::default();
+    kept.keep(2);
+    let candidates = [
+        (users(1), Some("com.apple.systempreferences".into())),
+        (users(2), Some("com.apple.Safari".into())),
+        (users(3), Some("com.apple.Safari".into())),
+    ];
+    let subject = |window, bundle: Option<&str>| Subject {
+        protected: protected(
+            bundle,
+            &std::collections::BTreeSet::new(),
+            &std::collections::BTreeSet::new(),
+        ),
+        kept: kept.contains(window),
+        ..Subject::default()
+    };
+    for window in &candidates[..2] {
+        let one = std::slice::from_ref(window);
+        assert_eq!(d.grantable(7, one, subject, false), None);
+        assert_eq!(d.grantable(7, one, subject, true), Some(0));
+    }
+    assert_eq!(d.grantable(7, &candidates, subject, false), Some(2));
+}
+
+#[test]
+fn a_grant_rechecks_consent_after_preparation_without_blocking_the_users_word() {
+    use crate::autonomy::Subject;
+
+    let mut d = displays();
+    grant_safari(&mut d);
+    let grant = safari();
+    assert_eq!(d.may_hand_over(7, users(1), &grant), Ok(()));
+    assert_eq!(
+        grant.check_grant(1, |_, _| Subject::default(), false),
+        Ok(())
+    );
+    for changed in [
+        Subject {
+            kept: true,
+            ..Subject::default()
+        },
+        Subject {
+            protected: true,
+            ..Subject::default()
+        },
+    ] {
+        assert_eq!(
+            grant.check_grant(1, |_, _| changed, false),
+            Err(Refusal::NotGranted)
+        );
+        assert_eq!(
+            Authority::Once.check_grant(1, |_, _| changed, false),
+            Ok(())
+        );
+        assert_eq!(
+            Authority::User.check_grant(1, |_, _| changed, false),
+            Ok(())
+        );
+    }
+}
+
+#[test]
 fn a_grant_by_app_skips_the_window_the_user_just_took_back() {
     let mut d = displays();
     grant_safari(&mut d);
@@ -488,17 +555,29 @@ fn a_grant_by_app_skips_the_window_the_user_just_took_back() {
             .map(|&w| (users(w), Some("com.apple.Safari".to_string())))
             .collect()
     };
-    assert_eq!(d.grantable(7, &candidates(&[1, 2])), Some(0));
+    let subject = |_, _: Option<&str>| crate::autonomy::Subject::default();
+    assert_eq!(
+        d.grantable(7, &candidates(&[1, 2]), subject, false),
+        Some(0)
+    );
     d.give_back(7, users(1)).unwrap();
     assert_eq!(
-        d.grantable(7, &candidates(&[1, 2])),
+        d.grantable(7, &candidates(&[1, 2]), subject, false),
         Some(1),
         "the front window was taken back; the next is covered"
     );
-    assert_eq!(d.grantable(7, &candidates(&[1])), None, "ask instead");
-    assert_eq!(d.grantable(7, &[]), None);
+    assert_eq!(
+        d.grantable(7, &candidates(&[1]), subject, false),
+        None,
+        "ask instead"
+    );
+    assert_eq!(d.grantable(7, &[], subject, false), None);
     assert!(!d.begin_takeover(7).is_empty());
-    assert_eq!(d.grantable(7, &candidates(&[1, 2])), None, "paused");
+    assert_eq!(
+        d.grantable(7, &candidates(&[1, 2]), subject, false),
+        None,
+        "paused"
+    );
 }
 
 #[test]

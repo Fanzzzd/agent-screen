@@ -499,7 +499,14 @@ impl Place<'_> {
                 .iter()
                 .map(|(w, b)| (w.target, b.clone()))
                 .collect();
-            core.read_with(cx, |c, _| c.displays.grantable(id, &keys))
+            core.read_with(cx, |c, _| {
+                c.displays.grantable(
+                    id,
+                    &keys,
+                    crate::autonomy::window_subject,
+                    crate::autonomy::unrestricted(),
+                )
+            })
         };
         let mut pick = granted.unwrap_or(0);
         let mut ask = Asking::default();
@@ -574,7 +581,14 @@ impl Place<'_> {
             Some(_) => Authority::Once,
             None => Authority::Grant { bundle_id },
         };
-        let allowed = core.read_with(cx, |c, _| c.displays.may_hand_over(id, target, &authority));
+        let allowed = core.read_with(cx, |c, _| {
+            c.displays.may_hand_over(id, target, &authority)?;
+            authority.check_grant(
+                target.window_id,
+                crate::autonomy::window_subject,
+                crate::autonomy::unrestricted(),
+            )
+        });
         match allowed {
             Ok(()) => hand_over(
                 core,

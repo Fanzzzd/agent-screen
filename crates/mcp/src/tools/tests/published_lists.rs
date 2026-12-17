@@ -122,13 +122,18 @@ fn llms_full_lists_every_tool() {
 
 #[test]
 fn readme_lists_every_tool() {
-    let text = read(README);
-    let section = between(README, &text, "\n## MCP tools\n", "\n## ");
-    let found: Vec<String> = table_rows(section)
-        .iter()
-        .flat_map(|row| backticked(&row[1]))
-        .collect();
-    assert_same(README, "tools", "definitions()", &found, &tool_names());
+    for (file, header) in [
+        (README, "| Area | Tools | Purpose |"),
+        ("README.zh-CN.md", "| 分类 | 工具 | 用途 |"),
+    ] {
+        let text = read(file);
+        let table = between(file, &text, header, "\n\n");
+        let found: Vec<String> = table_rows(&format!("|{table}"))
+            .iter()
+            .flat_map(|row| backticked(&row[1]))
+            .collect();
+        assert_same(file, "tools", "definitions()", &found, &tool_names());
+    }
 }
 
 #[test]

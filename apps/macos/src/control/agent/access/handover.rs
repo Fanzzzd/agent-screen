@@ -80,7 +80,7 @@ pub(in crate::control::agent) async fn hand_over(
         ticket: &ticket,
         request_seq,
         app_name: &app_name,
-        mode_moved: mode_check.is_some(),
+        mode_moved: mode_check.is_some() || matches!(authority, Authority::Grant { .. }),
     };
     // Block any older reopen return from moving this window while this Hand Over
     // is in flight (#413).
@@ -107,12 +107,11 @@ pub(in crate::control::agent) async fn hand_over(
             .map(|w| format!(" on the user's words {w:?}"))
             .unwrap_or_default()
     );
-    let guard_auth = mode_check
-        .as_ref()
-        .map(|(bundle, in_transit)| MoveAuth::UserWindow {
-            bundle: bundle.clone(),
-            in_transit: *in_transit,
-        });
+    let guard_auth = match &authority {
+        Authority::Grant { bundle_id } => Some(MoveAuth::Grant(bundle_id.clone())),
+        _ => mode_check.map(|(bundle, in_transit)| MoveAuth::UserWindow { bundle, in_transit }),
+    };
+    let move_auth = guard_auth.clone();
     // A recovery takes only a window the user can't see: one that came onto
     // their screen meanwhile is theirs to give (#413).
     let require_off_screen = matches!(authority, Authority::Recover);
@@ -129,13 +128,9 @@ pub(in crate::control::agent) async fn hand_over(
                     && seq_guard
                         .as_ref()
                         .is_none_or(|(a, s)| a.load(std::sync::atomic::Ordering::Acquire) == *s)
-                    && mode_check.as_ref().is_none_or(|(b, in_transit)| {
-                        crate::autonomy::user_window_allowed_now(
-                            target.window_id,
-                            b.as_deref(),
-                            *in_transit,
-                        )
-                    })
+                    && move_auth
+                        .as_ref()
+                        .is_none_or(|auth| auth.allowed_now(target.window_id))
             },
         )
     })
@@ -388,6 +383,20 @@ impl Claim<'_> {
                 ),
             ));
         }
+        authority
+            .check_grant(
+                target.window_id,
+                crate::autonomy::window_subject,
+                crate::autonomy::unrestricted(),
+            )
+            .map_err(|r| match r {
+                // The grant covers the app, so a consent subject here is a
+                // Protected App or a Kept Window that needs the user.
+                Refusal::NotGranted => ControlError::failed(format!(
+                    "the {app_name} window is protected or kept, so it needs the user's answer: call place_window again"
+                )),
+                r => ControlError::failed(r.message(app_name)),
+            })?;
         let ticket = c
             .displays
             .hand_over(id, target, authority, home)

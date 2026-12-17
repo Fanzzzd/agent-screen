@@ -22,7 +22,7 @@ fi
 # when such a test names a path this misses.
 needs_build() {
   case "$1" in
-    README.md | docs/clients.md | docs/DEVELOPMENT.md | docs/agents/* | skills/* | apps/website/public/*) return 0 ;;
+    README.md | README.zh-CN.md | docs/clients.md | docs/DEVELOPMENT.md | docs/agents/* | skills/* | apps/website/public/*) return 0 ;;
   esac
   return 1
 }

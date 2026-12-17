@@ -11,6 +11,26 @@ use crate::tools::{Output, run, text, with_turns};
 use serde_json::{Value, json};
 
 #[test]
+fn every_element_action_has_a_user_display_classification() {
+    let tools = crate::tools::definitions();
+    let tool = tools
+        .iter()
+        .find(|t| t["name"] == "act_on_element")
+        .unwrap();
+    let actions = tool["inputSchema"]["properties"]["action"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(!actions.is_empty());
+    for action in actions {
+        let action = action.as_str().unwrap();
+        assert!(
+            agent_screen_model::direct_input::classify_element_action(action).is_some(),
+            "unclassified act_on_element action {action}"
+        );
+    }
+}
+
+#[test]
 fn durations_past_their_limit_fail_with_it() {
     let error = duration(Some(45.0), "wait", 30.0).unwrap_err();
     assert!(

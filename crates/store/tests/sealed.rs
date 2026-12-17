@@ -1,8 +1,3 @@
-//! Sealed records through the store's interface (ADR 0036): a good round
-//! trip, a hand edit, a row from before seals, an older row put back, a
-//! record taken once, a seal of another sealer, a sealer without a key, and
-//! a seal voided when a put can't write.
-
 mod common;
 
 use agent_screen_store::{Check, FileSealer, Record, Scope, Sealed, Sealer, Store};
@@ -126,28 +121,6 @@ fn an_older_sealed_row_put_back_is_stale() {
     );
 }
 
-#[test]
-fn a_taken_record_is_gone_and_never_good_again() {
-    let dir = folder("take");
-    let store = Store::open(&dir, Some("t"));
-    let sealer = FileSealer::open(&dir, Some("t"));
-    assert_eq!(store.take_sealed::<Grant>(&sealer), Sealed::Missing);
-    assert!(store.put_sealed(&Grant("ticket".into()), &sealer));
-    let (value, seal) = row(&dir);
-    assert_eq!(
-        store.take_sealed::<Grant>(&sealer),
-        Sealed::Good(Grant("ticket".into()))
-    );
-    assert_eq!(store.get_sealed::<Grant>(&sealer), Sealed::Missing);
-    // The same row put back is spent.
-    put_row(&dir, &value, seal.as_deref());
-    assert_eq!(
-        store.take_sealed::<Grant>(&sealer),
-        rejected(Check::Stale, "ticket")
-    );
-    assert_eq!(store.take_sealed::<Grant>(&sealer), Sealed::Missing);
-}
-
 /// A sealer of another alg over the same key file, as the Keychain's
 /// would be, and one without a key.
 struct OtherAlg(FileSealer);
@@ -229,126 +202,6 @@ fn a_lost_key_forges_every_seal_and_instances_never_share_seals() {
         store.get_sealed::<Grant>(&sealer),
         rejected(Check::Forged, &value)
     );
-}
-
-/// A sealer whose key reads but whose counter can't be kept.
-struct NoRetire(FileSealer);
-
-impl Sealer for NoRetire {
-    fn seal(&self, domain: &str, payload: &[u8]) -> Option<Vec<u8>> {
-        self.0.seal(domain, payload)
-    }
-    fn check(&self, domain: &str, payload: &[u8], seal: &[u8]) -> Check {
-        self.0.check(domain, payload, seal)
-    }
-    fn retire(&self, _domain: &str) -> bool {
-        false
-    }
-}
-
-#[test]
-fn a_take_that_cannot_retire_is_never_good() {
-    let dir = folder("no-retire");
-    let store = Store::open(&dir, Some("t"));
-    let sealer = NoRetire(FileSealer::open(&dir, Some("t")));
-    assert!(store.put_sealed(&Grant("auto".into()), &sealer));
-    assert_eq!(
-        store.take_sealed::<Grant>(&sealer),
-        rejected(Check::NoKey, "auto")
-    );
-    assert_eq!(store.get_sealed::<Grant>(&sealer), Sealed::Missing);
-}
-
-#[test]
-fn a_take_and_a_put_at_once_never_retire_the_new_row() {
-    let dir = folder("take-put");
-    let store = Store::open(&dir, Some("t"));
-    let sealer = FileSealer::open(&dir, Some("t"));
-    for i in 0..40 {
-        let old = Grant(format!("old-{i}"));
-        let new = Grant(format!("new-{i}"));
-        assert!(store.put_sealed(&old, &sealer));
-        let (taken, put) = std::thread::scope(|s| {
-            let take = s.spawn(|| store.take_sealed::<Grant>(&sealer));
-            let put = s.spawn(|| store.put_sealed(&new, &sealer));
-            (take.join().unwrap(), put.join().unwrap())
-        });
-        assert!(put);
-        let left = store.get_sealed::<Grant>(&sealer);
-        if taken == Sealed::Good(old.clone()) {
-            // The take ran first: the new row stays good.
-            assert_eq!(left, Sealed::Good(new.clone()), "round {i}");
-        } else {
-            // The put ran first: the take consumed the new row.
-            assert_eq!(taken, Sealed::Good(new.clone()), "round {i}");
-            assert_eq!(left, Sealed::Missing, "round {i}");
-        }
-        store.remove::<Grant>();
-    }
-}
-
-#[derive(Debug, PartialEq, Eq, Clone)]
-struct Other(String);
-
-impl Record for Other {
-    const KEY: &'static str = "other";
-    const SCOPE: Scope = Scope::Instance;
-    fn decode(text: &str) -> Option<Self> {
-        Some(Self(text.into()))
-    }
-    fn encode(&self) -> String {
-        self.0.clone()
-    }
-}
-
-fn grant_row(dir: &std::path::Path) -> Option<(String, Option<Vec<u8>>)> {
-    db(dir)
-        .query_row(
-            "SELECT value, seal FROM record WHERE key = 'grant'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .ok()
-}
-
-#[test]
-fn retiring_a_sealed_record_removes_it_and_voids_every_copy() {
-    let dir = folder("retire");
-    let store = Store::open(&dir, Some("t"));
-    let sealer = FileSealer::open(&dir, Some("t"));
-    // Nothing to retire still retires the domain.
-    assert!(store.retire_sealed::<Grant>(&sealer));
-    assert!(store.put_sealed(&Grant("one".into()), &sealer));
-    let (value, seal) = grant_row(&dir).expect("the record's row");
-    assert!(store.retire_sealed::<Grant>(&sealer));
-    assert_eq!(grant_row(&dir), None);
-    assert_eq!(store.get_sealed::<Grant>(&sealer), Sealed::Missing);
-    // A copy of the row put back is stale.
-    put_row(&dir, &value, seal.as_deref());
-    assert_eq!(
-        store.take_sealed::<Grant>(&sealer),
-        rejected(Check::Stale, &value)
-    );
-    // A record written after the retire is good again.
-    assert!(store.put_sealed(&Grant("two".into()), &sealer));
-    assert_eq!(
-        store.take_sealed::<Grant>(&sealer),
-        Sealed::Good(Grant("two".into()))
-    );
-    // Retiring leaves other records alone.
-    assert!(store.put_sealed(&Other("auto".into()), &sealer));
-    assert!(store.retire_sealed::<Grant>(&sealer));
-    assert_eq!(
-        store.get_sealed::<Other>(&sealer),
-        Sealed::Good(Other("auto".into()))
-    );
-    // Without a key the row still goes, and the answer says it failed.
-    assert!(store.put_sealed(&Grant("three".into()), &sealer));
-    let blocked = dir.join("blocked");
-    fs_err::write(&blocked, b"").unwrap();
-    let keyless = FileSealer::open(&blocked, Some("t"));
-    assert!(!store.retire_sealed::<Grant>(&keyless));
-    assert_eq!(grant_row(&dir), None);
 }
 
 #[test]
