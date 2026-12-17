@@ -62,7 +62,8 @@ pub(crate) use turn::*;
 pub(crate) const TAG: i64 = 0x4153_5121;
 
 /// Whether `EventSourceUserData` marks an event Agent Screen itself posted
-/// or replayed (`real_input::TAG`, `key_hold::TAG`, or `armed_hold::TAG`).
+/// or replayed (`real_input::TAG`, `key_hold::is_replay(mark)`,
+/// `armed_hold::TAG`, or `activation_hold::is_replay(mark)`).
 pub(crate) fn is_agent_screen_tag(mark: i64) -> bool {
     super::activation_hold::is_replay(mark)
         || mark == TAG

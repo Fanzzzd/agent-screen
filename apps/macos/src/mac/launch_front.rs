@@ -83,6 +83,7 @@ struct GivingEntry {
     active_end: Arc<EndGen>,
     pending: Option<PendingActivation>,
     waiting: Vec<Kept>,
+    guarded_ends: Vec<Arc<EndGen>>,
 }
 
 struct Giving {
@@ -115,10 +116,12 @@ type Kept = oneshot::Sender<()>;
 /// Send `kept` once `pid`'s running give-back ends, or decide now when none
 /// runs: no give-back then means the app stays in front
 /// (`input_front::remind_after`).
-fn wait_for_give_back(pid: i32, kept: Kept) {
+fn wait_for_give_back(pid: i32, kept: Kept, guarded: Option<ArmGen>) {
     let mut giving = GIVING.lock();
+    let end = guarded.map(|generation| giving.end_handle(pid, generation));
     if let Some(entry) = giving.entries.iter_mut().find(|e| e.active_end.pid == pid) {
         entry.waiting.push(kept);
+        entry.guarded_ends.extend(end);
         return;
     }
     drop(giving);
@@ -195,8 +198,7 @@ pub(crate) fn after_input(
     if GUARDS.lock().since(pid, at).is_some() {
         // The launch's give-back started first, from the activation's
         // monitor: wait for its end.
-        let _end = GIVING.lock().end_handle(pid, generation);
-        wait_for_give_back(pid, kept);
+        wait_for_give_back(pid, kept, Some(generation));
     } else {
         start(
             pid,
@@ -232,7 +234,7 @@ fn start(
     if previous.is_none_or(|p| p == pid) {
         drop(giving);
         if let Some(kept) = kept {
-            wait_for_give_back(pid, kept);
+            wait_for_give_back(pid, kept, None);
         }
         return;
     }
@@ -263,6 +265,7 @@ fn start(
         active_end: current.end.clone(),
         pending: None,
         waiting: kept.into_iter().collect(),
+        guarded_ends: Vec::new(),
     });
     drop(giving);
     begin(&current);
@@ -299,6 +302,7 @@ fn run(pid: i32, mut current: PendingActivation) {
         let entry = giving.entries.swap_remove(i);
         drop(giving);
         drop(entry.active_end);
+        drop(entry.guarded_ends);
         drop(current);
         if input_front::remind_after(result, super::input::is_front(pid)) {
             for kept in entry.waiting {
@@ -387,30 +391,35 @@ enum Why {
 /// Lists the windows there are first when the last list is `INPUT_AFTER`
 /// old, so a window the input opens shows as new. The list asks
 /// WindowServer: call it off the main thread.
-pub(crate) fn note_input(pid: i32) {
-    let (now, generation) = {
-        let mut history = ARM_HISTORY.lock();
-        let now = Instant::now();
-        let generation = ArmGen(ARM_GEN.fetch_add(1, Ordering::Relaxed));
-        history.retain(|&(_, _, at)| at + input_front::INPUT_KEPT >= now);
-        if history.len() >= 128 {
-            history.pop_front();
-        }
-        history.push_back((pid, generation, now));
-        (now, generation)
-    };
+pub(crate) fn note_input(pid: i32, press: bool) {
+    let now = Instant::now();
     // Not under the lock: WindowServer can be slow, and the main thread
     // reads `INPUTS` on every activation.
     let needs = INPUTS.lock().needs_list(pid, now);
     let list = needs.then(|| Arc::new(super::cg::all_ids()));
     INPUTS.lock().note(pid, now, list);
-    if GUARDS.lock().since(pid, now).is_none() && objc2::MainThreadMarker::new().is_none() {
+    if press && GUARDS.lock().since(pid, now).is_none() && objc2::MainThreadMarker::new().is_none()
+    {
+        let generation = ArmGen(ARM_GEN.fetch_add(1, Ordering::Relaxed));
         let existed = super::cg::window_ids_of(pid);
         if let Some(watch) = activation_hold::snapshot(pid, generation, existed)
             && GUARDS.lock().since(pid, Instant::now()).is_none()
         {
-            activation_hold::arm(watch);
+            record_arm(pid, generation, now, activation_hold::arm(watch));
         }
+    }
+}
+
+fn record_arm(pid: i32, generation: ArmGen, now: Instant, armed: bool) {
+    if !armed {
+        return;
+    }
+    let mut history = ARM_HISTORY.lock();
+    history.retain(|&(_, _, at)| at + input_front::INPUT_KEPT >= now);
+    let index = history.partition_point(|&(_, _, at)| at <= now);
+    history.insert(index, (pid, generation, now));
+    if history.len() > 128 {
+        history.pop_front();
     }
 }
 
@@ -695,10 +704,44 @@ fn input_history_distinguishes_activations_inside_input_spacing() {
     let pid = -101;
     let at = Instant::now();
     let later = at + std::time::Duration::from_millis(1);
-    ARM_HISTORY
-        .lock()
-        .extend([(pid, ArmGen(1), at), (pid, ArmGen(2), later)]);
+    record_arm(pid, ArmGen(1), at, true);
+    record_arm(pid, ArmGen(2), later, false);
+    assert_eq!(latest_gen_at_or_before(pid, later), Some(ArmGen(1)));
+    record_arm(pid, ArmGen(2), later, true);
     assert_eq!(latest_gen_at_or_before(pid, at), Some(ArmGen(1)));
     assert_eq!(latest_gen_at_or_before(pid, later), Some(ArmGen(2)));
     ARM_HISTORY.lock().retain(|&(p, _, _)| p != pid);
+}
+
+#[test]
+fn guarded_input_ends_after_the_launch_gives_back_focus() {
+    let pid = -102;
+    let generation = ArmGen(42);
+    let end = {
+        let mut giving = GIVING.lock();
+        let active_end = giving.end_handle(pid, ArmGen(0));
+        giving.entries.push(GivingEntry {
+            active_end,
+            pending: None,
+            waiting: vec![],
+            guarded_ends: vec![],
+        });
+        giving.end_handle(pid, generation)
+    };
+    let weak = Arc::downgrade(&end);
+    let (kept, _decision) = oneshot::channel();
+    wait_for_give_back(pid, kept, Some(generation));
+    drop(end);
+    let entry = {
+        let mut giving = GIVING.lock();
+        let index = giving
+            .entries
+            .iter()
+            .position(|e| e.active_end.pid == pid)
+            .unwrap();
+        giving.entries.swap_remove(index)
+    };
+    assert!(weak.upgrade().is_some());
+    drop(entry);
+    assert!(weak.upgrade().is_none());
 }

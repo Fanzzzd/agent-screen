@@ -39,6 +39,7 @@ use crate::model::{Rect, WindowTarget};
 use agent_screen_model::shared_app::{ClickEnd, click_end};
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEvent, CGEventFlags, CGEventType, CGMouseButton};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 unsafe extern "C" {
     fn SSPostEventToPid(pid: i32, event: &CGEvent, authenticate: bool) -> bool;
@@ -231,10 +232,10 @@ pub(crate) struct PopupClosed;
 /// waits on the input thread before its first press, in milliseconds, so a
 /// script can close the pop-up between the click's first look and the
 /// press. 0 is none.
-static PRESS_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PRESS_DELAY_MS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn set_press_delay_for_tests(ms: u64) {
-    PRESS_DELAY_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+    PRESS_DELAY_MS.store(ms, Ordering::Relaxed);
 }
 
 /// What a `real_input` click hits on a display: either a display window
@@ -269,27 +270,51 @@ pub(crate) fn post_key_to_pid(pid: i32, chord: KeyChord) {
     }
 }
 
-/// How many times the system's front app has changed.
-static ACTIVATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SEQ: AtomicU64 = AtomicU64::new(0);
+static ACTIVATIONS: AtomicU64 = AtomicU64::new(0);
+static FRONT: AtomicI32 = AtomicI32::new(0);
+static PREVIOUS: AtomicI32 = AtomicI32::new(0);
 
-/// The front app's pid, 0 for none.
-static FRONT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-
-static PREVIOUS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-
-pub(crate) fn previous_front() -> i32 {
-    PREVIOUS.load(std::sync::atomic::Ordering::Acquire)
+/// Read both applications and their activation count from one publication.
+pub(crate) fn activation_snapshot() -> (Option<i32>, i32, u64) {
+    loop {
+        let seq = SEQ.load(Ordering::SeqCst);
+        if seq.is_multiple_of(2) {
+            let current = FRONT.load(Ordering::SeqCst);
+            let previous = PREVIOUS.load(Ordering::SeqCst);
+            let count = ACTIVATIONS.load(Ordering::SeqCst);
+            if SEQ.load(Ordering::SeqCst) == seq {
+                return ((current != 0).then_some(current), previous, count);
+            }
+        }
+        std::hint::spin_loop();
+    }
 }
 
 pub(crate) fn note_activation(front: Option<i32>) {
-    // Already noted at the user's press in the Viewer.
     let own = crate::num::own_pid();
-    if front == Some(own) && FRONT.load(std::sync::atomic::Ordering::Relaxed) == own {
+    // Viewer presses and workspace notifications can both publish activations.
+    loop {
+        let seq = SEQ.load(Ordering::SeqCst);
+        if seq.is_multiple_of(2)
+            && SEQ
+                .compare_exchange_weak(seq, seq.wrapping_add(1), Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            break;
+        }
+        std::hint::spin_loop();
+    }
+    let previous = FRONT.load(Ordering::SeqCst);
+    if front == Some(own) && previous == own {
+        SEQ.fetch_add(1, Ordering::SeqCst);
         return;
     }
-    let previous = FRONT.swap(front.unwrap_or(0), std::sync::atomic::Ordering::AcqRel);
-    PREVIOUS.store(previous, std::sync::atomic::Ordering::Release);
-    let n = ACTIVATIONS.fetch_add(1, std::sync::atomic::Ordering::Release) + 1;
+    FRONT.store(front.unwrap_or(0), Ordering::SeqCst);
+    PREVIOUS.store(previous, Ordering::SeqCst);
+    let n = ACTIVATIONS.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    SEQ.fetch_add(1, Ordering::SeqCst);
+    crate::mac::activation_hold::note_activation();
     tracing::debug!("input: front app changed ({n}): {front:?}");
 }
 
@@ -360,15 +385,15 @@ pub(crate) fn make_key_window(pid: i32, window: u32) -> bool {
 }
 
 pub(crate) fn is_front(pid: i32) -> bool {
-    FRONT.load(std::sync::atomic::Ordering::Relaxed) == pid
+    FRONT.load(Ordering::Acquire) == pid
 }
 
 /// The front app as the last activation named it, without asking.
 pub(crate) fn front() -> Option<i32> {
-    Some(FRONT.load(std::sync::atomic::Ordering::Relaxed)).filter(|&pid| pid != 0)
+    Some(FRONT.load(Ordering::Acquire)).filter(|&pid| pid != 0)
 }
 
 /// How many app activations macOS has reported so far.
 pub(crate) fn activations() -> u64 {
-    ACTIVATIONS.load(std::sync::atomic::Ordering::Acquire)
+    ACTIVATIONS.load(Ordering::Acquire)
 }

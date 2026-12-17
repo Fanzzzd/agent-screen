@@ -1,7 +1,7 @@
 use super::{Action, Context, Edge, Key, MAX_EVENTS, Mouse, QueuedKey, Release, TopState, Watch};
 
 impl<E> TopState<E> {
-    fn latest(&self, pid: i32) -> Option<&Watch> {
+    pub(super) fn latest(&self, pid: i32) -> Option<&Watch> {
         self.watches
             .iter()
             .filter(|w| w.id.0 == pid)
@@ -37,7 +37,7 @@ impl<E> TopState<E> {
             && h.watch.user == target
         {
             h.saw_user_click = true;
-            self.stats.last_end_reason = Some("user click");
+            self.abort_current("user click");
             return Action::Pass;
         }
         let Some(w) = self
@@ -79,6 +79,16 @@ impl<E> TopState<E> {
         Action::Pass
     }
 
+    fn queued(&self, key: Key) -> bool {
+        self.hold.as_ref().is_some_and(|h| {
+            h.open.iter().any(|(k, _)| *k == key)
+                || h.batch
+                    .iter()
+                    .chain(&h.post_close_live)
+                    .any(|q| q.key == key)
+        }) || self.in_flight.as_ref().is_some_and(|f| f.item.key == key)
+    }
+
     fn continuation(
         &mut self,
         key: Key,
@@ -86,14 +96,7 @@ impl<E> TopState<E> {
         target: i32,
         event: &mut Option<E>,
     ) -> Option<Action> {
-        if self.hold.as_ref().is_some_and(|h| {
-            h.open.iter().any(|(k, _)| *k == key)
-                || h.batch
-                    .iter()
-                    .chain(&h.post_close_live)
-                    .any(|q| q.key == key)
-        }) || self.in_flight.as_ref().is_some_and(|f| f.item.key == key)
-        {
+        if self.queued(key) {
             return None;
         }
         if let Some(i) = self.suppressed.iter().position(|(k, _)| *k == key) {
@@ -110,7 +113,11 @@ impl<E> TopState<E> {
         }
         if let Some(i) = self.accepted.iter().position(|(k, ..)| *k == key) {
             if edge == Edge::Repeat {
-                return Some(Action::Pass);
+                return Some(if self.accepted[i].2 == target {
+                    Action::Pass
+                } else {
+                    Action::Drop
+                });
             }
             let (_, _, dest) = self.accepted.swap_remove(i);
             if edge == Edge::Up {
@@ -140,7 +147,13 @@ impl<E> TopState<E> {
         {
             self.trigger(w.id, None, ctx);
         }
-        let Some(h) = &self.hold else {
+        let pass_live = self.hold.as_ref().is_none_or(|h| {
+            (h.aborted || h.saw_user_click)
+                && self.in_flight.is_some()
+                && target == h.watch.user
+                && !self.queued(key)
+        });
+        if pass_live {
             if edge == Edge::Down && target > 0 {
                 self.origin(key);
                 self.down_keys.push((key, target));
@@ -148,6 +161,9 @@ impl<E> TopState<E> {
             } else if edge == Edge::Up {
                 self.origin(key);
             }
+            return Action::Pass;
+        }
+        let Some(h) = &self.hold else {
             return Action::Pass;
         };
         let id = h.open.iter().find(|(k, _)| *k == key).map(|(_, p)| *p);
@@ -172,6 +188,13 @@ impl<E> TopState<E> {
                 return Action::Drop;
             }
             return Action::Pass;
+        }
+        if edge == Edge::Repeat && id.is_none() {
+            return if target == h.watch.user {
+                Action::Pass
+            } else {
+                Action::Drop
+            };
         }
         if edge == Edge::Up && id.is_none() && self.closing.is_none() {
             return self.pre_hold_up(key, target, event);

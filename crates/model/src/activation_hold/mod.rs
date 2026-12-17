@@ -73,7 +73,7 @@ pub struct Watch {
     pub existed: Arc<Vec<u32>>,
     pub armed_at: Duration,
     pub user_acted: u64,
-    pub epoch: u64,
+    pub epoch: (u64, u64),
     pub user: i32,
     pub window: u32,
     pub activations: u64,
@@ -84,7 +84,7 @@ pub struct Watch {
 #[derive(Clone, Copy)]
 pub struct Context {
     pub now: Duration,
-    pub epoch: Option<u64>,
+    pub epoch: Option<(u64, u64)>,
     pub front: Option<i32>,
     pub previous: i32,
     pub activations: u64,
@@ -100,13 +100,26 @@ impl Watch {
         window: Option<u32>,
         role: Option<&Role>,
         source: Option<&str>,
-    ) -> bool {
-        self.returned(ctx)
-            && front == Some(self.user)
-            && focused == Some(self.user)
-            && window == Some(self.window)
-            && (self.role.is_none() || self.role.as_ref() == role)
-            && source == Some(self.source.as_str())
+    ) -> Result<(), &'static str> {
+        if !self.returned(ctx) {
+            return Err("activation changed during AX");
+        }
+        if front != Some(self.user) {
+            return Err("WindowServer front changed");
+        }
+        if focused != Some(self.user) {
+            return Err("AX focused app changed");
+        }
+        if window != Some(self.window) {
+            return Err("AX window changed or missing");
+        }
+        if self.role.is_some() && self.role.as_ref() != role {
+            return Err("AX role changed");
+        }
+        if source != Some(self.source.as_str()) {
+            return Err("input source changed");
+        }
+        Ok(())
     }
 
     pub fn returned(&self, ctx: Context) -> bool {
@@ -278,6 +291,19 @@ impl<E> TopState<E> {
         PressId(self.next_press_id)
     }
 
+    pub fn reusable(&self, pid: i32, existed: &[u32], ctx: Context) -> bool {
+        self.hold.is_none()
+            && self.latest(pid).is_some_and(|w| {
+                ctx.now < w.armed_at + Duration::from_millis(100)
+                    && Some(w.epoch) == ctx.epoch
+                    && Some(w.user) == ctx.front
+                    && w.activations == ctx.activations
+                    && w.user_acted == ctx.user_acted
+                    && w.existed.as_slice() == existed
+                    && !self.user_switched(w.id)
+            })
+    }
+
     pub fn arm(&mut self, watch: Watch, ctx: Context) -> bool {
         if self.last_seq == u32::MAX
             || ctx.epoch != Some(watch.epoch)
@@ -289,6 +315,19 @@ impl<E> TopState<E> {
             || self.user_switched(watch.id)
         {
             return false;
+        }
+        if self.reusable(watch.id.0, &watch.existed, ctx) {
+            return false;
+        }
+        let mut same_pid = self
+            .watches
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.id.0 == watch.id.0);
+        if let Some((first, _)) = same_pid.next()
+            && same_pid.count() >= 15
+        {
+            self.watches.remove(first);
         }
         self.watches.push(watch);
         self.stats.armed += 1;
@@ -370,11 +409,10 @@ impl<E> TopState<E> {
             .chain(self.active_workers.iter().copied())
         {
             if !self.cancelled_gens.iter().any(|(g, _)| *g == id) {
-                let end = self
-                    .watches
-                    .iter()
-                    .find(|w| w.id == id)
-                    .map_or(Duration::ZERO, |w| w.armed_at + ARMED_FOR);
+                let end = self.watches.iter().find(|w| w.id == id).map_or_else(
+                    || self.hold.as_ref().map_or(Duration::ZERO, |h| h.deadline),
+                    |w| w.armed_at + ARMED_FOR,
+                );
                 self.cancelled_gens.push((id, end));
                 self.stats.cancelled += 1;
             }
@@ -390,9 +428,11 @@ impl<E> TopState<E> {
 
     fn abort_current(&mut self, reason: &'static str) {
         if let Some(h) = &mut self.hold {
+            if !h.aborted {
+                self.stats.last_end_reason = Some(reason);
+            }
             h.aborted = true;
-            self.stats.last_end_reason = Some(reason);
-            if self.closing.is_none() {
+            if self.in_flight.is_none() {
                 self.discard_remaining();
                 self.end();
             }
@@ -442,7 +482,8 @@ impl<E> TopState<E> {
             .min()
     }
 
-    pub fn expire(&mut self, now: Duration) {
+    pub fn expire(&mut self, now: Duration) -> bool {
+        let changed = self.next_deadline().is_some_and(|at| at <= now);
         self.watches.retain(|w| now < w.armed_at + ARMED_FOR);
         self.cancelled_gens
             .retain(|(id, t)| now < *t || self.active_workers.contains(id));
@@ -460,8 +501,10 @@ impl<E> TopState<E> {
         {
             self.abort_current("deadline");
         }
-        if self.phase() == Phase::Idle {
+        if self.phase() == Phase::Idle && !self.down_keys.is_empty() {
             self.down_keys.clear();
+            return true;
         }
+        changed
     }
 }

@@ -29,6 +29,7 @@ struct Runtime {
     model: TopState<Held>,
     tap_epoch: u64,
     enabled: bool,
+    self_disable_pending: u64,
     last_arm_us: u64,
 }
 static STATE: LazyLock<Mutex<Runtime>> = LazyLock::new(Mutex::default);
@@ -50,15 +51,23 @@ pub(crate) fn set_slot(slot: Slot, busy: bool) {
     }
 }
 
+pub(crate) fn note_activation() {
+    // Serialize the notification with the final snapshot before the drain sleeps.
+    let _state = STATE.lock();
+    ACK_CV.notify_all();
+}
+
 fn context() -> Context {
-    let epoch = observer::atomic_epoch();
-    let available = SUBSYSTEM_SLOTS.load(Ordering::SeqCst) == 0 && observer::atomic_watching();
+    let (front, previous, activations) = input::activation_snapshot();
+    let epoch = observer::atomic_token()
+        .filter(|_| SUBSYSTEM_SLOTS.load(Ordering::SeqCst) == 0)
+        .map(real_input::ObserverToken::epoch);
     Context {
         now: START.elapsed(),
-        epoch: available.then_some(epoch),
-        front: input::front(),
-        previous: input::previous_front(),
-        activations: input::activations(),
+        epoch,
+        front,
+        previous,
+        activations,
         user_acted: USER_ACTED_SEQ.load(Ordering::Acquire),
     }
 }
@@ -103,6 +112,13 @@ pub(crate) fn snapshot(pid: i32, generation: ArmGen, existed: Vec<u32>) -> Optio
         .front
         .filter(|&p| p != pid && p != crate::num::own_pid())?;
     let epoch = ctx.epoch?;
+    let reuse = {
+        let state = STATE.lock();
+        state.enabled && state.model.reusable(pid, &existed, ctx)
+    };
+    if reuse && tap::healthy() {
+        return None;
+    }
     let (window, source, role) = replay::snapshot(user)?;
     Some(Watch {
         id: (pid, generation),

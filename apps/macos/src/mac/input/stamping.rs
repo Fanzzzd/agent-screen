@@ -105,13 +105,23 @@ pub(super) fn post_now_if(
     true
 }
 
+fn activation_press(kind: CGEventType) -> bool {
+    matches!(
+        kind,
+        CGEventType::KeyDown
+            | CGEventType::LeftMouseDown
+            | CGEventType::RightMouseDown
+            | CGEventType::OtherMouseDown
+    )
+}
+
 fn prepare_post(event: &CGEvent, pid: i32) {
     crate::mac::ime::note_posted();
     // A key or click may make the app activate itself (#466); a hover
     // doesn't.
     let kind = CGEvent::r#type(Some(event));
     if kind != CGEventType::MouseMoved {
-        crate::mac::launch_front::note_input(pid);
+        crate::mac::launch_front::note_input(pid, activation_press(kind));
     }
     // A press may open a menu, which takes the user's keys while it is
     // open (`menu_guard`).
@@ -206,3 +216,30 @@ pub(super) fn scroll_event(
 }
 
 pub(super) const WHEEL_GAP: Duration = Duration::from_millis(12);
+
+#[test]
+fn only_presses_arm_the_activation_hold() {
+    use CGEventType as T;
+    for kind in [
+        T::KeyDown,
+        T::LeftMouseDown,
+        T::RightMouseDown,
+        T::OtherMouseDown,
+    ] {
+        assert!(activation_press(kind));
+    }
+    for kind in [
+        T::KeyUp,
+        T::FlagsChanged,
+        T::LeftMouseUp,
+        T::RightMouseUp,
+        T::OtherMouseUp,
+        T::LeftMouseDragged,
+        T::RightMouseDragged,
+        T::OtherMouseDragged,
+        T::ScrollWheel,
+        T::MouseMoved,
+    ] {
+        assert!(!activation_press(kind));
+    }
+}

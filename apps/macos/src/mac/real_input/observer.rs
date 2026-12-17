@@ -201,14 +201,14 @@ impl ObserverState {
 /// A missing or disabled observer prevents real input and Keyboard Borrow.
 static OBSERVER: ObserverState = ObserverState::new();
 
-pub(crate) fn atomic_epoch() -> u64 {
-    OBSERVER
-        .state
-        .load(Ordering::SeqCst)
-        .wrapping_add(OBSERVER.debug.load(Ordering::SeqCst))
+pub(crate) fn atomic_token() -> Option<ObserverToken> {
+    OBSERVER.token()
 }
-pub(crate) fn atomic_watching() -> bool {
-    OBSERVER.watching()
+
+impl ObserverToken {
+    pub(crate) fn epoch(self) -> (u64, u64) {
+        (self.0, self.1)
+    }
 }
 
 /// How many of the user's events were noted. Strictly monotonic; never resets.

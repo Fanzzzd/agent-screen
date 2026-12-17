@@ -18,7 +18,7 @@ type State = TopState<u16>;
 fn ctx() -> Context {
     Context {
         now: Duration::from_secs(1),
-        epoch: Some(3),
+        epoch: Some((3, 0)),
         front: Some(USER),
         previous: APP,
         activations: 10,
@@ -37,7 +37,7 @@ fn watch() -> Watch {
         existed: Arc::new(vec![5, 10]),
         armed_at: ctx().now,
         user_acted: 4,
-        epoch: 3,
+        epoch: (3, 0),
         user: USER,
         window: 2,
         activations: 10,
@@ -63,7 +63,7 @@ fn drain(s: &mut State, ok: bool) {
     s.give_back_ended(ID);
     assert_eq!(s.phase(), Phase::Verifying);
     s.verified(ID.1, ok);
-    assert_eq!(s.phase(), Phase::Draining);
+    assert_eq!(s.phase() == Phase::Draining, ok);
 }
 fn post(s: &mut State) -> Option<(u32, u16)> {
     s.next_post(returned(), |e| Some(*e))
@@ -143,7 +143,15 @@ fn user_click_discards_keys_and_repeats_until_physical_up() {
     let mut s = holding();
     assert_eq!(s.key(K, Down, APP, 1, ctx()), Drop);
     assert_eq!(s.mouse(Mouse::Down(0, 2), USER, ctx()), Pass);
-    drain(&mut s, true);
+    assert_eq!(s.phase(), Phase::Tail);
+    assert!(!s.user_switched(ID));
+    let fresh = Key {
+        code: 22,
+        modifier: false,
+    };
+    assert_eq!(s.key(fresh, Down, USER, 5, ctx()), Pass);
+    assert_eq!(s.key(fresh, Up, USER, 6, ctx()), Pass);
+    s.give_back_ended(ID);
     assert_eq!(post(&mut s), None);
     s.expire(Duration::from_secs(1000));
     assert_eq!(s.key(K, Repeat, USER, 2, ctx()), Drop);
@@ -229,7 +237,9 @@ fn pending_press_is_quarantined_on_timeout_click_observer_change_deadline_or_pre
                 s.mouse(Mouse::Down(0, 2), USER, returned());
             }
             2 => s.abort("observer lost"),
-            3 => s.expire(ctx().now + MAX_HOLD),
+            3 => {
+                assert!(s.expire(ctx().now + MAX_HOLD));
+            }
             _ => s.abort("preempted"),
         }
         s.complete(seq, ctx().now);
@@ -325,6 +335,7 @@ fn workers_keep_cancelled_generations_until_their_last_owner_ends() {
     s.arm(
         Watch {
             id: next,
+            existed: Arc::new(vec![5, 10, 20]),
             ..watch()
         },
         ctx(),
@@ -412,6 +423,7 @@ fn verification_checks_the_entire_focus_path() {
     };
     let matches = |ctx, focused, window, role, source| {
         w.verify_keys(ctx, Some(USER), focused, window, role, source)
+            .is_ok()
     };
     assert!(matches(
         returned(),
@@ -452,7 +464,7 @@ fn verification_checks_the_entire_focus_path() {
             ..returned()
         },
         Context {
-            epoch: Some(5),
+            epoch: Some((5, 0)),
             ..returned()
         },
     ] {
@@ -510,7 +522,7 @@ fn event_trigger_and_epoch_loss_between_post_and_echo() {
         drain(&mut s, true);
         let (seq, _) = post(&mut s).unwrap();
         let changed = Context {
-            epoch: Some(9),
+            epoch: Some((9, 0)),
             ..returned()
         };
         assert_eq!(s.echo(seq, USER, Down, changed), Drop);
@@ -518,4 +530,185 @@ fn event_trigger_and_epoch_loss_between_post_and_echo() {
         assert!(post(&mut s).is_none());
         assert_eq!(s.key(key, Up, USER, 2, changed), Drop);
     }
+}
+
+#[test]
+fn delayed_return_can_wait_only_through_the_expected_activation() {
+    let mut s = holding();
+    s.give_back_ended(ID);
+    let app = Context {
+        activations: 11,
+        front: Some(APP),
+        previous: USER,
+        ..ctx()
+    };
+    assert!(s.can_wait_for_return(app));
+    assert!(!s.can_send(app));
+    assert!(s.can_send(returned()));
+    assert!(!s.can_wait_for_return(Context {
+        activations: 13,
+        ..returned()
+    }));
+    assert!(!s.can_wait_for_return(Context {
+        epoch: Some((3, 1)),
+        ..app
+    }));
+    assert!(!s.can_wait_for_return(Context {
+        now: ctx().now + MAX_HOLD,
+        ..app
+    }));
+}
+
+#[test]
+fn rapid_presses_reuse_only_an_unchanged_recent_watch() {
+    let mut s = armed();
+    let recent = Context {
+        now: ctx().now + Duration::from_millis(99),
+        ..ctx()
+    };
+    assert!(s.reusable(APP, &[5, 10], recent));
+    assert!(!s.arm(
+        Watch {
+            id: (APP, ArmGen(2)),
+            ..watch()
+        },
+        recent
+    ));
+    assert_eq!(s.stats.armed, 1);
+    assert!(!s.reusable(APP, &[5, 10, 11], recent));
+    for changed in [
+        Context {
+            epoch: Some((5, 0)),
+            ..recent
+        },
+        Context {
+            user_acted: 5,
+            ..recent
+        },
+        Context {
+            front: Some(8),
+            ..recent
+        },
+        Context {
+            activations: 11,
+            ..recent
+        },
+        Context {
+            now: ctx().now + Duration::from_millis(100),
+            ..recent
+        },
+    ] {
+        assert!(!s.reusable(APP, &[5, 10], changed));
+    }
+    for n in 2..=30 {
+        assert!(s.arm(
+            Watch {
+                id: (APP, ArmGen(n)),
+                existed: Arc::new(vec![u32::try_from(n).unwrap()]),
+                ..watch()
+            },
+            recent
+        ));
+    }
+    assert_eq!(s.watches.len(), 16);
+    assert_eq!(s.watches[0].id, (APP, ArmGen(15)));
+    s.activated((APP, ArmGen(30)), USER, recent);
+    assert!(!s.reusable(APP, &[30], recent));
+}
+
+#[test]
+fn preemption_during_verification_stops_capture_immediately() {
+    let mut s = holding();
+    s.key(K, Down, APP, 1, ctx());
+    s.give_back_ended(ID);
+    assert!(s.verifying(ID.1));
+    s.abort("preempted");
+    assert_eq!(s.phase(), Phase::Tail);
+    s.verified(ID.1, true);
+    assert_eq!(s.key(MOD, Down, USER, 2, ctx()), Pass);
+    assert_eq!(s.key(K, Up, USER, 3, ctx()), Drop);
+    assert_eq!(s.phase(), Phase::Idle);
+}
+
+#[test]
+fn new_user_press_passes_while_aborted_echo_is_pending() {
+    let mut s = holding();
+    s.key(K, Down, APP, 1, ctx());
+    drain(&mut s, true);
+    let (seq, _) = post(&mut s).unwrap();
+    s.mouse(Mouse::Down(0, 2), USER, returned());
+    assert_eq!(s.key(MOD, Down, USER, 2, returned()), Pass);
+    assert_eq!(s.key(MOD, Up, USER, 3, returned()), Pass);
+    assert_eq!(s.key(K, Repeat, USER, 4, returned()), Drop);
+    assert_eq!(s.key(K, Up, USER, 5, returned()), Drop);
+    s.complete(seq, ctx().now);
+    assert_eq!(s.quarantined[0].buffered_up, Some(5));
+    assert!(s.releases.is_empty());
+}
+
+#[test]
+fn late_echo_cannot_end_physical_suppression() {
+    let mut s = holding();
+    s.key(K, Down, APP, 1, ctx());
+    drain(&mut s, true);
+    let (seq, _) = post(&mut s).unwrap();
+    s.complete(seq, ctx().now);
+    assert_eq!(s.echo(seq, USER, Down, returned()), Drop);
+    assert_eq!(s.phase(), Phase::Tail);
+    assert_eq!(s.key(K, Repeat, USER, 2, returned()), Drop);
+    assert_eq!(s.key(K, Up, USER, 3, returned()), Drop);
+    assert_eq!(s.phase(), Phase::Idle);
+}
+
+#[test]
+fn repeats_follow_the_original_press() {
+    let mut s = holding();
+    assert_eq!(s.key(K, Repeat, APP, 1, ctx()), Drop);
+    assert_eq!(s.key(K, Repeat, USER, 2, ctx()), Pass);
+    assert_eq!(s.stats.held, 0);
+    s.key(K, Down, APP, 3, ctx());
+    drain(&mut s, true);
+    accept(&mut s, Down, 3);
+    assert_eq!(post(&mut s), None);
+    assert_eq!(s.key(K, Repeat, APP, 4, ctx()), Drop);
+    assert_eq!(s.key(K, Repeat, USER, 5, ctx()), Pass);
+    assert_eq!(s.key(K, Up, USER, 6, ctx()), Pass);
+}
+
+#[test]
+fn expiry_signals_queued_releases_without_another_event() {
+    let mut s = armed();
+    s.key(K, Down, USER, 1, ctx());
+    s.activated(ID, USER, ctx());
+    s.give_back_ended(ID);
+    s.key(K, Up, APP, 2, ctx());
+    assert!(!s.expire(ctx().now));
+    assert!(s.expire(ctx().now + MAX_HOLD));
+    assert!(matches!(
+        s.releases.as_slice(),
+        [Release::Route(Some(USER), 2)]
+    ));
+    assert!(!s.expire(ctx().now + MAX_HOLD));
+}
+
+#[test]
+fn cancellation_survives_watch_expiry_before_worker_registration() {
+    let mut s = armed();
+    let late = Context {
+        now: (ctx().now + ARMED_FOR)
+            .checked_sub(Duration::from_millis(1))
+            .unwrap(),
+        ..ctx()
+    };
+    s.key(K, Down, APP, 1, late);
+    assert!(s.expire(late.now + Duration::from_millis(1)));
+    assert_eq!(s.phase(), Phase::Holding);
+    s.cancel("user switched");
+    s.expire(late.now + Duration::from_millis(2));
+    assert!(s.user_switched(ID));
+    s.register_worker(ID);
+    s.expire(late.now + MAX_HOLD);
+    assert!(s.user_switched(ID));
+    s.give_back_ended(ID);
+    assert!(!s.user_switched(ID));
 }

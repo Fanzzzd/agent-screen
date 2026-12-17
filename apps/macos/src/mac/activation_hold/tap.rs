@@ -1,4 +1,4 @@
-use super::{ACK_CV, PREFIX, Phase, START, STATE, Watch, context, is_replay};
+use super::{ACK_CV, PREFIX, Phase, Runtime, START, STATE, Watch, context, is_replay};
 use crate::mac::{armed_hold, clock::Held, hotkey, key_hold, native, real_input};
 use agent_screen_model::activation_hold::{Action, Edge, Key, Mouse, Shortcut, shortcut};
 use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopCommonModes};
@@ -74,7 +74,11 @@ fn install() -> Option<Tap> {
                 };
                 // SAFETY: `kCFRunLoopCommonModes` is a process-lifetime CoreFoundation constant, only read here.
                 run_loop.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
-                CGEvent::tap_enable(&tap, false);
+                {
+                    let _control = CONTROL.lock();
+                    STATE.lock().self_disable_pending += 1;
+                    CGEvent::tap_enable(&tap, false);
+                }
                 ready.made(Some(Tap(tap)));
                 CFRunLoop::run();
             })
@@ -86,16 +90,23 @@ fn install() -> Option<Tap> {
 
 static CONTROL: Mutex<()> = Mutex::new(());
 
+fn spawn(name: &str, run: fn()) {
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(run)
+        .expect("start activation hold worker");
+}
+
 pub(crate) fn preinstall() {
     if TAP.get().is_some() || STARTING.swap(true, Ordering::AcqRel) {
         return;
     }
-    std::thread::spawn(|| {
+    spawn("activation-preinstall", || {
         LazyLock::force(&START);
         if TAP.get_or_try(install).is_some() {
-            std::thread::spawn(watchdog);
-            std::thread::spawn(super::replay::drain);
-            std::thread::spawn(super::replay::release);
+            spawn("activation-watchdog", watchdog);
+            spawn("activation-drain", super::replay::drain);
+            spawn("activation-release", super::replay::release);
         }
         STARTING.store(false, Ordering::Release);
     });
@@ -115,14 +126,12 @@ pub(super) fn ready() -> bool {
     false
 }
 
-pub(crate) fn arm(watch: Watch) {
+pub(crate) fn arm(watch: Watch) -> bool {
     let start = Instant::now();
     let Some(tap) = TAP.get() else {
-        return;
+        return false;
     };
-    let Some(_control) = CONTROL.try_lock() else {
-        return;
-    };
+    let _control = CONTROL.lock();
     let (enabled, failures) = {
         let s = STATE.lock();
         (s.enabled, s.model.stats.tap_broken)
@@ -133,21 +142,22 @@ pub(crate) fn arm(watch: Watch) {
     let healthy = CGEvent::tap_is_enabled(&tap.0);
     let mut s = STATE.lock();
     if s.model.stats.tap_broken != failures {
-        return;
+        return false;
     }
     if !healthy {
-        s.model.tap_died(START.elapsed());
-        s.enabled = false;
-    } else {
-        if !enabled {
-            s.tap_epoch += 1;
-        }
-        s.enabled = true;
-        if s.model.arm(watch, context()) {
-            s.last_arm_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
-        }
+        tap_died(s, "arm");
+        return false;
+    }
+    if !enabled {
+        s.tap_epoch += 1;
+    }
+    s.enabled = true;
+    let armed = s.model.arm(watch, context());
+    if armed {
+        s.last_arm_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
     }
     ACK_CV.notify_all();
+    armed
 }
 
 fn disable_if_idle(epoch: u64) {
@@ -155,6 +165,7 @@ fn disable_if_idle(epoch: u64) {
     let mut s = STATE.lock();
     if s.tap_epoch == epoch && s.enabled && s.model.phase() == Phase::Idle {
         s.enabled = false;
+        s.self_disable_pending += 1;
         drop(s);
         if let Some(tap) = TAP.get() {
             CGEvent::tap_enable(&tap.0, false);
@@ -165,7 +176,10 @@ fn disable_if_idle(epoch: u64) {
 fn watchdog() {
     loop {
         let mut s = STATE.lock();
-        s.model.expire(START.elapsed());
+        let expired = s.model.expire(START.elapsed());
+        if expired || !s.model.releases.is_empty() {
+            ACK_CV.notify_all();
+        }
         if s.enabled && s.model.phase() == Phase::Idle {
             let epoch = s.tap_epoch;
             drop(s);
@@ -173,10 +187,7 @@ fn watchdog() {
             continue;
         }
         if let Some(at) = s.model.next_deadline() {
-            if ACK_CV.wait_until(&mut s, *START + at).timed_out() {
-                s.model.expire(START.elapsed());
-                ACK_CV.notify_all();
-            }
+            ACK_CV.wait_until(&mut s, *START + at);
         } else {
             ACK_CV.wait(&mut s);
         }
@@ -193,6 +204,9 @@ fn chord(cg: &CGEvent) -> Option<Shortcut> {
 }
 
 pub(crate) fn on_cancel_shortcut_hid(cg: &CGEvent) {
+    if CGEvent::integer_value_field(Some(cg), CGEventField::KeyboardEventAutorepeat) != 0 {
+        return;
+    }
     let Some(chord) = chord(cg) else {
         return;
     };
@@ -228,6 +242,39 @@ fn modifier(code: u16, flags: u64) -> Option<Edge> {
     )
 }
 
+pub(super) fn tap_died(mut s: parking_lot::MutexGuard<'_, Runtime>, kind: &str) {
+    let phase = s.model.phase();
+    let enabled = s.enabled;
+    s.self_disable_pending = 0;
+    s.enabled = false;
+    s.model.tap_died(START.elapsed());
+    drop(s);
+    ACK_CV.notify_all();
+    tracing::debug!(kind, enabled, ?phase, "activation hold tap disabled");
+}
+
+fn disabled(runtime: &Mutex<Runtime>, kind: CGEventType, still_on: impl FnOnce() -> bool) {
+    let mut s = runtime.lock();
+    let user_input = kind == CGEventType::TapDisabledByUserInput;
+    if !s.enabled {
+        if user_input {
+            s.self_disable_pending = s.self_disable_pending.saturating_sub(1);
+        }
+        return;
+    }
+    // WindowServer can deliver our own disable after the next enable.
+    if user_input && s.self_disable_pending > 0 {
+        drop(s);
+        let on = still_on();
+        s = runtime.lock();
+        if on && s.enabled && s.self_disable_pending > 0 {
+            s.self_disable_pending -= 1;
+            return;
+        }
+    }
+    tap_died(s, if user_input { "user input" } else { "timeout" });
+}
+
 unsafe extern "C-unwind" fn seen(
     _proxy: CGEventTapProxy,
     kind: CGEventType,
@@ -238,10 +285,7 @@ unsafe extern "C-unwind" fn seen(
         kind,
         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
     ) {
-        let mut s = STATE.lock();
-        s.enabled = false;
-        s.model.tap_died(START.elapsed());
-        ACK_CV.notify_all();
+        disabled(&STATE, kind, healthy);
         return event.as_ptr();
     }
     // SAFETY: the event remains live until this callback returns.
@@ -295,15 +339,22 @@ fn handle(kind: CGEventType, cg: &CGEvent) -> Action {
         field(F::EventSourceUnixProcessID) == i64::from(crate::num::own_pid())
     }) {
         Source::Echo(seq) => {
-            return STATE
-                .lock()
-                .model
-                .echo(seq, target, edge.unwrap_or(Edge::Down), context());
+            let mut s = STATE.lock();
+            let ctx = context();
+            let rejected = s.model.stats.rejected;
+            let user = s.model.expected_user();
+            let can_send = s.model.can_send(ctx);
+            let action = s.model.echo(seq, target, edge.unwrap_or(Edge::Down), ctx);
+            if rejected != s.model.stats.rejected {
+                drop(s);
+                tracing::debug!(target, ?user, can_send, "activation hold rejected replay");
+            }
+            return action;
         }
         Source::Bypass => return Action::Pass,
         Source::Filter => {}
     }
-    if kind == T::KeyDown
+    if edge == Some(Edge::Down)
         && let Some(chord) = chord(cg)
     {
         let registered = hotkey::registered();
@@ -372,4 +423,43 @@ fn opposite_modifier_can_stay_pressed_through_release() {
     assert_eq!(modifier(55, 0x0010_0010), Some(Edge::Up));
     assert_eq!(modifier(54, 0x0010_0010), Some(Edge::Down));
     assert_eq!(modifier(54, 0), Some(Edge::Up));
+}
+
+#[test]
+fn intentional_disables_are_ignored_before_and_after_rearming() {
+    let state = Mutex::new(Runtime {
+        self_disable_pending: 2,
+        ..Runtime::default()
+    });
+    disabled(&state, CGEventType::TapDisabledByUserInput, || false);
+    assert_eq!(state.lock().self_disable_pending, 1);
+    state.lock().enabled = true;
+    disabled(&state, CGEventType::TapDisabledByUserInput, || {
+        assert!(state.try_lock().is_some());
+        true
+    });
+    let s = state.lock();
+    assert_eq!(s.self_disable_pending, 0);
+    assert_eq!(s.model.stats.tap_broken, 0);
+    assert!(s.enabled);
+}
+
+#[test]
+fn real_outages_win_over_pending_disables() {
+    for kind in [
+        CGEventType::TapDisabledByUserInput,
+        CGEventType::TapDisabledByTimeout,
+    ] {
+        let state = Mutex::new(Runtime {
+            enabled: true,
+            self_disable_pending: 1,
+            ..Runtime::default()
+        });
+        disabled(&state, kind, || kind == CGEventType::TapDisabledByTimeout);
+        disabled(&state, kind, || false);
+        let s = state.lock();
+        assert_eq!(s.self_disable_pending, 0);
+        assert_eq!(s.model.stats.tap_broken, 1);
+        assert!(!s.enabled);
+    }
 }

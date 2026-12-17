@@ -402,7 +402,7 @@ async fn before_action(
     // A press or focus may make the app activate itself (#466). Its list of
     // windows asks WindowServer, off the main thread.
     let pid = target.pid;
-    off(cx, move || crate::mac::launch_front::note_input(pid)).await;
+    off(cx, move || crate::mac::launch_front::note_input(pid, true)).await;
     // A press or show_menu may open a menu, which takes the user's keys
     // while it is open (`menu_guard`).
     if matches!(action, "press" | "click" | "show_menu") {

@@ -9,28 +9,41 @@ impl<E> TopState<E> {
         (self.phase() == Phase::Verifying).then(|| (h.watch.clone(), h.deadline))
     }
 
-    pub fn verified(&mut self, generation: ArmGen, ok: bool) {
-        if self.phase() == Phase::Verifying
+    pub fn verifying(&self, generation: ArmGen) -> bool {
+        self.phase() == Phase::Verifying
             && self
                 .hold
                 .as_ref()
                 .is_some_and(|h| h.watch.id.1 == generation)
-        {
-            if !ok {
+    }
+
+    pub fn verified(&mut self, generation: ArmGen, ok: bool) {
+        if self.verifying(generation) {
+            if ok {
+                self.closing = Some(Phase::Draining);
+            } else {
                 self.abort_current("verification failed");
             }
-            self.closing = Some(Phase::Draining);
         }
     }
 
-    pub fn can_send(&self, ctx: Context) -> bool {
+    pub fn expected_user(&self) -> Option<i32> {
+        self.hold.as_ref().map(|h| h.watch.user)
+    }
+
+    pub fn can_wait_for_return(&self, ctx: Context) -> bool {
         self.hold.as_ref().is_some_and(|h| {
             !h.aborted
                 && !h.saw_user_click
                 && ctx.now < h.deadline
-                && h.watch.returned(ctx)
+                && ctx.epoch == Some(h.watch.epoch)
+                && ctx.activations <= h.watch.activations + 2
                 && !self.user_switched(h.watch.id)
         })
+    }
+
+    pub fn can_send(&self, ctx: Context) -> bool {
+        self.can_wait_for_return(ctx) && self.hold.as_ref().is_some_and(|h| h.watch.returned(ctx))
     }
 
     fn pop(&mut self) -> Option<QueuedKey<E>> {
@@ -129,14 +142,9 @@ impl<E> TopState<E> {
         }
         while let Some(item) = self.pop() {
             if !self.can_send(ctx) || self.last_seq == u32::MAX {
-                if let Some(h) = &mut self.hold
-                    && !h.aborted
-                    && !h.saw_user_click
-                {
-                    self.abort_current("delivery interrupted");
-                }
                 self.discard(item);
-                continue;
+                self.abort_current("delivery interrupted");
+                return None;
             }
             if item.edge == Edge::Up
                 && !self.accepted.iter().any(|(_, p, _)| Some(*p) == item.press)
@@ -149,9 +157,9 @@ impl<E> TopState<E> {
             }
             self.last_seq += 1;
             let Some(event) = copy(&item.event) else {
-                self.abort_current("copy failed");
                 self.discard(item);
-                continue;
+                self.abort_current("copy failed");
+                return None;
             };
             self.in_flight = Some(InFlight {
                 seq: self.last_seq,
@@ -183,7 +191,6 @@ impl<E> TopState<E> {
         if f.outcome != Outcome::Pending {
             return;
         }
-        self.abort_current("unconfirmed");
         let press = if f.item.edge == Edge::Down {
             f.item.press
         } else {
@@ -197,12 +204,12 @@ impl<E> TopState<E> {
         });
         self.quarantine_until = Some(now + QUARANTINE);
         self.stats.quarantined += 1;
+        self.abort_current("unconfirmed");
     }
 
     pub fn echo(&mut self, seq: u32, target: i32, edge: Edge, ctx: Context) -> Action {
         if let Some(i) = self.quarantined.iter().position(|q| q.seq == seq) {
-            let q = self.quarantined.swap_remove(i);
-            self.suppressed.retain(|(_, p)| Some(*p) != q.press);
+            self.quarantined.swap_remove(i);
             if self.quarantined.is_empty() {
                 self.quarantine_until = None;
             }
