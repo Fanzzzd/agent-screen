@@ -715,56 +715,37 @@ fn cancellation_survives_watch_expiry_before_worker_registration() {
 
 #[test]
 fn ending_a_hold_clears_older_watches_for_the_same_app_and_keeps_newer() {
-    let at = |ms: u64| Context {
+    let at = |ms| Context {
         now: ctx().now + Duration::from_millis(ms),
         ..ctx()
     };
-    for by_click in [false, true] {
-        // Without a newer watch, ending gen 2 leaves no older gen 1 watch to re-trigger.
+    let w = |g, ms| Watch {
+        id: (APP, ArmGen(g)),
+        armed_at: at(ms).now,
+        ..watch()
+    };
+    for (by_click, with_newer) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut s = State::default();
-        let w1 = Watch {
-            id: (APP, ArmGen(1)),
-            armed_at: at(0).now,
-            ..watch()
-        };
-        let w2 = Watch {
-            id: (APP, ArmGen(2)),
-            armed_at: at(150).now,
-            ..watch()
-        };
-        assert!(s.arm(w1.clone(), at(0)));
-        assert!(s.arm(w2.clone(), at(150)));
+        assert!(s.arm(w(1, 0), at(0)) && s.arm(w(2, 150), at(150)));
         assert_eq!(s.key(K, Down, APP, 1, at(150)), Drop);
-        if by_click {
-            assert_eq!(s.mouse(Mouse::Down(0, 77), USER, at(160)), Pass);
-        } else {
-            assert!(s.expire(at(150).now + MAX_HOLD));
+        if with_newer {
+            assert!(s.arm(w(3, 300), at(300)));
         }
-        assert_eq!(s.key(K, Up, APP, 2, at(200)), Drop);
-        assert_eq!(s.phase(), Phase::Idle);
-        assert_eq!(s.key(K, Down, APP, 3, at(210)), Pass);
-
-        // With a newer gen 3 watch, ending gen 2 clears gen 1 and keeps gen 3.
-        let mut s = State::default();
-        let w3 = Watch {
-            id: (APP, ArmGen(3)),
-            armed_at: at(300).now,
-            ..watch()
-        };
-        assert!(s.arm(w1, at(0)));
-        assert!(s.arm(w2, at(150)));
-        assert_eq!(s.key(K, Down, APP, 1, at(150)), Drop);
-        assert!(s.arm(w3, at(300)));
         if by_click {
             assert_eq!(s.mouse(Mouse::Down(0, 77), USER, at(310)), Pass);
         } else {
             assert!(s.expire(at(150).now + MAX_HOLD));
         }
         assert_eq!(s.key(K, Up, APP, 2, at(350)), Drop);
-        assert_eq!(s.phase(), Phase::Armed);
-        assert_eq!(s.key(K, Down, APP, 3, at(360)), Drop);
-        s.give_back_ended((APP, ArmGen(3)));
-        assert_eq!(s.verification().map(|(w, _)| w.id.1), Some(ArmGen(3)));
+        if with_newer {
+            assert_eq!(s.phase(), Phase::Armed);
+            assert_eq!(s.key(K, Down, APP, 3, at(360)), Drop);
+            s.give_back_ended((APP, ArmGen(3)));
+            assert_eq!(s.verification().map(|(w, _)| w.id.1), Some(ArmGen(3)));
+        } else {
+            assert_eq!(s.phase(), Phase::Idle);
+            assert_eq!(s.key(K, Down, APP, 3, at(360)), Pass);
+        }
     }
 }
 
@@ -772,9 +753,38 @@ fn ending_a_hold_clears_older_watches_for_the_same_app_and_keeps_newer() {
 fn wait_for_return_stops_immediately_when_another_app_takes_second_activation() {
     let mut s = holding();
     s.give_back_ended(ID);
-    let mut stolen = returned();
-    stolen.front = Some(200);
+    let stolen = Context {
+        front: Some(200),
+        ..returned()
+    };
     assert!(!s.can_wait_for_return(stolen));
-    assert!(s.can_wait_for_return(ctx()));
-    assert!(s.can_wait_for_return(returned()));
+    assert!(s.can_wait_for_return(ctx()) && s.can_wait_for_return(returned()));
+}
+
+#[test]
+fn recent_key_target_blocks_same_epoch_panel_but_not_prior_front_app() {
+    let mut s = armed();
+    assert_eq!(s.key(K, Down, 449, 1, ctx()), Pass);
+    assert_eq!(s.key(K, Down, APP, 2, ctx()), Pass);
+    assert_eq!(s.phase(), Phase::Armed);
+
+    let mut s = armed();
+    assert_eq!(s.key(K, Down, USER, 1, ctx()), Pass);
+    s.give_back_ended(ID);
+    let switched = Context {
+        now: ctx().now + Duration::from_secs(1),
+        front: Some(60),
+        activations: 12,
+        ..ctx()
+    };
+    let next = Watch {
+        id: (APP, ArmGen(2)),
+        armed_at: switched.now,
+        user: 60,
+        activations: 12,
+        ..watch()
+    };
+    assert!(s.arm(next, switched));
+    assert_eq!(s.key(K, Down, APP, 2, switched), Drop);
+    assert_eq!(s.phase(), Phase::Holding);
 }

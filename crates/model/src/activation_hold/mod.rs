@@ -210,7 +210,7 @@ pub struct TopState<E> {
     watches: Vec<Watch>,
     active_workers: Vec<Generation>,
     cancelled_gens: Vec<(Generation, Duration)>,
-    last_key_target: Option<(i32, Duration)>,
+    last_key_target: Option<(i32, u64, Duration)>,
     down_keys: Vec<(Key, i32)>,
     hold: Option<HoldSession<E>>,
     closing: Option<Phase>,
@@ -347,9 +347,11 @@ impl<E> TopState<E> {
             || previous.is_some_and(|p| p != w.user)
             || !(ctx.front == Some(w.user) && ctx.activations == w.activations
                 || ctx.front == Some(id.0) && ctx.activations == w.activations + 1)
-            || self
-                .last_key_target
-                .is_some_and(|(pid, at)| pid != w.user && ctx.now < at + Duration::from_secs(5))
+            || self.last_key_target.is_some_and(|(pid, activations, at)| {
+                pid != w.user
+                    && activations == w.activations
+                    && ctx.now < at + Duration::from_secs(5)
+            })
         {
             return false;
         }
@@ -501,8 +503,11 @@ impl<E> TopState<E> {
         {
             self.abort_current("deadline");
         }
-        if self.phase() == Phase::Idle && !self.down_keys.is_empty() {
+        if self.phase() == Phase::Idle
+            && (!self.down_keys.is_empty() || self.last_key_target.is_some())
+        {
             self.down_keys.clear();
+            self.last_key_target = None;
             return true;
         }
         changed

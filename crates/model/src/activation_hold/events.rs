@@ -157,7 +157,7 @@ impl<E> TopState<E> {
             if edge == Edge::Down && target > 0 {
                 self.origin(key);
                 self.down_keys.push((key, target));
-                self.last_key_target = Some((target, ctx.now));
+                self.last_key_target = Some((target, ctx.activations, ctx.now));
             } else if edge == Edge::Up {
                 self.origin(key);
             }

@@ -76,14 +76,24 @@ struct PendingActivation {
     why: Why,
     since: Instant,
     now: Instant,
+    activations: u64,
     end: Arc<EndGen>,
 }
 
 struct GivingEntry {
     active_end: Arc<EndGen>,
+    active_activations: u64,
     pending: Option<PendingActivation>,
     waiting: Vec<Kept>,
     guarded_ends: Vec<Arc<EndGen>>,
+}
+
+fn should_queue_pending(
+    active: (ArmGen, u64),
+    pending: Option<(ArmGen, u64)>,
+    next: (ArmGen, u64),
+) -> bool {
+    next > active && pending.is_none_or(|p| next > p)
 }
 
 struct Giving {
@@ -238,21 +248,23 @@ fn start(
         }
         return;
     }
+    let activations = super::input::activations();
     let current = PendingActivation {
         previous,
         why,
         since,
         now,
+        activations,
         end,
     };
     if let Some(entry) = giving.entries.iter_mut().find(|e| e.active_end.pid == pid) {
         entry.waiting.extend(kept);
-        if generation <= entry.active_end.generation
-            || entry
-                .pending
-                .as_ref()
-                .is_some_and(|p| p.end.generation > generation)
-        {
+        let active = (entry.active_end.generation, entry.active_activations);
+        let pending = entry
+            .pending
+            .as_ref()
+            .map(|p| (p.end.generation, p.activations));
+        if !should_queue_pending(active, pending, (generation, activations)) {
             drop(giving);
             return;
         }
@@ -263,6 +275,7 @@ fn start(
     }
     giving.entries.push(GivingEntry {
         active_end: current.end.clone(),
+        active_activations: activations,
         pending: None,
         waiting: kept.into_iter().collect(),
         guarded_ends: Vec::new(),
@@ -293,6 +306,7 @@ fn run(pid: i32, mut current: PendingActivation) {
         let entry = &mut giving.entries[i];
         if let Some(next) = entry.pending.take() {
             entry.active_end = next.end.clone();
+            entry.active_activations = next.activations;
             drop(giving);
             drop(current);
             current = next;
@@ -320,6 +334,7 @@ fn resolve(pid: i32, current: &PendingActivation) -> GiveBackEnd {
         since,
         now,
         ref end,
+        ..
     } = *current;
     let input = matches!(
         why,
@@ -714,6 +729,17 @@ fn input_history_distinguishes_activations_inside_input_spacing() {
 }
 
 #[test]
+fn pending_activation_queues_same_generation_re_activation() {
+    let g1 = ArmGen(1);
+    let g2 = ArmGen(2);
+    assert!(!should_queue_pending((g1, 50), None, (g1, 50)));
+    assert!(should_queue_pending((g1, 50), None, (g1, 52)));
+    assert!(!should_queue_pending((g1, 50), Some((g1, 52)), (g1, 51)));
+    assert!(should_queue_pending((g1, 50), Some((g1, 52)), (g1, 54)));
+    assert!(should_queue_pending((g1, 50), Some((g1, 52)), (g2, 50)));
+}
+
+#[test]
 fn guarded_input_ends_after_the_launch_gives_back_focus() {
     let pid = -102;
     let generation = ArmGen(42);
@@ -722,6 +748,7 @@ fn guarded_input_ends_after_the_launch_gives_back_focus() {
         let active_end = giving.end_handle(pid, ArmGen(0));
         giving.entries.push(GivingEntry {
             active_end,
+            active_activations: 0,
             pending: None,
             waiting: vec![],
             guarded_ends: vec![],
