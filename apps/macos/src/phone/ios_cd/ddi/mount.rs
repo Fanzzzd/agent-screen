@@ -7,17 +7,20 @@ use super::cache_detect::{acquire_ddi_dir, ddi_cache_dir, detect_local_xcode_ddi
 use super::cryptexd::{
     OldDdi, inspect_installed_ddi, install, personalize, query_installed_cryptex_ddi, remove_old,
 };
-use super::{DdiOpError, MountReport, map_device_err};
+use super::{
+    DdiOpError, MOUNT_TIMEOUT, MountReport, QUERY_TIMEOUT, device_step, map_device_err,
+    require_unlocked,
+};
 use agent_screen_model::ios_coredevice::{
-    CdFailure, CdStage, DdiAvailability, DdiStep, InstalledDdi, RemountGuard, RemountVerdict,
-    choose_ddi_source, decide_ddi, is_ddi_version_acceptable,
+    CdFailure, CdStage, DdiAvailability, DdiSource, DdiStep, InstalledDdi, RemountGuard,
+    RemountVerdict, choose_ddi_source, decide_ddi, is_ddi_version_acceptable,
 };
 use idevice::provider::UsbmuxdProvider;
 use idevice::services::cryptexd::Cryptex1Assets;
 use idevice::services::rsd::RsdHandshake;
 use idevice::tcp::handle::AdapterHandle;
 use parking_lot::Mutex;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -68,10 +71,37 @@ fn plan_step(before: &InstalledDdi, avail: &DdiAvailability, force: bool) -> Ddi
     }
 }
 
-/// Ensure an acceptable `>= 27.2.52.0` (`27B52`) Cryptex1 DDI is mounted on the iPhone.
-///
-/// Caller MUST close the tunnel and open a fresh `CoreDeviceProxy` + `jktcp(mss=1440)` +
-/// `RsdHandshake` whenever `report.installed_fresh == true` (Phase 1 Fact #3).
+async fn load_assets(
+    source: DdiSource,
+    explicit: Option<PathBuf>,
+    local: Option<PathBuf>,
+    on_stage: Arc<dyn Fn(CdStage) + Send + Sync>,
+) -> Result<(PathBuf, DdiSource, Cryptex1Assets), DdiOpError> {
+    let (dir, source) = tokio::task::spawn_blocking(move || {
+        acquire_ddi_dir(
+            &source,
+            explicit.as_deref(),
+            local.as_deref(),
+            on_stage.as_ref(),
+        )
+    })
+    .await
+    .map_err(|e| {
+        DdiOpError::Failure(CdFailure::DdiDownload {
+            hosts: Vec::new(),
+            detail: format!("DDI acquisition task panicked: {e}"),
+        })
+    })??;
+    let assets = Cryptex1Assets::load(&dir).await.map_err(|e| {
+        DdiOpError::Failure(CdFailure::DdiInstall {
+            routine: "load-assets".into(),
+            detail: format!("failed to load Cryptex1Assets from {}: {e}", dir.display()),
+        })
+    })?;
+    Ok((dir, source, assets))
+}
+
+/// After a fresh install, the caller must reopen the tunnel to discover the new services.
 pub(crate) async fn ensure_ddi_mounted(
     udid: &str,
     provider: &UsbmuxdProvider,
@@ -111,9 +141,6 @@ pub(crate) async fn ensure_ddi_mounted(
             old_version,
             source,
         } => {
-            if !force {
-                check_remount_loop(udid, "older cryptex DDI", &old_version)?;
-            }
             let old = OldDdi::Cryptex {
                 identifier,
                 old_version,
@@ -122,73 +149,64 @@ pub(crate) async fn ensure_ddi_mounted(
         }
         DdiStep::ReplaceLegacy { old_label, source } => {
             let old_label = old_label.unwrap_or_else(|| "legacy".into());
-            if !force {
-                check_remount_loop(udid, "legacy mobile_image_mounter DDI", &old_label)?;
-            }
             (source, Some(OldDdi::Legacy { old_label }))
         }
         DdiStep::Install { source } => (source, None),
     };
 
-    // Acquire DDI files and sign with Apple TSS BEFORE uninstalling any existing DDI:
-    // 1. If download or TSS fails, the phone keeps whatever DDI it already had.
-    // 2. Keeping /System/Developer occupied until the exact moment of install closes the
-    //    multi-second race window where Xcode / CoreDeviceService auto-mounts a legacy DDI.
-    let local_dir_owned = local_xcode.map(|(_, p)| p);
-    let explicit_owned = explicit_ddi_dir.map(Path::to_path_buf);
-    let on_stage_bg = on_stage.clone();
-    let (ddi_dir, actual_source) = tokio::task::spawn_blocking(move || {
-        acquire_ddi_dir(
-            &source,
-            explicit_owned.as_deref(),
-            local_dir_owned.as_deref(),
-            on_stage_bg.as_ref(),
-        )
-    })
-    .await
-    .map_err(|e| {
-        DdiOpError::Failure(CdFailure::DdiDownload {
-            hosts: Vec::new(),
-            detail: format!("DDI acquisition task panicked: {e}"),
-        })
-    })??;
-
-    let assets = Cryptex1Assets::load(&ddi_dir).await.map_err(|e| {
-        DdiOpError::Failure(CdFailure::DdiInstall {
-            routine: "load-assets".into(),
-            detail: format!(
-                "failed to load Cryptex1Assets from {}: {e}",
-                ddi_dir.display()
-            ),
-        })
-    })?;
+    // CoreDeviceService can reclaim /System/Developer while the replacement downloads.
+    let (ddi_dir, actual_source, assets) = load_assets(
+        source,
+        explicit_ddi_dir.map(Path::to_path_buf),
+        local_xcode.map(|(_, p)| p),
+        on_stage.clone(),
+    )
+    .await?;
 
     on_stage(CdStage::Signing);
     let im4m = Box::pin(personalize(&assets, handle, handshake)).await?;
 
     let replaced_old = old.is_some();
     if let Some(old) = old {
+        require_unlocked(udid).await?;
+        let (kind, old_build) = match &old {
+            OldDdi::Cryptex { old_version, .. } => ("older cryptex DDI", old_version),
+            OldDdi::Legacy { old_label } => ("legacy mobile_image_mounter DDI", old_label),
+        };
+        if !force {
+            check_remount_loop(udid, kind, old_build)?;
+        }
         on_stage(CdStage::ReplacingOldDdi {
-            old_build: match &old {
-                OldDdi::Cryptex { old_version, .. } => old_version.clone(),
-                OldDdi::Legacy { old_label } => old_label.clone(),
-            },
+            old_build: old_build.clone(),
         });
-        Box::pin(remove_old(udid, old, provider, handle, handshake)).await?;
+        device_step(
+            "remove DDI",
+            MOUNT_TIMEOUT,
+            remove_old(udid, old, provider, handle, handshake),
+        )
+        .await?;
     }
 
     on_stage(CdStage::Installing);
-    Box::pin(install(udid, &assets, im4m, provider, handle, handshake)).await?;
+    device_step(
+        "install DDI",
+        MOUNT_TIMEOUT,
+        install(udid, &assets, im4m, provider, handle, handshake),
+    )
+    .await?;
 
-    let installed = Box::pin(query_installed_cryptex_ddi(handle, handshake))
-        .await
-        .map_err(map_device_err)?
-        .ok_or_else(|| {
-            DdiOpError::Failure(CdFailure::DdiInstall {
-                routine: "copy-installed".into(),
-                detail: "cryptexd reported no mounted DDI after install".into(),
-            })
-        })?;
+    let installed = device_step("copy-installed", QUERY_TIMEOUT, async {
+        query_installed_cryptex_ddi(handle, handshake)
+            .await
+            .map_err(map_device_err)
+    })
+    .await?
+    .ok_or_else(|| {
+        DdiOpError::Failure(CdFailure::DdiInstall {
+            routine: "copy-installed".into(),
+            detail: "cryptexd reported no mounted DDI after install".into(),
+        })
+    })?;
 
     if !is_ddi_version_acceptable(&installed.version) {
         tracing::warn!(
@@ -220,7 +238,6 @@ pub(crate) async fn ensure_ddi_mounted(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_screen_model::ios_coredevice::DdiSource;
 
     #[test]
     fn force_replaces_an_acceptable_cryptex() {

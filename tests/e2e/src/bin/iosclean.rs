@@ -6,8 +6,8 @@
 //! starts.
 //!
 //! Lane A, a USB iPhone on iOS 27 or later (route `ios_coredevice`):
-//! discovery without any WebDriverAgent; the Viewer fetches the pinned
-//! `27B52` image into the empty cache and streams `cd-hevc`; the gate holds
+//! discovery without any WebDriverAgent; the Viewer reuses a mounted image
+//! or fetches `27B52` and streams `cd-hevc`; the gate holds
 //! 45 fps with no decode errors and a HID p95 within 5 ms; a drag sent
 //! through the Viewer reaches the phone; `use_display` screenshots it; the
 //! display lease drops after the Viewer closes.
@@ -23,7 +23,9 @@
 //! virtual display, nothing moves your pointer. Lane A may download about
 //! 20 MB from GitHub or jsDelivr. Skips when neither phone is connected.
 //!
-//!     AGENTSCREEN_INSTANCE=e2e cargo e2e iosclean -- [--lane all|a|d] [--gate-seconds N]
+//! `--replace-ddi` also tests a fresh download and install on a provisioned phone.
+//!
+//!     AGENTSCREEN_INSTANCE=e2e cargo e2e iosclean -- [--lane all|a|d] [--gate-seconds N] [--replace-ddi]
 
 use parking_lot::Mutex;
 use std::path::PathBuf;
@@ -68,11 +70,13 @@ enum Lane {
 struct Options {
     lane: Lane,
     gate_seconds: u64,
+    replace_ddi: bool,
 }
 
 fn options() -> Result<Options> {
     let mut lane = Lane::All;
     let mut gate_seconds = 30;
+    let mut replace_ddi = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -91,11 +95,16 @@ fn options() -> Result<Options> {
                     .filter(|s| (5..=180).contains(s))
                     .ok_or_else(|| anyhow::anyhow!("--gate-seconds takes 5 to 180"))?;
             }
+            "--replace-ddi" => replace_ddi = true,
             "--" => {}
             other => bail!("unknown argument {other}"),
         }
     }
-    Ok(Options { lane, gate_seconds })
+    Ok(Options {
+        lane,
+        gate_seconds,
+        replace_ddi,
+    })
 }
 
 /// Removes the throwaway DDI cache however the run ends.
@@ -328,7 +337,7 @@ fn lane_a(
         runners.is_null() || runners["phase"] == "idle",
         runners.to_string(),
     );
-    lane_a_ddi(control, cache, &tag, id, udid)?;
+    lane_a_ddi(control, cache, &tag, id, udid, options.replace_ddi)?;
     lane_a_gate(control, options, &tag, udid)?;
     lane_a_drag(control, &tag, id, udid)?;
     lane_a_attach(control, &tag, id)?;
@@ -345,13 +354,14 @@ fn lane_a(
     Ok(())
 }
 
-/// A2, A3: the Viewer fetches the image into the empty cache and streams.
+/// A2, A3: the Viewer streams with a mounted image and an initially empty cache.
 fn lane_a_ddi(
     control: &Control,
     cache: &std::path::Path,
     tag: &str,
     id: &str,
     udid: &str,
+    replace_ddi: bool,
 ) -> Result<()> {
     check(
         &format!("{tag}: the DDI cache starts empty"),
@@ -381,20 +391,21 @@ fn lane_a_ddi(
             phones["phoneStreams"][id], phones["coredevice"][udid]
         ),
     );
-    check(
+    let mounted = check(
         &format!("{tag}: A3 the 27B52 image is mounted"),
         phones["coredevice"][udid]["ddi"] == "27B52",
         phones["coredevice"][udid].to_string(),
     );
-    let mut missing: Vec<&str> = DDI_FILES
-        .iter()
-        .copied()
-        .filter(|f| !cache.join("27B52").join(f).is_file())
-        .collect();
-    // If 27B52 was already mounted on the iPhone before this run (not restarted),
-    // Viewer rightly took the sub-second fast path. Force one fresh mount into the
-    // empty cache so we still prove GitHub/jsDelivr download + SHA-384 + TSS + install.
-    if !missing.is_empty() {
+    if !up || !mounted {
+        bail!("the Viewer did not start with a compatible DDI");
+    }
+    if !cache.join("27B52").exists() {
+        if !replace_ddi {
+            agent_screen_tests::e2e_println!(
+                "{tag}: A3 reused mounted DDI. Fresh download and install not tested (use --replace-ddi)."
+            );
+            return Ok(());
+        }
         control.call("debugShow", json!({ "surface": "collapse" }))?;
         sleep_ms(500);
         let mount = control.call(
@@ -406,12 +417,12 @@ fn lane_a_ddi(
             mount["installedFresh"] == true,
             mount.to_string(),
         );
-        missing = DDI_FILES
-            .iter()
-            .copied()
-            .filter(|f| !cache.join("27B52").join(f).is_file())
-            .collect();
     }
+    let missing: Vec<_> = DDI_FILES
+        .iter()
+        .copied()
+        .filter(|f| !cache.join("27B52").join(f).is_file())
+        .collect();
     check(
         &format!("{tag}: A3 all five pinned files were fetched into the cache"),
         missing.is_empty(),

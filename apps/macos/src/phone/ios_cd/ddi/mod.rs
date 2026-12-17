@@ -14,6 +14,38 @@ use agent_screen_model::ios_coredevice::{CdFailure, DdiSource, InstalledDdi, par
 use idevice::IdeviceError;
 use idevice::services::cryptexd::CryptexdError;
 use std::path::PathBuf;
+use std::time::Duration;
+
+const QUERY_TIMEOUT: Duration = Duration::from_secs(8);
+const MOUNT_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn device_step<T>(
+    name: &str,
+    limit: Duration,
+    operation: impl Future<Output = Result<T, DdiOpError>>,
+) -> Result<T, DdiOpError> {
+    tokio::time::timeout(limit, Box::pin(operation))
+        .await
+        .map_err(|_| {
+            DdiOpError::Failure(CdFailure::UsbLost {
+                detail: format!(
+                    "iPhone did not answer {name} within {} s. Unlock and reconnect it.",
+                    limit.as_secs()
+                ),
+            })
+        })?
+}
+
+async fn require_unlocked(udid: &str) -> Result<(), DdiOpError> {
+    device_step("lock status", QUERY_TIMEOUT, async {
+        match super::secure::is_locked(udid).await {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(DdiOpError::Locked),
+            Err(detail) => Err(DdiOpError::Failure(CdFailure::UsbLost { detail })),
+        }
+    })
+    .await
+}
 
 /// Error returned by DDI inspection / mounting operations, preserving recoverable
 /// device states (`Locked`, `DeveloperModeOff`) separately from terminal `CdFailure`s.
@@ -92,5 +124,38 @@ fn map_tss_err(err: IdeviceError) -> DdiOpError {
         other => DdiOpError::Failure(CdFailure::TssOffline {
             detail: other.to_string(),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stalled_device_step_releases_the_caller_for_retry() {
+        let stalled = device_step::<()>(
+            "copy-installed",
+            Duration::from_millis(5),
+            std::future::pending(),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(2), stalled)
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, Err(DdiOpError::Failure(CdFailure::UsbLost { detail })) if detail.contains("copy-installed"))
+        );
+        assert_eq!(
+            device_step("copy-installed", QUERY_TIMEOUT, async { Ok(42) })
+                .await
+                .unwrap(),
+            42
+        );
+        assert!(matches!(
+            device_step::<()>("uninstall", MOUNT_TIMEOUT, async {
+                Err(DdiOpError::Locked)
+            })
+            .await,
+            Err(DdiOpError::Locked)
+        ));
     }
 }

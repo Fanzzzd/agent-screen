@@ -2,7 +2,9 @@
 //! `mobile_image_mounter` have mounted, Apple's TSS ticket for a new
 //! image, removing the old one, and installing through `cryptexd`.
 
-use super::{DdiOpError, map_device_err, map_tss_err};
+use super::{
+    DdiOpError, QUERY_TIMEOUT, device_step, map_device_err, map_tss_err, require_unlocked,
+};
 use agent_screen_model::ios_coredevice::{CdFailure, DDI_CRYPTEX_IDENTIFIER, InstalledDdi};
 use idevice::provider::UsbmuxdProvider;
 use idevice::services::cryptexd::{
@@ -49,6 +51,19 @@ pub(super) async fn query_installed_cryptex_ddi(
 
 /// Inspect both `cryptexd` AND legacy `mobile_image_mounter` on the phone (Phase 1 Fact #2).
 pub(crate) async fn inspect_installed_ddi(
+    provider: &UsbmuxdProvider,
+    handle: &mut AdapterHandle,
+    handshake: &mut RsdHandshake,
+) -> Result<InstalledDdi, DdiOpError> {
+    device_step(
+        "inspect DDI",
+        QUERY_TIMEOUT,
+        inspect(provider, handle, handshake),
+    )
+    .await
+}
+
+async fn inspect(
     provider: &UsbmuxdProvider,
     handle: &mut AdapterHandle,
     handshake: &mut RsdHandshake,
@@ -103,13 +118,11 @@ pub(crate) async fn inspect_installed_ddi(
     }
 }
 
-/// Steps A + B + C: read the chip identifiers and nonce, and fetch Apple's
-/// TSS ticket (`IM4M`) for `assets`.
-pub(super) async fn personalize(
+async fn signing_request(
     assets: &Cryptex1Assets,
     handle: &mut AdapterHandle,
     handshake: &mut RsdHandshake,
-) -> Result<Vec<u8>, DdiOpError> {
+) -> Result<TSSRequest, DdiOpError> {
     let chip_instance = Box::pin(
         Box::pin(connect_cryptexd(handle, handshake))
             .await
@@ -133,8 +146,23 @@ pub(super) async fn personalize(
     tss_req
         .add_cryptex1_tags(&assets.build_identity, &chip_instance, &nonce)
         .map_err(map_device_err)?;
-    let tss_resp = Box::pin(tss_req.send())
+    Ok(tss_req)
+}
+
+pub(super) async fn personalize(
+    assets: &Cryptex1Assets,
+    handle: &mut AdapterHandle,
+    handshake: &mut RsdHandshake,
+) -> Result<Vec<u8>, DdiOpError> {
+    let tss_req = device_step(
+        "read DDI signing identifiers",
+        QUERY_TIMEOUT,
+        signing_request(assets, handle, handshake),
+    )
+    .await?;
+    let tss_resp = tokio::time::timeout(super::MOUNT_TIMEOUT, Box::pin(tss_req.send()))
         .await
+        .map_err(|_| map_tss_err(IdeviceError::Timeout))?
         .map_err(map_tss_err)?
         .into_dictionary()
         .ok_or_else(|| {
@@ -241,6 +269,7 @@ pub(super) async fn install(
     if !is_mount_eexist {
         return Err(mapped);
     }
+    require_unlocked(udid).await?;
     tracing::warn!(
         "ios_cd {udid}: cryptexd install hit /System/Developer EEXIST; clearing conflicting mount and retrying once"
     );
