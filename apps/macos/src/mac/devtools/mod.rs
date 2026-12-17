@@ -45,6 +45,10 @@ pub(crate) struct AgentsHold(());
 /// The calls a drag makes to a page. `Pipe` is the real one; the tests
 /// swap in a recorder to fail any step.
 pub(crate) trait DragWire {
+    fn hover(&self, at: (f64, f64), modifiers: i64) -> Result<(), String> {
+        self.mouse("mouseMoved", at, modifiers, 0)
+    }
+
     fn mouse(&self, kind: &str, at: (f64, f64), modifiers: i64, buttons: i64)
     -> Result<(), String>;
     fn drag_event(
@@ -310,6 +314,10 @@ pub(crate) struct Page {
 }
 
 impl Page {
+    pub(crate) fn hover(self, at: (f64, f64), modifiers: i64) -> Result<(), String> {
+        Pipe(self).hover(at, modifiers)
+    }
+
     /// The window the page shows in.
     pub(crate) fn window(&self) -> WindowTarget {
         self.window

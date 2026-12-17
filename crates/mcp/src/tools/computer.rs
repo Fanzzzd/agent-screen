@@ -33,6 +33,16 @@ struct Done {
     waited: Option<f64>,
 }
 
+impl Done {
+    fn from_result(result: &Object) -> Self {
+        Self {
+            note: result.get("note").cloned(),
+            route: route_of(result),
+            waited: result.get("waitedSeconds").and_then(Value::as_f64),
+        }
+    }
+}
+
 enum Step {
     /// The action ran; a screenshot or settle follows.
     Done(Done),
@@ -146,28 +156,26 @@ impl<'a> Request<'a> {
                 },
             )
             .await?;
-        Ok(Step::Done(Done {
-            note: result.get("note").cloned(),
-            route: route_of(&result),
-            waited: result.get("waitedSeconds").and_then(Value::as_f64),
-        }))
+        Ok(Step::Done(Done::from_result(&result)))
     }
 
     async fn mouse_move(&self) -> Result<Step, ControlError> {
         let (x, y) = require_coordinate(self.p.coordinate, self.p.action.as_ref())?;
-        self.control
+        let result = self
+            .control
             .call(
                 ControlMethod::Move,
                 &MoveRequest {
                     display_id: self.display(),
                     x,
                     y,
+                    modifiers: self.modifiers.clone(),
                     purpose: self.purpose.clone(),
                     expect_seconds: self.expect_seconds,
                 },
             )
             .await?;
-        Ok(Step::Done(Done::default()))
+        Ok(Step::Done(Done::from_result(&result)))
     }
 
     async fn drag(&self) -> Result<Step, ControlError> {

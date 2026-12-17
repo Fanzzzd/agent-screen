@@ -196,12 +196,14 @@ impl Forwarder {
         &self,
         epoch: u64,
         prepare: fn(&mut Worker) -> bool,
-    ) -> Result<(), PrepareError<E>> {
-        let result = self.run_with_busy(prepare).await;
+    ) -> Result<Option<Press>, PrepareError<E>> {
+        let result = self
+            .run_with_busy(move |w| (prepare(w), w.posted.as_ref().map(|g| g.press)))
+            .await;
         self.check_epoch(epoch)?;
         match result {
             Some((_, Some(busy))) => Err(PrepareError::Busy(busy)),
-            Some((true, None)) => Ok(()),
+            Some(((true, press), None)) => Ok(press),
             _ => Err(PrepareError::ReleaseFailed),
         }
     }
@@ -288,18 +290,21 @@ impl Forwarder {
 
     /// A pending release can wait an entire App Turn. Check the point
     /// only after that wait, before showing or sending the move.
-    pub(crate) async fn prepare_agent_move<E>(
+    pub(crate) async fn prepare_agent_move<T, E>(
         &self,
-        guard: impl Future<Output = Result<(), E>>,
-    ) -> Result<(), PrepareError<E>> {
+        guard: impl AsyncFnOnce(bool) -> Result<T, E>,
+    ) -> Result<T, PrepareError<E>> {
         let epoch = self.takeover_epoch();
-        self.prepare_pointer(epoch, Worker::ready_for_move).await?;
-        guard.await.map_err(PrepareError::Guard)?;
-        self.check_epoch(epoch)
+        let press = self.prepare_pointer(epoch, Worker::ready_for_move).await?;
+        let route = guard(press == Some(Press::AgentHeld))
+            .await
+            .map_err(PrepareError::Guard)?;
+        self.check_epoch(epoch)?;
+        Ok(route)
     }
 
     /// The agent moves the pointer: a drag while it holds the button down.
-    pub(crate) async fn move_to(&self, to: (f64, f64)) -> Result<(), Interrupted> {
+    pub(crate) async fn move_to(&self, to: (f64, f64), m: Modifiers) -> Result<bool, Interrupted> {
         let stopped = self.stopped.clone();
         self.run(move |w| {
             let source = PointerSource::Agent(&stopped);
@@ -313,15 +318,15 @@ impl Forwarder {
             {
                 w.mouse_dragged_while(to, Button::Left, CGEventFlags::empty(), || source.allowed())
             } else {
-                w.mouse_moved(to, CGEventFlags::empty(), source)
+                w.mouse_moved(to, flags(m), source)
             };
             if !source.allowed() {
                 return Err(Interrupted { sent });
             }
-            Ok(())
+            Ok(sent)
         })
         .await
-        .unwrap_or(Ok(()))
+        .unwrap_or(Ok(false))
     }
 
     /// Wheel clicks as a wheel sends them: a few lines per event, a frame

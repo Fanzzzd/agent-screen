@@ -375,6 +375,26 @@ fn only_text(content: &[Value]) -> String {
     content[0]["text"].as_str().unwrap().to_string()
 }
 
+#[tokio::test]
+async fn mouse_move_on_empty_space_keeps_the_strayed_window_hint() {
+    let note = "No window received a move event at that point.";
+    let (control, _) = scripted(vec![
+        ("move", Ok(json!({ "note": note }))),
+        (
+            "screenshot",
+            Ok(json!({ "strayed": [{ "app": "TextEdit", "windowId": 12 }] })),
+        ),
+    ]);
+    let args = click_args(json!({ "action": "mouse_move" }));
+    let out = computer(decode(&args).unwrap(), None, &control)
+        .await
+        .unwrap();
+    let said = only_text(&out);
+    assert!(said.contains(note), "{said}");
+    assert!(said.contains("call place_window with that id"), "{said}");
+    assert!(!said.contains("Input route:"), "{said}");
+}
+
 /// as-ee5: the click ran, so a failed screenshot afterwards is not an
 /// error the agent would answer by clicking again.
 #[tokio::test]

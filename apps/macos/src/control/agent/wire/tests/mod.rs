@@ -189,11 +189,13 @@ fn click_and_move_requests_decode_real_input_and_modifiers() {
         display_id: 7,
         x: 15.0,
         y: 25.0,
+        modifiers: vec!["shift".into()],
         purpose: Some("hover".into()),
         expect_seconds: Some(5),
     });
     assert_eq!(display_id_arg(&Args(&moved)).unwrap(), 7);
     assert_eq!(point_xy(&Args(&moved)).unwrap(), (15.0, 25.0));
+    assert!(modifiers(&Args(&moved)).unwrap().shift);
     assert_eq!(
         purpose_arg(&Args(&moved)).unwrap().as_deref(),
         Some("hover")

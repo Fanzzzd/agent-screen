@@ -279,7 +279,7 @@ fn pointer_requests_serialize_to_expected_wire_json() {
             purpose: None,
             expect_seconds: None,
         },
-        "move": MoveRequest { display_id: 7, x: 5.0, y: 6.0, purpose: None, expect_seconds: None },
+        "move": MoveRequest { display_id: 7, x: 5.0, y: 6.0, modifiers: vec![], purpose: None, expect_seconds: None },
         "scroll": ScrollRequest {
             display_id: 7,
             x: 10.0,

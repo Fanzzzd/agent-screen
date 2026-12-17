@@ -122,6 +122,8 @@ Each session only drives its own display. Agents are guided in their use of the 
 
 - **Typing while an agent opens a menu.** macOS can send your keys to a menu on another display. Agent Screen briefly holds your input while it closes the menu. If the app stays unresponsive, held keystrokes may be lost to keep them from selecting a menu command.
 
+- **Hover.** On an Agent Display, `mouse_move` triggers hover on web pages connected through DevTools. Pages without that connection, AppKit tracking areas and native tooltips (including HTML `title` tooltips) may need the system pointer. Agent Screen leaves it in place.
+
 - **Context menus.** If a background right click fails on an Agent Display, Auto or YOLO can retry with your pointer and keep the app in front for up to 20 seconds while the agent chooses an item. Manual Allow does not keep the menu open, so Agent Screen refuses this retry in Ask.
 
 - **Stopped pointer actions.** When Agent Screen stops a click, drag or menu selection, it tells the agent which check failed. If a pop-up closes before the screenshot, Agent Screen still refuses a real click aimed at the reported pop-up so it cannot hit the window underneath. If another window of the same app covers a click, the agent gets a reminder to dismiss any pop-up and check a fresh screenshot before retrying.

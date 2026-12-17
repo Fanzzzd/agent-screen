@@ -27,6 +27,7 @@ mod drag_tests {
         log: Rc<RefCell<Vec<String>>>,
         fail: Vec<&'static str>,
         started: RefCell<Option<Value>>,
+        expected_move: ((f64, f64), i64, i64),
     }
 
     impl Wire {
@@ -41,7 +42,16 @@ mod drag_tests {
     }
 
     impl DragWire for Wire {
-        fn mouse(&self, kind: &str, _: (f64, f64), _: i64, _: i64) -> Result<(), String> {
+        fn mouse(
+            &self,
+            kind: &str,
+            at: (f64, f64),
+            modifiers: i64,
+            buttons: i64,
+        ) -> Result<(), String> {
+            if kind == "mouseMoved" {
+                assert_eq!((at, modifiers, buttons), self.expected_move);
+            }
             self.call(kind)
         }
         fn drag_event(&self, kind: &str, _: (f64, f64), _: i64, _: &Value) -> Result<(), String> {
@@ -66,6 +76,7 @@ mod drag_tests {
             log: log.clone(),
             fail: fail.to_vec(),
             started: RefCell::new(started.then(|| json!({ "items": [] }))),
+            expected_move: (AT, 0, 1),
         };
         (wire, log)
     }
@@ -75,6 +86,14 @@ mod drag_tests {
     }
 
     const AT: (f64, f64) = (1.0, 2.0);
+
+    #[test]
+    fn hover_sends_only_a_move_with_modifiers_and_no_buttons() {
+        let (mut wire, log) = wire(&[], false);
+        wire.expected_move = (AT, 12, 0);
+        wire.hover(AT, 12).unwrap();
+        assert_eq!(steps(&log), ["mouseMoved"]);
+    }
 
     fn pressed(fail: &[&'static str], started: bool) -> (Drag<Wire>, Rc<RefCell<Vec<String>>>) {
         let (wire, log) = wire(fail, started);

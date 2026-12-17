@@ -13,9 +13,14 @@ impl DragWire for Pipe {
         buttons: i64,
     ) -> Result<(), String> {
         let (x, y) = self.0.viewport.to_page(at);
+        let button = if kind == "mouseMoved" && buttons == 0 {
+            "none"
+        } else {
+            "left"
+        };
         let mut params = json!({
             "type": kind, "x": x, "y": y, "modifiers": modifiers,
-            "button": "left", "buttons": buttons, "pointerType": "mouse",
+            "button": button, "buttons": buttons, "pointerType": "mouse",
         });
         if kind != "mouseMoved" {
             params["clickCount"] = json!(1);
