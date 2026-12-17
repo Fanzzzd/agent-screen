@@ -4,6 +4,8 @@
 //! the phone window code.
 
 use super::{StreamCtx, StreamFault, StreamHealth, StreamTransport, SurfaceMode};
+use crate::mac::cg;
+use crate::model::{DisplayId, Rect};
 use crate::phone::stream::WARN;
 use crate::phone::stream::slot::FrameSink;
 use crate::phone::{ios_mirroring, ios_sim};
@@ -18,21 +20,13 @@ use std::time::{Duration, Instant};
 
 const WINDOW_CHECK_INTERVAL: Duration = Duration::from_millis(800);
 
-/// Capture rectangle `(x, y, width, height)` inside the window, in points.
-type SourceRect = (f64, f64, f64, f64);
-
-fn window_stream_config(
-    pixels: (u32, u32),
-    source_rect: SourceRect,
-    fps: i32,
-) -> SCStreamConfiguration {
-    let w = (pixels.0 & !1).max(2);
-    let h = (pixels.1 & !1).max(2);
+fn window_stream_config(rect: Rect, mode: SurfaceMode) -> SCStreamConfiguration {
+    let (w, h) = target_window_pixels(rect, mode);
     let mut config = SCStreamConfiguration::new()
         .with_width(w)
         .with_height(h)
         .with_pixel_format(PixelFormat::YCbCr_420f)
-        .with_minimum_frame_interval(&CMTime::new(1, fps.clamp(1, 60)))
+        .with_minimum_frame_interval(&CMTime::new(1, window_fps(mode)))
         .with_shows_cursor(false)
         .with_queue_depth(4);
     if let Err(err) = config.set_ignores_shadows_single_window(true) {
@@ -44,10 +38,7 @@ fn window_stream_config(
         tracing::warn!("phone window stream: set_capture_resolution_type(Best) failed: {err}");
     }
     config.set_background_color(0.0, 0.0, 0.0);
-    let (sx, sy, sw, sh) = source_rect;
-    if sw > 20.0 && sh > 20.0 {
-        config.set_source_rect(CGRect::new(sx, sy, sw, sh));
-    }
+    config.set_source_rect(CGRect::new(rect.x, rect.y, rect.width, rect.height));
     config
 }
 
@@ -56,9 +47,9 @@ fn window_stream_config(
     clippy::cast_sign_loss,
     reason = "sides are clamped to at most 1680 and at least 2"
 )]
-fn target_window_pixels(source_rect: SourceRect, mode: SurfaceMode) -> (u32, u32) {
-    let src_w = source_rect.2.max(2.0);
-    let src_h = source_rect.3.max(2.0);
+fn target_window_pixels(source_rect: Rect, mode: SurfaceMode) -> (u32, u32) {
+    let src_w = source_rect.width.max(2.0);
+    let src_h = source_rect.height.max(2.0);
     let (scale, max_dim) = match mode {
         SurfaceMode::Viewer => (2.0, 1680.0),
         SurfaceMode::Peek => (1.0, 480.0),
@@ -84,8 +75,42 @@ const fn window_fps(mode: SurfaceMode) -> i32 {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowKey {
+    id: u32,
+    display: Option<DisplayId>,
+}
+
+impl WindowKey {
+    fn independent(id: u32) -> Self {
+        Self { id, display: None }
+    }
+
+    fn filter(self, content: &SCShareableContent) -> Result<SCContentFilter, String> {
+        let window = content
+            .windows()
+            .into_iter()
+            .find(|w| w.window_id() == self.id)
+            .ok_or_else(|| format!("phone window {} is not capturable", self.id))?;
+        let builder = SCContentFilter::create();
+        let filter = if let Some(id) = self.display {
+            let display = content
+                .displays()
+                .into_iter()
+                .find(|d| d.display_id() == id)
+                .ok_or_else(|| format!("phone display {id} is not capturable"))?;
+            builder
+                .with_display(&display)
+                .with_including_windows(&[&window])
+        } else {
+            builder.with_window(&window)
+        };
+        filter.build().map_err(|e| e.to_string())
+    }
+}
+
 enum StreamWindow {
-    Unique(u32, SourceRect),
+    Unique(WindowKey, Rect),
     NotFound,
     /// Ambiguous match, failed peer check, or an iOS Simulator whose booted
     /// UDID/window is no longer verified: tear down any active `SCStream` and
@@ -101,21 +126,21 @@ enum WindowCapAction {
     StopAndPoll,
 }
 
-fn source_rect_changed(a: SourceRect, b: SourceRect) -> bool {
-    (a.0 - b.0).abs() > 1.0
-        || (a.1 - b.1).abs() > 1.0
-        || (a.2 - b.2).abs() > 1.0
-        || (a.3 - b.3).abs() > 1.0
+fn source_rect_changed(a: Rect, b: Rect) -> bool {
+    (a.x - b.x).abs() > 1.0
+        || (a.y - b.y).abs() > 1.0
+        || (a.width - b.width).abs() > 1.0
+        || (a.height - b.height).abs() > 1.0
 }
 
 fn window_cap_action(
     broken: bool,
-    current_wid: u32,
-    current_rect: SourceRect,
+    current_key: WindowKey,
+    current_rect: Rect,
     lookup: &StreamWindow,
 ) -> WindowCapAction {
     match lookup {
-        StreamWindow::Unique(wid, rect) if !broken && *wid == current_wid => {
+        StreamWindow::Unique(wid, rect) if !broken && *wid == current_key => {
             if source_rect_changed(current_rect, *rect) {
                 WindowCapAction::Reconfigure
             } else {
@@ -129,10 +154,44 @@ fn window_cap_action(
     }
 }
 
+// ScreenCaptureKit alternates two backgrounds for the independent
+// iPhone Mirroring unlock window. The single-window inclusion filter
+// composites a stable background but crops in display-local points.
+fn mirror_source(
+    id: u32,
+    bounds: Rect,
+    displays: impl Iterator<Item = (DisplayId, Rect)>,
+) -> StreamWindow {
+    let local = ios_mirroring::local_content_rect(bounds);
+    let picture = local.offset(bounds.x, bounds.y);
+    for (display, area) in displays {
+        if picture.x >= area.x
+            && picture.y >= area.y
+            && picture.max_x() <= area.max_x()
+            && picture.max_y() <= area.max_y()
+        {
+            return StreamWindow::Unique(
+                WindowKey {
+                    id,
+                    display: Some(display),
+                },
+                picture.offset(-area.x, -area.y),
+            );
+        }
+    }
+    StreamWindow::Unique(WindowKey::independent(id), local)
+}
+
 fn lookup_stream_window(info: &PhoneInfo) -> StreamWindow {
     match info.route {
         PhoneRoute::IphoneMirroring => match ios_mirroring::stream_window() {
-            Some((wid, rect)) => StreamWindow::Unique(wid, rect),
+            Some((wid, bounds)) => mirror_source(
+                wid,
+                bounds,
+                cg::active_displays()
+                    .into_iter()
+                    .map(|id| (id, cg::display_bounds(id))),
+            ),
             None => StreamWindow::NotFound,
         },
         PhoneRoute::IosSimulator => {
@@ -144,7 +203,10 @@ fn lookup_stream_window(info: &PhoneInfo) -> StreamWindow {
                 Ok((wid, (w, h))) => {
                     let (w, h) = (f64::from(w), f64::from(h));
                     let inset = 28.0_f64.min(h * 0.10);
-                    StreamWindow::Unique(wid, (0.0, inset, w, (h - inset).max(2.0)))
+                    StreamWindow::Unique(
+                        WindowKey::independent(wid),
+                        Rect::new(0.0, inset, w, (h - inset).max(2.0)),
+                    )
                 }
                 Err(err) => StreamWindow::Invalid(format!("{err:?}")),
             }
@@ -157,8 +219,8 @@ fn lookup_stream_window(info: &PhoneInfo) -> StreamWindow {
 /// or `Simulator.app`) straight to GPU-backed 420f `CVPixelBuffer`s.
 struct WindowCapture {
     stream: SCStream,
-    window_id: u32,
-    source_rect: SourceRect,
+    key: WindowKey,
+    source_rect: Rect,
     broken: Arc<AtomicBool>,
     stopped: AtomicBool,
     sink: FrameSink,
@@ -166,8 +228,8 @@ struct WindowCapture {
 
 impl WindowCapture {
     fn start(
-        window_id: u32,
-        source_rect: SourceRect,
+        key: WindowKey,
+        source_rect: Rect,
         mode: SurfaceMode,
         sink: FrameSink,
     ) -> Result<Self, String> {
@@ -175,16 +237,8 @@ impl WindowCapture {
             .with_on_screen_windows_only(true)
             .get()
             .map_err(|e| format!("could not list windows for phone stream: {e}"))?;
-        let window = content
-            .windows()
-            .into_iter()
-            .find(|w| w.window_id() == window_id)
-            .ok_or_else(|| format!("phone window {window_id} is not capturable"))?;
-
-        let filter = SCContentFilter::create()
-            .with_window(&window)
-            .build()
-            .map_err(|e| e.to_string())?;
+        let filter = key.filter(&content)?;
+        let window_id = key.id;
 
         let broken = Arc::new(AtomicBool::new(false));
         let broken_flag = broken.clone();
@@ -198,11 +252,7 @@ impl WindowCapture {
                 broken_flag.store(true, Ordering::Release);
             });
 
-        let config = window_stream_config(
-            target_window_pixels(source_rect, mode),
-            source_rect,
-            window_fps(mode),
-        );
+        let config = window_stream_config(source_rect, mode);
         let mut stream = SCStream::new_with_delegate(&filter, &config, delegate)
             .map_err(|e| format!("SCStream creation failed: {e}"))?;
 
@@ -236,7 +286,7 @@ impl WindowCapture {
 
         Ok(Self {
             stream,
-            window_id,
+            key,
             source_rect,
             broken,
             stopped: AtomicBool::new(false),
@@ -255,17 +305,13 @@ impl WindowCapture {
         {
             tracing::warn!(
                 "phone window stream {} stop_capture failed{when}: {err}",
-                self.window_id
+                self.key.id
             );
         }
     }
 
-    fn reconfigure(&mut self, source_rect: SourceRect, mode: SurfaceMode) -> Result<(), String> {
-        let config = window_stream_config(
-            target_window_pixels(source_rect, mode),
-            source_rect,
-            window_fps(mode),
-        );
+    fn reconfigure(&mut self, source_rect: Rect, mode: SurfaceMode) -> Result<(), String> {
+        let config = window_stream_config(source_rect, mode);
         self.stream
             .update_configuration(&config)
             .map_err(|e| format!("update_configuration failed: {e}"))?;
@@ -327,7 +373,7 @@ pub(super) fn open(
 
 impl WindowTransport {
     /// Follow a resized or rotated window in place.
-    fn refit(&mut self, source_rect: SourceRect) -> StreamHealth {
+    fn refit(&mut self, source_rect: Rect) -> StreamHealth {
         match self.cap.reconfigure(source_rect, self.mode) {
             Ok(()) => StreamHealth::Live,
             Err(err) => {
@@ -343,9 +389,9 @@ impl WindowTransport {
     }
 
     /// Move the capture to a new or restarted window.
-    fn retarget(&mut self, window_id: u32, source_rect: SourceRect) -> StreamHealth {
+    fn retarget(&mut self, key: WindowKey, source_rect: Rect) -> StreamHealth {
         self.cap.stop("");
-        match WindowCapture::start(window_id, source_rect, self.mode, self.sink.clone()) {
+        match WindowCapture::start(key, source_rect, self.mode, self.sink.clone()) {
             Ok(new_cap) => {
                 self.cap = new_cap;
                 StreamHealth::Live
@@ -371,7 +417,7 @@ impl StreamTransport for WindowTransport {
 
         let lookup = lookup_stream_window(&self.info);
         match (
-            window_cap_action(broken, self.cap.window_id, self.cap.source_rect, &lookup),
+            window_cap_action(broken, self.cap.key, self.cap.source_rect, &lookup),
             lookup,
         ) {
             (WindowCapAction::Healthy, _) => StreamHealth::Live,
@@ -403,7 +449,7 @@ impl StreamTransport for WindowTransport {
         self.mode = mode;
         match lookup_stream_window(&self.info) {
             StreamWindow::Unique(wid, source_rect) => {
-                if self.cap.is_broken() || self.cap.window_id != wid {
+                if self.cap.is_broken() || self.cap.key != wid {
                     return false;
                 }
                 if let Err(err) = self.cap.reconfigure(source_rect, mode) {
@@ -440,31 +486,18 @@ mod tests {
 
     #[test]
     fn window_cap_action_reconfigures_on_resize_or_rotation_and_handles_ambiguity() {
-        let portrait = (9.0, 39.0, 428.0, 930.0);
-        let jitter = (9.5, 39.4, 428.5, 929.5);
-        let landscape = (9.0, 39.0, 930.0, 428.0);
-        let action =
-            |broken, lookup: StreamWindow| window_cap_action(broken, 42, portrait, &lookup);
-        assert_eq!(
-            action(false, StreamWindow::Unique(42, portrait)),
-            WindowCapAction::Healthy
-        );
-        assert_eq!(
-            action(false, StreamWindow::Unique(42, jitter)),
-            WindowCapAction::Healthy
-        );
-        assert_eq!(
-            action(false, StreamWindow::Unique(42, landscape)),
-            WindowCapAction::Reconfigure
-        );
-        assert_eq!(
-            action(false, StreamWindow::Unique(99, portrait)),
-            WindowCapAction::Start
-        );
-        assert_eq!(
-            action(true, StreamWindow::Unique(42, portrait)),
-            WindowCapAction::Start
-        );
+        let portrait = Rect::new(9.0, 39.0, 428.0, 930.0);
+        let jitter = Rect::new(9.5, 39.4, 428.5, 929.5);
+        let landscape = Rect::new(9.0, 39.0, 930.0, 428.0);
+        let key = WindowKey::independent(42);
+        let action = |broken, lookup| window_cap_action(broken, key, portrait, &lookup);
+        let same = |rect| StreamWindow::Unique(key, rect);
+        assert_eq!(action(false, same(portrait)), WindowCapAction::Healthy);
+        assert_eq!(action(false, same(jitter)), WindowCapAction::Healthy);
+        assert_eq!(action(false, same(landscape)), WindowCapAction::Reconfigure);
+        let replaced = StreamWindow::Unique(WindowKey::independent(99), portrait);
+        assert_eq!(action(false, replaced), WindowCapAction::Start);
+        assert_eq!(action(true, same(portrait)), WindowCapAction::Start);
         assert_eq!(
             action(false, StreamWindow::Invalid("ambiguous".into())),
             WindowCapAction::StopAndPoll
@@ -484,12 +517,33 @@ mod tests {
     }
 
     #[test]
+    fn mirroring_changes_crop_on_move_and_filter_on_display_change() {
+        let left = (11, Rect::new(-1080., -600., 1080., 1400.));
+        let right = (12, Rect::new(0., 0., 1728., 1117.));
+        let at = |x, y| mirror_source(42, Rect::new(x, y, 446., 978.), [left, right].into_iter());
+        let StreamWindow::Unique(key, rect) = at(-850., -500.) else {
+            panic!("no window")
+        };
+        assert_eq!(key.display, Some(11));
+        assert_eq!(rect, Rect::new(239., 139., 428., 930.));
+        let action = |lookup| window_cap_action(false, key, rect, &lookup);
+        assert_eq!(action(at(-850., -500.)), WindowCapAction::Healthy);
+        assert_eq!(action(at(-840., -500.)), WindowCapAction::Reconfigure);
+        assert_eq!(action(at(230., 100.)), WindowCapAction::Start);
+        let StreamWindow::Unique(split, crop) = at(-80., 0.) else {
+            panic!("no window")
+        };
+        assert_eq!(split, WindowKey::independent(42));
+        assert_eq!(crop, Rect::new(9., 39., 428., 930.));
+    }
+
+    #[test]
     fn target_window_pixels_caps_the_longest_side_per_mode_and_keeps_sides_even() {
-        let rect = (0.0, 0.0, 430.0, 932.0);
+        let rect = Rect::new(0.0, 0.0, 430.0, 932.0);
         assert_eq!(target_window_pixels(rect, SurfaceMode::Viewer), (774, 1680));
         assert_eq!(target_window_pixels(rect, SurfaceMode::Peek), (220, 480));
         assert_eq!(
-            target_window_pixels((0.0, 0.0, 1.0, 1.0), SurfaceMode::Peek),
+            target_window_pixels(Rect::new(0.0, 0.0, 1.0, 1.0), SurfaceMode::Peek),
             (2, 2)
         );
     }

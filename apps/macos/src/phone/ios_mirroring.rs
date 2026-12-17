@@ -266,15 +266,9 @@ pub(crate) fn phone_window(info: &PhoneInfo) -> Result<PhoneWindow, String> {
     })
 }
 
-/// Return `(window_id, local_source_rect)` so `PhoneStreams` can attach a
-/// native 60 FPS zero-copy `SCStream` cropped to the iPhone display.
-pub(crate) fn stream_window() -> Option<(u32, (f64, f64, f64, f64))> {
-    let win = find_mirroring_window()?;
-    let local = local_content_rect(win.bounds);
-    Some((
-        win.target.window_id,
-        (local.x, local.y, local.width, local.height),
-    ))
+/// The mirroring window and its global bounds in display points.
+pub(crate) fn stream_window() -> Option<(u32, Rect)> {
+    find_mirroring_window().map(|w| (w.target.window_id, w.bounds))
 }
 
 /// Capture the live iPhone Mirroring display region via ScreenCaptureKit as PNG.
