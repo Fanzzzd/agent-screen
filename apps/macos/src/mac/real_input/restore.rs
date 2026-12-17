@@ -1,9 +1,8 @@
 use super::turn::TURN;
-use super::{CGWarpMouseCursorPosition, touched};
+use super::{returning, touched};
 use crate::model::WindowTarget;
 use agent_screen_model::app_turn::What;
 use agent_screen_model::pointer_turn::Grant;
-use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::CGEvent;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -35,7 +34,9 @@ impl Saved {
         TURN.lock().arm(self.grant);
     }
     pub(crate) fn pointer(&self) -> Option<(f64, f64)> {
-        TURN.lock().saved_position(self.grant)
+        let (change, users) = returning::user_displays();
+        let point = TURN.lock().saved_position(self.grant, &users)?;
+        (change == crate::mac::cg::display_change_state()).then_some(point)
     }
 }
 
@@ -71,11 +72,8 @@ pub(crate) fn restore(saved: &Saved) {
     restore_with(saved, false, touched);
 }
 
-/// Put them back after a grant the Autonomy Mode opened, touched or not:
-/// the user's touch ended it, and their held input goes out once their
-/// pointer, front app and window are back (ADR 0025). Whether their
-/// focused window is key again: their app in front, and that window
-/// focused in it. Without both, the held key downs are dropped.
+/// A touch that ended a mode grant permits the initial return. New input
+/// cancels its retry. Held key downs require a confirmed pointer and focus.
 pub(crate) fn restore_by_mode(saved: &Saved) -> bool {
     let before = crate::mac::app::frontmost_pid();
     if !restore_with(saved, true, || false) {
@@ -131,21 +129,12 @@ pub(crate) fn cursor_location() -> Option<(f64, f64)> {
 }
 
 fn restore_with(saved: &Saved, by_mode: bool, touched: fn() -> bool) -> bool {
-    let now = CGEvent::new(None).map(|e| CGEvent::location(Some(&e)));
-    tracing::info!(
-        "input queue: restoring the pointer and front app; pointer at {:?}",
-        now.map(|p| (p.x, p.y))
-    );
     if touched() {
         return false;
     }
-    {
-        let turn = TURN.lock();
-        let Some(point) = turn.restore(saved.grant, by_mode) else {
-            return false;
-        };
-        // SAFETY: this grant still owns the saved global point under TURN.
-        unsafe { CGWarpMouseCursorPosition(CGPoint::new(point.0, point.1)) };
+    if !returning::grant(saved.grant, by_mode) {
+        tracing::warn!("input queue: pointer return failed or interrupted");
+        return false;
     }
     if !touched()
         && let Some(front) = saved.front.filter(|&p| p != crate::num::own_pid())

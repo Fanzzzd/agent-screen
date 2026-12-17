@@ -18,7 +18,7 @@ fn drain_with_hooks(
     let mut posted = Vec::new();
     finish_matching_with_hooks(
         Some(id),
-        None,
+        super::super::replay::ReplayPointer::Fixed(None),
         true,
         None,
         clock,

@@ -7,6 +7,31 @@ use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEvent, CGEventField};
 use std::time::Instant;
 
+#[derive(Clone, Copy)]
+pub(super) enum ReplayPointer<'a> {
+    Fixed(Option<(f64, f64)>),
+    Grant(&'a dyn Fn() -> Option<(f64, f64)>),
+}
+
+impl ReplayPointer<'_> {
+    fn locate(self, event: &CGEvent) -> bool {
+        let target = match self {
+            Self::Fixed(point) => point,
+            Self::Grant(resolve) => match resolve() {
+                Some(point) => Some(point),
+                None if crate::mac::real_input::owes_release(event) => {
+                    crate::mac::real_input::cursor_location()
+                }
+                None => return false,
+            },
+        };
+        if let Some((x, y)) = target {
+            CGEvent::set_location(Some(event), CGPoint::new(x, y));
+        }
+        true
+    }
+}
+
 /// Send on `held` in order, tagged so the tap lets it pass.
 ///
 /// Uses the single fixed `drain_deadline` clock for both Keyboard Borrow
@@ -27,7 +52,7 @@ use std::time::Instant;
 pub(super) fn send_with(
     drain_id: u64,
     held: &[Queued],
-    pointer: Option<(f64, f64)>,
+    pointer: ReplayPointer<'_>,
     still_confirmed: &mut bool,
     saw_mouse_down: &mut bool,
     drain_deadline: Instant,
@@ -53,13 +78,16 @@ pub(super) fn send_with(
         post_expiry_live,
     } in held
     {
-        // Only relocate pre-expiry mouse events to the saved pointer; fresh
-        // post-expiry live mouse events keep their real live cursor coordinates.
         if !*post_expiry_live
             && matches!(kind, Kind::MouseDown | Kind::MouseUp | Kind::MouseDragged)
-            && let Some((x, y)) = pointer
+            && !pointer.locate(event)
         {
-            CGEvent::set_location(Some(event), CGPoint::new(x, y));
+            if *kind == Kind::MouseUp {
+                drain.release(*kind, None, *stamp);
+            } else {
+                drain.discarded += 1;
+            }
+            continue;
         }
         CGEvent::set_integer_value_field(Some(event), CGEventField::EventSourceUserData, TAG);
 
@@ -71,7 +99,7 @@ pub(super) fn send_with(
         } else if matches!(kind, Kind::MouseDown | Kind::MouseDragged) {
             drain.press(*kind, event, *stamp)
         } else if is_release(*kind) {
-            drain.release(*kind, event, *stamp)
+            drain.release(*kind, Some(event), *stamp)
         } else {
             false
         };
@@ -267,7 +295,7 @@ where
         true
     }
 
-    fn release(&mut self, kind: Kind, event: &CGEvent, stamp: Option<Stamp>) -> bool {
+    fn release(&mut self, kind: Kind, event: Option<&CGEvent>, stamp: Option<Stamp>) -> bool {
         let mut s = state();
         let State::Draining {
             id,
@@ -281,12 +309,16 @@ where
         if *id != self.id {
             return false;
         }
-        if kind == Kind::MouseUp {
-            crate::mac::real_input::replayed_user_buttons(event, stamp);
+        if let Some(event) = event {
+            if kind == Kind::MouseUp {
+                crate::mac::real_input::replayed_user_buttons(event, stamp);
+            }
+            (self.post_locked)(event);
+        } else {
+            self.discarded += 1;
         }
-        (self.post_locked)(event);
         *pending_tail = pending_tail.saturating_sub(1);
         tap_off_when_done(*expired, *pending_tail);
-        true
+        event.is_some()
     }
 }

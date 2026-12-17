@@ -31,11 +31,10 @@ use std::time::{Duration, Instant};
 use agent_screen_model::cursor_guard::{Decision, GuardDisplay, GuardLayout, classify_display};
 use agent_screen_model::model::DisplayId;
 use agent_screen_model::pointer_turn::PointerLayout;
-use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, CGPoint, kCFRunLoopDefaultMode};
+use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopDefaultMode};
 use objc2_core_graphics::{
-    CGAssociateMouseAndMouseCursorPosition, CGEvent, CGEventField, CGEventTapLocation,
-    CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
-    CGWarpMouseCursorPosition,
+    CGEvent, CGEventField, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
+    CGEventTapProxy, CGEventType,
 };
 
 use super::cg::{self, DisplayChangeState};
@@ -513,13 +512,14 @@ fn check_and_pull_back(
     if initial.reconfiguring || initial.generation != layout_generation {
         return None;
     }
-    let first = super::real_input::with_cursor_guard_turn(|at| Some(layout.decide(at, last_good)))?;
+    let first =
+        super::real_input::with_cursor_guard_turn(|_, at| Some(layout.decide(at, last_good)))?;
     match first {
         Decision::Keep { last_good } => Some(last_good),
         Decision::Ignore => None,
         Decision::PullBack { .. } => {
             let live_layout = read_layout(owned_virtual);
-            super::real_input::with_cursor_guard_turn(|live_at| {
+            super::real_input::with_cursor_guard_turn(|turn, live_at| {
                 let current = cg::display_change_state();
                 if !geometry_unchanged(layout, &live_layout, layout_generation, current) {
                     return None;
@@ -528,13 +528,13 @@ fn check_and_pull_back(
                     Decision::Keep { last_good } => Some(last_good),
                     Decision::Ignore => None,
                     Decision::PullBack { to } => {
-                        let final_state = cg::display_change_state();
-                        if final_state.reconfiguring || final_state.generation != layout_generation
-                        {
-                            return None;
-                        }
-                        CGWarpMouseCursorPosition(CGPoint::new(to.0, to.1));
-                        CGAssociateMouseAndMouseCursorPosition(true);
+                        let to = super::real_input::returning::guard(
+                            turn,
+                            current,
+                            &live_layout.users,
+                            live_at,
+                            to,
+                        )?;
                         tracing::debug!(
                             "cursor pulled back from {live_at:?} to {to:?} (tap={from_tap})"
                         );

@@ -48,12 +48,52 @@ fn reconnecting_mouse_replays_the_press_at_the_saved_user_point() {
         vec![(kind, event), held_mouse_up()],
     );
     turn.reconnecting();
-    assert_eq!(turn.restore(grant, true), Some(home));
+    let users = &[crate::model::Rect::new(0., 0., 100., 100.)];
+    assert_eq!(turn.restore(grant, true, users), Some(home));
     assert_eq!(
-        drain_located(id, turn.saved_position(grant)),
+        drain_located(id, turn.saved_position(grant, users)),
         vec![
             (MOUSE_DOWN, CGPoint::new(10., 20.)),
             (MOUSE_UP, CGPoint::new(10., 20.)),
+        ]
+    );
+}
+
+#[test]
+fn grant_replay_resolves_each_mouse_event_on_the_remaining_screens() {
+    use super::super::{delivery::finish_matching_with_hooks, replay::ReplayPointer};
+    use crate::model::Rect;
+    let _serial = serial();
+    let mut turn = agent_screen_model::pointer_turn::PointerTurn::default();
+    let grant = turn.save((125., 50.)).unwrap();
+    let displays = [
+        Rect::new(0., 0., 100., 100.),
+        Rect::new(100., 0., 100., 100.),
+    ];
+    let count = Cell::new(2);
+    let resolve = || turn.saved_position(grant, &displays[..count.get()]);
+    let id = arm_auto(vec![
+        held_mouse_down(),
+        held_mouse_up(),
+        held_mouse_down(),
+        held_mouse_up(),
+    ]);
+    let mut posted = Vec::new();
+    finish_matching_with_hooks(
+        Some(id),
+        ReplayPointer::Grant(&resolve),
+        true,
+        None,
+        |_| Instant::now(),
+        || true,
+        |event| posted.push((CGEvent::r#type(Some(event)), CGEvent::location(Some(event)))),
+        |_| count.set(count.get() - 1),
+    );
+    assert_eq!(
+        posted,
+        [
+            (MOUSE_DOWN, CGPoint::new(125., 50.)),
+            (MOUSE_UP, CGPoint::new(99., 50.)),
         ]
     );
 }

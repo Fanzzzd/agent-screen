@@ -336,13 +336,10 @@ impl Shell {
                     }
                     if !confirmed && armed_hold::held() > 0 {
                         tracing::info!(
-                            "autonomy: the saved front isn't in front; held keys are dropped"
+                            "autonomy: restoration unconfirmed; dropping held key downs"
                         );
                     }
-                    armed_hold::finish(
-                        saved.as_ref().and_then(real_input::Saved::pointer),
-                        confirmed,
-                    );
+                    armed_hold::finish(saved.as_ref(), confirmed);
                     activity::hold_ended();
                     if !touched {
                         activity::completed_untouched();
