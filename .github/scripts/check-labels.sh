@@ -56,38 +56,43 @@ fi
 
 errors=0
 
-if ! manifest_errors="$(jq -r '
-  if type != "array" then
-    "manifest root must be a JSON array"
-  elif length == 0 then
-    "manifest must list at least one label"
+if ! manifest_errors="$(jq -rs '
+  if length != 1 then
+    "manifest must contain exactly one JSON array"
   else
-    (
-      to_entries[] |
-      .key as $i | .value as $v |
-      if ($v | type) != "object" then
-        "entry \($i) must be an object"
-      else
-        (if (($v | keys | sort) != ["color", "description", "name"]) then
-          "entry \($i) must have exactly keys name, color, description"
-        else empty end),
-        (if ($v.name | type) != "string" or ($v.name | length) == 0 or ($v.name | test("^\\s|\\s$")) then
-          "entry \($i) name must be a non-empty trimmed string"
-        else empty end),
-        (if ($v.description | type) != "string" or ($v.description | length) == 0 or ($v.description | length) > 100 then
-          "entry \($i) (\($v.name // "?")) description must be 1 to 100 characters"
-        else empty end),
-        (if ($v.color | type) != "string" or ($v.color | test("^[0-9a-f]{6}$") | not) then
-          "entry \($i) (\($v.name // "?")) color must be 6 lowercase hex digits"
-        else empty end)
-      end
-    ),
-    (
-      map(select(type == "object" and (.name | type) == "string") | .name)
-      | group_by(ascii_downcase)[]
-      | select(length > 1)
-      | "duplicate label name (case-insensitive): \(join(", "))"
-    )
+    .[0] |
+    if type != "array" then
+      "manifest root must be a JSON array"
+    elif length == 0 then
+      "manifest must list at least one label"
+    else
+      (
+        to_entries[] |
+        .key as $i | .value as $v |
+        if ($v | type) != "object" then
+          "entry \($i) must be an object"
+        else
+          (if (($v | keys | sort) != ["color", "description", "name"]) then
+            "entry \($i) must have exactly keys name, color, description"
+          else empty end),
+          (if ($v.name | type) != "string" or ($v.name | length) == 0 or ($v.name | test("^\\s|\\s$")) then
+            "entry \($i) name must be a non-empty trimmed string"
+          else empty end),
+          (if ($v.description | type) != "string" or ($v.description | length) == 0 or ($v.description | length) > 100 then
+            "entry \($i) (\($v.name // "?")) description must be 1 to 100 characters"
+          else empty end),
+          (if ($v.color | type) != "string" or ($v.color | test("^[0-9a-f]{6}$") | not) then
+            "entry \($i) (\($v.name // "?")) color must be 6 lowercase hex digits"
+          else empty end)
+        end
+      ),
+      (
+        map(select(type == "object" and (.name | type) == "string") | .name)
+        | group_by(ascii_downcase)[]
+        | select(length > 1)
+        | "duplicate label name (case-insensitive): \(join(", "))"
+      )
+    end
   end
 ' "$labels_file" 2>&1)"; then
   echo "Invalid JSON in $labels_file: $manifest_errors" >&2

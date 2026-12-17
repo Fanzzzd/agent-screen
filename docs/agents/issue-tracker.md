@@ -22,6 +22,6 @@ For work broken into child tickets under a parent tracking issue, use GitHub's n
 
 - **Parent / child**: link child issues to a parent issue as GitHub sub-issues (`gh api` on the sub-issues endpoint), or list children in the parent body and put `Part of #<parent>` at the top of each child body. Note any category (such as research, prototype, or task) in the issue body or title, and set the Issue Type (`Task`, `Bug`, or `Feature`).
 - **Blocking**: use GitHub's native issue dependencies (`gh api --method POST repos/Fanzzzd/agent-screen/issues/<child>/dependencies/blocked_by -F issue_id=<blocker-db-id>`, where `<blocker-db-id>` is the blocker's numeric database `id` from `gh api repos/Fanzzzd/agent-screen/issues/<n> --jq .id`, not `#number` or `node_id`). GitHub reports open blockers in `issue_dependencies_summary.blocked_by`. Fall back to a `Blocked by: #<n>, #<n>` line at the top of the child body where dependencies are unavailable.
-- **Frontier query**: list open children of the parent issue, drop any with an open blocker or an assignee, and take the first in parent order.
+- **Frontier query**: list open children of the parent issue, drop any with an open blocker, an assignee, or an active contributor claim comment, and take the first in parent order.
 - **Claim**: `gh issue edit <n> --add-assignee @me` as the first write.
 - **Resolve**: comment the outcome on `<n>`, remove any active triage state label, close `<n>`, and record the decision on the parent issue.

@@ -69,6 +69,8 @@ YAML
 expect "valid manifest and inline/block/quoted/csv templates pass" pass \
   "$check" --labels-file "$tmp/labels.json" --templates-dir "$tmp/templates-ok"
 
+mkdir -p "$tmp/templates-empty"
+
 cat > "$tmp/labels-dup.json" <<'JSON'
 [
   {"name": "Needs-Triage", "color": "fbca04", "description": "A"},
@@ -76,7 +78,7 @@ cat > "$tmp/labels-dup.json" <<'JSON'
 ]
 JSON
 expect "case-insensitive duplicate label name fails" fail \
-  "$check" --labels-file "$tmp/labels-dup.json" --templates-dir "$tmp/templates-ok"
+  "$check" --labels-file "$tmp/labels-dup.json" --templates-dir "$tmp/templates-empty"
 
 cat > "$tmp/labels-badcolor.json" <<'JSON'
 [
@@ -84,7 +86,7 @@ cat > "$tmp/labels-badcolor.json" <<'JSON'
 ]
 JSON
 expect "invalid hex color fails" fail \
-  "$check" --labels-file "$tmp/labels-badcolor.json" --templates-dir "$tmp/templates-ok"
+  "$check" --labels-file "$tmp/labels-badcolor.json" --templates-dir "$tmp/templates-empty"
 
 cat > "$tmp/labels-longdesc.json" <<'JSON'
 [
@@ -92,7 +94,14 @@ cat > "$tmp/labels-longdesc.json" <<'JSON'
 ]
 JSON
 expect "description over 100 characters fails" fail \
-  "$check" --labels-file "$tmp/labels-longdesc.json" --templates-dir "$tmp/templates-ok"
+  "$check" --labels-file "$tmp/labels-longdesc.json" --templates-dir "$tmp/templates-empty"
+
+cat > "$tmp/labels-concat.json" <<'JSON'
+[{"name": "needs-triage", "color": "fbca04", "description": "A"}]
+[{"name": "extra", "color": "0e8a16", "description": "B"}]
+JSON
+expect "concatenated JSON arrays in manifest fail" fail \
+  "$check" --labels-file "$tmp/labels-concat.json" --templates-dir "$tmp/templates-empty"
 
 mkdir -p "$tmp/templates-badlabel"
 cat > "$tmp/templates-badlabel/bug.yml" <<'YAML'
