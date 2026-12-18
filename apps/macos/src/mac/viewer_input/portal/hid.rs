@@ -628,6 +628,7 @@ fn activate_portal_locked(p: &EntryParams, cg: &CGEvent) -> Option<(u64, Point)>
         turn.released(serial, None);
         return None;
     }
+    rt.model.note_entry_warp(crate::mac::clock::now());
     rt.visit = visit;
     rt.serial = Some(serial);
     rt.last_occluder_refresh = None;

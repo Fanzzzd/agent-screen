@@ -289,6 +289,17 @@ impl ViewerPortal {
         self.active.as_ref().map(|a| a.last_target)
     }
 
+    /// Start the in-flight packet grace interval when the system cursor
+    /// actually moves. A queued button-up can predate that move even when
+    /// its hardware timestamp is much later than the original button-down.
+    pub fn note_entry_warp(&mut self, completed: Stamp) {
+        if let Some(active) = &mut self.active
+            && matches!(active.origin, motion::Origin::Entry(_))
+        {
+            active.entered_at = completed;
+        }
+    }
+
     /// Quartz can measure the first movement after a button correction
     /// from the pre-warp HID point. Its new origin is in whole points.
     pub fn note_button_warp(&mut self, raw: Point) {
