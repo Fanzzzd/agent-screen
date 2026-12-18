@@ -284,6 +284,20 @@ impl ViewerPortal {
         self.active.as_ref().map(|a| a.last_target)
     }
 
+    /// Quartz can measure the first movement after a button correction
+    /// from the pre-warp HID point. Its new origin is in whole points.
+    pub fn note_button_warp(&mut self, raw: Point) {
+        if let Some(active) = &mut self.active
+            && active.motion_mode == MotionMode::Relative
+        {
+            let (x, y) = active.last_target;
+            active.origin = motion::Origin::Reposted {
+                old: raw,
+                at: (x.trunc(), y.trunc()),
+            };
+        }
+    }
+
     pub fn motion_mode(&self) -> Option<MotionMode> {
         self.active.as_ref().map(|a| a.motion_mode)
     }

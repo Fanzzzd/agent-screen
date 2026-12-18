@@ -35,6 +35,12 @@ impl ActivePortal {
         device: bool,
     ) -> Point {
         use Origin::{Device, Entry, Quartz, Reposted, Warped};
+        if !matches!(
+            input.kind,
+            super::PortalEventKind::Move | super::PortalEventKind::Drag(_)
+        ) {
+            return self.virtual_pos;
+        }
         let raw = input.raw;
         let previous =
             core::mem::replace(&mut self.origin, if device { Device } else { Quartz(raw) });
@@ -147,6 +153,74 @@ mod tests {
         ViewerPortal,
     };
     use core::time::Duration;
+
+    #[test]
+    fn a_button_warp_must_not_become_the_first_drag_delta() {
+        let users = &[Rect::new(0., 0., 1728., 1117.)];
+        let picture = Rect::new(338.1, 268., 1052.8, 658.);
+        let bounds = Rect::new(1728., -800., 1280., 800.);
+        let g = PortalGeometry::new(7, 42, picture, bounds, 24., true);
+        let stamp = Stamp(Duration::ZERO);
+        for (last, raw, drag, delta) in [
+            (
+                (628.994, 364.412),
+                (642.383, 370.672),
+                (628.422, 364.859),
+                (-13., -6.),
+            ),
+            (
+                (677.45, 281.929),
+                (665.738, 296.195),
+                (676.625, 282.125),
+                (11., -14.),
+            ),
+            (
+                (676.914, 298.434),
+                (763.648, 270.59),
+                (675.398, 299.301),
+                (-88., 28.),
+            ),
+        ] {
+            let global = |(x, y): (f64, f64)| (bounds.x + x, bounds.y + y);
+            let last = global(last);
+            let at = crate::viewer_portal::agent_to_viewer(last, bounds, picture);
+            let mut p = ViewerPortal::new();
+            p.set_geometry(Some(g), users);
+            p.activate(g, PortalEventKind::Move, at, stamp, users, vec![])
+                .unwrap();
+            let packet = |kind, raw, motion| PortalInput {
+                kind,
+                raw: global(raw),
+                motion,
+                timestamp: stamp,
+                any_button_down: true,
+            };
+            p.step(
+                packet(PortalEventKind::Move, raw, PortalMotion::Relative((0., 0.))),
+                users,
+            );
+            let start = p.target().unwrap();
+            p.step(
+                packet(
+                    PortalEventKind::Down(0),
+                    raw,
+                    PortalMotion::Quartz((0., 0.)),
+                ),
+                users,
+            );
+            p.note_button_warp(global(raw));
+            let step = p.step(
+                packet(PortalEventKind::Drag(0), drag, PortalMotion::Quartz(delta)),
+                users,
+            );
+            assert_eq!(step, PortalStep::Swallow { surrogate: at });
+            let up = packet(PortalEventKind::Up(0), drag, PortalMotion::Quartz((0., 0.)));
+            assert!(matches!(
+                p.step(up, users),
+                PortalStep::Route { target, surrogate, .. } if target == start && surrogate == at
+            ));
+        }
+    }
 
     #[test]
     fn whole_point_quartz_motion_keeps_the_first_step_after_a_warp() {

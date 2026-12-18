@@ -146,6 +146,14 @@ pub(crate) fn install_private_press() {
     let spawned = std::thread::Builder::new()
         .name("private-press".into())
         .spawn(move || {
+            // SAFETY: This sets only the current event tap thread's QoS with
+            // a valid class and relative priority. WindowServer waits on it.
+            unsafe {
+                libc::pthread_set_qos_class_self_np(
+                    libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
+                    0,
+                );
+            }
             // SAFETY: `private_press_seen` matches the tap callback signature and takes no context, so the null context is never read.
             let Some(tap) = (unsafe {
                 CGEvent::tap_create(

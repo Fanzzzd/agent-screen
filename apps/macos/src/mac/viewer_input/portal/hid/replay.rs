@@ -80,25 +80,34 @@ fn button_entry_keeps_its_native_press_and_click_slop() {
 fn motion_only_warps_across_a_display_seam() {
     let g = PortalGeometry::new(7, 42, IMAGE, DISPLAY, 24., true);
     let raw = (1600., 250.);
+    let no_sample = || panic!("unnecessary cursor query");
     let target = (1628., 264.);
-    assert!(!needs_warp(PortalEventKind::Move, &g, IMAGE.mid(), target));
+    assert!(!needs_warp(
+        PortalEventKind::Move,
+        &g,
+        IMAGE.mid(),
+        target,
+        no_sample
+    ));
     assert!(needs_warp(
         PortalEventKind::Down(0),
         &g,
         IMAGE.mid(),
-        target
+        target,
+        || None
     ));
     for kind in [PortalEventKind::Move, PortalEventKind::Drag(0)] {
-        assert!(!needs_warp(kind, &g, raw, target));
-        assert!(needs_warp(kind, &g, (1439., 250.), target));
+        assert!(!needs_warp(kind, &g, raw, target, no_sample));
+        assert!(needs_warp(kind, &g, (1439., 250.), target, no_sample));
     }
     for kind in [
         PortalEventKind::Down(0),
         PortalEventKind::Up(0),
         PortalEventKind::Scroll,
     ] {
-        assert!(needs_warp(kind, &g, raw, target));
-        assert!(!needs_warp(kind, &g, target, target));
+        assert!(needs_warp(kind, &g, raw, target, || Some(raw)));
+        assert!(!needs_warp(kind, &g, raw, target, || Some(target)));
+        assert!(!needs_warp(kind, &g, target, target, no_sample));
     }
 }
 

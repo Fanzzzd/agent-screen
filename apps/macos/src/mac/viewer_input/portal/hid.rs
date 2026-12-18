@@ -316,16 +316,25 @@ struct Route {
 
 // WindowServer moves the cursor with a rewritten HID motion event. Buttons
 // and scrolls do not move it. Correct display crossings before delivery.
-fn needs_warp(kind: PortalEventKind, g: &PortalGeometry, raw: Point, target: Point) -> bool {
-    if !g.display_bounds.contains(raw) {
-        // A queued move on the Viewer predates the entry warp. Warping again
-        // changes the origin of the next hardware delta while it is in flight.
-        return kind != PortalEventKind::Move || !g.entry.contains(raw);
-    }
+fn needs_warp(
+    kind: PortalEventKind,
+    g: &PortalGeometry,
+    raw: Point,
+    target: Point,
+    live: impl FnOnce() -> Option<Point>,
+) -> bool {
     match kind {
-        PortalEventKind::Move | PortalEventKind::Drag(_) => false,
+        PortalEventKind::Move => !g.display_bounds.contains(raw) && !g.entry.contains(raw),
+        PortalEventKind::Drag(_) => !g.display_bounds.contains(raw),
         PortalEventKind::Down(_) | PortalEventKind::Up(_) | PortalEventKind::Scroll => {
-            (raw.0 - target.0).abs() > 0.5 || (raw.1 - target.1).abs() > 0.5
+            // A button packet carries the unscaled hardware location. Only
+            // the session cursor reflects the delivered, accelerated motion.
+            let matches = |p: Point| {
+                g.display_bounds.contains(p)
+                    && (p.0 - target.0).abs() < 1.
+                    && (p.1 - target.1).abs() < 1.
+            };
+            !matches(raw) && !live().is_some_and(matches)
         }
     }
 }
@@ -364,10 +373,14 @@ fn prepare_route_locked(
     if rt
         .model
         .geometry()
-        .is_some_and(|g| needs_warp(kind, &g, raw, route.target))
+        .is_some_and(|g| needs_warp(kind, &g, raw, route.target, real_input::cursor_location))
     {
         let _turn = real_input::lock_turn_for_portal();
-        let _ = real_input::warp_cursor_raw(route.target);
+        if real_input::warp_cursor_raw(route.target)
+            && !matches!(kind, PortalEventKind::Move | PortalEventKind::Drag(_))
+        {
+            rt.model.note_button_warp(raw);
+        }
     }
     publish_panic_home(true, route.surrogate);
     apply_route_event(cg, route.target, previous);
