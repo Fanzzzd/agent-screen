@@ -3,7 +3,6 @@ use super::{active_displays, display_bounds, hit_window_at, window_display_role}
 use crate::model::Rect;
 use crate::num::own_pid;
 use objc2_core_graphics::CGWindowListOption;
-use std::collections::HashSet;
 
 struct AboveScan<'a> {
     window: u32,
@@ -82,14 +81,16 @@ impl<'a> AboveScan<'a> {
         mut hit_at: impl FnMut((f64, f64)) -> Option<u32>,
     ) -> Option<(Rect, bool, bool, Vec<Rect>)> {
         let bounds = self.bounds?;
-        let above_ids: HashSet<u32> = self.above.iter().map(|&(id, _, _)| id).collect();
-        let covered = match hit_at(self.at) {
-            Some(hit) => hit != 0 && hit != self.window && above_ids.contains(&hit),
-            None => self
-                .above
-                .iter()
-                .any(|&(_, b, is_dock)| !is_dock && b.contains(self.at)),
-        };
+        let covered = self.above.iter().any(|(_, b, _)| b.contains(self.at))
+            && match hit_at(self.at) {
+                Some(hit) => {
+                    hit != 0 && hit != self.window && self.above.iter().any(|&(id, _, _)| id == hit)
+                }
+                None => self
+                    .above
+                    .iter()
+                    .any(|&(_, b, is_dock)| !is_dock && b.contains(self.at)),
+            };
         let mut occluders = Vec::new();
         for (id, b, is_dock) in self.above {
             if is_dock {
@@ -156,6 +157,16 @@ pub(crate) fn above(window: u32, at: (f64, f64)) -> Option<(Rect, bool, bool)> {
 #[cfg(test)]
 mod above_tests {
     use super::*;
+
+    #[test]
+    fn clear_window_needs_no_point_queries() {
+        let mut scan = AboveScan::new(7, (50., 50.), 1, &[]);
+        scan.visit(1, 7, 0, Rect::new(0., 0., 100., 100.), || 1., String::new);
+        let (_, covered, menu, occluders) = scan
+            .finish_with_hit(|_| panic!("nothing above the Viewer to hit"))
+            .unwrap();
+        assert!(!covered && !menu && occluders.is_empty());
+    }
 
     #[test]
     fn above_scan_filters_clickthrough_dock_and_overlays_via_hit_test() {

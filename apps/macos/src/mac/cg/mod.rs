@@ -565,30 +565,28 @@ pub(crate) fn session_uuid() -> String {
         .unwrap_or_default()
 }
 
-/// Whether this login session is the one on the console: false while
-/// fast user switching has another user's session in front, and when
-/// CoreGraphics won't say.
-pub(crate) fn on_console_session() -> bool {
-    let Some(session) = session_dictionary() else {
-        return false;
-    };
-    // kCGSessionOnConsoleKey.
+fn session_flag(session: &NSDictionary<NSString, AnyObject>, key: &str) -> bool {
     session
-        .objectForKey(&NSString::from_str("kCGSSessionOnConsoleKey"))
+        .objectForKey(&NSString::from_str(key))
         .and_then(|v| v.downcast::<NSNumber>().ok())
         .is_some_and(|n| n.boolValue())
+}
+
+/// Read both input gates from one live snapshot. Missing console ownership
+/// blocks input, including during fast user switching.
+pub(crate) fn session_input_flags() -> (bool, bool) {
+    session_dictionary().map_or((false, false), |session| {
+        (
+            session_flag(&session, "CGSSessionScreenIsLocked"),
+            session_flag(&session, "kCGSSessionOnConsoleKey"),
+        )
+    })
 }
 
 /// Whether the user's session shows the lock screen. macOS then blocks
 /// input to apps and lists no windows, so nothing on a display works.
 pub(crate) fn screen_locked() -> bool {
-    let Some(session) = session_dictionary() else {
-        return false;
-    };
-    session
-        .objectForKey(&NSString::from_str("CGSSessionScreenIsLocked"))
-        .and_then(|v| v.downcast::<NSNumber>().ok())
-        .is_some_and(|n| n.boolValue())
+    session_dictionary().is_some_and(|s| session_flag(&s, "CGSSessionScreenIsLocked"))
 }
 
 const NOTIFY_STATUS_OK: u32 = 0;

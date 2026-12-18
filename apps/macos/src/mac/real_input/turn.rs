@@ -168,6 +168,9 @@ pub(crate) fn with_cursor_guard_turn<R>(
     f: impl FnOnce(&PointerTurn, (f64, f64)) -> Option<R>,
 ) -> Option<R> {
     let turn = lock_turn();
+    if turn.is_portal() {
+        return None;
+    }
     let at = super::cursor_location()?;
     if turn.guards(at) { f(&turn, at) } else { None }
 }

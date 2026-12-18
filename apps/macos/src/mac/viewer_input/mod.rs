@@ -617,7 +617,6 @@ pub(crate) fn layout(
     };
     *VIEWER_ORIGIN.lock() = origin;
     portal::publish_geometry(geom);
-    portal_cursor::refresh_shape_if_changed();
     execute_release_plan(plan, "modal sheet blocked viewer");
     if newly_blocked {
         drop_composition();

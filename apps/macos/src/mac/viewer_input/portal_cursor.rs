@@ -5,9 +5,8 @@
 //! view at the matching Viewer position and syncs its image to the live
 //! system cursor whenever `CGSCurrentCursorSeed()` changes.
 
-use crate::mac::native;
+use crate::mac::cg;
 use dispatch2::{DispatchQueue, DispatchTime};
-use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSCursor, NSView, NSWindow};
@@ -15,7 +14,7 @@ use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_quartz_core::{CALayer, CATransaction};
 use parking_lot::Mutex;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const LAYER_Z_POSITION: f64 = 100.0;
@@ -33,7 +32,6 @@ struct Desired {
     visible: bool,
     at: (f64, f64),
     visit: u64,
-    generation: u64,
 }
 
 impl Desired {
@@ -42,7 +40,6 @@ impl Desired {
             visible: false,
             at: (0.0, 0.0),
             visit: 0,
-            generation: 0,
         }
     }
 }
@@ -58,7 +55,6 @@ static DESIRED: Mutex<Desired> = Mutex::new(Desired::hidden());
 static VISIBLE: AtomicBool = AtomicBool::new(false);
 static PENDING: AtomicBool = AtomicBool::new(false);
 static SHAPE_POLL_ACTIVE: AtomicBool = AtomicBool::new(false);
-static LAST_SEED: AtomicI32 = AtomicI32::new(0);
 
 thread_local! {
     static CURSOR: RefCell<Option<CursorLayer>> = const { RefCell::new(None) };
@@ -161,7 +157,6 @@ pub(crate) fn end_visit(visit: u64) {
         if visit == 0 || desired.visit == visit {
             desired.visit = 0;
             desired.visible = false;
-            desired.generation = desired.generation.wrapping_add(1);
             VISIBLE.store(false, Ordering::SeqCst);
             true
         } else {
@@ -178,20 +173,8 @@ pub(crate) fn hide() {
     end_visit(0);
 }
 
-/// Refresh the surrogate cursor image when the system cursor seed or backing
-/// scale factor has changed. Cheap (~5 ns) when unchanged or hidden, so it is
-/// safe to call on every Viewer frame paint or refresh tick.
-pub(crate) fn refresh_shape_if_changed() {
-    if !VISIBLE.load(Ordering::Acquire) {
-        return;
-    }
+fn refresh_shape_if_changed() {
     let seed = CGSCurrentCursorSeed();
-    if MainThreadMarker::new().is_none() {
-        if LAST_SEED.load(Ordering::Relaxed) != seed {
-            schedule_apply();
-        }
-        return;
-    }
     let desired = *DESIRED.lock();
     if !desired.visible {
         hide_layer();
@@ -266,7 +249,7 @@ fn draw(view: &NSView, window: &NSWindow, at: (f64, f64), seed: i32) {
         hide_layer();
         return;
     };
-    let screen = NSPoint::new(at.0, native::primary_height() - at.1);
+    let screen = NSPoint::new(at.0, cg::display_bounds(cg::main_display()).height - at.1);
     let point = view.convertPoint_fromView(window.convertPointFromScreen(screen), None);
     let bounds = view.bounds();
     if !(bounds.origin.x..bounds.origin.x + bounds.size.width).contains(&point.x)
@@ -304,7 +287,6 @@ fn draw(view: &NSView, window: &NSWindow, at: (f64, f64), seed: i32) {
                 state.layer.setContentsScale(scale);
                 // SAFETY: AppKit supplies this image representation for `CALayer` contents.
                 unsafe { state.layer.setContents(Some(&contents)) };
-                LAST_SEED.store(seed, Ordering::Relaxed);
             }
             let origin = frame_origin(point, state.size, state.hot, view.isFlipped());
             state.layer.setFrame(NSRect::new(origin, state.size));

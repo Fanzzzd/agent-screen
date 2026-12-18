@@ -47,6 +47,24 @@ fn check(at: Point, want: Point) {
 }
 
 #[test]
+fn motion_only_warps_across_a_display_seam() {
+    let raw = (1600., 250.);
+    let target = (1628., 264.);
+    for kind in [PortalEventKind::Move, PortalEventKind::Drag(0)] {
+        assert!(!needs_warp(kind, DISPLAY, raw, target));
+        assert!(needs_warp(kind, DISPLAY, (1439., 250.), target));
+    }
+    for kind in [
+        PortalEventKind::Down(0),
+        PortalEventKind::Up(0),
+        PortalEventKind::Scroll,
+    ] {
+        assert!(needs_warp(kind, DISPLAY, raw, target));
+        assert!(!needs_warp(kind, DISPLAY, target, target));
+    }
+}
+
+#[test]
 fn absolute_samples_do_not_use_relative_acceleration() {
     let event = packet(CGEventType::MouseMoved, (65536, 65536), true);
     assert!(matches!(
