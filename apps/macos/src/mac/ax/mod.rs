@@ -51,10 +51,11 @@ pub(crate) use tree::{
 };
 pub(crate) use window::{
     belongs, close, document_path, frame, has_sheet, host_window_element, host_window_target,
-    in_window, is_main, is_minimized, is_minimized_or_fullscreen, is_standard_window, make_main,
-    make_main_if, minimize, on_title_bar, set_minimized, set_minimized_if, set_position, set_size,
-    show_app, show_app_if, window_element, window_is_standard, window_of, window_or_sheet,
-    windows_minimized, windows_minimized_for, windows_quick,
+    in_title_strip, in_window, is_main, is_minimized, is_minimized_or_fullscreen,
+    is_standard_window, make_main, make_main_if, minimize, on_title_bar, set_minimized,
+    set_minimized_if, set_position, set_size, show_app, show_app_if, window_element,
+    window_is_standard, window_of, window_or_sheet, windows_minimized, windows_minimized_for,
+    windows_quick,
 };
 
 use objc2_application_services::AXUIElement;

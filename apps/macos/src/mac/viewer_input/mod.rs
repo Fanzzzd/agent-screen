@@ -397,6 +397,13 @@ pub(super) fn window_number(window: &NSWindow) -> u32 {
     u32::try_from(window.windowNumber()).unwrap_or(0)
 }
 
+pub(crate) fn cursor_host() -> Option<Retained<objc2_app_kit::NSView>> {
+    STATE.with(|s| {
+        let window = window_at(s.try_borrow().ok()?.window)?;
+        window.isVisible().then(|| window.contentView()).flatten()
+    })
+}
+
 pub(crate) fn attach(window: &NSWindow) {
     STATE.with(|s| {
         let mut s = s.borrow_mut();

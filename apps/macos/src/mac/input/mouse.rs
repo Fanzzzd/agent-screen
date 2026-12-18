@@ -21,6 +21,12 @@ use std::thread;
 use std::time::Duration;
 
 #[derive(Clone, Copy)]
+pub(super) enum DragPath {
+    Scripted { from: (f64, f64), to: (f64, f64) },
+    Viewer((f64, f64)),
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum ViewerHit {
     Press,
     Hover,
@@ -108,7 +114,31 @@ impl Worker {
         if !self.ready_for_press() {
             return None;
         }
-        let hit = self.hit(at, true).or_else(|| self.edge_hit(at));
+        let mut hit = self.hit(at, true);
+        if matches!(source, PointerSource::Press(_)) {
+            self.grab = None;
+            self.grab_progress = GrabProgress::Stationary;
+            if button == Button::Left
+                && let Some(candidate) = hit
+                && candidate.layer == 0
+                && candidate.target == candidate.host
+                && crate::mac::ax::in_title_strip(candidate.bounds, at)
+            {
+                record_hit(hit);
+                if self.grab(candidate, at, source) {
+                    return None;
+                }
+                // AX can block while the window under the press changes.
+                hit = self.hit(at, true);
+                if hit.is_none_or(|h| h.target != candidate.target || h.host != candidate.host) {
+                    return None;
+                }
+            }
+            if !source.allowed() {
+                return None;
+            }
+        }
+        let hit = hit.or_else(|| self.edge_hit(at));
         record_hit(hit);
         // A click for an element's press goes only to the element's own
         // window, checked here, as the press goes out: another window that
@@ -326,31 +356,13 @@ impl Worker {
     /// Hold the window whose title bar the user pressed in the Viewer, to
     /// move it as they drag. The window gets key focus as a click would
     /// give it; nothing is posted until the release.
-    pub(super) fn grab(
-        &mut self,
-        at: (f64, f64),
-        button: Button,
-        source: PointerSource<'_>,
-    ) -> bool {
-        self.grab = None;
-        self.grab_progress = GrabProgress::Stationary;
-        if button != Button::Left {
-            return false;
-        }
-        let hit = self.hit(at, true);
-        record_hit(hit);
-        let Some(hit) = hit else {
-            return false;
-        };
+    fn grab(&mut self, hit: Hit, at: (f64, f64), source: PointerSource<'_>) -> bool {
         let Some(display) = cg::active_displays()
             .into_iter()
             .find(|&id| cg::display_bounds(id).contains(at))
         else {
             return false;
         };
-        if hit.layer != 0 || hit.target != hit.host {
-            return false;
-        }
         let Some(grab) = Grab::title_bar(hit.target, hit.bounds, at, display) else {
             return false;
         };
@@ -418,14 +430,20 @@ impl Worker {
         let Some(from) = self.posted.as_ref().map(|g| g.at) else {
             return false;
         };
-        self.drag_steps((from, to), button, flags, allowed, Some)
+        self.drag_steps(
+            DragPath::Scripted { from, to },
+            button,
+            flags,
+            allowed,
+            Some,
+        )
     }
 
-    /// Viewer easing stays display-local even if the display moves during
-    /// an App Turn wait or between two steps. Agent drags use global points.
+    /// Only scripted drags need a lead-in. Resolve a live Viewer sample
+    /// against the current display after waiting for the App Turn.
     pub(super) fn drag_steps(
         &mut self,
-        (from, to): ((f64, f64), (f64, f64)),
+        path: DragPath,
         button: Button,
         flags: CGEventFlags,
         allowed: impl Fn() -> bool,
@@ -457,6 +475,10 @@ impl Worker {
                 g.moved = true;
             }
             true
+        };
+        let (from, to) = match path {
+            DragPath::Scripted { from, to } => (from, to),
+            DragPath::Viewer(at) => return post(at),
         };
         let mut sent = false;
         // AppKit starts a resize, or a drag in an app, once the pointer

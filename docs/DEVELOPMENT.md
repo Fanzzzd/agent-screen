@@ -80,10 +80,14 @@ this diagnostic target at Info; other release log levels stay unchanged.
 The switch is read once at startup. Setting it in a shell cannot enable it
 in an app that is already running.
 
-Each JSON record has a `click` id, `phase` (`down` or `up`) and `unix_ms`.
+Each JSON record has a `click` id, `phase` (`down` or `up`), `unix_ms`
+and monotonic `uptime_us`.
 The id follows the click from the Viewer to its input worker. It is unique
 within that app run. Stages record these fields:
 
+- `press` records the event timestamp in uptime microseconds and whether the
+  private tap routed the press. Compare it with `uptime_us` before the list
+  lookup and with the subsequent mapping to separate queue and focus delays.
 - `mapping`: the Viewer window frame, content-view height, aspect-fit image
   rect, frame size in pixels, display bounds, event point and mapped global
   point. `window_frame` and `point` use AppKit's bottom-left coordinates;
@@ -95,8 +99,8 @@ within that app run. Stages record these fields:
   `refusal` means the pointer moved before posting. Check the app's response
   separately.
 - `hit`: the chosen CG target and host PID/window id, layer and bounds.
-  A left press can have two hit records: the title-bar grab check and the
-  actual press each use their existing fresh query. No extra query is added.
+  A left press in a possible title bar can have two hit records. The worker
+  checks the window again after the Accessibility lookup before forwarding.
 - `focus`: the result of the existing `AXFocusedWindow` query as a window id.
   `null` means the query or window-id lookup was unavailable. It accepts
   sheets as well as windows. `focus_record` records whether SkyLight accepted

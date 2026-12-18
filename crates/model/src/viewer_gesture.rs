@@ -83,12 +83,18 @@ pub struct Post {
     pub token: Token,
     pub button: i64,
     pub display: u32,
-    /// Display-local points, including the start of an eased drag.
+    /// Display-local points.
     pub from: Point,
     pub at: Point,
     pub phase: Phase,
     pub moved: bool,
     sample: SampleId,
+}
+
+impl Post {
+    pub fn forwards_motion(self) -> bool {
+        self.button != 0 || self.moved
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +154,7 @@ impl PointerInput {
 }
 
 struct Press {
+    start: Point,
     admission: Admission,
     last: Post,
     release_captured: bool,
@@ -176,7 +183,7 @@ struct Delivery {
 
 #[derive(Clone, Copy)]
 enum PassedLeft {
-    Down,
+    Down(Point),
     Up(Stamp, Point),
 }
 
@@ -300,6 +307,7 @@ impl ViewerGesture {
     pub fn capture(
         &mut self,
         button: i64,
+        at: Point,
         hit: Option<((Picture, u64), Point)>,
     ) -> Option<Admission> {
         let index = usize::try_from(button).ok()?;
@@ -308,7 +316,7 @@ impl ViewerGesture {
         if index == 0 {
             self.tracking = receipt;
             self.passed_left =
-                (receipt.is_none() && self.picture.is_some()).then_some(PassedLeft::Down);
+                (receipt.is_none() && self.picture.is_some()).then_some(PassedLeft::Down(at));
             self.sampled_at = None;
         }
         receipt
@@ -367,6 +375,7 @@ impl ViewerGesture {
             sample: SampleId::default(),
         };
         let press = Press {
+            start: local,
             admission: receipt,
             last: post,
             release_captured: self.take_early_up(receipt.token),
@@ -404,7 +413,7 @@ impl ViewerGesture {
             .picture
             .map_local(local, true)
             .unwrap_or(press.last.at);
-        let outside = !within_click_slop(at, press.last.from);
+        let outside = !within_click_slop(local, press.start);
         press.last.moved |= !up && outside;
         if up && outside && !press.last.moved && self.tracking.is_some_and(|a| a.token == token) {
             self.tracking = None;
@@ -483,11 +492,13 @@ impl ViewerGesture {
                 true
             }
             Phase::Down => false,
-            Phase::Drag => job.started && !job.cancelled,
+            Phase::Drag => post.forwards_motion() && job.started && !job.cancelled,
             Phase::Up => self.jobs.swap_remove(index).started,
         }
     }
 }
+#[cfg(test)]
+mod first_motion;
 #[cfg(test)]
 mod tap_loss;
 
@@ -507,7 +518,7 @@ mod tests {
         let mut g = ViewerGesture::default();
         g.layout(Some(PICTURE), false);
         let a = g
-            .capture(0, Some((g.snapshot().unwrap(), (20., 30.))))
+            .capture(0, (20., 20.), Some((g.snapshot().unwrap(), (20., 30.))))
             .unwrap();
         (g, a)
     }
@@ -578,7 +589,7 @@ mod tests {
         let down = g.down(first, (1., 1.)).unwrap();
         assert!(g.dispatch(down));
         let replacement = g
-            .capture(0, Some((g.snapshot().unwrap(), (20., 30.))))
+            .capture(0, (20., 20.), Some((g.snapshot().unwrap(), (20., 30.))))
             .unwrap();
         g.disable().unwrap();
         assert!(!g.current(replacement.token));
@@ -596,13 +607,13 @@ mod tests {
         let (mut g, _) = captured();
         let right = g.admit(g.snapshot().unwrap(), 1, (0., 0.)).unwrap();
         g.down(right, (1., 1.)).unwrap();
-        g.capture(0, Some((g.snapshot().unwrap(), (0., 0.))))
+        g.capture(0, (20., 20.), Some((g.snapshot().unwrap(), (0., 0.))))
             .unwrap();
         g.disable().unwrap();
         assert!(g.cancel(Cancel::TapDisabled).is_none());
         assert!(g.live(right.token));
         g.motion(right, (1., 1.), true).unwrap();
-        g.capture(0, Some((g.snapshot().unwrap(), (0., 0.))))
+        g.capture(0, (20., 20.), Some((g.snapshot().unwrap(), (0., 0.))))
             .unwrap();
         g.disable().unwrap();
         let newer = g.admit(g.snapshot().unwrap(), 0, (0., 0.)).unwrap();
@@ -618,7 +629,7 @@ mod tests {
         g.follow(0, true).unwrap();
         let up = g.motion(a, (1., 1.), true).unwrap();
         let b = g
-            .capture(0, Some((g.snapshot().unwrap(), (20., 30.))))
+            .capture(0, (20., 20.), Some((g.snapshot().unwrap(), (20., 30.))))
             .unwrap();
         let second = g.down(b, (1., 1.)).unwrap();
         g.disable().unwrap();
@@ -636,11 +647,11 @@ mod tests {
         let (mut g, _) = captured();
         g.disable().unwrap();
         let middle = g
-            .capture(0, Some((g.snapshot().unwrap(), (0., 0.))))
+            .capture(0, (20., 20.), Some((g.snapshot().unwrap(), (0., 0.))))
             .unwrap();
         g.follow(0, true).unwrap();
         let last = g
-            .capture(0, Some((g.snapshot().unwrap(), (0., 0.))))
+            .capture(0, (20., 20.), Some((g.snapshot().unwrap(), (0., 0.))))
             .unwrap();
         g.disable().unwrap();
         assert!(g.cancel(Cancel::TapDisabled).is_none());
@@ -691,7 +702,7 @@ mod tests {
         let down = g.down(first, (1., 1.)).unwrap();
         assert!(g.dispatch(down));
         let second = g
-            .capture(0, Some((g.snapshot().unwrap(), (20., 30.))))
+            .capture(0, (20., 20.), Some((g.snapshot().unwrap(), (20., 30.))))
             .unwrap();
         let replacement = Cancel::Replaced {
             button: second.button,
@@ -751,7 +762,7 @@ mod tests {
         let (mut g, a) = captured();
         let stale = g.snapshot().unwrap();
         g.invalidate();
-        assert!(g.capture(0, Some((stale, (0., 0.)))).is_none());
+        assert!(g.capture(0, (20., 20.), Some((stale, (0., 0.)))).is_none());
         assert!(g.down(a, (1., 1.)).is_none());
         assert!(g.follow(0, false).is_none());
     }

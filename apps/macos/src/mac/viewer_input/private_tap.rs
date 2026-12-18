@@ -283,7 +283,7 @@ unsafe extern "C-unwind" fn private_press_seen(
     let (admission, at, move_cursor) = {
         let mut gesture = GESTURE.lock();
         let receipt = if press.down {
-            gesture.capture(number, hit)
+            gesture.capture(number, at, hit)
         } else {
             gesture.follow(number, is_release(press.kind))
         };

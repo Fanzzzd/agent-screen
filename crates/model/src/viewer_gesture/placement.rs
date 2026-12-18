@@ -6,7 +6,7 @@ use crate::pointer_turn::{PointerLayout, PointerTurn, ReleasePointer};
 
 use core::time::Duration;
 
-/// Longer than the first drag's eight 16 ms steps and 100 ms settle.
+/// Maximum age of a physical release accepted for placement.
 pub const STALE: Duration = Duration::from_millis(500);
 
 /// Elapsed uptime, on the same clock as the tap and synthetic posts.
@@ -101,10 +101,17 @@ impl ViewerGesture {
     }
 
     /// Called before the tap queues this event. Samples keep their HID
-    /// time through main dispatch and every interpolated worker post.
+    /// time through main dispatch and delivery on the worker.
     pub fn sample(&mut self, input: PointerInput, stamp: Stamp, point: TapPoint) {
         self.passed_left = match (self.passed_left, input) {
-            (Some(PassedLeft::Down), PointerInput::LeftUp) => {
+            (Some(PassedLeft::Down(start)), PointerInput::LeftDrag(_))
+                if within_click_slop(start, point.location()) =>
+            {
+                return;
+            }
+            (Some(PassedLeft::Down(start)), PointerInput::LeftUp)
+                if within_click_slop(start, point.location()) =>
+            {
                 Some(PassedLeft::Up(stamp, point.location()))
             }
             (Some(PassedLeft::Up(_, at)), PointerInput::Motion(_)) if at != point.location() => {
@@ -238,7 +245,7 @@ mod tests {
             (5000, (24., 20.), None, false),
         ] {
             let (mut g, _) = captured();
-            g.capture(0, None);
+            g.capture(0, (20., 20.), None);
             let a = g.admit(g.snapshot().unwrap(), 0, (0., 0.)).unwrap();
             let down = g.down(a, (10., 20.)).unwrap();
             assert!(g.dispatch(down));
@@ -257,7 +264,7 @@ mod tests {
     #[test]
     fn handoff_before_local_release_retires_placement_but_still_posts_up() {
         let (mut g, _) = captured();
-        g.capture(0, None);
+        g.capture(0, (20., 20.), None);
         let a = g.admit(g.snapshot().unwrap(), 0, (0., 0.)).unwrap();
         let down = g.down(a, (10., 20.)).unwrap();
         assert!(g.dispatch(down));
@@ -279,7 +286,7 @@ mod tests {
         ] {
             let ms = |n| Stamp(Duration::from_millis(n));
             let (mut g, _) = captured();
-            g.capture(0, None);
+            g.capture(0, (20., 20.), None);
             let a = g.admit(g.snapshot().unwrap(), 0, (0., 0.)).unwrap();
             g.down(a, (10., 20.)).unwrap();
             g.sample(LeftUp, ms(88), Raw((20., 20.)));
@@ -340,7 +347,7 @@ mod tests {
             g.sample(LeftDrag((1., 0.)), t(ns), Raw((x, 10.)));
             let receipt = g.follow(0, false).unwrap();
             let p = g.motion(receipt, (x, 10.), false).unwrap();
-            assert!(g.dispatch(p));
+            assert_eq!(g.dispatch(p), p.moved);
             (p, g.can_place(p, b, t(ns)))
         };
         assert!(!drag(1, 11.).1);
@@ -496,7 +503,7 @@ mod tests {
             assert_eq!(g.captured_point(receipt, Raw(hidden), pending), last);
         }
         let next = g
-            .capture(0, Some((g.snapshot().unwrap(), (0., 0.))))
+            .capture(0, (20., 20.), Some((g.snapshot().unwrap(), (0., 0.))))
             .unwrap();
         assert_eq!(g.captured_point(next, Raw((42., 45.)), pending), (42., 45.));
     }
