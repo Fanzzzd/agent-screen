@@ -163,7 +163,7 @@ impl HelpCard {
         let label = phone.label();
         let fit = picture(phone.info.logical_size());
         let picture = match self.phone_streams.read(cx).frame(&id) {
-            Some(frame) => crate::ui::kit::cv_surface(frame)
+            Some(frame) => gpui::surface(frame)
                 .object_fit(ObjectFit::Contain)
                 .size_full()
                 .into_any_element(),

@@ -5,7 +5,6 @@ use crate::i18n::t;
 use crate::mac::permissions::{self, Permission};
 use crate::mac::{assist, notify, update};
 use crate::ui::setup::{self, Setup};
-use futures::FutureExt;
 use gpui::{
     App, AppContext, Context, TitlebarOptions, WindowBounds, WindowKind, WindowOptions, point, px,
     size,
@@ -111,9 +110,9 @@ impl Shell {
             return;
         }
         if let Some(after) = after {
-            self.dock_opens.setup_actions.push(after);
+            self.dock_opens.setup_action = Some(after);
         }
-        if self.dock_opens.setup.is_some() {
+        if self.dock_opens.setup.is_opening() {
             return;
         }
         // In the Dock and the app switcher while the window is open, so it
@@ -134,35 +133,52 @@ impl Shell {
                 appears_transparent: true,
                 traffic_light_position: Some(point(px(14.), px(14.))),
             }),
-            focus: true,
-            show: true,
+            focus: false,
+            show: false,
             kind: WindowKind::Normal,
             is_resizable: false,
             is_minimizable: false,
             ..Default::default()
         };
-        let (tx, rx) = futures::channel::oneshot::channel();
-        self.dock_opens.setup = Some(rx.shared());
+        let (generation, tx) = self.dock_opens.setup.begin();
         let open = cx.open_window(options, move |window, cx| {
             cx.new(|cx| Setup::new(weak, status, window, cx))
         });
         cx.spawn(async move |this, cx| {
             let opened = open.await;
             this.update(cx, |shell, cx| {
-                shell.dock_opens.setup = None;
+                if !shell.dock_opens.setup.finish(generation) {
+                    if let Ok(handle) = opened {
+                        cx.defer(move |cx| {
+                            handle
+                                .update(cx, |_, window, _| window.remove_window())
+                                .ok();
+                        });
+                    }
+                    return;
+                }
                 match opened {
                     Ok(handle) => {
                         shell.setup = Some(handle);
                         shell.push_setup(cx);
                         Self::probe_agents(cx);
                         Self::check_aerospace(cx);
-                        for action in shell.dock_opens.setup_actions.drain(..) {
-                            handle.update(cx, |setup, _, cx| action(setup, cx)).ok();
-                        }
+                        let action = shell.dock_opens.setup_action.take();
+                        handle
+                            .update(cx, |setup, window, cx| {
+                                if let Some(action) = action {
+                                    action(setup, cx);
+                                }
+                                super::show_dock_window(window, true);
+                            })
+                            .ok();
                         cx.activate(true);
                     }
                     Err(error) => {
-                        shell.dock_opens.setup_actions.clear();
+                        shell.dock_opens.setup_action = None;
+                        if !shell.dock_windows_open() {
+                            leave_dock(cx);
+                        }
                         tracing::info!("setup window: {error}");
                     }
                 }
@@ -193,7 +209,8 @@ impl Shell {
     }
 
     pub(crate) fn close_setup(&mut self, cx: &mut Context<Self>) {
-        self.dock_opens.setup_actions.clear();
+        self.dock_opens.setup.cancel();
+        self.dock_opens.setup_action = None;
         if let Some(handle) = self.setup.take() {
             // After this update: closing it tells `window_closed`, which
             // needs the shell.

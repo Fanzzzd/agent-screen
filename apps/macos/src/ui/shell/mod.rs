@@ -621,25 +621,89 @@ pub(crate) struct AutonomyItems {
     pub unrestricted: bool,
 }
 
+/// Shows a Dock window created with `show: false, focus: false` synchronously
+/// once its generation check passes, avoiding both cancelled-open flicker and
+/// the one-turn async delay of GPUI's `activate_window()`.
+pub(super) fn show_dock_window(window: &mut gpui::Window, activate: bool) {
+    if let Some(ns) = native::ns_window(window) {
+        if let Some(view) = ns.contentView() {
+            view.setNeedsDisplay(true);
+        }
+        if activate {
+            ns.makeKeyAndOrderFront(None);
+        } else {
+            ns.orderFront(None);
+        }
+        window.refresh();
+    }
+}
+
 /// Shared completion handle for an in-flight async `open_window` call.
 pub(crate) type WindowOpen = futures::future::Shared<futures::channel::oneshot::Receiver<()>>;
 
 /// Deferred update queued for Settings while its window is opening.
 pub(super) type SetupAction = Box<dyn FnOnce(&mut Setup, &mut Context<Setup>)>;
 
+/// Tracks one in-flight async Dock-window open with a monotonic generation so
+/// closing or resetting while `open_window` is pending invalidates the stale
+/// completion instead of installing or activating a closed window.
+#[derive(Default)]
+pub(super) struct DockSlot {
+    generation: u64,
+    open: Option<WindowOpen>,
+}
+
+impl DockSlot {
+    pub(super) fn is_opening(&self) -> bool {
+        self.open.is_some()
+    }
+
+    pub(super) fn pending(&self) -> Option<WindowOpen> {
+        self.open.clone()
+    }
+
+    pub(super) fn begin(&mut self) -> (u64, futures::channel::oneshot::Sender<()>) {
+        use futures::FutureExt;
+        self.generation = self.generation.wrapping_add(1);
+        let (tx, rx) = futures::channel::oneshot::channel();
+        self.open = Some(rx.shared());
+        (self.generation, tx)
+    }
+
+    /// Clears the pending handle and returns `true` only when `generation` still
+    /// matches the active open.
+    pub(super) fn finish(&mut self, generation: u64) -> bool {
+        if self.generation == generation && self.open.is_some() {
+            self.open = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Invalidates any in-flight open so its completion removes the late window.
+    pub(super) fn cancel(&mut self) {
+        if self.open.take().is_some() {
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+}
+
 /// Tracks in-flight async Dock-window opens so rapid requests coalesce and
 /// `debugShow` waits for the window before replying.
 #[derive(Default)]
 pub(super) struct DockOpens {
-    pub setup: Option<WindowOpen>,
-    pub setup_actions: Vec<SetupAction>,
-    pub recordings: Option<WindowOpen>,
-    pub displays: Option<WindowOpen>,
+    pub setup: DockSlot,
+    pub setup_action: Option<SetupAction>,
+    pub recordings: DockSlot,
+    pub displays: DockSlot,
+    /// Latest `(preview, activate)` intent received while Displays is opening.
+    pub displays_pending: Option<(Option<&'static str>, bool)>,
 }
 
 impl DockOpens {
     pub(super) fn any(&self) -> bool {
-        self.setup.is_some() || self.recordings.is_some() || self.displays.is_some()
+        self.setup.is_opening() || self.recordings.is_opening() || self.displays.is_opening()
     }
 }
 
@@ -647,9 +711,9 @@ impl Shell {
     /// In-flight Dock-window opens, so `debugShow` waits for them before replying.
     pub(crate) fn pending_window_opens(&self) -> Vec<WindowOpen> {
         [
-            self.dock_opens.setup.clone(),
-            self.dock_opens.recordings.clone(),
-            self.dock_opens.displays.clone(),
+            self.dock_opens.setup.pending(),
+            self.dock_opens.recordings.pending(),
+            self.dock_opens.displays.pending(),
         ]
         .into_iter()
         .flatten()

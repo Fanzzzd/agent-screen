@@ -68,19 +68,3 @@ pub(crate) fn clock(seconds: u64) -> String {
 pub(crate) fn tabular() -> gpui::FontFeatures {
     gpui::FontFeatures::new([(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)])
 }
-
-/// Adapt a `core-video` pixel buffer to GPUI's `objc2-core-video` surface element.
-pub(crate) fn cv_surface(frame: core_video::pixel_buffer::CVPixelBuffer) -> gpui::Surface {
-    use core_foundation::base::TCFType;
-    use objc2_core_foundation::CFRetained;
-    use objc2_core_video::CVPixelBuffer;
-    use std::mem::ManuallyDrop;
-    use std::ptr::NonNull;
-
-    let frame = ManuallyDrop::new(frame);
-    let raw = frame.as_concrete_TypeRef().cast::<CVPixelBuffer>();
-    // SAFETY: `frame` owns a valid +1 non-null CoreVideo pixel buffer; `ManuallyDrop`
-    // suppresses `core-video`'s `CFRelease` so ownership transfers cleanly to `CFRetained`.
-    let retained = unsafe { CFRetained::from_raw(NonNull::new_unchecked(raw)) };
-    gpui::surface(retained)
-}

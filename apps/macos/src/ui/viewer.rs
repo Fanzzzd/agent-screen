@@ -23,7 +23,7 @@ use gpui::{
     FocusHandle, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Role, ScrollDelta, ScrollEvent,
     SharedString, StatefulInteractiveElement, Styled, TouchPhase, UTF16Selection, WeakEntity,
-    Window, canvas, div, point, prelude::FluentBuilder, px, size, svg,
+    Window, canvas, div, point, prelude::FluentBuilder, px, size, surface, svg,
 };
 use std::cell::Cell;
 use std::ops::Range;
@@ -1366,21 +1366,17 @@ impl Viewer {
         &self,
         id: DisplayId,
         size: (f64, f64),
-        frame: Option<core_video::pixel_buffer::CVPixelBuffer>,
+        frame: Option<objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>>,
         pointer: Option<crate::model::AgentPointer>,
         outline: Option<(Hsla, f32)>,
         typing: Option<(FocusHandle, Entity<Viewer>)>,
         theme: &Theme,
     ) -> impl IntoElement {
         let frame_pixels = crate::mac::click_diagnostics::enabled()
-            .then(|| {
-                frame
-                    .as_ref()
-                    .map(|f| [f.get_width_of_plane(0), f.get_height_of_plane(0)])
-            })
+            .then(|| frame.as_deref().map(crate::mac::capture::plane0_size))
             .flatten();
         let picture = match frame {
-            Some(frame) => super::kit::cv_surface(frame)
+            Some(frame) => surface(frame)
                 .object_fit(ObjectFit::Contain)
                 .size_full()
                 .into_any_element(),
@@ -1483,9 +1479,9 @@ impl Viewer {
         // orientation: when the phone rotates to landscape while `wm size`
         // still reports portrait, `surface` fits the landscape frame, so
         // `content_rect` and `map_viewer_point` must follow it.
-        let frame_dims = frame.as_ref().and_then(|f| {
-            let (w, h) = (f.get_width() as u32, f.get_height() as u32);
-            (w > 0 && h > 0).then_some((w, h))
+        let frame_dims = frame.as_deref().and_then(|f| {
+            let (w, h) = crate::mac::capture::pixel_size(f);
+            (w > 0 && h > 0).then_some((w as u32, h as u32))
         });
         let (size, screen_size) = oriented_phone_sizes(
             frame_dims,
@@ -1715,7 +1711,7 @@ impl Viewer {
         let ratio = theme::phone_screen_ratio(phone.info.platform);
         let has_frame = frame.is_some();
         let picture = match frame {
-            Some(frame) => super::kit::cv_surface(frame)
+            Some(frame) => surface(frame)
                 .object_fit(ObjectFit::Contain)
                 .size_full()
                 .into_any_element(),

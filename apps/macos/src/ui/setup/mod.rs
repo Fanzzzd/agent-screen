@@ -343,11 +343,27 @@ impl Setup {
         if self.pane != pane {
             self.pane = pane;
             self.scroll.set_offset(gpui::point(px(0.), px(0.)));
+            let view = cx.entity().downgrade();
             if self.confirm.is_some_and(|c| c.pane() != pane) {
-                tell(&self.shell, cx, Shell::close_confirm);
+                let view = view.clone();
+                tell(&self.shell, cx, move |shell, cx| {
+                    if view
+                        .read_with(cx, |s, _| s.pane)
+                        .is_ok_and(|cur| shell.confirm_for_other_pane(cur))
+                    {
+                        shell.close_confirm(cx);
+                    }
+                });
             }
             if pane != Pane::Permissions && self.reset != ResetStep::Idle {
-                tell(&self.shell, cx, Shell::cancel_reset);
+                tell(&self.shell, cx, move |shell, cx| {
+                    if view
+                        .read_with(cx, |s, _| s.pane)
+                        .is_ok_and(|cur| cur != Pane::Permissions)
+                    {
+                        shell.cancel_reset(cx);
+                    }
+                });
             }
         }
         cx.notify();

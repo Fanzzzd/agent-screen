@@ -517,6 +517,9 @@ impl Shell {
         }
         self.close_picker(true, cx);
         self.close_setup(cx);
+        self.dock_opens.recordings.cancel();
+        self.dock_opens.displays.cancel();
+        self.dock_opens.displays_pending = None;
         for handle in [
             self.recordings.take().map(gpui::AnyWindowHandle::from),
             self.displays.take().map(gpui::AnyWindowHandle::from),

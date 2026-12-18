@@ -153,6 +153,7 @@ impl Shell {
             }
             "recordings" => self.open_recordings(cx),
             "recordings-close" => {
+                self.dock_opens.recordings.cancel();
                 if let Some(handle) = self.recordings.take() {
                     cx.defer(move |cx| {
                         handle
@@ -174,6 +175,8 @@ impl Shell {
                 self.open_displays(preview, false, cx);
             }
             "displays-close" => {
+                self.dock_opens.displays.cancel();
+                self.dock_opens.displays_pending = None;
                 if let Some(handle) = self.displays.take() {
                     cx.defer(move |cx| {
                         handle
@@ -208,6 +211,10 @@ impl Shell {
                             .update(cx, |_, window, _| window.remove_window())
                             .ok();
                     });
+                } else if self.dock_opens.setup.is_opening() {
+                    self.dock_opens.setup.cancel();
+                    self.dock_opens.setup_action = None;
+                    self.forget_setup(cx);
                 }
             }
             // A pane, as a click in the sidebar selects it, even while

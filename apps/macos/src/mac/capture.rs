@@ -7,12 +7,18 @@
 //! twin (`cg::unit_twin`), and each frame's screen rect is checked as well:
 //! frames of another screen are dropped.
 
-use core_foundation::base::TCFType;
-use core_video::pixel_buffer::CVPixelBuffer;
+use objc2_core_foundation::CFRetained;
+use objc2_core_video::{
+    CVPixelBuffer, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
+    CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane, CVPixelBufferGetWidth,
+    CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+    CVPixelBufferUnlockBaseAddress,
+};
 use parking_lot::Mutex;
 use screencapturekit::cm::{CMSampleBufferSCExt, SCFrameStatus};
 use screencapturekit::error::{SCError, SCStreamErrorCode};
 use screencapturekit::prelude::*;
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -111,7 +117,7 @@ impl Latest {
 
     /// Store a verified frame for `serial`, update change counting if enabled,
     /// record `good_serial`, and wake waiters.
-    fn record_frame(&self, serial: u64, buffer: CVPixelBuffer, skip: f64) -> bool {
+    fn record_frame(&self, serial: u64, buffer: CFRetained<CVPixelBuffer>, skip: f64) -> bool {
         self.skip_bits.store(skip.to_bits(), Ordering::Relaxed);
         if self.counting.load(Ordering::Acquire) {
             let mut guard = self.samples.lock();
@@ -152,15 +158,17 @@ const SAMPLES: usize = 3;
 /// Luma on a coarse grid below the top `skip` rows, written into `out` to
 /// avoid per-frame allocations. Locks the buffer.
 fn luma_grid_into(buffer: &CVPixelBuffer, skip: f64, out: &mut Vec<u8>) {
-    const READ_ONLY: u64 = 1;
     out.clear();
-    if buffer.lock_base_address(READ_ONLY) != 0 {
+    // SAFETY: `buffer` is a valid CVPixelBuffer; we unlock it with the same flags before returning.
+    if unsafe { CVPixelBufferLockBaseAddress(buffer, CVPixelBufferLockFlags::ReadOnly) } != 0 {
         return;
     }
-    let (width, height) = (buffer.get_width_of_plane(0), buffer.get_height_of_plane(0));
-    let row_bytes = buffer.get_bytes_per_row_of_plane(0);
-    // SAFETY: the base address is locked read-only just above and stays valid until `unlock_base_address` at the end of this function.
-    let base = unsafe { buffer.get_base_address_of_plane(0) }
+    let (width, height) = (
+        CVPixelBufferGetWidthOfPlane(buffer, 0),
+        CVPixelBufferGetHeightOfPlane(buffer, 0),
+    );
+    let row_bytes = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0);
+    let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0)
         .cast::<u8>()
         .cast_const();
     #[expect(
@@ -184,7 +192,10 @@ fn luma_grid_into(buffer: &CVPixelBuffer, skip: f64, out: &mut Vec<u8>) {
             }
         }
     }
-    buffer.unlock_base_address(READ_ONLY);
+    // SAFETY: matches the successful `CVPixelBufferLockBaseAddress` call above.
+    unsafe {
+        CVPixelBufferUnlockBaseAddress(buffer, CVPixelBufferLockFlags::ReadOnly);
+    }
 }
 
 /// Whether `now` differs visibly from `before`.
@@ -206,18 +217,32 @@ fn changed(before: &[u8], now: &[u8]) -> bool {
         .is_some()
 }
 
-pub(crate) struct Frame(pub CVPixelBuffer);
+pub(crate) struct Frame(pub CFRetained<CVPixelBuffer>);
 // SAFETY: CVPixelBuffer is a retained, immutable CF object; moving it between threads is safe.
 unsafe impl Send for Frame {}
 
+pub(crate) fn pixel_size(buffer: &CVPixelBuffer) -> (usize, usize) {
+    (
+        CVPixelBufferGetWidth(buffer),
+        CVPixelBufferGetHeight(buffer),
+    )
+}
+
+pub(crate) fn plane0_size(buffer: &CVPixelBuffer) -> [usize; 2] {
+    [
+        CVPixelBufferGetWidthOfPlane(buffer, 0),
+        CVPixelBufferGetHeightOfPlane(buffer, 0),
+    ]
+}
+
 impl Frame {
     pub(crate) fn size(&self) -> (usize, usize) {
-        (self.0.get_width(), self.0.get_height())
+        pixel_size(&self.0)
     }
 }
 
 impl Latest {
-    pub(crate) fn take(&self) -> Option<CVPixelBuffer> {
+    pub(crate) fn take(&self) -> Option<CFRetained<CVPixelBuffer>> {
         self.frames.lock().pending.take().map(|f| f.0)
     }
 
@@ -414,13 +439,13 @@ impl Capture {
                     tracing::info!("display {display_id}: the stream shows it again");
                 }
                 let raw = sample.image_buffer_ptr_borrowed();
-                if raw.is_null() {
+                let Some(ptr) = NonNull::new(raw.cast::<CVPixelBuffer>()) else {
                     return;
-                }
+                };
                 // Retain: the sample buffer goes away after this callback.
-                // SAFETY: `raw` is non-null (checked above) and points at the sample's CVImageBuffer, which stays alive
-                // for this callback. The get rule retains it, so the wrapper owns its own +1.
-                let buffer = unsafe { CVPixelBuffer::wrap_under_get_rule(raw.cast()) };
+                // SAFETY: `ptr` is non-null and points at the sample's CVImageBuffer, which stays alive
+                // for this callback. `CFRetained::retain` increments its refcount so we own a +1 reference.
+                let buffer = unsafe { CFRetained::retain(ptr) };
                 let skip = 40.0 / want.height.max(1.0);
                 if latest.record_frame(serial, buffer, skip) {
                     on_frame();
@@ -531,26 +556,38 @@ mod tests {
         assert!(!changed(&before, &now));
     }
 
-    fn solid_luma_buffer(luma: u8) -> CVPixelBuffer {
-        use core_video::pixel_buffer::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
-        let buffer = CVPixelBuffer::new(
-            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-            320,
-            200,
-            None,
-        )
-        .expect("create 420f CVPixelBuffer");
-        assert_eq!(buffer.lock_base_address(0), 0);
-        let height = buffer.get_height_of_plane(0);
-        let row_bytes = buffer.get_bytes_per_row_of_plane(0);
-        // SAFETY: the buffer's base address is locked just above and stays valid until it is unlocked below.
-        let base = unsafe { buffer.get_base_address_of_plane(0) }.cast::<u8>();
+    fn solid_luma_buffer(luma: u8) -> CFRetained<CVPixelBuffer> {
+        use objc2_core_video::{
+            CVPixelBufferCreate, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+        };
+        let mut raw: *mut CVPixelBuffer = std::ptr::null_mut();
+        // SAFETY: `raw` is a valid out-pointer; null allocator and attributes are allowed.
+        let status = unsafe {
+            CVPixelBufferCreate(
+                None,
+                320,
+                200,
+                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                None,
+                NonNull::from(&mut raw),
+            )
+        };
+        assert_eq!(status, 0, "create 420f CVPixelBuffer");
+        // SAFETY: `CVPixelBufferCreate` succeeded and returned a +1 owned non-null CVPixelBuffer.
+        let buffer = unsafe { CFRetained::from_raw(NonNull::new(raw).expect("non-null buffer")) };
+        // SAFETY: `buffer` is valid; unlocked before returning.
+        let lock_status =
+            unsafe { CVPixelBufferLockBaseAddress(&buffer, CVPixelBufferLockFlags::empty()) };
+        assert_eq!(lock_status, 0);
+        let height = CVPixelBufferGetHeightOfPlane(&buffer, 0);
+        let row_bytes = CVPixelBufferGetBytesPerRowOfPlane(&buffer, 0);
+        let base = CVPixelBufferGetBaseAddressOfPlane(&buffer, 0).cast::<u8>();
         assert!(!base.is_null());
         // SAFETY: `base` points at height * row_bytes writable bytes of the locked plane.
         unsafe {
             std::ptr::write_bytes(base, luma, height * row_bytes);
+            CVPixelBufferUnlockBaseAddress(&buffer, CVPixelBufferLockFlags::empty());
         }
-        buffer.unlock_base_address(0);
         buffer
     }
 

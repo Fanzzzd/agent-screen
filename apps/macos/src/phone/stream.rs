@@ -17,11 +17,11 @@ use super::{android, frame, ios_mirroring, ios_sim, ios_usb, scrcpy};
 use agent_screen_model::phone::{
     MjpegAction, PhoneId, PhoneInfo, PhonePlatform, mjpeg_action, mjpeg_max_dim,
 };
-use core_foundation::base::TCFType;
-use core_video::pixel_buffer::{CVPixelBuffer, CVPixelBufferRef};
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{Context, Entity, EventEmitter, WeakEntity};
+use objc2_core_foundation::CFRetained;
+use objc2_core_video::CVPixelBuffer;
 use screencapturekit::cm::{CMTime, SCFrameStatus};
 use screencapturekit::prelude::*;
 use std::cell::RefCell;
@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Owning wrapper to transfer an unlocked `CVPixelBuffer` across threads.
-pub struct SendPixelBuffer(pub CVPixelBuffer);
+pub struct SendPixelBuffer(pub CFRetained<CVPixelBuffer>);
 
 // SAFETY: `CVPixelBuffer` is reference-counted with atomic retain/release and
 // is stored/transferred exclusively after writing completes.
@@ -57,7 +57,7 @@ impl LatestPhoneFrame {
         }
     }
 
-    fn store(&self, pb: CVPixelBuffer) {
+    fn store(&self, pb: CFRetained<CVPixelBuffer>) {
         *self.buffer.lock().unwrap_or_else(|e| e.into_inner()) = Some(SendPixelBuffer(pb));
         self.frame_count.fetch_add(1, Ordering::Relaxed);
     }
@@ -68,7 +68,7 @@ impl LatestPhoneFrame {
     /// a strict barrier once stopped.
     fn store_if_active(
         &self,
-        pb: CVPixelBuffer,
+        pb: CFRetained<CVPixelBuffer>,
         installed: &AtomicBool,
         broken: &AtomicBool,
     ) -> bool {
@@ -88,7 +88,7 @@ impl LatestPhoneFrame {
         broken.store(true, Ordering::Release);
     }
 
-    fn get(&self) -> Option<CVPixelBuffer> {
+    fn get(&self) -> Option<CFRetained<CVPixelBuffer>> {
         self.buffer
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -169,14 +169,13 @@ impl WindowCapture {
                     {
                         return;
                     }
-                    let raw = sample.image_buffer_ptr_borrowed();
-                    if raw.is_null() {
-                        return;
-                    }
-                    let buffer =
-                        unsafe { CVPixelBuffer::wrap_under_get_rule(raw as CVPixelBufferRef) };
-                    if latest_out.store_if_active(buffer, &installed_out, &broken_out) {
-                        on_frame();
+                    let raw = sample.image_buffer_ptr_borrowed().cast::<CVPixelBuffer>();
+                    if let Some(ptr) = std::ptr::NonNull::new(raw) {
+                        // SAFETY: `ptr` is the live sample's CVImageBuffer for this callback.
+                        let buffer = unsafe { CFRetained::retain(ptr) };
+                        if latest_out.store_if_active(buffer, &installed_out, &broken_out) {
+                            on_frame();
+                        }
                     }
                 },
                 SCStreamOutputType::Screen,
@@ -531,7 +530,7 @@ impl PhoneStreams {
         self.entries.get(id).is_some_and(|e| !e.wants.is_empty())
     }
 
-    pub fn frame(&self, id: &str) -> Option<CVPixelBuffer> {
+    pub fn frame(&self, id: &str) -> Option<CFRetained<CVPixelBuffer>> {
         self.entries.get(id).and_then(|e| e.latest.get())
     }
 

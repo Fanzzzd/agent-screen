@@ -99,6 +99,7 @@ pub(super) async fn debug_show(
     }
     queue_previews(core, connection, p, id, &surface, cx)?;
     if let Some(shown) = settings_surfaces(core, id, &surface, cx)? {
+        wait_dock_opens(cx).await;
         return Ok(shown);
     }
     if let Some(shown) = waiting_surfaces(core, p, id, &surface, cx)? {
@@ -111,7 +112,7 @@ pub(super) async fn debug_show(
     // Back menu there instead of at the pointer.
     let menu_at = p.number("x").zip(p.number("y"));
     let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
-    let pending = shell
+    shell
         .update(cx, |shell, cx| {
             shell.debug_menu_at = menu_at;
             shell.debug_phone = p.string("phoneId").filter(|s| !s.is_empty());
@@ -120,17 +121,27 @@ pub(super) async fn debug_show(
             // the next real one.
             shell.debug_menu_at = None;
             shell.debug_phone = None;
-            shown.map(|()| shell.pending_window_opens())
+            shown
         })
         .map_err(|e| ControlError::failed(e.to_string()))?
         .map_err(ControlError::invalid)?;
-    for open in pending {
-        open.await.ok();
-    }
+    wait_dock_opens(cx).await;
     cx.background_executor()
         .timer(Duration::from_millis(900))
         .await;
     Ok(json!({}))
+}
+
+async fn wait_dock_opens(cx: &mut AsyncApp) {
+    let Some(shell) = crate::ui::shell::current() else {
+        return;
+    };
+    let pending = shell
+        .update(cx, |shell, _| shell.pending_window_opens())
+        .unwrap_or_default();
+    for open in pending {
+        open.await.ok();
+    }
 }
 
 fn on_stage_or_waiting(

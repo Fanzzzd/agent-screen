@@ -12,8 +12,8 @@ use agent_screen_model::scrcpy::{
     self as proto, CODEC_H264, DEVICE_NAME_LEN, HEADER_LEN, Header, KeyAction, Position,
     TouchAction,
 };
-use core_foundation::base::TCFType;
-use core_video::pixel_buffer::{CVPixelBuffer, CVPixelBufferRef};
+use objc2_core_foundation::CFRetained;
+use objc2_core_video::CVPixelBuffer;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -83,7 +83,7 @@ unsafe extern "C" {
         data: *const u8,
         len: usize,
         status: *mut i32,
-    ) -> CVPixelBufferRef;
+    ) -> *mut CVPixelBuffer;
 }
 
 /// `kVTInvalidSessionErr`: the decoder rebuilt its session and needs a key frame.
@@ -117,12 +117,12 @@ impl Decoder {
     }
 
     /// Decode one AVCC access unit synchronously.
-    pub fn decode(&mut self, avcc: &[u8]) -> Result<Option<CVPixelBuffer>, i32> {
+    pub fn decode(&mut self, avcc: &[u8]) -> Result<Option<CFRetained<CVPixelBuffer>>, i32> {
         let mut status = 0;
         let raw = unsafe {
             ASVideoDecoderDecodeAvcc(self.0.as_ptr(), avcc.as_ptr(), avcc.len(), &mut status)
         };
-        let frame = (!raw.is_null()).then(|| unsafe { CVPixelBuffer::wrap_under_create_rule(raw) });
+        let frame = NonNull::new(raw).map(|ptr| unsafe { CFRetained::from_raw(ptr) });
         if status != 0 && frame.is_none() {
             return Err(status);
         }
@@ -551,7 +551,7 @@ impl Session {
     /// second while `app_process` boots): call off the main thread.
     pub fn start(
         serial: &str,
-        on_frame: impl Fn(CVPixelBuffer) + Send + 'static,
+        on_frame: impl Fn(CFRetained<CVPixelBuffer>) + Send + 'static,
     ) -> Result<Session, String> {
         let jar = server_path().ok_or(
             "scrcpy-server is missing; run apps/macos/scripts/scrcpy.sh or set AGENTSCREEN_SCRCPY_SERVER",
@@ -860,7 +860,7 @@ fn read_video(
     control: &Control,
     stop: &AtomicBool,
     frames: &AtomicU64,
-    on_frame: &dyn Fn(CVPixelBuffer),
+    on_frame: &dyn Fn(CFRetained<CVPixelBuffer>),
 ) -> String {
     let mut decoder = match Decoder::new() {
         Ok(d) => d,
@@ -1407,17 +1407,17 @@ mod tests {
     }
 
     fn live_one(serial: &str) {
-        use core_video::pixel_buffer::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+        use objc2_core_video as cv;
         let size = android::probe_size(serial).expect("wm size");
         let arrivals: Arc<Mutex<Vec<Instant>>> = Arc::default();
         let bad: Arc<AtomicU64> = Arc::default();
         let started = Instant::now();
         let session = {
-            let arrivals = arrivals.clone();
-            let bad = bad.clone();
+            let (arrivals, bad) = (arrivals.clone(), bad.clone());
             Session::start(serial, move |pb| {
-                let ok = pb.get_pixel_format() == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-                    && !unsafe { CVPixelBufferGetIOSurface(pb.as_concrete_TypeRef()) }.is_null();
+                let ok = cv::CVPixelBufferGetPixelFormatType(&pb)
+                    == cv::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                    && !unsafe { CVPixelBufferGetIOSurface(std::ptr::from_ref(&*pb)) }.is_null();
                 if !ok {
                     bad.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1600,6 +1600,6 @@ mod tests {
     }
 
     unsafe extern "C" {
-        fn CVPixelBufferGetIOSurface(pb: CVPixelBufferRef) -> *const c_void;
+        fn CVPixelBufferGetIOSurface(pb: *const CVPixelBuffer) -> *const c_void;
     }
 }

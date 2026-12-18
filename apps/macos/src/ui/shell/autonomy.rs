@@ -8,7 +8,6 @@ use crate::ui::input_bar;
 use crate::ui::recordings::Recordings;
 use crate::ui::setup;
 use agent_screen_model::glow::{self, Glow};
-use futures::FutureExt;
 use gpui::{
     App, AppContext, Context, Task, TitlebarOptions, WindowBounds, WindowKind, WindowOptions,
     point, px, size,
@@ -392,6 +391,11 @@ impl Shell {
         self.push_setup(cx);
     }
 
+    /// Whether an inline confirmation is active for a pane other than `pane`.
+    pub(crate) fn confirm_for_other_pane(&self, pane: agent_screen_model::settings::Pane) -> bool {
+        self.confirm.is_some_and(|c| c.pane() != pane)
+    }
+
     /// Whether Settings shows YOLO's confirmation, for `debugAutonomy`.
     pub(crate) fn yolo_confirming(&self) -> bool {
         self.confirm == Some(agent_screen_model::settings::Confirm::Yolo)
@@ -422,6 +426,14 @@ impl Shell {
             }
             return;
         }
+        if self.dock_opens.displays.is_opening() {
+            if activate {
+                cx.set_activation_policy(gpui::ActivationPolicy::Regular);
+            }
+            let prev_activate = self.dock_opens.displays_pending.is_some_and(|(_, a)| a);
+            self.dock_opens.displays_pending = Some((preview, prev_activate || activate));
+            return;
+        }
         if activate {
             cx.set_activation_policy(gpui::ActivationPolicy::Regular);
         }
@@ -441,20 +453,17 @@ impl Shell {
                 appears_transparent: true,
                 traffic_light_position: Some(point(px(14.), px(14.))),
             }),
-            focus: activate,
-            show: true,
+            focus: false,
+            show: false,
             kind: WindowKind::Normal,
             is_resizable: false,
             is_minimizable: false,
             ..Default::default()
         };
-        if self.dock_opens.displays.is_some() {
-            return;
-        }
         let weak = cx.entity().downgrade();
         let park = self.park_state(cx);
-        let (tx, rx) = futures::channel::oneshot::channel();
-        self.dock_opens.displays = Some(rx.shared());
+        let (generation, tx) = self.dock_opens.displays.begin();
+        self.dock_opens.displays_pending = None;
         let open = cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
                 let mut displays = Displays::new(weak, preview, window, cx);
@@ -465,15 +474,41 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let opened = open.await;
             this.update(cx, |shell, cx| {
-                shell.dock_opens.displays = None;
+                if !shell.dock_opens.displays.finish(generation) {
+                    if let Ok(handle) = opened {
+                        cx.defer(move |cx| {
+                            handle
+                                .update(cx, |_, window, _| window.remove_window())
+                                .ok();
+                        });
+                    }
+                    return;
+                }
+                let pending = shell.dock_opens.displays_pending.take();
                 match opened {
                     Ok(handle) => {
                         shell.displays = Some(handle);
-                        if activate {
+                        let park = shell.park_state(cx);
+                        let should_activate = activate || pending.is_some_and(|(_, a)| a);
+                        handle
+                            .update(cx, |displays, window, cx| {
+                                if let Some((pending_preview, _)) = pending {
+                                    displays.show(pending_preview, cx);
+                                }
+                                displays.set_park(park, cx);
+                                super::show_dock_window(window, should_activate);
+                            })
+                            .ok();
+                        if should_activate {
                             cx.activate(true);
                         }
                     }
-                    Err(error) => tracing::warn!("displays window: {error}"),
+                    Err(error) => {
+                        if !shell.dock_windows_open() {
+                            super::bootstrap::leave_dock(cx);
+                        }
+                        tracing::warn!("displays window: {error}");
+                    }
                 }
             })
             .ok();
@@ -518,6 +553,9 @@ impl Shell {
             cx.activate(true);
             return;
         }
+        if self.dock_opens.recordings.is_opening() {
+            return;
+        }
         cx.set_activation_policy(gpui::ActivationPolicy::Regular);
         let (display_id, bounds) =
             self.window_home(size(px(1060.), px(680.)), size(px(0.), px(0.)), cx);
@@ -529,27 +567,40 @@ impl Shell {
                 ..Default::default()
             }),
             window_min_size: Some(size(px(720.), px(440.))),
-            focus: true,
-            show: true,
+            focus: false,
+            show: false,
             kind: WindowKind::Normal,
             ..Default::default()
         };
-        if self.dock_opens.recordings.is_some() {
-            return;
-        }
-        let (tx, rx) = futures::channel::oneshot::channel();
-        self.dock_opens.recordings = Some(rx.shared());
+        let (generation, tx) = self.dock_opens.recordings.begin();
         let open = cx.open_window(options, |_, cx| cx.new(Recordings::new));
         cx.spawn(async move |this, cx| {
             let opened = open.await;
             this.update(cx, |shell, cx| {
-                shell.dock_opens.recordings = None;
+                if !shell.dock_opens.recordings.finish(generation) {
+                    if let Ok(handle) = opened {
+                        cx.defer(move |cx| {
+                            handle
+                                .update(cx, |_, window, _| window.remove_window())
+                                .ok();
+                        });
+                    }
+                    return;
+                }
                 match opened {
                     Ok(handle) => {
                         shell.recordings = Some(handle);
+                        handle
+                            .update(cx, |_, window, _| super::show_dock_window(window, true))
+                            .ok();
                         cx.activate(true);
                     }
-                    Err(error) => tracing::warn!("recordings window: {error}"),
+                    Err(error) => {
+                        if !shell.dock_windows_open() {
+                            super::bootstrap::leave_dock(cx);
+                        }
+                        tracing::warn!("recordings window: {error}");
+                    }
                 }
             })
             .ok();

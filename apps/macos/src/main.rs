@@ -78,7 +78,6 @@ mod park_side;
     clippy::let_underscore_must_use,
     clippy::needless_continue,
     clippy::or_fun_call,
-    clippy::ptr_as_ptr,
     clippy::redundant_closure_for_method_calls,
     clippy::too_many_lines,
     clippy::undocumented_unsafe_blocks,

@@ -2,14 +2,14 @@
 //! `CVPixelBuffer`s so GPUI's Metal `surface` element draws live phone screens
 //! with zero-copy GPU texture binding, identical to virtual Agent Displays.
 
-use core_foundation::base::TCFType;
-use core_foundation::data::CFData;
-use core_foundation::dictionary::CFDictionary;
-use core_foundation::string::CFString;
-use core_video::pixel_buffer::{
-    CVPixelBuffer, CVPixelBufferRef, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+use objc2_core_foundation::{CFData, CFDictionary, CFRetained, CFString};
+use objc2_core_video::{
+    CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane,
+    CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+    CVPixelBufferUnlockBaseAddress, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
 };
 use std::ffi::c_void;
+use std::ptr::NonNull;
 
 #[link(name = "ImageIO", kind = "framework")]
 unsafe extern "C" {
@@ -35,18 +35,6 @@ unsafe extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFRelease(object: *const c_void);
-}
-
-#[link(name = "CoreVideo", kind = "framework")]
-unsafe extern "C" {
-    fn CVPixelBufferCreate(
-        allocator: *const c_void,
-        width: usize,
-        height: usize,
-        pixel_format: u32,
-        pixel_buffer_attributes: *const c_void,
-        pixel_buffer_out: *mut CVPixelBufferRef,
-    ) -> i32;
 }
 
 struct CfGuard(*mut c_void);
@@ -75,13 +63,16 @@ pub fn png_dimensions(data: &[u8]) -> Option<(u32, u32)> {
 pub fn decode_to_pixel_buffer(
     bytes: &[u8],
     max_dim: Option<usize>,
-) -> Result<(CVPixelBuffer, u32, u32), String> {
+) -> Result<(CFRetained<CVPixelBuffer>, u32, u32), String> {
     if bytes.is_empty() {
         return Err("empty image data".into());
     }
-    let cf_data = CFData::from_buffer(bytes);
+    let cf_data = CFData::from_bytes(bytes);
     let source = unsafe {
-        CGImageSourceCreateWithData(cf_data.as_concrete_TypeRef().cast(), std::ptr::null())
+        CGImageSourceCreateWithData(
+            CFRetained::as_ptr(&cf_data).as_ptr().cast(),
+            std::ptr::null(),
+        )
     };
     if source.is_null() {
         return Err("could not create CGImageSource".into());
@@ -152,77 +143,87 @@ pub fn rgba_to_nv12_pixel_buffer(
     rgba: &[u8],
     width: usize,
     height: usize,
-) -> Result<CVPixelBuffer, String> {
-    let iosurface_key = CFString::from_static_string("IOSurfaceProperties");
-    let empty_dict = CFDictionary::<CFString, CFString>::from_CFType_pairs(&[]);
-    let attrs = CFDictionary::from_CFType_pairs(&[(iosurface_key, empty_dict.as_CFType())]);
+) -> Result<CFRetained<CVPixelBuffer>, String> {
+    let iosurface_key = CFString::from_static_str("IOSurfaceProperties");
+    let empty_dict = CFDictionary::<CFString, CFString>::empty();
+    let attrs = CFDictionary::from_slices(&[&*iosurface_key], &[&*empty_dict]);
 
-    let mut raw: CVPixelBufferRef = std::ptr::null_mut();
+    let mut raw: *mut CVPixelBuffer = std::ptr::null_mut();
     let status = unsafe {
         CVPixelBufferCreate(
-            std::ptr::null(),
+            None,
             width,
             height,
             kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-            attrs.as_concrete_TypeRef().cast(),
-            &mut raw,
+            Some(attrs.as_opaque()),
+            NonNull::from(&mut raw),
         )
     };
-    if status != 0 || raw.is_null() {
+    let Some(ptr) = NonNull::new(raw).filter(|_| status == 0) else {
         return Err(format!("CVPixelBufferCreate failed ({status})"));
-    }
-    let pb = unsafe { CVPixelBuffer::wrap_under_create_rule(raw) };
-    if pb.lock_base_address(0) != 0 {
-        return Err("could not lock CVPixelBuffer".into());
-    }
-
-    let y_stride = pb.get_bytes_per_row_of_plane(0);
-    let uv_stride = pb.get_bytes_per_row_of_plane(1);
-    let y_base = unsafe { pb.get_base_address_of_plane(0) } as *mut u8;
-    let uv_base = unsafe { pb.get_base_address_of_plane(1) } as *mut u8;
-
-    if !y_base.is_null() && !uv_base.is_null() {
-        // Full-range BT.601 RGB -> YCbCr conversion (matches GPUI's Metal 420f shader).
-        for y in 0..height {
-            let row = &rgba[y * width * 4..(y + 1) * width * 4];
-            let y_row = unsafe { std::slice::from_raw_parts_mut(y_base.add(y * y_stride), width) };
-            for x in 0..width {
-                let r = row[x * 4] as i32;
-                let g = row[x * 4 + 1] as i32;
-                let b = row[x * 4 + 2] as i32;
-                let yv = ((77 * r + 150 * g + 29 * b + 128) >> 8).clamp(0, 255) as u8;
-                y_row[x] = yv;
-            }
-            if y % 2 == 0 {
-                let uv_row = unsafe {
-                    std::slice::from_raw_parts_mut(uv_base.add((y / 2) * uv_stride), width)
-                };
-                let next_row = &rgba[(y + 1) * width * 4..(y + 2) * width * 4];
-                for x in (0..width).step_by(2) {
-                    let r = (row[x * 4] as i32
-                        + row[(x + 1) * 4] as i32
-                        + next_row[x * 4] as i32
-                        + next_row[(x + 1) * 4] as i32)
-                        >> 2;
-                    let g = (row[x * 4 + 1] as i32
-                        + row[(x + 1) * 4 + 1] as i32
-                        + next_row[x * 4 + 1] as i32
-                        + next_row[(x + 1) * 4 + 1] as i32)
-                        >> 2;
-                    let b = (row[x * 4 + 2] as i32
-                        + row[(x + 1) * 4 + 2] as i32
-                        + next_row[x * 4 + 2] as i32
-                        + next_row[(x + 1) * 4 + 2] as i32)
-                        >> 2;
-                    let cb = (((-43 * r - 85 * g + 128 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
-                    let cr = (((128 * r - 107 * g - 21 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
-                    uv_row[x] = cb;
-                    uv_row[x + 1] = cr;
-                }
+    };
+    struct PixelBufferLock<'a>(&'a CVPixelBuffer);
+    impl Drop for PixelBufferLock<'_> {
+        fn drop(&mut self) {
+            unsafe {
+                CVPixelBufferUnlockBaseAddress(self.0, CVPixelBufferLockFlags::empty());
             }
         }
     }
-    pb.unlock_base_address(0);
+
+    let pb = unsafe { CFRetained::from_raw(ptr) };
+    if unsafe { CVPixelBufferLockBaseAddress(&pb, CVPixelBufferLockFlags::empty()) } != 0 {
+        return Err("could not lock CVPixelBuffer".into());
+    }
+    let _lock = PixelBufferLock(&pb);
+
+    let y_stride = CVPixelBufferGetBytesPerRowOfPlane(&pb, 0);
+    let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(&pb, 1);
+    let y_base = CVPixelBufferGetBaseAddressOfPlane(&pb, 0).cast::<u8>();
+    let uv_base = CVPixelBufferGetBaseAddressOfPlane(&pb, 1).cast::<u8>();
+
+    if y_base.is_null() || uv_base.is_null() {
+        return Err("could not map CVPixelBuffer plane addresses".into());
+    }
+    // Full-range BT.601 RGB -> YCbCr conversion (matches GPUI's Metal 420f shader).
+    for y in 0..height {
+        let row = &rgba[y * width * 4..(y + 1) * width * 4];
+        let y_row = unsafe { std::slice::from_raw_parts_mut(y_base.add(y * y_stride), width) };
+        for x in 0..width {
+            let r = row[x * 4] as i32;
+            let g = row[x * 4 + 1] as i32;
+            let b = row[x * 4 + 2] as i32;
+            let yv = ((77 * r + 150 * g + 29 * b + 128) >> 8).clamp(0, 255) as u8;
+            y_row[x] = yv;
+        }
+        if y % 2 == 0 {
+            let uv_row =
+                unsafe { std::slice::from_raw_parts_mut(uv_base.add((y / 2) * uv_stride), width) };
+            let next_row = &rgba[(y + 1) * width * 4..(y + 2) * width * 4];
+            for x in (0..width).step_by(2) {
+                let r = (row[x * 4] as i32
+                    + row[(x + 1) * 4] as i32
+                    + next_row[x * 4] as i32
+                    + next_row[(x + 1) * 4] as i32)
+                    >> 2;
+                let g = (row[x * 4 + 1] as i32
+                    + row[(x + 1) * 4 + 1] as i32
+                    + next_row[x * 4 + 1] as i32
+                    + next_row[(x + 1) * 4 + 1] as i32)
+                    >> 2;
+                let b = (row[x * 4 + 2] as i32
+                    + row[(x + 1) * 4 + 2] as i32
+                    + next_row[x * 4 + 2] as i32
+                    + next_row[(x + 1) * 4 + 2] as i32)
+                    >> 2;
+                let cb = (((-43 * r - 85 * g + 128 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                let cr = (((128 * r - 107 * g - 21 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                uv_row[x] = cb;
+                uv_row[x + 1] = cr;
+            }
+        }
+    }
+    drop(_lock);
     Ok(pb)
 }
 
@@ -238,7 +239,7 @@ pub fn rgba_to_nv12_pixel_buffer(
 pub fn decode_android_raw_screencap(
     bytes: &[u8],
     max_dim: Option<usize>,
-) -> Result<(CVPixelBuffer, u32, u32), String> {
+) -> Result<(CFRetained<CVPixelBuffer>, u32, u32), String> {
     let (w, h, pixels) = parse_android_raw_header(bytes)?;
     let (mut dst_w, mut dst_h) = (w, h);
     if let Some(cap) = max_dim {

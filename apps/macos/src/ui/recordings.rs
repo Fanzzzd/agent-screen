@@ -7,13 +7,14 @@ use crate::mac::{playback, recording};
 use agent_screen_model::recording_playback::{
     Scrub, ScrubCommand, Size, Support, Timeline, retained_frame,
 };
-use core_video::pixel_buffer::CVPixelBuffer;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AppContext, Bounds, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, ObjectFit, ParentElement, Pixels, Render, StatefulInteractiveElement, Styled,
-    Window, canvas, div, px,
+    Window, canvas, div, px, surface,
 };
+use objc2_core_foundation::CFRetained;
+use objc2_core_video::CVPixelBuffer;
 
 /// How far the arrow keys move the playhead.
 const ARROW_SEEK: f64 = 5.0;
@@ -30,7 +31,7 @@ pub(crate) struct Recordings {
     files: Vec<playback::Video>,
     selected: Option<usize>,
     player: Option<playback::Player>,
-    frame: Option<CVPixelBuffer>,
+    frame: Option<CFRetained<CVPixelBuffer>>,
     timeline: Timeline,
     seconds: f64,
     duration: f64,
@@ -289,8 +290,8 @@ impl Recordings {
         self.frame
             .as_ref()
             .map(|frame| Size {
-                width: theme::count_f64(frame.get_width_of_plane(0)),
-                height: theme::count_f64(frame.get_height_of_plane(0)),
+                width: theme::count_f64(objc2_core_video::CVPixelBufferGetWidthOfPlane(frame, 0)),
+                height: theme::count_f64(objc2_core_video::CVPixelBufferGetHeightOfPlane(frame, 0)),
             })
             .or(self.timeline.video)
             .unwrap_or(Size {
@@ -312,7 +313,7 @@ impl Recordings {
                 ))
                 .into_any_element()
         } else if let Some(frame) = self.frame.clone() {
-            kit::cv_surface(frame)
+            surface(frame)
                 .object_fit(ObjectFit::Contain)
                 .size_full()
                 .into_any_element()
