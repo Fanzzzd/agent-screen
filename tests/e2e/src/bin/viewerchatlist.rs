@@ -1,5 +1,6 @@
 //! Check contact and avatar selection. The default run and sweep move the mouse.
 //! hand <ms> leaves native double and triple click counting to the user.
+use agent_screen_model::model::shot_scale;
 use agent_screen_tests::{
     Control, Rect, chat_list_app, e2e_println, hid, json, kill_ours, on_screen, our_binary, out,
     run_e2e_only_en, sign_step, sleep_ms, window_titled,
@@ -75,6 +76,17 @@ enum Mode {
     Hand(u64),
 }
 
+fn require_user_display(control: &Control) -> Result<()> {
+    let state = control.call("debugDisplaysState", json!({}))?;
+    ensure!(
+        state["classes"].as_array().is_some_and(|displays| displays
+            .iter()
+            .any(|d| d["class"] == "user" && d["active"] == true)),
+        "no active User Display for Viewer pointer input"
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
     run_e2e_only_en(|| {
         let args: Vec<_> = std::env::args().skip(1).collect();
@@ -85,9 +97,10 @@ fn main() -> ExitCode {
             _ => anyhow::bail!("use no arguments, sweep or hand <ms>"),
         };
         let control = Control::connect()?;
+        require_user_display(&control)?;
         let made = control.call(
             "createDisplay",
-            json!({"sessionKey":KEY,"title":"Viewer chat list","width":1280,"height":800}),
+            json!({"sessionKey":KEY,"title":"Viewer chat list","width":1728,"height":1117}),
         )?;
         let id = made["displayId"].as_u64().context("display id")?;
         let list = List {
@@ -178,12 +191,13 @@ impl List {
     }
 
     fn measure(&self, made: &Value, mode: &Mode) -> Result<()> {
+        require_user_display(&self.control)?;
         let idle = match mode {
             Mode::Contacts => 3,
             Mode::Sweep => N * CAPS.len(),
             Mode::Hand(_) => 0,
         };
-        self.control.call(
+        let launched = self.control.call(
             "launchApp",
             json!({
                 "sessionKey":KEY,"displayId":self.id,"app":chat_list_app()?,
@@ -222,17 +236,29 @@ impl List {
             made["width"].as_f64().context("width")?,
             made["height"].as_f64().context("height")?,
         );
-        let x = window["x"].as_f64().context("x")?;
-        let y = window["y"].as_f64().context("y")?;
+        let scale = shot_scale(size);
+        let x = window["x"].as_f64().context("x")? / scale;
+        let y = window["y"].as_f64().context("y")? / scale;
         let mut points = Vec::new();
         for name in ["bob", "carol", "dave"] {
             let [left, top, w, h]: Rect = serde_json::from_value(state["rows"][name].clone())?;
             let (px, py) = on_screen(image, size, x + left + w / 2., y + top + h / 2.);
             points.push((name, px.to_string(), py.to_string()));
         }
+        require_user_display(&self.control)?;
+        ensure!(
+            viewer["portalActive"] == false,
+            "pointer already in the Viewer"
+        );
         let home = hid(&["where"])?;
         let result = if matches!(mode, Mode::Contacts) {
-            self.contacts(&state, size, x, y)
+            self.contacts(
+                &state,
+                size,
+                x,
+                y,
+                launched["pid"].as_u64().context("fixture pid")?,
+            )
         } else {
             self.sweep(&points)
         };
@@ -242,30 +268,56 @@ impl List {
         result
     }
 
-    fn contacts(&self, state: &Value, size: (f64, f64), x: f64, y: f64) -> Result<()> {
-        for (index, row) in ["bob", "carol", "dave", "alice", "carol", "bob"]
+    fn contacts(&self, state: &Value, size: (f64, f64), x: f64, y: f64, pid: u64) -> Result<()> {
+        for (index, row) in ["bob", "carol", "dave", "alice", "carol", "bob", "dave"]
             .into_iter()
             .enumerate()
         {
             let viewer = self.control.call("debugViewer", json!({}))?;
             ensure!(viewer["display"] == self.id, "Viewer changed displays");
-            let image = serde_json::from_value(viewer["image"].clone())?;
+            let image: Rect = serde_json::from_value(viewer["image"].clone())?;
             let [left, top, width, height]: Rect =
                 serde_json::from_value(state["rows"][row].clone())?;
             let avatar = index % 2 == 1;
             let offset = if avatar { 26. } else { width / 2. };
             let (px, py) = on_screen(image, size, x + left + offset, y + top + height / 2.);
-            hid(&["click", &px.to_string(), &py.to_string(), "--stay"])?;
+            let drag = index == 6;
+            let field = if avatar { "profile" } else { "selected" };
+            let before = self.read()?;
+            ensure!(before[field] != row, "already on {field}={row}");
+            let result = hid(&[
+                "portal",
+                &self.id.to_string(),
+                &image[0].to_string(),
+                &image[1].to_string(),
+                &image[2].to_string(),
+                &image[3].to_string(),
+                &px.to_string(),
+                &py.to_string(),
+                if drag { "drag" } else { "click" },
+                &pid.to_string(),
+            ])?;
+            e2e_println!("{index} {row} {result}");
+            let after = self.control.call("debugViewer", json!({}))?;
+            ensure!(
+                after["portalActive"] == false && after["portalSurrogate"].is_null(),
+                "cursor still inside after exit"
+            );
             let log = self.wait_up(index, 0)?;
             let up = &log["ups"][index];
-            let field = if avatar { "profile" } else { "selected" };
+            let effect = if drag {
+                up["drag"].as_array().is_some_and(|p| p.len() == 2)
+                    && log["selected"] == before["selected"]
+            } else {
+                up["drag"] == json!([]) && log[field] == row
+            };
             ensure!(
                 log["downs"][index]["row"] == row
                     && log["downs"][index + 1].is_null()
                     && up["row"] == row
                     && up["eventInside"] == true
                     && up["pointerInside"] == true
-                    && log[field] == row,
+                    && effect,
                 "click {index} expected {field}={row}, observed {log}"
             );
         }

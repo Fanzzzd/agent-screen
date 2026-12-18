@@ -289,7 +289,7 @@ Each script is listed under its first area. The lines with `AGENTSCREEN_INSTANCE
 
 ```sh
 # viewer-input: the user's clicks, keys, drags and scrolls in the Viewer
-AGENTSCREEN_INSTANCE=e2e cargo e2e viewerchatlist # six clicks in the Viewer must open the matching profile or select the right contact, including first Takeover and delayed AppKit dispatch. Moves the pointer. In a VM use the virtual hardware mouse for these gestures instead.
+AGENTSCREEN_INSTANCE=e2e cargo e2e viewerchatlist # local Mac only, moves the pointer. Replay relative motion from each live cursor position, check the path, six contact/avatar clicks with tremor, drag reversal, release and exit. In a VM use only the virtual hardware mouse. A VM pass alone does not verify relative motion.
 AGENTSCREEN_INSTANCE=e2e cargo e2e viewerchatlist -- sweep # moves your pointer for 640 clicks on one display. Each of eight caps gets 40 clicks idle and 40 with a 40 ms delay per button event. Reports p50, p95 and maximum read and post intervals. Use hand <ms> instead for 20 s of double and triple clicks by hand.
 cargo e2e run                 # the user's side: scrolling, the menu bar strip, focus, permission setup
 AGENTSCREEN_INSTANCE=e2e cargo e2e viewerdrag  # a title-bar drag in the Viewer stays on the display for native, tall and sheet-bearing windows, including drags ending outside the Viewer image; the first press on a background resizable window's own drag view reaches it and moves the window without resizing it; and Takeover clicks in the Viewer select and dismiss .appex pop-up menus

@@ -1,0 +1,174 @@
+//! A minimal Quartz v2 mouse packet containing an IOHID pointer and its
+//! accelerated child. No device identifiers, timestamps or global event posts.
+use super::*;
+use agent_screen_model::viewer_portal::{MotionMode, ViewerPortal};
+use objc2_core_foundation::{CFData, CFRetained};
+
+const USERS: &[Rect] = &[Rect::new(0., 0., 1440., 900.)];
+const IMAGE: Rect = Rect::new(200., 200., 640., 400.);
+const DISPLAY: Rect = Rect::new(1440., 0., 1281., 801.);
+
+fn packet(kind: CGEventType, delta: (i32, i32), absolute: bool) -> CFRetained<CGEvent> {
+    // Quartz field 0x6d contains a 28-byte header and two 32-byte IOHID events.
+    let mut data = vec![0, 0, 0, 2, 0, 1, 0x40, 0x37];
+    data.extend(kind.0.to_be_bytes());
+    data.extend([0, 92, 0x10, 0x6d]);
+    data.extend([0; 24]);
+    data.extend(2_i32.to_le_bytes());
+    let flags = 16 | i32::from(absolute);
+    for word in [
+        32,
+        17,
+        flags,
+        0,
+        -23 << 16,
+        0,
+        0,
+        0,
+        32,
+        17,
+        flags | (1 << 16),
+        1,
+        delta.0,
+        delta.1,
+        0,
+        0,
+    ] {
+        data.extend(word.to_le_bytes());
+    }
+    CGEvent::from_data(None, Some(&CFData::from_bytes(&data))).expect("decode Quartz event")
+}
+
+fn check(at: Point, want: Point) {
+    assert!(
+        (at.0 - want.0).hypot(at.1 - want.1) < 0.25,
+        "{at:?} expected {want:?}"
+    );
+}
+
+#[test]
+fn absolute_samples_do_not_use_relative_acceleration() {
+    let event = packet(CGEventType::MouseMoved, (65536, 65536), true);
+    assert!(matches!(
+        read_motion(PortalEventKind::Move, &event, true),
+        PortalMotion::Quartz(_)
+    ));
+}
+
+#[test]
+fn relative_hid_replay_tracks_each_frame_through_drag_reversal_and_exit() {
+    // Accelerated 16.16 vectors and independent screen displacements from a Mac mouse.
+    let samples = [
+        ((-415_564, 692_611), (-6.34, 10.57)),
+        ((-443_338, 576_343), (-6.77, 8.79)),
+        ((-443_338, 576_343), (-6.77, 8.79)),
+        ((-406_585, 447_244), (-6.21, 6.82)),
+        ((-406_585, 447_244), (-6.21, 6.82)),
+        ((-509_942, 424_955), (-7.78, 6.48)),
+        ((-427_052, 310_582), (-6.52, 4.74)),
+        ((-528_554, 243_951), (-8.07, 3.72)),
+        ((-930_664, 517_033), (-14.20, 7.89)),
+        ((-1_795_929, 665_158), (-27.41, 10.15)),
+        ((-1_218_747, 110_795), (-18.60, 1.69)),
+        ((-1_418_343, 0), (-21.64, 0.)),
+        ((-2_641_435, -310_758), (-40.31, -4.74)),
+    ];
+    for drag in [false, true] {
+        let mut portal = ViewerPortal::new();
+        let g = PortalGeometry::new(7, 42, IMAGE, DISPLAY, 24., true);
+        portal.set_geometry(Some(g), USERS);
+        let mut expected = (540., 380.);
+        let mut at = portal
+            .activate(g, expected, Stamp(Duration::ZERO), USERS, vec![])
+            .unwrap();
+        let mut time = Duration::ZERO;
+        let mut step = |kind, raw, motion| {
+            time += Duration::from_millis(8);
+            portal.step(
+                PortalInput {
+                    kind,
+                    raw,
+                    motion,
+                    timestamp: Stamp(time),
+                    any_button_down: matches!(
+                        kind,
+                        PortalEventKind::Down(_) | PortalEventKind::Drag(_)
+                    ),
+                },
+                USERS,
+            )
+        };
+        let idle = PortalMotion::Quartz((0., 0.));
+        if drag {
+            assert!(matches!(
+                step(PortalEventKind::Down(0), at, idle),
+                PortalStep::Route { held: true, .. }
+            ));
+        }
+        let ty = if drag {
+            CGEventType::LeftMouseDragged
+        } else {
+            CGEventType::MouseMoved
+        };
+        for dir in [1, -1] {
+            for ((dx, dy), (x, y)) in samples {
+                let event = packet(ty, (dx * dir, dy * dir), false);
+                let kind = portal_event_kind(CGEvent::r#type(Some(&event)), &event).unwrap();
+                let dx = x * f64::from(dir);
+                let dy = y * f64::from(dir);
+                expected = (expected.0 + dx, expected.1 + dy);
+                let raw = (at.0 + dx, at.1 + dy);
+                CGEvent::set_location(Some(&event), CGPoint::new(raw.0, raw.1));
+                CGEvent::set_double_value_field(
+                    Some(&event),
+                    CGEventField::MouseEventDeltaX,
+                    1440. + dx,
+                );
+                let motion = read_motion(kind, &event, true);
+                let route = step(kind, raw, motion);
+                let PortalStep::Route {
+                    surrogate,
+                    target,
+                    held,
+                    ..
+                } = route
+                else {
+                    panic!("lost cursor at {expected:?}: {route:?}");
+                };
+                assert_eq!(held, drag);
+                check(surrogate, expected);
+                check(
+                    target,
+                    (1440. + 2. * (expected.0 - 200.), 2. * (expected.1 - 200.)),
+                );
+                apply_route_event(
+                    &event,
+                    ty,
+                    target,
+                    Some(g),
+                    Some(MotionMode::Relative),
+                    motion,
+                );
+                let routed = CGEvent::location(Some(&event));
+                at = (routed.x, routed.y);
+                check(at, target);
+            }
+        }
+        if drag {
+            assert!(matches!(
+                step(PortalEventKind::Up(0), at, idle),
+                PortalStep::Route { held: false, .. }
+            ));
+        }
+        let exit = step(
+            PortalEventKind::Move,
+            (1441., at.1),
+            PortalMotion::Relative((-345., 0.)),
+        );
+        let PortalStep::Exit { to, rewrite: true } = exit else {
+            panic!("{exit:?}")
+        };
+        check(to, (195., 380.));
+        assert!(!portal.is_active());
+    }
+}

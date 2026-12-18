@@ -131,6 +131,124 @@ if args[1] == "warp" {
   exit(0)
 }
 
+// Local Mac only. Each step starts from WindowServer's live location. The
+// independent expected path stays in Viewer points throughout the gesture.
+if args[1] == "portal" {
+  struct Miss: Error, CustomStringConvertible { let description: String }
+  let id = CGDirectDisplayID(args[2])!
+  let display = CGDisplayBounds(id)
+  let image = CGRect(x: Double(args[3])!, y: Double(args[4])!, width: Double(args[5])!, height: Double(args[6])!)
+  let goal = CGPoint(x: Double(args[7])!, y: Double(args[8])!)
+  let drag = args[9] == "drag"
+  let pid = Int(args[10])!
+  func live() -> CGPoint { CGEvent(source: nil)!.location }
+  func onDisplay(_ p: CGPoint) -> CGPoint {
+    CGPoint(x: display.minX + (p.x - image.minX) * (display.width - 1) / image.width,
+            y: display.minY + (p.y - image.minY) * (display.height - 1) / image.height)
+  }
+  var checks = 0
+  var maxError = 0.0
+  func verify(_ point: CGPoint, phase: String, tolerance: Double = 2.5) throws {
+    let until = ProcessInfo.processInfo.systemUptime + 0.12
+    while true {
+      let seen = live()
+      let error = hypot(seen.x - point.x, seen.y - point.y)
+      if error <= tolerance {
+        maxError = max(error, maxError)
+        checks += 1
+        return
+      }
+      if ProcessInfo.processInfo.systemUptime > until {
+        throw Miss(description: "\(phase) step \(checks) expected \(point), got \(seen)")
+      }
+      usleep(2000)
+    }
+  }
+  func relative(_ dx: Double, _ dy: Double, held: Bool) throws {
+    let p = live()
+    guard display.contains(p) else { throw Miss(description: "lost display before step \(checks)") }
+    // Quartz v2 event with a relative IOHID pointer and accelerated child.
+    let kind: CGEventType = held ? .leftMouseDragged : .mouseMoved
+    var data = Data([0, 0, 0, 2, 0, 1, 0x40, 0x37])
+    withUnsafeBytes(of: kind.rawValue.bigEndian) { data.append(contentsOf: $0) }
+    data.append(contentsOf: [0, 92, 0x10, 0x6d])
+    data.append(Data(count: 24))
+    func word(_ n: Int32) {
+      withUnsafeBytes(of: n.littleEndian) { data.append(contentsOf: $0) }
+    }
+    word(2)
+    for child: Int32 in [0, 1] {
+      word(32); word(17); word(16 | (child << 16)); word(child)
+      word(Int32(dx * 65536)); word(Int32(dy * 65536)); word(0); word(held ? 1 : 0)
+    }
+    guard let e = CGEvent(withDataAllocator: nil, data: data as CFData) else {
+      throw Miss(description: "macOS cannot decode the relative pointer fixture")
+    }
+    e.timestamp = DispatchTime.now().uptimeNanoseconds
+    e.location = CGPoint(x: p.x + dx, y: p.y + dy)
+    e.setDoubleValueField(.mouseEventDeltaX, value: dx.rounded())
+    e.setDoubleValueField(.mouseEventDeltaY, value: dy.rounded())
+    e.post(tap: .cghidEventTap)
+    usleep(16000)
+  }
+  func runPortal() throws {
+    var point = CGPoint(x: image.minX + 8, y: goal.y)
+    post(.mouseMoved, point)
+    usleep(90000)
+    try verify(onDisplay(point), phase: "entry")
+    func move(_ end: CGPoint, steps: Int, held: Bool = false) throws {
+      let start = point
+      for i in 1...steps {
+        let t = Double(i) / Double(steps)
+        let f = t * t * (3 - 2 * t)
+        let next = CGPoint(x: start.x + (end.x - start.x) * f, y: start.y + (end.y - start.y) * f)
+        try relative(next.x - point.x, next.y - point.y, held: held)
+        point = next
+        try verify(onDisplay(next), phase: held ? "drag" : "move")
+      }
+    }
+    // Quartz rounds every quarter-point delta to zero. A reader ignoring the
+    // accelerated child misses the full four-point movement.
+    for _ in 0..<16 {
+      try relative(0.25, 0, held: false)
+      point.x += 0.25
+      try verify(onDisplay(point), phase: "subpixel")
+    }
+    try move(goal, steps: 24)
+    let p = live()
+    var hit: AXUIElement?
+    var owner: pid_t = 0
+    guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(p.x), Float(p.y), &hit) == .success,
+          let hit, AXUIElementGetPid(hit, &owner) == .success, owner == pid else {
+      throw Miss(description: "refusing to press outside the test chat list at \(p)")
+    }
+    do {
+      post(.leftMouseDown, p)
+      defer { post(.leftMouseUp, live()) }
+      usleep(60000)
+      try relative(0.75, 0.25, held: true)
+      point = CGPoint(x: goal.x + 0.75, y: goal.y + 0.25)
+      try verify(p, phase: "click slop")
+      if drag {
+        try move(CGPoint(x: goal.x + 32, y: goal.y + 6), steps: 6, held: true)
+        try move(CGPoint(x: goal.x - 12, y: goal.y - 4), steps: 7, held: true)
+      }
+    }
+    usleep(180000)
+    try verify(onDisplay(drag ? point : goal), phase: "release")
+    try move(CGPoint(x: point.x, y: image.minY + image.height * 0.08), steps: 15)
+    let exit = CGPoint(x: point.x, y: image.minY - 4)
+    try relative(0, exit.y - point.y, held: false)
+    try verify(exit, phase: "exit")
+    print("relative replay: \(checks) cursor checks, max error \(maxError) pt")
+  }
+  do { try runPortal() } catch {
+    fputs("portal: \(error)\n", stderr)
+    exit(1)
+  }
+  exit(0)
+}
+
 let p = CGPoint(x: Double(args[args[1] == "replay" ? 5 : 2])!, y: Double(args[args[1] == "replay" ? 6 : 3])!)
 glide(to: p)
 switch args[1] {

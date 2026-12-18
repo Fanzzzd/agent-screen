@@ -13,6 +13,8 @@ use crate::viewer_gesture::Stamp;
 use alloc::vec::Vec;
 use core::time::Duration;
 
+mod motion;
+
 #[cfg(test)]
 mod tests;
 
@@ -148,9 +150,16 @@ pub enum PortalEventKind {
 pub struct PortalInput {
     pub kind: PortalEventKind,
     pub raw: Point,
-    pub delta: Point,
+    pub motion: PortalMotion,
     pub timestamp: Stamp,
     pub any_button_down: bool,
+}
+
+/// Only an accelerated relative HID sample is independent of cursor warps.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PortalMotion {
+    Relative(Point),
+    Quartz(Point),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,54 +237,6 @@ impl ActivePortal {
             self.origin_screen = screen;
         }
         screen
-    }
-
-    fn advance_on_agent(&mut self, raw: Point, delta: Point, users: &[Rect]) -> Point {
-        self.seen_on_agent = true;
-        match self.motion_mode {
-            MotionMode::Relative => (self.virtual_pos.0 + delta.0, self.virtual_pos.1 + delta.1),
-            MotionMode::Absolute => self.user_screen(users).map_or(self.virtual_pos, |screen| {
-                project_to_screen(raw, self.geometry.display_bounds, screen)
-            }),
-            MotionMode::Unknown => self.classify_motion(raw, delta, users),
-        }
-    }
-
-    fn classify_motion(&mut self, raw: Point, delta: Point, users: &[Rect]) -> Point {
-        let Some(screen) = self.user_screen(users) else {
-            if delta != (0.0, 0.0) {
-                self.motion_mode = MotionMode::Relative;
-                return (self.virtual_pos.0 + delta.0, self.virtual_pos.1 + delta.1);
-            }
-            return self.virtual_pos;
-        };
-        let bounds = self.geometry.display_bounds;
-        let proj = project_to_screen(raw, bounds, screen);
-        if delta != (0.0, 0.0) {
-            let expected_prev = (raw.0 - delta.0, raw.1 - delta.1);
-            let proj_dist_sq = dist_sq(proj, self.virtual_pos);
-            let delta_sq = dist_sq(delta, (0.0, 0.0));
-            let pre_warp_abs = close_pt(expected_prev, self.virtual_pos, ABSOLUTE_TOLERANCE)
-                && proj_dist_sq < delta_sq;
-            let post_warp_abs = close_pt(expected_prev, self.last_target, ABSOLUTE_TOLERANCE)
-                && dist_sq(
-                    project_to_screen(self.last_target, bounds, screen),
-                    self.virtual_pos,
-                ) > POST_WARP_ABS_GAP_SQ
-                && proj_dist_sq < delta_sq;
-            if pre_warp_abs || post_warp_abs {
-                self.motion_mode = MotionMode::Absolute;
-                return proj;
-            }
-            self.motion_mode = MotionMode::Relative;
-            return (self.virtual_pos.0 + delta.0, self.virtual_pos.1 + delta.1);
-        }
-        let target_jump_sq = dist_sq(raw, self.last_target);
-        if target_jump_sq > 1.0 && dist_sq(proj, self.virtual_pos) < target_jump_sq {
-            self.motion_mode = MotionMode::Absolute;
-            return proj;
-        }
-        self.virtual_pos
     }
 }
 
@@ -464,12 +425,17 @@ impl ViewerPortal {
             self.active = None;
             return PortalStep::Exit { to, rewrite: true };
         }
-        let delta = if is_finite_point(input.delta) {
-            input.delta
-        } else {
-            (0.0, 0.0)
+        let delta = match input.motion {
+            PortalMotion::Relative(d) | PortalMotion::Quartz(d) if is_finite_point(d) => d,
+            _ => (0., 0.),
         };
-        let on_agent = geometry.display_bounds.contains(input.raw);
+        let relative = matches!(input.motion, PortalMotion::Relative(_));
+        if relative {
+            active.motion_mode = MotionMode::Relative;
+        }
+        let on_agent = relative
+            || geometry.display_bounds.contains(input.raw)
+            || active.crossed_seam(input.raw, delta);
         let (next_virtual, rewrite_on_exit) = if on_agent {
             (active.advance_on_agent(input.raw, delta, users), true)
         } else {

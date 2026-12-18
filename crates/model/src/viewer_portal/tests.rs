@@ -19,7 +19,7 @@ fn ev(kind: PortalEventKind, raw: Point, delta: Point, ms: u64) -> PortalInput {
     PortalInput {
         kind,
         raw,
-        delta,
+        motion: PortalMotion::Quartz(delta),
         timestamp: t(ms),
         any_button_down: matches!(kind, PortalEventKind::Down(_) | PortalEventKind::Drag(_)),
     }
@@ -218,6 +218,56 @@ fn relative_motion_accumulates_deltas_past_agent_clamp_and_exits_all_four_edges(
         );
         assert!(!portal.is_active());
     }
+}
+
+#[test]
+fn relative_motion_excludes_the_entry_warp_from_the_first_delta() {
+    let mut portal = ViewerPortal::new();
+    let at = (110.0, 300.0);
+    let target = enter_at(&mut portal, geom(), at, 10);
+    let raw = (target.0 + 2.0, target.1 - 1.0);
+    let delta = ((raw.0 - at.0).round(), (raw.1 - at.1).round());
+    let step = portal.step(mv(raw, delta, 18), USERS);
+    let PortalStep::Route { surrogate, .. } = step else {
+        panic!("moving 2pt inside the Viewer lost the cursor: {step:?}");
+    };
+    assert_close(surrogate, (112.0, 299.0), 0.01);
+    assert_eq!(portal.motion_mode(), Some(MotionMode::Relative));
+}
+
+#[test]
+fn relative_drag_across_a_shared_display_edge_keeps_its_release() {
+    let mut portal = ViewerPortal::new();
+    let bounds = Rect::new(1280., 0., 1280., 800.);
+    let g = PortalGeometry::new(7, 42, PICTURE, bounds, 24., true);
+    let target = enter_at(&mut portal, g, (105., 300.), 10);
+    portal.step(mv(target, (-1., 0.), 20), USERS);
+    portal.step(down(0, target, 30), USERS);
+    let step = portal.step(drag(0, (1272., 400.), (-16., 0.), 50), USERS);
+    assert!(
+        matches!(
+            step,
+            PortalStep::Route {
+                held: true,
+                surrogate: (100., 300.),
+                ..
+            }
+        ),
+        "{step:?}"
+    );
+    let step = portal.step(drag(0, (1285., 400.), (5., 0.), 60), USERS);
+    assert!(matches!(
+        step,
+        PortalStep::Route {
+            held: true,
+            surrogate: (105., 300.),
+            ..
+        }
+    ));
+    assert!(matches!(
+        portal.step(up(0, target, 70), USERS),
+        PortalStep::Route { held: false, .. }
+    ));
 }
 
 #[test]

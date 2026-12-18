@@ -2,4 +2,4 @@
 default: patch
 ---
 
-Clicks and drags in the Viewer could fail on apps that read the live system cursor or mouse button state (such as WeCom avatars and contacts), and moving the pointer while pressing or dragging could make the cursor jump to a screen corner or disappear. The Viewer now transfers the real pointer onto the Agent Display once on entry, renders a live local surrogate cursor matching the system cursor shape, keeps small movements under 3 pt as clicks, and returns the pointer cleanly to the matching User Display position on exit.
+The pointer could jump when entering the Viewer, and a drag could end early at a shared display edge. The Viewer now follows macOS mouse acceleration and shows a matching cursor while the system pointer is on the Agent Display. Apps that check the live pointer receive clicks there. Movements under 3 pt still count as clicks.

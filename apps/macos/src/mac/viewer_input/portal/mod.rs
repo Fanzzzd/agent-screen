@@ -8,6 +8,7 @@
 
 mod events;
 mod hid;
+mod motion;
 
 pub(super) use hid::{handle_hid_event, on_hid_key_down};
 

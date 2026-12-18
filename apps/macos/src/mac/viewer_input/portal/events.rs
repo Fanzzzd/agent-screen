@@ -3,7 +3,7 @@
 use crate::mac::{clock::Capture, native, real_input, viewer_input};
 use agent_screen_model::{
     model::Rect,
-    viewer_portal::{MotionMode, Point, PortalEventKind, PortalGeometry},
+    viewer_portal::{MotionMode, Point, PortalEventKind, PortalGeometry, PortalMotion},
 };
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEvent, CGEventField, CGEventType};
@@ -50,6 +50,7 @@ pub(super) fn apply_route_event(
     target: Point,
     geom: Option<PortalGeometry>,
     mode: Option<MotionMode>,
+    motion: PortalMotion,
 ) {
     CGEvent::set_location(Some(cg), CGPoint::new(target.0, target.1));
     if mode == Some(MotionMode::Relative)
@@ -66,12 +67,9 @@ pub(super) fn apply_route_event(
     {
         let sx = g.display_bounds.width / g.picture.width;
         let sy = g.display_bounds.height / g.picture.height;
-        if (sx - 1.0).abs() > 0.01 || (sy - 1.0).abs() > 0.01 {
-            let dx = CGEvent::double_value_field(Some(cg), CGEventField::MouseEventDeltaX);
-            let dy = CGEvent::double_value_field(Some(cg), CGEventField::MouseEventDeltaY);
-            CGEvent::set_double_value_field(Some(cg), CGEventField::MouseEventDeltaX, dx * sx);
-            CGEvent::set_double_value_field(Some(cg), CGEventField::MouseEventDeltaY, dy * sy);
-        }
+        let (PortalMotion::Relative((dx, dy)) | PortalMotion::Quartz((dx, dy))) = motion;
+        CGEvent::set_double_value_field(Some(cg), CGEventField::MouseEventDeltaX, dx * sx);
+        CGEvent::set_double_value_field(Some(cg), CGEventField::MouseEventDeltaY, dy * sy);
     }
 }
 

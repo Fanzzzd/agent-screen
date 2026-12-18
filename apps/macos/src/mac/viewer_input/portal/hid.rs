@@ -20,7 +20,8 @@ use crate::mac::{
 use agent_screen_model::{
     model::{DisplayRole, Rect},
     viewer_portal::{
-        Point, PortalEventKind, PortalGeometry, PortalInput, PortalStep, viewer_to_agent,
+        Point, PortalEventKind, PortalGeometry, PortalInput, PortalMotion, PortalStep,
+        viewer_to_agent,
     },
 };
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier};
@@ -54,14 +55,23 @@ pub(in crate::mac::viewer_input) fn on_hid_key_down(cg: &CGEvent) {
     }
 }
 
-fn read_delta(event_kind: PortalEventKind, cg: &CGEvent) -> Point {
-    match event_kind {
+#[cfg(test)]
+mod replay;
+
+fn read_motion(event_kind: PortalEventKind, cg: &CGEvent, active: bool) -> PortalMotion {
+    if active
+        && matches!(event_kind, PortalEventKind::Move | PortalEventKind::Drag(_))
+        && let Some(delta) = super::motion::accelerated_delta(cg)
+    {
+        return PortalMotion::Relative(delta);
+    }
+    PortalMotion::Quartz(match event_kind {
         PortalEventKind::Move | PortalEventKind::Drag(_) => (
             CGEvent::double_value_field(Some(cg), CGEventField::MouseEventDeltaX),
             CGEvent::double_value_field(Some(cg), CGEventField::MouseEventDeltaY),
         ),
         _ => (0.0, 0.0),
-    }
+    })
 }
 
 /// Handle one mouse/scroll event on the HID tap thread.
@@ -80,7 +90,7 @@ pub(in crate::mac::viewer_input) fn handle_hid_event(
     let timestamp = capture.decoded.unwrap_or(Stamp(Duration::ZERO));
     let loc = CGEvent::location(Some(cg));
     let mut raw = (loc.x, loc.y);
-    let delta = read_delta(event_kind, cg);
+    let motion = read_motion(event_kind, cg, is_active());
 
     let users = with_pointer_layout(|layout| layout.users.to_vec());
     if let Some(exit_to) = flush_pending_exit()
@@ -100,7 +110,7 @@ pub(in crate::mac::viewer_input) fn handle_hid_event(
     let input = PortalInput {
         kind: event_kind,
         raw,
-        delta,
+        motion,
         timestamp,
         any_button_down: real_input::user_button_down(),
     };
@@ -131,6 +141,7 @@ pub(in crate::mac::viewer_input) fn handle_hid_event(
                 cg,
                 &RouteReq {
                     kind,
+                    motion,
                     event_kind,
                     raw,
                     target,
@@ -279,6 +290,7 @@ struct RouteMeta {
 #[derive(Clone, Copy)]
 struct RouteReq {
     kind: CGEventType,
+    motion: PortalMotion,
     event_kind: PortalEventKind,
     raw: Point,
     target: Point,
@@ -318,7 +330,7 @@ fn prepare_route_locked(rt: &mut PortalRuntime, cg: &CGEvent, req: &RouteReq) ->
     publish_panic_home(true, req.surrogate);
     // Serialize CGEvent rewrite and surrogate update while PORTAL is locked so
     // an intervening preemption cannot leave a stale target or ghost cursor.
-    apply_route_event(cg, req.kind, req.target, geom, mode);
+    apply_route_event(cg, req.kind, req.target, geom, mode, req.motion);
     portal_cursor::show_at_visit(visit, req.surrogate);
     RouteMeta {
         visit,
@@ -539,7 +551,7 @@ fn activate_portal_locked(
             PortalInput {
                 kind: p.event_kind,
                 raw: p.at,
-                delta: (0.0, 0.0),
+                motion: PortalMotion::Quartz((0.0, 0.0)),
                 timestamp: p.timestamp,
                 any_button_down: matches!(p.event_kind, PortalEventKind::Down(_)),
             },
