@@ -15,6 +15,11 @@ use std::ptr::NonNull;
 /// do. The Viewer's private press calls it for the presses it takes before
 /// any monitor sees them.
 pub(crate) fn report_mouse(event: &NSEvent) {
+    if event.r#type() == NSEventType::LeftMouseDragged
+        && crate::mac::viewer_input::portal::is_active()
+    {
+        return;
+    }
     // The Input Queue's own drag is not the user's.
     if crate::mac::real_input::is_ours(event) {
         return;

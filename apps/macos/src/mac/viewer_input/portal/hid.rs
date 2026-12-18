@@ -87,7 +87,8 @@ fn step_pointer(
         raw,
         motion,
         timestamp,
-        any_button_down: matches!(kind, PortalEventKind::Move | PortalEventKind::Scroll)
+        any_button_down: (!active || rt.model.has_buttons_held())
+            && matches!(kind, PortalEventKind::Move | PortalEventKind::Scroll)
             && real_input::user_button_down(),
     };
     if active {
@@ -111,6 +112,24 @@ pub(in crate::mac::viewer_input) fn handle_hid_event(
         return None;
     }
     let event_kind = portal_event_kind(kind, cg)?;
+    let rejected = super::desktop::rejected_tail(event_kind);
+    let routed = route_event(kind, event_kind, cg, capture, probe);
+    if rejected {
+        if routed.is_none() {
+            record_hid_user_event(kind, event_kind, capture);
+        }
+        return Some(true);
+    }
+    routed
+}
+
+fn route_event(
+    kind: CGEventType,
+    event_kind: PortalEventKind,
+    cg: &CGEvent,
+    capture: Capture,
+    probe: &mut HitTest,
+) -> Option<bool> {
     let timestamp = capture.decoded.unwrap_or(Stamp(Duration::ZERO));
     let loc = CGEvent::location(Some(cg));
     let mut raw = (loc.x, loc.y);
@@ -373,6 +392,9 @@ fn finish_route_unlocked(
         return reconcile_preempted_event(cg, event_kind);
     }
     record_hid_user_event(kind, event_kind, capture);
+    if super::desktop::reject_press(event_kind, out.target) {
+        return true;
+    }
     if let Some(display) = meta.report_display {
         if out.takes_over {
             portal_focus::note_portal_interaction(display, crate::mac::input::front());
@@ -443,7 +465,7 @@ fn try_enter_and_route(
     if !live_geom.can_enter() || !live_geom.entry.contains(at) {
         return None;
     }
-    let visit = activate_portal_locked(
+    let (visit, target) = activate_portal_locked(
         &EntryParams {
             geometry,
             live_geom,
@@ -459,6 +481,9 @@ fn try_enter_and_route(
     }
     record_hid_user_event(kind, event_kind, capture);
     spawn_occluder_refresh(visit, live_geom.window, at, probe.take());
+    if super::desktop::reject_press(event_kind, target) {
+        return Some(true);
+    }
     let takes_over = event_kind != PortalEventKind::Move;
     if takes_over {
         portal_focus::note_portal_interaction(live_geom.display, crate::mac::input::front());
@@ -485,7 +510,7 @@ struct EntryParams {
     generation: u64,
 }
 
-fn activate_portal_locked(p: &EntryParams, cg: &CGEvent) -> Option<u64> {
+fn activate_portal_locked(p: &EntryParams, cg: &CGEvent) -> Option<(u64, Point)> {
     let mut rt = PORTAL.lock();
     if rt.model.is_active() || rt.retry_exit.is_some() || rt.model.geometry() != Some(p.geometry) {
         return None;
@@ -554,7 +579,7 @@ fn activate_portal_locked(p: &EntryParams, cg: &CGEvent) -> Option<u64> {
         target.0,
         target.1,
     );
-    Some(visit)
+    Some((visit, target))
 }
 
 fn spawn_occluder_refresh(

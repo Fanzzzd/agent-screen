@@ -54,7 +54,13 @@ pub(crate) fn own_shadow(window: &NSWindow, margin: [f64; 4]) {
         m.len() == 1
     });
     if first {
-        let follow = |_: &NSEvent| follow_pointer(NSEvent::mouseLocation());
+        let follow = |_: &NSEvent| {
+            if PORTAL_MOUSE_WINDOW.load(std::sync::atomic::Ordering::Acquire) == 0
+                || !viewer_hit::has_region()
+            {
+                follow_pointer(NSEvent::mouseLocation());
+            }
+        };
         let mask =
             NSEventMask::MouseMoved | NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp;
         // SAFETY: AppKit passes the handler a non-null pointer to an `NSEvent` that outlives the call.

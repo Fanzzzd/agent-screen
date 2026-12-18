@@ -6,6 +6,7 @@
 //! system cursor whenever `CGSCurrentCursorSeed()` changes.
 
 mod hover;
+mod motion;
 use crate::mac::{ax::CursorHint, native};
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::Retained;
@@ -60,9 +61,8 @@ impl Updates {
 
 struct CursorLayer {
     layer: Retained<CALayer>,
+    image: Retained<CALayer>,
     shape_key: Option<(i32, u64, Option<CursorHint>)>,
-    size: NSSize,
-    hot: NSPoint,
 }
 
 static DESIRED: Mutex<Updates> = Mutex::new(Updates {
@@ -75,16 +75,17 @@ thread_local! {
     static CURSOR: RefCell<Option<CursorLayer>> = const { RefCell::new(None) };
 }
 
-fn with_disabled_actions(f: impl FnOnce()) {
+fn with_disabled_actions<T>(f: impl FnOnce() -> T) -> T {
     CATransaction::begin();
     CATransaction::setDisableActions(true);
-    f();
+    let result = f();
     CATransaction::commit();
+    result
 }
 
 fn request(visit: Option<u64>, next: Option<Desired>) {
     if DESIRED.lock().request(visit, next) {
-        DispatchQueue::main().exec_async(apply_desired);
+        motion::enqueue();
     }
 }
 
@@ -113,6 +114,7 @@ pub(crate) fn begin_visit(visit: u64, at: (f64, f64), hover: Option<(f64, f64)>)
         return;
     }
     request(None, Some(Desired { at, visit, hover }));
+    DispatchQueue::main().exec_async(refresh);
 }
 
 pub(crate) fn show_at_visit(visit: u64, at: (f64, f64), hover: Option<(f64, f64)>) {
@@ -138,27 +140,25 @@ pub(super) fn prepare(at: (f64, f64)) {
     if let Some(view) = super::cursor_host()
         && let Some(window) = view.window()
     {
-        draw(&view, &window, at, CGSCurrentCursorSeed(), false, None);
+        draw(&view, &window, at, CGSCurrentCursorSeed(), None);
     }
 }
 
-fn apply_desired() {
-    let desired = DESIRED.lock().take();
+pub(super) fn refresh() {
+    let desired = DESIRED.lock().latest;
     if let Some(desired) = desired {
         show(desired, false);
-    } else {
-        hide_layer();
     }
 }
 
 fn show(desired: Desired, shape_only: bool) {
     schedule_shape_tick();
     let Some(view) = super::cursor_host() else {
-        hide_layer();
+        motion::detach();
         return;
     };
     let Some(window) = view.window() else {
-        hide_layer();
+        motion::detach();
         return;
     };
     let seed = CGSCurrentCursorSeed();
@@ -175,7 +175,7 @@ fn show(desired: Desired, shape_only: bool) {
             return;
         }
     }
-    draw(&view, &window, desired.at, seed, true, hint);
+    draw(&view, &window, desired.at, seed, hint);
 }
 
 fn fetch_cursor_shape(
@@ -218,16 +218,9 @@ fn fetch_cursor_shape(
     (size, hot, scale, contents)
 }
 
-fn draw(
-    view: &NSView,
-    window: &NSWindow,
-    at: (f64, f64),
-    seed: i32,
-    visible: bool,
-    hint: Option<CursorHint>,
-) {
+fn draw(view: &NSView, window: &NSWindow, at: (f64, f64), seed: i32, hint: Option<CursorHint>) {
     let Some(host) = view.layer() else {
-        hide_layer();
+        motion::detach();
         return;
     };
     let screen = NSPoint::new(at.0, native::primary_height() - at.1);
@@ -236,7 +229,7 @@ fn draw(
     if !(bounds.origin.x..bounds.origin.x + bounds.size.width).contains(&point.x)
         || !(bounds.origin.y..bounds.origin.y + bounds.size.height).contains(&point.y)
     {
-        hide_layer();
+        motion::detach();
         return;
     }
     let backing = window.backingScaleFactor();
@@ -247,15 +240,20 @@ fn draw(
             .is_none_or(|state| state.shape_key != Some(key))
     });
     let refreshed = needs_shape.then(|| fetch_cursor_shape(backing, hint));
-    let mut showing = false;
-    with_disabled_actions(|| {
+    let flipped = view.isFlipped();
+    let plane = with_disabled_actions(|| {
         CURSOR.with(|slot| {
             let mut slot = slot.borrow_mut();
-            let state = slot.get_or_insert_with(|| CursorLayer {
-                layer: CALayer::new(),
-                shape_key: None,
-                size: NSSize::new(0.0, 0.0),
-                hot: NSPoint::new(0.0, 0.0),
+            let state = slot.get_or_insert_with(|| {
+                let layer = CALayer::new();
+                layer.setHidden(true);
+                let image = CALayer::new();
+                layer.addSublayer(&image);
+                CursorLayer {
+                    layer,
+                    image,
+                    shape_key: None,
+                }
             });
             if state.layer.superlayer().as_deref() != Some(&host) {
                 state.layer.removeFromSuperlayer();
@@ -263,22 +261,25 @@ fn draw(
                 host.addSublayer(&state.layer);
             }
             if let Some((size, hot, scale, contents)) = refreshed {
-                state.size = size;
-                state.hot = hot;
                 state.shape_key = Some(key);
-                state.layer.setContentsScale(scale);
+                state.image.setContentsScale(scale);
                 // SAFETY: AppKit supplies this image representation for `CALayer` contents.
-                unsafe { state.layer.setContents(Some(&contents)) };
+                unsafe { state.image.setContents(Some(&contents)) };
+                let origin = frame_origin(NSPoint::new(0., 0.), size, hot, flipped);
+                state.image.setFrame(NSRect::new(origin, size));
             }
-            let origin = frame_origin(point, state.size, state.hot, view.isFlipped());
-            state.layer.setFrame(NSRect::new(origin, state.size));
-            showing = visible && state.layer.isHidden();
-            state.layer.setHidden(!visible);
-        });
+            (
+                state.layer.clone(),
+                motion::Transform {
+                    screen: at,
+                    origin: point,
+                    flipped,
+                },
+            )
+        })
     });
-    if showing {
-        CATransaction::flush();
-    }
+    CATransaction::flush();
+    motion::publish(plane.0, plane.1);
 }
 
 fn frame_origin(point: NSPoint, size: NSSize, hot: NSPoint, flipped: bool) -> NSPoint {
@@ -288,21 +289,6 @@ fn frame_origin(point: NSPoint, size: NSSize, hot: NSPoint, flipped: bool) -> NS
         point.y + hot.y - size.height
     };
     NSPoint::new(point.x - hot.x, y)
-}
-
-fn hide_layer() {
-    let changed = CURSOR.with(|slot| {
-        if let Some(state) = slot.borrow().as_ref()
-            && !state.layer.isHidden()
-        {
-            with_disabled_actions(|| state.layer.setHidden(true));
-            return true;
-        }
-        false
-    });
-    if changed {
-        CATransaction::flush();
-    }
 }
 
 #[cfg(test)]

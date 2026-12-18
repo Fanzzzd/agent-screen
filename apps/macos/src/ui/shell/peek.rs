@@ -329,7 +329,7 @@ impl Shell {
                 .get(*id)
                 .map_or(DEFAULT_SIZE, |d| (d.width, d.height));
             self.streams.update(cx, |s, cx| {
-                s.want(*id, "peek", 12, thumbnail_pixels(size), cx);
+                s.want(*id, "peek", peek::THUMB_FPS, thumbnail_pixels(size), cx);
             });
         }
         // A phone Peek no longer shows, as the swapped-out entry of an

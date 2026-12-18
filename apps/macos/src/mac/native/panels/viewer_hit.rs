@@ -27,6 +27,10 @@ pub(super) fn installed(window: &NSWindow) -> bool {
     SHAPED.get() == Some(std::ptr::from_ref(window) as usize)
 }
 
+pub(super) fn has_region() -> bool {
+    SHAPED.get().is_some()
+}
+
 pub(super) fn refresh(window: &NSWindow) {
     let rect = local_rect(window.frame().size, super::margin(window));
     let id = super::super::window_number(window);

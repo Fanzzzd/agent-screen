@@ -86,6 +86,23 @@ struct PortalGate {
     menu_open: bool,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct LayoutKey {
+    displays: crate::mac::cg::DisplayChangeState,
+    frame: objc2_foundation::NSRect,
+    interactive: bool,
+}
+
+fn interactive(window: &NSWindow) -> bool {
+    window.isVisible()
+        && window.alphaValue() > 0.01
+        && MainThreadMarker::new().is_some_and(|mtm| {
+            objc2_app_kit::NSApplication::sharedApplication(mtm)
+                .modalWindow()
+                .is_none()
+        })
+}
+
 struct State<F = Forwarder> {
     /// The Viewer's `NSWindow`.
     window: usize,
@@ -95,6 +112,7 @@ struct State<F = Forwarder> {
     /// The Dismissal sheet is up: everything goes to GPUI.
     blocked: bool,
     portal_gate: PortalGate,
+    last_layout: Option<LayoutKey>,
     gesture: Arc<Mutex<ViewerGesture>>,
     click: Option<Click>,
     /// When the press went to a list or panel: Agent Screen takes the
@@ -126,6 +144,7 @@ impl<F> Default for State<F> {
             content: None,
             blocked: false,
             portal_gate: PortalGate::default(),
+            last_layout: None,
             gesture: Arc::default(),
             click: None,
             front_after_release: None,
@@ -481,17 +500,10 @@ fn build_portal_geometry(
     let picture = crate::model::Rect::new(origin.0 + cx, origin.1 + cy, cw, ch);
     let bounds = crate::mac::cg::display_bounds(display);
     let menubar = crate::mac::menubar_height(display);
-    let modal = MainThreadMarker::new().is_some_and(|mtm| {
-        objc2_app_kit::NSApplication::sharedApplication(mtm)
-            .modalWindow()
-            .is_some()
-    });
     let eligible = !s.blocked
         && !s.portal_gate.blocked
         && !s.portal_gate.menu_open
-        && !modal
-        && window.isVisible()
-        && window.alphaValue() > 0.01
+        && interactive(window)
         && crate::mac::cg::window_display_role(display) == crate::model::DisplayRole::Agent;
     let geom = agent_screen_model::viewer_portal::PortalGeometry::new(
         window_number(window),
@@ -505,8 +517,11 @@ fn build_portal_geometry(
 }
 
 fn refresh_portal_geometry_from_main() {
-    let snapshot = STATE.with(|s| match s.try_borrow() {
-        Ok(s) => Ok(build_portal_geometry(&s)),
+    let snapshot = STATE.with(|s| match s.try_borrow_mut() {
+        Ok(mut s) => {
+            s.last_layout = None;
+            Ok(build_portal_geometry(&s))
+        }
         Err(_) => Err(()),
     });
     let Ok((geom, origin)) = snapshot else {
@@ -515,12 +530,14 @@ fn refresh_portal_geometry_from_main() {
     };
     *VIEWER_ORIGIN.lock() = origin;
     portal::publish_geometry(geom);
+    portal_cursor::refresh();
 }
 
 pub(super) fn refresh_portal_menu(open: bool) {
     let snapshot = STATE.with(|s| match s.try_borrow_mut() {
         Ok(mut s) => {
             s.portal_gate.menu_open = open;
+            s.last_layout = None;
             Ok(build_portal_geometry(&s))
         }
         Err(_) => Err(()),
@@ -540,6 +557,7 @@ pub(crate) fn attach(window: &NSWindow) {
     let (geom, origin) = STATE.with(|s| {
         let mut s = s.borrow_mut();
         s.window = std::ptr::from_ref::<NSWindow>(window) as usize;
+        s.last_layout = None;
         publish_picture_and_bump(&s, false);
         build_portal_geometry(&s)
     });
@@ -560,6 +578,7 @@ pub(crate) fn show(display: Option<(u32, Forwarder)>) {
             Vec::new()
         };
         let plan = apply_show_plan(&mut s, display, &dropped);
+        s.last_layout = None;
         publish_picture_and_bump(&s, true);
         let inspect = s.display.clone();
         let (geom, origin) = build_portal_geometry(&s);
@@ -595,6 +614,21 @@ pub(crate) fn layout(
 ) {
     let result = STATE.with(|s| match s.try_borrow_mut() {
         Ok(mut s) => {
+            let key = window_at(s.window).map(|window| LayoutKey {
+                displays: crate::mac::cg::display_change_state(),
+                frame: window.frame(),
+                interactive: interactive(window),
+            });
+            if key.is_some()
+                && key == s.last_layout
+                && s.content == content
+                && s.blocked == blocked
+                && s.portal_gate.blocked == portal_blocked
+            {
+                s.frame_pixels = frame_pixels;
+                return Ok(None);
+            }
+            s.last_layout = key;
             s.portal_gate.blocked = portal_blocked;
             let newly_blocked = !s.blocked && blocked;
             let dropped = if newly_blocked {
@@ -606,13 +640,16 @@ pub(crate) fn layout(
                 apply_layout_plan(&mut s, content, blocked, frame_pixels, &dropped);
             publish_picture_and_bump(&s, blocked_now);
             let (geom, origin) = build_portal_geometry(&s);
-            Ok((blocked_now, plan, geom, origin))
+            Ok(Some((blocked_now, plan, geom, origin)))
         }
         Err(_) => Err(()),
     });
-    let Ok((newly_blocked, plan, geom, origin)) = result else {
+    let Ok(changed) = result else {
         tracing::debug!("viewer: layout reported during input handling, applied after it");
         native::main_async(move || layout(content, blocked, portal_blocked, frame_pixels));
+        return;
+    };
+    let Some((newly_blocked, plan, geom, origin)) = changed else {
         return;
     };
     *VIEWER_ORIGIN.lock() = origin;

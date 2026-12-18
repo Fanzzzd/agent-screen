@@ -219,7 +219,12 @@ struct ActivePortal {
 
 impl ActivePortal {
     fn surrogate(&self) -> Point {
-        clamp_to_rect(self.virtual_pos, self.geometry.entry)
+        let at = self
+            .left_press
+            .as_ref()
+            .filter(|p| !p.dragged)
+            .map_or(self.virtual_pos, |p| p.start_viewer);
+        clamp_to_rect(at, self.geometry.entry)
     }
 
     fn is_occluded(&self, at: Point) -> bool {
@@ -524,7 +529,9 @@ impl ViewerPortal {
             && !lp.dragged
         {
             if dist_sq(pos, lp.start_viewer) < CLICK_SLOP_SQ {
-                return PortalStep::Swallow { surrogate };
+                return PortalStep::Swallow {
+                    surrogate: active.surrogate(),
+                };
             }
             lp.dragged = true;
         }
@@ -583,15 +590,15 @@ fn route_up(
 ) -> PortalStep {
     let geometry = active.geometry;
     active.buttons &= !button_mask(button);
-    let pos = if track_unclamped || active.buttons == 0 {
+    let mut pos = if track_unclamped || active.buttons == 0 {
         next_virtual
     } else {
         clamp_to_rect(next_virtual, geometry.entry)
     };
-    active.virtual_pos = pos;
     let target = if button == 0 {
         match active.left_press.take() {
             Some(lp) if !lp.dragged && dist_sq(pos, lp.start_viewer) < CLICK_SLOP_SQ => {
+                pos = lp.start_viewer;
                 lp.start_target
             }
             _ => viewer_to_agent(pos, geometry.picture, geometry.display_bounds),
@@ -599,6 +606,7 @@ fn route_up(
     } else {
         viewer_to_agent(pos, geometry.picture, geometry.display_bounds)
     };
+    active.virtual_pos = pos;
     if active.buttons == 0 {
         if active.is_occluded(pos) {
             let exit_to = visible_or_fallback(pos, users, active.origin_screen);

@@ -504,26 +504,25 @@ fn left_click_slop_swallows_tremors_and_releases_at_press_start() {
 
     assert_eq!(
         portal.step(drag(0, start_target, (1.0, 1.0), 20), USERS),
-        PortalStep::Swallow {
-            surrogate: (401.0, 301.0)
-        }
+        PortalStep::Swallow { surrogate: start }
     );
     assert_eq!(
         portal.step(drag(0, start_target, (1.0, 0.5), 25), USERS),
-        PortalStep::Swallow {
-            surrogate: (402.0, 301.5)
-        }
+        PortalStep::Swallow { surrogate: start }
     );
 
     assert_eq!(
         portal.step(up(0, start_target, 30), USERS),
         PortalStep::Route {
             target: start_target,
-            surrogate: (402.0, 301.5),
+            surrogate: start,
             takes_over: false,
             held: false,
         }
     );
+
+    assert_eq!(portal.surrogate(), Some(start));
+    assert_eq!(portal.target(), Some(start_target));
 
     // Crossing >= 3pt routes drag and never re-swallows on pullback.
     let _ = portal.step(down(0, start_target, 40), USERS);

@@ -6,6 +6,7 @@
 //! Never holds `PORTAL` or `TURN` across `CGWindowList` (`cg::above`),
 //! `AppKit`, or `portal_focus` IPC calls.
 
+mod desktop;
 mod events;
 mod hid;
 mod motion;
@@ -23,7 +24,7 @@ use crate::mac::{
 use agent_screen_model::{
     model::Rect,
     pointer_turn::{PointerTurn, ReleasePointer, visible},
-    viewer_portal::{MotionMode, Point, PortalGeometry, ViewerPortal},
+    viewer_portal::{MotionMode, Point, PortalEventKind, PortalGeometry, ViewerPortal},
 };
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, DispatchTime, GlobalQueueIdentifier};
 use parking_lot::Mutex;
@@ -266,13 +267,7 @@ pub(crate) fn publish_geometry(next: Option<PortalGeometry>) {
         if rt.model.geometry() == next {
             return;
         }
-        prepare = next.filter(|g| {
-            g.can_enter()
-                && !rt
-                    .model
-                    .geometry()
-                    .is_some_and(|old| old.can_enter() && old.window == g.window)
-        });
+        prepare = next.filter(PortalGeometry::can_enter);
         let users = current_user_displays();
         if let Some(exit_to) = rt.model.set_geometry(next, &users) {
             let mut turn = real_input::lock_turn_for_portal();
