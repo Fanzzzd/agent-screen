@@ -338,6 +338,8 @@ pub(crate) struct Shell {
     recordings: Option<WindowHandle<Recordings>>,
     /// The Displays window, while it is open.
     displays: Option<WindowHandle<Displays>>,
+    /// In-flight async `open_window` state for Settings, Recordings and Displays.
+    dock_opens: DockOpens,
     /// The side setting and Universal Control's side as Settings and the
     /// Displays window last showed them.
     park_seen: (
@@ -619,7 +621,41 @@ pub(crate) struct AutonomyItems {
     pub unrestricted: bool,
 }
 
+/// Shared completion handle for an in-flight async `open_window` call.
+pub(crate) type WindowOpen = futures::future::Shared<futures::channel::oneshot::Receiver<()>>;
+
+/// Deferred update queued for Settings while its window is opening.
+pub(super) type SetupAction = Box<dyn FnOnce(&mut Setup, &mut Context<Setup>)>;
+
+/// Tracks in-flight async Dock-window opens so rapid requests coalesce and
+/// `debugShow` waits for the window before replying.
+#[derive(Default)]
+pub(super) struct DockOpens {
+    pub setup: Option<WindowOpen>,
+    pub setup_actions: Vec<SetupAction>,
+    pub recordings: Option<WindowOpen>,
+    pub displays: Option<WindowOpen>,
+}
+
+impl DockOpens {
+    pub(super) fn any(&self) -> bool {
+        self.setup.is_some() || self.recordings.is_some() || self.displays.is_some()
+    }
+}
+
 impl Shell {
+    /// In-flight Dock-window opens, so `debugShow` waits for them before replying.
+    pub(crate) fn pending_window_opens(&self) -> Vec<WindowOpen> {
+        [
+            self.dock_opens.setup.clone(),
+            self.dock_opens.recordings.clone(),
+            self.dock_opens.displays.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
     /// The user's own screens: frame and visible frame. Our panels never
     /// go on an Agent Display, where the Viewer would mirror itself.
     fn user_screens(&self) -> Vec<(NSRect, NSRect)> {

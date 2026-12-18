@@ -240,7 +240,6 @@ pub(crate) fn phone_screen_radius(ratio: f32, bounds: Bounds<Pixels>) -> f32 {
 }
 
 #[cfg(test)]
-#[expect(clippy::float_cmp, reason = "exact float equality in theme tests")]
 mod tests {
     use super::*;
 

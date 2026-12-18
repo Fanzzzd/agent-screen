@@ -111,7 +111,7 @@ pub(super) async fn debug_show(
     // Back menu there instead of at the pointer.
     let menu_at = p.number("x").zip(p.number("y"));
     let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
-    shell
+    let pending = shell
         .update(cx, |shell, cx| {
             shell.debug_menu_at = menu_at;
             shell.debug_phone = p.string("phoneId").filter(|s| !s.is_empty());
@@ -120,10 +120,13 @@ pub(super) async fn debug_show(
             // the next real one.
             shell.debug_menu_at = None;
             shell.debug_phone = None;
-            shown
+            shown.map(|()| shell.pending_window_opens())
         })
         .map_err(|e| ControlError::failed(e.to_string()))?
         .map_err(ControlError::invalid)?;
+    for open in pending {
+        open.await.ok();
+    }
     cx.background_executor()
         .timer(Duration::from_millis(900))
         .await;

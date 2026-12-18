@@ -21,9 +21,9 @@ use agent_screen_model::phone::{
 use gpui::{
     Animation, AnimationExt, App, Bounds, Context, ElementInputHandler, Entity, EntityInputHandler,
     FocusHandle, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Role, ScrollDelta,
-    ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, TouchPhase, UTF16Selection,
-    WeakEntity, Window, canvas, div, point, prelude::FluentBuilder, px, size, surface, svg,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Role, ScrollDelta, ScrollEvent,
+    SharedString, StatefulInteractiveElement, Styled, TouchPhase, UTF16Selection, WeakEntity,
+    Window, canvas, div, point, prelude::FluentBuilder, px, size, svg,
 };
 use std::cell::Cell;
 use std::ops::Range;
@@ -1380,7 +1380,7 @@ impl Viewer {
             })
             .flatten();
         let picture = match frame {
-            Some(frame) => surface(frame)
+            Some(frame) => super::kit::cv_surface(frame)
                 .object_fit(ObjectFit::Contain)
                 .size_full()
                 .into_any_element(),
@@ -1715,7 +1715,7 @@ impl Viewer {
         let ratio = theme::phone_screen_ratio(phone.info.platform);
         let has_frame = frame.is_some();
         let picture = match frame {
-            Some(frame) => surface(frame)
+            Some(frame) => super::kit::cv_surface(frame)
                 .object_fit(ObjectFit::Contain)
                 .size_full()
                 .into_any_element(),
@@ -1889,7 +1889,7 @@ impl Viewer {
                     viewer.phone_release(&pid_up, screen_size, ev, cx);
                 }),
             )
-            .on_scroll_wheel(cx.listener(move |viewer, ev: &ScrollWheelEvent, _, cx| {
+            .on_scroll(cx.listener(move |viewer, ev: &ScrollEvent, _, cx| {
                 if !available {
                     return;
                 }

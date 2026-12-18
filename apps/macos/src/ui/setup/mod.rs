@@ -197,13 +197,13 @@ impl Setup {
         cx: &mut Context<Self>,
     ) -> Self {
         let icon = Arc::new(gpui::Image::from_bytes(
-            gpui::ImageFormat::Png,
+            gpui::ImageFormat::PNG,
             ICON.to_vec(),
         ));
         let thumbs = crate::mac::app::BUILT_IN_PICTURES
             .iter()
             .map(|(id, _, thumb)| {
-                let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, thumb.to_vec());
+                let image = gpui::Image::from_bytes(gpui::ImageFormat::PNG, thumb.to_vec());
                 (*id, Arc::new(image))
             })
             .collect();

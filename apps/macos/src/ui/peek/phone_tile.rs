@@ -8,7 +8,7 @@ use crate::ui::theme::{self, Theme};
 use agent_screen_model::phone::PhoneSession;
 use gpui::{
     InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Role,
-    StatefulInteractiveElement, Styled, WeakEntity, div, prelude::FluentBuilder, px, surface, svg,
+    StatefulInteractiveElement, Styled, WeakEntity, div, prelude::FluentBuilder, px, svg,
 };
 
 #[expect(
@@ -85,7 +85,7 @@ pub(super) fn phone_tile(
         ),
     );
     let picture = match frame {
-        Some(frame) => surface(frame)
+        Some(frame) => kit::cv_surface(frame)
             .object_fit(ObjectFit::Contain)
             .size_full()
             .into_any_element(),

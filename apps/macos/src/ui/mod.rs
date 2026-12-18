@@ -1,13 +1,6 @@
 //! Peek, the Viewer and the menu bar icon.
 
 pub(crate) mod cards;
-#[cfg_attr(
-    test,
-    expect(
-        clippy::float_cmp,
-        reason = "ui/device_card.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
-    )
-)]
 #[expect(
     clippy::cast_precision_loss,
     clippy::redundant_closure_for_method_calls,
@@ -29,13 +22,6 @@ pub(crate) mod shell;
 pub(crate) mod status;
 pub(crate) mod stream;
 pub(crate) mod theme;
-#[cfg_attr(
-    test,
-    expect(
-        clippy::float_cmp,
-        reason = "ui/viewer.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
-    )
-)]
 #[expect(
     clippy::allow_attributes,
     clippy::allow_attributes_without_reason,

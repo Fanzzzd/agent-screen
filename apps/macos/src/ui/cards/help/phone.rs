@@ -10,7 +10,7 @@ use crate::ui::theme::Theme;
 use agent_screen_model::phone::{PhoneCard, PhoneId};
 use gpui::{
     Context, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Role,
-    StatefulInteractiveElement, Styled, div, px, surface,
+    StatefulInteractiveElement, Styled, div, px,
 };
 
 impl HelpCard {
@@ -163,7 +163,7 @@ impl HelpCard {
         let label = phone.label();
         let fit = picture(phone.info.logical_size());
         let picture = match self.phone_streams.read(cx).frame(&id) {
-            Some(frame) => surface(frame)
+            Some(frame) => crate::ui::kit::cv_surface(frame)
                 .object_fit(ObjectFit::Contain)
                 .size_full()
                 .into_any_element(),

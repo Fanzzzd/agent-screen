@@ -10,7 +10,7 @@ use crate::ui::theme::Theme;
 use core_video::pixel_buffer::CVPixelBuffer;
 use gpui::{
     Bounds, InteractiveElement, IntoElement, ObjectFit, ParentElement, Pixels, Role, SharedString,
-    StatefulInteractiveElement, Styled, canvas, div, prelude::FluentBuilder, px, surface, svg,
+    StatefulInteractiveElement, Styled, canvas, div, prelude::FluentBuilder, px, svg,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -108,7 +108,7 @@ pub(crate) fn display_thumb(
     overlays: impl FnOnce(gpui::Div) -> gpui::Div,
 ) -> gpui::Div {
     let picture = match frame.filter(|_| crate::mac::permissions::last().screen) {
-        Some(frame) => surface(frame)
+        Some(frame) => super::cv_surface(frame)
             .object_fit(ObjectFit::Contain)
             .size_full()
             .into_any_element(),

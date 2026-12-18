@@ -219,17 +219,14 @@ impl Shell {
             {
                 let pane = agent_screen_model::settings::Pane::parse(&surface[11..])
                     .expect("checked above");
-                self.open_setup(cx);
-                self.push_setup(cx);
-                if let Some(handle) = self.setup {
-                    handle
-                        .update(cx, |setup, _, cx| {
-                            setup.panes_forced = true;
-                            setup.wizard = None;
-                            setup.go(pane, cx);
-                        })
-                        .ok();
-                }
+                self.open_setup_then(
+                    cx,
+                    Some(Box::new(move |setup, cx| {
+                        setup.panes_forced = true;
+                        setup.wizard = None;
+                        setup.go(pane, cx);
+                    })),
+                );
             }
             // The first-launch wizard at a step: 1 as with both permissions
             // missing, 2 with made-up clients, 3 with the test prompt.
@@ -242,13 +239,10 @@ impl Shell {
                     2 => Some("setup-agents-mixed"),
                     _ => Some("setup-agents-prompt"),
                 };
-                self.open_setup(cx);
-                self.push_setup(cx);
-                if let Some(handle) = self.setup {
-                    handle
-                        .update(cx, |setup, _, cx| setup.show_wizard(step, cx))
-                        .ok();
-                }
+                self.open_setup_then(
+                    cx,
+                    Some(Box::new(move |setup, cx| setup.show_wizard(step, cx))),
+                );
             }
             // A confirmation in place, as its switch or button asks; Turn On
             // or Cancel go through the autonomy-* surfaces. Restart's comes
@@ -303,16 +297,14 @@ impl Shell {
                     r if r.starts_with("client-") => agent_screen_model::settings::Pane::Agents,
                     _ => agent_screen_model::settings::Pane::Displays,
                 };
-                self.open_setup(cx);
-                if let Some(handle) = self.setup {
-                    handle
-                        .update(cx, |setup, _, cx| {
-                            setup.panes_forced = true;
-                            setup.wizard = None;
-                            setup.jump(pane, row, cx);
-                        })
-                        .ok();
-                }
+                self.open_setup_then(
+                    cx,
+                    Some(Box::new(move |setup, cx| {
+                        setup.panes_forced = true;
+                        setup.wizard = None;
+                        setup.jump(pane, row, cx);
+                    })),
+                );
             }
             // Escape in Settings: closes an open question first.
             "setup-escape" => self.setup_escape(cx),

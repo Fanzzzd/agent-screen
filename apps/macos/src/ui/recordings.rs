@@ -12,7 +12,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     AppContext, Bounds, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, ObjectFit, ParentElement, Pixels, Render, StatefulInteractiveElement, Styled,
-    Window, canvas, div, px, surface,
+    Window, canvas, div, px,
 };
 
 /// How far the arrow keys move the playhead.
@@ -312,7 +312,7 @@ impl Recordings {
                 ))
                 .into_any_element()
         } else if let Some(frame) = self.frame.clone() {
-            surface(frame)
+            kit::cv_surface(frame)
                 .object_fit(ObjectFit::Contain)
                 .size_full()
                 .into_any_element()

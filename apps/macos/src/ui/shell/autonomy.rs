@@ -8,6 +8,7 @@ use crate::ui::input_bar;
 use crate::ui::recordings::Recordings;
 use crate::ui::setup;
 use agent_screen_model::glow::{self, Glow};
+use futures::FutureExt;
 use gpui::{
     App, AppContext, Context, Task, TitlebarOptions, WindowBounds, WindowKind, WindowOptions,
     point, px, size,
@@ -447,23 +448,38 @@ impl Shell {
             is_minimizable: false,
             ..Default::default()
         };
+        if self.dock_opens.displays.is_some() {
+            return;
+        }
         let weak = cx.entity().downgrade();
         let park = self.park_state(cx);
-        match cx.open_window(options, |window, cx| {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        self.dock_opens.displays = Some(rx.shared());
+        let open = cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
                 let mut displays = Displays::new(weak, preview, window, cx);
                 displays.set_park(park, cx);
                 displays
             })
-        }) {
-            Ok(handle) => {
-                self.displays = Some(handle);
-                if activate {
-                    cx.activate(true);
+        });
+        cx.spawn(async move |this, cx| {
+            let opened = open.await;
+            this.update(cx, |shell, cx| {
+                shell.dock_opens.displays = None;
+                match opened {
+                    Ok(handle) => {
+                        shell.displays = Some(handle);
+                        if activate {
+                            cx.activate(true);
+                        }
+                    }
+                    Err(error) => tracing::warn!("displays window: {error}"),
                 }
-            }
-            Err(error) => tracing::warn!("displays window: {error}"),
-        }
+            })
+            .ok();
+            tx.send(()).ok();
+        })
+        .detach();
     }
 
     /// A script's action in the Displays window's arrangement editor
@@ -518,12 +534,27 @@ impl Shell {
             kind: WindowKind::Normal,
             ..Default::default()
         };
-        match cx.open_window(options, |_, cx| cx.new(Recordings::new)) {
-            Ok(handle) => {
-                self.recordings = Some(handle);
-                cx.activate(true);
-            }
-            Err(error) => tracing::warn!("recordings window: {error}"),
+        if self.dock_opens.recordings.is_some() {
+            return;
         }
+        let (tx, rx) = futures::channel::oneshot::channel();
+        self.dock_opens.recordings = Some(rx.shared());
+        let open = cx.open_window(options, |_, cx| cx.new(Recordings::new));
+        cx.spawn(async move |this, cx| {
+            let opened = open.await;
+            this.update(cx, |shell, cx| {
+                shell.dock_opens.recordings = None;
+                match opened {
+                    Ok(handle) => {
+                        shell.recordings = Some(handle);
+                        cx.activate(true);
+                    }
+                    Err(error) => tracing::warn!("recordings window: {error}"),
+                }
+            })
+            .ok();
+            tx.send(()).ok();
+        })
+        .detach();
     }
 }

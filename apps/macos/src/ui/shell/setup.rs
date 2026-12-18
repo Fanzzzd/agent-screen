@@ -5,6 +5,7 @@ use crate::i18n::t;
 use crate::mac::permissions::{self, Permission};
 use crate::mac::{assist, notify, update};
 use crate::ui::setup::{self, Setup};
+use futures::FutureExt;
 use gpui::{
     App, AppContext, Context, TitlebarOptions, WindowBounds, WindowKind, WindowOptions, point, px,
     size,
@@ -23,13 +24,10 @@ impl Shell {
         pane: agent_screen_model::settings::Pane,
         cx: &mut Context<Self>,
     ) {
-        self.open_setup(cx);
-        self.push_setup(cx);
-        if let Some(handle) = self.setup {
-            handle
-                .update(cx, |setup, _, cx| setup.show_pane(pane, cx))
-                .ok();
-        }
+        self.open_setup_then(
+            cx,
+            Some(Box::new(move |setup, cx| setup.show_pane(pane, cx))),
+        );
     }
 
     /// Escape in Settings: an open question closes first, then the window.
@@ -85,16 +83,37 @@ impl Shell {
     /// Whether a window that puts Agent Screen in the Dock is open:
     /// Settings, Recordings or Displays.
     pub(super) fn dock_windows_open(&self) -> bool {
-        self.setup.is_some() || self.recordings.is_some() || self.displays.is_some()
+        self.setup.is_some()
+            || self.recordings.is_some()
+            || self.displays.is_some()
+            || self.dock_opens.any()
     }
 
     pub(crate) fn open_setup(&mut self, cx: &mut Context<Self>) {
+        self.open_setup_then(cx, None);
+    }
+
+    pub(super) fn open_setup_then(
+        &mut self,
+        cx: &mut Context<Self>,
+        after: Option<super::SetupAction>,
+    ) {
         if let Some(handle) = self.setup
             && handle
                 .update(cx, |_, window, _| window.activate_window())
                 .is_ok()
         {
+            if let Some(after) = after {
+                self.push_setup(cx);
+                handle.update(cx, |setup, _, cx| after(setup, cx)).ok();
+            }
             cx.activate(true);
+            return;
+        }
+        if let Some(after) = after {
+            self.dock_opens.setup_actions.push(after);
+        }
+        if self.dock_opens.setup.is_some() {
             return;
         }
         // In the Dock and the app switcher while the window is open, so it
@@ -122,18 +141,36 @@ impl Shell {
             is_minimizable: false,
             ..Default::default()
         };
-        match cx.open_window(options, |window, cx| {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        self.dock_opens.setup = Some(rx.shared());
+        let open = cx.open_window(options, move |window, cx| {
             cx.new(|cx| Setup::new(weak, status, window, cx))
-        }) {
-            Ok(handle) => {
-                self.setup = Some(handle);
-                self.push_setup(cx);
-                Self::probe_agents(cx);
-                Self::check_aerospace(cx);
-                cx.activate(true);
-            }
-            Err(error) => tracing::info!("setup window: {error}"),
-        }
+        });
+        cx.spawn(async move |this, cx| {
+            let opened = open.await;
+            this.update(cx, |shell, cx| {
+                shell.dock_opens.setup = None;
+                match opened {
+                    Ok(handle) => {
+                        shell.setup = Some(handle);
+                        shell.push_setup(cx);
+                        Self::probe_agents(cx);
+                        Self::check_aerospace(cx);
+                        for action in shell.dock_opens.setup_actions.drain(..) {
+                            handle.update(cx, |setup, _, cx| action(setup, cx)).ok();
+                        }
+                        cx.activate(true);
+                    }
+                    Err(error) => {
+                        shell.dock_opens.setup_actions.clear();
+                        tracing::info!("setup window: {error}");
+                    }
+                }
+            })
+            .ok();
+            tx.send(()).ok();
+        })
+        .detach();
     }
 
     /// An agent's call failed for want of `state`'s permissions or a
@@ -156,6 +193,7 @@ impl Shell {
     }
 
     pub(crate) fn close_setup(&mut self, cx: &mut Context<Self>) {
+        self.dock_opens.setup_actions.clear();
         if let Some(handle) = self.setup.take() {
             // After this update: closing it tells `window_closed`, which
             // needs the shell.
