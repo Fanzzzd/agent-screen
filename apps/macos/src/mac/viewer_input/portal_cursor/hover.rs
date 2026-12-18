@@ -2,7 +2,7 @@
 //! window, even when the view receives mouse-entered notifications.
 use super::Desired;
 use crate::mac::{
-    ax::{self, CursorHint},
+    ax::{self, CursorHint, CursorRegion},
     cg, input,
 };
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier};
@@ -21,15 +21,26 @@ struct Hover {
     sample: Option<Sample>,
     pending: bool,
     checked: Option<Instant>,
-    shape: Option<CursorHint>,
+    region: Option<CursorRegion>,
 }
 
 impl Hover {
     fn observe(&mut self, sample: Sample, tick: bool, now: Instant) -> bool {
         if self.sample != Some(sample) {
-            self.sample = tick.then_some(sample);
-            self.checked = None;
-            self.shape = None;
+            let same_control = self.sample.is_some_and(|prev| {
+                prev.desired.visit == sample.desired.visit
+                    && prev.seed == sample.seed
+                    && prev.activation == sample.activation
+            }) && self
+                .region
+                .and_then(|r| r.bounds)
+                .zip(sample.desired.hover)
+                .is_some_and(|(bounds, at)| bounds.contains(at));
+            self.sample = (tick || same_control).then_some(sample);
+            if !same_control {
+                self.checked = None;
+                self.region = None;
+            }
             return false;
         }
         if !tick
@@ -45,11 +56,11 @@ impl Hover {
         true
     }
 
-    fn complete(&mut self, sample: Sample, shape: Option<CursorHint>) {
+    fn complete(&mut self, sample: Sample, region: Option<CursorRegion>) {
         self.pending = false;
         if self.sample == Some(sample) {
             self.checked = Some(Instant::now());
-            self.shape = shape;
+            self.region = region;
         }
     }
 }
@@ -64,26 +75,27 @@ pub(super) fn hint(desired: Desired, seed: i32, tick: bool) -> Option<CursorHint
         seed,
         activation: input::activations(),
     };
-    let (check, shape) =
-        HOVER.with_borrow_mut(|h| (h.observe(sample, tick, Instant::now()), h.shape));
+    let (check, region) =
+        HOVER.with_borrow_mut(|h| (h.observe(sample, tick, Instant::now()), h.region));
     if check {
         DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
             DispatchQueueGlobalPriority::Default,
         ))
         .exec_async(move || {
-            let shape = desired
-                .hover
-                .filter(|_| super::DESIRED.lock().latest == Some(desired))
-                .and_then(|at| background_shape(at, shape));
+            let result = if super::DESIRED.lock().latest == Some(desired) {
+                desired.hover.and_then(|at| background_shape(at, region))
+            } else {
+                region
+            };
             DispatchQueue::main().exec_async(move || {
-                HOVER.with_borrow_mut(|h| h.complete(sample, shape));
+                HOVER.with_borrow_mut(|h| h.complete(sample, result));
             });
         });
     }
-    shape
+    region.map(|r| r.shape)
 }
 
-fn background_shape(at: (f64, f64), previous: Option<CursorHint>) -> Option<CursorHint> {
+fn background_shape(at: (f64, f64), previous: Option<CursorRegion>) -> Option<CursorRegion> {
     let display = super::super::portal::active_display()?;
     if cg::window_display_role(display) != crate::model::DisplayRole::Agent
         || !cg::display_bounds(display).contains(at)
@@ -101,6 +113,38 @@ fn background_shape(at: (f64, f64), previous: Option<CursorHint>) -> Option<Curs
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_moves_keep_the_shape_only_inside_the_confirmed_control() {
+        let mut hover = Hover::default();
+        let now = Instant::now();
+        let sample = |x| Sample {
+            desired: Desired {
+                at: (x, 25.),
+                visit: 1,
+                hover: Some((2. * x, 50.)),
+            },
+            seed: 42,
+            activation: 1,
+        };
+        let region = CursorRegion {
+            shape: CursorHint::Text,
+            bounds: Some(crate::model::Rect::new(40., 40., 10., 20.)),
+        };
+        hover.observe(sample(21.), true, now);
+        assert!(hover.observe(sample(21.), true, now));
+        hover.complete(sample(21.), Some(region));
+        for x in [21.5, 22., 21., 24.99] {
+            assert!(!hover.observe(sample(x), false, now));
+            assert!(!hover.observe(sample(x), true, now));
+            assert_eq!(hover.region, Some(region));
+            assert!(!hover.observe(sample(x), true, now));
+        }
+        assert!(hover.observe(sample(24.99), true, now + Duration::from_secs(1)));
+        assert!(!hover.observe(sample(25.), true, now));
+        hover.complete(sample(24.99), Some(region));
+        assert_eq!(hover.region, None);
+    }
 
     #[test]
     fn probe_only_on_settle_and_drop_stale_answers() {
@@ -141,15 +185,27 @@ mod tests {
             assert!(!hover.observe(first, true, now));
             assert!(hover.observe(first, true, now));
             assert!(!hover.observe(next, true, now));
-            hover.complete(first, Some(CursorHint::Text));
-            assert_eq!(hover.shape, None);
+            hover.complete(
+                first,
+                Some(CursorRegion {
+                    shape: CursorHint::Text,
+                    bounds: None,
+                }),
+            );
+            assert_eq!(hover.region, None);
         }
         assert!(!hover.observe(first, false, now));
         assert!(!hover.observe(first, true, now));
         assert!(hover.observe(first, true, now));
         assert!(!hover.observe(first, true, now));
-        hover.complete(first, Some(CursorHint::Link));
+        hover.complete(
+            first,
+            Some(CursorRegion {
+                shape: CursorHint::Link,
+                bounds: None,
+            }),
+        );
         assert!(!hover.observe(first, true, now));
-        assert_eq!(hover.shape, Some(CursorHint::Link));
+        assert_eq!(hover.region.map(|r| r.shape), Some(CursorHint::Link));
     }
 }

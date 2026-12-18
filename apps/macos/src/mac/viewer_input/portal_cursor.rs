@@ -46,10 +46,10 @@ impl Updates {
         if visit.is_some() && self.latest.map(|state| state.visit) != visit {
             return false;
         }
-        if self.latest == next {
+        let previous = std::mem::replace(&mut self.latest, next);
+        if previous.map(|d| d.at) == next.map(|d| d.at) {
             return false;
         }
-        self.latest = next;
         !std::mem::replace(&mut self.pending, true)
     }
 
@@ -273,6 +273,7 @@ fn draw(view: &NSView, window: &NSWindow, at: (f64, f64), seed: i32, hint: Optio
                 motion::Transform {
                     screen: at,
                     origin: point,
+                    backing,
                     flipped,
                 },
             )
@@ -326,6 +327,12 @@ mod tests {
         assert!(!updates.request(Some(7), Some(moved)));
         assert_eq!(updates.take(), Some(moved));
         assert!(!updates.request(Some(7), Some(moved)));
+        let hovered = Desired {
+            hover: Some((1450., 300.)),
+            ..moved
+        };
+        assert!(!updates.request(Some(7), Some(hovered)));
+        assert_eq!(updates.latest, Some(hovered));
         assert!(updates.request(Some(7), None));
         assert!(!updates.request(Some(7), Some(first)));
         assert_eq!(updates.take(), None);

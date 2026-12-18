@@ -481,6 +481,7 @@ impl Budget {
 }
 
 pub(super) const ITEM_NAMES: [&str; 4] = ["AXRole", "AXValue", "AXTitle", "AXChildren"];
+pub(super) const CURSOR_NAMES: [&str; 3] = ["AXRole", "AXPosition", "AXSize"];
 pub(super) const BELONGS_NAMES: [&str; 2] = ["AXRole", "AXWindow"];
 pub(super) const NEW_WINDOW_NAMES: [&str; 4] = [
     "AXTitle",
@@ -553,6 +554,7 @@ thread_local! {
     static NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&NAMES);
     pub(super) static MENU_NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&MENU_NAMES);
     pub(super) static ITEM_NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&ITEM_NAMES);
+    pub(super) static CURSOR_NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&CURSOR_NAMES);
     pub(super) static BELONGS_NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&BELONGS_NAMES);
     pub(super) static NEW_WINDOW_NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&NEW_WINDOW_NAMES);
     pub(super) static DOCK_NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&DOCK_NAMES);

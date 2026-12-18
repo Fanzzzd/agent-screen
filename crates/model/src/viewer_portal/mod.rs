@@ -196,13 +196,6 @@ pub enum PortalStep {
     },
 }
 
-#[derive(Clone, Copy, Debug)]
-struct LeftPress {
-    start_viewer: Point,
-    start_target: Point,
-    dragged: bool,
-}
-
 #[derive(Clone, Debug)]
 struct ActivePortal {
     geometry: PortalGeometry,
@@ -212,19 +205,25 @@ struct ActivePortal {
     motion_mode: MotionMode,
     last_target: Point,
     buttons: u32,
-    left_press: Option<LeftPress>,
+    pending_click: Option<Point>,
     occluders: Vec<Rect>,
     origin_screen: Option<Rect>,
 }
 
 impl ActivePortal {
+    fn mapped_target(&self) -> Point {
+        viewer_to_agent(
+            self.pending_click.unwrap_or(self.virtual_pos),
+            self.geometry.picture,
+            self.geometry.display_bounds,
+        )
+    }
+
     fn surrogate(&self) -> Point {
-        let at = self
-            .left_press
-            .as_ref()
-            .filter(|p| !p.dragged)
-            .map_or(self.virtual_pos, |p| p.start_viewer);
-        clamp_to_rect(at, self.geometry.entry)
+        clamp_to_rect(
+            self.pending_click.unwrap_or(self.virtual_pos),
+            self.geometry.entry,
+        )
     }
 
     fn is_occluded(&self, at: Point) -> bool {
@@ -345,11 +344,7 @@ impl ViewerPortal {
             motion_mode: MotionMode::Unknown,
             last_target: target,
             buttons,
-            left_press: (kind == PortalEventKind::Down(0)).then_some(LeftPress {
-                start_viewer: at,
-                start_target: target,
-                dragged: false,
-            }),
+            pending_click: (kind == PortalEventKind::Down(0)).then_some(at),
             occluders,
             origin_screen,
         });
@@ -387,10 +382,7 @@ impl ViewerPortal {
             if active.motion_mode != MotionMode::Absolute && active.buttons != 0 {
                 active.virtual_pos = clamp_to_rect(active.virtual_pos, g.entry);
             }
-            active.last_target = viewer_to_agent(active.virtual_pos, g.picture, g.display_bounds);
-            if let Some(lp) = &mut active.left_press {
-                lp.start_target = viewer_to_agent(lp.start_viewer, g.picture, g.display_bounds);
-            }
+            active.last_target = active.mapped_target();
             let _ = active.user_screen(users);
         }
         None
@@ -507,7 +499,7 @@ impl ViewerPortal {
         };
         if matches!(input.kind, PortalEventKind::Move) && !input.any_button_down {
             active.buttons = 0;
-            active.left_press = None;
+            active.pending_click = None;
         }
         if active.buttons == 0
             && !matches!(
@@ -538,26 +530,22 @@ impl ViewerPortal {
         if let PortalEventKind::Down(button) | PortalEventKind::Drag(button) = input.kind {
             active.buttons |= button_mask(button);
         }
-        if input.kind == PortalEventKind::Drag(0)
-            && let Some(lp) = &mut active.left_press
-            && !lp.dragged
-        {
-            if dist_sq(pos, lp.start_viewer) < CLICK_SLOP_SQ {
+        if input.kind == PortalEventKind::Down(0) {
+            active.pending_click = Some(pos);
+        } else if let Some(start) = active.pending_click {
+            if dist_sq(pos, start) >= CLICK_SLOP_SQ {
+                active.pending_click = None;
+            } else if matches!(input.kind, PortalEventKind::Move | PortalEventKind::Drag(0)) {
                 return PortalStep::Swallow {
                     surrogate: active.surrogate(),
                 };
             }
-            lp.dragged = true;
         }
-        let target = viewer_to_agent(pos, active.geometry.picture, active.geometry.display_bounds);
-        if input.kind == PortalEventKind::Down(0) {
-            active.left_press = Some(LeftPress {
-                start_viewer: pos,
-                start_target: target,
-                dragged: false,
-            });
-        }
+        let target = active.mapped_target();
         active.last_target = target;
+        let surrogate = active
+            .pending_click
+            .map_or(surrogate, |_| active.surrogate());
         PortalStep::Route {
             target,
             surrogate,
@@ -609,18 +597,14 @@ fn route_up(
     } else {
         clamp_to_rect(next_virtual, geometry.entry)
     };
-    let target = if button == 0 {
-        match active.left_press.take() {
-            Some(lp) if !lp.dragged && dist_sq(pos, lp.start_viewer) < CLICK_SLOP_SQ => {
-                pos = lp.start_viewer;
-                lp.start_target
-            }
-            _ => viewer_to_agent(pos, geometry.picture, geometry.display_bounds),
-        }
-    } else {
-        viewer_to_agent(pos, geometry.picture, geometry.display_bounds)
-    };
+    if button == 0
+        && let Some(start) = active.pending_click.take()
+        && dist_sq(pos, start) < CLICK_SLOP_SQ
+    {
+        pos = start;
+    }
     active.virtual_pos = pos;
+    let target = active.mapped_target();
     if active.buttons == 0 {
         if active.is_occluded(pos) {
             let exit_to = visible_or_fallback(pos, users, active.origin_screen);
@@ -649,8 +633,8 @@ fn route_up(
             };
         }
     }
-    let surrogate = clamp_to_rect(pos, geometry.entry);
-    if !track_unclamped {
+    let surrogate = active.surrogate();
+    if !track_unclamped && active.pending_click.is_none() {
         active.virtual_pos = surrogate;
     }
     active.last_target = target;

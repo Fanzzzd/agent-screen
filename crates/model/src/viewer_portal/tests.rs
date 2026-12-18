@@ -502,14 +502,21 @@ fn left_click_slop_swallows_tremors_and_releases_at_press_start() {
         }
     );
 
-    assert_eq!(
-        portal.step(drag(0, start_target, (1.0, 1.0), 20), USERS),
-        PortalStep::Swallow { surrogate: start }
-    );
-    assert_eq!(
-        portal.step(drag(0, start_target, (1.0, 0.5), 25), USERS),
-        PortalStep::Swallow { surrogate: start }
-    );
+    let mut held = mv(start_target, (0.25, 0.), 26);
+    held.any_button_down = true;
+    for event in [
+        drag(0, start_target, (1., 1.), 20),
+        drag(0, start_target, (1., 0.5), 25),
+        held,
+    ] {
+        assert_eq!(
+            portal.step(event, USERS),
+            PortalStep::Swallow { surrogate: start }
+        );
+        assert_eq!(portal.target(), Some(start_target));
+    }
+    assert_eq!(portal.set_geometry(Some(g), USERS), None);
+    assert_eq!(portal.target(), Some(start_target));
 
     assert_eq!(
         portal.step(up(0, start_target, 30), USERS),

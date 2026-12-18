@@ -338,9 +338,15 @@ pub(crate) enum CursorHint {
     Link,
 }
 
-/// Read only roles at a stationary hover point. A failed query does not
-/// establish that a previously identified role has disappeared.
-pub(crate) fn cursor_hint(pid: i32, at: (f64, f64)) -> Result<Option<CursorHint>, AXError> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CursorRegion {
+    pub shape: CursorHint,
+    pub bounds: Option<Rect>,
+}
+
+/// A failed query does not establish that the hovered control disappeared.
+pub(crate) fn cursor_hint(pid: i32, at: (f64, f64)) -> Result<Option<CursorRegion>, AXError> {
+    use super::ffi::{CURSOR_NAMES, CURSOR_NAMES_ARRAY, multiple_values_result};
     let budget = Budget(std::time::Instant::now() + std::time::Duration::from_millis(20));
     let arm = |element: &AXUIElement| {
         budget
@@ -354,17 +360,23 @@ pub(crate) fn cursor_hint(pid: i32, at: (f64, f64)) -> Result<Option<CursorHint>
     for depth in 0..3 {
         let Some(element) = current else { break };
         arm(&element)?;
-        match try_string_attribute(&element, "AXRole")?.as_deref() {
-            Some("AXTextArea" | "AXTextField" | "AXSearchField") => {
-                return Ok(Some(CursorHint::Text));
-            }
-            Some("AXLink") => return Ok(Some(CursorHint::Link)),
-            Some("AXStaticText" | "AXGroup" | "AXImage") if depth < 2 => {
+        let values = multiple_values_result(&element, &CURSOR_NAMES, &CURSOR_NAMES_ARRAY)?;
+        let role = values[0]
+            .downcast_ref::<CFString>()
+            .ok_or(AXError::CannotComplete)?;
+        let shape = match role.to_string().as_str() {
+            "AXTextArea" | "AXTextField" | "AXSearchField" => CursorHint::Text,
+            "AXLink" => CursorHint::Link,
+            "AXStaticText" | "AXGroup" | "AXImage" if depth < 2 => {
                 arm(&element)?;
                 current = try_element_attribute(&element, "AXParent")?;
+                continue;
             }
             _ => break,
-        }
+        };
+        let bounds =
+            super::window::frame_from(&values[1], &values[2]).filter(|rect| rect.contains(at));
+        return Ok(Some(CursorRegion { shape, bounds }));
     }
     Ok(None)
 }

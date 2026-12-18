@@ -56,12 +56,12 @@ pub(super) fn apply_route_event(cg: &CGEvent, target: Point, previous: Option<Po
 
 pub(super) fn record_hid_user_event(kind: CGEventType, phase: PortalEventKind, capture: Capture) {
     match phase {
-        PortalEventKind::Down(button)
-        | PortalEventKind::Drag(button)
-        | PortalEventKind::Up(button) => {
+        PortalEventKind::Down(button) | PortalEventKind::Up(button) => {
             real_input::user_event_at(kind, i64::from(button), capture.decoded.ok());
         }
-        PortalEventKind::Move | PortalEventKind::Scroll => real_input::note_user_input(),
+        PortalEventKind::Move | PortalEventKind::Drag(_) | PortalEventKind::Scroll => {
+            real_input::note_user_input();
+        }
     }
 }
 
