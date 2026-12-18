@@ -3,7 +3,7 @@
 use crate::mac::{clock::Capture, native, real_input, viewer_input};
 use agent_screen_model::{
     model::Rect,
-    viewer_portal::{MotionMode, Point, PortalEventKind, PortalGeometry, PortalMotion},
+    viewer_portal::{Point, PortalEventKind, PortalGeometry},
 };
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEvent, CGEventField, CGEventType};
@@ -44,52 +44,25 @@ pub(super) fn menubar_from_geom(geom: PortalGeometry) -> f64 {
     }
 }
 
-pub(super) fn apply_route_event(
-    cg: &CGEvent,
-    kind: CGEventType,
-    target: Point,
-    geom: Option<PortalGeometry>,
-    mode: Option<MotionMode>,
-    motion: PortalMotion,
-) {
+pub(super) fn apply_route_event(cg: &CGEvent, target: Point, previous: Option<Point>) {
     CGEvent::set_location(Some(cg), CGPoint::new(target.0, target.1));
-    if mode == Some(MotionMode::Relative)
-        && matches!(
-            kind,
-            CGEventType::MouseMoved
-                | CGEventType::LeftMouseDragged
-                | CGEventType::RightMouseDragged
-                | CGEventType::OtherMouseDragged
-        )
-        && let Some(g) = geom
-        && g.picture.width > 0.0
-        && g.picture.height > 0.0
-    {
-        let sx = g.display_bounds.width / g.picture.width;
-        let sy = g.display_bounds.height / g.picture.height;
-        let (PortalMotion::Relative((dx, dy)) | PortalMotion::Quartz((dx, dy))) = motion;
-        CGEvent::set_double_value_field(Some(cg), CGEventField::MouseEventDeltaX, dx * sx);
-        CGEvent::set_double_value_field(Some(cg), CGEventField::MouseEventDeltaY, dy * sy);
+    // Quartz deltas can include a display warp. Apps consuming relative
+    // motion must see the distance between the points they actually receive.
+    if let Some((x, y)) = previous {
+        CGEvent::set_double_value_field(Some(cg), CGEventField::MouseEventDeltaX, target.0 - x);
+        CGEvent::set_double_value_field(Some(cg), CGEventField::MouseEventDeltaY, target.1 - y);
     }
 }
 
-pub(super) fn record_hid_user_event(kind: CGEventType, cg: &CGEvent, capture: Capture) {
-    let button = match kind {
-        CGEventType::LeftMouseDown | CGEventType::LeftMouseDragged | CGEventType::LeftMouseUp => 0,
-        CGEventType::RightMouseDown
-        | CGEventType::RightMouseDragged
-        | CGEventType::RightMouseUp => 1,
-        CGEventType::OtherMouseDown
-        | CGEventType::OtherMouseDragged
-        | CGEventType::OtherMouseUp => {
-            CGEvent::integer_value_field(Some(cg), CGEventField::MouseEventButtonNumber)
+pub(super) fn record_hid_user_event(kind: CGEventType, phase: PortalEventKind, capture: Capture) {
+    match phase {
+        PortalEventKind::Down(button)
+        | PortalEventKind::Drag(button)
+        | PortalEventKind::Up(button) => {
+            real_input::user_event_at(kind, i64::from(button), capture.decoded.ok());
         }
-        _ => {
-            real_input::note_user_input();
-            return;
-        }
-    };
-    real_input::user_event_at(kind, button, capture.decoded.ok());
+        PortalEventKind::Move | PortalEventKind::Scroll => real_input::note_user_input(),
+    }
 }
 
 pub(super) fn portal_event_kind(kind: CGEventType, cg: &CGEvent) -> Option<PortalEventKind> {

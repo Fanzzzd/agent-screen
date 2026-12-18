@@ -1,5 +1,5 @@
 use super::{
-    Placement, Point, PointerInput, PointerLayout, PointerTurn, Rect, ReleasePointer, Stamp, Token,
+    Placement, Point, PointerInput, PointerLayout, PointerTurn, Rect, ReleasePointer, Stamp,
 };
 use crate::viewer_gesture::FOLLOW;
 
@@ -42,7 +42,6 @@ impl PointerTurn {
             absolute: false,
             portal,
             clipped_motion: None,
-            held: None,
             began,
             recovering: false,
             display,
@@ -122,17 +121,12 @@ impl PointerTurn {
         p.owns(at, layout).then(|| p.point(layout.users))?
     }
 
-    pub(crate) fn track_release(
-        &mut self,
-        serial: ReleasePointer,
-        token: Token,
-        now: Stamp,
-        viewport: Rect,
-    ) -> bool {
-        if !self.track(serial, token, now, true) {
-            return false;
-        }
-        let Some(p) = self.viewer.as_mut() else {
+    pub(crate) fn track_release(&mut self, serial: ReleasePointer, viewport: Rect) -> bool {
+        let Some(p) = self
+            .viewer
+            .as_mut()
+            .filter(|p| p.serial == serial && !p.recovering && !p.portal && self.pauses == 0)
+        else {
             return false;
         };
         p.viewport = Some(viewport);
@@ -270,20 +264,7 @@ mod tests {
 
     #[test]
     fn only_an_absolute_hover_in_the_same_view_can_follow_a_live_release() {
-        use crate::viewer_gesture::{Picture, ViewerGesture};
-        let mut g = ViewerGesture::default();
         let viewport = Rect::new(500., 300., 200., 160.);
-        g.layout(
-            Some(Picture {
-                window: 1,
-                display: 2,
-                content: [0., 0., 200., 160.],
-                height: 160.,
-                bounds: TARGET,
-            }),
-            false,
-        );
-        let a = g.admit(g.snapshot().unwrap(), 0, (500., 300.)).unwrap();
         let home = (563.492_187_5, 398.492_187_5);
         let projected = (1_844.492_187_5, -356.113_281_25);
         let hover = PointerInput::Hover((1280., -754.));
@@ -301,7 +282,7 @@ mod tests {
         ] {
             let mut turn = PointerTurn::default();
             let id = turn.place(TARGET, home, time(1), LAYOUT).unwrap();
-            assert!(turn.track_release(id, a.token, time(1), viewport));
+            assert!(turn.track_release(id, viewport));
             let action = turn.pointer_input(input, time(t), at, LAYOUT);
             assert_eq!(matches!(action, Some(PointerAction::Follow(_))), follows);
             if follows {

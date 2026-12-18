@@ -3,7 +3,7 @@
 //! Strictly enforces the global lock order:
 //! `STATE (main RefCell) -> GESTURE -> PORTAL -> TURN -> SHARED (cursor_guard) -> activation_hold::STATE`
 //! and `PORTAL -> DESIRED (portal_cursor leaf lock)`.
-//! Never holds `PORTAL` or `TURN` across `CGWindowList` (`cg::above_with_occluders`),
+//! Never holds `PORTAL` or `TURN` across `CGWindowList` (`cg::above`),
 //! `AppKit`, or `portal_focus` IPC calls.
 
 mod events;

@@ -85,7 +85,7 @@ impl ViewerGesture {
         at
     }
 
-    /// Check both deadlines at the same instant, after the last OS lookup.
+    /// Check the release deadline after the last OS lookup.
     pub fn track_post(
         &self,
         turn: &mut PointerTurn,
@@ -96,7 +96,7 @@ impl ViewerGesture {
     ) -> Result<(), &'static str> {
         self.check_placement(post, bounds, now)?;
         let viewport = self.tracking.ok_or("tracking_interrupted")?.viewport();
-        turn.track_release(serial, post.token, now, viewport)
+        turn.track_release(serial, viewport)
             .then_some(())
             .ok_or("tracking_refused")
     }
@@ -448,9 +448,9 @@ mod tests {
         g.captured_point(a, Raw(home), LAYOUT);
         let mut turn = PointerTurn::default();
         let id = turn.place(bounds, home, t(10), LAYOUT).unwrap();
-        assert!(turn.track(id, a.token, t(11), false));
+        assert!(turn.track_release(id, a.viewport()));
         let drag = LeftDrag((2., -3.));
-        let Some(PointerAction::Follow(mapped)) =
+        let Some(PointerAction::Interrupt(Some(mapped))) =
             turn.pointer_input(drag, t(12), bounds.mid(), EMPTY)
         else {
             panic!("expected remapped motion");
@@ -483,7 +483,7 @@ mod tests {
         let drag = g.follow(0, false).unwrap();
         assert_eq!(g.captured_point(drag, Raw(last), LAYOUT), last);
         let id = turn.place(bounds, last, t(10), LAYOUT).unwrap();
-        assert!(turn.track(id, a.token, t(11), false));
+        assert!(turn.track_release(id, a.viewport()));
         assert_eq!(
             turn.pointer_input(LeftDrag((2., 0.)), t(12), adjacent, LAYOUT),
             Some(PointerAction::Interrupt(None))
@@ -519,31 +519,24 @@ mod tests {
     }
 
     #[test]
-    fn display_query_can_expire_either_the_sample_or_the_held_turn() {
-        for held in [false, true] {
-            let (mut g, a) = captured();
-            let bounds = a.picture.bounds;
-            let down = g.down(a, (10., 10.)).unwrap();
-            assert!(g.dispatch(down));
-            let mut turn = PointerTurn::default();
-            let id = turn.place(bounds, (10., 10.), t(1), LAYOUT).unwrap();
-            if held {
-                assert!(turn.track(id, a.token, t(1), false));
-            }
-            g.sample(LeftUp, t(if held { 10 } else { 1 }), Raw((10., 10.)));
-            let receipt = g.follow(0, true).unwrap();
-            let post = g.motion(receipt, (10., 10.), true).unwrap();
-            assert!(g.dispatch(post));
-            let before = Stamp(STALE);
-            assert!(g.can_place(post, bounds, before));
-            let expiry = turn.expiry(id);
-            let after = Stamp(t(1).0 + STALE);
-            assert_eq!(
-                g.track_post(&mut turn, id, post, bounds, after),
-                Err(if held { "tracking_refused" } else { "expired" })
-            );
-            assert_eq!(turn.expiry(id), expiry);
-        }
+    fn display_query_can_expire_the_release_sample() {
+        let (mut g, a) = captured();
+        let bounds = a.picture.bounds;
+        let down = g.down(a, (10., 10.)).unwrap();
+        assert!(g.dispatch(down));
+        let mut turn = PointerTurn::default();
+        let id = turn.place(bounds, (10., 10.), t(1), LAYOUT).unwrap();
+        g.sample(LeftUp, t(1), Raw((10., 10.)));
+        let receipt = g.follow(0, true).unwrap();
+        let post = g.motion(receipt, (10., 10.), true).unwrap();
+        assert!(g.dispatch(post));
+        assert!(g.can_place(post, bounds, Stamp(STALE)));
+        let after = Stamp(t(1).0 + STALE);
+        assert_eq!(
+            g.track_post(&mut turn, id, post, bounds, after),
+            Err("expired")
+        );
+        assert_eq!(turn.drawn(USERS), None);
     }
 
     #[test]
@@ -599,14 +592,16 @@ mod tests {
         let outside = (320., 400.);
         assert!(USERS[0].contains(outside));
         for input in [Down, LeftDrag((9., -6.)), LeftUp, Motion((4., 1.)), Scroll] {
-            for held in [false, true] {
+            for tracked in [false, true] {
                 let mut turn = PointerTurn::default();
                 let id = turn.place(a.picture.bounds, home, t(10), LAYOUT).unwrap();
-                assert!(turn.track(id, a.token, t(11), !held));
+                if tracked {
+                    assert!(turn.track_release(id, a.viewport()));
+                }
                 assert_eq!(
                     turn.pointer_input(input, t(12), outside, LAYOUT),
                     Some(PointerAction::Interrupt(None)),
-                    "{input:?}, held={held}"
+                    "{input:?}, tracked={tracked}"
                 );
                 assert_eq!(turn.return_point(id, USERS), Some(home));
                 assert!(turn.recovery(id, true));
@@ -617,34 +612,28 @@ mod tests {
     }
 
     #[test]
-    fn held_advances_once_per_delta_and_the_release_retires_its_watchdog() {
+    fn a_drag_interrupts_a_release_and_queued_motion_only_remaps() {
         let (_, a) = captured();
         let mut turn = PointerTurn::default();
         let id = turn
             .place(a.picture.bounds, (11., 12.), t(10), LAYOUT)
             .unwrap();
-        assert!(turn.track(id, a.token, t(10), false));
+        assert!(turn.track_release(id, a.viewport()));
         let at = (510., 112.);
         assert_eq!(
             turn.pointer_input(LeftDrag((2., -4.)), t(12), at, LAYOUT),
-            Some(PointerAction::Follow((13., 8.)))
+            Some(PointerAction::Interrupt(Some((13., 8.))))
         );
-        assert!(turn.track(id, a.token, t(14), false));
-        assert_eq!(turn.drawn(USERS), Some((13., 8.)));
-        assert_eq!(turn.expiry(id), Some(Stamp(t(14).0 + STALE)));
+        turn.released(id, Some(t(18)));
         assert_eq!(
             turn.pointer_input(LeftUp, t(15), at, LAYOUT),
-            Some(PointerAction::Follow((13., 8.)))
+            Some(PointerAction::Remap((13., 8.)))
         );
-        assert!(turn.track(id, a.token, t(16), true));
-        assert_eq!(turn.expiry(id), None);
-        assert_eq!(turn.return_point(id, USERS), Some((13., 8.)));
-        turn.released(id, Some(t(18)));
-        assert!(!turn.track(id, a.token, t(19), false));
+        assert!(!turn.track_release(id, a.viewport()));
     }
 
     #[test]
-    fn held_cannot_cross_a_corner_into_a_hidden_display() {
+    fn release_cannot_cross_a_corner_into_a_hidden_display() {
         let (_, a) = captured();
         let mut turn = PointerTurn::default();
         let users = [
@@ -659,22 +648,21 @@ mod tests {
         assert!(hidden.contains((510., 110.)));
         assert!(turn.place(hidden, (510., 110.), t(1), layout).is_none());
         let id = turn.place(hidden, (490., 90.), t(10), layout).unwrap();
-        assert!(turn.track(id, a.token, t(11), false));
-        let follow = |point| Some(PointerAction::Follow(point));
+        assert!(turn.track_release(id, a.viewport()));
+        let interrupt = |point| Some(PointerAction::Interrupt(Some(point)));
         assert_eq!(
             turn.pointer_input(LeftDrag((20., 20.)), t(12), hidden.mid(), layout),
-            follow((499., 99.))
+            interrupt((499., 99.))
         );
         assert_eq!(turn.drawn(&users), Some((499., 99.)));
         assert_eq!(
             turn.pointer_input(LeftDrag((-505., 0.)), t(13), hidden.mid(), layout),
-            follow((5., 99.))
+            interrupt((5., 99.))
         );
         assert_eq!(
             turn.pointer_input(LeftDrag((-11., 0.)), t(14), hidden.mid(), layout),
-            follow((-6., 99.))
+            interrupt((-6., 99.))
         );
-        assert!(turn.track(id, a.token, t(15), true));
         assert_eq!(turn.return_point(id, &[]), None);
         assert_eq!(turn.placement(), Some(id));
         // The left screen disappeared before the return.
@@ -688,7 +676,7 @@ mod tests {
         let id = turn
             .place(a.picture.bounds, (30., 40.), t(10), LAYOUT)
             .unwrap();
-        assert!(turn.track(id, a.token, t(11), false));
+        assert!(turn.track_release(id, a.viewport()));
         let at = a.picture.bounds.mid();
         turn.pointer_input(LeftDrag((5., -8.)), t(12), at, LAYOUT);
         let transient = [Rect::new(-500., 0., 500., 500.)];
@@ -705,7 +693,7 @@ mod tests {
         let id = turn
             .place(a.picture.bounds, (30., 40.), t(10), LAYOUT)
             .unwrap();
-        assert!(turn.track(id, a.token, t(11), false));
+        assert!(turn.track_release(id, a.viewport()));
         let at = a.picture.bounds.mid();
         let latest = [Rect::new(0., 0., 50., 100.)];
         turn.pointer_input(
@@ -720,11 +708,11 @@ mod tests {
         let release = (49., 45.);
         assert_eq!(
             turn.pointer_input(LeftDrag((20., 3.)), t(13), at, EMPTY),
-            Some(PointerAction::Follow(release))
+            Some(PointerAction::Interrupt(Some(release)))
         );
         assert_eq!(
             turn.pointer_input(LeftUp, t(14), at, EMPTY),
-            Some(PointerAction::Follow(release))
+            Some(PointerAction::Remap(release))
         );
         assert_eq!(turn.drawn(&[]), None);
         assert_eq!(turn.return_point(id, &[]), None);
@@ -739,7 +727,7 @@ mod tests {
         let id = turn
             .place(a.picture.bounds, (30., 40.), t(10), LAYOUT)
             .unwrap();
-        assert!(turn.track(id, a.token, t(11), false));
+        assert!(turn.track_release(id, a.viewport()));
         let at = a.picture.bounds.mid();
         turn.pointer_input(LeftDrag((5., -8.)), t(12), at, EMPTY);
         assert_eq!(turn.drawn(&[]), None);
@@ -754,35 +742,17 @@ mod tests {
     }
 
     #[test]
-    fn pause_refuses_both_a_continuing_drag_and_its_release() {
+    fn pause_refuses_release_tracking() {
         let (_, a) = captured();
         for reason in [Pause::Sleep, Pause::SwitchedOut, Pause::Lock] {
             let mut turn = PointerTurn::default();
             let id = turn
                 .place(a.picture.bounds, (20., 30.), t(1), LAYOUT)
                 .unwrap();
-            assert!(turn.track(id, a.token, t(2), false));
             turn.pause(reason, true);
-            assert!(!turn.track(id, a.token, t(3), false));
-            assert!(!turn.track(id, a.token, t(4), true));
-            assert_eq!(turn.expiry(id), Some(Stamp(t(2).0 + STALE)));
+            assert!(!turn.track_release(id, a.viewport()));
+            assert_eq!(turn.drawn(USERS), None);
             assert_eq!(turn.return_point(id, USERS), Some((20., 30.)));
         }
-    }
-
-    #[test]
-    fn expired_drag_cannot_be_renewed_by_a_stalled_worker() {
-        let (_, a) = captured();
-        let mut turn = PointerTurn::default();
-        let id = turn
-            .place(a.picture.bounds, (0., 0.), t(10), LAYOUT)
-            .unwrap();
-        assert!(turn.track(id, a.token, t(10), false));
-        assert_eq!(
-            turn.pointer_input(LeftUp, Stamp(t(10).0 + STALE), (510., 112.), LAYOUT),
-            Some(PointerAction::Interrupt(Some((0., 0.))))
-        );
-        assert!(!turn.track(id, a.token, Stamp(t(10).0 + STALE), false));
-        assert!(!turn.track(id, a.token, Stamp(t(10).0 + STALE), true));
     }
 }

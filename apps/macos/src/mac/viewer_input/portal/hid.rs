@@ -15,13 +15,12 @@ use crate::mac::{
     clock::{Capture, Stamp},
     cursor_guard::with_pointer_layout,
     native, real_input,
-    viewer_input::{portal_cursor, portal_focus},
+    viewer_input::{portal_cursor, portal_focus, private_tap::HitTest},
 };
 use agent_screen_model::{
-    model::{DisplayRole, Rect},
+    model::DisplayRole,
     viewer_portal::{
         Point, PortalEventKind, PortalGeometry, PortalInput, PortalMotion, PortalStep,
-        viewer_to_agent,
     },
 };
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier};
@@ -106,6 +105,7 @@ pub(in crate::mac::viewer_input) fn handle_hid_event(
     kind: CGEventType,
     cg: &CGEvent,
     capture: Capture,
+    probe: &mut HitTest,
 ) -> Option<bool> {
     if !enabled() {
         return None;
@@ -147,12 +147,15 @@ pub(in crate::mac::viewer_input) fn handle_hid_event(
         }
         return Some(swallow);
     }
-    let prev_display = rt.model.active_display().unwrap_or(0);
+    let previous = match event_kind {
+        PortalEventKind::Move | PortalEventKind::Drag(_) => rt.model.target(),
+        _ => None,
+    };
     match step_pointer(&mut rt, event_kind, raw, motion, timestamp) {
         PortalStep::PassThrough => None,
         PortalStep::ProbeEntry { geometry, at } => {
             drop(rt);
-            try_enter_and_route(kind, event_kind, cg, capture, geometry, at, timestamp)
+            try_enter_and_route(kind, event_kind, cg, capture, geometry, at, probe)
         }
         PortalStep::Route {
             target,
@@ -160,31 +163,16 @@ pub(in crate::mac::viewer_input) fn handle_hid_event(
             takes_over,
             held,
         } => {
-            let info = prepare_route_locked(
-                &mut rt,
-                cg,
-                &RouteReq {
-                    kind,
-                    motion,
-                    event_kind,
-                    raw,
-                    target,
-                    surrogate,
-                    takes_over,
-                },
-            );
+            let route = Route {
+                target,
+                surrogate,
+                takes_over,
+                held,
+            };
+            let meta = prepare_route_locked(&mut rt, cg, event_kind, raw, previous, &route);
             drop(rt);
             Some(finish_route_unlocked(
-                cg,
-                kind,
-                event_kind,
-                capture,
-                RouteOutcome {
-                    surrogate,
-                    takes_over,
-                    held,
-                },
-                info,
+                cg, kind, event_kind, capture, &route, &meta,
             ))
         }
         PortalStep::Swallow { surrogate } => {
@@ -216,10 +204,11 @@ pub(in crate::mac::viewer_input) fn handle_hid_event(
             }
             publish_panic_home(true, exit_to);
             CGEvent::set_location(Some(cg), CGPoint::new(target.0, target.1));
+            let display = rt.model.geometry().map(|g| g.display);
             drop(rt);
-            record_hid_user_event(kind, cg, capture);
-            if prev_display != 0 {
-                notify_main_input(prev_display, false, held);
+            record_hid_user_event(kind, event_kind, capture);
+            if let Some(display) = display {
+                notify_main_input(display, false, held);
             }
             schedule_deferred_exit();
             Some(false)
@@ -266,7 +255,9 @@ fn revalidate_occlusion(
     if scanned && cg::hit_window_at(surrogate) == Some(window) {
         return None;
     }
-    let scan = cg::above_with_occluders(window, surrogate);
+    if cg::above(window, surrogate).is_some_and(|p| !p.covered && !p.menu) {
+        return None;
+    }
     let users = &current_user_displays();
     let exited = {
         let mut rt = PORTAL.lock();
@@ -276,17 +267,7 @@ fn revalidate_occlusion(
         {
             return None;
         }
-        let exit_to = match scan {
-            None => rt.model.force_exit(users),
-            Some((_, covered, menu, occluders)) => {
-                if covered || menu {
-                    rt.model.force_exit(users)
-                } else {
-                    rt.model.set_occluders(occluders, users)
-                }
-            }
-        };
-        if let Some(to) = exit_to {
+        if let Some(to) = rt.model.force_exit(users) {
             let mut turn = real_input::lock_turn_for_portal();
             let (final_to, retry) =
                 complete_exit_locked(&mut rt, &mut turn, to, true, false, "input_occluded");
@@ -301,24 +282,17 @@ fn revalidate_occlusion(
     Some(false)
 }
 
-#[derive(Clone, Copy)]
 struct RouteMeta {
     visit: u64,
-    geom: Option<PortalGeometry>,
-    display: u32,
-    need_occluder_scan: bool,
-    report_motion: bool,
+    report_display: Option<u32>,
+    scan_window: Option<u32>,
 }
 
-#[derive(Clone, Copy)]
-struct RouteReq {
-    kind: CGEventType,
-    motion: PortalMotion,
-    event_kind: PortalEventKind,
-    raw: Point,
+struct Route {
     target: Point,
     surrogate: Point,
     takes_over: bool,
+    held: bool,
 }
 
 // WindowServer moves the cursor with a rewritten HID motion event. Buttons
@@ -337,52 +311,53 @@ fn needs_warp(kind: PortalEventKind, g: &PortalGeometry, raw: Point, target: Poi
     }
 }
 
-fn prepare_route_locked(rt: &mut PortalRuntime, cg: &CGEvent, req: &RouteReq) -> RouteMeta {
+fn prepare_route_locked(
+    rt: &mut PortalRuntime,
+    cg: &CGEvent,
+    kind: PortalEventKind,
+    raw: Point,
+    previous: Option<Point>,
+    route: &Route,
+) -> RouteMeta {
     let visit = rt.visit;
-    let geom = rt.model.geometry();
-    let mode = rt.model.motion_mode();
-    let display = rt.model.active_display().unwrap_or(0);
-    let need_occluder_scan = matches!(req.event_kind, PortalEventKind::Move)
+    let now = Instant::now();
+    let scan_window = if kind == PortalEventKind::Move
         && rt
             .last_occluder_refresh
-            .is_some_and(|t| t.elapsed() >= OCCLUDER_REFRESH);
-    if need_occluder_scan {
+            .is_some_and(|t| now.duration_since(t) >= OCCLUDER_REFRESH)
+    {
         rt.last_occluder_refresh = None;
-    }
-    let report_motion = !req.takes_over
-        && (matches!(req.event_kind, PortalEventKind::Up(_))
-            || rt
-                .last_motion_report
-                .is_none_or(|t| t.elapsed() >= Duration::from_millis(200)));
-    if report_motion || req.takes_over {
-        rt.last_motion_report = Some(Instant::now());
-    }
-    if geom
-        .as_ref()
-        .is_some_and(|g| needs_warp(req.event_kind, g, req.raw, req.target))
+        rt.model.active_window()
+    } else {
+        None
+    };
+    let report_display = if route.takes_over
+        || matches!(kind, PortalEventKind::Up(_))
+        || rt
+            .last_motion_report
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(200))
+    {
+        rt.last_motion_report = Some(now);
+        rt.model.active_display()
+    } else {
+        None
+    };
+    if rt
+        .model
+        .geometry()
+        .is_some_and(|g| needs_warp(kind, &g, raw, route.target))
     {
         let _turn = real_input::lock_turn_for_portal();
-        let _ = real_input::warp_cursor_raw(req.target);
+        let _ = real_input::warp_cursor_raw(route.target);
     }
-    publish_panic_home(true, req.surrogate);
-    // Serialize CGEvent rewrite and surrogate update while PORTAL is locked so
-    // an intervening preemption cannot leave a stale target or ghost cursor.
-    apply_route_event(cg, req.kind, req.target, geom, mode, req.motion);
-    portal_cursor::show_at_visit(visit, req.surrogate);
+    publish_panic_home(true, route.surrogate);
+    apply_route_event(cg, route.target, previous);
+    portal_cursor::show_at_visit(visit, route.surrogate);
     RouteMeta {
         visit,
-        geom,
-        display,
-        need_occluder_scan,
-        report_motion,
+        report_display,
+        scan_window,
     }
-}
-
-#[derive(Clone, Copy)]
-struct RouteOutcome {
-    surrogate: Point,
-    takes_over: bool,
-    held: bool,
 }
 
 fn finish_route_unlocked(
@@ -390,23 +365,21 @@ fn finish_route_unlocked(
     kind: CGEventType,
     event_kind: PortalEventKind,
     capture: Capture,
-    out: RouteOutcome,
-    meta: RouteMeta,
+    out: &Route,
+    meta: &RouteMeta,
 ) -> bool {
     if ACTIVE_VISIT.load(Ordering::Acquire) != meta.visit {
         return reconcile_preempted_event(cg, event_kind);
     }
-    record_hid_user_event(kind, cg, capture);
-    if out.takes_over && meta.display != 0 {
-        portal_focus::note_portal_interaction(meta.display, crate::mac::input::front());
-        notify_main_input(meta.display, true, out.held);
-    } else if meta.report_motion && meta.display != 0 {
-        notify_main_input(meta.display, false, out.held);
+    record_hid_user_event(kind, event_kind, capture);
+    if let Some(display) = meta.report_display {
+        if out.takes_over {
+            portal_focus::note_portal_interaction(display, crate::mac::input::front());
+        }
+        notify_main_input(display, out.takes_over, out.held);
     }
-    if meta.need_occluder_scan
-        && let Some(g) = meta.geom
-    {
-        spawn_occluder_refresh(meta.visit, g.window, out.surrogate);
+    if let Some(window) = meta.scan_window {
+        spawn_occluder_refresh(meta.visit, window, out.surrogate, None);
     }
     if ACTIVE_VISIT.load(Ordering::Acquire) != meta.visit {
         return reconcile_preempted_event(cg, event_kind);
@@ -432,24 +405,23 @@ fn try_enter_and_route(
     capture: Capture,
     geometry: PortalGeometry,
     at: Point,
-    timestamp: Stamp,
+    probe: &mut HitTest,
 ) -> Option<bool> {
     if activity::session_pause().is_some()
         || cg::window_display_role(geometry.display) != DisplayRole::Agent
     {
         return None;
     }
-    let direct_hover =
-        event_kind == PortalEventKind::Move && cg::hit_window_at(at) == Some(geometry.window);
-    let (live_geom, occluders) = if direct_hover {
-        (geometry, Vec::new())
-    } else {
-        let (bounds, covered, menu, occluders) = cg::above_with_occluders(geometry.window, at)?;
-        if covered || menu {
-            return None;
-        }
-        (rebase_geometry_to_window(geometry, bounds), occluders)
-    };
+    let live_geom =
+        if event_kind == PortalEventKind::Move && cg::hit_window_at(at) == Some(geometry.window) {
+            geometry
+        } else {
+            let (bounds, covered, menu) = probe.above(geometry.window, at)?;
+            if covered || menu {
+                return None;
+            }
+            rebase_geometry_to_window(geometry, bounds)
+        };
     let change = cg::display_change_state();
     if change.reconfiguring {
         return None;
@@ -470,39 +442,31 @@ fn try_enter_and_route(
     if !live_geom.can_enter() || !live_geom.entry.contains(at) {
         return None;
     }
-    let target = viewer_to_agent(at, live_geom.picture, live_geom.display_bounds);
-    let (visit, follow) = activate_portal_locked(
+    let visit = activate_portal_locked(
         &EntryParams {
             geometry,
             live_geom,
             at,
-            target,
             event_kind,
-            timestamp,
+            timestamp: capture.decoded.unwrap_or(Stamp(Duration::ZERO)),
             generation: change.generation,
-            direct_hover,
         },
         cg,
-        occluders,
     )?;
     if ACTIVE_VISIT.load(Ordering::Acquire) != visit {
         return Some(reconcile_preempted_event(cg, event_kind));
     }
-    record_hid_user_event(kind, cg, capture);
-    if direct_hover {
-        spawn_occluder_refresh(visit, live_geom.window, at);
+    record_hid_user_event(kind, event_kind, capture);
+    spawn_occluder_refresh(visit, live_geom.window, at, probe.take());
+    let takes_over = event_kind != PortalEventKind::Move;
+    if takes_over {
+        portal_focus::note_portal_interaction(live_geom.display, crate::mac::input::front());
     }
-    if let Some(PortalStep::Route {
-        takes_over, held, ..
-    }) = follow
-    {
-        if takes_over {
-            portal_focus::note_portal_interaction(live_geom.display, crate::mac::input::front());
-        }
-        notify_main_input(live_geom.display, takes_over, held);
-    } else {
-        notify_main_input(live_geom.display, false, false);
-    }
+    notify_main_input(
+        live_geom.display,
+        takes_over,
+        matches!(event_kind, PortalEventKind::Down(_)),
+    );
     Some(if ACTIVE_VISIT.load(Ordering::Acquire) != visit {
         reconcile_preempted_event(cg, event_kind)
     } else {
@@ -515,108 +479,99 @@ struct EntryParams {
     geometry: PortalGeometry,
     live_geom: PortalGeometry,
     at: Point,
-    target: Point,
     event_kind: PortalEventKind,
     timestamp: Stamp,
     generation: u64,
-    direct_hover: bool,
 }
 
-fn activate_portal_locked(
-    p: &EntryParams,
-    cg: &CGEvent,
-    occluders: Vec<Rect>,
-) -> Option<(u64, Option<PortalStep>)> {
+fn activate_portal_locked(p: &EntryParams, cg: &CGEvent) -> Option<u64> {
     let mut rt = PORTAL.lock();
     if rt.model.is_active() || rt.retry_exit.is_some() || rt.model.geometry() != Some(p.geometry) {
         return None;
     }
     let mut turn = real_input::lock_turn_for_portal();
-    let (serial, users) = with_pointer_layout(|layout| {
+    let (serial, target) = with_pointer_layout(|layout| {
         if p.generation != layout.generation || layout.users.is_empty() {
             return None;
         }
         let serial = turn.enter_portal(p.live_geom.display_bounds, p.at, p.timestamp, layout)?;
-        if !turn.can_warp(
-            serial,
-            p.live_geom.display_bounds,
-            DisplayRole::Agent,
-            p.target,
-            layout,
-        ) {
-            turn.released(serial, None);
-            return None;
+        if p.live_geom != p.geometry {
+            let _ = rt.model.set_geometry(Some(p.live_geom), layout.users);
         }
-        Some((serial, layout.users.to_vec()))
+        let target = rt.model.activate(
+            p.live_geom,
+            p.event_kind,
+            p.at,
+            p.timestamp,
+            layout.users,
+            Vec::new(),
+        );
+        if let Some(target) = target
+            && turn.can_warp(
+                serial,
+                p.live_geom.display_bounds,
+                DisplayRole::Agent,
+                target,
+                layout,
+            )
+        {
+            return Some((serial, target));
+        }
+        rt.model.force_exit(layout.users);
+        turn.released(serial, None);
+        None
     })?;
-    if p.live_geom != p.geometry {
-        let _ = rt.model.set_geometry(Some(p.live_geom), &users);
-    }
     // The hardware cursor leaves the Viewer as soon as Quartz warps it.
     // Queue the layer change first so AppKit can commit it concurrently.
     let visit = NEXT_VISIT.fetch_add(1, Ordering::Relaxed) + 1;
     portal_cursor::begin_visit(visit, p.at);
-    if !real_input::warp_cursor_raw(p.target) {
+    if !real_input::warp_cursor_raw(target) {
         portal_cursor::end_visit(visit);
+        rt.model.force_exit(&[]);
         turn.released(serial, None);
         return None;
     }
-    let Some(activated_target) =
-        rt.model
-            .activate(p.live_geom, p.at, p.timestamp, &users, occluders)
-    else {
-        portal_cursor::end_visit(visit);
-        let _ = real_input::warp_cursor_raw(p.at);
-        turn.released(serial, None);
-        return None;
-    };
     rt.visit = visit;
     rt.serial = Some(serial);
-    rt.last_occluder_refresh = (!p.direct_hover).then(Instant::now);
+    rt.last_occluder_refresh = None;
     ACTIVE.store(true, Ordering::Release);
     ACTIVE_DISPLAY.store(p.live_geom.display, Ordering::Release);
     ACTIVE_VISIT.store(visit, Ordering::Release);
     publish_panic_home(true, p.at);
     native::set_portal_mouse_window(Some(p.live_geom.window));
     turn.sync_busy();
-    CGEvent::set_location(
-        Some(cg),
-        CGPoint::new(activated_target.0, activated_target.1),
-    );
+    CGEvent::set_location(Some(cg), CGPoint::new(target.0, target.1));
     tracing::debug!(
         "viewer portal: enter display={} at=({:.1},{:.1}) -> target=({:.1},{:.1})",
         p.live_geom.display,
         p.at.0,
         p.at.1,
-        activated_target.0,
-        activated_target.1,
+        target.0,
+        target.1,
     );
-    let follow = if matches!(
-        p.event_kind,
-        PortalEventKind::Down(_) | PortalEventKind::Scroll
-    ) {
-        Some(rt.model.step(
-            PortalInput {
-                kind: p.event_kind,
-                raw: p.at,
-                motion: PortalMotion::Quartz((0.0, 0.0)),
-                timestamp: p.timestamp,
-                any_button_down: matches!(p.event_kind, PortalEventKind::Down(_)),
-            },
-            &users,
-        ))
-    } else {
-        None
-    };
-    Some((visit, follow))
+    Some(visit)
 }
 
-fn spawn_occluder_refresh(visit: u64, window: u32, surrogate: Point) {
+fn spawn_occluder_refresh(
+    visit: u64,
+    window: u32,
+    surrogate: Point,
+    initial: Option<cg::WindowProbe>,
+) {
     let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
         DispatchQueueGlobalPriority::Default,
     ));
     queue.exec_async(move || {
-        let result = cg::above_with_occluders(window, surrogate);
+        if ACTIVE_VISIT.load(Ordering::Acquire) != visit {
+            return;
+        }
+        let result = initial.or_else(|| cg::above(window, surrogate)).map(|p| {
+            (
+                p.covered,
+                p.menu,
+                if p.menu { Vec::new() } else { p.occluders() },
+            )
+        });
         let exited = {
             let mut rt = PORTAL.lock();
             if rt.visit != visit || rt.model.active_window() != Some(window) {
@@ -626,7 +581,7 @@ fn spawn_occluder_refresh(visit: u64, window: u32, surrogate: Point) {
             let users = current_user_displays();
             let exit_to = match result {
                 None => rt.model.force_exit(&users),
-                Some((_, covered, menu, occluders)) => {
+                Some((covered, menu, occluders)) => {
                     let still_at_sample = rt.model.surrogate().is_some_and(|cur| {
                         (cur.0 - surrogate.0).abs() <= 2.0 && (cur.1 - surrogate.1).abs() <= 2.0
                     });

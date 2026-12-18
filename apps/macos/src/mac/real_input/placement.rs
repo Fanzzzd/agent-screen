@@ -74,7 +74,7 @@ pub(crate) fn post_viewer(post: Post, point: CGPoint, send: impl FnOnce()) -> bo
         let mut gesture = GESTURE.lock();
         let check = gesture.check_placement(post, bounds, now());
         if check == Err("expired") {
-            stop_locked(&mut gesture, post.token);
+            gesture.stop_tracking(post.token);
         }
         check
     };
@@ -197,15 +197,7 @@ fn schedule(serial: ReleasePointer, delay: Duration, timer: Timer) -> bool {
 }
 
 pub(crate) fn stop_tracking(token: Token) {
-    stop_locked(&mut GESTURE.lock(), token);
-}
-
-fn stop_locked(gesture: &mut agent_screen_model::viewer_gesture::ViewerGesture, token: Token) {
-    gesture.stop_tracking(token);
-    let mut turn = lock_turn();
-    if turn.held() == Some(token) {
-        preempt(&mut turn);
-    }
+    GESTURE.lock().stop_tracking(token);
 }
 
 fn restore(turn: &mut PointerTurn, serial: ReleasePointer) -> Option<Point> {
@@ -279,9 +271,6 @@ pub(crate) fn interrupt_viewer(
     let mut turn = lock_turn();
     let action = with_pointer_layout(|layout| turn.pointer_input(input, timestamp, at, layout));
     let point = apply_action(action.as_ref(), at, || {
-        if let Some(token) = turn.held() {
-            gesture.stop_tracking(token);
-        }
         preempt(&mut turn);
     });
     gesture.sample(input, timestamp, point);

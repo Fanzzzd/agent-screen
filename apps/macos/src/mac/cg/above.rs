@@ -76,10 +76,10 @@ impl<'a> AboveScan<'a> {
         self.above.push((id, b, is_dock));
     }
 
-    fn finish_with_hit(
-        self,
+    fn point(
+        &self,
         mut hit_at: impl FnMut((f64, f64)) -> Option<u32>,
-    ) -> Option<(Rect, bool, bool, Vec<Rect>)> {
+    ) -> Option<(Rect, bool, bool)> {
         let bounds = self.bounds?;
         let covered = self.above.iter().any(|(_, b, _)| b.contains(self.at))
             && match hit_at(self.at) {
@@ -91,6 +91,50 @@ impl<'a> AboveScan<'a> {
                     .iter()
                     .any(|&(_, b, is_dock)| !is_dock && b.contains(self.at)),
             };
+        Some((bounds, covered, self.menu))
+    }
+
+    #[cfg(test)]
+    fn finish_with_hit(
+        self,
+        mut hit_at: impl FnMut((f64, f64)) -> Option<u32>,
+    ) -> Option<(Rect, bool, bool, Vec<Rect>)> {
+        let probe = self.probe(&mut hit_at)?;
+        Some((
+            probe.bounds,
+            probe.covered,
+            probe.menu,
+            probe.sample(hit_at),
+        ))
+    }
+
+    fn probe(self, hit_at: impl FnMut((f64, f64)) -> Option<u32>) -> Option<WindowProbe> {
+        let (bounds, covered, menu) = self.point(hit_at)?;
+        Some(WindowProbe {
+            bounds,
+            covered,
+            menu,
+            above: self.above,
+        })
+    }
+}
+
+/// One on-screen window snapshot. Only the live point is evaluated on the
+/// input thread. Sampling other regions uses the same snapshot off-thread.
+pub(crate) struct WindowProbe {
+    pub(crate) bounds: Rect,
+    pub(crate) covered: bool,
+    pub(crate) menu: bool,
+    above: Vec<(u32, Rect, bool)>,
+}
+
+impl WindowProbe {
+    pub(crate) fn occluders(self) -> Vec<Rect> {
+        self.sample(hit_window_at)
+    }
+
+    fn sample(self, mut hit_at: impl FnMut((f64, f64)) -> Option<u32>) -> Vec<Rect> {
+        let bounds = self.bounds;
         let mut occluders = Vec::new();
         for (id, b, is_dock) in self.above {
             if is_dock {
@@ -114,20 +158,11 @@ impl<'a> AboveScan<'a> {
                 occluders.push(b);
             }
         }
-        Some((bounds, covered, self.menu, occluders))
+        occluders
     }
 }
 
-/// What a press at `at`, in global top-left points, meets on `window`, plus
-/// the rects of clickable visible windows above `window` on the user's screens
-/// that intersect `window`'s bounds: None when `window` is not on screen, else
-/// `(viewer_bounds, covered_at_point, menu_open_on_user_screen, occluders)`.
-/// Uses WindowServer's `SLSFindWindowAndOwner` to look past click-through
-/// overlays (`Dock`, `Screenshot`, notch utilities, shadow margins). Any thread.
-pub(crate) fn above_with_occluders(
-    window: u32,
-    at: (f64, f64),
-) -> Option<(Rect, bool, bool, Vec<Rect>)> {
+pub(crate) fn above(window: u32, at: (f64, f64)) -> Option<WindowProbe> {
     let agent_screens: Vec<Rect> = active_displays()
         .into_iter()
         .filter(|&id| window_display_role(id) == crate::model::DisplayRole::Agent)
@@ -141,22 +176,25 @@ pub(crate) fn above_with_occluders(
             scan.visit(pid, id, layer, b, || alpha_of(info), || owner_of(info));
         },
     );
-    scan.finish_with_hit(hit_window_at)
-}
-
-/// What a press at `at`, in global top-left points, meets on `window`:
-/// None when the window is not on screen, else its bounds, whether a
-/// visible window above it covers the point, and whether a menu is open
-/// above it on the user's screens. A menu on an Agent Display, which the
-/// window may show, doesn't count. Any thread; one window list call.
-pub(crate) fn above(window: u32, at: (f64, f64)) -> Option<(Rect, bool, bool)> {
-    let (bounds, covered, menu, _) = above_with_occluders(window, at)?;
-    Some((bounds, covered, menu))
+    scan.probe(hit_window_at)
 }
 
 #[cfg(test)]
 mod above_tests {
     use super::*;
+
+    #[test]
+    fn point_probe_does_not_sample_unrelated_windows() {
+        let mut scan = AboveScan::new(7, (50., 50.), 1, &[]);
+        let viewer = Rect::new(0., 0., 100., 100.);
+        scan.visit(2, 3, 0, Rect::new(55., 55., 35., 30.), || 1., String::new);
+        scan.visit(1, 7, 0, viewer, || 1., String::new);
+        assert_eq!(
+            scan.point(|_| panic!("off-point window")),
+            Some((viewer, false, false))
+        );
+        assert_eq!(scan.finish_with_hit(|_| Some(3)).unwrap().3.len(), 1);
+    }
 
     #[test]
     fn clear_window_needs_no_point_queries() {

@@ -1,7 +1,7 @@
 //! A minimal Quartz v2 mouse packet containing an IOHID pointer and its
 //! accelerated child. No device identifiers, timestamps or global event posts.
 use super::*;
-use agent_screen_model::viewer_portal::{MotionMode, ViewerPortal};
+use agent_screen_model::{model::Rect, viewer_portal::ViewerPortal};
 use objc2_core_foundation::{CFData, CFRetained};
 
 const USERS: &[Rect] = &[Rect::new(0., 0., 1440., 900.)];
@@ -47,6 +47,36 @@ fn check(at: Point, want: Point) {
 }
 
 #[test]
+fn button_entry_keeps_its_native_press_and_click_slop() {
+    let mut portal = ViewerPortal::new();
+    let g = PortalGeometry::new(7, 42, IMAGE, DISPLAY, 24., true);
+    portal.set_geometry(Some(g), USERS);
+    let time = Stamp(Duration::ZERO);
+    let down = PortalEventKind::Down(0);
+    let target = portal
+        .activate(g, down, IMAGE.mid(), time, USERS, vec![])
+        .unwrap();
+    assert!(portal.has_buttons_held());
+    let mut sample = PortalInput {
+        kind: PortalEventKind::Drag(0),
+        raw: target,
+        motion: PortalMotion::Relative((1., 1.)),
+        timestamp: time,
+        any_button_down: true,
+    };
+    assert!(matches!(
+        portal.step(sample, USERS),
+        PortalStep::Swallow { .. }
+    ));
+    sample.kind = PortalEventKind::Up(0);
+    sample.motion = PortalMotion::Quartz((0., 0.));
+    sample.any_button_down = false;
+    assert!(
+        matches!(portal.step(sample, USERS), PortalStep::Route { target: up, held: false, .. } if up == target)
+    );
+}
+
+#[test]
 fn motion_only_warps_across_a_display_seam() {
     let g = PortalGeometry::new(7, 42, IMAGE, DISPLAY, 24., true);
     let raw = (1600., 250.);
@@ -81,6 +111,19 @@ fn absolute_samples_do_not_use_relative_acceleration() {
     ));
 }
 
+fn check_delta(event: &CGEvent, at: Point, target: Point) {
+    for (field, expected) in [
+        (CGEventField::MouseEventDeltaX, target.0 - at.0),
+        (CGEventField::MouseEventDeltaY, target.1 - at.1),
+    ] {
+        let got = CGEvent::double_value_field(Some(event), field);
+        assert!(
+            (got - expected).abs() <= 1.,
+            "delta {got}, expected {expected}"
+        );
+    }
+}
+
 #[test]
 fn relative_hid_replay_tracks_each_frame_through_drag_reversal_and_exit() {
     // Accelerated 16.16 vectors and independent screen displacements from a Mac mouse.
@@ -105,7 +148,14 @@ fn relative_hid_replay_tracks_each_frame_through_drag_reversal_and_exit() {
         portal.set_geometry(Some(g), USERS);
         let mut expected = (540., 380.);
         let mut at = portal
-            .activate(g, expected, Stamp(Duration::ZERO), USERS, vec![])
+            .activate(
+                g,
+                PortalEventKind::Move,
+                expected,
+                Stamp(Duration::ZERO),
+                USERS,
+                vec![],
+            )
             .unwrap();
         let mut time = Duration::ZERO;
         let mut step = |kind, raw, motion| {
@@ -167,14 +217,8 @@ fn relative_hid_replay_tracks_each_frame_through_drag_reversal_and_exit() {
                     target,
                     (1440. + 2. * (expected.0 - 200.), 2. * (expected.1 - 200.)),
                 );
-                apply_route_event(
-                    &event,
-                    ty,
-                    target,
-                    Some(g),
-                    Some(MotionMode::Relative),
-                    motion,
-                );
+                apply_route_event(&event, target, Some(at));
+                check_delta(&event, at, target);
                 let routed = CGEvent::location(Some(&event));
                 at = (routed.x, routed.y);
                 check(at, target);

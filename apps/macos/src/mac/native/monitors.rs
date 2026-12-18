@@ -6,7 +6,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSEvent, NSEventMask, NSEventType, NSRunningApplication, NSWindow};
 use objc2_foundation::{NSRect, NSString};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
 
 // MARK: Mouse monitors
@@ -209,20 +209,31 @@ pub(crate) fn mouse_location() -> (f64, f64) {
 /// CoreGraphics (top-left) global coordinates.
 pub(crate) fn primary_height() -> f64 {
     let mtm = MainThreadMarker::new().expect("main thread");
-    objc2_app_kit::NSScreen::screens(mtm)
-        .firstObject()
-        .map_or(0.0, |s| s.frame().size.height)
+    let stamp = crate::mac::cg::display_change_stamp();
+    if let Some((generation, height)) = PRIMARY_HEIGHT.get()
+        && generation == stamp
+    {
+        return height;
+    }
+    let Some(screen) = objc2_app_kit::NSScreen::screens(mtm).firstObject() else {
+        return 0.;
+    };
+    let height = screen.frame().size.height;
+    PRIMARY_HEIGHT.set(Some((stamp, height)));
+    height
 }
 type ScreenEntry = (u32, NSRect, NSRect);
 type ScreensCache = Option<(u64, Vec<ScreenEntry>)>;
 
 thread_local! {
+    static PRIMARY_HEIGHT: Cell<Option<(u64, f64)>> = const { Cell::new(None) };
     /// Cached `NSScreen::screens` result keyed by `cg::display_change_stamp()`,
     /// cleared on `NSApplicationDidChangeScreenParametersNotification`.
     static SCREENS_CACHE: RefCell<ScreensCache> = const { RefCell::new(None) };
 }
 
 pub(crate) fn forget_screens() {
+    PRIMARY_HEIGHT.set(None);
     SCREENS_CACHE.with(|c| *c.borrow_mut() = None);
 }
 

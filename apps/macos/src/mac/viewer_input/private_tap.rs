@@ -15,6 +15,37 @@ use objc2::{MainThreadMarker, Message};
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSWindow};
 use std::ptr::NonNull;
 
+/// One event can pass from the portal to private click forwarding. Never
+/// reuse a result for a different point, window, or subsequent event.
+#[derive(Default)]
+pub(super) struct HitTest {
+    window: u32,
+    at: (f64, f64),
+    result: Option<cg::WindowProbe>,
+}
+
+impl HitTest {
+    pub(super) fn above(
+        &mut self,
+        window: u32,
+        at: (f64, f64),
+    ) -> Option<(crate::model::Rect, bool, bool)> {
+        if window == 0 {
+            return None;
+        }
+        if self.window != window || self.at != at {
+            self.window = window;
+            self.at = at;
+            self.result = cg::above(window, at);
+        }
+        self.result.as_ref().map(|p| (p.bounds, p.covered, p.menu))
+    }
+
+    pub(super) fn take(&mut self) -> Option<cg::WindowProbe> {
+        self.result.take()
+    }
+}
+
 /// Taken presses the main thread hasn't handled yet. Handling one makes the
 /// Viewer key and Agent Screen the front process, so a key typed right
 /// after it waits for that, as it did while the tap ran on the main thread.
@@ -269,7 +300,8 @@ unsafe extern "C-unwind" fn private_press_seen(
         return event.as_ptr();
     }
     let capture = Capture::read(cg);
-    if let Some(swallow) = super::portal::handle_hid_event(kind, cg, capture) {
+    let mut probe = HitTest::default();
+    if let Some(swallow) = super::portal::handle_hid_event(kind, cg, capture, &mut probe) {
         return if swallow {
             std::ptr::null_mut()
         } else {
@@ -289,7 +321,8 @@ unsafe extern "C-unwind" fn private_press_seen(
         let snapshot = GESTURE.lock().snapshot();
         snapshot.and_then(|snapshot| {
             let (picture, _) = snapshot;
-            point_on_picture(picture.window, picture.content, at).map(|origin| (snapshot, origin))
+            point_on_picture(&mut probe, picture.window, picture.content, at)
+                .map(|origin| (snapshot, origin))
         })
     } else {
         None
@@ -432,8 +465,13 @@ fn wait_for_presses() {
 /// Whether a press at `at`, in global top-left points, lands on the
 /// Viewer's picture with nothing over it, and no menu is open: an open menu
 /// closes on a press anywhere and takes it.
-fn point_on_picture(window: u32, [cx, cy, cw, ch]: [f64; 4], at: (f64, f64)) -> Option<(f64, f64)> {
-    let (bounds, covered, menu) = cg::above(window, at)?;
+fn point_on_picture(
+    probe: &mut HitTest,
+    window: u32,
+    [cx, cy, cw, ch]: [f64; 4],
+    at: (f64, f64),
+) -> Option<(f64, f64)> {
+    let (bounds, covered, menu) = probe.above(window, at)?;
     let picture = crate::model::Rect {
         x: bounds.x + cx,
         y: bounds.y + cy,

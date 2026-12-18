@@ -2,7 +2,7 @@
 //! and one session operation. A Keyboard Borrow takes the session instead.
 //! Run transitions and their pointer effects under the same adapter lock.
 use crate::model::{DisplayRole, Rect};
-use crate::viewer_gesture::{PointerInput, STALE, Stamp, Token};
+use crate::viewer_gesture::{PointerInput, Stamp};
 use alloc::vec::Vec;
 
 mod motion;
@@ -40,11 +40,6 @@ pub enum PointerAction {
     Interrupt(Option<Point>),
 }
 
-struct Held {
-    token: Token,
-    expires: Stamp,
-}
-
 /// The generation remains available while the guard rebuilds its screen list.
 #[derive(Clone, Copy)]
 pub struct PointerLayout<'a> {
@@ -57,7 +52,6 @@ struct Placement {
     absolute: bool,
     portal: bool,
     clipped_motion: Option<Point>,
-    held: Option<Held>,
     began: Stamp,
     recovering: bool,
     display: Rect,
@@ -202,50 +196,10 @@ impl PointerTurn {
         })
     }
 
-    pub fn held(&self) -> Option<Token> {
-        self.viewer.as_ref()?.held.as_ref().map(|h| h.token)
-    }
-
     pub fn drawn(&self, users: &[Rect]) -> Option<Point> {
         let p = self.viewer.as_ref()?;
-        if p.viewport.is_none() {
-            p.held.as_ref()?;
-        }
+        p.viewport?;
         p.point(users)
-    }
-
-    pub fn expiry(&self, serial: ReleasePointer) -> Option<Stamp> {
-        let p = self
-            .viewer
-            .as_ref()
-            .filter(|p| p.serial == serial && !p.recovering)?;
-        Some(p.held.as_ref()?.expires)
-    }
-
-    /// Only this drag can reuse its placement. An up retires the drag
-    /// watchdog and starts the same post-release hold as a click.
-    pub fn track(&mut self, serial: ReleasePointer, token: Token, now: Stamp, up: bool) -> bool {
-        if self.pauses != 0 {
-            return false;
-        }
-        let Some(p) = self
-            .viewer
-            .as_mut()
-            .filter(|p| p.serial == serial && !p.recovering && !p.portal)
-        else {
-            return false;
-        };
-        if p.held
-            .as_ref()
-            .is_some_and(|h| h.token != token || now >= h.expires)
-        {
-            return false;
-        }
-        p.held = (!up).then_some(Held {
-            token,
-            expires: Stamp(now.0.saturating_add(STALE)),
-        });
-        true
     }
 
     /// Revalidate on every return, including retries after a display change.
@@ -317,14 +271,6 @@ impl PointerTurn {
             PointerAction::Remap(home)
         } else if p.following(input, timestamp, home, layout) {
             PointerAction::Follow(home)
-        } else if let Some(held) = &p.held
-            && matches!(input, PointerInput::LeftDrag(_) | PointerInput::LeftUp)
-        {
-            if timestamp < held.expires {
-                PointerAction::Follow(home)
-            } else {
-                PointerAction::Interrupt(Some(home))
-            }
         } else if delta.is_some() {
             PointerAction::Interrupt(Some(home))
         } else {

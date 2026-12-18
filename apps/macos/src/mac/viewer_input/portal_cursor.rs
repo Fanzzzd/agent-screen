@@ -13,8 +13,7 @@ use objc2_app_kit::{NSCursor, NSView, NSWindow};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_quartz_core::{CALayer, CATransaction};
 use parking_lot::Mutex;
-use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
 const LAYER_Z_POSITION: f64 = 100.0;
@@ -27,20 +26,33 @@ unsafe extern "C" {
     safe fn CGSCurrentCursorSeed() -> i32;
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Desired {
-    visible: bool,
     at: (f64, f64),
     visit: u64,
 }
 
-impl Desired {
-    const fn hidden() -> Self {
-        Self {
-            visible: false,
-            at: (0.0, 0.0),
-            visit: 0,
+#[derive(Default)]
+struct Updates {
+    latest: Option<Desired>,
+    pending: bool,
+}
+
+impl Updates {
+    fn request(&mut self, visit: Option<u64>, next: Option<Desired>) -> bool {
+        if visit.is_some() && self.latest.map(|state| state.visit) != visit {
+            return false;
         }
+        if self.latest == next {
+            return false;
+        }
+        self.latest = next;
+        !std::mem::replace(&mut self.pending, true)
+    }
+
+    fn take(&mut self) -> Option<Desired> {
+        self.pending = false;
+        self.latest
     }
 }
 
@@ -51,12 +63,13 @@ struct CursorLayer {
     hot: NSPoint,
 }
 
-static DESIRED: Mutex<Desired> = Mutex::new(Desired::hidden());
-static VISIBLE: AtomicBool = AtomicBool::new(false);
-static PENDING: AtomicBool = AtomicBool::new(false);
-static SHAPE_POLL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DESIRED: Mutex<Updates> = Mutex::new(Updates {
+    latest: None,
+    pending: false,
+});
 
 thread_local! {
+    static SHAPE_TIMER: Cell<bool> = const { Cell::new(false) };
     static CURSOR: RefCell<Option<CursorLayer>> = const { RefCell::new(None) };
 }
 
@@ -67,145 +80,57 @@ fn with_disabled_actions(f: impl FnOnce()) {
     CATransaction::commit();
 }
 
-fn schedule_apply() {
-    if PENDING.swap(true, Ordering::SeqCst) {
-        return;
+fn request(visit: Option<u64>, next: Option<Desired>) {
+    if DESIRED.lock().request(visit, next) {
+        DispatchQueue::main().exec_async(apply_desired);
     }
-    DispatchQueue::main().exec_async(apply_desired);
-}
-
-fn ensure_shape_poll() {
-    if SHAPE_POLL_ACTIVE.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    schedule_shape_tick();
 }
 
 fn schedule_shape_tick() {
+    if SHAPE_TIMER.replace(true) {
+        return;
+    }
     let when = DispatchTime::try_from(SHAPE_POLL).unwrap_or(DispatchTime::NOW);
     if DispatchQueue::main()
         .after(when, || {
-            if !VISIBLE.load(Ordering::SeqCst) {
-                SHAPE_POLL_ACTIVE.store(false, Ordering::SeqCst);
-                if VISIBLE.load(Ordering::SeqCst) {
-                    ensure_shape_poll();
-                }
-                return;
-            }
-            refresh_shape_if_changed();
-            if VISIBLE.load(Ordering::SeqCst) {
-                schedule_shape_tick();
-            } else {
-                SHAPE_POLL_ACTIVE.store(false, Ordering::SeqCst);
-                if VISIBLE.load(Ordering::SeqCst) {
-                    ensure_shape_poll();
-                }
+            SHAPE_TIMER.set(false);
+            let desired = DESIRED.lock().latest;
+            if let Some(desired) = desired {
+                show(desired, true);
             }
         })
         .is_err()
     {
-        SHAPE_POLL_ACTIVE.store(false, Ordering::SeqCst);
+        SHAPE_TIMER.set(false);
     }
 }
 
-/// Begin a new Portal visit with monotonic `visit` id and show the surrogate
-/// cursor at `at`. Never blocks the caller.
 pub(crate) fn begin_visit(visit: u64, at: (f64, f64)) {
     if visit == 0 || !at.0.is_finite() || !at.1.is_finite() {
         hide();
         return;
     }
-    {
-        let mut desired = DESIRED.lock();
-        desired.visit = visit;
-        desired.visible = true;
-        desired.at = at;
-        VISIBLE.store(true, Ordering::SeqCst);
-    }
-    schedule_apply();
-    ensure_shape_poll();
+    request(None, Some(Desired { at, visit }));
 }
 
-/// Move the surrogate cursor for an active `visit`. Stale calls from an ended
-/// or preempted visit are ignored so they can never re-show a hidden cursor.
 pub(crate) fn show_at_visit(visit: u64, at: (f64, f64)) {
-    if visit == 0 || !at.0.is_finite() || !at.1.is_finite() {
-        return;
-    }
-    let accepted = {
-        let mut desired = DESIRED.lock();
-        if desired.visit == visit {
-            desired.visible = true;
-            desired.at = at;
-            VISIBLE.store(true, Ordering::SeqCst);
-            true
-        } else {
-            false
-        }
-    };
-    if accepted {
-        schedule_apply();
-        ensure_shape_poll();
+    if visit != 0 && at.0.is_finite() && at.1.is_finite() {
+        request(Some(visit), Some(Desired { at, visit }));
     }
 }
 
-/// End `visit` (or any active visit when `visit == 0`) and hide the surrogate
-/// cursor atomically under `DESIRED` so late updates from `visit` are dropped.
 pub(crate) fn end_visit(visit: u64) {
-    let changed = {
-        let mut desired = DESIRED.lock();
-        if visit == 0 || desired.visit == visit {
-            desired.visit = 0;
-            desired.visible = false;
-            VISIBLE.store(false, Ordering::SeqCst);
-            true
-        } else {
-            false
-        }
-    };
-    if changed {
-        schedule_apply();
-    }
+    request((visit != 0).then_some(visit), None);
 }
 
-/// Hide the surrogate cursor unconditionally.
 pub(crate) fn hide() {
-    end_visit(0);
-}
-
-fn refresh_shape_if_changed() {
-    let seed = CGSCurrentCursorSeed();
-    let desired = *DESIRED.lock();
-    if !desired.visible {
-        hide_layer();
-        return;
-    }
-    let Some(view) = super::cursor_host() else {
-        hide_layer();
-        return;
-    };
-    let Some(window) = view.window() else {
-        hide_layer();
-        return;
-    };
-    let key = (seed, window.backingScaleFactor().to_bits());
-    let up_to_date = CURSOR.with(|slot| {
-        slot.borrow().as_ref().is_some_and(|state| {
-            state.shape_key == Some(key)
-                && !state.layer.isHidden()
-                && state.layer.superlayer().is_some()
-        })
-    });
-    if up_to_date {
-        return;
-    }
-    draw(&view, &window, desired.at, seed, true);
+    request(None, None);
 }
 
 /// Attach an invisible, sized layer before the first cursor handoff. Loading
 /// the cursor image and its backing contents can take a frame on a cold view.
 pub(super) fn prepare(at: (f64, f64)) {
-    if VISIBLE.load(Ordering::Acquire) {
+    if DESIRED.lock().latest.is_some() {
         return;
     }
     if let Some(view) = super::cursor_host()
@@ -216,14 +141,16 @@ pub(super) fn prepare(at: (f64, f64)) {
 }
 
 fn apply_desired() {
-    // Clear `PENDING` before reading `DESIRED` so any concurrent write that
-    // missed this snapshot observes `PENDING == false` and schedules another run.
-    PENDING.store(false, Ordering::SeqCst);
-    let desired = *DESIRED.lock();
-    if !desired.visible {
+    let desired = DESIRED.lock().take();
+    if let Some(desired) = desired {
+        show(desired, false);
+    } else {
         hide_layer();
-        return;
     }
+}
+
+fn show(desired: Desired, shape_only: bool) {
+    schedule_shape_tick();
     let Some(view) = super::cursor_host() else {
         hide_layer();
         return;
@@ -232,7 +159,20 @@ fn apply_desired() {
         hide_layer();
         return;
     };
-    draw(&view, &window, desired.at, CGSCurrentCursorSeed(), true);
+    let seed = CGSCurrentCursorSeed();
+    if shape_only {
+        let key = (seed, window.backingScaleFactor().to_bits());
+        if CURSOR.with(|slot| {
+            slot.borrow().as_ref().is_some_and(|state| {
+                state.shape_key == Some(key)
+                    && !state.layer.isHidden()
+                    && state.layer.superlayer().is_some()
+            })
+        }) {
+            return;
+        }
+    }
+    draw(&view, &window, desired.at, seed, true);
 }
 
 fn fetch_cursor_shape(backing: f64) -> (NSSize, NSPoint, f64, Retained<AnyObject>) {
@@ -358,21 +298,25 @@ mod tests {
 
     #[test]
     fn stale_visit_cannot_reshow_surrogate_after_end_visit() {
-        let mut desired = Desired::hidden();
-        desired.visit = 7;
-        desired.visible = true;
-        desired.at = (100.0, 200.0);
-        // Ending visit 7 clears visit and hides it.
-        if desired.visit == 7 {
-            desired.visit = 0;
-            desired.visible = false;
-        }
-        // A late update from visit 7 must be ignored.
-        if desired.visit == 7 {
-            desired.visible = true;
-            desired.at = (120.0, 220.0);
-        }
-        assert!(!desired.visible);
-        assert_eq!(desired.visit, 0);
+        let mut updates = Updates::default();
+        let first = Desired {
+            at: (100., 200.),
+            visit: 7,
+        };
+        let moved = Desired {
+            at: (120., 220.),
+            ..first
+        };
+        assert!(updates.request(None, Some(first)));
+        assert!(!updates.request(Some(7), Some(moved)));
+        assert_eq!(updates.take(), Some(moved));
+        assert!(!updates.request(Some(7), Some(moved)));
+        assert!(updates.request(Some(7), None));
+        assert!(!updates.request(Some(7), Some(first)));
+        assert_eq!(updates.take(), None);
+        let next = Desired { visit: 8, ..first };
+        assert!(updates.request(None, Some(next)));
+        assert!(!updates.request(Some(7), None));
+        assert_eq!(updates.take(), Some(next));
     }
 }

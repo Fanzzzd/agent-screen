@@ -69,7 +69,7 @@ When the user's pointer enters the Viewer's live picture below the menu bar stri
 _Avoid_: Viewer Passthrough, warp click
 
 **Release Pointer**:
-Legacy per-click fallback (used only when the Viewer Pointer Portal is disabled with `AGENTSCREEN_NO_VIEWER_PORTAL=1`): places the user's pointer on the Agent Display briefly as a left click goes up, then returns it.
+When the Viewer Pointer Portal cannot take a press or is disabled with `AGENTSCREEN_NO_VIEWER_PORTAL=1`, a stationary left click can briefly place the pointer on the Agent Display at release. This fallback never holds the pointer for a drag.
 _Avoid_: Viewer Passthrough, warp click
 
 **Peek**:

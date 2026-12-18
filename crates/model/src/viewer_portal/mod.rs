@@ -208,7 +208,7 @@ struct ActivePortal {
     geometry: PortalGeometry,
     virtual_pos: Point,
     entered_at: Stamp,
-    entry_warp: Option<Point>,
+    origin: motion::Origin,
     motion_mode: MotionMode,
     last_target: Point,
     buttons: u32,
@@ -274,6 +274,11 @@ impl ViewerPortal {
         self.active.as_ref().map(ActivePortal::surrogate)
     }
 
+    /// Last delivered Agent Display point, excluding swallowed drag samples.
+    pub fn target(&self) -> Option<Point> {
+        self.active.as_ref().map(|a| a.last_target)
+    }
+
     pub fn motion_mode(&self) -> Option<MotionMode> {
         self.active.as_ref().map(|a| a.motion_mode)
     }
@@ -288,6 +293,7 @@ impl ViewerPortal {
     pub fn activate(
         &mut self,
         geometry: PortalGeometry,
+        kind: PortalEventKind,
         at: Point,
         timestamp: Stamp,
         users: &[Rect],
@@ -306,16 +312,25 @@ impl ViewerPortal {
             return None;
         }
         let target = viewer_to_agent(at, geometry.picture, geometry.display_bounds);
+        let buttons = match kind {
+            PortalEventKind::Down(button) => button_mask(button),
+            PortalEventKind::Scroll | PortalEventKind::Move => 0,
+            PortalEventKind::Up(_) | PortalEventKind::Drag(_) => return None,
+        };
         let origin_screen = users.iter().find(|r| r.contains(at)).copied();
         self.active = Some(ActivePortal {
             geometry,
             virtual_pos: at,
             entered_at: timestamp,
-            entry_warp: Some(target),
+            origin: motion::Origin::Entry(target),
             motion_mode: MotionMode::Unknown,
             last_target: target,
-            buttons: 0,
-            left_press: None,
+            buttons,
+            left_press: (kind == PortalEventKind::Down(0)).then_some(LeftPress {
+                start_viewer: at,
+                start_target: target,
+                dragged: false,
+            }),
             occluders,
             origin_screen,
         });
@@ -437,10 +452,10 @@ impl ViewerPortal {
             || geometry.display_bounds.contains(input.raw)
             || active.crossed_seam(input.raw, delta);
         let (next_virtual, rewrite_on_exit) = if on_agent {
-            (active.advance_on_agent(input.raw, delta, users), true)
+            (active.advance_on_agent(input, delta, users, relative), true)
         } else {
             let on_user = users.iter().any(|r| r.contains(input.raw));
-            let in_grace = active.entry_warp.is_some()
+            let in_grace = matches!(active.origin, motion::Origin::Entry(_))
                 && input.timestamp.0 <= active.entered_at.0.saturating_add(ENTRY_WARP_GRACE);
             if in_grace && (geometry.entry.contains(input.raw) || active.buttons != 0) {
                 (input.raw, !on_user)
@@ -487,24 +502,49 @@ impl ViewerPortal {
             return exit;
         }
         let track_unclamped = active.motion_mode == MotionMode::Absolute || !on_agent;
-        match input.kind {
-            PortalEventKind::Move => route_non_button(active, next_virtual, track_unclamped, false),
-            PortalEventKind::Scroll => {
-                route_non_button(active, next_virtual, track_unclamped, true)
+        if let PortalEventKind::Up(button) = input.kind {
+            let step = route_up(active, button, next_virtual, track_unclamped, users);
+            if matches!(step, PortalStep::DeliverThenExit { .. }) {
+                self.active = None;
             }
-            PortalEventKind::Down(button) => {
-                route_down(active, button, next_virtual, track_unclamped)
+            return step;
+        }
+        let surrogate = clamp_to_rect(next_virtual, active.geometry.entry);
+        let pos = if track_unclamped {
+            next_virtual
+        } else {
+            surrogate
+        };
+        active.virtual_pos = pos;
+        if let PortalEventKind::Down(button) | PortalEventKind::Drag(button) = input.kind {
+            active.buttons |= button_mask(button);
+        }
+        if input.kind == PortalEventKind::Drag(0)
+            && let Some(lp) = &mut active.left_press
+            && !lp.dragged
+        {
+            if dist_sq(pos, lp.start_viewer) < CLICK_SLOP_SQ {
+                return PortalStep::Swallow { surrogate };
             }
-            PortalEventKind::Drag(button) => {
-                route_drag(active, button, next_virtual, track_unclamped)
-            }
-            PortalEventKind::Up(button) => {
-                let step = route_up(active, button, next_virtual, track_unclamped, users);
-                if matches!(step, PortalStep::DeliverThenExit { .. }) {
-                    self.active = None;
-                }
-                step
-            }
+            lp.dragged = true;
+        }
+        let target = viewer_to_agent(pos, active.geometry.picture, active.geometry.display_bounds);
+        if input.kind == PortalEventKind::Down(0) {
+            active.left_press = Some(LeftPress {
+                start_viewer: pos,
+                start_target: target,
+                dragged: false,
+            });
+        }
+        active.last_target = target;
+        PortalStep::Route {
+            target,
+            surrogate,
+            takes_over: matches!(
+                input.kind,
+                PortalEventKind::Down(_) | PortalEventKind::Scroll
+            ),
+            held: active.buttons != 0,
         }
     }
 }
@@ -532,96 +572,6 @@ fn check_hover_boundary(
         });
     }
     None
-}
-
-fn route_non_button(
-    active: &mut ActivePortal,
-    next_virtual: Point,
-    track_unclamped: bool,
-    takes_over: bool,
-) -> PortalStep {
-    let geometry = active.geometry;
-    let pos = if track_unclamped {
-        next_virtual
-    } else {
-        clamp_to_rect(next_virtual, geometry.entry)
-    };
-    active.virtual_pos = pos;
-    let target = viewer_to_agent(pos, geometry.picture, geometry.display_bounds);
-    active.last_target = target;
-    let surrogate = clamp_to_rect(pos, geometry.entry);
-    PortalStep::Route {
-        target,
-        surrogate,
-        takes_over,
-        held: active.buttons != 0,
-    }
-}
-
-fn route_down(
-    active: &mut ActivePortal,
-    button: u8,
-    next_virtual: Point,
-    track_unclamped: bool,
-) -> PortalStep {
-    let geometry = active.geometry;
-    active.buttons |= button_mask(button);
-    let pos = if track_unclamped {
-        next_virtual
-    } else {
-        clamp_to_rect(next_virtual, geometry.entry)
-    };
-    active.virtual_pos = pos;
-    let target = viewer_to_agent(pos, geometry.picture, geometry.display_bounds);
-    active.last_target = target;
-    let surrogate = clamp_to_rect(pos, geometry.entry);
-    if button == 0 {
-        active.left_press = Some(LeftPress {
-            start_viewer: pos,
-            start_target: target,
-            dragged: false,
-        });
-    }
-    PortalStep::Route {
-        target,
-        surrogate,
-        takes_over: true,
-        held: true,
-    }
-}
-
-fn route_drag(
-    active: &mut ActivePortal,
-    button: u8,
-    next_virtual: Point,
-    track_unclamped: bool,
-) -> PortalStep {
-    let geometry = active.geometry;
-    active.buttons |= button_mask(button);
-    let pos = if track_unclamped {
-        next_virtual
-    } else {
-        clamp_to_rect(next_virtual, geometry.entry)
-    };
-    active.virtual_pos = pos;
-    let surrogate = clamp_to_rect(pos, geometry.entry);
-    if button == 0
-        && let Some(lp) = &mut active.left_press
-        && !lp.dragged
-    {
-        if dist_sq(pos, lp.start_viewer) < CLICK_SLOP_SQ {
-            return PortalStep::Swallow { surrogate };
-        }
-        lp.dragged = true;
-    }
-    let target = viewer_to_agent(pos, geometry.picture, geometry.display_bounds);
-    active.last_target = target;
-    PortalStep::Route {
-        target,
-        surrogate,
-        takes_over: false,
-        held: true,
-    }
 }
 
 fn route_up(

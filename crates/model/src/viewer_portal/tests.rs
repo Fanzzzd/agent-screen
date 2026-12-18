@@ -59,7 +59,9 @@ fn enter_at(portal: &mut ViewerPortal, g: PortalGeometry, at: Point, ms: u64) ->
     portal.set_geometry(Some(g), USERS);
     let step = portal.step(mv(at, (0.0, 0.0), ms), USERS);
     assert_eq!(step, PortalStep::ProbeEntry { geometry: g, at });
-    portal.activate(g, at, t(ms), USERS, Vec::new()).unwrap()
+    portal
+        .activate(g, PortalEventKind::Move, at, t(ms), USERS, Vec::new())
+        .unwrap()
 }
 
 #[test]
@@ -183,9 +185,15 @@ fn entry_refuses_ineligible_menubar_strip_outside_and_held_buttons() {
     );
 
     let occ = vec![Rect::new(350.0, 250.0, 100.0, 100.0)];
-    assert_eq!(portal.activate(g, mid, t(8), USERS, occ), None);
+    assert_eq!(
+        portal.activate(g, PortalEventKind::Down(0), mid, t(8), USERS, occ),
+        None
+    );
     let stale = PortalGeometry { window: 99, ..g };
-    assert_eq!(portal.activate(stale, mid, t(8), USERS, Vec::new()), None);
+    assert_eq!(
+        portal.activate(stale, PortalEventKind::Move, mid, t(8), USERS, Vec::new()),
+        None
+    );
     assert!(!portal.is_active());
 }
 
@@ -244,7 +252,7 @@ fn queued_user_move_does_not_turn_the_entry_warp_into_motion() {
     let mut portal = ViewerPortal::new();
     portal.set_geometry(Some(g), users);
     portal
-        .activate(g, (340., 712.), t(0), users, vec![])
+        .activate(g, PortalEventKind::Move, (340., 712.), t(0), users, vec![])
         .unwrap();
     let mut immediate = portal.clone();
     let step = immediate.step(mv((1730., -370.), (1394., -1081.), 8), users);
@@ -391,7 +399,7 @@ fn absolute_device_projects_onto_left_user_display() {
     portal.set_geometry(Some(g), &users);
     let start = (-805.0, 548.0);
     portal
-        .activate(g, start, t(10), &users, Vec::new())
+        .activate(g, PortalEventKind::Move, start, t(10), &users, Vec::new())
         .unwrap();
 
     let raw = AGENT_BOUNDS.mid();
@@ -711,12 +719,7 @@ fn geometry_updates_and_force_exit_cover_all_invalidation_causes() {
 fn force_exit_falls_back_when_no_user_display_is_available() {
     let g = geom();
     let mut portal = ViewerPortal::new();
-    portal.set_geometry(Some(g), USERS);
-    assert!(
-        portal
-            .activate(g, (500.0, 300.0), t(0), USERS, Vec::new())
-            .is_some()
-    );
+    enter_at(&mut portal, g, (500., 300.), 0);
 
     // Even when display reconfiguration leaves `users` transiently empty,
     // `force_exit` still returns a finite fallback return point so the runtime

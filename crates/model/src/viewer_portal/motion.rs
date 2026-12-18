@@ -3,6 +3,14 @@ use super::{
     dist_sq, project_to_screen,
 };
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Origin {
+    Entry(Point),
+    Quartz(Point),
+    Reposted { old: Point, at: Point },
+    Device,
+}
+
 impl ActivePortal {
     fn offset(&self, delta: Point) -> Point {
         (self.virtual_pos.0 + delta.0, self.virtual_pos.1 + delta.1)
@@ -18,8 +26,39 @@ impl ActivePortal {
             )
     }
 
-    pub(super) fn advance_on_agent(&mut self, raw: Point, delta: Point, users: &[Rect]) -> Point {
-        let warp = self.entry_warp.take().unwrap_or(self.last_target);
+    pub(super) fn advance_on_agent(
+        &mut self,
+        input: super::PortalInput,
+        delta: Point,
+        users: &[Rect],
+        device: bool,
+    ) -> Point {
+        use Origin::{Device, Entry, Quartz, Reposted};
+        let raw = input.raw;
+        let previous =
+            core::mem::replace(&mut self.origin, if device { Device } else { Quartz(raw) });
+        let warp = match previous {
+            Entry(target) => target,
+            _ => self.last_target,
+        };
+        // A stationary Quartz repost at the routed cursor resets the physical
+        // origin. The next delta can still include the previous raw offset.
+        if !device && self.motion_mode == MotionMode::Relative {
+            match previous {
+                Quartz(old) | Reposted { old, .. }
+                    if delta == (0., 0.) && input.kind == super::PortalEventKind::Move =>
+                {
+                    self.origin = Reposted { old, at: raw };
+                }
+                Reposted { old, at }
+                    if close_pt((raw.0 - delta.0, raw.1 - delta.1), old, ABSOLUTE_TOLERANCE)
+                        && dist_sq(raw, at) < dist_sq(raw, old) =>
+                {
+                    return self.offset((raw.0 - at.0, raw.1 - at.1));
+                }
+                _ => {}
+            }
+        }
         match self.motion_mode {
             MotionMode::Relative => self.offset(delta),
             MotionMode::Absolute => self.user_screen(users).map_or(self.virtual_pos, |screen| {
@@ -69,5 +108,101 @@ impl ActivePortal {
             return proj;
         }
         self.virtual_pos
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::viewer_portal::{
+        PortalEventKind, PortalGeometry, PortalInput, PortalMotion, PortalStep, Rect, Stamp,
+        ViewerPortal,
+    };
+    use core::time::Duration;
+
+    #[test]
+    fn a_stationary_repost_can_rebase_quartz_but_not_device_motion() {
+        let users = &[Rect::new(0., 0., 1728., 1117.)];
+        let picture = Rect::new(338.52, 257., 1051.96, 680.);
+        let bounds = Rect::new(1728., -1117., 1728., 1117.);
+        let geometry = PortalGeometry::new(7, 42, picture, bounds, 24., true);
+        let mut portal = ViewerPortal::new();
+        portal.set_geometry(Some(geometry), users);
+        let stamp = Stamp(Duration::ZERO);
+        portal
+            .activate(
+                geometry,
+                PortalEventKind::Move,
+                (677., 712.),
+                stamp,
+                users,
+                vec![],
+            )
+            .unwrap();
+        let step = |p: &mut ViewerPortal, raw, motion| {
+            let input = PortalInput {
+                kind: PortalEventKind::Move,
+                raw,
+                motion,
+                timestamp: stamp,
+                any_button_down: false,
+            };
+            let PortalStep::Route {
+                target, surrogate, ..
+            } = p.step(input, users)
+            else {
+                panic!("cursor left the picture");
+            };
+            (target, surrogate.0)
+        };
+        let (target, x) = step(&mut portal, (2090., -370.), PortalMotion::Quartz((18., 0.)));
+        let check_x = |actual: f64, expected: f64| {
+            assert!(
+                (actual - expected).abs() < 1e-6,
+                "expected {expected}, got {actual}"
+            );
+        };
+        check_x(x, 695.);
+        let mut queued = portal.clone();
+        step(
+            &mut queued,
+            (2099.29, -369.83),
+            PortalMotion::Quartz((0., 0.)),
+        );
+        check_x(
+            step(
+                &mut queued,
+                (2092.29, -369.83),
+                PortalMotion::Quartz((2., 0.)),
+            )
+            .1,
+            697.,
+        );
+        let mut stale = portal.clone();
+        step(&mut stale, (2619., -370.), PortalMotion::Quartz((-7., 0.)));
+        step(
+            &mut stale,
+            (2099.29, -369.83),
+            PortalMotion::Quartz((0., 0.)),
+        );
+        check_x(
+            step(
+                &mut stale,
+                (2092.29, -369.83),
+                PortalMotion::Quartz((-526., 0.)),
+            )
+            .1,
+            681.,
+        );
+        step(&mut portal, target, PortalMotion::Quartz((0., 0.)));
+        let raw = (target.0 + 18., target.1);
+        let mut device = portal.clone();
+        check_x(
+            step(&mut portal, raw, PortalMotion::Quartz((243., 0.))).1,
+            713.,
+        );
+        check_x(
+            step(&mut device, raw, PortalMotion::Relative((243., 0.))).1,
+            938.,
+        );
     }
 }

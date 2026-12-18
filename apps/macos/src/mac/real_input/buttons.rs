@@ -129,7 +129,9 @@ pub(super) fn buttons() -> UserButtons {
 /// The user holds a mouse button, as the observer saw it or the armed hold
 /// swallowed it.
 pub(crate) fn user_button_down() -> bool {
-    buttons().any_down()
+    USER_DOWN.slots.iter().any(|slot| {
+        slot.load(Ordering::SeqCst) & (UserButtonState::DELIVERED | UserButtonState::HELD) != 0
+    })
 }
 
 /// Test helper: note one delivered mouse button transition by event type alone.
