@@ -54,6 +54,16 @@ pub(in crate::mac::viewer_input) fn on_hid_key_down(cg: &CGEvent) {
     }
 }
 
+fn read_delta(event_kind: PortalEventKind, cg: &CGEvent) -> Point {
+    match event_kind {
+        PortalEventKind::Move | PortalEventKind::Drag(_) => (
+            CGEvent::double_value_field(Some(cg), CGEventField::MouseEventDeltaX),
+            CGEvent::double_value_field(Some(cg), CGEventField::MouseEventDeltaY),
+        ),
+        _ => (0.0, 0.0),
+    }
+}
+
 /// Handle one mouse/scroll event on the HID tap thread.
 /// - `None`: Portal inactive / did not enter -> fall through to existing tap logic.
 /// - `Some(true)`: Swallow event (e.g. `< 3pt` left-click micro-tremor drag).
@@ -70,13 +80,7 @@ pub(in crate::mac::viewer_input) fn handle_hid_event(
     let timestamp = capture.decoded.unwrap_or(Stamp(Duration::ZERO));
     let loc = CGEvent::location(Some(cg));
     let mut raw = (loc.x, loc.y);
-    let delta = match event_kind {
-        PortalEventKind::Move | PortalEventKind::Drag(_) => (
-            CGEvent::double_value_field(Some(cg), CGEventField::MouseEventDeltaX),
-            CGEvent::double_value_field(Some(cg), CGEventField::MouseEventDeltaY),
-        ),
-        _ => (0.0, 0.0),
-    };
+    let delta = read_delta(event_kind, cg);
 
     let users = with_pointer_layout(|layout| layout.users.to_vec());
     if let Some(exit_to) = flush_pending_exit()
@@ -101,6 +105,13 @@ pub(in crate::mac::viewer_input) fn handle_hid_event(
         any_button_down: real_input::user_button_down(),
     };
     let mut rt = PORTAL.lock();
+    if let Some((exited, swallow)) = recover_retry_on_hid_locked(&mut rt, cg, raw, &users) {
+        drop(rt);
+        if let Some(target) = exited {
+            finish_exit_after_locks(target, false);
+        }
+        return Some(swallow);
+    }
     let prev_display = rt.model.active_display().unwrap_or(0);
     let step = rt.model.step(input, &users);
     match step {
@@ -183,6 +194,35 @@ pub(in crate::mac::viewer_input) fn handle_hid_event(
             Some(false)
         }
     }
+}
+
+/// While a failed return warp is still retrying, never let HID events reach the
+/// hidden Agent Display: finish recovery under `TURN` if the pointer is back or
+/// the warp succeeds, otherwise swallow without resetting the retry timer.
+fn recover_retry_on_hid_locked(
+    rt: &mut PortalRuntime,
+    cg: &CGEvent,
+    raw: Point,
+    users: &[Rect],
+) -> Option<(Option<Point>, bool)> {
+    let retry = rt.retry_exit?;
+    let on_user = users.iter().any(|r| r.contains(raw));
+    let desired = if on_user { raw } else { retry.target };
+    let target = agent_screen_model::pointer_turn::visible(desired, users).unwrap_or(desired);
+    let mut turn = real_input::lock_turn_for_portal();
+    if on_user || real_input::warp_cursor_raw(target) {
+        rt.retry_exit = None;
+        publish_panic_home(false, (0.0, 0.0));
+        if let Some(serial) = retry.serial {
+            turn.update_portal_return(serial, target);
+            turn.released(serial, Some(crate::mac::clock::now()));
+        }
+        if !on_user {
+            CGEvent::set_location(Some(cg), CGPoint::new(target.0, target.1));
+        }
+        return Some((Some(target), false));
+    }
+    Some((None, true))
 }
 
 fn revalidate_down_occlusion(cg: &CGEvent, users: &[Rect]) -> Option<bool> {

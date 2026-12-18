@@ -177,6 +177,14 @@ pub(super) fn complete_exit_locked(
     preempted: bool,
     reason: &str,
 ) -> (Point, bool) {
+    let users = current_user_displays();
+    let target = visible(exit_to, &users).unwrap_or(exit_to);
+    // Publish return coordinates BEFORE releasing `ACTIVE_VISIT` so any
+    // concurrent `reconcile_preempted_event` observing `ACTIVE_VISIT == 0`
+    // via `Acquire` is guaranteed to read the fresh `target`.
+    record_last_exit(target);
+    publish_panic_home(warp_now, target);
+
     let visit = std::mem::take(&mut rt.visit);
     ACTIVE_VISIT.store(0, Ordering::Release);
     portal_cursor::end_visit(visit);
@@ -192,12 +200,6 @@ pub(super) fn complete_exit_locked(
     rt.pending_exit = None;
     rt.retry_exit = None;
     rt.last_occluder_refresh = None;
-
-    let users = current_user_displays();
-    let target = visible(exit_to, &users).unwrap_or(exit_to);
-    record_last_exit(target);
-    // Keep panic recovery armed at `target` until the cursor is confirmed back.
-    publish_panic_home(warp_now, target);
 
     let mut needs_retry = false;
     if warp_now {
