@@ -95,7 +95,7 @@ PORTABLE_CRATES = {"agent-screen-model", "agent-screen-store", "agent-screen-mcp
 MACOS_CRATES = re.compile(
     r"^(objc.*|block2?|cocoa.*|core-foundation.*|core-graphics.*|core-text.*|"
     r"core-video.*|core-media.*|dispatch2?|screencapturekit.*|gpui|"
-    r"gpui_(apple|linux|macos|macros|platform|util|web|wgpu|windows)|metal.*|"
+    r"gpui_(apple|linux|macos|macros|platform.*|renderer_.*|util|web|wgpu|windows)|metal.*|"
     r"io-surface|mach2|accesskit_macos|apple-.*|cgl|raw-window-metal|"
     r"zed-.*|wgpu-core-deps-apple)$"
 )

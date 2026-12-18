@@ -9,6 +9,6 @@
 1968 apps/macos/src/phone/ios_usb.rs
 1536 apps/macos/src/phone/mod.rs
 1605 apps/macos/src/phone/scrcpy.rs
-1536 apps/macos/src/phone/stream.rs
-2994 apps/macos/src/ui/viewer.rs
+1535 apps/macos/src/phone/stream.rs
+2990 apps/macos/src/ui/viewer.rs
 4353 crates/model/src/phone.rs

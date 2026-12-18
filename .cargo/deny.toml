@@ -5,7 +5,7 @@
 all-features = true
 
 [bans]
-# Unpublishable app crates depend on pinned git revisions of `zed-industries/zed`
+# Unpublishable app crates depend on pinned git revisions of `zed-industries/gpui`
 # (without a crates.io version), which cargo-deny counts as wildcard specs.
 wildcards = "allow"
 # Rust workspaces with GPUI + objc2 + tokio naturally carry minor split versions.
@@ -45,9 +45,7 @@ exceptions = []
 # the parent moves off it. .github/workflows/audit.yml runs this weekly.
 [advisories]
 ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no successor release; transitive via gpui only (no direct workspace dependency)" },
-    { id = "RUSTSEC-2024-0436", reason = "paste unmaintained; reaches us through metal and core-video" },
-    { id = "RUSTSEC-2026-0206", reason = "rustybuzz unmaintained; reaches us through gpui -> usvg" },
+    { id = "RUSTSEC-2024-0436", reason = "paste unmaintained; reaches us through gpui -> image -> exr -> pulp" },
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser unmaintained; reaches us through gpui -> usvg/fontdb" },
     { id = "RUSTSEC-2026-0370", reason = "zbus family unmaintained; gpui's Linux backend only, never built for macOS" },
     { id = "RUSTSEC-2026-0371", reason = "zbus family unmaintained; gpui's Linux backend only, never built for macOS" },

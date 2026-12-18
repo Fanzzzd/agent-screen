@@ -128,7 +128,6 @@ pub mod peek;
     test,
     expect(
         clippy::cognitive_complexity,
-        clippy::float_cmp,
         clippy::needless_raw_string_hashes,
         clippy::redundant_clone,
         clippy::too_many_lines,

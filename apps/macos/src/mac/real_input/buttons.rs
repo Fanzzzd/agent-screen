@@ -51,7 +51,7 @@ impl UserButtonState {
         // The closure returns None to leave a newer timestamp alone: that refusal is
         // the expected `Err`.
         self.slots[slot]
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |raw| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |raw| {
                 let prev_ts = raw >> 2;
                 let new_ts = match ts {
                     Some(t) if t < prev_ts => return None,

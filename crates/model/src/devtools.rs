@@ -186,7 +186,6 @@ pub fn path(from: (f64, f64), to: (f64, f64), steps: u32) -> Vec<(f64, f64)> {
 }
 
 #[cfg(test)]
-#[expect(clippy::float_cmp, reason = "exact float equality in viewport tests")]
 mod tests {
     use super::*;
 

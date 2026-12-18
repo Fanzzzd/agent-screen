@@ -115,11 +115,11 @@ pub(super) unsafe fn draw_and_encode(
 /// down proportionally when wider than `max_width`. Blocking: call off the
 /// main thread.
 pub(crate) fn encode_pixel_buffer(
-    buffer: &core_video::pixel_buffer::CVPixelBuffer,
+    buffer: &objc2_core_video::CVPixelBuffer,
     max_width: usize,
     format: Format,
 ) -> Result<Shot, String> {
-    use core_foundation::base::TCFType;
+    use objc2_core_video::{CVPixelBufferGetHeight, CVPixelBufferGetWidth};
 
     struct CfImage(*mut c_void);
     impl Drop for CfImage {
@@ -131,8 +131,8 @@ pub(crate) fn encode_pixel_buffer(
         }
     }
 
-    let src_w = buffer.get_width();
-    let src_h = buffer.get_height();
+    let src_w = CVPixelBufferGetWidth(buffer);
+    let src_h = CVPixelBufferGetHeight(buffer);
     if src_w == 0 || src_h == 0 {
         return Err("empty pixel buffer".into());
     }
@@ -140,7 +140,7 @@ pub(crate) fn encode_pixel_buffer(
     // SAFETY: the buffer pointer is a live CVPixelBuffer for the call, null options are allowed, and `raw_image` is a valid out-pointer.
     let status = unsafe {
         VTCreateCGImageFromCVPixelBuffer(
-            buffer.as_concrete_TypeRef().cast(),
+            std::ptr::from_ref(buffer).cast(),
             std::ptr::null(),
             &raw mut raw_image,
         )

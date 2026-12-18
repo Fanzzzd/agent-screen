@@ -118,7 +118,7 @@ cat > "$tmp/meta.json" <<'JSON'
 }
 JSON
 expect "external package with same name cannot shadow workspace model in transitive check" fail run
-for mac in objc2-app-kit objc apple-cf apple-metal cgl raw-window-metal; do
+for mac in objc2-app-kit objc apple-cf apple-metal cgl raw-window-metal gpui_renderer_metal gpui_platform_macos; do
   metadata "$(pkg agent-screen-store agent-screen-model "$mac")"
   expect "store depending on macOS binding $mac fails" fail run
 done

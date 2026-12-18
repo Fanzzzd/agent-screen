@@ -11,10 +11,11 @@ mod wake_gate;
 use crate::mac::capture::Latest;
 use crate::model::DisplayId;
 use capture::Wake;
-use core_video::pixel_buffer::CVPixelBuffer;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{App, AppContext, AsyncApp, Context, Entity, EventEmitter};
+use objc2_core_foundation::CFRetained;
+use objc2_core_video::CVPixelBuffer;
 use plan::{Stream, WantPlan, backoff, grows, is_ui_subscriber};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -35,7 +36,7 @@ pub(crate) fn global() -> Option<Entity<Streams>> {
 
 pub(crate) struct Streams {
     active: HashMap<DisplayId, Stream>,
-    frames: HashMap<DisplayId, CVPixelBuffer>,
+    frames: HashMap<DisplayId, CFRetained<CVPixelBuffer>>,
     wake: mpsc::UnboundedSender<DisplayId>,
     /// A capture, by display and serial, needs starting again.
     broken: mpsc::UnboundedSender<(DisplayId, u64)>,
@@ -121,7 +122,7 @@ impl Streams {
     }
 
     /// The newest frame of a display.
-    pub(crate) fn frame(&self, id: DisplayId) -> Option<CVPixelBuffer> {
+    pub(crate) fn frame(&self, id: DisplayId) -> Option<CFRetained<CVPixelBuffer>> {
         self.frames.get(&id).cloned()
     }
 

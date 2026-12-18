@@ -10,6 +10,8 @@ use gpui::{
     InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Role,
     StatefulInteractiveElement, Styled, WeakEntity, div, prelude::FluentBuilder, px, surface, svg,
 };
+use objc2_core_foundation::CFRetained;
+use objc2_core_video::CVPixelBuffer;
 
 #[expect(
     clippy::too_many_arguments,
@@ -17,7 +19,7 @@ use gpui::{
 )]
 pub(super) fn phone_tile(
     phone: &PhoneSession,
-    frame: Option<core_video::pixel_buffer::CVPixelBuffer>,
+    frame: Option<CFRetained<CVPixelBuffer>>,
     active: bool,
     focused: bool,
     tile: f32,

@@ -80,7 +80,7 @@ extern "C" fn display_changed(_: u32, flags: u32, _: *mut std::ffi::c_void) {
     CHANGED.store(now.max(1), std::sync::atomic::Ordering::Relaxed);
     let begin = (flags & DISPLAY_BEGIN_CONFIGURATION_FLAG) != 0;
     let prev = DISPLAY_STATE
-        .fetch_update(
+        .try_update(
             std::sync::atomic::Ordering::SeqCst,
             std::sync::atomic::Ordering::SeqCst,
             |raw| Some(pack_display_state((raw >> 1).wrapping_add(1), begin)),

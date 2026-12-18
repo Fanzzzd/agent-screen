@@ -536,7 +536,6 @@ fn a_grant_keeps_the_loans_it_ran_in_order_until_it_ends() {
 }
 
 #[test]
-#[expect(clippy::float_cmp, reason = "exact float equality in timing test")]
 fn a_finished_request_reports_when_it_was_asked_allowed_started_and_ended() {
     let (mut input, owner) = one();
     let id = submit(&mut input, &owner, "a", "Drag", Some(drag(10.0)));

@@ -10,12 +10,13 @@ use crate::ui::kit::{Tone, card_button, display_thumb, tabular};
 use crate::ui::shell::{self, Shell};
 use crate::ui::theme::Theme;
 use agent_screen_model::input_queue::Plan;
-use core_video::pixel_buffer::CVPixelBuffer;
 use gpui::{
     Bounds, InteractiveElement, IntoElement, ParentElement, PathBuilder, Pixels,
     StatefulInteractiveElement, Styled, WeakEntity, Window, canvas, div, point,
     prelude::FluentBuilder, px,
 };
+use objc2_core_foundation::CFRetained;
+use objc2_core_video::CVPixelBuffer;
 
 /// One request of several, numbered as its path on the picture is.
 pub(super) fn list_row(i: usize, item: &Item, several: bool, zh: bool, theme: &Theme) -> gpui::Div {
@@ -142,7 +143,7 @@ const BOW: f32 = 72.;
 pub(super) fn queue_picture(
     id: DisplayId,
     size: (f64, f64),
-    frame: Option<CVPixelBuffer>,
+    frame: Option<CFRetained<CVPixelBuffer>>,
     view: &QueueView,
     theme: &Theme,
     background: gpui::Hsla,

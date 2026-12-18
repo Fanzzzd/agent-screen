@@ -66,5 +66,5 @@ pub(crate) fn clock(seconds: u64) -> String {
 
 /// Digits of one width, so a ticking clock doesn't jitter.
 pub(crate) fn tabular() -> gpui::FontFeatures {
-    gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
+    gpui::FontFeatures::new([(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)])
 }

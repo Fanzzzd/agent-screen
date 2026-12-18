@@ -199,7 +199,14 @@ pub fn capture(serial: &str) -> Result<PhoneShot, String> {
 pub fn capture_pixel_buffer(
     serial: &str,
     max_dim: Option<usize>,
-) -> Result<(core_video::pixel_buffer::CVPixelBuffer, u32, u32), String> {
+) -> Result<
+    (
+        objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
+        u32,
+        u32,
+    ),
+    String,
+> {
     if let Ok(shot) = capture(serial)
         && let Ok(decoded) = frame::decode_to_pixel_buffer(&shot.png, max_dim)
     {
