@@ -1,6 +1,6 @@
 //! Event translation and geometry helpers for the Viewer Pointer Portal.
 
-use crate::mac::{clock::Capture, native, real_input};
+use crate::mac::{clock::Capture, native, real_input, viewer_input};
 use agent_screen_model::{
     model::Rect,
     viewer_portal::{MotionMode, Point, PortalEventKind, PortalGeometry},
@@ -21,7 +21,7 @@ pub(super) fn rebase_geometry_to_window(geom: PortalGeometry, live_window: Rect)
         return geom;
     }
     // Otherwise shift by cached vs live Viewer window origin delta if available.
-    if let Some(origin) = super::cached_viewer_origin() {
+    if let Some(origin) = viewer_input::cached_viewer_origin() {
         let dx = live_window.x - origin.0;
         let dy = live_window.y - origin.1;
         if dx.abs() > 0.5 || dy.abs() > 0.5 {
@@ -123,6 +123,6 @@ pub(super) fn notify_main_input(display: u32, takes_over: bool, held: bool) {
         crate::mac::catch::agent_acted(display);
     }
     native::main_async(move || {
-        super::report_portal_input(display, takes_over, held);
+        viewer_input::report_portal_input(display, takes_over, held);
     });
 }

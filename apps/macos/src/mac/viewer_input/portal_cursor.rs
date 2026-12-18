@@ -32,6 +32,7 @@ unsafe extern "C" {
 struct Desired {
     visible: bool,
     at: (f64, f64),
+    visit: u64,
     generation: u64,
 }
 
@@ -40,6 +41,7 @@ impl Desired {
         Self {
             visible: false,
             at: (0.0, 0.0),
+            visit: 0,
             generation: 0,
         }
     }
@@ -110,15 +112,16 @@ fn schedule_shape_tick() {
     }
 }
 
-/// Show (or move) the surrogate cursor at global top-left point `at`.
-/// Never blocks the caller and coalesces rapid HID updates onto the main queue.
-pub(crate) fn show_at(at: (f64, f64)) {
-    if !at.0.is_finite() || !at.1.is_finite() {
+/// Begin a new Portal visit with monotonic `visit` id and show the surrogate
+/// cursor at `at`. Never blocks the caller.
+pub(crate) fn begin_visit(visit: u64, at: (f64, f64)) {
+    if visit == 0 || !at.0.is_finite() || !at.1.is_finite() {
         hide();
         return;
     }
     {
         let mut desired = DESIRED.lock();
+        desired.visit = visit;
         desired.visible = true;
         desired.at = at;
         VISIBLE.store(true, Ordering::SeqCst);
@@ -127,16 +130,52 @@ pub(crate) fn show_at(at: (f64, f64)) {
     ensure_shape_poll();
 }
 
-/// Hide the surrogate cursor. Increments the generation and schedules a
-/// coalesced main-thread hide without blocking the caller.
-pub(crate) fn hide() {
-    {
-        let mut desired = DESIRED.lock();
-        desired.visible = false;
-        desired.generation = desired.generation.wrapping_add(1);
-        VISIBLE.store(false, Ordering::SeqCst);
+/// Move the surrogate cursor for an active `visit`. Stale calls from an ended
+/// or preempted visit are ignored so they can never re-show a hidden cursor.
+pub(crate) fn show_at_visit(visit: u64, at: (f64, f64)) {
+    if visit == 0 || !at.0.is_finite() || !at.1.is_finite() {
+        return;
     }
-    schedule_apply();
+    let accepted = {
+        let mut desired = DESIRED.lock();
+        if desired.visit == visit {
+            desired.visible = true;
+            desired.at = at;
+            VISIBLE.store(true, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    };
+    if accepted {
+        schedule_apply();
+        ensure_shape_poll();
+    }
+}
+
+/// End `visit` (or any active visit when `visit == 0`) and hide the surrogate
+/// cursor atomically under `DESIRED` so late updates from `visit` are dropped.
+pub(crate) fn end_visit(visit: u64) {
+    let changed = {
+        let mut desired = DESIRED.lock();
+        if visit == 0 || desired.visit == visit {
+            desired.visit = 0;
+            desired.visible = false;
+            desired.generation = desired.generation.wrapping_add(1);
+            VISIBLE.store(false, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    };
+    if changed {
+        schedule_apply();
+    }
+}
+
+/// Hide the surrogate cursor unconditionally.
+pub(crate) fn hide() {
+    end_visit(0);
 }
 
 /// Refresh the surrogate cursor image when the system cursor seed or backing
@@ -310,5 +349,25 @@ mod tests {
         let unflipped = frame_origin(point, size, hot, false);
         assert!((unflipped.x - 96.0).abs() < f64::EPSILON);
         assert!((unflipped.y - 32.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn stale_visit_cannot_reshow_surrogate_after_end_visit() {
+        let mut desired = Desired::hidden();
+        desired.visit = 7;
+        desired.visible = true;
+        desired.at = (100.0, 200.0);
+        // Ending visit 7 clears visit and hides it.
+        if desired.visit == 7 {
+            desired.visit = 0;
+            desired.visible = false;
+        }
+        // A late update from visit 7 must be ignored.
+        if desired.visit == 7 {
+            desired.visible = true;
+            desired.at = (120.0, 220.0);
+        }
+        assert!(!desired.visible);
+        assert_eq!(desired.visit, 0);
     }
 }

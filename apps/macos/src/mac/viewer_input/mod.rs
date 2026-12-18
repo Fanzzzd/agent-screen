@@ -26,7 +26,6 @@ mod ime_bridge;
 mod inject;
 pub(crate) mod portal;
 pub(crate) mod portal_cursor;
-mod portal_events;
 pub(crate) mod portal_focus;
 mod private_tap;
 mod release;

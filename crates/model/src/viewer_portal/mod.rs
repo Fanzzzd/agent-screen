@@ -417,10 +417,17 @@ impl ViewerPortal {
         None
     }
 
-    /// Unconditionally exit the Portal and return `visible(surrogate, users)`.
+    /// Unconditionally exit the Portal and return `visible(surrogate, users)`,
+    /// falling back to the clamped origin screen or surrogate point if `users`
+    /// is transiently empty during display reconfiguration so callers never
+    /// leak active Portal ownership.
     pub fn force_exit(&mut self, users: &[Rect]) -> Option<Point> {
         let active = self.active.take()?;
-        visible(active.surrogate(), users)
+        Some(visible_or_fallback(
+            active.surrogate(),
+            users,
+            active.origin_screen,
+        ))
     }
 
     fn step_inactive(&self, input: PortalInput) -> PortalStep {

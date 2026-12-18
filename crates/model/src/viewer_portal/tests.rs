@@ -627,6 +627,25 @@ fn geometry_updates_and_force_exit_cover_all_invalidation_causes() {
 }
 
 #[test]
+fn force_exit_falls_back_when_no_user_display_is_available() {
+    let g = geom();
+    let mut portal = ViewerPortal::new();
+    portal.set_geometry(Some(g), USERS);
+    assert!(
+        portal
+            .activate(g, (500.0, 300.0), t(0), USERS, Vec::new())
+            .is_some()
+    );
+
+    // Even when display reconfiguration leaves `users` transiently empty,
+    // `force_exit` still returns a finite fallback return point so the runtime
+    // always releases `PointerTurn` and re-enables `cursor_guard`.
+    assert_eq!(portal.force_exit(&[]), Some((500.0, 300.0)));
+    assert!(!portal.is_active());
+    assert_eq!(portal.force_exit(&[]), None);
+}
+
+#[test]
 fn scroll_takes_over_and_multi_button_hold_stays_held_until_last_release() {
     let g = geom();
     let mut portal = ViewerPortal::new();
