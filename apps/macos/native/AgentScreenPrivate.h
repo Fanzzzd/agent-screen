@@ -54,6 +54,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// which Chromium-class targets require for keyboard events on macOS 15+.
 bool SSPostEventToPid(pid_t pid, CGEventRef event, bool authenticate);
 
+/// Restrict mouse events to a window-local, top-left rectangle.
+bool SSSetWindowHitRect(CGWindowID windowID, CGRect rect);
+
 /// CGEventSetWindowLocation. Top-left origin; AppKit reads it relative to
 /// the target window when routing scrolls.
 bool SSEventSetWindowLocation(CGEventRef event, CGPoint point);

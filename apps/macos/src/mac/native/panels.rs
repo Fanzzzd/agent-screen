@@ -13,6 +13,8 @@ use std::cell::RefCell;
 use std::ptr::NonNull;
 use std::sync::atomic::AtomicU32;
 
+mod viewer_hit;
+
 // MARK: Windows that draw their own shadow
 
 thread_local! {
@@ -130,7 +132,7 @@ pub(crate) fn follow_pointer(at: NSPoint) {
     // that calls back into `own_shadow` or `margin` would find it taken.
     let windows = MARGINS.with(|m| m.borrow().clone());
     for (window, margin) in windows {
-        if !window.isVisible() {
+        if viewer_hit::installed(&window) || !window.isVisible() {
             continue;
         }
         let pinned = portal_window != 0 && super::window_number(&window) == portal_window;
@@ -147,7 +149,7 @@ pub(crate) fn follow_pointer(at: NSPoint) {
 /// menu-strip click after leaving the Portal), and restores margin pass-through
 /// when outside and unpinned.
 pub(crate) fn ensure_viewer_accepts_mouse(window: &NSWindow, at_top_left: (f64, f64)) {
-    if !window.isVisible() {
+    if viewer_hit::installed(window) || !window.isVisible() {
         return;
     }
     let portal_window = PORTAL_MOUSE_WINDOW.load(std::sync::atomic::Ordering::Acquire);
@@ -185,7 +187,9 @@ fn card_contains_top_left(
 /// `native::main_async` on contention) and never borrow GPUI `App` directly.
 pub(crate) fn observe_viewer_geometry(window: &NSWindow, on_change: impl Fn() + 'static) {
     let center = objc2_foundation::NSNotificationCenter::defaultCenter();
+    let viewer = window.retain();
     let block = RcBlock::new(move |_: NonNull<objc2_foundation::NSNotification>| {
+        viewer_hit::refresh(&viewer);
         on_change();
     });
     // SAFETY: immutable AppKit notification name constants initialized at load.
@@ -194,9 +198,12 @@ pub(crate) fn observe_viewer_geometry(window: &NSWindow, on_change: impl Fn() + 
             objc2_app_kit::NSWindowDidMoveNotification,
             objc2_app_kit::NSWindowDidResizeNotification,
             objc2_app_kit::NSWindowDidChangeScreenNotification,
+            objc2_app_kit::NSWindowDidChangeBackingPropertiesNotification,
             objc2_app_kit::NSWindowWillCloseNotification,
         ]
     };
+    let viewer = window.retain();
+    later(move || viewer_hit::refresh(&viewer));
     for name in names {
         // SAFETY: `block` matches `void (^)(NSNotification *)`, `window` is a
         // live `NSWindow` sender filter, and each observer token is retained

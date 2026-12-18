@@ -331,6 +331,37 @@ pub(crate) fn element_at(pid: i32, at: (f64, f64)) -> Option<Element> {
     element_at_in(&application(pid), at)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CursorHint {
+    Text,
+    Link,
+}
+
+/// Read only roles at a stationary hover point. A timeout or an unrecognized
+/// control leaves the native cursor alone.
+pub(crate) fn cursor_hint(pid: i32, at: (f64, f64)) -> Option<CursorHint> {
+    let budget = Budget(std::time::Instant::now() + std::time::Duration::from_millis(20));
+    let app = application(pid);
+    let mut element = budget.arm(&app).then(|| element_at_in(&app, at))??;
+    for _ in 0..3 {
+        if !budget.arm(&element) {
+            return None;
+        }
+        match string_attribute(&element, "AXRole")?.as_str() {
+            "AXTextArea" | "AXTextField" | "AXSearchField" => return Some(CursorHint::Text),
+            "AXLink" => return Some(CursorHint::Link),
+            "AXStaticText" | "AXGroup" | "AXImage" => {
+                if !budget.arm(&element) {
+                    return None;
+                }
+                element = element_attribute(&element, "AXParent")?;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// A quick role check for a posted click. A slow app must not delay
 /// every click for the usual accessibility timeout. Use fresh elements
 /// so these short timeouts don't affect a later action. A hit test or

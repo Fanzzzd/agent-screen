@@ -177,7 +177,7 @@ pub(in crate::mac::viewer_input) fn handle_hid_event(
         }
         PortalStep::Swallow { surrogate } => {
             publish_panic_home(true, surrogate);
-            portal_cursor::show_at_visit(rt.visit, surrogate);
+            portal_cursor::show_at_visit(rt.visit, surrogate, None);
             Some(true)
         }
         PortalStep::Exit { to, rewrite } => {
@@ -352,7 +352,8 @@ fn prepare_route_locked(
     }
     publish_panic_home(true, route.surrogate);
     apply_route_event(cg, route.target, previous);
-    portal_cursor::show_at_visit(visit, route.surrogate);
+    let hover = (kind == PortalEventKind::Move && !route.held).then_some(route.target);
+    portal_cursor::show_at_visit(visit, route.surrogate, hover);
     RouteMeta {
         visit,
         report_display,
@@ -524,7 +525,11 @@ fn activate_portal_locked(p: &EntryParams, cg: &CGEvent) -> Option<u64> {
     // The hardware cursor leaves the Viewer as soon as Quartz warps it.
     // Queue the layer change first so AppKit can commit it concurrently.
     let visit = NEXT_VISIT.fetch_add(1, Ordering::Relaxed) + 1;
-    portal_cursor::begin_visit(visit, p.at);
+    portal_cursor::begin_visit(
+        visit,
+        p.at,
+        (p.event_kind == PortalEventKind::Move).then_some(target),
+    );
     if !real_input::warp_cursor_raw(target) {
         portal_cursor::end_visit(visit);
         rt.model.force_exit(&[]);

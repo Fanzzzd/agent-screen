@@ -5,7 +5,8 @@
 //! view at the matching Viewer position and syncs its image to the live
 //! system cursor whenever `CGSCurrentCursorSeed()` changes.
 
-use crate::mac::cg;
+mod hover;
+use crate::mac::{ax::CursorHint, native};
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -30,6 +31,7 @@ unsafe extern "C" {
 struct Desired {
     at: (f64, f64),
     visit: u64,
+    hover: Option<(f64, f64)>,
 }
 
 #[derive(Default)]
@@ -58,7 +60,7 @@ impl Updates {
 
 struct CursorLayer {
     layer: Retained<CALayer>,
-    shape_key: Option<(i32, u64)>,
+    shape_key: Option<(i32, u64, Option<CursorHint>)>,
     size: NSSize,
     hot: NSPoint,
 }
@@ -105,17 +107,17 @@ fn schedule_shape_tick() {
     }
 }
 
-pub(crate) fn begin_visit(visit: u64, at: (f64, f64)) {
+pub(crate) fn begin_visit(visit: u64, at: (f64, f64), hover: Option<(f64, f64)>) {
     if visit == 0 || !at.0.is_finite() || !at.1.is_finite() {
         hide();
         return;
     }
-    request(None, Some(Desired { at, visit }));
+    request(None, Some(Desired { at, visit, hover }));
 }
 
-pub(crate) fn show_at_visit(visit: u64, at: (f64, f64)) {
+pub(crate) fn show_at_visit(visit: u64, at: (f64, f64), hover: Option<(f64, f64)>) {
     if visit != 0 && at.0.is_finite() && at.1.is_finite() {
-        request(Some(visit), Some(Desired { at, visit }));
+        request(Some(visit), Some(Desired { at, visit, hover }));
     }
 }
 
@@ -136,7 +138,7 @@ pub(super) fn prepare(at: (f64, f64)) {
     if let Some(view) = super::cursor_host()
         && let Some(window) = view.window()
     {
-        draw(&view, &window, at, CGSCurrentCursorSeed(), false);
+        draw(&view, &window, at, CGSCurrentCursorSeed(), false, None);
     }
 }
 
@@ -160,8 +162,9 @@ fn show(desired: Desired, shape_only: bool) {
         return;
     };
     let seed = CGSCurrentCursorSeed();
+    let hint = hover::hint(desired, seed, shape_only);
     if shape_only {
-        let key = (seed, window.backingScaleFactor().to_bits());
+        let key = (seed, window.backingScaleFactor().to_bits(), hint);
         if CURSOR.with(|slot| {
             slot.borrow().as_ref().is_some_and(|state| {
                 state.shape_key == Some(key)
@@ -172,15 +175,22 @@ fn show(desired: Desired, shape_only: bool) {
             return;
         }
     }
-    draw(&view, &window, desired.at, seed, true);
+    draw(&view, &window, desired.at, seed, true, hint);
 }
 
-fn fetch_cursor_shape(backing: f64) -> (NSSize, NSPoint, f64, Retained<AnyObject>) {
+fn fetch_cursor_shape(
+    backing: f64,
+    hint: Option<CursorHint>,
+) -> (NSSize, NSPoint, f64, Retained<AnyObject>) {
     #[expect(
         deprecated,
         reason = "only the system cursor reflects another app's cursor"
     )]
-    let cursor = NSCursor::currentSystemCursor().unwrap_or_else(NSCursor::arrowCursor);
+    let cursor = match hint {
+        Some(CursorHint::Text) => NSCursor::IBeamCursor(),
+        Some(CursorHint::Link) => NSCursor::pointingHandCursor(),
+        None => NSCursor::currentSystemCursor().unwrap_or_else(NSCursor::arrowCursor),
+    };
     let image = cursor.image();
     let size = image.size();
     let (cursor, image, size) = if size.width > 0.0 && size.height > 0.0 {
@@ -197,12 +207,19 @@ fn fetch_cursor_shape(backing: f64) -> (NSSize, NSPoint, f64, Retained<AnyObject
     (size, hot, scale, contents)
 }
 
-fn draw(view: &NSView, window: &NSWindow, at: (f64, f64), seed: i32, visible: bool) {
+fn draw(
+    view: &NSView,
+    window: &NSWindow,
+    at: (f64, f64),
+    seed: i32,
+    visible: bool,
+    hint: Option<CursorHint>,
+) {
     let Some(host) = view.layer() else {
         hide_layer();
         return;
     };
-    let screen = NSPoint::new(at.0, cg::display_bounds(cg::main_display()).height - at.1);
+    let screen = NSPoint::new(at.0, native::primary_height() - at.1);
     let point = view.convertPoint_fromView(window.convertPointFromScreen(screen), None);
     let bounds = view.bounds();
     if !(bounds.origin.x..bounds.origin.x + bounds.size.width).contains(&point.x)
@@ -212,13 +229,13 @@ fn draw(view: &NSView, window: &NSWindow, at: (f64, f64), seed: i32, visible: bo
         return;
     }
     let backing = window.backingScaleFactor();
-    let key = (seed, backing.to_bits());
+    let key = (seed, backing.to_bits(), hint);
     let needs_shape = CURSOR.with(|slot| {
         slot.borrow()
             .as_ref()
             .is_none_or(|state| state.shape_key != Some(key))
     });
-    let refreshed = needs_shape.then(|| fetch_cursor_shape(backing));
+    let refreshed = needs_shape.then(|| fetch_cursor_shape(backing, hint));
     let mut showing = false;
     with_disabled_actions(|| {
         CURSOR.with(|slot| {
@@ -302,6 +319,7 @@ mod tests {
         let first = Desired {
             at: (100., 200.),
             visit: 7,
+            hover: None,
         };
         let moved = Desired {
             at: (120., 220.),

@@ -188,7 +188,6 @@ pub(super) fn complete_exit_locked(
 
     let visit = std::mem::take(&mut rt.visit);
     ACTIVE_VISIT.store(0, Ordering::Release);
-    portal_cursor::end_visit(visit);
     ACTIVE.store(false, Ordering::Release);
     ACTIVE_DISPLAY.store(0, Ordering::Release);
     native::set_portal_mouse_window(None);
@@ -232,6 +231,7 @@ pub(super) fn complete_exit_locked(
         turn.update_portal_return(serial, target);
         turn.released(serial, Some(now()));
     }
+    portal_cursor::end_visit(visit);
     tracing::debug!(
         "viewer portal: exit ({reason}) -> ({:.1}, {:.1})",
         target.0,

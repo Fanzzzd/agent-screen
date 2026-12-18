@@ -6,6 +6,7 @@ use super::{
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Origin {
     Entry(Point),
+    Warped(Point),
     Quartz(Point),
     Reposted { old: Point, at: Point },
     Device,
@@ -33,7 +34,7 @@ impl ActivePortal {
         users: &[Rect],
         device: bool,
     ) -> Point {
-        use Origin::{Device, Entry, Quartz, Reposted};
+        use Origin::{Device, Entry, Quartz, Reposted, Warped};
         let raw = input.raw;
         let previous =
             core::mem::replace(&mut self.origin, if device { Device } else { Quartz(raw) });
@@ -45,10 +46,18 @@ impl ActivePortal {
         // origin. The next delta can still include the previous raw offset.
         if !device && self.motion_mode == MotionMode::Relative {
             match previous {
-                Quartz(old) | Reposted { old, .. }
+                Quartz(old) | Warped(old) | Reposted { old, .. }
                     if delta == (0., 0.) && input.kind == super::PortalEventKind::Move =>
                 {
                     self.origin = Reposted { old, at: raw };
+                }
+                Warped(old) if whole_point(raw) => {
+                    // On direction reversal after a warp, Quartz can round
+                    // the next integer delta one point towards zero.
+                    return self.offset((
+                        after_warp(raw.0 - old.0, delta.0),
+                        after_warp(raw.1 - old.1, delta.1),
+                    ));
                 }
                 Reposted { old, at }
                     if close_pt((raw.0 - delta.0, raw.1 - delta.1), old, ABSOLUTE_TOLERANCE)
@@ -89,6 +98,14 @@ impl ActivePortal {
                 && proj_dist_sq < delta_sq;
             if pre_warp_abs && dist_sq(raw, warp) < proj_dist_sq {
                 self.motion_mode = MotionMode::Relative;
+                // Integer Quartz events use a truncated warp origin. A
+                // device reporting fractional positions keeps its precision.
+                let warp = if whole_point(raw) {
+                    self.origin = Origin::Warped(raw);
+                    (warp.0.trunc(), warp.1.trunc())
+                } else {
+                    warp
+                };
                 return self.offset((raw.0 - warp.0, raw.1 - warp.1));
             }
             let post_warp_abs = close_pt(expected_prev, warp, ABSOLUTE_TOLERANCE)
@@ -111,6 +128,18 @@ impl ActivePortal {
     }
 }
 
+fn whole_point((x, y): Point) -> bool {
+    x.fract() == 0. && y.fract() == 0.
+}
+
+fn after_warp(observed: f64, reported: f64) -> f64 {
+    if reported * observed > 0. && (observed.abs() - reported.abs() - 1.).abs() < f64::EPSILON {
+        observed
+    } else {
+        reported
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::viewer_portal::{
@@ -118,6 +147,45 @@ mod tests {
         ViewerPortal,
     };
     use core::time::Duration;
+
+    #[test]
+    fn whole_point_quartz_motion_keeps_the_first_step_after_a_warp() {
+        let users = &[Rect::new(0., 0., 1728., 1117.)];
+        let picture = Rect::new(338.52, 257., 1051.96, 680.);
+        let bounds = Rect::new(1728., -1117., 1728., 1117.);
+        let g = PortalGeometry::new(7, 42, picture, bounds, 24., true);
+        let mut p = ViewerPortal::new();
+        p.set_geometry(Some(g), users);
+        p.activate(
+            g,
+            PortalEventKind::Move,
+            (1388., 712.),
+            Stamp(Duration::ZERO),
+            users,
+            vec![],
+        )
+        .unwrap();
+        for (x, delta, expected) in [
+            (3446., (2058., -1081.), 1384.),
+            (3441., (-4., 0.), 1379.),
+            (3436., (-5., 0.), 1374.),
+        ] {
+            let sample = PortalInput {
+                kind: PortalEventKind::Move,
+                raw: (x, -370.),
+                motion: PortalMotion::Quartz(delta),
+                timestamp: Stamp(Duration::from_millis(10)),
+                any_button_down: false,
+            };
+            let PortalStep::Route { surrogate, .. } = p.step(sample, users) else {
+                panic!("lost cursor");
+            };
+            assert!(
+                super::close_pt(surrogate, (expected, 712.), 0.001),
+                "{surrogate:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_stationary_repost_can_rebase_quartz_but_not_device_motion() {
