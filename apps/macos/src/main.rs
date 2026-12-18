@@ -280,6 +280,7 @@ fn install_panic_hook() {
         lifecycle::critical_line(&format!("panic: {info}\n{backtrace}"));
         let _ = lifecycle::flush();
         report(info);
+        mac::viewer_input::portal::restore_after_panic();
         mac::display::restore_connect_policy_after_panic();
         mac::claims::delete();
         web::delete_state();
@@ -292,6 +293,7 @@ fn install_panic_hook() {
         if unsafe { libc::pthread_main_np() } == 0 {
             mac::native::main_async(|| {
                 tracing::warn!("the app lives on after a panic: claims and state written again");
+                mac::viewer_input::portal::reconcile_after_panic();
                 crash::lived_on();
                 mac::claims::republish();
                 web::restore_state();

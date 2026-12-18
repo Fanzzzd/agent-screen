@@ -22,6 +22,7 @@ impl Shell {
         if crate::mac::real_input::holding(pid) {
             return;
         }
+        let portal = crate::mac::viewer_input::portal_focus::allows_pid(pid);
         let own = crate::num::own_pid();
         let instance = crate::mac::devtools::is_agents(pid);
         let displays = &self.core.read(cx).displays;
@@ -34,12 +35,15 @@ impl Shell {
         // A Finder activation from the agent's Command-N used to both
         // give the front back and drop Peek over the user's next click.
         // Use the same decision for the reminder, even for a running app.
-        let decision = if instance {
+        let decision = if instance || portal {
             None
         } else {
             crate::mac::launch_front::after_input(pid, previous, previous_agents, at)
         };
         let after_input = decision.is_some();
+        if !portal && !agents && !after_input && pid != own {
+            crate::mac::viewer_input::portal_focus::note_user_switched_away(pid);
+        }
         cx.spawn(async move |this, cx| {
             // The user's gesture still returns Transit windows immediately.
             if in_transit {
@@ -52,6 +56,16 @@ impl Shell {
                     return;
                 }
             }
+            if portal {
+                cx.background_executor()
+                    .spawn(async move {
+                        if app::is_running("bobko.aerospace") {
+                            crate::mac::claims::touch();
+                        }
+                    })
+                    .await;
+                return;
+            }
             if let Some(kept) = decision
                 && kept.await.is_err()
             {
@@ -61,7 +75,7 @@ impl Shell {
                 .ok();
         })
         .detach();
-        if after_input {
+        if portal || after_input {
             return;
         }
         // Over Agent Screen, as after a Viewer click (#41), only the agents'

@@ -61,6 +61,8 @@ pub(super) fn debug_viewer(core: &Entity<Core>, cx: &mut AsyncApp) -> Result<Val
             .and_then(|shell| shell.upgrade())
             .map(|shell| shell.read(cx).picker_debug(cx))
     });
+    let (portal_active, portal_display, portal_mode, portal_surrogate) =
+        crate::mac::viewer_input::portal::debug_state();
     Ok(json!({
         "frame": frame,
         "image": image,
@@ -68,6 +70,10 @@ pub(super) fn debug_viewer(core: &Entity<Core>, cx: &mut AsyncApp) -> Result<Val
         "takeover": state.map(|(takeover, _)| takeover),
         "ended": state.and_then(|(_, ended)| ended),
         "giveMenu": give_menu,
+        "portalActive": portal_active,
+        "portalDisplay": portal_display,
+        "portalMode": portal_mode,
+        "portalSurrogate": portal_surrogate,
         // The header's Let the agent continue button, likewise, while a
         // waiting line shows.
         "letContinue": let_continue,

@@ -167,7 +167,7 @@ mod held_release_tests {
             false,
         );
         let a = g
-            .capture(button, Some((g.snapshot().unwrap(), (0., 0.))))
+            .capture(button, (20., 20.), Some((g.snapshot().unwrap(), (0., 0.))))
             .unwrap();
         g.down(a, (at.0, 500. - at.1)).unwrap();
         Arc::new(Mutex::new(g))

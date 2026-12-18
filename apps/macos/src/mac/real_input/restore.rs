@@ -42,8 +42,10 @@ impl Saved {
 
 pub(crate) fn save() -> Option<Saved> {
     let grant = {
-        let mut turn = super::placement::for_loan();
-        let home = super::placement::preempt(&mut turn).or_else(cursor_location)?;
+        let (mut turn, portal_home) = super::placement::for_loan();
+        let home = portal_home
+            .or_else(|| super::placement::preempt(&mut turn))
+            .or_else(cursor_location)?;
         turn.save(home)?
     };
     let front = crate::mac::app::frontmost_pid();

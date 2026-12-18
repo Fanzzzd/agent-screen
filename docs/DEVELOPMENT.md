@@ -80,10 +80,14 @@ this diagnostic target at Info; other release log levels stay unchanged.
 The switch is read once at startup. Setting it in a shell cannot enable it
 in an app that is already running.
 
-Each JSON record has a `click` id, `phase` (`down` or `up`) and `unix_ms`.
+Each JSON record has a `click` id, `phase` (`down` or `up`), `unix_ms`
+and monotonic `uptime_us`.
 The id follows the click from the Viewer to its input worker. It is unique
 within that app run. Stages record these fields:
 
+- `press` records the event timestamp in uptime microseconds and whether the
+  private tap routed the press. Compare it with `uptime_us` before the list
+  lookup and with the subsequent mapping to separate queue and focus delays.
 - `mapping`: the Viewer window frame, content-view height, aspect-fit image
   rect, frame size in pixels, display bounds, event point and mapped global
   point. `window_frame` and `point` use AppKit's bottom-left coordinates;
@@ -95,8 +99,8 @@ within that app run. Stages record these fields:
   `refusal` means the pointer moved before posting. Check the app's response
   separately.
 - `hit`: the chosen CG target and host PID/window id, layer and bounds.
-  A left press can have two hit records: the title-bar grab check and the
-  actual press each use their existing fresh query. No extra query is added.
+  A left press in a possible title bar can have two hit records. The worker
+  checks the window again after the Accessibility lookup before forwarding.
 - `focus`: the result of the existing `AXFocusedWindow` query as a window id.
   `null` means the query or window-id lookup was unavailable. It accepts
   sheets as well as windows. `focus_record` records whether SkyLight accepted
@@ -285,7 +289,7 @@ Each script is listed under its first area. The lines with `AGENTSCREEN_INSTANCE
 
 ```sh
 # viewer-input: the user's clicks, keys, drags and scrolls in the Viewer
-AGENTSCREEN_INSTANCE=e2e cargo e2e viewerchatlist # six clicks in the Viewer must open the matching profile or select the right contact, including first Takeover and delayed AppKit dispatch. Moves the pointer. In a VM use the virtual hardware mouse for these gestures instead.
+AGENTSCREEN_INSTANCE=e2e cargo e2e viewerchatlist # local Mac only, moves the pointer. Replay relative motion from each live cursor position, check the path, six contact/avatar clicks with tremor, drag reversal, release and exit. In a VM use only the virtual hardware mouse. A VM pass alone does not verify relative motion.
 AGENTSCREEN_INSTANCE=e2e cargo e2e viewerchatlist -- sweep # moves your pointer for 640 clicks on one display. Each of eight caps gets 40 clicks idle and 40 with a 40 ms delay per button event. Reports p50, p95 and maximum read and post intervals. Use hand <ms> instead for 20 s of double and triple clicks by hand.
 cargo e2e run                 # the user's side: scrolling, the menu bar strip, focus, permission setup
 AGENTSCREEN_INSTANCE=e2e cargo e2e viewerdrag  # a title-bar drag in the Viewer stays on the display for native, tall and sheet-bearing windows, including drags ending outside the Viewer image; the first press on a background resizable window's own drag view reaches it and moves the window without resizing it; and Takeover clicks in the Viewer select and dismiss .appex pop-up menus
@@ -769,7 +773,7 @@ The control socket accepts these methods in debug builds. `crates/model/src/debu
 | `debugTurn` | `AGENTSCREEN_INSTANCE=e2e` only. Window Turn: `idleMs` sets the idle line, 30000 by default, for a script that cannot wait 30 s. `failMoves: n` (0 to 10; larger values count as 10, negative ones as 0) makes the mover's next n moves fail before the window moves, and rolls each back as a failed placement. Returns `idleMs` and `slots`, each window's `windowId`, `holder` display, `turn`, `from` (the display it goes back to, or null), `waiters` and `moving`. It moves nothing. |
 | `debugGlow` | Returns the Red Glow's `state` (`off`, `armed` or `live`) and `preview` (the same or null); `screens`, one per user screen, with `displayId`, `frame`, `visible`, `ignoresMouse`, `level`, `scale` (`u`) and `alpha`, the samples of `crates/model/src/glow.rs`'s `CONTRACT` read from a capture of that window alone, by place (`left`, `right`, `top`, `bottom`, `corner`, `cornerRight`, `notch` on a notched screen) and contract distance at scale 1, plus `centre`; `onAgentDisplays`, the glow windows on an Agent Display, a Spare or the closet, always 0; `rasterized` for the bands' layer and `animations`, the keys on its `pulse` layer. Live is read at the top of its breath: the breath stops for the capture. `alpha` false skips the captures. After `input-bar-stop`, `stopToOffMs` is how long the glow took to go and `restoreMs` how much of that cleanup spent putting the pointer and front back. |
 | `debugStreams` | Returns each display's capture stream: `running`, `starting`, `userStopped` (Stop Sharing blocks restarts until the display closes), `misrouted` and `broken` (it showed another screen or macOS stopped it), `delivered` frames, `hasFrame` for whether Peek and the Viewer have a picture, `breaks` (restarts in a row since its last good frame), `repairs`, `fps` and `wants`. |
-| `debugViewer` | Returns `frame` and `image` in screen points, `display` for the shown display, `takeover` for whether the user is in control of it, `ended` for its end reason (`end_display`, `disconnected`, `closed_by_user`, or null while live), `key` for whether the Viewer is the key window, `inputContext` for whether its input context is AppKit's current one, through which the input method composes, `give` and `takeBack` for the header buttons' bounds in points from the Viewer's corner, `letContinue` for the bounds of the header's Let the agent continue button likewise, while a waiting line shows, `giveMenu` for the Give menu (`open`, `display`, `loading` while it reads the minimized windows, `query`, every row with `windowId`, `app`, `title`, `minimized` and `pickable`, the window ids that match the search in `shown`, `selected`, its `frame` in global top-left points and `key`), and `misrouted` for whether its stream showed another screen. |
+| `debugViewer` | Returns `frame` and `image` in screen points, `display` for the shown display, `takeover` for whether the user is in control of it, `ended` for its end reason (`end_display`, `disconnected`, `closed_by_user`, or null while live), `key` for whether the Viewer is the key window, `inputContext` for whether its input context is AppKit's current one, through which the input method composes, `portalActive`, `portalDisplay`, `portalMode` (`unknown`, `relative`, or `absolute`) and `portalSurrogate` (`[x, y]` in screen points) for the live Viewer Pointer Portal state (`AGENTSCREEN_NO_VIEWER_PORTAL=1` disables Portal for fallback testing), `give` and `takeBack` for the header buttons' bounds in points from the Viewer's corner, `letContinue` for the bounds of the header's Let the agent continue button likewise, while a waiting line shows, `giveMenu` for the Give menu (`open`, `display`, `loading` while it reads the minimized windows, `query`, every row with `windowId`, `app`, `title`, `minimized` and `pickable`, the window ids that match the search in `shown`, `selected`, its `frame` in global top-left points and `key`), and `misrouted` for whether its stream showed another screen. |
 | `debugWebPreview` | Returns the loopback web server's `port`, `activeClients`, `activeFeeds`, `feedGeneration`, `encodedFrames` and `mainThreadEncodes`. |
 | `debugRegather` | Returns the latest display change's regather: its `generation` and whether it is still `running` (#291). |
 | `debugSpaceChanged` | Runs what a Space switch runs: windows of live Agent Displays on a Space their display doesn't show move to the one it shows. Replies `ran`. |

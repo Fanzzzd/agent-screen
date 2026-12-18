@@ -24,6 +24,9 @@
 mod events;
 mod ime_bridge;
 mod inject;
+pub(crate) mod portal;
+pub(crate) mod portal_cursor;
+pub(crate) mod portal_focus;
 mod private_tap;
 mod release;
 pub(crate) use ime_bridge::{
@@ -70,6 +73,31 @@ use std::time::{Duration, Instant};
 /// Never hold its lock over `AppKit`, `WindowServer` calls or worker waits.
 pub(crate) static GESTURE: LazyLock<Arc<Mutex<ViewerGesture>>> = LazyLock::new(Arc::default);
 
+#[derive(Default)]
+struct PortalGate {
+    /// Additional Portal-only blocks (morphing, collapsing, Handover drop target).
+    blocked: bool,
+    /// The Give menu is open.
+    menu_open: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct LayoutKey {
+    displays: crate::mac::cg::DisplayChangeState,
+    frame: objc2_foundation::NSRect,
+    interactive: bool,
+}
+
+fn interactive(window: &NSWindow) -> bool {
+    window.isVisible()
+        && window.alphaValue() > 0.01
+        && MainThreadMarker::new().is_some_and(|mtm| {
+            objc2_app_kit::NSApplication::sharedApplication(mtm)
+                .modalWindow()
+                .is_none()
+        })
+}
+
 struct State<F = Forwarder> {
     /// The Viewer's `NSWindow`.
     window: usize,
@@ -78,6 +106,8 @@ struct State<F = Forwarder> {
     content: Option<[f64; 4]>,
     /// The Dismissal sheet is up: everything goes to GPUI.
     blocked: bool,
+    portal_gate: PortalGate,
+    last_layout: Option<LayoutKey>,
     gesture: Arc<Mutex<ViewerGesture>>,
     click: Option<Click>,
     /// When the press went to a list or panel: Agent Screen takes the
@@ -108,6 +138,8 @@ impl<F> Default for State<F> {
             display: None,
             content: None,
             blocked: false,
+            portal_gate: PortalGate::default(),
+            last_layout: None,
             gesture: Arc::default(),
             click: None,
             front_after_release: None,
@@ -328,8 +360,14 @@ fn given_up(s: &State) -> bool {
 /// now, before the card or anything else can take the keyboard and commit
 /// it. A start keeps the one the key that started it began.
 pub(crate) fn takeover_changed(display: u32, active: bool) {
-    // STATE can be borrowed during handback. Do not leave a placement
-    // running while AppKit defers the rest of the cleanup.
+    // STATE can be borrowed during handback. Do not leave a placement or
+    // Portal running while AppKit defers the rest of the cleanup.
+    if !active {
+        if portal::active_display() == Some(display) {
+            let _ = portal::force_exit("takeover_ended");
+        }
+        restore_portal_front_async(display);
+    }
     if !active
         && GESTURE
             .lock()
@@ -397,29 +435,139 @@ pub(super) fn window_number(window: &NSWindow) -> u32 {
     u32::try_from(window.windowNumber()).unwrap_or(0)
 }
 
-pub(crate) fn attach(window: &NSWindow) {
+pub(crate) fn cursor_host() -> Option<Retained<objc2_app_kit::NSView>> {
     STATE.with(|s| {
+        let window = window_at(s.try_borrow().ok()?.window)?;
+        window.isVisible().then(|| window.contentView()).flatten()
+    })
+}
+
+pub(super) fn ensure_viewer_mouse_at(at: (f64, f64)) {
+    let window = STATE.with(|s| s.try_borrow().ok().map(|s| s.window).unwrap_or(0));
+    if let Some(window) = window_at(window) {
+        native::ensure_viewer_accepts_mouse(window, at);
+    }
+}
+
+pub(super) fn report_portal_input(display: u32, takes_over: bool, held: bool) {
+    let forwarder = STATE.with(|s| {
+        s.try_borrow().ok().and_then(|s| {
+            s.display
+                .as_ref()
+                .filter(|(d, _)| *d == display)
+                .map(|(_, f)| f.clone())
+        })
+    });
+    if let Some(forwarder) = forwarder {
+        send_input(&forwarder, display, takes_over, held);
+    }
+}
+
+fn restore_portal_front_async(display: u32) {
+    portal_focus::restore_front_async(display);
+}
+
+fn build_portal_geometry(s: &State) -> Option<agent_screen_model::viewer_portal::PortalGeometry> {
+    let window = window_at(s.window)?;
+    let (display, _) = s.display.as_ref()?;
+    let display = *display;
+    let [cx, cy, cw, ch] = s.content?;
+    let frame = window.frame();
+    let origin = (
+        frame.origin.x,
+        native::primary_height() - (frame.origin.y + frame.size.height),
+    );
+    let picture = crate::model::Rect::new(origin.0 + cx, origin.1 + cy, cw, ch);
+    let bounds = crate::mac::cg::display_bounds(display);
+    let menubar = crate::mac::menubar_height(display);
+    let eligible = !s.blocked
+        && !s.portal_gate.blocked
+        && !s.portal_gate.menu_open
+        && interactive(window)
+        && crate::mac::cg::window_display_role(display) == crate::model::DisplayRole::Agent;
+    let mut geom = agent_screen_model::viewer_portal::PortalGeometry::new(
+        window_number(window),
+        display,
+        picture,
+        bounds,
+        menubar,
+        eligible,
+    );
+    geom.window_origin = origin;
+    Some(geom)
+}
+
+fn refresh_portal_geometry_from_main() {
+    let snapshot = STATE.with(|s| match s.try_borrow_mut() {
+        Ok(mut s) => {
+            s.last_layout = None;
+            Ok(build_portal_geometry(&s))
+        }
+        Err(_) => Err(()),
+    });
+    let Ok(geom) = snapshot else {
+        native::main_async(refresh_portal_geometry_from_main);
+        return;
+    };
+    portal::publish_geometry(geom);
+    portal_cursor::refresh();
+}
+
+pub(super) fn refresh_portal_menu(open: bool) {
+    let snapshot = STATE.with(|s| match s.try_borrow_mut() {
+        Ok(mut s) => {
+            s.portal_gate.menu_open = open;
+            s.last_layout = None;
+            Ok(build_portal_geometry(&s))
+        }
+        Err(_) => Err(()),
+    });
+    let Ok(geom) = snapshot else {
+        if open {
+            let _ = portal::force_exit("give_menu");
+        }
+        native::main_async(move || refresh_portal_menu(open));
+        return;
+    };
+    portal::publish_geometry(geom);
+}
+
+pub(crate) fn attach(window: &NSWindow) {
+    let geom = STATE.with(|s| {
         let mut s = s.borrow_mut();
         s.window = std::ptr::from_ref::<NSWindow>(window) as usize;
+        s.last_layout = None;
         publish_picture_and_bump(&s, false);
+        build_portal_geometry(&s)
     });
+    portal::publish_geometry(geom);
+    native::observe_viewer_geometry(window, refresh_portal_geometry_from_main);
 }
 
 /// The display the Viewer shows, or None once it is closed.
 pub(crate) fn show(display: Option<(u32, Forwarder)>) {
-    let (plan, inspect) = STATE.with(|s| {
+    let (old_display, plan, inspect, geom) = STATE.with(|s| {
         let mut s = s.borrow_mut();
-        let changing = s.display.as_ref().map(|(id, _)| *id) != display.as_ref().map(|(id, _)| *id);
+        let old = s.display.as_ref().map(|(id, _)| *id);
+        let changing = old != display.as_ref().map(|(id, _)| *id);
         let dropped = if changing {
             dropped_keys_from(&std::mem::take(&mut s.held))
         } else {
             Vec::new()
         };
         let plan = apply_show_plan(&mut s, display, &dropped);
+        s.last_layout = None;
         publish_picture_and_bump(&s, true);
         let inspect = s.display.clone();
-        (plan, inspect)
+        let geom = build_portal_geometry(&s);
+        (old, plan, inspect, geom)
     });
+    portal::publish_geometry(geom);
+    if let Some(old) = old_display
+        && inspect.as_ref().map(|(id, _)| *id) != Some(old)
+    {
+        restore_portal_front_async(old);
+    }
     execute_release_plan(plan, "display changed");
     if let Some((display, forwarder)) = inspect {
         inspect_for_input_method(&forwarder, display);
@@ -435,9 +583,30 @@ pub(crate) fn show(display: Option<(u32, Forwarder)>) {
 /// key. When that is the input handler, which holds the state, the report
 /// waits for the event to finish: a second borrow would panic inside an
 /// AppKit callback and abort the app (issue #40).
-pub(crate) fn layout(content: Option<[f64; 4]>, blocked: bool, frame_pixels: Option<[usize; 2]>) {
+pub(crate) fn layout(
+    content: Option<[f64; 4]>,
+    blocked: bool,
+    portal_blocked: bool,
+    frame_pixels: Option<[usize; 2]>,
+) {
     let result = STATE.with(|s| match s.try_borrow_mut() {
         Ok(mut s) => {
+            let key = window_at(s.window).map(|window| LayoutKey {
+                displays: crate::mac::cg::display_change_state(),
+                frame: window.frame(),
+                interactive: interactive(window),
+            });
+            if key.is_some()
+                && key == s.last_layout
+                && s.content == content
+                && s.blocked == blocked
+                && s.portal_gate.blocked == portal_blocked
+            {
+                s.frame_pixels = frame_pixels;
+                return Ok(None);
+            }
+            s.last_layout = key;
+            s.portal_gate.blocked = portal_blocked;
             let newly_blocked = !s.blocked && blocked;
             let dropped = if newly_blocked {
                 dropped_keys_from(&std::mem::take(&mut s.held))
@@ -447,15 +616,20 @@ pub(crate) fn layout(content: Option<[f64; 4]>, blocked: bool, frame_pixels: Opt
             let (blocked_now, plan) =
                 apply_layout_plan(&mut s, content, blocked, frame_pixels, &dropped);
             publish_picture_and_bump(&s, blocked_now);
-            Ok((blocked_now, plan))
+            let geom = build_portal_geometry(&s);
+            Ok(Some((blocked_now, plan, geom)))
         }
         Err(_) => Err(()),
     });
-    let Ok((newly_blocked, plan)) = result else {
+    let Ok(changed) = result else {
         tracing::debug!("viewer: layout reported during input handling, applied after it");
-        native::main_async(move || layout(content, blocked, frame_pixels));
+        native::main_async(move || layout(content, blocked, portal_blocked, frame_pixels));
         return;
     };
+    let Some((newly_blocked, plan, geom)) = changed else {
+        return;
+    };
+    portal::publish_geometry(geom);
     execute_release_plan(plan, "modal sheet blocked viewer");
     if newly_blocked {
         drop_composition();

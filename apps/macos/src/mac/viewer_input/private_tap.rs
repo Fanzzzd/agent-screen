@@ -13,12 +13,131 @@ use crate::mac::{
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message};
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSWindow};
+use parking_lot::Mutex;
 use std::ptr::NonNull;
+
+// AppKit can repost the dismissal with a new timestamp, then synthesize
+// both clicks in the destination app if its first Down has clickCount 2.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+enum MenuClick {
+    #[default]
+    Normal,
+    Dismissed,
+    Skip(i64),
+}
+
+impl MenuClick {
+    fn down(&mut self, count: i64) {
+        *self = match *self {
+            _ if count <= 1 => Self::Normal,
+            Self::Dismissed => Self::Skip(count - 1),
+            other => other,
+        };
+    }
+
+    fn delivered(self, count: i64) -> i64 {
+        match self {
+            Self::Skip(n) if count > 1 => (count - n).max(1),
+            _ => count,
+        }
+    }
+}
+
+static MENU_CLICKS: Mutex<[MenuClick; 32]> = Mutex::new([MenuClick::Normal; 32]);
+
+pub(super) fn dismissed_menu(button: i64) -> bool {
+    usize::try_from(button).is_ok_and(|b| MENU_CLICKS.lock().get(b) == Some(&MenuClick::Dismissed))
+}
+
+/// One event can pass from the portal to private click forwarding. Never
+/// reuse a result for a different point, window, or subsequent event.
+#[derive(Default)]
+pub(super) struct HitTest {
+    down_button: Option<usize>,
+    window: u32,
+    at: (f64, f64),
+    result: Option<cg::WindowProbe>,
+}
+
+impl HitTest {
+    fn route(
+        &mut self,
+        kind: objc2_core_graphics::CGEventType,
+        cg: &objc2_core_graphics::CGEvent,
+        capture: Capture,
+    ) -> Option<bool> {
+        use objc2_core_graphics::{CGEvent, CGEventField, CGEventType};
+        let other = matches!(
+            kind,
+            CGEventType::OtherMouseDown | CGEventType::OtherMouseUp
+        );
+        let number = if other {
+            CGEvent::integer_value_field(Some(cg), CGEventField::MouseEventButtonNumber)
+        } else {
+            0
+        };
+        let Some((down, button)) = crate::mac::real_input::button_slot_change(kind, number) else {
+            return super::portal::handle_hid_event(kind, cg, capture, self);
+        };
+        let count = CGEvent::integer_value_field(Some(cg), CGEventField::MouseEventClickState);
+        let delivered = {
+            let mut clicks = MENU_CLICKS.lock();
+            if down {
+                clicks[button].down(count);
+                self.down_button = Some(button);
+            }
+            clicks[button].delivered(count)
+        };
+        let swallow = super::portal::handle_hid_event(kind, cg, capture, self)?;
+        if !swallow && delivered != count && super::portal::is_active() {
+            tracing::debug!("viewer: menu adjusted click count {count} to {delivered}");
+            CGEvent::set_integer_value_field(
+                Some(cg),
+                CGEventField::MouseEventClickState,
+                delivered,
+            );
+        }
+        Some(swallow)
+    }
+
+    fn above(&mut self, window: u32, at: (f64, f64)) -> Option<(crate::model::Rect, bool, bool)> {
+        if window == 0 {
+            return None;
+        }
+        if self.window != window || self.at != at {
+            self.window = window;
+            self.at = at;
+            self.result = cg::above(window, at);
+            if let Some(button) = self.down_button
+                && self
+                    .result
+                    .as_ref()
+                    .is_some_and(|p| p.menu && p.bounds.contains(at))
+            {
+                MENU_CLICKS.lock()[button] = MenuClick::Dismissed;
+            }
+        }
+        self.result.as_ref().map(|p| (p.bounds, p.covered, p.menu))
+    }
+
+    pub(super) fn unobstructed(
+        &mut self,
+        window: u32,
+        at: (f64, f64),
+    ) -> Option<crate::model::Rect> {
+        let (bounds, covered, menu) = self.above(window, at)?;
+        (!covered && !menu).then_some(bounds)
+    }
+
+    pub(super) fn take(&mut self) -> Option<cg::WindowProbe> {
+        self.result.take()
+    }
+}
 
 /// Taken presses the main thread hasn't handled yet. Handling one makes the
 /// Viewer key and Agent Screen the front process, so a key typed right
 /// after it waits for that, as it did while the tap ran on the main thread.
-static PRIVATE_PENDING: parking_lot::Mutex<u32> = parking_lot::Mutex::new(0);
+static PRIVATE_PENDING: Mutex<u32> = Mutex::new(0);
 
 static PRIVATE_DONE: parking_lot::Condvar = parking_lot::Condvar::new();
 
@@ -115,6 +234,14 @@ pub(crate) fn install_private_press() {
     let spawned = std::thread::Builder::new()
         .name("private-press".into())
         .spawn(move || {
+            // SAFETY: This sets only the current event tap thread's QoS with
+            // a valid class and relative priority. WindowServer waits on it.
+            unsafe {
+                libc::pthread_set_qos_class_self_np(
+                    libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
+                    0,
+                );
+            }
             // SAFETY: `private_press_seen` matches the tap callback signature and takes no context, so the null context is never read.
             let Some(tap) = (unsafe {
                 CGEvent::tap_create(
@@ -157,6 +284,7 @@ pub(crate) fn set_menu_open(open: bool) {
     if open {
         crate::mac::real_input::cancel_release();
     }
+    super::refresh_portal_menu(open);
 }
 
 /// Whether the Viewer was key right before the latest press on it, once.
@@ -238,6 +366,7 @@ unsafe extern "C-unwind" fn private_press_seen(
         // Releases went by unseen meanwhile. A press still open never hears
         // its release: the main thread ends it, or the target keeps its
         // button down and every key waits behind a list's press (#287).
+        MENU_CLICKS.lock().fill(MenuClick::Normal);
         let lost_epoch = GESTURE.lock().disable();
         crate::mac::real_input::cancel_release();
         if let Some(epoch) = lost_epoch {
@@ -251,21 +380,34 @@ unsafe extern "C-unwind" fn private_press_seen(
     }
     // SAFETY: the tap passes a non-null, live event that outlives this callback.
     let cg = unsafe { event.as_ref() };
-    // Input Agent Screen posts for an Input Loan is not the user's.
+    // Input Agent Screen posts or replays is not the user's.
     let mark = CGEvent::integer_value_field(Some(cg), CGEventField::EventSourceUserData);
-    if mark == crate::mac::real_input::TAG || crate::mac::activation_hold::is_replay(mark) {
+    if crate::mac::real_input::is_agent_screen_tag(mark) {
         return event.as_ptr();
     }
     if matches!(
         kind,
         CGEventType::KeyDown | CGEventType::KeyUp | CGEventType::FlagsChanged
     ) {
+        if kind == CGEventType::KeyDown {
+            super::portal::on_hid_key_down(cg);
+        }
         wait_for_presses();
         return event.as_ptr();
     }
     let capture = Capture::read(cg);
+    let mut probe = HitTest::default();
+    if let Some(swallow) = probe.route(kind, cg, capture) {
+        return if swallow {
+            std::ptr::null_mut()
+        } else {
+            event.as_ptr()
+        };
+    }
     let timestamp = capture.decoded.unwrap_or(Stamp(std::time::Duration::ZERO));
-    let point = restore_before_input(kind, cg, timestamp);
+    let Some(point) = restore_before_input(kind, cg, timestamp) else {
+        return std::ptr::null_mut();
+    };
     let Some(press) = private_kind(kind, cg) else {
         return event.as_ptr();
     };
@@ -275,7 +417,8 @@ unsafe extern "C-unwind" fn private_press_seen(
         let snapshot = GESTURE.lock().snapshot();
         snapshot.and_then(|snapshot| {
             let (picture, _) = snapshot;
-            point_on_picture(picture.window, picture.content, at).map(|origin| (snapshot, origin))
+            point_on_picture(&mut probe, picture.window, picture.content, at)
+                .map(|origin| (snapshot, origin))
         })
     } else {
         None
@@ -283,7 +426,7 @@ unsafe extern "C-unwind" fn private_press_seen(
     let (admission, at, move_cursor) = {
         let mut gesture = GESTURE.lock();
         let receipt = if press.down {
-            gesture.capture(number, hit)
+            gesture.capture(number, at, hit)
         } else {
             gesture.follow(number, is_release(press.kind))
         };
@@ -342,7 +485,7 @@ fn restore_before_input(
     kind: objc2_core_graphics::CGEventType,
     event: &objc2_core_graphics::CGEvent,
     timestamp: Stamp,
-) -> TapPoint {
+) -> Option<TapPoint> {
     use agent_screen_model::viewer_gesture::PointerInput;
     use objc2_core_graphics::{CGEvent, CGEventField as F, CGEventType as T};
     let location = CGEvent::location(Some(event));
@@ -355,6 +498,8 @@ fn restore_before_input(
             );
             if kind == T::LeftMouseDragged {
                 PointerInput::LeftDrag(delta)
+            } else if kind == T::MouseMoved {
+                PointerInput::Hover(delta)
             } else {
                 PointerInput::Motion(delta)
             }
@@ -363,13 +508,13 @@ fn restore_before_input(
         T::ScrollWheel => PointerInput::Scroll,
         T::LeftMouseUp => PointerInput::LeftUp,
         T::RightMouseUp | T::OtherMouseUp => PointerInput::Up,
-        _ => return TapPoint::Raw(at),
+        _ => return Some(TapPoint::Raw(at)),
     };
-    let point = crate::mac::real_input::interrupt_viewer(input, timestamp, at);
+    let point = crate::mac::real_input::interrupt_viewer(input, timestamp, at)?;
     if let TapPoint::Remapped((x, y)) = point {
         CGEvent::set_location(Some(event), objc2_core_foundation::CGPoint::new(x, y));
     }
-    point
+    Some(point)
 }
 
 pub(super) fn is_release(kind: NSEventType) -> bool {
@@ -416,8 +561,13 @@ fn wait_for_presses() {
 /// Whether a press at `at`, in global top-left points, lands on the
 /// Viewer's picture with nothing over it, and no menu is open: an open menu
 /// closes on a press anywhere and takes it.
-fn point_on_picture(window: u32, [cx, cy, cw, ch]: [f64; 4], at: (f64, f64)) -> Option<(f64, f64)> {
-    let (bounds, covered, menu) = cg::above(window, at)?;
+fn point_on_picture(
+    probe: &mut HitTest,
+    window: u32,
+    [cx, cy, cw, ch]: [f64; 4],
+    at: (f64, f64),
+) -> Option<(f64, f64)> {
+    let (bounds, covered, menu) = probe.above(window, at)?;
     let picture = crate::model::Rect {
         x: bounds.x + cx,
         y: bounds.y + cy,
@@ -539,4 +689,17 @@ fn viewer_event(taken: &Taken) -> Option<(Retained<NSWindow>, Retained<NSEvent>)
         pressure,
     )?;
     Some((window, event))
+}
+
+#[test]
+fn native_menu_reposts_do_not_reach_the_viewer_or_consume_the_next_press() {
+    let mut click = MenuClick::Dismissed;
+    click.down(2);
+    assert_eq!(click.delivered(2), 1);
+    click.down(3);
+    assert_eq!(click.delivered(3), 2);
+    click.down(1);
+    assert_eq!(click, MenuClick::Normal);
+    click.down(2);
+    assert_eq!(click.delivered(2), 2);
 }

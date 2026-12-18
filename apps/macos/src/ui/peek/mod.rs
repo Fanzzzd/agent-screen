@@ -41,6 +41,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 pub(crate) const TILE_WIDTH: f32 = 208.;
+pub(super) const THUMB_FPS: i32 = 12;
 const THUMB_HEIGHT: f32 = 130.;
 /// The narrowest a tile gets when many displays share the card.
 const MIN_TILE: f32 = 120.;
@@ -78,6 +79,7 @@ pub(crate) struct Peek {
     streams: Entity<Streams>,
     phone_streams: Entity<PhoneStreams>,
     pub shown: bool,
+    viewer_frame: Option<gpui::Task<()>>,
     /// The display open in the Viewer, ringed.
     pub active: Option<DisplayId>,
     /// The connected phone open in the Viewer, ringed.
@@ -128,9 +130,25 @@ impl Peek {
         // Light and dark switch while the panel is up.
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
-        cx.subscribe(&streams, |peek: &mut Self, _, _: &NewFrame, cx| {
-            if peek.shown {
+        cx.subscribe(&streams, |peek: &mut Self, _, frame: &NewFrame, cx| {
+            if !peek.shown {
+                return;
+            }
+            if peek.active != Some(frame.0) {
                 cx.notify();
+            } else if peek.viewer_frame.is_none() {
+                peek.viewer_frame = Some(cx.spawn(async move |peek, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_secs_f64(1. / f64::from(THUMB_FPS)))
+                        .await;
+                    peek.update(cx, |peek, cx| {
+                        peek.viewer_frame = None;
+                        if peek.shown {
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                }));
             }
         })
         .detach();
@@ -146,6 +164,7 @@ impl Peek {
             streams,
             phone_streams,
             shown: false,
+            viewer_frame: None,
             active: None,
             active_phone: None,
             counts: HashMap::new(),

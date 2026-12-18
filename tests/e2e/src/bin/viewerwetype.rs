@@ -13,7 +13,11 @@
 //! up at the caret the Viewer gives it, on the user's screen, never on the
 //! Agent Display, without jumping.
 //!
-//!     AGENTSCREEN_INSTANCE=e2e cargo e2e viewerwetype
+//!     AGENTSCREEN_NO_VIEWER_PORTAL=1 AGENTSCREEN_INSTANCE=e2e cargo e2e viewerwetype
+//!
+//! Under Viewer Pointer Portal (the default), the input method composes natively
+//! in the target app on the Agent Display; this script exercises the Viewer's
+//! fallback IME bridge (`AGENTSCREEN_NO_VIEWER_PORTAL=1`).
 //!
 //! It takes the pointer and the keyboard for about 10 s: the Viewer opens
 //! on your screen and becomes the key window, and your front app comes back
@@ -67,7 +71,10 @@ fn main() -> ExitCode {
                 .unwrap_or_else(|_| out().join("viewerwetype-app.log").display().to_string());
             // SAFETY: the script is still single-threaded here: no thread that reads the environment has started yet.
             unsafe { std::env::set_var("E2E_LOG", &log) };
-            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            start_test_app(&[
+                ("AGENTSCREEN_LANG", "en"),
+                ("AGENTSCREEN_NO_VIEWER_PORTAL", "1"),
+            ])?;
             let control = Control::connect()?;
             let pointer = hid(&["where"])?;
             let front = probe(&["frontpid"])?;

@@ -11,6 +11,9 @@ use objc2_app_kit::{
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use std::cell::RefCell;
 use std::ptr::NonNull;
+use std::sync::atomic::AtomicU32;
+
+mod viewer_hit;
 
 // MARK: Windows that draw their own shadow
 
@@ -51,7 +54,13 @@ pub(crate) fn own_shadow(window: &NSWindow, margin: [f64; 4]) {
         m.len() == 1
     });
     if first {
-        let follow = |_: &NSEvent| follow_pointer(NSEvent::mouseLocation());
+        let follow = |_: &NSEvent| {
+            if PORTAL_MOUSE_WINDOW.load(std::sync::atomic::Ordering::Acquire) == 0
+                || !viewer_hit::has_region()
+            {
+                follow_pointer(NSEvent::mouseLocation());
+            }
+        };
         let mask =
             NSEventMask::MouseMoved | NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp;
         // SAFETY: AppKit passes the handler a non-null pointer to an `NSEvent` that outlives the call.
@@ -101,6 +110,21 @@ pub(crate) fn outset(content: NSRect, [top, left, bottom, right]: [f64; 4]) -> N
     inset(content, [-top, -left, -bottom, -right])
 }
 
+/// Window number pinned to `ignoresMouseEvents = false` while the Viewer
+/// Pointer Portal is active, so `follow_pointer` does not make the Viewer
+/// click-through while the real system cursor is on an Agent Display.
+static PORTAL_MOUSE_WINDOW: AtomicU32 = AtomicU32::new(0);
+
+/// Pin `window_number` to accept mouse events for the duration of an active
+/// Viewer Pointer Portal session, or pass `None` on Portal exit to resume
+/// normal shadow-margin hit-testing. Safe to call from any thread (lock-free).
+pub(crate) fn set_portal_mouse_window(window_number: Option<u32>) {
+    PORTAL_MOUSE_WINDOW.store(
+        window_number.unwrap_or(0),
+        std::sync::atomic::Ordering::Release,
+    );
+}
+
 /// Each visible window with a margin takes mouse events only with the
 /// pointer over its content. Called on every move, and when a window moves
 /// or resizes. Skips hidden windows to avoid WindowServer fence IPCs while
@@ -109,17 +133,97 @@ pub(crate) fn follow_pointer(at: NSPoint) {
     // A press keeps its window: a drag in the Viewer's picture that leaves
     // the card still ends there.
     let pressed = NSEvent::pressedMouseButtons() != 0;
+    let portal_window = PORTAL_MOUSE_WINDOW.load(std::sync::atomic::Ordering::Acquire);
     // A copy, so no AppKit call below runs with `MARGINS` borrowed: one
     // that calls back into `own_shadow` or `margin` would find it taken.
     let windows = MARGINS.with(|m| m.borrow().clone());
     for (window, margin) in windows {
-        if !window.isVisible() {
+        if viewer_hit::installed(&window) || !window.isVisible() {
             continue;
         }
-        let over = contains(inset(window.frame(), margin), at);
+        let pinned = portal_window != 0 && super::window_number(&window) == portal_window;
+        let over = pinned || contains(inset(window.frame(), margin), at);
         if let Some(ignore) = ignore_mouse(over, pressed, window.ignoresMouseEvents()) {
             window.setIgnoresMouseEvents(ignore);
         }
+    }
+}
+
+/// Synchronously refresh `window`'s `ignoresMouseEvents` for global top-left
+/// point `at_top_left`: sets it to `false` when `at_top_left` lies inside the
+/// inset card rect (preventing click pass-through on the very first header or
+/// menu-strip click after leaving the Portal), and restores margin pass-through
+/// when outside and unpinned.
+pub(crate) fn ensure_viewer_accepts_mouse(window: &NSWindow, at_top_left: (f64, f64)) {
+    if viewer_hit::installed(window) || !window.isVisible() {
+        return;
+    }
+    let portal_window = PORTAL_MOUSE_WINDOW.load(std::sync::atomic::Ordering::Acquire);
+    let pinned = portal_window != 0 && super::window_number(window) == portal_window;
+    let over = pinned
+        || card_contains_top_left(
+            window.frame(),
+            margin(window),
+            super::primary_height(),
+            at_top_left,
+        );
+    let pressed = NSEvent::pressedMouseButtons() != 0;
+    if let Some(ignore) = ignore_mouse(over, pressed, window.ignoresMouseEvents()) {
+        window.setIgnoresMouseEvents(ignore);
+    }
+}
+
+fn card_contains_top_left(
+    frame: NSRect,
+    margin: [f64; 4],
+    primary_height: f64,
+    at_top_left: (f64, f64),
+) -> bool {
+    let at = NSPoint::new(at_top_left.0, primary_height - at_top_left.1);
+    contains(inset(frame, margin), at)
+}
+
+/// Observe `window` moves, resizes, screen changes, and closes so the Viewer
+/// geometry publisher updates immediately. Observer tokens are retained via
+/// `keep`.
+///
+/// Notifications fire synchronously on the main thread inside AppKit calls
+/// such as `setFrame_display` and `orderOut`, while GPUI `App` or `STATE`
+/// may already be borrowed: `on_change` must use `try_borrow` (deferring via
+/// `native::main_async` on contention) and never borrow GPUI `App` directly.
+pub(crate) fn observe_viewer_geometry(window: &NSWindow, on_change: impl Fn() + 'static) {
+    let center = objc2_foundation::NSNotificationCenter::defaultCenter();
+    let viewer = window.retain();
+    let block = RcBlock::new(move |_: NonNull<objc2_foundation::NSNotification>| {
+        viewer_hit::refresh(&viewer);
+        on_change();
+    });
+    // SAFETY: immutable AppKit notification name constants initialized at load.
+    let names = unsafe {
+        [
+            objc2_app_kit::NSWindowDidMoveNotification,
+            objc2_app_kit::NSWindowDidResizeNotification,
+            objc2_app_kit::NSWindowDidChangeScreenNotification,
+            objc2_app_kit::NSWindowDidChangeBackingPropertiesNotification,
+            objc2_app_kit::NSWindowWillCloseNotification,
+        ]
+    };
+    let viewer = window.retain();
+    later(move || viewer_hit::refresh(&viewer));
+    for name in names {
+        // SAFETY: `block` matches `void (^)(NSNotification *)`, `window` is a
+        // live `NSWindow` sender filter, and each observer token is retained
+        // by `keep`.
+        let observer = unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(name),
+                Some(window),
+                None,
+                &block,
+            )
+        };
+        let observer: Retained<AnyObject> = observer.into();
+        keep(observer);
     }
 }
 
@@ -622,5 +726,46 @@ mod tests {
         assert_eq!(ignore_mouse(false, true, false), None);
         // A press from elsewhere that comes over the content takes it.
         assert_eq!(ignore_mouse(true, true, true), Some(false));
+    }
+
+    #[test]
+    fn card_contains_top_left_converts_screen_coords_and_applies_margin() {
+        // Primary screen height 1000; window frame in Cocoa: x=100..500, y=300..700
+        // => top-left y is 300..700. With margin [10, 20, 30, 40] (top, left, bottom, right):
+        // inset Cocoa rect is x=120..460, y=330..690 => top-left y is 310..670.
+        let frame = NSRect::new(NSPoint::new(100.0, 300.0), NSSize::new(400.0, 400.0));
+        let margin = [10.0, 20.0, 30.0, 40.0];
+        let primary_height = 1000.0;
+
+        assert!(card_contains_top_left(
+            frame,
+            margin,
+            primary_height,
+            (120.0, 310.0)
+        ));
+        assert!(card_contains_top_left(
+            frame,
+            margin,
+            primary_height,
+            (460.0, 670.0)
+        ));
+        assert!(!card_contains_top_left(
+            frame,
+            margin,
+            primary_height,
+            (119.0, 400.0)
+        ));
+        assert!(!card_contains_top_left(
+            frame,
+            margin,
+            primary_height,
+            (200.0, 309.0)
+        ));
+        assert!(!card_contains_top_left(
+            frame,
+            margin,
+            primary_height,
+            (200.0, 671.0)
+        ));
     }
 }

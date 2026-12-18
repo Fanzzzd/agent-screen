@@ -16,7 +16,7 @@ fn viewer() -> ViewerGesture {
 }
 
 fn capture(g: &mut ViewerGesture) -> Admission {
-    g.capture(0, Some((g.snapshot().unwrap(), (0., 0.))))
+    g.capture(0, (20., 20.), Some((g.snapshot().unwrap(), (0., 0.))))
         .unwrap()
 }
 

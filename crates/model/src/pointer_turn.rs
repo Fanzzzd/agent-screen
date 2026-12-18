@@ -2,32 +2,15 @@
 //! and one session operation. A Keyboard Borrow takes the session instead.
 //! Run transitions and their pointer effects under the same adapter lock.
 use crate::model::{DisplayRole, Rect};
-use crate::viewer_gesture::{PointerInput, STALE, Stamp, Token};
+use crate::viewer_gesture::{PointerInput, Stamp};
 use alloc::vec::Vec;
 
+mod motion;
 mod returning;
+pub use motion::visible;
 pub use returning::{PointerReturn, ReturnResult};
 
 type Point = (f64, f64);
-
-/// Use the union of the screens, not its bounding box. Keep a valid
-/// subpixel position and project a point in a gap to the nearest edge.
-fn visible(at: Point, users: &[Rect]) -> Option<Point> {
-    if users.iter().any(|r| r.contains(at)) {
-        return Some(at);
-    }
-    let distance = |(x, y): Point| (x - at.0) * (x - at.0) + (y - at.1) * (y - at.1);
-    users
-        .iter()
-        .filter(|r| r.width >= 1. && r.height >= 1.)
-        .map(|r| {
-            (
-                at.0.clamp(r.x, r.max_x() - 1.),
-                at.1.clamp(r.y, r.max_y() - 1.),
-            )
-        })
-        .min_by(|a, b| distance(*a).total_cmp(&distance(*b)))
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Grant(u64);
@@ -57,11 +40,6 @@ pub enum PointerAction {
     Interrupt(Option<Point>),
 }
 
-struct Held {
-    token: Token,
-    expires: Stamp,
-}
-
 /// The generation remains available while the guard rebuilds its screen list.
 #[derive(Clone, Copy)]
 pub struct PointerLayout<'a> {
@@ -70,7 +48,10 @@ pub struct PointerLayout<'a> {
 }
 
 struct Placement {
-    held: Option<Held>,
+    viewport: Option<Rect>,
+    absolute: bool,
+    portal: bool,
+    clipped_motion: Option<Point>,
     began: Stamp,
     recovering: bool,
     display: Rect,
@@ -147,7 +128,7 @@ impl PointerTurn {
             || self.session.is_some()
             || self.hold.is_some()
             || self.viewer.is_some()
-            || self.returned.is_some()
+            || self.returned.as_ref().is_some_and(|(p, _)| !p.portal)
             || self.mouse != Mouse::Attached
     }
 
@@ -166,7 +147,10 @@ impl PointerTurn {
             && self.session.is_none()
             && self.hold.is_none()
             && self.mouse == Mouse::Attached
-            && self.viewer.as_ref().is_none_or(|p| !p.display.contains(at))
+            && self
+                .viewer
+                .as_ref()
+                .is_none_or(|p| !p.portal && !p.display.contains(at))
     }
 
     pub fn pause(&mut self, why: Pause, active: bool) {
@@ -188,24 +172,7 @@ impl PointerTurn {
         began: Stamp,
         layout: PointerLayout<'_>,
     ) -> Option<ReleasePointer> {
-        let users = layout.users;
-        if !self.can_place() || !users.iter().any(|r| r.contains(home)) {
-            return None;
-        }
-        self.generation = self.generation.wrapping_add(1);
-        let serial = ReleasePointer(self.generation);
-        self.viewer = Some(Placement {
-            held: None,
-            began,
-            recovering: false,
-            display,
-            display_generation: layout.generation,
-            origin: home,
-            delta: (0., 0.),
-            event_layout: users.to_vec(),
-            serial,
-        });
-        Some(serial)
+        self.start_placement(display, home, began, layout, false)
     }
 
     pub fn placement(&self) -> Option<ReleasePointer> {
@@ -229,48 +196,10 @@ impl PointerTurn {
         })
     }
 
-    pub fn held(&self) -> Option<Token> {
-        self.viewer.as_ref()?.held.as_ref().map(|h| h.token)
-    }
-
     pub fn drawn(&self, users: &[Rect]) -> Option<Point> {
         let p = self.viewer.as_ref()?;
-        p.held.as_ref()?;
+        p.viewport?;
         p.point(users)
-    }
-
-    pub fn expiry(&self, serial: ReleasePointer) -> Option<Stamp> {
-        let p = self
-            .viewer
-            .as_ref()
-            .filter(|p| p.serial == serial && !p.recovering)?;
-        Some(p.held.as_ref()?.expires)
-    }
-
-    /// Only this drag can reuse its placement. An up retires the drag
-    /// watchdog and starts the same post-release hold as a click.
-    pub fn track(&mut self, serial: ReleasePointer, token: Token, now: Stamp, up: bool) -> bool {
-        if self.pauses != 0 {
-            return false;
-        }
-        let Some(p) = self
-            .viewer
-            .as_mut()
-            .filter(|p| p.serial == serial && !p.recovering)
-        else {
-            return false;
-        };
-        if p.held
-            .as_ref()
-            .is_some_and(|h| h.token != token || now >= h.expires)
-        {
-            return false;
-        }
-        p.held = (!up).then_some(Held {
-            token,
-            expires: Stamp(now.0.saturating_add(STALE)),
-        });
-        true
     }
 
     /// Revalidate on every return, including retries after a display change.
@@ -302,7 +231,7 @@ impl PointerTurn {
     }
 
     /// A queued HID event may still carry the hidden display's point
-    /// after the timer returned the pointer. Never warp again for it.
+    /// after return. Remap it without moving back to the hidden display.
     pub fn pointer_input(
         &mut self,
         input: PointerInput,
@@ -311,10 +240,12 @@ impl PointerTurn {
         layout: PointerLayout<'_>,
     ) -> Option<PointerAction> {
         let users = layout.users;
+        let follows_exit = matches!(input, PointerInput::Hover(_))
+            && self.recent_portal(timestamp, layout).is_some();
         let queued = self
             .returned
             .as_mut()
-            .filter(|(p, end)| (p.began..=*end).contains(&timestamp));
+            .filter(|(p, end)| follows_exit || (p.began..=*end).contains(&timestamp));
         let (p, completed) = match queued {
             Some((p, _)) => (p, true),
             None => (self.viewer.as_mut()?, false),
@@ -322,26 +253,24 @@ impl PointerTurn {
         // An absolute event elsewhere already has its intended location.
         // It ends a live hold without contributing motion to the Viewer.
         let live = !completed && !p.recovering;
-        if !p.owns(at, layout) {
-            return live.then_some(PointerAction::Interrupt(None));
+        if live && p.portal {
+            return None;
         }
         let delta = input.return_delta();
-        let (dx, dy) = delta.unwrap_or_default();
-        p.delta.0 += dx;
-        p.delta.1 += dy;
+        if !(p.owns(at, layout) || completed && p.continues_across_edge(at, delta, layout)) {
+            if follows_exit && users.iter().any(|r| r.contains(at)) {
+                self.returned = None;
+            }
+            return live.then_some(PointerAction::Interrupt(None));
+        }
+        p.accumulate(at, delta);
         let home = p.event_point(users)?;
         // Location belongs to the placement even on up or a zero-delta
         // drag. Only a live placement may move the cursor or return it.
         Some(if !live {
             PointerAction::Remap(home)
-        } else if let Some(held) = &p.held
-            && matches!(input, PointerInput::LeftDrag(_) | PointerInput::LeftUp)
-        {
-            if timestamp < held.expires {
-                PointerAction::Follow(home)
-            } else {
-                PointerAction::Interrupt(Some(home))
-            }
+        } else if p.following(input, timestamp, home, layout) {
+            PointerAction::Follow(home)
         } else if delta.is_some() {
             PointerAction::Interrupt(Some(home))
         } else {

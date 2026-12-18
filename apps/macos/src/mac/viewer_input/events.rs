@@ -144,16 +144,27 @@ fn admission(event: &NSEvent, mtm: MainThreadMarker) -> Option<Admission> {
             ))
         })
         .flatten();
-    let mut g = GESTURE.lock();
+    let origin = (event.r#type() == NSEventType::LeftMouseDown).then(|| {
+        let frame = window.frame();
+        (
+            frame.origin.x,
+            native::primary_height() - frame.origin.y - frame.size.height,
+        )
+    });
     match event.r#type() {
         NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown => {
+            if !INJECTING.with(Cell::get) && super::private_tap::dismissed_menu(number) {
+                return None;
+            }
+            let mut g = GESTURE.lock();
             let snapshot = g.snapshot()?;
             if snapshot.0.window != id {
                 return None;
             }
-            g.admit(snapshot, number, (0., 0.))
+            g.admit(snapshot, number, origin.unwrap_or_default())
         }
         _ => {
+            let mut g = GESTURE.lock();
             let a = g.active(number).filter(|a| a.picture.window == id)?;
             if let Some((stamp, point, observed, cursor)) = local_up {
                 g.confirm_local_up(a, stamp, point, observed, cursor);
@@ -213,8 +224,22 @@ fn handle_event(event: &NSEvent, mtm: MainThreadMarker, taken: Option<Admission>
             return true;
         }
     }
-    // Whether this press hits a list or panel on the display. Only key
-    // events are replayed, so a replay never needs it.
+    let click = if down && receipt.is_some() {
+        Click::begin()
+    } else {
+        None
+    };
+    if click.is_some() {
+        diagnostics::within(click, Phase::Down, || {
+            diagnostics::emit(|| ClickEvent::Press {
+                private: taken.is_some(),
+                event_us: std::time::Duration::try_from_secs_f64(event.timestamp())
+                    .unwrap_or_default()
+                    .as_micros(),
+            });
+        });
+    }
+    // Only keys are replayed, so replay needs no list lookup.
     let mut list_press = false;
     if !REPLAYING.with(Cell::get) && down {
         // Outside the state: a window becoming key draws at once, and its
@@ -226,8 +251,13 @@ fn handle_event(event: &NSEvent, mtm: MainThreadMarker, taken: Option<Admission>
             // A list or panel there may close as its app loses active, and
             // the Viewer becoming key activates Agent Screen: the press and
             // its release reach the list first (`viewer_press`).
-            list_press = crate::mac::input::on_list(at);
-            if !list_press {
+            let key = window.isKeyWindow();
+            let own = crate::num::own_pid();
+            let already_front = key
+                && crate::mac::input::front() == Some(own)
+                && crate::mac::input::server_front() == own;
+            list_press = !already_front && crate::mac::input::on_list(at);
+            if !key && !list_press {
                 native::make_key(&window);
             }
         }
@@ -239,7 +269,7 @@ fn handle_event(event: &NSEvent, mtm: MainThreadMarker, taken: Option<Admission>
         secure_found();
     }
     let mut after = None;
-    let handled = handle_in(event, mtm, list_press, receipt, &mut after);
+    let handled = handle_in(event, mtm, list_press, receipt, click, &mut after);
     // Every event the Viewer took (press, drag, release, scroll, key) is
     // the user at the display. Motion, which AppKit gets too, reports
     // where it is forwarded.
@@ -335,6 +365,7 @@ fn handle_in(
     mtm: MainThreadMarker,
     list_press: bool,
     receipt: Option<Admission>,
+    click: Option<Click>,
     after: &mut Option<After>,
 ) -> bool {
     STATE.with(|state| {
@@ -373,7 +404,7 @@ fn handle_in(
             NSEventType::LeftMouseDown
             | NSEventType::RightMouseDown
             | NSEventType::OtherMouseDown => {
-                receipt.is_some_and(|a| mouse_down(&mut s, event, &view, list_press, a))
+                receipt.is_some_and(|a| mouse_down(&mut s, event, &view, list_press, a, click))
             }
             NSEventType::LeftMouseDragged
             | NSEventType::RightMouseDragged
@@ -399,6 +430,7 @@ fn mouse_down(
     view: &Viewer,
     list_press: bool,
     a: Admission,
+    click: Option<Click>,
 ) -> bool {
     let Viewer {
         window,
@@ -410,7 +442,6 @@ fn mouse_down(
     if display != a.picture.display || !s.gesture.lock().current(a.token) {
         return false;
     }
-    let click = Click::begin();
     let Some((at, bounds)) = trace_mapping(click, Phase::Down, a, event, view, s) else {
         return false;
     };
@@ -523,7 +554,9 @@ fn motion(s: &mut State, event: &NSEvent, view: &Viewer, a: Admission, up: bool)
         return false;
     };
     if !up {
-        view.forwarder.viewer_post(post, 1, flags(event), None);
+        if post.forwards_motion() {
+            view.forwarder.viewer_post(post, 1, flags(event), None);
+        }
         return true;
     }
     let click = s.click.take();

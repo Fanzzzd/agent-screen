@@ -74,7 +74,7 @@ pub(crate) fn post_viewer(post: Post, point: CGPoint, send: impl FnOnce()) -> bo
         let mut gesture = GESTURE.lock();
         let check = gesture.check_placement(post, bounds, now());
         if check == Err("expired") {
-            stop_locked(&mut gesture, post.token);
+            gesture.stop_tracking(post.token);
         }
         check
     };
@@ -98,14 +98,19 @@ pub(crate) fn post_viewer(post: Post, point: CGPoint, send: impl FnOnce()) -> bo
     let reservation = check.and_then(|()| {
         let saved = home?;
         let current = super::cursor_location().ok_or("cursor_unavailable")?;
-        if saved != current {
-            return Err("cursor_moved");
-        }
+        gesture.check_return_point(post.token, saved, current)?;
         with_pointer_layout(|layout| {
             if change.reconfiguring || change.generation != layout.generation {
                 return Err("layout_changed");
             }
-            turn.place(bounds, saved, now(), layout)
+            if !layout
+                .users
+                .iter()
+                .any(|r| r.contains(saved) && r.contains(current))
+            {
+                return Err("screen_changed");
+            }
+            turn.place(bounds, current, now(), layout)
                 .inspect(|_| turn.sync_busy())
                 .ok_or("placement_unavailable")
         })
@@ -119,6 +124,9 @@ pub(crate) fn post_viewer(post: Post, point: CGPoint, send: impl FnOnce()) -> bo
         Err(reason) => reason,
         Ok((serial, stamp)) => {
             send();
+            if home.ok() != with_user_displays(|users| turn.return_point(serial, users)) {
+                cursor::follow();
+            }
             gesture.stop_tracking(post.token);
             super::release_log::placed(post.token, serial, stamp);
             click_diagnostics::emit(|| Event::Placement { refusal: None });
@@ -189,15 +197,7 @@ fn schedule(serial: ReleasePointer, delay: Duration, timer: Timer) -> bool {
 }
 
 pub(crate) fn stop_tracking(token: Token) {
-    stop_locked(&mut GESTURE.lock(), token);
-}
-
-fn stop_locked(gesture: &mut agent_screen_model::viewer_gesture::ViewerGesture, token: Token) {
-    gesture.stop_tracking(token);
-    let mut turn = lock_turn();
-    if turn.held() == Some(token) {
-        preempt(&mut turn);
-    }
+    GESTURE.lock().stop_tracking(token);
 }
 
 fn restore(turn: &mut PointerTurn, serial: ReleasePointer) -> Option<Point> {
@@ -234,24 +234,35 @@ fn return_attempt(
 }
 
 pub(crate) fn cancel_release() {
-    preempt(&mut for_loan());
+    cancel_placement(None);
 }
 
 pub(crate) fn session_pause(reason: Pause, paused: bool) {
+    cancel_placement(Some((reason, paused)));
+}
+
+fn cancel_placement(pause: Option<(Pause, bool)>) {
     let mut gesture = GESTURE.lock();
-    let mut turn = lock_turn();
-    turn.pause(reason, paused);
+    let (mut turn, _) = crate::mac::viewer_input::portal::preempt_and_lock_turn(lock_turn, false);
+    if let Some((reason, paused)) = pause {
+        turn.pause(reason, paused);
+    }
     gesture.interrupt_release();
-    preempt(&mut turn);
+    if !turn.is_portal() {
+        preempt(&mut turn);
+    }
 }
 
 /// A loan that starts and ends while the worker is waiting still
-/// invalidates the original press. Always lock gesture before turn.
-pub(super) fn for_loan() -> super::turn::TurnGuard {
+/// invalidates the original press. Always lock gesture -> portal -> turn.
+/// Returns the locked turn guard and any Portal return home point so callers
+/// avoid reading a stale `cursor_location()` right after a Portal exit warp.
+pub(super) fn for_loan() -> (super::turn::TurnGuard, Option<Point>) {
     let mut gesture = GESTURE.lock();
-    let turn = lock_turn();
+    let (turn, portal_home) =
+        crate::mac::viewer_input::portal::preempt_and_lock_turn(lock_turn, true);
     gesture.interrupt_release();
-    turn
+    (turn, portal_home)
 }
 
 pub(super) fn preempt(turn: &mut PointerTurn) -> Option<Point> {
@@ -259,18 +270,36 @@ pub(super) fn preempt(turn: &mut PointerTurn) -> Option<Point> {
 }
 
 /// Invalidate even a queued up before the tap tests the next press.
-pub(crate) fn interrupt_viewer(input: PointerInput, timestamp: Stamp, at: Point) -> TapPoint {
+pub(crate) fn interrupt_viewer(
+    input: PointerInput,
+    timestamp: Stamp,
+    at: Point,
+) -> Option<TapPoint> {
     let mut gesture = GESTURE.lock();
     let mut turn = lock_turn();
     let action = with_pointer_layout(|layout| turn.pointer_input(input, timestamp, at, layout));
+    // Quartz applies the next physical delta to the warp origin, even
+    // after delivering a queued move at its rewritten event location.
+    if let Some(PointerAction::Remap(to)) = &action
+        && let Some(from) =
+            with_pointer_layout(|layout| turn.queued_portal_origin(input, at, now(), layout))
+        && let Some(live) = super::cursor_location()
+        && (live.0 - from.0).abs() < 1.
+        && (live.1 - from.1).abs() < 1.
+    {
+        super::warp_cursor_raw(*to);
+    }
     let point = apply_action(action.as_ref(), at, || {
-        if let Some(token) = turn.held() {
-            gesture.stop_tracking(token);
-        }
         preempt(&mut turn);
     });
     gesture.sample(input, timestamp, point);
-    point
+    if matches!(
+        (input, action),
+        (PointerInput::Hover(_), Some(PointerAction::Follow(_)))
+    ) {
+        return None;
+    }
+    Some(point)
 }
 
 fn apply_action(action: Option<&PointerAction>, at: Point, interrupt: impl FnOnce()) -> TapPoint {

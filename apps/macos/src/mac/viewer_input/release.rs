@@ -307,6 +307,9 @@ pub(super) fn apply_show_plan<F: Clone>(
         plan_release_mouse(s, true, &mut plan);
         plan
     };
+    if display.is_none() {
+        s.content = None;
+    }
     s.display = display;
     s.reported = None;
     s.click = None;

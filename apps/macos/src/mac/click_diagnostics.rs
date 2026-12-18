@@ -50,6 +50,10 @@ pub(crate) fn within<T>(click: Option<Click>, phase: Phase, action: impl FnOnce(
 }
 
 pub(crate) enum Event {
+    Press {
+        private: bool,
+        event_us: u128,
+    },
     Placement {
         refusal: Option<&'static str>,
     },
@@ -99,6 +103,9 @@ fn target(t: WindowTarget) -> Value {
 impl Event {
     fn json(self) -> Value {
         match self {
+            Self::Press { private, event_us } => json!({
+                "stage": "press", "private": private, "event_us": event_us,
+            }),
             Self::Mapping {
                 display,
                 window_frame,
@@ -158,6 +165,7 @@ pub(crate) fn emit(event: impl FnOnce() -> Event) {
     };
     let mut value = event().json();
     value["click"] = json!(click.0);
+    value["uptime_us"] = json!(crate::mac::clock::now().0.as_micros());
     value["phase"] = json!(match phase {
         Phase::Down => "down",
         Phase::Up => "up",
@@ -251,6 +259,13 @@ pub(super) mod tests {
         };
         let bounds = Rect::new(1.0, 2.0, 3.0, 4.0);
         let cases: Vec<(Event, &[&str])> = vec![
+            (
+                Event::Press {
+                    private: true,
+                    event_us: 42,
+                },
+                &["event_us", "private", "stage"],
+            ),
             (
                 Event::Mapping {
                     display: 66,
@@ -384,7 +399,8 @@ pub(super) mod tests {
                 "phase",
                 "stage",
                 "target",
-                "unix_ms"
+                "unix_ms",
+                "uptime_us"
             ]
         );
     }

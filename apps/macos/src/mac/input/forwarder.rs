@@ -1,7 +1,7 @@
 use super::Button;
 use super::ViewerDragGuard;
 use super::drag::{held, keep_on_display};
-use super::mouse::{PointerSource, ViewerHit};
+use super::mouse::{DragPath, PointerSource, ViewerHit};
 use super::probe::{Probe, inspect_loop};
 use super::routing::hits;
 use super::worker::Worker;
@@ -296,15 +296,14 @@ impl Forwarder {
                     w.drag_guard = None;
                     w.pressed = None;
                     w.last_escape_check = None;
-                    let grabbed = w.grab(at, button, source);
-                    if grabbed && let Some(grab) = w.grab {
+                    let target = w.mouse_down(at, button, clicks, flags, source);
+                    if let Some(grab) = w.grab {
                         w.drag_guard = Some(ViewerDragGuard::new(grab.target.window_id));
                     }
-                    diagnostics::emit(|| ClickEvent::Grab { held: grabbed });
-                    if !grabbed && source.allowed() {
-                        let target = w.mouse_down(at, button, clicks, flags, source);
-                        w.pressed = target.and_then(|t| held(t, at));
-                    }
+                    diagnostics::emit(|| ClickEvent::Grab {
+                        held: w.grab.is_some(),
+                    });
+                    w.pressed = target.and_then(|t| held(t, at));
                 }),
                 Step::Drag => {
                     if let Some(grab) = &w.grab {
@@ -323,7 +322,7 @@ impl Forwarder {
                         w.drag_guard = Some(ViewerDragGuard::new(press.target.window_id));
                     }
                     w.drag_steps(
-                        (post.from, post.at),
+                        DragPath::Viewer(post.at),
                         button,
                         flags,
                         || source.allowed(),

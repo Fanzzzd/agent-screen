@@ -6,7 +6,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSEvent, NSEventMask, NSEventType, NSRunningApplication, NSWindow};
 use objc2_foundation::{NSRect, NSString};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
 
 // MARK: Mouse monitors
@@ -15,6 +15,11 @@ use std::ptr::NonNull;
 /// do. The Viewer's private press calls it for the presses it takes before
 /// any monitor sees them.
 pub(crate) fn report_mouse(event: &NSEvent) {
+    if event.r#type() == NSEventType::LeftMouseDragged
+        && crate::mac::viewer_input::portal::is_active()
+    {
+        return;
+    }
     // The Input Queue's own drag is not the user's.
     if crate::mac::real_input::is_ours(event) {
         return;
@@ -49,6 +54,84 @@ fn clicked_owner(event: &NSEvent, window: Option<u32>) -> Option<i32> {
         .or_else(|| crate::mac::cg::listed(window.filter(|&id| id != 0)?).map(|w| w.pid))
 }
 
+fn handle_global_user_event(event: &NSEvent) {
+    use crate::mac::catch::Towards;
+    if crate::mac::real_input::is_ours(event) {
+        return;
+    }
+    if event.r#type() != NSEventType::KeyDown
+        && let Some(display) = crate::mac::viewer_input::portal::active_display()
+    {
+        if matches!(
+            event.r#type(),
+            NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::ScrollWheel
+        ) {
+            crate::mac::catch::agent_acted(display);
+        }
+        return;
+    }
+    let kind = event.r#type();
+    let mtm = MainThreadMarker::new().expect("monitors run on the main thread");
+    // A scroll is use of the window under the pointer, for the
+    // activity monitor only: it tells the catches nothing.
+    if kind == NSEventType::ScrollWheel {
+        if !crate::mac::activity::running() {
+            return;
+        }
+        let number = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(
+            NSEvent::mouseLocation(),
+            0,
+            mtm,
+        );
+        if let Ok(window) = u32::try_from(number) {
+            crate::mac::activity::pressed(window);
+        }
+        return;
+    }
+    let towards = if kind == NSEventType::KeyDown {
+        // Tab and Command shortcuts such as Command-L or Command-F move
+        // the focus, to a text field maybe (`launch_front`).
+        if event.keyCode() == 48
+            || event
+                .modifierFlags()
+                .contains(objc2_app_kit::NSEventModifierFlags::Command)
+        {
+            if !crate::mac::activation_hold::is_replay_event(event) {
+                crate::mac::activation_hold::user_acted();
+            }
+            crate::mac::catch::user_pressed_focus_key();
+        }
+        crate::mac::catch::user_pressed_key();
+        return;
+    } else {
+        if kind == NSEventType::LeftMouseDown {
+            let at = NSEvent::mouseLocation();
+            let top = crate::mac::cg::display_bounds(crate::mac::cg::main_display()).height;
+            send(Native::UserClicked {
+                x: at.x,
+                y: top - at.y,
+            });
+        }
+        let number = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(
+            NSEvent::mouseLocation(),
+            0,
+            mtm,
+        );
+        let front = crate::mac::input::front();
+        let owner = clicked_owner(event, u32::try_from(number).ok());
+        if (owner.is_none() || owner != front)
+            && !crate::mac::activation_hold::is_replay_event(event)
+        {
+            crate::mac::activation_hold::user_acted();
+        }
+        if let Ok(window) = u32::try_from(number) {
+            crate::mac::activity::pressed(window);
+        }
+        u32::try_from(number).map_or(Towards::Unknown, |n| Towards::Window(n, front))
+    };
+    crate::mac::catch::user_acted(towards);
+}
+
 /// Report every mouse down anywhere, and left-button drags, for Peek's
 /// outside clicks and for window Handover by drag. Note the user's presses
 /// for the catches.
@@ -66,72 +149,8 @@ pub(crate) fn watch_mouse() {
     // The user's clicks and key presses in other apps, which tell their new
     // windows from an agent's. Events posted to a pid never reach these.
     let user = RcBlock::new(|event: NonNull<NSEvent>| {
-        use crate::mac::catch::Towards;
         // SAFETY: AppKit passes the handler a non-null pointer to an `NSEvent` that outlives the call.
-        let event = unsafe { event.as_ref() };
-        if crate::mac::real_input::is_ours(event) {
-            return;
-        }
-        let kind = event.r#type();
-        let mtm = MainThreadMarker::new().expect("monitors run on the main thread");
-        // A scroll is use of the window under the pointer, for the
-        // activity monitor only: it tells the catches nothing.
-        if kind == NSEventType::ScrollWheel {
-            if !crate::mac::activity::running() {
-                return;
-            }
-            let number = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(
-                NSEvent::mouseLocation(),
-                0,
-                mtm,
-            );
-            if let Ok(window) = u32::try_from(number) {
-                crate::mac::activity::pressed(window);
-            }
-            return;
-        }
-        let towards = if kind == NSEventType::KeyDown {
-            // Tab and Command shortcuts such as Command-L or Command-F move
-            // the focus, to a text field maybe (`launch_front`).
-            if event.keyCode() == 48
-                || event
-                    .modifierFlags()
-                    .contains(objc2_app_kit::NSEventModifierFlags::Command)
-            {
-                if !crate::mac::activation_hold::is_replay_event(event) {
-                    crate::mac::activation_hold::user_acted();
-                }
-                crate::mac::catch::user_pressed_focus_key();
-            }
-            crate::mac::catch::user_pressed_key();
-            return;
-        } else {
-            if kind == NSEventType::LeftMouseDown {
-                let at = NSEvent::mouseLocation();
-                let top = crate::mac::cg::display_bounds(crate::mac::cg::main_display()).height;
-                send(Native::UserClicked {
-                    x: at.x,
-                    y: top - at.y,
-                });
-            }
-            let number = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(
-                NSEvent::mouseLocation(),
-                0,
-                mtm,
-            );
-            let front = crate::mac::input::front();
-            let owner = clicked_owner(event, u32::try_from(number).ok());
-            if (owner.is_none() || owner != front)
-                && !crate::mac::activation_hold::is_replay_event(event)
-            {
-                crate::mac::activation_hold::user_acted();
-            }
-            if let Ok(window) = u32::try_from(number) {
-                crate::mac::activity::pressed(window);
-            }
-            u32::try_from(number).map_or(Towards::Unknown, |n| Towards::Window(n, front))
-        };
-        crate::mac::catch::user_acted(towards);
+        handle_global_user_event(unsafe { event.as_ref() });
     });
     let presses = NSEventMask::LeftMouseDown
         | NSEventMask::RightMouseDown
@@ -197,20 +216,31 @@ pub(crate) fn mouse_location() -> (f64, f64) {
 /// CoreGraphics (top-left) global coordinates.
 pub(crate) fn primary_height() -> f64 {
     let mtm = MainThreadMarker::new().expect("main thread");
-    objc2_app_kit::NSScreen::screens(mtm)
-        .firstObject()
-        .map_or(0.0, |s| s.frame().size.height)
+    let stamp = crate::mac::cg::display_change_stamp();
+    if let Some((generation, height)) = PRIMARY_HEIGHT.get()
+        && generation == stamp
+    {
+        return height;
+    }
+    let Some(screen) = objc2_app_kit::NSScreen::screens(mtm).firstObject() else {
+        return 0.;
+    };
+    let height = screen.frame().size.height;
+    PRIMARY_HEIGHT.set(Some((stamp, height)));
+    height
 }
 type ScreenEntry = (u32, NSRect, NSRect);
 type ScreensCache = Option<(u64, Vec<ScreenEntry>)>;
 
 thread_local! {
+    static PRIMARY_HEIGHT: Cell<Option<(u64, f64)>> = const { Cell::new(None) };
     /// Cached `NSScreen::screens` result keyed by `cg::display_change_stamp()`,
     /// cleared on `NSApplicationDidChangeScreenParametersNotification`.
     static SCREENS_CACHE: RefCell<ScreensCache> = const { RefCell::new(None) };
 }
 
 pub(crate) fn forget_screens() {
+    PRIMARY_HEIGHT.set(None);
     SCREENS_CACHE.with(|c| *c.borrow_mut() = None);
 }
 
