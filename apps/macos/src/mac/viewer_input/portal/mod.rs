@@ -370,7 +370,10 @@ pub(super) fn flush_pending_exit() -> Option<Point> {
         complete_exit_locked(&mut rt, &mut turn, exit_to, true, false, "post_up_exit")
     };
     finish_exit_after_locks(exited, retry);
-    Some(exited)
+    // Only report the return point when the warp succeeded; on failure keep
+    // raw HID coordinates intact so `recover_retry_on_hid_locked` sees the real
+    // pointer display instead of treating `exit_to` as already returned.
+    (!retry).then_some(exited)
 }
 
 fn schedule_exit_retry() {
