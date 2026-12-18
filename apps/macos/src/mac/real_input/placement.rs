@@ -270,6 +270,17 @@ pub(crate) fn interrupt_viewer(
     let mut gesture = GESTURE.lock();
     let mut turn = lock_turn();
     let action = with_pointer_layout(|layout| turn.pointer_input(input, timestamp, at, layout));
+    // Quartz applies the next physical delta to the warp origin, even
+    // after delivering a queued move at its rewritten event location.
+    if let Some(PointerAction::Remap(to)) = &action
+        && let Some(from) =
+            with_pointer_layout(|layout| turn.queued_portal_origin(input, at, now(), layout))
+        && let Some(live) = super::cursor_location()
+        && (live.0 - from.0).abs() < 1.
+        && (live.1 - from.1).abs() < 1.
+    {
+        super::warp_cursor_raw(*to);
+    }
     let point = apply_action(action.as_ref(), at, || {
         preempt(&mut turn);
     });

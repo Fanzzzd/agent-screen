@@ -231,7 +231,7 @@ impl PointerTurn {
     }
 
     /// A queued HID event may still carry the hidden display's point
-    /// after the timer returned the pointer. Never warp again for it.
+    /// after return. Remap it without moving back to the hidden display.
     pub fn pointer_input(
         &mut self,
         input: PointerInput,

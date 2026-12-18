@@ -109,6 +109,31 @@ impl PointerTurn {
             .then_some(p)
     }
 
+    /// After remapping a queued hover, identify the old hardware origin.
+    /// Only advance it if the cursor is still there on the same User Display.
+    pub fn queued_portal_origin(
+        &self,
+        input: PointerInput,
+        at: Point,
+        now: Stamp,
+        layout: PointerLayout<'_>,
+    ) -> Option<Point> {
+        let PointerInput::Hover((dx, dy)) = input else {
+            return None;
+        };
+        let p = self.recent_portal(now, layout)?;
+        if p.absolute || !p.owns(at, layout) || (dx, dy) == (0., 0.) {
+            return None;
+        }
+        let to = (p.origin.0 + p.delta.0, p.origin.1 + p.delta.1);
+        let from = (to.0 - dx, to.1 - dy);
+        layout
+            .users
+            .iter()
+            .any(|r| r.contains(from) && r.contains(to))
+            .then_some(from)
+    }
+
     /// While `WindowServer` drains the old display, the guard must use the
     /// exit position, even if it last saw a good point at the opposite edge.
     pub fn portal_recovery_point(
@@ -384,6 +409,41 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn queued_hover_advances_the_return_origin_only_while_owned() {
+        let users = &[Rect::new(0., 0., 1728., 1117.)];
+        let layout = PointerLayout {
+            generation: 5,
+            users,
+        };
+        let display = Rect::new(1728., -1117., 1728., 1117.);
+        for (exit, dx, raw, expected) in [
+            (1395., 6., (2785., -370.), 1401.),
+            (331., -8., (2386., -370.), 323.),
+        ] {
+            let mut turn = PointerTurn::default();
+            let serial = turn
+                .enter_portal(display, (1100., 712.), time(1), layout)
+                .unwrap();
+            turn.update_portal_return(serial, (exit, 712.));
+            turn.released(serial, Some(time(20)));
+            let input = PointerInput::Hover((dx, 0.));
+            assert_eq!(
+                turn.pointer_input(input, time(19), raw, layout),
+                Some(PointerAction::Remap((expected, 712.)))
+            );
+            let origin =
+                |turn: &PointerTurn, at, ms| turn.queued_portal_origin(input, at, time(ms), layout);
+            assert_eq!(origin(&turn, raw, 21), Some((exit, 712.)));
+            assert_eq!(origin(&turn, (exit, 712.), 21), None);
+            assert_eq!(origin(&turn, raw, 80), None);
+            let grant = turn.save((expected, 712.)).unwrap();
+            assert_eq!(origin(&turn, raw, 22), None);
+            turn.end(grant);
+            assert_eq!(origin(&turn, raw, 23), None);
+        }
     }
 
     #[test]

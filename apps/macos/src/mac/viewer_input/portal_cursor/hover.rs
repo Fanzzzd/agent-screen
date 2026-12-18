@@ -74,7 +74,7 @@ pub(super) fn hint(desired: Desired, seed: i32, tick: bool) -> Option<CursorHint
             let shape = desired
                 .hover
                 .filter(|_| super::DESIRED.lock().latest == Some(desired))
-                .and_then(background_shape);
+                .and_then(|at| background_shape(at, shape));
             DispatchQueue::main().exec_async(move || {
                 HOVER.with_borrow_mut(|h| h.complete(sample, shape));
             });
@@ -83,7 +83,7 @@ pub(super) fn hint(desired: Desired, seed: i32, tick: bool) -> Option<CursorHint
     shape
 }
 
-fn background_shape(at: (f64, f64)) -> Option<CursorHint> {
+fn background_shape(at: (f64, f64), previous: Option<CursorHint>) -> Option<CursorHint> {
     let display = super::super::portal::active_display()?;
     if cg::window_display_role(display) != crate::model::DisplayRole::Agent
         || !cg::display_bounds(display).contains(at)
@@ -95,7 +95,7 @@ fn background_shape(at: (f64, f64)) -> Option<CursorHint> {
     if pid <= 0 || pid == crate::num::own_pid() || pid == input::front()? {
         return None;
     }
-    ax::cursor_hint(pid, at)
+    ax::cursor_hint(pid, at).unwrap_or(previous)
 }
 
 #[cfg(test)]

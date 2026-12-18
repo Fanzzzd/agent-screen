@@ -1,7 +1,8 @@
 use super::Element;
 use super::ffi::{
     Budget, application, attribute, element_attribute, elements_attribute, pid_of, set_attribute,
-    set_attribute_answer_if, settable, string_attribute, try_string_attribute, window_id,
+    set_attribute_answer_if, settable, string_attribute, try_element_attribute,
+    try_string_attribute, window_id,
 };
 use super::guarded::{Outcome, write_action};
 use super::menus::item_name;
@@ -337,29 +338,35 @@ pub(crate) enum CursorHint {
     Link,
 }
 
-/// Read only roles at a stationary hover point. A timeout or an unrecognized
-/// control leaves the native cursor alone.
-pub(crate) fn cursor_hint(pid: i32, at: (f64, f64)) -> Option<CursorHint> {
+/// Read only roles at a stationary hover point. A failed query does not
+/// establish that a previously identified role has disappeared.
+pub(crate) fn cursor_hint(pid: i32, at: (f64, f64)) -> Result<Option<CursorHint>, AXError> {
     let budget = Budget(std::time::Instant::now() + std::time::Duration::from_millis(20));
+    let arm = |element: &AXUIElement| {
+        budget
+            .arm(element)
+            .then_some(())
+            .ok_or(AXError::CannotComplete)
+    };
     let app = application(pid);
-    let mut element = budget.arm(&app).then(|| element_at_in(&app, at))??;
-    for _ in 0..3 {
-        if !budget.arm(&element) {
-            return None;
-        }
-        match string_attribute(&element, "AXRole")?.as_str() {
-            "AXTextArea" | "AXTextField" | "AXSearchField" => return Some(CursorHint::Text),
-            "AXLink" => return Some(CursorHint::Link),
-            "AXStaticText" | "AXGroup" | "AXImage" => {
-                if !budget.arm(&element) {
-                    return None;
-                }
-                element = element_attribute(&element, "AXParent")?;
+    arm(&app)?;
+    let mut current = try_element_at_in(&app, at)?;
+    for depth in 0..3 {
+        let Some(element) = current else { break };
+        arm(&element)?;
+        match try_string_attribute(&element, "AXRole")?.as_deref() {
+            Some("AXTextArea" | "AXTextField" | "AXSearchField") => {
+                return Ok(Some(CursorHint::Text));
             }
-            _ => return None,
+            Some("AXLink") => return Ok(Some(CursorHint::Link)),
+            Some("AXStaticText" | "AXGroup" | "AXImage") if depth < 2 => {
+                arm(&element)?;
+                current = try_element_attribute(&element, "AXParent")?;
+            }
+            _ => break,
         }
     }
-    None
+    Ok(None)
 }
 
 /// A quick role check for a posted click. A slow app must not delay

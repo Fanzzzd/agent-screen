@@ -36,8 +36,8 @@ pub(super) fn refresh(window: &NSWindow) {
         if window.ignoresMouseEvents() {
             window.setIgnoresMouseEvents(false);
         }
-    } else {
-        SHAPED.set(None);
+    } else if SHAPED.take().is_some() {
+        super::follow_pointer(objc2_app_kit::NSEvent::mouseLocation());
     }
 }
 

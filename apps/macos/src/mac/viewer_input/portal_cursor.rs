@@ -186,10 +186,21 @@ fn fetch_cursor_shape(
         deprecated,
         reason = "only the system cursor reflects another app's cursor"
     )]
-    let cursor = match hint {
+    let system = NSCursor::currentSystemCursor().unwrap_or_else(NSCursor::arrowCursor);
+    // AppKit returns a copy of the global cursor. Distinguish the arrow
+    // from custom cursors with the same size and hotspot only on a hint.
+    let cursor = match hint.filter(|_| {
+        let arrow = NSCursor::arrowCursor();
+        system.hotSpot() == arrow.hotSpot()
+            && system.image().size() == arrow.image().size()
+            && system
+                .image()
+                .TIFFRepresentation()
+                .is_some_and(|data| arrow.image().TIFFRepresentation().as_deref() == Some(&data))
+    }) {
         Some(CursorHint::Text) => NSCursor::IBeamCursor(),
         Some(CursorHint::Link) => NSCursor::pointingHandCursor(),
-        None => NSCursor::currentSystemCursor().unwrap_or_else(NSCursor::arrowCursor),
+        None => system,
     };
     let image = cursor.image();
     let size = image.size();
