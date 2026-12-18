@@ -5,7 +5,7 @@ use crate::viewer_gesture::FOLLOW;
 
 /// Use the union of the screens, not its bounding box. Keep a valid
 /// subpixel position and project a point in a gap to the nearest edge.
-pub(super) fn visible(at: Point, users: &[Rect]) -> Option<Point> {
+pub fn visible(at: Point, users: &[Rect]) -> Option<Point> {
     if users.iter().any(|r| r.contains(at)) {
         return Some(at);
     }
@@ -23,6 +23,78 @@ pub(super) fn visible(at: Point, users: &[Rect]) -> Option<Point> {
 }
 
 impl PointerTurn {
+    pub(super) fn start_placement(
+        &mut self,
+        display: Rect,
+        home: Point,
+        began: Stamp,
+        layout: PointerLayout<'_>,
+        portal: bool,
+    ) -> Option<ReleasePointer> {
+        let users = layout.users;
+        if !self.can_place() || !users.iter().any(|r| r.contains(home)) {
+            return None;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        let serial = ReleasePointer(self.generation);
+        self.viewer = Some(Placement {
+            viewport: None,
+            absolute: false,
+            portal,
+            held: None,
+            began,
+            recovering: false,
+            display,
+            display_generation: layout.generation,
+            origin: home,
+            delta: (0., 0.),
+            event_layout: users.to_vec(),
+            serial,
+        });
+        Some(serial)
+    }
+
+    pub fn enter_portal(
+        &mut self,
+        display: Rect,
+        home: Point,
+        began: Stamp,
+        layout: PointerLayout<'_>,
+    ) -> Option<ReleasePointer> {
+        if !display.x.is_finite()
+            || !display.y.is_finite()
+            || !display.width.is_finite()
+            || !display.height.is_finite()
+            || display.width < 1.0
+            || display.height < 1.0
+        {
+            return None;
+        }
+        self.start_placement(display, home, began, layout, true)
+    }
+
+    pub fn update_portal_return(&mut self, serial: ReleasePointer, home: Point) {
+        if !home.0.is_finite() || !home.1.is_finite() {
+            return;
+        }
+        if let Some(p) = self
+            .viewer
+            .as_mut()
+            .filter(|p| p.portal && p.serial == serial)
+        {
+            p.origin = home;
+            p.delta = (0., 0.);
+        }
+    }
+
+    pub fn is_portal(&self) -> bool {
+        self.viewer.as_ref().is_some_and(|p| p.portal)
+    }
+
+    pub fn portal_serial(&self) -> Option<ReleasePointer> {
+        self.viewer.as_ref().filter(|p| p.portal).map(|p| p.serial)
+    }
+
     pub(crate) fn track_release(
         &mut self,
         serial: ReleasePointer,
@@ -233,5 +305,96 @@ mod tests {
             LAYOUT,
         );
         assert_eq!(turn.return_point(id, USERS), Some((637., 432.)));
+    }
+
+    #[test]
+    fn portal_lease_disables_guards_and_blocks_competitors() {
+        use super::super::{Pause, Session};
+        let mut turn = PointerTurn::default();
+        assert!(!turn.is_portal());
+        assert_eq!(turn.portal_serial(), None);
+        assert!(!turn.is_busy());
+
+        assert!(
+            turn.enter_portal(Rect::new(0., 0., 0., 100.), (100., 100.), time(1), LAYOUT)
+                .is_none()
+        );
+        turn.pause(Pause::Lock, true);
+        assert!(
+            turn.enter_portal(TARGET, (100., 100.), time(1), LAYOUT)
+                .is_none()
+        );
+        turn.pause(Pause::Lock, false);
+
+        let serial = turn
+            .enter_portal(TARGET, (400., 300.), time(10), LAYOUT)
+            .unwrap();
+        assert!(turn.is_portal());
+        assert_eq!(turn.portal_serial(), Some(serial));
+        assert_eq!(turn.placement(), Some(serial));
+        assert!(turn.is_busy());
+
+        assert!(!turn.guards(TARGET.mid()));
+        assert!(!turn.guards((TARGET.max_x(), TARGET.max_y())));
+        assert!(!turn.guards((5000., -500.)));
+
+        assert!(turn.save((400., 300.)).is_none());
+        assert!(turn.start(Session::KeyboardBorrow).is_none());
+        assert!(turn.place(TARGET, (400., 300.), time(11), LAYOUT).is_none());
+        assert_eq!(
+            turn.pointer_input(
+                PointerInput::Motion((5., 0.)),
+                time(12),
+                TARGET.mid(),
+                LAYOUT
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn portal_return_tracks_surrogate_and_exit_clears_busy_for_grants() {
+        use super::super::{PointerReturn, ReturnResult};
+        let mut turn = PointerTurn::default();
+        let serial = turn
+            .enter_portal(TARGET, (400., 300.), time(10), LAYOUT)
+            .unwrap();
+
+        turn.update_portal_return(serial, (455., 325.));
+        turn.update_portal_return(serial, (f64::NAN, 10.));
+        assert_eq!(turn.return_point(serial, USERS), Some((455., 325.)));
+
+        let mut warped_to = None;
+        let result = PointerReturn::viewer(serial).execute(
+            &turn,
+            LAYOUT,
+            Some(TARGET.mid()),
+            |pt| {
+                warped_to = Some(pt);
+                true
+            },
+            || unreachable!(),
+        );
+        assert!(matches!(result, ReturnResult::Returned((455., 325.))));
+        assert_eq!(warped_to, Some((455., 325.)));
+
+        turn.released(serial, Some(time(20)));
+        assert!(!turn.is_portal());
+        assert_eq!(turn.portal_serial(), None);
+        assert!(!turn.is_busy());
+        assert!(turn.guards(TARGET.mid()));
+        assert_eq!(
+            turn.pointer_input(
+                PointerInput::Motion((2., -1.)),
+                time(18),
+                TARGET.mid(),
+                LAYOUT
+            ),
+            Some(PointerAction::Remap((457., 324.)))
+        );
+        turn.update_portal_return(serial, (10., 10.));
+        let grant = turn.save((455., 325.)).unwrap();
+        turn.end(grant);
+        assert!(!turn.is_busy());
     }
 }

@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 
 mod motion;
 mod returning;
-use motion::visible;
+pub use motion::visible;
 pub use returning::{PointerReturn, ReturnResult};
 
 type Point = (f64, f64);
@@ -55,6 +55,7 @@ pub struct PointerLayout<'a> {
 struct Placement {
     viewport: Option<Rect>,
     absolute: bool,
+    portal: bool,
     held: Option<Held>,
     began: Stamp,
     recovering: bool,
@@ -132,7 +133,7 @@ impl PointerTurn {
             || self.session.is_some()
             || self.hold.is_some()
             || self.viewer.is_some()
-            || self.returned.is_some()
+            || self.returned.as_ref().is_some_and(|(p, _)| !p.portal)
             || self.mouse != Mouse::Attached
     }
 
@@ -151,7 +152,10 @@ impl PointerTurn {
             && self.session.is_none()
             && self.hold.is_none()
             && self.mouse == Mouse::Attached
-            && self.viewer.as_ref().is_none_or(|p| !p.display.contains(at))
+            && self
+                .viewer
+                .as_ref()
+                .is_none_or(|p| !p.portal && !p.display.contains(at))
     }
 
     pub fn pause(&mut self, why: Pause, active: bool) {
@@ -173,26 +177,7 @@ impl PointerTurn {
         began: Stamp,
         layout: PointerLayout<'_>,
     ) -> Option<ReleasePointer> {
-        let users = layout.users;
-        if !self.can_place() || !users.iter().any(|r| r.contains(home)) {
-            return None;
-        }
-        self.generation = self.generation.wrapping_add(1);
-        let serial = ReleasePointer(self.generation);
-        self.viewer = Some(Placement {
-            viewport: None,
-            absolute: false,
-            held: None,
-            began,
-            recovering: false,
-            display,
-            display_generation: layout.generation,
-            origin: home,
-            delta: (0., 0.),
-            event_layout: users.to_vec(),
-            serial,
-        });
-        Some(serial)
+        self.start_placement(display, home, began, layout, false)
     }
 
     pub fn placement(&self) -> Option<ReleasePointer> {
@@ -245,7 +230,7 @@ impl PointerTurn {
         let Some(p) = self
             .viewer
             .as_mut()
-            .filter(|p| p.serial == serial && !p.recovering)
+            .filter(|p| p.serial == serial && !p.recovering && !p.portal)
         else {
             return false;
         };
@@ -311,6 +296,9 @@ impl PointerTurn {
         // An absolute event elsewhere already has its intended location.
         // It ends a live hold without contributing motion to the Viewer.
         let live = !completed && !p.recovering;
+        if live && p.portal {
+            return None;
+        }
         if !p.owns(at, layout) {
             return live.then_some(PointerAction::Interrupt(None));
         }
