@@ -5,29 +5,12 @@ use crate::model::{DisplayRole, Rect};
 use crate::viewer_gesture::{PointerInput, STALE, Stamp, Token};
 use alloc::vec::Vec;
 
+mod motion;
 mod returning;
+use motion::visible;
 pub use returning::{PointerReturn, ReturnResult};
 
 type Point = (f64, f64);
-
-/// Use the union of the screens, not its bounding box. Keep a valid
-/// subpixel position and project a point in a gap to the nearest edge.
-fn visible(at: Point, users: &[Rect]) -> Option<Point> {
-    if users.iter().any(|r| r.contains(at)) {
-        return Some(at);
-    }
-    let distance = |(x, y): Point| (x - at.0) * (x - at.0) + (y - at.1) * (y - at.1);
-    users
-        .iter()
-        .filter(|r| r.width >= 1. && r.height >= 1.)
-        .map(|r| {
-            (
-                at.0.clamp(r.x, r.max_x() - 1.),
-                at.1.clamp(r.y, r.max_y() - 1.),
-            )
-        })
-        .min_by(|a, b| distance(*a).total_cmp(&distance(*b)))
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Grant(u64);
@@ -70,6 +53,8 @@ pub struct PointerLayout<'a> {
 }
 
 struct Placement {
+    viewport: Option<Rect>,
+    absolute: bool,
     held: Option<Held>,
     began: Stamp,
     recovering: bool,
@@ -195,6 +180,8 @@ impl PointerTurn {
         self.generation = self.generation.wrapping_add(1);
         let serial = ReleasePointer(self.generation);
         self.viewer = Some(Placement {
+            viewport: None,
+            absolute: false,
             held: None,
             began,
             recovering: false,
@@ -235,7 +222,9 @@ impl PointerTurn {
 
     pub fn drawn(&self, users: &[Rect]) -> Option<Point> {
         let p = self.viewer.as_ref()?;
-        p.held.as_ref()?;
+        if p.viewport.is_none() {
+            p.held.as_ref()?;
+        }
         p.point(users)
     }
 
@@ -326,14 +315,14 @@ impl PointerTurn {
             return live.then_some(PointerAction::Interrupt(None));
         }
         let delta = input.return_delta();
-        let (dx, dy) = delta.unwrap_or_default();
-        p.delta.0 += dx;
-        p.delta.1 += dy;
+        p.accumulate(at, delta);
         let home = p.event_point(users)?;
         // Location belongs to the placement even on up or a zero-delta
         // drag. Only a live placement may move the cursor or return it.
         Some(if !live {
             PointerAction::Remap(home)
+        } else if p.following(input, timestamp, home, layout) {
+            PointerAction::Follow(home)
         } else if let Some(held) = &p.held
             && matches!(input, PointerInput::LeftDrag(_) | PointerInput::LeftUp)
         {

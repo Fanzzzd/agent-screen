@@ -1,0 +1,237 @@
+use super::{
+    Placement, Point, PointerInput, PointerLayout, PointerTurn, Rect, ReleasePointer, Stamp, Token,
+};
+use crate::viewer_gesture::FOLLOW;
+
+/// Use the union of the screens, not its bounding box. Keep a valid
+/// subpixel position and project a point in a gap to the nearest edge.
+pub(super) fn visible(at: Point, users: &[Rect]) -> Option<Point> {
+    if users.iter().any(|r| r.contains(at)) {
+        return Some(at);
+    }
+    let distance = |(x, y): Point| (x - at.0) * (x - at.0) + (y - at.1) * (y - at.1);
+    users
+        .iter()
+        .filter(|r| r.width >= 1. && r.height >= 1.)
+        .map(|r| {
+            (
+                at.0.clamp(r.x, r.max_x() - 1.),
+                at.1.clamp(r.y, r.max_y() - 1.),
+            )
+        })
+        .min_by(|a, b| distance(*a).total_cmp(&distance(*b)))
+}
+
+impl PointerTurn {
+    pub(crate) fn track_release(
+        &mut self,
+        serial: ReleasePointer,
+        token: Token,
+        now: Stamp,
+        viewport: Rect,
+    ) -> bool {
+        if !self.track(serial, token, now, true) {
+            return false;
+        }
+        let Some(p) = self.viewer.as_mut() else {
+            return false;
+        };
+        p.viewport = Some(viewport);
+        true
+    }
+}
+
+impl Placement {
+    pub(super) fn following(
+        &self,
+        input: PointerInput,
+        time: Stamp,
+        home: Point,
+        layout: PointerLayout<'_>,
+    ) -> bool {
+        self.absolute
+            && matches!(input, PointerInput::Hover(_))
+            && time
+                .0
+                .checked_sub(self.began.0)
+                .is_some_and(|age| age < FOLLOW)
+            && self
+                .viewport
+                .is_some_and(|r| r.contains(self.origin) && r.contains(home))
+            && layout
+                .users
+                .iter()
+                .any(|r| r.contains(home) && r.contains(self.origin))
+    }
+    pub(super) fn accumulate(&mut self, at: Point, delta: Option<Point>) {
+        let Some((dx, dy)) = delta else { return };
+        if (dx, dy) == (0., 0.) {
+            return;
+        }
+        let current = (self.origin.0 + self.delta.0, self.origin.1 + self.delta.1);
+        // An absolute device can report the first move in the placed
+        // display's coordinates, with a delta measured from the User Display.
+        // The two endpoints are quantized separately by WindowServer.
+        if let Some(screen) = self.event_layout.iter().find(|r| r.contains(current))
+            && (self.absolute
+                || (self.display.contains((current.0 + dx, current.1 + dy))
+                    && (at.0 - dx - current.0).abs() <= 2.
+                    && (at.1 - dy - current.1).abs() <= 2.))
+        {
+            let x = screen.x + (at.0 - self.display.x) * screen.width / self.display.width;
+            let y = screen.y + (at.1 - self.display.y) * screen.height / self.display.height;
+            let (mx, my) = (x - current.0, y - current.1);
+            if self.absolute || mx * mx + my * my < dx * dx + dy * dy {
+                self.absolute = true;
+                self.delta = (x - self.origin.0, y - self.origin.1);
+                return;
+            }
+        }
+        self.delta.0 += dx;
+        self.delta.1 += dy;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{PointerAction, PointerInput, PointerLayout, PointerTurn, Rect, Stamp};
+    use core::time::Duration;
+
+    const USERS: &[Rect] = &[Rect::new(0., 0., 1280., 720.)];
+    const LAYOUT: PointerLayout<'static> = PointerLayout {
+        generation: 5,
+        users: USERS,
+    };
+    const TARGET: Rect = Rect::new(1280., -800., 1280., 800.);
+    fn time(ms: u64) -> Stamp {
+        Stamp(Duration::from_millis(ms))
+    }
+
+    #[test]
+    fn absolute_motion_after_placement_never_adds_the_display_offset_to_the_hand() {
+        for (origin, raw, delta, expected) in [
+            (
+                (563.492_187_5, 398.492_187_5),
+                (1_844.492_187_5, -356.113_281_25),
+                (1280., -754.),
+                (564.492_187_5, 399.498_046_875),
+            ),
+            (
+                (641.988_281_25, 429.992_187_5),
+                (1_920.992_187_5, -322.777_343_75),
+                (1279., -751.),
+                (640.992_187_5, 429.500_390_625),
+            ),
+        ] {
+            for completed in [false, true] {
+                let mut turn = PointerTurn::default();
+                let id = turn.place(TARGET, origin, time(1), LAYOUT).unwrap();
+                if completed {
+                    turn.released(id, Some(time(3)));
+                }
+                let action = turn.pointer_input(PointerInput::Motion(delta), time(2), raw, LAYOUT);
+                let pos = match action {
+                    Some(PointerAction::Remap(at)) if completed => at,
+                    Some(PointerAction::Interrupt(Some(at))) if !completed => at,
+                    other => panic!("unexpected action {other:?}"),
+                };
+                assert!((pos.0 - expected.0).abs() < 0.01 && (pos.1 - expected.1).abs() < 0.01);
+                if !completed {
+                    assert_eq!(turn.return_point(id, USERS), Some(pos));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_an_absolute_hover_in_the_same_view_can_follow_a_live_release() {
+        use crate::viewer_gesture::{Picture, ViewerGesture};
+        let mut g = ViewerGesture::default();
+        let viewport = Rect::new(500., 300., 200., 160.);
+        g.layout(
+            Some(Picture {
+                window: 1,
+                display: 2,
+                content: [0., 0., 200., 160.],
+                height: 160.,
+                bounds: TARGET,
+            }),
+            false,
+        );
+        let a = g.admit(g.snapshot().unwrap(), 0, (500., 300.)).unwrap();
+        let home = (563.492_187_5, 398.492_187_5);
+        let projected = (1_844.492_187_5, -356.113_281_25);
+        let hover = PointerInput::Hover((1280., -754.));
+        for (input, t, at, follows) in [
+            (hover, 2, projected, true),
+            (hover, 51, projected, false),
+            (PointerInput::Motion((1280., -754.)), 2, projected, false),
+            (
+                PointerInput::Hover((1480., -754.)),
+                2,
+                (projected.0 + 200., projected.1),
+                false,
+            ),
+            (PointerInput::LeftDrag((1280., -754.)), 2, projected, false),
+        ] {
+            let mut turn = PointerTurn::default();
+            let id = turn.place(TARGET, home, time(1), LAYOUT).unwrap();
+            assert!(turn.track_release(id, a.token, time(1), viewport));
+            let action = turn.pointer_input(input, time(t), at, LAYOUT);
+            assert_eq!(matches!(action, Some(PointerAction::Follow(_))), follows);
+            if follows {
+                let latest = turn.drawn(USERS).unwrap();
+                assert_eq!(
+                    turn.pointer_input(PointerInput::Down, time(3), TARGET.mid(), LAYOUT),
+                    Some(PointerAction::Interrupt(Some(latest)))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_relative_move_near_a_shared_edge_cannot_jump_to_the_opposite_edge() {
+        let mut turn = PointerTurn::default();
+        let adjacent = Rect::new(1280., 0., 1280., 720.);
+        let id = turn
+            .place(adjacent, (1279., 300.), time(1), LAYOUT)
+            .unwrap();
+        turn.pointer_input(
+            PointerInput::Motion((2., 0.)),
+            time(2),
+            (1281., 300.),
+            LAYOUT,
+        );
+        assert_eq!(turn.return_point(id, USERS), Some((1279., 300.)));
+    }
+
+    #[test]
+    fn absolute_device_projects_to_the_original_display_on_the_left() {
+        let layout = PointerLayout {
+            generation: 3,
+            users: &[Rect::new(-1600., 100., 1600., 900.), USERS[0]],
+        };
+        let mut turn = PointerTurn::default();
+        let id = turn.place(TARGET, (-805., 548.), time(1), layout).unwrap();
+        turn.pointer_input(
+            PointerInput::Motion((2725., -948.)),
+            time(2),
+            TARGET.mid(),
+            layout,
+        );
+        assert_eq!(turn.return_point(id, layout.users), Some((-800., 550.)));
+    }
+
+    #[test]
+    fn relative_motion_uses_device_delta_even_when_the_event_is_on_the_hidden_display() {
+        let mut turn = PointerTurn::default();
+        let id = turn.place(TARGET, (641., 430.), time(1), LAYOUT).unwrap();
+        turn.pointer_input(
+            PointerInput::Motion((-4., 2.)),
+            time(2),
+            TARGET.mid(),
+            LAYOUT,
+        );
+        assert_eq!(turn.return_point(id, USERS), Some((637., 432.)));
+    }
+}

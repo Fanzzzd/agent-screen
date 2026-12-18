@@ -98,14 +98,19 @@ pub(crate) fn post_viewer(post: Post, point: CGPoint, send: impl FnOnce()) -> bo
     let reservation = check.and_then(|()| {
         let saved = home?;
         let current = super::cursor_location().ok_or("cursor_unavailable")?;
-        if saved != current {
-            return Err("cursor_moved");
-        }
+        gesture.check_return_point(post.token, saved, current)?;
         with_pointer_layout(|layout| {
             if change.reconfiguring || change.generation != layout.generation {
                 return Err("layout_changed");
             }
-            turn.place(bounds, saved, now(), layout)
+            if !layout
+                .users
+                .iter()
+                .any(|r| r.contains(saved) && r.contains(current))
+            {
+                return Err("screen_changed");
+            }
+            turn.place(bounds, current, now(), layout)
                 .inspect(|_| turn.sync_busy())
                 .ok_or("placement_unavailable")
         })
@@ -119,6 +124,9 @@ pub(crate) fn post_viewer(post: Post, point: CGPoint, send: impl FnOnce()) -> bo
         Err(reason) => reason,
         Ok((serial, stamp)) => {
             send();
+            if home.ok() != with_user_displays(|users| turn.return_point(serial, users)) {
+                cursor::follow();
+            }
             gesture.stop_tracking(post.token);
             super::release_log::placed(post.token, serial, stamp);
             click_diagnostics::emit(|| Event::Placement { refusal: None });
@@ -259,7 +267,11 @@ pub(super) fn preempt(turn: &mut PointerTurn) -> Option<Point> {
 }
 
 /// Invalidate even a queued up before the tap tests the next press.
-pub(crate) fn interrupt_viewer(input: PointerInput, timestamp: Stamp, at: Point) -> TapPoint {
+pub(crate) fn interrupt_viewer(
+    input: PointerInput,
+    timestamp: Stamp,
+    at: Point,
+) -> Option<TapPoint> {
     let mut gesture = GESTURE.lock();
     let mut turn = lock_turn();
     let action = with_pointer_layout(|layout| turn.pointer_input(input, timestamp, at, layout));
@@ -270,7 +282,13 @@ pub(crate) fn interrupt_viewer(input: PointerInput, timestamp: Stamp, at: Point)
         preempt(&mut turn);
     });
     gesture.sample(input, timestamp, point);
-    point
+    if matches!(
+        (input, action),
+        (PointerInput::Hover(_), Some(PointerAction::Follow(_)))
+    ) {
+        return None;
+    }
+    Some(point)
 }
 
 fn apply_action(action: Option<&PointerAction>, at: Point, interrupt: impl FnOnce()) -> TapPoint {

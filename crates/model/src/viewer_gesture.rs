@@ -8,8 +8,10 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 mod placement;
+mod release_motion;
 use placement::within_click_slop;
 pub use placement::{STALE, Stamp};
+pub(crate) use release_motion::FOLLOW;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct SampleId(u64);
@@ -135,6 +137,7 @@ impl GrabProgress {
 
 #[derive(Clone, Copy, Debug)]
 pub enum PointerInput {
+    Hover(Point),
     Motion(Point),
     LeftDrag(Point),
     LeftUp,
@@ -146,9 +149,13 @@ pub enum PointerInput {
 impl PointerInput {
     pub fn return_delta(self) -> Option<Point> {
         match self {
-            Self::Motion(delta) | Self::LeftDrag(delta) if delta != (0., 0.) => Some(delta),
+            Self::Hover(delta) | Self::Motion(delta) | Self::LeftDrag(delta)
+                if delta != (0., 0.) =>
+            {
+                Some(delta)
+            }
             Self::Down | Self::Scroll => Some((0., 0.)),
-            Self::Motion(_) | Self::LeftDrag(_) | Self::LeftUp | Self::Up => None,
+            Self::Hover(_) | Self::Motion(_) | Self::LeftDrag(_) | Self::LeftUp | Self::Up => None,
         }
     }
 }
@@ -197,6 +204,7 @@ pub struct ViewerGesture {
     sample_id: SampleId,
     sampled_at: Option<Stamp>,
     passed_left: Option<PassedLeft>,
+    release_motion: Option<release_motion::Trail>,
     picture: Option<Picture>,
     // Routing receipts for swallowed hardware events, including a menu
     // dismissal. Only an admitted, forwarded down creates a Press.
@@ -236,6 +244,7 @@ impl ViewerGesture {
     }
 
     pub fn interrupt_release(&mut self) {
+        self.release_motion = None;
         self.tracking = None;
         self.passed_left = None;
     }
@@ -314,6 +323,7 @@ impl ViewerGesture {
         let receipt = hit.and_then(|(snapshot, origin)| self.admit(snapshot, button, origin));
         *self.captured.get_mut(index)? = receipt;
         if index == 0 {
+            self.release_motion = None;
             self.tracking = receipt;
             self.passed_left =
                 (receipt.is_none() && self.picture.is_some()).then_some(PassedLeft::Down(at));

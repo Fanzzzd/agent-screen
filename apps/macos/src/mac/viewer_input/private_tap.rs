@@ -265,7 +265,9 @@ unsafe extern "C-unwind" fn private_press_seen(
     }
     let capture = Capture::read(cg);
     let timestamp = capture.decoded.unwrap_or(Stamp(std::time::Duration::ZERO));
-    let point = restore_before_input(kind, cg, timestamp);
+    let Some(point) = restore_before_input(kind, cg, timestamp) else {
+        return std::ptr::null_mut();
+    };
     let Some(press) = private_kind(kind, cg) else {
         return event.as_ptr();
     };
@@ -342,7 +344,7 @@ fn restore_before_input(
     kind: objc2_core_graphics::CGEventType,
     event: &objc2_core_graphics::CGEvent,
     timestamp: Stamp,
-) -> TapPoint {
+) -> Option<TapPoint> {
     use agent_screen_model::viewer_gesture::PointerInput;
     use objc2_core_graphics::{CGEvent, CGEventField as F, CGEventType as T};
     let location = CGEvent::location(Some(event));
@@ -355,6 +357,8 @@ fn restore_before_input(
             );
             if kind == T::LeftMouseDragged {
                 PointerInput::LeftDrag(delta)
+            } else if kind == T::MouseMoved {
+                PointerInput::Hover(delta)
             } else {
                 PointerInput::Motion(delta)
             }
@@ -363,13 +367,13 @@ fn restore_before_input(
         T::ScrollWheel => PointerInput::Scroll,
         T::LeftMouseUp => PointerInput::LeftUp,
         T::RightMouseUp | T::OtherMouseUp => PointerInput::Up,
-        _ => return TapPoint::Raw(at),
+        _ => return Some(TapPoint::Raw(at)),
     };
-    let point = crate::mac::real_input::interrupt_viewer(input, timestamp, at);
+    let point = crate::mac::real_input::interrupt_viewer(input, timestamp, at)?;
     if let TapPoint::Remapped((x, y)) = point {
         CGEvent::set_location(Some(event), objc2_core_foundation::CGPoint::new(x, y));
     }
-    point
+    Some(point)
 }
 
 pub(super) fn is_release(kind: NSEventType) -> bool {

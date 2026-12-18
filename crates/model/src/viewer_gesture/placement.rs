@@ -95,7 +95,8 @@ impl ViewerGesture {
         now: Stamp,
     ) -> Result<(), &'static str> {
         self.check_placement(post, bounds, now)?;
-        turn.track(serial, post.token, now, post.phase == Phase::Up)
+        let viewport = self.tracking.ok_or("tracking_interrupted")?.viewport();
+        turn.track_release(serial, post.token, now, viewport)
             .then_some(())
             .ok_or("tracking_refused")
     }
@@ -103,6 +104,14 @@ impl ViewerGesture {
     /// Called before the tap queues this event. Samples keep their HID
     /// time through main dispatch and delivery on the worker.
     pub fn sample(&mut self, input: PointerInput, stamp: Stamp, point: TapPoint) {
+        let input = if let PointerInput::Hover(delta) = input {
+            if self.follow_release(stamp, point) {
+                return;
+            }
+            PointerInput::Motion(delta)
+        } else {
+            input
+        };
         self.passed_left = match (self.passed_left, input) {
             (Some(PassedLeft::Down(start)), PointerInput::LeftDrag(_))
                 if within_click_slop(start, point.location()) =>
@@ -169,7 +178,7 @@ impl ViewerGesture {
         if sample.fresh_at(stamp).is_ok()
             && sample.fresh_at(observed).is_ok()
             && within_click_slop(point, at)
-            && within_click_slop(point, cursor)
+            && self.release_matches(receipt, point, cursor, observed)
         {
             self.tracking = Some(receipt);
             self.sampled_at = Some(observed);
@@ -197,6 +206,7 @@ impl ViewerGesture {
             return Err("picture_changed");
         }
         self.sampled_at.ok_or("missing_hid_time")?.fresh_at(now)?;
+        self.check_trail(post.token, now)?;
         if post.moved {
             return Err("drag");
         }

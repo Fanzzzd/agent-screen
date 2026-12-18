@@ -144,6 +144,13 @@ fn admission(event: &NSEvent, mtm: MainThreadMarker) -> Option<Admission> {
             ))
         })
         .flatten();
+    let origin = (event.r#type() == NSEventType::LeftMouseDown).then(|| {
+        let frame = window.frame();
+        (
+            frame.origin.x,
+            native::primary_height() - frame.origin.y - frame.size.height,
+        )
+    });
     let mut g = GESTURE.lock();
     match event.r#type() {
         NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown => {
@@ -151,7 +158,7 @@ fn admission(event: &NSEvent, mtm: MainThreadMarker) -> Option<Admission> {
             if snapshot.0.window != id {
                 return None;
             }
-            g.admit(snapshot, number, (0., 0.))
+            g.admit(snapshot, number, origin.unwrap_or_default())
         }
         _ => {
             let a = g.active(number).filter(|a| a.picture.window == id)?;
@@ -213,8 +220,6 @@ fn handle_event(event: &NSEvent, mtm: MainThreadMarker, taken: Option<Admission>
             return true;
         }
     }
-    // Whether this press hits a list or panel on the display. Only key
-    // events are replayed, so a replay never needs it.
     let click = if down && receipt.is_some() {
         Click::begin()
     } else {
@@ -230,6 +235,7 @@ fn handle_event(event: &NSEvent, mtm: MainThreadMarker, taken: Option<Admission>
             });
         });
     }
+    // Only keys are replayed, so replay needs no list lookup.
     let mut list_press = false;
     if !REPLAYING.with(Cell::get) && down {
         // Outside the state: a window becoming key draws at once, and its
