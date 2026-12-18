@@ -177,7 +177,7 @@ pub(super) fn event_button_slot(event: &CGEvent) -> Option<(bool, usize)> {
     button_slot_change(kind, button_number)
 }
 
-fn button_slot_change(kind: CGEventType, button_number: i64) -> Option<(bool, usize)> {
+pub(crate) fn button_slot_change(kind: CGEventType, button_number: i64) -> Option<(bool, usize)> {
     Some(match kind {
         CGEventType::LeftMouseDown => (true, 0),
         CGEventType::LeftMouseUp => (false, 0),

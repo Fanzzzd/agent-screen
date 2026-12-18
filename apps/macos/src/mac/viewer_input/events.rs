@@ -151,9 +151,12 @@ fn admission(event: &NSEvent, mtm: MainThreadMarker) -> Option<Admission> {
             native::primary_height() - frame.origin.y - frame.size.height,
         )
     });
-    let mut g = GESTURE.lock();
     match event.r#type() {
         NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown => {
+            if !INJECTING.with(Cell::get) && super::private_tap::dismissed_menu(number) {
+                return None;
+            }
+            let mut g = GESTURE.lock();
             let snapshot = g.snapshot()?;
             if snapshot.0.window != id {
                 return None;
@@ -161,6 +164,7 @@ fn admission(event: &NSEvent, mtm: MainThreadMarker) -> Option<Admission> {
             g.admit(snapshot, number, origin.unwrap_or_default())
         }
         _ => {
+            let mut g = GESTURE.lock();
             let a = g.active(number).filter(|a| a.picture.window == id)?;
             if let Some((stamp, point, observed, cursor)) = local_up {
                 g.confirm_local_up(a, stamp, point, observed, cursor);

@@ -209,6 +209,17 @@ mod above_tests {
     }
 
     #[test]
+    fn a_menu_beside_the_viewer_takes_the_next_uncovered_press() {
+        let viewer = Rect::new(100., 100., 400., 300.);
+        let menu = Rect::new(600., 100., 150., 150.);
+        let mut scan = AboveScan::new(77, viewer.mid(), 500, &[]);
+        scan.visit(42, 9, scan.popup_level, menu, || 1., String::new);
+        scan.visit(500, 77, 3, viewer, || 1., String::new);
+        let probe = scan.probe(|_| Some(77)).unwrap();
+        assert!(!probe.covered && probe.menu);
+    }
+
+    #[test]
     fn high_layer_windows_block_only_when_they_receive_the_hit() {
         let viewer = Rect::new(100., 100., 400., 300.);
         for (pid, offset) in [(42, 0), (500, 1)] {

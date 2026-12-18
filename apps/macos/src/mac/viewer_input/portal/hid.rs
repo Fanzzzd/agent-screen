@@ -176,9 +176,8 @@ fn route_event(
         && let (Some(window), Some(at)) = (rt.model.active_window(), rt.model.surrogate())
     {
         let visit = rt.visit;
-        let scanned = rt.last_occluder_refresh.is_some();
         drop(rt);
-        if let Some(handled) = revalidate_occlusion(cg, visit, window, at, scanned) {
+        if let Some(handled) = revalidate_occlusion(cg, visit, window, at, probe) {
             return Some(handled);
         }
         rt = PORTAL.lock();
@@ -302,12 +301,11 @@ fn revalidate_occlusion(
     visit: u64,
     window: u32,
     surrogate: Point,
-    scanned: bool,
+    probe: &mut HitTest,
 ) -> Option<bool> {
-    if scanned && cg::hit_window_at(surrogate) == Some(window) {
-        return None;
-    }
-    if cg::above(window, surrogate).is_some_and(|p| !p.covered && !p.menu) {
+    // A native menu anywhere on the user's screens takes the dismissal
+    // press even when WindowServer still hits the Viewer at this point.
+    if probe.unobstructed(window, surrogate).is_some() {
         return None;
     }
     let users = &current_user_displays();
@@ -508,10 +506,7 @@ fn try_enter_and_route(
         if event_kind == PortalEventKind::Move && cg::hit_window_at(at) == Some(geometry.window) {
             geometry
         } else {
-            let (bounds, covered, menu) = probe.above(geometry.window, at)?;
-            if covered || menu {
-                return None;
-            }
+            let bounds = probe.unobstructed(geometry.window, at)?;
             rebase_geometry_to_window(geometry, bounds)
         };
     let change = cg::display_change_state();
