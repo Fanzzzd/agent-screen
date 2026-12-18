@@ -208,7 +208,7 @@ struct ActivePortal {
     geometry: PortalGeometry,
     virtual_pos: Point,
     entered_at: Stamp,
-    seen_on_agent: bool,
+    entry_warp: Option<Point>,
     motion_mode: MotionMode,
     last_target: Point,
     buttons: u32,
@@ -311,7 +311,7 @@ impl ViewerPortal {
             geometry,
             virtual_pos: at,
             entered_at: timestamp,
-            seen_on_agent: false,
+            entry_warp: Some(target),
             motion_mode: MotionMode::Unknown,
             last_target: target,
             buttons: 0,
@@ -440,7 +440,7 @@ impl ViewerPortal {
             (active.advance_on_agent(input.raw, delta, users), true)
         } else {
             let on_user = users.iter().any(|r| r.contains(input.raw));
-            let in_grace = !active.seen_on_agent
+            let in_grace = active.entry_warp.is_some()
                 && input.timestamp.0 <= active.entered_at.0.saturating_add(ENTRY_WARP_GRACE);
             if in_grace && (geometry.entry.contains(input.raw) || active.buttons != 0) {
                 (input.raw, !on_user)

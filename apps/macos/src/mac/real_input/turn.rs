@@ -1,6 +1,7 @@
 use super::{CGAssociateMouseAndMouseCursorPosition, CGWarpMouseCursorPosition, watching};
 use agent_screen_model::pointer_turn::{PointerTurn, Session};
 use objc2_core_foundation::CGPoint;
+use objc2_core_graphics::{CGEventSource, CGEventSourceStateID};
 use parking_lot::Mutex;
 use std::sync::LazyLock;
 
@@ -41,10 +42,18 @@ pub(in crate::mac) fn lock_turn_for_portal() -> TurnGuard {
 }
 
 pub(in crate::mac) fn warp_cursor_raw(to: (f64, f64)) -> bool {
+    // Quartz snapshots the session source's suppression interval at warp
+    // time. Re-association alone leaves up to 250 ms of motion frozen.
+    let source = CGEventSource::new(CGEventSourceStateID::CombinedSessionState);
+    let saved = source.as_deref().map(|s| {
+        let interval = CGEventSource::local_events_suppression_interval(Some(s));
+        CGEventSource::set_local_events_suppression_interval(Some(s), 0.);
+        interval
+    });
     let ok = warp(to);
-    if ok {
-        // Re-associate immediately so macOS does not engage its 250 ms local
-        // hardware event suppression timer after `CGWarpMouseCursorPosition`.
+    if let Some(interval) = saved {
+        CGEventSource::set_local_events_suppression_interval(source.as_deref(), interval);
+    } else if ok {
         let _ = associate();
     }
     ok

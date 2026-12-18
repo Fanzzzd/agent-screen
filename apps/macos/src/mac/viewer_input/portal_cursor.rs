@@ -199,7 +199,20 @@ fn refresh_shape_if_changed() {
     if up_to_date {
         return;
     }
-    draw(&view, &window, desired.at, seed);
+    draw(&view, &window, desired.at, seed, true);
+}
+
+/// Attach an invisible, sized layer before the first cursor handoff. Loading
+/// the cursor image and its backing contents can take a frame on a cold view.
+pub(super) fn prepare(at: (f64, f64)) {
+    if VISIBLE.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some(view) = super::cursor_host()
+        && let Some(window) = view.window()
+    {
+        draw(&view, &window, at, CGSCurrentCursorSeed(), false);
+    }
 }
 
 fn apply_desired() {
@@ -219,7 +232,7 @@ fn apply_desired() {
         hide_layer();
         return;
     };
-    draw(&view, &window, desired.at, CGSCurrentCursorSeed());
+    draw(&view, &window, desired.at, CGSCurrentCursorSeed(), true);
 }
 
 fn fetch_cursor_shape(backing: f64) -> (NSSize, NSPoint, f64, Retained<AnyObject>) {
@@ -244,7 +257,7 @@ fn fetch_cursor_shape(backing: f64) -> (NSSize, NSPoint, f64, Retained<AnyObject
     (size, hot, scale, contents)
 }
 
-fn draw(view: &NSView, window: &NSWindow, at: (f64, f64), seed: i32) {
+fn draw(view: &NSView, window: &NSWindow, at: (f64, f64), seed: i32, visible: bool) {
     let Some(host) = view.layer() else {
         hide_layer();
         return;
@@ -266,6 +279,7 @@ fn draw(view: &NSView, window: &NSWindow, at: (f64, f64), seed: i32) {
             .is_none_or(|state| state.shape_key != Some(key))
     });
     let refreshed = needs_shape.then(|| fetch_cursor_shape(backing));
+    let mut showing = false;
     with_disabled_actions(|| {
         CURSOR.with(|slot| {
             let mut slot = slot.borrow_mut();
@@ -290,9 +304,13 @@ fn draw(view: &NSView, window: &NSWindow, at: (f64, f64), seed: i32) {
             }
             let origin = frame_origin(point, state.size, state.hot, view.isFlipped());
             state.layer.setFrame(NSRect::new(origin, state.size));
-            state.layer.setHidden(false);
+            showing = visible && state.layer.isHidden();
+            state.layer.setHidden(!visible);
         });
     });
+    if showing {
+        CATransaction::flush();
+    }
 }
 
 fn frame_origin(point: NSPoint, size: NSSize, hot: NSPoint, flipped: bool) -> NSPoint {
@@ -305,13 +323,18 @@ fn frame_origin(point: NSPoint, size: NSSize, hot: NSPoint, flipped: bool) -> NS
 }
 
 fn hide_layer() {
-    CURSOR.with(|slot| {
+    let changed = CURSOR.with(|slot| {
         if let Some(state) = slot.borrow().as_ref()
             && !state.layer.isHidden()
         {
             with_disabled_actions(|| state.layer.setHidden(true));
+            return true;
         }
+        false
     });
+    if changed {
+        CATransaction::flush();
+    }
 }
 
 #[cfg(test)]

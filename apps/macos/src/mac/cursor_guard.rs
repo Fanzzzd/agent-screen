@@ -527,6 +527,16 @@ fn check_and_pull_back(
                     Decision::Keep { last_good } => Some(last_good),
                     Decision::Ignore => None,
                     Decision::PullBack { to } => {
+                        let to = turn
+                            .portal_recovery_point(
+                                super::clock::now(),
+                                live_at,
+                                PointerLayout {
+                                    generation: layout_generation,
+                                    users: &live_layout.users,
+                                },
+                            )
+                            .unwrap_or(to);
                         let to = super::real_input::returning::guard(
                             turn,
                             current,

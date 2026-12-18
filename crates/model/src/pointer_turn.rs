@@ -56,6 +56,7 @@ struct Placement {
     viewport: Option<Rect>,
     absolute: bool,
     portal: bool,
+    clipped_motion: Option<Point>,
     held: Option<Held>,
     began: Stamp,
     recovering: bool,
@@ -285,10 +286,12 @@ impl PointerTurn {
         layout: PointerLayout<'_>,
     ) -> Option<PointerAction> {
         let users = layout.users;
+        let follows_exit = matches!(input, PointerInput::Hover(_))
+            && self.recent_portal(timestamp, layout).is_some();
         let queued = self
             .returned
             .as_mut()
-            .filter(|(p, end)| (p.began..=*end).contains(&timestamp));
+            .filter(|(p, end)| follows_exit || (p.began..=*end).contains(&timestamp));
         let (p, completed) = match queued {
             Some((p, _)) => (p, true),
             None => (self.viewer.as_mut()?, false),
@@ -299,10 +302,13 @@ impl PointerTurn {
         if live && p.portal {
             return None;
         }
-        if !p.owns(at, layout) {
+        let delta = input.return_delta();
+        if !(p.owns(at, layout) || completed && p.continues_across_edge(at, delta, layout)) {
+            if follows_exit && users.iter().any(|r| r.contains(at)) {
+                self.returned = None;
+            }
             return live.then_some(PointerAction::Interrupt(None));
         }
-        let delta = input.return_delta();
         p.accumulate(at, delta);
         let home = p.event_point(users)?;
         // Location belongs to the placement even on up or a zero-delta

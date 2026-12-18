@@ -41,6 +41,7 @@ impl PointerTurn {
             viewport: None,
             absolute: false,
             portal,
+            clipped_motion: None,
             held: None,
             began,
             recovering: false,
@@ -95,6 +96,32 @@ impl PointerTurn {
         self.viewer.as_ref().filter(|p| p.portal).map(|p| p.serial)
     }
 
+    pub(super) fn recent_portal(
+        &self,
+        now: Stamp,
+        layout: PointerLayout<'_>,
+    ) -> Option<&Placement> {
+        let (p, ended) = self.returned.as_ref()?;
+        (p.portal
+            && p.serial.0 == self.generation
+            && p.display_generation == layout.generation
+            && self.can_place()
+            && now.0.checked_sub(ended.0)? <= FOLLOW)
+            .then_some(p)
+    }
+
+    /// While `WindowServer` drains the old display, the guard must use the
+    /// exit position, even if it last saw a good point at the opposite edge.
+    pub fn portal_recovery_point(
+        &self,
+        now: Stamp,
+        at: Point,
+        layout: PointerLayout<'_>,
+    ) -> Option<Point> {
+        let p = self.recent_portal(now, layout)?;
+        p.owns(at, layout).then(|| p.point(layout.users))?
+    }
+
     pub(crate) fn track_release(
         &mut self,
         serial: ReleasePointer,
@@ -114,6 +141,32 @@ impl PointerTurn {
 }
 
 impl Placement {
+    // WindowServer can clip a packet in a display gap to the nearest user
+    // edge. A queued successor then measures its delta from that clipped
+    // position. Quartz rounds those deltas to whole points.
+    pub(super) fn continues_across_edge(
+        &mut self,
+        at: Point,
+        delta: Option<Point>,
+        layout: PointerLayout<'_>,
+    ) -> bool {
+        let Some((dx, dy)) = delta else { return false };
+        if !self.portal || self.display_generation != layout.generation || (dx, dy) == (0., 0.) {
+            return false;
+        }
+        let from = (at.0 - dx, at.1 - dy);
+        let clipped = self
+            .clipped_motion
+            .take()
+            .is_some_and(|(x, y)| (x - from.0).abs() <= 1. && (y - from.1).abs() <= 1.);
+        if !clipped && (!self.display.contains(from) || layout.users.iter().any(|r| r.contains(at)))
+        {
+            return false;
+        }
+        self.clipped_motion = visible(at, layout.users);
+        true
+    }
+
     pub(super) fn following(
         &self,
         input: PointerInput,
@@ -348,6 +401,105 @@ mod tests {
                 TARGET.mid(),
                 LAYOUT
             ),
+            None
+        );
+    }
+
+    #[test]
+    fn queued_portal_motion_across_the_display_edge_continues_from_the_exit() {
+        let layout = PointerLayout {
+            generation: 5,
+            users: &[Rect::new(0., 0., 1728., 1117.)],
+        };
+        let mut turn = PointerTurn::default();
+        let display = Rect::new(1728., -1117., 1728., 1117.);
+        let serial = turn
+            .enter_portal(display, (1100., 712.), time(1), layout)
+            .unwrap();
+        turn.update_portal_return(serial, (335.5, 712.));
+        turn.released(serial, Some(time(20)));
+        let edge = (1726.59, -370.26);
+        let left = PointerInput::Hover((-9., 0.));
+        assert_eq!(
+            turn.pointer_input(left, time(15), edge, layout),
+            Some(PointerAction::Remap((326.5, 712.)))
+        );
+        assert_eq!(
+            turn.pointer_input(left, time(16), (300., 712.), layout),
+            None
+        );
+        assert_eq!(
+            turn.pointer_input(left, time(17), (1000., -370.), layout),
+            None
+        );
+        assert_eq!(
+            turn.pointer_input(
+                left,
+                time(18),
+                edge,
+                PointerLayout {
+                    generation: 6,
+                    ..layout
+                }
+            ),
+            None
+        );
+        assert_eq!(turn.pointer_input(left, time(80), edge, layout), None);
+    }
+
+    #[test]
+    fn the_next_packet_can_start_at_the_screen_edge_where_the_gap_was_clipped() {
+        let mut turn = PointerTurn::default();
+        let serial = turn
+            .enter_portal(TARGET, (500., 300.), time(1), LAYOUT)
+            .unwrap();
+        turn.update_portal_return(serial, (336., 300.));
+        turn.released(serial, Some(time(20)));
+        let left = PointerInput::Hover((-4., 0.));
+        for (ms, raw, x) in [
+            (18, (1278.57, -370.), 332.),
+            (23, (1274.70, 0.), 328.),
+            (31, (1270.80, 0.), 324.),
+        ] {
+            assert_eq!(
+                turn.pointer_input(left, time(ms), raw, LAYOUT),
+                Some(PointerAction::Remap((x, 300.)))
+            );
+        }
+        assert_eq!(turn.pointer_input(left, time(33), (310., 0.), LAYOUT), None);
+    }
+
+    #[test]
+    fn late_relative_motion_follows_the_exit_only_until_user_screen_input() {
+        let mut turn = PointerTurn::default();
+        let serial = turn
+            .enter_portal(TARGET, (105., 300.), time(1), LAYOUT)
+            .unwrap();
+        turn.update_portal_return(serial, (745., 300.));
+        turn.released(serial, Some(time(20)));
+        let right = PointerInput::Hover((4., 0.));
+        assert_eq!(
+            turn.portal_recovery_point(time(21), TARGET.mid(), LAYOUT),
+            Some((745., 300.))
+        );
+        assert_eq!(
+            turn.pointer_input(right, time(24), (2555., -300.), LAYOUT),
+            Some(PointerAction::Remap((749., 300.)))
+        );
+        assert_eq!(
+            turn.pointer_input(right, time(32), (2562., -300.), LAYOUT),
+            Some(PointerAction::Remap((753., 300.)))
+        );
+        assert_eq!(
+            turn.pointer_input(right, time(33), (757., 300.), LAYOUT),
+            None
+        );
+        assert_eq!(
+            turn.portal_recovery_point(time(34), TARGET.mid(), LAYOUT),
+            None
+        );
+        assert_eq!(
+            turn.pointer_input(right, time(34), (2559., -300.), LAYOUT),
             None
         );
     }

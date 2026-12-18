@@ -260,11 +260,19 @@ fn drain_any_exit_locked(
 
 /// Update live Viewer screen-space geometry. Must be called outside `STATE`.
 pub(crate) fn publish_geometry(next: Option<PortalGeometry>) {
+    let prepare;
     let exited = {
         let mut rt = PORTAL.lock();
         if rt.model.geometry() == next {
             return;
         }
+        prepare = next.filter(|g| {
+            g.can_enter()
+                && !rt
+                    .model
+                    .geometry()
+                    .is_some_and(|old| old.can_enter() && old.window == g.window)
+        });
         let users = current_user_displays();
         if let Some(exit_to) = rt.model.set_geometry(next, &users) {
             let mut turn = real_input::lock_turn_for_portal();
@@ -285,6 +293,9 @@ pub(crate) fn publish_geometry(next: Option<PortalGeometry>) {
     };
     if let Some((to, retry)) = exited {
         finish_exit_after_locks(to, retry);
+    }
+    if let Some(g) = prepare {
+        portal_cursor::prepare(g.entry.mid());
     }
 }
 

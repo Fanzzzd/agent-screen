@@ -236,6 +236,37 @@ fn relative_motion_excludes_the_entry_warp_from_the_first_delta() {
 }
 
 #[test]
+fn queued_user_move_does_not_turn_the_entry_warp_into_motion() {
+    let users = &[Rect::new(0., 0., 1728., 1117.)];
+    let picture = Rect::new(338.52, 257., 1051.96, 680.);
+    let bounds = Rect::new(1728., -1117., 1728., 1117.);
+    let g = PortalGeometry::new(7, 42, picture, bounds, 24., true);
+    let mut portal = ViewerPortal::new();
+    portal.set_geometry(Some(g), users);
+    portal
+        .activate(g, (340., 712.), t(0), users, vec![])
+        .unwrap();
+    let mut immediate = portal.clone();
+    let step = immediate.step(mv((1730., -370.), (1394., -1081.), 8), users);
+    let PortalStep::Route { surrogate, .. } = step else {
+        panic!("unexpected exit on first move: {step:?}");
+    };
+    assert_close(surrogate, (340., 712.), 1.);
+    for (raw, delta, ms, x) in [
+        ((344., 712.), (4., 0.), 8, 344.),
+        ((1734., -370.), (1394., -1081.), 16, 348.),
+        ((1739., -370.), (5., 0.), 24, 353.),
+    ] {
+        let step = portal.step(mv(raw, delta, ms), users);
+        let PortalStep::Route { surrogate, .. } = step else {
+            panic!("unexpected exit at {ms} ms: {step:?}");
+        };
+        assert_close(surrogate, (x, 712.), 1.);
+    }
+    assert_eq!(portal.motion_mode(), Some(MotionMode::Relative));
+}
+
+#[test]
 fn relative_drag_across_a_shared_display_edge_keeps_its_release() {
     let mut portal = ViewerPortal::new();
     let bounds = Rect::new(1280., 0., 1280., 800.);

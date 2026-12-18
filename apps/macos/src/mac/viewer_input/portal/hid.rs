@@ -323,9 +323,11 @@ struct RouteReq {
 
 // WindowServer moves the cursor with a rewritten HID motion event. Buttons
 // and scrolls do not move it. Correct display crossings before delivery.
-fn needs_warp(kind: PortalEventKind, bounds: Rect, raw: Point, target: Point) -> bool {
-    if !bounds.contains(raw) {
-        return true;
+fn needs_warp(kind: PortalEventKind, g: &PortalGeometry, raw: Point, target: Point) -> bool {
+    if !g.display_bounds.contains(raw) {
+        // A queued move on the Viewer predates the entry warp. Warping again
+        // changes the origin of the next hardware delta while it is in flight.
+        return kind != PortalEventKind::Move || !g.entry.contains(raw);
     }
     match kind {
         PortalEventKind::Move | PortalEventKind::Drag(_) => false,
@@ -355,7 +357,10 @@ fn prepare_route_locked(rt: &mut PortalRuntime, cg: &CGEvent, req: &RouteReq) ->
     if report_motion || req.takes_over {
         rt.last_motion_report = Some(Instant::now());
     }
-    if geom.is_some_and(|g| needs_warp(req.event_kind, g.display_bounds, req.raw, req.target)) {
+    if geom
+        .as_ref()
+        .is_some_and(|g| needs_warp(req.event_kind, g, req.raw, req.target))
+    {
         let _turn = real_input::lock_turn_for_portal();
         let _ = real_input::warp_cursor_raw(req.target);
     }
@@ -547,7 +552,12 @@ fn activate_portal_locked(
     if p.live_geom != p.geometry {
         let _ = rt.model.set_geometry(Some(p.live_geom), &users);
     }
+    // The hardware cursor leaves the Viewer as soon as Quartz warps it.
+    // Queue the layer change first so AppKit can commit it concurrently.
+    let visit = NEXT_VISIT.fetch_add(1, Ordering::Relaxed) + 1;
+    portal_cursor::begin_visit(visit, p.at);
     if !real_input::warp_cursor_raw(p.target) {
+        portal_cursor::end_visit(visit);
         turn.released(serial, None);
         return None;
     }
@@ -555,11 +565,11 @@ fn activate_portal_locked(
         rt.model
             .activate(p.live_geom, p.at, p.timestamp, &users, occluders)
     else {
+        portal_cursor::end_visit(visit);
         let _ = real_input::warp_cursor_raw(p.at);
         turn.released(serial, None);
         return None;
     };
-    let visit = NEXT_VISIT.fetch_add(1, Ordering::Relaxed) + 1;
     rt.visit = visit;
     rt.serial = Some(serial);
     rt.last_occluder_refresh = (!p.direct_hover).then(Instant::now);
@@ -569,7 +579,6 @@ fn activate_portal_locked(
     publish_panic_home(true, p.at);
     native::set_portal_mouse_window(Some(p.live_geom.window));
     turn.sync_busy();
-    portal_cursor::begin_visit(visit, p.at);
     CGEvent::set_location(
         Some(cg),
         CGPoint::new(activated_target.0, activated_target.1),
