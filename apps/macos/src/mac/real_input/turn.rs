@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 static TURN: LazyLock<Mutex<PointerTurn>> = LazyLock::new(Mutex::default);
 
-pub(super) struct TurnGuard(parking_lot::MutexGuard<'static, PointerTurn>);
+pub(in crate::mac) struct TurnGuard(parking_lot::MutexGuard<'static, PointerTurn>);
 impl std::ops::Deref for TurnGuard {
     type Target = PointerTurn;
     fn deref(&self) -> &PointerTurn {
@@ -19,7 +19,7 @@ impl std::ops::DerefMut for TurnGuard {
     }
 }
 impl TurnGuard {
-    pub(super) fn sync_busy(&self) {
+    pub(in crate::mac) fn sync_busy(&self) {
         use crate::mac::activation_hold::{Slot, set_slot};
         set_slot(Slot::Turn, self.is_busy());
     }
@@ -34,6 +34,20 @@ pub(super) fn lock_turn() -> TurnGuard {
 }
 fn try_lock_turn() -> Option<TurnGuard> {
     TURN.try_lock().map(TurnGuard)
+}
+
+pub(in crate::mac) fn lock_turn_for_portal() -> TurnGuard {
+    lock_turn()
+}
+
+pub(in crate::mac) fn warp_cursor_raw(to: (f64, f64)) -> bool {
+    let ok = warp(to);
+    if ok {
+        // Re-associate immediately so macOS does not engage its 250 ms local
+        // hardware event suppression timer after `CGWarpMouseCursorPosition`.
+        let _ = associate();
+    }
+    ok
 }
 
 pub(super) fn warp(home: (f64, f64)) -> bool {
@@ -91,7 +105,7 @@ pub(crate) fn keyboard_borrow() -> Option<SessionTurn> {
 }
 
 pub(super) fn session(kind: Session) -> Option<SessionTurn> {
-    let mut turn = super::placement::for_loan();
+    let (mut turn, _) = super::placement::for_loan();
     super::placement::preempt(&mut turn);
     turn.start(kind)?;
     Some(SessionTurn)

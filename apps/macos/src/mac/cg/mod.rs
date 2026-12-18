@@ -1,19 +1,19 @@
 //! CoreGraphics lookups: displays and the on-screen window list.
 
+mod above;
 mod cf;
 mod windows;
 
-#[expect(unused_imports, reason = "wired by portal integration")]
-pub(crate) use windows::above_with_occluders;
+pub(crate) use above::{above, above_with_occluders};
 pub(crate) use windows::is_remote_view_service;
 #[cfg(test)]
 pub(super) use windows::{ALL_BUT_DESKTOP, remote_panels_in, window_bounds_using, windows_listed};
 pub(crate) use windows::{
-    WindowInfo, above, all_ids, all_windows, listed, on_screen_frames,
-    on_screen_frames_with_desktop, on_screen_hit_candidates, on_screen_hit_listed, on_screen_ids,
-    on_screen_ids_ordered, on_screen_ids_where, on_screen_listed, on_screen_where,
-    on_screen_window_frame, on_screen_windows, own_ui_at, remote_panels, routing_window_bounds,
-    user_display_hit_at, window_bounds, window_frames, window_ids_of, windows_of,
+    WindowInfo, all_ids, all_windows, listed, on_screen_frames, on_screen_frames_with_desktop,
+    on_screen_hit_candidates, on_screen_hit_listed, on_screen_ids, on_screen_ids_ordered,
+    on_screen_ids_where, on_screen_listed, on_screen_where, on_screen_window_frame,
+    on_screen_windows, own_ui_at, remote_panels, routing_window_bounds, user_display_hit_at,
+    window_bounds, window_frames, window_ids_of, windows_of,
 };
 
 use crate::model::{DisplayId, Rect};
@@ -92,6 +92,9 @@ extern "C" fn display_changed(_: u32, flags: u32, _: *mut std::ffi::c_void) {
         generation: (prev >> 1).wrapping_add(1),
         reconfiguring: begin,
     };
+    if begin {
+        super::viewer_input::portal::on_display_reconfiguring();
+    }
     super::cursor_guard::notify_displays_changed(next);
 }
 
@@ -663,6 +666,78 @@ pub(crate) fn lock_shield_state() -> agent_screen_model::diagnostics::LockShield
         }
     }
     confirm_lock_shield(&samples)
+}
+
+/// Topmost window receiving pointer input at global top-left point `at`
+/// according to WindowServer (`SLSFindWindowAndOwner`), skipping click-through
+/// overlays such as the Dock's transparent layer-20 surface, macOS Screenshot
+/// HUD, and notch overlays. Returns `None` only when SkyLight's symbol cannot
+/// be loaded or returns an error; returns `Some(0)` when no window accepts
+/// input at `at`. Any thread.
+pub(crate) fn hit_window_at(at: (f64, f64)) -> Option<u32> {
+    use std::ffi::c_void;
+    type MainConn = unsafe extern "C" fn() -> i32;
+    type FindWin = unsafe extern "C" fn(
+        i32,
+        i32,
+        i32,
+        i32,
+        *const objc2_core_foundation::CGPoint,
+        *mut objc2_core_foundation::CGPoint,
+        *mut u32,
+        *mut i32,
+    ) -> i32;
+    struct HitCalls {
+        main_connection: MainConn,
+        find: FindWin,
+    }
+    static CALLS: std::sync::OnceLock<Option<HitCalls>> = std::sync::OnceLock::new();
+    let calls = CALLS
+        .get_or_init(|| {
+            let path = c"/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight";
+            // SAFETY: `path` is a NUL-terminated C string literal.
+            let lib = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_LAZY) };
+            if lib.is_null() {
+                return None;
+            }
+            let find = |name: &std::ffi::CStr| {
+                // SAFETY: `lib` is a live dlopen handle kept for process life and `name` is NUL-terminated.
+                let sym = unsafe { libc::dlsym(lib, name.as_ptr()) };
+                (!sym.is_null()).then_some(sym)
+            };
+            // SAFETY: `SLSMainConnectionID` and `SLSFindWindowAndOwner` match the documented SkyLight C ABI;
+            // failed lookups return early so no null pointer is transmuted.
+            unsafe {
+                Some(HitCalls {
+                    main_connection: std::mem::transmute::<*mut c_void, MainConn>(find(
+                        c"SLSMainConnectionID",
+                    )?),
+                    find: std::mem::transmute::<*mut c_void, FindWin>(find(
+                        c"SLSFindWindowAndOwner",
+                    )?),
+                })
+            }
+        })
+        .as_ref()?;
+    let pt = objc2_core_foundation::CGPoint::new(at.0, at.1);
+    let mut out_pt = objc2_core_foundation::CGPoint::default();
+    let mut wid: u32 = 0;
+    let mut owner_cid: i32 = 0;
+    // SAFETY: `calls` holds valid SkyLight function pointers and every out pointer references a live stack local.
+    let err = unsafe {
+        let cid = (calls.main_connection)();
+        (calls.find)(
+            cid,
+            0,
+            1,
+            0,
+            &raw const pt,
+            &raw mut out_pt,
+            &raw mut wid,
+            &raw mut owner_cid,
+        )
+    };
+    (err == 0).then_some(wid)
 }
 
 #[cfg(all(test, debug_assertions))]

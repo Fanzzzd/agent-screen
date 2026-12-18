@@ -157,6 +157,7 @@ pub(crate) fn set_menu_open(open: bool) {
     if open {
         crate::mac::real_input::cancel_release();
     }
+    super::refresh_portal_menu(open);
 }
 
 /// Whether the Viewer was key right before the latest press on it, once.
@@ -239,6 +240,7 @@ unsafe extern "C-unwind" fn private_press_seen(
         // its release: the main thread ends it, or the target keeps its
         // button down and every key waits behind a list's press (#287).
         let lost_epoch = GESTURE.lock().disable();
+        super::portal::on_tap_disabled();
         crate::mac::real_input::cancel_release();
         if let Some(epoch) = lost_epoch {
             dispatch2::DispatchQueue::main()
@@ -251,19 +253,29 @@ unsafe extern "C-unwind" fn private_press_seen(
     }
     // SAFETY: the tap passes a non-null, live event that outlives this callback.
     let cg = unsafe { event.as_ref() };
-    // Input Agent Screen posts for an Input Loan is not the user's.
+    // Input Agent Screen posts or replays is not the user's.
     let mark = CGEvent::integer_value_field(Some(cg), CGEventField::EventSourceUserData);
-    if mark == crate::mac::real_input::TAG || crate::mac::activation_hold::is_replay(mark) {
+    if crate::mac::real_input::is_agent_screen_tag(mark) {
         return event.as_ptr();
     }
     if matches!(
         kind,
         CGEventType::KeyDown | CGEventType::KeyUp | CGEventType::FlagsChanged
     ) {
+        if kind == CGEventType::KeyDown {
+            super::portal::on_hid_key_down(cg);
+        }
         wait_for_presses();
         return event.as_ptr();
     }
     let capture = Capture::read(cg);
+    if let Some(swallow) = super::portal::handle_hid_event(kind, cg, capture) {
+        return if swallow {
+            std::ptr::null_mut()
+        } else {
+            event.as_ptr()
+        };
+    }
     let timestamp = capture.decoded.unwrap_or(Stamp(std::time::Duration::ZERO));
     let Some(point) = restore_before_input(kind, cg, timestamp) else {
         return std::ptr::null_mut();

@@ -9,6 +9,7 @@
 
 use parking_lot::Mutex;
 use std::collections::HashSet;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 /// Grace window after a Portal click or scroll during which a delayed
@@ -48,6 +49,7 @@ impl PortalFocusState {
             .map(|(display, _)| display)
     }
 
+    #[cfg(test)]
     fn display_authorized(&self, display: u32, now: Instant) -> bool {
         self.portal_display == Some(display)
             || self
@@ -82,6 +84,7 @@ impl PortalFocusState {
         }
     }
 
+    #[cfg(test)]
     fn allows_activation_at(
         &self,
         pid: i32,
@@ -130,11 +133,16 @@ impl PortalFocusState {
 
 static STATE: Mutex<PortalFocusState> = Mutex::new(PortalFocusState::new());
 
+/// Serial queue ordering `maybe_save_user_front` ahead of `take_return_front`
+/// so a rapid Portal click followed by closing the Viewer or ending Takeover
+/// never drops the user's saved frontmost app.
+static FOCUS_QUEUE: LazyLock<dispatch2::DispatchRetained<dispatch2::DispatchQueue>> =
+    LazyLock::new(|| dispatch2::DispatchQueue::new("app.agentscreen.portal-focus", None));
+
 /// Record a user Portal click/scroll on `display`, extend the authorization
-/// grace window, and capture `current_front` as the user's return-to app if
-/// none is saved yet and `current_front` is neither Agent Screen, an agents'
-/// browser instance, nor an app on `display`.
-#[expect(dead_code, reason = "wired by portal integration")]
+/// grace window synchronously, and asynchronously verify and capture
+/// `current_front` as the user's return-to app so the HID tap thread never
+/// blocks on a `CGWindowList` query.
 pub(crate) fn note_portal_interaction(display: u32, current_front: Option<i32>) {
     let now = Instant::now();
     let own = crate::num::own_pid();
@@ -151,16 +159,38 @@ pub(crate) fn note_portal_interaction(display: u32, current_front: Option<i32>) 
     let Some(front) = candidate else {
         return;
     };
-    let on_display = pid_has_window_on_display(front, display, now);
-    STATE
-        .lock()
-        .maybe_save_user_front(display, Some(front), own, on_display);
+    FOCUS_QUEUE.exec_async(move || {
+        let on_display = pid_has_window_on_display(front, display, now);
+        STATE
+            .lock()
+            .maybe_save_user_front(display, Some(front), own, on_display);
+    });
+}
+
+/// Queue focus restoration on the same serial queue as `note_portal_interaction`
+/// so any pending `maybe_save_user_front` completes first.
+pub(crate) fn restore_front_async(display: u32) {
+    FOCUS_QUEUE.exec_async(move || {
+        if let Some(pid) = take_return_front(display) {
+            crate::mac::ime::return_front_unless(pid, || false);
+        }
+    });
+}
+
+/// Currently active or grace-window Portal display, if any.
+pub(crate) fn active_display() -> Option<u32> {
+    STATE.lock().active_display(Instant::now())
+}
+
+/// Whether Portal focus is currently active or within its grace window.
+pub(crate) fn any_active() -> bool {
+    active_display().is_some()
 }
 
 /// Whether activating `pid` (which has windows on `app_displays`) is
 /// user-authorized by the currently active or recently interacted Portal
 /// display.
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by portal integration"))]
+#[cfg(test)]
 pub(crate) fn allows_activation(pid: i32, app_displays: &[u32]) -> bool {
     let own = crate::num::own_pid();
     STATE
@@ -224,15 +254,16 @@ pub(crate) fn note_user_switched_away(pid: i32) {
 }
 
 /// Called when Takeover ends or the Viewer closes/switches away from `display`.
-/// Clears Portal focus state for `display` and returns `saved_user_front` only
-/// if the current frontmost app is still on `display` or is an agents' browser
-/// instance (and is not already `saved_user_front`).
-#[expect(dead_code, reason = "wired by portal integration")]
+/// Clears Portal focus state for `display` and returns `saved_user_front` when
+/// the current frontmost app is Agent Screen itself (e.g. from clicking the
+/// Viewer header's "Let ... Continue" or Close button), an app on `display`, or
+/// an agents' browser instance, and is not already `saved_user_front`.
 pub(crate) fn take_return_front(display: u32) -> Option<i32> {
     let saved = STATE.lock().finish_display(display)?;
     let front = current_front_pid()?;
-    let front_on_display =
-        crate::mac::devtools::is_agents(front) || scan_pids_on_display(display).contains(&front);
+    let front_on_display = front == crate::num::own_pid()
+        || crate::mac::devtools::is_agents(front)
+        || scan_pids_on_display(display).contains(&front);
     select_return_front(saved, Some(front), front_on_display)
 }
 
@@ -248,7 +279,6 @@ fn select_return_front(
     Some(saved)
 }
 
-#[expect(dead_code, reason = "wired by portal integration")]
 fn current_front_pid() -> Option<i32> {
     let front = crate::mac::input::server_front();
     if front > 0 {

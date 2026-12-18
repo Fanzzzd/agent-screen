@@ -204,13 +204,12 @@ impl Viewer {
         // Light and dark switch while the panel is up.
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
-        // Leaving the Viewer, as with cmd-tab, hands an app shared with an
-        // agent its key window back, so the user's typing goes to theirs.
+        // Leaving the Viewer hands a shared app its key window back unless Portal focus is active.
         cx.observe_window_activation(window, |viewer: &mut Viewer, window, cx| {
             if !window.is_window_active() {
-                viewer.core.read(cx).hand_back_keys();
-                // Leaving the window commits the composition, as in a
-                // native field. A hand-back dropped it first.
+                if !viewer_input::portal_focus::any_active() {
+                    viewer.core.read(cx).hand_back_keys();
+                }
                 if viewer.marked.take().is_some() {
                     cx.notify();
                 }
@@ -1386,13 +1385,14 @@ impl Viewer {
                 .into_any_element(),
             None => super::peek::waiting(id, 13.).into_any_element(),
         };
-        // The native input monitor needs to know where the image is.
-        // Without Screen Recording the picture stops; the notice over it
-        // takes the clicks.
-        let denied = !crate::mac::permissions::last().screen;
-        // Posting input to an app needs Accessibility, the Viewer's too.
-        let no_input = !crate::mac::permissions::last().accessibility;
-        let blocked = self.sheet.is_some() || denied || no_input;
+        // The native input monitor needs the image bounds; missing permissions show notices.
+        let perms = crate::mac::permissions::last();
+        let blocked = self.sheet.is_some() || !perms.screen || !perms.accessibility;
+        let p_blk = blocked
+            || self.leaving.is_some()
+            || self.morphing
+            || self.collapsing
+            || self.drop_target;
         let input = canvas(
             |_, _, _| {},
             move |bounds, _, window: &mut Window, cx| {
@@ -1409,7 +1409,7 @@ impl Viewer {
                 });
                 let rect = [c.origin.x, c.origin.y, c.size.width, c.size.height]
                     .map(|v| f32::from(v) as f64);
-                viewer_input::layout(Some(rect), blocked, frame_pixels);
+                viewer_input::layout(Some(rect), blocked, p_blk, frame_pixels);
             },
         )
         .absolute()
@@ -1452,10 +1452,10 @@ impl Viewer {
                 )
             })
             .child(input)
-            .when(denied, |d| {
+            .when(!perms.screen, |d| {
                 d.child(denied_notice(self.shell.clone(), theme))
             })
-            .when(!denied && no_input, |d| {
+            .when(perms.screen && !perms.accessibility, |d| {
                 d.child(ax_notice(self.shell.clone(), theme))
             })
     }

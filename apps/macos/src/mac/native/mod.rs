@@ -30,7 +30,6 @@ pub(crate) use panels::{
     order_out, own_shadow, post_click, reply_terminate, set_alpha, set_frame, set_frame_later,
     set_keyable, set_keyable_while_typing, style_panel, window_frame,
 };
-#[expect(unused_imports, reason = "wired by portal integration")]
 pub(crate) use panels::{
     ensure_viewer_accepts_mouse, observe_viewer_geometry, set_portal_mouse_window,
 };

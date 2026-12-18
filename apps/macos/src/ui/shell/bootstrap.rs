@@ -335,6 +335,7 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
         // thread: the AeroSpace CLI it calls queries this app over AX.
         let (core, app) = (core.clone(), cx.to_async());
         native::intercept_terminate(mtm, move || {
+            let _ = viewer_input::portal::force_exit("quit");
             let plans: Vec<Item> = app.update(|cx| {
                 core.read(cx)
                     .displays
@@ -382,6 +383,7 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
         let core = core.clone();
         // A fallback for a quit that skipped applicationShouldTerminate.
         cx.on_app_quit(move |cx| {
+            let _ = viewer_input::portal::force_exit("quit");
             // Finishes what the terminate handler hasn't, and does nothing
             // when it already has.
             crate::mac::recording::stop_all();

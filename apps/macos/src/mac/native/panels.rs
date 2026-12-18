@@ -110,7 +110,6 @@ static PORTAL_MOUSE_WINDOW: AtomicU32 = AtomicU32::new(0);
 /// Pin `window_number` to accept mouse events for the duration of an active
 /// Viewer Pointer Portal session, or pass `None` on Portal exit to resume
 /// normal shadow-margin hit-testing. Safe to call from any thread (lock-free).
-#[expect(dead_code, reason = "wired by portal integration")]
 pub(crate) fn set_portal_mouse_window(window_number: Option<u32>) {
     PORTAL_MOUSE_WINDOW.store(
         window_number.unwrap_or(0),
@@ -147,7 +146,6 @@ pub(crate) fn follow_pointer(at: NSPoint) {
 /// inset card rect (preventing click pass-through on the very first header or
 /// menu-strip click after leaving the Portal), and restores margin pass-through
 /// when outside and unpinned.
-#[expect(dead_code, reason = "wired by portal integration")]
 pub(crate) fn ensure_viewer_accepts_mouse(window: &NSWindow, at_top_left: (f64, f64)) {
     if !window.isVisible() {
         return;
@@ -185,7 +183,6 @@ fn card_contains_top_left(
 /// such as `setFrame_display` and `orderOut`, while GPUI `App` or `STATE`
 /// may already be borrowed: `on_change` must use `try_borrow` (deferring via
 /// `native::main_async` on contention) and never borrow GPUI `App` directly.
-#[expect(dead_code, reason = "wired by portal integration")]
 pub(crate) fn observe_viewer_geometry(window: &NSWindow, on_change: impl Fn() + 'static) {
     let center = objc2_foundation::NSNotificationCenter::defaultCenter();
     let block = RcBlock::new(move |_: NonNull<objc2_foundation::NSNotification>| {

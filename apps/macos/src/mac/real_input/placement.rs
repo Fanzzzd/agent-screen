@@ -242,24 +242,27 @@ fn return_attempt(
 }
 
 pub(crate) fn cancel_release() {
-    preempt(&mut for_loan());
+    let (mut turn, _) = for_loan();
+    preempt(&mut turn);
 }
 
 pub(crate) fn session_pause(reason: Pause, paused: bool) {
     let mut gesture = GESTURE.lock();
-    let mut turn = lock_turn();
+    let (mut turn, _) = crate::mac::viewer_input::portal::preempt_and_lock_turn(lock_turn);
     turn.pause(reason, paused);
     gesture.interrupt_release();
     preempt(&mut turn);
 }
 
 /// A loan that starts and ends while the worker is waiting still
-/// invalidates the original press. Always lock gesture before turn.
-pub(super) fn for_loan() -> super::turn::TurnGuard {
+/// invalidates the original press. Always lock gesture -> portal -> turn.
+/// Returns the locked turn guard and any Portal return home point so callers
+/// avoid reading a stale `cursor_location()` right after a Portal exit warp.
+pub(super) fn for_loan() -> (super::turn::TurnGuard, Option<Point>) {
     let mut gesture = GESTURE.lock();
-    let turn = lock_turn();
+    let (turn, portal_home) = crate::mac::viewer_input::portal::preempt_and_lock_turn(lock_turn);
     gesture.interrupt_release();
-    turn
+    (turn, portal_home)
 }
 
 pub(super) fn preempt(turn: &mut PointerTurn) -> Option<Point> {

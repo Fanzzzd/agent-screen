@@ -1,4 +1,4 @@
-use super::{active_displays, cf, display_bounds, rect, window_display_role};
+use super::{cf, rect};
 use crate::model::{Rect, WindowTarget};
 use crate::num::{buffer_len_u32, nonneg, own_pid};
 use objc2_core_foundation::CGRect;
@@ -443,100 +443,6 @@ pub(in crate::mac) fn window_bounds_using(
         })
 }
 
-struct AboveScan<'a> {
-    window: u32,
-    at: (f64, f64),
-    me: i32,
-    border_level: i64,
-    popup_level: i64,
-    agent_screens: &'a [Rect],
-    bounds: Option<Rect>,
-    covered: bool,
-    menu: bool,
-    occluders: Vec<Rect>,
-}
-
-impl<'a> AboveScan<'a> {
-    fn new(window: u32, at: (f64, f64), me: i32, agent_screens: &'a [Rect]) -> Self {
-        Self {
-            window,
-            at,
-            me,
-            border_level: crate::mac::native::BORDER_LEVEL as i64,
-            popup_level: crate::mac::native::LEVEL_POP_UP_MENU as i64,
-            agent_screens,
-            bounds: None,
-            covered: false,
-            menu: false,
-            occluders: Vec::new(),
-        }
-    }
-
-    fn visit(&mut self, pid: i32, id: u32, layer: i64, b: Rect, alpha: impl FnOnce() -> f64) {
-        if id == self.window {
-            self.bounds = Some(b);
-            return;
-        }
-        // Desktop elements sit below normal windows; Agent Screen's Red Glow
-        // lets every click through, and the Input Bar just above it is no
-        // window of the user's.
-        if layer < 0 || (pid == self.me && layer >= self.border_level) {
-            return;
-        }
-        if alpha() <= 0.0 {
-            return;
-        }
-        let on_agent = self.agent_screens.iter().any(|s| s.contains(b.mid()));
-        if layer == self.popup_level && !on_agent {
-            self.menu = true;
-        }
-        self.covered |= b.contains(self.at);
-        if !on_agent && b.width > 0.0 && b.height > 0.0 {
-            self.occluders.push(b);
-        }
-    }
-
-    fn finish(mut self) -> Option<(Rect, bool, bool, Vec<Rect>)> {
-        let bounds = self.bounds?;
-        self.occluders.retain(|r| r.intersects(&bounds));
-        Some((bounds, self.covered, self.menu, self.occluders))
-    }
-}
-
-/// What a press at `at`, in global top-left points, meets on `window`, plus
-/// the rects of visible windows above `window` on the user's screens that
-/// intersect `window`'s bounds: None when `window` is not on screen, else
-/// `(viewer_bounds, covered_at_point, menu_open_on_user_screen, occluders)`.
-/// Excludes desktop elements, Red Glow / `BORDER_LEVEL`, transparent windows,
-/// and windows on Agent Displays. Any thread; one window list call.
-pub(crate) fn above_with_occluders(
-    window: u32,
-    at: (f64, f64),
-) -> Option<(Rect, bool, bool, Vec<Rect>)> {
-    let agent_screens: Vec<Rect> = active_displays()
-        .into_iter()
-        .filter(|&id| window_display_role(id) == crate::model::DisplayRole::Agent)
-        .map(display_bounds)
-        .collect();
-    let mut scan = AboveScan::new(window, at, own_pid(), &agent_screens);
-    list_raw(
-        CGWindowListOption::OptionOnScreenAboveWindow | CGWindowListOption::OptionIncludingWindow,
-        window,
-        |pid, id, layer, b, info| scan.visit(pid, id, layer, b, || alpha_of(info)),
-    );
-    scan.finish()
-}
-
-/// What a press at `at`, in global top-left points, meets on `window`:
-/// None when the window is not on screen, else its bounds, whether a
-/// visible window above it covers the point, and whether a menu is open
-/// above it on the user's screens. A menu on an Agent Display, which the
-/// window may show, doesn't count. Any thread; one window list call.
-pub(crate) fn above(window: u32, at: (f64, f64)) -> Option<(Rect, bool, bool)> {
-    let (bounds, covered, menu, _) = above_with_occluders(window, at)?;
-    Some((bounds, covered, menu))
-}
-
 fn window_list(options: CGWindowListOption) -> Vec<WindowInfo> {
     window_list_where(options, 0, |_, _, _| true)
 }
@@ -607,7 +513,7 @@ fn window_list_where(
 }
 
 /// Each window's pid, id, layer and bounds, and its description for more.
-fn list_raw(
+pub(super) fn list_raw(
     options: CGWindowListOption,
     relative: u32,
     mut each: impl FnMut(i32, u32, i64, Rect, cf::Ref),
@@ -648,12 +554,12 @@ fn entry(info: cf::Ref) -> Option<(i32, u32, i64, Rect)> {
     Some((pid, window_id, layer, rect(r)))
 }
 
-fn alpha_of(info: cf::Ref) -> f64 {
+pub(super) fn alpha_of(info: cf::Ref) -> f64 {
     // SAFETY: only called with a window-info dictionary `list_raw` lends its callback, which stays alive for the call; the key is a CG constant.
     unsafe { cf::float(info, cf::kCGWindowAlpha) }.unwrap_or(1.0)
 }
 
-fn owner_of(info: cf::Ref) -> String {
+pub(super) fn owner_of(info: cf::Ref) -> String {
     // SAFETY: only called with a window-info dictionary `list_raw` lends its callback, which stays alive for the call; the key is a CG constant.
     unsafe { cf::string(info, cf::kCGWindowOwnerName) }
 }
@@ -675,71 +581,4 @@ fn remote_service_paths_cover_xpc_and_extensionkit_bundles() {
     assert!(!is_remote_service_path(
         "/System/Applications/System Settings.app/Contents/MacOS/System Settings"
     ));
-}
-
-#[cfg(test)]
-mod above_tests {
-    use super::*;
-
-    #[test]
-    fn above_scan_collects_intersecting_user_occluders_and_excludes_noise() {
-        let viewer_id = 77;
-        let viewer = Rect::new(100.0, 100.0, 400.0, 300.0);
-        let agent_screen = Rect::new(2000.0, 0.0, 1280.0, 800.0);
-        let me = 500;
-        let border = crate::mac::native::BORDER_LEVEL as i64;
-        let popup = crate::mac::native::LEVEL_POP_UP_MENU as i64;
-
-        let overlapping = Rect::new(250.0, 150.0, 200.0, 120.0);
-        let disjoint = Rect::new(600.0, 100.0, 150.0, 150.0);
-        let on_agent = Rect::new(2100.0, 100.0, 300.0, 200.0);
-        let menu_on_user = Rect::new(120.0, 120.0, 100.0, 80.0);
-        let menu_on_agent = Rect::new(2200.0, 100.0, 100.0, 80.0);
-
-        let agent_screens = [agent_screen];
-        let mut scan = AboveScan::new(viewer_id, (260.0, 160.0), me, &agent_screens);
-        // Front-to-back: all windows above `viewer_id` arrive before `viewer_id`.
-        scan.visit(me, 1, border, viewer, || 1.0); // Red Glow: ignored
-        scan.visit(me, 2, border + 1, viewer, || 1.0); // Input Bar: ignored
-        scan.visit(10, 3, -2_147_483_623, viewer, || 1.0); // Desktop: ignored
-        scan.visit(10, 4, 0, overlapping, || 0.0); // Transparent: ignored
-        scan.visit(11, 5, 0, on_agent, || 1.0); // Agent Display window: ignored
-        scan.visit(11, 6, popup, menu_on_agent, || 1.0); // Agent Display menu: ignored
-        scan.visit(12, 7, 0, disjoint, || 1.0); // User window off Viewer: filtered out
-        scan.visit(13, 8, 0, overlapping, || 1.0); // Visible occluder covering `at`
-        scan.visit(14, 9, popup, menu_on_user, || 1.0); // User screen popup menu
-        scan.visit(me, viewer_id, 3, viewer, || 1.0); // Viewer itself
-
-        let (bounds, covered, menu, occluders) = scan.finish().unwrap();
-        assert_eq!(bounds, viewer);
-        assert!(covered);
-        assert!(menu);
-        assert_eq!(occluders, vec![overlapping, menu_on_user]);
-    }
-
-    #[test]
-    fn above_scan_returns_none_when_viewer_is_not_on_screen() {
-        let mut scan = AboveScan::new(77, (150.0, 150.0), 500, &[]);
-        scan.visit(10, 1, 0, Rect::new(0.0, 0.0, 500.0, 500.0), || 1.0);
-        assert!(scan.finish().is_none());
-    }
-
-    #[test]
-    fn above_scan_ignores_agent_display_popup_for_menu_flag() {
-        let viewer_id = 77;
-        let viewer = Rect::new(100.0, 100.0, 400.0, 300.0);
-        let agent_screen = Rect::new(2000.0, 0.0, 1280.0, 800.0);
-        let popup = crate::mac::native::LEVEL_POP_UP_MENU as i64;
-
-        let agent_screens = [agent_screen];
-        let mut scan = AboveScan::new(viewer_id, (150.0, 150.0), 500, &agent_screens);
-        scan.visit(11, 6, popup, Rect::new(2100.0, 50.0, 120.0, 80.0), || 1.0);
-        scan.visit(500, viewer_id, 3, viewer, || 1.0);
-
-        let (bounds, covered, menu, occluders) = scan.finish().unwrap();
-        assert_eq!(bounds, viewer);
-        assert!(!covered);
-        assert!(!menu);
-        assert!(occluders.is_empty());
-    }
 }

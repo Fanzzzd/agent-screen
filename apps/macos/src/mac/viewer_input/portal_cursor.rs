@@ -6,7 +6,7 @@
 //! system cursor whenever `CGSCurrentCursorSeed()` changes.
 
 use crate::mac::native;
-use dispatch2::DispatchQueue;
+use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -16,8 +16,10 @@ use objc2_quartz_core::{CALayer, CATransaction};
 use parking_lot::Mutex;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::time::Duration;
 
 const LAYER_Z_POSITION: f64 = 100.0;
+const SHAPE_POLL: Duration = Duration::from_millis(33);
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -53,6 +55,7 @@ struct CursorLayer {
 static DESIRED: Mutex<Desired> = Mutex::new(Desired::hidden());
 static VISIBLE: AtomicBool = AtomicBool::new(false);
 static PENDING: AtomicBool = AtomicBool::new(false);
+static SHAPE_POLL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LAST_SEED: AtomicI32 = AtomicI32::new(0);
 
 thread_local! {
@@ -73,9 +76,42 @@ fn schedule_apply() {
     DispatchQueue::main().exec_async(apply_desired);
 }
 
+fn ensure_shape_poll() {
+    if SHAPE_POLL_ACTIVE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    schedule_shape_tick();
+}
+
+fn schedule_shape_tick() {
+    let when = DispatchTime::try_from(SHAPE_POLL).unwrap_or(DispatchTime::NOW);
+    if DispatchQueue::main()
+        .after(when, || {
+            if !VISIBLE.load(Ordering::SeqCst) {
+                SHAPE_POLL_ACTIVE.store(false, Ordering::SeqCst);
+                if VISIBLE.load(Ordering::SeqCst) {
+                    ensure_shape_poll();
+                }
+                return;
+            }
+            refresh_shape_if_changed();
+            if VISIBLE.load(Ordering::SeqCst) {
+                schedule_shape_tick();
+            } else {
+                SHAPE_POLL_ACTIVE.store(false, Ordering::SeqCst);
+                if VISIBLE.load(Ordering::SeqCst) {
+                    ensure_shape_poll();
+                }
+            }
+        })
+        .is_err()
+    {
+        SHAPE_POLL_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Show (or move) the surrogate cursor at global top-left point `at`.
 /// Never blocks the caller and coalesces rapid HID updates onto the main queue.
-#[expect(dead_code, reason = "wired by portal integration")]
 pub(crate) fn show_at(at: (f64, f64)) {
     if !at.0.is_finite() || !at.1.is_finite() {
         hide();
@@ -85,20 +121,20 @@ pub(crate) fn show_at(at: (f64, f64)) {
         let mut desired = DESIRED.lock();
         desired.visible = true;
         desired.at = at;
-        VISIBLE.store(true, Ordering::Release);
+        VISIBLE.store(true, Ordering::SeqCst);
     }
     schedule_apply();
+    ensure_shape_poll();
 }
 
 /// Hide the surrogate cursor. Increments the generation and schedules a
 /// coalesced main-thread hide without blocking the caller.
-#[expect(dead_code, reason = "wired by portal integration")]
 pub(crate) fn hide() {
     {
         let mut desired = DESIRED.lock();
         desired.visible = false;
         desired.generation = desired.generation.wrapping_add(1);
-        VISIBLE.store(false, Ordering::Release);
+        VISIBLE.store(false, Ordering::SeqCst);
     }
     schedule_apply();
 }
@@ -106,7 +142,6 @@ pub(crate) fn hide() {
 /// Refresh the surrogate cursor image when the system cursor seed or backing
 /// scale factor has changed. Cheap (~5 ns) when unchanged or hidden, so it is
 /// safe to call on every Viewer frame paint or refresh tick.
-#[expect(dead_code, reason = "wired by portal integration")]
 pub(crate) fn refresh_shape_if_changed() {
     if !VISIBLE.load(Ordering::Acquire) {
         return;
