@@ -2,4 +2,4 @@
 default: patch
 ---
 
-The pointer could jump when entering the Viewer, and a drag could end early at a shared display edge. The Viewer now follows macOS mouse acceleration and shows a matching cursor while the system pointer is on the Agent Display. Apps that check the live pointer receive clicks there. Movements under 3 pt still count as clicks.
+In the Viewer, a contact or avatar could highlight without opening. The system pointer now enters the Agent Display with you, so apps receive clicks and drags at the point you see. The pointer follows macOS acceleration across the Viewer edge and returns to the matching spot when you leave. Clicking empty wallpaper no longer reveals the desktop on every screen.
