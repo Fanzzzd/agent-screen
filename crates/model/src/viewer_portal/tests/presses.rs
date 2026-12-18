@@ -60,3 +60,61 @@ fn rejected_wallpaper_motion_keeps_the_previous_delivery() {
     assert!(!p.has_buttons_held());
     assert_eq!(p.surrogate(), Some((432., 300.)));
 }
+
+#[test]
+fn a_click_queued_before_the_entry_warp_releases_at_the_delivered_target() {
+    let mut portal = ViewerPortal::new();
+    let g = geom();
+    let at = (574.5, 318.5);
+    portal.set_geometry(Some(g), USERS);
+    let target = portal
+        .activate(g, PortalEventKind::Down(0), at, t(100), USERS, vec![])
+        .unwrap();
+    portal.note_entry_warp(t(280));
+    assert_eq!(
+        portal.step(up(0, at, 180), USERS),
+        PortalStep::Route {
+            target,
+            surrogate: at,
+            takes_over: false,
+            held: false,
+        }
+    );
+    assert!(portal.is_active());
+    assert_eq!(
+        portal.step(mv(at, (0., 0.), 321), USERS),
+        PortalStep::Exit {
+            to: at,
+            rewrite: false
+        }
+    );
+}
+
+#[test]
+fn queued_drag_retains_its_original_delta_and_expires_after_the_warp() {
+    let mut portal = ViewerPortal::new();
+    let g = geom();
+    let start = (400., 300.);
+    enter_at(&mut portal, g, start, 10);
+    portal.note_entry_warp(t(200));
+    assert!(matches!(
+        portal.step(down(0, start, 80), USERS),
+        PortalStep::Route { held: true, .. }
+    ));
+    let end = (410., 300.);
+    let dragged = portal.step(drag(0, end, (10., 0.), 120), USERS);
+    assert!(matches!(dragged, PortalStep::Route { surrogate, held: true, .. } if surrogate == end));
+    let released = portal.step(up(0, end, 160), USERS);
+    let expected = viewer_to_agent(end, PICTURE, AGENT_BOUNDS);
+    assert!(
+        matches!(released, PortalStep::Route { target, held: false, .. } if target == expected)
+    );
+    assert!(matches!(
+        portal.step(mv(end, (0., 0.), 240), USERS),
+        PortalStep::Route { .. }
+    ));
+    assert!(matches!(
+        portal.step(mv(end, (0., 0.), 241), USERS),
+        PortalStep::Exit { .. }
+    ));
+}
