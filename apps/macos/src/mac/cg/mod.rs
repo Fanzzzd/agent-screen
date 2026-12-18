@@ -3,6 +3,8 @@
 mod cf;
 mod windows;
 
+#[expect(unused_imports, reason = "wired by portal integration")]
+pub(crate) use windows::above_with_occluders;
 pub(crate) use windows::is_remote_view_service;
 #[cfg(test)]
 pub(super) use windows::{ALL_BUT_DESKTOP, remote_panels_in, window_bounds_using, windows_listed};

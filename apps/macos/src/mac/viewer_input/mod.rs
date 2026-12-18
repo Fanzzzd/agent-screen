@@ -24,6 +24,8 @@
 mod events;
 mod ime_bridge;
 mod inject;
+pub(crate) mod portal_cursor;
+pub(crate) mod portal_focus;
 mod private_tap;
 mod release;
 pub(crate) use ime_bridge::{

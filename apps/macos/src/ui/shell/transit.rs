@@ -22,6 +22,18 @@ impl Shell {
         if crate::mac::real_input::holding(pid) {
             return;
         }
+        // The user clicked into an Agent Display through the Viewer Pointer
+        // Portal: keep that app in front and skip Peek's reminder.
+        if crate::mac::viewer_input::portal_focus::allows_pid(pid) {
+            cx.background_executor()
+                .spawn(async move {
+                    if app::is_running("bobko.aerospace") {
+                        crate::mac::claims::touch();
+                    }
+                })
+                .detach();
+            return;
+        }
         let own = crate::num::own_pid();
         let instance = crate::mac::devtools::is_agents(pid);
         let displays = &self.core.read(cx).displays;
@@ -40,6 +52,9 @@ impl Shell {
             crate::mac::launch_front::after_input(pid, previous, previous_agents, at)
         };
         let after_input = decision.is_some();
+        if !agents && !after_input && pid != own {
+            crate::mac::viewer_input::portal_focus::note_user_switched_away(pid);
+        }
         cx.spawn(async move |this, cx| {
             // The user's gesture still returns Transit windows immediately.
             if in_transit {

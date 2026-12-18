@@ -180,6 +180,9 @@ pub(crate) fn activated(pid: i32, bundle: Option<&str>, previous: Option<i32>) {
         }
         None => return,
     };
+    if super::viewer_input::portal_focus::allows_pid(pid) {
+        return;
+    }
     start(pid, previous, why, since, now, ArmGen(0));
 }
 
@@ -197,6 +200,12 @@ pub(crate) fn after_input(
     at: Instant,
 ) -> Option<oneshot::Receiver<()>> {
     let generation = latest_gen_at_or_before(pid, at);
+    if super::viewer_input::portal_focus::allows_pid(pid) {
+        if let Some(generation) = generation {
+            let _end = GIVING.lock().end_handle(pid, generation);
+        }
+        return None;
+    }
     let Some((since, _)) = last_input(pid, at) else {
         if let Some(generation) = generation {
             let _end = GIVING.lock().end_handle(pid, generation);
