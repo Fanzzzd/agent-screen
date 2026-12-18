@@ -215,7 +215,13 @@ impl Shell {
         self.resting = Some(frame);
         self.viewer_settled_at = Instant::now() + Duration::from_millis(460);
         self.streams.update(cx, |s, cx| {
-            s.want(id, "viewer", 60, viewer_pixels(size, (w, h)), cx);
+            s.want(
+                id,
+                "viewer",
+                crate::mac::display::viewer_fps(),
+                viewer_pixels(size, (w, h)),
+                cx,
+            );
         });
         self.refresh_menu_bar(cx);
         if let Some(peek) = self.peek.handle() {

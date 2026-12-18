@@ -22,11 +22,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub(crate) struct Latest {
     /// Shared across capture replacements until the display is dropped.
     user_stopped: AtomicBool,
-    frames: Mutex<Frames>,
+    frame: Mutex<Option<Published>>,
     pub notify: tokio::sync::Notify,
     pub delivered: AtomicU64,
-    /// The serial of the capture that stored the newest frame.
-    pub from: AtomicU64,
     /// Highest capture serial that has delivered at least one verified frame
     /// of this display. Used to reset repair backoff even when no UI view is
     /// waking on frames.
@@ -35,9 +33,6 @@ pub(crate) struct Latest {
     /// animated wallpaper drifts a little everywhere and a menu bar clock
     /// ticks; neither counts, so the number stops once the UI is still.
     pub changes: AtomicU64,
-    /// Top-strip skip fraction (`f64::to_bits`) for seeding luma samples when
-    /// change counting turns back on over a warm stream.
-    skip_bits: AtomicU64,
     /// Luma samples of the previous frame and a reusable scratch buffer, so
     /// sampling does zero heap allocations per frame.
     samples: Mutex<(Vec<u8>, Vec<u8>)>,
@@ -47,11 +42,11 @@ pub(crate) struct Latest {
     counting: AtomicBool,
 }
 
-/// Publish and discard the UI and off-thread copies together.
-#[derive(Default)]
-struct Frames {
-    pending: Option<Frame>,
-    current: Option<(Frame, u64)>,
+struct Published {
+    frame: Frame,
+    sequence: u64,
+    skip: f64,
+    pending_from: Option<u64>,
 }
 
 impl Latest {
@@ -92,13 +87,16 @@ impl Latest {
             // while the display is still, so without a seeded baseline the next
             // action's first changed frame would be treated as the baseline and
             // missed by `shared_app::Watcher`.
-            let current = self.current();
+            let current = self
+                .frame
+                .lock()
+                .as_ref()
+                .map(|p| (p.frame.0.clone(), p.skip));
             let mut s = self.samples.lock();
             if s.0.is_empty()
-                && let Some((frame, _)) = current
+                && let Some((frame, skip)) = current
             {
-                let skip = f64::from_bits(self.skip_bits.load(Ordering::Relaxed));
-                luma_grid_into(&frame.0, skip, &mut s.0);
+                luma_grid_into(&frame, skip, &mut s.0);
             }
             self.counting.store(true, Ordering::Release);
         } else {
@@ -109,34 +107,40 @@ impl Latest {
         }
     }
 
+    fn accepts(&self, serial: u64) -> bool {
+        !self.user_stopped() && serial >= self.good_serial.load(Ordering::Relaxed)
+    }
+
     /// Store a verified frame for `serial`, update change counting if enabled,
     /// record `good_serial`, and wake waiters.
     fn record_frame(&self, serial: u64, buffer: CVPixelBuffer, skip: f64) -> bool {
-        self.skip_bits.store(skip.to_bits(), Ordering::Relaxed);
-        if self.counting.load(Ordering::Acquire) {
-            let mut guard = self.samples.lock();
-            if self.user_stopped() {
+        let mut samples = self.counting().then(|| self.samples.lock());
+        if let Some(guard) = samples.as_deref_mut() {
+            if !self.accepts(serial) {
                 return false;
             }
-            let (before, now) = &mut *guard;
+            let (before, now) = guard;
             luma_grid_into(&buffer, skip, now);
             if changed(before, now) {
                 self.changes.fetch_add(1, Ordering::Relaxed);
             }
             std::mem::swap(before, now);
         }
-        // Stop Sharing may have cleared both copies while this callback
-        // verified the frame. Check under the same lock as clear().
-        let mut frames = self.frames.lock();
-        if self.user_stopped() {
+        // ScreenCaptureKit can finish a callback after a replacement stream starts.
+        let mut slot = self.frame.lock();
+        if !self.accepts(serial) {
             return false;
         }
-        self.good_serial.fetch_max(serial, Ordering::Relaxed);
-        self.from.store(serial, Ordering::Relaxed);
-        let seq = self.delivered.fetch_add(1, Ordering::AcqRel) + 1;
-        frames.current = Some((Frame(buffer.clone()), seq));
-        frames.pending = Some(Frame(buffer));
-        drop(frames);
+        self.good_serial.store(serial, Ordering::Relaxed);
+        let old = slot.replace(Published {
+            frame: Frame(buffer),
+            sequence: self.delivered.fetch_add(1, Ordering::AcqRel) + 1,
+            skip,
+            pending_from: Some(serial),
+        });
+        drop(slot);
+        drop(samples);
+        drop(old);
         self.notify.notify_waiters();
         true
     }
@@ -217,26 +221,30 @@ impl Frame {
 }
 
 impl Latest {
-    pub(crate) fn take(&self) -> Option<CVPixelBuffer> {
-        self.frames.lock().pending.take().map(|f| f.0)
+    pub(crate) fn has_frame(&self) -> bool {
+        self.frame.lock().is_some()
     }
 
-    /// Retain the latest frame and its `delivered` sequence number without
-    /// removing it from `Streams`.
+    /// Claim one UI notification without taking the image from other readers.
+    pub(crate) fn take_pending_serial(&self) -> Option<u64> {
+        self.frame.lock().as_mut()?.pending_from.take()
+    }
+
     pub(crate) fn current(&self) -> Option<(Frame, u64)> {
-        self.frames
+        self.frame
             .lock()
-            .current
             .as_ref()
-            .map(|(f, seq)| (Frame(f.0.clone()), *seq))
+            .map(|p| (Frame(p.frame.0.clone()), p.sequence))
     }
 
-    pub(crate) fn clear(&self) {
-        *self.frames.lock() = Frames::default();
+    pub(crate) fn clear(&self) -> bool {
         let mut s = self.samples.lock();
+        let previous = self.frame.lock().take();
         s.0.clear();
         s.1.clear();
+        drop(s);
         self.notify.notify_waiters();
+        previous.is_some()
     }
 }
 
@@ -323,10 +331,6 @@ impl Capture {
         // The menu bar strip, about 24 to 38 pt, is left out of the change
         // count: it shows the user's own menus and clock.
         let initial_bounds = super::cg::display_bounds(display_id);
-        let initial_skip = 40.0 / initial_bounds.height.max(1.0);
-        latest
-            .skip_bits
-            .store(initial_skip.to_bits(), Ordering::Relaxed);
         let filter =
             super::screenshot::filter(display_id, true, false).map_err(anyhow::Error::msg)?;
         let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
@@ -555,7 +559,27 @@ mod tests {
     }
 
     #[test]
-    fn user_stop_discards_both_copies_and_rejects_a_late_frame_and_start() {
+    fn a_late_callback_cannot_replace_a_newer_streams_frame() {
+        let latest = Latest::default();
+        assert!(latest.record_frame(1, solid_luma_buffer(40), 0.2));
+        assert!(latest.record_frame(2, solid_luma_buffer(80), 0.2));
+        assert!(!latest.record_frame(1, solid_luma_buffer(120), 0.2));
+        assert_eq!(latest.take_pending_serial(), Some(2));
+        assert_eq!(latest.take_pending_serial(), None);
+        assert_eq!(latest.current().unwrap().1, 2);
+        assert!(latest.record_frame(2, solid_luma_buffer(200), 0.2));
+        assert_eq!(latest.current().unwrap().1, 3);
+        latest.count_changes(true);
+        let before = latest.counted();
+        assert!(!latest.record_frame(1, solid_luma_buffer(20), 0.2));
+        assert_eq!(latest.counted(), before);
+        assert!(latest.clear());
+        assert!(!latest.has_frame());
+        assert_eq!(latest.take_pending_serial(), None);
+    }
+
+    #[test]
+    fn user_stop_discards_frame_and_rejects_a_late_frame_and_start() {
         let latest = Arc::new(Latest::default());
         assert!(latest.record_frame(1, solid_luma_buffer(40), 0.2));
         latest.note_stop(&SCStreamErrorCode::SystemStoppedStream.into());
@@ -563,11 +587,11 @@ mod tests {
 
         latest.note_stop(&SCStreamErrorCode::UserStopped.into());
         assert!(latest.current().is_none());
-        assert!(latest.take().is_none());
+        assert!(latest.take_pending_serial().is_none());
         assert!(!latest.record_frame(2, solid_luma_buffer(200), 0.2));
         assert_eq!(latest.delivered.load(Ordering::Acquire), 1);
         assert!(latest.current().is_none());
-        assert!(latest.take().is_none());
+        assert!(latest.take_pending_serial().is_none());
         let result = Capture::start(0, (320, 200), 1, latest, || {}, |_| {});
         assert_eq!(
             result.err().expect("a queued start must stop").to_string(),
