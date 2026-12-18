@@ -50,6 +50,7 @@ pub(super) struct PortalRuntime {
     pub(super) pending_exit: Option<(ReleasePointer, Point)>,
     pub(super) retry_exit: Option<RetryExit>,
     pub(super) last_occluder_refresh: Option<Instant>,
+    held_display: Option<u32>,
     pub(super) last_motion_report: Option<Instant>,
 }
 
@@ -62,10 +63,32 @@ impl PortalRuntime {
             pending_exit: None,
             retry_exit: None,
             last_occluder_refresh: None,
+            held_display: None,
             last_motion_report: None,
         }
     }
+
+    fn report(&mut self, display: u32, takes_over: bool, held: bool) {
+        self.held_display = held.then_some(display);
+        events::notify_main_input(display, takes_over, held);
+    }
+
+    fn has_pointer(&self) -> bool {
+        self.serial.is_some()
+            || self.pending_exit.is_some()
+            || self.retry_exit.is_some()
+            || self.model.is_active()
+    }
+
+    fn pending_for(&self, visit: u64) -> Option<Point> {
+        self.pending_exit
+            .filter(|_| self.visit == visit)
+            .map(|(_, to)| to)
+    }
 }
+
+static INVALIDATED: AtomicBool = AtomicBool::new(false);
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
 pub(super) static PORTAL: LazyLock<Mutex<PortalRuntime>> =
     LazyLock::new(|| Mutex::new(PortalRuntime::new()));
@@ -145,6 +168,9 @@ pub(crate) fn restore_after_panic() {
     }
     let x = f64::from_bits(PANIC_X.load(Ordering::Relaxed));
     let y = f64::from_bits(PANIC_Y.load(Ordering::Relaxed));
+    record_last_exit((x, y));
+    ACTIVE_VISIT.store(0, Ordering::Release);
+    INVALIDATED.store(true, Ordering::Release);
     if x.is_finite() && y.is_finite() {
         let _ = real_input::warp_cursor_raw((x, y));
     }
@@ -163,7 +189,7 @@ pub(super) fn current_user_displays() -> Vec<Rect> {
 }
 
 pub(super) fn finish_exit_after_locks(exit_to: Point, needs_retry: bool) {
-    if needs_retry {
+    if needs_retry && !SHUTTING_DOWN.load(Ordering::Acquire) {
         schedule_exit_retry();
     }
     native::main_async(move || {
@@ -187,6 +213,9 @@ pub(super) fn complete_exit_locked(
     record_last_exit(target);
     publish_panic_home(warp_now, target);
 
+    if let Some(display) = rt.held_display.take() {
+        events::notify_main_input(display, false, false);
+    }
     let visit = std::mem::take(&mut rt.visit);
     ACTIVE_VISIT.store(0, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
@@ -244,13 +273,15 @@ pub(super) fn complete_exit_locked(
 fn drain_any_exit_locked(
     rt: &mut PortalRuntime,
     turn: &mut PointerTurn,
-    users: &[Rect],
     preempted: bool,
     reason: &str,
 ) -> Option<(Point, bool)> {
+    if !preempted && rt.retry_exit.is_some() {
+        return None;
+    }
     let exit_to = rt
         .model
-        .force_exit(users)
+        .force_exit(&current_user_displays())
         .or_else(|| rt.pending_exit.map(|(_, to)| to))
         .or_else(|| rt.retry_exit.map(|r| r.target))
         .or_else(|| rt.serial.map(|_| last_exit_point()))?;
@@ -297,19 +328,24 @@ pub(crate) fn publish_geometry(next: Option<PortalGeometry>) {
 /// Force-exit any active Portal visit and warp the real cursor back to the
 /// matching User Display point. Respects `PORTAL -> TURN` lock order.
 pub(crate) fn force_exit(reason: &'static str) -> Option<Point> {
+    exit_if(reason, || true)
+}
+
+/// A background panic can unwind without terminating the app. Whichever
+/// of the HID tap and main queue arrives first retires the invalid visit.
+pub(crate) fn reconcile_after_panic() -> bool {
+    INVALIDATED.load(Ordering::Acquire)
+        && exit_if("panic", || INVALIDATED.swap(false, Ordering::AcqRel)).is_some()
+}
+
+fn exit_if(reason: &'static str, requested: impl FnOnce() -> bool) -> Option<Point> {
     let exited = {
         let mut rt = PORTAL.lock();
-        let users = current_user_displays();
-        if rt.model.is_active()
-            || rt.pending_exit.is_some()
-            || rt.retry_exit.is_some()
-            || rt.serial.is_some()
-        {
-            let mut turn = real_input::lock_turn_for_portal();
-            drain_any_exit_locked(&mut rt, &mut turn, &users, false, reason)
-        } else {
-            None
+        if !requested() || !rt.has_pointer() {
+            return None;
         }
+        let mut turn = real_input::lock_turn_for_portal();
+        drain_any_exit_locked(&mut rt, &mut turn, false, reason)
     };
     if let Some((to, retry)) = exited {
         finish_exit_after_locks(to, retry);
@@ -325,12 +361,16 @@ pub(crate) fn force_exit(reason: &'static str) -> Option<Point> {
 /// together with any exited User Display return point.
 pub(in crate::mac) fn preempt_and_lock_turn(
     lock_turn: impl FnOnce() -> TurnGuard,
+    for_loan: bool,
 ) -> (TurnGuard, Option<Point>) {
     let (exited, turn) = {
         let mut rt = PORTAL.lock();
         let mut turn = lock_turn();
-        let users = current_user_displays();
-        let exited = drain_any_exit_locked(&mut rt, &mut turn, &users, true, "preempted");
+        let exited = if rt.has_pointer() {
+            drain_any_exit_locked(&mut rt, &mut turn, for_loan, "preempted")
+        } else {
+            None
+        };
         (exited, turn)
     };
     if let Some((to, retry)) = exited {
@@ -348,30 +388,39 @@ pub(crate) fn on_display_reconfiguring() {
     }
 }
 
-/// Called from `private_tap` on `TapDisabledByTimeout | TapDisabledByUserInput`.
-pub(crate) fn on_tap_disabled() {
-    let _ = force_exit("tap_disabled");
+/// Stop accepting entries before the displays disappear. AppKit can quit
+/// before a queued retry runs, so finish a refused return here.
+pub(crate) fn shutdown() {
+    SHUTTING_DOWN.store(true, Ordering::Release);
+    force_exit("quit");
+    for _ in 0..MAX_RETURN_RETRIES {
+        if PORTAL.lock().retry_exit.is_none() {
+            return;
+        }
+        std::thread::sleep(RETURN_RETRY_DELAY);
+        retry_pending_exit();
+    }
 }
 
-pub(super) fn schedule_deferred_exit() {
+pub(super) fn schedule_deferred_exit(visit: u64) {
     let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
         DispatchQueueGlobalPriority::High,
     ));
     let when = DispatchTime::try_from(DELIVER_EXIT_DELAY).unwrap_or(DispatchTime::NOW);
     if queue
-        .after(when, || {
-            let _ = flush_pending_exit();
+        .after(when, move || {
+            let _ = flush_pending_exit(visit);
         })
         .is_err()
     {
-        let _ = flush_pending_exit();
+        let _ = flush_pending_exit(visit);
     }
 }
 
-pub(super) fn flush_pending_exit() -> Option<Point> {
+pub(super) fn flush_pending_exit(visit: u64) -> Option<Point> {
     let (exited, retry) = {
         let mut rt = PORTAL.lock();
-        let (_, exit_to) = rt.pending_exit?;
+        let exit_to = rt.pending_for(visit)?;
         let mut turn = real_input::lock_turn_for_portal();
         complete_exit_locked(&mut rt, &mut turn, exit_to, true, false, "post_up_exit")
     };
@@ -430,5 +479,43 @@ fn retry_pending_exit() {
     };
     if let Some((to, retry)) = next {
         finish_exit_after_locks(to, retry);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_screen_model::pointer_turn::PointerLayout;
+
+    #[test]
+    fn cleanup_preserves_retry_and_late_release_cannot_consume_another_visit() {
+        let mut rt = PortalRuntime::new();
+        let mut turn = PointerTurn::default();
+        let home = (25., 35.);
+        let user = Rect::new(0., 0., 500., 500.);
+        let layout = PointerLayout {
+            generation: 1,
+            users: &[user],
+        };
+        let serial = turn
+            .enter_portal(user.offset(500., 0.), home, now(), layout)
+            .unwrap();
+        rt.visit = 2;
+        rt.pending_exit = Some((serial, home));
+        assert_eq!(rt.pending_for(1), None);
+        assert_eq!(rt.pending_for(2), Some(home));
+        rt.pending_exit = None;
+        rt.retry_exit = Some(RetryExit {
+            serial: Some(serial),
+            target: home,
+            attempt: 4,
+        });
+        assert_eq!(
+            drain_any_exit_locked(&mut rt, &mut turn, false, "cancel"),
+            None
+        );
+        assert!(rt.has_pointer());
+        assert_eq!(rt.retry_exit.unwrap().attempt, 4);
+        assert_eq!(turn.portal_serial(), Some(serial));
     }
 }

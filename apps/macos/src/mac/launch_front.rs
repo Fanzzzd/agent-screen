@@ -416,6 +416,7 @@ enum Why {
 /// old, so a window the input opens shows as new. The list asks
 /// WindowServer: call it off the main thread.
 pub(crate) fn note_input(pid: i32, press: bool) {
+    super::viewer_input::portal_focus::revoke_activation(Some(pid));
     let now = Instant::now();
     // Not under the lock: WindowServer can be slow, and the main thread
     // reads `INPUTS` on every activation.

@@ -234,16 +234,23 @@ fn return_attempt(
 }
 
 pub(crate) fn cancel_release() {
-    let (mut turn, _) = for_loan();
-    preempt(&mut turn);
+    cancel_placement(None);
 }
 
 pub(crate) fn session_pause(reason: Pause, paused: bool) {
+    cancel_placement(Some((reason, paused)));
+}
+
+fn cancel_placement(pause: Option<(Pause, bool)>) {
     let mut gesture = GESTURE.lock();
-    let (mut turn, _) = crate::mac::viewer_input::portal::preempt_and_lock_turn(lock_turn);
-    turn.pause(reason, paused);
+    let (mut turn, _) = crate::mac::viewer_input::portal::preempt_and_lock_turn(lock_turn, false);
+    if let Some((reason, paused)) = pause {
+        turn.pause(reason, paused);
+    }
     gesture.interrupt_release();
-    preempt(&mut turn);
+    if !turn.is_portal() {
+        preempt(&mut turn);
+    }
 }
 
 /// A loan that starts and ends while the worker is waiting still
@@ -252,7 +259,8 @@ pub(crate) fn session_pause(reason: Pause, paused: bool) {
 /// avoid reading a stale `cursor_location()` right after a Portal exit warp.
 pub(super) fn for_loan() -> (super::turn::TurnGuard, Option<Point>) {
     let mut gesture = GESTURE.lock();
-    let (turn, portal_home) = crate::mac::viewer_input::portal::preempt_and_lock_turn(lock_turn);
+    let (turn, portal_home) =
+        crate::mac::viewer_input::portal::preempt_and_lock_turn(lock_turn, true);
     gesture.interrupt_release();
     (turn, portal_home)
 }

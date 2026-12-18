@@ -1,3 +1,4 @@
+mod presses;
 use super::*;
 use core::time::Duration;
 
@@ -21,7 +22,7 @@ fn ev(kind: PortalEventKind, raw: Point, delta: Point, ms: u64) -> PortalInput {
         raw,
         motion: PortalMotion::Quartz(delta),
         timestamp: t(ms),
-        any_button_down: matches!(kind, PortalEventKind::Down(_) | PortalEventKind::Drag(_)),
+        any_button_down: matches!(kind, PortalEventKind::Drag(_)),
     }
 }
 

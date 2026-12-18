@@ -71,7 +71,10 @@ fn main() -> ExitCode {
                 .unwrap_or_else(|_| out().join("viewerwetype-app.log").display().to_string());
             // SAFETY: the script is still single-threaded here: no thread that reads the environment has started yet.
             unsafe { std::env::set_var("E2E_LOG", &log) };
-            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            start_test_app(&[
+                ("AGENTSCREEN_LANG", "en"),
+                ("AGENTSCREEN_NO_VIEWER_PORTAL", "1"),
+            ])?;
             let control = Control::connect()?;
             let pointer = hid(&["where"])?;
             let front = probe(&["frontpid"])?;

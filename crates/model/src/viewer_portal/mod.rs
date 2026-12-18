@@ -40,6 +40,7 @@ const POST_WARP_ABS_GAP_SQ: f64 = 225.0;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PortalGeometry {
     pub window: u32,
+    pub window_origin: Point,
     pub display: u32,
     pub picture: Rect,
     /// Active portal region: `picture` with the scaled menu bar strip trimmed off the top.
@@ -80,6 +81,7 @@ impl PortalGeometry {
     ) -> Self {
         Self {
             window,
+            window_origin: (picture.x, picture.y),
             display,
             picture,
             entry: Self::entry_rect(picture, display_bounds, menubar_display_height),
@@ -152,6 +154,7 @@ pub struct PortalInput {
     pub raw: Point,
     pub motion: PortalMotion,
     pub timestamp: Stamp,
+    /// A button already held before this packet, excluding its own Down.
     pub any_button_down: bool,
 }
 
@@ -212,8 +215,11 @@ struct ActivePortal {
 
 impl ActivePortal {
     fn mapped_target(&self) -> Point {
+        if self.pending_click.is_some() {
+            return self.last_target;
+        }
         viewer_to_agent(
-            self.pending_click.unwrap_or(self.virtual_pos),
+            self.virtual_pos,
             self.geometry.picture,
             self.geometry.display_bounds,
         )
@@ -359,6 +365,17 @@ impl ViewerPortal {
         self.step_active(input, users)
     }
 
+    /// Follow the pointer through a swallowed wallpaper drag without counting
+    /// its position as one the application received.
+    pub fn step_discarded(&mut self, input: PortalInput, users: &[Rect]) -> PortalStep {
+        let previous = self.target();
+        let step = self.step(input, users);
+        if let (Some(active), Some(target)) = (&mut self.active, previous) {
+            active.last_target = target;
+        }
+        step
+    }
+
     /// Update live Viewer geometry. Force-exits to `visible(surrogate, users)`
     /// if the Portal becomes ineligible, changes display or window, or has no
     /// held buttons while `virtual_pos` falls outside `next.entry`.
@@ -379,10 +396,12 @@ impl ViewerPortal {
         }
         if let (Some(active), Some(g)) = (&mut self.active, next) {
             active.geometry = g;
-            if active.motion_mode != MotionMode::Absolute && active.buttons != 0 {
+            if active.motion_mode != MotionMode::Absolute
+                && active.buttons != 0
+                && active.pending_click.is_none()
+            {
                 active.virtual_pos = clamp_to_rect(active.virtual_pos, g.entry);
             }
-            active.last_target = active.mapped_target();
             let _ = active.user_screen(users);
         }
         None
@@ -429,9 +448,7 @@ impl ViewerPortal {
         }
         match input.kind {
             PortalEventKind::Drag(_) | PortalEventKind::Up(_) => PortalStep::PassThrough,
-            PortalEventKind::Move | PortalEventKind::Scroll if input.any_button_down => {
-                PortalStep::PassThrough
-            }
+            _ if input.any_button_down => PortalStep::PassThrough,
             PortalEventKind::Move | PortalEventKind::Scroll | PortalEventKind::Down(_) => {
                 PortalStep::ProbeEntry {
                     geometry,
@@ -530,19 +547,26 @@ impl ViewerPortal {
         if let PortalEventKind::Down(button) | PortalEventKind::Drag(button) = input.kind {
             active.buttons |= button_mask(button);
         }
-        if input.kind == PortalEventKind::Down(0) {
-            active.pending_click = Some(pos);
+        let press = input.kind == PortalEventKind::Down(0);
+        if press {
+            active.pending_click = None;
         } else if let Some(start) = active.pending_click {
-            if dist_sq(pos, start) >= CLICK_SLOP_SQ {
+            if dist_sq(next_virtual, start) >= CLICK_SLOP_SQ {
                 active.pending_click = None;
-            } else if matches!(input.kind, PortalEventKind::Move | PortalEventKind::Drag(0)) {
-                return PortalStep::Swallow {
-                    surrogate: active.surrogate(),
-                };
+            } else {
+                active.virtual_pos = next_virtual;
+                if matches!(input.kind, PortalEventKind::Move | PortalEventKind::Drag(0)) {
+                    return PortalStep::Swallow {
+                        surrogate: active.surrogate(),
+                    };
+                }
             }
         }
         let target = active.mapped_target();
         active.last_target = target;
+        if press {
+            active.pending_click = Some(pos);
+        }
         let surrogate = active
             .pending_click
             .map_or(surrogate, |_| active.surrogate());
@@ -597,14 +621,18 @@ fn route_up(
     } else {
         clamp_to_rect(next_virtual, geometry.entry)
     };
-    if button == 0
-        && let Some(start) = active.pending_click.take()
-        && dist_sq(pos, start) < CLICK_SLOP_SQ
-    {
-        pos = start;
+    if let Some(start) = active.pending_click {
+        if dist_sq(next_virtual, start) >= CLICK_SLOP_SQ {
+            active.pending_click = None;
+        } else {
+            pos = if button == 0 { start } else { next_virtual };
+        }
     }
     active.virtual_pos = pos;
     let target = active.mapped_target();
+    if button == 0 {
+        active.pending_click = None;
+    }
     if active.buttons == 0 {
         if active.is_occluded(pos) {
             let exit_to = visible_or_fallback(pos, users, active.origin_screen);

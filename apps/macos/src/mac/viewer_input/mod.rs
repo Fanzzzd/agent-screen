@@ -73,11 +73,6 @@ use std::time::{Duration, Instant};
 /// Never hold its lock over `AppKit`, `WindowServer` calls or worker waits.
 pub(crate) static GESTURE: LazyLock<Arc<Mutex<ViewerGesture>>> = LazyLock::new(Arc::default);
 
-/// Cached Viewer window top-left CG origin corresponding to the latest
-/// published `PortalGeometry`, for rebasing if the window moved before the
-/// notification landed.
-static VIEWER_ORIGIN: LazyLock<Mutex<Option<(f64, f64)>>> = LazyLock::new(|| Mutex::new(None));
-
 #[derive(Default)]
 struct PortalGate {
     /// Additional Portal-only blocks (morphing, collapsing, Handover drop target).
@@ -447,10 +442,6 @@ pub(crate) fn cursor_host() -> Option<Retained<objc2_app_kit::NSView>> {
     })
 }
 
-pub(super) fn cached_viewer_origin() -> Option<(f64, f64)> {
-    *VIEWER_ORIGIN.lock()
-}
-
 pub(super) fn ensure_viewer_mouse_at(at: (f64, f64)) {
     let window = STATE.with(|s| s.try_borrow().ok().map(|s| s.window).unwrap_or(0));
     if let Some(window) = window_at(window) {
@@ -476,22 +467,11 @@ fn restore_portal_front_async(display: u32) {
     portal_focus::restore_front_async(display);
 }
 
-fn build_portal_geometry(
-    s: &State,
-) -> (
-    Option<agent_screen_model::viewer_portal::PortalGeometry>,
-    Option<(f64, f64)>,
-) {
-    let Some(window) = window_at(s.window) else {
-        return (None, None);
-    };
-    let Some((display, _)) = &s.display else {
-        return (None, None);
-    };
+fn build_portal_geometry(s: &State) -> Option<agent_screen_model::viewer_portal::PortalGeometry> {
+    let window = window_at(s.window)?;
+    let (display, _) = s.display.as_ref()?;
     let display = *display;
-    let Some([cx, cy, cw, ch]) = s.content else {
-        return (None, None);
-    };
+    let [cx, cy, cw, ch] = s.content?;
     let frame = window.frame();
     let origin = (
         frame.origin.x,
@@ -505,7 +485,7 @@ fn build_portal_geometry(
         && !s.portal_gate.menu_open
         && interactive(window)
         && crate::mac::cg::window_display_role(display) == crate::model::DisplayRole::Agent;
-    let geom = agent_screen_model::viewer_portal::PortalGeometry::new(
+    let mut geom = agent_screen_model::viewer_portal::PortalGeometry::new(
         window_number(window),
         display,
         picture,
@@ -513,7 +493,8 @@ fn build_portal_geometry(
         menubar,
         eligible,
     );
-    (Some(geom), Some(origin))
+    geom.window_origin = origin;
+    Some(geom)
 }
 
 fn refresh_portal_geometry_from_main() {
@@ -524,11 +505,10 @@ fn refresh_portal_geometry_from_main() {
         }
         Err(_) => Err(()),
     });
-    let Ok((geom, origin)) = snapshot else {
+    let Ok(geom) = snapshot else {
         native::main_async(refresh_portal_geometry_from_main);
         return;
     };
-    *VIEWER_ORIGIN.lock() = origin;
     portal::publish_geometry(geom);
     portal_cursor::refresh();
 }
@@ -542,33 +522,31 @@ pub(super) fn refresh_portal_menu(open: bool) {
         }
         Err(_) => Err(()),
     });
-    let Ok((geom, origin)) = snapshot else {
+    let Ok(geom) = snapshot else {
         if open {
             let _ = portal::force_exit("give_menu");
         }
         native::main_async(move || refresh_portal_menu(open));
         return;
     };
-    *VIEWER_ORIGIN.lock() = origin;
     portal::publish_geometry(geom);
 }
 
 pub(crate) fn attach(window: &NSWindow) {
-    let (geom, origin) = STATE.with(|s| {
+    let geom = STATE.with(|s| {
         let mut s = s.borrow_mut();
         s.window = std::ptr::from_ref::<NSWindow>(window) as usize;
         s.last_layout = None;
         publish_picture_and_bump(&s, false);
         build_portal_geometry(&s)
     });
-    *VIEWER_ORIGIN.lock() = origin;
     portal::publish_geometry(geom);
     native::observe_viewer_geometry(window, refresh_portal_geometry_from_main);
 }
 
 /// The display the Viewer shows, or None once it is closed.
 pub(crate) fn show(display: Option<(u32, Forwarder)>) {
-    let (old_display, plan, inspect, geom, origin) = STATE.with(|s| {
+    let (old_display, plan, inspect, geom) = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let old = s.display.as_ref().map(|(id, _)| *id);
         let changing = old != display.as_ref().map(|(id, _)| *id);
@@ -581,10 +559,9 @@ pub(crate) fn show(display: Option<(u32, Forwarder)>) {
         s.last_layout = None;
         publish_picture_and_bump(&s, true);
         let inspect = s.display.clone();
-        let (geom, origin) = build_portal_geometry(&s);
-        (old, plan, inspect, geom, origin)
+        let geom = build_portal_geometry(&s);
+        (old, plan, inspect, geom)
     });
-    *VIEWER_ORIGIN.lock() = origin;
     portal::publish_geometry(geom);
     if let Some(old) = old_display
         && inspect.as_ref().map(|(id, _)| *id) != Some(old)
@@ -639,8 +616,8 @@ pub(crate) fn layout(
             let (blocked_now, plan) =
                 apply_layout_plan(&mut s, content, blocked, frame_pixels, &dropped);
             publish_picture_and_bump(&s, blocked_now);
-            let (geom, origin) = build_portal_geometry(&s);
-            Ok(Some((blocked_now, plan, geom, origin)))
+            let geom = build_portal_geometry(&s);
+            Ok(Some((blocked_now, plan, geom)))
         }
         Err(_) => Err(()),
     });
@@ -649,10 +626,9 @@ pub(crate) fn layout(
         native::main_async(move || layout(content, blocked, portal_blocked, frame_pixels));
         return;
     };
-    let Some((newly_blocked, plan, geom, origin)) = changed else {
+    let Some((newly_blocked, plan, geom)) = changed else {
         return;
     };
-    *VIEWER_ORIGIN.lock() = origin;
     portal::publish_geometry(geom);
     execute_release_plan(plan, "modal sheet blocked viewer");
     if newly_blocked {

@@ -2,21 +2,33 @@
 //! display. Keep the entire rejected press on the private tap thread.
 use super::{Point, PortalEventKind, cg};
 use std::cell::Cell;
+use std::time::{Duration, Instant};
 
 thread_local! {
+    static SCROLL_OWNER: Cell<Option<(u64, u32, i32, Instant)>> = const { Cell::new(None) };
     static REJECTED: Cell<bool> = const { Cell::new(false) };
 }
 
-pub(super) fn reject_press(kind: PortalEventKind, at: Point) -> bool {
-    if kind != PortalEventKind::Down(0) {
-        return false;
+pub(super) fn recipient(visit: u64, kind: PortalEventKind, at: Point) -> Result<Option<i32>, ()> {
+    let recipient = cg::hit_window_at(at).filter(|&id| id != 0).and_then(|id| {
+        if kind == PortalEventKind::Scroll
+            && let Some((v, w, pid, checked)) = SCROLL_OWNER.get()
+            && (v, w) == (visit, id)
+            && checked.elapsed() < Duration::from_millis(150)
+        {
+            return Some(pid);
+        }
+        let pid = cg::listed(id).filter(|w| w.layer >= 0)?.pid;
+        if kind == PortalEventKind::Scroll {
+            SCROLL_OWNER.set(Some((visit, id, pid, Instant::now())));
+        }
+        Some(pid)
+    });
+    if kind == PortalEventKind::Down(0) && recipient.is_none() {
+        REJECTED.set(true);
+        return Err(());
     }
-    let window = cg::hit_window_at(at)
-        .filter(|&id| id != 0)
-        .and_then(cg::listed);
-    let reject = window.is_none_or(|w| w.layer < 0);
-    REJECTED.set(reject);
-    reject
+    Ok(recipient)
 }
 
 pub(super) fn rejected_tail(kind: PortalEventKind) -> bool {

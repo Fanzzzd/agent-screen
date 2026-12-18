@@ -9,30 +9,17 @@ use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEvent, CGEventField, CGEventType};
 
 pub(super) fn rebase_geometry_to_window(geom: PortalGeometry, live_window: Rect) -> PortalGeometry {
-    // Keep the published picture/entry if they already lie inside `live_window`.
-    if live_window.width < 1.0 || live_window.height < 1.0 {
+    if live_window.width < 1. || live_window.height < 1. {
         return geom;
     }
-    let contains_pic = geom.picture.x >= live_window.x - 1.0
-        && geom.picture.y >= live_window.y - 1.0
-        && geom.picture.max_x() <= live_window.max_x() + 1.0
-        && geom.picture.max_y() <= live_window.max_y() + 1.0;
-    if contains_pic {
-        return geom;
+    let dx = live_window.x - geom.window_origin.0;
+    let dy = live_window.y - geom.window_origin.1;
+    PortalGeometry {
+        window_origin: (live_window.x, live_window.y),
+        picture: geom.picture.offset(dx, dy),
+        entry: geom.entry.offset(dx, dy),
+        ..geom
     }
-    // Otherwise shift by cached vs live Viewer window origin delta if available.
-    if let Some(origin) = viewer_input::cached_viewer_origin() {
-        let dx = live_window.x - origin.0;
-        let dy = live_window.y - origin.1;
-        if dx.abs() > 0.5 || dy.abs() > 0.5 {
-            return PortalGeometry {
-                picture: geom.picture.offset(dx, dy),
-                entry: geom.entry.offset(dx, dy),
-                ..geom
-            };
-        }
-    }
-    geom
 }
 
 pub(super) fn menubar_from_geom(geom: PortalGeometry) -> f64 {
@@ -96,4 +83,22 @@ pub(super) fn notify_main_input(display: u32, takes_over: bool, held: bool) {
     native::main_async(move || {
         viewer_input::report_portal_input(display, takes_over, held);
     });
+}
+
+#[test]
+fn small_window_movement_rebases_picture_once_even_inside_margins() {
+    let mut g = PortalGeometry::new(
+        7,
+        42,
+        Rect::new(120., 120., 600., 400.),
+        Rect::new(1000., 0., 1200., 800.),
+        24.,
+        true,
+    );
+    g.window_origin = (100., 100.);
+    let live = Rect::new(110., 105., 640., 440.);
+    let moved = rebase_geometry_to_window(g, live);
+    assert_eq!(moved.picture, g.picture.offset(10., 5.));
+    assert_eq!(moved.entry, g.entry.offset(10., 5.));
+    assert_eq!(rebase_geometry_to_window(moved, live), moved);
 }

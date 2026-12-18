@@ -293,6 +293,7 @@ fn install_panic_hook() {
         if unsafe { libc::pthread_main_np() } == 0 {
             mac::native::main_async(|| {
                 tracing::warn!("the app lives on after a panic: claims and state written again");
+                mac::viewer_input::portal::reconcile_after_panic();
                 crash::lived_on();
                 mac::claims::republish();
                 web::restore_state();

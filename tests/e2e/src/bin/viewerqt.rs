@@ -453,6 +453,12 @@ fn check_pick_with_other_app_in_front(list: &List) -> Result<()> {
         );
         // Under Viewer Pointer Portal, QtList itself takes focus natively; with
         // Portal disabled, the Viewer takes the keyboard (ADR 0008).
+        let portal = [
+            "AGENTSCREEN_NO_VIEWER_PORTAL",
+            "AGENTSCREEN_NO_PRIVATE_PRESS",
+        ]
+        .iter()
+        .all(|k| std::env::var(k).as_deref() != Ok("1"));
         let mut ready = false;
         let mut observed = String::new();
         for _ in 0..20 {
@@ -460,15 +466,16 @@ fn check_pick_with_other_app_in_front(list: &List) -> Result<()> {
             let key = viewer["key"] == true;
             let front_now = frontmost("name");
             observed = format!("key={key} front={front_now}");
-            if key || front_now == "QtList" {
-                ready = true;
+            ready = if portal { front_now == "QtList" } else { key };
+            if ready {
                 break;
             }
             sleep_ms(100);
         }
+        let expected = if portal { "QtList" } else { "the Viewer" };
         check(
             &label(&format!(
-                "with {front} in front, QtList or the Viewer has the keyboard after the click"
+                "with {front} in front, {expected} has the keyboard after the click"
             )),
             ready,
             observed,

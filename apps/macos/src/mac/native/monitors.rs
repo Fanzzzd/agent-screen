@@ -59,7 +59,9 @@ fn handle_global_user_event(event: &NSEvent) {
     if crate::mac::real_input::is_ours(event) {
         return;
     }
-    if let Some(display) = crate::mac::viewer_input::portal::active_display() {
+    if event.r#type() != NSEventType::KeyDown
+        && let Some(display) = crate::mac::viewer_input::portal::active_display()
+    {
         if matches!(
             event.r#type(),
             NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::ScrollWheel

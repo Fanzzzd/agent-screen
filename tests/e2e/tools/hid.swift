@@ -226,9 +226,10 @@ if args[1] == "portal" {
       post(.leftMouseDown, p)
       defer { post(.leftMouseUp, live()) }
       usleep(60000)
+      let anchor = live()
       try relative(0.75, 0.25, held: true)
       point = CGPoint(x: goal.x + 0.75, y: goal.y + 0.25)
-      try verify(p, phase: "click slop")
+      try verify(anchor, phase: "click slop", tolerance: 0.25)
       if drag {
         try move(CGPoint(x: goal.x + 32, y: goal.y + 6), steps: 6, held: true)
         try move(CGPoint(x: goal.x - 12, y: goal.y - 4), steps: 7, held: true)

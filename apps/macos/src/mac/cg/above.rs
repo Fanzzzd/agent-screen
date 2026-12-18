@@ -14,7 +14,7 @@ struct AboveScan<'a> {
     bounds: Option<Rect>,
     menu: bool,
     /// `(window_id, bounds, is_dock)` for non-desktop, visible, user-screen
-    /// windows strictly above `window` and below `BORDER_LEVEL`.
+    /// windows strictly above `window`.
     above: Vec<(u32, Rect, bool)>,
 }
 
@@ -54,9 +54,11 @@ impl<'a> AboveScan<'a> {
             self.bounds = Some(b);
             return;
         }
-        // Desktop elements sit below normal windows; layers >= BORDER_LEVEL
-        // hold click-through overlays (Red Glow, Input Bar, StatusIndicator).
-        if layer < 0 || layer >= self.border_level || b.width <= 0.0 || b.height <= 0.0 {
+        if layer < 0
+            || (pid == self.me && layer == self.border_level)
+            || b.width <= 0.0
+            || b.height <= 0.0
+        {
             return;
         }
         if alpha() <= 0.0 {
@@ -204,6 +206,25 @@ mod above_tests {
             .finish_with_hit(|_| panic!("nothing above the Viewer to hit"))
             .unwrap();
         assert!(!covered && !menu && occluders.is_empty());
+    }
+
+    #[test]
+    fn high_layer_windows_block_only_when_they_receive_the_hit() {
+        let viewer = Rect::new(100., 100., 400., 300.);
+        for (pid, offset) in [(42, 0), (500, 1)] {
+            let mut scan = AboveScan::new(77, viewer.mid(), 500, &[]);
+            scan.visit(
+                pid,
+                82,
+                scan.border_level + offset,
+                viewer,
+                || 1.,
+                String::new,
+            );
+            scan.visit(500, 77, 3, viewer, || 1., String::new);
+            assert!(scan.point(|_| Some(82)).unwrap().1);
+            assert!(!scan.point(|_| Some(77)).unwrap().1);
+        }
     }
 
     #[test]

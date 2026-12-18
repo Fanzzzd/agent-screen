@@ -279,7 +279,6 @@ unsafe extern "C-unwind" fn private_press_seen(
         // its release: the main thread ends it, or the target keeps its
         // button down and every key waits behind a list's press (#287).
         let lost_epoch = GESTURE.lock().disable();
-        super::portal::on_tap_disabled();
         crate::mac::real_input::cancel_release();
         if let Some(epoch) = lost_epoch {
             dispatch2::DispatchQueue::main()
