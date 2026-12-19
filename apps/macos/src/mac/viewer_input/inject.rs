@@ -7,6 +7,7 @@ use objc2::MainThreadMarker;
 use objc2_app_kit::{NSEvent, NSEventType, NSWindow};
 
 /// Prepare an offscreen keyboard fixture. This does not exercise pointer routing.
+#[cfg(debug_assertions)]
 pub(crate) fn prepare_keyboard_fixture(
     display: u32,
     source: Option<Source>,

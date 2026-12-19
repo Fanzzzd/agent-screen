@@ -147,6 +147,7 @@ pub(super) async fn debug_viewer_input(
         }
     };
     match p.string("kind").as_deref() {
+        #[cfg(debug_assertions)]
         Some("stageFocus") => {
             if agent_screen_mcp::endpoint::instance().as_deref() != Some("e2e") {
                 return Err(ControlError::invalid(
@@ -222,6 +223,7 @@ pub(super) async fn debug_viewer_input(
     Ok(json!({ "route": routed, "secrecy": secrecy }))
 }
 
+#[cfg(debug_assertions)]
 fn focus_fixture(display: u32, x: f64, y: f64) -> Result<(f64, f64), &'static str> {
     use crate::mac::ax;
     if cg::window_display_role(display) != crate::model::DisplayRole::Agent {

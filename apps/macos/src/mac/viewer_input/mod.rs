@@ -28,10 +28,13 @@ pub(crate) use ime_bridge::{
     ignored, input_context_current, inspections, lookup_answered, marked, secrecy, secure,
     secure_found, set_marked,
 };
-pub(crate) use inject::{inject_key, inject_shift, inject_text_input, prepare_keyboard_fixture};
+#[cfg(debug_assertions)]
+pub(crate) use inject::prepare_keyboard_fixture;
+pub(crate) use inject::{inject_key, inject_shift, inject_text_input};
 pub(crate) use portal_tap::{
     install_portal_tap, key_before_press, portal_tap_active, set_menu_open,
 };
+#[cfg(debug_assertions)]
 pub(crate) use release::shown_display;
 
 #[cfg(test)]
