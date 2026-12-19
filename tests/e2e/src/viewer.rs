@@ -213,3 +213,36 @@ pub fn put_back_wallpaper(saved: Option<(PathBuf, Vec<u8>)>) {
         fs_err::write(path, bytes).ok();
     }
 }
+
+/// Exercise the live Portal on a local Mac. The HID fixture refuses to run in a VM.
+pub fn viewer_pointer(
+    control: &Control,
+    display: u64,
+    from: (f64, f64),
+    to: Option<(f64, f64)>,
+) -> Result<()> {
+    let viewer = control.call("debugViewer", json!({}))?;
+    anyhow::ensure!(
+        viewer["display"] == display
+            && viewer["portalTap"] == true
+            && viewer["portalActive"] == false,
+        "expected an idle Viewer on {display}"
+    );
+    let [x, y, width, height]: Rect = serde_json::from_value(viewer["image"].clone())?;
+    let (dx, dy) = to.map_or((0., 0.), |end| {
+        ((end.0 - from.0) * width, (end.1 - from.1) * height)
+    });
+    crate::hid(&[
+        "viewer",
+        &display.to_string(),
+        &x.to_string(),
+        &y.to_string(),
+        &width.to_string(),
+        &height.to_string(),
+        &(x + width * from.0).to_string(),
+        &(y + height * from.1).to_string(),
+        &dx.to_string(),
+        &dy.to_string(),
+    ])?;
+    Ok(())
+}

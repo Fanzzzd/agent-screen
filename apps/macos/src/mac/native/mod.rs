@@ -20,8 +20,7 @@ pub(crate) use glow::{
 };
 pub(crate) use monitors::set_reopen_pid_activated_hook;
 pub(crate) use monitors::{
-    mouse_location, primary_height, report_mouse, screens, watch_activations, watch_mouse,
-    watch_screens,
+    mouse_location, primary_height, screens, watch_activations, watch_mouse, watch_screens,
 };
 pub(crate) use panels::{
     Curve, LEVEL_FLOATING, LEVEL_POP_UP_MENU, animate, animate_alpha, animate_frame, card_keys,

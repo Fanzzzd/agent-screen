@@ -176,56 +176,48 @@ pub(crate) enum Wait {
     Hands,
 }
 
-/// A wait the Autonomy Mode has, for the status line.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ModeWait {
-    /// A Window Request in Auto waits for the user's `app` window.
-    Window(String),
-    /// Real input in Auto has waited 30 s for the user's hands.
-    Hands,
-}
-
 /// The display's status with its agent's waits, and what its tile and the
 /// Viewer offer for them: a front request's line first, then the mode's.
-pub(crate) fn with_waits(
+pub(crate) fn with_waits<H>(
     core: &crate::core::Core,
-    id: crate::model::DisplayId,
-    status: Status,
+    display: &Display<H>,
+    mut status: Status,
 ) -> (Status, Wait) {
-    let Some(display) = core.displays.get(id) else {
+    if status.kind != Kind::Agent {
         return (status, Wait::None);
-    };
-    let agent = display.agent_name().to_string();
-    let working = status.kind == Kind::Agent;
-    if let Some(app) = core.input_queue.waiting_line(id) {
-        let wait = if working { Wait::Front } else { Wait::None };
-        return (status.waiting_for(&agent, Some(app)), wait);
     }
-    let wait_serial = core.window_waits.get(&id).map(|w| w.serial);
-    let mode = match core.window_waits.get(&id) {
-        Some(w) => Some(ModeWait::Window(w.window.app.clone())),
-        None if core.input_queue.hands_line(id) => Some(ModeWait::Hands),
-        None => None,
-    };
-    if mode.is_none()
-        && working
-        && let Some(line) = turn_line(core, id)
-    {
-        return (
-            Status {
-                short: line.clone(),
-                long: line,
-                ..status
-            },
-            Wait::None,
+    let id = display.id;
+    let agent = display.agent_name();
+    let wait = if let Some(app) = core.input_queue.waiting_line(id) {
+        status.short = tf!("Waits for you to leave {app}", "等你离开 {app}");
+        status.long = tf!(
+            "{agent} waits for you to leave {app}, then continues in its window there.",
+            "{agent} 等你离开 {app} 后，在它的窗口里继续"
         );
-    }
-    let wait = match (&mode, wait_serial) {
-        (Some(ModeWait::Window(_)), Some(serial)) if working => Wait::Window(serial),
-        (Some(ModeWait::Hands), _) if working => Wait::Hands,
-        _ => Wait::None,
+        Wait::Front
+    } else if let Some(w) = core.window_waits.get(&id) {
+        let app = &w.window.app;
+        status.short = tf!("Waiting for {app} · in use", "等待 {app} · 你在用");
+        status.long = tf!(
+            "{agent} waits for your {app} window. It moves once you stop using it.",
+            "{agent} 在等你的 {app} 窗口，你不用时自动交给它"
+        );
+        Wait::Window(w.serial)
+    } else if core.input_queue.hands_line(id) {
+        status.short = t("Waiting for your mouse", "等待鼠标空闲").into();
+        status.long = tf!(
+            "{agent} waits to use your mouse. It starts once you leave it alone for 5 seconds.",
+            "{agent} 在等待使用你的鼠标，空闲 5 秒后开始"
+        );
+        Wait::Hands
+    } else {
+        if let Some(line) = turn_line(core, id) {
+            status.short.clone_from(&line);
+            status.long = line;
+        }
+        Wait::None
     };
-    (status.waiting_by_mode(&agent, mode), wait)
+    (status, wait)
 }
 
 pub(super) fn intent_detail(purpose: Option<&str>, expect_secs: Option<u64>) -> Option<String> {
@@ -288,49 +280,6 @@ pub(crate) fn turn_line_in<H>(
             }
         })
     })
-}
-
-impl Status {
-    /// The Autonomy Mode's wait, below Takeover and Help and above
-    /// "Controlled by": only while the agent works there.
-    pub(crate) fn waiting_by_mode(self, agent: &str, wait: Option<ModeWait>) -> Self {
-        match wait {
-            Some(ModeWait::Window(app)) if self.kind == Kind::Agent => Self {
-                short: tf!("Waiting for {app} · in use", "等待 {app} · 你在用"),
-                long: tf!(
-                    "{agent} waits for your {app} window. It moves once you stop using it.",
-                    "{agent} 在等你的 {app} 窗口，你不用时自动交给它"
-                ),
-                ..self
-            },
-            Some(ModeWait::Hands) if self.kind == Kind::Agent => Self {
-                short: t("Waiting for your mouse", "等待鼠标空闲").into(),
-                long: tf!(
-                    "{agent} waits to use your mouse. It starts once you leave it alone for 5 seconds.",
-                    "{agent} 在等待使用你的鼠标，空闲 5 秒后开始"
-                ),
-                ..self
-            },
-            _ => self,
-        }
-    }
-
-    /// An action of `agent`'s on this display has waited a while in the
-    /// Input Queue for the user to leave `app`, whose window of theirs has
-    /// focus: the card says so, quietly. Only while the agent works there.
-    pub(crate) fn waiting_for(self, agent: &str, app: Option<String>) -> Self {
-        match app {
-            Some(app) if self.kind == Kind::Agent => Self {
-                short: tf!("Waits for you to leave {app}", "等你离开 {app}"),
-                long: tf!(
-                    "{agent} waits for you to leave {app}, then continues in its window there.",
-                    "{agent} 等你离开 {app} 后，在它的窗口里继续"
-                ),
-                ..self
-            },
-            _ => self,
-        }
-    }
 }
 
 impl AccessLine {

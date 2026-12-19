@@ -1,43 +1,13 @@
-//! Real keys, through the input method the user has selected, typed into
-//! the Viewer during a Takeover (ADR 0008). `viewerime` plays the input
-//! method's part itself; this script presses the keys at the HID level, as
-//! a keyboard does, after a real click on the Viewer's picture, so the
-//! selected pinyin input method, WeType or Apple's Pinyin, composes in the
-//! Viewer as it does for the user. It types "nihao" and picks the first
-//! candidate four times: with 1 after a click, with 1 after a second
-//! click, with Space straight after that commit, and with 1 typed at once
-//! after a Return, whose letters wait for the focus lookup. Each time the
-//! Viewer is the key window, every letter goes to the input method and
-//! none to Field as a key, Field gets the candidate's Chinese text and
-//! never composes by itself, and the input method's candidate window stays
-//! up at the caret the Viewer gives it, on the user's screen, never on the
-//! Agent Display, without jumping.
-//!
-//!     AGENTSCREEN_NO_VIEWER_PORTAL=1 AGENTSCREEN_INSTANCE=e2e cargo e2e viewerwetype
-//!
-//! Under Viewer Pointer Portal (the default), the input method composes natively
-//! in the target app on the Agent Display; this script exercises the Viewer's
-//! fallback IME bridge (`AGENTSCREEN_NO_VIEWER_PORTAL=1`).
-//!
-//! It takes the pointer and the keyboard for about 10 s: the Viewer opens
-//! on your screen and becomes the key window, and your front app comes back
-//! after. `imetype` stops and presses Escape when you touch the keyboard or
-//! pointer. The script skips unless a pinyin input method is selected,
-//! never changes the input source, and types nothing once the source is a
-//! keyboard layout. It fails when the input method is in its English mode.
-//! Makes 1 display. Needs Field.app, which `cargo e2e ime` makes.
-//!
-//! After a Return, Field reports its caret through the line break before
-//! it, at the end of the line above, and the candidates show there; the
-//! script checks them against the caret the Viewer reports, not the line.
-
+//! Exercise native pinyin composition in Field through the Viewer Portal.
+//! Requires a local Mac with an active Pinyin input source. Moves the pointer
+//! and types in the test app only after checking its process and display.
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 
 use agent_screen_tests::{
-    Control, check, command, debug_pid, e2e_main, e2e_println, field_app, hid, json, kill_ours,
-    locked, now_ms, our_binary, out, own_input_now, probe, run, sign_step, skip, sleep_ms,
-    start_test_app, stop_test_app, tool, wait_for_idle,
+    Control, check, command, e2e_main, e2e_println, field_app, hid, json, kill_ours, locked,
+    now_ms, our_binary, out, own_input_now, probe, run, sign_step, skip, sleep_ms, start_test_app,
+    stop_test_app, tool, wait_for_idle,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -71,10 +41,7 @@ fn main() -> ExitCode {
                 .unwrap_or_else(|_| out().join("viewerwetype-app.log").display().to_string());
             // SAFETY: the script is still single-threaded here: no thread that reads the environment has started yet.
             unsafe { std::env::set_var("E2E_LOG", &log) };
-            start_test_app(&[
-                ("AGENTSCREEN_LANG", "en"),
-                ("AGENTSCREEN_NO_VIEWER_PORTAL", "1"),
-            ])?;
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
             let control = Control::connect()?;
             let pointer = hid(&["where"])?;
             let front = probe(&["frontpid"])?;
@@ -117,13 +84,6 @@ fn rect(v: &Value) -> Option<[f64; 4]> {
 
 fn intersects(a: [f64; 4], b: [f64; 4]) -> bool {
     a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
-}
-
-/// The gap between two rects, 0 when they touch or overlap.
-fn gap(a: [f64; 4], b: [f64; 4]) -> f64 {
-    let dx = (b[0] - (a[0] + a[2])).max(a[0] - (b[0] + b[2])).max(0.0);
-    let dy = (b[1] - (a[1] + a[3])).max(a[1] - (b[1] + b[3])).max(0.0);
-    dx.hypot(dy)
 }
 
 /// One word typed and picked.
@@ -207,7 +167,8 @@ struct Bench<'a> {
     at: (f64, f64),
     imetype: PathBuf,
     agent_display: [f64; 4],
-    frame: [f64; 4],
+    pid: u64,
+    display: u64,
     source: &'a str,
 }
 
@@ -233,7 +194,7 @@ struct Run {
     text_before: String,
     text: String,
     held: Vec<(u128, String, String)>,
-    caret: Option<[f64; 4]>,
+    marked: String,
     typed: Typed,
 }
 
@@ -269,37 +230,20 @@ fn cases() -> [Case; 4] {
 fn prepare_case(b: &Bench, case: &Case) -> Result<(Value, usize, String)> {
     let name = case.name;
     if case.click {
-        hid(&["click", &b.at.0.to_string(), &b.at.1.to_string()])?;
-        // The click's focus lookup, so the letters go straight on.
-        for _ in 0..15 {
-            if b.viewer()["secrecy"] == "open" {
-                break;
-            }
+        if b.viewer()["portalActive"] == true {
+            hid(&["warp", "8", "8"])?;
             sleep_ms(100);
         }
+        hid(&["click", &b.at.0.to_string(), &b.at.1.to_string(), "--stay"])?;
+        sleep_ms(350);
     }
     let before = b.viewer();
-    // Never type unless the keyboard is the test app's: the keys would
-    // go to the user's own window.
-    let front = probe(&["frontpid"])?;
-    if debug_pid().map(|pid| pid.to_string()) != Some(front.clone()) {
-        check(
-            &format!("{name}: the test app has the keyboard"),
-            false,
-            format!("the front app is {front}"),
-        );
-        bail!("the test app is not in front; nothing typed");
+    if probe(&["frontpid"])?.trim() != b.pid.to_string()
+        || before["portalDisplay"] != b.display
+        || before["portalActive"] != true
+    {
+        bail!("{name}: Field does not own the keyboard on the active Portal display");
     }
-    check(
-        &format!("{name}: the Viewer is the key window"),
-        before["key"] == true,
-        format!("key {}", before["key"]),
-    );
-    check(
-        &format!("{name}: the Viewer's input context is the current one"),
-        before["inputContext"] == true,
-        format!("inputContext {}", before["inputContext"]),
-    );
     // The user may have switched since the script began.
     if before["source"] != "inputMethod" {
         bail!(
@@ -348,7 +292,7 @@ fn type_case(
     // Field meanwhile: every text it held, and any text it marked. And
     // the caret the Viewer gives the input method, once it composes.
     let mut held: Vec<(u128, String, String)> = Vec::new();
-    let mut caret = None;
+
     let status = loop {
         own_input_now();
         let now = b.read();
@@ -358,12 +302,6 @@ fn type_case(
         {
             held.push((now_ms(), now.0, now.1));
         }
-        if caret.is_none() {
-            let now = b.viewer();
-            if now["marked"].is_string() {
-                caret = rect(&now["caret"]);
-            }
-        }
         if let Some(status) = child.try_wait()? {
             break status;
         }
@@ -371,7 +309,7 @@ fn type_case(
     };
     own_input_now();
     sleep_ms(400);
-    let (text, _) = b.read();
+    let (text, marked) = b.read();
     let after = b.viewer();
     let typed = parse(&events);
     if let Some(why) = &typed.abort {
@@ -389,62 +327,17 @@ fn type_case(
         text_before,
         text,
         held,
-        caret,
+        marked,
         typed,
     })
 }
 
 fn check_routes(case: &Case, run: &Run) {
-    let name = case.name;
-    let (before, after, routes_before) = (&run.before, &run.after, run.routes_before);
-    let routes: Vec<(u64, String)> = after["routes"]
-        .as_array()
-        .map(|r| {
-            r.iter()
-                .skip(routes_before)
-                .map(|r| {
-                    (
-                        r[0].as_u64().unwrap_or(0),
-                        r[1].as_str().unwrap_or_default().to_string(),
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    e2e_println!("     {name}: routes {routes:?}");
-    let keys = LETTERS.len() + 1 + usize::from(case.after_return);
+    let routes = run.after["routes"].as_array().map_or(0, Vec::len);
     check(
-        &format!("{name}: every key reached the Viewer"),
-        routes.len() == keys,
-        format!("{} of {keys}: {routes:?}", routes.len()),
-    );
-    let letters: Vec<_> = routes
-        .iter()
-        .filter(|(code, _)| u16::try_from(*code).is_ok_and(|code| LETTERS.contains(&code)))
-        .collect();
-    check(
-        &format!("{name}: every letter went to the input method, none to Field as a key"),
-        letters.len() == LETTERS.len() && letters.iter().all(|(_, route)| route == "inputMethod"),
-        format!("{letters:?}"),
-    );
-    // Through the current context, the input method gave every letter
-    // back to type as it is: WeType does that in its English mode.
-    if before["inputContext"] == true
-        && !letters.is_empty()
-        && letters.iter().all(|(_, route)| route == "raw")
-    {
-        e2e_println!(
-            "     {name}: the input method passed every letter through, as in its English mode (Shift switches it)"
-        );
-    }
-    let picked = routes
-        .iter()
-        .rev()
-        .find(|(code, _)| *code == u64::from(case.pick));
-    check(
-        &format!("{name}: the pick sent the input method's text"),
-        picked.is_some_and(|(_, route)| route == "text"),
-        format!("{picked:?}"),
+        &format!("{}: Field receives the keyboard directly", case.name),
+        routes == run.routes_before,
+        format!("{} -> {routes}", run.routes_before),
     );
 }
 
@@ -467,19 +360,10 @@ fn check_field_text(case: &Case, run: &Run) {
         got.as_deref().is_some_and(chinese),
         format!("{text_before:?} → {text:?}"),
     );
-    let stray: Vec<_> = held
-        .iter()
-        .filter(|(_, t, m)| {
-            !m.is_empty()
-                || t.strip_prefix(text_before)
-                    .is_none_or(|t| t.chars().any(|c| c.is_ascii_alphanumeric()))
-        })
-        .map(|(_, t, m)| format!("{t:?} marked {m:?}"))
-        .collect();
     check(
-        &format!("{name}: Field never held a letter nor composed by itself"),
-        stray.is_empty(),
-        stray.join(", "),
+        &format!("{name}: Field composed the word natively"),
+        held.iter().any(|(_, _, m)| !m.is_empty()),
+        format!("{held:?}"),
     );
     check(
         &format!("{name}: no composition was dropped for a password field"),
@@ -488,14 +372,14 @@ fn check_field_text(case: &Case, run: &Run) {
     );
     check(
         &format!("{name}: the composition ended"),
-        after["marked"].is_null(),
+        after["marked"].is_null() && run.marked.is_empty(),
         format!("marked {}", after["marked"]),
     );
 }
 
 fn check_candidates(b: &Bench, case: &Case, run: &Run) {
     let name = case.name;
-    let (before, typed, caret) = (&run.before, &run.typed, run.caret);
+    let typed = &run.typed;
     // The candidate window: a window of the input method that was not
     // up before the first letter, which leaves out its mode badge or
     // toolbar. From 250 ms after the first letter, by when the input
@@ -557,32 +441,10 @@ fn check_candidates(b: &Bench, case: &Case, run: &Run) {
         !up.is_empty() && gone <= 1,
         format!("gone in {gone} of {} listings", composing.len()),
     );
-    let on_display: Vec<[f64; 4]> = typed
-        .listings
-        .iter()
-        .flat_map(|(_, shown)| candidates(shown))
-        .filter(|r| intersects(*r, b.agent_display))
-        .collect();
     check(
-        &format!("{name}: the candidates never showed on the Agent Display"),
-        on_display.is_empty(),
-        format!("{:?} on {:?}", on_display.first(), b.agent_display),
-    );
-    // The caret the Viewer gave the input method, on the user's screen.
-    let caret = caret
-        .or_else(|| rect(&before["caret"]))
-        .map(|c| [b.frame[0] + c[0], b.frame[1] + c[1], c[2], c[3]]);
-    let far = up
-        .iter()
-        .map(|r| caret.map_or(f64::MAX, |c| gap(*r, c)))
-        .fold(0.0, f64::max);
-    check(
-        &format!("{name}: the candidates sat at the target's caret in the Viewer"),
-        !up.is_empty() && far <= 80.0,
-        format!(
-            "{far:.0} pt from the caret {caret:?}, candidates {:?}",
-            up.first()
-        ),
+        &format!("{name}: the candidates stay on Field's Agent Display"),
+        up.iter().all(|r| intersects(*r, b.agent_display)),
+        format!("{up:?} on {:?}", b.agent_display),
     );
     check(
         &format!("{name}: the candidates did not jump"),
@@ -601,7 +463,7 @@ fn test(control: &Control, field: &Path, source: &str, any_typed: &mut bool) -> 
         json!({ "sessionKey": KEY, "title": "Viewer WeType", "width": width, "height": height }),
     )?;
     let id = display["displayId"].as_u64().context("display id")?;
-    control.call(
+    let launched = control.call(
         "launchApp",
         json!({ "sessionKey": KEY, "displayId": id, "app": &field.to_string_lossy(),
                 "environment": { "FIELD_OUT": &saved.to_string_lossy() } }),
@@ -624,7 +486,7 @@ fn test(control: &Control, field: &Path, source: &str, any_typed: &mut bool) -> 
     control.call("debugShow", json!({ "surface": "viewer", "displayId": id }))?;
     sleep_ms(1200);
     let shown = viewer(control);
-    let frame = rect(&shown["frame"]).context("no Viewer frame")?;
+
     let image = rect(&shown["image"]).context("no Viewer image")?;
     // Field's text view fills its content, 300 points high under the title
     // bar: a point 100 points down it, in the Viewer's picture on the
@@ -640,7 +502,8 @@ fn test(control: &Control, field: &Path, source: &str, any_typed: &mut bool) -> 
         at,
         imetype: tool("imetype")?,
         agent_display,
-        frame,
+        pid: launched["pid"].as_u64().context("no Field pid")?,
+        display: id,
         source,
     };
     sign_step("typing with your keyboard / 正在使用你的键盘，请勿操作");
@@ -654,12 +517,6 @@ fn test(control: &Control, field: &Path, source: &str, any_typed: &mut bool) -> 
         check_field_text(case, &run);
         check_candidates(&bench, case, &run);
     }
-    let last = bench.viewer();
-    e2e_println!(
-        "     held keys waited {} ms; lookups took {} ms",
-        last["heldMs"],
-        last["lookupMs"]
-    );
     control.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))?;
     Ok(())
 }

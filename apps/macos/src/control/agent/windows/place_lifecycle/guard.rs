@@ -155,7 +155,7 @@ impl Guard {
             }
             return Look::Over;
         }
-        if in_takeover || crate::mac::input::viewer_watching_window(target.window_id) {
+        if in_takeover {
             return Look::Fine;
         }
         // Displays move as others come and go, and their windows a

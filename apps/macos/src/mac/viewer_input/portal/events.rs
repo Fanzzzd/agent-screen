@@ -76,12 +76,12 @@ pub(super) fn portal_event_kind(kind: CGEventType, cg: &CGEvent) -> Option<Porta
     })
 }
 
-pub(super) fn notify_main_input(display: u32, takes_over: bool, held: bool) {
+pub(super) fn notify_main_input(display: u32, takes_over: bool, held: bool, press: Option<Point>) {
     if takes_over {
         crate::mac::catch::agent_acted(display);
     }
     native::main_async(move || {
-        viewer_input::report_portal_input(display, takes_over, held);
+        viewer_input::report_portal_input(display, takes_over, held, press);
     });
 }
 

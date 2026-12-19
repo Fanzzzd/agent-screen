@@ -355,7 +355,7 @@ impl Peek {
             // The agent waits for the user to leave an app, or in Auto for
             // a window or their hands: they may answer it now.
             let (status, waiting) =
-                super::status::with_waits(core, *id, Status::of(display, count, theme));
+                super::status::with_waits(core, display, Status::of(display, count, theme));
             let pointer = (!display.takeover && !display.is_ended())
                 .then_some(display.pointer)
                 .flatten();

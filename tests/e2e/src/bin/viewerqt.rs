@@ -43,17 +43,12 @@ fn main() -> ExitCode {
         let Some(app) = qt_list_app()? else {
             skip("no PySide6 for the Qt list; see the line above");
         };
-        // AGENTSCREEN_NO_PRIVATE_PRESS=1 leaves the private press out.
-        let off = std::env::var("AGENTSCREEN_NO_PRIVATE_PRESS").unwrap_or_default();
         allow_on_your_screen(
             "QtList",
             800,
             "Qt brings its app to the front as its first window shows, as Electron does, and the window shows where Qt puts it until Agent Screen moves it, 305 to 578 ms on 2026-11-12",
         );
-        start_test_app(&[
-            ("AGENTSCREEN_LANG", "en"),
-            ("AGENTSCREEN_NO_PRIVATE_PRESS", &off),
-        ])?;
+        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
         let result = test(&app);
         // However it was started, its process runs the bundle's binary.
         kill_ours(our_binary("QtList"));
@@ -451,14 +446,6 @@ fn check_pick_with_other_app_in_front(list: &List) -> Result<()> {
             got["got"] == "item2" && is_fresh_pick(list),
             got["got"].to_string(),
         );
-        // Under Viewer Pointer Portal, QtList itself takes focus natively; with
-        // Portal disabled, the Viewer takes the keyboard (ADR 0008).
-        let portal = [
-            "AGENTSCREEN_NO_VIEWER_PORTAL",
-            "AGENTSCREEN_NO_PRIVATE_PRESS",
-        ]
-        .iter()
-        .all(|k| std::env::var(k).as_deref() != Ok("1"));
         let mut ready = false;
         let mut observed = String::new();
         for _ in 0..20 {
@@ -466,13 +453,13 @@ fn check_pick_with_other_app_in_front(list: &List) -> Result<()> {
             let key = viewer["key"] == true;
             let front_now = frontmost("name");
             observed = format!("key={key} front={front_now}");
-            ready = if portal { front_now == "QtList" } else { key };
+            ready = front_now == "QtList";
             if ready {
                 break;
             }
             sleep_ms(100);
         }
-        let expected = if portal { "QtList" } else { "the Viewer" };
+        let expected = "QtList";
         check(
             &label(&format!(
                 "with {front} in front, {expected} has the keyboard after the click"

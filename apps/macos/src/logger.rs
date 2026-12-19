@@ -1,6 +1,6 @@
 pub(crate) mod tracing_layer;
 
-use crate::{lifecycle, mac};
+use crate::lifecycle;
 use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
 use std::io::{BufWriter, Write};
@@ -361,14 +361,11 @@ pub(crate) fn write_formatted(target: &str, level: log::Level, body: &str) {
 }
 
 /// Filter rules shared by `TracingLayer` for warnings, release debug
-/// switches, `displays.log`, and click diagnostics.
+/// switches and `displays.log`.
 pub(super) struct Logger;
 
 impl Logger {
-    pub(crate) fn allows(level: log::Level, target: &str, debug: bool, diagnostics: bool) -> bool {
-        if target == mac::click_diagnostics::TARGET {
-            return diagnostics && level <= log::Level::Info;
-        }
+    pub(crate) fn allows(level: log::Level, target: &str, debug: bool) -> bool {
         // displays.log's events, such as why a display ended, in every
         // build.
         if target == lifecycle::TARGET {
@@ -388,40 +385,13 @@ mod logger_tests {
     use super::*;
 
     #[test]
-    fn viewer_diagnostics_are_explicit_and_do_not_enable_other_release_logs() {
-        use log::Level::{Debug, Info, Warn};
-        let target = mac::click_diagnostics::TARGET;
-        assert!(!Logger::allows(Info, target, false, false));
-        assert!(!Logger::allows(Info, target, true, false));
-        assert!(Logger::allows(Info, target, false, true));
-        assert!(!Logger::allows(
-            Debug,
-            "AgentScreen::mac::input",
-            false,
-            true
-        ));
-        assert!(!Logger::allows(
-            Info,
-            "AgentScreen::mac::input",
-            false,
-            true
-        ));
-        assert!(Logger::allows(
-            Warn,
-            "AgentScreen::mac::input",
-            false,
-            false
-        ));
-    }
-
-    #[test]
     fn display_events_log_in_release_builds_without_debug_lines() {
         use log::Level::{Debug, Info};
         let target = lifecycle::TARGET;
         assert!(target.starts_with("AgentScreen"));
-        assert!(Logger::allows(Info, target, false, false));
-        assert!(!Logger::allows(Debug, target, false, false));
-        assert!(!Logger::allows(Info, "AgentScreen::core", false, false));
+        assert!(Logger::allows(Info, target, false));
+        assert!(!Logger::allows(Debug, target, false));
+        assert!(!Logger::allows(Info, "AgentScreen::core", false));
     }
 
     #[test]

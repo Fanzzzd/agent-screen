@@ -218,20 +218,24 @@ fn fetch_cursor_shape(
     (size, hot, scale, contents)
 }
 
+fn view_point(view: &NSView, window: &NSWindow, at: (f64, f64)) -> Option<NSPoint> {
+    let screen = NSPoint::new(at.0, native::primary_height() - at.1);
+    let point = view.convertPoint_fromView(window.convertPointFromScreen(screen), None);
+    let bounds = view.bounds();
+    ((bounds.origin.x..bounds.origin.x + bounds.size.width).contains(&point.x)
+        && (bounds.origin.y..bounds.origin.y + bounds.size.height).contains(&point.y))
+    .then_some(point)
+}
+
 fn draw(view: &NSView, window: &NSWindow, at: (f64, f64), seed: i32, hint: Option<CursorHint>) {
     let Some(host) = view.layer() else {
         motion::detach();
         return;
     };
-    let screen = NSPoint::new(at.0, native::primary_height() - at.1);
-    let point = view.convertPoint_fromView(window.convertPointFromScreen(screen), None);
-    let bounds = view.bounds();
-    if !(bounds.origin.x..bounds.origin.x + bounds.size.width).contains(&point.x)
-        || !(bounds.origin.y..bounds.origin.y + bounds.size.height).contains(&point.y)
-    {
+    let Some(point) = view_point(view, window, at) else {
         motion::detach();
         return;
-    }
+    };
     let backing = window.backingScaleFactor();
     let key = (seed, backing.to_bits(), hint);
     let needs_shape = CURSOR.with(|slot| {

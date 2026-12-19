@@ -1,11 +1,10 @@
-use super::{Grant, Point, PointerLayout, PointerTurn, ReleasePointer, visible};
+use super::{Grant, Point, PointerLayout, PointerTurn, visible};
 
 #[cfg(test)]
 mod tests;
 
 #[derive(Clone, Copy, Debug)]
 enum Source {
-    Viewer(ReleasePointer),
     Grant(Grant, bool),
     Guard(Point),
 }
@@ -46,10 +45,6 @@ impl ReturnResult {
 }
 
 impl PointerReturn {
-    pub fn viewer(serial: ReleasePointer) -> Self {
-        Self::new(Source::Viewer(serial))
-    }
-
     pub fn grant(id: Grant, by_mode: bool) -> Self {
         Self::new(Source::Grant(id, by_mode))
     }
@@ -82,22 +77,12 @@ impl PointerReturn {
             current,
             touched: turn.touched(),
         };
-        if !matches!(self.source, Source::Viewer(_))
-            && let Some(previous) = &self.retry
+        if let Some(previous) = &self.retry
             && (*previous != sample || current.is_none())
         {
             return Failed;
         }
         let target = match self.source {
-            Source::Viewer(serial) => {
-                if turn.placement() != Some(serial) {
-                    return Failed;
-                }
-                if let Some(at) = current.filter(|at| users.iter().any(|r| r.contains(*at))) {
-                    return Returned(at);
-                }
-                turn.return_point(serial, users)
-            }
             Source::Grant(id, by_mode) => {
                 let Some(home) = turn.restore(id, by_mode, users) else {
                     return Failed;
@@ -105,7 +90,8 @@ impl PointerReturn {
                 Some(home)
             }
             Source::Guard(to) => {
-                if !current.is_some_and(|at| turn.guards(at))
+                if current.is_none()
+                    || !turn.guards()
                     || (self.retry.is_some() && !turn.available())
                 {
                     return Failed;

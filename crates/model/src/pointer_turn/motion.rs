@@ -1,7 +1,7 @@
 use super::{
-    Placement, Point, PointerInput, PointerLayout, PointerTurn, Rect, ReleasePointer, Stamp,
+    Point, PointerInput, PointerLayout, PointerTurn, PortalLease, PortalToken, Rect, Stamp,
 };
-use crate::viewer_gesture::FOLLOW;
+const FOLLOW: core::time::Duration = core::time::Duration::from_millis(50);
 
 /// Use the union of the screens, not its bounding box. Keep a valid
 /// subpixel position and project a point in a gap to the nearest edge.
@@ -23,27 +23,32 @@ pub fn visible(at: Point, users: &[Rect]) -> Option<Point> {
 }
 
 impl PointerTurn {
-    pub(super) fn start_placement(
+    pub fn enter_portal(
         &mut self,
         display: Rect,
         home: Point,
         began: Stamp,
         layout: PointerLayout<'_>,
-        portal: bool,
-    ) -> Option<ReleasePointer> {
+    ) -> Option<PortalToken> {
+        if !display.x.is_finite()
+            || !display.y.is_finite()
+            || !display.width.is_finite()
+            || !display.height.is_finite()
+            || display.width < 1.0
+            || display.height < 1.0
+        {
+            return None;
+        }
         let users = layout.users;
         if !self.can_place() || !users.iter().any(|r| r.contains(home)) {
             return None;
         }
         self.generation = self.generation.wrapping_add(1);
-        let serial = ReleasePointer(self.generation);
-        self.viewer = Some(Placement {
-            viewport: None,
+        let serial = PortalToken(self.generation);
+        self.viewer = Some(PortalLease {
             absolute: false,
-            portal,
             clipped_motion: None,
             began,
-            recovering: false,
             display,
             display_generation: layout.generation,
             origin: home,
@@ -54,55 +59,31 @@ impl PointerTurn {
         Some(serial)
     }
 
-    pub fn enter_portal(
-        &mut self,
-        display: Rect,
-        home: Point,
-        began: Stamp,
-        layout: PointerLayout<'_>,
-    ) -> Option<ReleasePointer> {
-        if !display.x.is_finite()
-            || !display.y.is_finite()
-            || !display.width.is_finite()
-            || !display.height.is_finite()
-            || display.width < 1.0
-            || display.height < 1.0
-        {
-            return None;
-        }
-        self.start_placement(display, home, began, layout, true)
-    }
-
-    pub fn update_portal_return(&mut self, serial: ReleasePointer, home: Point) {
+    pub fn update_portal_return(&mut self, serial: PortalToken, home: Point) {
         if !home.0.is_finite() || !home.1.is_finite() {
             return;
         }
-        if let Some(p) = self
-            .viewer
-            .as_mut()
-            .filter(|p| p.portal && p.serial == serial)
-        {
+        if let Some(p) = self.viewer.as_mut().filter(|p| p.serial == serial) {
             p.origin = home;
             p.delta = (0., 0.);
         }
     }
 
     pub fn is_portal(&self) -> bool {
-        self.viewer.as_ref().is_some_and(|p| p.portal)
+        self.viewer.as_ref().is_some()
     }
 
-    pub fn portal_serial(&self) -> Option<ReleasePointer> {
-        self.viewer.as_ref().filter(|p| p.portal).map(|p| p.serial)
+    pub fn portal_serial(&self) -> Option<PortalToken> {
+        self.viewer.as_ref().map(|p| p.serial)
     }
 
     pub(super) fn recent_portal(
         &self,
         now: Stamp,
         layout: PointerLayout<'_>,
-    ) -> Option<&Placement> {
+    ) -> Option<&PortalLease> {
         let (p, ended) = self.returned.as_ref()?;
-        (p.portal
-            && p.serial.0 == self.generation
+        (p.serial.0 == self.generation
             && p.display_generation == layout.generation
             && self.can_place()
             && now.0.checked_sub(ended.0)? <= FOLLOW)
@@ -145,32 +126,20 @@ impl PointerTurn {
         let p = self.recent_portal(now, layout)?;
         p.owns(at, layout).then(|| p.point(layout.users))?
     }
-
-    pub(crate) fn track_release(&mut self, serial: ReleasePointer, viewport: Rect) -> bool {
-        let Some(p) = self
-            .viewer
-            .as_mut()
-            .filter(|p| p.serial == serial && !p.recovering && !p.portal && self.pauses == 0)
-        else {
-            return false;
-        };
-        p.viewport = Some(viewport);
-        true
-    }
 }
 
-impl Placement {
+impl PortalLease {
     // WindowServer can clip a packet in a display gap to the nearest user
     // edge. A queued successor then measures its delta from that clipped
     // position. Quartz rounds those deltas to whole points.
     pub(super) fn continues_across_edge(
         &mut self,
         at: Point,
-        delta: Option<Point>,
+        delta: Point,
         layout: PointerLayout<'_>,
     ) -> bool {
-        let Some((dx, dy)) = delta else { return false };
-        if !self.portal || self.display_generation != layout.generation || (dx, dy) == (0., 0.) {
+        let (dx, dy) = delta;
+        if self.display_generation != layout.generation || (dx, dy) == (0., 0.) {
             return false;
         }
         let from = (at.0 - dx, at.1 - dy);
@@ -186,29 +155,8 @@ impl Placement {
         true
     }
 
-    pub(super) fn following(
-        &self,
-        input: PointerInput,
-        time: Stamp,
-        home: Point,
-        layout: PointerLayout<'_>,
-    ) -> bool {
-        self.absolute
-            && matches!(input, PointerInput::Hover(_))
-            && time
-                .0
-                .checked_sub(self.began.0)
-                .is_some_and(|age| age < FOLLOW)
-            && self
-                .viewport
-                .is_some_and(|r| r.contains(self.origin) && r.contains(home))
-            && layout
-                .users
-                .iter()
-                .any(|r| r.contains(home) && r.contains(self.origin))
-    }
-    pub(super) fn accumulate(&mut self, at: Point, delta: Option<Point>) {
-        let Some((dx, dy)) = delta else { return };
+    pub(super) fn accumulate(&mut self, at: Point, delta: Point) {
+        let (dx, dy) = delta;
         if (dx, dy) == (0., 0.) {
             return;
         }
@@ -238,7 +186,7 @@ impl Placement {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{PointerAction, PointerInput, PointerLayout, PointerTurn, Rect, Stamp};
+    use super::super::{PointerInput, PointerLayout, PointerTurn, Rect, Stamp};
     use core::time::Duration;
 
     const USERS: &[Rect] = &[Rect::new(0., 0., 1280., 720.)];
@@ -252,88 +200,22 @@ mod tests {
     }
 
     #[test]
-    fn absolute_motion_after_placement_never_adds_the_display_offset_to_the_hand() {
-        for (origin, raw, delta, expected) in [
-            (
-                (563.492_187_5, 398.492_187_5),
-                (1_844.492_187_5, -356.113_281_25),
-                (1280., -754.),
-                (564.492_187_5, 399.498_046_875),
-            ),
-            (
-                (641.988_281_25, 429.992_187_5),
-                (1_920.992_187_5, -322.777_343_75),
-                (1279., -751.),
-                (640.992_187_5, 429.500_390_625),
-            ),
-        ] {
-            for completed in [false, true] {
-                let mut turn = PointerTurn::default();
-                let id = turn.place(TARGET, origin, time(1), LAYOUT).unwrap();
-                if completed {
-                    turn.released(id, Some(time(3)));
-                }
-                let action = turn.pointer_input(PointerInput::Motion(delta), time(2), raw, LAYOUT);
-                let pos = match action {
-                    Some(PointerAction::Remap(at)) if completed => at,
-                    Some(PointerAction::Interrupt(Some(at))) if !completed => at,
-                    other => panic!("unexpected action {other:?}"),
-                };
-                assert!((pos.0 - expected.0).abs() < 0.01 && (pos.1 - expected.1).abs() < 0.01);
-                if !completed {
-                    assert_eq!(turn.return_point(id, USERS), Some(pos));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn only_an_absolute_hover_in_the_same_view_can_follow_a_live_release() {
-        let viewport = Rect::new(500., 300., 200., 160.);
-        let home = (563.492_187_5, 398.492_187_5);
-        let projected = (1_844.492_187_5, -356.113_281_25);
-        let hover = PointerInput::Hover((1280., -754.));
-        for (input, t, at, follows) in [
-            (hover, 2, projected, true),
-            (hover, 51, projected, false),
-            (PointerInput::Motion((1280., -754.)), 2, projected, false),
-            (
-                PointerInput::Hover((1480., -754.)),
-                2,
-                (projected.0 + 200., projected.1),
-                false,
-            ),
-            (PointerInput::LeftDrag((1280., -754.)), 2, projected, false),
-        ] {
-            let mut turn = PointerTurn::default();
-            let id = turn.place(TARGET, home, time(1), LAYOUT).unwrap();
-            assert!(turn.track_release(id, viewport));
-            let action = turn.pointer_input(input, time(t), at, LAYOUT);
-            assert_eq!(matches!(action, Some(PointerAction::Follow(_))), follows);
-            if follows {
-                let latest = turn.drawn(USERS).unwrap();
-                assert_eq!(
-                    turn.pointer_input(PointerInput::Down, time(3), TARGET.mid(), LAYOUT),
-                    Some(PointerAction::Interrupt(Some(latest)))
-                );
-            }
-        }
-    }
-
-    #[test]
     fn ordinary_relative_move_near_a_shared_edge_cannot_jump_to_the_opposite_edge() {
         let mut turn = PointerTurn::default();
         let adjacent = Rect::new(1280., 0., 1280., 720.);
         let id = turn
-            .place(adjacent, (1279., 300.), time(1), LAYOUT)
+            .enter_portal(adjacent, (1279., 300.), time(1), LAYOUT)
             .unwrap();
-        turn.pointer_input(
-            PointerInput::Motion((2., 0.)),
-            time(2),
-            (1281., 300.),
-            LAYOUT,
+        turn.released(id, Some(time(3)));
+        assert_eq!(
+            turn.pointer_input(
+                PointerInput::Motion((2., 0.)),
+                time(2),
+                (1281., 300.),
+                LAYOUT,
+            ),
+            Some((1279., 300.))
         );
-        assert_eq!(turn.return_point(id, USERS), Some((1279., 300.)));
     }
 
     #[test]
@@ -343,27 +225,37 @@ mod tests {
             users: &[Rect::new(-1600., 100., 1600., 900.), USERS[0]],
         };
         let mut turn = PointerTurn::default();
-        let id = turn.place(TARGET, (-805., 548.), time(1), layout).unwrap();
-        turn.pointer_input(
-            PointerInput::Motion((2725., -948.)),
-            time(2),
-            TARGET.mid(),
-            layout,
+        let id = turn
+            .enter_portal(TARGET, (-805., 548.), time(1), layout)
+            .unwrap();
+        turn.released(id, Some(time(3)));
+        assert_eq!(
+            turn.pointer_input(
+                PointerInput::Motion((2725., -948.)),
+                time(2),
+                TARGET.mid(),
+                layout,
+            ),
+            Some((-800., 550.))
         );
-        assert_eq!(turn.return_point(id, layout.users), Some((-800., 550.)));
     }
 
     #[test]
     fn relative_motion_uses_device_delta_even_when_the_event_is_on_the_hidden_display() {
         let mut turn = PointerTurn::default();
-        let id = turn.place(TARGET, (641., 430.), time(1), LAYOUT).unwrap();
-        turn.pointer_input(
-            PointerInput::Motion((-4., 2.)),
-            time(2),
-            TARGET.mid(),
-            LAYOUT,
+        let id = turn
+            .enter_portal(TARGET, (641., 430.), time(1), LAYOUT)
+            .unwrap();
+        turn.released(id, Some(time(3)));
+        assert_eq!(
+            turn.pointer_input(
+                PointerInput::Motion((-4., 2.)),
+                time(2),
+                TARGET.mid(),
+                LAYOUT,
+            ),
+            Some((637., 432.))
         );
-        assert_eq!(turn.return_point(id, USERS), Some((637., 432.)));
     }
 
     #[test]
@@ -390,16 +282,17 @@ mod tests {
             .unwrap();
         assert!(turn.is_portal());
         assert_eq!(turn.portal_serial(), Some(serial));
-        assert_eq!(turn.placement(), Some(serial));
+        assert_eq!(turn.portal_serial(), Some(serial));
         assert!(turn.is_busy());
 
-        assert!(!turn.guards(TARGET.mid()));
-        assert!(!turn.guards((TARGET.max_x(), TARGET.max_y())));
-        assert!(!turn.guards((5000., -500.)));
+        assert!(!turn.guards());
 
         assert!(turn.save((400., 300.)).is_none());
         assert!(turn.start(Session::KeyboardBorrow).is_none());
-        assert!(turn.place(TARGET, (400., 300.), time(11), LAYOUT).is_none());
+        assert!(
+            turn.enter_portal(TARGET, (400., 300.), time(11), LAYOUT)
+                .is_none()
+        );
         assert_eq!(
             turn.pointer_input(
                 PointerInput::Motion((5., 0.)),
@@ -432,7 +325,7 @@ mod tests {
             let input = PointerInput::Hover((dx, 0.));
             assert_eq!(
                 turn.pointer_input(input, time(19), raw, layout),
-                Some(PointerAction::Remap((expected, 712.)))
+                Some((expected, 712.))
             );
             let origin =
                 |turn: &PointerTurn, at, ms| turn.queued_portal_origin(input, at, time(ms), layout);
@@ -463,7 +356,7 @@ mod tests {
         let left = PointerInput::Hover((-9., 0.));
         assert_eq!(
             turn.pointer_input(left, time(15), edge, layout),
-            Some(PointerAction::Remap((326.5, 712.)))
+            Some((326.5, 712.))
         );
         assert_eq!(
             turn.pointer_input(left, time(16), (300., 712.), layout),
@@ -504,7 +397,7 @@ mod tests {
         ] {
             assert_eq!(
                 turn.pointer_input(left, time(ms), raw, LAYOUT),
-                Some(PointerAction::Remap((x, 300.)))
+                Some((x, 300.))
             );
         }
         assert_eq!(turn.pointer_input(left, time(33), (310., 0.), LAYOUT), None);
@@ -525,11 +418,11 @@ mod tests {
         );
         assert_eq!(
             turn.pointer_input(right, time(24), (2555., -300.), LAYOUT),
-            Some(PointerAction::Remap((749., 300.)))
+            Some((749., 300.))
         );
         assert_eq!(
             turn.pointer_input(right, time(32), (2562., -300.), LAYOUT),
-            Some(PointerAction::Remap((753., 300.)))
+            Some((753., 300.))
         );
         assert_eq!(
             turn.pointer_input(right, time(33), (757., 300.), LAYOUT),
@@ -547,7 +440,6 @@ mod tests {
 
     #[test]
     fn portal_return_tracks_surrogate_and_exit_clears_busy_for_grants() {
-        use super::super::{PointerReturn, ReturnResult};
         let mut turn = PointerTurn::default();
         let serial = turn
             .enter_portal(TARGET, (400., 300.), time(10), LAYOUT)
@@ -557,25 +449,11 @@ mod tests {
         turn.update_portal_return(serial, (f64::NAN, 10.));
         assert_eq!(turn.return_point(serial, USERS), Some((455., 325.)));
 
-        let mut warped_to = None;
-        let result = PointerReturn::viewer(serial).execute(
-            &turn,
-            LAYOUT,
-            Some(TARGET.mid()),
-            |pt| {
-                warped_to = Some(pt);
-                true
-            },
-            || unreachable!(),
-        );
-        assert!(matches!(result, ReturnResult::Returned((455., 325.))));
-        assert_eq!(warped_to, Some((455., 325.)));
-
         turn.released(serial, Some(time(20)));
         assert!(!turn.is_portal());
         assert_eq!(turn.portal_serial(), None);
         assert!(!turn.is_busy());
-        assert!(turn.guards(TARGET.mid()));
+        assert!(turn.guards());
         assert_eq!(
             turn.pointer_input(
                 PointerInput::Motion((2., -1.)),
@@ -583,7 +461,7 @@ mod tests {
                 TARGET.mid(),
                 LAYOUT
             ),
-            Some(PointerAction::Remap((457., 324.)))
+            Some((457., 324.))
         );
         turn.update_portal_return(serial, (10., 10.));
         let grant = turn.save((455., 325.)).unwrap();

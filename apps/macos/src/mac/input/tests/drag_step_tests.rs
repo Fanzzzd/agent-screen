@@ -1,14 +1,13 @@
 use super::super::Button;
 use super::super::PrepareError;
-use super::super::mouse::{PointerSource, ViewerHit};
+use super::super::mouse::PointerSource;
 use super::super::worker::{PostedDown, Press, Worker};
 use crate::keychord::Modifiers;
 use crate::mac::app_turn;
-use crate::model::{Rect, WindowTarget};
+use crate::model::WindowTarget;
 use objc2_core_graphics::CGEventFlags;
 
 const PREVIOUS: (f64, f64) = (27.0, 32.0);
-const OFFSCREEN: Rect = Rect::new(-1e9, -1e9, 800., 600.);
 
 // Recovery can post an up only to a synthetic target that cannot
 // name a process or a window on this Mac.
@@ -90,39 +89,6 @@ fn handback_during_release_cancels_the_waiting_input_but_finishes_the_up() {
         assert_eq!(movement.await, Err(PrepareError::Takeover));
         assert_eq!(forwarder.run(|w| w.posted.is_none()).await, Some(true));
     });
-}
-
-#[test]
-fn viewer_up_timeout_does_not_block_the_next_hover() {
-    use agent_screen_model::viewer_gesture::{Picture, ViewerGesture};
-
-    let pid = i32::MAX - 3;
-    let mut worker = dragging(pid, true);
-    let mut gesture = ViewerGesture::default();
-    gesture.layout(
-        Some(Picture {
-            window: 7,
-            display: 42,
-            content: [0., 0., 100., 100.],
-            height: 100.,
-            bounds: Rect::new(500., 100., 101., 101.),
-        }),
-        false,
-    );
-    let admission = gesture
-        .admit(gesture.snapshot().unwrap(), 0, PREVIOUS)
-        .unwrap();
-    let press = worker.posted.as_mut().unwrap();
-    press.press = Press::Viewer(admission.token);
-    app_turn::bind(94);
-    let refusal = timeout(pid);
-    app_turn::note(refusal);
-    assert!(!worker.mouse_up(PREVIOUS, Button::Left, 1, CGEventFlags::empty()));
-    assert_eq!(app_turn::job_done(), Some(refusal));
-    assert!(worker.posted.is_none());
-    // An offscreen hover reaches hit testing without posting to an app.
-    worker.mouse_moved((-1e9, -1e9), CGEventFlags::empty(), PointerSource::Viewer);
-    assert!(worker.cache.is_some());
 }
 
 #[test]
@@ -268,91 +234,6 @@ fn takeover_timeout_cannot_resume_a_drag_after_handback() {
 }
 
 #[test]
-fn viewer_hover_without_takeover_leaves_the_agents_release_for_retry() {
-    futures::executor::block_on(async {
-        let forwarder = super::super::Forwarder::for_display(84);
-        let refusal = timeout(i32::MAX - 11);
-        let released = forwarder
-            .run(move |w| {
-                w.posted = dragging(refusal.pid(), true).posted;
-                app_turn::note(refusal);
-                w.mouse_up(PREVIOUS, Button::Left, 1, CGEventFlags::empty())
-            })
-            .await;
-        assert_eq!(released, Some(false));
-        assert_eq!(forwarder.take_busy(), Some(refusal));
-        forwarder.mouse_moved_in(OFFSCREEN.mid(), CGEventFlags::empty(), || OFFSCREEN);
-        let retry = forwarder
-            .button(PREVIOUS, false, Modifiers::default(), None)
-            .await;
-        assert!(matches!(retry, Ok((Some(target), None)) if target.pid == refusal.pid()));
-        assert_eq!(forwarder.run(|w| w.posted.is_none()).await, Some(true));
-    });
-}
-
-#[test]
-fn viewer_hover_retries_a_timed_out_takeover_release_without_a_press() {
-    futures::executor::block_on(async {
-        let forwarder = super::super::Forwarder::for_display(86);
-        let refusal = timeout(i32::MAX - 9);
-        forwarder
-            .stopped
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        let pending = forwarder
-            .run(move |w| {
-                w.posted = dragging(refusal.pid(), true).posted;
-                app_turn::note(refusal);
-                w.release_for_takeover();
-                w.posted
-                    .as_ref()
-                    .is_some_and(|g| g.press == Press::TakeoverRelease)
-            })
-            .await;
-        assert_eq!(pending, Some(true));
-        assert_eq!(forwarder.take_busy(), Some(refusal));
-        // No handback or new press. The first Viewer hover after the
-        // turn frees must both finish the release and reach hit testing.
-        forwarder.mouse_moved_in(OFFSCREEN.mid(), CGEventFlags::empty(), || OFFSCREEN);
-        assert_eq!(
-            forwarder
-                .run(|w| (w.posted.is_none(), w.cache.is_some()))
-                .await,
-            Some((true, true))
-        );
-        assert!(forwarder.agent_stopped());
-    });
-}
-
-#[test]
-fn viewer_press_and_hover_locate_after_takeover_recovery_or_cancel_offline() {
-    let refusal = timeout(i32::MAX - 14);
-    app_turn::bind(81);
-    let moved = OFFSCREEN.offset(1400., -200.);
-    for action in [ViewerHit::Press, ViewerHit::Hover] {
-        for current in [moved, Rect::default()] {
-            let mut worker = dragging(refusal.pid(), true);
-            app_turn::note(refusal);
-            worker.release_for_takeover();
-            assert_eq!(app_turn::job_done(), Some(refusal));
-            // While the App Turn is refused, even looking up the
-            // hit-test point would be too early.
-            app_turn::note(refusal);
-            assert_eq!(
-                worker.viewer_hit_point(PREVIOUS, action, || panic!("still waiting")),
-                None
-            );
-            assert_eq!(app_turn::job_done(), Some(refusal));
-            let point = worker.viewer_hit_point(PREVIOUS, action, || current);
-            assert_eq!(app_turn::job_done(), None);
-            assert!(worker.posted.is_none());
-            let expected =
-                (current == moved).then_some((moved.x + PREVIOUS.0, moved.y + PREVIOUS.1));
-            assert_eq!(point, expected);
-        }
-    }
-}
-
-#[test]
 fn agent_move_checks_the_target_after_recovery_but_keeps_a_live_drag() {
     futures::executor::block_on(async {
         let forwarder = super::super::Forwarder::for_display(85);
@@ -446,7 +327,7 @@ fn agent_up_survives_a_refused_turn_and_takeover_cleanup() {
             Button::Left,
             1,
             CGEventFlags::empty(),
-            PointerSource::Agent(&stopped),
+            PointerSource(&stopped),
         ),
         None
     );

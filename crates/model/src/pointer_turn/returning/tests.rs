@@ -1,7 +1,7 @@
 use super::*;
 use crate::model::Rect;
 use crate::pointer_turn::Session;
-use crate::viewer_gesture::Stamp;
+use crate::pointer_turn::Stamp;
 use core::time::Duration;
 
 const HOME: Point = (20.25, 25.5);
@@ -68,7 +68,7 @@ fn grant_keeps_ownership_through_one_retry_and_releases_after_either_result() {
         let restored = first.finish(|retry| {
             assert!(turn.save(HOME).is_none());
             assert!(turn.start(Session::KeyboardBorrow).is_none());
-            assert!(!turn.guards(HIDDEN));
+            assert!(!turn.guards());
             let result = retry.execute(&turn, LAYOUT, Some(HIDDEN), warp, || unreachable!());
             assert!(!matches!(result, ReturnResult::Retry(_)));
             result
@@ -200,35 +200,10 @@ fn guard_retry_cannot_compete_with_a_new_owner() {
                 turn.start(Session::KeyboardBorrow).unwrap();
             }
             _ => {
-                turn.place(DISPLAY, HOME, Stamp(Duration::ZERO), LAYOUT)
+                turn.enter_portal(DISPLAY, HOME, Stamp(Duration::ZERO), LAYOUT)
                     .unwrap();
             }
         }
         blocked(&turn, retry, LAYOUT, HIDDEN);
-    }
-}
-
-#[test]
-fn viewer_retry_keeps_a_live_user_point_and_cannot_retry_twice() {
-    for current in [HIDDEN, HOME] {
-        let mut turn = PointerTurn::default();
-        let id = turn
-            .place(DISPLAY, HOME, Stamp(Duration::ZERO), LAYOUT)
-            .unwrap();
-        let retry = refused(&turn, PointerReturn::viewer(id));
-        let result = retry.execute(
-            &turn,
-            LAYOUT,
-            Some(current),
-            |_| {
-                assert_eq!(current, HIDDEN);
-                false
-            },
-            || unreachable!(),
-        );
-        assert_eq!(
-            result.finish(|_| unreachable!()),
-            (current == HOME).then_some(HOME)
-        );
     }
 }

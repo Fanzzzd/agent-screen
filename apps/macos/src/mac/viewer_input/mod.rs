@@ -1,11 +1,5 @@
-//! The user's input on the Viewer's display image, forwarded to the Agent
-//! Display.
-//!
-//! A local event monitor takes the `NSEvents` themselves rather than GPUI's
-//! versions of them: those drop scroll and momentum phases, turn a
-//! Control-click into a right click, and keep only five modifier flags.
-//! Events outside the image, and every event while the Dismissal sheet is
-//! up, go on to GPUI.
+//! WindowServer delivers pointer events routed by the Portal. AppKit handles
+//! the Viewer controls, keyboard input and composition.
 //!
 //! Keys follow `viewer_keys` (ADR 0008). With a keyboard layout they go to
 //! the target as keys. With an input method, every key without Command or
@@ -27,33 +21,32 @@ mod inject;
 pub(crate) mod portal;
 pub(crate) mod portal_cursor;
 pub(crate) mod portal_focus;
-mod private_tap;
+mod portal_tap;
 mod release;
 pub(crate) use ime_bridge::{
-    caret_in_window, commit, commit_composition, drop_composition, held_ms, ignored,
-    input_context_current, inspections, lookup_answered, marked, secrecy, secure, secure_found,
-    set_marked,
+    caret_in_window, commit, commit_composition, drop_composition, has_marked_text, held_ms,
+    ignored, input_context_current, inspections, lookup_answered, marked, secrecy, secure,
+    secure_found, set_marked,
 };
-pub(crate) use inject::{inject_click, inject_key, inject_mouse, inject_shift, inject_text_input};
-pub(crate) use private_tap::{
-    install_private_press, key_before_press, private_press, set_menu_open,
+#[cfg(debug_assertions)]
+pub(crate) use inject::prepare_keyboard_fixture;
+pub(crate) use inject::{inject_key, inject_shift, inject_text_input};
+pub(crate) use portal_tap::{
+    install_portal_tap, key_before_press, portal_tap_active, set_menu_open,
 };
+#[cfg(debug_assertions)]
+pub(crate) use release::shown_display;
 
 #[cfg(test)]
 mod tests;
 
-use self::events::{AfterList, handle};
+use self::events::handle;
 use self::ime_bridge::{inspect_for_input_method, next_generation, retag_held};
-use self::private_tap::{event_button, publish_picture_and_bump};
 use self::release::{
     apply_layout_plan, apply_show_plan, dropped_keys_from, execute_release_plan,
-    release_after_takeover, release_lost_press_matching,
+    release_after_takeover,
 };
-use super::click_diagnostics::Click;
 use agent_screen_model::takeover_end::UserInput;
-use agent_screen_model::viewer_gesture::ViewerGesture;
-use parking_lot::Mutex;
-use std::sync::{Arc, LazyLock};
 
 use super::input::Forwarder;
 use super::native;
@@ -68,10 +61,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
-
-/// One reducer shared by the private tap, main thread and display workers.
-/// Never hold its lock over `AppKit`, `WindowServer` calls or worker waits.
-pub(crate) static GESTURE: LazyLock<Arc<Mutex<ViewerGesture>>> = LazyLock::new(Arc::default);
 
 #[derive(Default)]
 struct PortalGate {
@@ -108,12 +97,6 @@ struct State<F = Forwarder> {
     blocked: bool,
     portal_gate: PortalGate,
     last_layout: Option<LayoutKey>,
-    gesture: Arc<Mutex<ViewerGesture>>,
-    click: Option<Click>,
-    /// When the press went to a list or panel: Agent Screen takes the
-    /// front only after its release, and keys wait until then.
-    front_after_release: Option<AfterList>,
-    frame_pixels: Option<[usize; 2]>,
     /// How each key's last press went, so its release goes the same way
     /// whatever changed meanwhile.
     downs: HashMap<u16, Down>,
@@ -126,9 +109,6 @@ struct State<F = Forwarder> {
     /// A wait ran out before any lookup answered: keys go as keys until
     /// one does, or the focus may have moved again.
     gave_up: bool,
-    /// The last input a Takeover's watch heard of here: the display and
-    /// whether a press was held (`report_input`).
-    reported: Option<(u32, bool)>,
 }
 
 impl<F> Default for State<F> {
@@ -140,16 +120,11 @@ impl<F> Default for State<F> {
             blocked: false,
             portal_gate: PortalGate::default(),
             last_layout: None,
-            gesture: Arc::default(),
-            click: None,
-            front_after_release: None,
-            frame_pixels: None,
             downs: HashMap::new(),
             held: VecDeque::new(),
             held_since: None,
             wait: 0,
             gave_up: false,
-            reported: None,
         }
     }
 }
@@ -160,24 +135,6 @@ thread_local! {
     static INPUT: RefCell<Vec<(u32, UserInput)>> = const { RefCell::new(Vec::new()) };
     /// When the user made the event being handled (`handle`).
     static EVENT_AT: Cell<Option<Instant>> = const { Cell::new(None) };
-}
-
-/// The user's input reached the Viewer's display: a Takeover's watch hears
-/// it, with whether a press is still held, so a long drag never reads as
-/// idle (ADR 0027). Every forwarded event, AppKit's or not, and every
-/// change of the held button while the Viewer shows the display comes through
-/// here. When the Viewer stops showing a display, the shell's
-/// `note_viewer_left` ends the hold there instead. The one input source
-/// for Done Signals.
-fn report_input_with<F>(s: &mut State<F>, mut send: impl FnMut(&F, u32, bool)) {
-    let Some(display) = s.display.as_ref().map(|(d, _)| *d) else {
-        return;
-    };
-    let held = s.gesture.lock().held().is_some();
-    s.reported = Some((display, held));
-    if let Some((_, forwarder)) = &s.display {
-        send(forwarder, display, held);
-    }
 }
 
 fn report_input(s: &mut State) {
@@ -191,9 +148,9 @@ fn touched(s: &mut State) {
 }
 
 fn report(s: &mut State, takes_over: bool) {
-    report_input_with(s, |f, display, held| {
-        send_input(f, display, takes_over, held);
-    });
+    if let Some((display, f)) = &s.display {
+        send_input(f, *display, takes_over, portal::held(*display));
+    }
 }
 
 /// Queue the user's input on `display` for Core, stamped with when they
@@ -292,11 +249,9 @@ impl Script {
 }
 
 thread_local! {
-    static STATE: RefCell<State> = RefCell::new(State { gesture: GESTURE.clone(), ..State::default() });
+    static STATE: RefCell<State> = RefCell::new(State::default());
     /// Handling an event a test made: the Viewer must not take the keyboard.
     static INJECTING: Cell<bool> = const { Cell::new(false) };
-    /// Except this one, which takes it as the user's click does.
-    static TAKE_KEY: Cell<bool> = const { Cell::new(false) };
     /// The text the input method has marked in the Viewer, while it
     /// composes, and the generation it started in.
     static MARKED: RefCell<Option<(String, u64)>> = const { RefCell::new(None) };
@@ -360,21 +315,12 @@ fn given_up(s: &State) -> bool {
 /// now, before the card or anything else can take the keyboard and commit
 /// it. A start keeps the one the key that started it began.
 pub(crate) fn takeover_changed(display: u32, active: bool) {
-    // STATE can be borrowed during handback. Do not leave a placement or
-    // Portal running while AppKit defers the rest of the cleanup.
+    // STATE can be borrowed during handback. Do not leave the Portal running while AppKit defers the rest of the cleanup.
     if !active {
         if portal::active_display() == Some(display) {
             let _ = portal::force_exit("takeover_ended");
         }
         restore_portal_front_async(display);
-    }
-    if !active
-        && GESTURE
-            .lock()
-            .snapshot()
-            .is_some_and(|(p, _)| p.display == display)
-    {
-        crate::mac::real_input::cancel_release();
     }
     let shown = STATE.with(|s| match s.try_borrow() {
         Ok(s) => Ok(s.display.as_ref().map(|(d, _)| *d)),
@@ -449,7 +395,12 @@ pub(super) fn ensure_viewer_mouse_at(at: (f64, f64)) {
     }
 }
 
-pub(super) fn report_portal_input(display: u32, takes_over: bool, held: bool) {
+pub(super) fn report_portal_input(
+    display: u32,
+    takes_over: bool,
+    held: bool,
+    press: Option<(f64, f64)>,
+) {
     let forwarder = STATE.with(|s| {
         s.try_borrow().ok().and_then(|s| {
             s.display
@@ -459,6 +410,9 @@ pub(super) fn report_portal_input(display: u32, takes_over: bool, held: bool) {
         })
     });
     if let Some(forwarder) = forwarder {
+        if let Some(at) = press {
+            forwarder.note_press(at);
+        }
         send_input(&forwarder, display, takes_over, held);
     }
 }
@@ -537,7 +491,6 @@ pub(crate) fn attach(window: &NSWindow) {
         let mut s = s.borrow_mut();
         s.window = std::ptr::from_ref::<NSWindow>(window) as usize;
         s.last_layout = None;
-        publish_picture_and_bump(&s, false);
         build_portal_geometry(&s)
     });
     portal::publish_geometry(geom);
@@ -557,7 +510,6 @@ pub(crate) fn show(display: Option<(u32, Forwarder)>) {
         };
         let plan = apply_show_plan(&mut s, display, &dropped);
         s.last_layout = None;
-        publish_picture_and_bump(&s, true);
         let inspect = s.display.clone();
         let geom = build_portal_geometry(&s);
         (old, plan, inspect, geom)
@@ -568,7 +520,7 @@ pub(crate) fn show(display: Option<(u32, Forwarder)>) {
     {
         restore_portal_front_async(old);
     }
-    execute_release_plan(plan, "display changed");
+    execute_release_plan(plan);
     if let Some((display, forwarder)) = inspect {
         inspect_for_input_method(&forwarder, display);
     }
@@ -583,12 +535,7 @@ pub(crate) fn show(display: Option<(u32, Forwarder)>) {
 /// key. When that is the input handler, which holds the state, the report
 /// waits for the event to finish: a second borrow would panic inside an
 /// AppKit callback and abort the app (issue #40).
-pub(crate) fn layout(
-    content: Option<[f64; 4]>,
-    blocked: bool,
-    portal_blocked: bool,
-    frame_pixels: Option<[usize; 2]>,
-) {
+pub(crate) fn layout(content: Option<[f64; 4]>, blocked: bool, portal_blocked: bool) {
     let result = STATE.with(|s| match s.try_borrow_mut() {
         Ok(mut s) => {
             let key = window_at(s.window).map(|window| LayoutKey {
@@ -602,7 +549,6 @@ pub(crate) fn layout(
                 && s.blocked == blocked
                 && s.portal_gate.blocked == portal_blocked
             {
-                s.frame_pixels = frame_pixels;
                 return Ok(None);
             }
             s.last_layout = key;
@@ -613,9 +559,7 @@ pub(crate) fn layout(
             } else {
                 Vec::new()
             };
-            let (blocked_now, plan) =
-                apply_layout_plan(&mut s, content, blocked, frame_pixels, &dropped);
-            publish_picture_and_bump(&s, blocked_now);
+            let (blocked_now, plan) = apply_layout_plan(&mut s, content, blocked, &dropped);
             let geom = build_portal_geometry(&s);
             Ok(Some((blocked_now, plan, geom)))
         }
@@ -623,14 +567,14 @@ pub(crate) fn layout(
     });
     let Ok(changed) = result else {
         tracing::debug!("viewer: layout reported during input handling, applied after it");
-        native::main_async(move || layout(content, blocked, portal_blocked, frame_pixels));
+        native::main_async(move || layout(content, blocked, portal_blocked));
         return;
     };
     let Some((newly_blocked, plan, geom)) = changed else {
         return;
     };
     portal::publish_geometry(geom);
-    execute_release_plan(plan, "modal sheet blocked viewer");
+    execute_release_plan(plan);
     if newly_blocked {
         drop_composition();
     }
@@ -670,8 +614,6 @@ pub(crate) fn install() {
         | NSEventMask::OtherMouseDown
         | NSEventMask::OtherMouseDragged
         | NSEventMask::OtherMouseUp
-        | NSEventMask::MouseMoved
-        | NSEventMask::ScrollWheel
         | NSEventMask::KeyDown
         | NSEventMask::KeyUp
         | NSEventMask::FlagsChanged;
@@ -687,31 +629,6 @@ pub(crate) fn install() {
     // SAFETY: the block takes and returns what AppKit's local-monitor handler signature requires, and runs on the main thread; AppKit copies the block.
     let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) };
     if let Some(monitor) = monitor {
-        native::keep_monitor(monitor);
-    }
-    // Fallback when the private press tap is unavailable (or for auxiliary
-    // buttons >= 3 that pass through to AppKit): if a Viewer press or Give-menu
-    // dismissal ends outside Agent Screen, the local monitor never sees the
-    // mouse-up, so release only when the matching button came up.
-    let up_mask = NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp | NSEventMask::OtherMouseUp;
-    let global_up = RcBlock::new(move |event: NonNull<NSEvent>| {
-        // SAFETY: AppKit passes a non-null `NSEvent` that outlives this block call.
-        let ev = unsafe { event.as_ref() };
-        if super::real_input::is_ours(ev) {
-            return;
-        }
-        let Some(button) = event_button(ev) else {
-            return;
-        };
-        if private_press() && button <= 2 {
-            return;
-        }
-        let epoch = GESTURE.lock().epoch();
-        release_lost_press_matching(epoch, Some(button));
-    });
-    if let Some(monitor) =
-        NSEvent::addGlobalMonitorForEventsMatchingMask_handler(up_mask, &global_up)
-    {
         native::keep_monitor(monitor);
     }
 }

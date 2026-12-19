@@ -89,7 +89,7 @@ impl Menu {
     /// to back), or None for any other window: one at the menu level, or
     /// one that lies over a window of its own app and covers at most
     /// `LIST_SHARE` of it, as a list does over the window it belongs to
-    /// (`viewer_press::front_for_press`). A second document window is
+    /// in the Viewer. A second document window is
     /// about the size of the first, and an invisible window is a panel the
     /// app keeps around, ordered in with alpha 0.
     pub fn of(window: &Listed, under: &[Listed]) -> Option<Self> {

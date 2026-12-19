@@ -81,7 +81,7 @@ pub(super) fn watch_input() {
         // After real_input::watch, before private_press: a tap inserted later
         // runs first, so Viewer private presses stay first (ADR 0014).
         crate::mac::cursor_guard::install_tap();
-        viewer_input::install_private_press();
+        viewer_input::install_portal_tap();
     });
 }
 
@@ -179,7 +179,7 @@ pub(crate) fn start(
 fn open_keyless_card<V: gpui::Render + 'static>(
     cx: &mut App,
     what: &str,
-    build: impl FnOnce(&mut gpui::Window, &mut App) -> Entity<V> + 'static,
+    build: impl FnOnce(&mut gpui::Window, &mut App) -> Entity<V>,
 ) -> anyhow::Result<(gpui::WindowHandle<V>, Retained<NSWindow>)> {
     let handle = cx.open_window(panel_options(), build)?;
     let ns = handle
@@ -199,65 +199,47 @@ fn open_panels(
     phone_streams: &Entity<PhoneStreams>,
     cx: &mut App,
 ) -> anyhow::Result<()> {
-    let peek = {
-        let (weak, core, streams, phone_streams) = (
+    let sources = || {
+        (
             weak.clone(),
             core.clone(),
             streams.clone(),
             phone_streams.clone(),
-        );
-        cx.open_window(panel_options(), move |window, cx| {
-            cx.new(|cx| Peek::new(weak, core, streams, phone_streams, window, cx))
-        })?
+        )
     };
-    let viewer = {
-        let (weak, core, streams, phone_streams) = (
-            weak.clone(),
-            core.clone(),
-            streams.clone(),
-            phone_streams.clone(),
-        );
-        cx.open_window(panel_options(), move |window, cx| {
-            cx.new(|cx| Viewer::new(weak, core, streams, phone_streams, window, cx))
-        })?
-    };
-    let card = {
-        let (weak, core, streams, phone_streams) = (
-            weak.clone(),
-            core.clone(),
-            streams.clone(),
-            phone_streams.clone(),
-        );
-        cx.open_window(panel_options(), move |window, cx| {
-            cx.new(|cx| HelpCard::new(weak, core, streams, phone_streams, window, cx))
-        })?
-    };
+    let peek = cx.open_window(panel_options(), |window, cx| {
+        let (shell, core, streams, phones) = sources();
+        cx.new(|cx| Peek::new(shell, core, streams, phones, window, cx))
+    })?;
+    let viewer = cx.open_window(panel_options(), |window, cx| {
+        let (shell, core, streams, phones) = sources();
+        cx.new(|cx| Viewer::new(shell, core, streams, phones, window, cx))
+    })?;
+    let card = cx.open_window(panel_options(), |window, cx| {
+        let (shell, core, streams, phones) = sources();
+        cx.new(|cx| HelpCard::new(shell, core, streams, phones, window, cx))
+    })?;
     let card_ns = card
         .update(cx, |_, window, _| native::ns_window(window))?
         .expect("Help Card window");
     native::style_panel(&card_ns, native::LEVEL_POP_UP_MENU);
     native::own_shadow(&card_ns, Panel::Floating.margin());
     native::set_keyable_while_typing(&card_ns);
-    let (report, report_ns) = open_keyless_card(cx, "Bug Report Card window", {
-        let weak = weak.clone();
-        move |_, cx| cx.new(|_| ReportCard::new(weak))
+    let (report, report_ns) = open_keyless_card(cx, "Bug Report Card window", |_, cx| {
+        cx.new(|_| ReportCard::new(weak.clone()))
     })?;
-    let (resumed, resumed_ns) = open_keyless_card(cx, "Resumed card window", {
-        let weak = weak.clone();
-        move |_, cx| cx.new(|_| ResumedCard::new(weak))
+    let (resumed, resumed_ns) = open_keyless_card(cx, "Resumed card window", |_, cx| {
+        cx.new(|_| ResumedCard::new(weak.clone()))
     })?;
-    let (update_card, update_ns) = open_keyless_card(cx, "Update card window", {
-        let weak = weak.clone();
-        move |_, cx| cx.new(|_| UpdateCard::new(weak))
+    let (update_card, update_ns) = open_keyless_card(cx, "Update card window", |_, cx| {
+        cx.new(|_| UpdateCard::new(weak.clone()))
     })?;
-    let (device_card, device_card_ns) = open_keyless_card(cx, "Add Device card window", {
-        let weak = weak.clone();
-        let core = core.clone();
-        move |_, cx| cx.new(|cx| DeviceCard::new(weak, core, cx))
-    })?;
-    let (crash, crash_ns) = open_keyless_card(cx, "crash card window", {
-        let weak = weak.clone();
-        move |_, cx| cx.new(|_| CrashCard::new(weak))
+    let (device_card, device_card_ns) =
+        open_keyless_card(cx, "Add Device card window", |_, cx| {
+            cx.new(|cx| DeviceCard::new(weak.clone(), core.clone(), cx))
+        })?;
+    let (crash, crash_ns) = open_keyless_card(cx, "crash card window", |_, cx| {
+        cx.new(|_| CrashCard::new(weak.clone()))
     })?;
     let picker = {
         let weak = weak.clone();
@@ -304,6 +286,13 @@ fn open_panels(
     native::set_keyable(&peek_ns, false);
     native::set_keyable(&viewer_ns, true);
     viewer_input::attach(&viewer_ns);
+    // macOS moves visible windows to a surviving display as their screen disappears.
+    let closing = viewer_ns.clone();
+    cx.on_app_quit(move |_| {
+        native::order_out(&closing);
+        async {}
+    })
+    .detach();
     shell.update(cx, |shell, cx| {
         shell.peek.attach(peek, peek_ns);
         shell.viewer = Some((viewer, viewer_ns));

@@ -60,6 +60,10 @@ pub(crate) fn set_marked(text: Option<&str>) {
     });
 }
 
+pub(crate) fn has_marked_text() -> bool {
+    MARKED.with_borrow(Option::is_some)
+}
+
 pub(crate) fn marked() -> Option<String> {
     MARKED.with(|m| m.borrow().as_ref().map(|(t, _)| t.clone()))
 }
@@ -187,15 +191,12 @@ pub(crate) fn lookup_answered() {
 /// Whether held keys wait for the click's own lookup instead: a click goes
 /// after the keys typed before it, which go now, as keys unless a lookup
 /// already answered.
-pub(super) fn flush_before_click(event: &NSEvent, mtm: MainThreadMarker) {
+pub(super) fn flush_before_click() {
     let held = STATE.with(|s| {
         let Ok(s) = s.try_borrow() else {
             return false;
         };
-        let ours = event
-            .window(mtm)
-            .is_some_and(|w| &raw const *w as usize == s.window);
-        ours && !s.held.is_empty()
+        !s.held.is_empty()
     });
     if held {
         // Even a held Tab, which makes the focus unknown again, doesn't
@@ -377,11 +378,7 @@ fn secrecy_for(forwarder: &Forwarder) -> Secrecy {
 /// that waited, or went as the key, would land among its letters.
 pub(super) fn routing_secrecy(forwarder: &Forwarder) -> Secrecy {
     match secrecy_for(forwarder) {
-        Secrecy::Unknown
-            if MARKED.with(|m| m.borrow().is_some()) && !crate::mac::ime::secure_input() =>
-        {
-            Secrecy::Open
-        }
+        Secrecy::Unknown if has_marked_text() && !crate::mac::ime::secure_input() => Secrecy::Open,
         secrecy => secrecy,
     }
 }
@@ -390,7 +387,7 @@ pub(super) fn routing_secrecy(forwarder: &Forwarder) -> Secrecy {
 /// the Viewer is dropped, never committed, so none of it reaches the field
 /// as text, and the keys that made it go to the field as keys.
 pub(crate) fn secure_found() {
-    if marked().is_none() || !secure() {
+    if !has_marked_text() || !secure() {
         return;
     }
     let keys = COMPOSED_KEYS.with(|k| std::mem::take(&mut *k.borrow_mut()));
@@ -445,7 +442,7 @@ fn send_text(text: &str) {
         Ok(s) if !s.blocked => Ok(s
             .display
             .clone()
-            .map(|d| (d, s.gesture.lock().held().is_some()))),
+            .map(|(id, f)| ((id, f), super::portal::held(id)))),
         Ok(_) => Ok(None),
         Err(_) => Err(()),
     });

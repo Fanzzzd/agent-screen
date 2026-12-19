@@ -13,7 +13,6 @@ pub(crate) mod capture;
 pub(crate) mod catch;
 pub(crate) mod cg;
 pub(crate) mod claims;
-pub(crate) mod click_diagnostics;
 pub(crate) mod clock;
 pub(crate) mod colorsync;
 pub(crate) mod cursor_guard;

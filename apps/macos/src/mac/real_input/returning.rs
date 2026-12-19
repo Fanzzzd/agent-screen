@@ -45,11 +45,6 @@ fn execute(
     )
 }
 
-pub(super) fn viewer(turn: &PointerTurn, attempt: PointerReturn) -> ReturnResult {
-    let (change, users) = user_displays();
-    execute(turn, attempt, change, &users, cursor_location(), || true)
-}
-
 /// The caller retains Saved through both attempts. Leave TURN free during
 /// the delay so the observer can revoke the grant.
 pub(super) fn grant(id: Grant, by_mode: bool) -> bool {

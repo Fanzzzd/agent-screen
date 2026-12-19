@@ -203,15 +203,9 @@ fn record(
 
     // The user clicks into the agent's screen, below the text, and adds a line.
     point_at(notes, 0.35, 0.55)?;
-    control.call(
-        "debugViewerInput",
-        json!({ "kind": "click", "x": 0.35, "y": 0.55 }),
-    )?;
+    control.call("debugViewerInput", json!({ "kind": "stageFocus" }))?;
     pause(500);
-    control.call(
-        "debugViewerInput",
-        json!({ "kind": "click", "x": 0.35, "y": 0.55 }),
-    )?;
+    control.call("debugViewerInput", json!({ "kind": "stageFocus" }))?;
     pause(600);
     // The agent waits out the Takeover.
     let resumed = control.begin(

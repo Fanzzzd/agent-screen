@@ -39,12 +39,6 @@ impl UiWakeGate {
             return WakeAction::Suppress;
         }
         let mut state = self.0.lock();
-        if min_ns == 0 {
-            state.trailing_gen = state.trailing_gen.wrapping_add(1);
-            state.trailing_due = None;
-            state.last_wake = Some(now);
-            return WakeAction::WakeNow;
-        }
         let min = Duration::from_nanos(min_ns);
         if let Some(prev) = state.last_wake {
             let elapsed = now.saturating_duration_since(prev);

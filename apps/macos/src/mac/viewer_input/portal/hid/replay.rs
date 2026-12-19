@@ -77,13 +77,37 @@ fn button_entry_keeps_its_native_press_and_click_slop() {
 }
 
 #[test]
-fn motion_only_warps_across_a_display_seam() {
+fn relative_drag_keeps_hardware_and_event_aligned_after_a_reversal() {
+    let g = PortalGeometry::new(7, 42, IMAGE, DISPLAY, 24., true);
+    let mut hardware = (1800., 250.);
+    let mut target = hardware;
+    for delta in [(12., 15.), (0., 0.), (-12., -15.), (0., 0.)] {
+        hardware = (hardware.0 + delta.0, hardware.1 + delta.1);
+        target = (target.0 + delta.0 * 2., target.1 + delta.1 * 2.);
+        if needs_warp(
+            PortalEventKind::Drag(0),
+            PortalMotion::Relative(delta),
+            &g,
+            hardware,
+            target,
+            || Some(target),
+        ) {
+            hardware = target;
+        }
+        check(hardware, target);
+    }
+}
+
+#[test]
+fn quartz_motion_only_warps_across_a_display_seam() {
+    let motion = PortalMotion::Quartz((1., 2.));
     let g = PortalGeometry::new(7, 42, IMAGE, DISPLAY, 24., true);
     let raw = (1600., 250.);
     let no_sample = || panic!("unnecessary cursor query");
     let target = (1628., 264.);
     assert!(!needs_warp(
         PortalEventKind::Move,
+        motion,
         &g,
         IMAGE.mid(),
         target,
@@ -91,23 +115,31 @@ fn motion_only_warps_across_a_display_seam() {
     ));
     assert!(needs_warp(
         PortalEventKind::Down(0),
+        motion,
         &g,
         IMAGE.mid(),
         target,
         || None
     ));
     for kind in [PortalEventKind::Move, PortalEventKind::Drag(0)] {
-        assert!(!needs_warp(kind, &g, raw, target, no_sample));
-        assert!(needs_warp(kind, &g, (1439., 250.), target, no_sample));
+        assert!(!needs_warp(kind, motion, &g, raw, target, no_sample));
+        assert!(needs_warp(
+            kind,
+            motion,
+            &g,
+            (1439., 250.),
+            target,
+            no_sample
+        ));
     }
     for kind in [
         PortalEventKind::Down(0),
         PortalEventKind::Up(0),
         PortalEventKind::Scroll,
     ] {
-        assert!(needs_warp(kind, &g, raw, target, || Some(raw)));
-        assert!(!needs_warp(kind, &g, raw, target, || Some(target)));
-        assert!(!needs_warp(kind, &g, target, target, no_sample));
+        assert!(needs_warp(kind, motion, &g, raw, target, || Some(raw)));
+        assert!(!needs_warp(kind, motion, &g, raw, target, || Some(target)));
+        assert!(!needs_warp(kind, motion, &g, target, target, no_sample));
     }
 }
 

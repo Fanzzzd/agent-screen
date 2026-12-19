@@ -1,13 +1,8 @@
-use super::ViewerDragGuard;
 use super::routing::{Hit, hits, topmost_hit_in};
 use super::stamping::stamp_routing;
 use super::{Button, Refused, SSEventSetIntegerField};
-use crate::mac::click_diagnostics as diagnostics;
-use crate::mac::click_diagnostics::Event as ClickEvent;
-use crate::mac::windows::Grab;
 use crate::model::WindowTarget;
 use agent_screen_model::key_window::{Focus, Lost};
-use agent_screen_model::viewer_gesture::GrabProgress;
 use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{
     CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventType,
@@ -17,7 +12,6 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Press {
     SingleCall,
-    Viewer(agent_screen_model::viewer_gesture::Token),
     AgentHeld,
     ReleaseOnly,
     TakeoverRelease,
@@ -65,14 +59,6 @@ pub(super) struct Worker {
     pub(super) refused: Option<Refused>,
 
     pub(super) posted: Option<PostedDown>,
-    /// The window the user holds by its title bar in the Viewer, and
-    /// whether it has moved since the press.
-    pub(super) grab: Option<Grab>,
-    pub(super) grab_progress: GrabProgress,
-    /// The window the user's press in the Viewer went to, as it was then.
-    pub(super) pressed: Option<Grab>,
-    pub(super) last_escape_check: Option<Instant>,
-    pub(super) drag_guard: Option<ViewerDragGuard>,
     pub(super) cache: Option<(Vec<Hit>, Instant)>,
     /// For a click that stands for an element's press: the element's own
     /// windows. A press whose window there, by the window its panels
@@ -116,11 +102,6 @@ impl Worker {
             refused: None,
 
             posted: None,
-            grab: None,
-            grab_progress: GrabProgress::Stationary,
-            pressed: None,
-            last_escape_check: None,
-            drag_guard: None,
             cache: None,
             expect: None,
             check_front: false,
@@ -174,24 +155,7 @@ impl Worker {
                 SSEventSetIntegerField(&event, 58, group); // click group: coalesces one gesture
             }
         }
-        let (bounds, local) = stamp_routing(&event, at, target);
-        if matches!(
-            kind,
-            CGEventType::LeftMouseDown
-                | CGEventType::LeftMouseUp
-                | CGEventType::RightMouseDown
-                | CGEventType::RightMouseUp
-                | CGEventType::OtherMouseDown
-                | CGEventType::OtherMouseUp
-        ) {
-            diagnostics::emit(|| ClickEvent::Stamp {
-                event_type: kind.0,
-                target,
-                global: at,
-                bounds,
-                local,
-            });
-        }
+        stamp_routing(&event, at, target);
         Some(event)
     }
 

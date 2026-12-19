@@ -162,19 +162,6 @@ impl Grab {
             .filter(|_| ax::on_title_bar(target, bounds, at))
     }
 
-    /// `target`, at global `bounds` belonging to `display`, pressed at `at`
-    /// inside `display` wherever that is on the window (including a tall or
-    /// wide window hanging past `display`'s edges).
-    pub(crate) fn held(
-        target: WindowTarget,
-        bounds: Rect,
-        at: (f64, f64),
-        display: DisplayId,
-    ) -> Option<Self> {
-        let min_or_full = ax::is_minimized_or_fullscreen(target);
-        Self::held_checked(target, bounds, at, display, min_or_full, false, false)
-    }
-
     fn held_checked(
         target: WindowTarget,
         bounds: Rect,
@@ -208,45 +195,12 @@ impl Grab {
         )
     }
 
-    /// Whether the window has left its display, carried off by something
-    /// other than this grab. Uses single-window `cg::window_bounds` instead of
-    /// enumerating the global window list (M3). Blocking.
-    pub(crate) fn left_display(&self) -> bool {
-        let (_, _, _, area) = self.rebased(self.from);
-        let others = other_displays(self.display);
-        cg::window_bounds(self.target.window_id).is_some_and(|bounds| {
-            !agent_screen_model::arrangement::window_belongs_to_area(&bounds, &area, &others)
-        })
-    }
-
-    /// Where it was pressed.
-    pub(crate) fn from(&self) -> (f64, f64) {
-        self.rebased(self.from).1
-    }
-
     /// Move the window's origin as far as the pointer moved from the press,
     /// without mutating its size. Blocking.
     pub(crate) fn drag_to(&self, to: (f64, f64)) -> bool {
         let (frame, from, to, area) = self.rebased(to);
         let (x, y) = agent_screen_model::viewer_press::dragged_window_origin(frame, from, to, area);
         ax::set_window_position(self.target, x, y).is_ok()
-    }
-
-    /// Put a window that escaped onto the user's screen back at its dragged
-    /// frame on the display, restoring its size as well in case the user's
-    /// window manager tiled it (`set_frame_asked` also tolerates Chromium's
-    /// spurious AX error codes, #167). Blocking.
-    pub(crate) fn restore_to(&self, to: (f64, f64)) -> bool {
-        let (frame, from, to, area) = self.rebased(to);
-        let (x, y) = agent_screen_model::viewer_press::dragged_window_origin(frame, from, to, area);
-        if let Err(error) = ax::set_frame_asked_if(
-            self.target,
-            Rect::new(x, y, frame.width, frame.height),
-            || true,
-        ) {
-            tracing::debug!("restore to dragged frame: {error:?}");
-        }
-        !self.left_display()
     }
 }
 

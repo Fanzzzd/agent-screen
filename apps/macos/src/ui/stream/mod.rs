@@ -35,6 +35,7 @@ pub(crate) fn global() -> Option<Entity<Streams>> {
 
 pub(crate) struct Streams {
     active: FxHashMap<DisplayId, Stream>,
+    refresh: Option<gpui::Task<()>>,
     wake: mpsc::UnboundedSender<DisplayId>,
     /// A capture, by display and serial, needs starting again.
     broken: mpsc::UnboundedSender<(DisplayId, u64)>,
@@ -60,6 +61,7 @@ impl Streams {
         let (broken, mut breaks) = mpsc::unbounded::<(DisplayId, u64)>();
         let entity = cx.new(|_| Self {
             active: FxHashMap::default(),
+            refresh: None,
             wake,
             broken,
         });
@@ -102,12 +104,19 @@ impl Streams {
 
     /// Leave out of every running capture the status items that appeared
     /// since it started. Lists shareable content off the main thread.
-    pub(crate) fn refresh_filters(&self, cx: &mut Context<Self>) {
-        for (&id, stream) in &self.active {
-            if let Some(capture) = stream.capture.clone() {
-                cx.background_spawn(async move { capture.refresh_filter(id) })
-                    .detach();
-            }
+    pub(crate) fn refresh_filters(&mut self, cx: &mut Context<Self>) {
+        if self.refresh.as_ref().is_some_and(|task| !task.is_ready()) {
+            return;
+        }
+        let captures: Vec<_> = self
+            .active
+            .iter()
+            .filter_map(|(&id, s)| Some((id, s.capture.clone()?)))
+            .collect();
+        if !captures.is_empty() {
+            self.refresh = Some(cx.background_spawn(async move {
+                crate::mac::capture::Capture::refresh_filters(captures);
+            }));
         }
     }
 

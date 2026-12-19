@@ -47,7 +47,6 @@ pub(crate) mod theme;
     clippy::doc_markdown,
     clippy::ignored_unit_patterns,
     clippy::let_underscore_must_use,
-    clippy::redundant_clone,
     clippy::redundant_closure_for_method_calls,
     clippy::semicolon_if_nothing_returned,
     clippy::too_many_lines,

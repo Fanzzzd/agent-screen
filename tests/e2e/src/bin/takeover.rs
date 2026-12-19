@@ -1,6 +1,5 @@
 //! Takeover through the Viewer, beside the user's Agent Screen and out of
-//! their sight: the Viewer opens on a stage display, and the user's clicks
-//! and keys are made inside the app, through the Viewer's own handler. The
+//! their sight. A staged keyboard fixture starts Takeover and exercises typing. The
 //! user's pointer and keyboard stay untouched. The screen recording it
 //! starts lays its overlay over every screen for a few seconds, so its
 //! sign asks for hands off.
@@ -76,7 +75,7 @@ fn test(control: &Control) -> Result<()> {
     let [fx, fy, _, _] = check_viewer_on_stage(control)?;
 
     // A screen recording spreads an overlay over every display, the agent's
-    // too; clicks must still reach the app under it. The overlay is the
+    // too; the target must still accept typing. The overlay is the
     // test's own screencapture, on the user's screens as well.
     allow_on_your_screen(
         "screencapture",
@@ -104,18 +103,12 @@ fn test(control: &Control) -> Result<()> {
         "requestHelp",
         json!({ "displayId": id, "reason": "Please check the draft." }),
     )?;
-    control.call(
-        "debugViewerInput",
-        json!({ "kind": "click", "x": 0.5, "y": 0.7 }),
-    )?;
+    control.call("debugViewerInput", json!({ "kind": "stageFocus" }))?;
     let blocked = control
         .call("type", json!({ "displayId": id, "text": "x" }))
         .is_err();
     check("the agent's input fails during a Takeover", blocked, "");
-    control.call(
-        "debugViewerInput",
-        json!({ "kind": "click", "x": 0.5, "y": 0.7 }),
-    )?;
+    control.call("debugViewerInput", json!({ "kind": "stageFocus" }))?;
     type_in_viewer(control, " User added this.", 0)?;
     // An input method such as pinyin composes the letters in the Viewer
     // and holds the last ones until the user picks: the text can't match.
