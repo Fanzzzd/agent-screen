@@ -135,7 +135,7 @@ If the focused window leaves an Agent Display, keyboard input stops until the ag
 - **Stopped pointer actions.** When Agent Screen stops a click, drag or menu selection, it tells the agent which check failed. If a pop-up closes before the screenshot, Agent Screen still refuses a real click aimed at the reported pop-up so it cannot hit the window underneath. If another window of the same app covers a click, the agent gets a reminder to dismiss any pop-up and check a fresh screenshot before retrying.
 - **Drags and shared browsers.** Cross-window drags and unsupported web drags wait in the Input Queue. Non-Chrome browsers that you are typing in defer conflicting clicks and keys until you switch away.
 
-- **Spaces, window managers, and setup fixes.** With "Displays have separate Spaces" off, desktop switches move agent windows onto the active Space. See [docs/aerospace.md](docs/aerospace.md) for AeroSpace (yabai is untested). After a display change you can get stutter, and then you run `AgentScreen colorsync setup`. After an update you can get permission errors, and then you run `AgentScreen permissions reset`.
+- **Spaces, window managers, and setup fixes.** With "Displays have separate Spaces" off, desktop switches move agent windows onto the active Space. See [docs/aerospace.md](docs/aerospace.md) for AeroSpace or [docs/omniwm.md](docs/omniwm.md) for OmniWM (yabai is untested). For OmniWM, enable **External Claims** in its **Advanced** settings. After a display change you can get stutter, and then you run `AgentScreen colorsync setup`. After an update you can get permission errors, and then you run `AgentScreen permissions reset`.
 
 ## Privacy
 
@@ -157,7 +157,7 @@ If the focused window leaves an Agent Display, keyboard input stops until the ag
 
 ## Docs and development
 
-[CONTEXT.md](CONTEXT.md) (domain concepts) · [ARCHITECTURE.md](ARCHITECTURE.md) (architecture and trade-offs) · [docs/clients.md](docs/clients.md) (MCP clients) · [docs/aerospace.md](docs/aerospace.md) (AeroSpace) · [docs/REPORTING_BUGS.md](docs/REPORTING_BUGS.md) (troubleshooting) · [CHANGELOG.md](CHANGELOG.md) (releases)
+[CONTEXT.md](CONTEXT.md) (domain concepts) · [ARCHITECTURE.md](ARCHITECTURE.md) (architecture and trade-offs) · [docs/clients.md](docs/clients.md) (MCP clients) · [docs/aerospace.md](docs/aerospace.md) (AeroSpace) · [docs/omniwm.md](docs/omniwm.md) (OmniWM) · [docs/REPORTING_BUGS.md](docs/REPORTING_BUGS.md) (troubleshooting) · [CHANGELOG.md](CHANGELOG.md) (releases)
 
 If you build from source, you need Rust, and the script to run is `apps/macos/scripts/install.sh`. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
 

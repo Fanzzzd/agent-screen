@@ -89,6 +89,10 @@ impl Claims {
         self.displays.contains(&display)
     }
 
+    pub fn displays(&self) -> impl Iterator<Item = u32> + '_ {
+        self.displays.iter().copied()
+    }
+
     /// Claim a window going onto one of the claimed displays. A window going
     /// anywhere else isn't claimed.
     pub fn claim(&mut self, window: u32, display: u32) -> bool {

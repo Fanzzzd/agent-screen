@@ -37,6 +37,9 @@ pub(crate) enum MoveError {
     /// claimed there.
     #[error("the window is still on an Agent Display")]
     StillOnAgentDisplay,
+    /// The other window manager did not acknowledge the claim before the move.
+    #[error("the window manager did not confirm its claim: {0}")]
+    ClaimNotApplied(String),
 }
 
 impl MoveError {
@@ -224,7 +227,12 @@ fn move_element_with(
     if !still_valid() {
         return Err(MoveError::Cancelled);
     }
-    let claim = id.map(|id| crate::mac::claims::moving_into(id, bounds));
+    let claim = match id {
+        Some(id) => {
+            Some(crate::mac::claims::moving_into(id, bounds).map_err(MoveError::ClaimNotApplied)?)
+        }
+        None => None,
+    };
     if claim == Some(MoveClaim::Refuse) {
         return Err(MoveError::Rejected);
     }

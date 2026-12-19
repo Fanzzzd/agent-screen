@@ -37,6 +37,10 @@ fn write(claims: &Claims) -> std::io::Result<()> {
     if cfg!(debug_assertions) && std::env::var("AGENTSCREEN_NO_CLAIMS").as_deref() == Ok("1") {
         return Ok(());
     }
+    crate::mac::omniwm::sync_from_claims(claims);
+    if crate::mac::aerospace::AeroSpace::current().is_none() {
+        return Ok(());
+    }
     write_at(claims, &path())
 }
 
@@ -61,6 +65,12 @@ pub(crate) fn add_display(display: u32) {
 
 pub(crate) fn remove_display(display: u32) {
     change(|c| c.remove_display(display));
+}
+
+/// Give the `OmniWM` producer the current ownership without writing AeroSpace's file.
+pub(crate) fn omniwm_sync() {
+    let claims = CLAIMS.lock().desired().clone();
+    crate::mac::omniwm::sync_from_claims(&claims);
 }
 
 fn online() -> Vec<(u32, crate::model::Rect)> {
@@ -99,7 +109,7 @@ impl Drop for Returning {
 /// displays for an agent, it is claimed for it first; going there to the
 /// user, the move is refused. Going anywhere else, it keeps its claim until
 /// [`release_once_off`] sees it off.
-pub(crate) fn moving_into(window: u32, bounds: crate::model::Rect) -> MoveClaim {
+pub(crate) fn moving_into(window: u32, bounds: crate::model::Rect) -> Result<MoveClaim, String> {
     let online = online();
     let purpose = if RETURNING.get() {
         MoveFor::User
@@ -120,7 +130,10 @@ pub(crate) fn moving_into(window: u32, bounds: crate::model::Rect) -> MoveClaim 
             "claims: window {window} goes back to the user and would land on an Agent Display; not moved"
         );
     }
-    decision
+    if decision == MoveClaim::Claim {
+        crate::mac::omniwm::wait_window(window)?;
+    }
+    Ok(decision)
 }
 
 /// Display bounds and window frames can disagree after a layout change.
@@ -269,20 +282,46 @@ pub(crate) fn release_once_off(window: u32, moved: bool) -> bool {
 }
 
 /// A window that stays where it is on one of the claimed displays.
-pub(crate) fn claim(window: u32, display: u32) {
-    change(|c| c.claim(window, display));
+pub(crate) fn claim(window: u32, display: u32) -> bool {
+    let mut claimed = false;
+    change(|c| {
+        claimed = c.claim(window, display);
+        claimed
+    });
+    if !claimed {
+        return true;
+    }
+    match crate::mac::omniwm::wait_window(window) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!("claims: window {window} is not safe to move: {error}");
+            false
+        }
+    }
 }
 
 /// Claim a window that stays on a claimed display, and say whether the
 /// claim file now names it there. False when the display isn't claimed or
 /// the file couldn't be written.
 pub(crate) fn claim_confirmed(window: u32, display: u32) -> bool {
-    let mut claims = CLAIMS.lock();
-    if let Err(error) = claims.publish(false, |c| c.claim(window, display), write) {
-        tracing::warn!("claims: could not write {}: {error}", path().display());
+    let confirmed = {
+        let mut claims = CLAIMS.lock();
+        if let Err(error) = claims.publish(false, |c| c.claim(window, display), write) {
+            tracing::warn!("claims: could not write {}: {error}", path().display());
+            return false;
+        }
+        claims.published().display_of(window) == Some(display)
+    };
+    if !confirmed {
         return false;
     }
-    claims.published().display_of(window) == Some(display)
+    match crate::mac::omniwm::wait_window(window) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!("claims: window {window} is not safe to move: {error}");
+            false
+        }
+    }
 }
 
 /// Check reservations and publish the withdrawal under one lock. Release

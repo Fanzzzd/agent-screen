@@ -150,6 +150,16 @@ pub(crate) fn listed(window: u32) -> Option<agent_screen_model::open_menu::Liste
     out
 }
 
+/// The app that owns each window in the entire window list. Unlike the
+/// targeted lookup, this includes an app whose window the window manager hid.
+pub(crate) fn window_owners() -> std::collections::HashMap<u32, i32> {
+    let mut owners = std::collections::HashMap::new();
+    list_raw(ALL_BUT_DESKTOP, 0, |pid, id, _, _, _| {
+        owners.insert(id, pid);
+    });
+    owners
+}
+
 /// On-screen windows input can reach, front to back, without reading window
 /// titles. Filters by layer, alpha and owner before allocating anything.
 pub(crate) fn on_screen_hit_candidates(menu: i64, status: i64) -> Vec<(WindowTarget, i64, Rect)> {

@@ -196,6 +196,7 @@ impl Shell {
                 .background_executor()
                 .spawn(async {
                     aerospace::ignoring().is_some_and(|i| i != aerospace::Ignoring::Yes)
+                        && !crate::mac::omniwm::available()
                 })
                 .await;
             if !needed {

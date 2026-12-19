@@ -1,0 +1,377 @@
+use super::*;
+use agent_screen_model::omniwm_claims::{
+    Acknowledgement, ClaimDocument, DisplayClaim, DisplayReservation, SkippedResource, WindowClaim,
+};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+fn root() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    fs_err::create_dir_all(root.path().join("v1/claims")).unwrap();
+    fs_err::create_dir_all(root.path().join("v1/acks")).unwrap();
+    fs_err::write(
+        root.path().join("capability.json"),
+        r#"{"protocol":"omniwm.external-claims","versions":[1],
+            "session":"SESSION-A","claimsDirectory":"v1/claims"}"#,
+    )
+    .unwrap();
+    root
+}
+
+fn claim_file(root: &Path, publisher: &Publisher) -> ClaimDocument {
+    let id = publisher.state.lock().id.clone();
+    serde_json::from_slice(&fs_err::read(claim_path(root, "v1/claims", &id)).unwrap()).unwrap()
+}
+
+fn write_ack(root: &Path, id: &str, document: &ClaimDocument, skipped: Vec<SkippedResource>) {
+    let ack = Acknowledgement {
+        protocol: PROTOCOL.into(),
+        version: VERSION,
+        session: document.session.clone(),
+        producer_id: id.into(),
+        generation: document.generation,
+        state: "applied".into(),
+        skipped,
+    };
+    fs_err::write(ack_path(root, id), serde_json::to_vec(&ack).unwrap()).unwrap();
+}
+
+struct FakeProvider {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FakeProvider {
+    fn start(root: &Path, id: &str) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let path = root.to_path_buf();
+        let id = id.to_string();
+        let thread = std::thread::spawn(move || {
+            let mut answered = 0;
+            while !stop2.load(Ordering::Acquire) {
+                if let Ok(bytes) = fs_err::read(claim_path(&path, "v1/claims", &id))
+                    && let Ok(document) = serde_json::from_slice::<ClaimDocument>(&bytes)
+                    && document.generation > answered
+                {
+                    let ack = Acknowledgement {
+                        protocol: PROTOCOL.into(),
+                        version: VERSION,
+                        session: document.session.clone(),
+                        producer_id: id.clone(),
+                        generation: document.generation,
+                        state: "applied".into(),
+                        skipped: Vec::new(),
+                    };
+                    fs_err::write(ack_path(&path, &id), serde_json::to_vec(&ack).unwrap()).unwrap();
+                    answered = document.generation;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        Self {
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for FakeProvider {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            thread.join().unwrap();
+        }
+    }
+}
+
+fn window(id: u32, owner: i32) -> WindowClaim {
+    WindowClaim {
+        id,
+        owner_pid: owner,
+    }
+}
+
+#[test]
+fn a_document_is_written_atomically_with_mode_0600() {
+    let temp = root();
+    let publisher = Arc::new(Publisher::new(temp.path().to_path_buf()));
+    let id = publisher.state.lock().id.clone();
+    {
+        let mut client = publisher.state.lock();
+        client.desired.windows.push(window(7, 99));
+    }
+    assert_eq!(publisher.publish().unwrap().unwrap().1, 1);
+    let path = claim_path(temp.path(), "v1/claims", &id);
+    let metadata = fs_err::metadata(&path).unwrap();
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    let document: ClaimDocument = serde_json::from_slice(&fs_err::read(&path).unwrap()).unwrap();
+    assert_eq!(document.producer.id, id);
+    assert_eq!(document.producer.name.as_deref(), Some("Agent Screen"));
+    assert_eq!(
+        document.producer.pid,
+        i32::try_from(std::process::id()).unwrap()
+    );
+    assert_eq!(document.producer.start_time, own_start_time());
+    assert_eq!(document.windows, vec![window(7, 99)]);
+    assert!(
+        fs_err::read_dir(temp.path().join("v1/claims"))
+            .unwrap()
+            .all(|entry| !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with('.'))
+    );
+}
+
+#[test]
+fn display_nonces_are_fresh_uppercase_hex() {
+    let first = nonce();
+    let second = nonce();
+    assert_eq!(first.len(), 8);
+    assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_ne!(first, second);
+}
+
+#[test]
+fn an_unchanged_desire_is_not_written_again() {
+    let temp = root();
+    let publisher = Arc::new(Publisher::new(temp.path().to_path_buf()));
+    {
+        let mut client = publisher.state.lock();
+        client.desired.windows.push(window(7, 99));
+    }
+    assert_eq!(publisher.publish().unwrap().unwrap().1, 1);
+    let first = fs_err::read(claim_path(
+        temp.path(),
+        "v1/claims",
+        &publisher.state.lock().id,
+    ))
+    .unwrap();
+    assert_eq!(publisher.publish().unwrap().unwrap().1, 1);
+    assert_eq!(
+        fs_err::read(claim_path(
+            temp.path(),
+            "v1/claims",
+            &publisher.state.lock().id
+        ))
+        .unwrap(),
+        first
+    );
+    publisher.state.lock().desired.windows.push(window(8, 99));
+    assert_eq!(publisher.publish().unwrap().unwrap().1, 2);
+}
+
+#[test]
+fn a_new_capability_session_rewrites_the_current_ownership() {
+    let temp = root();
+    let publisher = Arc::new(Publisher::new(temp.path().to_path_buf()));
+    publisher.state.lock().desired.windows.push(window(7, 99));
+    publisher.publish().unwrap();
+    fs_err::write(
+        temp.path().join("capability.json"),
+        r#"{"protocol":"omniwm.external-claims","versions":[1],
+            "session":"SESSION-B","claimsDirectory":"v1/claims"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        publisher.publish().unwrap().unwrap(),
+        ("SESSION-B".into(), 2)
+    );
+    let document = claim_file(temp.path(), &publisher);
+    assert_eq!(document.session, "SESSION-B");
+    assert_eq!(document.generation, 2);
+    assert_eq!(document.windows, vec![window(7, 99)]);
+}
+
+#[test]
+fn withdrawing_the_capability_removes_authority_and_delete_removes_the_file() {
+    let temp = root();
+    let publisher = Arc::new(Publisher::new(temp.path().to_path_buf()));
+    let id = publisher.state.lock().id.clone();
+    publisher.state.lock().desired.windows.push(window(7, 99));
+    publisher.publish().unwrap();
+    fs_err::remove_file(temp.path().join("capability.json")).unwrap();
+    assert!(publisher.publish().unwrap().is_none());
+    assert_eq!(
+        publisher.wait_window(7, || {}).unwrap_err(),
+        "OmniWM external claims became unavailable; the action needs its acknowledgement and did not run"
+    );
+    delete_for_test(&publisher);
+    assert!(!claim_path(temp.path(), "v1/claims", &id).exists());
+}
+
+// The global delete removes the global publisher's file, so tests use the same operation on
+// their local publisher.
+fn delete_for_test(publisher: &Publisher) {
+    let client = publisher.state.lock();
+    let path = claim_path(&client.root, "v1/claims", &client.id);
+    fs_err::remove_file(path).unwrap();
+}
+
+#[test]
+fn a_reservation_waits_for_an_ack_then_confirms_with_id_and_uuid() {
+    let temp = root();
+    let publisher = Arc::new(Publisher::new(temp.path().to_path_buf()));
+    let id = publisher.state.lock().id.clone();
+    let provider = FakeProvider::start(temp.path(), &id);
+    let mut reservation = publisher
+        .reserve_display("Agent Screen 1 7C4BE19A", 32)
+        .unwrap()
+        .unwrap();
+    let first = claim_file(temp.path(), &publisher);
+    assert_eq!(
+        first.display_reservations,
+        vec![DisplayReservation {
+            token: reservation.token().into(),
+            vendor_id: 0x5353,
+            product_id: 1,
+            serial_number: 32,
+            name: "Agent Screen 1 7C4BE19A".into(),
+        }]
+    );
+    {
+        let mut client = publisher.state.lock();
+        client.desired.displays.push(DisplayClaim {
+            id: 42,
+            uuid: Some("D732D7B2-D1B1-4EAA-990B-7E059EE5F394".into()),
+        });
+    }
+    assert_eq!(publisher.publish().unwrap().unwrap().1, 2);
+    publisher.wait_display(42, reservation.token()).unwrap();
+    let confirmed = claim_file(temp.path(), &publisher);
+    assert_eq!(confirmed.display_reservations.len(), 1);
+    assert_eq!(confirmed.displays.len(), 1);
+    publisher.release_reservation(reservation.token());
+    reservation.armed = false;
+    let after = claim_file(temp.path(), &publisher);
+    assert!(after.display_reservations.is_empty());
+    assert_eq!(after.displays.len(), 1);
+    drop(provider);
+}
+
+#[test]
+fn a_skipped_reservation_refuses_the_display_and_cleans_up() {
+    let temp = root();
+    let publisher = Arc::new(Publisher::new(temp.path().to_path_buf()));
+    let id = publisher.state.lock().id.clone();
+    let provider = FakeProvider::start(temp.path(), &id);
+    let reservation = publisher
+        .reserve_display("Agent Screen 1 7C4BE19A", 32)
+        .unwrap();
+    let token = reservation.as_ref().unwrap().token().to_string();
+    drop(provider);
+    let doc = claim_file(temp.path(), &publisher);
+    assert_eq!(doc.generation, 1);
+    // A skipped reservation is produced for the next generation, as OmniWM does for a
+    // conflicting token.
+    {
+        let mut client = publisher.state.lock();
+        client.desired.windows.push(window(5, 99));
+    }
+    publisher.publish().unwrap();
+    let doc = claim_file(temp.path(), &publisher);
+    write_ack(
+        temp.path(),
+        &id,
+        &doc,
+        vec![SkippedResource {
+            kind: "reservation".into(),
+            id: None,
+            owner_pid: None,
+            token: Some(token.clone()),
+            reason: "ambiguousDisplayReservation".into(),
+        }],
+    );
+    let error = publisher.wait_reservation(&token).unwrap_err();
+    assert!(error.contains("ambiguousDisplayReservation"), "{error}");
+    publisher.release_reservation(&token);
+    reservation.unwrap().armed = false;
+    assert!(publisher.state.lock().desired.reservations.is_empty());
+}
+
+#[test]
+fn a_skipped_window_ack_refuses_the_wait() {
+    let temp = root();
+    let publisher = Arc::new(Publisher::new(temp.path().to_path_buf()));
+    let id = publisher.state.lock().id.clone();
+    publisher.state.lock().desired.windows.push(window(7, 99));
+    publisher.publish().unwrap();
+    let document = claim_file(temp.path(), &publisher);
+    write_ack(
+        temp.path(),
+        &id,
+        &document,
+        vec![SkippedResource {
+            kind: "window".into(),
+            id: Some(7),
+            owner_pid: Some(99),
+            token: None,
+            reason: "windowNotPresent".into(),
+        }],
+    );
+    let error = publisher.wait_window(7, || {}).unwrap_err();
+    assert!(error.contains("windowNotPresent"), "{error}");
+}
+
+#[test]
+fn a_skipped_main_display_refuses_the_display_wait() {
+    let temp = root();
+    let publisher = Arc::new(Publisher::new(temp.path().to_path_buf()));
+    let id = publisher.state.lock().id.clone();
+    {
+        let mut client = publisher.state.lock();
+        client.desired.reservations.push(DisplayReservation {
+            token: "TOKEN".into(),
+            vendor_id: 0x5353,
+            product_id: 1,
+            serial_number: 32,
+            name: "Agent Screen 1 TOKEN".into(),
+        });
+        client.desired.displays.push(DisplayClaim {
+            id: 1,
+            uuid: Some("D732D7B2-D1B1-4EAA-990B-7E059EE5F394".into()),
+        });
+    }
+    publisher.publish().unwrap();
+    let document = claim_file(temp.path(), &publisher);
+    write_ack(
+        temp.path(),
+        &id,
+        &document,
+        vec![SkippedResource {
+            kind: "display".into(),
+            id: Some(1),
+            owner_pid: None,
+            token: None,
+            reason: "mainDisplay".into(),
+        }],
+    );
+    let error = publisher.wait_display(1, "TOKEN").unwrap_err();
+    assert!(error.contains("mainDisplay"), "{error}");
+}
+
+#[test]
+fn a_dropped_reservation_removes_its_token() {
+    let temp = root();
+    let publisher = Arc::new(Publisher::new(temp.path().to_path_buf()));
+    let id = publisher.state.lock().id.clone();
+    let provider = FakeProvider::start(temp.path(), &id);
+    let reservation = publisher
+        .reserve_display("Agent Screen 1 7C4BE19A", 32)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        claim_file(temp.path(), &publisher)
+            .display_reservations
+            .len(),
+        1
+    );
+    drop(reservation);
+    let after = claim_file(temp.path(), &publisher);
+    assert!(after.display_reservations.is_empty());
+    assert_eq!(after.generation, 2);
+    drop(provider);
+}

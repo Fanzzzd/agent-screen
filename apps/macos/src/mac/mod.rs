@@ -30,6 +30,7 @@ pub(crate) mod menubar;
 pub(crate) mod mux;
 pub(crate) mod native;
 pub(crate) mod notify;
+pub(crate) mod omniwm;
 pub(crate) mod permissions;
 pub(crate) mod playback;
 pub(crate) mod popups;

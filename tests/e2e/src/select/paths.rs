@@ -72,6 +72,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/mac/launch_front.rs", &[Windows]),
     ("apps/macos/src/mac/cg/**", &[Displays]),
     ("apps/macos/src/mac/claims.rs", &[Windows]),
+    ("apps/macos/src/mac/omniwm/**", &[Displays, Windows]),
     ("apps/macos/src/mac/hand_times.csv", &[ViewerInput]),
     ("apps/macos/src/mac/clock.rs", &[ViewerInput, InputQueue]),
     ("apps/macos/src/mac/colorsync.rs", &[Displays]),
@@ -192,6 +193,8 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/catch_workers.rs", &[Windows]),
     ("crates/model/src/claims.rs", &[Windows]),
     ("crates/model/src/claims/**", &[Windows]),
+    ("crates/model/src/omniwm_claims.rs", &[Displays, Windows]),
+    ("crates/model/src/omniwm_claims/**", &[Displays, Windows]),
     ("crates/model/src/connect_policy.rs", &[Displays]),
     (
         "crates/model/src/continuous_corner.rs",

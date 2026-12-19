@@ -340,6 +340,7 @@ impl Shell {
             self.colorsync_error.clone(),
         );
         let aerospace = self.aerospace;
+        let omniwm = crate::mac::omniwm::status();
         let pinned: Vec<String> = self.conflicts.iter().map(|(w, _)| w.clone()).collect();
         let wallpaper = (
             crate::mac::app::custom_wallpaper(),
@@ -373,6 +374,7 @@ impl Shell {
                 setup.displays = displays;
                 setup.glow_caption = glow_caption;
                 setup.aerospace = aerospace;
+                setup.omniwm = omniwm;
                 setup.pinned = pinned;
                 (setup.wallpaper, setup.wallpaper_choice) = wallpaper;
                 (setup.park, setup.uc_recommended) = park;

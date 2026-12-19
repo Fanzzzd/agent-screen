@@ -240,6 +240,7 @@ fn install_panic_hook() {
         mac::viewer_input::portal::restore_after_panic();
         mac::display::restore_connect_policy_after_panic();
         mac::claims::delete();
+        mac::omniwm::delete();
         web::delete_state();
         logger::flush();
         // A panic off the main thread may unwind and leave the app running,
@@ -253,6 +254,7 @@ fn install_panic_hook() {
                 mac::viewer_input::portal::reconcile_after_panic();
                 crash::lived_on();
                 mac::claims::republish();
+                mac::omniwm::republish();
                 web::restore_state();
                 mac::display::hold_again_after_panic();
             });
@@ -336,6 +338,7 @@ fn start_app(cx: &mut App, reopen_setup: bool) {
     // the user through System Settings directly.
     mac::permissions::screen_recording_at_launch();
     mac::ax::set_global_timeout();
+    mac::omniwm::start();
     register_layer_hooks();
     let core = cx.new(core::Core::new);
     core::watch_alerts(core.clone(), cx);

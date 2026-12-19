@@ -89,6 +89,8 @@ pub(crate) struct Setup {
     pub colorsync_error: Option<String>,
     /// The running AeroSpace and its config, None without AeroSpace.
     pub aerospace: Option<Ignoring>,
+    /// `OmniWM`'s External Claims capability, when `OmniWM` runs or advertises it.
+    pub omniwm: Option<crate::mac::omniwm::Status>,
     /// The user's workspaces AeroSpace pins to a monitor number an Agent
     /// Display took.
     pub pinned: Vec<String>,
@@ -234,6 +236,7 @@ impl Setup {
             colorsync_busy: false,
             colorsync_error: None,
             aerospace: None,
+            omniwm: None,
             pinned: Vec::new(),
             wallpaper: None,
             wallpaper_choice: Choice::Default,

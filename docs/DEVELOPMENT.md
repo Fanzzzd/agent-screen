@@ -788,7 +788,7 @@ The control socket accepts these methods in debug builds. `crates/model/src/debu
 | `setup-confirm-userdisplays`, `setup-confirm-unrestricted`, `setup-confirm-yolo`, `setup-confirm-restart` | Open Settings with that inline confirmation open; `restart` adds a made-up downloaded update, and its Restart Anyway installs nothing. Turn On in the other three turns the setting on, as a click does. While permissions miss, the setup shows and no confirmation opens. |
 | `setup-update-pending` | Open the Updates pane with a made-up downloaded update and its Restart to Update… button. |
 | `setup-attention` | Open Overview with made-up faults in Needs You: an unreadable config, an old path and notifications off. |
-| `setup-jump:<row>` | As a click on a Needs You row: its pane, scrolled to the row, highlighted for 1.5 s. Rows: `client-<id>`, `notifications`, `aerospace`, `park`, `colorsync`. |
+| `setup-jump:<row>` | As a click on a Needs You row: its pane, scrolled to the row, highlighted for 1.5 s. Rows: `client-<id>`, `notifications`, `aerospace`, `omniwm`, `park`, `colorsync`. |
 | `setup-escape` | As Escape in Settings: closes an open confirmation, else the window. |
 | `setup-window-close` | Close Settings as its red close button does, through the window-closed path rather than `setup-close`. |
 | `assist-screen`, `assist-ax`, `grant-screen`, `grant-ax` | Press the setup window's Turn On for Screen Recording or Accessibility: open the System Settings pane and its drag/toggle helper without macOS's separate system alert (`assist-*` and `grant-*` are aliases). |

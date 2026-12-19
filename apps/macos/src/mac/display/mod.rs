@@ -190,6 +190,7 @@ impl VirtualDisplay {
         serial: Serial,
         others: &[u32],
         before: &[arrangement::Screen],
+        mut reservation: Option<crate::mac::omniwm::Reservation>,
     ) -> Result<Self, NotMade> {
         // No mirror to flash the user's screen: WindowServer extends onto
         // a new display with no stored arrangement until this returns.
@@ -197,7 +198,7 @@ impl VirtualDisplay {
         let first = serial.1;
         let mut serial = Some(serial);
         let mut twinned: Vec<Self> = Vec::new();
-        for _ in 0..3u32 {
+        for attempt in 0..3u32 {
             // The next display, a unit-twin retry's included, would get a
             // unit number macOS put on the user's screen before.
             if let Some(why) = creation_refusal() {
@@ -206,13 +207,30 @@ impl VirtualDisplay {
                 }
                 return Err(NotMade::Refused(why));
             }
-            let lease = serial
-                .take()
-                .unwrap_or_else(|| Serial::lease(first, (width, height)));
+            let lease = if let Some(lease) = serial.take() {
+                lease
+            } else {
+                let lease = Serial::lease(first, (width, height));
+                drop(reservation.take());
+                reservation = crate::mac::omniwm::reserve_display(name, lease.get())
+                    .map_err(NotMade::Refused)?;
+                lease
+            };
+            if attempt == 0
+                && reservation
+                    .as_ref()
+                    .is_some_and(|reserved| reserved.serial_number() != lease.get())
+            {
+                return Err(NotMade::Refused(
+                    "the OmniWM display reservation does not name this display".into(),
+                ));
+            }
             let number = lease.get();
             let mut display =
                 Self::create_once(name, width, height, number).ok_or(NotMade::MacRefused)?;
             display.serial = Some(lease);
+            crate::mac::omniwm::confirm_display(&mut reservation, display.id)
+                .map_err(NotMade::Refused)?;
             crate::lifecycle::note("created", display.id, &format!("serial={number}"));
             twinned.push(display);
             // Every display of this call: macOS may mirror an earlier one
@@ -315,7 +333,6 @@ impl VirtualDisplay {
             if id == 0 {
                 return None;
             }
-            super::claims::add_display(id);
             crate::mac::app::remember_screen_name(id, name);
             Some(Self {
                 id,
@@ -497,6 +514,13 @@ async fn create_parked_inner(
     others: Vec<u32>,
     spare: Option<SpareCheck>,
 ) -> Result<VirtualDisplay, Option<String>> {
+    let reservation = match crate::mac::omniwm::reserve_display(&name, serial.get()) {
+        Ok(reservation) => reservation,
+        Err(why) => {
+            tracing::warn!("not making {name}: {why}");
+            return Err(Some(why));
+        }
+    };
     // Creation and parking share the display worker. Otherwise two new
     // displays can choose positions from an incomplete set of origins.
     configure(move || {
@@ -517,7 +541,15 @@ async fn create_parked_inner(
             None => None,
         };
         let made = create_if_idle(spare.map(|(_, check)| check), || {
-            VirtualDisplay::create(&name, width, height, serial, &others, &before_screens)
+            VirtualDisplay::create(
+                &name,
+                width,
+                height,
+                serial,
+                &others,
+                &before_screens,
+                reservation,
+            )
         })
         .ok_or(None)?;
         let parked = made.and_then(|made| park_owned(made, others, &before, &before_screens, true));
