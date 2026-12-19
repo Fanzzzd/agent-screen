@@ -60,13 +60,6 @@ impl Shell {
             .as_ref()
             .and_then(|(viewer, _)| viewer.read(cx).ok());
         let notice = drawn.and_then(|v| v.phone_notice().map(str::to_string));
-        let stream_notice = self.viewer.as_ref().and_then(|(viewer, _)| {
-            viewer
-                .read(cx)
-                .ok()
-                .and_then(|v| v.active_phone_stream_notice(cx))
-                .map(|n| viewer::phone_stream_notice_text(&n))
-        });
         let setup_code = viewer_phone.as_ref().and_then(|_| {
             self.viewer
                 .as_ref()
@@ -87,7 +80,6 @@ impl Shell {
             "viewerShadow": shadow,
             "viewerControls": controls,
             "viewerNotice": notice,
-            "viewerStreamNotice": stream_notice,
             "viewerSetupCode": setup_code,
             "viewerDrawnPhone": drawn.and_then(|v| v.phone.clone()),
             "viewerCollapsing": drawn.is_some_and(|v| v.collapsing),
@@ -245,7 +237,7 @@ impl Shell {
                 viewer.menu_bar = None;
                 if viewer.phone.as_ref() != Some(&id) {
                     viewer.clear_phone_notice();
-                    viewer.clear_phone_stream_notice_state();
+                    viewer.clear_phone_setup_preview();
                 }
                 viewer.phone = Some(id.clone());
                 viewer.collapsing = false;
@@ -516,9 +508,6 @@ impl Shell {
                 self.show_peek(cx);
             }
             self.sync_card(cx);
-            // Tear down the remote transport (`adb disconnect` / WDA tunnels)
-            // off the main thread BEFORE scanning phones so `adb devices -l`
-            // cannot resurrect a just-removed wireless Android.
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .spawn(async move {

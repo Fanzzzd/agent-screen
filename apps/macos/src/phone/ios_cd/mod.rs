@@ -1,4 +1,4 @@
-//! iOS 27+ zero-Xcode, zero-WDA `CoreDevice` control engine.
+//! iOS 27+ `CoreDevice` control engine.
 //!
 //! Powered by pure-Rust `idevice` over stock macOS `/var/run/usbmuxd`:
 //! `CoreDeviceProxy` -> `jktcp` userspace TCP/UDP tunnel (`mss = 1440`) ->
@@ -323,6 +323,18 @@ fn effective_size(info: &PhoneInfo, handle: &session::CdSessionHandle) -> (u32, 
     }
 }
 
+fn require_coredevice(info: &PhoneInfo) -> Result<(), PhoneError> {
+    match info.route {
+        PhoneRoute::IosCoreDevice => Ok(()),
+        PhoneRoute::IosUsbPending => Err(PhoneError::needs_setup(
+            "Unlock your iPhone and tap Trust This Computer to connect.",
+        )),
+        _ => Err(PhoneError::unsupported(super::ios_usb::unsupported_note(
+            info.os_version.as_deref(),
+        ))),
+    }
+}
+
 impl PhoneDriver for IosCoreDeviceDriver {
     fn caps(&self, info: &PhoneInfo) -> PhoneCaps {
         base_caps(info.route)
@@ -333,6 +345,10 @@ impl PhoneDriver for IosCoreDeviceDriver {
             return None;
         }
         match info.route {
+            PhoneRoute::IosUsbUnsupported => Some(super::setup::usb_needs_27_plan(
+                info.os_version.as_deref(),
+                ios_mirroring::is_installed(),
+            )),
             PhoneRoute::IosUsbPending => {
                 let stage = pair::pending_stage(&info.serial);
                 plan_for_coredevice_stage(&stage, false, retrying)
@@ -362,6 +378,11 @@ impl PhoneDriver for IosCoreDeviceDriver {
         action: SetupAction,
         changed: Changed,
     ) -> Result<(), PhoneError> {
+        if info.route == PhoneRoute::IosUsbUnsupported && action != SetupAction::OpenMirroring {
+            return Err(PhoneError::unsupported(super::ios_usb::unsupported_note(
+                info.os_version.as_deref(),
+            )));
+        }
         let udid = info.serial.clone();
         match action {
             SetupAction::AskTrust => {
@@ -399,11 +420,7 @@ impl PhoneDriver for IosCoreDeviceDriver {
     }
 
     fn capture(&self, info: &PhoneInfo) -> Result<PhoneShot, PhoneError> {
-        if info.route == PhoneRoute::IosUsbPending {
-            return Err(PhoneError::needs_setup(
-                "Unlock your iPhone and tap Trust This Computer to connect.",
-            ));
-        }
+        require_coredevice(info)?;
         let udid = info.serial.clone();
         let handle = session::get_or_create(&udid);
         let h = handle.clone();
@@ -432,11 +449,7 @@ impl PhoneDriver for IosCoreDeviceDriver {
     }
 
     fn perform(&self, info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, PhoneError> {
-        if info.route == PhoneRoute::IosUsbPending {
-            return Err(PhoneError::needs_setup(
-                "Unlock your iPhone and tap Trust This Computer to connect.",
-            ));
-        }
+        require_coredevice(info)?;
         let udid = info.serial.clone();
         let handle = session::get_or_create(&udid);
         let size = effective_size(info, &handle);
@@ -475,16 +488,11 @@ impl PhoneDriver for IosCoreDeviceDriver {
         Ok(ActionOutput {
             note: None,
             apps: None,
-            shot: None,
         })
     }
 
     fn live_input(&self, info: &PhoneInfo, input: DirectInput) -> Result<(), PhoneError> {
-        if info.route == PhoneRoute::IosUsbPending {
-            return Err(PhoneError::needs_setup(
-                "Unlock your iPhone and tap Trust This Computer to connect.",
-            ));
-        }
+        require_coredevice(info)?;
         let udid = &info.serial;
         let handle = session::get(udid).ok_or_else(|| {
             PhoneError::needs_setup("CoreDevice USB session is not prepared yet.")

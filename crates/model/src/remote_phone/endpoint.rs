@@ -1,17 +1,11 @@
-//! Remote phone endpoints: which network carries a host, the saved endpoint
-//! list, and the `remote://` serial that names a remote iPhone.
+//! Remote Android endpoints and the saved phone list.
 
 use crate::phone::PhoneId;
 use crate::phone::android_id;
-use crate::phone::ios_usb_id;
 #[cfg(not(test))]
 use crate::prelude::*;
-use crate::remote_phone::DEFAULT_MJPEG_PORT;
-use crate::remote_phone::DEFAULT_WDA_PORT;
-use crate::remote_phone::RemoteKind;
 use crate::remote_phone::format_host_port;
 use crate::remote_phone::host::sanitize_host;
-use crate::remote_phone::host::split_host_port;
 use core::net::IpAddr;
 use serde_json::Value;
 use serde_json::json;
@@ -96,11 +90,8 @@ pub fn classify_host_network(host: &str) -> MeshNetwork {
 /// One configured remote phone endpoint (persisted in `crates/store`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteEndpoint {
-    pub kind: RemoteKind,
     pub host: String,
     pub port: u16,
-    /// Optional MJPEG port for `RemoteKind::IosWda` (defaults to 9100).
-    pub mjpeg_port: Option<u16>,
     /// Friendly label shown in Peek/Viewer (e.g. EraMesh/Tailscale peer name).
     pub name: Option<String>,
     pub network: MeshNetwork,
@@ -112,20 +103,14 @@ impl RemoteEndpoint {
         format_host_port(&self.host, self.port)
     }
 
-    /// Canonical `PhoneInfo.serial` used by the Android or iOS WDA backend.
+    /// Canonical ADB serial.
     pub fn serial(&self) -> String {
-        match self.kind {
-            RemoteKind::Android => self.addr_string(),
-            RemoteKind::IosWda => encode_remote_ios_serial(&self.host, self.port, self.mjpeg_port),
-        }
+        self.addr_string()
     }
 
     /// Canonical `PhoneId` matching what discovery produces once connected.
     pub fn phone_id(&self) -> PhoneId {
-        match self.kind {
-            RemoteKind::Android => android_id(&self.serial()),
-            RemoteKind::IosWda => ios_usb_id(&self.serial()),
-        }
+        android_id(&self.serial())
     }
 
     /// Human-readable display label combining custom name / host and mesh badge.
@@ -139,38 +124,27 @@ impl RemoteEndpoint {
         format!("{base} ({})", self.network.label())
     }
 
-    /// Effective MJPEG port for remote iOS WDA.
-    pub fn effective_mjpeg_port(&self) -> u16 {
-        self.mjpeg_port.unwrap_or(DEFAULT_MJPEG_PORT)
-    }
-
     pub fn to_json(&self) -> Value {
         json!({
-            "kind": self.kind.as_str(),
+            "kind": "android",
             "host": self.host,
             "port": self.port,
-            "mjpegPort": self.mjpeg_port,
             "name": self.name,
             "network": self.network.as_str(),
         })
     }
 
     pub fn from_json(v: &Value) -> Option<Self> {
-        let kind = v
-            .get("kind")
-            .and_then(Value::as_str)
-            .and_then(RemoteKind::parse)?;
+        let kind = v.get("kind")?.as_str()?.trim();
+        if !kind.eq_ignore_ascii_case("android") && !kind.eq_ignore_ascii_case("adb") {
+            return None;
+        }
         let host = sanitize_host(v.get("host").and_then(Value::as_str)?)?;
         let port = v
             .get("port")
             .and_then(Value::as_u64)
             .and_then(|p| u16::try_from(p).ok())
             .filter(|&p| p != 0)?;
-        let mjpeg_port = v
-            .get("mjpegPort")
-            .and_then(Value::as_u64)
-            .and_then(|p| u16::try_from(p).ok())
-            .filter(|&p| p != 0);
         let name = v
             .get("name")
             .and_then(Value::as_str)
@@ -183,10 +157,8 @@ impl RemoteEndpoint {
             .and_then(MeshNetwork::parse)
             .unwrap_or_else(|| classify_host_network(&host));
         Some(Self {
-            kind,
             host,
             port,
-            mjpeg_port,
             name,
             network,
         })
@@ -236,10 +208,6 @@ impl RemotePhones {
         self.take_by_id(phone_id).is_some()
     }
 
-    pub fn find_by_serial(&self, serial: &str) -> Option<&RemoteEndpoint> {
-        self.endpoints.iter().find(|e| e.serial() == serial)
-    }
-
     pub fn to_json(&self) -> Value {
         json!({
             "version": 1,
@@ -258,58 +226,6 @@ impl RemotePhones {
         }
         out
     }
-}
-
-/// Decoded remote iOS WDA serial (`remote://<host>:<http_port>[?mjpeg=<port>]`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RemoteIosTarget {
-    pub host: String,
-    pub http_port: u16,
-    pub mjpeg_port: u16,
-}
-
-const REMOTE_IOS_PREFIX: &str = "remote://";
-
-pub fn encode_remote_ios_serial(host: &str, http_port: u16, mjpeg_port: Option<u16>) -> String {
-    let canon = sanitize_host(host);
-    let addr = format_host_port(canon.as_deref().unwrap_or(host), http_port);
-    match mjpeg_port {
-        Some(mp) if mp != DEFAULT_MJPEG_PORT => format!("{REMOTE_IOS_PREFIX}{addr}?mjpeg={mp}"),
-        _ => format!("{REMOTE_IOS_PREFIX}{addr}"),
-    }
-}
-
-pub fn is_remote_ios_serial(serial: &str) -> bool {
-    serial.starts_with(REMOTE_IOS_PREFIX)
-}
-
-pub fn parse_remote_ios_serial(serial: &str) -> Option<RemoteIosTarget> {
-    let rest = serial.strip_prefix(REMOTE_IOS_PREFIX)?;
-    let (addr_part, query_part) = match rest.split_once('?') {
-        Some((a, q)) => (a, Some(q)),
-        None => (rest, None),
-    };
-    let (host, http_port) = split_host_port(addr_part)?;
-    let http_port = http_port.unwrap_or(DEFAULT_WDA_PORT);
-    if http_port == 0 {
-        return None;
-    }
-    let mjpeg_port = query_part
-        .and_then(|q| {
-            q.split('&').find_map(|kv| {
-                let (k, v) = kv.split_once('=')?;
-                (k == "mjpeg")
-                    .then(|| v.parse::<u16>().ok())
-                    .flatten()
-                    .filter(|&p| p != 0)
-            })
-        })
-        .unwrap_or(DEFAULT_MJPEG_PORT);
-    Some(RemoteIosTarget {
-        host,
-        http_port,
-        mjpeg_port,
-    })
 }
 
 #[cfg(test)]
@@ -345,11 +261,20 @@ mod tests {
     }
 
     #[test]
+    fn saved_list_keeps_only_adb_endpoints() {
+        let saved = RemotePhones::from_json(&json!({"version":1, "endpoints":[
+            {"kind":"ios", "host":"old.mesh", "port":1234},
+            {"kind":"android", "host":"pixel.mesh", "port":5555}
+        ]}));
+        assert_eq!(saved.endpoints, [parse_remote_input("pixel.mesh").unwrap()]);
+    }
+
+    #[test]
     fn round_trips_remote_phones_store_json() {
         let mut list = RemotePhones::default();
-        assert!(list.upsert(parse_remote_input("10.223.179.181:8100", None).unwrap()));
-        assert!(!list.upsert(parse_remote_input("10.223.179.181:8100", None).unwrap()));
-        assert!(list.upsert(parse_remote_input("100.83.124.117:5555", None).unwrap()));
+        assert!(list.upsert(parse_remote_input("10.223.179.181:5556").unwrap()));
+        assert!(!list.upsert(parse_remote_input("10.223.179.181:5556").unwrap()));
+        assert!(list.upsert(parse_remote_input("100.83.124.117:5555").unwrap()));
         let decoded = RemotePhones::from_json(&list.to_json());
         assert_eq!(decoded, list);
         assert!(list.remove_by_id("android:100.83.124.117:5555"));
@@ -360,18 +285,14 @@ mod tests {
     fn upsert_deduplicates_canonical_ipv6_and_hostname_case() {
         let mut list = RemotePhones::default();
         let ep1 = RemoteEndpoint {
-            kind: RemoteKind::Android,
             host: "FD7A:0000::1".into(),
             port: 5555,
-            mjpeg_port: None,
             name: None,
             network: MeshNetwork::Tailscale,
         };
         let ep2 = RemoteEndpoint {
-            kind: RemoteKind::Android,
             host: "fd7a::1".into(),
             port: 5555,
-            mjpeg_port: None,
             name: None,
             network: MeshNetwork::Tailscale,
         };
@@ -382,18 +303,14 @@ mod tests {
         assert_eq!(list.endpoints[0].phone_id(), "android:[fd7a::1]:5555");
 
         let host_upper = RemoteEndpoint {
-            kind: RemoteKind::Android,
             host: "Pixel.Mesh.".into(),
             port: 5555,
-            mjpeg_port: None,
             name: None,
             network: MeshNetwork::EraMesh,
         };
         let host_lower = RemoteEndpoint {
-            kind: RemoteKind::Android,
             host: "pixel.mesh".into(),
             port: 5555,
-            mjpeg_port: None,
             name: None,
             network: MeshNetwork::EraMesh,
         };

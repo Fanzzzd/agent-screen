@@ -13,7 +13,7 @@ Agent Screen is a Cargo workspace:
   - `src/control/`: NDJSON control socket server (`server/`), agent tool dispatch (`agent/`), debug hooks (`debug/`), shared-app and turn helpers.
   - `src/ui/`: GPUI surfaces (`kit/`, `cards/`, `displays/`, `peek/`, `setup/`, `stream/`, `shell/`, `viewer/`).
   - `src/web/`: the read-only loopback Web Preview server.
-  - `src/phone/`: Phone Screens (Android ADB/scrcpy, iPhone USB via CoreDevice or WDA, iPhone Mirroring, iOS Simulator).
+  - `src/phone/`: Phone Screens (Android ADB/scrcpy, iPhone USB via CoreDevice (iOS 27+), iPhone Mirroring, iOS Simulator).
   - `native/`: Objective-C shims (`SkyLight.m`, `ProcSocket.m`, `VideoDecoder.m`, `Playback.m`).
 
 ## Layer rules
@@ -35,7 +35,7 @@ Agent Screen is a Cargo workspace:
 | Updates through Sparkle; a release ships only a commit that ran as a Nightly for 2 hours | Users get fixes without looking, and every release soaked first | Manual DMG or `brew upgrade` only |
 | Agents' browser windows open in a separate Chrome instance on its own profile | The user's browser stays front and keeps its focus while agents click | Sharing the user's browser process, which posted clicks could not reach without taking focus |
 | Viewer clicks and drags place the user's pointer on the display only around the button's up | Apps that ignore synthetic input take the user's real click, and the pointer comes back at once | Native HID passthrough for all Viewer input |
-| A USB iPhone keeps one route per connection | CoreDevice on iOS 27 and later can prepare on first use without Xcode or WDA. Earlier versions use WDA. Discovery, input and capture agree on the device and transport. | Probe and switch drivers on each request |
+| A USB iPhone keeps one route per connection | CoreDevice prepares on first use without Xcode on iOS 27 and later. Earlier versions stay unavailable over USB. Discovery, input and capture agree on the device and transport. | Probe and switch drivers on each request |
 | Phone Screens are a third display kind behind `use_display` | Agents use one API, and the user keeps Peek, the Viewer and Takeover | A separate phone tool family |
 | App state lives in one SQLite store; settings that grant agents more are sealed with a Keychain key | Writes are atomic, and a shell with `sqlite3` cannot raise the Autonomy Mode | About fifteen JSON files with ad hoc locking |
 
@@ -55,7 +55,7 @@ Agent Screen is a Cargo workspace:
 | **Web Preview** | `web_preview.rs` | `screenshot/` | `web/{mod,feed,encode,http}.rs` | none |
 | **Recording** | `recording_playback.rs` | `recording/`, `mux.rs`, `playback.rs` | `control/agent/screenshot.rs` | `recordings.rs` |
 | **Settings, Setup, Notes, Reports & Updates** | `settings.rs`, `app_notes.rs`, `report/`, `crash.rs`, `uc/`, `update.rs`, `assist.rs`, `location.rs`, `wallpaper.rs` | `permissions.rs`, `assist.rs`, `uc.rs`, `update.rs`, `relocate.rs`, `keychain.rs` | `state.rs`, `app_notes.rs`, `control/app_notes.rs`, `reports.rs`, `crash.rs`, `logger.rs` | `setup/`, `cards/{crash,report,update}.rs`, `shell/{setup,setup_clients,setup_permissions}.rs` |
-| **Phone Screens** | `phone/`, `phone_tree/`, `scrcpy/`, `display_policy.rs` | none (`apps/macos/native/{IosCapture,VideoDecoder}.m`) | `phone/`, `control/phone/`, `core/phones.rs` | `device_card/`, `peek/phone_tile.rs`, `cards/help/phone.rs`, `shell/phone/` |
+| **Phone Screens** | `phone/`, `phone_tree/`, `scrcpy/`, `display_policy.rs` | none (`apps/macos/native/VideoDecoder.m`) | `phone/`, `control/phone/`, `core/phones.rs` | `device_card/`, `peek/phone_tile.rs`, `cards/help/phone.rs`, `shell/phone/` |
 | **MCP Pipe & Tools** | `mcp_process.rs`, `diagnostics.rs` | none | `crates/mcp/src/{pipe/,host.rs,protocol/,tools/,install/,ledger/,report/}` | none |
 
 ## Module conventions

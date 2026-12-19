@@ -99,15 +99,6 @@ impl Shell {
                     _ => 0,
                 };
                 permissions::PRETEND_OFF.store(bits, Ordering::Relaxed);
-                if surface == "pretend-clear"
-                    && let Some((viewer, _)) = self.viewer.clone()
-                {
-                    viewer
-                        .update(cx, |v, _, cx| {
-                            v.set_phone_stream_notice_preview(None, cx);
-                        })
-                        .ok();
-                }
                 let now = permissions::status();
                 self.check_permissions(now, None, ListScan::Skipped, cx);
             }
@@ -649,12 +640,7 @@ impl Shell {
                 self.apply_peek_effect(effect, cx);
                 self.refresh_phones(cx);
             }
-            surface
-                if matches!(
-                    surface,
-                    "phone-viewer" | "phone-viewer-camera-denied" | "phone-viewer-cmio-fallback"
-                ) || surface.starts_with("phone-setup-") =>
-            {
+            surface if surface == "phone-viewer" || surface.starts_with("phone-setup-") => {
                 // `phone-setup-<code>` shows that Setup screen in place of
                 // the picture, even on a connected phone.
                 let setup_preview = match surface.strip_prefix("phone-setup-") {
@@ -677,19 +663,9 @@ impl Shell {
                         .ok_or("no connected phone")?,
                 };
                 self.open_phone_viewer(phone_id, None, cx);
-                let preview = match surface {
-                    "phone-viewer-camera-denied" => {
-                        Some(phone::stream::PhoneStreamNotice::CameraPermissionDenied)
-                    }
-                    "phone-viewer-cmio-fallback" => {
-                        Some(phone::stream::PhoneStreamNotice::CmioInUseByOtherApp)
-                    }
-                    _ => None,
-                };
                 if let Some((viewer, _)) = self.viewer.clone() {
                     viewer
                         .update(cx, |v, _, cx| {
-                            v.set_phone_stream_notice_preview(preview, cx);
                             v.set_phone_setup_preview(setup_preview, cx);
                         })
                         .ok();

@@ -19,11 +19,10 @@ mod tests;
 pub(crate) use queue::{enqueue_viewer_drag, enqueue_viewer_job, enqueue_viewer_type};
 pub(crate) use scroll::enqueue_viewer_scroll;
 
-use super::{ActionOutput, hub};
+use super::hub;
 use agent_screen_model::phone::PhoneId;
 
-type TypeDone = Box<dyn FnOnce(Result<ActionOutput, String>) + Send>;
-type ScrollDone = Box<dyn FnOnce(Result<(), String>) + Send>;
+type InputDone = Box<dyn FnOnce(Result<(), String>) + Send>;
 
 /// Clear active Viewer scroll gestures and lift any held press for `phone_id`
 /// while the phone remains connected.

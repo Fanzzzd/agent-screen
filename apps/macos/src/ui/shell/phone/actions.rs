@@ -228,72 +228,28 @@ impl Shell {
             self.phone_unavailable(&info, cx);
             return;
         }
-        // Never attach an inline synchronous PNG screenshot while the Viewer
-        // is showing this phone (`stream.rs` already drives CoreMediaIO /
-        // MJPEG / scrcpy / SCStream, and inline WDA `/screenshot` serializes
-        // `testmanagerd` and stalls `FBMjpegServer` into 2–10s backoff).
-        let viewer_showing = self.viewer_open && self.viewer_phone.as_deref() == Some(id.as_str());
-        let has_live = self.phone_streams.read(cx).has_live_stream(&id);
-        let caps = phone::caps(&info);
-        let needs_shot = !viewer_showing
-            && !has_live
-            && caps.unlock_hint
-            && caps.pointer != agent_screen_model::phone_caps::PointerMode::Live;
         let what = match &action {
             PhoneAction::Key(_) => "key",
             PhoneAction::Type(_) => "typing",
             PhoneAction::Scroll(_) => "scroll",
             _ => "gesture",
         };
-        if !needs_shot {
-            if let PhoneAction::Type(text) = action {
-                let (tx, rx) = futures::channel::oneshot::channel();
-                phone::enqueue_viewer_type(info, text, false, move |res| {
-                    tx.send(res.map(|_| ())).ok();
-                });
-                cx.spawn(async move |this, cx| {
-                    if let Ok(Err(why)) = rx.await {
-                        this.update(cx, |shell, cx| shell.phone_refused(&id, what, &why, cx))
-                            .ok();
-                    }
-                })
-                .detach();
-                return;
-            }
-            Self::phone_viewer_job(id, what, cx, move || {
-                phone::perform(&info, &action, false).map(|_| ())
+        if let PhoneAction::Type(text) = action {
+            let (tx, rx) = futures::channel::oneshot::channel();
+            phone::enqueue_viewer_type(info, text, move |res| {
+                tx.send(res).ok();
             });
-            return;
-        }
-        let (tx, rx) = futures::channel::oneshot::channel();
-        phone::enqueue_viewer_job(&id, move || {
-            tx.send(phone::perform(&info, &action, true).map(|out| out.shot))
-                .ok();
-        });
-        cx.spawn(async move |this, cx| {
-            let shot = match rx.await {
-                Ok(Ok(shot)) => shot,
-                Ok(Err(why)) => {
+            cx.spawn(async move |this, cx| {
+                if let Ok(Err(why)) = rx.await {
                     this.update(cx, |shell, cx| shell.phone_refused(&id, what, &why, cx))
                         .ok();
-                    return;
                 }
-                Err(_) => return,
-            };
-            if let Some(shot) = shot {
-                this.update(cx, |shell, cx| {
-                    shell.core.update(cx, |core, cx| {
-                        core.phones
-                            .update_screen_size(&id, (shot.width, shot.height));
-                        cx.notify();
-                    });
-                    shell
-                        .phone_streams
-                        .update(cx, |s, cx| s.push_png(id, shot.png, cx));
-                })
-                .ok();
-            }
-        })
-        .detach();
+            })
+            .detach();
+            return;
+        }
+        Self::phone_viewer_job(id, what, cx, move || {
+            phone::perform(&info, &action).map(|_| ())
+        });
     }
 }

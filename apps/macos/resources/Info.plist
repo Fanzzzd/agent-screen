@@ -26,8 +26,6 @@
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
-    <key>NSCameraUsageDescription</key>
-    <string>Agent Screen uses camera access via CoreMediaIO to stream connected iPhone screens over USB at 60 FPS.</string>
     <!-- Sparkle (ADR 0012): the feed of the latest release, the key its
          updates are signed with, and silent updates installed when no
          Agent Display is open. -->

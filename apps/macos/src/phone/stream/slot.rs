@@ -178,10 +178,6 @@ impl FrameSink {
         }
     }
 
-    pub(crate) fn phone_id(&self) -> &PhoneId {
-        &self.phone_id
-    }
-
     pub(crate) fn published_count(&self) -> u64 {
         self.published.load(Ordering::Acquire)
     }

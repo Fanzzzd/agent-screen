@@ -3,7 +3,7 @@
 //! with zero-copy GPU texture binding, identical to virtual Agent Displays.
 //!
 //! Fast paths:
-//! - Orientation-1 JPEGs (WDA MJPEG): VideoToolbox hardware decode ([`jpeg_hw`]).
+//! - Orientation-1 JPEGs: VideoToolbox hardware decode ([`jpeg_hw`]).
 //! - PNG / rotated JPEG / fallback: ImageIO ([`imageio`]) + thread-local
 //!   `CVPixelBufferPool` + `Accelerate/vImage` full-range BT.601 conversion ([`pixel`]).
 //! - Android raw screencap: `Accelerate/vImage` scale + `420f` into pooled buffer

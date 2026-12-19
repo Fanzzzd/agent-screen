@@ -1,11 +1,11 @@
 //! Coalescing queue of Viewer scroll events waiting for one phone's scroll
 //! worker. `Live` wheels keep trackpad phases and merge deltas; `Swipe`
-//! wheels (WDA, non-scrcpy Android) scale pixels into swipe units, debounce
+//! wheels (non-scrcpy Android) scale pixels into swipe units, debounce
 //! the start of a burst, cap it, and drop macOS momentum after the fingers
 //! lift.
 
 use super::super::ScrollPhase;
-use super::ScrollDone;
+use super::InputDone;
 use agent_screen_model::phone::{PhoneInfo, ScrollDirection};
 use agent_screen_model::phone_caps::WheelMode;
 use std::collections::VecDeque;
@@ -18,18 +18,16 @@ pub(super) struct PendingScroll {
     pub(super) dx: f64,
     pub(super) dy: f64,
     pub(super) phase: ScrollPhase,
-    pub(super) on_done: Option<ScrollDone>,
+    pub(super) on_done: Option<InputDone>,
 }
 
-/// Pixel-to-swipe-unit divisor for `WheelMode::Swipe` routes (WDA and
-/// non-scrcpy Android), matching the previous Viewer trackpad feel without
-/// leaking WDA constants into `ui/viewer/`.
+/// Pixel-to-swipe-unit divisor for `WheelMode::Swipe`.
 pub(super) const SWIPE_WHEEL_PX_SCALE: f64 = 18.0;
 /// Sub-threshold scaled delta dropped during `ScrollPhase::Changed` on
 /// `WheelMode::Swipe` routes.
 const SWIPE_WHEEL_MIN_DELTA: f64 = 0.15;
 /// Debounce window at the start of a `WheelMode::Swipe` scroll burst so a tiny
-/// initial trackpad tick coalesces with follow-up ticks before locking WDA/ADB.
+/// initial trackpad tick coalesces with follow-up ticks before locking ADB.
 pub(super) const SWIPE_SCROLL_DEBOUNCE: Duration = Duration::from_millis(40);
 /// Cap accumulated swipe-wheel delta per flick burst so trackpad inertia cannot
 /// saturate and queue multi-second overshoots.
@@ -91,7 +89,7 @@ fn merge_swipe_delta(back: &mut PendingScroll, dx: f64, dy: f64) {
 }
 
 /// Report a coalesced or dropped scroll as done.
-fn finish(on_done: Option<ScrollDone>) {
+fn finish(on_done: Option<InputDone>) {
     if let Some(cb) = on_done {
         cb(Ok(()));
     }

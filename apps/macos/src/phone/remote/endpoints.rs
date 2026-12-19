@@ -1,17 +1,12 @@
 //! The saved remote endpoints (`crates/store`, plus
-//! `AGENTSCREEN_REMOTE_PHONES`), the mesh snapshot cache, and remote iPhone
-//! discovery.
+//! `AGENTSCREEN_REMOTE_PHONES`) and the mesh snapshot cache.
 
 use super::adb_bridge::{adb_backoff, disconnect_wireless_logged, stop_android_proxy_bridge};
 use super::mesh_probe::{query_eramesh_status, query_tailscale_status};
-use super::{
-    REMOTE_PROBE_WORKERS, android_last_errors, run_parallel_bounded, state, warn_throttle,
-};
-use crate::phone::wda;
-use agent_screen_model::phone::{PhoneInfo, PhonePlatform};
+use super::{android_last_errors, state, warn_throttle};
 use agent_screen_model::remote_phone::{
-    MeshSnapshot, RemoteEndpoint, RemoteKind, RemotePhones, parse_eramesh_status,
-    parse_remote_input, parse_tailscale_status,
+    MeshSnapshot, RemoteEndpoint, RemotePhones, parse_eramesh_status, parse_remote_input,
+    parse_tailscale_status,
 };
 
 use std::time::{Duration, Instant};
@@ -47,7 +42,7 @@ fn env_endpoints() -> Vec<RemoteEndpoint> {
         if trimmed.is_empty() {
             continue;
         }
-        match parse_remote_input(trimmed, None) {
+        match parse_remote_input(trimmed) {
             Ok(ep) => out.push(ep),
             Err(err) => {
                 warn_throttle().warn(
@@ -84,7 +79,6 @@ pub(crate) fn endpoint_for_phone_id(phone_id: &str) -> Option<RemoteEndpoint> {
 pub(crate) fn add_endpoint(endpoint: RemoteEndpoint) -> RemoteEndpoint {
     load_from_store();
     let raw_addr = endpoint.addr_string();
-    let raw_serial = endpoint.serial();
     let mut normalized = RemotePhones::default();
     normalized.upsert(endpoint.clone());
     let saved_ep = normalized.endpoints.pop().unwrap_or(endpoint);
@@ -100,12 +94,6 @@ pub(crate) fn add_endpoint(endpoint: RemoteEndpoint) -> RemoteEndpoint {
         }
     }
     save_to_store(&snapshot);
-    if saved_ep.kind == RemoteKind::IosWda {
-        wda::invalidate_probe(&raw_serial);
-        if saved_ep.serial() != raw_serial {
-            wda::invalidate_probe(&saved_ep.serial());
-        }
-    }
     saved_ep
 }
 
@@ -123,39 +111,21 @@ pub(crate) fn remove_endpoint_returning(phone_id: &str) -> Option<RemoteEndpoint
     Some(ep)
 }
 
-/// Synchronously tear down transport state for a removed remote endpoint
-/// (`adb disconnect` for Android, `stop_tunnels` + probe invalidation for iOS
-/// WDA). Blocking for Android: call off the main thread.
+/// Disconnect a remote Android endpoint. Call off the main thread.
 pub(crate) fn disconnect_remote(ep: &RemoteEndpoint) {
-    match ep.kind {
-        RemoteKind::Android => {
-            let pid = ep.phone_id();
-            android_last_errors().lock().remove(&pid);
-            if let Some(bridge_addr) = stop_android_proxy_bridge(&pid) {
-                disconnect_wireless_logged(&bridge_addr);
-            }
-            let addr = ep.addr_string();
-            disconnect_wireless_logged(&addr);
-        }
-        RemoteKind::IosWda => {
-            let serial = ep.serial();
-            wda::stop_tunnels(&serial);
-            wda::invalidate_probe(&serial);
-        }
+    let pid = ep.phone_id();
+    android_last_errors().lock().remove(&pid);
+    if let Some(bridge_addr) = stop_android_proxy_bridge(&pid) {
+        disconnect_wireless_logged(&bridge_addr);
     }
+    let addr = ep.addr_string();
+    disconnect_wireless_logged(&addr);
 }
 
 /// Clear cached retry backoff for `phone_id` so the next scan retries immediately.
 pub(crate) fn retry_endpoint(phone_id: &str) {
     if let Some(ep) = endpoint_for_phone_id(phone_id) {
-        match ep.kind {
-            RemoteKind::Android => {
-                adb_backoff().lock().reset(&ep.addr_string());
-            }
-            RemoteKind::IosWda => {
-                wda::invalidate_probe(&ep.serial());
-            }
-        }
+        adb_backoff().lock().reset(&ep.addr_string());
     }
 }
 
@@ -209,33 +179,4 @@ pub(crate) fn refresh_mesh(force: bool) -> MeshSnapshot {
 
     state().lock().mesh_cache = Some((Instant::now(), snap.clone()));
     snap
-}
-
-/// Probe all configured remote iOS WDA endpoints concurrently in a bounded
-/// worker pool so offline peers never stall local USB discovery.
-pub(crate) fn discover_remote_ios() -> Vec<PhoneInfo> {
-    let ios_endpoints: Vec<RemoteEndpoint> = endpoints()
-        .into_iter()
-        .filter(|e| e.kind == RemoteKind::IosWda)
-        .collect();
-    run_parallel_bounded(ios_endpoints, REMOTE_PROBE_WORKERS, |ep| {
-        let id = ep.phone_id();
-        let serial = ep.serial();
-        let (available, screen_size, status_note) = match wda::probe_remote_endpoint_detailed(&ep) {
-            Ok(size) => (true, size, None),
-            Err(reason) => (false, (1179, 2556), Some(reason)),
-        };
-        PhoneInfo {
-            id,
-            platform: PhonePlatform::IosUsb,
-            route: agent_screen_model::phone::PhoneRoute::IosWdaEndpoint,
-            name: ep.display_name(),
-            serial,
-            os_version: None,
-            screen_size,
-            available,
-            status_note,
-            is_physical: true,
-        }
-    })
 }

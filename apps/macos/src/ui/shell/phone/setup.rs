@@ -1,5 +1,5 @@
 //! Phone setup work started from the Viewer's setup screen and the Add
-//! Device card: settings panes, iPhone Mirroring, retries, remote endpoints.
+//! Device card: iPhone Mirroring, retries, remote endpoints.
 
 use super::super::Shell;
 use crate::phone;
@@ -8,20 +8,6 @@ use gpui::Context;
 use std::time::Duration;
 
 impl Shell {
-    /// Open macOS System Settings -> Privacy & Security -> Camera so the user
-    /// can grant Camera access for 60 FPS CoreMediaIO USB iPhone capture.
-    pub(crate) fn open_camera_settings(&mut self, cx: &mut Context<Self>) {
-        if let Err(err) = std::process::Command::new("/usr/bin/open")
-            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Camera")
-            .spawn()
-        {
-            tracing::warn!("phone: failed to open System Settings Camera pane: {err}");
-            if let Some(id) = self.viewer_phone.clone() {
-                self.phone_refused(&id, "open Camera settings", &err.to_string(), cx);
-            }
-        }
-    }
-
     /// Launch macOS iPhone Mirroring when the user clicks Open iPhone Mirroring
     /// in the Viewer setup view or Add Device card, then re-scan phones.
     pub(crate) fn open_iphone_mirroring(cx: &mut Context<Self>) {
@@ -87,10 +73,9 @@ impl Shell {
             SetupAction::Retry => self.reconnect_phone(id, cx),
             SetupAction::RetryEndpoint => self.retry_remote_phone(id, cx),
             SetupAction::RemoveEndpoint => self.remove_phone(id, cx),
-            SetupAction::OpenCameraSettings => self.open_camera_settings(cx),
             SetupAction::OpenMirroring => Self::open_iphone_mirroring(cx),
             SetupAction::RestartAdb => Self::restart_adb(cx),
-            SetupAction::StartWda | SetupAction::AskTrust | SetupAction::RevealDeveloperMode => {
+            SetupAction::AskTrust | SetupAction::RevealDeveloperMode => {
                 let Some(info) = self.core.read(cx).phones.get(id).map(|p| p.info.clone()) else {
                     return;
                 };

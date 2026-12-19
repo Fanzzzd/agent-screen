@@ -164,9 +164,7 @@ fn dispatch_scroll_for_worker(
             direction: dir,
             amount: Some(amount),
         });
-        return hub::perform(info, &action, false)
-            .map(|_| ())
-            .map_err(Into::into);
+        return hub::perform(info, &action).map(|_| ()).map_err(Into::into);
     }
 
     if let Some(find_window) = hub::phone_window_lookup(info.route) {

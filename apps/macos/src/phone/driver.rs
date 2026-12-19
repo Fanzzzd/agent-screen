@@ -89,7 +89,7 @@ pub(crate) trait PhoneDriver: Send + Sync + 'static {
     fn capture(&self, info: &PhoneInfo) -> Result<PhoneShot, PhoneError>;
     /// Blocking accessibility tree capture.
     fn ui_tree(&self, info: &PhoneInfo) -> Result<PhoneTree, PhoneError>;
-    /// Blocking agent/viewer action execution. Post-action screenshots are taken once in `hub::perform`.
+    /// Blocking agent/viewer action execution.
     fn perform(&self, info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, PhoneError>;
     /// Viewer pointer and wheel events. Never blocks on the device for `Live` routes.
     fn live_input(&self, info: &PhoneInfo, input: DirectInput) -> Result<(), PhoneError>;

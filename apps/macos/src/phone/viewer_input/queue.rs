@@ -2,9 +2,9 @@
 //! run in strict order on one thread per phone. Consecutive drags coalesce
 //! to the latest point and consecutive typing batches into one `Type`.
 
-use super::super::{ActionOutput, DirectInput, PhoneAction, as_user, hub};
+use super::super::{DirectInput, PhoneAction, as_user, hub};
+use super::InputDone;
 use super::scroll::cancel_pending_swipe_scroll;
-use super::{ScrollDone, TypeDone};
 use agent_screen_model::phone::{PhoneId, PhoneInfo};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::collections::{HashMap, VecDeque};
@@ -15,13 +15,12 @@ pub(super) enum ViewerQueueItem {
         info: PhoneInfo,
         x: f64,
         y: f64,
-        on_done: Option<ScrollDone>,
+        on_done: Option<InputDone>,
     },
     Type {
         info: PhoneInfo,
         text: String,
-        screenshot: bool,
-        on_done: Option<TypeDone>,
+        on_done: Option<InputDone>,
     },
     Job(Box<dyn FnOnce() + Send>),
 }
@@ -38,7 +37,7 @@ impl ViewerInputQueue {
         info: PhoneInfo,
         x: f64,
         y: f64,
-        on_done: Option<ScrollDone>,
+        on_done: Option<InputDone>,
     ) {
         if let Some(ViewerQueueItem::Drag {
             info: prev_info,
@@ -65,31 +64,18 @@ impl ViewerInputQueue {
         });
     }
 
-    pub(super) fn push_type(
-        &mut self,
-        info: PhoneInfo,
-        text: String,
-        screenshot: bool,
-        on_done: Option<TypeDone>,
-    ) {
-        if !screenshot
-            && let Some(ViewerQueueItem::Type {
-                info: prev_info,
-                text: prev_text,
-                screenshot: prev_shot,
-                on_done: prev_done,
-            }) = self.items.back_mut()
-            && !*prev_shot
+    pub(super) fn push_type(&mut self, info: PhoneInfo, text: String, on_done: Option<InputDone>) {
+        if let Some(ViewerQueueItem::Type {
+            info: prev_info,
+            text: prev_text,
+            on_done: prev_done,
+        }) = self.items.back_mut()
             && prev_info.id == info.id
         {
             *prev_info = info;
             prev_text.push_str(&text);
             if let Some(old_cb) = prev_done.take() {
-                old_cb(Ok(ActionOutput {
-                    note: None,
-                    apps: None,
-                    shot: None,
-                }));
+                old_cb(Ok(()));
             }
             *prev_done = on_done;
             return;
@@ -97,7 +83,6 @@ impl ViewerInputQueue {
         self.items.push_back(ViewerQueueItem::Type {
             info,
             text,
-            screenshot,
             on_done,
         });
     }
@@ -163,11 +148,12 @@ fn run_item(item: ViewerQueueItem) {
         ViewerQueueItem::Type {
             info,
             text,
-            screenshot,
             on_done,
         } => {
             let res = as_user(|| {
-                hub::perform(&info, &PhoneAction::Type(text), screenshot).map_err(Into::into)
+                hub::perform(&info, &PhoneAction::Type(text))
+                    .map(|_| ())
+                    .map_err(Into::into)
             });
             if let Some(cb) = on_done {
                 cb(res);
@@ -243,12 +229,11 @@ pub(crate) fn enqueue_viewer_drag(
 }
 
 /// Queue a Viewer `PhoneAction::Type` onto the per-phone FIFO worker, batching
-/// consecutive non-screenshot typing events into a single `Type` call.
+/// consecutive typing events into a single `Type` call.
 pub(crate) fn enqueue_viewer_type(
     info: PhoneInfo,
     text: String,
-    screenshot: bool,
-    on_done: impl FnOnce(Result<ActionOutput, String>) + Send + 'static,
+    on_done: impl FnOnce(Result<(), String>) + Send + 'static,
 ) {
     cancel_pending_swipe_scroll(&info.id);
     let worker = match viewer_input_worker(&info.id) {
@@ -260,6 +245,6 @@ pub(crate) fn enqueue_viewer_type(
     };
     worker
         .queue()
-        .push_type(info, text, screenshot, Some(Box::new(on_done)));
+        .push_type(info, text, Some(Box::new(on_done)));
     worker.ready.notify_one();
 }

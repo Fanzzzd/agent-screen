@@ -16,7 +16,6 @@ use crate::phone::test_support::shown_ids;
 
 #[test]
 fn one_iphone_on_usb_and_in_mirroring_shows_once() {
-    // The issue's case: Mirroring's window is open, WDA isn't running.
     let usb = session("ios-usb:u", "fanzzzd", PhonePlatform::IosUsb, false);
     let mirror = mirroring("iPhone Mirroring", true);
     let phones = registry(&[&usb, &mirror]);
@@ -29,7 +28,6 @@ fn one_iphone_on_usb_and_in_mirroring_shows_once() {
         phones.same_phone("ios-mirror:default").map(String::as_str),
         Some("ios-usb:u")
     );
-    // WebDriverAgent answering: USB is the one that does more.
     let usb_ready = session("ios-usb:u", "fanzzzd", PhonePlatform::IosUsb, true);
     let phones = registry(&[&usb_ready, &mirror]);
     assert_eq!(shown_ids(&phones), ["ios-usb:u"]);
@@ -401,7 +399,7 @@ fn sync_with_grace_evicts_dismissed_phone_immediately_when_absent() {
     let info = PhoneInfo {
         id: ios_usb_id("UDID-1"),
         platform: PhonePlatform::IosUsb,
-        route: PhoneRoute::IosWda,
+        route: PhoneRoute::IosCoreDevice,
         name: "iPhone".into(),
         serial: "UDID-1".into(),
         os_version: Some("18.2".into()),

@@ -37,12 +37,7 @@ pub use self::simulator::{
 };
 pub use self::viewer_geom::{
     MAX_FRAME_PADDING, PointerAction, ScrollDirection, UNKNOWN_SCREEN, ViewerGesture,
-    ViewerPointer, classify_gesture, map_viewer_point, viewer_wda_swipe_duration_ms, visible_frame,
-    wda_point_scale,
-};
-pub use crate::wda::{
-    MJPEG_PEEK_DIM, MJPEG_VIEWER_DIM, MjpegAction, TunnelRecord, allow_shared_wda_port,
-    is_leftover_tunnel, mjpeg_action, mjpeg_max_dim, parse_tunnel_ledger, wda_type_timeout,
+    ViewerPointer, classify_gesture, map_viewer_point, visible_frame,
 };
 
 /// Canonical identifier for a connected phone or mobile simulator.
@@ -65,7 +60,7 @@ pub fn is_phone_handle(handle: u32) -> bool {
 pub enum PhonePlatform {
     /// Android physical device (USB/wireless) or Android Emulator via ADB.
     Android,
-    /// Physical iPhone/iPad connected over USB via `WebDriverAgent` / `XCUITest`.
+    /// Physical iPhone/iPad connected over USB via `CoreDevice`.
     IosUsb,
     /// iPhone controlled through macOS iPhone Mirroring (`com.apple.ScreenContinuity`).
     IphoneMirroring,
@@ -86,7 +81,7 @@ impl PhonePlatform {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "android" | "adb" => Some(Self::Android),
-            "ios_usb" | "ios-usb" | "wda" | "iphone_usb" | "iphone-usb" => Some(Self::IosUsb),
+            "ios_usb" | "ios-usb" | "iphone_usb" | "iphone-usb" => Some(Self::IosUsb),
             "iphone_mirroring" | "iphone-mirroring" | "mirroring" | "mirror" => {
                 Some(Self::IphoneMirroring)
             }
@@ -153,10 +148,8 @@ pub enum PhoneRoute {
     AdbEndpoint,
     /// Physical USB iPhone/iPad running iOS/iPadOS 27+ via `CoreDevice` (`displayservice` + `dtuhidd`).
     IosCoreDevice,
-    /// Physical USB iPhone/iPad running iOS 17–26 via `WebDriverAgent` over usbmuxd.
-    IosWda,
-    /// Saved remote WDA endpoint (`remote://host:port`).
-    IosWdaEndpoint,
+    /// USB control requires a newer version of iOS.
+    IosUsbUnsupported,
     /// Physical USB iPhone/iPad not yet paired or unlocked (route not decided yet).
     IosUsbPending,
     /// macOS iPhone Mirroring (`com.apple.ScreenContinuity`).
@@ -168,12 +161,11 @@ pub enum PhoneRoute {
 }
 
 impl PhoneRoute {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 8] = [
         Self::Adb,
         Self::AdbEndpoint,
         Self::IosCoreDevice,
-        Self::IosWda,
-        Self::IosWdaEndpoint,
+        Self::IosUsbUnsupported,
         Self::IosUsbPending,
         Self::IphoneMirroring,
         Self::IosSimulator,
@@ -185,8 +177,7 @@ impl PhoneRoute {
             Self::Adb => "adb",
             Self::AdbEndpoint => "adb_endpoint",
             Self::IosCoreDevice => "ios_coredevice",
-            Self::IosWda => "ios_wda",
-            Self::IosWdaEndpoint => "ios_wda_endpoint",
+            Self::IosUsbUnsupported => "ios_usb_unsupported",
             Self::IosUsbPending => "ios_usb_pending",
             Self::IphoneMirroring => "iphone_mirroring",
             Self::IosSimulator => "ios_simulator",
@@ -194,14 +185,10 @@ impl PhoneRoute {
         }
     }
 
-    pub fn is_remote(self) -> bool {
-        matches!(self, Self::AdbEndpoint | Self::IosWdaEndpoint)
-    }
-
     pub fn platform(self) -> Option<PhonePlatform> {
         match self {
             Self::Adb | Self::AdbEndpoint => Some(PhonePlatform::Android),
-            Self::IosCoreDevice | Self::IosWda | Self::IosWdaEndpoint | Self::IosUsbPending => {
+            Self::IosCoreDevice | Self::IosUsbUnsupported | Self::IosUsbPending => {
                 Some(PhonePlatform::IosUsb)
             }
             Self::IphoneMirroring => Some(PhonePlatform::IphoneMirroring),
@@ -210,18 +197,20 @@ impl PhoneRoute {
         }
     }
 
-    /// Default route for a `(platform, serial)` pair when no explicit `CoreDevice`
-    /// or synthetic route is specified.
-    pub fn default_for(platform: PhonePlatform, serial: &str) -> Self {
+    /// USB discovery can read the OS version before the user trusts the Mac.
+    pub fn ios_usb(version: Option<&str>, paired: bool) -> Self {
+        match version.map(str::trim) {
+            None | Some("") => Self::IosUsbPending,
+            Some(v) if !crate::ios_coredevice::is_ios_27_or_later(v) => Self::IosUsbUnsupported,
+            Some(_) if paired => Self::IosCoreDevice,
+            Some(_) => Self::IosUsbPending,
+        }
+    }
+
+    pub fn default_for(platform: PhonePlatform) -> Self {
         match platform {
             PhonePlatform::Android => Self::Adb,
-            PhonePlatform::IosUsb => {
-                if crate::remote_phone::is_remote_ios_serial(serial) {
-                    Self::IosWdaEndpoint
-                } else {
-                    Self::IosWda
-                }
-            }
+            PhonePlatform::IosUsb => Self::IosCoreDevice,
             PhonePlatform::IphoneMirroring => Self::IphoneMirroring,
             PhonePlatform::IosSimulator => Self::IosSimulator,
         }
@@ -259,19 +248,11 @@ impl PhoneInfo {
     }
 
     pub fn platform_label_en(&self) -> &'static str {
-        if self.platform == PhonePlatform::IosUsb && self.route.is_remote() {
-            "iPhone (Remote)"
-        } else {
-            self.platform.display_name_en()
-        }
+        self.platform.display_name_en()
     }
 
     pub fn platform_label_zh(&self) -> &'static str {
-        if self.platform == PhonePlatform::IosUsb && self.route.is_remote() {
-            "iPhone（远程）"
-        } else {
-            self.platform.display_name_zh()
-        }
+        self.platform.display_name_zh()
     }
 }
 
@@ -279,6 +260,27 @@ impl PhoneInfo {
 mod tests {
     mod attachment;
     use super::*;
+
+    #[test]
+    fn usb_requires_a_supported_version_and_trust() {
+        for paired in [true, false] {
+            assert_eq!(PhoneRoute::ios_usb(None, paired), PhoneRoute::IosUsbPending);
+            for version in ["18.4", "iOS 26.1", "iPadOS 26.2"] {
+                let route = PhoneRoute::ios_usb(Some(version), paired);
+                assert_eq!(route, PhoneRoute::IosUsbUnsupported);
+                let caps = crate::phone_caps::base_caps(route);
+                assert!(!caps.prepares_on_capture && !caps.element_tree);
+            }
+        }
+        assert_eq!(
+            PhoneRoute::ios_usb(Some("27.0"), false),
+            PhoneRoute::IosUsbPending
+        );
+        assert_eq!(
+            PhoneRoute::ios_usb(Some("27.0"), true),
+            PhoneRoute::IosCoreDevice
+        );
+    }
 
     #[test]
     fn a_phone_of_unknown_size_lays_out_as_a_portrait_phone() {

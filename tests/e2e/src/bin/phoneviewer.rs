@@ -266,6 +266,18 @@ fn app_in_front(control: &Control) -> Result<()> {
         .as_ref()
         .and_then(|r| r["displayId"].as_u64())
         .context(format!("useDisplay: {:?}", attached.error))?;
+    let note = attached
+        .result
+        .as_ref()
+        .and_then(|r| r["note"].as_str())
+        .unwrap_or_default();
+    check(
+        "a mirror attachment directs the agent to screenshots without advertising a native tree",
+        note.contains("screenshot")
+            && !note.contains("get_window_state")
+            && !note.contains("act_on_element"),
+        note,
+    );
     let refused = control.send("key", json!({ "displayId": handle, "keys": "home" }))?;
     check(
         "an agent's key to a phone whose app is in front is refused",

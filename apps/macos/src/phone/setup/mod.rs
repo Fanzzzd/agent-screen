@@ -5,14 +5,12 @@
 
 mod android;
 mod coredevice;
-mod ios_wda;
 #[cfg(test)]
 mod tests;
 mod window;
 
 pub(crate) use android::plan_for_android;
-pub(crate) use coredevice::{plan_for_coredevice_stage, preview_plan};
-pub(crate) use ios_wda::plan_for_ios_wda;
+pub(crate) use coredevice::{plan_for_coredevice_stage, preview_plan, usb_needs_27_plan};
 pub(crate) use window::{plan_for_mirroring, plan_for_simulator};
 
 use crate::i18n::t;
@@ -36,15 +34,9 @@ pub(crate) enum SetupTone {
 pub(crate) enum SetupAction {
     Retry,
     OpenMirroring,
-    StartWda,
     RestartAdb,
     RemoveEndpoint,
     RetryEndpoint,
-    #[expect(
-        dead_code,
-        reason = "the Viewer handles it, but no setup plan offers it yet"
-    )]
-    OpenCameraSettings,
     AskTrust,
     RevealDeveloperMode,
 }
@@ -86,7 +78,7 @@ impl SetupPlan {
     }
 }
 
-/// Retry and Remove for a remote endpoint (`IosWdaEndpoint`, `AdbEndpoint`).
+/// Retry and Remove for a saved ADB endpoint.
 fn remote_actions(retrying: bool) -> Vec<SetupButton> {
     vec![
         SetupButton {
@@ -202,7 +194,10 @@ pub(crate) fn plan_for_route(
     routed.route = simulated_route;
     match simulated_route {
         PhoneRoute::Adb | PhoneRoute::AdbEndpoint => plan_for_android(&routed, retrying),
-        PhoneRoute::IosWda | PhoneRoute::IosWdaEndpoint => plan_for_ios_wda(&routed, retrying),
+        PhoneRoute::IosUsbUnsupported => Some(usb_needs_27_plan(
+            info.os_version.as_deref(),
+            crate::phone::mirroring_installed(),
+        )),
         PhoneRoute::IphoneMirroring => plan_for_mirroring(&routed, retrying),
         PhoneRoute::IosSimulator => plan_for_simulator(&routed, retrying),
         PhoneRoute::IosCoreDevice => plan_for_coredevice_stage(&CdStage::Checking, false, retrying),

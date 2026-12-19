@@ -1,5 +1,5 @@
 // VideoToolbox hardware decoders (H.264 for Android scrcpy, HEVC for iOS 27+
-// CoreDevice displayservice, JPEG for iOS WDA MJPEG) and Accelerate/vImage SIMD
+// CoreDevice displayservice, JPEG for still frames) and Accelerate/vImage SIMD
 // 420f conversion. Every decoder emits IOSurface-backed 420f CVPixelBuffers
 // directly so GPUI's Metal surface() draws frames with zero CPU copies. No
 // windows or input APIs.

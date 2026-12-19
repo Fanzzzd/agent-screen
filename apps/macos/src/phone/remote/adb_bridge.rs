@@ -6,7 +6,7 @@ use super::{android_last_errors, warn_throttle};
 use crate::phone::{android, runtime};
 use agent_screen_model::phone::is_adb_not_connected_error;
 use agent_screen_model::remote_phone::{
-    MeshNetwork, MeshSnapshot, RemoteEndpoint, RemoteKind,
+    MeshNetwork, MeshSnapshot, RemoteEndpoint,
     eramesh_socks5_proxy_for as select_eramesh_socks5_proxy, parse_remote_input,
 };
 use parking_lot::Mutex;
@@ -227,7 +227,7 @@ pub(super) fn adb_route(ep: &RemoteEndpoint, mesh: &MeshSnapshot) -> AdbRoute {
             return AdbRoute::Failed(bridge_err);
         }
     };
-    match parse_remote_input(&local_addr, Some(RemoteKind::Android)) {
+    match parse_remote_input(&local_addr) {
         Ok(mut bridged) => {
             bridged.name.clone_from(&ep.name);
             bridged.network = MeshNetwork::EraMesh;

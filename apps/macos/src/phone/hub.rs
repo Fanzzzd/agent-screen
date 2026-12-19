@@ -8,16 +8,14 @@ use super::driver::{Changed, PhoneDriver, PhoneError};
 use super::setup::{SetupAction, SetupPlan};
 use super::{
     ActionOutput, DirectInput, PhoneAction, PhoneShot, android, ios_cd, ios_mirroring, ios_sim,
-    ios_usb, remote, synthetic, viewer_input, wda, window,
+    ios_usb, remote, synthetic, viewer_input, window,
 };
 use agent_screen_model::phone::{PhoneInfo, PhoneRoute};
 use agent_screen_model::phone_caps::{PhoneCaps, PointerMode};
 use agent_screen_model::phone_tree::PhoneTree;
 use serde_json::{Map, Value, json};
-use std::time::Duration;
 
 static ANDROID: android::AndroidDriver = android::AndroidDriver;
-static IOS_WDA: wda::IosWdaDriver = wda::IosWdaDriver;
 static IOS_COREDEVICE: ios_cd::IosCoreDeviceDriver = ios_cd::IosCoreDeviceDriver;
 static IOS_MIRRORING: ios_mirroring::IosMirroringDriver = ios_mirroring::IosMirroringDriver;
 static IOS_SIM: ios_sim::IosSimDriver = ios_sim::IosSimDriver;
@@ -27,8 +25,9 @@ static SYNTHETIC: synthetic::SyntheticDriver = synthetic::SyntheticDriver;
 fn driver(route: PhoneRoute) -> &'static dyn PhoneDriver {
     match route {
         PhoneRoute::Adb | PhoneRoute::AdbEndpoint => &ANDROID,
-        PhoneRoute::IosCoreDevice | PhoneRoute::IosUsbPending => &IOS_COREDEVICE,
-        PhoneRoute::IosWda | PhoneRoute::IosWdaEndpoint => &IOS_WDA,
+        PhoneRoute::IosCoreDevice | PhoneRoute::IosUsbPending | PhoneRoute::IosUsbUnsupported => {
+            &IOS_COREDEVICE
+        }
         PhoneRoute::IphoneMirroring => &IOS_MIRRORING,
         PhoneRoute::IosSimulator => &IOS_SIM,
         PhoneRoute::Synthetic => &SYNTHETIC,
@@ -51,7 +50,6 @@ pub(crate) fn discover_all() -> Vec<PhoneInfo> {
         ("ios_mirroring", std::thread::spawn(ios_mirroring::discover)),
         ("ios_sim", std::thread::spawn(ios_sim::discover)),
     ];
-    let h_remote_ios = std::thread::spawn(remote::discover_remote_ios);
     let mut all = Vec::new();
     for (label, handle) in sources {
         if let Ok(list) = handle.join() {
@@ -60,27 +58,7 @@ pub(crate) fn discover_all() -> Vec<PhoneInfo> {
             tracing::warn!("phone: {label} discovery thread panicked");
         }
     }
-    if let Ok(list) = h_remote_ios.join() {
-        for info in list {
-            if let Some(existing) = all.iter_mut().find(|p| p.id == info.id) {
-                *existing = info;
-            } else {
-                all.push(info);
-            }
-        }
-    } else {
-        tracing::warn!("phone: remote_ios discovery thread panicked");
-    }
     all.extend(synthetic::discover());
-
-    // Only probe the local Xcode/WDA environment when a local WDA-routed USB
-    // iPhone actually needs setup — never for CoreDevice or remote endpoints.
-    if all
-        .iter()
-        .any(|p| p.route == PhoneRoute::IosWda && !p.available)
-    {
-        let _ = wda::probe_environment(false);
-    }
 
     all
 }
@@ -135,8 +113,7 @@ pub(crate) fn on_surface_opened(info: &PhoneInfo, changed: Changed) {
         }
         PhoneRoute::Adb
         | PhoneRoute::AdbEndpoint
-        | PhoneRoute::IosWda
-        | PhoneRoute::IosWdaEndpoint
+        | PhoneRoute::IosUsbUnsupported
         | PhoneRoute::IphoneMirroring
         | PhoneRoute::IosSimulator
         | PhoneRoute::Synthetic => {}
@@ -153,31 +130,8 @@ pub(crate) fn ui_tree(info: &PhoneInfo) -> Result<PhoneTree, PhoneError> {
     driver(info.route).ui_tree(info)
 }
 
-/// Capture at most one follow-up picture, only when the caller needs one.
-pub(crate) fn perform(
-    info: &PhoneInfo,
-    action: &PhoneAction,
-    screenshot: bool,
-) -> Result<ActionOutput, PhoneError> {
-    let drv = driver(info.route);
-    let mut out = drv.perform(info, action)?;
-    if screenshot && out.shot.is_none() {
-        if *action != PhoneAction::ListApps && info.route != PhoneRoute::Synthetic {
-            std::thread::sleep(Duration::from_millis(120));
-        }
-        match drv.capture(info) {
-            Ok(shot) => out.shot = Some(shot),
-            Err(err) if matches!(info.route, PhoneRoute::IosWda | PhoneRoute::IosWdaEndpoint) => {
-                tracing::warn!(
-                    "phone {}: post-action screenshot failed: {}",
-                    info.id,
-                    err.message
-                );
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(out)
+pub(crate) fn perform(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, PhoneError> {
+    driver(info.route).perform(info, action)
 }
 
 /// Forward a real-time pointer/wheel event to `info`'s driver.
@@ -223,7 +177,6 @@ pub(crate) fn released(phone_id: &str) {
     viewer_input::release_for_phone(phone_id);
     let pid = phone_id.to_string();
     ANDROID.release(&pid);
-    IOS_WDA.release(&pid);
     IOS_COREDEVICE.release(&pid);
     IOS_MIRRORING.release(&pid);
     IOS_SIM.release(&pid);
@@ -236,7 +189,6 @@ pub(crate) fn disconnected(phone_id: &str) {
     viewer_input::stop_for_phone(phone_id);
     let pid = phone_id.to_string();
     ANDROID.disconnect(&pid);
-    IOS_WDA.disconnect(&pid);
     IOS_COREDEVICE.disconnect(&pid);
     IOS_MIRRORING.disconnect(&pid);
     IOS_SIM.disconnect(&pid);
@@ -247,24 +199,8 @@ pub(crate) fn disconnected(phone_id: &str) {
 pub(crate) fn shutdown() {
     viewer_input::shutdown_all();
     ios_cd::shutdown_all();
-    wda::shutdown_all();
-    wda::shutdown_tunnels();
 }
 
-/// At launch, off the main thread: stop any orphaned tunnels an earlier run of
-/// this instance left behind when it ended without [`shutdown`].
-pub(crate) fn reap_leftovers() {
-    if let Err(err) = std::thread::Builder::new()
-        .name("phone-reap-leftovers".into())
-        .spawn(wda::reap_leftover_tunnels)
-    {
-        tracing::warn!("phone: failed to spawn leftover-tunnel cleanup thread: {err}");
-    }
-}
-
-/// Assemble the phone-subsystem portion of `debugPhones`, preserving every
-/// existing key (`phoneStreams`, `phoneDirect`, `adbSource`, `wda`, `mesh`)
-/// and adding `coredevice`.
 pub(crate) fn debug_state(phones: &[PhoneInfo], streams: &Value) -> Value {
     let phone_direct: Map<String, Value> = phones
         .iter()
@@ -275,7 +211,6 @@ pub(crate) fn debug_state(phones: &[PhoneInfo], streams: &Value) -> Value {
         "phoneStreams": streams,
         "phoneDirect": phone_direct,
         "adbSource": android_dbg.get("adbSource").cloned().unwrap_or(Value::Null),
-        "wda": IOS_WDA.debug(),
         "mesh": remote::debug_state(),
         "coredevice": IOS_COREDEVICE.debug(),
     })
@@ -336,7 +271,6 @@ mod tests {
         }
 
         let forbidden_backends = [
-            "phone::wda",
             "phone::android",
             "phone::ios_usb",
             "phone::ios_mirroring",
@@ -365,7 +299,7 @@ mod tests {
     }
 
     #[test]
-    fn debug_state_preserves_existing_keys_and_adds_coredevice() {
+    fn debug_state_includes_streams_and_drivers() {
         let phone = PhoneInfo {
             id: "ios-mirror:test".into(),
             platform: PhonePlatform::IphoneMirroring,
@@ -387,7 +321,6 @@ mod tests {
             "phoneStreams",
             "phoneDirect",
             "adbSource",
-            "wda",
             "mesh",
             "coredevice",
         ] {

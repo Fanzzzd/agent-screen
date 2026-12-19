@@ -71,7 +71,7 @@ pub(crate) enum DisplayHandle {
 
 pub(crate) struct Core {
     pub displays: Displays<DisplayHandle>,
-    /// Connected physical and simulated phones (Android ADB, iPhone USB/WDA,
+    /// Connected physical and simulated phones (Android ADB, iPhone USB,
     /// iPhone Mirroring, iOS Simulator).
     pub phones: Phones,
     /// Last UI accessibility tree read per phone, used by `elementAction` on a phone handle.

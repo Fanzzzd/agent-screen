@@ -2,9 +2,8 @@
 //! frame per phone, and one supervisor per wanted phone.
 
 use super::entry::{PhoneEntry, alloc_generation};
-use super::slot::{FrameSink, LatestPhoneFrame, SendPixelBuffer};
-use super::{PhoneFrame, PhoneStreamNotice, supervisor, tiers};
-use crate::phone::frame;
+use super::slot::{LatestPhoneFrame, SendPixelBuffer};
+use super::{PhoneFrame, supervisor, tiers};
 use agent_screen_model::phone::{PhoneId, PhoneInfo};
 use core_video::pixel_buffer::CVPixelBuffer;
 use futures::StreamExt;
@@ -71,20 +70,8 @@ impl PhoneStreams {
         self.entries.get(id).and_then(|e| e.latest.get())
     }
 
-    /// Active capture degradation or unavailability notice for `id`.
-    pub(crate) fn stream_notice(&self, id: &str) -> Option<&PhoneStreamNotice> {
-        self.entries.get(id).and_then(|e| e.notice.as_ref())
-    }
-
-    /// True while a real-time push stream (`cd-hevc`, `cmio`, `wda-mjpeg`,
-    /// `scrcpy`, or `sc-window`) is actively delivering frames for `id`, so
-    /// Viewer actions don't need to block on a synchronous PNG roundtrip.
-    pub(crate) fn has_live_stream(&self, id: &str) -> bool {
-        self.entries.get(id).is_some_and(|e| e.active_live)
-    }
-
     /// Each phone stream for `debugPhones`: backward-compatible `transport`,
-    /// canonical `tier`, liveness, frames received, subscribers, and notice.
+    /// canonical `tier`, liveness, frames received and subscribers.
     pub(crate) fn debug(&self) -> serde_json::Value {
         let map: serde_json::Map<String, serde_json::Value> = self
             .entries
@@ -102,7 +89,6 @@ impl PhoneStreams {
                     "live": e.active_live,
                     "frames": e.latest.count(),
                     "wants": e.wants.keys().copied().collect::<Vec<_>>(),
-                    "notice": e.notice.as_ref().map(PhoneStreamNotice::code),
                 });
                 (id.clone(), value)
             })
@@ -137,30 +123,6 @@ impl PhoneStreams {
                 "phone stream {id}: wake channel send failed in push_pixel_buffer: {err}"
             );
         }
-    }
-
-    /// Push a freshly captured PNG (e.g. from an agent tool call) into the
-    /// live UI frame cache immediately, off the main thread.
-    pub(crate) fn push_png(&mut self, id: PhoneId, png: Vec<u8>, cx: &mut Context<Self>) {
-        let tx = self.ensure_wake_pump(cx);
-        let latest = self.latest_for(&id);
-        let sink = FrameSink::new(latest.clone(), latest.epoch(), tx, id);
-
-        cx.background_executor()
-            .spawn(async move {
-                match frame::decode_to_pixel_buffer(&png, Some(1080)) {
-                    Ok((pb, _, _)) => {
-                        sink.publish(pb);
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            "phone stream {}: failed to decode pushed PNG: {err}",
-                            sink.phone_id()
-                        );
-                    }
-                }
-            })
-            .detach();
     }
 
     /// Subscribe or unsubscribe `who` for live streaming of `info`.
@@ -327,24 +289,21 @@ mod tests {
     fn retry_preserves_wants_and_debug_exposes_both_transport_and_tier() {
         let mut streams = PhoneStreams::new();
         let id = "ios-usb:udid-1".to_string();
-        let mut entry = PhoneEntry::new(Some(sample_info(&id, PhoneRoute::IosWda, true)));
+        let mut entry = PhoneEntry::new(Some(sample_info(&id, PhoneRoute::IosCoreDevice, true)));
         entry.wants.insert("viewer", 90);
         entry.wants.insert("peek", 1200);
         entry.wants.insert("card", 250);
-        entry.active_tier = Some("wda-mjpeg");
+        entry.active_tier = Some("cd-hevc");
         entry.active_live = true;
-        entry.notice = Some(PhoneStreamNotice::CameraPermissionDenied);
         entry.running = true;
         entry.generation = 1;
         streams.entries.insert(id.clone(), entry);
         streams.next_generation = 2;
 
         let dbg = streams.debug();
-        assert_eq!(dbg[&id]["transport"], "mjpeg");
-        assert_eq!(dbg[&id]["tier"], "wda-mjpeg");
+        assert_eq!(dbg[&id]["transport"], "cd-hevc");
+        assert_eq!(dbg[&id]["tier"], "cd-hevc");
         assert_eq!(dbg[&id]["live"], true);
-        assert_eq!(dbg[&id]["notice"], "camera_denied");
-        assert!(streams.has_live_stream(&id));
 
         let (new_gen, _rx) = streams
             .prepare_retry(&id)
@@ -353,7 +312,6 @@ mod tests {
         let entry = &streams.entries[&id];
         assert_eq!(entry.generation, 2);
         assert_eq!(entry.recovery_seq, 1);
-        assert!(entry.notice.is_none());
         assert!(entry.active_tier.is_none());
         assert!(!entry.active_live);
         assert!(entry.running);
@@ -363,13 +321,13 @@ mod tests {
 
         // Transition available: true -> false clears latest + bumps epoch.
         let epoch_before = entry.latest.epoch();
-        assert!(streams.apply_info_update(&sample_info(&id, PhoneRoute::IosWda, false)));
+        assert!(streams.apply_info_update(&sample_info(&id, PhoneRoute::IosCoreDevice, false)));
         let entry = &streams.entries[&id];
         assert!(entry.latest.epoch() > epoch_before);
         let seq_before_recovery = entry.recovery_seq;
 
         // Transition available: false -> true bumps recovery_seq.
-        assert!(!streams.apply_info_update(&sample_info(&id, PhoneRoute::IosWda, true)));
+        assert!(!streams.apply_info_update(&sample_info(&id, PhoneRoute::IosCoreDevice, true)));
         let entry = &streams.entries[&id];
         assert_eq!(entry.recovery_seq, seq_before_recovery + 1);
 

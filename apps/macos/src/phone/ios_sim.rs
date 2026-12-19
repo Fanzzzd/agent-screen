@@ -323,7 +323,7 @@ pub(crate) fn capture(udid: &str) -> Result<PhoneShot, String> {
 
 pub(crate) fn ui_tree(_udid: &str) -> Result<PhoneTree, String> {
     Err(
-        "iOS Simulator does not expose a native UI hierarchy over simctl without WebDriverAgent. Use computer with screenshot and coordinates."
+        "iOS Simulator does not expose a native UI hierarchy over simctl. Use computer with screenshot and coordinates."
             .to_string(),
     )
 }
@@ -425,11 +425,7 @@ pub(crate) fn perform(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOu
         }
     }
 
-    Ok(ActionOutput {
-        note,
-        apps,
-        shot: None,
-    })
+    Ok(ActionOutput { note, apps })
 }
 
 pub(crate) struct IosSimDriver;

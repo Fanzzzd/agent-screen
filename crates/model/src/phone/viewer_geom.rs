@@ -206,50 +206,6 @@ pub fn classify_gesture(
     }
 }
 
-/// Clamp a Viewer drag swipe duration for physical/remote iOS WDA so releasing
-/// a mouse drag executes snappily after pointer release.
-pub fn viewer_wda_swipe_duration_ms(held_ms: u32) -> u32 {
-    held_ms.clamp(60, 150)
-}
-
-/// Compute the `WebDriverAgent` pixel-to-point scale factor (`px / pt`).
-///
-/// Prefers WDA's explicit `/wda/screen` `scale` when valid (`1.0..=4.0`).
-/// Otherwise derives an orientation-invariant ratio from the long edges of the
-/// screenshot and `/window/size` so landscape screenshots paired with portrait
-/// `/window/size` reports (mobile-mcp #554) or Dynamic Island height deltas
-/// (midscene #2683) do not corrupt touch coordinates.
-pub fn wda_point_scale(
-    pixel_size: (u32, u32),
-    logical_size: Option<(f64, f64)>,
-    reported_scale: Option<f64>,
-) -> f64 {
-    if let Some(scale) = reported_scale
-        && scale.is_finite()
-        && (1.0..=4.0).contains(&scale)
-    {
-        return scale;
-    }
-    if let Some((lw, lh)) = logical_size
-        && lw.is_finite()
-        && lh.is_finite()
-        && lw > 0.0
-        && lh > 0.0
-        && pixel_size.0 > 0
-        && pixel_size.1 > 0
-    {
-        let long_px = f64::from(pixel_size.0.max(pixel_size.1));
-        let long_pt = lw.max(lh);
-        let raw = (long_px / long_pt).clamp(1.0, 4.0);
-        let rounded = raw.round();
-        if (raw - rounded).abs() <= 0.05 && (1.0..=4.0).contains(&rounded) {
-            return rounded;
-        }
-        return raw;
-    }
-    3.0
-}
-
 /// [`PhoneInfo::logical_size`] of a phone that has not reported its size
 /// yet: an iPhone 15 Pro's portrait screen.
 pub const UNKNOWN_SCREEN: (f64, f64) = (1179., 2556.);
@@ -401,16 +357,6 @@ mod tests {
     }
 
     #[test]
-    fn viewer_wda_swipe_duration_clamps_to_responsive_bounds() {
-        assert_eq!(viewer_wda_swipe_duration_ms(0), 60);
-        assert_eq!(viewer_wda_swipe_duration_ms(45), 60);
-        assert_eq!(viewer_wda_swipe_duration_ms(60), 60);
-        assert_eq!(viewer_wda_swipe_duration_ms(110), 110);
-        assert_eq!(viewer_wda_swipe_duration_ms(150), 150);
-        assert_eq!(viewer_wda_swipe_duration_ms(1450), 150);
-    }
-
-    #[test]
     fn coordinate_mapping_and_gestures_work_for_portrait_phones() {
         // Content rect inside Viewer: x=100, y=50, w=300, h=600
         let rect = [100.0, 50.0, 300.0, 600.0];
@@ -442,36 +388,5 @@ mod tests {
                 duration_ms: 260
             }
         );
-    }
-
-    #[test]
-    #[expect(clippy::float_cmp, reason = "the scales are exact small ratios")]
-    fn wda_point_scale_is_orientation_invariant_and_handles_dynamic_island() {
-        // Standard portrait iPhone Pro (3x).
-        assert_eq!(
-            wda_point_scale((1179, 2556), Some((393.0, 852.0)), None),
-            3.0
-        );
-        // Regression (mobile-mcp #554): landscape screenshot paired with portrait /window/size.
-        assert_eq!(
-            wda_point_scale((2556, 1179), Some((393.0, 852.0)), None),
-            3.0
-        );
-        // Regression (midscene #2683): Dynamic Island / status bar height delta in logical rect.
-        assert_eq!(
-            wda_point_scale((1179, 2556), Some((393.0, 846.0)), None),
-            3.0
-        );
-        // Explicit /wda/screen scale takes precedence (e.g. 2x iPad).
-        assert_eq!(
-            wda_point_scale((2048, 2732), Some((393.0, 852.0)), Some(2.0)),
-            2.0
-        );
-        // Out-of-range reported scale falls back to geometry, then default 3.0.
-        assert_eq!(
-            wda_point_scale((1640, 2360), Some((820.0, 1180.0)), Some(0.0)),
-            2.0
-        );
-        assert_eq!(wda_point_scale((0, 0), None, None), 3.0);
     }
 }

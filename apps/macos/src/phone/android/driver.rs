@@ -25,11 +25,7 @@ fn perform_action(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput
         perform_adb(info, action, &mut note, &mut apps)
     })?;
 
-    Ok(ActionOutput {
-        note,
-        apps,
-        shot: None,
-    })
+    Ok(ActionOutput { note, apps })
 }
 
 pub(crate) struct AndroidDriver;

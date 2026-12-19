@@ -30,7 +30,7 @@ plist.workspace = true
 rustc-hash.workspace = true
 scopeguard = "1"
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "fs"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "sync", "time", "fs"] }
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-log.workspace = true
@@ -56,9 +56,6 @@ idevice = { version = "0.1.68", default-features = false, features = [
     "tunnel_tcp_stack",
     "rsd",
     "display_stream",
-    "wda",
-    "xctest",
-    "installation_proxy",
 ] }
 
 [dev-dependencies]

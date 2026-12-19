@@ -7,7 +7,6 @@ mod run;
 #[cfg(test)]
 mod tests;
 
-use super::PhoneFrame;
 use super::entry::{Snapshot, SupervisorStatus, ValidCheck};
 use super::slot::FrameSink;
 use super::streams::PhoneStreams;
@@ -130,7 +129,6 @@ impl Supervisor {
             active_tier: None,
             active_live: false,
             unavailable: false,
-            notice: None,
         };
         // A lost entry ends the supervisor at the next round's snapshot.
         self.publish(cleared, cx);
@@ -192,7 +190,7 @@ impl Supervisor {
                 let tier_name = slot.tier_name;
                 let health = poll_health(slot, cx).await;
                 self.log_ended(role, tier_name, &health, "ended");
-                pending = self.run.polled(role, health, self.now());
+                pending = self.run.polled(role, &health, self.now());
             }
         }
         if pending == TierAction::None {
@@ -209,7 +207,6 @@ impl Supervisor {
         route_tiers: &[StreamTier],
         cx: &mut AsyncApp,
     ) -> Result<TierAction, Flow> {
-        let upgraded_to_viewer = self.mode == SurfaceMode::Peek && snap.mode == SurfaceMode::Viewer;
         self.mode = snap.mode;
         let mut pending = TierAction::None;
 
@@ -242,9 +239,7 @@ impl Supervisor {
                             tier.name,
                             fault.detail
                         );
-                        pending =
-                            self.run
-                                .fault(Role::Active, tier_idx, generation, fault, self.now());
+                        pending = self.run.fault(generation, self.now());
                     }
                 }
             }
@@ -254,9 +249,6 @@ impl Supervisor {
             && !apply_set_mode(slot, self.mode, cx).await
         {
             pending = self.run.probe_refused_mode(pending, self.now());
-        }
-        if upgraded_to_viewer {
-            pending = self.run.promote_on_viewer(pending, self.now());
         }
         Ok(pending)
     }
@@ -294,7 +286,7 @@ impl Supervisor {
                     let mut slot = opened.into_slot(req.tier, tier.name, req.generation);
                     let health = poll_health(&mut slot, cx).await;
                     self.log_ended(req.role, tier.name, &health, "ended immediately after open");
-                    self.run.opened(req.role, slot, health, self.now())
+                    self.run.opened(req.role, slot, &health, self.now())
                 }
                 Err(fault) => {
                     tracing::debug!(
@@ -304,8 +296,7 @@ impl Supervisor {
                         tier.name,
                         fault.detail
                     );
-                    self.run
-                        .fault(req.role, req.tier, req.generation, fault, self.now())
+                    self.run.fault(req.generation, self.now())
                 }
             };
         }
@@ -371,15 +362,10 @@ impl Supervisor {
     /// generation is no longer active.
     fn publish(&self, status: SupervisorStatus, cx: &mut AsyncApp) -> bool {
         self.this
-            .update(cx, |streams, cx| {
-                let applied = streams
+            .update(cx, |streams, _| {
+                streams
                     .entry_mut(&self.id)
-                    .and_then(|entry| entry.apply_status(self.generation, status));
-                if applied == Some(true) {
-                    cx.emit(PhoneFrame(self.id.clone()));
-                    cx.notify();
-                }
-                applied.is_some()
+                    .is_some_and(|entry| entry.apply_status(self.generation, status))
             })
             .unwrap_or(false)
     }
@@ -421,7 +407,6 @@ fn role_label(role: Role) -> &'static str {
 async fn poll_health(slot: &mut TransportSlot, cx: &mut AsyncApp) -> StreamHealth {
     let Some(mut transport) = slot.transport.take() else {
         return StreamHealth::Ended(StreamFault {
-            notice: None,
             detail: "stream transport missing".into(),
         });
     };

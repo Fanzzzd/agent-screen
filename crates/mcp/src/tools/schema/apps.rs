@@ -96,7 +96,7 @@ pub(super) fn tools() -> Vec<Value> {
                 "opens in their own process, and the result says shared: true with a note. For a separate profile in a browser",
                 "the user doesn't run, pass arguments such as --user-data-dir=/tmp/profile. It does not reuse the user's existing login session:",
                 "ask the user before making one or signing in.",
-                "On a phone, app is a package or bundle id (list_windows lists them), and open alone opens a URL in its default app.",
+                "On Android or iOS Simulator, app is a package or bundle id (list_windows lists them), and open alone opens a URL in its default app.",
             ],
             OPEN_WORLD,
         ),

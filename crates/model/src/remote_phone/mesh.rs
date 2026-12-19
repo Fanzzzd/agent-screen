@@ -4,15 +4,11 @@
 #[cfg(not(test))]
 use crate::prelude::*;
 use crate::remote_phone::DEFAULT_ADB_PORT;
-use crate::remote_phone::DEFAULT_MJPEG_PORT;
-use crate::remote_phone::DEFAULT_WDA_PORT;
 use crate::remote_phone::MeshNetwork;
 use crate::remote_phone::RemoteEndpoint;
-use crate::remote_phone::RemoteKind;
 use crate::remote_phone::classify_host_network;
 use crate::remote_phone::host::sanitize_host;
 use crate::remote_phone::host::split_host_port;
-use alloc::collections::BTreeMap;
 use core::net::IpAddr;
 use serde_json::Value;
 
@@ -25,23 +21,21 @@ pub struct MeshPeer {
     pub dns_name: Option<String>,
     pub os: Option<String>,
     pub online: bool,
-    pub suggested_kind: Option<RemoteKind>,
+    pub suggests_adb: bool,
 }
 
 impl MeshPeer {
-    pub fn to_endpoint(&self, kind: RemoteKind) -> RemoteEndpoint {
+    pub fn to_endpoint(&self) -> RemoteEndpoint {
         RemoteEndpoint {
-            kind,
             host: self.host.clone(),
-            port: kind.default_port(),
-            mjpeg_port: (kind == RemoteKind::IosWda).then_some(DEFAULT_MJPEG_PORT),
+            port: DEFAULT_ADB_PORT,
             name: Some(self.name.clone()),
             network: self.network,
         }
     }
 }
 
-/// An active `EraMesh` local forward pointing to a phone service (`adb*` / `wda*`).
+/// An active `EraMesh` local forward pointing to a phone service (`adb*`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MeshForward {
     pub listen: String,
@@ -125,7 +119,7 @@ pub fn classify_socks5_reply(code: u8, host: &str, port: u16) -> String {
             "EraMesh peer {host} is unreachable (peer may be offline or running an older EraMesh build without Mesh LAN)."
         ),
         0x05 => format!(
-            "Reached {host} over EraMesh, but port {port} refused (start WebDriverAgent, wireless ADB, or AgentScreen share-ios on the remote side)."
+            "Reached {host} over EraMesh, but port {port} refused (start wireless ADB on the remote side)."
         ),
         0x03 => format!("EraMesh network unreachable for {host}:{port}."),
         0x02 => format!("EraMesh proxy denied connection to {host}:{port} by rule."),
@@ -136,10 +130,6 @@ pub fn classify_socks5_reply(code: u8, host: &str, port: u16) -> String {
 
 /// Parse `eramesh status --json` into mesh metadata, phone-related forwards,
 /// and reachable peers.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one pass reads each section of the status JSON in order"
-)]
 pub fn parse_eramesh_status(json: &Value, out: &mut MeshSnapshot) {
     let ok = json.get("ok").and_then(Value::as_bool).unwrap_or(true);
     let running = json.get("running").and_then(Value::as_bool).unwrap_or(true);
@@ -166,30 +156,7 @@ pub fn parse_eramesh_status(json: &Value, out: &mut MeshSnapshot) {
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty());
 
-    // First collect any `mjpeg*` forwards keyed by `(exit, pair_key)` so
-    // multiple iPhones shared by the same peer (`wda_1`+`mjpeg_1`,
-    // `wda_2`+`mjpeg_2`) or unpinned `host:8100`+`host:9100` forwards pair
-    // accurately without cross-wiring.
-    let mut mjpeg_by_key: BTreeMap<(String, String), u16> = BTreeMap::new();
     if let Some(forwards) = json.get("forwards").and_then(Value::as_array) {
-        for fwd in forwards {
-            let target_raw = fwd.get("target").and_then(Value::as_str).unwrap_or("");
-            let exit_opt = fwd
-                .get("exit")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let listen = fwd.get("listen").and_then(Value::as_str).unwrap_or("");
-            if let Some((EraMeshTargetKind::Mjpeg { pair_key }, target_host)) =
-                classify_eramesh_forward_target(target_raw)
-                && (exit_opt.is_some() || target_host.is_some())
-                && let Some((_, Some(port))) = split_host_port(listen)
-                && port != 0
-            {
-                let exit_key = exit_opt.unwrap_or("").to_string();
-                mjpeg_by_key.entry((exit_key, pair_key)).or_insert(port);
-            }
-        }
         for fwd in forwards {
             let target_raw = fwd.get("target").and_then(Value::as_str).unwrap_or("");
             let exit_opt = fwd
@@ -204,31 +171,16 @@ pub fn parse_eramesh_status(json: &Value, out: &mut MeshSnapshot) {
             if port == 0 {
                 continue;
             }
-            let Some((target_kind, target_host)) = classify_eramesh_forward_target(target_raw)
-            else {
+            let Some(peer) = adb_forward_peer(target_raw, exit_opt) else {
                 continue;
-            };
-            let Some(peer) = exit_opt.map(ToOwned::to_owned).or(target_host) else {
-                continue;
-            };
-            let exit_key = exit_opt.unwrap_or("").to_string();
-            let (kind, mjpeg_port) = match target_kind {
-                EraMeshTargetKind::Android => (RemoteKind::Android, None),
-                EraMeshTargetKind::IosWda { pair_key } => (
-                    RemoteKind::IosWda,
-                    mjpeg_by_key.get(&(exit_key, pair_key)).copied(),
-                ),
-                EraMeshTargetKind::Mjpeg { .. } => continue,
             };
             out.forwards.push(MeshForward {
                 listen: listen.to_string(),
                 target: target_raw.to_string(),
                 peer: peer.clone(),
                 endpoint: RemoteEndpoint {
-                    kind,
                     host,
                     port,
-                    mjpeg_port,
                     name: Some(peer),
                     network: MeshNetwork::EraMesh,
                 },
@@ -273,7 +225,7 @@ pub fn parse_eramesh_status(json: &Value, out: &mut MeshSnapshot) {
                 .filter(|s| !s.is_empty() && *s != "-")
                 .map(ToOwned::to_owned);
             let online = m.get("connected").and_then(Value::as_bool).unwrap_or(false);
-            let suggested_kind = guess_peer_kind(&name, None);
+            let suggests_adb = android_name(&name);
             out.peers.push(MeshPeer {
                 network: MeshNetwork::EraMesh,
                 name,
@@ -281,7 +233,7 @@ pub fn parse_eramesh_status(json: &Value, out: &mut MeshSnapshot) {
                 dns_name,
                 os: None,
                 online,
-                suggested_kind,
+                suggests_adb,
             });
         }
     }
@@ -359,8 +311,13 @@ pub fn parse_tailscale_status(json: &Value, out: &mut MeshSnapshot) {
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
             let online = peer.get("Online").and_then(Value::as_bool).unwrap_or(false);
-            let suggested_kind = guess_peer_kind(&name, os.as_deref())
-                .or_else(|| host_name.and_then(|h| guess_peer_kind(h, None)));
+            let suggests_adb = match os.as_deref() {
+                Some(os) if os.eq_ignore_ascii_case("android") => true,
+                Some(os) if os.eq_ignore_ascii_case("ios") || os.eq_ignore_ascii_case("ipados") => {
+                    false
+                }
+                _ => android_name(&name) || host_name.is_some_and(android_name),
+            };
             out.peers.push(MeshPeer {
                 network: MeshNetwork::Tailscale,
                 name,
@@ -368,7 +325,7 @@ pub fn parse_tailscale_status(json: &Value, out: &mut MeshSnapshot) {
                 dns_name,
                 os,
                 online,
-                suggested_kind,
+                suggests_adb,
             });
         }
     }
@@ -378,9 +335,8 @@ pub fn parse_tailscale_status(json: &Value, out: &mut MeshSnapshot) {
 fn sort_peers(peers: &mut [MeshPeer]) {
     // Order peers: phone-like & online first, then online, then alphabetical.
     peers.sort_by(|a, b| {
-        b.suggested_kind
-            .is_some()
-            .cmp(&a.suggested_kind.is_some())
+        b.suggests_adb
+            .cmp(&a.suggests_adb)
             .then_with(|| b.online.cmp(&a.online))
             .then_with(|| a.network.cmp(&b.network))
             .then_with(|| {
@@ -400,60 +356,15 @@ fn service_suffix<'a>(target_lower: &'a str, prefix: &str) -> Option<&'a str> {
     (!suffix.is_empty()).then_some(suffix)
 }
 
-enum EraMeshTargetKind {
-    Android,
-    IosWda { pair_key: String },
-    Mjpeg { pair_key: String },
-}
-
-fn classify_eramesh_forward_target(
-    target_raw: &str,
-) -> Option<(EraMeshTargetKind, Option<String>)> {
-    let lower = target_raw.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return None;
-    }
+fn adb_forward_peer(target: &str, exit: Option<&str>) -> Option<String> {
+    let lower = target.trim().to_ascii_lowercase();
     if service_suffix(&lower, "adb").is_some() {
-        return Some((EraMeshTargetKind::Android, None));
+        return exit.map(ToOwned::to_owned);
     }
-    if let Some(suffix) = service_suffix(&lower, "wda") {
-        return Some((
-            EraMeshTargetKind::IosWda {
-                pair_key: format!("svc:{suffix}"),
-            },
-            None,
-        ));
-    }
-    if let Some(suffix) = service_suffix(&lower, "mjpeg") {
-        return Some((
-            EraMeshTargetKind::Mjpeg {
-                pair_key: format!("svc:{suffix}"),
-            },
-            None,
-        ));
-    }
-    if let Some((target_host, Some(port))) = split_host_port(&lower) {
-        if port == DEFAULT_ADB_PORT {
-            return Some((EraMeshTargetKind::Android, Some(target_host)));
-        }
-        if port == DEFAULT_WDA_PORT {
-            return Some((
-                EraMeshTargetKind::IosWda {
-                    pair_key: format!("host:{target_host}"),
-                },
-                Some(target_host),
-            ));
-        }
-        if port == DEFAULT_MJPEG_PORT {
-            return Some((
-                EraMeshTargetKind::Mjpeg {
-                    pair_key: format!("host:{target_host}"),
-                },
-                Some(target_host),
-            ));
-        }
-    }
-    None
+    let (host, Some(DEFAULT_ADB_PORT)) = split_host_port(&lower)? else {
+        return None;
+    };
+    Some(exit.map_or(host, ToOwned::to_owned))
 }
 
 fn first_ipv4(ips: Option<&Value>) -> Option<String> {
@@ -468,21 +379,9 @@ fn first_ipv4(ips: Option<&Value>) -> Option<String> {
     arr.iter().filter_map(Value::as_str).find_map(sanitize_host)
 }
 
-fn guess_peer_kind(name: &str, os: Option<&str>) -> Option<RemoteKind> {
-    if let Some(os) = os {
-        let o = os.to_ascii_lowercase();
-        if o == "android" {
-            return Some(RemoteKind::Android);
-        }
-        if o == "ios" || o == "ipados" {
-            return Some(RemoteKind::IosWda);
-        }
-    }
+fn android_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    if lower.contains("iphone") || lower.contains("ipad") {
-        return Some(RemoteKind::IosWda);
-    }
-    if lower.contains("android")
+    lower.contains("android")
         || lower.contains("pixel")
         || lower.contains("galaxy")
         || lower.contains("xiaomi")
@@ -491,10 +390,6 @@ fn guess_peer_kind(name: &str, os: Option<&str>) -> Option<RemoteKind> {
         || lower.contains("oppo")
         || lower.contains("vivo")
         || lower.contains("huawei")
-    {
-        return Some(RemoteKind::Android);
-    }
-    None
 }
 
 /// Whether CLI stderr/stdout from `tailscale status --json` or

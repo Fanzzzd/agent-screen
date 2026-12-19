@@ -2,7 +2,6 @@
 //! supervisor does, to pin fallback, promotion, retry and mode changes.
 
 use super::run::{Role, TierRun, TransportSlot};
-use crate::phone::stream::PhoneStreamNotice;
 use crate::phone::stream::slot::tests::tiny_pixel_buffer;
 use crate::phone::stream::slot::{FrameSink, LatestPhoneFrame};
 use crate::phone::stream::tiers::{
@@ -157,11 +156,7 @@ impl TestSupervisor {
             self.run.drop_active();
             match self.open(tier_idx, generation) {
                 Ok(slot) => self.run.reopened(slot),
-                Err(fault) => {
-                    act = self
-                        .run
-                        .fault(Role::Active, tier_idx, generation, fault, now);
-                }
+                Err(_) => act = self.run.fault(generation, now),
             }
         }
         self.run_actions(act, now);
@@ -179,7 +174,7 @@ impl TestSupervisor {
             };
             if let Some(slot) = slot {
                 let health = slot.transport.as_mut().unwrap().health();
-                act = self.run.polled(role, health, now);
+                act = self.run.polled(role, &health, now);
             }
         }
         if act == TierAction::None {
@@ -196,20 +191,11 @@ impl TestSupervisor {
             act = match self.open(req.tier, req.generation) {
                 Ok(mut slot) => {
                     let health = slot.transport.as_mut().unwrap().health();
-                    self.run.opened(req.role, slot, health, now)
+                    self.run.opened(req.role, slot, &health, now)
                 }
-                Err(fault) => self
-                    .run
-                    .fault(req.role, req.tier, req.generation, fault, now),
+                Err(_) => self.run.fault(req.generation, now),
             };
         }
-    }
-}
-
-fn denied(detail: &str) -> StreamFault {
-    StreamFault {
-        notice: Some(PhoneStreamNotice::CameraPermissionDenied),
-        detail: detail.into(),
     }
 }
 
@@ -221,10 +207,9 @@ fn flaky_tier0_opener(handles: TierHandles, tier0_opens: Arc<AtomicUsize>) -> Fa
     Box::new(move |tier, ctx| {
         if tier == 0 {
             match tier0_opens.fetch_add(1, Ordering::SeqCst) {
-                // First open: Camera permission denied.
-                0 => return Err(denied("denied")),
+                0 => return Err(StreamFault::plain("denied")),
                 // First 15 s promotion probe: still denied.
-                1 => return Err(denied("still denied")),
+                1 => return Err(StreamFault::plain("still denied")),
                 _ => {}
             }
         }
@@ -234,20 +219,13 @@ fn flaky_tier0_opener(handles: TierHandles, tier0_opens: Arc<AtomicUsize>) -> Fa
     })
 }
 
-/// Steps 1-3: tier 0 is denied, tier 1 streams with the degraded notice,
-/// takes a mode change in place, and survives a failed promotion probe.
 fn fall_back_and_probe(
     sup: &mut TestSupervisor,
     handles: &TierHandles,
     tier0_opens: &AtomicUsize,
 ) -> Arc<FakeTransportHandle> {
-    // 1) Start at t=0s: tier 0 fails -> tier 1 opens immediately with degraded notice.
     sup.start(Duration::from_secs(0));
-    assert_eq!(sup.active_tier(), Some("wda-mjpeg"));
-    assert_eq!(
-        sup.run.notice,
-        Some(PhoneStreamNotice::CameraPermissionDenied)
-    );
+    assert_eq!(sup.active_tier(), Some("poll"));
     let tier1_h = handles.lock()[0].1.clone();
     assert!(tier1_h.emit_frame());
     tier1_h.set_health(StreamHealth::Live);
@@ -263,7 +241,7 @@ fn fall_back_and_probe(
     // 3) At t=15s: promotion probe fails -> tier 1 keeps streaming seamlessly.
     sup.tick(Duration::from_secs(15));
     assert_eq!(tier0_opens.load(Ordering::SeqCst), 2);
-    assert_eq!(sup.active_tier(), Some("wda-mjpeg"));
+    assert_eq!(sup.active_tier(), Some("poll"));
     assert!(!tier1_h.is_dropped());
     assert!(tier1_h.emit_frame());
     assert_eq!(sup.latest.count(), 2);
@@ -275,7 +253,7 @@ fn supervisor_fault_fallback_promotion_retry_and_drop_stops_publishing() {
     let handles: TierHandles = Arc::default();
     let tier0_opens = Arc::new(AtomicUsize::new(0));
     let mut sup = TestSupervisor::new(
-        vec!["cmio", "wda-mjpeg"],
+        vec!["scrcpy", "poll"],
         flaky_tier0_opener(handles.clone(), tier0_opens.clone()),
     );
     let tier1_h = fall_back_and_probe(&mut sup, &handles, &tier0_opens);
@@ -287,13 +265,11 @@ fn supervisor_fault_fallback_promotion_retry_and_drop_stops_publishing() {
     assert!(!tier1_h.is_dropped());
     let tier0_h = handles.lock()[1].1.clone();
 
-    // Tier 0 delivers a frame and goes Live -> promotion commits, tier 1 drops, notice clears.
     assert!(tier0_h.emit_frame());
     tier0_h.set_health(StreamHealth::Live);
     sup.tick(Duration::from_secs(31));
-    assert_eq!(sup.active_tier(), Some("cmio"));
+    assert_eq!(sup.active_tier(), Some("scrcpy"));
     assert!(sup.run.probe.is_none());
-    assert_eq!(sup.run.notice, None);
     assert!(tier1_h.is_dropped());
 
     // Drop-stops-publishing invariant: dropped tier 1 cannot publish any further frames.
@@ -306,18 +282,18 @@ fn supervisor_fault_fallback_promotion_retry_and_drop_stops_publishing() {
     assert!(tier0_h.is_dropped());
     assert!(!tier0_h.emit_frame());
     assert_eq!(tier0_opens.load(Ordering::SeqCst), 4);
-    assert_eq!(sup.active_tier(), Some("cmio"));
+    assert_eq!(sup.active_tier(), Some("scrcpy"));
 }
 
 #[test]
-fn supervisor_set_mode_false_reopens_current_tier_and_all_tiers_failed_combines_notice() {
+fn supervisor_set_mode_false_reopens_current_tier_and_reports_unavailable_when_all_tiers_fail() {
     let opens = Arc::new(AtomicUsize::new(0));
     let opens_in = opens;
     let handles: Arc<Mutex<Vec<Arc<FakeTransportHandle>>>> = Arc::default();
     let handles_in = handles.clone();
 
     let mut sup = TestSupervisor::new(
-        vec!["cmio", "wda-mjpeg"],
+        vec!["scrcpy", "poll"],
         Box::new(move |tier, ctx| {
             if opens_in.fetch_add(1, Ordering::SeqCst) == 0 {
                 let h = FakeTransportHandle::new(StreamHealth::Live, false, ctx.sink);
@@ -325,33 +301,18 @@ fn supervisor_set_mode_false_reopens_current_tier_and_all_tiers_failed_combines_
                 return Ok(Box::new(FakeStreamTransport { handle: h }));
             }
             if tier == 0 {
-                return Err(denied("denied"));
+                return Err(StreamFault::plain("denied"));
             }
-            Err(StreamFault {
-                notice: Some(PhoneStreamNotice::StreamUnavailable {
-                    detail: "port 9100 refused".into(),
-                    needs_camera: false,
-                }),
-                detail: "port 9100 refused".into(),
-            })
+            Err(StreamFault::plain("screenshot unavailable"))
         }),
     );
 
     sup.start(Duration::from_secs(0));
-    assert_eq!(sup.active_tier(), Some("cmio"));
+    assert_eq!(sup.active_tier(), Some("scrcpy"));
 
-    // set_mode returns false -> reopens tier 0 -> fails (CameraDenied) ->
-    // falls back to tier 1 -> fails (port 9100 refused) -> Unavailable with needs_camera=true.
     sup.set_mode(SurfaceMode::Peek, Duration::from_secs(1));
     assert!(handles.lock()[0].is_dropped());
     assert!(sup.run.policy.is_unavailable());
-    assert_eq!(
-        sup.run.notice,
-        Some(PhoneStreamNotice::StreamUnavailable {
-            detail: "port 9100 refused".into(),
-            needs_camera: true,
-        })
-    );
 }
 
 #[test]

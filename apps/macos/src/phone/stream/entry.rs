@@ -1,7 +1,6 @@
 //! One phone's stream state: its subscribers, latest frame, and what its
 //! supervisor last reported.
 
-use super::PhoneStreamNotice;
 use super::slot::LatestPhoneFrame;
 use super::tiers::SurfaceMode;
 use agent_screen_model::phone::{PhoneInfo, PhoneRoute};
@@ -10,12 +9,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// What a supervisor publishes back onto its [`PhoneEntry`] after each round.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct SupervisorStatus {
     pub(super) active_tier: Option<&'static str>,
     pub(super) active_live: bool,
     pub(super) unavailable: bool,
-    pub(super) notice: Option<PhoneStreamNotice>,
 }
 
 /// What a supervisor reads from its entry at the start of each round.
@@ -47,8 +45,6 @@ pub(super) struct PhoneEntry {
     pub(super) active_live: bool,
     /// True while every tier has failed and the supervisor is in 15 s backoff.
     pub(super) unavailable: bool,
-    /// User-visible reason when capture is degraded or unavailable.
-    pub(super) notice: Option<PhoneStreamNotice>,
     pub(super) running: bool,
     pub(super) generation: u64,
     /// Bumped on `available: false -> true` or explicit `retry()`.
@@ -73,7 +69,6 @@ impl PhoneEntry {
             active_tier: None,
             active_live: false,
             unavailable: false,
-            notice: None,
             running: false,
             generation: 0,
             recovery_seq: 0,
@@ -97,12 +92,11 @@ impl PhoneEntry {
         }
     }
 
-    /// Forget what the supervisor reported (tier, liveness, notice).
+    /// Forget what the supervisor reported (tier and liveness).
     pub(super) fn clear_status(&mut self) {
         self.active_tier = None;
         self.active_live = false;
         self.unavailable = false;
-        self.notice = None;
     }
 
     pub(super) fn stop_state(&mut self, next_gen: &mut u64) {
@@ -150,23 +144,13 @@ impl PhoneEntry {
         ValidCheck::Valid
     }
 
-    /// Store `status` from supervisor `generation`. `None` when that
-    /// supervisor no longer owns this entry, else whether the notice changed.
-    pub(super) fn apply_status(
-        &mut self,
-        generation: u64,
-        status: SupervisorStatus,
-    ) -> Option<bool> {
+    pub(super) fn apply_status(&mut self, generation: u64, status: SupervisorStatus) -> bool {
         if !self.owned_by(generation) {
-            return None;
+            return false;
         }
         self.active_tier = status.active_tier;
         self.active_live = status.active_live;
         self.unavailable = status.unavailable;
-        let notice_changed = self.notice != status.notice;
-        if notice_changed {
-            self.notice = status.notice;
-        }
-        Some(notice_changed)
+        true
     }
 }

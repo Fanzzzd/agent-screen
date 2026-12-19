@@ -1,11 +1,8 @@
-//! The synchronous half of a stream supervisor: one route's [`TierPolicy`],
-//! its active and probe transports, and the notice they leave behind. The
-//! async driver feeds it open and health results; tests feed it directly.
+//! Synchronous stream policy and transport state.
 
 use crate::phone::stream::entry::SupervisorStatus;
-use crate::phone::stream::notice::{PhoneStreamNotice, combine_unavailable_notice};
 use crate::phone::stream::slot::FrameSink;
-use crate::phone::stream::tiers::{self, StreamFault, StreamHealth, StreamTransport};
+use crate::phone::stream::tiers::{self, StreamHealth, StreamTransport};
 use agent_screen_model::stream_policy::{TierAction, TierEvent, TierPolicy, TierState};
 use std::time::Duration;
 
@@ -66,10 +63,6 @@ pub(super) struct TierRun {
     pub(super) policy: TierPolicy,
     pub(super) active: Option<TransportSlot>,
     pub(super) probe: Option<TransportSlot>,
-    /// Why tier 0 last failed, shown while a lower tier streams.
-    degraded_notice: Option<PhoneStreamNotice>,
-    last_fault: Option<StreamFault>,
-    pub(super) notice: Option<PhoneStreamNotice>,
     /// Drop transports on the calling thread (tests) instead of in the background.
     drop_inline: bool,
 }
@@ -80,9 +73,6 @@ impl TierRun {
             policy: TierPolicy::new(tier_count),
             active: None,
             probe: None,
-            degraded_notice: None,
-            last_fault: None,
-            notice: None,
             drop_inline: false,
         }
     }
@@ -115,49 +105,17 @@ impl TierRun {
         self.active.is_some() || self.probe.is_some()
     }
 
-    /// Drop both transports and forget every notice and fault (retry, or the
-    /// phone went away).
     pub(super) fn reset(&mut self) {
         self.drop_active();
         self.drop_probe();
-        self.degraded_notice = None;
-        self.last_fault = None;
-        self.notice = None;
     }
 
     pub(super) fn step(&mut self, event: TierEvent, now: Duration) -> TierAction {
         self.policy.step(event, now)
     }
 
-    /// Record that the `role` transport of `tier_idx` failed and tell the policy.
-    pub(super) fn fault(
-        &mut self,
-        role: Role,
-        tier_idx: usize,
-        generation: u64,
-        fault: StreamFault,
-        now: Duration,
-    ) -> TierAction {
-        match role {
-            Role::Active if tier_idx == 0 => self.degraded_notice.clone_from(&fault.notice),
-            Role::Active => {}
-            Role::Probe if fault.notice.is_some() => {
-                self.degraded_notice.clone_from(&fault.notice);
-                self.notice.clone_from(&self.degraded_notice);
-            }
-            Role::Probe => {}
-        }
-        self.last_fault = Some(fault);
+    pub(super) fn fault(&mut self, generation: u64, now: Duration) -> TierAction {
         self.step(TierEvent::Fault { generation }, now)
-    }
-
-    fn active_went_live(&mut self, tier_idx: usize) {
-        if tier_idx == 0 {
-            self.degraded_notice = None;
-            self.notice = None;
-        } else {
-            self.notice = self.degraded_notice.clone();
-        }
     }
 
     fn place(&mut self, role: Role, slot: TransportSlot) {
@@ -178,35 +136,34 @@ impl TierRun {
         &mut self,
         role: Role,
         mut slot: TransportSlot,
-        health: StreamHealth,
+        health: &StreamHealth,
         now: Duration,
     ) -> TierAction {
-        let (tier_idx, generation) = (slot.tier_idx, slot.generation);
+        let generation = slot.generation;
         match health {
             StreamHealth::Live => {
                 slot.live = true;
-                if role == Role::Active {
-                    self.active_went_live(tier_idx);
-                }
                 self.place(role, slot);
                 self.step(TierEvent::Live { generation }, now)
             }
             StreamHealth::Starting => {
-                if role == Role::Active && tier_idx > 0 {
-                    self.notice = self.degraded_notice.clone();
-                }
                 self.place(role, slot);
                 TierAction::None
             }
-            StreamHealth::Ended(fault) => {
+            StreamHealth::Ended(_) => {
                 self.discard(Some(slot));
-                self.fault(role, tier_idx, generation, fault, now)
+                self.fault(generation, now)
             }
         }
     }
 
     /// Apply a health poll of the installed `role` transport.
-    pub(super) fn polled(&mut self, role: Role, health: StreamHealth, now: Duration) -> TierAction {
+    pub(super) fn polled(
+        &mut self,
+        role: Role,
+        health: &StreamHealth,
+        now: Duration,
+    ) -> TierAction {
         let slot = match role {
             Role::Active => self.active.as_mut(),
             Role::Probe => self.probe.as_mut(),
@@ -214,7 +171,7 @@ impl TierRun {
         let Some(slot) = slot else {
             return TierAction::None;
         };
-        let (tier_idx, generation) = (slot.tier_idx, slot.generation);
+        let generation = slot.generation;
         match health {
             StreamHealth::Starting => {
                 if role == Role::Active {
@@ -226,19 +183,15 @@ impl TierRun {
                 let was_live = std::mem::replace(&mut slot.live, true);
                 match role {
                     Role::Active if was_live => TierAction::None,
-                    Role::Active => {
-                        self.active_went_live(tier_idx);
-                        self.step(TierEvent::Live { generation }, now)
-                    }
-                    Role::Probe => self.step(TierEvent::Live { generation }, now),
+                    Role::Active | Role::Probe => self.step(TierEvent::Live { generation }, now),
                 }
             }
-            StreamHealth::Ended(fault) => {
+            StreamHealth::Ended(_) => {
                 match role {
                     Role::Active => self.drop_active(),
                     Role::Probe => self.drop_probe(),
                 }
-                self.fault(role, tier_idx, generation, fault, now)
+                self.fault(generation, now)
             }
         }
     }
@@ -252,19 +205,6 @@ impl TierRun {
         self.drop_probe();
         if pending == TierAction::None {
             self.step(TierEvent::Fault { generation }, now)
-        } else {
-            pending
-        }
-    }
-
-    /// Opening the Viewer while degraded only by a pending Camera prompt
-    /// retries tier 0 at once instead of waiting for the promotion timer.
-    pub(super) fn promote_on_viewer(&mut self, pending: TierAction, now: Duration) -> TierAction {
-        if pending == TierAction::None
-            && self.policy.is_degraded()
-            && self.degraded_notice == Some(PhoneStreamNotice::CameraPermissionPending)
-        {
-            self.step(TierEvent::PromoteNow, now)
         } else {
             pending
         }
@@ -307,8 +247,6 @@ impl TierRun {
             TierAction::CommitPromotion { .. } => {
                 self.drop_active();
                 self.active = self.probe.take();
-                self.degraded_notice = None;
-                self.notice = None;
                 None
             }
             TierAction::DropActiveKeepProbe { .. } => {
@@ -319,10 +257,6 @@ impl TierRun {
             TierAction::Unavailable { .. } => {
                 self.drop_active();
                 self.drop_probe();
-                self.notice = combine_unavailable_notice(
-                    self.degraded_notice.as_ref(),
-                    self.last_fault.as_ref(),
-                );
                 None
             }
         }
@@ -341,7 +275,6 @@ impl TierRun {
                 .as_ref()
                 .is_some_and(|s| s.live && tiers::is_push_tier(s.tier_name)),
             unavailable: self.policy.is_unavailable(),
-            notice: self.notice.clone(),
         }
     }
 }

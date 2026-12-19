@@ -9,7 +9,7 @@ use super::{REMOTE_PROBE_WORKERS, android_last_errors, endpoints, run_parallel_b
 use crate::phone::android;
 use agent_screen_model::phone::{PhoneInfo, PhonePlatform, PhoneRoute};
 use agent_screen_model::remote_phone::{
-    MeshNetwork, MeshSnapshot, RemoteEndpoint, RemoteKind, format_host_port,
+    MeshNetwork, MeshSnapshot, RemoteEndpoint, format_host_port,
 };
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -255,10 +255,7 @@ fn label_endpoints(
 
 /// Connect due remote Android endpoints in parallel and merge them into `all`.
 pub(crate) fn merge_remote_android(all: &mut Vec<PhoneInfo>) {
-    let android_endpoints: Vec<RemoteEndpoint> = endpoints()
-        .into_iter()
-        .filter(|e| e.kind == RemoteKind::Android)
-        .collect();
+    let android_endpoints = endpoints();
     if android_endpoints.is_empty() {
         return;
     }
@@ -328,8 +325,8 @@ mod tests {
 
     #[test]
     fn merge_remote_android_disconnects_offline_zombie_and_dedups_hostname_ip() {
-        let ep_offline = parse_remote_input("10.223.1.5:5555", Some(RemoteKind::Android)).unwrap();
-        let ep_dns = parse_remote_input("pixel.mesh:5555", Some(RemoteKind::Android)).unwrap();
+        let ep_offline = parse_remote_input("10.223.1.5:5555").unwrap();
+        let ep_dns = parse_remote_input("pixel.mesh:5555").unwrap();
         let mesh = MeshSnapshot {
             eramesh_running: true,
             peers: vec![agent_screen_model::remote_phone::MeshPeer {
@@ -339,7 +336,7 @@ mod tests {
                 dns_name: Some("pixel.mesh".into()),
                 os: Some("android".into()),
                 online: true,
-                suggested_kind: Some(RemoteKind::Android),
+                suggests_adb: true,
             }],
             ..MeshSnapshot::default()
         };
@@ -420,7 +417,7 @@ mod tests {
 
     #[test]
     fn merge_remote_android_surfaces_connect_error_detail() {
-        let ep = parse_remote_input("100.88.1.50:5555", Some(RemoteKind::Android)).unwrap();
+        let ep = parse_remote_input("100.88.1.50:5555").unwrap();
         let mesh = MeshSnapshot::default();
         let mut all = Vec::new();
         let backoff = Mutex::new(AdbBackoffTracker::default());

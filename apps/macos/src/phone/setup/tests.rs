@@ -20,7 +20,7 @@ fn phone(route: PhoneRoute, available: bool) -> PhoneInfo {
 #[test]
 fn an_available_phone_needs_no_setup() {
     for route in [
-        PhoneRoute::IosWda,
+        PhoneRoute::IosUsbUnsupported,
         PhoneRoute::IphoneMirroring,
         PhoneRoute::IosSimulator,
         PhoneRoute::IosCoreDevice,
@@ -42,6 +42,10 @@ fn each_route_picks_its_own_plan() {
     assert_eq!(
         code(PhoneRoute::IosSimulator),
         Some("ios-simulator-stopped")
+    );
+    assert_eq!(
+        code(PhoneRoute::IosUsbUnsupported),
+        Some("ios-usb-needs-27")
     );
     assert_eq!(code(PhoneRoute::IosUsbPending), Some("ios-trust"));
     assert_eq!(code(PhoneRoute::IosCoreDevice), Some("ios-ddi"));
@@ -102,14 +106,15 @@ fn failures_offer_try_again_except_when_ios_lacks_the_services() {
 
 #[test]
 fn needs_27_names_the_phones_version_and_offers_no_usb_start() {
-    let plan = ios_wda::usb_needs_27_plan(Some("iOS 18.4"), false, false);
+    let plan = usb_needs_27_plan(Some("iOS 18.4"), false);
     assert!(plan.steps[0].contains("iOS 18.4"));
+    assert!(plan.actions.is_empty());
+    let plan = usb_needs_27_plan(Some("iOS 26.1"), true);
+    assert_eq!(plan.actions.len(), 1);
+    assert_eq!(plan.actions[0].action, SetupAction::OpenMirroring);
     assert!(
-        plan.actions
-            .iter()
-            .all(|b| b.action != SetupAction::StartWda)
+        usb_needs_27_plan(Some("iPadOS 26.1"), true)
+            .actions
+            .is_empty()
     );
-    let busy = ios_wda::usb_needs_27_plan(None, true, true);
-    assert_eq!(busy.actions[0].action, SetupAction::OpenMirroring);
-    assert!(busy.actions[1].busy);
 }

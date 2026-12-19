@@ -1,26 +1,21 @@
 //! Remote phone discovery and mesh integration for EraMesh and Tailscale.
 //!
-//! - Persists user-configured remote Android (`adb connect`) and remote iOS
-//!   (`WebDriverAgent` over TCP) endpoints in `crates/store` (`remote-phones`).
+//! - Persists remote Android endpoints in `crates/store` (`remote-phones`).
 //! - Queries local EraMesh directly over `eramesh.sock` (working with both
 //!   `EraMesh.app` and CLI daemons) and Tailscale (`tailscale status --json`)
-//!   read-only so Add Device surfaces mesh peers and active `adb` / `wda`
+//!   read-only so Add Device surfaces mesh peers and active `adb`
 //!   forwards in one click.
-//! - Provides `AgentScreen share-ios` to bridge a local USB iPhone's WDA HTTP
-//!   and MJPEG ports onto TCP (default `127.0.0.1` for `eramesh export set`,
-//!   or `--bind eramesh` / `--bind tailscale` / `--bind <IP>`).
 //!
 //! `endpoints` keeps the saved list, `mesh_probe` reads EraMesh and Tailscale,
 //! `mesh_merge` connects remote Android endpoints and folds them into
 //! discovery, `adb_bridge` carries `adb` through EraMesh's SOCKS5 proxy (`net`)
-//! with retry backoff, and `share_ios` is the `AgentScreen share-ios` command.
+//! with retry backoff.
 
 mod adb_bridge;
 mod endpoints;
 mod mesh_merge;
 mod mesh_probe;
 mod net;
-mod share_ios;
 
 use crate::phone::WarnThrottle;
 use agent_screen_model::remote_phone::{MeshSnapshot, RemoteEndpoint, RemotePhones};
@@ -31,12 +26,10 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 pub(crate) use endpoints::{
-    add_endpoint, cached_mesh, disconnect_remote, discover_remote_ios, endpoint_for_phone_id,
-    endpoints, load_from_store, refresh_mesh, remove_endpoint_returning, retry_endpoint,
+    add_endpoint, cached_mesh, disconnect_remote, endpoint_for_phone_id, endpoints,
+    load_from_store, refresh_mesh, remove_endpoint_returning, retry_endpoint,
 };
 pub(crate) use mesh_merge::merge_remote_android;
-pub(crate) use net::connect_tcp_maybe_proxy;
-pub(crate) use share_ios::{ShareIosConfig, share_ios_cli};
 
 const REMOTE_PROBE_WORKERS: usize = 6;
 

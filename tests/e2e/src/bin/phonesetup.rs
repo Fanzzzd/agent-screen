@@ -6,12 +6,11 @@
 //!   Peek tile does, keeps the app running, and the Viewer shows it.
 //! - `useDisplay` on it fails with what is missing, and the app lives.
 //! - With iPhone Mirroring showing the same iPhone, Peek lists it once:
-//!   Mirroring while WebDriverAgent doesn't answer, USB once it does.
+//!   Mirroring while USB is unavailable, then USB when ready.
 //!   Agents still reach both, and each names the other as the same phone.
 //! - A phone's Peek tile is narrower than a display's.
 //! - Each of the 13 iOS 27 setup screens (`phone-setup-<code>`) shows in the
-//!   Viewer with its code and the buttons it owns: a screen that starting
-//!   WebDriverAgent can't fix never offers that button.
+//!   Viewer with its code and the buttons it owns.
 //!
 //! The Viewer and Peek show on your screen for a moment. No virtual
 //! display, nothing moves your pointer.
@@ -27,7 +26,7 @@ use anyhow::Result;
 
 const USB: &str = "ios-usb:e2e-phonesetup";
 const MIRRORING: &str = "ios-mirror:default";
-const NOTE: &str = "Connected via USB. Start WebDriverAgent on port 8100 (or set AGENTSCREEN_WDA_URL), or use iPhone Mirroring.";
+const NOTE: &str = "USB control requires iOS 27 or later. Use iPhone Mirroring.";
 
 fn main() -> ExitCode {
     run_e2e_only(|| {
@@ -50,7 +49,7 @@ fn usb(control: &Control, available: bool) -> Result<Value> {
         "debugRegisterPhone",
         json!({
             "phoneId": USB, "name": "E2E iPhone", "platform": "ios_usb",
-            "width": 1179, "height": 2556, "osVersion": "iOS 26.1",
+            "width": 1179, "height": 2556, "osVersion": if available { "iOS 27.1" } else { "iOS 26.1" },
             "available": available,
             "statusNote": if available { None } else { Some(NOTE) },
         }),
@@ -76,7 +75,6 @@ fn test() -> Result<()> {
     let alive =
         |control: &Control| debug_pid() == pid && control.call("debugCard", json!({})).is_ok();
 
-    // Setup needed: no WebDriverAgent, no stream, never a frame.
     let registered = usb(&control, false)?;
     let handle = registered["displayId"].as_u64().unwrap_or_default();
     check(
@@ -99,8 +97,8 @@ fn test() -> Result<()> {
     );
     let phones = control.call("debugPhones", json!({}))?;
     check(
-        "the Viewer shows the Setup needed phone",
-        phones["viewerPhone"] == USB,
+        "the Viewer explains the USB version requirement for iOS 26",
+        phones["viewerPhone"] == USB && phones["viewerSetupCode"] == "ios-usb-needs-27",
         phones.to_string(),
     );
 
@@ -114,7 +112,7 @@ fn test() -> Result<()> {
         reply
             .error
             .as_ref()
-            .is_some_and(|e| e.message.contains("WebDriverAgent"))
+            .is_some_and(|e| e.message.contains("iOS 27"))
             && alive(&control),
         format!("{:?}", reply.error),
     );
@@ -130,7 +128,7 @@ fn test() -> Result<()> {
     )?;
     let phones = control.call("debugPhones", json!({}))?;
     check(
-        "Peek lists the phone once, through iPhone Mirroring while WDA is off",
+        "Peek lists the phone once, through iPhone Mirroring while USB is unavailable",
         shown(&phones) == [MIRRORING],
         phones.to_string(),
     );
@@ -148,7 +146,7 @@ fn test() -> Result<()> {
     usb(&control, true)?;
     let phones = control.call("debugPhones", json!({}))?;
     check(
-        "once WebDriverAgent answers, Peek lists the USB entry instead",
+        "once USB is ready, Peek lists the USB entry instead",
         shown(&phones) == [USB],
         phones.to_string(),
     );
@@ -177,7 +175,6 @@ struct Screen {
     lacks: &'static [&'static str],
 }
 
-const START_WDA: &str = "setup-start-wda";
 const RECONNECT: &str = "setup-reconnect";
 
 const SCREENS: &[Screen] = &[
@@ -189,7 +186,7 @@ const SCREENS: &[Screen] = &[
     Screen {
         code: "ios-locked",
         has: &[],
-        lacks: &[RECONNECT, START_WDA],
+        lacks: &[RECONNECT],
     },
     Screen {
         code: "ios-devmode",
@@ -199,7 +196,7 @@ const SCREENS: &[Screen] = &[
     Screen {
         code: "ios-ddi",
         has: &[],
-        lacks: &[RECONNECT, START_WDA],
+        lacks: &[RECONNECT],
     },
     Screen {
         code: "ios-ddi-download",
@@ -234,7 +231,7 @@ const SCREENS: &[Screen] = &[
     Screen {
         code: "ios-no-services",
         has: &[],
-        lacks: &[START_WDA],
+        lacks: &[RECONNECT],
     },
     Screen {
         code: "ios-usb-lost",
@@ -244,7 +241,7 @@ const SCREENS: &[Screen] = &[
     Screen {
         code: "ios-usb-needs-27",
         has: &[],
-        lacks: &[START_WDA],
+        lacks: &[RECONNECT],
     },
 ];
 

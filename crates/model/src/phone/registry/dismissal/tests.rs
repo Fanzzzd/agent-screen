@@ -69,7 +69,7 @@ fn dismiss_and_restore_cover_mirrored_and_usb_pair_together() {
     let usb = PhoneInfo {
         id: "ios-usb:udid-1".into(),
         platform: PhonePlatform::IosUsb,
-        route: PhoneRoute::IosWda,
+        route: PhoneRoute::IosCoreDevice,
         name: "My iPhone".into(),
         serial: "udid-1".into(),
         os_version: Some("18.0".into()),
@@ -126,7 +126,7 @@ fn dismiss_propagates_to_later_usb_twin_blocks_attach_and_restore_offline_keeps_
     let usb = PhoneInfo {
         id: "ios-usb:udid-1".into(),
         platform: PhonePlatform::IosUsb,
-        route: PhoneRoute::IosWda,
+        route: PhoneRoute::IosCoreDevice,
         name: "My iPhone".into(),
         serial: "udid-1".into(),
         os_version: Some("18.0".into()),
@@ -187,7 +187,7 @@ fn closed_mirroring_placeholder_dismissal_never_hides_unrelated_usb_iphone() {
     let usb = PhoneInfo {
         id: "ios-usb:udid-other".into(),
         platform: PhonePlatform::IosUsb,
-        route: PhoneRoute::IosWda,
+        route: PhoneRoute::IosCoreDevice,
         name: "Work iPhone".into(),
         serial: "udid-other".into(),
         os_version: Some("18.0".into()),
@@ -245,7 +245,7 @@ fn restoring_usb_while_mirroring_closed_is_not_rehidden_when_mirroring_reopens()
     let usb = PhoneInfo {
         id: "ios-usb:udid-1".into(),
         platform: PhonePlatform::IosUsb,
-        route: PhoneRoute::IosWda,
+        route: PhoneRoute::IosCoreDevice,
         name: "My iPhone".into(),
         serial: "udid-1".into(),
         os_version: Some("18.0".into()),
@@ -499,7 +499,7 @@ fn restoring_usb_while_mirroring_closed_is_not_rehidden_when_mirroring_reopens()
     let ipad = PhoneInfo {
         id: "ios-usb:ipad-1".into(),
         platform: PhonePlatform::IosUsb,
-        route: PhoneRoute::IosWda,
+        route: PhoneRoute::IosCoreDevice,
         name: "My iPhone".into(),
         serial: "ipad-1".into(),
         os_version: Some("iPadOS 18.0".into()),

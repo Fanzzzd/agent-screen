@@ -1,4 +1,4 @@
-//! Hardware JPEG decode: orientation-1 baseline JPEGs (WDA MJPEG) go through a
+//! Hardware JPEG decode: orientation-1 baseline JPEGs go through a
 //! VideoToolbox `VTDecompressionSession` (`kCMVideoCodecType_JPEG`) straight
 //! to pooled `IOSurface` `420f`.
 

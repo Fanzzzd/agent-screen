@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Control iPhone &amp; Android from Claude Code MCP | Agent Screen</title>
-<meta name="description" content="Claude Code, Codex and MCP agents drive Android (ADB, up to 60 fps), USB iPhones, iPhone Mirroring and iOS Simulators from macOS without taking your mouse.">
+<meta name="description" content="Claude Code, Codex and MCP agents drive Android (ADB, up to 60 fps), USB iPhones on iOS 27 or later, iPhone Mirroring and iOS Simulators from macOS without taking your mouse.">
 <link rel="canonical" href="https://agentscreen.app/phone-screens/">
 <link rel="alternate" type="text/plain" title="LLMs summary" href="https://agentscreen.app/llms.txt">
 <link rel="alternate" type="text/plain" title="LLMs full reference" href="https://agentscreen.app/llms-full.txt">
@@ -15,14 +15,14 @@
 <meta property="og:site_name" content="Agent Screen">
 <meta property="og:url" content="https://agentscreen.app/phone-screens/">
 <meta property="og:title" content="Let AI agents operate an iPhone or Android phone from your Mac">
-<meta property="og:description" content="ADB, WebDriverAgent, iPhone Mirroring and Xcode iOS Simulators through one MCP call, use_display, with live Peek, the Viewer and Takeover.">
+<meta property="og:description" content="ADB, CoreDevice, iPhone Mirroring and Xcode iOS Simulators through one MCP call, use_display, with live Peek, the Viewer and Takeover.">
 <meta property="og:image" content="https://agentscreen.app/og.png?v=84fb39608e">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="Agent Screen: Agent Displays working around your own screen.">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Let AI agents operate an iPhone or Android phone from your Mac">
-<meta name="twitter:description" content="ADB, WebDriverAgent, iPhone Mirroring and Xcode iOS Simulators through one MCP call, use_display, with live Peek, the Viewer and Takeover.">
+<meta name="twitter:description" content="ADB, CoreDevice, iPhone Mirroring and Xcode iOS Simulators through one MCP call, use_display, with live Peek, the Viewer and Takeover.">
 <meta name="twitter:image" content="https://agentscreen.app/og.png?v=84fb39608e">
 <meta name="twitter:site" content="@fanzzzd_x">
 <meta name="twitter:creator" content="@fanzzzd_x">
@@ -47,7 +47,7 @@
     {
       "@type": "TechArticle",
       "headline": "Let AI agents operate an iPhone or Android phone from your Mac",
-      "description": "How Claude Code, Codex and other MCP agents attach to Android devices and emulators, USB iPhones, iPhone Mirroring and booted iOS Simulators with use_display, and how you watch and take over in Peek and the Viewer.",
+      "description": "How Claude Code, Codex and other MCP agents attach to Android devices and emulators, USB iPhones on iOS 27 or later, iPhone Mirroring and booted iOS Simulators with use_display, and how you watch and take over in Peek and the Viewer.",
       "url": "https://agentscreen.app/phone-screens/",
       "mainEntityOfPage": "https://agentscreen.app/phone-screens/",
       "image": "https://agentscreen.app/og.png?v=84fb39608e",
@@ -64,7 +64,7 @@
           "name": "Which phones can an AI agent operate through Agent Screen?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Android devices over USB or wireless and Android emulators through ADB, iPhones and iPads over USB through WebDriverAgent, an iPhone through macOS iPhone Mirroring, and booted Xcode iOS Simulators."
+            "text": "Android devices over USB or wireless and Android emulators through ADB, iPhones and iPads over USB through CoreDevice on iOS or iPadOS 27 or later, an iPhone through macOS iPhone Mirroring, and booted Xcode iOS Simulators."
           }
         },
         {
@@ -72,7 +72,7 @@
           "name": "Does operating a phone use my Mac's mouse or keyboard?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "No. ADB and WebDriverAgent send input to the phone itself, and iPhone Mirroring and the Simulator get events posted to their process through SkyLight. None of the four warps your pointer, activates an app, or raises a window on your screen. An agent's input to iPhone Mirroring or a Simulator is refused while that app is your front app."
+            "text": "No. ADB and CoreDevice send input to the phone itself, and iPhone Mirroring and the Simulator get events posted to their process through SkyLight. None of the four warps your pointer, activates an app, or raises a window on your screen. An agent's input to iPhone Mirroring or a Simulator is refused while that app is your front app."
           }
         },
         {
@@ -80,7 +80,7 @@
           "name": "Does an agent need new tools to operate a phone?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "No. After use_display with phone, the agent uses computer, list_windows, get_window_state, act_on_element, launch_app, request_help, request_control, wait_for_control, and end_display on the phone's display_id. left_click taps, left_click_drag swipes, right_click long-presses, and key presses phone keys such as home, back, volume_up, volume_down, and power."
+            "text": "No. After use_display with phone, the agent uses computer, list_windows, get_window_state and act_on_element on Android, launch_app on Android and Simulator, request_help, request_control, wait_for_control, and end_display on the phone's display_id. left_click taps, left_click_drag swipes, right_click long-presses, and key presses phone keys such as home, back, volume_up, volume_down, and power."
           }
         },
         {
@@ -135,7 +135,7 @@
       <h1>Control an iPhone or Android phone from Claude Code and MCP.</h1>
       <p class="doc-lede">Agents that build or test mobile apps, or need an app only a phone has, attach to a phone on your Mac with one MCP call, <code>use_display</code>. They tap, swipe and type with their usual tools, and your Mac's pointer and keyboard stay yours.</p>
       <div class="doc-meta">
-        <span>Android (ADB), USB iPhone (WebDriverAgent)</span>
+        <span>Android (ADB), USB iPhone (iOS 27+)</span>
         <span>iPhone Mirroring, Xcode iOS Simulator</span>
         <span>By <a href="https://github.com/Fanzzzd">Fanzzzd</a> &middot; Updated <time datetime="2026-12-16">Dec 16, 2026</time></span>
       </div>
@@ -182,11 +182,11 @@
                 <td>UI Automator</td>
               </tr>
               <tr>
-                <td>WebDriverAgent</td>
-                <td>iPhones and iPads over USB</td>
-                <td>WebDriverAgent over a managed <code>iproxy</code> tunnel</td>
-                <td>WebDriverAgent touch, keys and apps</td>
-                <td>WebDriverAgent source</td>
+                <td>CoreDevice</td>
+                <td>iPhones and iPads over USB running iOS or iPadOS 27 or later</td>
+                <td>Live HEVC video up to 60 fps and screenshots</td>
+                <td>Touches and keys through HID</td>
+                <td>None</td>
               </tr>
               <tr>
                 <td>iPhone Mirroring</td>
@@ -205,7 +205,7 @@
             </tbody>
           </table>
         </div>
-        <p>ADB and WebDriverAgent need neither Screen Recording nor Accessibility. An iPhone on USB and in iPhone Mirroring shows once in Peek, over USB while WebDriverAgent answers; agents still reach both. A phone that needs setup opens in the Viewer with the missing steps.</p>
+        <p>For USB control, trust the Mac on your device and turn on Developer Mode. CoreDevice works without Xcode or Mac camera access. On earlier versions of iOS, use iPhone Mirroring if available. Peek shows one tile for an iPhone connected both ways and prefers USB when ready.</p>
       </section>
 
       <section id="attach">
@@ -233,18 +233,18 @@
               </tr>
               <tr>
                 <td><code>list_windows</code></td>
-                <td>The screen as window 1, plus <code>apps</code> (package or bundle ids).</td>
+                <td>The screen as window 1. Android and iOS Simulator also list apps.</td>
               </tr>
               <tr>
                 <td><code>get_window_state</code></td>
-                <td>Numbered element tree from UI Automator or WebDriverAgent.</td>
+                <td>Android provides a numbered element tree through UI Automator. On iOS, use screenshots and coordinates.</td>
               </tr>
               <tr>
-                <td><code>act_on_element</code></td>
+                <td><code>act_on_element</code> (Android)</td>
                 <td><code>press</code>, <code>click</code> and <code>focus</code> tap; <code>right_click</code> and <code>show_menu</code> long-press; <code>set_value</code> and <code>insert_text</code> tap and type; <code>read_text</code>.</td>
               </tr>
               <tr>
-                <td><code>launch_app</code></td>
+                <td><code>launch_app</code> (Android and Simulator)</td>
                 <td><code>app</code> is a package or bundle id; <code>open</code> opens a URL.</td>
               </tr>
               <tr>
@@ -295,19 +295,19 @@
           <details class="faq-item">
             <summary>Which phones can an AI agent operate through Agent Screen?</summary>
             <div class="faq-body">
-              <p>Android devices over USB or wireless and Android emulators through ADB, iPhones and iPads over USB through WebDriverAgent, an iPhone through macOS iPhone Mirroring, and booted Xcode iOS Simulators.</p>
+              <p>Android devices over USB or wireless and Android emulators through ADB, iPhones and iPads over USB through CoreDevice on iOS or iPadOS 27 or later, an iPhone through macOS iPhone Mirroring, and booted Xcode iOS Simulators.</p>
             </div>
           </details>
           <details class="faq-item">
             <summary>Does operating a phone use my Mac's mouse or keyboard?</summary>
             <div class="faq-body">
-              <p>No. ADB and WebDriverAgent send input to the phone itself, and iPhone Mirroring and the Simulator get events posted to their process through SkyLight. None of the four warps your pointer, activates an app, or raises a window on your screen. An agent's input to iPhone Mirroring or a Simulator is refused while that app is your front app.</p>
+              <p>No. ADB and CoreDevice send input to the phone itself, and iPhone Mirroring and the Simulator get events posted to their process through SkyLight. None of the four warps your pointer, activates an app, or raises a window on your screen. An agent's input to iPhone Mirroring or a Simulator is refused while that app is your front app.</p>
             </div>
           </details>
           <details class="faq-item">
             <summary>Does an agent need new tools to operate a phone?</summary>
             <div class="faq-body">
-              <p>No. After <code>use_display</code> with <code>phone</code>, the agent uses <code>computer</code>, <code>list_windows</code>, <code>get_window_state</code>, <code>act_on_element</code>, <code>launch_app</code>, <code>request_help</code>, <code>request_control</code>, <code>wait_for_control</code>, and <code>end_display</code> on the phone's <code>display_id</code>. <code>left_click</code> taps, <code>left_click_drag</code> swipes, <code>right_click</code> long-presses, and <code>key</code> presses phone keys such as home, back, volume_up, volume_down, and power.</p>
+              <p>No. After <code>use_display</code> with <code>phone</code>, the agent uses <code>computer</code>, <code>list_windows</code>, <code>get_window_state</code> and <code>act_on_element</code> on Android, <code>launch_app</code> on Android and Simulator, <code>request_help</code>, <code>request_control</code>, <code>wait_for_control</code>, and <code>end_display</code> on the phone's <code>display_id</code>. <code>left_click</code> taps, <code>left_click_drag</code> swipes, <code>right_click</code> long-presses, and <code>key</code> presses phone keys such as home, back, volume_up, volume_down, and power.</p>
             </div>
           </details>
           <details class="faq-item">

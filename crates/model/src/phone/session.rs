@@ -157,7 +157,7 @@ pub fn choose<'a>(
     let wanted = selector.trim();
     let lower = wanted.to_ascii_lowercase();
     if ordered.is_empty() {
-        return Err("no phone is connected; plug in an Android or iOS device, open iPhone Mirroring, or boot an iOS Simulator".into());
+        return Err("no phone is connected; plug in an Android device or an iPhone running iOS 27 or later, open iPhone Mirroring, or boot an iOS Simulator".into());
     }
     if let Some(exact) = ordered.iter().find(|p| p.info.id == wanted) {
         return Ok(exact);
@@ -245,7 +245,6 @@ pub fn mirrored_usb<'a>(
         .copied()
         .filter(|p| {
             p.info.platform == PhonePlatform::IosUsb
-                && !p.info.route.is_remote()
                 && !p
                     .info
                     .os_version
@@ -281,7 +280,7 @@ pub fn mirrored_usb<'a>(
 /// Which entry of a phone seen both over USB and through iPhone Mirroring
 /// the user doesn't see (#378). The one an Agent Session uses shows; with
 /// both in use, both do. Otherwise the one that works shows: USB while
-/// `WebDriverAgent` answers, else iPhone Mirroring while its window is open,
+/// USB control is ready, else iPhone Mirroring while its window is open,
 /// else USB, the phone actually plugged in, whose note names both ways
 /// to set it up.
 pub fn hidden_duplicates(phones: &[&PhoneSession]) -> BTreeSet<PhoneId> {
@@ -304,7 +303,6 @@ pub fn hidden_duplicates(phones: &[&PhoneSession]) -> BTreeSet<PhoneId> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::phone::PhoneRoute;
     use crate::phone::test_support::mirroring;
     use crate::phone::test_support::registry;
     use crate::phone::test_support::session;
@@ -363,20 +361,6 @@ mod tests {
         let mut ipad = session("ios-usb:i", "iPad", PhonePlatform::IosUsb, false);
         ipad.info.os_version = Some("iPadOS 18.1".into());
         assert_eq!(shown_ids(&registry(&[&ipad, &mirror])).len(), 2);
-        // Remote WDA iPhones never pair with local iPhone Mirroring or break USB pairing.
-        let mut remote = session(
-            "ios-usb:remote://10.223.179.181:8100",
-            "iphone (EraMesh)",
-            PhonePlatform::IosUsb,
-            true,
-        );
-        remote.info.serial = "remote://10.223.179.181:8100".into();
-        remote.info.route = PhoneRoute::IosWdaEndpoint;
-        assert_eq!(remote.info.platform_label_en(), "iPhone (Remote)");
-        assert_eq!(
-            shown_ids(&registry(&[&b, &remote, &mirror])),
-            ["ios-mirror:default", "ios-usb:remote://10.223.179.181:8100"]
-        );
         // Android and simulators never pair.
         let sim = session("ios-sim:s", "iPhone 16", PhonePlatform::IosSimulator, true);
         assert_eq!(shown_ids(&registry(&[&sim, &mirror])).len(), 2);

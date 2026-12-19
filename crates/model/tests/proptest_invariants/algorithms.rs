@@ -323,6 +323,5 @@ proptest! {
             .join("\n");
         prop_assert_eq!(changes(&tree, &tree), None);
         drop(phone_tree::parse_android_xml(&xml));
-        drop(phone_tree::parse_ios_xml(&xml, 3.0));
     }
 }

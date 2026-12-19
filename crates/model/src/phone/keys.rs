@@ -157,10 +157,6 @@ mod tests {
             ]
         );
         assert_eq!(
-            keys(PhoneRoute::IosWda),
-            [PhoneKey::VolumeUp, PhoneKey::VolumeDown, PhoneKey::Power]
-        );
-        assert_eq!(
             side_keys(base_caps(PhoneRoute::IosSimulator).keys),
             [(PhoneKey::Power, true)]
         );
@@ -168,7 +164,7 @@ mod tests {
 
     #[test]
     fn key_parsing_and_platform_mappings() {
-        use crate::phone_caps::{WdaKey, base_caps, wda_key};
+        use crate::phone_caps::base_caps;
         assert_eq!(PhoneKey::parse("HOME"), Some(PhoneKey::Home));
         assert_eq!(PhoneKey::parse("app_switcher"), Some(PhoneKey::Recents));
         assert_eq!(PhoneKey::parse("mute"), Some(PhoneKey::Mute));
@@ -176,21 +172,11 @@ mod tests {
         assert_eq!(PhoneKey::Home.android_keycode(), Some(3));
         assert_eq!(PhoneKey::Back.android_keycode(), Some(4));
         assert_eq!(PhoneKey::Mute.android_keycode(), Some(164));
-        assert_eq!(wda_key(PhoneKey::Home), Some(WdaKey::Button("home")));
 
         let android = base_caps(PhoneRoute::Adb).keys;
         assert!(android.contains(PhoneKey::Mute));
         assert!(android.contains(PhoneKey::VolumeUp));
         assert!(android.contains(PhoneKey::Power));
-
-        let wda = base_caps(PhoneRoute::IosWda).keys;
-        assert!(!wda.contains(PhoneKey::Mute));
-        assert!(wda.contains(PhoneKey::VolumeUp));
-        assert!(wda.contains(PhoneKey::VolumeDown));
-        assert!(wda.contains(PhoneKey::Lock));
-        assert!(wda.contains(PhoneKey::Escape));
-        assert!(wda.contains(PhoneKey::Tab));
-        assert!(wda.contains(PhoneKey::Back));
 
         let sim = base_caps(PhoneRoute::IosSimulator).keys;
         assert!(!sim.contains(PhoneKey::VolumeUp));

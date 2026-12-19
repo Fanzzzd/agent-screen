@@ -316,7 +316,6 @@ pub const SCRIPTS: &[Script] = &[
     script("inputqueue", &[InputQueue], Full, Hook, 1).hands_off(),
     script("ioscd", &[Phones, Viewer], Full, Hook, 0).hands_off(),
     script("iosclean", &[Phones, Viewer], Full, Hook, 0).hands_off(),
-    script("iosusb", &[Phones, Viewer], Full, Hook, 0).hands_off(),
     script("iosreplug", &[Phones, Viewer], Full, Agent, 0)
         .user_acts("Keep the cable connected until prompted", "请按提示操作，暂时不要拔线")
         .manual("it needs you to unplug and replug a USB iPhone on iOS 27 or later"),

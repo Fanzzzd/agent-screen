@@ -7,7 +7,6 @@ fn main() {
         .file("native/SkyLight.m")
         .file("native/Playback.m")
         .file("native/VideoDecoder.m")
-        .file("native/IosCapture.m")
         .include("native")
         .flag("-fobjc-arc")
         .compile("agent_screen_private");
@@ -23,7 +22,6 @@ fn main() {
         "ImageIO",
         "AVFoundation",
         "CoreMedia",
-        "CoreMediaIO",
         "CoreVideo",
         "VideoToolbox",
         "Accelerate",

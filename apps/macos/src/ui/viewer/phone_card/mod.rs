@@ -8,7 +8,6 @@ mod picture;
 
 use super::display::steps_view;
 use super::layout::oriented_phone_sizes;
-use super::notices::phone_stream_notice_banner;
 use super::{PHONE_CONTROLS, PHONE_INSET, PHONE_RADIUS, Viewer, measure};
 use crate::ui::theme::{self, Theme};
 use gpui::{
@@ -58,7 +57,6 @@ impl Viewer {
         let header_row = self.phone_header(&phone, theme);
         let screen = self.phone_screen(&phone, frame, size, screen_size, theme, cx);
         let dock = self.phone_dock(&phone, theme);
-        let stream_notice = self.active_phone_stream_notice(cx);
         let card = div()
             .id("viewer-phone")
             .role(Role::Group)
@@ -78,15 +76,6 @@ impl Viewer {
             .child(measure("viewer-phone"))
             .child(header_row)
             .when(!steps.is_empty(), |d| d.child(steps_view(&steps, theme)))
-            .when_some(stream_notice, |d, notice| {
-                d.child(phone_stream_notice_banner(
-                    phone.info.id.clone(),
-                    notice,
-                    theme,
-                    &self.shell,
-                    cx,
-                ))
-            })
             .child(
                 div()
                     .relative()

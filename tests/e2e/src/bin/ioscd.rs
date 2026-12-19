@@ -1,8 +1,7 @@
 //! Real USB iPhones on iOS 27 and later, through the CoreDevice route (ADR
-//! 0037), with no Xcode, WebDriverAgent or Camera prompt:
+//! 0037), with no Xcode or Camera prompt:
 //!
-//! - Discovery lists the phone with route `ios_coredevice`, and no
-//!   WebDriverAgent runner starts.
+//! - Discovery lists the phone with route `ios_coredevice`.
 //! - Opening the Viewer brings it up: available, tier `cd-hevc`, the
 //!   pinned `27B52` Developer Disk Image mounted, live frames within 60 s.
 //! - The streaming gate (`debugIosCd gate`, Viewer closed) decodes without
@@ -259,12 +258,6 @@ fn test(control: &Control, phone: &Phone) -> Result<()> {
         &format!("{udid}: discovery lists it on the CoreDevice route"),
         listed["route"] == "ios_coredevice",
         listed.to_string(),
-    );
-    let runners = &phones["wda"]["runners"][udid];
-    check(
-        &format!("{udid}: no WebDriverAgent runner is started"),
-        runners.is_null() || runners["phase"] == "idle",
-        runners.to_string(),
     );
     PhoneStep::Video.show();
     check_viewer(control, id, udid)?;

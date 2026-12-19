@@ -104,6 +104,12 @@ fn attach_phone(control: &Control) -> Result<u64> {
         answered.to_string(),
     );
     let attached = asked.wait()?;
+    let note = attached["note"].as_str().unwrap_or_default();
+    check(
+        "an Android attachment still offers element actions",
+        note.contains("get_window_state") && note.contains("act_on_element"),
+        note,
+    );
     check(
         "useDisplay with phone attaches it as a phone display",
         attached["displayKind"] == "phone"

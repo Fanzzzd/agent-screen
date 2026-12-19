@@ -1,33 +1,33 @@
-//! USB iPhone discovery shared by every iOS USB route.
-//!
-//! One read-only pass over macOS `/var/run/usbmuxd` and `LockdownClient`
-//! lists the plugged-in iPhones and iPads and pins each one's route:
-//! `IosUsbPending` until it trusts this Mac, `IosCoreDevice` on iOS 27+, or
-//! `IosWda` on iOS 17-26. The WebDriverAgent adapter (`phone::wda`) and the
-//! `CoreDevice` adapter (`phone::ios_cd`) consume the result; neither owns it.
-
-mod provider;
+//! Read-only discovery for USB iPhones and iPads.
 mod scan;
 mod topology;
 
-use super::runtime::rt;
-use super::{ios_cd, wda};
+use super::ios_cd;
 use agent_screen_model::phone::{PhoneInfo, PhonePlatform, PhoneRoute, ios_usb_id};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-pub(crate) use provider::{reconnecting_usb_provider, usb_provider_for};
-pub(crate) use scan::lockdown_pairing_note;
-pub(crate) use topology::{TopologyChange, clear_route, connected_usb_count, forget, forget_all};
+pub(crate) use topology::clear_route;
+
+pub(super) fn unsupported_note(os_version: Option<&str>) -> &'static str {
+    if os_version.is_some_and(|v| v.starts_with("iPadOS")) {
+        "USB control requires iPadOS 27 or later."
+    } else {
+        "USB control requires iOS 27 or later. On compatible iPhones, use iPhone Mirroring."
+    }
+}
+
+fn normalize_udid(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() == 24 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        format!("{}-{}", &trimmed[..8], &trimmed[8..])
+    } else {
+        trimmed.to_string()
+    }
+}
 
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Discover physical iPhones/iPads connected over USB, fixing each
-/// plugged-in phone's route and asking that route's adapter whether the phone
-/// is ready.
-///
-/// Discovery is strictly read-only: never pairs, mounts DDI, starts WDA,
-/// shells out to `xcrun devicectl`, or initializes `CoreMediaIO`.
 pub(crate) fn discover() -> Vec<PhoneInfo> {
     static DISCOVER_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = DISCOVER_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
@@ -44,16 +44,11 @@ pub(crate) fn discover() -> Vec<PhoneInfo> {
             return Vec::new();
         }
     };
-    if let Some(change) = topology::publish(seq, &devices) {
-        wda::observe_usb_topology(&change);
-    }
-
-    rt().block_on(futures::future::join_all(
-        devices.into_iter().map(phone_info),
-    ))
+    topology::publish(seq, &devices);
+    devices.into_iter().map(phone_info).collect()
 }
 
-async fn phone_info(dev: scan::DiscoveredIos) -> PhoneInfo {
+fn phone_info(dev: scan::DiscoveredIos) -> PhoneInfo {
     let route = topology::route_for(&dev);
     // Leave unknown dimensions as `(0, 0)` when unavailable so
     // `Phones::sync` preserves any previously known resolution.
@@ -70,7 +65,6 @@ async fn phone_info(dev: scan::DiscoveredIos) -> PhoneInfo {
             (false, note, (0, 0))
         }
         PhoneRoute::IosCoreDevice => {
-            // Strictly bypass WDA on iOS 27+: never construct WdaTarget or probe port 8100.
             let ready = ios_cd::is_ready(&dev.udid);
             // Lockdown's size before the session is ready, so a
             // Viewer opened now takes the phone's shape.
@@ -85,10 +79,12 @@ async fn phone_info(dev: scan::DiscoveredIos) -> PhoneInfo {
             };
             (ready, note, dims)
         }
-        _ => match dev.pairing_note {
-            Some(lock_note) => (false, Some(lock_note), (0, 0)),
-            None => wda::usb_status(&dev.udid).await,
-        },
+        PhoneRoute::IosUsbUnsupported => (
+            false,
+            Some(unsupported_note(dev.os_version.as_deref()).into()),
+            (0, 0),
+        ),
+        _ => unreachable!("USB discovery only selects USB routes"),
     };
     PhoneInfo {
         id: ios_usb_id(&dev.udid),

@@ -103,17 +103,6 @@ pub struct PhoneCaps {
     pub prepares_on_capture: bool,
 }
 
-/// `WebDriverAgent` key execution target for `IosWda` and `IosWdaEndpoint`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WdaKey {
-    Button(&'static str),
-    Lock,
-    Unlock,
-    ToggleLock,
-    Keys(&'static str),
-    EdgeBack,
-}
-
 /// `CoreDevice` HID key execution target for `IosCoreDevice` (iOS 27+).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CdKey {
@@ -173,30 +162,6 @@ pub fn android_keycode(key: PhoneKey) -> Option<u32> {
         PhoneKey::Sleep => 223,
         PhoneKey::Wake | PhoneKey::Unlock => 224,
     })
-}
-
-/// `WebDriverAgent` key mapping (`IosWda` and `IosWdaEndpoint`).
-pub fn wda_key(key: PhoneKey) -> Option<WdaKey> {
-    match key {
-        PhoneKey::Home => Some(WdaKey::Button("home")),
-        PhoneKey::VolumeUp => Some(WdaKey::Button("volumeUp")),
-        PhoneKey::VolumeDown => Some(WdaKey::Button("volumeDown")),
-        PhoneKey::Lock | PhoneKey::Power => Some(WdaKey::ToggleLock),
-        PhoneKey::Sleep => Some(WdaKey::Lock),
-        PhoneKey::Unlock | PhoneKey::Wake => Some(WdaKey::Unlock),
-        PhoneKey::Enter => Some(WdaKey::Keys("\n")),
-        PhoneKey::Backspace => Some(WdaKey::Keys("\u{0008}")),
-        PhoneKey::Escape => Some(WdaKey::Keys("\u{001b}")),
-        PhoneKey::Tab => Some(WdaKey::Keys("\t")),
-        PhoneKey::Back => Some(WdaKey::EdgeBack),
-        PhoneKey::Recents
-        | PhoneKey::Mute
-        | PhoneKey::Up
-        | PhoneKey::Down
-        | PhoneKey::Left
-        | PhoneKey::Right
-        | PhoneKey::Menu => None,
-    }
 }
 
 /// `CoreDevice` HID key mapping (`IosCoreDevice`, iOS 27+), containing only
@@ -347,17 +312,7 @@ pub fn base_caps(route: PhoneRoute) -> PhoneCaps {
             unlock_hint: true,
             prepares_on_capture: true,
         },
-        PhoneRoute::IosWda | PhoneRoute::IosWdaEndpoint => PhoneCaps {
-            keys: KeySet::from_map(wda_key),
-            pointer: PointerMode::Gesture {
-                swipe_ms: (60, 150),
-            },
-            wheel: WheelMode::Swipe,
-            element_tree: true,
-            unlock_hint: true,
-            prepares_on_capture: false,
-        },
-        PhoneRoute::IosUsbPending => PhoneCaps {
+        PhoneRoute::IosUsbPending | PhoneRoute::IosUsbUnsupported => PhoneCaps {
             keys: KeySet::EMPTY,
             pointer: PointerMode::Gesture {
                 swipe_ms: (60, 150),
@@ -434,7 +389,7 @@ pub fn dock_keys(keys: KeySet, platform: PhonePlatform) -> Vec<PhoneKey> {
 }
 
 /// Standard iOS left-edge back swipe path `((start_x, start_y), (end_x, end_y))`
-/// in screenshot pixels, shared by WDA, `CoreDevice`, iPhone Mirroring, and iOS
+/// in screenshot pixels, shared by `CoreDevice`, iPhone Mirroring, and iOS
 /// Simulator.
 pub fn ios_edge_back_path(size: (u32, u32)) -> ((f64, f64), (f64, f64)) {
     let w = f64::from(size.0.max(1));
@@ -453,8 +408,7 @@ mod tests {
         match route {
             PhoneRoute::Adb | PhoneRoute::AdbEndpoint => android_keycode(key).is_some(),
             PhoneRoute::IosCoreDevice => coredevice_key(key).is_some(),
-            PhoneRoute::IosWda | PhoneRoute::IosWdaEndpoint => wda_key(key).is_some(),
-            PhoneRoute::IosUsbPending => false,
+            PhoneRoute::IosUsbPending | PhoneRoute::IosUsbUnsupported => false,
             PhoneRoute::IphoneMirroring => mirroring_key(key).is_some(),
             PhoneRoute::IosSimulator => simulator_key(key).is_some(),
             PhoneRoute::Synthetic => true,
@@ -472,52 +426,6 @@ mod tests {
                     "key capability drift for route={route:?}, key={key:?}"
                 );
             }
-        }
-    }
-
-    #[test]
-    fn wda_key_table_fixes_escape_tab_back_drift() {
-        assert_eq!(wda_key(PhoneKey::Home), Some(WdaKey::Button("home")));
-        assert_eq!(
-            wda_key(PhoneKey::VolumeUp),
-            Some(WdaKey::Button("volumeUp"))
-        );
-        assert_eq!(
-            wda_key(PhoneKey::VolumeDown),
-            Some(WdaKey::Button("volumeDown"))
-        );
-        assert_eq!(wda_key(PhoneKey::Lock), Some(WdaKey::ToggleLock));
-        assert_eq!(wda_key(PhoneKey::Power), Some(WdaKey::ToggleLock));
-        assert_eq!(wda_key(PhoneKey::Sleep), Some(WdaKey::Lock));
-        assert_eq!(wda_key(PhoneKey::Unlock), Some(WdaKey::Unlock));
-        assert_eq!(wda_key(PhoneKey::Wake), Some(WdaKey::Unlock));
-        assert_eq!(wda_key(PhoneKey::Enter), Some(WdaKey::Keys("\n")));
-        assert_eq!(wda_key(PhoneKey::Backspace), Some(WdaKey::Keys("\u{0008}")));
-        assert_eq!(wda_key(PhoneKey::Escape), Some(WdaKey::Keys("\u{001b}")));
-        assert_eq!(wda_key(PhoneKey::Tab), Some(WdaKey::Keys("\t")));
-        assert_eq!(wda_key(PhoneKey::Back), Some(WdaKey::EdgeBack));
-        assert_eq!(wda_key(PhoneKey::Mute), None);
-        assert_eq!(wda_key(PhoneKey::Recents), None);
-        assert_eq!(wda_key(PhoneKey::Menu), None);
-    }
-
-    #[test]
-    fn wda_routes_advertise_escape_tab_back() {
-        for route in [PhoneRoute::IosWda, PhoneRoute::IosWdaEndpoint] {
-            let caps = base_caps(route);
-            assert!(caps.keys.contains(PhoneKey::Escape));
-            assert!(caps.keys.contains(PhoneKey::Tab));
-            assert!(caps.keys.contains(PhoneKey::Back));
-            assert!(!caps.keys.contains(PhoneKey::Mute));
-            assert_eq!(
-                caps.pointer,
-                PointerMode::Gesture {
-                    swipe_ms: (60, 150)
-                }
-            );
-            assert_eq!(caps.wheel, WheelMode::Swipe);
-            assert!(caps.element_tree);
-            assert!(caps.unlock_hint);
         }
     }
 
@@ -657,14 +565,6 @@ mod tests {
             ]
         );
         assert_eq!(
-            side_keys(base_caps(PhoneRoute::IosWda).keys),
-            vec![
-                (PhoneKey::VolumeUp, false),
-                (PhoneKey::VolumeDown, false),
-                (PhoneKey::Power, true),
-            ]
-        );
-        assert_eq!(
             side_keys(base_caps(PhoneRoute::IosCoreDevice).keys),
             vec![
                 (PhoneKey::Mute, false),
@@ -689,10 +589,6 @@ mod tests {
                 PhonePlatform::IphoneMirroring
             ),
             vec![PhoneKey::Home, PhoneKey::Recents, PhoneKey::Menu]
-        );
-        assert_eq!(
-            dock_keys(base_caps(PhoneRoute::IosWda).keys, PhonePlatform::IosUsb),
-            vec![PhoneKey::Home]
         );
         assert_eq!(
             dock_keys(

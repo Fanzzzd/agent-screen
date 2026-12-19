@@ -85,7 +85,10 @@ pub(crate) fn is_test_phone(id: &str) -> bool {
 }
 
 fn simulated_route(info: &PhoneInfo) -> PhoneRoute {
-    PhoneRoute::default_for(info.platform, &info.serial)
+    match PhoneRoute::default_for(info.platform) {
+        PhoneRoute::IosCoreDevice => PhoneRoute::ios_usb(info.os_version.as_deref(), true),
+        route => route,
+    }
 }
 
 pub(crate) fn discover() -> Vec<PhoneInfo> {
@@ -196,7 +199,6 @@ impl PhoneDriver for SyntheticDriver {
         Ok(ActionOutput {
             note: Some("executed on synthetic test phone".into()),
             apps: (*action == PhoneAction::ListApps).then(|| vec!["com.example.demo".into()]),
-            shot: None,
         })
     }
 

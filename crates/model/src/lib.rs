@@ -118,7 +118,6 @@ pub mod pointer_geometry;
 pub mod remote_phone;
 pub mod stream_policy;
 pub mod touch_scroll;
-pub mod wda;
 pub mod web_preview;
 
 /// Arbitrary monotonic epoch for unit tests of pure time-window logic.

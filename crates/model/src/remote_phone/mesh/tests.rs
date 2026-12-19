@@ -8,8 +8,6 @@ fn parses_eramesh_and_tailscale_status_json() {
         "name": "mac",
         "forwards": [
             {"listen": "127.0.0.1:15555", "target": "adb", "exit": "pixel"},
-            {"listen": "127.0.0.1:18100", "target": "wda", "exit": "klaus-mac"},
-            {"listen": "127.0.0.1:19100", "target": "mjpeg", "exit": "klaus-mac"},
             {"listen": "127.0.0.1:2226", "target": "ssh", "exit": "lailaidemac"}
         ],
         "members": [
@@ -34,22 +32,20 @@ fn parses_eramesh_and_tailscale_status_json() {
     assert_eq!(snap.eramesh_ip.as_deref(), Some("10.223.29.139"));
     assert!(snap.tailscale_running);
     assert_eq!(snap.tailscale_ip.as_deref(), Some("100.95.236.62"));
-    assert_eq!(snap.forwards.len(), 2);
-    assert_eq!(snap.forwards[0].endpoint.kind, RemoteKind::Android);
+    assert_eq!(snap.forwards.len(), 1);
     assert_eq!(snap.forwards[0].endpoint.port, 15555);
-    assert_eq!(snap.forwards[1].endpoint.kind, RemoteKind::IosWda);
-    assert_eq!(snap.forwards[1].endpoint.port, 18100);
-    assert_eq!(snap.forwards[1].endpoint.mjpeg_port, Some(19100));
-    // Phone-like peers sorted first (iphone on EraMesh + pixel-8 on Tailscale).
     assert_eq!(snap.peers.len(), 3);
-    assert_eq!(snap.peers[0].name, "iphone");
-    assert_eq!(snap.peers[0].suggested_kind, Some(RemoteKind::IosWda));
-    assert_eq!(snap.peers[1].name, "pixel-8");
-    assert_eq!(snap.peers[1].suggested_kind, Some(RemoteKind::Android));
+    assert_eq!(snap.peers[0].name, "pixel-8");
+    assert!(snap.peers[0].suggests_adb);
+    assert!(
+        snap.peers
+            .iter()
+            .all(|p| p.name != "iphone" || !p.suggests_adb)
+    );
 }
 
 #[test]
-fn eramesh_parser_handles_unpinned_forwards_underscores_pairing_ipv6_running_false_and_sorting() {
+fn eramesh_parser_handles_unpinned_forwards_underscores_ipv6_running_false_and_sorting() {
     // Held-tunnel stopped response must NOT mark EraMesh running.
     let mut stopped = MeshSnapshot::default();
     parse_eramesh_status(
@@ -66,13 +62,6 @@ fn eramesh_parser_handles_unpinned_forwards_underscores_pairing_ipv6_running_fal
             {"listen": "127.0.0.1:15555", "target": "10.223.1.5:5555", "exit": null},
             {"listen": "127.0.0.1:15556", "target": "adb_1", "exit": "pixel-host"},
             {"listen": "127.0.0.1:15557", "target": "adblock", "exit": "pixel-host"},
-            {"listen": "127.0.0.1:18101", "target": "wda_1", "exit": "klaus-mac"},
-            {"listen": "127.0.0.1:19101", "target": "mjpeg_1", "exit": "klaus-mac"},
-            {"listen": "127.0.0.1:18102", "target": "wda_2", "exit": "klaus-mac"},
-            {"listen": "127.0.0.1:19102", "target": "mjpeg_2", "exit": "klaus-mac"},
-            {"listen": "127.0.0.1:18103", "target": "wda_3", "exit": "klaus-mac"},
-            {"listen": "127.0.0.1:18104", "target": "10.223.1.6:8100", "exit": null},
-            {"listen": "127.0.0.1:19104", "target": "10.223.1.6:9100", "exit": null}
         ],
         "members": [
             {"name": "mac", "me": true, "mesh_ipv4": "-", "mesh_ipv6": "FD65:7261:6D65::1", "connected": true, "expired": false},
@@ -87,21 +76,9 @@ fn eramesh_parser_handles_unpinned_forwards_underscores_pairing_ipv6_running_fal
     assert!(snap.eramesh_running);
     assert_eq!(snap.eramesh_ip.as_deref(), Some("fd65:7261:6d65::1"));
 
-    // 6 phone forwards: unpinned adb, adb_1, wda_1, wda_2, wda_3, unpinned wda (`adblock` skipped).
-    assert_eq!(snap.forwards.len(), 6);
+    assert_eq!(snap.forwards.len(), 2);
     assert_eq!(snap.forwards[0].peer, "10.223.1.5");
-    assert_eq!(snap.forwards[0].endpoint.kind, RemoteKind::Android);
     assert_eq!(snap.forwards[1].target, "adb_1");
-    assert_eq!(snap.forwards[1].endpoint.kind, RemoteKind::Android);
-    assert_eq!(snap.forwards[2].target, "wda_1");
-    assert_eq!(snap.forwards[2].endpoint.mjpeg_port, Some(19101));
-    assert_eq!(snap.forwards[3].target, "wda_2");
-    assert_eq!(snap.forwards[3].endpoint.mjpeg_port, Some(19102));
-    assert_eq!(snap.forwards[4].target, "wda_3");
-    assert_eq!(snap.forwards[4].endpoint.mjpeg_port, None);
-    assert_eq!(snap.forwards[5].peer, "10.223.1.6");
-    assert_eq!(snap.forwards[5].endpoint.mjpeg_port, Some(19104));
-
     // EraMesh-only snapshot must already be sorted: phone-like online first, then online, then offline.
     assert_eq!(snap.peers.len(), 3);
     assert_eq!(snap.peers[0].name, "pixel-v6");
@@ -158,7 +135,7 @@ fn tailscale_parser_filters_sharee_expired_mullvad_and_prefers_dns_label() {
     assert_eq!(snap.tailscale_self.as_deref(), Some("klaus-mac"));
     assert_eq!(snap.peers.len(), 1);
     assert_eq!(snap.peers[0].name, "klaus-iphone");
-    assert_eq!(snap.peers[0].suggested_kind, Some(RemoteKind::IosWda));
+    assert!(!snap.peers[0].suggests_adb);
 }
 
 #[test]
@@ -206,21 +183,21 @@ fn eramesh_parser_extracts_proxy_mode_and_socks5_routing_decision() {
 
 #[test]
 fn socks5_connect_request_encodes_ipv4_ipv6_and_mesh_domain() {
-    let v4 = encode_socks5_connect_request("10.223.179.181", 8100).unwrap();
-    assert_eq!(v4, vec![5, 1, 0, 1, 10, 223, 179, 181, 0x1f, 0xa4]);
+    let v4 = encode_socks5_connect_request("10.223.179.181", 5555).unwrap();
+    assert_eq!(v4, vec![5, 1, 0, 1, 10, 223, 179, 181, 0x15, 0xb3]);
 
-    let dom = encode_socks5_connect_request("iphone.mesh", 8100).unwrap();
+    let dom = encode_socks5_connect_request("iphone.mesh", 5555).unwrap();
     assert_eq!(&dom[..5], &[5, 1, 0, 3, 11]);
     assert_eq!(&dom[5..16], b"iphone.mesh");
-    assert_eq!(&dom[16..], &[0x1f, 0xa4]);
+    assert_eq!(&dom[16..], &[0x15, 0xb3]);
 
     let v6 = encode_socks5_connect_request("[fd65:7261:6d65::42]", 5555).unwrap();
     assert_eq!(&v6[..4], &[5, 1, 0, 4]);
     assert_eq!(v6.len(), 4 + 16 + 2);
     assert_eq!(&v6[20..], &5555u16.to_be_bytes());
 
-    assert!(classify_socks5_reply(0x04, "10.223.179.181", 8100).contains("Mesh LAN"));
-    assert!(classify_socks5_reply(0x05, "10.223.136.171", 8100).contains("port 8100 refused"));
+    assert!(classify_socks5_reply(0x04, "10.223.179.181", 5555).contains("Mesh LAN"));
+    assert!(classify_socks5_reply(0x05, "10.223.136.171", 5555).contains("port 5555 refused"));
 }
 
 #[test]

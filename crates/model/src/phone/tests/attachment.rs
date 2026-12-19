@@ -134,7 +134,7 @@ fn usb_attach_live_result_supersedes_a_background_probe_timeout() {
     let id = &usb.info.id;
     let attempt = phones.attach(id, owner("s", "Codex", 1), None).unwrap();
     usb.info.available = false;
-    usb.info.status_note = Some("WebDriverAgent did not answer the discovery probe".into());
+    usb.info.status_note = Some("USB control is unavailable".into());
     phones.sync(vec![usb.info.clone()]);
     assert!(!phones.get(id).unwrap().info.available);
     assert!(phones.usb_needs_recheck(id, attempt, 1));

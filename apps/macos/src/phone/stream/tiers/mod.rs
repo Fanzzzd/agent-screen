@@ -2,16 +2,13 @@
 //! route-to-tier table ([`table`]), and one adapter module per tier.
 
 mod cd_hevc;
-mod cmio;
 mod poll;
 mod scrcpy;
 mod table;
-mod wda_mjpeg;
 mod window;
 
 pub(crate) use table::{StreamTier, is_push_tier, tiers, transport_label};
 
-use super::PhoneStreamNotice;
 use super::slot::FrameSink;
 
 /// Surface driving stream resolution and frame-rate budgets.
@@ -41,15 +38,12 @@ pub(crate) enum StreamHealth {
 /// Failure detail reported when a tier cannot open or ends unexpectedly.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StreamFault {
-    pub(crate) notice: Option<PhoneStreamNotice>,
     pub(crate) detail: String,
 }
 
 impl StreamFault {
-    /// A fault with no user-visible notice.
     pub(crate) fn plain(detail: impl Into<String>) -> Self {
         Self {
-            notice: None,
             detail: detail.into(),
         }
     }

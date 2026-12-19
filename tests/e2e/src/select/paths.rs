@@ -150,7 +150,6 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/native/SkyLight.m", &[AgentInput, ViewerInput]),
     ("apps/macos/native/Playback.m", &[Recording]),
     ("apps/macos/native/VideoDecoder.m", &[Phones]),
-    ("apps/macos/native/IosCapture.m", &[Phones]),
     ("apps/macos/native/AgentScreenPrivate.h", &[]),
     ("apps/macos/tests/**", &[Recording]),
     ("apps/macos/assets/**", &[]),
@@ -237,7 +236,6 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/stream_policy.rs", &[Phones]),
     ("crates/model/src/touch_scroll.rs", &[Phones]),
     ("crates/model/src/remote_phone/**", &[Phones]),
-    ("crates/model/src/wda/**", &[Phones]),
     (
         "crates/model/src/physical_display.rs",
         &[Displays, InputQueue],

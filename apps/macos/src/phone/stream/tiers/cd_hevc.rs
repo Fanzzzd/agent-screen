@@ -92,7 +92,7 @@ mod tests {
     use agent_screen_model::phone::PhoneRoute;
 
     #[test]
-    fn cd_hevc_open_fails_cleanly_without_camera_or_wda_notice_when_disconnected() {
+    fn cd_hevc_open_fails_cleanly_when_disconnected() {
         let info = sample_info_for_route(PhoneRoute::IosCoreDevice);
         let ctx = StreamCtx {
             sink: dummy_sink(),
@@ -102,7 +102,6 @@ mod tests {
         let Err(err) = (tier.open)(&info, ctx) else {
             panic!("disconnected fake CoreDevice serial must fail to open");
         };
-        assert_eq!(err.notice, None);
         assert!(!err.detail.is_empty());
         runtime::rt().block_on(ios_cd::session::stop(&info.serial));
     }

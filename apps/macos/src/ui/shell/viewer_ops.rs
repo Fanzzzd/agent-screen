@@ -347,7 +347,7 @@ impl Shell {
                     .update(cx, |viewer, _, cx| {
                         viewer.collapsing = false;
                         viewer.phone = None;
-                        viewer.clear_phone_stream_notice_state();
+                        viewer.clear_phone_setup_preview();
                         cx.notify();
                     })
                     .ok();

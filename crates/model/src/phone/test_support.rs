@@ -17,7 +17,7 @@ pub(crate) fn session(
     PhoneSession::new(PhoneInfo {
         id: id.into(),
         platform,
-        route: PhoneRoute::default_for(platform, id),
+        route: PhoneRoute::default_for(platform),
         name: name.into(),
         serial: id.into(),
         os_version: None,

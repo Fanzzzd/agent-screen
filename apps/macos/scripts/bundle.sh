@@ -220,6 +220,6 @@ if [[ -d "$framework" ]]; then
     codesign --force ${nested[@]+"${nested[@]}"} --sign "$identity" "$part"
   done
 fi
-codesign --force ${options[@]+"${options[@]}"} --entitlements "$ROOT/apps/macos/resources/AgentScreen.entitlements" --sign "$identity" "$app"
+codesign --force ${options[@]+"${options[@]}"} --sign "$identity" "$app"
 codesign --verify --deep --strict "$app"
 echo "$app (signed: $sign_label)"

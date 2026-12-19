@@ -6,7 +6,7 @@
 //! starts.
 //!
 //! Lane A, a USB iPhone on iOS 27 or later (route `ios_coredevice`):
-//! discovery without any WebDriverAgent; the Viewer reuses a mounted image
+//! discovery on the CoreDevice route; the Viewer reuses a mounted image
 //! or fetches `27B52` and streams `cd-hevc`; the gate holds
 //! 45 fps with no decode errors and a HID p95 within 5 ms; a drag sent
 //! through the Viewer reaches the phone; `use_display` screenshots it; the
@@ -328,13 +328,13 @@ fn lane_a(
     udid: &str,
 ) -> Result<()> {
     let tag = format!("A {udid}");
-    // A1: found on the CoreDevice route, with no WebDriverAgent.
     let phones = debug_phones(control)?;
-    let runners = &phones["wda"]["runners"][udid];
     check(
-        &format!("{tag}: A1 discovery lists it, no WebDriverAgent started"),
-        runners.is_null() || runners["phase"] == "idle",
-        runners.to_string(),
+        &format!("{tag}: A1 discovery lists it on the CoreDevice route"),
+        phones_on(&phones, "ios_coredevice")
+            .iter()
+            .any(|(phone_id, serial)| phone_id == id && serial == udid),
+        phones.to_string(),
     );
     PhoneStep::Video.show();
     lane_a_ddi(control, cache, &tag, id, udid, options.replace_ddi)?;
@@ -621,17 +621,6 @@ fn audit(log: &str, ios: bool) {
         camera.is_empty() || !ios,
         format!("{camera:?}"),
     );
-    if ios {
-        let wda: Vec<&str> = log
-            .lines()
-            .filter(|l| l.contains("/wda/") || l.contains("wda: ") || l.contains("WebDriverAgent"))
-            .collect();
-        check(
-            "the log shows no WebDriverAgent probe or start on the CoreDevice route",
-            wda.is_empty(),
-            format!("{wda:?}"),
-        );
-    }
     let noisy: Vec<&str> = log
         .lines()
         .filter(|l| l.starts_with("Agent Screen WARN") || l.starts_with("Agent Screen ERROR"))

@@ -175,6 +175,6 @@ pub(super) async fn list_windows(
             "title": info.name,
         }],
         "apps": output.and_then(|o| o.apps).unwrap_or_default(),
-        "note": "A phone's screen is its one window, window_id 1. apps lists the package or bundle ids launch_app takes.",
+        "note": "A phone's screen is its one window, window_id 1. On Android and iOS Simulator, apps lists the package or bundle ids launch_app takes.",
     }))
 }

@@ -4,27 +4,23 @@ fn collect_mesh_suggestions_retains_more_than_three_peers_and_skips_saved() {
     use agent_screen_model::remote_phone::{MeshForward, MeshNetwork, MeshPeer};
 
     let fwd_ep = RemoteEndpoint {
-        kind: RemoteKind::IosWda,
         host: "127.0.0.1".into(),
-        port: 18100,
-        mjpeg_port: Some(19100),
-        name: Some("iPhone Lab".into()),
+        port: 15555,
+        name: Some("Pixel Lab".into()),
         network: MeshNetwork::EraMesh,
     };
     let saved_ep = RemoteEndpoint {
-        kind: RemoteKind::Android,
         host: "10.223.1.2".into(),
         port: 5555,
-        mjpeg_port: None,
         name: Some("pixel-2".into()),
         network: MeshNetwork::EraMesh,
     };
     let mesh = MeshSnapshot {
         eramesh_running: true,
         forwards: vec![MeshForward {
-            listen: "127.0.0.1:18100".into(),
-            target: "wda".into(),
-            peer: "iPhone Lab".into(),
+            listen: "127.0.0.1:15555".into(),
+            target: "adb".into(),
+            peer: "Pixel Lab".into(),
             endpoint: fwd_ep,
         }],
         peers: (1..=5)
@@ -35,7 +31,7 @@ fn collect_mesh_suggestions_retains_more_than_three_peers_and_skips_saved() {
                 dns_name: None,
                 os: Some("android".into()),
                 online: true,
-                suggested_kind: Some(RemoteKind::Android),
+                suggests_adb: true,
             })
             .collect(),
         ..MeshSnapshot::default()
@@ -44,7 +40,7 @@ fn collect_mesh_suggestions_retains_more_than_three_peers_and_skips_saved() {
     let suggestions = collect_mesh_suggestions(&mesh, &[saved_ep]);
     // 1 forward + 4 unsaved peers = 5 suggestions (no 3-peer truncation).
     assert_eq!(suggestions.len(), 5);
-    assert_eq!(suggestions[0].title, "iPhone Lab");
+    assert_eq!(suggestions[0].title, "Pixel Lab");
     assert!(suggestions.iter().all(|s| s.title != "pixel-2"));
     assert!(suggestions.iter().any(|s| s.title == "pixel-5"));
 }
@@ -64,25 +60,25 @@ fn collect_mesh_suggestions_prioritizes_online_and_tailscale_ahead_of_eramesh() 
                 dns_name: None,
                 os: Some("android".into()),
                 online: true,
-                suggested_kind: Some(RemoteKind::Android),
+                suggests_adb: true,
             },
             MeshPeer {
                 network: MeshNetwork::Tailscale,
                 name: "ts-offline".into(),
                 host: "100.64.0.20".into(),
                 dns_name: None,
-                os: Some("ios".into()),
+                os: Some("android".into()),
                 online: false,
-                suggested_kind: Some(RemoteKind::IosWda),
+                suggests_adb: true,
             },
             MeshPeer {
                 network: MeshNetwork::EraMesh,
                 name: "eramesh-offline".into(),
                 host: "10.223.1.11".into(),
                 dns_name: None,
-                os: Some("ios".into()),
+                os: Some("android".into()),
                 online: false,
-                suggested_kind: Some(RemoteKind::IosWda),
+                suggests_adb: true,
             },
             MeshPeer {
                 network: MeshNetwork::Tailscale,
@@ -91,7 +87,7 @@ fn collect_mesh_suggestions_prioritizes_online_and_tailscale_ahead_of_eramesh() 
                 dns_name: None,
                 os: Some("android".into()),
                 online: true,
-                suggested_kind: Some(RemoteKind::Android),
+                suggests_adb: true,
             },
         ],
         ..MeshSnapshot::default()

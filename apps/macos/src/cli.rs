@@ -21,8 +21,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Bridge a USB iPhone's WebDriverAgent over Tailscale or EraMesh
-    ShareIos(crate::phone::remote::ShareIosConfig),
     /// Serve the MCP pipe over stdio, or register/remove agent clients
     Mcp {
         /// Serve tools in this process over control protocol v1 (for tests)
@@ -252,9 +250,6 @@ pub(crate) fn run() -> Launch {
         }
     };
     match parsed.command {
-        Some(Command::ShareIos(config)) => {
-            Launch::Exit(crate::phone::remote::share_ios_cli(config))
-        }
         Some(Command::Diagnostics { json }) => {
             match agent_screen_mcp::diagnostics::run_cli(json, env!("CARGO_PKG_VERSION")) {
                 Ok(report) => Launch::Exit(cli_out!("{report}").map_or_else(|c| c, |()| 0)),
@@ -316,7 +311,6 @@ mod tests {
         Usage: AgentScreen [COMMAND]
 
         Commands:
-          share-ios    Bridge a USB iPhone's WebDriverAgent over Tailscale or EraMesh
           mcp          Serve the MCP pipe over stdio, or register/remove agent clients
           colorsync    Inspect or manage the helper that keeps macOS's display list short
           permissions  Manage Agent Screen's macOS privacy permissions
@@ -331,27 +325,6 @@ mod tests {
           -V, --version
                   Print version
         "###);
-    }
-
-    #[test]
-    fn share_ios_parses_device_and_port_options_before_connecting() {
-        for arg in ["--udid", "--bind", "--port", "--mjpeg-port"] {
-            assert!(parse_args(["AgentScreen", "share-ios", arg]).is_err());
-        }
-        for invalid in ["0", "65536", "nan"] {
-            assert!(parse_args(["AgentScreen", "share-ios", "--port", invalid]).is_err());
-        }
-        assert!(parse_args(["AgentScreen", "share-ios", "--bind", "[::1]", "--start-wda"]).is_ok());
-        for args in [
-            vec!["--port", "9100"],
-            vec!["--port", "8100", "--mjpeg-port", "8100"],
-        ] {
-            let cli = parse_args(["AgentScreen", "share-ios"].into_iter().chain(args)).unwrap();
-            let Some(Command::ShareIos(config)) = cli.command else {
-                panic!("expected share-ios");
-            };
-            assert_eq!(crate::phone::remote::share_ios_cli(config), 2);
-        }
     }
 
     #[test]

@@ -1,15 +1,11 @@
-//! The USB topology one discovery pass publishes: which iPhones usbmuxd
-//! reports, the route each plugged-in phone is pinned to, and the usbmuxd
-//! providers bound to them. Every iOS USB route reads it; no adapter owns it
-//!.
+//! USB routes stay pinned until a phone disconnects.
 
+use super::normalize_udid;
 use super::scan::DiscoveredIos;
 use agent_screen_model::phone::PhoneRoute;
-use agent_screen_model::wda::normalize_udid;
-use idevice::provider::UsbmuxdProvider;
 use parking_lot::{Mutex, MutexGuard};
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const WARN_INTERVAL: Duration = Duration::from_secs(30);
@@ -21,55 +17,24 @@ pub(super) enum LockdownWarn {
     Error,
 }
 
-/// The connected set a discovery pass published, handed to adapters that
-/// cache per-device state so they can drop what belongs to unplugged phones.
-pub(crate) struct TopologyChange {
-    pub(crate) epoch: u64,
-    pub(crate) connected: BTreeSet<String>,
-}
-
 #[derive(Default)]
 struct UsbTopology {
-    connected: BTreeSet<String>,
     last_seq: u64,
-    epoch: u64,
     routes: HashMap<String, PhoneRoute>,
-    providers: HashMap<String, (u64, Arc<UsbmuxdProvider>)>,
     warned: HashMap<(String, LockdownWarn), Instant>,
 }
 
 impl UsbTopology {
-    /// Publish discovery pass `seq`'s phones. A pass older than the newest
-    /// one changes nothing; a changed connected set bumps the epoch.
-    fn publish(&mut self, seq: u64, devices: &[DiscoveredIos]) -> Option<TopologyChange> {
+    fn publish(&mut self, seq: u64, devices: &[DiscoveredIos]) {
         if seq < self.last_seq {
-            return None;
+            return;
         }
         self.last_seq = seq;
-        let udids: BTreeSet<String> = devices.iter().map(|d| d.udid.clone()).collect();
-        let change = (self.connected != udids).then(|| {
-            self.connected = udids;
-            self.epoch = self.epoch.wrapping_add(1);
-            let epoch = self.epoch;
-            let connected = &self.connected;
-            self.warned.retain(|(udid, _), _| connected.contains(udid));
-            self.providers
-                .retain(|udid, (cached, _)| *cached == epoch && connected.contains(udid));
-            self.routes.retain(|udid, _| connected.contains(udid));
-            TopologyChange {
-                epoch,
-                connected: self.connected.clone(),
-            }
-        });
-        for dev in devices {
-            if let Some(provider) = &dev.provider
-                && self.connected.contains(&dev.udid)
-            {
-                self.providers
-                    .insert(dev.udid.clone(), (self.epoch, Arc::clone(provider)));
-            }
-        }
-        change
+        let connected: BTreeSet<_> = devices.iter().map(|d| d.udid.as_str()).collect();
+        self.warned
+            .retain(|(udid, _), _| connected.contains(udid.as_str()));
+        self.routes
+            .retain(|udid, _| connected.contains(udid.as_str()));
     }
 
     fn should_warn(&mut self, udid: &str, kind: LockdownWarn, now: Instant) -> bool {
@@ -91,30 +56,19 @@ fn topology() -> MutexGuard<'static, UsbTopology> {
         .lock()
 }
 
-pub(super) fn publish(seq: u64, devices: &[DiscoveredIos]) -> Option<TopologyChange> {
-    topology().publish(seq, devices)
+pub(super) fn publish(seq: u64, devices: &[DiscoveredIos]) {
+    topology().publish(seq, devices);
 }
 
-/// Resolve or fix the per-plug-in route for a USB iPhone once from
-/// `ProductVersion`. Once pinned to `IosCoreDevice` or `IosWda`, the route
-/// stays fixed until the phone disconnects (Fable §2d).
 pub(super) fn route_for(dev: &DiscoveredIos) -> PhoneRoute {
     let mut topo = topology();
     if let Some(&pinned) = topo.routes.get(&dev.udid) {
         return pinned;
     }
-    if !dev.has_pair_record {
-        return PhoneRoute::IosUsbPending;
+    let chosen = PhoneRoute::ios_usb(dev.raw_version.as_deref(), dev.has_pair_record);
+    if chosen != PhoneRoute::IosUsbPending {
+        topo.routes.insert(dev.udid.clone(), chosen);
     }
-    let Some(raw_version) = &dev.raw_version else {
-        return PhoneRoute::IosUsbPending;
-    };
-    let chosen = if agent_screen_model::ios_coredevice::is_ios_27_or_later(raw_version) {
-        PhoneRoute::IosCoreDevice
-    } else {
-        PhoneRoute::IosWda
-    };
-    topo.routes.insert(dev.udid.clone(), chosen);
     chosen
 }
 
@@ -123,58 +77,12 @@ pub(crate) fn clear_route(udid: &str) {
     topology().routes.remove(&normalize_udid(udid));
 }
 
-/// Number of local USB-connected iPhones the last discovery pass saw.
-pub(crate) fn connected_usb_count() -> u32 {
-    u32::try_from(topology().connected.len()).unwrap_or(u32::MAX)
-}
-
 pub(super) fn should_warn(udid: &str, kind: LockdownWarn) -> bool {
     topology().should_warn(udid, kind, Instant::now())
 }
 
 pub(super) fn clear_warn(udid: &str, kind: LockdownWarn) {
     topology().warned.remove(&(udid.to_string(), kind));
-}
-
-/// The provider cached for `udid` in the current epoch, or the current epoch
-/// when there is none.
-pub(super) fn cached_provider(udid: &str) -> Result<Arc<UsbmuxdProvider>, u64> {
-    let topo = topology();
-    match topo.providers.get(&normalize_udid(udid)) {
-        Some((epoch, cached)) if *epoch == topo.epoch => Ok(Arc::clone(cached)),
-        _ => Err(topo.epoch),
-    }
-}
-
-/// Cache `provider` for `udid` unless the topology moved past `expected_epoch`.
-pub(super) fn cache_provider(udid: &str, expected_epoch: u64, provider: Arc<UsbmuxdProvider>) {
-    let key = normalize_udid(udid);
-    let mut topo = topology();
-    if topo.epoch == expected_epoch && (topo.connected.is_empty() || topo.connected.contains(&key))
-    {
-        topo.providers.insert(key, (expected_epoch, provider));
-    }
-}
-
-/// Drop `udid`'s cached provider and return the epoch to re-cache under.
-pub(super) fn invalidate_provider(udid: &str) -> u64 {
-    let mut topo = topology();
-    topo.providers.remove(&normalize_udid(udid));
-    topo.epoch
-}
-
-/// Forget the cached provider and throttled warnings for `serial`.
-pub(crate) fn forget(serial: &str) {
-    let mut topo = topology();
-    topo.providers.remove(serial);
-    topo.warned.retain(|(udid, _), _| udid != serial);
-}
-
-/// Forget every cached provider and throttled warning (on quit).
-pub(crate) fn forget_all() {
-    let mut topo = topology();
-    topo.providers.clear();
-    topo.warned.clear();
 }
 
 #[cfg(test)]
@@ -199,7 +107,7 @@ mod tests {
     }
 
     #[test]
-    fn publish_bumps_epoch_only_on_change_and_ignores_stale_passes() {
+    fn publish_clears_unplugged_routes_and_ignores_stale_passes() {
         let dev = |udid: &str| DiscoveredIos {
             udid: udid.into(),
             name: "iPhone".into(),
@@ -208,17 +116,15 @@ mod tests {
             has_pair_record: true,
             locked: false,
             pairing_note: None,
-            provider: None,
         };
         let mut topo = UsbTopology::default();
-        let first = topo.publish(1, &[dev("A")]).map(|c| c.epoch);
-        assert_eq!(first, Some(1));
-        topo.routes.insert("A".into(), PhoneRoute::IosWda);
-        assert!(topo.publish(2, &[dev("A")]).is_none());
-        assert!(topo.publish(1, &[dev("A"), dev("B")]).is_none());
-        let change = topo.publish(3, &[dev("B")]).expect("B replaced A");
-        assert_eq!(change.epoch, 2);
-        assert!(change.connected.contains("B") && !change.connected.contains("A"));
+        topo.publish(1, &[dev("A")]);
+        topo.routes
+            .insert("A".into(), PhoneRoute::IosUsbUnsupported);
+        topo.publish(2, &[dev("A")]);
+        topo.publish(1, &[dev("B")]);
+        assert!(topo.routes.contains_key("A"));
+        topo.publish(3, &[dev("B")]);
         assert!(!topo.routes.contains_key("A"));
     }
 }

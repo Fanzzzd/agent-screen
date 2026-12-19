@@ -1,5 +1,5 @@
 //! Connected phone control subsystem: discovers and drives Android (ADB),
-//! iPhone USB (WebDriverAgent / `CoreDevice`), macOS iPhone Mirroring, and iOS
+//! iPhone USB (`CoreDevice`), macOS iPhone Mirroring, and iOS
 //! Simulators through the [`hub`] route-dispatch facade.
 
 mod attachment;
@@ -9,7 +9,6 @@ pub(crate) mod driver;
 pub(crate) mod exec;
 pub(crate) mod frame;
 pub(crate) mod hub;
-pub(crate) mod ios_capture;
 pub(crate) mod ios_cd;
 pub(crate) mod ios_mirroring;
 pub(crate) mod ios_sim;
@@ -22,14 +21,13 @@ pub(crate) mod stream;
 pub(crate) mod synthetic;
 pub(crate) mod viewer_input;
 mod warn;
-pub(crate) mod wda;
 pub(crate) mod window;
 pub(crate) mod xcode;
 
 pub(crate) use exec::run_cmd_with_timeout;
 pub(crate) use hub::{
     caps, debug_state, disconnected, discover_all, mirroring_installed, open_iphone_mirroring,
-    reap_leftovers, released, restart_adb, shutdown,
+    released, restart_adb, shutdown,
 };
 pub(crate) use hub::{media_busy, secure_overlay};
 pub(crate) use hub::{on_surface_opened, run_setup, setup};
@@ -58,7 +56,6 @@ pub(crate) struct PhoneShot {
 pub(crate) struct ActionOutput {
     pub note: Option<String>,
     pub apps: Option<Vec<String>>,
-    pub shot: Option<PhoneShot>,
 }
 
 /// Real-time direct pointer/scroll event forwarded from the Phone Viewer to
@@ -109,12 +106,8 @@ pub(crate) fn ui_tree(info: &PhoneInfo) -> Result<PhoneTree, String> {
 }
 
 /// Perform an action on `info`. Blocking: call off the main thread.
-pub(crate) fn perform(
-    info: &PhoneInfo,
-    action: &PhoneAction,
-    screenshot: bool,
-) -> Result<ActionOutput, String> {
-    hub::perform(info, action, screenshot).map_err(Into::into)
+pub(crate) fn perform(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, String> {
+    hub::perform(info, action).map_err(Into::into)
 }
 
 /// Forward a real-time pointer/scroll event to `info`'s live input seam.

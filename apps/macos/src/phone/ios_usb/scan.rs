@@ -3,15 +3,26 @@
 //! a DDI or starts anything on the phone.
 
 use super::topology::{self, LockdownWarn};
-use super::{CONNECT_TIMEOUT, provider::usbmuxd_addr};
+use super::{CONNECT_TIMEOUT, normalize_udid};
 use crate::phone::runtime::rt;
-use agent_screen_model::wda::normalize_udid;
 use idevice::provider::{IdeviceProvider, UsbmuxdProvider};
 use idevice::services::lockdown::LockdownClient;
+use idevice::usbmuxd::UsbmuxdAddr;
 use idevice::usbmuxd::{Connection, UsbmuxdDevice};
 use idevice::{IdeviceError, IdeviceService};
 use std::collections::HashMap;
-use std::sync::Arc;
+
+fn usbmuxd_addr() -> UsbmuxdAddr {
+    match UsbmuxdAddr::from_env_var() {
+        Ok(addr) => addr,
+        Err(err) => {
+            tracing::warn!(
+                "ios_usb: invalid USBMUXD_SOCKET_ADDRESS ({err}); falling back to default usbmuxd socket"
+            );
+            UsbmuxdAddr::default()
+        }
+    }
+}
 
 /// A USB iPhone one discovery pass found, before its route is chosen.
 pub(super) struct DiscoveredIos {
@@ -22,7 +33,6 @@ pub(super) struct DiscoveredIos {
     pub(super) has_pair_record: bool,
     pub(super) locked: bool,
     pub(super) pairing_note: Option<String>,
-    pub(super) provider: Option<Arc<UsbmuxdProvider>>,
 }
 
 struct LockdownMeta {
@@ -51,17 +61,6 @@ pub(super) fn dedup_usb_devices_max_id(devices: Vec<UsbmuxdDevice>) -> Vec<Usbmu
     let mut out: Vec<UsbmuxdDevice> = by_udid.into_values().collect();
     out.sort_by_key(|a| normalize_udid(&a.udid));
     out
-}
-
-pub(super) fn select_usb_device_for_udid(
-    devices: Vec<UsbmuxdDevice>,
-    udid: &str,
-) -> Option<UsbmuxdDevice> {
-    let want = normalize_udid(udid);
-    devices
-        .into_iter()
-        .filter(|d| d.connection_type == Connection::Usb && normalize_udid(&d.udid) == want)
-        .max_by_key(|d| d.device_id)
 }
 
 /// The note discovery shows when lockdown refuses because the phone is
@@ -122,7 +121,7 @@ pub(super) fn discover_via_usbmux() -> Result<UsbmuxScan, String> {
             let addr = addr.clone();
             async move {
                 let normalized_udid = normalize_udid(&dev.udid);
-                let provider = Arc::new(dev.to_provider(addr, "agent-screen"));
+                let provider = dev.to_provider(addr, "agent-screen");
                 let meta = match tokio::time::timeout(
                     CONNECT_TIMEOUT,
                     read_lockdown_metadata(&provider, &normalized_udid),
@@ -132,13 +131,13 @@ pub(super) fn discover_via_usbmux() -> Result<UsbmuxScan, String> {
                     Ok(res) => res,
                     Err(_) => Err("lockdown metadata timed out".to_string()),
                 };
-                (normalized_udid, provider, meta)
+                (normalized_udid, meta)
             }
         });
         let results = futures::future::join_all(lookups).await;
 
         let mut out = Vec::new();
-        for (normalized_udid, provider, meta) in results {
+        for (normalized_udid, meta) in results {
             let meta = match meta {
                 Ok(m) => {
                     topology::clear_warn(&normalized_udid, LockdownWarn::Error);
@@ -202,7 +201,6 @@ pub(super) fn discover_via_usbmux() -> Result<UsbmuxScan, String> {
                 has_pair_record: meta.has_pair_record,
                 locked: meta.locked,
                 pairing_note: meta.pairing_note,
-                provider: Some(provider),
             });
         }
         Ok((out, attached))
@@ -365,7 +363,7 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
     #[test]
-    fn select_usb_device_and_dedup_pick_max_device_id_and_map_lockdown_errors() {
+    fn dedup_pick_max_device_id_and_map_lockdown_errors() {
         let devices = vec![
             UsbmuxdDevice {
                 connection_type: Connection::Usb,
@@ -383,10 +381,6 @@ mod tests {
                 device_id: 99,
             },
         ];
-        let picked = select_usb_device_for_udid(devices.clone(), "00008130-00125586187A8D3A")
-            .expect("should find USB device");
-        assert_eq!(picked.device_id, 19);
-
         let deduped = dedup_usb_devices_max_id(devices);
         assert_eq!(deduped.len(), 1);
         assert_eq!(deduped[0].device_id, 19);

@@ -3,7 +3,7 @@
 use crate::i18n::t;
 use crate::phone::endpoints;
 use agent_screen_model::phone::PhoneId;
-use agent_screen_model::remote_phone::{MeshNetwork, MeshSnapshot, RemoteEndpoint, RemoteKind};
+use agent_screen_model::remote_phone::{MeshNetwork, MeshSnapshot, RemoteEndpoint};
 
 /// Quick-connect remote suggestion surfaced from local `EraMesh` / Tailscale.
 #[derive(Clone, Debug)]
@@ -27,11 +27,10 @@ pub(super) fn collect_mesh_suggestions(
         if !seen.insert(fwd.endpoint.phone_id()) {
             continue;
         }
-        let tag = kind_tag(fwd.endpoint.kind);
         out.push(MeshSuggestion {
             id: format!("mesh-fwd-{}", fwd.endpoint.phone_id()),
             title: fwd.peer.clone(),
-            detail: format!("{} · {}", fwd.listen, tag),
+            detail: format!("{} · ADB", fwd.listen),
             badge: "EraMesh",
             online: true,
             endpoint: fwd.endpoint.clone(),
@@ -39,20 +38,19 @@ pub(super) fn collect_mesh_suggestions(
     }
     let mut peer_suggestions = Vec::new();
     for peer in &mesh.peers {
-        let Some(kind) = peer.suggested_kind else {
+        if !peer.suggests_adb {
             continue;
-        };
-        let ep = peer.to_endpoint(kind);
+        }
+        let ep = peer.to_endpoint();
         if !seen.insert(ep.phone_id()) {
             continue;
         }
-        let tag = kind_tag(kind);
         peer_suggestions.push((
             peer.network,
             MeshSuggestion {
                 id: format!("mesh-peer-{}", ep.phone_id()),
                 title: peer.name.clone(),
-                detail: format!("{} · {}", ep.host, tag),
+                detail: format!("{} · ADB", ep.host),
                 badge: peer.network.label(),
                 online: peer.online,
                 endpoint: ep,
@@ -74,32 +72,28 @@ pub(super) fn collect_mesh_suggestions(
     out
 }
 
-fn kind_tag(kind: RemoteKind) -> &'static str {
-    match kind {
-        RemoteKind::Android => "ADB",
-        RemoteKind::IosWda => "iOS",
-    }
-}
-
 /// The remote section's header, naming the mesh networks running here.
 pub(super) fn mesh_header(mesh: &MeshSnapshot) -> &'static str {
     let eramesh_proxy =
         mesh.eramesh_running && !mesh.eramesh_tunnel_active && mesh.eramesh_proxy_addr.is_some();
     match (mesh.eramesh_running, mesh.tailscale_running, eramesh_proxy) {
         (true, true, true) => t(
-            "Remote (Tailscale · EraMesh Proxy)",
-            "远程设备（Tailscale · EraMesh 代理）",
+            "Remote Android (Tailscale · EraMesh Proxy)",
+            "远程 Android（Tailscale · EraMesh 代理）",
         ),
         (true, true, false) => t(
-            "Remote (Tailscale · EraMesh)",
-            "远程设备（Tailscale · EraMesh）",
+            "Remote Android (Tailscale · EraMesh)",
+            "远程 Android（Tailscale · EraMesh）",
         ),
-        (false, true, _) => t("Remote (Tailscale)", "远程设备（Tailscale）"),
-        (true, false, true) => t("Remote (EraMesh Proxy)", "远程设备（EraMesh 代理）"),
-        (true, false, false) => t("Remote (EraMesh)", "远程设备（EraMesh）"),
+        (false, true, _) => t("Remote Android (Tailscale)", "远程 Android（Tailscale）"),
+        (true, false, true) => t(
+            "Remote Android (EraMesh Proxy)",
+            "远程 Android（EraMesh 代理）",
+        ),
+        (true, false, false) => t("Remote Android (EraMesh)", "远程 Android（EraMesh）"),
         (false, false, _) => t(
-            "Remote (Tailscale / EraMesh)",
-            "远程设备（Tailscale / EraMesh）",
+            "Remote Android (Tailscale / EraMesh)",
+            "远程 Android（Tailscale / EraMesh）",
         ),
     }
 }

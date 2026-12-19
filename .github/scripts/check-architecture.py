@@ -367,6 +367,11 @@ def check_crates(root: Path, metadata: Optional[Path]) -> List[str]:
         packages = all_packages
     names = {p["name"] for p in packages}
     errors: List[str] = []
+    device_ids = {p["id"] for p in all_packages if p["name"] == "idevice" and "id" in p}
+    for node in (meta.get("resolve") or {}).get("nodes", []):
+        if node["id"] in device_ids:
+            for feature in sorted({"xctest", "wda"}.intersection(node.get("features", []))):
+                errors.append(f"USB iPhone control must not enable idevice/{feature}")
     for pkg in packages:
         name = pkg["name"]
         if name not in CRATE_DEPS:

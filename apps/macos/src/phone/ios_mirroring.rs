@@ -287,7 +287,7 @@ pub(crate) fn capture() -> Result<PhoneShot, String> {
 
 pub(crate) fn ui_tree() -> Result<PhoneTree, String> {
     Err(
-        "macOS iPhone Mirroring renders a remote video stream without exposing iOS UI hierarchy. Use computer with screenshot and coordinates, or connect the iPhone over USB with WebDriverAgent for its element tree."
+        "macOS iPhone Mirroring renders a remote video stream without exposing iOS UI hierarchy. Use computer with screenshot and coordinates."
             .to_string(),
     )
 }
@@ -362,17 +362,13 @@ pub(crate) fn perform(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOu
         }
         PhoneAction::LaunchApp(_) | PhoneAction::OpenUrl(_) | PhoneAction::ListApps => {
             return Err(
-                "iPhone Mirroring does not expose app management APIs; use Spotlight (key: menu) or tap the app icon on screen, or use USB WebDriverAgent."
+                "iPhone Mirroring does not expose app management APIs; use Spotlight (key: menu) or tap the app icon on screen."
                     .to_string(),
             );
         }
     }
 
-    Ok(ActionOutput {
-        note,
-        apps: None,
-        shot: None,
-    })
+    Ok(ActionOutput { note, apps: None })
 }
 
 pub(crate) struct IosMirroringDriver;

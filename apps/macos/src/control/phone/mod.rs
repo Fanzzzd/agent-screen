@@ -4,7 +4,7 @@
 //! `click`, `drag`, `scroll`, `type`, `key`, `listWindows`,
 //! `windowState`, `elementAction`, `launchApp`, `requestHelp`,
 //! `requestControl`, `waitForControl`, `endDisplay`) then reach the phone
-//! through [`on_display`]. Input goes to the phone over ADB, `WebDriverAgent`,
+//! through [`on_display`]. Input goes to the phone over ADB, `CoreDevice`,
 //! or `SkyLight` events posted to the mirroring or Simulator process, never
 //! through the user's pointer or keyboard.
 
@@ -483,7 +483,7 @@ pub(super) async fn use_phone(
         "reused": attachment.attempt.reused(),
         "autonomyMode": crate::autonomy::mode().as_str(),
         "phones": phones_json(core, cx),
-        "note": "Attached to a connected phone. Coordinates are screenshot pixels. computer's left_click taps, double_click double-taps, right_click long-presses, left_click_drag swipes, scroll swipes the content, type enters text, and key presses phone keys (home, back, recents, power, lock, volume_up, volume_down, mute, enter, backspace). get_window_state with window_id 1 reads the screen's numbered element tree; act_on_element presses, long-presses (show_menu), sets text or reads an element. launch_app opens an app by package or bundle id, or a URL with open. list_windows lists the phone's apps. Input goes straight to the phone and never touches the Mac's pointer or keyboard. If the user takes the phone over in the Viewer, input fails with a takeover error: call wait_for_control. Call end_display to detach.",
+        "note": attachment_note(&target),
     });
     match shot {
         Ok((shot, decoded)) => {
@@ -504,6 +504,21 @@ pub(super) async fn use_phone(
     Ok(out)
 }
 
+fn attachment_note(info: &PhoneInfo) -> String {
+    let caps = phone::caps(info);
+    let keys = caps.keys.names().join(", ");
+    let tools = if caps.element_tree {
+        "Use get_window_state with window_id 1 and act_on_element. Use launch_app with a package id and list_windows to list apps."
+    } else if info.route == agent_screen_model::phone::PhoneRoute::IosSimulator {
+        "Use screenshots and coordinates. The simulator also supports launch_app and list_windows."
+    } else {
+        "Tap app icons on the screen. If a dialog appears or the picture stalls, take a fresh screenshot before acting again."
+    };
+    format!(
+        "Attached to a phone. Use computer with screenshot pixels. left_click taps, double_click double-taps, right_click long-presses, left_click_drag swipes, scroll swipes the content, type enters text, and key presses one of: {keys}. {tools} Input goes directly to the phone. On takeover, call wait_for_control. Call end_display to detach."
+    )
+}
+
 async fn perform(
     core: &Entity<Core>,
     info: &PhoneInfo,
@@ -517,7 +532,7 @@ async fn perform(
         });
     }
     let info = info.clone();
-    off(cx, move || phone::perform(&info, &action, false))
+    off(cx, move || phone::perform(&info, &action))
         .await
         .map_err(ControlError::failed)
 }

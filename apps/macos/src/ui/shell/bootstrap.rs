@@ -117,7 +117,6 @@ pub(crate) fn start(
     let streams = Streams::new(cx);
     let phone_streams = cx.new(|_| PhoneStreams::new());
     phone::stream::set_global(&phone_streams);
-    phone::reap_leftovers();
     let shell = cx.new(|cx| {
         cx.observe(core, |shell: &mut Shell, _, cx| shell.sync(cx))
             .detach();

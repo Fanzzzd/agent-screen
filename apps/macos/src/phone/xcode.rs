@@ -58,19 +58,6 @@ pub(crate) fn full_xcode() -> Option<PathBuf> {
     found
 }
 
-/// Non-blocking estimate of whether full Xcode is installed, safe for UI
-/// threads. Honors `AGENTSCREEN_NO_XCODE=1` on `e2e`, uses the cached probe
-/// result once populated, and otherwise performs one stat check.
-pub(crate) fn cached_has_xcode() -> bool {
-    if no_xcode_override() {
-        return false;
-    }
-    if let Some((_, ref found)) = *cache().lock() {
-        return found.is_some();
-    }
-    Path::new("/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild").is_file()
-}
-
 fn probe_xcode_select() -> Option<PathBuf> {
     let out = match super::exec::run_cmd_with_timeout(
         Path::new("/usr/bin/xcode-select"),

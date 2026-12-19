@@ -1,12 +1,49 @@
 //! Setup plans for the iOS 27 `CoreDevice` route.
 
-use super::ios_wda::usb_needs_27_plan;
 use super::{
     SetupAction, SetupButton, SetupPlan, SetupTone, mirroring_button, non_empty, try_again_button,
 };
 use crate::i18n::t;
 use crate::phone::ios_mirroring;
 use agent_screen_model::ios_coredevice::{CdFailure, CdStage};
+
+pub(crate) fn usb_needs_27_plan(os_version: Option<&str>, has_mirroring: bool) -> SetupPlan {
+    let ipad = os_version.is_some_and(|v| v.starts_with("iPadOS"));
+    let mut plan = SetupPlan::new(
+        "ios-usb-needs-27",
+        if ipad {
+            t(
+                "USB control requires iPadOS 27 or later",
+                "USB 控制需要 iPadOS 27 或更高版本",
+            )
+        } else {
+            t(
+                "USB control requires iOS 27 or later",
+                "USB 控制需要 iOS 27 或更高版本",
+            )
+        },
+    );
+    if let Some(v) = os_version {
+        plan.steps
+            .push(tf!("This device runs {v}.", "此设备运行的是 {v}。").into());
+    }
+    if !ipad {
+        plan.steps.push(
+            t(
+                "If your iPhone supports iPhone Mirroring, open it on this Mac.",
+                "如果 iPhone 支持“iPhone 镜像”，请在这台 Mac 上打开它。",
+            )
+            .into(),
+        );
+        if has_mirroring {
+            plan.actions.push(mirroring_button(
+                t("Use iPhone Mirroring", "使用“iPhone 镜像”"),
+                true,
+            ));
+        }
+    }
+    plan
+}
 
 /// The setup screen for a `CoreDevice` session `stage`, or `None` once the
 /// phone is live (`Ready`).
@@ -304,7 +341,6 @@ pub(crate) fn preview_plan(code: &str) -> Option<SetupPlan> {
         "ios-usb-needs-27" => Some(usb_needs_27_plan(
             Some("iOS 18.4"),
             ios_mirroring::is_installed(),
-            false,
         )),
         _ => None,
     }

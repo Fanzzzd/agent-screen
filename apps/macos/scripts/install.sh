@@ -87,7 +87,7 @@ scripts/bundle.sh release
 built="$ROOT/target/Agent Screen.app"
 
 # Exact PIDs of the GUI app process for a bundle path (never matches
-# `AgentScreen mcp`, `AgentScreen share-ios`, etc.).
+# `AgentScreen mcp`, etc.).
 app_pids() {
   local bin="$1/Contents/MacOS/AgentScreen"
   ps -ax -o pid=,command= | awk -v bin="$bin" '
@@ -152,17 +152,7 @@ echo "install.sh: running post-install verification on $installed"
 codesign --verify --deep --strict "$installed"
 echo "verify [ok]: codesign --verify --deep --strict"
 
-# b. Camera entitlement present and true (needed for 60 FPS CoreMediaIO USB iPhone capture).
-entitlements_xml="$(codesign -d --entitlements - --xml "$installed")"
-cam_entitlement="$(printf '%s' "$entitlements_xml" | plutil -extract 'com\.apple\.security\.device\.camera' raw -)"
-if [[ "$cam_entitlement" != true ]]; then
-  echo "error: $installed is missing com.apple.security.device.camera=true entitlement (got '$cam_entitlement')" >&2
-  printf '%s\n' "$entitlements_xml" >&2
-  exit 1
-fi
-echo "verify [ok]: com.apple.security.device.camera entitlement present"
-
-# c. Bundled adb and scrcpy-server exist and are valid inside the bundle.
+# b. Bundled adb and scrcpy-server exist and are valid inside the bundle.
 adb_path="$installed/Contents/MacOS/adb"
 scrcpy_path="$installed/Contents/Resources/scrcpy-server"
 if [[ ! -x "$adb_path" || ! -s "$adb_path" ]]; then
@@ -188,7 +178,7 @@ if [[ -z "$expected_scrcpy_sha" || "$actual_scrcpy_sha" != "$expected_scrcpy_sha
 fi
 echo "verify [ok]: bundled adb ($(head -n 1 <<<"$adb_version_out")) and scrcpy-server (sha256 ok)"
 
-# d. Sparkle automatic update is disabled for local install.
+# c. Sparkle automatic update is disabled for local install.
 installed_plist="$installed/Contents/Info.plist"
 plutil -lint "$installed_plist"
 if [[ "$local_install" == 1 ]]; then
@@ -211,7 +201,7 @@ if [[ "$local_install" == 1 ]]; then
   echo "verify [ok]: Sparkle automatic checks/updates disabled for local install"
 fi
 
-# e. Wait up to 10s for diagnostics to report App: Available, and verify
+# d. Wait up to 10s for diagnostics to report App: Available, and verify
 #    displays.log does not show 'seal forged' for this launch.
 print_failure_context() {
   echo "--- diagnostics output ---" >&2

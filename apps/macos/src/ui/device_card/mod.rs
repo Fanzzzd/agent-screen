@@ -126,7 +126,7 @@ impl DeviceCard {
         let theme = theme::theme(window);
         let remote_field = cx.new(|cx| {
             ReplyField::new(
-                t("100.x.y.z:5555 or :8100", "100.x.y.z:5555 或 :8100").into(),
+                t("100.x.y.z:5555", "100.x.y.z:5555").into(),
                 (theme.label, theme.secondary, theme.accent),
                 cx,
             )
@@ -179,7 +179,7 @@ impl DeviceCard {
     }
 
     fn submit_remote(&mut self, raw: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Ok(endpoint) = parse_remote_input(raw, None) {
+        if let Ok(endpoint) = parse_remote_input(raw) {
             self.remote_error = None;
             self.remote_field
                 .update(cx, |field, cx| field.set_text("", cx));
@@ -192,8 +192,8 @@ impl DeviceCard {
         } else {
             self.remote_error = Some(
                 t(
-                    "Enter host:port (e.g. 100.x.y.z:5555 or 100.x.y.z:8100)",
-                    "请输入地址与端口（如 100.x.y.z:5555 或 100.x.y.z:8100）",
+                    "Enter host:port (e.g. 100.x.y.z:5555)",
+                    "请输入地址与端口（如 100.x.y.z:5555）",
                 )
                 .to_string(),
             );
@@ -410,8 +410,8 @@ impl DeviceCard {
             .child(guide_row(
                 t("iPhone / iPad", "iPhone / iPad"),
                 t(
-                    "Open iPhone Mirroring (no setup), or plug in over USB.",
-                    "打开“iPhone 镜像”（免配置），或通过 USB 连接。",
+                    "Use USB on iOS 27 or later, or open iPhone Mirroring.",
+                    "iOS 27 及以上版本可通过 USB 连接，也可使用“iPhone 镜像”。",
                 ),
                 crate::phone::mirroring_installed().then(|| {
                     let open_shell = self.shell.clone();

@@ -6,27 +6,25 @@ mod controls;
 mod display;
 mod ime;
 mod layout;
-mod notices;
 mod phone_card;
 mod setup_view;
 mod sheet;
 
 pub(crate) use controls::{WindowMenu, let_continue_button};
-pub(crate) use notices::phone_stream_notice_text;
 
 use crate::core::Core;
 use crate::dismissal::Item;
 use crate::mac::viewer_input;
 use crate::model::DisplayId;
 use crate::phone::setup::SetupPlan;
-use crate::phone::stream::{PhoneFrame, PhoneStreamNotice, PhoneStreams};
+use crate::phone::stream::{PhoneFrame, PhoneStreams};
 use crate::ui::shell::Shell;
 use crate::ui::stream::{NewFrame, Streams};
 use crate::ui::theme;
 use agent_screen_model::phone::{PhoneId, ViewerPointer};
 use gpui::{
-    App, Bounds, Context, Entity, FocusHandle, IntoElement, Pixels, SharedString, Styled,
-    WeakEntity, Window, canvas,
+    Bounds, Context, Entity, FocusHandle, IntoElement, Pixels, SharedString, Styled, WeakEntity,
+    Window, canvas,
 };
 use std::cell::Cell;
 use std::ops::Range;
@@ -166,10 +164,6 @@ pub(crate) struct Viewer {
     /// the status line until it times out, and how many have shown.
     phone_notice: Option<SharedString>,
     phone_notices: u64,
-    /// Degraded USB iPhone capture notice dismissed by the user for a phone.
-    phone_stream_notice_dismissed: Option<(PhoneId, PhoneStreamNotice)>,
-    /// Preview override for `debugShow phone-viewer-camera-denied` / `cmio-fallback`.
-    phone_stream_notice_preview: Option<PhoneStreamNotice>,
     /// Preview override for `debugShow phone-setup-<code>`: the Viewer shows
     /// this Setup plan even when the phone is available.
     phone_setup_preview: Option<SetupPlan>,
@@ -262,8 +256,6 @@ impl Viewer {
             phone_pointer: ViewerPointer::default(),
             phone_notice: None,
             phone_notices: 0,
-            phone_stream_notice_dismissed: None,
-            phone_stream_notice_preview: None,
             phone_setup_preview: None,
             active_setup_code: Rc::new(Cell::new(None)),
             phone_retrying: false,
@@ -289,10 +281,7 @@ impl Viewer {
         self.phone_notice = None;
     }
 
-    /// Clear dismissed/preview stream notice state when switching phones.
-    pub(crate) fn clear_phone_stream_notice_state(&mut self) {
-        self.phone_stream_notice_dismissed = None;
-        self.phone_stream_notice_preview = None;
+    pub(crate) fn clear_phone_setup_preview(&mut self) {
         self.phone_setup_preview = None;
         self.active_setup_code.set(None);
     }
@@ -310,42 +299,6 @@ impl Viewer {
     /// Code of the Setup screen the phone Viewer shows now, if any.
     pub(crate) fn setup_code(&self) -> Option<&'static str> {
         self.active_setup_code.get()
-    }
-
-    /// Preview a degraded USB iPhone stream notice for `debugShow`.
-    pub(crate) fn set_phone_stream_notice_preview(
-        &mut self,
-        notice: Option<PhoneStreamNotice>,
-        cx: &mut Context<Self>,
-    ) {
-        self.phone_stream_notice_dismissed = None;
-        self.phone_stream_notice_preview = notice;
-        cx.notify();
-    }
-
-    /// Active degraded-capture stream notice currently shown in the phone Viewer.
-    pub(crate) fn active_phone_stream_notice(&self, cx: &App) -> Option<PhoneStreamNotice> {
-        let phone_id = self.phone.as_deref()?;
-        let available = self
-            .core
-            .read(cx)
-            .phones
-            .get(phone_id)
-            .is_some_and(|p| p.info.available);
-        if !available && self.phone_stream_notice_preview.is_none() {
-            return None;
-        }
-        let live = available
-            .then(|| self.phone_streams.read(cx).stream_notice(phone_id).cloned())
-            .flatten();
-        self.phone_stream_notice_preview
-            .clone()
-            .or(live)
-            .filter(|notice| {
-                self.phone_stream_notice_dismissed
-                    .as_ref()
-                    .is_none_or(|(pid, dismissed)| pid != phone_id || dismissed != notice)
-            })
     }
 
     /// Why the phone didn't take the user's last input, while it shows.

@@ -19,7 +19,7 @@ A phone connected to this Mac (Android, iPhone over USB, iPhone Mirroring or an 
 _Avoid_: mobile display, mirrored window, device bay
 
 **Phone Route** (连接方式):
-The driver used for a Phone Screen. On USB, a trusted iPhone uses CoreDevice on iOS 27 or later and WebDriverAgent on earlier versions. The route stays fixed until the device disconnects.
+The driver used for a Phone Screen. USB control requires iOS 27 or later and uses CoreDevice. Earlier versions can use iPhone Mirroring on compatible devices. The route stays fixed until the device disconnects.
 
 **Spare**:
 An Agent Display that closed while empty and stays connected, out of sight, for the next display of its size to reuse.

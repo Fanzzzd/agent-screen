@@ -21,10 +21,6 @@ pub enum TierEvent {
     /// Explicit retry (user action or device recovery): clear backoff and open
     /// tier 0 immediately.
     Retry,
-    /// Non-disruptive promotion probe of tier 0 while running live on a lower
-    /// tier (for example, Peek -> Viewer upgrade while Camera permission is
-    /// pending).
-    PromoteNow,
     /// Subscribers cleared or phone unavailable: return to idle and invalidate
     /// every previous generation.
     Stop,
@@ -188,30 +184,9 @@ impl TierPolicy {
                 self.state = TierState::Idle;
                 TierAction::None
             }
-            TierEvent::PromoteNow => self.on_promote_now(),
             TierEvent::Live { generation } => self.on_live(generation, now),
             TierEvent::Fault { generation } => self.on_fault(generation, now),
             TierEvent::Tick => self.on_tick(now),
-        }
-    }
-
-    fn on_promote_now(&mut self) -> TierAction {
-        match self.state {
-            TierState::Live {
-                tier, generation, ..
-            } if tier > 0 && self.tiers > 0 => {
-                let probe_gen = self.alloc_gen();
-                self.state = TierState::Promoting {
-                    active_tier: tier,
-                    active_gen: generation,
-                    probe_gen,
-                };
-                TierAction::Promote {
-                    tier: 0,
-                    generation: probe_gen,
-                }
-            }
-            _ => TierAction::None,
         }
     }
 
@@ -371,7 +346,6 @@ mod tests {
             (TierEvent::Live { generation: 1 }, s(1), TierAction::None),
             (TierEvent::Tick, s(16), TierAction::None),
             (TierEvent::Tick, s(60), TierAction::None),
-            (TierEvent::PromoteNow, s(61), TierAction::None),
         ];
         for (ev, now, want) in steps {
             assert_eq!(policy.step(ev, now), want, "event {ev:?} at {now:?}");
@@ -696,35 +670,35 @@ mod tests {
 
         // Promoting (active gen 2, probe gen 3) ignores gen 1 and gen 99.
         assert_eq!(
-            policy.step(TierEvent::PromoteNow, s(3)),
+            policy.step(TierEvent::Tick, s(17)),
             TierAction::Promote {
                 tier: 0,
                 generation: 3
             }
         );
         assert_eq!(
-            policy.step(TierEvent::Fault { generation: 1 }, s(4)),
+            policy.step(TierEvent::Fault { generation: 1 }, s(18)),
             TierAction::None
         );
         assert_eq!(
-            policy.step(TierEvent::Live { generation: 1 }, s(4)),
+            policy.step(TierEvent::Live { generation: 1 }, s(18)),
             TierAction::None
         );
         assert_eq!(
-            policy.step(TierEvent::Fault { generation: 99 }, s(4)),
+            policy.step(TierEvent::Fault { generation: 99 }, s(18)),
             TierAction::None
         );
 
         // Stop invalidates both active gen 2 and probe gen 3.
-        assert_eq!(policy.step(TierEvent::Stop, s(5)), TierAction::None);
+        assert_eq!(policy.step(TierEvent::Stop, s(19)), TierAction::None);
         assert_eq!(policy.state(), TierState::Idle);
         for old in [1, 2, 3] {
             assert_eq!(
-                policy.step(TierEvent::Fault { generation: old }, s(6)),
+                policy.step(TierEvent::Fault { generation: old }, s(20)),
                 TierAction::None
             );
             assert_eq!(
-                policy.step(TierEvent::Live { generation: old }, s(6)),
+                policy.step(TierEvent::Live { generation: old }, s(20)),
                 TierAction::None
             );
         }
@@ -738,7 +712,6 @@ mod tests {
             TierEvent::Start,
             TierEvent::Tick,
             TierEvent::Retry,
-            TierEvent::PromoteNow,
             TierEvent::Live { generation: 1 },
             TierEvent::Fault { generation: 1 },
             TierEvent::Stop,

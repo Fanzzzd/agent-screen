@@ -1,25 +1,9 @@
 //! TCP to a remote phone, through EraMesh's SOCKS5 proxy when EraMesh runs in System Proxy mode.
 
-use super::endpoints::current_mesh;
-use agent_screen_model::remote_phone::{
-    MeshNetwork, classify_host_network, classify_socks5_reply, encode_socks5_connect_request,
-    eramesh_socks5_proxy_for as select_eramesh_socks5_proxy,
-};
+use agent_screen_model::remote_phone::{classify_socks5_reply, encode_socks5_connect_request};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-
-/// Return the local EraMesh SOCKS5 proxy address to dial `host` through when
-/// EraMesh runs in System Proxy mode without an active kernel TUN route.
-/// Refreshes the mesh snapshot lazily once if cold (for example during
-/// background phone discovery before Add Device has been opened).
-pub(crate) fn eramesh_socks5_proxy_for(host: &str) -> Option<String> {
-    if classify_host_network(host) != MeshNetwork::EraMesh {
-        return None;
-    }
-    let mesh = current_mesh();
-    select_eramesh_socks5_proxy(host, &mesh).map(ToOwned::to_owned)
-}
 
 /// Dial `(host, port)` over RFC 1928 SOCKS5 no-auth `CONNECT` through `proxy_addr`.
 pub(crate) async fn connect_via_socks5(
@@ -101,34 +85,6 @@ pub(crate) async fn connect_via_socks5(
     .map_err(|_| format!("Timed out connecting to {host}:{port} via EraMesh proxy {proxy_addr}."))?
 }
 
-/// Dial `(host, port)` directly, or automatically via EraMesh's local SOCKS5
-/// proxy when EraMesh is in System Proxy mode without a kernel TUN route.
-pub(crate) async fn connect_tcp_maybe_proxy(
-    host: &str,
-    port: u16,
-    timeout: Duration,
-) -> Result<TcpStream, String> {
-    if let Some(proxy_addr) = eramesh_socks5_proxy_for(host) {
-        return connect_via_socks5(&proxy_addr, host, port, timeout).await;
-    }
-    let stream = tokio::time::timeout(timeout, TcpStream::connect((host, port)))
-        .await
-        .map_err(|_| format!("Timed out connecting to {host}:{port}."))?
-        .map_err(|err| match err.kind() {
-            std::io::ErrorKind::ConnectionRefused => format!(
-                "Reached {host}, but port {port} refused (start WebDriverAgent or AgentScreen share-ios on the remote side)."
-            ),
-            std::io::ErrorKind::HostUnreachable | std::io::ErrorKind::NetworkUnreachable => {
-                format!("Host {host} is unreachable (check Tailscale or EraMesh connection).")
-            }
-            _ => format!("TCP connect to {host}:{port} failed: {err}"),
-        })?;
-    if let Err(err) = stream.set_nodelay(true) {
-        tracing::warn!("remote: failed to enable TCP_NODELAY on {host}:{port}: {err}");
-    }
-    Ok(stream)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,7 +133,7 @@ mod tests {
 
             let (ok_proxy, ok_task) = spawn_mock_socks5(0x00).await;
             let mut stream =
-                connect_via_socks5(&ok_proxy, "iphone.mesh", 8100, Duration::from_secs(2))
+                connect_via_socks5(&ok_proxy, "pixel.mesh", 5555, Duration::from_secs(2))
                     .await
                     .unwrap();
             stream.write_all(b"ping").await.unwrap();
@@ -190,7 +146,7 @@ mod tests {
             let err4 = connect_via_socks5(
                 &unreach_proxy,
                 "10.223.179.181",
-                8100,
+                5555,
                 Duration::from_secs(2),
             )
             .await
@@ -202,13 +158,13 @@ mod tests {
             let err5 = connect_via_socks5(
                 &refused_proxy,
                 "10.223.136.171",
-                8100,
+                5555,
                 Duration::from_secs(2),
             )
             .await
             .unwrap_err();
             assert!(
-                err5.contains("port 8100 refused"),
+                err5.contains("port 5555 refused"),
                 "unexpected 0x05 error: {err5}"
             );
             refused_task.await.ok();

@@ -231,10 +231,10 @@ fn live_scroll_queue_coalesces_backlog() {
 #[test]
 fn viewer_input_queue_coalesces_drags_and_types_while_preserving_down_and_up() {
     let info = PhoneInfo {
-        id: "ios-usb:udid-1".into(),
-        platform: PhonePlatform::IosUsb,
-        route: PhoneRoute::IosWda,
-        name: "iPhone".into(),
+        id: "android:udid-1".into(),
+        platform: PhonePlatform::Android,
+        route: PhoneRoute::Adb,
+        name: "Pixel".into(),
         serial: "udid-1".into(),
         os_version: None,
         screen_size: (1179, 2556),
@@ -256,29 +256,15 @@ fn viewer_input_queue_coalesces_drags_and_types_while_preserving_down_and_up() {
     }
     assert!(matches!(q.pop_front(), Some(ViewerQueueItem::Job(_))));
 
-    q.push_type(info.clone(), "h".into(), false, None);
-    q.push_type(info.clone(), "i".into(), false, None);
-    q.push_type(info.clone(), "!".into(), false, None);
-    q.push_type(info, "?".into(), true, None);
-    assert_eq!(q.items.len(), 2);
-    match q.pop_front() {
-        Some(ViewerQueueItem::Type {
-            text, screenshot, ..
-        }) => {
-            assert_eq!(text, "hi!");
-            assert!(!screenshot);
-        }
-        _ => panic!("expected batched Type"),
-    }
-    match q.pop_front() {
-        Some(ViewerQueueItem::Type {
-            text, screenshot, ..
-        }) => {
-            assert_eq!(text, "?");
-            assert!(screenshot);
-        }
-        _ => panic!("expected screenshot Type"),
-    }
+    q.push_type(info.clone(), "h".into(), None);
+    q.push_type(info.clone(), "i".into(), None);
+    q.push_type(info.clone(), "!".into(), None);
+    q.push_job(Box::new(|| {}));
+    q.push_type(info, "?".into(), None);
+    assert_eq!(q.items.len(), 3);
+    assert!(matches!(q.pop_front(), Some(ViewerQueueItem::Type { text, .. }) if text == "hi!"));
+    assert!(matches!(q.pop_front(), Some(ViewerQueueItem::Job(_))));
+    assert!(matches!(q.pop_front(), Some(ViewerQueueItem::Type { text, .. }) if text == "?"));
 }
 
 #[test]
@@ -313,10 +299,10 @@ fn coalesced_swipe_scroll_maps_accumulated_deltas_to_direction_and_clamped_amoun
 )]
 fn swipe_scroll_queue_scales_pixels_debounces_caps_reverses_and_drops_post_ended_momentum() {
     let info = PhoneInfo {
-        id: "ios-usb:udid-scroll".into(),
-        platform: PhonePlatform::IosUsb,
-        route: PhoneRoute::IosWda,
-        name: "iPhone".into(),
+        id: "android:udid-scroll".into(),
+        platform: PhonePlatform::Android,
+        route: PhoneRoute::Adb,
+        name: "Pixel".into(),
         serial: "udid-scroll".into(),
         os_version: None,
         screen_size: (1179, 2556),

@@ -118,16 +118,10 @@ if [[ "$(plutil -extract SUEnableAutomaticChecks raw "$plist")" != true ]] ||
   exit 1
 fi
 # Notarization wants the hardened runtime and a secure timestamp.
-codesign --force --options runtime --timestamp --entitlements "$ROOT/apps/macos/resources/AgentScreen.entitlements" --sign "$identity" "$app"
+codesign --force --options runtime --timestamp --sign "$identity" "$app"
 codesign --verify --deep --strict "$app"
 codesign --verify --strict "$app/Contents/MacOS/agent-screen-colorsync"
 codesign --verify --strict "$app/Contents/MacOS/adb"
-entitlements_xml="$(codesign -d --entitlements - --xml "$app")"
-cam_entitlement="$(printf '%s' "$entitlements_xml" | plutil -extract 'com\.apple\.security\.device\.camera' raw -)"
-if [[ "$cam_entitlement" != true ]]; then
-  echo "error: release bundle is missing com.apple.security.device.camera=true entitlement (got '$cam_entitlement')" >&2
-  exit 1
-fi
 
 dmg="$target/AgentScreen-$version.dmg"
 stage="$(mktemp -d)"
