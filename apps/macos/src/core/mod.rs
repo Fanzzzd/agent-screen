@@ -29,7 +29,7 @@ use agent_screen_model::budget::{ColorState, Holds, Keeper, Keeps, MadeLimit, Ma
 use agent_screen_model::phone::{PhoneId, PhoneInfo, Phones};
 use agent_screen_model::phone_tree::PhoneTree;
 use agent_screen_model::retry::Backoff;
-use gpui::{App, AsyncApp, Context, Entity};
+use gpui::{App, AppContext, AsyncApp, Context, Entity};
 use phones::{load_dismissed_phones_into, save_dismissed_phones};
 use rustc_hash::{FxHashMap, FxHashSet};
 use spares::{MADE, MADE_WINDOW, evacuate_spare_windows};
@@ -74,6 +74,7 @@ pub(crate) struct Core {
     /// Connected physical and simulated phones (Android ADB, iPhone USB,
     /// iPhone Mirroring, iOS Simulator).
     pub phones: Phones,
+    pub phone_streams: Entity<crate::phone::stream::PhoneStreams>,
     /// Last UI accessibility tree read per phone, used by `elementAction` on a phone handle.
     pub phone_trees: HashMap<PhoneId, PhoneTree>,
     /// Pending user approval cards for `useDisplay` with `phone`, keyed by request id.
@@ -216,7 +217,7 @@ const RECLAIM_DELAY: Duration = Duration::from_secs(3);
 const RECLAIM_EVERY: Duration = Duration::from_mins(30);
 
 impl Core {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(cx: &mut Context<Self>) -> Self {
         let park = crate::park_side::load();
         display::set_side(park.side);
         let mut displays = Displays::default();
@@ -231,6 +232,7 @@ impl Core {
         Self {
             displays,
             phones,
+            phone_streams: cx.new(|_| crate::phone::stream::PhoneStreams::new()),
             phone_trees: HashMap::new(),
             phone_access_waiters: FxHashMap::default(),
             phone_control_waiters: HashMap::new(),

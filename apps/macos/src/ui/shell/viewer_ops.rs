@@ -2,6 +2,7 @@ use super::{By, Shell, contains, fit_into, keep_inside, pixels, rect};
 use crate::mac::native;
 use crate::mac::viewer_input;
 use crate::model::{DisplayId, Rect};
+use crate::phone::stream::PhoneSurface;
 use crate::ui::viewer::Viewer;
 use gpui::{App, Context};
 use objc2::rc::Retained;
@@ -140,7 +141,7 @@ impl Shell {
             self.phone_direct_input(phone_id, input, cx);
         }
         if self.viewer_phone.take().is_some() {
-            self.stop_phone_subscriber("viewer", cx);
+            self.stop_phone_subscriber(PhoneSurface::Viewer, cx);
         }
         self.viewer_display = Some(id);
         let count = self
@@ -323,7 +324,7 @@ impl Shell {
                 .update(cx, |s, cx| s.want(id, "viewer", 0, (0, 0), cx));
         }
         if self.viewer_phone.take().is_some() {
-            self.stop_phone_subscriber("viewer", cx);
+            self.stop_phone_subscriber(PhoneSurface::Viewer, cx);
         }
         self.viewer_generation += 1;
         let generation = self.viewer_generation;

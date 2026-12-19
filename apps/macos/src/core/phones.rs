@@ -121,7 +121,7 @@ impl Core {
         self.phone_trees.remove(phone_id);
         // The user may still watch it in the Viewer or Peek: their
         // tunnel stays until those close (`Shell::stop_phone_subscriber`).
-        if !crate::phone::shown(phone_id, cx) {
+        if !self.phone_streams.read(cx).wanted(phone_id) {
             crate::phone::released(phone_id);
         }
         if had {
@@ -219,7 +219,7 @@ impl Core {
             }
         }
         for id in &released {
-            if !crate::phone::shown(id, cx) {
+            if !self.phone_streams.read(cx).wanted(id) {
                 crate::phone::released(id);
             }
             self.phone_trees.remove(id);

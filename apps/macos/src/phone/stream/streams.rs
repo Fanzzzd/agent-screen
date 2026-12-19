@@ -1,16 +1,14 @@
 //! The [`PhoneStreams`] registry: which surfaces want which phone, the latest
 //! frame per phone, and one supervisor per wanted phone.
 
-use super::entry::{PhoneEntry, alloc_generation};
-use super::slot::{LatestPhoneFrame, SendPixelBuffer};
-use super::{PhoneFrame, supervisor, tiers};
+use super::entry::PhoneEntry;
+use super::{PhoneFrame, PhoneSurface, supervisor, tiers};
 use agent_screen_model::phone::{PhoneId, PhoneInfo};
 use core_video::pixel_buffer::CVPixelBuffer;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{Context, EventEmitter};
 use std::collections::HashMap;
-use std::sync::Arc;
 
 pub(crate) struct PhoneStreams {
     entries: HashMap<PhoneId, PhoneEntry>,
@@ -80,7 +78,7 @@ impl PhoneStreams {
                 let tier = e.active_tier;
                 let transport = match tier {
                     Some(name) => tiers::transport_label(name),
-                    None if e.running && e.unavailable => "unavailable",
+                    None if e.signal_tx.is_some() && e.unavailable => "unavailable",
                     None => "none",
                 };
                 let value = serde_json::json!({
@@ -88,7 +86,7 @@ impl PhoneStreams {
                     "tier": tier,
                     "live": e.active_live,
                     "frames": e.latest.count(),
-                    "wants": e.wants.keys().copied().collect::<Vec<_>>(),
+                    "wants": e.wants,
                 });
                 (id.clone(), value)
             })
@@ -96,91 +94,41 @@ impl PhoneStreams {
         serde_json::Value::Object(map)
     }
 
-    /// The latest-frame slot for `id`, creating an unwatched entry if needed.
-    fn latest_for(&mut self, id: &PhoneId) -> Arc<LatestPhoneFrame> {
-        self.entries
-            .entry(id.clone())
-            .or_insert_with(|| PhoneEntry::new(None))
-            .latest
-            .clone()
-    }
-
-    /// Store an already-decoded pixel buffer into the live UI frame cache
-    /// synchronously on the main thread.
-    pub(crate) fn push_pixel_buffer(
-        &mut self,
-        id: &str,
-        pb: SendPixelBuffer,
-        cx: &mut Context<Self>,
-    ) {
-        let id: PhoneId = id.to_owned();
-        let tx = self.ensure_wake_pump(cx);
-        let latest = self.latest_for(&id);
-        if latest.store(pb, latest.epoch())
-            && let Err(err) = latest.wake(&tx, &id)
-        {
-            tracing::warn!(
-                "phone stream {id}: wake channel send failed in push_pixel_buffer: {err}"
-            );
-        }
-    }
-
-    /// Subscribe or unsubscribe `who` for live streaming of `info`.
-    /// `interval_ms == 0` unsubscribes `who`.
-    pub(crate) fn want(
-        &mut self,
-        info: PhoneInfo,
-        who: &'static str,
-        interval_ms: u64,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn subscribe(&mut self, info: PhoneInfo, who: PhoneSurface, cx: &mut Context<Self>) {
         let tx = self.ensure_wake_pump(cx);
         let id = info.id.clone();
         let next_gen = &mut self.next_generation;
         let entry = self
             .entries
             .entry(id.clone())
-            .or_insert_with(|| PhoneEntry::new(Some(info.clone())));
+            .or_insert_with(|| PhoneEntry::new(info.clone()));
         let prev_mode = entry.surface_mode();
-        let prev = entry.info.as_ref().map(|i| (i.route, i.available));
-        entry.info = Some(info);
-        if interval_ms > 0 {
-            entry.wants.insert(who, interval_ms);
-        } else {
-            entry.wants.remove(who);
-        }
-        if entry.wants.is_empty() {
-            entry.stop_state(next_gen);
-            return;
-        }
-        let next = entry.info.as_ref().map(|i| (i.route, i.available));
-        if entry.running && (prev_mode != entry.surface_mode() || prev != next) {
-            entry.wake_supervisor();
-        }
-        if !entry.running {
-            entry.running = true;
-            let generation = alloc_generation(next_gen);
-            entry.generation = generation;
-            let (sig_tx, sig_rx) = mpsc::unbounded();
-            entry.signal_tx = Some(sig_tx);
+        let changed = entry.info.available != info.available || entry.info.route != info.route;
+        entry.info = info;
+        entry.wants.insert(who);
+        if entry.signal_tx.is_some() {
+            if prev_mode != entry.surface_mode() || changed {
+                entry.wake_supervisor();
+            }
+        } else if let Some((generation, sig_rx)) = entry.restart(next_gen) {
             supervisor::spawn(id, generation, tx, sig_rx, cx);
         }
     }
 
-    pub(crate) fn stop_subscriber(&mut self, who: &'static str) {
+    pub(crate) fn stop_subscriber(&mut self, who: PhoneSurface) {
         self.keep_subscriber(who, &[]);
     }
 
     /// Unsubscribe `who` from every phone but `keep`, leaving kept streams
     /// running (for example Peek swapping which entry of one iPhone it shows).
-    pub(crate) fn keep_subscriber(&mut self, who: &'static str, keep: &[PhoneId]) {
+    pub(crate) fn keep_subscriber(&mut self, who: PhoneSurface, keep: &[PhoneId]) {
         let next_gen = &mut self.next_generation;
         for (id, entry) in &mut self.entries {
-            if keep.contains(id) || !entry.wants.contains_key(who) {
+            if keep.contains(id) || !entry.wants.contains(&who) {
                 continue;
             }
             let prev_mode = entry.surface_mode();
-            entry.wants.remove(who);
+            entry.wants.remove(&who);
             if entry.wants.is_empty() {
                 entry.stop_state(next_gen);
             } else if prev_mode != entry.surface_mode() {
@@ -196,10 +144,9 @@ impl PhoneStreams {
         let Some(entry) = self.entries.get_mut(&info.id) else {
             return false;
         };
-        let prev_avail = entry.info.as_ref().is_some_and(|i| i.available);
-        let prev_route = entry.info.as_ref().map(|i| i.route);
-        let route_changed = prev_route.is_some_and(|r| r != info.route);
-        entry.info = Some(info.clone());
+        let prev_avail = entry.info.available;
+        let route_changed = entry.info.route != info.route;
+        entry.info.clone_from(info);
         if !prev_avail && info.available {
             entry.recovery_seq = entry.recovery_seq.wrapping_add(1);
             entry.wake_supervisor();
@@ -229,19 +176,8 @@ impl PhoneStreams {
         let entry = self.entries.get_mut(id)?;
         entry.latest.bump_epoch();
         entry.clear_status();
-        entry.signal_tx = None;
         entry.recovery_seq = entry.recovery_seq.wrapping_add(1);
-        let generation = alloc_generation(&mut self.next_generation);
-        entry.generation = generation;
-        if entry.wants.is_empty() {
-            entry.running = false;
-            None
-        } else {
-            entry.running = true;
-            let (sig_tx, sig_rx) = mpsc::unbounded();
-            entry.signal_tx = Some(sig_tx);
-            Some((generation, sig_rx))
-        }
+        entry.restart(&mut self.next_generation)
     }
 
     /// Restart streaming for `id` with cleared retry backoff without dropping
@@ -254,10 +190,8 @@ impl PhoneStreams {
     }
 
     pub(crate) fn drop_phone(&mut self, id: &str) {
-        if let Some(mut entry) = self.entries.remove(id) {
+        if let Some(entry) = self.entries.remove(id) {
             entry.latest.bump_epoch();
-            entry.generation = entry.generation.wrapping_add(1);
-            entry.signal_tx = None;
         }
     }
 }
@@ -286,19 +220,46 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_belongs_to_its_remaining_surfaces_until_the_last_one_closes() {
+        let mut streams = PhoneStreams::new();
+        let id = "ios-usb:shared";
+        let mut entry = PhoneEntry::new(sample_info(id, PhoneRoute::IosCoreDevice, true));
+        entry
+            .wants
+            .extend([PhoneSurface::Card, PhoneSurface::Viewer, PhoneSurface::Peek]);
+        let (generation, _rx) = entry.restart(&mut streams.next_generation).unwrap();
+        streams.entries.insert(id.into(), entry);
+        assert_eq!(
+            streams.debug()[id]["wants"],
+            serde_json::json!(["viewer", "peek", "card"])
+        );
+
+        streams.stop_subscriber(PhoneSurface::Viewer);
+        streams.stop_subscriber(PhoneSurface::Peek);
+        assert!(streams.wanted(id));
+        let entry = &streams.entries[id];
+        assert_eq!(entry.surface_mode(), tiers::SurfaceMode::Peek);
+        assert!(entry.snapshot(generation).is_some());
+
+        streams.stop_subscriber(PhoneSurface::Card);
+        assert!(!streams.wanted(id));
+        let entry = &streams.entries[id];
+        assert!(entry.snapshot(generation).is_none());
+        assert!(entry.signal_tx.is_none());
+    }
+
+    #[test]
     fn retry_preserves_wants_and_debug_exposes_both_transport_and_tier() {
         let mut streams = PhoneStreams::new();
         let id = "ios-usb:udid-1".to_string();
-        let mut entry = PhoneEntry::new(Some(sample_info(&id, PhoneRoute::IosCoreDevice, true)));
-        entry.wants.insert("viewer", 90);
-        entry.wants.insert("peek", 1200);
-        entry.wants.insert("card", 250);
+        let mut entry = PhoneEntry::new(sample_info(&id, PhoneRoute::IosCoreDevice, true));
+        entry.wants.insert(PhoneSurface::Viewer);
+        entry.wants.insert(PhoneSurface::Peek);
+        entry.wants.insert(PhoneSurface::Card);
         entry.active_tier = Some("cd-hevc");
         entry.active_live = true;
-        entry.running = true;
-        entry.generation = 1;
+        let (_generation, _rx) = entry.restart(&mut streams.next_generation).unwrap();
         streams.entries.insert(id.clone(), entry);
-        streams.next_generation = 2;
 
         let dbg = streams.debug();
         assert_eq!(dbg[&id]["transport"], "cd-hevc");
@@ -314,10 +275,10 @@ mod tests {
         assert_eq!(entry.recovery_seq, 1);
         assert!(entry.active_tier.is_none());
         assert!(!entry.active_live);
-        assert!(entry.running);
-        assert_eq!(entry.wants.get("viewer"), Some(&90));
-        assert_eq!(entry.wants.get("peek"), Some(&1200));
-        assert_eq!(entry.wants.get("card"), Some(&250));
+        assert!(entry.signal_tx.is_some());
+        assert!(entry.wants.contains(&PhoneSurface::Viewer));
+        assert!(entry.wants.contains(&PhoneSurface::Peek));
+        assert!(entry.wants.contains(&PhoneSurface::Card));
 
         // Transition available: true -> false clears latest + bumps epoch.
         let epoch_before = entry.latest.epoch();
@@ -336,6 +297,6 @@ mod tests {
         assert!(streams.prepare_retry(&id).is_none());
         let entry = &streams.entries[&id];
         assert_eq!(entry.generation, 3);
-        assert!(!entry.running);
+        assert!(entry.signal_tx.is_none());
     }
 }

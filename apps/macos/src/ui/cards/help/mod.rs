@@ -192,9 +192,18 @@ impl HelpCard {
         true
     }
 
+    /// Invalidate button bounds even when the window hides without another paint.
+    pub(crate) fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        kit::forget_painted();
+        self.display = None;
+        self.phone = None;
+        self.input_queue = false;
+        self.close_reply(window, cx);
+        cx.notify();
+    }
+
     /// Put the field away, draft and all, and give the keyboard back to
-    /// the user's app. The Shell calls it too whenever the card hides or
-    /// shows something else, which it may do without a render.
+    /// the user's app.
     pub(crate) fn close_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(ns) = native::ns_window(window) {
             native::card_keys_for(&ns, false);

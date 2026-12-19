@@ -1,11 +1,12 @@
 //! One phone's stream state: its subscribers, latest frame, and what its
 //! supervisor last reported.
 
+use super::PhoneSurface;
 use super::slot::LatestPhoneFrame;
 use super::tiers::SurfaceMode;
 use agent_screen_model::phone::{PhoneInfo, PhoneRoute};
 use futures::channel::mpsc;
-use std::collections::HashMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// What a supervisor publishes back onto its [`PhoneEntry`] after each round.
@@ -35,9 +36,8 @@ pub(super) enum ValidCheck {
 }
 
 pub(super) struct PhoneEntry {
-    pub(super) info: Option<PhoneInfo>,
-    /// Subscribers (`"peek"`, `"viewer"`, `"card"`) mapped to desired interval ms.
-    pub(super) wants: HashMap<&'static str, u64>,
+    pub(super) info: PhoneInfo,
+    pub(super) wants: BTreeSet<PhoneSurface>,
     pub(super) latest: Arc<LatestPhoneFrame>,
     /// Name of the currently active `StreamTier`, if any.
     pub(super) active_tier: Option<&'static str>,
@@ -45,7 +45,6 @@ pub(super) struct PhoneEntry {
     pub(super) active_live: bool,
     /// True while every tier has failed and the supervisor is in 15 s backoff.
     pub(super) unavailable: bool,
-    pub(super) running: bool,
     pub(super) generation: u64,
     /// Bumped on `available: false -> true` or explicit `retry()`.
     pub(super) recovery_seq: u64,
@@ -61,15 +60,14 @@ pub(super) fn alloc_generation(counter: &mut u64) -> u64 {
 }
 
 impl PhoneEntry {
-    pub(super) fn new(info: Option<PhoneInfo>) -> Self {
+    pub(super) fn new(info: PhoneInfo) -> Self {
         Self {
             info,
-            wants: HashMap::new(),
+            wants: BTreeSet::new(),
             latest: Arc::new(LatestPhoneFrame::new()),
             active_tier: None,
             active_live: false,
             unavailable: false,
-            running: false,
             generation: 0,
             recovery_seq: 0,
             signal_tx: None,
@@ -77,7 +75,7 @@ impl PhoneEntry {
     }
 
     pub(super) fn surface_mode(&self) -> SurfaceMode {
-        if self.wants.contains_key("viewer") {
+        if self.wants.contains(&PhoneSurface::Viewer) {
             SurfaceMode::Viewer
         } else {
             SurfaceMode::Peek
@@ -99,10 +97,23 @@ impl PhoneEntry {
         self.unavailable = false;
     }
 
+    pub(super) fn restart(
+        &mut self,
+        next_gen: &mut u64,
+    ) -> Option<(u64, mpsc::UnboundedReceiver<()>)> {
+        self.generation = alloc_generation(next_gen);
+        self.signal_tx = None;
+        if self.wants.is_empty() {
+            return None;
+        }
+        let (tx, rx) = mpsc::unbounded();
+        self.signal_tx = Some(tx);
+        Some((self.generation, rx))
+    }
+
     pub(super) fn stop_state(&mut self, next_gen: &mut u64) {
         self.latest.bump_epoch();
         self.generation = alloc_generation(next_gen);
-        self.running = false;
         self.clear_status();
         self.signal_tx = None;
     }
@@ -118,7 +129,7 @@ impl PhoneEntry {
             return None;
         }
         Some(Snapshot {
-            info: self.info.clone()?,
+            info: self.info.clone(),
             expected_epoch: self.latest.epoch(),
             latest: self.latest.clone(),
             recovery_seq: self.recovery_seq,
@@ -135,9 +146,7 @@ impl PhoneEntry {
         if !self.owned_by(generation) {
             return ValidCheck::Gone;
         }
-        if !self.info.as_ref().is_some_and(|i| i.available)
-            || self.latest.epoch() != expected_epoch
-            || self.info.as_ref().map(|i| i.route) != Some(route)
+        if !self.info.available || self.latest.epoch() != expected_epoch || self.info.route != route
         {
             return ValidCheck::Changed;
         }

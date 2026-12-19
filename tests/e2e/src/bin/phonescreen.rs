@@ -174,6 +174,12 @@ fn input_reaches_phone(control: &Control, d: u64) -> Result<()> {
         actions.to_string(),
     );
     let shot = control.call("screenshot", json!({ "displayId": d }))?;
+    let state = control.call("debugPhones", json!({}))?;
+    check(
+        "agent screenshots do not populate an unwatched phone stream",
+        state["phoneStreams"][PHONE].is_null(),
+        state["phoneStreams"][PHONE].to_string(),
+    );
     check(
         "screenshot returns the phone's picture",
         shot["width"] == 1080 && shot["data"].as_str().is_some(),

@@ -16,7 +16,6 @@ struct CdHevcTransport {
     /// while the session still feeds this stream.
     frame_cb: ios_cd::video::FrameCallback,
     sink: FrameSink,
-    ever_live: bool,
 }
 
 impl StreamTransport for CdHevcTransport {
@@ -24,10 +23,7 @@ impl StreamTransport for CdHevcTransport {
         if let ios_cd::session::SessionState::Failed(failure) = self.handle.state() {
             return StreamHealth::Ended(StreamFault::plain(failure.summary_en()));
         }
-        if self.sink.published_count() > 0 || self.handle.frames_decoded() > 0 {
-            self.ever_live = true;
-        }
-        if self.ever_live {
+        if self.sink.published_count() > 0 {
             StreamHealth::Live
         } else {
             StreamHealth::Starting
@@ -69,7 +65,6 @@ pub(super) fn open(
             handle,
             frame_cb,
             sink: ctx.sink,
-            ever_live: false,
         })),
         Ok(Err(detail)) => {
             tracing::warn!("phone stream {udid}: cd-hevc open failed: {detail}");

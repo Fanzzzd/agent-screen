@@ -3,6 +3,7 @@
 
 use super::super::Shell;
 use crate::phone;
+use crate::phone::stream::PhoneSurface;
 use agent_screen_model::phone::PhoneId;
 use gpui::Context;
 use std::time::Duration;
@@ -152,7 +153,7 @@ impl Shell {
             let info = self.core.read(cx).phones.get(id).map(|p| p.info.clone());
             if let Some(info) = info {
                 self.phone_streams
-                    .update(cx, |s, cx| s.want(info, "viewer", 90, cx));
+                    .update(cx, |s, cx| s.subscribe(info, PhoneSurface::Viewer, cx));
             }
         }
         if let Some((viewer, _)) = &self.viewer {

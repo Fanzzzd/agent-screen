@@ -114,10 +114,3 @@ pub(crate) fn perform(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOu
 pub(crate) fn dispatch_direct(info: &PhoneInfo, input: DirectInput) -> Result<(), String> {
     hub::live_input(info, input).map_err(Into::into)
 }
-
-/// Whether Peek, the Viewer or the Help Card shows phone `id`, which
-/// keeps its stream and connections alive after its Agent Session ends.
-/// Main thread only.
-pub(crate) fn shown(id: &str, cx: &gpui::App) -> bool {
-    stream::global().is_some_and(|s| s.read(cx).wanted(id))
-}

@@ -243,13 +243,6 @@ impl SharedTelemetry {
         self.lock().first_download
     }
 
-    pub(super) fn frames_decoded(&self) -> u64 {
-        self.lock()
-            .video_stats
-            .as_ref()
-            .map_or(0, |vs| vs.frames_decoded.load(Ordering::Relaxed))
-    }
-
     pub(super) fn debug_json(&self) -> Value {
         let g = self.lock();
         let (fps, frames_decoded, decode_errors, dims) = match &g.video_stats {

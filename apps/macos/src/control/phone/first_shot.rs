@@ -1,20 +1,34 @@
 use super::{AsyncApp, AttachAttempt, Core, Entity, PhoneInfo, PhonePlatform, off, phone};
 use crate::phone::{FirstShotError, RouteCheck};
+use base64::Engine;
+
+pub(super) struct Screenshot {
+    pub width: u32,
+    pub height: u32,
+    pub data: String,
+}
+
+impl From<phone::PhoneShot> for Screenshot {
+    fn from(shot: phone::PhoneShot) -> Self {
+        Self {
+            width: shot.width,
+            height: shot.height,
+            data: base64::engine::general_purpose::STANDARD.encode(shot.png),
+        }
+    }
+}
 
 pub(super) struct FirstShot {
     pub check: RouteCheck,
-    pub result: Result<(phone::PhoneShot, Option<phone::stream::SendPixelBuffer>), FirstShotError>,
+    pub result: Result<Screenshot, FirstShotError>,
 }
 
 fn first_screenshot(target: &PhoneInfo) -> FirstShot {
     let (check, result) = phone::capture_for_attach(target);
-    let result = result.map(|shot| {
-        let decoded = phone::frame::decode_to_pixel_buffer(&shot.png, Some(1080))
-            .ok()
-            .map(|(pb, _, _)| phone::stream::SendPixelBuffer(pb));
-        (shot, decoded)
-    });
-    FirstShot { check, result }
+    FirstShot {
+        check,
+        result: result.map(Screenshot::from),
+    }
 }
 
 pub(super) async fn capture(

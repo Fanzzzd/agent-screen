@@ -5,6 +5,7 @@ use super::{By, DebugPointerEvent, Shell, fit_into, rect};
 use crate::mac::native;
 use crate::mac::viewer_input;
 use crate::phone;
+use crate::phone::stream::PhoneSurface;
 use crate::ui::peek;
 use crate::ui::viewer::{self, Viewer};
 use agent_screen_model::phone::PhoneId;
@@ -226,7 +227,7 @@ impl Shell {
         if let Some((phone_id, input)) = lift {
             self.phone_direct_input(phone_id, input, cx);
         }
-        self.stop_phone_subscriber("viewer", cx);
+        self.stop_phone_subscriber(PhoneSurface::Viewer, cx);
         viewer_input::show(None);
         self.viewer_phone = Some(id.clone());
 
@@ -297,7 +298,7 @@ impl Shell {
             phone::on_surface_opened(&info, changed);
         }
         self.phone_streams
-            .update(cx, |s, cx| s.want(info, "viewer", 90, cx));
+            .update(cx, |s, cx| s.subscribe(info, PhoneSurface::Viewer, cx));
         if let Some(peek) = self.peek.handle() {
             peek.update(cx, |peek, _, cx| {
                 peek.active = None;
@@ -406,7 +407,7 @@ impl Shell {
     /// `who` (Peek, the Viewer or the Help Card) stops showing phones. A
     /// USB iPhone nothing shows and no Agent Session uses lets its video
     /// tunnel go a moment later; showing it again starts one.
-    pub(super) fn stop_phone_subscriber(&mut self, who: &'static str, cx: &mut Context<Self>) {
+    pub(super) fn stop_phone_subscriber(&mut self, who: PhoneSurface, cx: &mut Context<Self>) {
         self.phone_streams.update(cx, |s, _| s.stop_subscriber(who));
         self.after(Duration::from_secs(2), cx, |shell, cx| {
             let unused: Vec<PhoneId> = shell
@@ -417,7 +418,7 @@ impl Shell {
                 .values()
                 .filter(|p| !p.is_live())
                 .map(|p| p.info.id.clone())
-                .filter(|id| !phone::shown(id, cx))
+                .filter(|id| !shell.phone_streams.read(cx).wanted(id))
                 .collect();
             for id in unused {
                 phone::released(&id);

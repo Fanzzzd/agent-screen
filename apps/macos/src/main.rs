@@ -339,7 +339,7 @@ fn start_app(cx: &mut App, reopen_setup: bool) {
     mac::permissions::screen_recording_at_launch();
     mac::ax::set_global_timeout();
     register_layer_hooks();
-    let core = cx.new(|_| core::Core::new());
+    let core = cx.new(core::Core::new);
     core::watch_alerts(core.clone(), cx);
     core::watch_colorsync(core.clone(), cx);
     core::watch_idle(core.clone(), cx);

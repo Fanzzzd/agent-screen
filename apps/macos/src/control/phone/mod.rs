@@ -29,7 +29,6 @@ use agent_screen_model::phone::{
     AccessDecision, AttachAttempt, PhoneId, PhoneInfo, PhonePlatform, PhoneSession, UsbAttachError,
     decide_access,
 };
-use base64::Engine;
 use futures::FutureExt;
 use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
@@ -38,14 +37,6 @@ use std::time::Duration;
 /// The phone's screen is its one window: `listWindows` names it with this
 /// id, and `windowState` and `elementAction` take it.
 const SCREEN_WINDOW: i64 = 1;
-
-fn push_decoded_frame_to_ui(phone_id: &str, pb: phone::stream::SendPixelBuffer, cx: &mut AsyncApp) {
-    cx.update(|cx| {
-        if let Some(streams) = phone::stream::global() {
-            streams.update(cx, |s, cx| s.push_pixel_buffer(phone_id, pb, cx));
-        }
-    });
-}
 
 fn session_key(core: &Entity<Core>, connection: u64, p: &Args<'_>, cx: &mut AsyncApp) -> String {
     if let Some(key) = wire::session_key_arg(p) {
@@ -457,8 +448,6 @@ pub(super) async fn use_phone(
 
     let attachment = attach_phone(core, connection, &target, &owner, &params, cx).await?;
 
-    // A first screenshot, so the agent sees the screen and Peek and the
-    // Viewer have a frame.
     let shot = first_shot::capture(core, &target, attachment.attempt, cx).await;
     // Re-verify the phone is still on the exact same attachment generation
     // after the async capture; a detach (even followed by a same-session
@@ -467,7 +456,7 @@ pub(super) async fn use_phone(
     verify_attachment(core, &owner, &target, &attachment, &shot, cx)?;
     let shot = shot.result;
     let (width, height) = match &shot {
-        Ok((shot, _)) => (shot.width, shot.height),
+        Ok(shot) => (shot.width, shot.height),
         Err(_) => target.screen_size,
     };
     let mut out = json!({
@@ -486,17 +475,14 @@ pub(super) async fn use_phone(
         "note": attachment_note(&target),
     });
     match shot {
-        Ok((shot, decoded)) => {
+        Ok(shot) => {
             core.update(cx, |c, cx| {
                 c.phones
                     .update_screen_size(&target.id, (shot.width, shot.height));
                 cx.notify();
             });
-            out["data"] = json!(base64::engine::general_purpose::STANDARD.encode(&shot.png));
+            out["data"] = Value::String(shot.data);
             out["mimeType"] = json!("image/png");
-            if let Some(pb) = decoded {
-                push_decoded_frame_to_ui(&target.id, pb, cx);
-            }
         }
         Err(FirstShotError::Screenshot(err)) => out["screenshotError"] = json!(err),
         Err(FirstShotError::Unavailable(reason)) => return Err(ControlError::failed(reason)),
@@ -561,18 +547,14 @@ async fn capture_screenshot(
 ) -> Result<Result<Value, String>, ControlError> {
     let target = info.clone();
     let captured = off(cx, move || {
-        let shot = phone::capture(&target)?;
-        let decoded = phone::frame::decode_to_pixel_buffer(&shot.png, Some(1080))
-            .ok()
-            .map(|(pb, _, _)| phone::stream::SendPixelBuffer(pb));
-        Ok::<_, String>((shot, decoded))
+        phone::capture(&target).map(first_shot::Screenshot::from)
     })
     .await;
     let (_, now_att) = owned_phone(core, connection, p, handle, &info.id, false, cx)?;
     if now_att != attachment_id {
         return Err(ended(handle, EndReason::Finished, true));
     }
-    let (shot, decoded) = match captured {
+    let shot = match captured {
         Ok(ok) => ok,
         Err(err) => return Ok(Err(err)),
     };
@@ -581,17 +563,13 @@ async fn capture_screenshot(
             .update_screen_size(&info.id, (shot.width, shot.height));
         cx.notify();
     });
-    let data = base64::engine::general_purpose::STANDARD.encode(&shot.png);
-    let (width, height) = (shot.width, shot.height);
-    if let Some(pb) = decoded {
-        push_decoded_frame_to_ui(&info.id, pb, cx);
-    }
-    Ok(Ok(json!({
-        "data": data,
+    let mut reply = json!({
         "mimeType": "image/png",
-        "width": width,
-        "height": height,
-    })))
+        "width": shot.width,
+        "height": shot.height,
+    });
+    reply["data"] = Value::String(shot.data);
+    Ok(Ok(reply))
 }
 
 async fn screenshot(

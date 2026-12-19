@@ -25,8 +25,6 @@ pub(crate) use streams::PhoneStreams;
 
 use super::WarnThrottle;
 use agent_screen_model::phone::PhoneId;
-use gpui::{Entity, WeakEntity};
-use std::cell::RefCell;
 use std::time::Duration;
 
 /// Repeated per-frame stream warnings log at most once per path in this interval.
@@ -34,19 +32,15 @@ const STREAM_WARN_INTERVAL: Duration = Duration::from_secs(5);
 
 static WARN: WarnThrottle = WarnThrottle::new(STREAM_WARN_INTERVAL);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum PhoneSurface {
+    Viewer,
+    Peek,
+    Card,
+}
+
 /// Emitted whenever a connected phone produces a new `CVPixelBuffer` frame or
 /// its cached frame is cleared.
 #[derive(Clone, Debug)]
 pub(crate) struct PhoneFrame(pub(crate) PhoneId);
-
-thread_local! {
-    static GLOBAL: RefCell<Option<WeakEntity<PhoneStreams>>> = const { RefCell::new(None) };
-}
-
-pub(crate) fn set_global(streams: &Entity<PhoneStreams>) {
-    GLOBAL.with(|slot| *slot.borrow_mut() = Some(streams.downgrade()));
-}
-
-pub(crate) fn global() -> Option<Entity<PhoneStreams>> {
-    GLOBAL.with(|slot| slot.borrow().as_ref().and_then(WeakEntity::upgrade))
-}

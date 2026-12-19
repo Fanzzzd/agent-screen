@@ -49,17 +49,6 @@ impl<T> LatestSlot<T> {
         self.epoch.load(Ordering::Acquire)
     }
 
-    /// Publish `value` only if `epoch` still matches `expected_epoch`.
-    pub(crate) fn store(&self, value: T, expected_epoch: u64) -> bool {
-        let mut guard = self.lock();
-        if self.epoch.load(Ordering::Acquire) != expected_epoch {
-            return false;
-        }
-        *guard = Some(value);
-        self.frame_count.fetch_add(1, Ordering::Relaxed);
-        true
-    }
-
     /// Publish `value` only while `halted` is false, optional `extra_broken`
     /// is false, and `epoch` still matches `expected_epoch`, synchronized under
     /// `self.buffer` so [`Self::halt`], [`Self::bump_epoch`], and
@@ -294,7 +283,8 @@ pub(super) mod tests {
     fn latest_slot_rejects_stale_epoch_stores_after_clear_and_bump() {
         let slot = LatestSlot::<u32>::new();
         let e0 = slot.epoch();
-        assert!(slot.store(10, e0));
+        let halted = AtomicBool::new(false);
+        assert!(slot.store_if_active(10, &halted, None, e0));
         assert_eq!(slot.get_copy(), Some(10));
         assert_eq!(slot.count(), 1);
 
@@ -302,14 +292,13 @@ pub(super) mod tests {
         assert_eq!(slot.get_copy(), Some(10));
         let e1 = slot.epoch();
         assert_ne!(e0, e1);
-        assert!(!slot.store(99, e0));
+        assert!(!slot.store_if_active(99, &halted, None, e0));
 
         slot.clear();
         assert_eq!(slot.get_copy(), None);
         let e2 = slot.epoch();
         assert_ne!(e1, e2);
 
-        let halted = AtomicBool::new(false);
         assert!(!slot.store_if_active(88, &halted, None, e1));
         assert!(slot.store_if_active(42, &halted, None, e2));
         assert_eq!(slot.get_copy(), Some(42));
