@@ -209,7 +209,7 @@ struct ActivePortal {
     last_target: Point,
     buttons: u32,
     pending_click: Option<Point>,
-    window_drag: Option<(Rect, Point)>,
+    window_drag: Option<motion::WindowDrag>,
     occluders: Vec<Rect>,
     origin_screen: Option<Rect>,
 }
@@ -235,19 +235,6 @@ impl ActivePortal {
 
     fn is_occluded(&self, at: Point) -> bool {
         self.occluders.iter().any(|r| r.contains(at))
-    }
-
-    fn user_screen(&mut self, users: &[Rect]) -> Option<Rect> {
-        let screen = users
-            .iter()
-            .find(|r| r.contains(self.virtual_pos))
-            .or_else(|| users.iter().find(|r| r.contains(self.geometry.entry.mid())))
-            .copied()
-            .or(self.origin_screen);
-        if screen.is_some() {
-            self.origin_screen = screen;
-        }
-        screen
     }
 }
 
@@ -291,13 +278,15 @@ impl ViewerPortal {
             && is_valid_rect(frame)
             && frame.contains(from)
         {
-            active.window_drag = Some((frame, from));
+            active.window_drag = Some(motion::WindowDrag::new(frame, from, active));
         }
     }
 
     pub fn release_window(&mut self) {
-        if let Some(a) = &mut self.active {
-            a.window_drag = None;
+        if let Some(a) = &mut self.active
+            && let Some(device) = a.window_drag.take().and_then(|drag| drag.device)
+        {
+            a.virtual_pos = device;
         }
     }
 
@@ -508,20 +497,24 @@ impl ViewerPortal {
             _ => (0., 0.),
         };
         let relative = matches!(input.motion, PortalMotion::Relative(_));
-        if relative {
+        let in_grace = matches!(active.origin, motion::Origin::Entry(_))
+            && input.timestamp.0 <= active.entered_at.0.saturating_add(ENTRY_WARP_GRACE);
+        let captured = active.window_drag.is_some() && active.buttons & 1 != 0;
+        let on_display = geometry.display_bounds.contains(input.raw);
+        if relative
+            || (captured && !on_display && !in_grace && active.motion_mode == MotionMode::Unknown)
+        {
             active.motion_mode = MotionMode::Relative;
         }
         let on_agent = relative
-            || geometry.display_bounds.contains(input.raw)
-            || active.crossed_seam(input.raw, delta);
+            || on_display
+            || active.crossed_seam(input.raw, delta)
+            || (captured && active.motion_mode == MotionMode::Relative);
         let (next_virtual, rewrite_on_exit) = if on_agent {
             (active.advance_on_agent(input, delta, users, relative), true)
         } else {
             let on_user = users.iter().any(|r| r.contains(input.raw));
-            let in_grace = matches!(active.origin, motion::Origin::Entry(_))
-                && input.timestamp.0 <= active.entered_at.0.saturating_add(ENTRY_WARP_GRACE);
-            if (active.window_drag.is_some() && active.buttons & 1 != 0)
-                || (in_grace && (geometry.entry.contains(input.raw) || active.buttons != 0))
+            if captured || (in_grace && (geometry.entry.contains(input.raw) || active.buttons != 0))
             {
                 (input.raw, !on_user)
             } else {
@@ -567,21 +560,8 @@ impl ViewerPortal {
             self.active = None;
             return exit;
         }
-        if input.kind == PortalEventKind::Down(0) {
-            active.window_drag = None;
-        }
-        if let Some((frame, from)) = active.window_drag {
-            if active
-                .pending_click
-                .is_none_or(|start| dist_sq(next_virtual, start) >= CLICK_SLOP_SQ)
-            {
-                next_virtual = motion::constrain_window(active.geometry, frame, from, next_virtual);
-            }
-            if input.kind == PortalEventKind::Up(0) {
-                active.window_drag = None;
-            }
-        }
         let track_unclamped = active.motion_mode == MotionMode::Absolute || !on_agent;
+        next_virtual = active.constrain_drag(input.kind, next_virtual, track_unclamped);
         if let PortalEventKind::Up(button) = input.kind {
             let step = route_up(active, button, next_virtual, track_unclamped, users);
             if matches!(step, PortalStep::DeliverThenExit { .. }) {
@@ -684,6 +664,12 @@ fn route_up(
     let target = active.mapped_target();
     if button == 0 {
         active.pending_click = None;
+    }
+    if button == 0
+        && let Some(device) = active.window_drag.take().and_then(|drag| drag.device)
+        && (!geometry.entry.contains(device) || active.is_occluded(device))
+    {
+        pos = device;
     }
     if active.buttons == 0 {
         if active.is_occluded(pos) {

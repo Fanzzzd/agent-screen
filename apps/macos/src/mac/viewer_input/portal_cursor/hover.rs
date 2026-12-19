@@ -83,7 +83,9 @@ pub(super) fn hint(desired: Desired, seed: i32, tick: bool) -> Option<CursorHint
         ))
         .exec_async(move || {
             let result = if super::DESIRED.lock().latest == Some(desired) {
-                desired.hover.and_then(|at| background_shape(at, region))
+                desired
+                    .hover
+                    .and_then(|at| background_shape(desired.visit, at, region))
             } else {
                 region
             };
@@ -95,16 +97,24 @@ pub(super) fn hint(desired: Desired, seed: i32, tick: bool) -> Option<CursorHint
     region.map(|r| r.shape)
 }
 
-fn background_shape(at: (f64, f64), previous: Option<CursorRegion>) -> Option<CursorRegion> {
+fn background_shape(
+    visit: u64,
+    at: (f64, f64),
+    previous: Option<CursorRegion>,
+) -> Option<CursorRegion> {
     let display = super::super::portal::active_display()?;
     if cg::window_display_role(display) != crate::model::DisplayRole::Agent
         || !cg::display_bounds(display).contains(at)
     {
         return None;
     }
-    let window = cg::hit_window_at(at)?;
-    let pid = cg::listed(window)?.pid;
-    if pid <= 0 || pid == crate::num::own_pid() || pid == input::front()? {
+    let window = cg::listed(cg::hit_window_at(at)?)?;
+    let pid = window.pid;
+    if pid <= 0 || pid == crate::num::own_pid() {
+        return None;
+    }
+    super::super::portal::sample_title(visit, window, at);
+    if pid == input::front()? {
         return None;
     }
     ax::cursor_hint(pid, at).unwrap_or(previous)

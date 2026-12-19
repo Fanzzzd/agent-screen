@@ -31,6 +31,117 @@ fn moving_picture_preserves_delivered_motion_and_press_coordinates() {
 }
 
 #[test]
+fn a_native_window_can_shift_its_grab_point_when_leaving_a_screen_edge() {
+    let mut p = ViewerPortal::new();
+    let bounds = AGENT_BOUNDS;
+    let from = enter_at(&mut p, geom(), PICTURE.mid(), 0);
+    p.step(down(0, from, 5), USERS);
+    let frame = Rect::new(from.0 - 295., from.1 - 190., 640., 488.);
+    p.grab_window(frame, from);
+    let mut step = drag(0, from, (0., 0.), 60);
+    step.motion = PortalMotion::Relative((10., 0.));
+    p.step(step, USERS);
+    let at = p.target().unwrap();
+    p.settle_window(Rect::new(at.0 - 124., at.1 - 190., 640., 488.));
+    step.motion = PortalMotion::Relative((500., 0.));
+    let PortalStep::Route { target, .. } = p.step(step, USERS) else {
+        panic!("lost drag")
+    };
+    assert_close(target, (bounds.max_x() - 640. + 124., at.1), 1e-6);
+}
+
+#[test]
+fn quartz_release_across_a_seam_keeps_the_last_relative_window_target() {
+    let mut portal = ViewerPortal::new();
+    let from = enter_at(&mut portal, geom(), PICTURE.mid(), 0);
+    portal.step(down(0, from, 1), USERS);
+    portal.grab_window(Rect::new(from.0 - 100., from.1 - 16., 480., 280.), from);
+    let mut first = drag(0, from, (-12., 0.), 5);
+    first.motion = PortalMotion::Relative((-12., 0.));
+    portal.step(first, USERS);
+    let last = portal.target().unwrap();
+    let seam = (1278., 300.);
+    let step = portal.step(drag(0, seam, (-4., 0.), 55), USERS);
+    let PortalStep::Route { target, .. } = step else {
+        panic!("lost drag")
+    };
+    assert_close(target, (last.0 - 4. * 1279. / 640., last.1), 1e-6);
+    for kind in [
+        PortalEventKind::Scroll,
+        PortalEventKind::Down(1),
+        PortalEventKind::Up(1),
+        PortalEventKind::Move,
+    ] {
+        let mut event = ev(kind, seam, (0., 0.), 56);
+        event.any_button_down = true;
+        assert!(
+            matches!(portal.step(event, USERS), PortalStep::Route{target: t, ..} if t == target),
+            "{kind:?}"
+        );
+    }
+    assert!(matches!(portal.step(up(0, seam, 60), USERS),
+        PortalStep::Route { target: released, held: false, .. } if released == target));
+}
+
+#[test]
+fn absolute_window_drag_keeps_the_window_inside_and_exits_at_the_device() {
+    let mut portal = ViewerPortal::new();
+    let start = PICTURE.mid();
+    enter_at(&mut portal, geom(), start, 0);
+    let raw = tablet_raw((421., 300.), USER_SCREEN, AGENT_BOUNDS);
+    portal.step(mv(raw, (raw.0 - start.0, raw.1 - start.1), 5), USERS);
+    assert_eq!(portal.motion_mode(), Some(MotionMode::Absolute));
+    portal.step(down(0, raw, 10), USERS);
+    let from = portal.target().unwrap();
+    portal.grab_window(Rect::new(from.0 - 100., from.1 - 16., 480., 280.), from);
+    let mut delayed = portal.clone();
+    delayed.release_window();
+    let outside = (800., 300.);
+    let raw = tablet_raw(outside, USER_SCREEN, AGENT_BOUNDS);
+    portal.step(drag(0, raw, (379., 0.), 60), USERS);
+    let edge = portal.target().unwrap();
+    assert_close(edge, (AGENT_BOUNDS.max_x() - 380., from.1), 1e-6);
+    delayed.step(drag(0, raw, (379., 0.), 60), USERS);
+    delayed.grab_window(Rect::new(from.0 - 100., from.1 - 16., 480., 280.), from);
+    assert_eq!(
+        delayed.step(up(0, raw, 70), USERS),
+        PortalStep::DeliverThenExit {
+            target: edge,
+            exit_to: outside,
+            held: false
+        }
+    );
+    assert_eq!(
+        portal.step(up(0, raw, 70), USERS),
+        PortalStep::DeliverThenExit {
+            target: edge,
+            exit_to: outside,
+            held: false
+        }
+    );
+    assert!(!portal.is_active());
+}
+
+#[test]
+fn unclassified_first_drag_across_the_seam_uses_travel_after_the_entry_queue_drains() {
+    let mut portal = ViewerPortal::new();
+    portal.set_geometry(Some(geom()), USERS);
+    let from = portal
+        .activate(
+            geom(),
+            PortalEventKind::Down(0),
+            PICTURE.mid(),
+            t(0),
+            USERS,
+            vec![],
+        )
+        .unwrap();
+    portal.grab_window(Rect::new(from.0 - 100., from.1 - 16., 480., 280.), from);
+    let step = portal.step(drag(0, (1278., 300.), (-5., 0.), 55), USERS);
+    assert!(matches!(step,PortalStep::Route{target,..} if target.0 < from.0));
+}
+
+#[test]
 fn drag_threshold_counts_motion_beyond_the_clamped_edge() {
     let mut p = ViewerPortal::new();
     let target = enter_at(&mut p, geom(), (738., 300.), 0);

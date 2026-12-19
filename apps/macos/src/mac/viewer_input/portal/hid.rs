@@ -191,10 +191,9 @@ fn route_event(
         PortalEventKind::Move | PortalEventKind::Drag(_) => rt.model.target(),
         _ => None,
     };
-    let window_drag = rt.model.dragging_window();
     let step = step_pointer(&mut rt, event_kind, raw, motion, timestamp, discarded);
     if rt.press.is_some() {
-        rt.track_window(event_kind, &step, window_drag);
+        rt.track_window(event_kind, &step);
     }
     match step {
         PortalStep::PassThrough => None,
@@ -442,7 +441,7 @@ fn report_route(
 ) -> bool {
     let takes_over = matches!(kind, PortalEventKind::Down(_) | PortalEventKind::Scroll);
     let recipient = if takes_over {
-        let Ok(pid) = super::desktop::recipient(visit, kind, target) else {
+        let Ok(pid) = super::desktop::recipient(visit, display, kind, target) else {
             return false;
         };
         pid

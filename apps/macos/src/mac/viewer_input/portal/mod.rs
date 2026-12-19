@@ -11,6 +11,7 @@ mod events;
 mod hid;
 mod motion;
 
+pub(super) use desktop::sample_title;
 pub(super) use hid::{handle_hid_event, on_hid_key_down};
 
 use super::portal_cursor;
@@ -51,6 +52,7 @@ pub(super) struct PortalRuntime {
     pub(super) retry_exit: Option<RetryExit>,
     pub(super) last_occluder_refresh: Option<Instant>,
     held_display: Option<u32>,
+    title: Option<desktop::TitleSample>,
     press: Option<desktop::Press>,
     pub(super) last_motion_report: Option<Instant>,
 }
@@ -65,6 +67,7 @@ impl PortalRuntime {
             retry_exit: None,
             last_occluder_refresh: None,
             held_display: None,
+            title: None,
             press: None,
             last_motion_report: None,
         }
@@ -216,7 +219,8 @@ pub(super) fn complete_exit_locked(
     if let Some(display) = rt.held_display.take() {
         events::notify_main_input(display, false, false, None);
     }
-    rt.press = None;
+    rt.title = None;
+    rt.end_window_tracking(preempted);
     let visit = std::mem::take(&mut rt.visit);
     ACTIVE_VISIT.store(0, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);

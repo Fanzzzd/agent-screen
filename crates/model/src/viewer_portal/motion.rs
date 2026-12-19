@@ -12,7 +12,85 @@ pub(super) enum Origin {
     Device,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct WindowDrag {
+    frame: Rect,
+    from: Point,
+    pub(super) device: Option<Point>,
+}
+
+impl WindowDrag {
+    pub(super) fn new(frame: Rect, from: Point, active: &ActivePortal) -> Self {
+        Self {
+            frame,
+            from,
+            device: (active.motion_mode == MotionMode::Absolute).then_some(active.virtual_pos),
+        }
+    }
+}
+
+impl super::ViewerPortal {
+    /// `AppKit` can change the grab offset when a native window snaps to a
+    /// screen edge. Only a settled same-size frame can establish a new one.
+    pub fn settle_window(&mut self, frame: Rect) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        let Some(drag) = &mut active.window_drag else {
+            return;
+        };
+        let at = active.last_target;
+        let expected = drag.frame.offset(at.0 - drag.from.0, at.1 - drag.from.1);
+        if frame.contains(at)
+            && (frame.width - expected.width).abs() < 1.
+            && (frame.height - expected.height).abs() < 1.
+            && !close_pt((expected.x, expected.y), (frame.x, frame.y), 2.)
+        {
+            drag.frame = frame;
+            drag.from = at;
+        }
+    }
+}
+
 impl ActivePortal {
+    pub(super) fn user_screen(&mut self, users: &[Rect]) -> Option<Rect> {
+        let screen = users
+            .iter()
+            .find(|r| r.contains(self.virtual_pos))
+            .or_else(|| users.iter().find(|r| r.contains(self.geometry.entry.mid())))
+            .copied()
+            .or(self.origin_screen);
+        if screen.is_some() {
+            self.origin_screen = screen;
+        }
+        screen
+    }
+
+    pub(super) fn constrain_drag(
+        &mut self,
+        kind: super::PortalEventKind,
+        at: Point,
+        absolute: bool,
+    ) -> Point {
+        use super::PortalEventKind::{Down, Drag};
+        if kind == Down(0) {
+            self.window_drag = None;
+        }
+        let Some(drag) = &mut self.window_drag else {
+            return at;
+        };
+        if kind == Drag(0) {
+            drag.device = absolute.then_some(at);
+        }
+        if let Some(start) = self.pending_click {
+            if dist_sq(at, start) < super::CLICK_SLOP_SQ {
+                return at;
+            }
+            self.pending_click = None;
+        }
+        constrain_window(self.geometry, drag.frame, drag.from, at)
+    }
+
     fn offset(&self, delta: Point) -> Point {
         (self.virtual_pos.0 + delta.0, self.virtual_pos.1 + delta.1)
     }
@@ -146,12 +224,7 @@ fn after_warp(observed: f64, reported: f64) -> f64 {
     }
 }
 
-pub(super) fn constrain_window(
-    g: super::PortalGeometry,
-    frame: Rect,
-    from: Point,
-    proposed: Point,
-) -> Point {
+fn constrain_window(g: super::PortalGeometry, frame: Rect, from: Point, proposed: Point) -> Point {
     let to = super::viewer_to_agent(proposed, g.picture, g.display_bounds);
     let mut area = g.display_bounds;
     let menu = (g.entry.y - g.picture.y) * area.height / g.picture.height;
