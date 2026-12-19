@@ -1,6 +1,6 @@
 # Agent Screen: full reference
 
-> Give every AI agent its own screen. Agents run your real apps on separate virtual displays while you keep using your desktop. Watch from the side, or click straight in to take over. This file describes release 0.1.57 (2026-12-17). The repository README is the source of truth: https://github.com/Fanzzzd/agent-screen/blob/main/README.md
+> Give every AI agent its own screen. Agents run your real apps on separate virtual displays while you keep using your desktop. Watch from the side, or click straight in to take over. This file describes release 0.1.58 (2026-12-19). The repository README is the source of truth: https://github.com/Fanzzzd/agent-screen/blob/main/README.md
 
 ## Facts
 
