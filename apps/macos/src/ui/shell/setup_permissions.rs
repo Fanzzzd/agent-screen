@@ -5,6 +5,7 @@ use crate::i18n::t;
 use crate::mac::permissions::{self, Permission};
 use crate::mac::{assist, notify};
 use crate::ui::setup;
+use crate::ui::stream::Streams;
 use agent_screen_model::wallpaper::Choice;
 use gpui::{AppContext, Context};
 
@@ -25,38 +26,48 @@ fn step_for_stuck(reason: agent_screen_model::assist::StuckReason) -> assist::St
 }
 
 impl Shell {
-    /// While the setup window asks for a reopen, look every 2 s whether
-    /// macOS applied the grant late after all.
-    fn recheck_capture(&mut self, cx: &mut Context<Self>) {
-        if !self.restart || self.setup.is_none() || self.rechecking {
-            return;
-        }
-        self.rechecking = true;
-        cx.spawn(async move |shell, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_secs(2))
-                .await;
-            let works = cx
-                .background_spawn(async { crate::mac::screenshot::can_capture() })
-                .await;
-            shell
-                .update(cx, |shell, cx| {
-                    shell.rechecking = false;
-                    if works && shell.restart {
-                        permissions::NEEDS_REOPEN
-                            .store(false, std::sync::atomic::Ordering::Relaxed);
-                        shell.capture_works(cx);
-                    }
-                })
-                .ok();
-        })
-        .detach();
+    fn set_reopen(&mut self, reopen: bool) {
+        self.restart = reopen;
+        permissions::NEEDS_REOPEN.store(reopen, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Capture works after all: no reopen needed.
-    pub(crate) fn capture_works(&mut self, cx: &mut Context<Self>) {
-        self.restart = false;
-        self.push_setup(cx);
+    fn screen_changed(&mut self, granted: bool, cx: &mut Context<Self>) {
+        self.capture_check = None;
+        self.set_reopen(false);
+        if !granted {
+            return;
+        }
+        if permissions::screen_recording_at_launch() {
+            self.streams.update(cx, Streams::restart_misrouted);
+            return;
+        }
+        // macOS can apply a new grant late, or only after a relaunch.
+        self.capture_check = Some(cx.spawn(async move |shell, cx| {
+            for delay in [0, 2] {
+                if delay > 0 {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(delay))
+                        .await;
+                }
+                let works = cx
+                    .background_spawn(async { crate::mac::screenshot::can_capture() })
+                    .await;
+                if shell
+                    .update(cx, |shell, cx| {
+                        shell.set_reopen(!works);
+                        if works {
+                            shell.setup_shown_for = None;
+                            shell.streams.update(cx, Streams::restart_misrouted);
+                        }
+                        shell.push_setup(cx);
+                    })
+                    .is_err()
+                    || works
+                {
+                    break;
+                }
+            }
+        }));
     }
 
     /// macOS said whether Agent Screen may notify. People who finished setup
@@ -445,7 +456,6 @@ impl Shell {
         }
         self.check_still_off(now, settings, list_scan);
         if now == before {
-            self.recheck_capture(cx);
             self.push_setup(cx);
             return;
         }
@@ -473,27 +483,11 @@ impl Shell {
                 self.activate_setup_window(cx);
             }
         }
-        if now.screen && !before.screen && !permissions::screen_recording_at_launch() {
-            tracing::info!(
-                "ScreenRecording granted mid-session (preflight={:?})",
-                permissions::tcc_preflight_raw(Permission::ScreenRecording)
-            );
-            // macOS may apply Screen Recording only to a new process.
-            cx.spawn(async move |shell, cx| {
-                let works = cx
-                    .background_executor()
-                    .spawn(async { crate::mac::screenshot::can_capture() })
-                    .await;
-                shell
-                    .update(cx, |shell, cx| {
-                        shell.restart = !works;
-                        permissions::NEEDS_REOPEN
-                            .store(!works, std::sync::atomic::Ordering::Relaxed);
-                        shell.push_setup(cx);
-                    })
-                    .ok();
-            })
-            .detach();
+        if now.complete() {
+            self.setup_shown_for = None;
+        }
+        if now.screen != before.screen {
+            self.screen_changed(now.screen, cx);
         }
         if !now.complete() && before.complete() {
             tracing::info!("permission turned off: {:?}", now.missing());

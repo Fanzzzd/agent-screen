@@ -537,7 +537,7 @@ impl Shell {
             prompt_copied: false,
             prompt_shown: false,
             tools_never: native::tools_last_loaded().is_none(),
-            rechecking: false,
+            capture_check: None,
             registered: Vec::new(),
             location: crate::mac::relocate::location(),
             moving: setup::MoveStep::Idle,

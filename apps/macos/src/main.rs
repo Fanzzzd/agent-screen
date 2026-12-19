@@ -180,13 +180,6 @@ fn build_ui_bridge() -> control::ui_bridge::UiBridge {
                 .and_then(|shell| shell.update(cx, ui::shell::Shell::sync_glow).ok())
                 .unwrap_or(false)
         },
-        capture_works: |cx| {
-            if let Some(shell) = ui::shell::current()
-                && let Err(error) = shell.update(cx, ui::shell::Shell::capture_works)
-            {
-                tracing::debug!("capture_works skipped: {error}");
-            }
-        },
         setup_for_agent: |state, cx| {
             if let Some(shell) = ui::shell::current()
                 && let Err(error) = shell.update(cx, |shell, cx| shell.setup_for_agent(state, cx))

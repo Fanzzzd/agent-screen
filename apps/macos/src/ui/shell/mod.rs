@@ -385,8 +385,7 @@ pub(crate) struct Shell {
     prompt_shown: bool,
     /// No agent had loaded the tools before this run.
     tools_never: bool,
-    /// A late check of Screen Recording is pending.
-    rechecking: bool,
+    capture_check: Option<gpui::Task<()>>,
     /// The missing permissions and reopen state an agent's call last
     /// opened the setup window for.
     setup_shown_for: Option<(Vec<Permission>, bool)>,

@@ -55,6 +55,23 @@ fn test() -> Result<()> {
         json!({ "sessionKey": KEY, "title": "Peek misroute", "width": 1280, "height": 800 }),
     )?;
     let id = made["displayId"].as_u64().context("display id")?;
+    let idle = control.call("debugStreams", json!({}))?;
+    check(
+        "creating a display without a viewer or agent action starts no capture",
+        idle["streams"]
+            .as_array()
+            .context("streams")?
+            .iter()
+            .all(|s| {
+                s["displayId"] != id
+                    || (s["running"] == false
+                        && s["starting"] == false
+                        && s["delivered"] == 0
+                        && s["wants"] == json!([]))
+            }),
+        idle.to_string(),
+    );
+    control.call("debugShow", json!({ "surface": "peek" }))?;
     let mut before = stream(&control, id)?;
     for _ in 0..30 {
         if before["delivered"].as_u64().unwrap_or(0) > 0 && before["running"] == true {
@@ -64,7 +81,7 @@ fn test() -> Result<()> {
         before = stream(&control, id)?;
     }
     check(
-        "the new display's stream runs and delivers frames",
+        "opening Peek starts the stream and delivers frames",
         before["running"] == true && before["delivered"].as_u64().unwrap_or(0) > 0,
         before.to_string(),
     );

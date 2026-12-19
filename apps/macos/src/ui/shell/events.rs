@@ -1,5 +1,5 @@
 use super::bootstrap::{TIDIED, leave_dock};
-use super::{By, Shell, contains, thumbnail_pixels};
+use super::{By, Shell, contains};
 use crate::core::Core;
 use crate::mac::native::{self, Native};
 use crate::mac::notify::Note;
@@ -253,13 +253,7 @@ impl Shell {
         }
         self.known_all = all_ids;
         let gone: Vec<DisplayId> = self.known.difference(&ids).copied().collect();
-        let new: Vec<(DisplayId, (f64, f64))> = core
-            .displays
-            .virtual_displays()
-            .filter(|d| !self.known.contains(&d.id))
-            .map(|d| (d.id, (d.width, d.height)))
-            .collect();
-        let added = !new.is_empty();
+        let added = !ids.is_subset(&self.known);
         let ended: HashSet<DisplayId> = core
             .displays
             .virtual_displays()
@@ -270,13 +264,6 @@ impl Shell {
         let newly_ended = ended.difference(&self.ended).count() > 0;
         self.ended = ended;
         self.known.clone_from(&ids);
-        // Every virtual display keeps a 1 fps thumbnail stream, so Peek and the
-        // Viewer open on a frame at most a second old.
-        for (id, size) in new {
-            self.streams.update(cx, |s, cx| {
-                s.want(id, "warm", 1, thumbnail_pixels(size), cx);
-            });
-        }
         for id in &gone {
             self.streams.update(cx, |s, cx| s.drop_display(*id, cx));
         }

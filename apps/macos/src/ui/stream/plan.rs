@@ -15,7 +15,7 @@ pub(super) fn is_ui_subscriber(who: &str) -> bool {
 
 /// Minimum interval (in nanoseconds) between main-thread UI wakeups when
 /// capture runs faster than any UI view asked for (for example, 30 fps for
-/// `"agent"` while only `"warm"` at 1 fps wants UI frames).
+/// `"agent"` while only `"peek"` at 12 fps wants UI frames).
 /// Returns `0` when every frame should wake UI, or `u64::MAX` when no UI
 /// subscriber is present.
 pub(super) fn ui_wake_interval_ns(running_fps: i32, ui_fps: i32) -> u64 {
@@ -149,6 +149,9 @@ impl Stream {
             return WantPlan::NoOp;
         }
         let before = self.running;
+        if before.0 == 0 && wanted.0 > 0 {
+            self.latest.clear();
+        }
         self.running = wanted;
         *self.target.lock() = wanted;
         if wanted.0 == 0 {

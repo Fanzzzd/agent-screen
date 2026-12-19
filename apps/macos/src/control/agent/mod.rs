@@ -546,20 +546,8 @@ async fn permitted(cx: &mut AsyncApp) -> Result<(), ControlError> {
             .spawn(async { crate::mac::permissions::status().missing() })
             .await;
     }
-    let mut reopen = crate::mac::permissions::NEEDS_REOPEN.load(Ordering::Relaxed);
-    // macOS can apply the grant a moment after the first probe failed: look
-    // again before sending the agent to the user.
-    if missing.is_empty() && reopen {
-        let works = cx
-            .background_executor()
-            .spawn(async { crate::mac::screenshot::can_capture() })
-            .await;
-        if works {
-            crate::mac::permissions::NEEDS_REOPEN.store(false, Ordering::Relaxed);
-            crate::control::ui_bridge::capture_works(cx);
-            reopen = false;
-        }
-    }
+    let reopen =
+        missing.is_empty() && crate::mac::permissions::NEEDS_REOPEN.load(Ordering::Relaxed);
     if missing.is_empty() && !reopen {
         return Ok(());
     }

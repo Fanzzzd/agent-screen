@@ -205,7 +205,7 @@ impl Streams {
         let Some(stream) = self.active.get_mut(&id) else {
             return;
         };
-        if stream.latest.user_stopped() {
+        if stream.latest.user_stopped() || !crate::mac::permissions::last().screen {
             return;
         }
         stream.starting = true;
