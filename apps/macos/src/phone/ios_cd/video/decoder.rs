@@ -8,8 +8,6 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::time::Instant;
 
-const VT_INVALID_SESSION: i32 = -12903;
-
 unsafe extern "C" {
     fn ASVideoDecoderCreate() -> *mut c_void;
     fn ASVideoDecoderDestroy(raw: *mut c_void);
@@ -48,7 +46,6 @@ pub(crate) struct CdVideoDecoder {
     vps: Option<Vec<u8>>,
     sps: Option<Vec<u8>>,
     pps: Option<Vec<u8>>,
-    configured: bool,
     seen_irap: bool,
     au_nals: Vec<Vec<u8>>,
     au_has_irap: bool,
@@ -67,15 +64,30 @@ impl CdVideoDecoder {
             vps: None,
             sps: None,
             pps: None,
-            configured: false,
             seen_irap: false,
             au_nals: Vec::new(),
             au_has_irap: false,
         })
     }
 
-    /// Feed Annex-B bytes emitted by `HevcDepacketizer` and decode completed access units.
-    pub(crate) fn feed_annexb(&mut self, bytes: &[u8], flush_end: bool) -> Vec<DecodeOutcome> {
+    pub(super) fn needs_keyframe(&self) -> bool {
+        !self.seen_irap
+    }
+
+    /// iOS accepts HID events only with an active display stream. Without
+    /// a viewer, keep the parameter sets but discard slices until the next
+    /// random access point. Agent screenshots use a separate service.
+    pub(super) fn feed_annexb(
+        &mut self,
+        bytes: &[u8],
+        flush_end: bool,
+        watching: bool,
+    ) -> Vec<DecodeOutcome> {
+        if !watching {
+            self.seen_irap = false;
+            self.au_nals.clear();
+            self.au_has_irap = false;
+        }
         let mut out = Vec::new();
         for nal in split_annexb(bytes) {
             if nal.len() < 2 {
@@ -89,19 +101,18 @@ impl CdVideoDecoder {
                         out.push(frame);
                     }
                 }
-                32 => {
-                    self.vps = Some(nal.to_vec());
-                    self.try_configure();
+                32..=34 => {
+                    let set = match ntype {
+                        32 => &mut self.vps,
+                        33 => &mut self.sps,
+                        _ => &mut self.pps,
+                    };
+                    if set.as_deref() != Some(nal) {
+                        *set = Some(nal.to_vec());
+                        self.seen_irap = false;
+                    }
                 }
-                33 => {
-                    self.sps = Some(nal.to_vec());
-                    self.try_configure();
-                }
-                34 => {
-                    self.pps = Some(nal.to_vec());
-                    self.try_configure();
-                }
-                0..=31 => {
+                0..=31 if watching => {
                     if (16..=23).contains(&ntype) {
                         self.au_has_irap = true;
                     }
@@ -116,32 +127,32 @@ impl CdVideoDecoder {
         out
     }
 
-    fn try_configure(&mut self) {
-        if let (Some(v), Some(s), Some(p)) = (&self.vps, &self.sps, &self.pps) {
-            // SAFETY: `raw` is a live decoder and each pointer/length pair
-            // comes from a `Vec` that outlives the call.
-            let status = unsafe {
-                ASVideoDecoderConfigureHEVC(
-                    self.raw.as_ptr(),
-                    v.as_ptr(),
-                    v.len(),
-                    s.as_ptr(),
-                    s.len(),
-                    p.as_ptr(),
-                    p.len(),
-                )
-            };
-            if status == 0 {
-                self.configured = true;
-            } else {
-                tracing::warn!(
-                    "ios_cd: ASVideoDecoderConfigureHEVC failed: OSStatus={status} (vps={}, sps={}, pps={})",
-                    v.len(),
-                    s.len(),
-                    p.len()
-                );
-            }
+    fn try_configure(&mut self) -> bool {
+        let (Some(v), Some(s), Some(p)) = (&self.vps, &self.sps, &self.pps) else {
+            return false;
+        };
+        // SAFETY: `raw` is a live decoder and each pointer/length pair
+        // comes from a `Vec` that outlives the call.
+        let status = unsafe {
+            ASVideoDecoderConfigureHEVC(
+                self.raw.as_ptr(),
+                v.as_ptr(),
+                v.len(),
+                s.as_ptr(),
+                s.len(),
+                p.as_ptr(),
+                p.len(),
+            )
+        };
+        if status != 0 {
+            tracing::warn!(
+                "ios_cd: ASVideoDecoderConfigureHEVC failed: OSStatus={status} (vps={}, sps={}, pps={})",
+                v.len(),
+                s.len(),
+                p.len()
+            );
         }
+        status == 0
     }
 
     fn flush_au(&mut self) -> Option<DecodeOutcome> {
@@ -150,14 +161,8 @@ impl CdVideoDecoder {
         }
         let nals = std::mem::take(&mut self.au_nals);
         let is_irap = std::mem::take(&mut self.au_has_irap);
-        if !self.configured {
+        if !self.seen_irap && (!is_irap || !self.try_configure()) {
             return None;
-        }
-        if !self.seen_irap {
-            if !is_irap {
-                return None;
-            }
-            self.seen_irap = true;
         }
 
         let total_len: usize = nals.iter().map(|n| 4 + n.len()).sum();
@@ -184,10 +189,7 @@ impl CdVideoDecoder {
         let buffer =
             (!raw_pb.is_null()).then(|| unsafe { CVPixelBuffer::wrap_under_create_rule(raw_pb) });
 
-        if status == VT_INVALID_SESSION {
-            // Native VideoDecoder rebuilt the VTDecompressionSession; wait for next IRAP.
-            self.seen_irap = false;
-        }
+        self.seen_irap = status == 0;
 
         Some(DecodeOutcome {
             at: Instant::now(),
@@ -276,4 +278,26 @@ pub(crate) fn center_strip_hash_and_luma(pb: &CVPixelBuffer) -> (u64, u64, u32, 
     }
 
     (hash, luma_sum, w, h, has_iosurface)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screenshots_discard_partial_video_but_keep_the_parameter_sets() {
+        let mut decoder = CdVideoDecoder::new().unwrap();
+        let key = [0, 0, 1, 38, 1, 2];
+        let headers = [0, 0, 1, 64, 1, 3];
+        decoder.feed_annexb(&key, false, true);
+        assert!(decoder.au_has_irap);
+        decoder.feed_annexb(&headers, false, false);
+        decoder.feed_annexb(&key, false, false);
+        assert!(decoder.au_nals.is_empty());
+        assert!(!decoder.au_has_irap);
+        assert_eq!(decoder.vps.as_deref(), Some(&headers[3..]));
+        let delta = [0, 0, 1, 2, 1, 4];
+        assert!(decoder.feed_annexb(&delta, true, true).is_empty());
+        assert!(decoder.needs_keyframe());
+    }
 }

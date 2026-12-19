@@ -138,7 +138,11 @@ impl CdVideoStream {
 
     /// Replace or clear the active frame delivery callback (guarantees immediate cutoff on `None`).
     pub(crate) fn set_frame_callback(&self, cb: Option<FrameCallback>) {
-        *self.frame_cb.lock() = cb;
+        let mut current = self.frame_cb.lock();
+        if cb.is_none() {
+            self.stats.clear_picture();
+        }
+        *current = cb;
     }
 
     /// Stop the stream cleanly on the device and join background receive tasks.

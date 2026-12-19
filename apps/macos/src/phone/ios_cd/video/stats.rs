@@ -3,7 +3,7 @@
 
 use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Live atomic metrics for a running [`super::CdVideoStream`].
@@ -16,8 +16,7 @@ pub(crate) struct VideoStats {
     pub rtcp_in: AtomicU64,
     pub rctl_sent: AtomicU64,
     pub frame_acks_sent: AtomicU64,
-    pub width: AtomicU32,
-    pub height: AtomicU32,
+    dims: Mutex<Option<(u32, u32)>>,
     first_frame_us: AtomicU64,
     recent_frames: Mutex<VecDeque<Instant>>,
 }
@@ -33,8 +32,7 @@ impl VideoStats {
             rtcp_in: AtomicU64::new(0),
             rctl_sent: AtomicU64::new(0),
             frame_acks_sent: AtomicU64::new(0),
-            width: AtomicU32::new(0),
-            height: AtomicU32::new(0),
+            dims: Mutex::new(None),
             first_frame_us: AtomicU64::new(0),
             recent_frames: Mutex::new(VecDeque::with_capacity(128)),
         }
@@ -42,8 +40,7 @@ impl VideoStats {
 
     pub(super) fn record_frame(&self, at: Instant, width: u32, height: u32) {
         self.frames_decoded.fetch_add(1, Ordering::Relaxed);
-        self.width.store(width, Ordering::Relaxed);
-        self.height.store(height, Ordering::Relaxed);
+        *self.dims.lock() = (width > 0 && height > 0).then_some((width, height));
         if self.first_frame_us.load(Ordering::Relaxed) == 0 {
             let elapsed_us = at.saturating_duration_since(self.started_at).as_micros();
             let elapsed_us = u64::try_from(elapsed_us).unwrap_or(u64::MAX);
@@ -87,9 +84,12 @@ impl VideoStats {
     }
 
     pub(crate) fn dims(&self) -> Option<(u32, u32)> {
-        let w = self.width.load(Ordering::Relaxed);
-        let h = self.height.load(Ordering::Relaxed);
-        (w > 0 && h > 0).then_some((w, h))
+        *self.dims.lock()
+    }
+
+    pub(super) fn clear_picture(&self) {
+        *self.dims.lock() = None;
+        self.recent_frames.lock().clear();
     }
 }
 
@@ -99,4 +99,21 @@ pub(crate) struct StreamNegotiationMeta {
     pub audio_keys: Vec<String>,
     pub video_keys: Vec<String>,
     pub video_stream_groups: Option<usize>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pausing_video_forgets_the_previous_orientation() {
+        let stats = VideoStats::new(Instant::now());
+        stats.record_frame(Instant::now(), 2816, 1296);
+        assert_eq!(stats.dims(), Some((2816, 1296)));
+        stats.clear_picture();
+        assert_eq!(stats.dims(), None);
+        assert!(stats.fps() < f64::EPSILON);
+        stats.record_frame(Instant::now(), 1296, 2816);
+        assert_eq!(stats.dims(), Some((1296, 2816)));
+    }
 }

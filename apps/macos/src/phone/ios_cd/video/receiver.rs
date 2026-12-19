@@ -153,7 +153,7 @@ impl VideoReceiver {
         if annexb.is_empty() && !pkt.marker {
             return;
         }
-        let need_keyframe = self.decode(&annexb, pkt.marker);
+        self.decode(&annexb, pkt.marker);
 
         if pkt.marker
             && let Some(pp) = self.peer_port
@@ -162,42 +162,31 @@ impl VideoReceiver {
                 .await;
             self.last_rtp_ts = None;
         }
-
-        if need_keyframe
-            && let Some(pp) = self.peer_port
-            && self
-                .last_kf_req
-                .is_none_or(|t| t.elapsed() >= KEYFRAME_MIN_INTERVAL)
-        {
-            self.request_keyframe(pp).await;
-        }
     }
 
-    /// Decode what the depacketizer produced and hand each frame to the
-    /// callback; true when a decode error calls for a keyframe. Synchronous,
-    /// so no `!Send` `CVPixelBuffer` lives across an `.await`.
-    fn decode(&mut self, annexb: &[u8], marker: bool) -> bool {
-        let mut need_keyframe = false;
-        for outcome in self.parts.decoder.feed_annexb(annexb, marker) {
+    /// Synchronous so no `!Send` pixel buffer lives across an `.await`.
+    fn decode(&mut self, annexb: &[u8], marker: bool) {
+        let watching = self.parts.frame_cb.lock().is_some();
+        for outcome in self.parts.decoder.feed_annexb(annexb, marker, watching) {
             if outcome.status != 0 {
                 self.parts
                     .stats
                     .decode_errors
                     .fetch_add(1, Ordering::Relaxed);
-                need_keyframe = true;
                 continue;
             }
             if let Some(pb) = outcome.buffer {
                 let w = u32::try_from(pb.get_width()).unwrap_or(u32::MAX);
                 let h = u32::try_from(pb.get_height()).unwrap_or(u32::MAX);
-                self.parts.stats.record_frame(outcome.at, w, h);
-                let cb = self.parts.frame_cb.lock().clone();
-                if let Some(cb) = cb {
-                    cb(pb);
-                }
+                let cb = {
+                    let current = self.parts.frame_cb.lock();
+                    let Some(cb) = current.as_ref() else { return };
+                    self.parts.stats.record_frame(outcome.at, w, h);
+                    cb.clone()
+                };
+                cb(pb);
             }
         }
-        need_keyframe
     }
 
     async fn send_frame_ack(&mut self, pp: u16, ts: u32, what: &str) {
@@ -274,6 +263,15 @@ impl VideoReceiver {
                 self.parts.stats.rctl_sent.fetch_add(1, Ordering::Relaxed);
             }
             self.last_rctl = Instant::now();
+            // A static phone may send no new frame when the Viewer reopens.
+            if (self.parts.decoder.needs_keyframe() || self.parts.stats.dims().is_none())
+                && self.parts.frame_cb.lock().is_some()
+                && self
+                    .last_kf_req
+                    .is_none_or(|t| t.elapsed() >= KEYFRAME_MIN_INTERVAL)
+            {
+                self.request_keyframe(pp).await;
+            }
         }
         if self.last_live.elapsed() >= LIVENESS_INTERVAL {
             let liveness = build_liveness(OUR_VIDEO_SSRC, RTCP_CNAME, &[self.report_block()]);
