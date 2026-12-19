@@ -289,10 +289,6 @@ pub(crate) fn notify_displays_changed(change: DisplayChangeState) {
 
 /// The private tap uses this snapshot without querying WindowServer on
 /// every motion. Callers already holding Pointer Turn take this lock last.
-pub(super) fn with_user_displays<R>(read: impl FnOnce(&[crate::model::Rect]) -> R) -> R {
-    with_pointer_layout(|layout| read(layout.users))
-}
-
 pub(super) fn with_pointer_layout<R>(read: impl FnOnce(PointerLayout<'_>) -> R) -> R {
     let state = SHARED.state.lock();
     let current = cg::display_change_state();
@@ -375,7 +371,7 @@ unsafe extern "C-unwind" fn cursor_event_seen(
     let loc = CGEvent::location(Some(cg_event));
     let at = (loc.x, loc.y);
     let mut wake_worker = false;
-    let _ = super::real_input::try_cursor_guard_turn(at, || {
+    let _ = super::real_input::try_cursor_guard_turn(|| {
         let Some(mut state) = SHARED.state.try_lock() else {
             return;
         };

@@ -6,16 +6,15 @@ use super::events::{
 };
 use super::{
     ACTIVE, ACTIVE_DISPLAY, ACTIVE_VISIT, NEXT_VISIT, PORTAL, PortalRuntime, active_display,
-    complete_exit_locked, current_user_displays, enabled, finish_exit_after_locks,
-    flush_pending_exit, force_exit, is_active, last_exit_point, publish_panic_home,
-    schedule_deferred_exit,
+    complete_exit_locked, current_user_displays, finish_exit_after_locks, flush_pending_exit,
+    force_exit, is_active, last_exit_point, publish_panic_home, schedule_deferred_exit,
 };
 use crate::mac::{
     activity, cg,
     clock::{Capture, Stamp},
     cursor_guard::with_pointer_layout,
     native, real_input,
-    viewer_input::{portal_cursor, portal_focus, private_tap::HitTest},
+    viewer_input::{portal_cursor, portal_focus, portal_tap::HitTest},
 };
 use agent_screen_model::{
     model::DisplayRole,
@@ -49,7 +48,7 @@ pub(in crate::mac::viewer_input) fn on_hid_key_down(cg: &CGEvent) {
     // Portal-focused Agent Display.
     if let Some(display) = active_display().or_else(portal_focus::active_display) {
         let rt = PORTAL.lock();
-        notify_main_input(display, false, rt.held_display == Some(display));
+        notify_main_input(display, false, rt.held_display == Some(display), None);
     }
 }
 
@@ -57,19 +56,18 @@ pub(in crate::mac::viewer_input) fn on_hid_key_down(cg: &CGEvent) {
 mod replay;
 
 fn read_motion(event_kind: PortalEventKind, cg: &CGEvent, active: bool) -> PortalMotion {
-    if active
-        && matches!(event_kind, PortalEventKind::Move | PortalEventKind::Drag(_))
-        && let Some(delta) = super::motion::accelerated_delta(cg)
-    {
-        return PortalMotion::Relative(delta);
+    if !active || !matches!(event_kind, PortalEventKind::Move | PortalEventKind::Drag(_)) {
+        return PortalMotion::Quartz((0., 0.));
     }
-    PortalMotion::Quartz(match event_kind {
-        PortalEventKind::Move | PortalEventKind::Drag(_) => (
-            CGEvent::double_value_field(Some(cg), CGEventField::MouseEventDeltaX),
-            CGEvent::double_value_field(Some(cg), CGEventField::MouseEventDeltaY),
-        ),
-        _ => (0.0, 0.0),
-    })
+    super::motion::accelerated_delta(cg).map_or_else(
+        || {
+            PortalMotion::Quartz((
+                CGEvent::double_value_field(Some(cg), CGEventField::MouseEventDeltaX),
+                CGEvent::double_value_field(Some(cg), CGEventField::MouseEventDeltaY),
+            ))
+        },
+        PortalMotion::Relative,
+    )
 }
 
 fn step_pointer(
@@ -115,7 +113,7 @@ fn step_pointer(
 }
 
 /// Handle one mouse/scroll event on the HID tap thread.
-/// - `None`: Portal inactive / did not enter -> fall through to existing tap logic.
+/// - `None`: No Portal route. Only queued events from a recent exit may need remapping.
 /// - `Some(true)`: Swallow event (e.g. `< 3pt` left-click micro-tremor drag).
 /// - `Some(false)`: Pass event natively to WindowServer (with location rewritten).
 pub(in crate::mac::viewer_input) fn handle_hid_event(
@@ -124,9 +122,6 @@ pub(in crate::mac::viewer_input) fn handle_hid_event(
     capture: Capture,
     probe: &mut HitTest,
 ) -> Option<bool> {
-    if !enabled() {
-        return None;
-    }
     if super::reconcile_after_panic() {
         return Some(true);
     }
@@ -196,7 +191,12 @@ fn route_event(
         PortalEventKind::Move | PortalEventKind::Drag(_) => rt.model.target(),
         _ => None,
     };
-    match step_pointer(&mut rt, event_kind, raw, motion, timestamp, discarded) {
+    let window_drag = rt.model.dragging_window();
+    let step = step_pointer(&mut rt, event_kind, raw, motion, timestamp, discarded);
+    if rt.press.is_some() {
+        rt.track_window(event_kind, &step, window_drag);
+    }
+    match step {
         PortalStep::PassThrough => None,
         PortalStep::ProbeEntry { geometry, at } => {
             drop(rt);
@@ -215,6 +215,7 @@ fn route_event(
                 return Some(true);
             }
             let route = Route {
+                motion,
                 target,
                 surrogate,
                 takes_over,
@@ -257,7 +258,7 @@ fn route_event(
             CGEvent::set_location(Some(cg), CGPoint::new(target.0, target.1));
             let visit = rt.visit;
             if !discarded && let Some(g) = rt.model.geometry() {
-                rt.report(g.display, false, held);
+                rt.report(g.display, false, held, None);
             }
             drop(rt);
             record_hid_user_event(kind, event_kind, capture);
@@ -339,33 +340,34 @@ struct RouteMeta {
 }
 
 struct Route {
+    motion: PortalMotion,
     target: Point,
     surrogate: Point,
     takes_over: bool,
     held: bool,
 }
 
-// WindowServer moves the cursor with a rewritten HID motion event. Buttons
-// and scrolls do not move it. Correct display crossings before delivery.
 fn needs_warp(
     kind: PortalEventKind,
+    motion: PortalMotion,
     g: &PortalGeometry,
     raw: Point,
     target: Point,
     live: impl FnOnce() -> Option<Point>,
 ) -> bool {
+    let aligned = |p: Point| {
+        g.display_bounds.contains(p) && (p.0 - target.0).abs() < 1. && (p.1 - target.1).abs() < 1.
+    };
     match kind {
         PortalEventKind::Move => !g.display_bounds.contains(raw) && !g.entry.contains(raw),
-        PortalEventKind::Drag(_) => !g.display_bounds.contains(raw),
+        // A native drag can track the unscaled hardware position between
+        // deliveries of the rewritten event. Absolute devices own their origin.
+        PortalEventKind::Drag(_) => match motion {
+            PortalMotion::Relative(_) => !aligned(raw),
+            PortalMotion::Quartz(_) => !g.display_bounds.contains(raw),
+        },
         PortalEventKind::Down(_) | PortalEventKind::Up(_) | PortalEventKind::Scroll => {
-            // A button packet carries the unscaled hardware location. Only
-            // the session cursor reflects the delivered, accelerated motion.
-            let matches = |p: Point| {
-                g.display_bounds.contains(p)
-                    && (p.0 - target.0).abs() < 1.
-                    && (p.1 - target.1).abs() < 1.
-            };
-            !matches(raw) && !live().is_some_and(matches)
+            !aligned(raw) && !live().is_some_and(aligned)
         }
     }
 }
@@ -401,16 +403,23 @@ fn prepare_route_locked(
     } else {
         None
     };
-    if rt
-        .model
-        .geometry()
-        .is_some_and(|g| needs_warp(kind, &g, raw, route.target, real_input::cursor_location))
-    {
+    if rt.model.geometry().is_some_and(|g| {
+        (kind == PortalEventKind::Drag(0)
+            && rt.model.dragging_window()
+            && matches!(route.motion, PortalMotion::Quartz(_))
+            && raw != route.target)
+            || needs_warp(
+                kind,
+                route.motion,
+                &g,
+                raw,
+                route.target,
+                real_input::cursor_location,
+            )
+    }) {
         let _turn = real_input::lock_turn_for_portal();
-        if real_input::warp_cursor_raw(route.target)
-            && !matches!(kind, PortalEventKind::Move | PortalEventKind::Drag(_))
-        {
-            rt.model.note_button_warp(raw);
+        if real_input::warp_cursor_raw(route.target) && kind != PortalEventKind::Move {
+            rt.model.note_pointer_warp(raw);
         }
     }
     publish_panic_home(true, route.surrogate);
@@ -444,10 +453,18 @@ fn report_route(
     if rt.visit != visit {
         return false;
     }
-    if let Some(pid) = recipient {
+    if let Some((pid, frame)) = recipient {
+        if let Some(window) = frame {
+            rt.press_window(window, target);
+        }
         portal_focus::note_portal_interaction(display, pid);
     }
-    rt.report(display, takes_over, held);
+    rt.report(
+        display,
+        takes_over,
+        held,
+        matches!(kind, PortalEventKind::Down(_)).then_some(target),
+    );
     true
 }
 

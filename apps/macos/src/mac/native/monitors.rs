@@ -5,37 +5,34 @@ use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSEvent, NSEventMask, NSEventType, NSRunningApplication, NSWindow};
-use objc2_foundation::{NSRect, NSString};
+use objc2_foundation::{NSPoint, NSRect, NSString};
 use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
 
 // MARK: Mouse monitors
 
-/// Report one mouse event of the user's, as the monitors in `watch_mouse`
-/// do. The Viewer's private press calls it for the presses it takes before
-/// any monitor sees them.
-pub(crate) fn report_mouse(event: &NSEvent) {
-    if event.r#type() == NSEventType::LeftMouseDragged
-        && crate::mac::viewer_input::portal::is_active()
-    {
-        return;
-    }
-    // The Input Queue's own drag is not the user's.
-    if crate::mac::real_input::is_ours(event) {
-        return;
-    }
-    let at = NSEvent::mouseLocation();
-    let (x, y) = (at.x, at.y);
-    match event.r#type() {
-        NSEventType::LeftMouseDown => {
+fn report_user_mouse(kind: NSEventType) -> Option<NSPoint> {
+    use NSEventType as T;
+    match kind {
+        T::LeftMouseDown | T::RightMouseDown => {
+            let at @ NSPoint { x, y } = NSEvent::mouseLocation();
             send(Native::MouseDown { x, y });
-            send(Native::LeftDown { x, y });
+            if kind == T::LeftMouseDown {
+                send(Native::LeftDown { x, y });
+            }
+            return Some(at);
         }
-        NSEventType::RightMouseDown => send(Native::MouseDown { x, y }),
-        NSEventType::LeftMouseDragged => send(Native::LeftDragged { x, y }),
-        NSEventType::LeftMouseUp => send(Native::LeftUp { x, y }),
+        T::LeftMouseDragged if !crate::mac::viewer_input::portal::is_active() => {
+            let NSPoint { x, y } = NSEvent::mouseLocation();
+            send(Native::LeftDragged { x, y });
+        }
+        T::LeftMouseUp => {
+            let NSPoint { x, y } = NSEvent::mouseLocation();
+            send(Native::LeftUp { x, y });
+        }
         _ => {}
     }
+    None
 }
 
 fn clicked_owner(event: &NSEvent, window: Option<u32>) -> Option<i32> {
@@ -59,36 +56,8 @@ fn handle_global_user_event(event: &NSEvent) {
     if crate::mac::real_input::is_ours(event) {
         return;
     }
-    if event.r#type() != NSEventType::KeyDown
-        && let Some(display) = crate::mac::viewer_input::portal::active_display()
-    {
-        if matches!(
-            event.r#type(),
-            NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::ScrollWheel
-        ) {
-            crate::mac::catch::agent_acted(display);
-        }
-        return;
-    }
     let kind = event.r#type();
-    let mtm = MainThreadMarker::new().expect("monitors run on the main thread");
-    // A scroll is use of the window under the pointer, for the
-    // activity monitor only: it tells the catches nothing.
-    if kind == NSEventType::ScrollWheel {
-        if !crate::mac::activity::running() {
-            return;
-        }
-        let number = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(
-            NSEvent::mouseLocation(),
-            0,
-            mtm,
-        );
-        if let Ok(window) = u32::try_from(number) {
-            crate::mac::activity::pressed(window);
-        }
-        return;
-    }
-    let towards = if kind == NSEventType::KeyDown {
+    if kind == NSEventType::KeyDown {
         // Tab and Command shortcuts such as Command-L or Command-F move
         // the focus, to a text field maybe (`launch_front`).
         if event.keyCode() == 48
@@ -103,33 +72,43 @@ fn handle_global_user_event(event: &NSEvent) {
         }
         crate::mac::catch::user_pressed_key();
         return;
-    } else {
-        if kind == NSEventType::LeftMouseDown {
-            let at = NSEvent::mouseLocation();
-            let top = crate::mac::cg::display_bounds(crate::mac::cg::main_display()).height;
-            send(Native::UserClicked {
-                x: at.x,
-                y: top - at.y,
-            });
-        }
-        let number = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(
-            NSEvent::mouseLocation(),
-            0,
-            mtm,
-        );
-        let front = crate::mac::input::front();
-        let owner = clicked_owner(event, u32::try_from(number).ok());
-        if (owner.is_none() || owner != front)
-            && !crate::mac::activation_hold::is_replay_event(event)
-        {
-            crate::mac::activation_hold::user_acted();
-        }
-        if let Ok(window) = u32::try_from(number) {
-            crate::mac::activity::pressed(window);
-        }
-        u32::try_from(number).map_or(Towards::Unknown, |n| Towards::Window(n, front))
-    };
-    crate::mac::catch::user_acted(towards);
+    }
+    let scroll = kind == NSEventType::ScrollWheel;
+    let down = report_user_mouse(kind);
+    if !scroll && down.is_none() {
+        return;
+    }
+    if let Some(display) = crate::mac::viewer_input::portal::active_display() {
+        crate::mac::catch::agent_acted(display);
+        return;
+    }
+    if scroll && !crate::mac::activity::running() {
+        return;
+    }
+    let at = down.unwrap_or_else(NSEvent::mouseLocation);
+    if kind == NSEventType::LeftMouseDown {
+        send(Native::UserClicked {
+            x: at.x,
+            y: primary_height() - at.y,
+        });
+    }
+    let mtm = MainThreadMarker::new().expect("monitors run on the main thread");
+    let window = u32::try_from(NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(
+        at, 0, mtm,
+    ))
+    .ok();
+    if let Some(id) = window {
+        crate::mac::activity::pressed(id);
+    }
+    if scroll {
+        return;
+    }
+    let front = crate::mac::input::front();
+    let owner = clicked_owner(event, window);
+    if (owner.is_none() || owner != front) && !crate::mac::activation_hold::is_replay_event(event) {
+        crate::mac::activation_hold::user_acted();
+    }
+    crate::mac::catch::user_acted(window.map_or(Towards::Unknown, |n| Towards::Window(n, front)));
 }
 
 /// Report every mouse down anywhere, and left-button drags, for Peek's
@@ -140,22 +119,11 @@ pub(crate) fn watch_mouse() {
         | NSEventMask::RightMouseDown
         | NSEventMask::LeftMouseDragged
         | NSEventMask::LeftMouseUp;
-    let global =
-        // SAFETY: AppKit passes the handler a non-null pointer to an `NSEvent` that outlives the call.
-        RcBlock::new(move |event: NonNull<NSEvent>| report_mouse(unsafe { event.as_ref() }));
-    if let Some(monitor) = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &global) {
-        keep(monitor);
-    }
-    // The user's clicks and key presses in other apps, which tell their new
-    // windows from an agent's. Events posted to a pid never reach these.
     let user = RcBlock::new(|event: NonNull<NSEvent>| {
         // SAFETY: AppKit passes the handler a non-null pointer to an `NSEvent` that outlives the call.
         handle_global_user_event(unsafe { event.as_ref() });
     });
-    let presses = NSEventMask::LeftMouseDown
-        | NSEventMask::RightMouseDown
-        | NSEventMask::KeyDown
-        | NSEventMask::ScrollWheel;
+    let presses = mask | NSEventMask::KeyDown | NSEventMask::ScrollWheel;
     if let Some(monitor) = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(presses, &user) {
         keep(monitor);
     }
@@ -165,43 +133,23 @@ pub(crate) fn watch_mouse() {
         if crate::mac::real_input::is_ours(ev) || crate::mac::activation_hold::is_replay_event(ev) {
             return std::ptr::null_mut();
         }
-        report_mouse(ev);
+        report_user_mouse(ev.r#type());
         event.as_ptr()
     });
-    if let Some(monitor) =
-        // SAFETY: the handler returns the event it was given or null, as the local monitor contract allows, and AppKit retains the handler.
-        unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &local) }
-    {
-        keep(monitor);
-    }
-    // Defense in depth (ADR 0032): drop any synthetic HID event posted by
-    // Agent Screen itself before AppKit delivers it to Settings, Peek, cards,
-    // or menu bar controls.
-    let self_block_mask = NSEventMask::LeftMouseDown
-        | NSEventMask::LeftMouseUp
-        | NSEventMask::LeftMouseDragged
-        | NSEventMask::RightMouseDown
+    let self_block_mask = presses
         | NSEventMask::RightMouseUp
         | NSEventMask::RightMouseDragged
         | NSEventMask::OtherMouseDown
         | NSEventMask::OtherMouseUp
         | NSEventMask::OtherMouseDragged
-        | NSEventMask::ScrollWheel
-        | NSEventMask::KeyDown
         | NSEventMask::KeyUp
         | NSEventMask::FlagsChanged;
-    let self_guard = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
-        // SAFETY: AppKit passes the handler a non-null pointer to an `NSEvent` that outlives the call.
-        let ev = unsafe { event.as_ref() };
-        if crate::mac::real_input::is_ours(ev) || crate::mac::activation_hold::is_replay_event(ev) {
-            return std::ptr::null_mut();
+    if let Some(monitor) =
+        // SAFETY: AppKit retains the handler, which returns the original event or null.
+        unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(self_block_mask, &local)
         }
-        event.as_ptr()
-    });
-    // SAFETY: the handler returns the event it was given or null, as the local monitor contract allows, and AppKit retains the handler.
-    if let Some(monitor) = unsafe {
-        NSEvent::addLocalMonitorForEventsMatchingMask_handler(self_block_mask, &self_guard)
-    } {
+    {
         keep(monitor);
     }
 }

@@ -2,9 +2,7 @@
 //! Viewer, puts the keyboard in that field (issue #41): the user clicked a
 //! field of aTrust's login window on the Agent Display and had to click
 //! again before typing reached it. The user's last click went to another
-//! app on the display. Clicks and keys go through the Viewer's own
-//! handler, so the user's pointer and keyboard are untouched, and neither
-//! app ever becomes the active app.
+//! app on the display. The local HID fixture moves the pointer through the live Portal.
 //!
 //! The last click before it goes to another app, then to the login app's
 //! other window; the third round also has Agent Screen think the login app
@@ -12,13 +10,13 @@
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e nativeclick
 //!
-//! Makes 2 displays: the stage and the login window's.
+//! Makes one display.
 
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, field_app, json, kill_ours, login_app, open_stage, our_binary, probe, run_e2e,
-    sleep_ms, start_test_app, stop_test_app,
+    Control, check, field_app, json, kill_ours, login_app, our_binary, probe, run_e2e, sleep_ms,
+    start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -118,19 +116,13 @@ fn run_round(
         top,
     } = *stage;
     let (typed_user, typed_password) = typed_text;
-    control.call(
-        "debugViewerInput",
-        json!({ "kind": "click", "x": last.0 / dw, "y": last.1 / dh }),
-    )?;
+    agent_screen_tests::viewer_pointer(control, id, (last.0 / dw, last.1 / dh), None)?;
     sleep_ms(600);
     let before = title(control, id);
     if front {
         control.call("debugFront", json!({ "pid": login_pid }))?;
     }
-    control.call(
-        "debugViewerInput",
-        json!({ "kind": "click", "x": (wx + 180.0) / dw, "y": (top + down) / dh }),
-    )?;
+    agent_screen_tests::viewer_pointer(control, id, ((wx + 180.0) / dw, (top + down) / dh), None)?;
     sleep_ms(600);
     let after = title(control, id);
     check(
@@ -166,7 +158,7 @@ fn run_round(
 fn test(login_path: &str, field_path: &str) -> Result<()> {
     let control = Control::connect()?;
     let key = "nativeclick";
-    open_stage(&control)?;
+
     let display = control.call(
         "createDisplay",
         json!({ "sessionKey": key, "title": "Native click", "width": 1280, "height": 600 }),

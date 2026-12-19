@@ -146,6 +146,24 @@ fn after_warp(observed: f64, reported: f64) -> f64 {
     }
 }
 
+pub(super) fn constrain_window(
+    g: super::PortalGeometry,
+    frame: Rect,
+    from: Point,
+    proposed: Point,
+) -> Point {
+    let to = super::viewer_to_agent(proposed, g.picture, g.display_bounds);
+    let mut area = g.display_bounds;
+    let menu = (g.entry.y - g.picture.y) * area.height / g.picture.height;
+    if frame.height <= area.height - menu {
+        area.y += menu;
+        area.height -= menu;
+    }
+    let origin = crate::viewer_press::dragged_window_origin(frame, from, to, area);
+    let at = (origin.0 + (from.0 - frame.x), origin.1 + (from.1 - frame.y));
+    super::agent_to_viewer(at, g.display_bounds, g.picture)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::viewer_portal::{
@@ -208,7 +226,7 @@ mod tests {
                 ),
                 users,
             );
-            p.note_button_warp(global(raw));
+            p.note_pointer_warp(global(raw));
             let step = p.step(
                 packet(PortalEventKind::Drag(0), drag, PortalMotion::Quartz(delta)),
                 users,

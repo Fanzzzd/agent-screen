@@ -115,7 +115,6 @@ pub mod uc;
 pub mod update;
 pub mod user_activity;
 pub mod viewer_frame;
-pub mod viewer_gesture;
 pub mod viewer_keys;
 pub mod viewer_portal;
 pub mod viewer_press;

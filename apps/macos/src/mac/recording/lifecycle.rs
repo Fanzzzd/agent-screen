@@ -56,7 +56,7 @@ pub(crate) fn start_reserved(
 
     let bounds = crate::mac::cg::display_bounds(id);
     let pixels = capture_pixels(id, bounds.width, bounds.height);
-    let filter = crate::mac::screenshot::filter(id, true, false)?;
+    let (filter, _) = crate::mac::screenshot::filter(id)?;
     let configuration = SCStreamConfiguration::new()
         .with_width(pixels.0)
         .with_height(pixels.1)

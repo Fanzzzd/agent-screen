@@ -118,3 +118,67 @@ fn queued_drag_retains_its_original_delta_and_expires_after_the_warp() {
         PortalStep::Exit { .. }
     ));
 }
+
+#[test]
+fn window_edges_hold_through_reversal_and_up_without_limiting_the_next_drag() {
+    for device in [true, false] {
+        let mut portal = ViewerPortal::new();
+        let g = geom();
+        let from = enter_at(&mut portal, g, PICTURE.mid(), 0);
+        let frame = Rect::new(from.0 - 100., from.1 - 16., 480., 280.);
+        portal.step(down(0, from, 3), USERS);
+        portal.grab_window(frame, from);
+        let bounds = g.display_bounds;
+        let top_left = (bounds.x + 100., bounds.y + 24. + 16.);
+        let bottom_right = (bounds.max_x() - 380., bounds.max_y() - 264.);
+        let mut last = from;
+        for (i, (dx, dy, want)) in [
+            (1000., 1000., bottom_right),
+            (-1., 0., (bottom_right.0 - 1279. / 640., bottom_right.1)),
+            (-1000., 1000., (top_left.0, bottom_right.1)),
+            (-1000., -1000., top_left),
+            (1000., -1000., (bottom_right.0, top_left.1)),
+            (0., 1000., bottom_right),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut input = drag(0, last, (dx, dy), 60 + i as u64);
+            if device {
+                input.motion = PortalMotion::Relative((dx, dy));
+            }
+            let PortalStep::Route {
+                target,
+                surrogate,
+                held: true,
+                ..
+            } = portal.step(input, USERS)
+            else {
+                panic!("lost drag at {i}")
+            };
+            assert_close(target, want, 1e-6);
+            assert_close(
+                surrogate,
+                clamp_to_rect(agent_to_viewer(want, bounds, PICTURE), g.entry),
+                1e-6,
+            );
+            last = target;
+        }
+        let PortalStep::Route {
+            target,
+            held: false,
+            ..
+        } = portal.step(up(0, last, 120), USERS)
+        else {
+            panic!("lost release")
+        };
+        assert_close(target, bottom_right, 1e-6);
+        assert!(!portal.dragging_window());
+        portal.step(down(0, target, 125), USERS);
+        let mut item = drag(0, target, (8., 0.), 140);
+        item.motion = PortalMotion::Relative((8., 0.));
+        assert!(
+            matches!(portal.step(item,USERS),PortalStep::Route{target:t,..} if t.0>bottom_right.0)
+        );
+    }
+}

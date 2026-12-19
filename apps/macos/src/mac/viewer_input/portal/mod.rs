@@ -1,7 +1,7 @@
 //! macOS runtime adapter for the Single-Entry Viewer Pointer Portal.
 //!
 //! Strictly enforces the global lock order:
-//! `STATE (main RefCell) -> GESTURE -> PORTAL -> TURN -> SHARED (cursor_guard) -> activation_hold::STATE`
+//! `STATE (main RefCell) -> PORTAL -> TURN -> SHARED (cursor_guard) -> activation_hold::STATE`
 //! and `PORTAL -> DESIRED (portal_cursor leaf lock)`.
 //! Never holds `PORTAL` or `TURN` across `CGWindowList` (`cg::above`),
 //! `AppKit`, or `portal_focus` IPC calls.
@@ -23,7 +23,7 @@ use crate::mac::{
 };
 use agent_screen_model::{
     model::Rect,
-    pointer_turn::{PointerTurn, ReleasePointer, visible},
+    pointer_turn::{PointerTurn, PortalToken, visible},
     viewer_portal::{MotionMode, Point, PortalEventKind, PortalGeometry, ViewerPortal},
 };
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, DispatchTime, GlobalQueueIdentifier};
@@ -38,7 +38,7 @@ const MAX_RETURN_RETRIES: u8 = 20;
 
 #[derive(Clone, Copy)]
 pub(super) struct RetryExit {
-    pub(super) serial: Option<ReleasePointer>,
+    pub(super) serial: Option<PortalToken>,
     pub(super) target: Point,
     pub(super) attempt: u8,
 }
@@ -46,11 +46,12 @@ pub(super) struct RetryExit {
 pub(super) struct PortalRuntime {
     pub(super) model: ViewerPortal,
     pub(super) visit: u64,
-    pub(super) serial: Option<ReleasePointer>,
-    pub(super) pending_exit: Option<(ReleasePointer, Point)>,
+    pub(super) serial: Option<PortalToken>,
+    pub(super) pending_exit: Option<(PortalToken, Point)>,
     pub(super) retry_exit: Option<RetryExit>,
     pub(super) last_occluder_refresh: Option<Instant>,
     held_display: Option<u32>,
+    press: Option<desktop::Press>,
     pub(super) last_motion_report: Option<Instant>,
 }
 
@@ -64,13 +65,14 @@ impl PortalRuntime {
             retry_exit: None,
             last_occluder_refresh: None,
             held_display: None,
+            press: None,
             last_motion_report: None,
         }
     }
 
-    fn report(&mut self, display: u32, takes_over: bool, held: bool) {
+    fn report(&mut self, display: u32, takes_over: bool, held: bool, press: Option<Point>) {
         self.held_display = held.then_some(display);
-        events::notify_main_input(display, takes_over, held);
+        events::notify_main_input(display, takes_over, held, press);
     }
 
     fn has_pointer(&self) -> bool {
@@ -106,10 +108,8 @@ static PANIC_Y: AtomicU64 = AtomicU64::new(0);
 static LAST_EXIT_X: AtomicU64 = AtomicU64::new(0);
 static LAST_EXIT_Y: AtomicU64 = AtomicU64::new(0);
 
-pub(super) fn enabled() -> bool {
-    static ENABLED: LazyLock<bool> =
-        LazyLock::new(|| std::env::var("AGENTSCREEN_NO_VIEWER_PORTAL").as_deref() != Ok("1"));
-    *ENABLED
+pub(super) fn held(display: u32) -> bool {
+    PORTAL.lock().held_display == Some(display)
 }
 
 /// Lock-free check whether the Viewer Pointer Portal currently owns the pointer.
@@ -214,8 +214,9 @@ pub(super) fn complete_exit_locked(
     publish_panic_home(warp_now, target);
 
     if let Some(display) = rt.held_display.take() {
-        events::notify_main_input(display, false, false);
+        events::notify_main_input(display, false, false, None);
     }
+    rt.press = None;
     let visit = std::mem::take(&mut rt.visit);
     ACTIVE_VISIT.store(0, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
@@ -355,10 +356,7 @@ fn exit_if(reason: &'static str, requested: impl FnOnce() -> bool) -> Option<Poi
     }
 }
 
-/// Called from `real_input::placement::{for_loan, session_pause}` while
-/// `GESTURE` is held. Strictly enforces `GESTURE -> PORTAL -> TURN` order,
-/// exits any active Portal atomically, and returns the locked `TurnGuard`
-/// together with any exited User Display return point.
+/// Exit under PORTAL then TURN and give the caller the locked turn and return point.
 pub(in crate::mac) fn preempt_and_lock_turn(
     lock_turn: impl FnOnce() -> TurnGuard,
     for_loan: bool,

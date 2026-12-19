@@ -183,6 +183,11 @@ app.whenReady().then(() => {
       }, 1500),
     );
   }
+  if (process.env.HARNESS_PASSWORD_FOCUS === "1") {
+    win.webContents.once("did-finish-load", () => {
+      win.webContents.executeJavaScript('document.getElementById("secret").focus()');
+    });
+  }
   // HARNESS_SUBTREE exercises a long earlier AX branch and a later pane (#134).
   win.loadFile(process.env.HARNESS_SUBTREE === "1" ? "subtree.html" : "index.html");
   if (tone) {

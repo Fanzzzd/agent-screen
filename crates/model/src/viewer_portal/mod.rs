@@ -8,8 +8,8 @@
 //! force-exited.
 
 use crate::model::Rect;
+use crate::pointer_turn::Stamp;
 use crate::pointer_turn::visible;
-use crate::viewer_gesture::Stamp;
 use alloc::vec::Vec;
 use core::time::Duration;
 
@@ -209,6 +209,7 @@ struct ActivePortal {
     last_target: Point,
     buttons: u32,
     pending_click: Option<Point>,
+    window_drag: Option<(Rect, Point)>,
     occluders: Vec<Rect>,
     origin_screen: Option<Rect>,
 }
@@ -284,6 +285,28 @@ impl ViewerPortal {
         self.active.as_ref().map(ActivePortal::surrogate)
     }
 
+    pub fn grab_window(&mut self, frame: Rect, from: Point) {
+        if let Some(active) = &mut self.active
+            && active.buttons & 1 != 0
+            && is_valid_rect(frame)
+            && frame.contains(from)
+        {
+            active.window_drag = Some((frame, from));
+        }
+    }
+
+    pub fn release_window(&mut self) {
+        if let Some(a) = &mut self.active {
+            a.window_drag = None;
+        }
+    }
+
+    pub fn dragging_window(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|a| a.window_drag.is_some())
+    }
+
     /// Last delivered Agent Display point, excluding swallowed drag samples.
     pub fn target(&self) -> Option<Point> {
         self.active.as_ref().map(|a| a.last_target)
@@ -300,9 +323,9 @@ impl ViewerPortal {
         }
     }
 
-    /// Quartz can measure the first movement after a button correction
+    /// Quartz can measure the first movement after a pointer correction
     /// from the pre-warp HID point. Its new origin is in whole points.
-    pub fn note_button_warp(&mut self, raw: Point) {
+    pub fn note_pointer_warp(&mut self, raw: Point) {
         if let Some(active) = &mut self.active
             && active.motion_mode == MotionMode::Relative
         {
@@ -361,6 +384,7 @@ impl ViewerPortal {
             motion_mode: MotionMode::Unknown,
             last_target: target,
             buttons,
+            window_drag: None,
             pending_click: (kind == PortalEventKind::Down(0)).then_some(at),
             occluders,
             origin_screen,
@@ -496,7 +520,9 @@ impl ViewerPortal {
             let on_user = users.iter().any(|r| r.contains(input.raw));
             let in_grace = matches!(active.origin, motion::Origin::Entry(_))
                 && input.timestamp.0 <= active.entered_at.0.saturating_add(ENTRY_WARP_GRACE);
-            if in_grace && (geometry.entry.contains(input.raw) || active.buttons != 0) {
+            if (active.window_drag.is_some() && active.buttons & 1 != 0)
+                || (in_grace && (geometry.entry.contains(input.raw) || active.buttons != 0))
+            {
                 (input.raw, !on_user)
             } else {
                 let to = if on_user {
@@ -527,6 +553,7 @@ impl ViewerPortal {
         };
         if matches!(input.kind, PortalEventKind::Move) && !input.any_button_down {
             active.buttons = 0;
+            active.window_drag = None;
             active.pending_click = None;
         }
         if active.buttons == 0
@@ -539,6 +566,20 @@ impl ViewerPortal {
         {
             self.active = None;
             return exit;
+        }
+        if input.kind == PortalEventKind::Down(0) {
+            active.window_drag = None;
+        }
+        if let Some((frame, from)) = active.window_drag {
+            if active
+                .pending_click
+                .is_none_or(|start| dist_sq(next_virtual, start) >= CLICK_SLOP_SQ)
+            {
+                next_virtual = motion::constrain_window(active.geometry, frame, from, next_virtual);
+            }
+            if input.kind == PortalEventKind::Up(0) {
+                active.window_drag = None;
+            }
         }
         let track_unclamped = active.motion_mode == MotionMode::Absolute || !on_agent;
         if let PortalEventKind::Up(button) = input.kind {

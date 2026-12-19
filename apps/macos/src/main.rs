@@ -314,10 +314,6 @@ fn start_logging() {
                 .unwrap_or_default()
         );
     }
-    if mac::click_diagnostics::enabled() {
-        tracing::info!(target: mac::click_diagnostics::TARGET,
-            "Viewer click diagnostics enabled. Metadata only; no text, titles, keys or screenshots. Stamps do not confirm that the app executed an action.");
-    }
 }
 
 fn clean_up_after_last_launch() {

@@ -68,6 +68,7 @@ fn test(electron: &std::path::Path) -> Result<()> {
             control.call(
                 "launchApp",
                 json!({ "displayId": id, "app": electron.to_str(),
+                        "environment": { "HARNESS_DISPLAY": id.to_string() },
                         "arguments": [fixture("electron").to_str()] }),
             )?;
             sleep_ms(1200);

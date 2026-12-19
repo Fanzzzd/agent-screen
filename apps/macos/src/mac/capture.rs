@@ -293,7 +293,7 @@ fn verify_frame_bounds(
 
 pub(crate) struct Capture {
     stream: SCStream,
-    turn: Mutex<()>,
+    turn: Mutex<Option<super::screenshot::FilterPlan>>,
     /// Tells this capture from the one that replaced it.
     serial: u64,
     /// The last frame showed another screen.
@@ -331,8 +331,8 @@ impl Capture {
         // The menu bar strip, about 24 to 38 pt, is left out of the change
         // count: it shows the user's own menus and clock.
         let initial_bounds = super::cg::display_bounds(display_id);
-        let filter =
-            super::screenshot::filter(display_id, true, false).map_err(anyhow::Error::msg)?;
+        let (filter, applied) =
+            super::screenshot::filter(display_id).map_err(anyhow::Error::msg)?;
         let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
         let on_broken = Arc::new(on_broken);
         let stopped = Arc::new(AtomicBool::new(false));
@@ -437,7 +437,7 @@ impl Capture {
         stream.start_capture()?;
         Ok(Self {
             stream,
-            turn: Mutex::new(()),
+            turn: Mutex::new(applied),
             serial,
             misrouted,
             stopped,
@@ -471,17 +471,28 @@ impl Capture {
         }
         Ok(())
     }
-}
 
-impl Capture {
-    /// Leave out status items that appeared since the stream started.
-    /// Blocking.
-    pub(crate) fn refresh_filter(&self, display_id: u32) {
-        let _turn = self.turn.lock();
-        if let Ok(filter) = super::screenshot::filter(display_id, false, false)
-            && let Err(error) = self.stream.update_content_filter(&filter)
-        {
-            tracing::debug!("capture filter of display {display_id} stays: {error}");
+    /// One WindowServer snapshot per sweep. A failed or partial update
+    /// must remain eligible for retry on the next sweep.
+    pub(crate) fn refresh_filters(captures: Vec<(u32, Arc<Self>)>) {
+        let stamp = super::cg::display_change_stamp();
+        let frames = super::cg::on_screen_frames_with_desktop();
+        for (id, capture) in captures {
+            let plan = super::screenshot::FilterPlan::read(id, &frames);
+            if capture.turn.lock().as_ref() == Some(&plan) {
+                continue;
+            }
+            let Ok((filter, applied)) = plan.build(&frames, false) else {
+                continue;
+            };
+            let mut turn = capture.turn.lock();
+            if super::cg::display_change_stamp() != stamp {
+                return;
+            }
+            match capture.stream.update_content_filter(&filter) {
+                Ok(()) => *turn = applied,
+                Err(error) => tracing::debug!("capture filter of display {id} stays: {error}"),
+            }
         }
     }
 }

@@ -1,10 +1,5 @@
-//! The user clicks the Viewer while another window has the keyboard. The
-//! click makes the Viewer key, and AppKit draws it at once, inside the
-//! click's handling: the handler held the Viewer's input state while the
-//! Viewer's paint wrote its layout there, and the app aborted. Clicks go
-//! through the Viewer's own handler, so the user's pointer is untouched.
-//! Then, in the Takeover the clicks started, Command-V after each click
-//! (issue #40).
+//! Force a synchronous Viewer repaint on key-window changes, then paste.
+//! This is a staged keyboard regression and does not exercise the pointer.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e viewerkey
 //!
@@ -30,36 +25,36 @@ fn test() -> Result<()> {
     let id = display["displayId"].as_u64().context("display id")?;
     control.call("debugShow", json!({ "surface": "viewer", "displayId": id }))?;
     sleep_ms(1200);
-    // The first click makes the Viewer key for the first time; AppKit
+    // The first focus change makes the Viewer key for the first time; AppKit
     // draws synchronously only when it becomes key again.
     for round in 1..=3 {
-        let clicked = control.call(
+        let focused = control.call(
             "debugViewerInput",
-            json!({ "kind": "click", "x": 0.5, "y": 0.6, "key": 1 }),
+            json!({ "kind": "stageFocus", "key": 1 }),
         );
         sleep_ms(400);
         let alive = debug_pid() == Some(pid);
         check(
-            &format!("the app is still running after click {round} takes the keyboard"),
-            alive && clicked.is_ok(),
-            format!("{clicked:?}"),
+            &format!("the app is still running after focus change {round} takes the keyboard"),
+            alive && focused.is_ok(),
+            format!("{focused:?}"),
         );
         if !alive {
             return Ok(());
         }
     }
-    // The clicks took the display over. The user pastes into it: Command-V
-    // straight after a click that took the keyboard back (issue #40).
+    // The focus changes took the display over. The user pastes into it: Command-V
+    // straight after a focus change that took the keyboard back (issue #40).
     let typed = control.call("type", json!({ "displayId": id, "text": "x" }));
     check(
-        "the clicks took the display over",
+        "the focus changes took the display over",
         typed.is_err(),
         format!("{typed:?}"),
     );
     for round in 1..=3 {
         control.call(
             "debugViewerInput",
-            json!({ "kind": "click", "x": 0.5, "y": 0.6, "key": 1 }),
+            json!({ "kind": "stageFocus", "key": 1 }),
         )?;
         let pasted = control.call(
             "debugViewerInput",

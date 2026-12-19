@@ -385,24 +385,22 @@ impl Viewer {
             return div().size_full().into_any_element();
         };
         let (status, waiting) =
-            super::status::with_waits(core, id, Status::of(display, self.count, &theme));
+            super::status::with_waits(core, display, Status::of(display, self.count, &theme));
         let label = super::peek::label(core, id);
-        let agent = display.agent_name().to_string();
+        let agent = display.agent_name();
         // The Help Request's steps, for the user to follow while in control.
-        let steps = if display.takeover {
-            display
-                .requests
-                .help()
-                .map(|(_, steps)| steps.to_vec())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let steps = display
+            .requests
+            .help()
+            .filter(|(_, steps)| display.takeover && !steps.is_empty())
+            .map(|(_, steps)| steps_view(steps, &theme));
         let session_access = core.displays.access(id);
-        let access = AccessLine::of(display, session_access);
-        let instruction = session_access
-            .and_then(|a| a.last.as_ref())
-            .map(|i| i.text.clone());
+        let access = AccessLine::of(display, session_access).map(|line| {
+            let words = session_access
+                .and_then(|a| a.last.as_ref())
+                .map(|i| i.text.as_str());
+            access_view(id, line, words, &theme, &self.shell)
+        });
         let size = (display.width, display.height);
         let pointer = (!display.takeover && !display.is_ended())
             .then_some(display.pointer)
@@ -444,7 +442,7 @@ impl Viewer {
             status_line,
             status.kind,
             waiting,
-            &agent,
+            agent,
             &theme,
             &self.shell,
         );
@@ -457,10 +455,10 @@ impl Viewer {
             && crate::mac::permissions::last().screen;
         // A composition ends when the keys can't reach the image; the
         // Takeover's end drops it as it happens.
-        if !typing && (self.marked.is_some() || viewer_input::marked().is_some()) {
+        if !typing && (self.marked.is_some() || viewer_input::has_marked_text()) {
             viewer_input::drop_composition();
         }
-        if viewer_input::marked().is_none() {
+        if !viewer_input::has_marked_text() {
             self.marked = None;
         }
         if typing && !self.typing.is_focused(window) {
@@ -471,7 +469,7 @@ impl Viewer {
         let card = div()
             .id("viewer")
             .role(Role::Group)
-            .aria_label(SharedString::from(label.clone()))
+            .aria_label(SharedString::from(label))
             .size_full()
             .flex()
             .flex_col()
@@ -487,10 +485,8 @@ impl Viewer {
                     move |header, t| header.opacity(if morphing { 0. } else { t }),
                 )
             })
-            .when_some(access, |d, access| {
-                d.child(access_view(id, access, instruction, &theme, &self.shell))
-            })
-            .when(!steps.is_empty(), |d| d.child(steps_view(&steps, &theme)))
+            .children(access)
+            .children(steps)
             .child(
                 div()
                     .relative()
@@ -545,7 +541,7 @@ pub fn recording_badge(theme: &Theme) -> gpui::Div {
 fn access_view(
     id: DisplayId,
     access: AccessLine,
-    instruction: Option<String>,
+    instruction: Option<&str>,
     theme: &Theme,
     shell: &WeakEntity<Shell>,
 ) -> gpui::Div {
@@ -862,7 +858,7 @@ fn header(
     agent: &str,
     theme: &Theme,
     shell: &WeakEntity<Shell>,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     let primary = match kind {
         Kind::Manual => None,
         Kind::Agent => Some((t("Take Over", "接手操作").to_string(), None, None)),
@@ -1371,13 +1367,6 @@ impl Viewer {
         typing: Option<(FocusHandle, Entity<Viewer>)>,
         theme: &Theme,
     ) -> impl IntoElement {
-        let frame_pixels = crate::mac::click_diagnostics::enabled()
-            .then(|| {
-                frame
-                    .as_ref()
-                    .map(|f| [f.get_width_of_plane(0), f.get_height_of_plane(0)])
-            })
-            .flatten();
         let picture = match frame {
             Some(frame) => surface(frame)
                 .object_fit(ObjectFit::Contain)
@@ -1409,7 +1398,7 @@ impl Viewer {
                 });
                 let rect = [c.origin.x, c.origin.y, c.size.width, c.size.height]
                     .map(|v| f32::from(v) as f64);
-                viewer_input::layout(Some(rect), blocked, p_blk, frame_pixels);
+                viewer_input::layout(Some(rect), blocked, p_blk);
             },
         )
         .absolute()

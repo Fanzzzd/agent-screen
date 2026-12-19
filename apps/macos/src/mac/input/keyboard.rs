@@ -3,8 +3,7 @@ use super::routing::{Hit, hits};
 use super::stamping::deliver;
 use super::worker::Worker;
 use super::{Button, Refused, SSFocusWithoutRaise, activations, is_front, on_agent_display};
-use crate::mac::click_diagnostics::Event as ClickEvent;
-use crate::mac::{cg, click_diagnostics as diagnostics};
+use crate::mac::cg;
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::app_turn::What;
 use agent_screen_model::key_window::{Focus, KeyTarget, KeyWindow, Lost, keys_fallback};
@@ -64,10 +63,6 @@ impl Worker {
         if stopped() {
             return;
         }
-        diagnostics::emit(|| ClickEvent::Focus {
-            target,
-            ax_focused_window: before,
-        });
         if let Some(other) = before.filter(|&id| id != target.window_id) {
             let other = WindowTarget {
                 pid: target.pid,
@@ -139,7 +134,6 @@ impl Worker {
         // events arrive (cua uses the same 50 ms settle).
         // SAFETY: plain integers in; the native side checks SkyLight's symbols and the process before acting on them.
         let accepted = unsafe { SSFocusWithoutRaise(target.pid, target.window_id) };
-        diagnostics::emit(|| ClickEvent::FocusRecord { target, accepted });
         if accepted {
             for _ in 0..5 {
                 if stopped() {

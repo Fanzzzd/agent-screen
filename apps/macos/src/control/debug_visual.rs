@@ -53,7 +53,7 @@ pub(super) async fn handle(
 }
 
 /// The live stage display, or Err: every method here works on it alone.
-fn stage(cx: &mut AsyncApp) -> Result<DisplayId, ControlError> {
+pub(super) fn stage(cx: &mut AsyncApp) -> Result<DisplayId, ControlError> {
     let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
     shell
         .update(cx, |shell, cx| shell.stage_display(cx))

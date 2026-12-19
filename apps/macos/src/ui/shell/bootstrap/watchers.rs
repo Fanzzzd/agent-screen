@@ -4,6 +4,7 @@ use crate::core::Core;
 use crate::mac::assist;
 use crate::mac::permissions;
 use crate::model::Display;
+use crate::ui::stream::Streams;
 use gpui::{App, AppContext, AsyncApp, WeakEntity};
 use std::time::Duration;
 
@@ -124,7 +125,7 @@ pub(super) fn spawn_housekeeping_loop(counted: WeakEntity<Shell>, cx: &mut App) 
                     // The front app on the display can change any time.
                     shell.refresh_menu_bar(cx);
                     if shell.peek.shown() || shell.viewer_open {
-                        shell.streams.update(cx, |s, cx| s.refresh_filters(cx));
+                        shell.streams.update(cx, Streams::refresh_filters);
                     }
                     shell.phone_ticks = shell.phone_ticks.wrapping_add(1);
                     if shell.phone_ticks.is_multiple_of(5) {

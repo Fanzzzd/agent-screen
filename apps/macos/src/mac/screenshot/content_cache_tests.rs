@@ -1,9 +1,24 @@
 use super::*;
-use std::collections::HashSet;
 use std::sync::Barrier;
 
 fn set(ids: &[u32]) -> HashSet<u32> {
     ids.iter().copied().collect()
+}
+
+#[test]
+fn bar_filter_tracks_moving_items_without_hiding_overlays_or_other_screens() {
+    let area = Rect::new(-800., 100., 800., 600.);
+    let mut frames = [
+        (1, 24, Rect::new(-800., 100., 800., 25.)),
+        (2, 25, Rect::new(-30., 102., 25., 22.)),
+        (3, 25, area),
+        (4, 25, Rect::new(0., 100., 25., 22.)),
+        (5, 0, Rect::new(-100., 100., 60., 30.)),
+    ];
+    assert!(bar_windows(area, false, &frames).is_empty());
+    assert_eq!(bar_windows(area, true, &frames), set(&[1, 2]));
+    frames[1].2.y += 40.;
+    assert_eq!(bar_windows(area, true, &frames), set(&[1]));
 }
 
 #[test]

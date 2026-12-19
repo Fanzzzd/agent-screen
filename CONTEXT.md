@@ -65,11 +65,7 @@ The floating panel that shows one display live and sends the user's input in its
 _Avoid_: control panel, popup, window
 
 **Viewer Pointer Portal** (Viewer 指针传送门):
-When the user's pointer enters the Viewer's live picture below the menu bar strip with no button held and no window covering it, Agent Screen moves the real system cursor onto the Agent Display once while drawing a live surrogate cursor layer in the Viewer. Clicks, drags, scrolls, pop-ups and hover run natively on the Agent Display until the pointer leaves the picture or hits a covering window, when it returns to the matching User Display point.
-_Avoid_: Viewer Passthrough, warp click
-
-**Release Pointer**:
-When the Viewer Pointer Portal cannot take a press or is disabled with `AGENTSCREEN_NO_VIEWER_PORTAL=1`, a stationary left click can briefly place the pointer on the Agent Display at release. This fallback never holds the pointer for a drag.
+When the user's pointer enters the Viewer's live picture below the menu bar strip with no button held and no window covering it, Agent Screen moves the real system cursor onto the Agent Display once while drawing a live surrogate cursor layer in the Viewer. Clicks, drags, scrolls, pop-ups and hover run natively on the Agent Display until the pointer leaves the picture or hits a covering window, when it returns to the matching User Display point. A window drag respects the edges of the Agent Display while the button is down.
 _Avoid_: Viewer Passthrough, warp click
 
 **Peek**:

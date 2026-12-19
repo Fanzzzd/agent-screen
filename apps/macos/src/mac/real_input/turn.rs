@@ -60,7 +60,7 @@ pub(in crate::mac) fn warp_cursor_raw(to: (f64, f64)) -> bool {
 }
 
 pub(super) fn warp(home: (f64, f64)) -> bool {
-    // SAFETY: the displaced holder supplied a global point. TURN excludes a new placement.
+    // SAFETY: the displaced holder supplied a global point. TURN excludes a new Portal visit.
     unsafe { CGWarpMouseCursorPosition(CGPoint::new(home.0, home.1)) == 0 }
 }
 
@@ -114,8 +114,7 @@ pub(crate) fn keyboard_borrow() -> Option<SessionTurn> {
 }
 
 pub(super) fn session(kind: Session) -> Option<SessionTurn> {
-    let (mut turn, _) = super::placement::for_loan();
-    super::placement::preempt(&mut turn);
+    let (mut turn, _) = super::portal_return::for_loan();
     turn.start(kind)?;
     Some(SessionTurn)
 }
@@ -168,20 +167,19 @@ pub(crate) fn detach_mouse() -> Result<Detached, &'static str> {
     Ok(Detached)
 }
 
-pub(crate) fn try_cursor_guard_turn<R>(at: (f64, f64), f: impl FnOnce() -> R) -> Option<R> {
+pub(crate) fn try_cursor_guard_turn<R>(f: impl FnOnce() -> R) -> Option<R> {
     let turn = try_lock_turn()?;
-    turn.guards(at).then(f)
+    turn.guards().then(f)
 }
 
 pub(crate) fn with_cursor_guard_turn<R>(
     f: impl FnOnce(&PointerTurn, (f64, f64)) -> Option<R>,
 ) -> Option<R> {
     let turn = lock_turn();
-    if turn.is_portal() {
+    if !turn.guards() {
         return None;
     }
-    let at = super::cursor_location()?;
-    if turn.guards(at) { f(&turn, at) } else { None }
+    f(&turn, super::cursor_location()?)
 }
 
 #[test]

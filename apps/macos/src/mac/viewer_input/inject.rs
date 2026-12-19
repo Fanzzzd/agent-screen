@@ -1,63 +1,37 @@
 use super::events::handle;
 
-use super::{INJECTING, ROUTED, SCRIPT, SOURCE, STATE, TAKE_KEY, window_at};
+use super::{INJECTING, ROUTED, SCRIPT, SOURCE, STATE, window_at};
 use super::{Script, TestKey};
 use agent_screen_model::viewer_keys::Source;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSEvent, NSEventType, NSWindow};
 
-/// Tests: a click at a point of the display image, given as fractions of
-/// its width and height, handled as if the user made it. With `key`, the
-/// Viewer first gives up the keyboard and the click takes it back, as the
-/// user's click on a Viewer behind another window does.
-pub(crate) fn inject_click(
-    x: f64,
-    y: f64,
-    key: bool,
+/// Prepare an offscreen keyboard fixture. This does not exercise pointer routing.
+pub(crate) fn prepare_keyboard_fixture(
+    display: u32,
     source: Option<Source>,
+    key: bool,
+    at: Option<(f64, f64)>,
 ) -> Result<(), String> {
-    SOURCE.with(|s| s.set(source));
-    let clicked = inject_click_now(x, y, key);
-    SOURCE.with(|s| s.set(None));
-    clicked
-}
-
-fn inject_click_now(x: f64, y: f64, key: bool) -> Result<(), String> {
+    let (address, forwarder) = STATE
+        .with_borrow(|s| {
+            let (id, f) = s.display.as_ref()?;
+            (*id == display && !s.blocked && s.content.is_some()).then(|| (s.window, f.clone()))
+        })
+        .ok_or("no Viewer picture")?;
     if key {
-        let window = STATE.with(|s| s.borrow().window);
-        window_at(window).ok_or("no Viewer")?.resignKeyWindow();
-        TAKE_KEY.with(|k| k.set(true));
+        let window = window_at(address).ok_or("no Viewer")?;
+        window.resignKeyWindow();
+        crate::mac::native::make_key(window);
     }
-    let down = inject_mouse(NSEventType::LeftMouseDown, x, y);
-    TAKE_KEY.with(|k| k.set(false));
-    down?;
-    inject_mouse(NSEventType::LeftMouseUp, x, y)
-}
-
-/// Tests: one left-button event at a point of the display image, given as
-/// fractions of its width and height, handled as if the user made it.
-pub(crate) fn inject_mouse(kind: NSEventType, x: f64, y: f64) -> Result<(), String> {
-    let (window, content) = STATE.with(|s| {
-        let s = s.borrow();
-        (s.window, s.content)
-    });
-    let [cx, cy, cw, ch] = content.ok_or("the Viewer shows no display")?;
-    let window = window_at(window).ok_or("no Viewer")?;
-    let height = window.contentView().ok_or("no Viewer")?.frame().size.height;
-    let at = objc2_foundation::NSPoint::new(cx + x * cw, height - (cy + y * ch));
-    let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
-        kind,
-        at,
-        objc2_app_kit::NSEventModifierFlags::empty(),
-        0.0,
-        window.windowNumber(),
-        None,
-        0,
-        1,
-        1.0,
-    )
-    .ok_or("no event")?;
-    inject(&event)
+    SOURCE.set(source);
+    super::ime_bridge::flush_before_click();
+    super::commit_composition();
+    STATE.with_borrow_mut(|s| s.gave_up = false);
+    super::report_portal_input(display, true, false, at);
+    super::inspect_for_input_method(&forwarder, display);
+    SOURCE.set(None);
+    Ok(())
 }
 
 pub(crate) fn inject_key(

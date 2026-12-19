@@ -133,14 +133,14 @@ if args[1] == "warp" {
 
 // Local Mac only. Each step starts from WindowServer's live location. The
 // independent expected path stays in Viewer points throughout the gesture.
-if args[1] == "portal" {
+if args[1] == "portal" || args[1] == "viewer" {
   struct Miss: Error, CustomStringConvertible { let description: String }
   let id = CGDirectDisplayID(args[2])!
   let display = CGDisplayBounds(id)
   let image = CGRect(x: Double(args[3])!, y: Double(args[4])!, width: Double(args[5])!, height: Double(args[6])!)
   let goal = CGPoint(x: Double(args[7])!, y: Double(args[8])!)
   let drag = args[9] == "drag"
-  let pid = Int(args[10])!
+  let pid = Int(args[10]) ?? 0
   func live() -> CGPoint { CGEvent(source: nil)!.location }
   func onDisplay(_ p: CGPoint) -> CGPoint {
     CGPoint(x: display.minX + (p.x - image.minX) * (display.width - 1) / image.width,
@@ -191,7 +191,51 @@ if args[1] == "portal" {
     e.post(tap: .cghidEventTap)
     usleep(16000)
   }
+  func checkWindowEdges(_ window: CGWindowID) throws {
+    var reached = Set<Int>()
+    func sample() throws {
+      guard let row = (CGWindowListCopyWindowInfo(.optionIncludingWindow, window) as? [[String: Any]])?.first,
+            let bounds = row[kCGWindowBounds as String] as? NSDictionary,
+            let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary) else {
+        throw Miss(description: "lost dragged window")
+      }
+      let distances = [frame.minX - display.minX, frame.minY - display.minY,
+                       display.maxX - frame.maxX, display.maxY - frame.maxY]
+      for (side, distance) in distances.enumerated() {
+        if distance < 0 { throw Miss(description: "window escaped at side \(side): \(frame)") }
+        if distance <= (side == 1 ? 55.0 : 2.0) { reached.insert(side) }
+      }
+    }
+    for (x, y) in [(-1.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)] {
+      for _ in 1...24 {
+        try relative(x * image.width / 20, y * image.height / 20, held: true)
+        try sample()
+      }
+      usleep(90000)
+      try sample()
+    }
+    if reached.count != 4 { throw Miss(description: "did not reach every edge: \(reached)") }
+  }
   func runPortal() throws {
+    if args[1] == "viewer" {
+      guard image.contains(goal), !display.contains(saved) else {throw Miss(description:"unsafe Viewer press")}
+      defer { post(.mouseMoved, saved) }
+      post(.mouseMoved, goal)
+      try verify(onDisplay(goal), phase: "Viewer entry")
+      guard display.contains(live()) else { throw Miss(description:"expected the Agent Display") }
+      do {
+        post(.leftMouseDown, live())
+        defer { post(.leftMouseUp, live()) }
+        usleep(60000)
+        if args[9] == "edges" {
+          try checkWindowEdges(CGWindowID(args[10])!)
+        } else if let dx = Double(args[9]), let dy = Double(args[10]), dx != 0 || dy != 0 {
+          for _ in 1...24 { try relative(dx / 24, dy / 24, held: true) }
+        }
+      }
+      usleep(240000)
+      return
+    }
     var point = CGPoint(x: image.minX + 8, y: goal.y)
     post(.mouseMoved, point)
     usleep(90000)
