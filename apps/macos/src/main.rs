@@ -400,7 +400,7 @@ fn start_web_preview(cx: &mut App) {
                             reply,
                         } => {
                             let latest = cx.update(|cx| {
-                                ui::stream::global().map(|streams| {
+                                ui::stream::global().and_then(|streams| {
                                     streams.update(cx, |s, cx| {
                                         s.subscribe_web(display, fps, pixels, cx)
                                     })

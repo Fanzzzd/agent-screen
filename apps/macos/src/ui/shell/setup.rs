@@ -14,7 +14,7 @@ impl Shell {
     /// Permissions on and no restart pending, as Settings shows them: its
     /// panes rather than the setup.
     pub(super) fn setup_ready(&self) -> bool {
-        !self.previews.setup && self.permissions.complete() && !self.restart
+        !self.previews.setup && self.permissions.ready()
     }
 
     /// Open Settings at `pane`.
@@ -138,12 +138,8 @@ impl Shell {
 
     /// An agent's call failed for want of `state`'s permissions or a
     /// reopen: show the setup window, once per state, so closing it sticks.
-    pub(crate) fn setup_for_agent(
-        &mut self,
-        state: (Vec<Permission>, bool),
-        cx: &mut Context<Self>,
-    ) {
-        if self.setup_shown_for.as_ref() == Some(&state) {
+    pub(crate) fn setup_for_agent(&mut self, state: permissions::Status, cx: &mut Context<Self>) {
+        if self.setup_shown_for == Some(state) {
             return;
         }
         self.setup_shown_for = Some(state);
@@ -269,14 +265,10 @@ impl Shell {
     }
 
     pub(super) fn push_setup(&mut self, cx: &mut Context<Self>) {
-        let (status, waiting, restart) = if self.previews.setup {
-            let none = permissions::Status {
-                screen: false,
-                accessibility: false,
-            };
-            (none, Some(Permission::ALL[0]), false)
+        let (status, waiting) = if self.previews.setup {
+            (permissions::Status::default(), Some(Permission::ALL[0]))
         } else {
-            (self.permissions, self.perm_wait.permission, self.restart)
+            (self.permissions, self.perm_wait.permission)
         };
         let stuck_reason = if self.previews.setup {
             self.previews.stuck
@@ -290,7 +282,7 @@ impl Shell {
             .as_ref()
             .map(|(client, at)| (shown_client(client), crate::i18n::day(*at)));
         let Some(handle) = self.setup else { return };
-        let ready = status.complete() && !restart;
+        let ready = status.ready();
         let agents = self.setup_agents(ready);
         let registered = self.registered.clone();
         let notifications = if self.previews.notifications {
@@ -353,7 +345,6 @@ impl Shell {
                 (setup.colorsync, setup.colorsync_busy, setup.colorsync_error) = colorsync;
                 setup.waiting = waiting;
                 setup.stuck_reason = stuck_reason;
-                setup.restart = restart;
                 setup.agent = agent;
                 setup.earlier = earlier;
                 setup.agents = agents;

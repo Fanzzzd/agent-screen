@@ -44,6 +44,15 @@ pub(crate) struct Streams {
 impl EventEmitter<NewFrame> for Streams {}
 
 impl Stream {
+    fn stop_capture(&mut self, id: DisplayId, cx: &mut Context<Streams>) {
+        crate::web::expire_display(id);
+        if let Some(capture) = self.suspend() {
+            cx.background_spawn(async move { drop(capture) }).detach();
+        }
+        cx.emit(NewFrame(id));
+        cx.notify();
+    }
+
     fn notify_frame(&mut self, id: DisplayId, cx: &mut Context<Streams>) {
         let Some(from) = self.latest.take_pending_serial() else {
             return;
@@ -205,7 +214,7 @@ impl Streams {
         let Some(stream) = self.active.get_mut(&id) else {
             return;
         };
-        if stream.latest.user_stopped() || !crate::mac::permissions::last().screen {
+        if stream.latest.user_stopped() || !crate::mac::permissions::last().can_stream() {
             return;
         }
         stream.starting = true;
@@ -302,6 +311,14 @@ impl Streams {
         .detach();
     }
 
+    /// Discard frames and in-flight starts on revocation. Keep live view
+    /// subscriptions so restoring permission can resume their pictures.
+    pub(crate) fn suspend(&mut self, cx: &mut Context<Self>) {
+        for (&id, stream) in &mut self.active {
+            stream.stop_capture(id, cx);
+        }
+    }
+
     /// Start again every stream that shows another display or that macOS
     /// stopped, and every stream waiting out a restart: after a display
     /// change, an unlock or a wake, a new stream may get the right picture
@@ -345,15 +362,7 @@ impl Streams {
         };
         // A user stop applies to this display even during resize or startup.
         if stream.latest.user_stopped() {
-            if let Some(capture) = stream.capture.take() {
-                cx.background_spawn(async move { drop(capture) }).detach();
-            }
-            stream.stop_sharing();
-            // A feed can serve a cached JPEG or take its own first
-            // screenshot even when the shared stream has no frame.
-            crate::web::expire_display(id);
-            cx.emit(NewFrame(id));
-            cx.notify();
+            stream.stop_capture(id, cx);
             return;
         }
         if stream.capture.as_ref().map(|c| c.serial()) != Some(serial) {
@@ -428,12 +437,12 @@ impl Streams {
         fps: i32,
         pixels: (u32, u32),
         cx: &mut Context<Self>,
-    ) -> Arc<Latest> {
+    ) -> Option<Arc<Latest>> {
+        if !crate::mac::permissions::last().can_stream() {
+            return None;
+        }
         self.want(id, "web", fps, pixels, cx);
-        self.active
-            .get(&id)
-            .map(|s| s.latest.clone())
-            .unwrap_or_default()
+        self.latest(id)
     }
 
     pub(crate) fn drop_display(&mut self, id: DisplayId, cx: &mut Context<Self>) {

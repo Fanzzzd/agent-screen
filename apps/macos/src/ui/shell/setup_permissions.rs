@@ -26,50 +26,6 @@ fn step_for_stuck(reason: agent_screen_model::assist::StuckReason) -> assist::St
 }
 
 impl Shell {
-    fn set_reopen(&mut self, reopen: bool) {
-        self.restart = reopen;
-        permissions::NEEDS_REOPEN.store(reopen, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    fn screen_changed(&mut self, granted: bool, cx: &mut Context<Self>) {
-        self.capture_check = None;
-        self.set_reopen(false);
-        if !granted {
-            return;
-        }
-        if permissions::screen_recording_at_launch() {
-            self.streams.update(cx, Streams::restart_misrouted);
-            return;
-        }
-        // macOS can apply a new grant late, or only after a relaunch.
-        self.capture_check = Some(cx.spawn(async move |shell, cx| {
-            for delay in [0, 2] {
-                if delay > 0 {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_secs(delay))
-                        .await;
-                }
-                let works = cx
-                    .background_spawn(async { crate::mac::screenshot::can_capture() })
-                    .await;
-                if shell
-                    .update(cx, |shell, cx| {
-                        shell.set_reopen(!works);
-                        if works {
-                            shell.setup_shown_for = None;
-                            shell.streams.update(cx, Streams::restart_misrouted);
-                        }
-                        shell.push_setup(cx);
-                    })
-                    .is_err()
-                    || works
-                {
-                    break;
-                }
-            }
-        }));
-    }
-
     /// macOS said whether Agent Screen may notify. People who finished setup
     /// before notifications existed get macOS's prompt once, at launch.
     pub(super) fn notification_auth(&mut self, auth: notify::Auth, cx: &mut Context<Self>) {
@@ -483,11 +439,15 @@ impl Shell {
                 self.activate_setup_window(cx);
             }
         }
-        if now.complete() {
+        if now.ready() {
             self.setup_shown_for = None;
         }
-        if now.screen != before.screen {
-            self.screen_changed(now.screen, cx);
+        if now.can_stream() != before.can_stream() {
+            if now.can_stream() {
+                self.streams.update(cx, Streams::restart_misrouted);
+            } else {
+                self.streams.update(cx, Streams::suspend);
+            }
         }
         if !now.complete() && before.complete() {
             tracing::info!("permission turned off: {:?}", now.missing());

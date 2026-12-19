@@ -84,13 +84,24 @@ impl Stream {
     }
 
     /// Cancel demand, including reconfigurations waiting off the UI thread.
-    pub(super) fn stop_sharing(&mut self) {
+    fn stop_sharing(&mut self) {
         self.wants.clear();
         self.running = (0, (0, 0));
         *self.target.lock() = self.running;
         self.retry_at = None;
         self.latest.count_changes(false);
         self.ui_min_interval_ns.store(u64::MAX, Ordering::Relaxed);
+    }
+
+    pub(super) fn suspend(&mut self) -> Option<Arc<Capture>> {
+        if self.latest.stop() {
+            self.latest = Arc::default();
+            self.latest.count_changes(self.wants.contains_key("agent"));
+        } else {
+            self.stop_sharing();
+        }
+        self.starting = false;
+        self.capture.take()
     }
 
     /// The stream should run, yet no capture runs or is starting.

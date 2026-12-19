@@ -48,6 +48,17 @@ fn stream(control: &Control, id: u64) -> Result<Value> {
         .context("no stream for the display")
 }
 
+fn wait_for_picture(control: &Control, id: u64) -> Result<Value> {
+    for _ in 0..30 {
+        let state = stream(control, id)?;
+        if state["running"] == true && state["hasFrame"] == true {
+            return Ok(state);
+        }
+        sleep_ms(100);
+    }
+    anyhow::bail!("Peek has no picture: {}", stream(control, id)?)
+}
+
 fn test() -> Result<()> {
     let control = Control::connect()?;
     let made = control.call(
@@ -62,29 +73,20 @@ fn test() -> Result<()> {
             .as_array()
             .context("streams")?
             .iter()
-            .all(|s| {
-                s["displayId"] != id
-                    || (s["running"] == false
-                        && s["starting"] == false
-                        && s["delivered"] == 0
-                        && s["wants"] == json!([]))
-            }),
+            .all(|s| s["displayId"] != id),
         idle.to_string(),
     );
     control.call("debugShow", json!({ "surface": "peek" }))?;
-    let mut before = stream(&control, id)?;
-    for _ in 0..30 {
-        if before["delivered"].as_u64().unwrap_or(0) > 0 && before["running"] == true {
-            break;
-        }
-        sleep_ms(100);
-        before = stream(&control, id)?;
-    }
+    wait_for_picture(&control, id)?;
+    control.call("debugShow", json!({ "surface": "pretend-screen-off" }))?;
+    let off = stream(&control, id)?;
+    control.call("debugShow", json!({ "surface": "pretend-clear" }))?;
     check(
-        "opening Peek starts the stream and delivers frames",
-        before["running"] == true && before["delivered"].as_u64().unwrap_or(0) > 0,
-        before.to_string(),
+        "losing Screen Recording stops Peek and discards its last frame",
+        off["running"] == false && off["starting"] == false && off["hasFrame"] == false,
+        off.to_string(),
     );
+    let before = wait_for_picture(&control, id)?;
     let delivered = before["delivered"].as_u64().unwrap_or(0);
     let log = std::path::PathBuf::from(std::env::var("HOME")?).join(format!(
         "Library/Logs/Agent Screen/displays-{}.log",
