@@ -476,7 +476,7 @@ impl PhoneDriver for IosCoreDeviceDriver {
                 act(HidAction::Drag(from, to, size, ms))
             }
             PhoneAction::Key(key) => act(HidAction::Key(*key, size)),
-            PhoneAction::Type(text) => session::rt().block_on(handle.type_text(text.clone())),
+            PhoneAction::Type(text) => act(HidAction::Type(text.clone())),
             PhoneAction::LaunchApp(_) | PhoneAction::OpenUrl(_) | PhoneAction::ListApps => {
                 return Err(PhoneError::unsupported(
                     "App listing and bundle launch are not wired on CoreDevice USB yet; tap the app icon on screen.",

@@ -21,7 +21,7 @@ pub(super) type Reply<T> = oneshot::Sender<Result<T, String>>;
 
 /// One input to the phone's HID clients: an agent's whole gesture, or a
 /// live Viewer pointer event.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) enum HidAction {
     Down((f64, f64), (u32, u32)),
     Move((f64, f64), (u32, u32)),
@@ -32,17 +32,7 @@ pub(crate) enum HidAction {
     LongPress((f64, f64), (u32, u32), u64),
     Drag((f64, f64), (f64, f64), (u32, u32), u64),
     Key(PhoneKey, (u32, u32)),
-}
-
-impl HidAction {
-    /// A whole gesture an agent sent, safe to send again on a fresh tunnel.
-    /// Live Viewer pointer events are not: the user's hand has moved on.
-    pub(super) fn retryable(&self) -> bool {
-        !matches!(
-            self,
-            Self::Down(..) | Self::Move(..) | Self::Up(..) | Self::Wheel(..)
-        )
-    }
+    Type(String),
 }
 
 pub(super) enum SessionCmd {
@@ -56,10 +46,6 @@ pub(super) enum SessionCmd {
     },
     Hid {
         action: HidAction,
-        reply: Reply<()>,
-    },
-    TypeText {
-        text: String,
         reply: Reply<()>,
     },
     CapturePng {
@@ -157,7 +143,7 @@ impl CdSessionHandle {
         .await
     }
 
-    /// Run an agent's gesture, reconnecting once if the tunnel died.
+    /// Send the input once. A lost reply does not mean the phone ignored it.
     pub(crate) async fn act(&self, action: HidAction) -> Result<(), String> {
         self.request(|reply| SessionCmd::Hid { action, reply })
             .await
@@ -176,11 +162,6 @@ impl CdSessionHandle {
     /// so high-frequency Viewer mouse moves never back up the actor queue.
     pub(crate) fn enqueue_pointer_move(&self, pt: (f64, f64), size: (u32, u32)) {
         self.pending_move.put(pt, size);
-    }
-
-    pub(crate) async fn type_text(&self, text: String) -> Result<(), String> {
-        self.request(|reply| SessionCmd::TypeText { text, reply })
-            .await
     }
 
     /// Capture a standalone PNG screenshot via `ScreenCaptureServiceClient` without taking a lease.
@@ -255,11 +236,6 @@ impl CdSessionHandle {
     /// True while a first-time DDI download is part of the current preparation run.
     pub(crate) fn is_first_download(&self) -> bool {
         self.telemetry.is_first_download()
-    }
-
-    /// Total HEVC frames decoded during the current media lease.
-    pub(crate) fn frames_decoded(&self) -> u64 {
-        self.telemetry.frames_decoded()
     }
 }
 

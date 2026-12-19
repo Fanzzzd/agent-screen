@@ -169,9 +169,6 @@ impl CdSessionActor {
                 let now = monotonic_now();
                 send_reply(reply, Box::pin(self.run_hid_action(action, now)).await);
             }
-            SessionCmd::TypeText { text, reply } => {
-                send_reply(reply, Box::pin(self.handle_type_text(&text)).await);
-            }
             SessionCmd::CapturePng { reply } => {
                 send_reply(reply, Box::pin(self.handle_capture_png()).await);
             }
@@ -274,18 +271,7 @@ impl CdSessionActor {
         }
     }
 
-    /// Send `action`; `now` times a wheel event. A gesture that failed on a
-    /// dead tunnel while the phone is attached runs once more.
     async fn run_hid_action(&mut self, action: HidAction, now: Duration) -> Result<(), String> {
-        let retryable = action.retryable();
-        let first = Box::pin(self.try_hid_action(action.clone(), now)).await;
-        if first.is_err() && retryable && self.lost_but_attached().await {
-            return Box::pin(self.try_hid_action(action, now)).await;
-        }
-        first
-    }
-
-    async fn try_hid_action(&mut self, action: HidAction, now: Duration) -> Result<(), String> {
         Box::pin(self.ensure_lease()).await?;
         self.last_agent_action = Some(Instant::now());
         let Some(input) = self.input.as_mut() else {
@@ -305,33 +291,16 @@ impl CdSessionActor {
                 Box::pin(input.drag(from, to, size, duration_ms)).await
             }
             HidAction::Key(key, size) => Box::pin(input.press_key(key, size)).await,
+            HidAction::Type(text) => {
+                let Some(tunnel) = self.tunnel.as_mut() else {
+                    return Err("CoreDevice tunnel is not connected".into());
+                };
+                Box::pin(input.type_text(&mut tunnel.handle, &mut tunnel.handshake, &text)).await
+            }
         };
         self.telemetry.sync_hid(input);
         if let Err(ref err) = res {
             tracing::warn!("ios_cd {}: HID send failed: {err}", self.udid);
-            Box::pin(self.fail_transport(err.clone())).await;
-        }
-        res
-    }
-
-    async fn handle_type_text(&mut self, text: &str) -> Result<(), String> {
-        let first = Box::pin(self.try_type_text(text)).await;
-        if first.is_err() && self.lost_but_attached().await {
-            return Box::pin(self.try_type_text(text)).await;
-        }
-        first
-    }
-
-    async fn try_type_text(&mut self, text: &str) -> Result<(), String> {
-        Box::pin(self.ensure_lease()).await?;
-        self.last_agent_action = Some(Instant::now());
-        let (Some(input), Some(tunnel)) = (self.input.as_mut(), self.tunnel.as_mut()) else {
-            return Err("CoreDevice session is not ready for text input".into());
-        };
-        let res = Box::pin(input.type_text(&mut tunnel.handle, &mut tunnel.handshake, text)).await;
-        self.telemetry.sync_hid(input);
-        if let Err(ref err) = res {
-            tracing::warn!("ios_cd {}: pasteboard type_text failed: {err}", self.udid);
             Box::pin(self.fail_transport(err.clone())).await;
         }
         res
@@ -651,10 +620,7 @@ impl CdSessionActor {
         }
     }
 
-    /// After an operation failed: whether it failed because the tunnel died
-    /// while the phone is still (or again) attached over USB, as after a
-    /// replug between two discovery passes. The caller then runs it once
-    /// more, which opens a fresh tunnel.
+    /// Only reads can be retried safely when a USB reply is lost.
     async fn lost_but_attached(&self) -> bool {
         matches!(
             self.telemetry.state(),
