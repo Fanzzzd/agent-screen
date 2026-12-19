@@ -335,6 +335,8 @@ jobs:
       # builds the native shims for the runner's SDK (26.5).
       - name: Build for LSMinimumSystemVersion
         run: echo "MACOSX_DEPLOYMENT_TARGET=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' apps/macos/resources/Info.plist)" >> "$GITHUB_ENV"
+      - name: Check local signing and upgrades
+        run: .github/scripts/test-signing.sh
       - run: rustup show active-toolchain
       # rust-cache hashes every installed toolchain into its key, and runner
       # images differ in theirs (1.100.0 appeared on some in November and

@@ -3,8 +3,10 @@
 #
 # Usage: scripts/bundle.sh [debug|release]
 #
-# macOS ties privacy grants and the Autonomy Mode seal to the signature
-# and bundle ID. Debug builds and install.sh reuse the installed identity.
+# macOS ties privacy grants and the Autonomy Mode keychain seal to the
+# signature and bundle ID. Match the installed copy of this build, failing
+# when its signing identity is missing. On first install, release builds
+# prefer Developer ID Application and debug builds prefer Apple Development.
 # Override with AGENTSCREEN_SIGN_IDENTITY (use "-" for ad-hoc).
 #
 # Environment flags:
@@ -16,10 +18,14 @@
 # - AGENTSCREEN_REQUIRE_SIGNING=1: refuse ad-hoc ("-") fallback unless
 #   AGENTSCREEN_ALLOW_ADHOC=1 is explicitly set.
 # - AGENTSCREEN_ALLOW_ADHOC=1: explicitly permit ad-hoc ("-") signing.
+# - AGENTSCREEN_INSTALL_DIR: override `/Applications` when resolving the
+#   installed copy's signing identity.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-ROOT="$(cd ../.. && pwd)"
+# shellcheck source=apps/macos/scripts/signing.sh
+source scripts/signing.sh
+ROOT="$(cd ../.. && pwd -P)"
 config="${1:-debug}"
 case "$config" in
   debug|release) ;;
@@ -64,30 +70,19 @@ if [[ "$config" == release ]]; then
   flags=(--release)
 fi
 
+target="$ROOT/target"
+installed="$(installed_app "$config")"
+# Development builds are a separate app, "Agent Screen Dev", so they never
+# take the installed app's privacy grants, socket or agent registration.
+app="$target/${installed##*/}"
+if [[ "$target" -ef "${installed%/*}" || "$app" -ef "$installed" ]]; then
+  echo "error: the install directory must be separate from the build directory" >&2
+  exit 1
+fi
+
 # Resolve and validate the signing identity up front so missing certificates
 # fail immediately instead of after a full cargo build.
-identity="${AGENTSCREEN_SIGN_IDENTITY:-}"
-installed="/Applications/Agent Screen Dev.app"
-if [[ "$config" == debug && -z "$identity" && -d "$installed" ]]; then
-  if ! identity="$(bash scripts/installed-identity.sh "$installed")"; then
-    echo "warning: no matching signing identity for $installed. Replacing it may lose privacy grants." >&2
-    identity=""
-  fi
-fi
-if [[ -z "$identity" ]]; then
-  identities="$(security find-identity -v -p codesigning)"
-  if [[ "$config" == release ]]; then
-    search_order=("Developer ID Application" "Apple Development")
-  else
-    search_order=("Apple Development" "Developer ID Application")
-  fi
-  for kind in "${search_order[@]}"; do
-    identity="$(awk -F'"' -v kind="$kind" 'index($2, kind) == 1 { print $2; exit }' <<<"$identities")"
-    if [[ -n "$identity" ]]; then
-      break
-    fi
-  done
-fi
+identity="$(signing_identity "$installed" "$config")"
 if [[ -z "$identity" || "$identity" == "-" ]]; then
   if [[ "$require_signing" == 1 && "$allow_adhoc" != 1 ]]; then
     echo "error: refusing ad-hoc signing for $config bundle (no valid Developer ID Application or Apple Development identity found, or '-' requested)." >&2
@@ -117,15 +112,7 @@ fi
 export MACOSX_DEPLOYMENT_TARGET
 cargo build -p agent-screen -p agent-screen-colorsync ${flags[@]+"${flags[@]}"}
 
-target="$ROOT/target"
 ../../.github/scripts/check-deployment-target.sh "$target/$config/AgentScreen" "$target/$config/agent-screen-colorsync"
-# Development builds are a separate app, "Agent Screen Dev", so they never
-# take the installed app's privacy grants, socket or agent registration.
-if [[ "$config" == release ]]; then
-  app="$target/Agent Screen.app"
-else
-  app="$target/Agent Screen Dev.app"
-fi
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$target/$config/AgentScreen" "$app/Contents/MacOS/AgentScreen"

@@ -159,6 +159,6 @@ brew install --cask agent-screen
 
 [CONTEXT.md](CONTEXT.md)（领域概念） · [ARCHITECTURE.md](ARCHITECTURE.md)（架构与取舍） · [docs/clients.md](docs/clients.md)（MCP 客户端） · [docs/linux.md](docs/linux.md)（Linux Beta） · [docs/aerospace.md](docs/aerospace.md)（AeroSpace） · [docs/omniwm.md](docs/omniwm.md)（OmniWM） · [docs/REPORTING_BUGS.md](docs/REPORTING_BUGS.md)（问题排查） · [CHANGELOG.md](CHANGELOG.md)（更新日志） · [llms.txt](https://agentscreen.app/llms.txt) / [llms-full.txt](https://agentscreen.app/llms-full.txt)（LLM 参考）
 
-如需从源码构建，请先安装 Rust，然后运行 `apps/macos/scripts/install.sh`。详见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) 与 [CONTRIBUTING.md](CONTRIBUTING.md)。
+如需从源码构建，请先安装 Rust，然后运行 `apps/macos/scripts/install.sh`。如需单独安装或升级 Agent Screen Dev，请运行 `apps/macos/scripts/install.sh debug`。详见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) 与 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 本项目采用 MIT 协议开源（[LICENSE](LICENSE)）。后台输入方案移植自 [trycua/cua](https://github.com/trycua/cua)（MIT）。Android 串流内置了未修改的 `scrcpy-server`（Apache 2.0）。完整声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

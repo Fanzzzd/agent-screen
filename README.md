@@ -162,6 +162,6 @@ If the focused window leaves an Agent Display, keyboard input stops until the ag
 
 [CONTEXT.md](CONTEXT.md) (domain concepts) · [ARCHITECTURE.md](ARCHITECTURE.md) (architecture and trade-offs) · [docs/clients.md](docs/clients.md) (MCP clients) · [docs/linux.md](docs/linux.md) (Linux Beta) · [docs/aerospace.md](docs/aerospace.md) (AeroSpace) · [docs/omniwm.md](docs/omniwm.md) (OmniWM) · [docs/REPORTING_BUGS.md](docs/REPORTING_BUGS.md) (troubleshooting) · [CHANGELOG.md](CHANGELOG.md) (releases) · [llms.txt](https://agentscreen.app/llms.txt) / [llms-full.txt](https://agentscreen.app/llms-full.txt) (LLM reference)
 
-If you build from source, you need Rust, and the script to run is `apps/macos/scripts/install.sh`. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
+To build from source, install Rust and run `apps/macos/scripts/install.sh`. To install or upgrade Agent Screen Dev separately, run `apps/macos/scripts/install.sh debug`. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 The project is MIT licensed ([LICENSE](LICENSE)). The background input recipe was ported from [trycua/cua](https://github.com/trycua/cua) (MIT). Android streaming bundles an unmodified copy of `scrcpy-server` (Apache 2.0). [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) has the notices.

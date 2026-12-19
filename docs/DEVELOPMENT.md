@@ -41,12 +41,13 @@ Agent Screen started as a Swift app; the Rust app replaced it, and the Swift cod
 
 ```sh
 apps/macos/scripts/bundle.sh [release]   # build target/Agent Screen Dev.app (release: Agent Screen.app)
+apps/macos/scripts/install.sh debug      # build and install Agent Screen Dev in /Applications
 apps/macos/scripts/release.sh            # the DMG and Homebrew cask for a release
 ```
 
 A debug bundle is a separate app, "Agent Screen Dev" (`app.agentscreen.AgentScreen.dev`), so it runs beside an installed Agent Screen without touching it: its own privacy grants, its own control socket (instance `dev` unless `AGENTSCREEN_INSTANCE` says otherwise), and its own agent registration (`agent-screen-dev`). Its menu bar icon is purple.
 
-The Rust toolchain is pinned in `rust-toolchain.toml`. Debug builds look for the signing identity of `/Applications/Agent Screen Dev.app` before choosing a default. See [Install a local build](#install-a-local-build).
+The Rust toolchain is pinned in `rust-toolchain.toml`. The bundle script matches the signing identity of the [installed copy](#install-a-local-build) for that build.
 
 Development switches for the Rust app:
 
@@ -854,19 +855,17 @@ The preview generator parses the production Rust control points and stroke const
 
 ## Install a local build
 
-`install.sh` and `bundle.sh debug` look for the installed copy's exact leaf certificate. Without a match, release builds prefer Developer ID Application and debug builds prefer Apple Development. Each tries the other identity type next. Set `AGENTSCREEN_SIGN_IDENTITY` to override the choice. Local installs require a real signature unless you explicitly set `AGENTSCREEN_ALLOW_ADHOC=1`.
+Run `apps/macos/scripts/install.sh debug` to install or upgrade `/Applications/Agent Screen Dev.app`. Omit `debug` to install or upgrade `/Applications/Agent Screen.app`. The installer stages the bundle and verifies it against the installed copy's designated requirement before quitting the app, swapping the bundles atomically, and opening the new copy. A failed check leaves the installed copy running and unchanged.
 
-Before replacing Dev, check that the candidate satisfies the installed copy's designated requirement. A successful check covers signing continuity. macOS can still show a direct capture reminder for a different path. Named instances share the bundle identity.
+`bundle.sh` and `install.sh` match the exact leaf certificate of the selected app. If its signing identity is missing, restore the certificate and private key or set `AGENTSCREEN_SIGN_IDENTITY` to a compatible identity. This override also lets `release.sh` select Developer ID independently of local installs. It never skips the installer's compatibility check.
 
-```sh
-installed="/Applications/Agent Screen Dev.app"
-req=$(codesign -dr- "$installed" 2>&1 | sed -n 's/^designated => //p')
-test -n "$req" && codesign --verify --deep --strict "-R=$req" "target/Agent Screen Dev.app"
-```
+On first install, release builds prefer Developer ID Application and debug builds prefer Apple Development; each tries the other identity type next. `install.sh` disables Sparkle automatic updates for local release installs (`AGENTSCREEN_LOCAL_INSTALL=1` by default) and requires a real signing identity unless `AGENTSCREEN_ALLOW_ADHOC=1` is explicitly set. `bundle.sh` alone falls back to ad-hoc signing (`AGENTSCREEN_SIGN_IDENTITY=-`), which cannot preserve grants across rebuilds.
 
-Switching signing identities can make macOS ask for Accessibility and Screen Recording access again and reset Autonomy Mode to Ask. The keychain item that seals Autonomy Mode trusts only the signed app that created it. If the replacement can't read that key, Agent Screen creates a new one and rejects the previous seal.
+To test in another directory, set `AGENTSCREEN_INSTALL_DIR` for both scripts. Run `.github/scripts/test-signing.sh` on macOS to check identity selection and upgrades with temporary bundles.
 
-`apps/macos/scripts/install.sh` builds a release app, quits any running Agent Screen, installs it as `/Applications/Agent Screen.app` and opens it. Debug builds in `target` don't touch the installed copy. An app started from a terminal borrows the terminal's privacy grants, so a build that works from the shell can still lack its own.
+Switching signing identities can make macOS ask for Accessibility and Screen Recording access again and reset Autonomy Mode to Ask. The keychain item that seals Autonomy Mode trusts only the signed app that created it. If the replacement can't read that key, Agent Screen creates a new one and rejects the previous seal. macOS can still show a direct capture reminder for a copy launched from a different path; named instances share the bundle identity.
+
+Running `bundle.sh` alone only builds in `target`. An app started from a terminal borrows the terminal's privacy grants, so a build that works from the shell can still lack its own.
 
 ## Add a blog post
 
