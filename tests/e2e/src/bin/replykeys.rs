@@ -162,7 +162,7 @@ fn place_field_beside_viewer(
 
 fn type_before_card(saved: &std::path::Path, field_pid: i64, text_at: (f64, f64)) -> Result<()> {
     let read = || read_field(saved);
-    sign_step("click Field, type / 点按 Field 并输入");
+    sign_step("click Field, type", "点按 Field 并输入");
     hid(&["click", &text_at.0.to_string(), &text_at.1.to_string()])?;
     sleep_ms(600);
     // Keys go only to Field: with another app in front they would land in
@@ -202,7 +202,7 @@ fn reply_takes_keyboard(
         sleep_ms(100);
     }
     sleep_ms(500);
-    sign_step("Reply, type, Escape / 回复、输入、Esc");
+    sign_step("Reply, type, Escape", "回复、输入、Esc");
     click_card_button(stage, pid, "help-reply")?;
     sleep_ms(400);
     hid(&["type", "ab", "40"])?;

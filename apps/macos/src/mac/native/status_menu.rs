@@ -58,12 +58,26 @@ const ICON_WORKING: &str = include_str!("../../../assets/status/working.svg");
 const ICON_ASKING: &str = include_str!("../../../assets/status/asking.svg");
 const ICON_SETUP: &str = include_str!("../../../assets/status/setup.svg");
 
-/// A template image from SVG source, at the size the SVG gives: 20 by 18
-/// pt, wider than tall, as the glyph is.
-fn template_svg(svg: &str) -> Option<Retained<NSImage>> {
-    let data = objc2_foundation::NSData::with_bytes(svg.as_bytes());
+/// Build a status bar `NSImage` from SVG source (20 by 18 pt). When
+/// `tint_hex` is `None`, mark it as a template image so macOS adapts it to
+/// light and dark menu bars. When `tint_hex` is `Some`, bake the color into
+/// the SVG and disable template mode: on macOS 15/26 vibrancy menu bars,
+/// `NSStatusBarButton.setContentTintColor` can be ignored for SVG-backed
+/// template images, rendering YOLO red as flat black.
+fn apply_svg_tint<'a>(svg: &'a str, tint_hex: Option<&str>) -> std::borrow::Cow<'a, str> {
+    match tint_hex {
+        Some(hex) => {
+            std::borrow::Cow::Owned(svg.replacen("<svg ", &format!("<svg fill=\"{hex}\" "), 1))
+        }
+        None => std::borrow::Cow::Borrowed(svg),
+    }
+}
+
+fn status_svg_image(svg: &str, tint_hex: Option<&str>) -> Option<Retained<NSImage>> {
+    let rendered = apply_svg_tint(svg, tint_hex);
+    let data = objc2_foundation::NSData::with_bytes(rendered.as_bytes());
     let image = NSImage::initWithData(<NSImage as objc2::AnyThread>::alloc(), &data)?;
-    image.setTemplate(true);
+    image.setTemplate(tint_hex.is_none());
     Some(image)
 }
 
@@ -293,7 +307,17 @@ impl StatusIcon {
         // -1.0 is NSVariableStatusItemLength; -2.0 is NSSquareStatusItemLength.
         self.item
             .setLength(if badge_count > 0 { -1.0 } else { -2.0 });
-        if let Some(image) = template_svg(svg) {
+        // A development build shows purple, to tell it from the installed app.
+        let (tint, tint_hex) = if self.yolo.get() {
+            (Some(NSColor::systemRedColor()), Some("#FF3B30"))
+        } else if self.needs_setup.get() || asking_count > 0 {
+            (Some(NSColor::systemOrangeColor()), Some("#FF9500"))
+        } else if agent_screen_mcp::endpoint::is_dev_build() {
+            (Some(NSColor::systemPurpleColor()), Some("#AF52DE"))
+        } else {
+            (None, None)
+        };
+        if let Some(image) = status_svg_image(svg, tint_hex) {
             image.setAccessibilityDescription(Some(&NSString::from_str(&description)));
             button.setImage(Some(&image));
         }
@@ -313,14 +337,6 @@ impl StatusIcon {
             }
         }
         button.setToolTip(Some(&NSString::from_str(&description)));
-        // A development build shows purple, to tell it from the installed app.
-        let tint = if self.yolo.get() {
-            Some(NSColor::systemRedColor())
-        } else if self.needs_setup.get() || asking_count > 0 {
-            Some(NSColor::systemOrangeColor())
-        } else {
-            agent_screen_mcp::endpoint::is_dev_build().then(NSColor::systemPurpleColor)
-        };
         button.setContentTintColor(tint.as_deref());
     }
 
@@ -619,5 +635,20 @@ mod menu_bar_cache_tests {
         assert_eq!(cached_menu_bar(display, || Some(37.0)), 37.0);
         assert_eq!(cached_menu_bar(display, measure), 37.0);
         assert_eq!(asked.get(), 1);
+    }
+}
+
+#[cfg(test)]
+mod svg_tint_tests {
+    use super::*;
+
+    #[test]
+    fn apply_svg_tint_injects_fill_only_when_tinted() {
+        let untinted = apply_svg_tint(ICON_WORKING, None);
+        assert_eq!(untinted.as_ref(), ICON_WORKING);
+        assert!(!untinted.contains("fill=\"#FF3B30\""));
+
+        let yolo = apply_svg_tint(ICON_WORKING, Some("#FF3B30"));
+        assert!(yolo.starts_with("<svg fill=\"#FF3B30\" xmlns="));
     }
 }

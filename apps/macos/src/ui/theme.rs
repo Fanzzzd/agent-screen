@@ -1,9 +1,10 @@
 //! Colors and the icon set. Light and dark follow the system appearance.
 
 use crate::ui::kit::Panel;
+use core_video::pixel_buffer::CVPixelBuffer;
 use gpui::{
-    AssetSource, Bounds, Div, Hsla, IntoElement, ParentElement, Pixels, Result, SharedString,
-    Styled, Window, WindowAppearance, div, px, rgb, rgba,
+    App, AssetSource, Bounds, ContentMask, Div, Hsla, IntoElement, ParentElement, Pixels, Result,
+    SharedString, Styled, Window, WindowAppearance, canvas, div, point, px, rgb, rgba,
 };
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -239,13 +240,139 @@ pub(crate) fn phone_screen_radius(ratio: f32, bounds: Bounds<Pixels>) -> f32 {
     (short * ratio).max(4.0).min(short * 0.45)
 }
 
+/// The visible size of a phone's live `frame`: its screen, `screen`
+/// pixels big, without the block padding a stream may add at the right
+/// and bottom (`phone::visible_frame`).
+pub(crate) fn phone_frame_size(frame: &CVPixelBuffer, screen: (u32, u32)) -> Option<(u32, u32)> {
+    let (w, h) = (
+        u32::try_from(frame.get_width()).ok()?,
+        u32::try_from(frame.get_height()).ok()?,
+    );
+    (w > 0 && h > 0).then(|| agent_screen_model::phone::visible_frame((w, h), screen))
+}
+
+/// A phone's live `frame`, fitted into the element's bounds like
+/// `ObjectFit::Contain`, showing only the part that is its screen.
+pub(crate) fn phone_picture(frame: CVPixelBuffer, screen: (u32, u32)) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds: Bounds<Pixels>, (), window: &mut Window, _: &mut App| {
+            let Some(visible) = phone_frame_size(&frame, screen) else {
+                return;
+            };
+            let fit = fit_contain(bounds, visible);
+            paint_phone_frame(window, fit, &frame, visible);
+        },
+    )
+    .size_full()
+}
+
+/// `visible` (w, h) scaled to fit `bounds`, centered.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "pixel sizes stay far below 2^24, where f32 is exact"
+)]
+pub(crate) fn fit_contain(bounds: Bounds<Pixels>, visible: (u32, u32)) -> Bounds<Pixels> {
+    let (w, h) = (
+        f32::from(bounds.size.width).max(0.),
+        f32::from(bounds.size.height).max(0.),
+    );
+    let scale = (w / visible.0.max(1) as f32).min(h / visible.1.max(1) as f32);
+    let fit = gpui::size(px(visible.0 as f32 * scale), px(visible.1 as f32 * scale));
+    Bounds::new(
+        point(
+            bounds.origin.x + (bounds.size.width - fit.width) / 2.,
+            bounds.origin.y + (bounds.size.height - fit.height) / 2.,
+        ),
+        fit,
+    )
+}
+
+/// Paints `frame` so its top-left `visible` part fills `fit` exactly; the
+/// padding beyond it is clipped away.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "pixel sizes stay far below 2^24, where f32 is exact"
+)]
+pub(crate) fn paint_phone_frame(
+    window: &mut Window,
+    fit: Bounds<Pixels>,
+    frame: &CVPixelBuffer,
+    visible: (u32, u32),
+) {
+    let scale = f32::from(fit.size.width) / visible.0.max(1) as f32;
+    let whole = Bounds::new(
+        fit.origin,
+        gpui::size(
+            px(frame.get_width() as f32 * scale),
+            px(frame.get_height() as f32 * scale),
+        ),
+    );
+    // GPUI widens a content mask out to whole device pixels, which lets a
+    // column of the padding show at the right edge; narrow it in first.
+    let mask = inner_pixels(window, fit);
+    window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
+        window.paint_surface(whole, frame.clone());
+    });
+}
+
+/// `bounds` shrunk to whole device pixels.
+#[expect(
+    clippy::many_single_char_names,
+    reason = "l, t, r, b are the edges and s the scale factor"
+)]
+fn inner_pixels(window: &Window, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+    let s = window.scale_factor();
+    let (l, t) = (f32::from(bounds.left()), f32::from(bounds.top()));
+    let (r, b) = (f32::from(bounds.right()), f32::from(bounds.bottom()));
+    let (l, t) = ((l * s).ceil() / s, (t * s).ceil() / s);
+    let (r, b) = (((r * s).floor() / s).max(l), ((b * s).floor() / s).max(t));
+    Bounds::from_corners(point(px(l), px(t)), point(px(r), px(b)))
+}
+
+/// Paints the parts `rects` (`x, y, w, h` in the screenshot's pixels) of a
+/// screenshot `shot` of the whole screen over a phone's picture at `fit`:
+/// what iOS leaves out of the video stream, such as the passcode keypad.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "pixel sizes stay far below 2^24, where f32 is exact"
+)]
+pub(crate) fn paint_phone_overlay(
+    window: &mut Window,
+    fit: Bounds<Pixels>,
+    shot: &CVPixelBuffer,
+    rects: &[(f32, f32, f32, f32)],
+) {
+    let scale = f32::from(fit.size.width) / shot.get_width().max(1) as f32;
+    let whole = Bounds::new(
+        fit.origin,
+        gpui::size(
+            px(shot.get_width() as f32 * scale),
+            px(shot.get_height() as f32 * scale),
+        ),
+    );
+    for &(x, y, w, h) in rects {
+        let part = Bounds::new(
+            point(fit.origin.x + px(x * scale), fit.origin.y + px(y * scale)),
+            gpui::size(px(w * scale), px(h * scale)),
+        )
+        .intersect(&fit);
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds: inner_pixels(window, part),
+            }),
+            |window| window.paint_surface(whole, shot.clone()),
+        );
+    }
+}
+
 #[cfg(test)]
 #[expect(clippy::float_cmp, reason = "exact float equality in theme tests")]
 mod tests {
     use super::*;
 
     fn screen(w: f32, h: f32) -> Bounds<Pixels> {
-        Bounds::new(gpui::point(px(0.), px(0.)), gpui::size(px(w), px(h)))
+        Bounds::new(point(px(0.), px(0.)), gpui::size(px(w), px(h)))
     }
 
     #[test]

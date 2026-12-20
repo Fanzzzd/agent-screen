@@ -1,12 +1,12 @@
 //! Numbered element tree and element actions for Connected Phone Screens.
 
-use super::{SCREEN_WINDOW, capture_screenshot, ended, noted, owned_phone, perform, request};
+use super::{SCREEN_WINDOW, capture_screenshot, ended, noted, owned_phone, perform};
 use crate::control::agent::{Args, wire};
 use crate::control::off;
 use crate::control::server::ControlError;
 use crate::core::Core;
 use crate::model::{DisplayId, EndReason};
-use crate::phone::{self, ActionKind};
+use crate::phone::{self, PhoneAction};
 use agent_screen_model::phone::PhoneInfo;
 use agent_screen_model::phone_tree::PhoneTree;
 use gpui::{AsyncApp, Entity};
@@ -142,16 +142,17 @@ pub(super) async fn element_action(
     if action == "read_text" {
         return Ok(json!({ "text": value.or(label).unwrap_or_default() }));
     }
-    let kind = match action.as_str() {
-        "press" | "click" | "focus" => ActionKind::Tap,
-        "double_click" => ActionKind::DoubleTap,
-        "right_click" | "show_menu" => ActionKind::LongPress,
+    let req = match action.as_str() {
+        "press" | "click" | "focus" => PhoneAction::Tap(center),
+        "double_click" => PhoneAction::DoubleTap(center),
+        "right_click" | "show_menu" => PhoneAction::LongPress {
+            at: center,
+            duration_ms: None,
+        },
         "set_value" | "insert_text" => {
             let text = input_value
                 .ok_or_else(|| ControlError::invalid(format!("value is required for {action}")))?;
-            let mut tap = request(ActionKind::Tap);
-            tap.coordinate = Some(center);
-            perform(core, info, tap, cx).await?;
+            perform(core, info, PhoneAction::Tap(center), cx).await?;
             cx.background_executor()
                 .timer(Duration::from_millis(200))
                 .await;
@@ -159,8 +160,7 @@ pub(super) async fn element_action(
             if now_att != attachment_id {
                 return Err(ended(handle, EndReason::Finished, true));
             }
-            let mut req = request(ActionKind::Type);
-            req.text = Some(text);
+            let req = PhoneAction::Type(text);
             return Ok(noted(perform(core, &now_info, req, cx).await?));
         }
         other => {
@@ -169,7 +169,5 @@ pub(super) async fn element_action(
             )));
         }
     };
-    let mut req = request(kind);
-    req.coordinate = Some(center);
     Ok(noted(perform(core, info, req, cx).await?))
 }

@@ -683,6 +683,9 @@ pub(crate) fn input_context_current() -> bool {
 /// The input context of the Viewer's view, GPUI's.
 fn input_context(window: &NSWindow) -> Option<&objc2::runtime::AnyObject> {
     let view = window.firstResponder()?;
+    if !objc2_foundation::NSObjectProtocol::respondsToSelector(&*view, objc2::sel!(inputContext)) {
+        return None;
+    }
     // SAFETY: `inputContext` takes no arguments and returns an NSTextInputContext or nil, on any NSView-like responder; a responder without it is not a view.
     let context: *mut objc2::runtime::AnyObject = unsafe { objc2::msg_send![&*view, inputContext] };
     // SAFETY: `context` is nil or an input context the view owns, valid while `window` (and so the view) is, which the returned lifetime ties to.

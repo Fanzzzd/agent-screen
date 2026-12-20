@@ -47,49 +47,6 @@ mod mac;
 mod num;
 mod park_side;
 #[cfg(target_os = "macos")]
-#[cfg_attr(
-    test,
-    expect(
-        clippy::cognitive_complexity,
-        clippy::default_trait_access,
-        clippy::float_cmp,
-        clippy::many_single_char_names,
-        clippy::print_stderr,
-        clippy::print_stdout,
-        clippy::uninlined_format_args,
-        reason = "phone/ is deferred for parallel branch feat/simplify-usb-phone-setup"
-    )
-)]
-#[expect(
-    clippy::borrow_as_ptr,
-    clippy::cast_lossless,
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    clippy::disallowed_macros,
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    clippy::doc_markdown,
-    clippy::explicit_iter_loop,
-    clippy::ignored_unit_patterns,
-    clippy::implicit_clone,
-    clippy::items_after_statements,
-    clippy::large_stack_arrays,
-    clippy::let_underscore_must_use,
-    clippy::needless_continue,
-    clippy::or_fun_call,
-    clippy::ptr_as_ptr,
-    clippy::redundant_closure_for_method_calls,
-    clippy::too_many_lines,
-    clippy::undocumented_unsafe_blocks,
-    clippy::unused_self,
-    clippy::unwrap_used,
-    clippy::use_self,
-    unreachable_pub,
-    unused_qualifications,
-    reason = "phone/ is deferred for parallel branch feat/simplify-usb-phone-setup"
-)]
 mod phone;
 mod reports;
 mod state;
@@ -380,7 +337,7 @@ fn start_app(cx: &mut App, reopen_setup: bool) {
     mac::permissions::screen_recording_at_launch();
     mac::ax::set_global_timeout();
     register_layer_hooks();
-    let core = cx.new(|_| core::Core::new());
+    let core = cx.new(core::Core::new);
     core::watch_alerts(core.clone(), cx);
     core::watch_colorsync(core.clone(), cx);
     core::watch_idle(core.clone(), cx);

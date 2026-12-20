@@ -53,6 +53,22 @@ run() { "$check" --root "$tmp" --ratchet "$tmp/r.txt" --metadata "$tmp/meta.json
 good_crates
 expect "allowed crate and module edges pass; comments ignored" pass run
 
+for feature in core_device xctest wda; do
+  cat > "$tmp/meta.json" <<JSON
+{
+  "workspace_members": ["app"],
+  "packages": [
+    {"id": "app", "name": "agent-screen", "dependencies": []},
+    {"id": "device", "name": "idevice", "dependencies": []}
+  ],
+  "resolve": {"nodes": [{"id": "device", "features": ["$feature"]}]}
+}
+JSON
+  want=fail
+  if [[ "$feature" == core_device ]]; then want=pass; fi
+  expect "resolved idevice feature $feature" "$want" run
+done
+
 metadata "$(pkg agent-screen-model agent-screen-store)"
 expect "model depending on store fails" fail run
 for bad in rusqlite tokio rustix async-fs smol libsqlite3-sys tracing objc \

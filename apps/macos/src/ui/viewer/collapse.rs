@@ -26,7 +26,7 @@ impl Viewer {
     /// Whether input from the Viewer may reach phone `id`: only while the card
     /// shows it and isn't collapsing. A lift always goes, so no press is left
     /// held on the phone.
-    pub fn takes_input(&self, id: &str, lift: bool) -> bool {
+    pub(crate) fn takes_input(&self, id: &str, lift: bool) -> bool {
         accepts(self.phone.as_deref() == Some(id), self.collapsing, lift)
     }
 }

@@ -1,12 +1,35 @@
 use crate::runner::{FIRST_FAILURE, PASSES};
 use crate::{
-    Control, card_of, command, env_is, failed, json, locked, manifest, now_millis, now_ms, probe,
-    sh, sleep_ms, tool,
+    Control, card_of, command, env_is, json, locked, manifest, now_millis, now_ms, probe, sh,
+    sleep_ms, tool,
 };
+use agent_screen_model::i18n::{Lang, choose, parse};
 use anyhow::{Context, Result};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
+
+static LANGUAGE: OnceLock<Lang> = OnceLock::new();
+
+fn select_language(preferred: &str) -> Lang {
+    std::env::var("AGENTSCREEN_LANG")
+        .ok()
+        .as_deref()
+        .and_then(parse)
+        .unwrap_or_else(|| choose(&[preferred]))
+}
+
+pub(crate) fn language() -> Lang {
+    LANGUAGE
+        .get()
+        .copied()
+        .unwrap_or_else(|| select_language(""))
+}
+
+pub fn t(en: &'static str, zh: &'static str) -> &'static str {
+    language().t(en, zh)
+}
 
 /// Select a plain keyboard layout for a script whose posted keys must
 /// reach a field as typed: with an input method current, as Pinyin, a key
@@ -42,8 +65,8 @@ pub fn restore_input_source(source: Option<String>) {
 /// The sign `run` shows on every real screen (`tools/overlay.swift`): a
 /// badge in the bottom-right corner while the script prepares, a count
 /// from 3 in the middle with the script's name before it acts, then the
-/// badge again with the current step and each check, then the
-/// result and "可以操作了" when the script ends, whatever the result: a
+/// badge again with the current step and check counts, then the
+/// result when the script ends, whatever the result: a
 /// skip, an error and a panic too. One per process, however many
 /// threads the script runs. `E2E_NO_SIGN=1` turns it off.
 struct Sign {
@@ -116,7 +139,7 @@ pub(crate) fn countdown_before(method: &str) {
 fn start_sign(name: &str) {
     let acts = manifest::user_acts(name);
     if !counts_down() {
-        sign_step("running, you can keep working / 运行中，可以继续操作");
+        sign_step("Testing in the background", "正在后台测试，可以继续操作");
         return;
     }
     if !open_sign() {
@@ -125,19 +148,19 @@ fn start_sign(name: &str) {
     let Some(mut sign) = sign().take() else {
         return;
     };
-    match acts {
-        Some(text) => sign.say(&format!("count 3 {name}: {text}")),
-        None => sign.say(&format!(
-            "count 3 {name}: don't touch the mouse or keyboard / 请勿操作鼠标和键盘"
-        )),
-    }
+    let instruction =
+        acts.unwrap_or_else(|| t("Leave the mouse and keyboard idle", "请勿操作鼠标和键盘"));
+    sign.say(&format!("count 3 {name}\t{instruction}"));
     sleep_ms(3000);
-    sign.say(&format!("badge {name}"));
-    sign.say(if acts.is_some() {
-        "step running / 运行中"
+    let status = if acts.is_some() {
+        t("Test in progress", "测试进行中")
     } else {
-        "step running, hands off / 运行中，请勿操作"
-    });
+        t(
+            "Testing. Leave the Mac idle.",
+            "测试中，请暂时不要操作 Mac。",
+        )
+    };
+    sign.say(&format!("badge {name}\t{status}"));
     *self::sign() = Some(sign);
     // The user's input is what the script asked for.
     if acts.is_none() {
@@ -179,8 +202,13 @@ pub(crate) fn open_sign() -> bool {
         use std::io::BufRead;
         let mut ready = String::new();
         sign.acks.read_line(&mut ready).ok();
+        LANGUAGE.get_or_init(|| select_language(ready.trim().strip_prefix("ready ").unwrap_or("")));
     }
-    sign.say(&format!("badge {}", script_name()));
+    sign.say(&format!(
+        "badge {}\t{}",
+        script_name(),
+        t("Preparing the test", "正在准备测试")
+    ));
     *self::sign() = Some(sign);
     true
 }
@@ -242,7 +270,10 @@ fn watch_for_you() {
                 crate::e2e_println!(
                     "     you used the mouse or keyboard {at} s into the run; results may be off"
                 );
-                sign_step("you used the Mac: results may be off / 检测到你的操作，结果可能不准");
+                sign_step(
+                    "Mac in use. Results may be affected.",
+                    "检测到操作，结果可能受影响。",
+                );
                 return;
             }
         }
@@ -250,9 +281,25 @@ fn watch_for_you() {
 }
 
 /// What the script does now, on the sign's badge.
-pub fn sign_step(text: &str) {
+pub fn sign_step(en: &str, zh: &str) {
+    sign_status(language().t(en, zh));
+}
+
+pub(crate) fn sign_checks(passed: isize, failures: isize) {
+    if let Some(sign) = sign().as_mut() {
+        sign.say(&format!("checks {passed} {failures}"));
+    }
+}
+
+fn sign_status(text: &str) {
     if let Some(sign) = sign().as_mut() {
         sign.say(&format!("step {}", text.replace('\n', " ")));
+    }
+}
+
+pub(crate) fn send_guide(message: &str) {
+    if let Some(sign) = sign().as_mut() {
+        sign.say(message);
     }
 }
 
@@ -270,19 +317,38 @@ pub(crate) fn finish_sign(outcome: Outcome) {
         return;
     };
     let name = script_name();
-    let line = match outcome {
+    let (kind, title, detail) = match outcome {
         Outcome::Passed => {
             let n = PASSES.load(Ordering::SeqCst);
-            format!("pass 全部通过 / all passed ({n})\t{name}")
+            (
+                "pass",
+                t("All checks passed", "测试通过"),
+                format!("{name} · {n} {}", t("checks", "项检查")),
+            )
         }
         Outcome::Failed => {
-            let n = failed().max(1);
             let first = FIRST_FAILURE.lock().clone().unwrap_or_default();
-            format!("fail {n} 项失败 / {n} failed\t{name}: {first}")
+            (
+                "fail",
+                t("Test failed", "测试失败"),
+                format!("{name} · {first}"),
+            )
         }
-        Outcome::Skipped(reason) => format!("skip 跳过 / skipped\t{name}: {reason}"),
+        Outcome::Skipped(reason) => (
+            "skip",
+            t("Test skipped", "已跳过测试"),
+            format!("{name} · {reason}"),
+        ),
     };
-    sign.say(&format!("done {}", line.replace('\n', " ")));
+    let release = t("You can use your Mac again.", "现在可以使用 Mac 了。");
+    let phone_release = t(
+        "You can use your iPhone and Mac again. No further cable changes are needed.",
+        "现在可以使用手机和 Mac 了，无需再拔插。",
+    );
+    let detail = detail.replace(['\n', '\t', '\r'], " ");
+    sign.say(&format!(
+        "done {kind} {title}\t{detail}\t{release}\t{phone_release}"
+    ));
     drop(sign.child.stdin.take());
 }
 
@@ -375,7 +441,7 @@ fn wait_until(limit: Duration, mut ready: impl FnMut() -> Option<&'static str>) 
         if shown != Some(waiting) {
             crate::e2e_println!("waiting: {waiting}");
             if open_sign() {
-                sign_step(&format!("waiting / 等待中: {waiting}"));
+                sign_status(waiting);
             }
             shown = Some(waiting);
         }
@@ -400,11 +466,15 @@ fn quiet_seconds() -> u64 {
         .unwrap_or(3)
 }
 
-const YOU: &str = "starts 3 s after you stop using the mouse and keyboard / 停手 3 秒后自动开始";
-const LOCK: &str = "the screen is locked / 屏幕已锁定";
-const DISPLAYS: &str =
-    "close your Agent Displays first; restarting the app ends them / 请先关闭 Agent Display";
-
+fn idle_hint() -> &'static str {
+    t(
+        "Waiting for the mouse and keyboard to go idle",
+        "正在等待鼠标和键盘空闲",
+    )
+}
+fn lock_hint() -> &'static str {
+    t("Unlock your Mac to continue", "请解锁 Mac 以继续")
+}
 fn idle_seconds() -> u64 {
     probe(&["idle"])
         .ok()
@@ -421,11 +491,14 @@ pub fn wait_for_quiet() -> bool {
     }
     wait_until(Duration::from_secs(3600), || {
         if locked() {
-            Some(LOCK)
+            Some(lock_hint())
         } else if !probe(&["displays"]).is_ok_and(|s| s == "0") {
-            Some(DISPLAYS)
+            Some(t(
+                "Close Agent Displays before restarting",
+                "请先关闭 Agent Display 再重启",
+            ))
         } else {
-            (idle_seconds() < quiet_seconds() && counts_down()).then_some(YOU)
+            (idle_seconds() < quiet_seconds() && counts_down()).then_some(idle_hint())
         }
     })
 }
@@ -439,16 +512,18 @@ pub fn wait_for_idle() -> bool {
     }
     wait_until(Duration::from_secs(3600), || {
         if locked() {
-            Some(LOCK)
+            Some(lock_hint())
         } else {
-            (idle_seconds() < quiet_seconds() && counts_down()).then_some(YOU)
+            (idle_seconds() < quiet_seconds() && counts_down()).then_some(idle_hint())
         }
     })
 }
 
 /// Wait until the screen is unlocked.
 pub fn wait_for_unlocked() -> bool {
-    wait_until(Duration::from_secs(3600), || locked().then_some(LOCK))
+    wait_until(Duration::from_secs(3600), || {
+        locked().then_some(lock_hint())
+    })
 }
 
 /// tools/keyholder.swift as the user's front app on their screen, its

@@ -10,6 +10,7 @@ use crate::mac::native::{MenuAction, Native};
 use crate::mac::permissions::{self, Permission};
 use crate::mac::{assist, update};
 use crate::model::DisplayId;
+use crate::phone;
 use crate::ui::cards;
 use crate::ui::cards::help::HelpCard;
 use crate::ui::input_bar;
@@ -639,7 +640,16 @@ impl Shell {
                 self.apply_peek_effect(effect, cx);
                 self.refresh_phones(cx);
             }
-            "phone-viewer" => {
+            surface if surface == "phone-viewer" || surface.starts_with("phone-setup-") => {
+                // `phone-setup-<code>` shows that Setup screen in place of
+                // the picture, even on a connected phone.
+                let setup_preview = match surface.strip_prefix("phone-setup-") {
+                    Some(code) => Some(
+                        phone::setup::preview_plan(code)
+                            .ok_or_else(|| format!("no phone setup screen {code}"))?,
+                    ),
+                    None => None,
+                };
                 let phone_id = match self.debug_phone.take() {
                     Some(id) if self.core.read(cx).phones.get(&id).is_some() => id,
                     Some(id) => return Err(format!("no connected phone {id}")),
@@ -653,6 +663,13 @@ impl Shell {
                         .ok_or("no connected phone")?,
                 };
                 self.open_phone_viewer(phone_id, None, cx);
+                if let Some((viewer, _)) = self.viewer.clone() {
+                    viewer
+                        .update(cx, |v, _, cx| {
+                            v.set_phone_setup_preview(setup_preview, cx);
+                        })
+                        .ok();
+                }
             }
             "phone-request" | "phone-card" => {
                 self.hide_peek(cx);
@@ -671,11 +688,11 @@ impl Shell {
                     .filter(|id| self.core.read(cx).phones.get(id).is_some())
                     .ok_or("phoneId names no connected phone")?;
                 match surface {
-                    "phone-help-take-over" => self.phone_open_for_help(phone_id, cx),
-                    "phone-help-continue" => self.phone_continue(phone_id, cx),
-                    "phone-help-later" => self.phone_help_later(phone_id, cx),
-                    "phone-control-continue" => self.phone_hand_back(phone_id, cx),
-                    _ => self.phone_keep_control(phone_id, cx),
+                    "phone-help-take-over" => self.phone_open_for_help(&phone_id, cx),
+                    "phone-help-continue" => self.phone_continue(&phone_id, cx),
+                    "phone-help-later" => self.phone_help_later(&phone_id, cx),
+                    "phone-control-continue" => self.phone_hand_back(&phone_id, cx),
+                    _ => self.phone_keep_control(&phone_id, cx),
                 }
             }
             // The input method's marked text over the display image, as

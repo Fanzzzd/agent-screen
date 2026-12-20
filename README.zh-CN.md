@@ -69,7 +69,7 @@ brew install --cask agent-screen
 
 - **窗口移交与轮用。** 你可以直接把窗口拖进 Agent 显示器，或给会话授予可随时撤销的窗口授权。你移交出去的窗口会在显示器结束时自动还回原处。如果原显示器已断开，窗口会回到你其他可用的屏幕上。你在 Peek 中自行创建的 Agent 显示器上的窗口仍算作你的窗口。Agent 会通过卡片请求或按你的自主模式取用。只有原显示器仍开着且没有会话占用，窗口才会回到那里。多个会话共享同一 app 或窗口时，会通过轮用（Window Turn）和轮流输入（App Turn）自动排队协调。如果 agent 等待松开鼠标键超时，可以重试 `left_mouse_up`。接手或新的按下操作也会在 app 最后收到的位置重试松开。
 
-- **连接手机屏幕。** agent 可通过 `use_display` 操控 Android 真机与模拟器（ADB）、USB 连接的 iPhone（WebDriverAgent）、iPhone 镜像以及已启动的 iOS 模拟器。如果连接期间 WebDriverAgent 停止响应，`use_display` 会报告该 USB 手机不可用。Android 端通过内置的 `scrcpy-server` 借助 Mac GPU 以最高 60 fps 串流（支持自动回退截屏），Peek 与 Viewer 均支持直接触控与实体按键。
+- **连接手机屏幕。** agent 可通过 `use_display` 操控 Android 真机与模拟器、USB 连接的 iPhone、iPhone 镜像以及已启动的 iOS 模拟器。USB 控制需要 iOS 27 或更高版本，使用 CoreDevice，无需安装 Xcode。较早版本的 iPhone 可在支持时使用“iPhone 镜像”。agent 通过截图和坐标操作 iOS，Android 还提供带编号的元素树。CoreDevice 会话期间 USB 断开后，三分钟内重新接入同一台 iPhone 即可恢复。断开期间无法输入或截图。应用内置 ADB 和 scrcpy。Android 和 CoreDevice 串流最高可达 60 fps，Peek 与 Viewer 均支持直接触控与实体按键。
 
 - **应用笔记。** agent 会按 bundle id 为每个 app 记录简短的操作笔记：哪些控件支持后台点击、常用快捷键和避坑做法。下一次会话首次查看该 app 窗口时会直接拿到笔记，省去盲点试错。内置笔记已覆盖微信与企业微信。你可以在“设置 > 应用笔记”中随时查看、删除或重置，笔记绝不保存聊天内容、个人数据或凭证。
 

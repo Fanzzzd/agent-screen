@@ -126,10 +126,13 @@ fn main() -> ExitCode {
                 "open {user_url} in one of your {app} windows, click its text box and keep {app} in front until the script ends",
                 app = b.app
             );
-            sign_step(&format!(
-                "{app}: open {user_url}, click its box, keep {app} in front",
-                app = b.app
-            ));
+            sign_step(
+                &format!(
+                    "Open {user_url} in {}, click its field and stay there",
+                    b.app
+                ),
+                &format!("在 {} 打开 {user_url}，点按输入框并保持窗口在前台", b.app),
+            );
             let typer = start_hidtype(b.bundle_id);
             // A refusal fails the test and records nothing, never opening the
             // agent's window in your Dia.

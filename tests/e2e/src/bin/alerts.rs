@@ -71,7 +71,7 @@ fn test() -> Result<()> {
         .filter_map(|v| v.parse().ok())
         .collect();
 
-    sign_step("a UserNotificationCenter alert");
+    sign_step("A Notification Center alert", "通知中心提醒");
     let mut alert = command(tool("alert")?).arg("20").spawn()?;
     let result = (|| {
         let mut pid = None;
@@ -92,7 +92,7 @@ fn test() -> Result<()> {
     alert.kill().ok();
     result?;
 
-    sign_step("an Apple Account sign-in alert from FollowUpUI");
+    sign_step("An Apple Account sign-in alert", "Apple 账户登录提醒");
     let mut follow = follow_up()?;
     let pid = follow.id();
     for _ in 0..30 {

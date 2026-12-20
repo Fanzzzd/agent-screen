@@ -43,7 +43,9 @@ pub mod front_hold;
 pub mod give_list;
 pub mod glow;
 pub mod held;
+pub mod hidden;
 pub mod hold_takeover;
+pub mod i18n;
 pub mod ime;
 pub mod input_front;
 pub mod input_queue;
@@ -76,22 +78,6 @@ pub mod report;
 pub mod request;
 pub mod retry;
 pub mod returns;
-#[cfg_attr(
-    test,
-    expect(
-        clippy::decimal_bitwise_operands,
-        clippy::unreadable_literal,
-        reason = "scrcpy.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
-    )
-)]
-#[expect(
-    clippy::cast_lossless,
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    clippy::doc_markdown,
-    reason = "scrcpy.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
-)]
 pub mod scrcpy;
 pub mod screen_edge;
 pub mod scroll;
@@ -123,34 +109,16 @@ pub mod watch;
 pub mod window_turn;
 
 pub mod diagnostics;
+pub mod ios_coredevice;
 pub mod peek;
-#[cfg_attr(
-    test,
-    expect(
-        clippy::cognitive_complexity,
-        clippy::float_cmp,
-        clippy::needless_raw_string_hashes,
-        clippy::redundant_clone,
-        clippy::too_many_lines,
-        reason = "phone.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
-    )
-)]
-#[expect(
-    clippy::allow_attributes,
-    clippy::allow_attributes_without_reason,
-    clippy::cast_lossless,
-    clippy::cast_possible_truncation,
-    clippy::doc_markdown,
-    clippy::fn_params_excessive_bools,
-    clippy::nonminimal_bool,
-    clippy::redundant_closure_for_method_calls,
-    clippy::use_self,
-    unused_qualifications,
-    reason = "phone.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
-)]
 pub mod phone;
+pub mod phone_action;
+pub mod phone_caps;
 pub mod phone_tree;
 pub mod pointer_geometry;
+pub mod remote_phone;
+pub mod stream_policy;
+pub mod touch_scroll;
 pub mod web_preview;
 
 /// Arbitrary monotonic epoch for unit tests of pure time-window logic.

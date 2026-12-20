@@ -406,7 +406,7 @@ fn check_pick_with_other_app_in_front(list: &List) -> Result<()> {
         ("your app", "pick-from-other-app"),
         ("the list's app", "pick-from-own-app"),
     ] {
-        sign_step("a click on item2 with another app in front / 别的 app 在前面时点 item2");
+        sign_step("Clicking item2 in the background", "后台点按 item2");
         if front == "your app" {
             list.users_app_in_front();
         } else {

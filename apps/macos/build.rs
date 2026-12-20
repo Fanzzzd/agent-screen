@@ -6,7 +6,7 @@ fn main() {
     cc::Build::new()
         .file("native/SkyLight.m")
         .file("native/Playback.m")
-        .file("native/ProcSocket.m")
+        .file("native/PhoneTrust.m")
         .file("native/VideoDecoder.m")
         .include("native")
         .flag("-fobjc-arc")
@@ -25,6 +25,7 @@ fn main() {
         "CoreMedia",
         "CoreVideo",
         "VideoToolbox",
+        "Accelerate",
     ] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }

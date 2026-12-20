@@ -137,7 +137,7 @@ fn hold_and_wait<'a>(
     a: u64,
     b: u64,
 ) -> Result<Scene<'a>> {
-    sign_step("A holds Field and B waits / A 在用，B 等待");
+    sign_step("A holds Field and B waits", "A 在用，B 等待");
     let launched = holder.call(
         "launch_app",
         json!({
@@ -222,7 +222,7 @@ fn free_and_take(scene: &Scene) -> Result<()> {
     let b = scene.b;
     let window = scene.window;
     let pid = scene.pid;
-    sign_step("A says free and B takes it / A 标记可拿走，B 拿走");
+    sign_step("A says free and B takes it", "A 标记可拿走，B 拿走");
     let freed = holder.tool(
         "set_disposition",
         json!({ "display_id": a, "window_id": window, "turn": "free" }),
@@ -267,7 +267,7 @@ fn done_goes_back(scene: &Scene) -> Result<()> {
     let b = scene.b;
     let window = scene.window;
     let pid = scene.pid;
-    sign_step("B says done and it goes back to A / B 用完，窗口回到 A");
+    sign_step("B says done and it goes back to A", "B 用完，窗口回到 A");
     let done = asker.tool(
         "set_disposition",
         json!({ "display_id": b, "window_id": window, "turn": "done" }),
@@ -300,7 +300,7 @@ fn idle_goes_back(scene: &Scene) -> Result<()> {
     let b = scene.b;
     let window = scene.window;
     let pid = scene.pid;
-    sign_step("idle: it goes back after 2 s / 闲置 2 秒后回到 A");
+    sign_step("idle: it goes back after 2 s", "闲置 2 秒后回到 A");
     Control::connect()?.call("debugTurn", json!({ "idleMs": 2000 }))?;
     let placed = asker.tool(
         "place_window",
@@ -333,7 +333,7 @@ fn dismiss_sends_back(scene: &mut Scene) -> Result<()> {
     let b = scene.b;
     let window = scene.window;
     let pid = scene.pid;
-    sign_step("dismissing B sends it back to A / 关闭 B 后窗口回到 A");
+    sign_step("dismissing B sends it back to A", "关闭 B 后窗口回到 A");
     let placed = asker.tool(
         "place_window",
         json!({ "display_id": b, "window_id": window, "timeout_seconds": 10 }),
@@ -396,7 +396,7 @@ fn take_back_ends_turn(scene: &Scene) -> Result<()> {
     let b = scene.b;
     let window = scene.window;
     let pid = scene.pid;
-    sign_step("Take Back ends the turn / 收回后不再轮用");
+    sign_step("Take Back ends the turn", "收回后不再轮用");
     let placed = asker.tool(
         "place_window",
         json!({ "display_id": b, "window_id": window, "timeout_seconds": 10 }),
@@ -456,7 +456,7 @@ fn protected_app_keeps_card(scene: &Scene) -> Result<()> {
     let asker = scene.asker;
     let a = scene.a;
     let b = scene.b;
-    sign_step("a Protected App keeps the card / 受保护应用仍要确认");
+    sign_step("a Protected App keeps the card", "受保护应用仍要确认");
     let guard = tool_app_as("field", "TurnGuard", "turnguard")?;
     let launched = holder.call(
         "launch_app",

@@ -1,4 +1,4 @@
-//! Android (`uiautomator`) and iOS (`XCUIElementType*`) UI tree parser. Pure Rust, zero OS calls.
+//! Android UI Automator tree parser.
 
 use crate::host::HashMap;
 #[cfg(not(test))]
@@ -9,7 +9,7 @@ use core::fmt::Write as _;
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "PhoneNode mirrors Android/iOS accessibility flags constructed by apps/macos/src/phone"
+    reason = "PhoneNode mirrors Android accessibility flags constructed by apps/macos/src/phone"
 )]
 pub struct PhoneNode {
     /// 1-based handle for interactive/labeled elements (`act_on_element`).
@@ -211,39 +211,18 @@ fn format_node_line(node: &PhoneNode, depth: usize) -> String {
 
 /// Parse Android `uiautomator dump` XML into a numbered `PhoneTree`.
 pub fn parse_android_xml(xml: &str) -> Result<PhoneTree, String> {
-    parse_wrapped_xml(xml, "hierarchy", |el, counter| {
-        Some(convert_android(el, counter))
-    })
-}
-
-/// Parse iOS `WebDriverAgent` `/source` XML into a numbered `PhoneTree`.
-/// `scale` converts WDA logical points into screenshot pixels (e.g. `3.0` on Pro iPhones).
-pub fn parse_ios_xml(xml: &str, scale: f64) -> Result<PhoneTree, String> {
-    if !scale.is_finite() || scale <= 0.0 {
-        return Err(format!("invalid iOS display scale: {scale}"));
-    }
-    parse_wrapped_xml(xml, "AppiumAUT", |el, counter| {
-        convert_ios(el, scale, counter)
-    })
-}
-
-fn parse_wrapped_xml(
-    xml: &str,
-    wrapper_tag: &str,
-    mut convert: impl FnMut(&XmlElement, &mut usize) -> Option<PhoneNode>,
-) -> Result<PhoneTree, String> {
     let raw = parse_xml_elements(xml)?;
     let mut counter = 0usize;
     let mut roots = Vec::new();
     for el in &raw {
-        if el.tag == wrapper_tag {
-            for child in &el.children {
-                if let Some(node) = convert(child, &mut counter) {
-                    roots.push(node);
-                }
-            }
-        } else if let Some(node) = convert(el, &mut counter) {
-            roots.push(node);
+        if el.tag == "hierarchy" {
+            roots.extend(
+                el.children
+                    .iter()
+                    .map(|child| convert_android(child, &mut counter)),
+            );
+        } else {
+            roots.push(convert_android(el, &mut counter));
         }
     }
     Ok(PhoneTree {
@@ -316,100 +295,6 @@ fn convert_android(el: &XmlElement, counter: &mut usize) -> PhoneNode {
     node
 }
 
-fn convert_ios(el: &XmlElement, scale: f64, counter: &mut usize) -> Option<PhoneNode> {
-    let visible = el.attrs.get("visible").is_none_or(|s| s != "false");
-    let role = normalize_ios_role(&el.tag);
-    let label = non_empty(el.attrs.get("label")).or_else(|| non_empty(el.attrs.get("name")));
-    let value = non_empty(el.attrs.get("value"));
-    let resource_id = non_empty(el.attrs.get("name"));
-    let x = attr_f64(&el.attrs, "x");
-    let y = attr_f64(&el.attrs, "y");
-    let w = attr_f64(&el.attrs, "width");
-    let h = attr_f64(&el.attrs, "height");
-    let bounds = [
-        round_coord(x * scale),
-        round_coord(y * scale),
-        round_coord((x + w) * scale),
-        round_coord((y + h) * scale),
-    ];
-    let enabled = el.attrs.get("enabled").is_none_or(|s| s != "false");
-    let editable = matches!(
-        role.as_str(),
-        "text_field" | "secure_field" | "search_field"
-    );
-    let password = role == "secure_field";
-    let clickable = matches!(
-        role.as_str(),
-        "button"
-            | "cell"
-            | "link"
-            | "switch"
-            | "tab"
-            | "text_field"
-            | "secure_field"
-            | "search_field"
-            | "icon"
-    );
-    let scrollable = matches!(role.as_str(), "scroll" | "table" | "collection");
-    let checked = if role == "switch" {
-        Some(value.as_deref() == Some("1") || value.as_deref() == Some("true"))
-    } else {
-        None
-    };
-
-    let children: Vec<PhoneNode> = el
-        .children
-        .iter()
-        .filter_map(|c| convert_ios(c, scale, counter))
-        .collect();
-    if !visible && children.is_empty() {
-        return None;
-    }
-
-    let mut node = PhoneNode {
-        number: None,
-        role,
-        label,
-        value,
-        resource_id,
-        bounds,
-        clickable,
-        scrollable,
-        editable,
-        password,
-        checked,
-        focused: false,
-        enabled,
-        children,
-    };
-    if visible && node.has_area() && node.is_meaningful() {
-        *counter += 1;
-        node.number = Some(*counter);
-    }
-    Some(node)
-}
-
-fn attr_f64(attrs: &HashMap<String, String>, key: &str) -> f64 {
-    attrs
-        .get(key)
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|v| v.is_finite())
-        .unwrap_or(0.0)
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "coordinate is finite and clamped to i32::MIN..=i32::MAX before cast"
-)]
-fn round_coord(value: f64) -> i32 {
-    if !value.is_finite() {
-        return 0;
-    }
-    value
-        .round()
-        .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
-}
-
 fn normalize_android_role(class: &str) -> String {
     let short = class.rsplit('.').next().unwrap_or(class);
     match short {
@@ -429,32 +314,6 @@ fn normalize_android_role(class: &str) -> String {
         "WebView" => "web".into(),
         "View" | "ViewGroup" | "FrameLayout" | "LinearLayout" | "RelativeLayout"
         | "ConstraintLayout" => "group".into(),
-        other => other.to_ascii_lowercase(),
-    }
-}
-
-fn normalize_ios_role(tag: &str) -> String {
-    let short = tag.strip_prefix("XCUIElementType").unwrap_or(tag);
-    match short {
-        "Button" => "button".into(),
-        "StaticText" => "text".into(),
-        "TextField" | "TextView" => "text_field".into(),
-        "SecureTextField" => "secure_field".into(),
-        "SearchField" => "search_field".into(),
-        "Image" => "image".into(),
-        "Switch" => "switch".into(),
-        "Cell" => "cell".into(),
-        "Link" => "link".into(),
-        "Icon" => "icon".into(),
-        "Tab" => "tab".into(),
-        "ScrollView" => "scroll".into(),
-        "Table" => "table".into(),
-        "CollectionView" => "collection".into(),
-        "NavigationBar" => "nav_bar".into(),
-        "TabBar" => "tab_bar".into(),
-        "Application" => "app".into(),
-        "Window" => "window".into(),
-        "Other" => "group".into(),
         other => other.to_ascii_lowercase(),
     }
 }
@@ -503,7 +362,7 @@ fn escape_inline(s: &str) -> String {
     }
 }
 
-// MARK: Minimal, zero-dependency XML tree parser for Android/iOS dumps
+// MARK: Minimal, zero-dependency XML tree parser for Android dumps
 
 #[derive(Debug)]
 struct XmlElement {

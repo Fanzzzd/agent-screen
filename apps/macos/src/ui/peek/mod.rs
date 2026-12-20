@@ -1,11 +1,6 @@
 //! Peek: the strip of live thumbnails of Agent Displays that drops out of the menu bar icon.
 
 mod add;
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::too_many_lines,
-    reason = "ui/peek/phone_tile.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
-)]
 mod phone_tile;
 mod pills;
 mod tile;

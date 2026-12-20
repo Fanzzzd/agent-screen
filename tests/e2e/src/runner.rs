@@ -76,13 +76,13 @@ pub fn check(label: &str, ok: bool, detail: impl AsRef<str>) -> bool {
     } else {
         e2e_println!("{tag} {label}: {detail}");
     }
-    sign_step(&format!("{} {label}", if ok { "✓" } else { "✗" }));
     if ok {
         PASSES.fetch_add(1, Ordering::SeqCst);
     } else {
         note_failure(label);
         fail();
     }
+    crate::input::sign_checks(PASSES.load(Ordering::SeqCst), failed());
     ok
 }
 
@@ -172,7 +172,7 @@ pub fn run(body: impl FnOnce() -> Result<()>) -> ExitCode {
     // The Swift helpers and fixture apps too: built on first use, they
     // compiled after the countdown and kept a hands-off user waiting.
     prebuild_tools();
-    sign_step("preparing, you can keep working / 准备中，可以继续操作");
+    sign_step("preparing, you can keep working", "准备中，可以继续操作");
     RUNNING.store(true, Ordering::SeqCst);
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
         Ok(Ok(())) => {}

@@ -114,7 +114,7 @@ fn launch(
 }
 
 fn test(field: &str, process: &mut FieldProcess) -> Result<()> {
-    sign_step("opening the user stand-in stage / 打开模拟用户显示器");
+    sign_step("opening the user stand-in stage", "打开模拟用户显示器");
     let stage = Control::connect()?;
     let stage_id = open_user_stage(&stage)?;
     let client = McpClient::start(&[])?;
@@ -124,7 +124,7 @@ fn test(field: &str, process: &mut FieldProcess) -> Result<()> {
     // Once, 5 s after launch, when the launch's watch has ended.
     let window = launch(&client, id, stage_id, field, process)?;
     sleep_ms(5000);
-    sign_step("moving Field to the stage / 将 Field 移到模拟用户显示器");
+    sign_step("moving Field to the stage", "将 Field 移到模拟用户显示器");
     process.signal("-USR1");
     sleep_ms(1000);
     check(
@@ -143,7 +143,7 @@ fn test(field: &str, process: &mut FieldProcess) -> Result<()> {
         placed.text(),
     );
 
-    sign_step("Field refuses placement / Field 持续移回模拟用户显示器");
+    sign_step("Field refuses placement", "Field 持续移回模拟用户显示器");
     // Each time, 300 ms after it lands: place_window can't keep it there.
     process.signal("-USR1");
     process.signal("-USR2");
@@ -169,7 +169,7 @@ fn test(field: &str, process: &mut FieldProcess) -> Result<()> {
         format!("window {window}"),
     );
 
-    sign_step("the regather leaves Field's own move alone / 显示器变化后的归位不动 Field");
+    sign_step("Preserving Field’s position", "保留 Field 的窗口位置");
     // Field still moves its window back 300 ms after each landing, so a
     // put back shows on the display for that long: look every 100 ms.
     let start = Instant::now();

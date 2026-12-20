@@ -6,11 +6,11 @@ use super::picture;
 use crate::i18n::t;
 use crate::ui::kit::{Badge, HINT_DELAY, THUMB_RADIUS, Tone, card_button, corner_mask, hint};
 use crate::ui::shell::tell;
-use crate::ui::theme::Theme;
+use crate::ui::theme::{self, Theme};
 use agent_screen_model::phone::{PhoneCard, PhoneId};
 use gpui::{
-    Context, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Role,
-    StatefulInteractiveElement, Styled, div, px, surface,
+    Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Role,
+    StatefulInteractiveElement, Styled, div, px,
 };
 
 impl HelpCard {
@@ -70,7 +70,7 @@ impl HelpCard {
                             .on_click(move |_, _, cx| {
                                 tell(&allow_shell, cx, move |shell, cx| {
                                     shell.answer_phone_access(req_id, true, cx);
-                                })
+                                });
                             }),
                     )
                     .child(
@@ -79,7 +79,7 @@ impl HelpCard {
                             .on_click(move |_, _, cx| {
                                 tell(&decline_shell, cx, move |shell, cx| {
                                     shell.answer_phone_access(req_id, false, cx);
-                                })
+                                });
                             }),
                     ),
             )
@@ -124,7 +124,7 @@ impl HelpCard {
                     .flex_1()
                     .on_click(move |_, _, cx| {
                         let id = give_id.clone();
-                        tell(&give, cx, move |shell, cx| shell.phone_hand_back(id, cx))
+                        tell(&give, cx, move |shell, cx| shell.phone_hand_back(&id, cx));
                     }),
                 )
                 .child(
@@ -137,7 +137,9 @@ impl HelpCard {
                     .px(px(16.))
                     .on_click(move |_, _, cx| {
                         let id = keep_id.clone();
-                        tell(&keep, cx, move |shell, cx| shell.phone_keep_control(id, cx))
+                        tell(&keep, cx, move |shell, cx| {
+                            shell.phone_keep_control(&id, cx);
+                        });
                     }),
                 ),
         )
@@ -162,11 +164,9 @@ impl HelpCard {
         let agent = crate::ui::shell::shown_client(phone.agent_name());
         let label = phone.label();
         let fit = picture(phone.info.logical_size());
+        let screen = phone.info.screen_size;
         let picture = match self.phone_streams.read(cx).frame(&id) {
-            Some(frame) => surface(frame)
-                .object_fit(ObjectFit::Contain)
-                .size_full()
-                .into_any_element(),
+            Some(frame) => theme::phone_picture(frame, screen).into_any_element(),
             None => div().size_full().into_any_element(),
         };
         let (open, take_over, go_on, later) = (
@@ -194,7 +194,7 @@ impl HelpCard {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, _, cx| {
                     let id = open_id.clone();
-                    tell(&open, cx, move |shell, cx| shell.select_phone(id, cx))
+                    tell(&open, cx, move |shell, cx| shell.select_phone(id, cx));
                 })
                 .child(
                     div()
@@ -229,8 +229,8 @@ impl HelpCard {
                     .on_click(move |_, _, cx| {
                         let id = take_id.clone();
                         tell(&take_over, cx, move |shell, cx| {
-                            shell.phone_open_for_help(id, cx)
-                        })
+                            shell.phone_open_for_help(&id, cx);
+                        });
                     }),
                 )
                 .child(
@@ -243,7 +243,7 @@ impl HelpCard {
                     .px(px(16.))
                     .on_click(move |_, _, cx| {
                         let id = go_id.clone();
-                        tell(&go_on, cx, move |shell, cx| shell.phone_continue(id, cx))
+                        tell(&go_on, cx, move |shell, cx| shell.phone_continue(&id, cx));
                     }),
                 )
                 .child(
@@ -251,7 +251,7 @@ impl HelpCard {
                         .px(px(16.))
                         .on_click(move |_, _, cx| {
                             let id = later_id.clone();
-                            tell(&later, cx, move |shell, cx| shell.phone_help_later(id, cx))
+                            tell(&later, cx, move |shell, cx| shell.phone_help_later(&id, cx));
                         }),
                 ),
         )

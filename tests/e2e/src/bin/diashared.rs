@@ -79,7 +79,10 @@ fn main() -> ExitCode {
             e2e_println!(
                 "open {user_url} in one of your Dia windows, click its text box and keep typing there until the script ends"
             );
-            sign_step(&format!("Dia: open {user_url} and keep typing"));
+            sign_step(
+                &format!("Open {user_url} in Dia and keep typing"),
+                &format!("在 Dia 打开 {user_url} 并持续输入"),
+            );
             start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
             let control = Control::connect()?;
             // A refused key waits in the Input Queue for Dia to leave the

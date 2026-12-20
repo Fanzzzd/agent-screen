@@ -123,11 +123,11 @@ fn by_mode(placed: &ToolResult) -> bool {
 fn test(field_pid: &mut Option<u64>) -> Result<()> {
     let stage = Control::connect()?;
     let field = field_app()?;
-    sign_step("a display made with Peek's + / 用 + 新建显示器");
+    sign_step("a display made with Peek's +", "用 + 新建显示器");
     let stage_id = open_user_stage(&stage)?;
     let unheld = make_unheld(&stage)?;
 
-    sign_step("Field moves onto it / Field 移到该显示器");
+    sign_step("Field moves onto it", "Field 移到该显示器");
     let launched = stage.call(
         "launchApp",
         json!({
@@ -161,7 +161,7 @@ fn test(field_pid: &mut Option<u64>) -> Result<()> {
     let made = client.call("create_display", json!({ "width": 1280, "height": 800 }))?;
     let id = made.display_id().context("display id")?;
 
-    sign_step("a call naming that display / 指向该显示器的调用");
+    sign_step("a call naming that display", "指向该显示器的调用");
     let listed = client.tool("list_windows", json!({ "display_id": unheld }))?;
     check(
         "it says place_window takes or asks for its windows, not that a session has it",
@@ -172,7 +172,7 @@ fn test(field_pid: &mut Option<u64>) -> Result<()> {
         listed.text(),
     );
 
-    sign_step("Ask: place_window opens the card / 询问：弹出卡片");
+    sign_step("Ask: place_window opens the card", "询问：弹出卡片");
     let asking = client.begin(
         "place_window",
         json!({ "display_id": id, "app": "Field", "timeout_seconds": 30 }),
@@ -198,7 +198,7 @@ fn test(field_pid: &mut Option<u64>) -> Result<()> {
         format!("{answered} {}", placed.text()),
     );
 
-    sign_step("ending the display returns it there / 结束后窗口回到原显示器");
+    sign_step("Returning the window", "窗口正在返回原显示器");
     client.call("end_display", json!({ "display_id": id }))?;
     check(
         "the window goes back to the display it came from",
@@ -206,7 +206,7 @@ fn test(field_pid: &mut Option<u64>) -> Result<()> {
         format!("{:?}", windows_of(u32::try_from(pid).unwrap_or(u32::MAX))),
     );
 
-    sign_step("YOLO takes it at once / YOLO 立即取用");
+    sign_step("YOLO takes it at once", "YOLO 立即取用");
     stage.call("debugShow", json!({ "surface": "autonomy-yolo" }))?;
     stage.call("debugShow", json!({ "surface": "autonomy-yolo-confirm" }))?;
     let state = stage.call("debugAutonomy", json!({}))?;

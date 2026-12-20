@@ -11,9 +11,9 @@ Agent Screen is a Cargo workspace:
   - `src/core/`: the shared `Core` entity (display handles, spares, reparking, handover returns, phones).
   - `src/mac/`: macOS bridges (SkyLight, CoreGraphics, Accessibility, AppKit, ScreenCaptureKit, VideoToolbox, DevTools).
   - `src/control/`: NDJSON control socket server (`server/`), agent tool dispatch (`agent/`), debug hooks (`debug/`), shared-app and turn helpers.
-  - `src/ui/`: GPUI surfaces (`kit/`, `cards/`, `displays/`, `peek/`, `setup/`, `stream/`, `shell/`, `viewer.rs`).
+  - `src/ui/`: GPUI surfaces (`kit/`, `cards/`, `displays/`, `peek/`, `setup/`, `stream/`, `shell/`, `viewer/`).
   - `src/web/`: the read-only loopback Web Preview server.
-  - `src/phone/`: Phone Screens (Android ADB/scrcpy, iPhone USB/WDA, iPhone Mirroring, iOS Simulator).
+  - `src/phone/`: Phone Screens (Android ADB/scrcpy, iPhone USB via CoreDevice (iOS 27+), iPhone Mirroring, iOS Simulator).
   - `native/`: Objective-C shims (`SkyLight.m`, `ProcSocket.m`, `VideoDecoder.m`, `Playback.m`).
 
 ## Layer rules
@@ -35,6 +35,7 @@ Agent Screen is a Cargo workspace:
 | Updates through Sparkle; a release ships only a commit that ran as a Nightly for 2 hours | Users get fixes without looking, and every release soaked first | Manual DMG or `brew upgrade` only |
 | Agents' browser windows open in a separate Chrome instance on its own profile | The user's browser stays front and keeps its focus while agents click | Sharing the user's browser process, which posted clicks could not reach without taking focus |
 | The Viewer Pointer Portal owns mouse input to the picture. A window drag uses its initial grab offset to constrain both the native event and the visible cursor. The HID tap delivers motion between consecutive targets and a serial queue moves a dedicated cursor layer independently of Viewer frames. | A display warp cannot inflate a drag delta. A window-local hit region excludes the shadow before the first event. The tap checks coverage at the input point. Workers sample other windows and look up background cursor roles after motion stops. AppKit maintains the cursor image and coordinate transform. Movement consumes only the latest position. A left press needs a real target window before delivery. | Scaling raw Quartz deltas across displays, probing every overlapping window on the tap thread, or moving the pointer on every click |
+| A USB iPhone keeps one route per connection | macOS MobileDevice owns USB trust and the pairing identity. CoreDevice prepares on first use without Xcode on iOS 27 and later. Earlier versions stay unavailable over USB. Discovery, input and capture agree on the device and transport. | Probe and switch drivers on each request |
 | Phone Screens are a third display kind behind `use_display` | Agents use one API, and the user keeps Peek, the Viewer and Takeover | A separate phone tool family |
 | App state lives in one SQLite store; settings that grant agents more are sealed with a Keychain key | Writes are atomic, and a shell with `sqlite3` cannot raise the Autonomy Mode | About fifteen JSON files with ad hoc locking |
 
@@ -48,13 +49,13 @@ Agent Screen is a Cargo workspace:
 | **Window Access & Window Turn** | `window_turn/`, `access.rs`, `returns.rs`, `session.rs` | `app_turn.rs` | `control/agent/access/`, `control/turn/` | `cards/help/`, `shell/requests.rs` |
 | **Agent Input, Elements & Shared App** | `shared_app/`, `tree.rs`, `numbers.rs`, `watch.rs`, `keychord.rs`, `typing.rs`, `scroll.rs`, `menu_press.rs`, `open_menu.rs`, `substitute.rs` | `input/`, `ax/` (`ax/guarded.rs` is the App Turn seam), `shared_app/`, `devtools/`, `popups.rs`, `key_hold.rs` | `control/agent/{input,elements}/`, `control/shared_app/`, `control/values/`, `control/front_{hold,queue}.rs` | `pointer.rs` |
 | **Input Queue, Input Loan & Autonomy Mode** | `input_queue/` (`input_queue/coordinator/` behind `Gate`), `autonomy/`, `glow.rs`, `screen_edge/`, `real_click/`, `real_drag.rs`, `popup_hold/`, `user_activity.rs`, `front_hold.rs` | `real_input/`, `armed_hold/`, `native/glow.rs`, `activity.rs`, `hotkey.rs` | `autonomy.rs`, `loan/`, `control/agent/queue/` | `cards/help/queue/`, `input_bar.rs`, `shell/{input_queue,input_grants,glow,autonomy}.rs` |
-| **Input Method & Keyboard Borrow** | `ime.rs`, `viewer_keys.rs` | `ime/`, `viewer_input/ime_bridge.rs` | `control/agent/input/keyboard_borrow.rs` | `viewer.rs` |
+| **Input Method & Keyboard Borrow** | `ime.rs`, `viewer_keys.rs` | `ime/`, `viewer_input/ime_bridge.rs` | `control/agent/input/keyboard_borrow.rs` | `viewer/` |
 | **Takeover, Done Signal & Cards** | `request/`, `takeover_end/`, `card.rs` | `notify.rs` | `control/agent/takeover.rs` | `kit/`, `cards/{help/,crash.rs,report.rs,resumed.rs,update.rs}`, `reply_field.rs`, `shell/{cards,cards_status,requests}.rs` |
-| **Peek, Viewer & Live Frames** | `peek.rs`, `viewer_press.rs`, `viewer_portal/`, `pointer_geometry.rs`, `display_picture.rs` | `viewer_input/` (`portal/`, `portal_cursor.rs`, `portal_focus.rs`), `capture.rs`, `clock.rs`, `screenshot/`, `menubar.rs` | `control/agent/screenshot.rs` | `peek/`, `stream/`, `viewer.rs`, `status.rs`, `shell/{peek,peek_state,viewer_ops}.rs` |
+| **Peek, Viewer & Live Frames** | `peek.rs`, `viewer_press.rs`, `viewer_portal/`, `pointer_geometry.rs`, `display_picture.rs` | `viewer_input/` (`portal/`, `portal_cursor.rs`, `portal_focus.rs`), `capture.rs`, `clock.rs`, `screenshot/`, `menubar.rs` | `control/agent/screenshot.rs` | `peek/`, `stream/`, `viewer/`, `status.rs`, `shell/{peek,peek_state,viewer_ops}.rs` |
 | **Web Preview** | `web_preview.rs` | `screenshot/` | `web/{mod,feed,encode,http}.rs` | none |
 | **Recording** | `recording_playback.rs` | `recording/`, `mux.rs`, `playback.rs` | `control/agent/screenshot.rs` | `recordings.rs` |
 | **Settings, Setup, Notes, Reports & Updates** | `settings.rs`, `app_notes.rs`, `report/`, `crash.rs`, `uc/`, `update.rs`, `assist.rs`, `location.rs`, `wallpaper.rs` | `permissions.rs`, `assist.rs`, `uc.rs`, `update.rs`, `relocate.rs`, `keychain.rs` | `state.rs`, `app_notes.rs`, `control/app_notes.rs`, `reports.rs`, `crash.rs`, `logger.rs` | `setup/`, `cards/{crash,report,update}.rs`, `shell/{setup,setup_clients,setup_permissions}.rs` |
-| **Phone Screens** | `phone.rs`, `phone_tree/`, `scrcpy.rs`, `display_policy.rs` | none (`apps/macos/native/{ProcSocket,VideoDecoder}.m`) | `phone/`, `control/phone/`, `core/phones.rs` | `device_card.rs`, `peek/phone_tile.rs`, `cards/help/phone.rs`, `shell/phone/` |
+| **Phone Screens** | `phone/`, `phone_tree/`, `scrcpy/`, `display_policy.rs` | none (`apps/macos/native/VideoDecoder.m`) | `phone/`, `control/phone/`, `core/phones.rs` | `device_card/`, `peek/phone_tile.rs`, `cards/help/phone.rs`, `shell/phone/` |
 | **MCP Pipe & Tools** | `mcp_process.rs`, `diagnostics.rs` | none | `crates/mcp/src/{pipe/,host.rs,protocol/,tools/,install/,ledger/,report/}` | none |
 
 ## Module conventions

@@ -9,7 +9,6 @@ use crate::dismissal::{self, Item};
 use crate::mac::native::{self, Native, StatusIcon};
 use crate::mac::permissions::{self, Permission};
 use crate::mac::{notify, update, viewer_input};
-use crate::phone;
 use crate::phone::stream::PhoneStreams;
 use crate::ui::cards::crash::CrashCard;
 use crate::ui::cards::help::HelpCard;
@@ -69,17 +68,17 @@ pub(super) fn panel_options() -> WindowOptions {
     }
 }
 
-/// Watch the user's HID input and take the Viewer's presses (ADR 0014),
+/// Watch the user's HID input and install the Viewer Pointer Portal's tap
 /// once Accessibility is on: at launch, or as soon as the user turns it
 /// on. Without it, a tap that listens to keys makes macOS ask for Input
-/// Monitoring ("Keystroke Receiving") at launch. The press tap can't be
+/// Monitoring ("Keystroke Receiving") at launch. The Portal tap can't be
 /// made without Accessibility anyway.
 pub(super) fn watch_input() {
     static WATCHING: std::sync::Once = std::sync::Once::new();
     WATCHING.call_once(|| {
         crate::mac::real_input::watch();
-        // After real_input::watch, before private_press: a tap inserted later
-        // runs first, so Viewer private presses stay first (ADR 0014).
+        // macOS runs the last tap inserted at the head first, so the
+        // Viewer Pointer Portal must be installed last.
         crate::mac::cursor_guard::install_tap();
         viewer_input::install_portal_tap();
     });
@@ -115,9 +114,7 @@ pub(crate) fn start(
     native::debug_appearance();
 
     let streams = Streams::new(cx);
-    let phone_streams = cx.new(|_| PhoneStreams::new());
-    phone::stream::set_global(&phone_streams);
-    phone::reap_leftovers();
+    let phone_streams = core.read(cx).phone_streams.clone();
     let shell = cx.new(|cx| {
         cx.observe(core, |shell: &mut Shell, _, cx| shell.sync(cx))
             .detach();
@@ -176,9 +173,10 @@ pub(crate) fn start(
     Ok(shell)
 }
 
-fn open_keyless_card<V: gpui::Render + 'static>(
+fn open_card<V: gpui::Render + 'static>(
     cx: &mut App,
     what: &str,
+    keys: fn(&NSWindow),
     build: impl FnOnce(&mut gpui::Window, &mut App) -> Entity<V>,
 ) -> anyhow::Result<(gpui::WindowHandle<V>, Retained<NSWindow>)> {
     let handle = cx.open_window(panel_options(), build)?;
@@ -187,8 +185,22 @@ fn open_keyless_card<V: gpui::Render + 'static>(
         .expect(what);
     native::style_panel(&ns, native::LEVEL_POP_UP_MENU);
     native::own_shadow(&ns, Panel::Floating.margin());
-    native::set_keyable(&ns, false);
+    keys(&ns);
     Ok((handle, ns))
+}
+
+fn open_notice<V: gpui::Render + 'static>(
+    cx: &mut App,
+    what: &str,
+    shell: &WeakEntity<Shell>,
+    build: fn(WeakEntity<Shell>) -> V,
+) -> anyhow::Result<(gpui::WindowHandle<V>, Retained<NSWindow>)> {
+    open_card(
+        cx,
+        what,
+        |ns| native::set_keyable(ns, false),
+        |_, cx| cx.new(|_| build(shell.clone())),
+    )
 }
 
 fn open_panels(
@@ -215,32 +227,25 @@ fn open_panels(
         let (shell, core, streams, phones) = sources();
         cx.new(|cx| Viewer::new(shell, core, streams, phones, window, cx))
     })?;
-    let card = cx.open_window(panel_options(), |window, cx| {
-        let (shell, core, streams, phones) = sources();
-        cx.new(|cx| HelpCard::new(shell, core, streams, phones, window, cx))
-    })?;
-    let card_ns = card
-        .update(cx, |_, window, _| native::ns_window(window))?
-        .expect("Help Card window");
-    native::style_panel(&card_ns, native::LEVEL_POP_UP_MENU);
-    native::own_shadow(&card_ns, Panel::Floating.margin());
-    native::set_keyable_while_typing(&card_ns);
-    let (report, report_ns) = open_keyless_card(cx, "Bug Report Card window", |_, cx| {
-        cx.new(|_| ReportCard::new(weak.clone()))
-    })?;
-    let (resumed, resumed_ns) = open_keyless_card(cx, "Resumed card window", |_, cx| {
-        cx.new(|_| ResumedCard::new(weak.clone()))
-    })?;
-    let (update_card, update_ns) = open_keyless_card(cx, "Update card window", |_, cx| {
-        cx.new(|_| UpdateCard::new(weak.clone()))
-    })?;
-    let (device_card, device_card_ns) =
-        open_keyless_card(cx, "Add Device card window", |_, cx| {
-            cx.new(|cx| DeviceCard::new(weak.clone(), core.clone(), cx))
-        })?;
-    let (crash, crash_ns) = open_keyless_card(cx, "crash card window", |_, cx| {
-        cx.new(|_| CrashCard::new(weak.clone()))
-    })?;
+    let (card, card_ns) = open_card(
+        cx,
+        "Help Card window",
+        native::set_keyable_while_typing,
+        |window, cx| {
+            let (shell, core, streams, phones) = sources();
+            cx.new(|cx| HelpCard::new(shell, core, streams, phones, window, cx))
+        },
+    )?;
+    let (report, report_ns) = open_notice(cx, "Bug Report Card window", weak, ReportCard::new)?;
+    let (resumed, resumed_ns) = open_notice(cx, "Resumed card window", weak, ResumedCard::new)?;
+    let (update_card, update_ns) = open_notice(cx, "Update card window", weak, UpdateCard::new)?;
+    let (device_card, device_card_ns) = open_card(
+        cx,
+        "Add Device card window",
+        native::set_keyable_while_typing,
+        |window, cx| cx.new(|cx| DeviceCard::new(weak.clone(), core.clone(), window, cx)),
+    )?;
+    let (crash, crash_ns) = open_notice(cx, "crash card window", weak, CrashCard::new)?;
     let picker = {
         let weak = weak.clone();
         cx.open_window(panel_options(), move |window, cx| {
@@ -448,6 +453,7 @@ impl Shell {
             viewer_display: None,
             viewer_phone: None,
             phone_discovering: false,
+            phone_refresh_pending: false,
             phone_ticks: 0,
             launch_here: None,
             viewer_settled_at: Instant::now(),
