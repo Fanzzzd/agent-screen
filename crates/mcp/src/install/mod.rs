@@ -135,18 +135,22 @@ fn zed_dir(env: &Env) -> PathBuf {
     {
         env.app_support().join("Zed")
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        env.config_home().join("zed")
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         env.home.join(".config/zed")
     }
 }
 
 fn claude_desktop_marks(env: &Env) -> Vec<PathBuf> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         vec![env.app_support().join("Claude")]
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = env;
         Vec::new()
@@ -671,7 +675,13 @@ fn refresh_skills_in(exe: &Path, env: &Env) -> Vec<PathBuf> {
             || exe.starts_with(&program_files)
             || exe.starts_with(env.home.join("Applications"))
     };
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    let installed = exe.starts_with("/usr/bin")
+        || exe.starts_with("/usr/local/bin")
+        || exe.starts_with("/opt")
+        || exe.starts_with(env.home.join(".local/bin"))
+        || exe.starts_with(env.home.join("Applications"));
+    #[cfg(not(any(windows, target_os = "linux")))]
     let installed =
         exe.starts_with("/Applications") || exe.starts_with(env.home.join("Applications"));
     if !installed || crate::endpoint::is_dev_exe(exe) || env.var("AGENTSCREEN_INSTANCE").is_some() {

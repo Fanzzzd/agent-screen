@@ -15,12 +15,19 @@ Agent Screen is a Cargo workspace:
   - `src/web/`: the read-only loopback Web Preview server.
   - `src/phone/`: Phone Screens (Android ADB/scrcpy, iPhone USB via CoreDevice (iOS 27+), iPhone Mirroring, iOS Simulator).
   - `native/`: Objective-C shims (`SkyLight.m`, `ProcSocket.m`, `VideoDecoder.m`, `Playback.m`).
+- `apps/linux/`: the Linux Beta daemon, MCP entrypoint (`agent-screen-linux mcp`), loopback Web Preview, and GPUI 0.3 desktop shell:
+  - `src/core/`: `Core` display lifecycle, window tracking, Takeover state machine, crash recovery, and UI API.
+  - `src/linux/`: headless `sway` compositor management, private D-Bus / AT-SPI2 buses (`zbus`), Wayland virtual input and screencopy capture, launcher with isolated profiles, clipboard bridge, and `StatusNotifierItem` (`ksni`) tray.
+  - `src/control/`: Unix control socket server and `ControlMethod` dispatch.
+  - `src/ui/`: GPUI Desktop Viewer (live frames, serialized Pointer/Keyboard Portal, Takeover clipboard sync) and Wayland-only `zwlr_layer_shell_v1` Peek overlay.
+  - `src/web/`: the read-only loopback Web Preview server.
+- `apps/windows/`: the Windows app crate.
 
 ## Layer rules
 
 `.github/scripts/check-architecture.py` enforces these in CI; its messages name the fix.
 
-- Crates: `model` <- `store` <- `mcp` <- `apps/macos`; `colorsync` stands alone; `tests/e2e` uses `model` and `store` only. `model` takes no OS, I/O, database or async-runtime crate (`MODEL_TRANSITIVE_FORBIDDEN`). `model`, `store` and `mcp` take no macOS binding crate.
+- Crates: `model` <- `store` <- `mcp` <- `apps/{macos,linux,windows}`; `colorsync` stands alone; `tests/e2e` uses `model` and `store` only. `model` takes no OS, I/O, database or async-runtime crate (`MODEL_TRANSITIVE_FORBIDDEN`). `model`, `store` and `mcp` take no macOS binding crate.
 - App modules, lowest first: OS bridges (`mac/`, `phone/`) <- services (`web/`, `loan/`, root files such as `state.rs`, `lifecycle.rs`, `autonomy.rs`) <- runtime (`core/` <- production `control/`, plus `transit.rs`) <- `ui/` <- `control/debug/`. Lower layers notify higher ones through callbacks registered in `main.rs` (`core/hooks.rs`, `control/ui_bridge.rs`).
 
 ## Core trade-offs
@@ -38,6 +45,7 @@ Agent Screen is a Cargo workspace:
 | A USB iPhone keeps one route per connection | macOS MobileDevice owns USB trust and the pairing identity. CoreDevice prepares on first use without Xcode on iOS 27 and later. Earlier versions stay unavailable over USB. Discovery, input and capture agree on the device and transport. | Probe and switch drivers on each request |
 | Phone Screens are a third display kind behind `use_display` | Agents use one API, and the user keeps Peek, the Viewer and Takeover | A separate phone tool family |
 | App state lives in one SQLite store; settings that grant agents more are sealed with a Keychain key | Writes are atomic, and a shell with `sqlite3` cannot raise the Autonomy Mode | About fifteen JSON files with ad hoc locking |
+| Each Linux Agent Display runs its own headless `sway` compositor with private D-Bus/AT-SPI2 buses; the host GPUI shell gates `zwlr_layer_shell_v1` Peek to Wayland only | Agent input, focus, clipboard, and accessibility trees never touch the user's seat on GNOME, KDE, Sway, Hyprland, or X11, and X11 never opens a focus-stealing managed Peek window | Injecting single-seat EIS / RemoteDesktop input into the host Wayland compositor, which shares the user's pointer and focus |
 
 ## Claim providers
 

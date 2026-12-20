@@ -177,38 +177,116 @@ fn windows_app_exe_prefers_app_binary_or_sibling_without_fork_looping() {
     let fallback_app = fallback_dir.join("AgentScreen.exe");
 
     // A standalone MCP binary with no AgentScreen.exe nearby returns None.
-    assert_eq!(windows_app_exe_in(&mcp, &[]), None);
+    assert_eq!(launch::windows_app_exe_in(&mcp, &[]), None);
     assert_eq!(
-        windows_app_exe_in(&mcp, std::slice::from_ref(&fallback_dir)),
+        launch::windows_app_exe_in(&mcp, std::slice::from_ref(&fallback_dir)),
         None
     );
 
     // Fallback install directory is used when present.
     fs_err::write(&fallback_app, "").unwrap();
     assert_eq!(
-        windows_app_exe_in(&mcp, std::slice::from_ref(&fallback_dir)),
+        launch::windows_app_exe_in(&mcp, std::slice::from_ref(&fallback_dir)),
         Some(fallback_app)
     );
 
     // Sibling AgentScreen.exe takes precedence over fallback.
     fs_err::write(&app, "").unwrap();
     assert_eq!(
-        windows_app_exe_in(&mcp, std::slice::from_ref(&fallback_dir)),
+        launch::windows_app_exe_in(&mcp, std::slice::from_ref(&fallback_dir)),
         Some(app.clone())
     );
 
     // Running from AgentScreen.exe itself returns that path directly.
-    assert_eq!(windows_app_exe_in(&app, &[]), Some(app));
+    assert_eq!(launch::windows_app_exe_in(&app, &[]), Some(app));
 }
 
 #[test]
 fn windows_app_only_launches_when_named_pipe_is_absent() {
     let absent = std::io::Error::new(std::io::ErrorKind::NotFound, "pipe missing");
-    assert!(should_launch_windows_app(&absent));
+    assert!(launch::should_launch_windows_app(&absent));
 
     let busy = std::io::Error::from_raw_os_error(endpoint::ERROR_PIPE_BUSY);
-    assert!(!should_launch_windows_app(&busy));
+    assert!(!launch::should_launch_windows_app(&busy));
 
     let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access denied");
-    assert!(!should_launch_windows_app(&denied));
+    assert!(!launch::should_launch_windows_app(&denied));
+}
+
+#[test]
+fn linux_app_exe_prefers_app_binary_or_sibling_without_fork_looping() {
+    let make_exec = |path: &std::path::Path| {
+        fs_err::write(path, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs_err::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("agent-screen-linux");
+    let mcp = dir.path().join("agent-screen-mcp");
+    let fallback_dir = dir.path().join("installed");
+    fs_err::create_dir_all(&fallback_dir).unwrap();
+    let fallback_app = fallback_dir.join("agent-screen-linux");
+
+    // A standalone MCP binary with no agent-screen-linux nearby returns None.
+    assert_eq!(launch::linux_app_exe_in(&mcp, &[]), None);
+    assert_eq!(
+        launch::linux_app_exe_in(&mcp, std::slice::from_ref(&fallback_dir)),
+        None
+    );
+
+    make_exec(&fallback_app);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Non-executable earlier fallback is skipped in favor of a later executable fallback.
+        let non_exec_dir = dir.path().join("non-exec");
+        fs_err::create_dir_all(&non_exec_dir).unwrap();
+        let non_exec_app = non_exec_dir.join("agent-screen-linux");
+        fs_err::write(&non_exec_app, "").unwrap();
+        fs_err::set_permissions(&non_exec_app, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            launch::linux_app_exe_in(&mcp, &[non_exec_dir, fallback_dir.clone()]),
+            Some(fallback_app.clone())
+        );
+
+        // Non-executable sibling is skipped rather than shadowing a valid fallback.
+        fs_err::write(&app, "").unwrap();
+        fs_err::set_permissions(&app, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            launch::linux_app_exe_in(&mcp, std::slice::from_ref(&fallback_dir)),
+            Some(fallback_app.clone())
+        );
+    }
+
+    // Fallback install directory is used when present and executable.
+    assert_eq!(
+        launch::linux_app_exe_in(&mcp, std::slice::from_ref(&fallback_dir)),
+        Some(fallback_app)
+    );
+
+    // Executable sibling agent-screen-linux takes precedence over fallback.
+    make_exec(&app);
+    assert_eq!(
+        launch::linux_app_exe_in(&mcp, std::slice::from_ref(&fallback_dir)),
+        Some(app.clone())
+    );
+
+    // Running from agent-screen-linux itself returns that path directly.
+    assert_eq!(launch::linux_app_exe_in(&app, &[]), Some(app));
+}
+
+#[test]
+fn linux_app_only_launches_when_socket_is_absent_or_stale() {
+    let absent = std::io::Error::new(std::io::ErrorKind::NotFound, "socket missing");
+    assert!(launch::should_launch_linux_app(&absent));
+
+    let stale = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "stale socket");
+    assert!(launch::should_launch_linux_app(&stale));
+
+    let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access denied");
+    assert!(!launch::should_launch_linux_app(&denied));
 }

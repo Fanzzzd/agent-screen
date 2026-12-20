@@ -458,7 +458,9 @@ fn refreshes_skills_only_for_the_installed_app() {
         .is_empty()
     );
     let e2e = env.clone().with_var("AGENTSCREEN_INSTANCE", "e2e");
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    let installed_exe = env.home.join(".local/bin/agent-screen-linux");
+    #[cfg(not(any(windows, target_os = "linux")))]
     let installed_exe = PathBuf::from(EXE);
     #[cfg(windows)]
     let installed_exe = env
@@ -701,4 +703,35 @@ fn windows_paths_and_cli_extensions_are_detected() {
     fs_err::write(bin.join("goose.exe"), "").unwrap();
     assert!(client("codex").unwrap().detected(&env));
     assert!(client("goose").unwrap().detected(&env));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_paths_follow_xdg_config_home() {
+    let home = Home::new("linux");
+    let xdg = home.0.home.join("custom-xdg");
+    let env = home.0.clone().with_var("XDG_CONFIG_HOME", &xdg);
+    assert_eq!(
+        client("claude-desktop").unwrap().config(&env),
+        xdg.join("Claude/claude_desktop_config.json")
+    );
+    assert_eq!(
+        client("zed").unwrap().config(&env),
+        xdg.join("zed/settings.json")
+    );
+    assert_eq!(
+        client("cline").unwrap().config(&env),
+        xdg.join("Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json")
+    );
+    fs_err::create_dir_all(xdg.join("Claude")).unwrap();
+    fs_err::create_dir_all(xdg.join("zed")).unwrap();
+    assert!(client("claude-desktop").unwrap().detected(&env));
+    assert!(client("zed").unwrap().detected(&env));
+
+    // Relative XDG_CONFIG_HOME is ignored per the XDG specification.
+    let rel_env = home.0.with_var("XDG_CONFIG_HOME", "relative/xdg");
+    assert_eq!(
+        client("zed").unwrap().config(&rel_env),
+        rel_env.home.join(".config/zed/settings.json")
+    );
 }

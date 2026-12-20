@@ -25,7 +25,7 @@ jobs:
   linux:
     name: Linux checks
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     env:
       CARGO_BUILD_WARNINGS: deny
     steps:
@@ -182,7 +182,7 @@ jobs:
           rustup toolchain list --quiet | while read -r toolchain; do
             [[ "$toolchain" == "$pinned" ]] || rustup toolchain uninstall "$toolchain"
           done
-      # The model and store crates hold no macOS calls (CLAUDE.md); a
+      # The model, store and mcp crates hold no macOS calls (CLAUDE.md); a
       # Linux build keeps it that way.
       - name: Install Rust CI tools
         uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
@@ -195,9 +195,38 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3  # zizmor: ignore[cache-poisoning] only main saves; pull requests and the release branch only restore
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy -p agent-screen-model -p agent-screen-store --all-targets --locked -- -D warnings
-      - run: cargo nextest run --profile ci -p agent-screen-model -p agent-screen-store --locked
-      - run: cargo test --doc -p agent-screen-model -p agent-screen-store --locked
+      - name: Install Linux GUI build and E2E runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            at-spi2-core \
+            dbus-daemon \
+            fonts-dejavu-core \
+            gnome-text-editor \
+            libfontconfig1-dev \
+            libvulkan-dev \
+            libwayland-dev \
+            libxcb1-dev \
+            libxcb-xkb-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            mesa-vulkan-drivers \
+            pkg-config \
+            sway \
+            wl-clipboard \
+            x11-utils \
+            xwayland
+      - run: cargo clippy -p agent-screen-model -p agent-screen-store -p agent-screen-mcp --all-targets --locked -- -D warnings
+      # Run apps/linux with --no-deps so gpui_platform_linux -> calloop's
+      # tracing/log feature unification does not inflate macro branch counts
+      # in crates/store during combined clippy passes.
+      - run: cargo clippy -p agent-screen-linux --no-deps --all-targets --locked -- -D warnings
+      - run: cargo nextest run --profile ci -p agent-screen-model -p agent-screen-store -p agent-screen-mcp -p agent-screen-linux --locked
+      - run: cargo test --doc -p agent-screen-model -p agent-screen-store -p agent-screen-mcp --locked
+      - name: Build agent-screen-linux for E2E smoke
+        run: cargo build -p agent-screen-linux --locked
+      - name: Run headless Linux E2E and GPUI lavapipe UI smoke
+        run: python3 tests/linux-e2e/run_e2e.py --tier ci --with-ui-smoke
 
   # Whether a pull request needs the macOS build. A pull request that
   # changes only documentation, the website or the issue forms skips it
@@ -267,11 +296,11 @@ jobs:
         with:
           tool: nextest
       - shell: bash
-        run: cargo clippy -p agent-screen-model -p agent-screen-store -p agent-screen-mcp --all-targets --locked -- -D warnings
+        run: cargo clippy -p agent-screen-model -p agent-screen-store -p agent-screen-mcp -p agent-screen-windows --all-targets --locked -- -D warnings
       - shell: bash
-        run: cargo nextest run --profile ci -p agent-screen-model -p agent-screen-store -p agent-screen-mcp --locked
+        run: cargo nextest run --profile ci -p agent-screen-model -p agent-screen-store -p agent-screen-mcp -p agent-screen-windows --locked
       - shell: bash
-        run: cargo test --doc -p agent-screen-model -p agent-screen-store -p agent-screen-mcp --locked
+        run: cargo test --doc -p agent-screen-model -p agent-screen-store -p agent-screen-mcp -p agent-screen-windows --locked
 
   # One macOS job per pull request: each extra one is another chance that
   # no runner takes it. The job id stays `rust` so the cache key does too.

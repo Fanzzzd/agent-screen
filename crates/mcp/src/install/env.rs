@@ -58,10 +58,15 @@ impl Env {
             .map(|p| std::env::split_paths(&p).collect())
             .unwrap_or_default();
         bin_dirs.extend(HOME_BINS.iter().map(|d| home.join(d)));
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
         let app_dirs = {
             bin_dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
             vec![PathBuf::from("/Applications"), home.join("Applications")]
+        };
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let app_dirs = {
+            bin_dirs.extend(["/usr/local/bin", "/usr/bin"].map(PathBuf::from));
+            vec![home.join(".local/bin"), home.join("Applications")]
         };
         #[cfg(windows)]
         let app_dirs = {
@@ -128,6 +133,8 @@ impl Env {
     pub(super) fn config_home(&self) -> PathBuf {
         self.var("XDG_CONFIG_HOME")
             .map(PathBuf::from)
+            // XDG Base Directory Specification requires absolute paths; ignore relative values.
+            .filter(|path| path.is_absolute())
             .unwrap_or_else(|| self.home.join(".config"))
     }
 
@@ -138,7 +145,11 @@ impl Env {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| self.home.join("AppData/Roaming"))
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            self.config_home()
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             self.home.join("Library/Application Support")
         }

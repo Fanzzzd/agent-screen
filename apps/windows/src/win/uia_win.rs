@@ -1,0 +1,479 @@
+use super::{UiaAction, UiaActionOutcome, UiaError, UiaNode, UiaPatterns, UiaRuntimeId};
+use crate::win::ccd::ScreenRect;
+use std::ffi::c_void;
+use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+};
+use windows::Win32::System::Ole::{
+    SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
+    SafeArrayUnaccessData,
+};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, ExpandCollapseState_Expanded, ExpandCollapseState_PartiallyExpanded,
+    IUIAutomation, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
+    IUIAutomationInvokePattern, IUIAutomationRangeValuePattern, IUIAutomationScrollItemPattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTextPattern, IUIAutomationTogglePattern,
+    IUIAutomationTreeWalker, IUIAutomationValuePattern, UIA_ExpandCollapsePatternId,
+    UIA_InvokePatternId, UIA_RangeValuePatternId, UIA_ScrollItemPatternId,
+    UIA_SelectionItemPatternId, UIA_TextPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+};
+use windows::core::{BOOL, BSTR};
+
+struct ComGuard {
+    should_uninit: bool,
+}
+
+impl ComGuard {
+    fn init_mta() -> Result<Self, UiaError> {
+        // SAFETY: initializing COM MTA for the current worker call.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr == S_OK || hr == S_FALSE {
+            Ok(Self {
+                should_uninit: true,
+            })
+        } else if hr == RPC_E_CHANGED_MODE {
+            // Thread is already COM-initialized in STA; UIA works and we must not uninit.
+            Ok(Self {
+                should_uninit: false,
+            })
+        } else {
+            Err(UiaError::Platform(format!("CoInitializeEx failed: {hr:?}")))
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: balances a successful `CoInitializeEx` on this thread.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+fn create_automation() -> Result<IUIAutomation, UiaError> {
+    // SAFETY: creating the standard system `CUIAutomation` COM object.
+    unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
+        .map_err(|e| UiaError::Platform(format!("CoCreateInstance(CUIAutomation): {e}")))
+}
+
+fn hwnd_from_u64(hwnd: u64) -> Result<HWND, UiaError> {
+    let raw = usize::try_from(hwnd).map_err(|_| UiaError::WindowUnavailable(hwnd))?;
+    Ok(HWND(raw as *mut c_void))
+}
+
+fn runtime_id_of(elem: &IUIAutomationElement) -> UiaRuntimeId {
+    // SAFETY: `GetRuntimeId` returns a COM-allocated 1D `SAFEARRAY` of `i32`.
+    let Ok(psa) = (unsafe { elem.GetRuntimeId() }) else {
+        return Vec::new();
+    };
+    if psa.is_null() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    // SAFETY: querying 1D bounds and reading elements before destroying the SAFEARRAY.
+    unsafe {
+        if let (Ok(lb), Ok(ub)) = (SafeArrayGetLBound(psa, 1), SafeArrayGetUBound(psa, 1))
+            && ub >= lb
+        {
+            let mut data_ptr: *mut c_void = std::ptr::null_mut();
+            if SafeArrayAccessData(psa, &raw mut data_ptr).is_ok() && !data_ptr.is_null() {
+                let count = usize::try_from(ub - lb + 1).unwrap_or(0);
+                let slice = std::slice::from_raw_parts(data_ptr.cast::<i32>(), count);
+                out.extend_from_slice(slice);
+                drop(SafeArrayUnaccessData(psa));
+            }
+        }
+        drop(SafeArrayDestroy(psa));
+    }
+    out
+}
+
+fn read_node_recursive(
+    walker: &IUIAutomationTreeWalker,
+    elem: &IUIAutomationElement,
+    depth: usize,
+    budget: &mut usize,
+) -> UiaNode {
+    *budget = budget.saturating_add(1);
+    // SAFETY: UIA COM property getters on a valid `IUIAutomationElement`.
+    let (
+        runtime_id,
+        control_type,
+        name,
+        bounds,
+        enabled,
+        focused,
+        is_password,
+        value,
+        selected,
+        patterns,
+    ) = unsafe {
+        let runtime_id = runtime_id_of(elem);
+        let control_type = elem.CurrentControlType().map_or(0, |c| c.0);
+        let name = elem
+            .CurrentName()
+            .map_or_else(|_| String::new(), |b| b.to_string());
+        let bounds = elem.CurrentBoundingRectangle().ok().and_then(|r| {
+            let w = u32::try_from(r.right.saturating_sub(r.left)).ok()?;
+            let h = u32::try_from(r.bottom.saturating_sub(r.top)).ok()?;
+            (w > 0 && h > 0).then(|| ScreenRect::new(r.left, r.top, w, h))
+        });
+        let enabled = elem.CurrentIsEnabled().is_ok_and(BOOL::as_bool);
+        let focused = elem.CurrentHasKeyboardFocus().is_ok_and(BOOL::as_bool);
+        // Fail closed: if UIA cannot report `IsPassword`, treat the control as a password field.
+        let is_password = elem.CurrentIsPassword().map(BOOL::as_bool).unwrap_or(true);
+
+        let value_pat = elem
+            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .ok();
+        let value_read_only = value_pat
+            .as_ref()
+            .is_some_and(|p| p.CurrentIsReadOnly().is_ok_and(BOOL::as_bool));
+        let value = if is_password {
+            None
+        } else {
+            value_pat
+                .as_ref()
+                .and_then(|p| p.CurrentValue().ok().map(|b| b.to_string()))
+        };
+
+        let sel_pat = elem
+            .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+            .ok();
+        let selected = sel_pat
+            .as_ref()
+            .and_then(|p| p.CurrentIsSelected().ok().map(BOOL::as_bool));
+
+        let patterns = UiaPatterns {
+            invoke: elem
+                .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                .is_ok(),
+            toggle: elem
+                .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                .is_ok(),
+            selection_item: sel_pat.is_some(),
+            expand_collapse: elem
+                .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                    UIA_ExpandCollapsePatternId,
+                )
+                .is_ok(),
+            value: value_pat.is_some(),
+            value_read_only,
+            scroll_item: elem
+                .GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId)
+                .is_ok(),
+            range_value: elem
+                .GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
+                .is_ok(),
+            text: elem
+                .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                .is_ok(),
+        };
+
+        (
+            runtime_id,
+            control_type,
+            name,
+            bounds,
+            enabled,
+            focused,
+            is_password,
+            value,
+            selected,
+            patterns,
+        )
+    };
+
+    let mut children = Vec::new();
+    if depth < agent_screen_model::tree::MAX_DEPTH && *budget < agent_screen_model::tree::MAX_VISITS
+    {
+        // SAFETY: walking direct control-view children.
+        let mut next = unsafe { walker.GetFirstChildElement(elem) }.ok();
+        while let Some(child) = next {
+            if *budget >= agent_screen_model::tree::MAX_VISITS {
+                break;
+            }
+            children.push(read_node_recursive(walker, &child, depth + 1, budget));
+            // SAFETY: advancing to next sibling in control view.
+            next = unsafe { walker.GetNextSiblingElement(&child) }.ok();
+        }
+    }
+
+    UiaNode {
+        runtime_id,
+        control_type,
+        name,
+        value,
+        bounds,
+        enabled,
+        focused,
+        is_password,
+        selected,
+        patterns,
+        children,
+    }
+}
+
+pub(super) fn read_window_uia_tree(hwnd: u64) -> Result<UiaNode, UiaError> {
+    let _com = ComGuard::init_mta()?;
+    let uia = create_automation()?;
+    let raw_hwnd = hwnd_from_u64(hwnd)?;
+    // SAFETY: `ElementFromHandle` resolves the top-level window's root UIA element.
+    let root = unsafe { uia.ElementFromHandle(raw_hwnd) }
+        .map_err(|_| UiaError::WindowUnavailable(hwnd))?;
+    // SAFETY: `ControlViewWalker` returns the COM control-view tree walker.
+    let walker = unsafe { uia.ControlViewWalker() }
+        .map_err(|e| UiaError::Platform(format!("ControlViewWalker: {e}")))?;
+    let mut budget = 0usize;
+    Ok(read_node_recursive(&walker, &root, 0, &mut budget))
+}
+
+fn find_live_element(
+    walker: &IUIAutomationTreeWalker,
+    root: &IUIAutomationElement,
+    target_id: &[i32],
+) -> Option<IUIAutomationElement> {
+    let mut stack = vec![root.clone()];
+    let mut visited = 0usize;
+    while let Some(elem) = stack.pop() {
+        if visited >= agent_screen_model::tree::MAX_VISITS {
+            break;
+        }
+        visited += 1;
+        if runtime_id_of(&elem) == target_id {
+            return Some(elem);
+        }
+        // SAFETY: enumerating control-view children.
+        let mut child_opt = unsafe { walker.GetFirstChildElement(&elem) }.ok();
+        let mut children = Vec::new();
+        while let Some(child) = child_opt {
+            // SAFETY: advancing to next sibling in control view.
+            child_opt = unsafe { walker.GetNextSiblingElement(&child) }.ok();
+            children.push(child);
+        }
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+    None
+}
+
+pub(super) fn perform_uia_action(
+    hwnd: u64,
+    runtime_id: &[i32],
+    action: &UiaAction,
+    unrestricted: bool,
+) -> Result<UiaActionOutcome, UiaError> {
+    let _com = ComGuard::init_mta()?;
+    let uia = create_automation()?;
+    let raw_hwnd = hwnd_from_u64(hwnd)?;
+    // SAFETY: `ElementFromHandle` resolves the top-level window's root UIA element.
+    let root = unsafe { uia.ElementFromHandle(raw_hwnd) }
+        .map_err(|_| UiaError::WindowUnavailable(hwnd))?;
+    // SAFETY: `ControlViewWalker` returns the COM control-view tree walker.
+    let walker = unsafe { uia.ControlViewWalker() }
+        .map_err(|e| UiaError::Platform(format!("ControlViewWalker: {e}")))?;
+    if runtime_id.is_empty() {
+        return Err(UiaError::ElementStale(0));
+    }
+    let elem = find_live_element(&walker, &root, runtime_id).ok_or(UiaError::ElementStale(0))?;
+
+    // SAFETY: querying `CurrentIsPassword` on a valid COM `IUIAutomationElement`.
+    // Fail closed when the property cannot be read.
+    let is_password = unsafe { elem.CurrentIsPassword() }
+        .map(BOOL::as_bool)
+        .unwrap_or(true);
+    if is_password
+        && !unrestricted
+        && matches!(
+            action,
+            UiaAction::SetValue(_) | UiaAction::InsertText(_) | UiaAction::ReadText
+        )
+    {
+        return Err(UiaError::PasswordProtected);
+    }
+
+    // SAFETY: executing UIA pattern calls on the validated live COM element.
+    unsafe { execute_pattern(&elem, action) }
+}
+
+unsafe fn execute_press(elem: &IUIAutomationElement) -> Result<UiaActionOutcome, UiaError> {
+    // SAFETY: querying and invoking COM UIA patterns on a valid `IUIAutomationElement`.
+    unsafe {
+        if let Ok(inv) = elem.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+        {
+            inv.Invoke()
+                .map_err(|e| UiaError::Platform(format!("Invoke: {e}")))?;
+            return Ok(UiaActionOutcome::Done { note: None });
+        }
+        if let Ok(tog) = elem.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+        {
+            tog.Toggle()
+                .map_err(|e| UiaError::Platform(format!("Toggle: {e}")))?;
+            return Ok(UiaActionOutcome::Done { note: None });
+        }
+        if let Ok(sel) = elem
+            .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+        {
+            sel.Select()
+                .map_err(|e| UiaError::Platform(format!("Select: {e}")))?;
+            return Ok(UiaActionOutcome::Done { note: None });
+        }
+        if let Ok(ec) = elem
+            .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+        {
+            let state = ec.CurrentExpandCollapseState();
+            let res = if state == Ok(ExpandCollapseState_Expanded)
+                || state == Ok(ExpandCollapseState_PartiallyExpanded)
+            {
+                ec.Collapse()
+            } else {
+                ec.Expand()
+            };
+            res.map_err(|e| UiaError::Platform(format!("ExpandCollapse: {e}")))?;
+            return Ok(UiaActionOutcome::Done { note: None });
+        }
+    }
+    Err(UiaError::UnsupportedAction(
+        "element exposes no Invoke, Toggle, SelectionItem, or ExpandCollapse pattern".into(),
+    ))
+}
+
+unsafe fn execute_read_text(elem: &IUIAutomationElement) -> UiaActionOutcome {
+    // SAFETY: querying read-only COM ValuePattern and TextPattern on a valid element.
+    unsafe {
+        let value_text = elem
+            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .ok()
+            .and_then(|p| p.CurrentValue().ok().map(|b| b.to_string()));
+        let text_pat = elem
+            .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+            .ok();
+        let doc_text = value_text.or_else(|| {
+            text_pat.as_ref().and_then(|p| {
+                p.DocumentRange()
+                    .ok()
+                    .and_then(|r| r.GetText(-1).ok().map(|b| b.to_string()))
+            })
+        });
+        let selected = text_pat.as_ref().and_then(|p| {
+            let ranges = p.GetSelection().ok()?;
+            let len = ranges.Length().ok()?;
+            if len <= 0 {
+                return None;
+            }
+            ranges
+                .GetElement(0)
+                .ok()
+                .and_then(|r| r.GetText(-1).ok().map(|b| b.to_string()))
+                .filter(|s| !s.is_empty())
+        });
+        UiaActionOutcome::ReadText {
+            text: doc_text,
+            selected,
+        }
+    }
+}
+
+unsafe fn execute_pattern(
+    elem: &IUIAutomationElement,
+    action: &UiaAction,
+) -> Result<UiaActionOutcome, UiaError> {
+    // SAFETY: all COM pattern calls below operate on the caller's validated `IUIAutomationElement`.
+    unsafe {
+        match action {
+            UiaAction::Press => execute_press(elem),
+            UiaAction::ShowMenu => {
+                if let Ok(ec) = elem.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                    UIA_ExpandCollapsePatternId,
+                ) {
+                    ec.Expand()
+                        .map_err(|e| UiaError::Platform(format!("Expand: {e}")))?;
+                    return Ok(UiaActionOutcome::Done { note: None });
+                }
+                Err(UiaError::UnsupportedAction(
+                    "element exposes no ExpandCollapse pattern for show_menu".into(),
+                ))
+            }
+            UiaAction::Focus => {
+                elem.SetFocus()
+                    .map_err(|e| UiaError::Platform(format!("SetFocus: {e}")))?;
+                Ok(UiaActionOutcome::Done { note: None })
+            }
+            UiaAction::SetValue(text) => {
+                let pat = elem
+                    .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                    .map_err(|_| {
+                        UiaError::UnsupportedAction("element exposes no ValuePattern".into())
+                    })?;
+                if pat.CurrentIsReadOnly().is_ok_and(BOOL::as_bool) {
+                    return Err(UiaError::UnsupportedAction(
+                        "element value is read-only".into(),
+                    ));
+                }
+                pat.SetValue(&BSTR::from(text.as_str()))
+                    .map_err(|e| UiaError::Platform(format!("SetValue: {e}")))?;
+                Ok(UiaActionOutcome::Done { note: None })
+            }
+            UiaAction::InsertText(text) => {
+                let pat = elem
+                    .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                    .map_err(|_| {
+                        UiaError::UnsupportedAction("element exposes no ValuePattern".into())
+                    })?;
+                if pat.CurrentIsReadOnly().is_ok_and(BOOL::as_bool) {
+                    return Err(UiaError::UnsupportedAction(
+                        "element value is read-only".into(),
+                    ));
+                }
+                let mut current = pat
+                    .CurrentValue()
+                    .map_or_else(|_| String::new(), |b| b.to_string());
+                current.push_str(text);
+                pat.SetValue(&BSTR::from(current.as_str()))
+                    .map_err(|e| UiaError::Platform(format!("SetValue(insert): {e}")))?;
+                Ok(UiaActionOutcome::Done { note: None })
+            }
+            UiaAction::ReadText => Ok(execute_read_text(elem)),
+            UiaAction::ScrollIntoView => {
+                let pat = elem
+                    .GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId)
+                    .map_err(|_| {
+                        UiaError::UnsupportedAction("element exposes no ScrollItemPattern".into())
+                    })?;
+                pat.ScrollIntoView()
+                    .map_err(|e| UiaError::Platform(format!("ScrollIntoView: {e}")))?;
+                Ok(UiaActionOutcome::Done { note: None })
+            }
+            UiaAction::Increment | UiaAction::Decrement => {
+                let pat = elem
+                    .GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
+                    .map_err(|_| {
+                        UiaError::UnsupportedAction("element exposes no RangeValuePattern".into())
+                    })?;
+                let cur = pat
+                    .CurrentValue()
+                    .map_err(|e| UiaError::Platform(format!("RangeValue.CurrentValue: {e}")))?;
+                let step = pat
+                    .CurrentSmallChange()
+                    .unwrap_or(1.0)
+                    .abs()
+                    .max(f64::EPSILON);
+                let min = pat.CurrentMinimum().unwrap_or(f64::MIN);
+                let max = pat.CurrentMaximum().unwrap_or(f64::MAX);
+                let next = if matches!(action, UiaAction::Increment) {
+                    (cur + step).min(max)
+                } else {
+                    (cur - step).max(min)
+                };
+                pat.SetValue(next)
+                    .map_err(|e| UiaError::Platform(format!("RangeValue.SetValue: {e}")))?;
+                Ok(UiaActionOutcome::Done { note: None })
+            }
+        }
+    }
+}

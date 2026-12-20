@@ -1,0 +1,587 @@
+//! Windows UI Automation (`IUIAutomation`) accessibility tree reader and
+//! background semantic action executor.
+//!
+//! Tree traversal, depth cuts, and text previews delegate directly to
+//! `agent_screen_model::tree`. Element indices stay bound to each element's
+//! UIA runtime ID across snapshots so stale indices fail closed instead of
+//! acting on an unrelated control.
+
+use crate::win::ccd::ScreenRect;
+use agent_screen_model::tree::{Branch, Scope, cut_line, preview, walk};
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use thiserror::Error;
+
+/// Stable Windows UIA runtime identifier (`GetRuntimeId`).
+pub type UiaRuntimeId = Vec<i32>;
+
+/// Supported semantic UIA patterns reported on an element.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent UIA control-pattern flags"
+)]
+pub struct UiaPatterns {
+    pub invoke: bool,
+    pub toggle: bool,
+    pub selection_item: bool,
+    pub expand_collapse: bool,
+    pub value: bool,
+    pub value_read_only: bool,
+    pub scroll_item: bool,
+    pub range_value: bool,
+    pub text: bool,
+}
+
+/// One node read from a Windows UIA tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiaNode {
+    pub runtime_id: UiaRuntimeId,
+    pub control_type: i32,
+    pub name: String,
+    pub value: Option<String>,
+    pub bounds: Option<ScreenRect>,
+    pub enabled: bool,
+    pub focused: bool,
+    pub is_password: bool,
+    pub selected: Option<bool>,
+    pub patterns: UiaPatterns,
+    pub children: Vec<Self>,
+}
+
+/// Flattened numbered element entry stored in a window's snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiaElementEntry {
+    pub index: usize,
+    pub runtime_id: UiaRuntimeId,
+    pub role: String,
+    pub name: String,
+    pub bounds: Option<ScreenRect>,
+    pub is_password: bool,
+    pub patterns: UiaPatterns,
+}
+
+/// Rendered window accessibility snapshot returned by UIA.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiaSnapshot {
+    pub tree: String,
+    pub elements: Vec<UiaElementEntry>,
+    pub truncated: bool,
+    pub depth_limited: bool,
+}
+
+/// Semantic element action mirroring `act_on_element` actions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UiaAction {
+    Press,
+    ShowMenu,
+    Focus,
+    SetValue(String),
+    InsertText(String),
+    ReadText,
+    ScrollIntoView,
+    Increment,
+    Decrement,
+}
+
+impl UiaAction {
+    /// Parse an `act_on_element` action string into a semantic [`UiaAction`], or
+    /// `None` for pointer actions (`click`, `double_click`, `right_click`) routed
+    /// through the coordinate input router.
+    pub fn parse(action: &str, value: Option<String>) -> Result<Option<Self>, UiaError> {
+        match action {
+            "press" => Ok(Some(Self::Press)),
+            "show_menu" => Ok(Some(Self::ShowMenu)),
+            "focus" => Ok(Some(Self::Focus)),
+            "set_value" => Ok(Some(Self::SetValue(value.ok_or_else(|| {
+                UiaError::InvalidArgument("set_value requires a value string".into())
+            })?))),
+            "insert_text" => Ok(Some(Self::InsertText(value.ok_or_else(|| {
+                UiaError::InvalidArgument("insert_text requires a value string".into())
+            })?))),
+            "read_text" => Ok(Some(Self::ReadText)),
+            "scroll_into_view" => Ok(Some(Self::ScrollIntoView)),
+            "increment" => Ok(Some(Self::Increment)),
+            "decrement" => Ok(Some(Self::Decrement)),
+            "click" | "double_click" | "right_click" => Ok(None),
+            other => Err(UiaError::InvalidArgument(format!(
+                "unsupported element action: {other}"
+            ))),
+        }
+    }
+}
+
+/// Outcome of executing a UIA semantic action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UiaActionOutcome {
+    Done {
+        note: Option<String>,
+    },
+    ReadText {
+        text: Option<String>,
+        selected: Option<String>,
+    },
+}
+
+#[derive(Debug, Error)]
+pub enum UiaError {
+    #[error("UI Automation is only available on Windows")]
+    UnsupportedPlatform,
+    #[error("window {0} is unavailable to UI Automation")]
+    WindowUnavailable(u64),
+    #[error("requested root element no longer belongs to this window")]
+    RootUnavailable,
+    #[error("element [{0}] is no longer present in this window")]
+    ElementStale(usize),
+    #[error("invalid UIA argument: {0}")]
+    InvalidArgument(String),
+    #[error("element does not support action: {0}")]
+    UnsupportedAction(String),
+    #[error("cannot read or modify password field while restrictions are active")]
+    PasswordProtected,
+    #[error("UI Automation error: {0}")]
+    Platform(String),
+}
+
+/// Map a Windows `UIA_*ControlTypeId` (`50000..=50040`) to a concise Agent Screen role.
+pub fn control_type_role(control_type: i32) -> &'static str {
+    match control_type {
+        50000 => "button",
+        50001 => "calendar",
+        50002 => "checkbox",
+        50003 => "combobox",
+        50004 => "textfield",
+        50005 => "link",
+        50006 => "image",
+        50007 => "listitem",
+        50008 => "list",
+        50009 => "menu",
+        50010 => "menubar",
+        50011 => "menuitem",
+        50012 => "progressbar",
+        50013 => "radiobutton",
+        50014 => "scrollbar",
+        50015 => "slider",
+        50016 => "spinner",
+        50017 => "statusbar",
+        50018 => "tab",
+        50019 => "tabitem",
+        50020 => "text",
+        50021 => "toolbar",
+        50022 => "tooltip",
+        50023 => "tree",
+        50024 => "treeitem",
+        50025 => "custom",
+        50026 => "group",
+        50027 => "thumb",
+        50028 => "datagrid",
+        50029 => "dataitem",
+        50030 => "document",
+        50031 => "splitbutton",
+        50032 => "window",
+        50033 => "pane",
+        50034 => "header",
+        50035 => "headeritem",
+        50036 => "table",
+        50037 => "titlebar",
+        50038 => "separator",
+        50039 => "semanticzoom",
+        50040 => "appbar",
+        _ => "element",
+    }
+}
+
+/// Stable per-window mapping between element numbers and UIA runtime IDs.
+///
+/// Once an element receives number `N`, subsequent snapshots keep `N` for the
+/// same `runtime_id`. When an element disappears in a complete read, its number
+/// is retired rather than reassigned to another control.
+#[derive(Clone, Debug, Default)]
+pub struct ElementNumbers {
+    by_runtime: HashMap<UiaRuntimeId, usize>,
+    by_index: HashMap<usize, UiaElementEntry>,
+    next_index: usize,
+}
+
+impl ElementNumbers {
+    /// Look up the live element entry for bracketed number `index`.
+    pub fn get(&self, index: usize) -> Option<&UiaElementEntry> {
+        self.by_index.get(&index)
+    }
+
+    /// Assign stable numbers to `entries`, retiring vanished elements on a complete read.
+    pub fn assign(&mut self, entries: &mut [UiaElementEntry], complete: bool) {
+        let mut seen = HashSet::with_capacity(entries.len());
+        for entry in entries.iter_mut() {
+            let idx = if let Some(&existing) = self.by_runtime.get(&entry.runtime_id) {
+                existing
+            } else {
+                let assigned = self.next_index;
+                self.next_index += 1;
+                self.by_runtime.insert(entry.runtime_id.clone(), assigned);
+                assigned
+            };
+            entry.index = idx;
+            seen.insert(idx);
+            self.by_index.insert(idx, entry.clone());
+        }
+        if complete {
+            self.by_index.retain(|idx, _| seen.contains(idx));
+            self.by_runtime.retain(|_, idx| seen.contains(idx));
+        }
+    }
+}
+
+fn is_named_node(node: &UiaNode) -> bool {
+    if node.runtime_id.is_empty() {
+        return false;
+    }
+    let role = control_type_role(node.control_type);
+    let interactive = node.patterns.invoke
+        || node.patterns.toggle
+        || node.patterns.selection_item
+        || node.patterns.value
+        || node.patterns.range_value
+        || node.patterns.expand_collapse
+        || matches!(
+            role,
+            "button"
+                | "textfield"
+                | "checkbox"
+                | "radiobutton"
+                | "combobox"
+                | "link"
+                | "menuitem"
+                | "tabitem"
+                | "listitem"
+                | "treeitem"
+                | "slider"
+                | "window"
+        );
+    interactive
+        || !node.name.trim().is_empty()
+        || node.value.as_deref().is_some_and(|v| !v.trim().is_empty())
+}
+
+/// Find a node matching `target_id` inside `root` (depth-first, bounded).
+pub fn find_node_by_runtime_id<'a>(root: &'a UiaNode, target_id: &[i32]) -> Option<&'a UiaNode> {
+    if target_id.is_empty() {
+        return None;
+    }
+    let mut stack = vec![root];
+    let mut visited = 0usize;
+    while let Some(node) = stack.pop() {
+        if visited >= agent_screen_model::tree::MAX_VISITS {
+            break;
+        }
+        visited += 1;
+        if node.runtime_id == target_id {
+            return Some(node);
+        }
+        for child in node.children.iter().rev() {
+            stack.push(child);
+        }
+    }
+    None
+}
+
+struct RawSnapshotNode {
+    depth: usize,
+    entry: UiaElementEntry,
+    value: Option<String>,
+    enabled: bool,
+    focused: bool,
+    selected: Option<bool>,
+}
+
+/// Format a [`UiaNode`] tree into the Agent Screen text snapshot using
+/// `agent_screen_model::tree::walk` and stable [`ElementNumbers`].
+pub fn render_uia_snapshot(
+    root: &UiaNode,
+    display_origin: (i32, i32),
+    scope: Scope,
+    numbers: &mut ElementNumbers,
+) -> Result<UiaSnapshot, UiaError> {
+    let start_node = if let Some(root_index) = scope.root {
+        let entry = numbers.get(root_index).ok_or(UiaError::RootUnavailable)?;
+        find_node_by_runtime_id(root, &entry.runtime_id).ok_or(UiaError::RootUnavailable)?
+    } else {
+        root
+    };
+
+    let mut raw_entries: Vec<RawSnapshotNode> = Vec::new();
+    let walk_res = walk(start_node, scope.max_depth, |node, depth| {
+        let named = is_named_node(node);
+        if named {
+            let role = control_type_role(node.control_type).to_string();
+            raw_entries.push(RawSnapshotNode {
+                depth,
+                entry: UiaElementEntry {
+                    index: 0,
+                    runtime_id: node.runtime_id.clone(),
+                    role,
+                    name: node.name.clone(),
+                    bounds: node.bounds,
+                    is_password: node.is_password,
+                    patterns: node.patterns,
+                },
+                value: if node.is_password {
+                    None
+                } else {
+                    node.value.clone()
+                },
+                enabled: node.enabled,
+                focused: node.focused,
+                selected: node.selected,
+            });
+        }
+        Some(Branch {
+            named,
+            children: node.children.iter().collect(),
+        })
+    });
+
+    let mut elements: Vec<UiaElementEntry> =
+        raw_entries.iter().map(|raw| raw.entry.clone()).collect();
+    let complete = scope.root.is_none() && !walk_res.truncated && !walk_res.depth_limited;
+    numbers.assign(&mut elements, complete);
+
+    let mut cuts_by_after: HashMap<usize, Vec<&agent_screen_model::tree::Cut>> = HashMap::new();
+    for cut in &walk_res.cuts {
+        cuts_by_after.entry(cut.after).or_default().push(cut);
+    }
+
+    let mut lines = Vec::with_capacity(elements.len() + walk_res.cuts.len());
+    for (pos, (raw, entry)) in raw_entries.iter().zip(elements.iter()).enumerate() {
+        let mut line = format!("{}[{}] {}", "  ".repeat(raw.depth), entry.index, entry.role);
+        if let Some(label) = preview(&entry.name) {
+            line.push_str(" \"");
+            line.push_str(&label);
+            line.push('"');
+        }
+        if let Some(val) = raw.value.as_deref().and_then(preview) {
+            line.push_str(" value=\"");
+            line.push_str(&val);
+            line.push('"');
+        }
+        if entry.is_password {
+            line.push_str(" password");
+        }
+        if !raw.enabled {
+            line.push_str(" disabled");
+        }
+        if raw.focused {
+            line.push_str(" focused");
+        }
+        if raw.selected == Some(true) {
+            line.push_str(" selected");
+        }
+        if let Some(rect) = entry.bounds
+            && rect.width > 0
+            && rect.height > 0
+        {
+            let half_w = i32::try_from(rect.width / 2).unwrap_or(0);
+            let half_h = i32::try_from(rect.height / 2).unwrap_or(0);
+            let cx = rect.x - display_origin.0 + half_w;
+            let cy = rect.y - display_origin.1 + half_h;
+            write!(line, " at ({cx},{cy}) {}×{}", rect.width, rect.height).unwrap_or(());
+        }
+        lines.push(line);
+        if let Some(cuts) = cuts_by_after.get(&pos) {
+            for cut in cuts {
+                lines.push(cut_line(cut));
+            }
+        }
+    }
+
+    Ok(UiaSnapshot {
+        tree: lines.join("\n"),
+        elements,
+        truncated: walk_res.truncated,
+        depth_limited: walk_res.depth_limited,
+    })
+}
+
+/// Read the live UIA tree for top-level window `hwnd`.
+pub fn read_window_uia_tree(hwnd: u64) -> Result<UiaNode, UiaError> {
+    #[cfg(windows)]
+    {
+        win_impl::read_window_uia_tree(hwnd)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        Err(UiaError::UnsupportedPlatform)
+    }
+}
+
+/// Perform a semantic UIA action on the element identified by `runtime_id` inside `hwnd`.
+pub fn perform_uia_action(
+    hwnd: u64,
+    runtime_id: &[i32],
+    action: &UiaAction,
+    unrestricted: bool,
+) -> Result<UiaActionOutcome, UiaError> {
+    #[cfg(windows)]
+    {
+        win_impl::perform_uia_action(hwnd, runtime_id, action, unrestricted)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, runtime_id, action, unrestricted);
+        Err(UiaError::UnsupportedPlatform)
+    }
+}
+
+#[cfg(windows)]
+#[path = "uia_win.rs"]
+mod win_impl;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_tree() -> UiaNode {
+        UiaNode {
+            runtime_id: vec![42, 1],
+            control_type: 50032, // window
+            name: "Notepad".into(),
+            value: None,
+            bounds: Some(ScreenRect::new(2600, 1500, 800, 600)),
+            enabled: true,
+            focused: false,
+            is_password: false,
+            selected: None,
+            patterns: UiaPatterns::default(),
+            children: vec![
+                UiaNode {
+                    runtime_id: vec![42, 2],
+                    control_type: 50000, // button
+                    name: "Save".into(),
+                    value: None,
+                    bounds: Some(ScreenRect::new(2640, 1520, 60, 30)),
+                    enabled: true,
+                    focused: false,
+                    is_password: false,
+                    selected: None,
+                    patterns: UiaPatterns {
+                        invoke: true,
+                        ..UiaPatterns::default()
+                    },
+                    children: vec![],
+                },
+                UiaNode {
+                    runtime_id: vec![42, 3],
+                    control_type: 50004, // textfield
+                    name: "Editor".into(),
+                    value: Some("line1\nline2".into()),
+                    bounds: Some(ScreenRect::new(2620, 1560, 760, 500)),
+                    enabled: true,
+                    focused: true,
+                    is_password: false,
+                    selected: None,
+                    patterns: UiaPatterns {
+                        value: true,
+                        text: true,
+                        ..UiaPatterns::default()
+                    },
+                    children: vec![],
+                },
+                UiaNode {
+                    runtime_id: vec![42, 4],
+                    control_type: 50004, // password textfield
+                    name: "Secret".into(),
+                    value: Some("hunter2".into()),
+                    bounds: Some(ScreenRect::new(2620, 1600, 200, 24)),
+                    enabled: true,
+                    focused: false,
+                    is_password: true,
+                    selected: None,
+                    patterns: UiaPatterns {
+                        value: true,
+                        ..UiaPatterns::default()
+                    },
+                    children: vec![],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn renders_display_local_coords_redacts_passwords_and_preserves_stable_numbers() {
+        let mut numbers = ElementNumbers::default();
+        let tree = sample_tree();
+        let snap1 =
+            render_uia_snapshot(&tree, (2560, 1440), Scope::default(), &mut numbers).unwrap();
+        assert_eq!(snap1.elements.len(), 4);
+        assert!(!snap1.truncated);
+        assert!(!snap1.depth_limited);
+        // Save button center: (2640-2560+30, 1520-1440+15) = (110, 95)
+        assert!(snap1.tree.contains("[1] button \"Save\" at (110,95) 60×30"));
+        // Multi-line value flattened to one line
+        assert!(snap1.tree.contains("value=\"line1 line2\""));
+        // Password value MUST NEVER appear in the rendered tree
+        assert!(!snap1.tree.contains("hunter2"));
+        assert!(snap1.tree.contains("password"));
+
+        // Second snapshot removes Save button [1] and adds a new Cancel button:
+        // Editor must keep [2], Secret keeps [3], Cancel gets [4], and [1] is retired.
+        let mut tree2 = sample_tree();
+        tree2.children.remove(0);
+        tree2.children.push(UiaNode {
+            runtime_id: vec![42, 99],
+            control_type: 50000,
+            name: "Cancel".into(),
+            value: None,
+            bounds: Some(ScreenRect::new(2700, 1520, 60, 30)),
+            enabled: true,
+            focused: false,
+            is_password: false,
+            selected: None,
+            patterns: UiaPatterns {
+                invoke: true,
+                ..UiaPatterns::default()
+            },
+            children: vec![],
+        });
+
+        let snap2 =
+            render_uia_snapshot(&tree2, (2560, 1440), Scope::default(), &mut numbers).unwrap();
+        assert!(numbers.get(1).is_none(), "vanished element must retire");
+        assert_eq!(numbers.get(2).unwrap().name, "Editor");
+        assert_eq!(numbers.get(4).unwrap().name, "Cancel");
+        assert!(snap2.tree.contains("[4] button \"Cancel\""));
+    }
+
+    #[test]
+    fn depth_limit_and_subtree_root_work_via_model_tree_walk() {
+        let mut numbers = ElementNumbers::default();
+        let tree = sample_tree();
+        let shallow = render_uia_snapshot(
+            &tree,
+            (2560, 1440),
+            Scope {
+                root: None,
+                max_depth: Some(0),
+            },
+            &mut numbers,
+        )
+        .unwrap();
+        assert!(shallow.depth_limited);
+        assert_eq!(shallow.elements.len(), 1);
+        assert!(shallow.tree.contains("3 children not read"));
+
+        // Reading subtree rooted at an unknown index fails closed.
+        let err = render_uia_snapshot(
+            &tree,
+            (2560, 1440),
+            Scope {
+                root: Some(999),
+                max_depth: None,
+            },
+            &mut numbers,
+        )
+        .unwrap_err();
+        assert!(matches!(err, UiaError::RootUnavailable));
+    }
+}
