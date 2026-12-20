@@ -1,6 +1,7 @@
 use super::*;
 use agent_screen_model::omniwm_claims::{
     Acknowledgement, ClaimDocument, DisplayClaim, DisplayReservation, SkippedResource, WindowClaim,
+    WindowOwnerReservation,
 };
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -56,6 +57,10 @@ struct FakeProvider {
 
 impl FakeProvider {
     fn start(root: &Path, id: &str) -> Self {
+        Self::start_with_delay(root, id, Duration::ZERO)
+    }
+
+    fn start_with_delay(root: &Path, id: &str, delay: Duration) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
         let path = root.to_path_buf();
@@ -67,6 +72,7 @@ impl FakeProvider {
                     && let Ok(document) = serde_json::from_slice::<ClaimDocument>(&bytes)
                     && document.generation > answered
                 {
+                    std::thread::sleep(delay);
                     let ack = Acknowledgement {
                         protocol: PROTOCOL.into(),
                         version: VERSION,
@@ -108,7 +114,10 @@ fn window(id: u32, owner: i32) -> WindowClaim {
 #[test]
 fn a_document_is_written_atomically_with_mode_0600() {
     let temp = root();
-    let publisher = Arc::new(Publisher::new(temp.path().to_path_buf()));
+    let publisher = Arc::new(Publisher::with_running(
+        temp.path().to_path_buf(),
+        Arc::new(|| true),
+    ));
     let id = publisher.state.lock().id.clone();
     {
         let mut client = publisher.state.lock();
@@ -150,7 +159,10 @@ fn display_nonces_are_fresh_uppercase_hex() {
 #[test]
 fn an_unchanged_desire_is_not_written_again() {
     let temp = root();
-    let publisher = Arc::new(Publisher::new(temp.path().to_path_buf()));
+    let publisher = Arc::new(Publisher::with_running(
+        temp.path().to_path_buf(),
+        Arc::new(|| true),
+    ));
     {
         let mut client = publisher.state.lock();
         client.desired.windows.push(window(7, 99));
@@ -179,7 +191,10 @@ fn an_unchanged_desire_is_not_written_again() {
 #[test]
 fn a_new_capability_session_rewrites_the_current_ownership() {
     let temp = root();
-    let publisher = Arc::new(Publisher::new(temp.path().to_path_buf()));
+    let publisher = Arc::new(Publisher::with_running(
+        temp.path().to_path_buf(),
+        Arc::new(|| true),
+    ));
     publisher.state.lock().desired.windows.push(window(7, 99));
     publisher.publish().unwrap();
     fs_err::write(
@@ -201,7 +216,10 @@ fn a_new_capability_session_rewrites_the_current_ownership() {
 #[test]
 fn withdrawing_the_capability_removes_authority_and_delete_removes_the_file() {
     let temp = root();
-    let publisher = Arc::new(Publisher::new(temp.path().to_path_buf()));
+    let publisher = Arc::new(Publisher::with_running(
+        temp.path().to_path_buf(),
+        Arc::new(|| true),
+    ));
     let id = publisher.state.lock().id.clone();
     publisher.state.lock().desired.windows.push(window(7, 99));
     publisher.publish().unwrap();
@@ -226,7 +244,10 @@ fn delete_for_test(publisher: &Publisher) {
 #[test]
 fn a_reservation_waits_for_an_ack_then_confirms_with_id_and_uuid() {
     let temp = root();
-    let publisher = Arc::new(Publisher::new(temp.path().to_path_buf()));
+    let publisher = Arc::new(Publisher::with_running(
+        temp.path().to_path_buf(),
+        Arc::new(|| true),
+    ));
     let id = publisher.state.lock().id.clone();
     let provider = FakeProvider::start(temp.path(), &id);
     let mut reservation = publisher
@@ -267,7 +288,10 @@ fn a_reservation_waits_for_an_ack_then_confirms_with_id_and_uuid() {
 #[test]
 fn a_skipped_reservation_refuses_the_display_and_cleans_up() {
     let temp = root();
-    let publisher = Arc::new(Publisher::new(temp.path().to_path_buf()));
+    let publisher = Arc::new(Publisher::with_running(
+        temp.path().to_path_buf(),
+        Arc::new(|| true),
+    ));
     let id = publisher.state.lock().id.clone();
     let provider = FakeProvider::start(temp.path(), &id);
     let reservation = publisher
@@ -307,7 +331,10 @@ fn a_skipped_reservation_refuses_the_display_and_cleans_up() {
 #[test]
 fn a_skipped_window_ack_refuses_the_wait() {
     let temp = root();
-    let publisher = Arc::new(Publisher::new(temp.path().to_path_buf()));
+    let publisher = Arc::new(Publisher::with_running(
+        temp.path().to_path_buf(),
+        Arc::new(|| true),
+    ));
     let id = publisher.state.lock().id.clone();
     publisher.state.lock().desired.windows.push(window(7, 99));
     publisher.publish().unwrap();
@@ -331,7 +358,10 @@ fn a_skipped_window_ack_refuses_the_wait() {
 #[test]
 fn a_skipped_main_display_refuses_the_display_wait() {
     let temp = root();
-    let publisher = Arc::new(Publisher::new(temp.path().to_path_buf()));
+    let publisher = Arc::new(Publisher::with_running(
+        temp.path().to_path_buf(),
+        Arc::new(|| true),
+    ));
     let id = publisher.state.lock().id.clone();
     {
         let mut client = publisher.state.lock();
@@ -368,7 +398,10 @@ fn a_skipped_main_display_refuses_the_display_wait() {
 #[test]
 fn a_dropped_reservation_removes_its_token() {
     let temp = root();
-    let publisher = Arc::new(Publisher::new(temp.path().to_path_buf()));
+    let publisher = Arc::new(Publisher::with_running(
+        temp.path().to_path_buf(),
+        Arc::new(|| true),
+    ));
     let id = publisher.state.lock().id.clone();
     let provider = FakeProvider::start(temp.path(), &id);
     let reservation = publisher
@@ -391,7 +424,10 @@ fn a_dropped_reservation_removes_its_token() {
 #[test]
 fn a_window_owner_reservation_waits_and_is_removed_on_drop() {
     let temp = root();
-    let publisher = Arc::new(Publisher::new(temp.path().to_path_buf()));
+    let publisher = Arc::new(Publisher::with_running(
+        temp.path().to_path_buf(),
+        Arc::new(|| true),
+    ));
     let id = publisher.state.lock().id.clone();
     let provider = FakeProvider::start(temp.path(), &id);
     let reservation = publisher.reserve_window_owner(4242).unwrap().unwrap();
@@ -415,7 +451,10 @@ fn a_provider_without_window_owner_reservations_does_not_make_one() {
             "session":"SESSION-A","claimsDirectory":"v1/claims"}"#,
     )
     .unwrap();
-    let publisher = Arc::new(Publisher::new(temp.path().to_path_buf()));
+    let publisher = Arc::new(Publisher::with_running(
+        temp.path().to_path_buf(),
+        Arc::new(|| true),
+    ));
     assert!(publisher.reserve_window_owner(4242).unwrap().is_none());
     assert!(
         publisher
@@ -425,4 +464,116 @@ fn a_provider_without_window_owner_reservations_does_not_make_one() {
             .window_owner_reservations
             .is_empty()
     );
+}
+
+#[test]
+fn a_wait_survives_a_delayed_acknowledgement() {
+    let temp = root();
+    let publisher = Arc::new(Publisher::with_running(
+        temp.path().to_path_buf(),
+        Arc::new(|| true),
+    ));
+    let id = publisher.state.lock().id.clone();
+    publisher.state.lock().desired.windows.push(window(8, 99));
+    publisher.publish().unwrap();
+    let provider = FakeProvider::start_with_delay(temp.path(), &id, Duration::from_millis(200));
+    let started = Instant::now();
+    publisher.wait_window(8, || {}).unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(200));
+    drop(provider);
+}
+
+#[test]
+fn a_wait_fails_when_omniwm_stops_running() {
+    let temp = root();
+    let running = Arc::new(AtomicBool::new(true));
+    let flag = Arc::clone(&running);
+    let publisher = Arc::new(Publisher::with_running(
+        temp.path().to_path_buf(),
+        Arc::new(move || flag.load(Ordering::Acquire)),
+    ));
+    publisher.state.lock().desired.windows.push(window(9, 99));
+    publisher.publish().unwrap();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        running.store(false, Ordering::Release);
+    });
+    let error = publisher.wait_window(9, || {}).unwrap_err();
+    assert!(error.contains("stopped running"), "{error}");
+}
+
+#[test]
+fn failed_inventory_enumeration_keeps_the_published_window_claims() {
+    let temp = root();
+    let publisher = Publisher::with_running(temp.path().to_path_buf(), Arc::new(|| true));
+    let id = publisher.state.lock().id.clone();
+    publisher.state.lock().desired.windows.push(window(7, 99));
+    publisher.publish().unwrap();
+    let before = fs_err::read(claim_path(temp.path(), "v1/claims", &id)).unwrap();
+    let mut claims = Claims::new();
+    claims.add_display(5);
+    sync_with_inventory(&publisher, &claims, None).unwrap();
+    assert_eq!(
+        fs_err::read(claim_path(temp.path(), "v1/claims", &id)).unwrap(),
+        before
+    );
+    assert_eq!(
+        claim_file(temp.path(), &publisher).windows,
+        vec![window(7, 99)]
+    );
+}
+
+#[test]
+fn a_claim_file_write_failure_reaches_the_shared_publisher() {
+    let temp = root();
+    let publisher = Publisher::with_running(temp.path().to_path_buf(), Arc::new(|| true));
+    let id = publisher.state.lock().id.clone();
+    let path = claim_path(temp.path(), "v1/claims", &id);
+    fs_err::create_dir(&path).unwrap();
+    let mut claims = Claims::new();
+    claims.add_display(5);
+    claims.claim(7, 5);
+    let error = sync_with_inventory(
+        &publisher,
+        &claims,
+        Some(std::collections::HashMap::from([(7, 99)])),
+    )
+    .unwrap_err();
+    assert!(error.contains("could not write"), "{error}");
+    assert!(publisher.state.lock().last.is_none());
+}
+
+#[test]
+fn a_skipped_window_owner_reservation_refuses_the_wait() {
+    let temp = root();
+    let publisher = Arc::new(Publisher::with_running(
+        temp.path().to_path_buf(),
+        Arc::new(|| true),
+    ));
+    let id = publisher.state.lock().id.clone();
+    publisher
+        .state
+        .lock()
+        .desired
+        .window_owner_reservations
+        .push(WindowOwnerReservation {
+            token: "OWNER-TOKEN".into(),
+            owner_pid: 4242,
+        });
+    publisher.publish().unwrap();
+    let document = claim_file(temp.path(), &publisher);
+    write_ack(
+        temp.path(),
+        &id,
+        &document,
+        vec![SkippedResource {
+            kind: "reservation".into(),
+            id: None,
+            owner_pid: None,
+            token: Some("OWNER-TOKEN".into()),
+            reason: "ownerInstanceUnavailable".into(),
+        }],
+    );
+    let error = publisher.wait_window_owner("OWNER-TOKEN").unwrap_err();
+    assert!(error.contains("ownerInstanceUnavailable"), "{error}");
 }

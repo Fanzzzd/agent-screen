@@ -37,10 +37,11 @@ pub(crate) fn remove_display(display: u32) {
     change(|c| c.remove_display(display));
 }
 
-/// The current desired ownership, for a provider that must republish it while
-/// waiting for an acknowledgement.
-pub(crate) fn desired_claims() -> Claims {
-    CLAIMS.lock().desired().clone()
+/// Read the desired ownership under its lock. A provider that republishes it
+/// keeps this lock through publication, the same order as [`change`], so a
+/// watcher cannot publish an older snapshot after a newer change.
+pub(crate) fn with_desired<T>(read: impl FnOnce(&Claims) -> T) -> T {
+    read(CLAIMS.lock().desired())
 }
 
 pub(crate) fn reserve_display(name: &str, serial: u32) -> Result<DisplayClaims, String> {
@@ -269,15 +270,7 @@ pub(crate) fn release_once_off(window: u32, moved: bool) -> bool {
 
 /// A window that stays where it is on one of the claimed displays.
 pub(crate) fn claim(window: u32, display: u32) -> bool {
-    let mut claimed = false;
-    change(|c| {
-        claimed = c.claim(window, display);
-        claimed
-    });
-    if !claimed {
-        return true;
-    }
-    window_confirmed(window)
+    claim_confirmed(window, display)
 }
 
 /// Claim a window that stays on a claimed display, and say whether the

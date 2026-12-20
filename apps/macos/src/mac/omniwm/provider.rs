@@ -11,8 +11,7 @@ pub(crate) static PROVIDER: OmniWMClaims = OmniWMClaims;
 
 impl ClaimProvider for OmniWMClaims {
     fn publish(&self, claims: &Claims) -> Result<(), String> {
-        super::sync_from_claims(claims);
-        Ok(())
+        super::sync_from_claims(claims)
     }
 
     fn requires_confirmation(&self) -> bool {

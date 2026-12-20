@@ -224,9 +224,11 @@ impl VirtualDisplay {
             let mut display =
                 Self::create_once(name, width, height, number).ok_or(NotMade::MacRefused)?;
             display.serial = Some(lease);
-            crate::mac::claims::confirm_display(&mut reservations, display.id)
-                .map_err(NotMade::Refused)?;
-            crate::lifecycle::note("created", display.id, &format!("serial={number}"));
+            let display_id = display.id;
+            // Claim it before any provider wait, then recover a display that
+            // landed on the user's screen before that wait can block.
+            crate::mac::claims::add_display(display_id);
+            crate::lifecycle::note("created", display_id, &format!("serial={number}"));
             twinned.push(display);
             // Every display of this call: macOS may mirror an earlier one
             // once a later one comes, as it did display 65 (#220).
@@ -234,6 +236,8 @@ impl VirtualDisplay {
                 return Err(NotMade::OnUser { unit });
             }
             let display = twinned.pop().expect("just pushed");
+            crate::mac::claims::confirm_display(&mut reservations, display_id)
+                .map_err(NotMade::Refused)?;
             // macOS keeps the resolution last used for a display's serial,
             // and serials repeat across launches: a display that once ran
             // at another size comes back at it, maybe at 1x, and shows

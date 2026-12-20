@@ -66,6 +66,7 @@ pub(super) struct Client {
 pub(super) struct Publisher {
     pub(super) state: Mutex<Client>,
     stopped: AtomicBool,
+    running: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 static PUBLISHER: OnceLock<Arc<Publisher>> = OnceLock::new();
@@ -255,10 +256,19 @@ fn write_atomic(directory: &Path, producer: &str, contents: &[u8]) -> Result<(),
 
 impl Publisher {
     fn new(root: PathBuf) -> Self {
+        Self::with_running(root, Arc::new(omniwm_running))
+    }
+
+    fn with_running(root: PathBuf, running: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
         Self {
             state: Mutex::new(Client::new(root)),
             stopped: AtomicBool::new(false),
+            running,
         }
+    }
+
+    fn still_running(&self) -> bool {
+        (self.running)()
     }
 
     pub(super) fn is_stopped(&self) -> bool {
@@ -292,6 +302,12 @@ impl Publisher {
         }
         let deadline = Instant::now() + ACK_TIMEOUT;
         loop {
+            if !self.still_running() {
+                return Err(
+                    "OmniWM stopped running; the action needs its acknowledgement and did not run"
+                        .into(),
+                );
+            }
             refresh();
             let outcome = {
                 let mut client = self.state.lock();
@@ -305,8 +321,8 @@ impl Publisher {
                 inspect(&mut client)
             };
             match outcome {
-                Ok(Some(())) => return Ok(()),
-                Ok(None) => {}
+                Ok(Some(())) if self.still_running() => return Ok(()),
+                Ok(Some(()) | None) => {}
                 Err(error) => return Err(error),
             }
             if Instant::now() >= deadline {
@@ -444,9 +460,14 @@ impl Publisher {
                 {
                     return Ok(None);
                 }
-                let Some(_ack) = client.matching_ack(&capability) else {
+                let Some(ack) = client.matching_ack(&capability) else {
                     return Ok(None);
                 };
+                if let Some(reason) = ack.reservation_skip(token) {
+                    return Err(format!(
+                        "OmniWM refused the window owner reservation {token}: {reason}"
+                    ));
+                }
                 Ok(Some(()))
             },
         )
@@ -630,8 +651,9 @@ pub(crate) fn start() {
         .name("omniwm-claims".into())
         .spawn(|| {
             while !publisher().is_stopped() {
-                let claims = crate::mac::claims::desired_claims();
-                sync_from_claims(&claims);
+                if let Err(error) = crate::mac::claims::with_desired(sync_from_claims) {
+                    tracing::warn!("omniwm: {error}");
+                }
                 std::thread::sleep(WATCH);
             }
         });
@@ -640,11 +662,22 @@ pub(crate) fn start() {
     }
 }
 
-pub(crate) fn sync_from_claims(claims: &Claims) {
+pub(crate) fn sync_from_claims(claims: &Claims) -> Result<(), String> {
     let publisher = publisher();
     if publisher.is_stopped() {
-        return;
+        return Ok(());
     }
+    sync_with_inventory(publisher, claims, super::cg::window_owners())
+}
+
+fn sync_with_inventory(
+    publisher: &Publisher,
+    claims: &Claims,
+    owners: Option<std::collections::HashMap<u32, i32>>,
+) -> Result<(), String> {
+    let Some(owners) = owners else {
+        return Ok(());
+    };
     let mut client = publisher.state.lock();
     let ids: BTreeSet<u32> = claims.displays().collect();
     client.display_uuids.retain(|id, _| ids.contains(id));
@@ -658,7 +691,6 @@ pub(crate) fn sync_from_claims(claims: &Claims) {
         displays.push(DisplayClaim { id, uuid });
     }
     let claimed: BTreeSet<u32> = claims.windows().map(|(id, _)| id).collect();
-    let owners = super::cg::window_owners();
     let mut windows = Vec::new();
     for id in &claimed {
         let Some(&owner_pid) = owners.get(id) else {
@@ -678,12 +710,10 @@ pub(crate) fn sync_from_claims(claims: &Claims) {
     if desired != client.desired {
         client.desired = desired;
     }
-    if let Err(error) = publisher.write_locked(&mut client) {
-        tracing::warn!("omniwm: {error}");
-    }
+    let written = publisher.write_locked(&mut client).map(|_| ());
     for id in client.retired_windows.clone() {
         let Some(capability) = read_capability(&client.root) else {
-            return;
+            return written;
         };
         let Some(last) = client
             .last
@@ -699,6 +729,7 @@ pub(crate) fn sync_from_claims(claims: &Claims) {
             client.retired_windows.remove(&id);
         }
     }
+    written
 }
 
 pub(crate) fn reserve_display(name: &str, serial: u32) -> Result<Option<Reservation>, String> {
@@ -714,8 +745,9 @@ pub(crate) fn reserve_window_owner(
 pub(crate) fn wait_window(window: u32) -> Result<(), String> {
     let started = Instant::now();
     let refresh = || {
-        let claims = crate::mac::claims::desired_claims();
-        sync_from_claims(&claims);
+        if let Err(error) = crate::mac::claims::with_desired(sync_from_claims) {
+            tracing::warn!("omniwm: {error}");
+        }
     };
     let result = publisher().wait_window(window, refresh);
     match &result {

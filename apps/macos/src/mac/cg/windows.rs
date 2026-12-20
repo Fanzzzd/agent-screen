@@ -152,12 +152,14 @@ pub(crate) fn listed(window: u32) -> Option<agent_screen_model::open_menu::Liste
 
 /// The app that owns each window in the entire window list. Unlike the
 /// targeted lookup, this includes an app whose window the window manager hid.
-pub(crate) fn window_owners() -> std::collections::HashMap<u32, i32> {
+pub(crate) fn window_owners() -> Option<std::collections::HashMap<u32, i32>> {
     let mut owners = std::collections::HashMap::new();
-    list_raw(ALL_BUT_DESKTOP, 0, |pid, id, _, _, _| {
+    if !list_raw(ALL_BUT_DESKTOP, 0, |pid, id, _, _, _| {
         owners.insert(id, pid);
-    });
-    owners
+    }) {
+        return None;
+    }
+    Some(owners)
 }
 
 /// On-screen windows input can reach, front to back, without reading window
@@ -539,9 +541,9 @@ pub(super) fn list_raw(
     options: CGWindowListOption,
     relative: u32,
     mut each: impl FnMut(i32, u32, i64, Rect, cf::Ref),
-) {
+) -> bool {
     let Some(list) = CGWindowListCopyWindowInfo(options, relative) else {
-        return;
+        return false;
     };
     // SAFETY: `list` is a live CFArray that this function holds.
     let count = unsafe { cf::CFArrayGetCount(&list) };
@@ -554,6 +556,7 @@ pub(super) fn list_raw(
         };
         each(pid, window_id, layer, bounds, info);
     }
+    true
 }
 
 fn entry(info: cf::Ref) -> Option<(i32, u32, i64, Rect)> {
