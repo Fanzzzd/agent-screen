@@ -1,6 +1,7 @@
 //! Event translation and geometry helpers for the Viewer Pointer Portal.
 
 use crate::mac::{clock::Capture, native, real_input, viewer_input};
+use crate::num::round_i64;
 use agent_screen_model::{
     model::Rect,
     viewer_portal::{Point, PortalEventKind, PortalGeometry},
@@ -31,13 +32,37 @@ pub(super) fn menubar_from_geom(geom: PortalGeometry) -> f64 {
     }
 }
 
-pub(super) fn apply_route_event(cg: &CGEvent, target: Point, previous: Option<Point>) {
-    CGEvent::set_location(Some(cg), CGPoint::new(target.0, target.1));
-    // Quartz deltas can include a display warp. Apps consuming relative
-    // motion must see the distance between the points they actually receive.
-    if let Some((x, y)) = previous {
-        CGEvent::set_double_value_field(Some(cg), CGEventField::MouseEventDeltaX, target.0 - x);
-        CGEvent::set_double_value_field(Some(cg), CGEventField::MouseEventDeltaY, target.1 - y);
+pub(super) struct MotionDeltas {
+    origin: Point,
+    total: (i64, i64),
+}
+
+impl MotionDeltas {
+    pub(super) const fn new(origin: Point) -> Self {
+        Self {
+            origin,
+            total: (0, 0),
+        }
+    }
+
+    // Quartz stores integer mouse deltas even with the double setter.
+    // Rounding cumulative travel bounds the error to half a point per axis.
+    fn advance(&mut self, target: Point) -> (i64, i64) {
+        let next = (
+            round_i64(target.0 - self.origin.0),
+            round_i64(target.1 - self.origin.1),
+        );
+        let last = std::mem::replace(&mut self.total, next);
+        (next.0 - last.0, next.1 - last.1)
+    }
+
+    pub(super) fn write(&mut self, cg: &CGEvent, kind: PortalEventKind, target: Point) {
+        CGEvent::set_location(Some(cg), CGPoint::new(target.0, target.1));
+        if kind.moves_pointer() {
+            let (dx, dy) = self.advance(target);
+            CGEvent::set_integer_value_field(Some(cg), CGEventField::MouseEventDeltaX, dx);
+            CGEvent::set_integer_value_field(Some(cg), CGEventField::MouseEventDeltaY, dy);
+        }
     }
 }
 

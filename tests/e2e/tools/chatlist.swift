@@ -113,6 +113,7 @@ final class List: NSView {
   var profile: String?
   var downs: [[String: Any]] = []
   var ups: [[String: Any]] = []
+  var closeRequests = 0
 
   override var isFlipped: Bool { true }
 
@@ -137,14 +138,19 @@ final class List: NSView {
       let top = Double(fromTop + titleBar)
       frames[row.name] = [Double(inContent.minX), top, Double(inContent.width), Double(inContent.height)]
     }
-    let state: [String: Any] = ["selected": selected, "profile": profile ?? "", "rows": frames, "downs": downs, "ups": ups]
+    guard let button = window.standardWindowButton(.closeButton) else { return }
+    let close = button.convert(button.bounds, to: nil)
+    let state: [String: Any] = [
+      "selected": selected, "profile": profile ?? "", "rows": frames, "downs": downs, "ups": ups,
+      "close": [close.midX, window.frame.height - close.midY], "closeRequests": closeRequests,
+    ]
     if let data = try? JSONSerialization.data(withJSONObject: state) {
       try? data.write(to: URL(fileURLWithPath: statePath), options: .atomic)
     }
   }
 }
 
-final class Delegate: NSObject, NSApplicationDelegate {
+final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
   var window: NSWindow!
   let list = List()
 
@@ -162,6 +168,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
     window = NSWindow(
       contentRect: NSRect(x: 0, y: 0, width: 320, height: height),
       styleMask: [.titled, .closable], backing: .buffered, defer: false)
+    window.delegate = self
     window.title = "chatlist selected=\(list.selected)"
     list.frame = NSRect(x: 0, y: 0, width: 320, height: height)
     for (i, name) in names.enumerated() {
@@ -178,6 +185,12 @@ final class Delegate: NSObject, NSApplicationDelegate {
     NotificationCenter.default.addObserver(
       forName: NSWindow.didResizeNotification, object: window, queue: .main
     ) { _ in self.list.save() }
+  }
+
+  func windowShouldClose(_ sender: NSWindow) -> Bool {
+    list.closeRequests += 1
+    list.save()
+    return false
   }
 
   func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }

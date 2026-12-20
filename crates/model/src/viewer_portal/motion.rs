@@ -8,24 +8,37 @@ pub(super) enum Origin {
     Entry(Point),
     Warped(Point),
     Quartz(Point),
-    Reposted { old: Point, at: Point },
+    Reposted {
+        old: Point,
+        at: Point,
+    },
+    Corrected {
+        old: Point,
+        at: Point,
+        completed: super::Stamp,
+    },
     Device,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct WindowDrag {
-    frame: Rect,
-    from: Point,
-    pub(super) device: Option<Point>,
+    relative_frame: Rect,
+    limits: (Point, Point),
+    pub(super) unconstrained: Point,
 }
 
 impl WindowDrag {
     pub(super) fn new(frame: Rect, from: Point, active: &ActivePortal) -> Self {
+        let relative_frame = frame.offset(-from.0, -from.1);
         Self {
-            frame,
-            from,
-            device: (active.motion_mode == MotionMode::Absolute).then_some(active.virtual_pos),
+            relative_frame,
+            limits: window_limits(active.geometry, relative_frame),
+            unconstrained: active.virtual_pos,
         }
+    }
+
+    pub(super) fn update_geometry(&mut self, geometry: super::PortalGeometry) {
+        self.limits = window_limits(geometry, self.relative_frame);
     }
 }
 
@@ -40,14 +53,14 @@ impl super::ViewerPortal {
             return;
         };
         let at = active.last_target;
-        let expected = drag.frame.offset(at.0 - drag.from.0, at.1 - drag.from.1);
+        let expected = drag.relative_frame.offset(at.0, at.1);
         if frame.contains(at)
             && (frame.width - expected.width).abs() < 1.
             && (frame.height - expected.height).abs() < 1.
             && !close_pt((expected.x, expected.y), (frame.x, frame.y), 2.)
         {
-            drag.frame = frame;
-            drag.from = at;
+            drag.relative_frame = frame.offset(-at.0, -at.1);
+            drag.update_geometry(active.geometry);
         }
     }
 }
@@ -72,23 +85,21 @@ impl ActivePortal {
         at: Point,
         absolute: bool,
     ) -> Point {
-        use super::PortalEventKind::{Down, Drag};
-        if kind == Down(0) {
-            self.window_drag = None;
-        }
         let Some(drag) = &mut self.window_drag else {
             return at;
         };
-        if kind == Drag(0) {
-            drag.device = absolute.then_some(at);
+        if kind.moves_pointer() {
+            drag.unconstrained = if absolute {
+                at
+            } else {
+                (
+                    drag.unconstrained.0 + (at.0 - self.virtual_pos.0),
+                    drag.unconstrained.1 + (at.1 - self.virtual_pos.1),
+                )
+            };
         }
-        if let Some(start) = self.pending_click {
-            if dist_sq(at, start) < super::CLICK_SLOP_SQ {
-                return at;
-            }
-            self.pending_click = None;
-        }
-        constrain_window(self.geometry, drag.frame, drag.from, at)
+        let (min, max) = drag.limits;
+        (at.0.clamp(min.0, max.0), at.1.clamp(min.1, max.1))
     }
 
     fn offset(&self, delta: Point) -> Point {
@@ -112,27 +123,46 @@ impl ActivePortal {
         users: &[Rect],
         device: bool,
     ) -> Point {
-        use Origin::{Device, Entry, Quartz, Reposted, Warped};
-        if !matches!(
-            input.kind,
-            super::PortalEventKind::Move | super::PortalEventKind::Drag(_)
-        ) {
-            return self.virtual_pos;
-        }
+        use Origin::{Corrected, Device, Entry, Quartz, Reposted, Warped};
         let raw = input.raw;
         let previous =
             core::mem::replace(&mut self.origin, if device { Device } else { Quartz(raw) });
+        if let Corrected { at, completed, .. } = previous
+            && !input.timestamp.0.is_zero()
+            && input.timestamp < completed
+        {
+            self.origin = Corrected {
+                old: raw,
+                at,
+                completed,
+            };
+            return self.offset(delta);
+        }
         let warp = match previous {
             Entry(target) => target,
             _ => self.last_target,
         };
-        // A stationary Quartz repost at the routed cursor resets the physical
-        // origin. The next delta can still include the previous raw offset.
         if !device && self.motion_mode == MotionMode::Relative {
+            // Quartz can omit the accelerated HID child on a drag. Its
+            // location still has subpoint precision when the deltas round.
+            if input.kind == super::PortalEventKind::Drag(0) && !whole_point(raw) {
+                let travel = (raw.0 - self.last_target.0, raw.1 - self.last_target.1);
+                if close_pt(travel, delta, 0.5) {
+                    return self.offset(travel);
+                }
+            }
+            let stationary = delta == (0., 0.) && input.kind == super::PortalEventKind::Move;
+            let from = (raw.0 - delta.0, raw.1 - delta.1);
             match previous {
-                Quartz(old) | Warped(old) | Reposted { old, .. }
-                    if delta == (0., 0.) && input.kind == super::PortalEventKind::Move =>
-                {
+                Corrected { .. } if stationary => {
+                    self.origin = previous;
+                    return self.virtual_pos;
+                }
+                // Quartz can include the warp even after reversing past it.
+                Corrected { old, at, .. } if close_pt(from, old, ABSOLUTE_TOLERANCE) => {
+                    return self.offset((raw.0 - at.0, raw.1 - at.1));
+                }
+                Quartz(old) | Warped(old) | Reposted { old, .. } if stationary => {
                     self.origin = Reposted { old, at: raw };
                 }
                 Warped(old) if whole_point(raw) => {
@@ -144,7 +174,7 @@ impl ActivePortal {
                     ));
                 }
                 Reposted { old, at }
-                    if close_pt((raw.0 - delta.0, raw.1 - delta.1), old, ABSOLUTE_TOLERANCE)
+                    if close_pt(from, old, ABSOLUTE_TOLERANCE)
                         && dist_sq(raw, at) < dist_sq(raw, old) =>
                 {
                     return self.offset((raw.0 - at.0, raw.1 - at.1));
@@ -175,12 +205,19 @@ impl ActivePortal {
             let expected_prev = (raw.0 - delta.0, raw.1 - delta.1);
             let proj_dist_sq = dist_sq(proj, self.virtual_pos);
             let delta_sq = dist_sq(delta, (0.0, 0.0));
-            // Quartz may measure from an earlier point in the Viewer when
-            // user-screen packets are still queued at the entry warp.
+            // Quartz can start the first delta at a previous visit's last
+            // click. Only use the entry warp when it explains the shortest
+            // travel and the raw position wasn't clipped at a screen edge.
+            let from_warp = close_pt(expected_prev, warp, ABSOLUTE_TOLERANCE);
+            let stale_origin = !from_warp
+                && bounds.contains(expected_prev)
+                && bounds.inset(1., 1.).contains(raw)
+                && !close_pt(raw, warp, 1.)
+                && proj_dist_sq < delta_sq;
             let pre_warp_abs = (screen.contains(expected_prev)
                 || close_pt(expected_prev, self.virtual_pos, ABSOLUTE_TOLERANCE))
                 && proj_dist_sq < delta_sq;
-            if pre_warp_abs && dist_sq(raw, warp) < proj_dist_sq {
+            if (pre_warp_abs || stale_origin) && dist_sq(raw, warp) < proj_dist_sq {
                 self.motion_mode = MotionMode::Relative;
                 // Integer Quartz events use a truncated warp origin. A
                 // device reporting fractional positions keeps its precision.
@@ -192,7 +229,7 @@ impl ActivePortal {
                 };
                 return self.offset((raw.0 - warp.0, raw.1 - warp.1));
             }
-            let post_warp_abs = close_pt(expected_prev, warp, ABSOLUTE_TOLERANCE)
+            let post_warp_abs = from_warp
                 && dist_sq(project_to_screen(warp, bounds, screen), self.virtual_pos)
                     > POST_WARP_ABS_GAP_SQ
                 && proj_dist_sq < delta_sq;
@@ -224,17 +261,30 @@ fn after_warp(observed: f64, reported: f64) -> f64 {
     }
 }
 
-fn constrain_window(g: super::PortalGeometry, frame: Rect, from: Point, proposed: Point) -> Point {
-    let to = super::viewer_to_agent(proposed, g.picture, g.display_bounds);
+fn window_limits(g: super::PortalGeometry, frame: Rect) -> (Point, Point) {
     let mut area = g.display_bounds;
     let menu = (g.entry.y - g.picture.y) * area.height / g.picture.height;
     if frame.height <= area.height - menu {
         area.y += menu;
         area.height -= menu;
     }
-    let origin = crate::viewer_press::dragged_window_origin(frame, from, to, area);
-    let at = (origin.0 + (from.0 - frame.x), origin.1 + (from.1 - frame.y));
-    super::agent_to_viewer(at, g.display_bounds, g.picture)
+    let (min, max) = crate::viewer_press::window_origin_limits(frame, area);
+    // AppKit can track the whole-point hardware cursor with a fractional
+    // grab offset. Both the event and the rounded point must fit.
+    let axis = |min: f64, max: f64| {
+        let (first, last) = (min.ceil(), max.floor());
+        if first <= last {
+            (first, last)
+        } else {
+            (min, max)
+        }
+    };
+    let (left, right) = axis(min.0 - frame.x, max.0 - frame.x);
+    let (top, bottom) = axis(min.1 - frame.y, max.1 - frame.y);
+    (
+        super::agent_to_viewer((left, top), g.display_bounds, g.picture),
+        super::agent_to_viewer((right, bottom), g.display_bounds, g.picture),
+    )
 }
 
 #[cfg(test)]
@@ -299,12 +349,12 @@ mod tests {
                 ),
                 users,
             );
-            p.note_pointer_warp(global(raw));
+            p.note_pointer_warp(global(raw), (start.0.trunc(), start.1.trunc()), stamp);
             let step = p.step(
                 packet(PortalEventKind::Drag(0), drag, PortalMotion::Quartz(delta)),
                 users,
             );
-            assert_eq!(step, PortalStep::Swallow { surrogate: at });
+            assert_eq!(step, PortalStep::Hold { target: start });
             let up = packet(PortalEventKind::Up(0), drag, PortalMotion::Quartz((0., 0.)));
             assert!(matches!(
                 p.step(up, users),
@@ -330,14 +380,16 @@ mod tests {
             vec![],
         )
         .unwrap();
-        for (x, delta, expected) in [
-            (3446., (2058., -1081.), 1384.),
-            (3441., (-4., 0.), 1379.),
-            (3436., (-5., 0.), 1374.),
+        let (x, y) = p.target().unwrap();
+        let (x, y) = (x.trunc(), y.trunc());
+        for (travel, delta, expected) in [
+            (-4., (x - 4. - 1388., y - 712.), 1384.),
+            (-9., (-4., 0.), 1379.),
+            (-14., (-5., 0.), 1374.),
         ] {
             let sample = PortalInput {
                 kind: PortalEventKind::Move,
-                raw: (x, -370.),
+                raw: (x + travel, y),
                 motion: PortalMotion::Quartz(delta),
                 timestamp: Stamp(Duration::from_millis(10)),
                 any_button_down: false,

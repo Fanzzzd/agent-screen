@@ -213,7 +213,7 @@ Each script is listed under its first area. The lines with `AGENTSCREEN_INSTANCE
 
 ```sh
 # viewer-input: the user's clicks, keys, drags and scrolls in the Viewer
-AGENTSCREEN_INSTANCE=e2e cargo e2e viewerchatlist # local Mac only, moves the pointer. Replay relative motion from each live cursor position, check the path, six contact/avatar clicks with tremor, drag reversal, release and exit. In a VM use only the virtual hardware mouse. A VM pass alone does not verify relative motion.
+AGENTSCREEN_INSTANCE=e2e cargo e2e viewerchatlist # local Mac only, moves the pointer. Replay relative motion from each live cursor position, check the path, six contact/avatar clicks with tremor, drag reversal, a native close button release with stale coordinates and exit. In a VM use only the virtual hardware mouse. A VM pass alone does not verify relative motion.
 cargo e2e run                 # the user's side: scrolling, the menu bar strip, focus, permission setup
 AGENTSCREEN_INSTANCE=e2e cargo e2e viewerdrag  # local Mac only. Drag native, tall, custom and sheet-bearing windows through the Portal and check pop-up menus.
 AGENTSCREEN_INSTANCE=e2e cargo e2e reviewtyping  # on a Disconnected display, a real click and real keys in the Viewer, and text an input method commits, reach the user's window, and nothing takes the display over

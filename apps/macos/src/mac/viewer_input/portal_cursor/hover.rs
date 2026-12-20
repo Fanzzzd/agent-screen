@@ -113,11 +113,16 @@ fn background_shape(
     if pid <= 0 || pid == crate::num::own_pid() {
         return None;
     }
-    super::super::portal::sample_title(visit, window, at);
-    if pid == input::front()? {
-        return None;
-    }
-    ax::cursor_hint(pid, at).unwrap_or(previous)
+    let background = pid != input::front()?;
+    let Ok(hit) = ax::pointer_hit(pid, at) else {
+        return previous.filter(|_| background);
+    };
+    let region = match &hit {
+        ax::PointerHit::Control(region) if background => *region,
+        _ => None,
+    };
+    super::super::portal::sample_hit(visit, window, at, hit);
+    region
 }
 
 #[cfg(test)]

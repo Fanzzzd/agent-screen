@@ -361,9 +361,18 @@ pub(crate) fn on_title_bar(target: WindowTarget, bounds: Rect, at: (f64, f64)) -
     }
     let app = application(target.pid);
     input_timeout(&app);
-    let Some(mut element) = element_at_in(&app, at) else {
+    let Some(element) = element_at_in(&app, at) else {
         return false;
     };
+    title_bar_element(target, bounds, at, element)
+}
+
+pub(crate) fn title_bar_element(
+    target: WindowTarget,
+    bounds: Rect,
+    at: (f64, f64),
+    mut element: Element,
+) -> bool {
     // AppKit's AXUIElementCopyElementAtPosition includes a resizable sibling's
     // outside resize apron (roughly 4 pt; bounded at 8 pt in the model) beyond
     // its Core Graphics frame. Even a child control there describes the sibling,
@@ -374,6 +383,8 @@ pub(crate) fn on_title_bar(target: WindowTarget, bounds: Rect, at: (f64, f64)) -
         let sibling = crate::mac::cg::on_screen_window_frame(other)
             .filter(|(pid, _, _)| *pid == target.pid)
             .map(|(_, _, frame)| frame);
+        let app = application(target.pid);
+        input_timeout(&app);
         return pid_of(&element) == Some(target.pid)
             && agent_screen_model::viewer_press::sibling_apron_title_bar(bounds, sibling, at)
             && input_window(&app, target.window_id).is_some_and(|w| plain_title_bar_at(&w, at));
