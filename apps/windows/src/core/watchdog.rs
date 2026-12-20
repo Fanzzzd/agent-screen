@@ -4,6 +4,7 @@
 use super::DisplayRegistry;
 use super::backend::HostBackend;
 use crate::win::ccd::find_by_target;
+use crate::win::cursor_guard::build_guard_layout;
 use crate::win::sudovda::{VirtualDisplayWatchdog, WinGuid};
 use parking_lot::{Condvar, Mutex};
 use std::collections::HashSet;
@@ -176,10 +177,19 @@ pub(super) fn reconcile_displays_against_ccd(
     }
     match backend.query_active_displays() {
         Ok(active) => {
-            registry.lock().displays.retain(|id, d| {
-                !snapshot_ids.contains(id)
-                    || find_by_target(&active, d.adapter_luid, d.target_id).is_some()
-            });
+            let remaining_targets = {
+                let mut reg = registry.lock();
+                reg.displays.retain(|id, d| {
+                    !snapshot_ids.contains(id)
+                        || find_by_target(&active, d.adapter_luid, d.target_id).is_some()
+                });
+                reg.displays
+                    .values()
+                    .map(|d| (d.adapter_luid, d.target_id))
+                    .collect::<HashSet<_>>()
+            };
+            let layout = build_guard_layout(&active, &remaining_targets, &HashSet::new());
+            backend.update_cursor_guard(layout);
         }
         Err(err) => {
             tracing::warn!(

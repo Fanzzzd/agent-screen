@@ -12,6 +12,7 @@ use agent_screen_mcp::protocol::{
     PlaceWindowRequest, TypeRequest,
 };
 use parking_lot::Mutex;
+use serde::Serialize;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};

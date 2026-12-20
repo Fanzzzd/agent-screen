@@ -4,10 +4,8 @@
 use super::{CoreError, ManagedDisplay, WindowsCore, parse_request};
 use crate::win::capture::CapturedFrame;
 use crate::win::ccd::ScreenRect;
-use crate::win::windows::{MouseButton, WindowInfo, parse_key_chord, window_belongs_to_display};
-use agent_screen_mcp::protocol::{
-    ClickRequest, KeyRequest, ListWindowsRequest, PlaceWindowRequest, TypeRequest,
-};
+use crate::win::windows::{WindowInfo, window_belongs_to_display};
+use agent_screen_mcp::protocol::{ListWindowsRequest, PlaceWindowRequest};
 use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -38,7 +36,7 @@ const fn default_true() -> bool {
 impl WindowsCore {
     /// Prune stale or PID-recycled window authorizations and stale focus tracking
     /// against the live top-level window snapshot.
-    fn sync_window_tracking(
+    pub(super) fn sync_window_tracking(
         &self,
         display_id: u64,
         all_windows: &[WindowInfo],
@@ -177,122 +175,6 @@ impl WindowsCore {
         Ok(out)
     }
 
-    pub(super) fn handle_click(
-        &self,
-        connection: u64,
-        params: &Map<String, Value>,
-    ) -> Result<Map<String, Value>, CoreError> {
-        let req: ClickRequest = parse_request(params)?;
-        let managed = self.live_owned_display(connection, req.display_id)?;
-        if req.real_input {
-            return Err(CoreError::invalid(
-                "real_input is not yet supported on Windows",
-            ));
-        }
-        if !req.modifiers.is_empty() {
-            return Err(CoreError::invalid(
-                "click modifiers are not yet supported on Windows",
-            ));
-        }
-        let button = match req.button.as_str() {
-            "" | "left" => MouseButton::Left,
-            "right" => MouseButton::Right,
-            "middle" => MouseButton::Middle,
-            other => return Err(CoreError::invalid(format!("unsupported button {other:?}"))),
-        };
-        let (screen_x, screen_y) = display_point_to_screen(managed.bounds, req.x, req.y)?;
-        let all = self
-            .backend
-            .list_windows()
-            .map_err(|e| CoreError::failed(e.to_string()))?;
-        let _ = self.sync_window_tracking(managed.display_id, &all, managed.bounds);
-        let target = all
-            .into_iter()
-            .find(|w| {
-                !w.minimized
-                    && window_belongs_to_display(w.bounds, managed.bounds)
-                    && w.bounds.contains_point(screen_x, screen_y)
-            })
-            .ok_or_else(|| {
-                CoreError::not_found(format!(
-                    "no window on display {} covers ({}, {})",
-                    managed.display_id, req.x, req.y
-                ))
-            })?;
-
-        self.backend
-            .post_click_screen(target.hwnd, screen_x, screen_y, button, req.count.max(1))
-            .map_err(|e| CoreError::failed(e.to_string()))?;
-        if let Some(d) = self.registry.lock().displays.get_mut(&managed.display_id) {
-            d.focused_window = Some(target.hwnd);
-        }
-
-        let mut out = Map::new();
-        out.insert("ok".into(), json!(true));
-        out.insert("route".into(), json!("background"));
-        out.insert("windowId".into(), json!(target.hwnd));
-        Ok(out)
-    }
-
-    pub(super) fn handle_type(
-        &self,
-        connection: u64,
-        params: &Map<String, Value>,
-    ) -> Result<Map<String, Value>, CoreError> {
-        let req: TypeRequest = parse_request(params)?;
-        let managed = self.live_owned_display(connection, req.display_id)?;
-        if req.via_input_method {
-            return Err(CoreError::invalid(
-                "viaInputMethod is not yet supported on Windows",
-            ));
-        }
-        if req.input_source.is_some() {
-            return Err(CoreError::invalid(
-                "inputSource selection is not yet supported on Windows",
-            ));
-        }
-        let target = self.resolve_keyboard_target(&managed)?;
-        self.backend
-            .post_text(target.hwnd, &req.text)
-            .map_err(|e| CoreError::failed(e.to_string()))?;
-
-        let mut out = Map::new();
-        out.insert("ok".into(), json!(true));
-        out.insert("route".into(), json!("background"));
-        out.insert("windowId".into(), json!(target.hwnd));
-        Ok(out)
-    }
-
-    pub(super) fn handle_key(
-        &self,
-        connection: u64,
-        params: &Map<String, Value>,
-    ) -> Result<Map<String, Value>, CoreError> {
-        let req: KeyRequest = parse_request(params)?;
-        let managed = self.live_owned_display(connection, req.display_id)?;
-        if req.via_input_method {
-            return Err(CoreError::invalid(
-                "viaInputMethod is not yet supported on Windows",
-            ));
-        }
-        if req.input_source.is_some() {
-            return Err(CoreError::invalid(
-                "inputSource selection is not yet supported on Windows",
-            ));
-        }
-        let chord = parse_key_chord(&req.keys).map_err(CoreError::invalid)?;
-        let target = self.resolve_keyboard_target(&managed)?;
-        self.backend
-            .post_key_chord(target.hwnd, &chord)
-            .map_err(|e| CoreError::failed(e.to_string()))?;
-
-        let mut out = Map::new();
-        out.insert("ok".into(), json!(true));
-        out.insert("route".into(), json!("background"));
-        out.insert("windowId".into(), json!(target.hwnd));
-        Ok(out)
-    }
-
     pub(super) fn handle_screenshot(
         &self,
         connection: u64,
@@ -380,7 +262,10 @@ impl WindowsCore {
         Ok((last_managed, final_frame, false, max_polls))
     }
 
-    fn resolve_keyboard_target(&self, managed: &ManagedDisplay) -> Result<WindowInfo, CoreError> {
+    pub(super) fn resolve_keyboard_target(
+        &self,
+        managed: &ManagedDisplay,
+    ) -> Result<WindowInfo, CoreError> {
         let all = self
             .backend
             .list_windows()
@@ -439,7 +324,11 @@ fn parse_zoom_region(
     clippy::cast_possible_truncation,
     reason = "validated finite display-local coordinates fit within i32 screen space"
 )]
-fn display_point_to_screen(display: ScreenRect, x: f64, y: f64) -> Result<(i32, i32), CoreError> {
+pub(super) fn display_point_to_screen(
+    display: ScreenRect,
+    x: f64,
+    y: f64,
+) -> Result<(i32, i32), CoreError> {
     if !x.is_finite() || !y.is_finite() {
         return Err(CoreError::invalid("coordinates must be finite numbers"));
     }

@@ -1,0 +1,387 @@
+//! Windows UI Automation (`windowState` and `elementAction`) dispatch handlers
+//! and per-window stable element-number tables for [`super::WindowsCore`].
+
+use super::{CoreError, ManagedDisplay, WindowsCore, parse_request};
+use crate::win::ccd::ScreenRect;
+use crate::win::uia::{
+    ElementNumbers, UiaAction, UiaActionOutcome, UiaElementEntry, UiaError, render_uia_snapshot,
+};
+use crate::win::windows::{MouseButton, WindowInfo, window_belongs_to_display};
+use agent_screen_mcp::protocol::{ElementActionRequest, WindowStateRequest};
+use agent_screen_model::tree::Scope;
+use base64::Engine as _;
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+
+/// Per-`(display_id, hwnd)` stable element numbering tables.
+#[derive(Default)]
+pub(super) struct ElementTable {
+    tables: HashMap<(u64, u64), ElementNumbers>,
+}
+
+impl ElementTable {
+    pub(super) fn entry_mut(&mut self, display_id: u64, hwnd: u64) -> &mut ElementNumbers {
+        self.tables.entry((display_id, hwnd)).or_default()
+    }
+
+    pub(super) fn get(&self, display_id: u64, hwnd: u64, index: usize) -> Option<UiaElementEntry> {
+        self.tables
+            .get(&(display_id, hwnd))
+            .and_then(|numbers| numbers.get(index))
+            .cloned()
+    }
+
+    pub(super) fn clear_display(&mut self, display_id: u64) {
+        self.tables.retain(|(d, _), _| *d != display_id);
+    }
+}
+
+fn map_uia_error(err: UiaError) -> CoreError {
+    match err {
+        UiaError::WindowUnavailable(w) => {
+            CoreError::not_found(format!("window {w} is unavailable to UI Automation"))
+        }
+        UiaError::RootUnavailable => CoreError::not_found(
+            "requested root element no longer belongs to this window; call get_window_state without root",
+        ),
+        UiaError::ElementStale(idx) => CoreError::not_found(format!(
+            "element [{idx}] is no longer present in this window; call get_window_state to refresh"
+        )),
+        UiaError::InvalidArgument(msg) => CoreError::invalid(msg),
+        UiaError::UnsupportedAction(msg) => CoreError::failed(msg),
+        UiaError::PasswordProtected => CoreError::forbidden(
+            "cannot read or modify password field while restrictions are active",
+        ),
+        UiaError::UnsupportedPlatform | UiaError::Platform(_) => CoreError::failed(err.to_string()),
+    }
+}
+
+fn element_center_display_local(
+    entry: &UiaElementEntry,
+    display_bounds: ScreenRect,
+) -> Option<(f64, f64)> {
+    let rect = entry.bounds?;
+    if rect.width == 0 || rect.height == 0 {
+        return None;
+    }
+    let cx = f64::from(rect.x - display_bounds.x) + f64::from(rect.width) / 2.0;
+    let cy = f64::from(rect.y - display_bounds.y) + f64::from(rect.height) / 2.0;
+    Some((cx, cy))
+}
+
+impl WindowsCore {
+    fn resolve_display_window(
+        &self,
+        managed: &ManagedDisplay,
+        raw_window_id: i64,
+    ) -> Result<WindowInfo, CoreError> {
+        let hwnd = u64::try_from(raw_window_id)
+            .map_err(|_| CoreError::invalid("windowId must be a non-negative integer"))?;
+        let all = self
+            .backend
+            .list_windows()
+            .map_err(|e| CoreError::failed(e.to_string()))?;
+        let _ = self.sync_window_tracking(managed.display_id, &all, managed.bounds);
+        let win = all.into_iter().find(|w| w.hwnd == hwnd).ok_or_else(|| {
+            CoreError::not_found(format!("window {hwnd} does not exist or is not visible"))
+        })?;
+        if win.minimized || !window_belongs_to_display(win.bounds, managed.bounds) {
+            return Err(CoreError::not_found(format!(
+                "window {hwnd} is not visible on display {}",
+                managed.display_id
+            )));
+        }
+        Ok(win)
+    }
+
+    pub(super) fn handle_window_state(
+        &self,
+        connection: u64,
+        params: &Map<String, Value>,
+    ) -> Result<Map<String, Value>, CoreError> {
+        let req: WindowStateRequest = parse_request(params)?;
+        let managed = self.live_owned_display(connection, req.display_id)?;
+        let win = self.resolve_display_window(&managed, req.window_id)?;
+        let policy = self.check_target_policy(win.pid)?;
+        if policy.blocks_background() {
+            return Err(CoreError::forbidden(
+                "window belongs to a Protected App; enable unrestricted mode to inspect its UI Automation tree",
+            ));
+        }
+
+        let uia_root = self
+            .backend
+            .read_window_uia_tree(win.hwnd)
+            .map_err(map_uia_error)?;
+
+        let scope = Scope {
+            root: req.root,
+            max_depth: req.max_depth,
+        };
+        let snapshot = {
+            let mut tables = self.elements.lock();
+            let numbers = tables.entry_mut(managed.display_id, win.hwnd);
+            render_uia_snapshot(
+                &uia_root,
+                (managed.bounds.x, managed.bounds.y),
+                scope,
+                numbers,
+            )
+            .map_err(map_uia_error)?
+        };
+
+        let mut out = Map::new();
+        out.insert(
+            "window".into(),
+            json!({
+                "windowId": win.hwnd,
+                "pid": win.pid,
+                "title": win.title,
+                "className": win.class_name,
+                "bounds": win.bounds,
+            }),
+        );
+        out.insert("tree".into(), json!(snapshot.tree));
+        out.insert("elements".into(), json!(snapshot.elements.len()));
+        out.insert("truncated".into(), json!(snapshot.truncated));
+        out.insert("depthLimited".into(), json!(snapshot.depth_limited));
+        if let Some(root) = req.root {
+            out.insert("root".into(), json!(root));
+        }
+
+        if req.image != Some(false)
+            && let Ok(frame) = self.backend.capture_display(managed.bounds)
+            && let Some((cx, cy, cw, ch)) =
+                crop_window_in_display(managed.bounds, win.bounds, frame.width, frame.height)
+            && let Ok(cropped) = frame.crop(cx, cy, cw, ch)
+            && let Ok(png) = cropped.encode_png()
+        {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&png);
+            out.insert("width".into(), json!(cropped.width));
+            out.insert("height".into(), json!(cropped.height));
+            out.insert("mimeType".into(), json!("image/png"));
+            out.insert("data".into(), json!(encoded));
+        }
+
+        Ok(out)
+    }
+
+    pub(super) fn handle_element_action(
+        &self,
+        connection: u64,
+        params: &Map<String, Value>,
+    ) -> Result<Map<String, Value>, CoreError> {
+        let req: ElementActionRequest = parse_request(params)?;
+        let managed = self.live_owned_display(connection, req.display_id)?;
+        let win = self.resolve_display_window(&managed, req.window_id)?;
+        let policy = self.check_target_policy(win.pid)?;
+
+        let elem_index = usize::try_from(req.element)
+            .map_err(|_| CoreError::invalid("element index must be a non-negative integer"))?;
+        let entry = self
+            .elements
+            .lock()
+            .get(managed.display_id, win.hwnd, elem_index)
+            .ok_or_else(|| {
+                CoreError::not_found(format!(
+                    "element [{elem_index}] is stale or unknown in window {}; call get_window_state first",
+                    win.hwnd
+                ))
+            })?;
+
+        let parsed = UiaAction::parse(&req.action, req.value.clone()).map_err(map_uia_error)?;
+        let real_input = req.real_input.unwrap_or(false);
+        if policy.blocks_background() && !real_input {
+            return Err(CoreError::forbidden(
+                "window belongs to a Protected App; use real_input with user approval or enable unrestricted mode",
+            ));
+        }
+
+        if let Some(uia_action) = parsed {
+            self.dispatch_uia_element_action(
+                &managed,
+                &win,
+                &entry,
+                elem_index,
+                &uia_action,
+                policy.unrestricted,
+                real_input,
+                req.purpose.as_deref(),
+                req.expect_seconds,
+            )
+        } else {
+            self.dispatch_pointer_element_action(
+                &managed,
+                &entry,
+                &req.action,
+                real_input,
+                req.purpose.as_deref(),
+                req.expect_seconds,
+            )
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal UIA action executor with explicit policy and fallback context"
+    )]
+    fn dispatch_uia_element_action(
+        &self,
+        managed: &ManagedDisplay,
+        win: &WindowInfo,
+        entry: &UiaElementEntry,
+        elem_index: usize,
+        uia_action: &UiaAction,
+        unrestricted: bool,
+        real_input: bool,
+        purpose: Option<&str>,
+        expect_seconds: Option<u64>,
+    ) -> Result<Map<String, Value>, CoreError> {
+        if entry.is_password
+            && !unrestricted
+            && matches!(
+                uia_action,
+                UiaAction::SetValue(_) | UiaAction::InsertText(_) | UiaAction::ReadText
+            )
+        {
+            return Err(CoreError::forbidden(
+                "cannot read or modify password field while restrictions are active",
+            ));
+        }
+        match self
+            .backend
+            .perform_uia_action(win.hwnd, &entry.runtime_id, uia_action, unrestricted)
+        {
+            Ok(UiaActionOutcome::ReadText { text, selected }) => {
+                let mut out = Map::new();
+                if let Some(t) = text {
+                    out.insert("text".into(), json!(t));
+                }
+                if let Some(s) = selected {
+                    out.insert("selected".into(), json!(s));
+                }
+                out.insert("route".into(), json!("uia"));
+                Ok(out)
+            }
+            Ok(UiaActionOutcome::Done { note }) => {
+                let mut out = Map::new();
+                out.insert("ok".into(), json!(true));
+                out.insert("route".into(), json!("uia"));
+                if let Some(n) = note {
+                    out.insert("note".into(), json!(n));
+                }
+                Ok(out)
+            }
+            Err(UiaError::UnsupportedAction(_)) if matches!(uia_action, UiaAction::Press) => {
+                let (cx, cy) =
+                    element_center_display_local(entry, managed.bounds).ok_or_else(|| {
+                        CoreError::failed(
+                            "element exposes no press pattern and has no clickable bounds",
+                        )
+                    })?;
+                let (route, _) = self.execute_click_at(
+                    managed,
+                    cx,
+                    cy,
+                    MouseButton::Left,
+                    1,
+                    &[],
+                    real_input,
+                    purpose,
+                    expect_seconds,
+                )?;
+                let mut out = Map::new();
+                out.insert("ok".into(), json!(true));
+                out.insert("route".into(), json!(route.as_str()));
+                out.insert(
+                    "note".into(),
+                    json!("Element had no UIA press pattern; clicked its center instead."),
+                );
+                Ok(out)
+            }
+            Err(UiaError::ElementStale(_)) => {
+                Err(map_uia_error(UiaError::ElementStale(elem_index)))
+            }
+            Err(err) => Err(map_uia_error(err)),
+        }
+    }
+
+    fn dispatch_pointer_element_action(
+        &self,
+        managed: &ManagedDisplay,
+        entry: &UiaElementEntry,
+        action: &str,
+        real_input: bool,
+        purpose: Option<&str>,
+        expect_seconds: Option<u64>,
+    ) -> Result<Map<String, Value>, CoreError> {
+        let (cx, cy) = element_center_display_local(entry, managed.bounds)
+            .ok_or_else(|| CoreError::failed("element has no visible bounds to click"))?;
+        let (button, count) = match action {
+            "click" => (MouseButton::Left, 1),
+            "double_click" => (MouseButton::Left, 2),
+            "right_click" => (MouseButton::Right, 1),
+            other => {
+                return Err(CoreError::invalid(format!(
+                    "unsupported pointer element action {other:?}"
+                )));
+            }
+        };
+        let (route, _) = self.execute_click_at(
+            managed,
+            cx,
+            cy,
+            button,
+            count,
+            &[],
+            real_input,
+            purpose,
+            expect_seconds,
+        )?;
+        let mut out = Map::new();
+        out.insert("ok".into(), json!(true));
+        out.insert("route".into(), json!(route.as_str()));
+        Ok(out)
+    }
+}
+
+fn crop_window_in_display(
+    display: ScreenRect,
+    window: ScreenRect,
+    frame_w: u32,
+    frame_h: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    if display.width == 0 || display.height == 0 || frame_w == 0 || frame_h == 0 {
+        return None;
+    }
+    let left = window.x.max(display.x);
+    let top = window.y.max(display.y);
+    let right = window.right().min(display.right());
+    let bottom = window.bottom().min(display.bottom());
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let dw = u64::from(display.width);
+    let dh = u64::from(display.height);
+    let fw = u64::from(frame_w);
+    let fh = u64::from(frame_h);
+    let x0 = u64::try_from(left - display.x).ok()? * fw / dw;
+    let y0 = u64::try_from(top - display.y).ok()? * fh / dh;
+    let x1 = (u64::try_from(right - display.x).ok()? * fw)
+        .div_ceil(dw)
+        .min(fw);
+    let y1 = (u64::try_from(bottom - display.y).ok()? * fh)
+        .div_ceil(dh)
+        .min(fh);
+    let rx = u32::try_from(x0).ok()?;
+    let ry = u32::try_from(y0).ok()?;
+    let rw = u32::try_from(x1.saturating_sub(x0))
+        .ok()?
+        .max(1)
+        .min(frame_w.saturating_sub(rx));
+    let rh = u32::try_from(y1.saturating_sub(y0))
+        .ok()?
+        .max(1)
+        .min(frame_h.saturating_sub(ry));
+    (rw > 0 && rh > 0).then_some((rx, ry, rw, rh))
+}

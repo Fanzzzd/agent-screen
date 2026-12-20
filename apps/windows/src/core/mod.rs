@@ -2,26 +2,37 @@
 //! and typed MCP control request dispatch.
 
 pub mod backend;
+mod elements;
 mod input;
 #[cfg(test)]
+mod input_queue_tests;
+#[cfg(test)]
+mod input_semantic_tests;
+#[cfg(test)]
 mod lifecycle_tests;
+mod queue;
+pub mod routing;
+#[cfg(test)]
+pub(crate) mod semantic_mock;
 #[cfg(test)]
 pub(crate) mod tests;
+mod types;
 mod watchdog;
 
+pub use self::types::{CoreError, ManagedDisplay, WindowsDiagnostics};
 pub use self::watchdog::watchdog_ping_interval;
 
 use self::backend::{HostBackend, LiveWindowsBackend};
+use self::elements::ElementTable;
+use self::queue::InputQueueState;
 use self::watchdog::WatchdogState;
-use crate::win::capture::CaptureCapabilities;
 use crate::win::ccd::{ActiveDisplay, ScreenRect, compute_park_origin, find_by_target};
-use crate::win::sudovda::{AdapterLuid, ProtocolVersion, VirtualDisplayAddParams, WinGuid};
+use crate::win::sudovda::{AdapterLuid, VirtualDisplayAddParams, WinGuid};
 use agent_screen_mcp::protocol::{AgentReadyRequest, CreateDisplayRequest, DisplayOnlyRequest};
 use agent_screen_model::arrangement::Side;
 use agent_screen_store::Store;
 use agent_screen_store::seal::Sealer;
 use parking_lot::{Condvar, Mutex};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -29,7 +40,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
-use thiserror::Error;
 
 const DEFAULT_WIDTH: u32 = 1920;
 const DEFAULT_HEIGHT: u32 = 1080;
@@ -38,87 +48,6 @@ const MIN_WIDTH: i64 = 320;
 const MAX_WIDTH: i64 = 7680;
 const MIN_HEIGHT: i64 = 240;
 const MAX_HEIGHT: i64 = 4320;
-
-/// Control dispatch error returned over the Named Pipe wire protocol.
-#[derive(Debug, Clone, Error)]
-#[error("{code}: {message}")]
-pub struct CoreError {
-    pub code: &'static str,
-    pub message: String,
-}
-
-impl CoreError {
-    pub fn invalid(msg: impl Into<String>) -> Self {
-        Self {
-            code: "invalid",
-            message: msg.into(),
-        }
-    }
-
-    pub fn not_found(msg: impl Into<String>) -> Self {
-        Self {
-            code: "not_found",
-            message: msg.into(),
-        }
-    }
-
-    pub fn forbidden(msg: impl Into<String>) -> Self {
-        Self {
-            code: "forbidden",
-            message: msg.into(),
-        }
-    }
-
-    pub fn failed(msg: impl Into<String>) -> Self {
-        Self {
-            code: "failed",
-            message: msg.into(),
-        }
-    }
-
-    pub fn into_wire(self) -> Value {
-        json!({ "code": self.code, "message": self.message })
-    }
-}
-
-/// A live virtual display created by this Windows host process.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ManagedDisplay {
-    pub display_id: u64,
-    pub monitor_guid: WinGuid,
-    pub adapter_luid: AdapterLuid,
-    pub target_id: u32,
-    pub width: u32,
-    pub height: u32,
-    pub refresh_hz: u32,
-    pub bounds: ScreenRect,
-    pub session_key: String,
-    #[serde(skip)]
-    pub owner_connection: u64,
-    #[serde(skip)]
-    pub authorized_windows: HashMap<u64, u32>,
-    #[serde(skip)]
-    pub focused_window: Option<u64>,
-}
-
-/// Machine-readable host diagnostics snapshot.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WindowsDiagnostics {
-    pub platform: &'static str,
-    pub version: &'static str,
-    pub pipe_endpoint: String,
-    pub state_dir: String,
-    pub sudovda_available: bool,
-    pub sudovda_protocol: Option<ProtocolVersion>,
-    pub sudovda_error: Option<String>,
-    pub capture: CaptureCapabilities,
-    pub active_displays: usize,
-    pub managed_displays: usize,
-    pub pending_cleanup: usize,
-    pub watchdog_error: Option<String>,
-}
 
 #[derive(Default)]
 pub(super) struct DisplayRegistry {
@@ -139,6 +68,8 @@ pub struct WindowsCore {
     watchdog_thread: Mutex<Option<JoinHandle<()>>>,
     watchdog_error: Arc<Mutex<Option<String>>>,
     watchdog_interval_override: Option<Duration>,
+    queue_state: Mutex<InputQueueState>,
+    elements: Mutex<ElementTable>,
 }
 
 /// Default per-user application data directory for Windows state files.
@@ -216,6 +147,7 @@ impl WindowsCore {
         backend: Arc<dyn HostBackend>,
         watchdog_interval_override: Option<Duration>,
     ) -> Self {
+        let queue_state = InputQueueState::load(&store, sealer.as_ref());
         Self {
             store,
             sealer,
@@ -228,6 +160,8 @@ impl WindowsCore {
             watchdog_thread: Mutex::new(None),
             watchdog_error: Arc::new(Mutex::new(None)),
             watchdog_interval_override,
+            queue_state: Mutex::new(queue_state),
+            elements: Mutex::new(ElementTable::default()),
         }
     }
 
@@ -294,6 +228,8 @@ impl WindowsCore {
         };
         let mut had_retry = false;
         for disp in owned {
+            self.elements.lock().clear_display(disp.display_id);
+            self.unregister_queue_display(disp.display_id);
             if let Err(err) = self.backend.remove_display(disp.monitor_guid) {
                 tracing::warn!(
                     %err,
@@ -305,6 +241,8 @@ impl WindowsCore {
                 had_retry = true;
             }
         }
+        self.disconnect_queue_connection(connection);
+        self.refresh_cursor_guard();
         if had_retry {
             self.ensure_watchdog_running();
         } else {
@@ -357,9 +295,19 @@ impl WindowsCore {
             "endDisplay" => self.handle_end_display(connection, params),
             "listWindows" => self.handle_list_windows(connection, params),
             "placeWindow" => self.handle_place_window(connection, params),
+            "windowState" => self.handle_window_state(connection, params),
+            "elementAction" => self.handle_element_action(connection, params),
             "click" => self.handle_click(connection, params),
+            "move" => self.handle_move(connection, params),
+            "drag" => self.handle_drag(connection, params),
+            "mouseDown" => self.handle_mouse_button(connection, params, true),
+            "mouseUp" => self.handle_mouse_button(connection, params, false),
+            "scroll" => self.handle_scroll(connection, params),
             "type" => self.handle_type(connection, params),
             "key" => self.handle_key(connection, params),
+            "holdKey" => self.handle_hold_key(connection, params),
+            "cursorPosition" => self.handle_cursor_position(connection, params),
+            "inputQueue" => self.handle_input_queue(connection, params),
             "screenshot" => self.handle_screenshot(connection, params),
             "settle" => self.handle_settle(connection, params),
             other => Err(CoreError::invalid(format!(
@@ -455,6 +403,7 @@ impl WindowsCore {
             owner_connection: connection,
             authorized_windows: HashMap::new(),
             focused_window: None,
+            cursor_pos: None,
         };
         {
             let mut reg = self.registry.lock();
@@ -467,6 +416,8 @@ impl WindowsCore {
             }
             reg.displays.insert(id, managed.clone());
         }
+        self.register_queue_display(&managed);
+        self.refresh_cursor_guard();
         *self.watchdog_error.lock() = None;
         self.ensure_watchdog_running();
 
@@ -603,6 +554,9 @@ impl WindowsCore {
             .map_err(|e| CoreError::failed(e.to_string()))?;
 
         self.registry.lock().displays.remove(&managed.display_id);
+        self.elements.lock().clear_display(managed.display_id);
+        self.unregister_queue_display(managed.display_id);
+        self.refresh_cursor_guard();
         let (_, cvar) = &*self.watchdog_state;
         cvar.notify_all();
         let mut out = Map::new();

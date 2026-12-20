@@ -318,7 +318,27 @@ fn unsupported_click_modifiers_and_input_method_options_are_rejected() {
         cloaked: false,
     });
 
-    let mod_err = core
+    let bad_mod_err = core
+        .dispatch(
+            10,
+            "click",
+            &to_params(&ClickRequest {
+                display_id,
+                x: 100.0,
+                y: 100.0,
+                button: "left".into(),
+                count: 1,
+                modifiers: vec!["bogus".into()],
+                real_input: false,
+                purpose: None,
+                expect_seconds: None,
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(bad_mod_err.code, "invalid");
+
+    // Valid click modifiers require guarded SendInput and therefore wait on approval in Ask mode.
+    let mod_pending = core
         .dispatch(
             10,
             "click",
@@ -335,7 +355,7 @@ fn unsupported_click_modifiers_and_input_method_options_are_rejected() {
             }),
         )
         .unwrap_err();
-    assert_eq!(mod_err.code, "invalid");
+    assert_eq!(mod_pending.code, "input_pending");
 
     let ime_type_err = core
         .dispatch(
@@ -650,6 +670,7 @@ fn watchdog_reconciliation_does_not_evict_display_registered_during_ccd_query() 
                 owner_connection: 11,
                 authorized_windows: HashMap::new(),
                 focused_window: None,
+                cursor_pos: None,
             },
         );
     }));

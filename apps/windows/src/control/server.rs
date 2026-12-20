@@ -383,5 +383,9 @@ pub async fn run_named_pipe_server(
 }
 
 #[cfg(test)]
+#[path = "server_semantic_tests.rs"]
+mod semantic_tests;
+
+#[cfg(test)]
 #[path = "server_tests.rs"]
 mod tests;
