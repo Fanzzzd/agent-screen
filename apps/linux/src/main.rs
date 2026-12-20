@@ -1,4 +1,4 @@
-//! Agent Screen Linux headless core daemon and MCP entrypoint.
+//! Agent Screen Linux daemon, GPUI desktop shell, and MCP entrypoint.
 
 #[cfg(target_os = "linux")]
 mod control;
@@ -7,6 +7,8 @@ mod core;
 mod linux;
 #[cfg(target_os = "linux")]
 mod state;
+#[cfg(any(target_os = "linux", test))]
+mod ui;
 #[cfg(target_os = "linux")]
 mod web;
 
@@ -19,9 +21,17 @@ use tokio_util::sync::CancellationToken;
 #[command(
     name = "agent-screen-linux",
     version,
-    about = "Agent Screen headless daemon and MCP server for Linux"
+    about = "Agent Screen daemon, desktop viewer, and MCP server for Linux"
 )]
 struct Cli {
+    /// Run headless without opening the GPUI desktop shell, tray, or Peek overlay.
+    #[arg(long)]
+    headless: bool,
+    /// Open the Desktop Viewer window immediately on startup.
+    #[arg(long)]
+    open_viewer: bool,
+    #[arg(long, hide = true)]
+    smoke_exit_ms: Option<u64>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -57,7 +67,7 @@ fn main() -> anyhow::Result<()> {
             writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
             Ok(())
         }
-        None => run_daemon(),
+        None => run_daemon(cli.headless, cli.open_viewer, cli.smoke_exit_ms),
     }
 }
 
@@ -73,7 +83,7 @@ fn init_logging() {
 }
 
 #[cfg(target_os = "linux")]
-fn run_daemon() -> anyhow::Result<()> {
+fn run_daemon(headless: bool, open_viewer: bool, smoke_exit_ms: Option<u64>) -> anyhow::Result<()> {
     init_logging();
     // Acquire exclusive instance lock BEFORE starting Web Preview or recovering
     // surviving compositors so a duplicate daemon cannot disturb live displays.
@@ -81,28 +91,58 @@ fn run_daemon() -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async {
+    let shutdown = CancellationToken::new();
+    let core = runtime.block_on(async {
         let _port = web::start().await?;
         let core = core::Core::new();
         core.recover_surviving_displays().await;
+        Ok::<_, anyhow::Error>(core)
+    })?;
 
-        let shutdown = CancellationToken::new();
-        let sig_shutdown = shutdown.clone();
-        tokio::spawn(async move {
-            wait_for_shutdown_signal().await;
-            tracing::info!("shutdown signal received");
-            sig_shutdown.cancel();
-        });
+    let sig_shutdown = shutdown.clone();
+    runtime.spawn(async move {
+        wait_for_shutdown_signal().await;
+        tracing::info!("shutdown signal received");
+        sig_shutdown.cancel();
+    });
 
-        let result = control::server::run(core.clone(), shutdown).await;
-        core.shutdown_all();
-        web::delete_state();
-        result
-    })
+    let srv_core = core.clone();
+    let srv_shutdown = shutdown.clone();
+    let server_task = runtime.spawn(async move {
+        let res = control::server::run(srv_core, srv_shutdown.clone()).await;
+        srv_shutdown.cancel();
+        res
+    });
+
+    if !headless && ui::has_host_display() {
+        ui::run_desktop(
+            core.clone(),
+            runtime.handle(),
+            &shutdown,
+            ui::DesktopOptions {
+                open_viewer_on_start: open_viewer,
+                smoke_exit_after_ms: smoke_exit_ms,
+            },
+        );
+    }
+
+    let server_result = runtime.block_on(async {
+        match server_task.await {
+            Ok(res) => res,
+            Err(err) => Err(anyhow::anyhow!("control server task panicked: {err}")),
+        }
+    });
+    core.shutdown_all();
+    web::delete_state();
+    server_result
 }
 
 #[cfg(not(target_os = "linux"))]
-fn run_daemon() -> anyhow::Result<()> {
+fn run_daemon(
+    _headless: bool,
+    _open_viewer: bool,
+    _smoke_exit_ms: Option<u64>,
+) -> anyhow::Result<()> {
     anyhow::bail!("agent-screen-linux daemon is supported on Linux only")
 }
 

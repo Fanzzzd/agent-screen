@@ -1,0 +1,466 @@
+//! Linux GPUI 0.3 desktop shell coordinator: manages the `ksni` system tray,
+//! non-focus-stealing `zwlr_layer_shell_v1` Peek overlay (with GNOME notification
+//! fallback), and interactive Desktop Viewer window.
+
+#[cfg(target_os = "linux")]
+mod i18n;
+#[cfg(target_os = "linux")]
+mod overlay;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod portal;
+#[cfg(target_os = "linux")]
+mod theme;
+#[cfg(target_os = "linux")]
+mod viewer;
+
+#[cfg(target_os = "linux")]
+use self::i18n::t;
+#[cfg(target_os = "linux")]
+use self::overlay::{PeekOverlay, open_layer_shell_overlay};
+#[cfg(target_os = "linux")]
+use self::viewer::Viewer;
+#[cfg(target_os = "linux")]
+use crate::core::Core;
+#[cfg(target_os = "linux")]
+use crate::core::ui_api::UiDisplaySnapshot;
+#[cfg(target_os = "linux")]
+use crate::linux::notify;
+#[cfg(target_os = "linux")]
+use crate::linux::tray::{TrayAction, TrayDisplayItem, TrayHandle, TrayLabels, TraySnapshot};
+#[cfg(target_os = "linux")]
+use agent_screen_model::model::DisplayId;
+#[cfg(target_os = "linux")]
+use gpui::{
+    App, AppContext as _, AsyncApp, Bounds, QuitMode, TitlebarOptions, WindowBounds, WindowHandle,
+    WindowKind, WindowOptions, px, size,
+};
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+use tokio::sync::mpsc;
+#[cfg(target_os = "linux")]
+use tokio_util::sync::CancellationToken;
+
+#[cfg(target_os = "linux")]
+const VIEWER_WIDTH: f32 = 1040.0;
+#[cfg(target_os = "linux")]
+const VIEWER_HEIGHT: f32 = 680.0;
+#[cfg(target_os = "linux")]
+const TRAY_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Startup behavior options for the Linux desktop shell.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DesktopOptions {
+    pub open_viewer_on_start: bool,
+    pub smoke_exit_after_ms: Option<u64>,
+}
+
+#[cfg(target_os = "linux")]
+enum UiEvent {
+    DisplaysChanged(Vec<UiDisplaySnapshot>),
+    OpenViewer(Option<DisplayId>),
+    Quit,
+}
+
+#[cfg(target_os = "linux")]
+struct ShellState {
+    core: Arc<Core>,
+    rt: tokio::runtime::Handle,
+    viewer: Option<WindowHandle<Viewer>>,
+    overlay: Option<WindowHandle<PeekOverlay>>,
+    layer_shell_supported: bool,
+    open_viewer_tx: mpsc::UnboundedSender<Option<DisplayId>>,
+}
+
+#[cfg(target_os = "linux")]
+impl ShellState {
+    async fn open_or_focus_viewer(&mut self, display_id: Option<DisplayId>, cx: &mut AsyncApp) {
+        if let Some(handle) = self.viewer {
+            let updated = cx.update(|cx| {
+                handle.update(cx, |view, window, cx| {
+                    view.select_display(display_id, window, cx);
+                    window.activate_window();
+                })
+            });
+            if updated.is_ok() {
+                return;
+            }
+            self.viewer = None;
+        }
+        let core = self.core.clone();
+        let rt = self.rt.clone();
+        let open_task = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(VIEWER_WIDTH), px(VIEWER_HEIGHT)),
+                    cx,
+                ))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Agent Screen".into()),
+                    ..Default::default()
+                }),
+                focus: true,
+                show: true,
+                kind: WindowKind::Normal,
+                is_movable: true,
+                is_resizable: true,
+                is_minimizable: true,
+                app_id: Some("agent-screen".into()),
+                ..Default::default()
+            };
+            cx.open_window(options, move |window, cx| {
+                cx.new(|cx| Viewer::new(core, rt, display_id, window, cx))
+            })
+        });
+        match open_task.await {
+            Ok(handle) => {
+                self.viewer = Some(handle);
+            }
+            Err(err) => {
+                tracing::error!("failed to open Linux Desktop Viewer: {err}");
+            }
+        }
+    }
+
+    async fn sync_displays(&mut self, displays: Vec<UiDisplaySnapshot>, cx: &mut AsyncApp) {
+        let should_open_overlay = cx.update(|cx| {
+            if let Some(handle) = self.viewer {
+                let ok = handle.update(cx, |view, window, cx| {
+                    view.sync_displays(displays.clone(), window, cx);
+                });
+                if ok.is_err() {
+                    self.viewer = None;
+                }
+            }
+
+            if displays.is_empty() {
+                if let Some(handle) = self.overlay.take() {
+                    handle
+                        .update(cx, |_, window, _| window.remove_window())
+                        .ok();
+                }
+                return None;
+            }
+
+            if !self.layer_shell_supported {
+                return None;
+            }
+
+            if let Some(handle) = self.overlay {
+                let ok = handle.update(cx, |overlay, _window, cx| {
+                    overlay.update_displays(displays.clone(), cx);
+                });
+                if ok.is_ok() {
+                    return None;
+                }
+                self.overlay = None;
+            }
+
+            Some(open_layer_shell_overlay(
+                displays,
+                self.open_viewer_tx.clone(),
+                cx,
+            ))
+        });
+
+        if let Some(task) = should_open_overlay {
+            match task.await {
+                Ok(handle) => {
+                    self.overlay = Some(handle);
+                }
+                Err(err) => {
+                    tracing::info!(
+                        "zwlr_layer_shell_v1 unavailable ({err}); falling back to tray and desktop notifications without passive focus-stealing windows"
+                    );
+                    self.layer_shell_supported = false;
+                }
+            }
+        }
+    }
+
+    fn shutdown(&mut self, cx: &mut AsyncApp) {
+        cx.update(|cx| {
+            if let Some(handle) = self.viewer.take() {
+                handle
+                    .update(cx, |view, window, cx| {
+                        view.prepare_close(window, cx);
+                        window.remove_window();
+                    })
+                    .ok();
+            }
+            if let Some(handle) = self.overlay.take() {
+                handle
+                    .update(cx, |_, window, _| window.remove_window())
+                    .ok();
+            }
+            cx.quit();
+        });
+    }
+}
+
+/// Check whether a host desktop display server (`WAYLAND_DISPLAY` or `DISPLAY`) is available.
+#[cfg(target_os = "linux")]
+pub(crate) fn has_host_display() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
+/// Run the GPUI 0.3 Linux desktop shell on the main thread until shutdown.
+#[cfg(target_os = "linux")]
+pub(crate) fn run_desktop(
+    core: Arc<Core>,
+    rt: &tokio::runtime::Handle,
+    shutdown: &CancellationToken,
+    opts: DesktopOptions,
+) {
+    let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiEvent>();
+    let (open_viewer_tx, open_viewer_rx) = mpsc::unbounded_channel::<Option<DisplayId>>();
+
+    spawn_bridge(core.clone(), rt, shutdown.clone(), ui_tx, open_viewer_rx);
+
+    if let Some(exit_ms) = opts.smoke_exit_after_ms {
+        let smoke_shutdown = shutdown.clone();
+        rt.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(exit_ms)).await;
+            smoke_shutdown.cancel();
+        });
+    }
+
+    let rt_handle = rt.clone();
+    let app = gpui_platform::application().with_quit_mode(QuitMode::Explicit);
+    app.run(move |cx: &mut App| {
+        // Pinned GPUI treats WindowKind::LayerShell as a managed window on X11,
+        // so only enable the passive Peek overlay when running on Wayland.
+        let layer_shell_supported = cx.compositor_name() == "Wayland";
+        if !layer_shell_supported {
+            tracing::info!(
+                "host compositor is {} (not Wayland); disabling Peek overlay to prevent focus theft",
+                cx.compositor_name()
+            );
+        }
+        let mut shell = ShellState {
+            core: core.clone(),
+            rt: rt_handle,
+            viewer: None,
+            overlay: None,
+            layer_shell_supported,
+            open_viewer_tx,
+        };
+        cx.spawn(async move |cx| {
+            if opts.open_viewer_on_start {
+                shell.open_or_focus_viewer(None, cx).await;
+            }
+            let initial = shell.core.ui_snapshots();
+            if !initial.is_empty() {
+                shell.sync_displays(initial, cx).await;
+            }
+            while let Some(event) = ui_rx.recv().await {
+                match event {
+                    UiEvent::DisplaysChanged(displays) => {
+                        shell.sync_displays(displays, cx).await;
+                    }
+                    UiEvent::OpenViewer(id) => {
+                        shell.open_or_focus_viewer(id, cx).await;
+                    }
+                    UiEvent::Quit => {
+                        shell.shutdown(cx);
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    });
+
+    shutdown.cancel();
+}
+
+/// Bridge Tokio Core updates, `ksni` tray actions, Help notifications, and shutdown
+/// into the GPUI main-thread event loop without polling.
+#[cfg(target_os = "linux")]
+fn spawn_bridge(
+    core: Arc<Core>,
+    rt: &tokio::runtime::Handle,
+    shutdown: CancellationToken,
+    ui_tx: mpsc::UnboundedSender<UiEvent>,
+    mut open_viewer_rx: mpsc::UnboundedReceiver<Option<DisplayId>>,
+) {
+    rt.spawn(async move {
+        // Subscribe before awaiting tray registration so startup display updates
+        // are never missed while D-Bus is initializing.
+        let mut rev_rx = core.subscribe_ui();
+        let (tray_tx, mut tray_rx) = mpsc::unbounded_channel::<TrayAction>();
+        let initial_snaps = core.ui_snapshots();
+        let tray = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => {
+                ui_tx.send(UiEvent::Quit).ok();
+                return;
+            }
+            res = tokio::time::timeout(
+                TRAY_RPC_TIMEOUT,
+                TrayHandle::spawn(to_tray_snapshot(&initial_snaps), tray_tx),
+            ) => match res {
+                Ok(Ok(handle)) => {
+                    tracing::info!("ksni StatusNotifierItem tray registered");
+                    Some(handle)
+                }
+                Ok(Err(err)) => {
+                    tracing::info!("{err}; continuing without system tray (GNOME/headless fallback)");
+                    None
+                }
+                Err(_) => {
+                    tracing::warn!("StatusNotifierItem registration timed out; continuing without system tray");
+                    None
+                }
+            }
+        };
+
+        let mut seen_help: HashMap<DisplayId, Option<String>> = HashMap::new();
+        for snap in &initial_snaps {
+            seen_help.insert(snap.id, snap.help_reason.clone());
+        }
+        ui_tx.send(UiEvent::DisplaysChanged(initial_snaps)).ok();
+
+        loop {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => {
+                    // Deliver Quit to GPUI before bounded tray teardown so a stalled
+                    // session bus can never block daemon exit.
+                    ui_tx.send(UiEvent::Quit).ok();
+                    if let Some(ref handle) = tray {
+                        tokio::time::timeout(TRAY_RPC_TIMEOUT, handle.shutdown()).await.ok();
+                    }
+                    break;
+                }
+                changed = rev_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let snaps = core.ui_snapshots();
+                    ui_tx.send(UiEvent::DisplaysChanged(snaps.clone())).ok();
+                    notify_new_help_requests(&snaps, &mut seen_help);
+                    if let Some(ref handle) = tray {
+                        tokio::select! {
+                            biased;
+                            () = shutdown.cancelled() => {
+                                ui_tx.send(UiEvent::Quit).ok();
+                                tokio::time::timeout(TRAY_RPC_TIMEOUT, handle.shutdown()).await.ok();
+                                break;
+                            }
+                            res = tokio::time::timeout(
+                                TRAY_RPC_TIMEOUT,
+                                handle.update(to_tray_snapshot(&snaps)),
+                            ) => {
+                                if res.is_err() {
+                                    tracing::warn!("timed out updating StatusNotifierItem tray");
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(target) = open_viewer_rx.recv() => {
+                    ui_tx.send(UiEvent::OpenViewer(target)).ok();
+                }
+                Some(action) = tray_rx.recv() => {
+                    handle_tray_action(&core, &shutdown, &ui_tx, action);
+                }
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn handle_tray_action(
+    core: &Core,
+    shutdown: &CancellationToken,
+    ui_tx: &mpsc::UnboundedSender<UiEvent>,
+    action: TrayAction,
+) {
+    match action {
+        TrayAction::OpenViewer(id) => {
+            ui_tx.send(UiEvent::OpenViewer(id)).ok();
+        }
+        TrayAction::ToggleTakeover(id) => {
+            let is_takeover = core.get_display(id).is_some_and(|d| d.is_in_takeover());
+            let res = if is_takeover {
+                core.ui_hand_back(id)
+            } else {
+                core.ui_take_over(id).map(|_| ())
+            };
+            if let Err(err) = res {
+                tracing::warn!("tray takeover toggle failed for {id}: {err}");
+            }
+        }
+        TrayAction::EndDisplay(id) => {
+            if let Err(err) = core.ui_end_display(id) {
+                tracing::warn!("tray end display failed for {id}: {err}");
+            }
+        }
+        TrayAction::Quit => {
+            shutdown.cancel();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn to_tray_snapshot(displays: &[UiDisplaySnapshot]) -> TraySnapshot {
+    let items: Vec<TrayDisplayItem> = displays
+        .iter()
+        .map(|d| TrayDisplayItem {
+            id: d.id,
+            label: d.label.clone(),
+            in_takeover: d.in_takeover,
+            help_requested: d.help_reason.is_some(),
+        })
+        .collect();
+    let active_display = items
+        .iter()
+        .find(|d| d.help_requested)
+        .or_else(|| items.first())
+        .map(|d| d.id);
+    TraySnapshot {
+        displays: items,
+        active_display,
+        labels: TrayLabels {
+            no_displays: t("No active Agent Displays", "当前没有运行中的 Agent 屏幕"),
+            help_requested: t("Help Requested", "请求协助"),
+            takeover: t("Takeover", "已接管"),
+            working: t("Working", "运行中"),
+            open_viewer: t("Open Viewer", "打开查看器"),
+            let_agent_continue: t("Let Agent Continue", "交还给 Agent"),
+            take_over: t("Take Over", "接管"),
+            end_display: t("End Display", "结束屏幕"),
+            quit: t("Quit Agent Screen", "退出 Agent Screen"),
+        },
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn notify_new_help_requests(
+    snaps: &[UiDisplaySnapshot],
+    seen: &mut HashMap<DisplayId, Option<String>>,
+) {
+    for snap in snaps {
+        let prev = seen.get(&snap.id).and_then(|v| v.as_deref());
+        let curr = snap.help_reason.as_deref();
+        if let Some(reason) = curr
+            && prev != Some(reason)
+        {
+            let summary = format!("{} {}", snap.label, t("requested help", "请求人工协助"));
+            let body = reason.to_string();
+            tokio::spawn(async move {
+                notify::send_notification(&summary, &body, true).await;
+            });
+        }
+        seen.insert(snap.id, snap.help_reason.clone());
+    }
+    seen.retain(|id, _| snaps.iter().any(|s| s.id == *id));
+}

@@ -20,22 +20,22 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 use tempfile::tempfile;
-use wayland_client::protocol::{wl_callback, wl_keyboard, wl_pointer, wl_registry, wl_seat};
-use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
-use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
-    zwp_virtual_keyboard_manager_v1, zwp_virtual_keyboard_v1,
-};
-use wayland_protocols_wlr::virtual_pointer::v1::client::{
-    zwlr_virtual_pointer_manager_v1, zwlr_virtual_pointer_v1,
-};
+use wayland_client::protocol::{wl_keyboard, wl_pointer};
+use wayland_client::{Connection, EventQueue, QueueHandle};
+use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_v1;
+use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1;
 
 #[path = "input_cmd.rs"]
 mod cmd;
+#[path = "input_proto.rs"]
+mod proto;
 
 use self::cmd::{
-    CancelGuard, InputMessage, InputTask, TaskCancel, clamped_hold_seconds, sleep_cancellable,
+    CancelGuard, InputMessage, InputOrigin, InputTask, TaskCancel, clamped_hold_seconds,
+    sleep_cancellable,
 };
 pub(crate) use self::cmd::{InputCommand, MouseButton, PreClickCheck};
+use self::proto::InputRegistryState;
 
 /// Upper bounds preventing a stalled compositor from hanging display startup or input.
 const INPUT_IO_TIMEOUT: Duration = Duration::from_secs(3);
@@ -91,6 +91,7 @@ impl InputHandle {
                                 paused: &paused_worker,
                                 generation: &gen_worker,
                                 expected_gen: task.expected_gen,
+                                origin: task.origin,
                             };
                             if cancel.is_cancelled() {
                                 worker.release_held_state();
@@ -134,13 +135,29 @@ impl InputHandle {
         self.tx.send(InputMessage::ReleaseAll).ok();
     }
 
-    /// Execute one input command on the worker thread asynchronously.
+    /// Execute one agent input command on the worker thread asynchronously.
     /// Dropping the future (client disconnect), timing out, or entering Takeover cancels both
     /// queued and running commands and releases any held buttons, keys, or modifiers.
     pub(crate) async fn send(&self, cmd: InputCommand) -> Result<()> {
+        self.send_with_origin(cmd, InputOrigin::Agent).await
+    }
+
+    /// Execute one user Viewer Pointer Portal command while Takeover is active.
+    pub(crate) async fn send_portal(&self, cmd: InputCommand) -> Result<()> {
+        self.send_with_origin(cmd, InputOrigin::UserPortal).await
+    }
+
+    async fn send_with_origin(&self, cmd: InputCommand, origin: InputOrigin) -> Result<()> {
         let expected_gen = self.generation.load(Ordering::Acquire);
-        if self.paused.load(Ordering::Acquire) {
-            anyhow::bail!("display is in Takeover; call wait_for_control");
+        let paused = self.paused.load(Ordering::Acquire);
+        match origin {
+            InputOrigin::Agent if paused => {
+                anyhow::bail!("display is in Takeover; call wait_for_control");
+            }
+            InputOrigin::UserPortal if !paused => {
+                anyhow::bail!("Viewer Pointer Portal requires active Takeover");
+            }
+            _ => {}
         }
         let timeout = cmd.reply_timeout();
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
@@ -155,6 +172,7 @@ impl InputHandle {
                 reply: reply_tx,
                 cancelled,
                 expected_gen,
+                origin,
             }))
             .map_err(|_| anyhow::anyhow!("virtual input worker stopped"))?;
         match tokio::time::timeout(timeout, reply_rx).await {
@@ -173,85 +191,6 @@ impl InputHandle {
         *self.cursor.lock()
     }
 }
-
-#[derive(Default)]
-struct InputRegistryState {
-    seat: Option<wl_seat::WlSeat>,
-    pointer_mgr: Option<zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1>,
-    keyboard_mgr: Option<zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1>,
-    sync_done: bool,
-}
-
-impl Dispatch<wl_callback::WlCallback, ()> for InputRegistryState {
-    fn event(
-        state: &mut Self,
-        _: &wl_callback::WlCallback,
-        event: wl_callback::Event,
-        (): &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if matches!(event, wl_callback::Event::Done { .. }) {
-            state.sync_done = true;
-        }
-    }
-}
-
-impl Dispatch<wl_registry::WlRegistry, ()> for InputRegistryState {
-    fn event(
-        state: &mut Self,
-        reg: &wl_registry::WlRegistry,
-        event: wl_registry::Event,
-        (): &(),
-        _: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
-        if let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        {
-            match interface.as_str() {
-                "wl_seat" if state.seat.is_none() => {
-                    state.seat = Some(reg.bind(name, version.min(7), qh, ()));
-                }
-                "zwlr_virtual_pointer_manager_v1" => {
-                    state.pointer_mgr = Some(reg.bind(name, version.min(2), qh, ()));
-                }
-                "zwp_virtual_keyboard_manager_v1" => {
-                    state.keyboard_mgr = Some(reg.bind(name, version.min(1), qh, ()));
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-macro_rules! noop_input_dispatch {
-    ($($ty:ty),* $(,)?) => {
-        $(
-            impl Dispatch<$ty, ()> for InputRegistryState {
-                fn event(
-                    _: &mut Self,
-                    _: &$ty,
-                    _: <$ty as wayland_client::Proxy>::Event,
-                    _: &(),
-                    _: &Connection,
-                    _: &QueueHandle<Self>,
-                ) {}
-            }
-        )*
-    };
-}
-
-noop_input_dispatch!(
-    wl_seat::WlSeat,
-    zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1,
-    zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
-    zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
-    zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
-);
 
 struct WaylandInputWorker {
     conn: Connection,
@@ -518,42 +457,18 @@ impl WaylandInputWorker {
                 res
             }
             InputCommand::MouseDown { x, y, modifiers } => {
-                let res = (|| -> Result<()> {
-                    if let (Some(px), Some(py)) = (x, y) {
-                        self.move_to(px, py)?;
-                    }
-                    cancel.check()?;
-                    if xkb_mod_mask(modifiers) != 0 {
-                        self.set_mods(modifiers)?;
-                    }
-                    cancel.check()?;
-                    self.press_button(MouseButton::Left, true)
-                })();
-                if res.is_err() {
-                    self.release_held_state();
-                }
-                res
+                self.do_button(x, y, MouseButton::Left, true, modifiers, cancel)
             }
             InputCommand::MouseUp { x, y, modifiers } => {
-                let res = (|| -> Result<()> {
-                    if let (Some(px), Some(py)) = (x, y) {
-                        self.move_to(px, py)?;
-                    }
-                    cancel.check()?;
-                    self.press_button(MouseButton::Left, false)?;
-                    if self.mods_held || xkb_mod_mask(modifiers) != 0 {
-                        self.clear_mods()?;
-                    }
-                    Ok(())
-                })();
-                if res.is_err() {
-                    self.release_held_state();
-                    if xkb_mod_mask(modifiers) != 0 {
-                        self.clear_mods().ok();
-                    }
-                }
-                res
+                self.do_button(x, y, MouseButton::Left, false, modifiers, cancel)
             }
+            InputCommand::PortalButton {
+                x,
+                y,
+                button,
+                pressed,
+                modifiers,
+            } => self.do_button(Some(x), Some(y), button, pressed, modifiers, cancel),
             InputCommand::Drag {
                 from_x,
                 from_y,
@@ -572,6 +487,43 @@ impl WaylandInputWorker {
             InputCommand::HoldKey { chord, seconds } => self.do_hold_key(chord, seconds, cancel),
             InputCommand::TypeText { text } => self.do_type_text(&text, cancel),
         }
+    }
+
+    fn do_button(
+        &mut self,
+        x: Option<f64>,
+        y: Option<f64>,
+        button: MouseButton,
+        pressed: bool,
+        modifiers: Modifiers,
+        cancel: &TaskCancel<'_>,
+    ) -> Result<()> {
+        let res = (|| -> Result<()> {
+            if let (Some(px), Some(py)) = (x, y) {
+                self.move_to(px, py)?;
+            }
+            cancel.check()?;
+            if pressed {
+                if xkb_mod_mask(modifiers) != 0 {
+                    self.set_mods(modifiers)?;
+                }
+                cancel.check()?;
+                self.press_button(button, true)
+            } else {
+                self.press_button(button, false)?;
+                if self.mods_held || xkb_mod_mask(modifiers) != 0 {
+                    self.clear_mods()?;
+                }
+                Ok(())
+            }
+        })();
+        if res.is_err() {
+            self.release_held_state();
+            if !pressed && xkb_mod_mask(modifiers) != 0 {
+                self.clear_mods().ok();
+            }
+        }
+        res
     }
 
     fn do_click(

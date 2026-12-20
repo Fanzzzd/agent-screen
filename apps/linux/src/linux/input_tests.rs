@@ -27,6 +27,7 @@ fn sleep_cancellable_aborts_on_task_cancel_takeover_or_generation_bump() {
         paused: &paused,
         generation: &generation,
         expected_gen: 0,
+        origin: InputOrigin::Agent,
     };
     let start = Instant::now();
     assert!(sleep_cancellable(Duration::from_secs(5), &cancel));
@@ -42,8 +43,53 @@ fn sleep_cancellable_aborts_on_task_cancel_takeover_or_generation_bump() {
         paused: &paused2,
         generation: &gen2,
         expected_gen: 0,
+        origin: InputOrigin::Agent,
     };
     assert!(cancel2.is_cancelled());
+}
+
+#[test]
+fn task_cancel_enforces_agent_vs_user_portal_takeover_gate() {
+    let task = AtomicBool::new(false);
+    let generation = AtomicU64::new(0);
+    let not_paused = AtomicBool::new(false);
+    let paused = AtomicBool::new(true);
+
+    let agent_normal = TaskCancel {
+        task: &task,
+        paused: &not_paused,
+        generation: &generation,
+        expected_gen: 0,
+        origin: InputOrigin::Agent,
+    };
+    assert!(!agent_normal.is_cancelled());
+
+    let agent_takeover = TaskCancel {
+        task: &task,
+        paused: &paused,
+        generation: &generation,
+        expected_gen: 0,
+        origin: InputOrigin::Agent,
+    };
+    assert!(agent_takeover.is_cancelled());
+
+    let portal_no_takeover = TaskCancel {
+        task: &task,
+        paused: &not_paused,
+        generation: &generation,
+        expected_gen: 0,
+        origin: InputOrigin::UserPortal,
+    };
+    assert!(portal_no_takeover.is_cancelled());
+
+    let portal_takeover = TaskCancel {
+        task: &task,
+        paused: &paused,
+        generation: &generation,
+        expected_gen: 0,
+        origin: InputOrigin::UserPortal,
+    };
+    assert!(!portal_takeover.is_cancelled());
 }
 
 #[test]

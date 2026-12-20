@@ -16,11 +16,17 @@ pub(crate) mod atspi;
 #[cfg(target_os = "linux")]
 pub(crate) mod capture;
 #[cfg(target_os = "linux")]
+pub(crate) mod clipboard;
+#[cfg(target_os = "linux")]
 pub(crate) mod compositor;
 #[cfg(target_os = "linux")]
 pub(crate) mod dbus;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod launcher;
+#[cfg(target_os = "linux")]
+pub(crate) mod notify;
+#[cfg(target_os = "linux")]
+pub(crate) mod tray;
 
 #[cfg(target_os = "linux")]
 pub(crate) mod input;
@@ -51,6 +57,18 @@ pub(crate) struct RawFrame {
     pub height: u32,
     /// Packed 24-bit RGB pixels (`width * height * 3` bytes).
     pub rgb: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
+impl RawFrame {
+    /// Convert packed RGB8 pixels into opaque BGRA8 pixels for GPUI `ImageFrame::from_bgra`.
+    pub(crate) fn to_bgra(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity((self.width as usize) * (self.height as usize) * 4);
+        for &[r, g, b] in self.rgb.as_chunks::<3>().0 {
+            out.extend_from_slice(&[b, g, r, 0xff]);
+        }
+        out
+    }
 }
 
 /// Encoded image ready to return over the control socket.

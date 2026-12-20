@@ -12,17 +12,31 @@ const BTN_MIDDLE: u32 = 0x112;
 
 const INPUT_REPLY_BASE_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InputOrigin {
+    /// Sent by an MCP agent; blocked whenever Takeover is active.
+    Agent,
+    /// Sent by the user via the Viewer Pointer Portal; allowed only during Takeover.
+    UserPortal,
+}
+
 pub(super) struct TaskCancel<'a> {
     pub(super) task: &'a AtomicBool,
     pub(super) paused: &'a AtomicBool,
     pub(super) generation: &'a AtomicU64,
     pub(super) expected_gen: u64,
+    pub(super) origin: InputOrigin,
 }
 
 impl TaskCancel<'_> {
     pub(super) fn is_cancelled(&self) -> bool {
+        let paused = self.paused.load(Ordering::Acquire);
+        let control_mismatch = match self.origin {
+            InputOrigin::Agent => paused,
+            InputOrigin::UserPortal => !paused,
+        };
         self.task.load(Ordering::Acquire)
-            || self.paused.load(Ordering::Acquire)
+            || control_mismatch
             || self.generation.load(Ordering::Acquire) != self.expected_gen
     }
 
@@ -99,6 +113,7 @@ pub(super) struct InputTask {
     pub(super) reply: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     pub(super) cancelled: Arc<AtomicBool>,
     pub(super) expected_gen: u64,
+    pub(super) origin: InputOrigin,
 }
 
 #[derive(Debug)]
@@ -129,6 +144,13 @@ pub(crate) enum InputCommand {
     MouseUp {
         x: Option<f64>,
         y: Option<f64>,
+        modifiers: Modifiers,
+    },
+    PortalButton {
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        pressed: bool,
         modifiers: Modifiers,
     },
     Drag {
