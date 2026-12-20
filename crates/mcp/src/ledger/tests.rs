@@ -95,28 +95,28 @@ fn start_virtual(ledger: &Ledger, id: u64, session: &str, pids: &[i64]) {
     }
 }
 
-struct LegacyDir(tempfile::TempDir);
+struct LegacyDir {
+    root: tempfile::TempDir,
+    next: std::cell::Cell<usize>,
+}
 
 impl LegacyDir {
     fn new(tag: &str) -> Self {
-        Self(
-            tempfile::Builder::new()
+        Self {
+            root: tempfile::Builder::new()
                 .prefix(&format!("as-ledger-{tag}-"))
                 .tempdir()
                 .unwrap(),
-        )
+            next: std::cell::Cell::new(0),
+        }
     }
 
     fn seed(&self, modified: Option<SystemTime>) -> &'static Store {
-        for entry in fs_err::read_dir(self.0.path()).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                fs_err::remove_dir_all(path).unwrap();
-            } else {
-                fs_err::remove_file(path).unwrap();
-            }
-        }
-        let file = self.0.path().join("ledger-t.json");
+        let run = self.next.get();
+        self.next.set(run + 1);
+        let dir = self.root.path().join(format!("run-{run}"));
+        fs_err::create_dir_all(&dir).unwrap();
+        let file = dir.join("ledger-t.json");
         fs_err::write(&file, LEGACY_JSON).unwrap();
         if let Some(time) = modified {
             fs_err::OpenOptions::new()
@@ -127,7 +127,7 @@ impl LegacyDir {
                 .set_modified(time)
                 .unwrap();
         }
-        Box::leak(Box::new(Store::open(self.0.path(), Some("t"))))
+        Box::leak(Box::new(Store::open(&dir, Some("t"))))
     }
 }
 
