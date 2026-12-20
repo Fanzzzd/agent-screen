@@ -5,6 +5,9 @@
 #[cfg(test)]
 mod tests;
 
+mod provider;
+pub(crate) use provider::PROVIDER;
+
 use agent_screen_model::claims::Claims;
 use agent_screen_model::omniwm_claims::{
     Acknowledgement, Capability, ClaimDocument, DisplayClaim, DisplayReservation, PROTOCOL,
@@ -594,6 +597,12 @@ impl Reservation {
             self.publisher.release_reservation(&self.token);
         }
     }
+
+    pub(crate) fn confirm(mut self, display: u32) -> Result<(), String> {
+        self.publisher.wait_display(display, self.token())?;
+        self.release();
+        Ok(())
+    }
 }
 
 impl Drop for Reservation {
@@ -610,7 +619,8 @@ pub(crate) fn start() {
         .name("omniwm-claims".into())
         .spawn(|| {
             while !publisher().is_stopped() {
-                crate::mac::claims::omniwm_sync();
+                let claims = crate::mac::claims::desired_claims();
+                sync_from_claims(&claims);
                 std::thread::sleep(WATCH);
             }
         });
@@ -692,7 +702,10 @@ pub(crate) fn reserve_window_owner(
 
 pub(crate) fn wait_window(window: u32) -> Result<(), String> {
     let started = Instant::now();
-    let refresh = || crate::mac::claims::omniwm_sync();
+    let refresh = || {
+        let claims = crate::mac::claims::desired_claims();
+        sync_from_claims(&claims);
+    };
     let result = publisher().wait_window(window, refresh);
     match &result {
         Ok(()) => tracing::debug!(
@@ -705,20 +718,6 @@ pub(crate) fn wait_window(window: u32) -> Result<(), String> {
         ),
     }
     result
-}
-
-pub(crate) fn confirm_display(
-    reservation: &mut Option<Reservation>,
-    id: u32,
-) -> Result<(), String> {
-    crate::mac::claims::add_display(id);
-    let Some(held) = reservation.as_mut() else {
-        return Ok(());
-    };
-    publisher().wait_display(id, held.token())?;
-    held.release();
-    *reservation = None;
-    Ok(())
 }
 
 pub(crate) fn delete() {
@@ -737,14 +736,4 @@ pub(crate) fn shutdown() {
     let publisher = publisher();
     publisher.stopped.store(true, Ordering::Release);
     delete();
-}
-
-pub(crate) fn republish() {
-    crate::mac::claims::omniwm_sync();
-    let publisher = publisher();
-    let mut client = publisher.state.lock();
-    client.last = None;
-    if let Err(error) = publisher.write_locked(&mut client) {
-        tracing::warn!("omniwm: {error}");
-    }
 }

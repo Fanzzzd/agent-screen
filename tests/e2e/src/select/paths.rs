@@ -72,6 +72,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/mac/launch_front.rs", &[Windows]),
     ("apps/macos/src/mac/cg/**", &[Displays]),
     ("apps/macos/src/mac/claims.rs", &[Windows]),
+    ("apps/macos/src/mac/claims/**", &[Windows]),
     ("apps/macos/src/mac/omniwm/**", &[Displays, Windows]),
     ("apps/macos/src/mac/hand_times.csv", &[ViewerInput]),
     ("apps/macos/src/mac/clock.rs", &[ViewerInput, InputQueue]),

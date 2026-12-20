@@ -240,7 +240,6 @@ fn install_panic_hook() {
         mac::viewer_input::portal::restore_after_panic();
         mac::display::restore_connect_policy_after_panic();
         mac::claims::delete();
-        mac::omniwm::delete();
         web::delete_state();
         logger::flush();
         // A panic off the main thread may unwind and leave the app running,
@@ -254,7 +253,6 @@ fn install_panic_hook() {
                 mac::viewer_input::portal::reconcile_after_panic();
                 crash::lived_on();
                 mac::claims::republish();
-                mac::omniwm::republish();
                 web::restore_state();
                 mac::display::hold_again_after_panic();
             });
@@ -279,7 +277,7 @@ fn clean_up_after_last_launch() {
     // An app that died making a display left new displays extending.
     mac::display::restore_connect_policy();
     // One killed, or crashed past the panic hook, left its claim file.
-    mac::claims::sweep_dead();
+    mac::aerospace::claims::sweep_dead();
     // A crash, or a quit that wasn't clean, of the last launch: the crash
     // card offers to report it.
     crash::at_launch();

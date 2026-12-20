@@ -1,5 +1,6 @@
 //! Starts or finds the target process and arms its window catch.
 
+use super::first_window::{hide_while_starting, reserve_launch_windows};
 use super::open_window::open_window;
 use super::running::{note_launching, spawn_piped_browser, unclaim_and_already_running};
 use super::watch::LATE_WINDOW_WAIT;
@@ -219,43 +220,6 @@ pub(super) async fn launch_now(
         cx,
     )
     .await
-}
-
-async fn reserve_launch_windows(
-    pid: i32,
-    windowless: bool,
-    cx: &mut AsyncApp,
-) -> Option<crate::mac::omniwm::WindowOwnerReservationGuard> {
-    if windowless {
-        return None;
-    }
-    match off(cx, move || crate::mac::omniwm::reserve_window_owner(pid)).await {
-        Ok(Some(owner)) => {
-            tracing::debug!("launch: window owner reservation for pid {pid} applied");
-            Some(owner)
-        }
-        Ok(None) => {
-            tracing::debug!("launch: window owner reservations unsupported");
-            None
-        }
-        Err(error) => {
-            tracing::warn!("launch: OmniWM window owner reservation for pid {pid} failed: {error}");
-            None
-        }
-    }
-}
-
-fn hide_while_starting(pid: i32, cx: &AsyncApp) -> gpui::Task<()> {
-    app::hide(pid);
-    let executor = cx.background_executor().clone();
-    cx.background_executor().spawn(async move {
-        loop {
-            if !app::is_hidden(pid) {
-                app::hide(pid);
-            }
-            executor.timer(Duration::from_millis(5)).await;
-        }
-    })
 }
 
 /// What a launch reads before it starts the app.

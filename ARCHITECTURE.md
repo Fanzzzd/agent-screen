@@ -39,6 +39,32 @@ Agent Screen is a Cargo workspace:
 | Phone Screens are a third display kind behind `use_display` | Agents use one API, and the user keeps Peek, the Viewer and Takeover | A separate phone tool family |
 | App state lives in one SQLite store; settings that grant agents more are sealed with a Keychain key | Writes are atomic, and a shell with `sqlite3` cannot raise the Autonomy Mode | About fifteen JSON files with ad hoc locking |
 
+## Claim providers
+
+`apps/macos/src/mac/claims.rs` owns the desired displays and windows and their
+move rules. It sends one `Claims` snapshot to every `ClaimProvider` registered
+in `claims/providers.rs`. Each provider owns its transport and its optional
+acknowledgement rule.
+
+- `AeroSpaceClaims` in `mac/aerospace/claims.rs` writes the maintainer fork's
+  per-process claim file. It needs no acknowledgement.
+- `OmniWMClaims` in `mac/omniwm/provider.rs` publishes OmniWM's versioned
+  external-claims protocol. Its `requires_confirmation` is true only while
+  OmniWM advertises its capability. OmniWM is therefore an optional provider,
+  not a dependency of the shared claim path.
+- Display creation uses the same interface. `reserve_display` runs before the
+  display is created and returns a `DisplayClaim` the provider can later
+  confirm. After creating the display, the shared code adds the display to its
+  desired claims and confirms all returned tickets.
+- A new window manager adds a module implementing `ClaimProvider`, adds its
+  provider to `PROVIDERS`, and adds its setup row and documentation. No shared
+  claim or move call names a window manager.
+
+`publish` runs while the claims lock is held. It must stay synchronous and must
+not call back into `claims`. A provider that waits for an acknowledgement does
+that in `confirm_window` after publication, on the calling thread while the
+claims lock is released.
+
 ## Feature-to-folder map
 
 | Feature (`CONTEXT.md`) | Pure model (`crates/model/src/`) | macOS bridge (`apps/macos/src/mac/`) | Control & runtime (`apps/macos/src/`) | UI surface (`apps/macos/src/ui/`) |

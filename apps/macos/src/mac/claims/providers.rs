@@ -1,0 +1,202 @@
+//! Window managers that receive Agent Screen's display and window claims.
+//! Each provider owns its transport and optional acknowledgement rule.
+
+use agent_screen_model::claims::Claims;
+use std::any::Any;
+
+type DisplayConfirmation = Box<dyn FnOnce(u32) -> Result<(), String> + Send>;
+type WindowOwnerGuard = Box<dyn Any + Send>;
+
+pub(crate) trait ClaimProvider: Send + Sync {
+    /// Send the current ownership to the window manager.
+    fn publish(&self, claims: &Claims) -> Result<(), String>;
+
+    /// Whether a newly claimed window needs this provider's acknowledgement
+    /// before Agent Screen can move it.
+    fn requires_confirmation(&self) -> bool {
+        false
+    }
+
+    /// Wait for a newly claimed window to be accepted. A provider that does
+    /// not require confirmation is not called.
+    fn confirm_window(&self, _window: u32) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Reserve a display before Agent Screen creates it. Few providers need
+    /// this. None means creation may proceed without a provider reservation.
+    fn reserve_display(&self, _name: &str, _serial: u32) -> Result<Option<DisplayClaim>, String> {
+        Ok(None)
+    }
+
+    /// Reserve admission of a process's future windows. The guard lives for
+    /// the launch and releases the reservation when dropped.
+    fn reserve_window_owner(&self, _owner_pid: i32) -> Result<Option<WindowOwnerGuard>, String> {
+        Ok(None)
+    }
+
+    /// Forget provider state for the claim files after a panic or a clean quit.
+    fn withdraw_all(&self) {}
+}
+
+pub(crate) struct DisplayClaim {
+    serial_number: u32,
+    confirm: Option<DisplayConfirmation>,
+}
+
+impl DisplayClaim {
+    pub(crate) fn new(
+        serial_number: u32,
+        confirm: impl FnOnce(u32) -> Result<(), String> + Send + 'static,
+    ) -> Self {
+        Self {
+            serial_number,
+            confirm: Some(Box::new(confirm)),
+        }
+    }
+}
+
+pub(crate) struct DisplayClaims {
+    claims: Vec<DisplayClaim>,
+}
+
+impl DisplayClaims {
+    pub(crate) fn serial_matches(&self, serial: u32) -> bool {
+        self.claims
+            .iter()
+            .all(|claim| claim.serial_number == serial)
+    }
+
+    pub(crate) fn confirm(&mut self, display: u32) -> Result<(), String> {
+        for claim in &mut self.claims {
+            if let Some(confirm) = claim.confirm.take() {
+                confirm(display)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct WindowOwnerClaims {
+    guards: Vec<WindowOwnerGuard>,
+}
+
+impl WindowOwnerClaims {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.guards.is_empty()
+    }
+}
+
+static PROVIDERS: [&dyn ClaimProvider; 2] = [
+    &crate::mac::aerospace::claims::PROVIDER,
+    &crate::mac::omniwm::PROVIDER,
+];
+
+pub(super) fn publish(claims: &Claims) -> Result<(), String> {
+    let mut first_error = None;
+    for provider in PROVIDERS {
+        if let Err(error) = provider.publish(claims)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+pub(super) fn confirm_window(window: u32) -> Result<(), String> {
+    confirm_window_with(&PROVIDERS, window)
+}
+
+fn confirm_window_with(providers: &[&dyn ClaimProvider], window: u32) -> Result<(), String> {
+    for provider in providers {
+        if provider.requires_confirmation() {
+            provider.confirm_window(window)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn reserve_display(name: &str, serial: u32) -> Result<DisplayClaims, String> {
+    let mut claims = Vec::new();
+    for provider in PROVIDERS {
+        if let Some(claim) = provider.reserve_display(name, serial)? {
+            claims.push(claim);
+        }
+    }
+    Ok(DisplayClaims { claims })
+}
+
+pub(super) fn reserve_window_owner(owner_pid: i32) -> Result<WindowOwnerClaims, String> {
+    let mut guards = Vec::new();
+    for provider in PROVIDERS {
+        if let Some(guard) = provider.reserve_window_owner(owner_pid)? {
+            guards.push(guard);
+        }
+    }
+    Ok(WindowOwnerClaims { guards })
+}
+
+pub(super) fn withdraw_all() {
+    for provider in PROVIDERS {
+        provider.withdraw_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestProvider {
+        active: bool,
+        refuses_window: bool,
+    }
+
+    impl ClaimProvider for TestProvider {
+        fn publish(&self, _claims: &Claims) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn requires_confirmation(&self) -> bool {
+            self.active
+        }
+
+        fn confirm_window(&self, window: u32) -> Result<(), String> {
+            if self.refuses_window {
+                Err(format!("window {window} refused"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn an_inactive_provider_never_blocks_a_window() {
+        let unavailable = TestProvider {
+            active: false,
+            refuses_window: true,
+        };
+        assert_eq!(confirm_window_with(&[&unavailable], 7), Ok(()));
+    }
+
+    #[test]
+    fn an_active_provider_can_refuse_a_window() {
+        let refusing = TestProvider {
+            active: true,
+            refuses_window: true,
+        };
+        assert_eq!(
+            confirm_window_with(&[&refusing], 7),
+            Err("window 7 refused".into())
+        );
+    }
+
+    #[test]
+    fn an_active_provider_can_confirm_a_window() {
+        let accepting = TestProvider {
+            active: true,
+            refuses_window: false,
+        };
+        assert_eq!(confirm_window_with(&[&accepting], 7), Ok(()));
+    }
+}

@@ -190,7 +190,7 @@ impl VirtualDisplay {
         serial: Serial,
         others: &[u32],
         before: &[arrangement::Screen],
-        mut reservation: Option<crate::mac::omniwm::Reservation>,
+        mut reservations: crate::mac::claims::DisplayClaims,
     ) -> Result<Self, NotMade> {
         // No mirror to flash the user's screen: WindowServer extends onto
         // a new display with no stored arrangement until this returns.
@@ -211,25 +211,20 @@ impl VirtualDisplay {
                 lease
             } else {
                 let lease = Serial::lease(first, (width, height));
-                drop(reservation.take());
-                reservation = crate::mac::omniwm::reserve_display(name, lease.get())
+                reservations = crate::mac::claims::reserve_display(name, lease.get())
                     .map_err(NotMade::Refused)?;
                 lease
             };
-            if attempt == 0
-                && reservation
-                    .as_ref()
-                    .is_some_and(|reserved| reserved.serial_number() != lease.get())
-            {
+            if attempt == 0 && !reservations.serial_matches(lease.get()) {
                 return Err(NotMade::Refused(
-                    "the OmniWM display reservation does not name this display".into(),
+                    "a display claim reservation does not name this display".into(),
                 ));
             }
             let number = lease.get();
             let mut display =
                 Self::create_once(name, width, height, number).ok_or(NotMade::MacRefused)?;
             display.serial = Some(lease);
-            crate::mac::omniwm::confirm_display(&mut reservation, display.id)
+            crate::mac::claims::confirm_display(&mut reservations, display.id)
                 .map_err(NotMade::Refused)?;
             crate::lifecycle::note("created", display.id, &format!("serial={number}"));
             twinned.push(display);
@@ -514,8 +509,8 @@ async fn create_parked_inner(
     others: Vec<u32>,
     spare: Option<SpareCheck>,
 ) -> Result<VirtualDisplay, Option<String>> {
-    let reservation = match crate::mac::omniwm::reserve_display(&name, serial.get()) {
-        Ok(reservation) => reservation,
+    let reservations = match crate::mac::claims::reserve_display(&name, serial.get()) {
+        Ok(reservations) => reservations,
         Err(why) => {
             tracing::warn!("not making {name}: {why}");
             return Err(Some(why));
@@ -548,7 +543,7 @@ async fn create_parked_inner(
                 serial,
                 &others,
                 &before_screens,
-                reservation,
+                reservations,
             )
         })
         .ok_or(None)?;
