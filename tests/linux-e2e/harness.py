@@ -6,6 +6,7 @@ import base64
 import http.client
 import json
 import os
+import selectors
 import shutil
 import socket
 import struct
@@ -313,14 +314,21 @@ class McpClient:
     """Real stdio JSON-RPC 2.0 MCP client talking to `agent-screen-linux mcp`."""
 
     def __init__(self, binary: Path, env: dict[str, str]) -> None:
+        self._stderr_file = tempfile.TemporaryFile(mode="w+b")
         self.proc = subprocess.Popen(
             [str(binary), "mcp"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=self._stderr_file,
             env=env,
         )
+        self._buf = bytearray()
         self.next_id = 1
+
+    def _read_stderr(self) -> str:
+        self._stderr_file.flush()
+        self._stderr_file.seek(0)
+        return self._stderr_file.read().decode("utf-8", errors="replace")
 
     def _send(self, msg: dict) -> None:
         assert self.proc.stdin is not None
@@ -328,19 +336,43 @@ class McpClient:
         self.proc.stdin.write(line.encode("utf-8"))
         self.proc.stdin.flush()
 
-    def _recv_id(self, req_id: int, timeout: float = 45.0) -> dict:
+    def _readline_bounded(self, deadline: float) -> bytes | None:
         assert self.proc.stdout is not None
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            line = self.proc.stdout.readline()
-            if not line:
-                err = (
-                    self.proc.stderr.read().decode("utf-8", errors="replace")
-                    if self.proc.stderr
-                    else ""
-                )
+        fd = self.proc.stdout.fileno()
+        with selectors.DefaultSelector() as sel:
+            sel.register(fd, selectors.EVENT_READ)
+            while True:
+                nl = self._buf.find(b"\n")
+                if nl != -1:
+                    line = bytes(self._buf[: nl + 1])
+                    del self._buf[: nl + 1]
+                    return line
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                if not sel.select(remaining):
+                    return None
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    if self._buf:
+                        line = bytes(self._buf)
+                        self._buf.clear()
+                        return line
+                    return b""
+                self._buf.extend(chunk)
+
+    def _recv_id(self, req_id: int, timeout: float = 45.0) -> dict:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            line = self._readline_bounded(deadline)
+            if line is None:
                 fail(
-                    f"MCP process exited unexpectedly while waiting for id={req_id}; stderr:\n{err}"
+                    f"MCP response timeout for id={req_id}; stderr:\n{self._read_stderr()}"
+                )
+            if not line:
+                fail(
+                    f"MCP process exited unexpectedly while waiting for id={req_id}; stderr:\n"
+                    f"{self._read_stderr()}"
                 )
             text = line.decode("utf-8", errors="replace").strip()
             if not text:
@@ -348,7 +380,7 @@ class McpClient:
             msg = json.loads(text)
             if msg.get("id") == req_id:
                 return msg
-        fail(f"MCP response timeout for id={req_id}")
+        fail(f"MCP response timeout for id={req_id}; stderr:\n{self._read_stderr()}")
         raise AssertionError("unreachable")
 
     def request(self, method: str, params: dict | None = None, timeout: float = 45.0) -> dict:
@@ -399,6 +431,8 @@ class McpClient:
             self.proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             self.proc.kill()
+        finally:
+            self._stderr_file.close()
 
 
 def extract_text(tool_result: dict) -> str:

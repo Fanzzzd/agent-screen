@@ -202,22 +202,9 @@ def verify_optional_apps(
 
 def run_headless_suite(binary: Path, tier: str, require_all_apps: bool) -> None:
     tmp_root = Path(tempfile.mkdtemp(prefix="as-linux-e2e-"))
-    xdg_rt = tmp_root / "run"
-    xdg_rt.mkdir(mode=0o700)
     xdg_state = tmp_root / "state"
     xdg_state.mkdir(mode=0o700)
-    state_dir = xdg_rt / "agent-screen"
-    sock_path = state_dir / f"control-{INSTANCE}.sock"
     daemon_log_path = tmp_root / "daemon.log"
-
-    daemon_env = os.environ.copy()
-    daemon_env["XDG_RUNTIME_DIR"] = str(xdg_rt)
-    daemon_env["XDG_STATE_HOME"] = str(xdg_state)
-    daemon_env["XDG_DATA_HOME"] = str(xdg_state)
-    daemon_env["AGENTSCREEN_INSTANCE"] = INSTANCE
-    daemon_env["RUST_LOG"] = "info,agent_screen_linux=debug"
-    for var in ("WAYLAND_DISPLAY", "DISPLAY", "SWAYSOCK"):
-        daemon_env.pop(var, None)
 
     user_sim = UserDesktopSim()
     daemon: subprocess.Popen[bytes] | None = None
@@ -226,6 +213,18 @@ def run_headless_suite(binary: Path, tier: str, require_all_apps: bool) -> None:
 
     try:
         user_sim.start()
+        # Run the headless daemon inside the simulated user's live desktop
+        # environment so any leaked host Wayland/Sway/D-Bus/clipboard access
+        # would actually disturb `user_sim` and fail `assert_untouched()`.
+        xdg_rt = user_sim.rt
+        state_dir = xdg_rt / "agent-screen"
+        sock_path = state_dir / f"control-{INSTANCE}.sock"
+        daemon_env = user_sim.env()
+        daemon_env["XDG_STATE_HOME"] = str(xdg_state)
+        daemon_env["XDG_DATA_HOME"] = str(xdg_state)
+        daemon_env["AGENTSCREEN_INSTANCE"] = INSTANCE
+        daemon_env["RUST_LOG"] = "info,agent_screen_linux=debug"
+        daemon_env.pop("DISPLAY", None)
 
         log(f"Starting headless daemon ({binary})...")
         daemon = subprocess.Popen(

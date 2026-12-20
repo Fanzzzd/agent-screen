@@ -87,7 +87,9 @@ To inspect runtime status and detected displays:
 
 ### Connect an MCP client
 
-Register `agent-screen-linux mcp` as a stdio MCP server in your client (for example, in `~/.claude.json`, `~/.codex/config.toml`, or `.mcp.json`):
+Register `agent-screen-linux mcp` as a stdio MCP server in your client.
+
+For JSON-configured clients (such as `~/.claude.json` or `.mcp.json`):
 
 ```json
 {
@@ -98,6 +100,14 @@ Register `agent-screen-linux mcp` as a stdio MCP server in your client (for exam
     }
   }
 }
+```
+
+For Codex (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.agent-screen]
+command = "/path/to/target/release/agent-screen-linux"
+args = ["mcp"]
 ```
 
 Every MCP tool call connects over the user-owned Unix control socket (`$XDG_RUNTIME_DIR/agent-screen/control.sock`, mode `0600`) to the running `agent-screen-linux` daemon. Set `AGENTSCREEN_INSTANCE=<name>` on both the daemon and MCP client to isolate multiple instances.

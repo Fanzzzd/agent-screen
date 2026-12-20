@@ -63,6 +63,7 @@ def run_ui_smoke(binary: Path) -> None:
             time.sleep(0.05)
 
         host_sway_sock = host_dir / "sway-ipc.sock"
+        host_sway_log = tmp / "host-sway.log"
         sway_cfg = tmp / "host-sway.conf"
         sway_cfg.write_text("xwayland disable\noutput HEADLESS-1 resolution 1280x800\n")
         sway_env = {
@@ -76,14 +77,15 @@ def run_ui_smoke(binary: Path) -> None:
             "SWAYSOCK": str(host_sway_sock),
         }
         Path(sway_env["HOME"]).mkdir(parents=True, exist_ok=True)
-        procs.append(
-            subprocess.Popen(
-                ["sway", "-c", str(sway_cfg)],
-                env=sway_env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+        with host_sway_log.open("wb") as sway_log_fh:
+            procs.append(
+                subprocess.Popen(
+                    ["sway", "-d", "-c", str(sway_cfg)],
+                    env=sway_env,
+                    stdout=sway_log_fh,
+                    stderr=subprocess.STDOUT,
+                )
             )
-        )
         deadline = time.time() + 10
         while time.time() < deadline and not host_sway_sock.exists():
             time.sleep(0.05)
@@ -206,7 +208,15 @@ def run_ui_smoke(binary: Path) -> None:
             fail(f"expected graceful tray fallback log:\n{log1}")
         if "zwlr_layer_shell_v1 unavailable" in log1:
             fail(f"LayerShell Peek failed on Sway:\n{log1}")
-        log("   PASS: LayerShell Peek mapped, graceful tray fallback, & clean SIGTERM exit")
+        if "zwlr_layer_shell_v1 Peek overlay opened" not in log1:
+            fail(f"missing positive LayerShell Peek open log:\n{log1}")
+        sway_log_text = host_sway_log.read_text(errors="replace")
+        if "agent-screen-peek" not in sway_log_text:
+            fail(
+                "host Sway did not observe agent-screen-peek layer surface mapping!\n"
+                + sway_log_text[-4000:]
+            )
+        log("   PASS: LayerShell Peek mapped on host Sway, graceful tray fallback, & clean SIGTERM exit")
 
         log("5. Opening GPUI 0.3 Desktop Viewer under Mesa lavapipe...")
         viewer_log = tmp / "viewer.log"
@@ -248,9 +258,16 @@ def run_ui_smoke(binary: Path) -> None:
         log(f"   PASS: GPUI Desktop Viewer mapped on host Sway at {rect}")
 
         rc2 = viewer_proc.wait(timeout=15)
+        log2 = viewer_log.read_text(errors="replace")
         if rc2 != 0:
-            fail(f"viewer daemon exited with {rc2}:\n{viewer_log.read_text(errors='replace')}")
-        log("   PASS: GPUI Viewer streamed live frames and exited cleanly (rc=0)")
+            fail(f"viewer daemon exited with {rc2}:\n{log2}")
+        if (
+            "Desktop Viewer received live frame" not in log2
+            or "width=1280" not in log2
+            or "height=800" not in log2
+        ):
+            fail(f"GPUI Viewer never logged a live 1280x800 frame:\n{log2}")
+        log("   PASS: GPUI Viewer streamed live 1280x800 frames and exited cleanly (rc=0)")
         log("ALL LINUX UI SMOKE CHECKS PASSED!")
     finally:
         for p in reversed(procs):

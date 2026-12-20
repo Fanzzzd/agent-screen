@@ -203,6 +203,13 @@ impl Viewer {
                         }
                         if let Some(prev) = this.frame.replace(render) {
                             cx.drop_image(prev, Some(window));
+                        } else {
+                            tracing::info!(
+                                display_id = id,
+                                width = w,
+                                height = h,
+                                "Desktop Viewer received live frame"
+                            );
                         }
                         this.frame_size = (w, h);
                         cx.notify();
