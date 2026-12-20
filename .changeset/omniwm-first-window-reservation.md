@@ -2,4 +2,4 @@
 default: patch
 ---
 
-Agent Screen now asks OmniWM to hold a launching app's new windows before OmniWM adds them to your workspace. The first window no longer appears there briefly before it moves to its Agent Display.
+Agent Screen now keeps a cold-launched app hidden until its first window has moved to its Agent Display. An app that activates itself during launch no longer flashes in your workspace. OmniWM also honors a live owner reservation before deferring a new window on an inactive Space.

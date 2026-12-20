@@ -326,6 +326,18 @@ pub(crate) fn windows_of(pid: i32) -> Vec<WindowInfo> {
     window_list_where(CGWindowListOption::OptionAll, 0, |p, _, _| p == pid)
 }
 
+/// Whether `pid` has a normal window and all of them are centered in `bounds`.
+/// Reads WindowServer frames, which include a hidden app's windows.
+pub(crate) fn all_windows_in(pid: i32, bounds: Rect) -> bool {
+    let mut windows = windows_of(pid)
+        .into_iter()
+        .filter(|w| w.layer == 0 && w.bounds.width > 40.0 && w.bounds.height > 40.0);
+    let Some(first) = windows.next() else {
+        return false;
+    };
+    bounds.contains(first.bounds.mid()) && windows.all(|w| bounds.contains(w.bounds.mid()))
+}
+
 /// Every window, on screen or not, desktop elements left out. WindowServer
 /// keeps a "Display N Backstop" window at desktop level for every display
 /// connected since login, Agent Displays included, so on a Mac that made

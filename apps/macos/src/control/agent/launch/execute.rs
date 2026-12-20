@@ -144,6 +144,10 @@ pub(super) async fn launch_now(
     // and the catch claiming its exact ID. Reserve new windows of this
     // process with the provider before opening or catching its window.
     let _window_owner = reserve_launch_windows(pid, windowless, cx).await;
+    // NSApp.activate can unhide a launching app while the catch waits for its
+    // AX observer. Keep it hidden until the window is already on its display.
+    let hide = !s.was_running && !windowless;
+    let hide_loop = hide.then(|| hide_while_starting(pid, cx));
     // A starting app takes accessibility observers only once it has set
     // up; until then, try again, and move any window that beats it.
     let catching = Catching {
@@ -151,10 +155,9 @@ pub(super) async fn launch_now(
         process_origin: &process_origin,
         single_instance_risk,
         before: &s.before,
-        // `open -j` starts an app hidden; one Agent Screen started itself
-        // is hidden as soon as it can be, so its first window doesn't
-        // draw on the user's screen.
-        hide: spawned.is_some() && !windowless,
+        // `open -j` starts a new app hidden; it is hidden again if the app
+        // activates itself, so its first window doesn't draw on the user's screen.
+        hide,
         asked_for_window: s.asked_for_window,
         bounds: s.bounds,
         pid,
@@ -176,6 +179,7 @@ pub(super) async fn launch_now(
             s.catcher.id,
             s.before.clone(),
             s.catcher.tabs.clone(),
+            hide_loop,
             cx,
         )
         .await;
@@ -239,6 +243,19 @@ async fn reserve_launch_windows(
             None
         }
     }
+}
+
+fn hide_while_starting(pid: i32, cx: &AsyncApp) -> gpui::Task<()> {
+    app::hide(pid);
+    let executor = cx.background_executor().clone();
+    cx.background_executor().spawn(async move {
+        loop {
+            if !app::is_hidden(pid) {
+                app::hide(pid);
+            }
+            executor.timer(Duration::from_millis(5)).await;
+        }
+    })
 }
 
 /// What a launch reads before it starts the app.
@@ -603,6 +620,7 @@ async fn show_on_display(
     display: DisplayId,
     before: std::collections::HashSet<u32>,
     tabs: TabGuard,
+    hide_loop: Option<gpui::Task<()>>,
     cx: &mut AsyncApp,
 ) {
     for _ in 0..150 {
@@ -625,7 +643,14 @@ async fn show_on_display(
                     crate::mac::claims::claim(window_id, display);
                 }
             }
-            ax::move_all_into(pid, bounds)
+            let moved = ax::move_all_into(pid, bounds);
+            // AX reports its write before WindowServer lists the new frame.
+            // Keep the app hidden until every normal window is on the display.
+            if moved > 0 && cg::all_windows_in(pid, bounds) {
+                moved
+            } else {
+                0
+            }
         })
         .await;
         if moved > 0 {
@@ -635,6 +660,7 @@ async fn show_on_display(
             .timer(Duration::from_millis(20))
             .await;
     }
+    drop(hide_loop);
     off(cx, move || app::unhide(pid)).await;
 }
 

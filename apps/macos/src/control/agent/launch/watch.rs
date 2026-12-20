@@ -253,7 +253,12 @@ pub(in crate::control::agent) fn watch_cold_start(
                 Step::ShowHidden => {
                     off(cx, move || {
                         if ax::move_all_into(pid, bounds) > 0 {
-                            app::unhide(pid);
+                            // AX reports its write before WindowServer lists the
+                            // new frame. Show the app only once the windows are
+                            // on the display.
+                            if cg::all_windows_in(pid, bounds) {
+                                app::unhide(pid);
+                            }
                         }
                     })
                     .await;
