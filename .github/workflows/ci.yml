@@ -195,8 +195,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3  # zizmor: ignore[cache-poisoning] only main saves; pull requests and the release branch only restore
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy -p agent-screen-model -p agent-screen-store -p agent-screen-mcp --all-targets --locked -- -D warnings
-      - run: cargo nextest run --profile ci -p agent-screen-model -p agent-screen-store -p agent-screen-mcp --locked
+      - run: cargo clippy -p agent-screen-model -p agent-screen-store -p agent-screen-mcp -p agent-screen-linux --all-targets --locked -- -D warnings
+      - run: cargo nextest run --profile ci -p agent-screen-model -p agent-screen-store -p agent-screen-mcp -p agent-screen-linux --locked
       - run: cargo test --doc -p agent-screen-model -p agent-screen-store -p agent-screen-mcp --locked
 
   # Whether a pull request needs the macOS build. A pull request that

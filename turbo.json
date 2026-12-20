@@ -22,6 +22,7 @@
         ".github/scripts/check-lint-ratchet.py",
         ".github/scripts/file-lines-ratchet.txt",
         ".github/scripts/ratchet_lib.py",
+        "apps/linux/**",
         "apps/macos/**",
         "apps/windows/**",
         "apps/website/src/**",

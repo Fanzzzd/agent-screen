@@ -131,6 +131,7 @@ ALLOWED_HOST_STD_ITEMS = frozenset({
 
 APP_SRC = "apps/macos/src"
 WINDOWS_APP_SRC = "apps/windows/src"
+LINUX_APP_SRC = "apps/linux/src"
 
 WINDOWS_FORBIDDEN: Dict[str, Set[str]] = {
     "win": {"core", "control", "cli"},
@@ -140,6 +141,13 @@ WINDOWS_FORBIDDEN: Dict[str, Set[str]] = {
 # Module -> modules it must not name. A module is a top-level folder or a
 # root file (by stem) of apps/macos/src. Lower layers first.
 RUNTIME = {"control", "core", "ui"}
+LINUX_FORBIDDEN: Dict[str, Set[str]] = {
+    "state": {"linux", "web", "core", "control", "ui"},
+    "linux": {"web", "core", "control", "ui"},
+    "web": {"linux", "core", "control", "ui"},
+    "core": {"control", "ui"},
+    "control": {"ui"},
+}
 FORBIDDEN: Dict[str, Set[str]] = {
     # OS bridges: macOS calls only, no runtime, UI or other bridges.
     "mac": RUNTIME | {"web", "phone", "loan", "transit"},
@@ -206,52 +214,59 @@ def grouped_heads(text: str, start: int) -> List[str]:
     return names
 
 
-def module_of(rel: str) -> str:
-    inner = rel[len(APP_SRC) + 1 :]
-    if inner.startswith("control/debug/") or inner == "control/debug_visual.rs":
-        return "control/debug"
-    head = inner.split("/", 1)[0]
-    return head[:-3] if head.endswith(".rs") else head
+def scan_app_modules(
+    root: Path,
+    app_src: str,
+    forbidden_map: Dict[str, Set[str]],
+    *,
+    allow_debug_ui: bool,
+) -> Set[Site]:
+    sites: Set[Site] = set()
+    src = root / app_src
+    if not src.is_dir():
+        return sites
+    for path in sorted(src.rglob("*.rs")):
+        rel = path.relative_to(root).as_posix()
+        inner = rel[len(app_src) + 1 :]
+        if allow_debug_ui and (
+            inner.startswith("control/debug/") or inner == "control/debug_visual.rs"
+        ):
+            source = "control/debug"
+        else:
+            head = inner.split("/", 1)[0]
+            source = head[:-3] if head.endswith(".rs") else head
+        forbidden = forbidden_map.get(source)
+        if not forbidden:
+            continue
+        lines = [strip_comment(l) for l in path.read_text().splitlines()]
+        text = "\n".join(lines)
+        line_starts = [0]
+        for l in lines:
+            line_starts.append(line_starts[-1] + len(l) + 1)
+        for m in CRATE_PATH.finditer(text):
+            names = grouped_heads(text, m.start(1)) if m.group(1) == "{" else [m.group(1)]
+            for target in names:
+                if target in forbidden:
+                    line = next(n for n, s in enumerate(line_starts[1:], 1) if s > m.start())
+                    col = m.start() - line_starts[line - 1] + 1
+                    sites.add(
+                        (
+                            f"{source}->{target}",
+                            rel,
+                            line,
+                            col,
+                            f"`{source}` must not reach up to `crate::{target}` (ARCHITECTURE.md)",
+                        )
+                    )
+    return sites
 
 
 def scan_modules(root: Path) -> Set[Site]:
-    sites: Set[Site] = set()
-    for base, rules in ((APP_SRC, FORBIDDEN), (WINDOWS_APP_SRC, WINDOWS_FORBIDDEN)):
-        src = root / base
-        if not src.is_dir():
-            continue
-        for path in sorted(src.rglob("*.rs")):
-            rel = path.relative_to(root).as_posix()
-            if base == APP_SRC:
-                source = module_of(rel)
-            else:
-                inner = rel[len(base) + 1 :]
-                head = inner.split("/", 1)[0]
-                source = head[:-3] if head.endswith(".rs") else head
-            forbidden = rules.get(source)
-            if not forbidden:
-                continue
-            lines = [strip_comment(l) for l in path.read_text().splitlines()]
-            text = "\n".join(lines)
-            line_starts = [0]
-            for l in lines:
-                line_starts.append(line_starts[-1] + len(l) + 1)
-            for m in CRATE_PATH.finditer(text):
-                names = grouped_heads(text, m.start(1)) if m.group(1) == "{" else [m.group(1)]
-                for target in names:
-                    if target in forbidden:
-                        line = next(n for n, s in enumerate(line_starts[1:], 1) if s > m.start())
-                        col = m.start() - line_starts[line - 1] + 1
-                        sites.add(
-                            (
-                                f"{source}->{target}",
-                                rel,
-                                line,
-                                col,
-                                f"`{source}` must not reach up to `crate::{target}` (ARCHITECTURE.md)",
-                            )
-                        )
-    return sites
+    return (
+        scan_app_modules(root, APP_SRC, FORBIDDEN, allow_debug_ui=True)
+        | scan_app_modules(root, WINDOWS_APP_SRC, WINDOWS_FORBIDDEN, allow_debug_ui=False)
+        | scan_app_modules(root, LINUX_APP_SRC, LINUX_FORBIDDEN, allow_debug_ui=False)
+    )
 
 
 def check_model_transitive(meta: Dict[str, Any]) -> List[str]:
