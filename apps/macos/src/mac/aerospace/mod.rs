@@ -438,6 +438,13 @@ pub(crate) fn ignores_now() -> bool {
     IGNORES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether Agent Screen needs to move the user's workspaces off Agent Displays.
+/// An unavailable or protecting AeroSpace needs no guard; another window
+/// manager's availability does not change that answer.
+pub(crate) fn needs_guard(ignoring: Option<Ignoring>) -> bool {
+    ignoring.is_some_and(|answer| answer != Ignoring::Yes)
+}
+
 /// The AeroSpace process and config file last seen leaving an existing
 /// Agent Display alone.
 static LOADED: parking_lot::Mutex<Option<(i32, Option<std::time::SystemTime>)>> =

@@ -132,3 +132,11 @@ fn adds_agent_displays_to_a_config() {
     let empty = with_agent_displays_ignored("ignored-monitors = []\n");
     assert_eq!(empty, "ignored-monitors = ['^Agent Screen']\n");
 }
+
+#[test]
+fn the_guard_runs_without_omniwm_and_stops_only_for_protecting_aerospace() {
+    assert!(needs_guard(Some(Ignoring::Available)));
+    assert!(needs_guard(Some(Ignoring::Unsupported)));
+    assert!(!needs_guard(Some(Ignoring::Yes)));
+    assert!(!needs_guard(None));
+}

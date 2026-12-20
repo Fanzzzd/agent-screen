@@ -194,10 +194,7 @@ impl Shell {
             // takes nothing: then there is nothing to guard.
             let needed = cx
                 .background_executor()
-                .spawn(async {
-                    aerospace::ignoring().is_some_and(|i| i != aerospace::Ignoring::Yes)
-                        && !crate::mac::omniwm::available()
-                })
+                .spawn(async { aerospace::needs_guard(aerospace::ignoring()) })
                 .await;
             if !needed {
                 return;

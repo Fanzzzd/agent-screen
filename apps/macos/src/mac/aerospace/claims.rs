@@ -22,13 +22,18 @@ fn disabled() -> bool {
     cfg!(debug_assertions) && std::env::var("AGENTSCREEN_NO_CLAIMS").as_deref() == Ok("1")
 }
 
-impl ClaimProvider for AeroSpaceClaims {
-    fn publish(&self, claims: &Claims) -> Result<(), String> {
-        if disabled() || super::AeroSpace::current().is_none() {
+impl AeroSpaceClaims {
+    fn publish_at(claims: &Claims, path: &std::path::Path, disabled: bool) -> Result<(), String> {
+        if disabled {
             return Ok(());
         }
-        let path = path();
-        write_at(claims, &path).map_err(|error| format!("{}: {error}", path.display()))
+        write_at(claims, path).map_err(|error| format!("{}: {error}", path.display()))
+    }
+}
+
+impl ClaimProvider for AeroSpaceClaims {
+    fn publish(&self, claims: &Claims) -> Result<(), String> {
+        Self::publish_at(claims, &path(), disabled())
     }
 
     fn withdraw_all(&self) {
@@ -84,6 +89,18 @@ pub(crate) fn sweep_dead() {
 mod tests {
     use super::*;
     use agent_screen_model::claims::Publication;
+
+    #[test]
+    fn publishes_without_aerospace_running() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("claims.json");
+        let mut claims = Claims::new();
+        claims.add_display(3);
+        AeroSpaceClaims::publish_at(&claims, &path, false).unwrap();
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), claims.to_json());
+        AeroSpaceClaims::publish_at(&claims, &path, true).unwrap();
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), claims.to_json());
+    }
 
     #[test]
     fn failed_display_write_recovers_on_claim_with_the_real_publisher() {
