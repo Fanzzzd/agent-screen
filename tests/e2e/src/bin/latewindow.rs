@@ -183,10 +183,11 @@ fn hidden_app_stays_hidden(client: &McpClient, id: u64, app: &str) -> Result<()>
     sleep_ms(2000);
     let listed = client.call("list_windows", json!({ "display_id": id }))?;
     let shown = listed
-        .windows()
-        .unwrap_or_default()
+        .get("windows")
+        .as_array()
         .into_iter()
-        .any(|w| w.window_id == first.window_id);
+        .flatten()
+        .any(|w| w["windowId"].as_u64() == Some(first.window_id) && w.get("offScreen").is_none());
     check(
         "the hidden app's window isn't shown again on the display",
         !shown,
