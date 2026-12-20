@@ -172,6 +172,7 @@ impl ShellState {
         if let Some(task) = should_open_overlay {
             match task.await {
                 Ok(handle) => {
+                    tracing::info!("zwlr_layer_shell_v1 Peek overlay opened");
                     self.overlay = Some(handle);
                 }
                 Err(err) => {

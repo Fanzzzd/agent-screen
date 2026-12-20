@@ -151,13 +151,13 @@ If the focused window leaves an Agent Display, keyboard input stops until the ag
 
 - **macOS (available now).** Ships today for macOS 15 or later.
 
-- **Linux (next).** Runs each agent in a headless compositor of its own so input does not share your seat on GNOME, KDE, Sway, or Hyprland. You can read the feasibility notes and spike in [docs/feasibility/linux.md](docs/feasibility/linux.md).
+- **Linux (Beta).** Runs each agent in a headless Wayland compositor (`sway`) with private D-Bus/AT-SPI2 buses, Web Preview, and a GPUI Desktop Viewer on GNOME, KDE, Sway, Hyprland, and X11. See [docs/linux.md](docs/linux.md) for setup, architecture, and Beta limits.
 
 - **Windows (exploring).** Virtual displays through IddCx and UI Automation. The current limits on background input are written up in [docs/feasibility/windows.md](docs/feasibility/windows.md).
 
 ## Docs and development
 
-[CONTEXT.md](CONTEXT.md) (domain concepts) · [ARCHITECTURE.md](ARCHITECTURE.md) (architecture and trade-offs) · [docs/clients.md](docs/clients.md) (MCP clients) · [docs/aerospace.md](docs/aerospace.md) (AeroSpace) · [docs/REPORTING_BUGS.md](docs/REPORTING_BUGS.md) (troubleshooting) · [CHANGELOG.md](CHANGELOG.md) (releases)
+[CONTEXT.md](CONTEXT.md) (domain concepts) · [ARCHITECTURE.md](ARCHITECTURE.md) (architecture and trade-offs) · [docs/clients.md](docs/clients.md) (MCP clients) · [docs/linux.md](docs/linux.md) (Linux Beta) · [docs/aerospace.md](docs/aerospace.md) (AeroSpace) · [docs/REPORTING_BUGS.md](docs/REPORTING_BUGS.md) (troubleshooting) · [CHANGELOG.md](CHANGELOG.md) (releases)
 
 If you build from source, you need Rust, and the script to run is `apps/macos/scripts/install.sh`. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
 
