@@ -109,7 +109,7 @@ pub(super) async fn show_on_display(
         // sits on the display.
         let before = before.clone();
         let tabs = tabs.clone();
-        let moved = off(cx, move || {
+        let did_move = off(cx, move || {
             if !app::is_hidden(pid) {
                 app::hide(pid);
             }
@@ -125,15 +125,11 @@ pub(super) async fn show_on_display(
             }
             let moved = ax::move_all_into(pid, bounds);
             // AX reports its write before WindowServer lists the new frame.
-            // Keep the app hidden until every normal window is on the display.
-            if moved > 0 && cg::all_windows_in(pid, bounds) {
-                moved
-            } else {
-                0
-            }
+            // Keep the app hidden until every window it can move is on the display.
+            !moved.is_empty() && cg::ax_windows_in(pid, bounds, &moved)
         })
         .await;
-        if moved > 0 {
+        if did_move {
             placed = true;
             break;
         }

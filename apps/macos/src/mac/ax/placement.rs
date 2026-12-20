@@ -105,13 +105,14 @@ pub(crate) fn move_into_if(
     move_element_into_if(&window, bounds, &still_valid)
 }
 
-/// Move every window of `pid` into `bounds`; how many there were.
-pub(crate) fn move_all_into(pid: i32, bounds: Rect) -> usize {
+/// Move every window of `pid` into `bounds`; the ids of those moved.
+pub(crate) fn move_all_into(pid: i32, bounds: Rect) -> Vec<u32> {
     elements_attribute(&application(pid), "AXWindows")
         .iter()
         .filter(|w| string_attribute(w, "AXRole").as_deref() == Some("AXWindow"))
         .filter(|w| move_element_into(w, bounds).is_ok())
-        .count()
+        .filter_map(|w| window_id(w))
+        .collect()
 }
 
 /// Center a window element inside `bounds`, shrunk to fit, unless a pop-up

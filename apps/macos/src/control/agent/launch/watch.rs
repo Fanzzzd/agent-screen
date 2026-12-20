@@ -252,13 +252,12 @@ pub(in crate::control::agent) fn watch_cold_start(
                 // Its windows are listed nowhere: move them in, then show.
                 Step::ShowHidden => {
                     off(cx, move || {
-                        if ax::move_all_into(pid, bounds) > 0 {
-                            // AX reports its write before WindowServer lists the
-                            // new frame. Show the app only once the windows are
-                            // on the display.
-                            if cg::all_windows_in(pid, bounds) {
-                                app::unhide(pid);
-                            }
+                        let moved = ax::move_all_into(pid, bounds);
+                        // AX reports its write before WindowServer lists the
+                        // new frame. Show the app only once the windows it can
+                        // move are on the display.
+                        if !moved.is_empty() && cg::ax_windows_in(pid, bounds, &moved) {
+                            app::unhide(pid);
                         }
                     })
                     .await;

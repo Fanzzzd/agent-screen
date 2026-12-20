@@ -328,12 +328,15 @@ pub(crate) fn windows_of(pid: i32) -> Vec<WindowInfo> {
     window_list_where(CGWindowListOption::OptionAll, 0, |p, _, _| p == pid)
 }
 
-/// Whether `pid` has a normal window and all of them are centered in `bounds`.
-/// Reads WindowServer frames, which include a hidden app's windows.
-pub(crate) fn all_windows_in(pid: i32, bounds: Rect) -> bool {
+/// Whether every normal Accessibility window that was moved is centered in
+/// `bounds`, read from WindowServer frames which include a hidden app's
+/// windows. AppKit can also list untitled helper windows that are not
+/// Accessibility windows and cannot be placed with the app's real windows.
+pub(crate) fn ax_windows_in(pid: i32, bounds: Rect, ids: &[u32]) -> bool {
     let mut windows = windows_of(pid)
         .into_iter()
-        .filter(|w| w.layer == 0 && w.bounds.width > 40.0 && w.bounds.height > 40.0);
+        .filter(|w| w.layer == 0 && w.bounds.width > 40.0 && w.bounds.height > 40.0)
+        .filter(|w| ids.contains(&w.target.window_id));
     let Some(first) = windows.next() else {
         return false;
     };
