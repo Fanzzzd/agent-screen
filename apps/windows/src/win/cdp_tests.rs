@@ -1,6 +1,6 @@
 use super::*;
 use crate::win::windows::parse_key_chord;
-use std::io::BufRead as _;
+use std::io::{BufRead as _, Write as _};
 use std::net::TcpListener;
 use std::thread;
 

@@ -483,6 +483,36 @@ fn live_hands_probe_and_idle_grant_expiration_reconcile_cleanly() {
         core.dispatch(13, "click", &params).unwrap()["route"],
         "send_input"
     );
+
+    // Physical input timestamp advance revokes an approved user grant even when idle_ms grows
+    // (e.g. approved at idle=10ms, user interacts, retry arrives at idle=100ms).
+    core.set_autonomy_mode_only_for_test(Setting {
+        mode: Mode::Ask,
+        ..Setting::default()
+    });
+    {
+        let mut st = backend.state.lock();
+        st.hands = Hands {
+            idle_ms: 10,
+            ..Hands::default()
+        };
+        st.last_input_stamp = Some(1000);
+    }
+    let pending_stamp = core.dispatch(13, "click", &params).unwrap_err();
+    assert_eq!(pending_stamp.code, "input_pending");
+    let rev_stamp = core.input_queue_approval();
+    assert!(core.allow_input_queue(rev_stamp));
+    // Simulate physical input after approval: timestamp changes 1000 -> 1200, idle grows 10 -> 100.
+    {
+        let mut st = backend.state.lock();
+        st.hands = Hands {
+            idle_ms: 100,
+            ..Hands::default()
+        };
+        st.last_input_stamp = Some(1200);
+    }
+    let revoked = core.dispatch(13, "click", &params).unwrap_err();
+    assert_eq!(revoked.code, "input_pending");
 }
 
 #[test]
@@ -544,6 +574,36 @@ fn cross_window_drag_enforces_destination_uipi_and_protected_policy() {
         .unwrap_err();
     assert_eq!(elev_drag.code, "forbidden");
     assert!(elev_drag.message.contains("request_help"));
+
+    // 3. A window straddling from the primary monitor onto the Agent Display (without majority
+    // overlap on the Agent Display) is rejected before foreground drag injection.
+    {
+        let mut st = backend.state.lock();
+        st.windows.insert(
+            0,
+            WindowInfo {
+                hwnd: 9011,
+                pid: 5501,
+                title: "Straddling Vault".into(),
+                class_name: "VaultClass".into(),
+                bounds: ScreenRect::new(2000, -1000, 620, 500),
+                visible: true,
+                minimized: false,
+                cloaked: false,
+            },
+        );
+        st.process_names
+            .insert(5501, r"C:\Program Files\1Password\1Password.exe".into());
+    }
+    let straddle_drag = DragRequest {
+        to_x: 20.0,
+        to_y: 120.0,
+        ..drag_req
+    };
+    let straddle_err = core
+        .dispatch(14, "drag", &to_params(&straddle_drag))
+        .unwrap_err();
+    assert_eq!(straddle_err.code, "forbidden");
 }
 
 #[test]

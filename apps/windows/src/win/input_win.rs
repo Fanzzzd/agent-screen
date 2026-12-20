@@ -1,5 +1,6 @@
 use super::{
-    LoanPermit, drag_waypoints, encode_unicode_units, virtual_desktop_abs, wheel_delta_units,
+    LoanPermit, UserHandsSnapshot, drag_waypoints, encode_unicode_units, virtual_desktop_abs,
+    wheel_delta_units,
 };
 use crate::win::ccd::ScreenRect;
 use crate::win::windows::{KeyChord, MouseButton, WindowError, is_extended_vk, pack_point_lparam};
@@ -479,15 +480,23 @@ impl InputReleaseGuard {
     }
 
     fn release_now(mut self) -> Result<(), WindowError> {
-        self.disarmed = true;
-        dispatch_inputs(&self.releases)
+        let res = dispatch_inputs(&self.releases);
+        if res.is_ok() {
+            self.disarmed = true;
+        }
+        res
     }
 }
 
 impl Drop for InputReleaseGuard {
     fn drop(&mut self) {
-        if !self.disarmed && !self.releases.is_empty() {
-            drop(dispatch_inputs(&self.releases));
+        if !self.disarmed {
+            // Best-effort per-event release retry so a partial batch failure cannot
+            // strand held modifiers or keys globally.
+            for input in &self.releases {
+                drop(dispatch_inputs(std::slice::from_ref(input)));
+            }
+            self.disarmed = true;
         }
     }
 }
@@ -617,18 +626,21 @@ pub(super) fn process_image_name(pid: u32) -> Option<String> {
     ))
 }
 
-pub(super) fn probe_user_hands(unrestricted: bool) -> Hands {
+pub(super) fn probe_user_hands(unrestricted: bool) -> UserHandsSnapshot {
     let mut lii = LASTINPUTINFO {
         cbSize: u32::try_from(size_of::<LASTINPUTINFO>()).unwrap_or(8),
         dwTime: 0,
     };
     // SAFETY: `GetLastInputInfo` populates `dwTime` for the current session.
-    let idle_ms = if unsafe { GetLastInputInfo(&raw mut lii) } != 0 {
+    let (idle_ms, last_input_stamp) = if unsafe { GetLastInputInfo(&raw mut lii) } != 0 {
         // SAFETY: `GetTickCount` uses the same 32-bit tick clock as `LASTINPUTINFO.dwTime`.
         let now = unsafe { GetTickCount() };
-        u64::from(now.wrapping_sub(lii.dwTime))
+        (
+            u64::from(now.wrapping_sub(lii.dwTime)),
+            Some(u64::from(lii.dwTime)),
+        )
     } else {
-        0
+        (0, None)
     };
     // SAFETY: `GetAsyncKeyState` returns an `i16` whose sign bit (bit 15) is set when
     // the virtual key or mouse button is physically pressed.
@@ -641,11 +653,14 @@ pub(super) fn probe_user_hands(unrestricted: bool) -> Hands {
         // SAFETY: querying asynchronous physical key state for standard Win32 virtual keys.
         unsafe { GetAsyncKeyState(vk) < 0 }
     });
-    Hands {
-        idle_ms,
-        button_down,
-        key_down,
-        unrestricted,
-        ..Hands::default()
+    UserHandsSnapshot {
+        hands: Hands {
+            idle_ms,
+            button_down,
+            key_down,
+            unrestricted,
+            ..Hands::default()
+        },
+        last_input_stamp,
     }
 }

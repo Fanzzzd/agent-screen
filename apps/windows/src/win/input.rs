@@ -395,18 +395,29 @@ pub fn process_image_name(pid: u32) -> Option<String> {
     }
 }
 
-/// Snapshot current physical user activity (`idle_ms` and physical mouse-button state)
-/// for Autonomy Mode (`Auto` / `YOLO`) eligibility checks.
-pub fn probe_user_hands(unrestricted: bool) -> Hands {
+/// Snapshot of current physical user activity plus the monotonic OS last-input
+/// timestamp (when available) so new input is detected even if idle time grows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UserHandsSnapshot {
+    pub hands: Hands,
+    pub last_input_stamp: Option<u64>,
+}
+
+/// Snapshot current physical user activity (`idle_ms`, mouse buttons, keys, and
+/// `LASTINPUTINFO.dwTime` stamp) for Autonomy Mode (`Auto` / `YOLO`) checks.
+pub fn probe_user_hands(unrestricted: bool) -> UserHandsSnapshot {
     #[cfg(windows)]
     {
         win_impl::probe_user_hands(unrestricted)
     }
     #[cfg(not(windows))]
     {
-        Hands {
-            unrestricted,
-            ..Hands::default()
+        UserHandsSnapshot {
+            hands: Hands {
+                unrestricted,
+                ..Hands::default()
+            },
+            last_input_stamp: None,
         }
     }
 }

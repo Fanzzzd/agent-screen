@@ -13,14 +13,15 @@ mod proto;
 
 pub use self::proto::websocket_accept;
 use self::proto::{
-    cdp_button_mask, cdp_button_name, cdp_key_names, read_bounded_line, remaining_until,
+    cdp_button_mask, cdp_button_name, cdp_key_names, read_bounded_line,
+    read_exact_deadline as proto_read_exact_deadline, remaining_until, write_all_deadline,
 };
 use crate::win::input::{drag_waypoints, parse_modifier_vk};
 use crate::win::windows::{KeyChord, MouseButton};
 use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -149,16 +150,9 @@ pub fn discover_targets(port: u16) -> Result<Vec<CdpTarget>, CdpError> {
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let mut stream = TcpStream::connect_timeout(&addr, IO_TIMEOUT)
         .map_err(|e| CdpError::PreDispatch(e.to_string()))?;
-    stream
-        .set_write_timeout(Some(
-            remaining_until(deadline).map_err(|e| CdpError::PreDispatch(e.to_string()))?,
-        ))
-        .map_err(|e| CdpError::PreDispatch(e.to_string()))?;
     let request =
         format!("GET /json/list HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
-    stream
-        .write_all(request.as_bytes())
-        .and_then(|()| stream.flush())
+    write_all_deadline(&mut stream, request.as_bytes(), deadline)
         .map_err(|e| CdpError::PreDispatch(e.to_string()))?;
 
     let mut raw = Vec::new();
@@ -336,10 +330,6 @@ impl CdpSession {
         let deadline = Instant::now() + IO_TIMEOUT;
         let stream = TcpStream::connect_timeout(&parsed.addr, IO_TIMEOUT)
             .map_err(|e| CdpError::PreDispatch(e.to_string()))?;
-        let rem = remaining_until(deadline).map_err(|e| CdpError::PreDispatch(e.to_string()))?;
-        stream
-            .set_write_timeout(Some(rem))
-            .map_err(|e| CdpError::PreDispatch(e.to_string()))?;
         let mut writer = stream
             .try_clone()
             .map_err(|e| CdpError::PreDispatch(e.to_string()))?;
@@ -358,9 +348,7 @@ impl CdpSession {
              Sec-WebSocket-Version: 13\r\n\r\n",
             parsed.path, parsed.host_header, ws_key
         );
-        writer
-            .write_all(upgrade.as_bytes())
-            .and_then(|()| writer.flush())
+        write_all_deadline(&mut writer, upgrade.as_bytes(), deadline)
             .map_err(|e| CdpError::PreDispatch(e.to_string()))?;
 
         let status = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES, deadline)
@@ -621,33 +609,35 @@ impl CdpSession {
         payload: &[u8],
         deadline: Instant,
     ) -> Result<(), CdpError> {
-        let rem = remaining_until(deadline).map_err(|_| CdpError::Timeout)?;
-        self.writer.set_write_timeout(Some(rem))?;
         let mask_bytes = Uuid::new_v4().as_bytes()[0..4]
             .try_into()
             .unwrap_or([0x12, 0x34, 0x56, 0x78]);
-        let mut header = Vec::with_capacity(14);
-        header.push(0x80 | (opcode & 0x0F));
+        let mut frame = Vec::with_capacity(14 + payload.len());
+        frame.push(0x80 | (opcode & 0x0F));
         let len = payload.len();
         if len < 126 {
-            header.push(0x80 | u8::try_from(len).unwrap_or(0));
+            frame.push(0x80 | u8::try_from(len).unwrap_or(0));
         } else if let Ok(short_len) = u16::try_from(len) {
-            header.push(0x80 | 0x7E);
-            header.extend_from_slice(&short_len.to_be_bytes());
+            frame.push(0x80 | 0x7E);
+            frame.extend_from_slice(&short_len.to_be_bytes());
         } else {
-            header.push(0x80 | 0x7F);
-            header.extend_from_slice(&(len as u64).to_be_bytes());
+            frame.push(0x80 | 0x7F);
+            frame.extend_from_slice(&(len as u64).to_be_bytes());
         }
-        header.extend_from_slice(&mask_bytes);
-        self.writer.write_all(&header)?;
-
-        let mut masked = Vec::with_capacity(len);
+        frame.extend_from_slice(&mask_bytes);
         for (idx, &byte) in payload.iter().enumerate() {
-            masked.push(byte ^ mask_bytes[idx & 3]);
+            frame.push(byte ^ mask_bytes[idx & 3]);
         }
-        self.writer.write_all(&masked)?;
-        self.writer.flush()?;
-        Ok(())
+        write_all_deadline(&mut self.writer, &frame, deadline).map_err(|err| {
+            if matches!(
+                err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) {
+                CdpError::Timeout
+            } else {
+                CdpError::Io(err)
+            }
+        })
     }
 
     fn read_text_message(&mut self, deadline: Instant) -> Result<String, CdpError> {
@@ -696,9 +686,7 @@ impl CdpSession {
     }
 
     fn read_exact_deadline(&mut self, buf: &mut [u8], deadline: Instant) -> Result<(), CdpError> {
-        let rem = remaining_until(deadline).map_err(|_| CdpError::Timeout)?;
-        self.reader.get_ref().set_read_timeout(Some(rem))?;
-        self.reader.read_exact(buf).map_err(|err| {
+        proto_read_exact_deadline(&mut self.reader, buf, deadline).map_err(|err| {
             if matches!(
                 err.kind(),
                 io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock

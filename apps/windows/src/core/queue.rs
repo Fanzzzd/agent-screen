@@ -4,7 +4,7 @@
 
 use super::{CoreError, ManagedDisplay, WindowsCore, parse_request};
 use crate::win::cursor_guard::build_guard_layout;
-use crate::win::input::{LoanPermit, is_protected_process_name};
+use crate::win::input::{LoanPermit, UserHandsSnapshot, is_protected_process_name};
 use agent_screen_mcp::protocol::InputQueueRequest;
 use agent_screen_model::autonomy::{self, Crossing, Decision, Mode, Setting, Subject};
 use agent_screen_model::input_queue::{Action, EnqueueError, Owner, Queue, RequestId, Status};
@@ -34,6 +34,7 @@ impl TargetPolicy {
 pub(super) struct InputQueueState {
     pub(super) queue: Queue,
     pub(super) setting: Setting,
+    pub(super) last_observed_input_stamp: Option<u64>,
     pub(super) last_observed_idle_ms: Option<u64>,
     pub(super) interrupted: bool,
     #[cfg(test)]
@@ -56,6 +57,7 @@ impl InputQueueState {
         Self {
             queue: Queue::default(),
             setting,
+            last_observed_input_stamp: None,
             last_observed_idle_ms: None,
             interrupted: false,
             #[cfg(test)]
@@ -81,20 +83,23 @@ impl InputQueueState {
         }
     }
 
-    fn effective_hands(&self, probed: Hands) -> Hands {
-        let mut hands = {
+    fn effective_hands(&self, probed: UserHandsSnapshot) -> (Hands, Option<u64>) {
+        let (mut hands, stamp) = {
             #[cfg(test)]
             {
-                self.test_hands.unwrap_or(probed)
+                match self.test_hands {
+                    Some(h) => (h, None),
+                    None => (probed.hands, probed.last_input_stamp),
+                }
             }
             #[cfg(not(test))]
             {
-                probed
+                (probed.hands, probed.last_input_stamp)
             }
         };
         hands.unrestricted = self.setting.unrestricted;
         hands.interrupted = hands.interrupted || self.interrupted;
-        hands
+        (hands, stamp)
     }
 
     pub(super) fn peer_label(owner: &Owner) -> String {
@@ -213,7 +218,8 @@ impl WindowsCore {
         reconcile_queue(&mut qs, now);
         let allowed = qs.queue.allow_matching(approval, now, |_| true);
         if allowed {
-            let hands = qs.effective_hands(probed);
+            let (hands, stamp) = qs.effective_hands(probed);
+            qs.last_observed_input_stamp = stamp;
             qs.last_observed_idle_ms = Some(hands.idle_ms);
         }
         reconcile_queue(&mut qs, now);
@@ -384,16 +390,22 @@ impl WindowsCore {
         let now = qs.now_ms();
         reconcile_queue(&mut qs, now);
 
-        let mut hands = qs.effective_hands(probed);
-        let new_input = qs
-            .last_observed_idle_ms
-            .is_some_and(|prev| hands.idle_ms < prev);
+        let (mut hands, stamp) = qs.effective_hands(probed);
+        let new_input = match (qs.last_observed_input_stamp, stamp) {
+            (Some(prev), Some(curr)) => prev != curr,
+            // Fail closed if OS timestamp probing stops working while a grant is open.
+            (Some(_), None) => true,
+            _ => qs
+                .last_observed_idle_ms
+                .is_some_and(|prev| hands.idle_ms < prev),
+        };
         let physical_activity = hands.button_down
             || hands.key_down
             || hands.composing
             || hands.locked
             || (!hands.unrestricted && (hands.secure_input || hands.system_prompt))
             || new_input;
+        qs.last_observed_input_stamp = stamp;
         qs.last_observed_idle_ms = Some(hands.idle_ms);
         if physical_activity && qs.queue.grant().is_some() {
             if qs.queue.mode_grant().is_some() {

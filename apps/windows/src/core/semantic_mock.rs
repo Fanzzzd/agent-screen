@@ -1,7 +1,7 @@
 use super::backend::HostBackend;
 use crate::win::capture::{CaptureCapabilities, CaptureError, CapturedFrame};
 use crate::win::ccd::{ActiveDisplay, CcdError, ScreenRect};
-use crate::win::input::LoanPermit;
+use crate::win::input::{LoanPermit, UserHandsSnapshot};
 use crate::win::sudovda::{
     AdapterLuid, EXPECTED_PROTOCOL, ProtocolVersion, SudoVdaError, VirtualDisplayAddOut,
     VirtualDisplayAddParams, VirtualDisplayWatchdog, WinGuid,
@@ -29,6 +29,7 @@ pub(crate) struct SemanticState {
     pub(crate) elevated_pids: HashSet<u32>,
     pub(crate) process_names: HashMap<u32, String>,
     pub(crate) hands: Hands,
+    pub(crate) last_input_stamp: Option<u64>,
     pub(crate) post_clicks: Vec<(u64, i32, i32, MouseButton, u8)>,
     pub(crate) post_moves: Vec<(u64, i32, i32)>,
     pub(crate) post_buttons: Vec<(u64, i32, i32, MouseButton, bool)>,
@@ -534,10 +535,14 @@ impl HostBackend for SemanticMockBackend {
         self.state.lock().process_names.get(&pid).cloned()
     }
 
-    fn probe_user_hands(&self, unrestricted: bool) -> Hands {
-        let mut h = self.state.lock().hands;
+    fn probe_user_hands(&self, unrestricted: bool) -> UserHandsSnapshot {
+        let st = self.state.lock();
+        let mut h = st.hands;
         h.unrestricted = unrestricted;
-        h
+        UserHandsSnapshot {
+            hands: h,
+            last_input_stamp: st.last_input_stamp,
+        }
     }
 
     fn update_cursor_guard(&self, layout: GuardLayout) {

@@ -11,9 +11,9 @@ use crate::win::ccd::{
 use crate::win::cdp::{CdpError, CdpSession};
 use crate::win::cursor_guard::WindowsCursorGuard;
 use crate::win::input::{
-    LoanPermit, is_process_elevated, post_drag_screen, post_mouse_button_screen, post_move_screen,
-    post_scroll_screen, probe_user_hands, process_image_name, send_input_click, send_input_drag,
-    send_input_hold_key, send_input_key_chord, send_input_scroll, send_input_text,
+    LoanPermit, UserHandsSnapshot, is_process_elevated, post_drag_screen, post_mouse_button_screen,
+    post_move_screen, post_scroll_screen, probe_user_hands, process_image_name, send_input_click,
+    send_input_drag, send_input_hold_key, send_input_key_chord, send_input_scroll, send_input_text,
 };
 use crate::win::sudovda::{
     AdapterLuid, ProtocolVersion, SudoVdaError, VirtualDisplayAddOut, VirtualDisplayAddParams,
@@ -328,10 +328,13 @@ pub trait HostBackend: Send + Sync {
         None
     }
 
-    fn probe_user_hands(&self, unrestricted: bool) -> Hands {
-        Hands {
-            unrestricted,
-            ..Hands::default()
+    fn probe_user_hands(&self, unrestricted: bool) -> UserHandsSnapshot {
+        UserHandsSnapshot {
+            hands: Hands {
+                unrestricted,
+                ..Hands::default()
+            },
+            last_input_stamp: None,
         }
     }
 
@@ -649,7 +652,7 @@ impl HostBackend for LiveWindowsBackend {
         process_image_name(pid)
     }
 
-    fn probe_user_hands(&self, unrestricted: bool) -> Hands {
+    fn probe_user_hands(&self, unrestricted: bool) -> UserHandsSnapshot {
         probe_user_hands(unrestricted)
     }
 

@@ -5,7 +5,7 @@ use super::backend::CdpAction;
 use super::input::display_point_to_screen;
 use super::{CoreError, ManagedDisplay, WindowsCore, parse_request};
 use crate::win::cdp::cdp_modifiers_mask;
-use crate::win::input::parse_modifier_vk;
+use crate::win::input::{parse_modifier_vk, wheel_delta_units};
 use crate::win::windows::{MouseButton, WindowInfo, parse_key_chord, window_belongs_to_display};
 use agent_screen_mcp::protocol::{
     ClickRequest, DisplayOnlyRequest, DragRequest, HoldKeyRequest, KeyRequest, MouseButtonRequest,
@@ -96,6 +96,22 @@ impl WindowsCore {
                 "CDP dispatch failed after delivery started: {err}"
             ))),
         }
+    }
+
+    fn find_any_window_at(
+        &self,
+        managed: &ManagedDisplay,
+        screen_x: i32,
+        screen_y: i32,
+    ) -> Result<Option<WindowInfo>, CoreError> {
+        let all = self
+            .backend
+            .list_windows()
+            .map_err(|e| CoreError::failed(e.to_string()))?;
+        let _ = self.sync_window_tracking(managed.display_id, &all, managed.bounds);
+        Ok(all
+            .into_iter()
+            .find(|w| !w.minimized && w.bounds.contains_point(screen_x, screen_y)))
     }
 
     fn find_window_at(
@@ -326,7 +342,16 @@ impl WindowsCore {
         let (to_sx, to_sy) = display_point_to_screen(managed.bounds, req.to_x, req.to_y)?;
         let target = self.resolve_window_at(&managed, from_sx, from_sy, req.from_x, req.from_y)?;
         let mut policy = self.check_target_policy(target.pid)?;
-        let dest_window = self.find_window_at(&managed, to_sx, to_sy)?;
+        // Resolve the top-most window at the drop point across ALL monitors so a
+        // straddling user or protected window cannot receive a drop unchecked.
+        let dest_window = self.find_any_window_at(&managed, to_sx, to_sy)?;
+        if let Some(dest) = dest_window.as_ref()
+            && !window_belongs_to_display(dest.bounds, managed.bounds)
+        {
+            return Err(CoreError::forbidden(
+                "drag destination hits a window that does not belong to this Agent Display",
+            ));
+        }
         let dest_pid = dest_window
             .as_ref()
             .filter(|w| w.pid != target.pid)
@@ -551,13 +576,15 @@ impl WindowsCore {
                 }
                 InputRoute::SendInput => {
                     let mods_key = modifier_vks_key(&modifier_vks);
+                    let dx_units = wheel_delta_units(req.delta_x);
+                    let dy_units = wheel_delta_units(req.delta_y);
                     self.with_foreground_loan(
                         &managed,
                         target.pid,
                         None,
                         &format!(
-                            "scroll:{}:{mods_key}:{screen_x},{screen_y}:{:.2},{:.2}",
-                            target.hwnd, req.delta_x, req.delta_y
+                            "scroll:{}:{mods_key}:{screen_x},{screen_y}:{dx_units},{dy_units}",
+                            target.hwnd
                         ),
                         format!("modified scroll on {}", target.title),
                         req.purpose.as_deref(),

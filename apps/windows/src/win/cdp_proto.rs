@@ -4,7 +4,7 @@
 
 use crate::win::windows::MouseButton;
 use base64::Engine as _;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,60 @@ pub(super) fn remaining_until(deadline: Instant) -> io::Result<Duration> {
         ));
     }
     Ok(deadline.saturating_duration_since(now))
+}
+
+/// Write `buf` completely and flush while recomputing the socket write timeout
+/// before every underlying syscall so slow peers cannot exceed `deadline`.
+pub(super) fn write_all_deadline(
+    writer: &mut TcpStream,
+    mut buf: &[u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        let rem = remaining_until(deadline)?;
+        writer.set_write_timeout(Some(rem))?;
+        match writer.write(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole buffer to CDP stream",
+                ));
+            }
+            Ok(n) => buf = &buf[n..],
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    let rem = remaining_until(deadline)?;
+    writer.set_write_timeout(Some(rem))?;
+    writer.flush()
+}
+
+/// Fill `buf` completely while recomputing the socket read timeout before every
+/// underlying read so incremental trickle responses cannot exceed `deadline`.
+pub(super) fn read_exact_deadline(
+    reader: &mut BufReader<TcpStream>,
+    mut buf: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        if reader.buffer().is_empty() {
+            let rem = remaining_until(deadline)?;
+            reader.get_ref().set_read_timeout(Some(rem))?;
+        }
+        match reader.read(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF reading CDP stream",
+                ));
+            }
+            Ok(n) => buf = &mut buf[n..],
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 /// Read a single `\n`-terminated line without ever allocating more than `max_bytes`
