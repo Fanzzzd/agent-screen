@@ -1,6 +1,8 @@
 //! Starts or finds the target process and arms its window catch.
 
-use super::first_window::{hide_while_starting, reserve_launch_windows};
+use super::first_window::{
+    Placement, hide_while_starting, launch_recovery, reserve_launch_windows, show_on_display,
+};
 use super::open_window::open_window;
 use super::running::{note_launching, spawn_piped_browser, unclaim_and_already_running};
 use super::watch::LATE_WINDOW_WAIT;
@@ -141,14 +143,24 @@ pub(super) async fn launch_now(
     if !s.was_running {
         claim_cold_start(core, id, pid, start, cx);
     }
-    // OmniWM can admit a first window in the gap between macOS creating it
-    // and the catch claiming its exact ID. Reserve new windows of this
-    // process with the provider before opening or catching its window.
-    let _window_owner = reserve_launch_windows(pid, windowless, cx).await;
-    // NSApp.activate can unhide a launching app while the catch waits for its
-    // AX observer. Keep it hidden until the window is already on its display.
+    // NSApp.activate can unhide a launching app while a provider wait or the
+    // catch is still pending. Start hiding before waiting for admission.
     let hide = !s.was_running && !windowless;
-    let hide_loop = hide.then(|| hide_while_starting(pid, cx));
+    let mut hide_guard = hide.then(|| hide_while_starting(pid, cx));
+    // The process is known now; a window from `open` may already exist, but
+    // hidden. The provider's owner reservation covers windows created from
+    // here on, and the exact-window claim still gates moving any window. A
+    // refusal is not an unsupported provider: future windows are unprotected.
+    let _window_owner = match reserve_launch_windows(pid, windowless, cx).await {
+        Ok(owner) => owner,
+        Err(error) => {
+            if let Some(guard) = hide_guard.take() {
+                guard.stop().await;
+            }
+            let detail = format!("Agent Screen could not reserve its windows with OmniWM: {error}");
+            return Err(ControlError::failed(launch_recovery(name, &detail, hide)));
+        }
+    };
     // A starting app takes accessibility observers only once it has set
     // up; until then, try again, and move any window that beats it.
     let catching = Catching {
@@ -170,20 +182,27 @@ pub(super) async fn launch_now(
         catch.is_some()
     );
     if single_instance_risk && off(cx, process_origin.quit_check(pid)).await {
+        if let Some(guard) = hide_guard.take() {
+            guard.stop().await;
+        }
         return unclaim_and_already_running(core, id, pid, name, &s.instances_before, cx).await;
     }
     // Started hidden: once its windows sit on the display, show them there.
     if !s.was_running && !windowless {
-        show_on_display(
+        let placement = show_on_display(
             pid,
             s.bounds,
             s.catcher.id,
             s.before.clone(),
             s.catcher.tabs.clone(),
-            hide_loop,
+            hide_guard.take(),
             cx,
         )
         .await;
+        if placement == Placement::Incomplete {
+            let detail = "Agent Screen could not place its windows on the display after retrying";
+            return Err(ControlError::failed(launch_recovery(name, detail, true)));
+        }
     }
 
     open_window(
@@ -576,56 +595,6 @@ impl Catching<'_> {
         }
         catch
     }
-}
-
-async fn show_on_display(
-    pid: i32,
-    bounds: crate::model::Rect,
-    display: DisplayId,
-    before: std::collections::HashSet<u32>,
-    tabs: TabGuard,
-    hide_loop: Option<gpui::Task<()>>,
-    cx: &mut AsyncApp,
-) {
-    for _ in 0..150 {
-        // Browsers show themselves as they start, which draws their
-        // first window on the user's screen: hide them again until it
-        // sits on the display.
-        let before = before.clone();
-        let tabs = tabs.clone();
-        let moved = off(cx, move || {
-            if !app::is_hidden(pid) {
-                app::hide(pid);
-            }
-            // The AX element can lag the WindowServer entry. Claim from the
-            // WindowServer inventory first so OmniWM withholds the window
-            // before its first admission.
-            for window_id in cg::on_screen_ids_where(|p, layer, bounds| {
-                p == pid && layer == 0 && bounds.width > 40.0 && bounds.height > 40.0
-            }) {
-                if !before.contains(&window_id) && !tabs.blocks(WindowTarget { pid, window_id }) {
-                    crate::mac::claims::claim(window_id, display);
-                }
-            }
-            let moved = ax::move_all_into(pid, bounds);
-            // AX reports its write before WindowServer lists the new frame.
-            // Keep the app hidden until every normal window is on the display.
-            if moved > 0 && cg::all_windows_in(pid, bounds) {
-                moved
-            } else {
-                0
-            }
-        })
-        .await;
-        if moved > 0 {
-            break;
-        }
-        cx.background_executor()
-            .timer(Duration::from_millis(20))
-            .await;
-    }
-    drop(hide_loop);
-    off(cx, move || app::unhide(pid)).await;
 }
 
 /// One launch's process watch, shared by the scan before the launch and the
