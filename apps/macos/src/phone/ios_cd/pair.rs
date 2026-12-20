@@ -1,5 +1,4 @@
-//! USB iPhone pairing (`LockdownClient::pair` + `UsbmuxdConnection::save_pair_record`)
-//! and AMFI Developer Mode check/reveal (`AmfiClient::reveal_developer_mode_option_in_ui`).
+//! USB iPhone trust through macOS and Developer Mode checks through AMFI.
 //!
 //! Never calls `AmfiClient::enable_developer_mode`: that triggers an unattended
 //! device restart and fails on passcode-protected phones (Fable §1a).
@@ -7,7 +6,6 @@
 use agent_screen_model::ios_coredevice::CdStage;
 use idevice::provider::UsbmuxdProvider;
 use idevice::services::amfi::AmfiClient;
-use idevice::services::lockdown::LockdownClient;
 use idevice::usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection, UsbmuxdDevice};
 use idevice::{IdeviceError, IdeviceService};
 use parking_lot::Mutex;
@@ -15,12 +13,10 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-const PAIRING_TIMEOUT: Duration = Duration::from_secs(90);
 const AMFI_TIMEOUT: Duration = Duration::from_secs(10);
-const HOST_NAME: &str = "Agent Screen";
 const CLIENT_LABEL: &str = "agent-screen";
 
-/// Result of attempting to pair a USB iPhone via `LockdownClient::pair`.
+/// Result of attempting to pair a USB iPhone through macOS.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PairOutcome {
     /// Pair record created and persisted in usbmuxd.
@@ -179,7 +175,9 @@ pub(crate) fn clear_denied(udid: &str) {
 
 /// Claim the single pairing loop slot for `udid`; `false` if one already runs.
 pub(crate) fn try_begin_pairing(udid: &str) -> bool {
-    with_state(udid, |s| !std::mem::replace(&mut s.pairing, true))
+    with_state(udid, |s| {
+        !s.denied && !std::mem::replace(&mut s.pairing, true)
+    })
 }
 
 pub(crate) fn end_pairing(udid: &str) {
@@ -200,123 +198,33 @@ pub(crate) fn clear(udid: &str) {
     pair_states().lock().remove(udid);
 }
 
-/// Read-only check for whether usbmuxd already stores a valid pair record for `udid`.
-pub(crate) async fn has_pair_record(udid: &str) -> Result<bool, String> {
-    let mut mux = connect_usbmuxd()
+fn trust_status(status: u32) -> PairOutcome {
+    match status {
+        0 => PairOutcome::Paired,
+        0xe800_0096 => PairOutcome::Pending,
+        0xe800_0095 => PairOutcome::Denied,
+        0xe800_001a | 0xe800_0081 => PairOutcome::Locked,
+        0xe800_0084 => PairOutcome::NotConnected("USB iPhone disconnected".into()),
+        _ => PairOutcome::Failed(format!("MobileDevice pairing failed ({status:#x})")),
+    }
+}
+
+fn pair_usb_device(udid: &str) -> PairOutcome {
+    unsafe extern "C" {
+        fn ASPairUSBDevice(udid: *const std::ffi::c_char) -> u32;
+    }
+    let Ok(identifier) = std::ffi::CString::new(udid) else {
+        return PairOutcome::Failed("Invalid USB device identifier".into());
+    };
+    // SAFETY: the NUL-terminated identifier lives through this synchronous call.
+    trust_status(unsafe { ASPairUSBDevice(identifier.as_ptr()) })
+}
+
+pub(crate) async fn request_pairing(udid: &str) -> PairOutcome {
+    let udid = udid.to_owned();
+    tokio::task::spawn_blocking(move || pair_usb_device(&udid))
         .await
-        .map_err(|e| format!("usbmuxd connect failed: {e}"))?;
-    match mux.get_pair_record(udid).await {
-        Ok(_) => Ok(true),
-        Err(IdeviceError::UnexpectedResponse(_) | IdeviceError::NotFound) => Ok(false),
-        Err(err) => {
-            tracing::debug!("ios_cd {udid}: get_pair_record returned {err}");
-            Ok(false)
-        }
-    }
-}
-
-/// A fresh upper-case `HostID` for one pairing attempt; reuse it across the
-/// re-sent `Pair` requests of that attempt so iOS shows one Trust dialog.
-pub(crate) fn new_host_id() -> String {
-    uuid::Uuid::new_v4().to_string().to_uppercase()
-}
-
-/// Initiate USB Trust pairing via `LockdownClient::pair` with `host_id` and persist
-/// the resulting pair record into usbmuxd via `UsbmuxdConnection::save_pair_record`.
-pub(crate) async fn request_pairing(udid: &str, host_id: &str) -> PairOutcome {
-    let provider = match provider_for_udid(udid).await {
-        Ok(p) => p,
-        Err(IdeviceError::DeviceNotFound) => {
-            return PairOutcome::NotConnected(format!("USB iPhone {udid} not found in usbmuxd"));
-        }
-        Err(e) => {
-            tracing::warn!("ios_cd {udid}: usbmuxd lookup before pairing failed: {e}");
-            return PairOutcome::Failed(format!("usbmuxd lookup failed: {e}"));
-        }
-    };
-
-    let system_buid = match connect_usbmuxd().await {
-        Ok(mut mux) => match mux.get_buid().await {
-            Ok(buid) => buid,
-            Err(e) => {
-                tracing::warn!("ios_cd {udid}: usbmuxd get_buid failed: {e}");
-                return PairOutcome::Failed(format!("usbmuxd ReadBUID failed: {e}"));
-            }
-        },
-        Err(e) => {
-            tracing::warn!("ios_cd {udid}: usbmuxd connect for ReadBUID failed: {e}");
-            return PairOutcome::Failed(format!("usbmuxd connect failed: {e}"));
-        }
-    };
-
-    let mut lockdown = match LockdownClient::connect(&provider).await {
-        Ok(c) => c,
-        Err(IdeviceError::DeviceNotFound) => {
-            return PairOutcome::NotConnected(format!("USB iPhone {udid} disconnected"));
-        }
-        Err(IdeviceError::PasswordProtected | IdeviceError::DeviceLocked) => {
-            return PairOutcome::Locked;
-        }
-        Err(e) => {
-            tracing::warn!("ios_cd {udid}: LockdownClient::connect for pairing failed: {e}");
-            return PairOutcome::Failed(format!("lockdown connect failed: {e}"));
-        }
-    };
-
-    tracing::info!("ios_cd {udid}: requesting Trust pairing via LockdownClient::pair");
-    let pair_res = tokio::time::timeout(
-        PAIRING_TIMEOUT,
-        lockdown.pair(host_id.to_string(), system_buid, Some(HOST_NAME)),
-    )
-    .await;
-
-    let pairing_file = match pair_res {
-        Ok(Ok(pf)) => pf,
-        Ok(Err(IdeviceError::UserDeniedPairing)) => {
-            tracing::info!("ios_cd {udid}: user denied pairing trust");
-            return PairOutcome::Denied;
-        }
-        Ok(Err(IdeviceError::PasswordProtected | IdeviceError::DeviceLocked)) => {
-            tracing::info!("ios_cd {udid}: device locked during pairing");
-            return PairOutcome::Locked;
-        }
-        Ok(Err(IdeviceError::PairingDialogResponsePending)) | Err(_) => {
-            tracing::info!("ios_cd {udid}: pairing trust dialog still pending");
-            return PairOutcome::Pending;
-        }
-        Ok(Err(IdeviceError::DeviceNotFound)) => {
-            return PairOutcome::NotConnected(format!("USB iPhone {udid} disconnected"));
-        }
-        Ok(Err(e)) => {
-            tracing::warn!("ios_cd {udid}: LockdownClient::pair failed: {e}");
-            return PairOutcome::Failed(format!("pairing failed: {e}"));
-        }
-    };
-
-    let raw_bytes = match pairing_file.serialize() {
-        Ok(b) => b,
-        Err(e) => {
-            tracing::warn!("ios_cd {udid}: failed to serialize pairing record: {e}");
-            return PairOutcome::Failed(format!("serialize pair record failed: {e}"));
-        }
-    };
-
-    match connect_usbmuxd().await {
-        Ok(mut mux) => match mux.save_pair_record(udid, raw_bytes).await {
-            Ok(()) => {
-                tracing::info!("ios_cd {udid}: saved pair record in usbmuxd");
-                PairOutcome::Paired
-            }
-            Err(e) => {
-                tracing::warn!("ios_cd {udid}: usbmuxd save_pair_record failed: {e}");
-                PairOutcome::Failed(format!("save_pair_record failed: {e}"))
-            }
-        },
-        Err(e) => {
-            tracing::warn!("ios_cd {udid}: usbmuxd connect for save_pair_record failed: {e}");
-            PairOutcome::Failed(format!("usbmuxd connect failed: {e}"))
-        }
-    }
+        .unwrap_or_else(|err| PairOutcome::Failed(format!("USB pairing task failed: {err}")))
 }
 
 /// Check Developer Mode status via `AmfiClient::get_developer_mode_status`.
@@ -342,9 +250,7 @@ pub(crate) async fn check_developer_mode_with_provider(
     match tokio::time::timeout(AMFI_TIMEOUT, fut).await {
         Ok(Ok(true)) => DevModeStatus::Enabled,
         Ok(Ok(false)) => DevModeStatus::Disabled,
-        Ok(Err(IdeviceError::PasswordProtected | IdeviceError::DeviceLocked)) => {
-            DevModeStatus::Locked
-        }
+        Ok(Err(err)) if crate::phone::ios_usb::is_locked(&err) => DevModeStatus::Locked,
         Ok(Err(IdeviceError::DeviceNotFound)) => {
             DevModeStatus::NotConnected(format!("USB iPhone {} disconnected", provider.udid))
         }
@@ -385,9 +291,7 @@ pub(crate) async fn reveal_developer_mode(udid: &str) -> Result<(), PairOutcome>
             tracing::info!("ios_cd {udid}: revealed Developer Mode switch in iOS Settings");
             Ok(())
         }
-        Ok(Err(IdeviceError::PasswordProtected | IdeviceError::DeviceLocked)) => {
-            Err(PairOutcome::Locked)
-        }
+        Ok(Err(err)) if crate::phone::ios_usb::is_locked(&err) => Err(PairOutcome::Locked),
         Ok(Err(IdeviceError::DeviceNotFound)) => Err(PairOutcome::NotConnected(format!(
             "USB iPhone {udid} disconnected"
         ))),
@@ -403,5 +307,34 @@ pub(crate) async fn reveal_developer_mode(udid: &str) -> Result<(), PairOutcome>
                 "reveal Developer Mode timed out".into(),
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_usb_device_never_pairs_another_phone() {
+        assert!(matches!(
+            pair_usb_device("e2e-no-such-udid"),
+            PairOutcome::NotConnected(_)
+        ));
+    }
+
+    #[test]
+    fn denied_trust_waits_for_an_explicit_retry() {
+        let id = "e2e-denied-trust";
+        assert!(try_begin_pairing(id));
+        assert_eq!(trust_status(0xe800_0096), PairOutcome::Pending);
+        assert_eq!(trust_status(0xe800_001a), PairOutcome::Locked);
+        assert!(apply_outcome(id, &trust_status(0xe800_0095)));
+        end_pairing(id);
+        assert!(!try_begin_pairing(id));
+        clear_denied(id);
+        assert!(try_begin_pairing(id));
+        assert_eq!(trust_status(0), PairOutcome::Paired);
+        assert!(matches!(trust_status(u32::MAX), PairOutcome::Failed(_)));
+        clear(id);
     }
 }

@@ -46,7 +46,6 @@ idevice = { version = "0.1.68", default-features = false, features = [
     "ring",
     "usbmuxd",
     "tcp",
-    "pair",
     "amfi",
     "cryptexd",
     "mobile_image_mounter",

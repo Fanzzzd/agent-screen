@@ -80,7 +80,7 @@ pub(crate) async fn open_tunnel(udid: &str) -> Result<TunnelConn, DdiOpError> {
 
 fn map_tunnel_err(err: IdeviceError) -> DdiOpError {
     match err {
-        IdeviceError::DeviceLocked | IdeviceError::PasswordProtected => DdiOpError::Locked,
+        err if crate::phone::ios_usb::is_locked(&err) => DdiOpError::Locked,
         IdeviceError::DeveloperModeNotEnabled => DdiOpError::DeveloperModeOff,
         other => DdiOpError::Failure(CdFailure::UsbLost {
             detail: format!("CoreDevice tunnel failed: {other}"),

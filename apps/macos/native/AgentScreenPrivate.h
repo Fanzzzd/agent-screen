@@ -9,6 +9,9 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+// Requests trust for the USB device with this identifier. Returns a MobileDevice status.
+uint32_t ASPairUSBDevice(const char *udid);
+
 // MARK: - CGVirtualDisplay (private CoreGraphics classes)
 //
 // The same interface DeskPad and BetterDisplay use. A display exists for as

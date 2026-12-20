@@ -1,6 +1,6 @@
 //! iOS 27+ `CoreDevice` control engine.
 //!
-//! Powered by pure-Rust `idevice` over stock macOS `/var/run/usbmuxd`:
+//! macOS handles USB trust. `idevice` connects over `/var/run/usbmuxd`:
 //! `CoreDeviceProxy` -> `jktcp` userspace TCP/UDP tunnel (`mss = 1440`) ->
 //! `CryptexdClient` + Apple TSS `27B52` DDI mount -> `DisplayServiceClient`
 //! plaintext RTP/HEVC decoded via VideoToolbox + `UniversalHidServiceClient`
@@ -185,57 +185,23 @@ fn spawn_pairing_loop(udid: String, changed: Changed) {
         return;
     }
     let _task = session::rt().spawn(async move {
-        let host_id = pair::new_host_id();
-        let outcome = pair::request_pairing(&udid, &host_id).await;
-        if pair::apply_outcome(&udid, &outcome) {
-            changed();
-        }
-        match outcome {
-            pair::PairOutcome::Paired => {
+        for _ in 0..PAIR_POLL_MAX_STEPS {
+            let outcome = pair::request_pairing(&udid).await;
+            if pair::apply_outcome(&udid, &outcome) || outcome == pair::PairOutcome::Paired {
                 changed();
             }
-            pair::PairOutcome::Pending | pair::PairOutcome::Locked => {
-                for _ in 0..PAIR_POLL_MAX_STEPS {
+            match outcome {
+                pair::PairOutcome::Pending | pair::PairOutcome::Locked => {
                     tokio::time::sleep(PAIR_POLL_INTERVAL).await;
-                    match pair::has_pair_record(&udid).await {
-                        Ok(true) => {
-                            let _ = pair::apply_outcome(&udid, &pair::PairOutcome::Paired);
-                            changed();
-                            break;
-                        }
-                        Ok(false) => {
-                            // Re-check if the phone is still attached; stop early if unplugged.
-                            if pair::find_usb_device(&udid).await.is_err() {
-                                break;
-                            }
-                            let retry = pair::request_pairing(&udid, &host_id).await;
-                            let state_changed = pair::apply_outcome(&udid, &retry);
-                            if state_changed {
-                                changed();
-                            }
-                            match retry {
-                                pair::PairOutcome::Paired => {
-                                    changed();
-                                    break;
-                                }
-                                pair::PairOutcome::Denied | pair::PairOutcome::NotConnected(_) => {
-                                    break;
-                                }
-                                pair::PairOutcome::Pending
-                                | pair::PairOutcome::Locked
-                                | pair::PairOutcome::Failed(_) => {}
-                            }
-                        }
-                        Err(err) => {
-                            tracing::debug!("ios_cd {udid}: has_pair_record poll error: {err}");
-                            break;
-                        }
-                    }
                 }
+                pair::PairOutcome::Failed(err) => {
+                    tracing::warn!("{err}");
+                    break;
+                }
+                pair::PairOutcome::Paired
+                | pair::PairOutcome::Denied
+                | pair::PairOutcome::NotConnected(_) => break,
             }
-            pair::PairOutcome::Denied
-            | pair::PairOutcome::NotConnected(_)
-            | pair::PairOutcome::Failed(_) => {}
         }
         pair::end_pairing(&udid);
     });

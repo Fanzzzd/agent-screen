@@ -94,9 +94,7 @@ async fn inspect(
                 })
             }
             Ok(_) => Ok(InstalledDdi::None),
-            Err(IdeviceError::DeviceLocked | IdeviceError::PasswordProtected) => {
-                Err(DdiOpError::Locked)
-            }
+            Err(err) if crate::phone::ios_usb::is_locked(&err) => Err(DdiOpError::Locked),
             Err(err) => {
                 tracing::warn!(
                     "ios_cd {}: ImageMounter::copy_devices failed (continuing as unmounted): {err}",
@@ -105,9 +103,7 @@ async fn inspect(
                 Ok(InstalledDdi::None)
             }
         },
-        Err(IdeviceError::DeviceLocked | IdeviceError::PasswordProtected) => {
-            Err(DdiOpError::Locked)
-        }
+        Err(err) if crate::phone::ios_usb::is_locked(&err) => Err(DdiOpError::Locked),
         Err(err) => {
             tracing::warn!(
                 "ios_cd {}: ImageMounter::connect failed (continuing as unmounted): {err}",

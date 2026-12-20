@@ -81,7 +81,7 @@ pub(crate) struct MountReport {
 
 fn map_device_err(err: IdeviceError) -> DdiOpError {
     match err {
-        IdeviceError::DeviceLocked | IdeviceError::PasswordProtected => DdiOpError::Locked,
+        err if crate::phone::ios_usb::is_locked(&err) => DdiOpError::Locked,
         IdeviceError::DeveloperModeNotEnabled => DdiOpError::DeveloperModeOff,
         IdeviceError::Cryptexd(CryptexdError::RoutineFailed { routine, detail }) => {
             DdiOpError::Failure(CdFailure::DdiInstall { routine, detail })

@@ -45,7 +45,7 @@ The app bundles `adb` from Android SDK Platform-Tools r37.0.0 (`Contents/MacOS/a
 
 TLS trust anchors from webpki-roots 1.0.12 use CDLA-Permissive-2.0. The app includes the agreement in `Contents/Resources/webpki-roots-LICENSE.txt`.
 
-The app links [`idevice`](https://github.com/jkcoxson/idevice) for USB discovery, pairing, Developer Disk Image mounting, CoreDevice screen capture and HID input (`apps/macos/src/phone/ios_usb/` and `apps/macos/src/phone/ios_cd/`). `idevice` is used under the MIT License:
+The app links [`idevice`](https://github.com/jkcoxson/idevice) for USB discovery, Developer Disk Image mounting, CoreDevice screen capture and HID input (`apps/macos/src/phone/ios_usb/` and `apps/macos/src/phone/ios_cd/`). `idevice` is used under the MIT License:
 
 > MIT License
 >

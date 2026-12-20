@@ -7,6 +7,7 @@ use agent_screen_model::phone::{PhoneInfo, PhonePlatform, PhoneRoute, ios_usb_id
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+pub(super) use scan::is_locked;
 pub(crate) use topology::clear_route;
 
 pub(super) fn unsupported_note(os_version: Option<&str>) -> &'static str {

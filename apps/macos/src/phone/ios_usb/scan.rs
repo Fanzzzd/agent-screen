@@ -63,6 +63,20 @@ pub(super) fn dedup_usb_devices_max_id(devices: Vec<UsbmuxdDevice>) -> Vec<Usbmu
     out
 }
 
+fn locked_message(lower: &str) -> bool {
+    lower.contains("passwordprotected")
+        || lower.contains("devicelocked")
+        || lower.contains("device locked")
+}
+
+pub(crate) fn is_locked(err: &IdeviceError) -> bool {
+    match err {
+        IdeviceError::DeviceLocked => true,
+        IdeviceError::UnknownErrorType(message) => locked_message(&message.to_ascii_lowercase()),
+        _ => false,
+    }
+}
+
 /// The note discovery shows when lockdown refuses because the phone is
 /// locked or does not trust this Mac.
 pub(crate) fn lockdown_pairing_note(err: &IdeviceError) -> Option<String> {
@@ -70,15 +84,10 @@ pub(crate) fn lockdown_pairing_note(err: &IdeviceError) -> Option<String> {
         IdeviceError::InvalidHostID => {
             Some("Unlock your iPhone and tap Trust This Computer to connect.".to_string())
         }
-        IdeviceError::DeviceLocked => Some("Unlock your iPhone to connect over USB.".to_string()),
+        err if is_locked(err) => Some("Unlock your iPhone to connect over USB.".to_string()),
         IdeviceError::UnknownErrorType(msg) => {
             let lower = msg.to_ascii_lowercase();
-            if lower.contains("passwordprotected")
-                || lower.contains("devicelocked")
-                || lower.contains("device locked")
-            {
-                Some("Unlock your iPhone to connect over USB.".to_string())
-            } else if lower.contains("invalidhostid")
+            if lower.contains("invalidhostid")
                 || lower.contains("userdeniedpairing")
                 || lower.contains("pairing")
                 || lower.contains("trust")
@@ -145,9 +154,7 @@ pub(super) fn discover_via_usbmux() -> Result<UsbmuxScan, String> {
                 }
                 Err(err) => {
                     let lower = err.to_ascii_lowercase();
-                    let is_locked = lower.contains("passwordprotected")
-                        || lower.contains("devicelocked")
-                        || lower.contains("device locked");
+                    let is_locked = locked_message(&lower);
                     let is_trust = lower.contains("invalidhostid")
                         || lower.contains("userdeniedpairing")
                         || lower.contains("pairing")
@@ -292,12 +299,7 @@ async fn read_in_session(
 /// session with the pair record this Mac holds.
 fn session_refused(udid: &str, err: &IdeviceError) -> (bool, bool, Option<String>) {
     let note = lockdown_pairing_note(err);
-    let is_locked = matches!(
-        err,
-        IdeviceError::DeviceLocked | IdeviceError::PasswordProtected
-    ) || note
-        .as_deref()
-        .is_some_and(|n| n.contains("Unlock your iPhone to connect"));
+    let is_locked = is_locked(err);
     let is_invalid_host = matches!(err, IdeviceError::InvalidHostID);
     if note.is_none() && topology::should_warn(udid, LockdownWarn::Error) {
         tracing::warn!("ios_usb {udid}: lockdown start_session failed: {err}");
