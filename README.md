@@ -17,6 +17,7 @@ Agents run your real apps on separate virtual displays while you keep using your
 <a href="#install">Install</a> ·
 <a href="https://agentscreen.app/download">Download</a> ·
 <a href="docs/clients.md">MCP Clients</a> ·
+<a href="docs/windows-beta.md">Windows Beta</a> ·
 <a href="https://glama.ai/mcp/servers/Fanzzzd/agent-screen">Glama MCP</a> ·
 <a href="docs/DEVELOPMENT.md">Develop</a>
 </p>

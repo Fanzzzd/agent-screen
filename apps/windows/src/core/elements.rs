@@ -172,7 +172,7 @@ impl WindowsCore {
         params: &Map<String, Value>,
     ) -> Result<Map<String, Value>, CoreError> {
         let req: ElementActionRequest = parse_request(params)?;
-        let managed = self.live_owned_display(connection, req.display_id)?;
+        let managed = self.live_owned_display_for_action(connection, req.display_id)?;
         let win = self.resolve_display_window(&managed, req.window_id)?;
         let policy = self.check_target_policy(win.pid)?;
 

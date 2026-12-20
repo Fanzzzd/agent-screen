@@ -318,17 +318,41 @@ async fn write_json_line<W: AsyncWrite + Unpin>(writer: &mut W, value: &Value) -
 
 /// Listen on `pipe_name` (e.g. `\\.\pipe\agent-screen`) with a current-user-only DACL
 /// and serve concurrent v1/v2 clients until `shutdown` is cancelled.
-#[cfg(windows)]
 pub async fn run_named_pipe_server(
     pipe_name: String,
     core: Arc<WindowsCore>,
     shutdown: CancellationToken,
 ) -> io::Result<()> {
+    run_named_pipe_server_with_ready(pipe_name, core, shutdown, None).await
+}
+
+/// Listen on `pipe_name` and signal `ready` once the first pipe instance is bound
+/// (or immediately with the bind error if another daemon/UI already owns the pipe).
+#[cfg(windows)]
+pub async fn run_named_pipe_server_with_ready(
+    pipe_name: String,
+    core: Arc<WindowsCore>,
+    shutdown: CancellationToken,
+    ready: Option<std::sync::mpsc::Sender<io::Result<()>>>,
+) -> io::Result<()> {
     use crate::win::pipe_security::{OwnedSecurityDescriptor, client_process_id};
     use std::os::windows::io::AsHandle as _;
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 
-    let descriptor = Arc::new(OwnedSecurityDescriptor::current_user_only()?);
+    let notify_err = |ready: &Option<std::sync::mpsc::Sender<io::Result<()>>>, err: &io::Error| {
+        if let Some(tx) = ready {
+            tx.send(Err(io::Error::new(err.kind(), err.to_string())))
+                .ok();
+        }
+    };
+
+    let descriptor = match OwnedSecurityDescriptor::current_user_only() {
+        Ok(desc) => Arc::new(desc),
+        Err(err) => {
+            notify_err(&ready, &err);
+            return Err(err);
+        }
+    };
     let ledger = Arc::new(Ledger::default());
 
     let create_instance = |first: bool| -> io::Result<NamedPipeServer> {
@@ -343,7 +367,18 @@ pub async fn run_named_pipe_server(
         unsafe { opts.create_with_security_attributes_raw(&pipe_name, (&raw mut sa).cast()) }
     };
 
-    let mut server = create_instance(true)?;
+    let mut server = match create_instance(true) {
+        Ok(srv) => {
+            if let Some(tx) = ready {
+                tx.send(Ok(())).ok();
+            }
+            srv
+        }
+        Err(err) => {
+            notify_err(&ready, &err);
+            return Err(err);
+        }
+    };
     loop {
         let connected = tokio::select! {
             () = shutdown.cancelled() => break,
@@ -351,13 +386,27 @@ pub async fn run_named_pipe_server(
         };
         if let Err(err) = connected {
             tracing::warn!("control: named pipe accept error: {err}");
-            server = create_instance(false)?;
-            continue;
+            match create_instance(false) {
+                Ok(next) => {
+                    server = next;
+                    continue;
+                }
+                Err(next_err) => {
+                    shutdown.cancel();
+                    return Err(next_err);
+                }
+            }
         }
         let peer_pid = client_process_id(server.as_handle()).ok();
         tracing::debug!("control: accepted named pipe connection from pid {peer_pid:?}");
         let connected_pipe = server;
-        server = create_instance(false)?;
+        match create_instance(false) {
+            Ok(next) => server = next,
+            Err(next_err) => {
+                shutdown.cancel();
+                return Err(next_err);
+            }
+        }
 
         let core = core.clone();
         let ledger = ledger.clone();
@@ -370,16 +419,20 @@ pub async fn run_named_pipe_server(
     Ok(())
 }
 
+/// Listen on `pipe_name` (non-Windows stub that reports unsupported immediately).
 #[cfg(not(windows))]
-pub async fn run_named_pipe_server(
+pub async fn run_named_pipe_server_with_ready(
     _pipe_name: String,
     _core: Arc<WindowsCore>,
     _shutdown: CancellationToken,
+    ready: Option<std::sync::mpsc::Sender<io::Result<()>>>,
 ) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "Windows Named Pipe server is only available on Windows",
-    ))
+    let msg = "Windows Named Pipe server is only available on Windows";
+    if let Some(tx) = ready {
+        tx.send(Err(io::Error::new(io::ErrorKind::Unsupported, msg)))
+            .ok();
+    }
+    Err(io::Error::new(io::ErrorKind::Unsupported, msg))
 }
 
 #[cfg(test)]

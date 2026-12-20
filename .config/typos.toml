@@ -20,6 +20,8 @@ extend-exclude = [
 extend-ignore-re = [
     # Plural "PNGs" triggers a false split on "PN".
     "PNGs",
+    # Windows WMI/CIM class names (Win32_PnPEntity, Win32_PnPSignedDriver) trigger a false split on "Pn".
+    "Win32_PnP",
     # Intentional hyphenated compound ("mis-scan").
     "mis-scan",
     # Polish "nowe okno" (New Window) localization entry.

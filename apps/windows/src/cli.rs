@@ -1,7 +1,8 @@
 //! Command-line interface for the Windows Agent Screen binary (`mcp`, `diagnostics`, `state`).
 
-use crate::control::server::run_named_pipe_server;
+use crate::control::server::{run_named_pipe_server, run_named_pipe_server_with_ready};
 use crate::core::WindowsCore;
+use crate::ui::{UiTab, run_desktop_app};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -18,6 +19,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Launch the GPUI desktop shell alongside the Named Pipe control daemon
+    Ui {
+        /// Initial tab (`peek`, `viewer`, `approvals`, `setup`)
+        #[arg(long)]
+        tab: Option<String>,
+    },
+    /// Run the headless Named Pipe control daemon without opening the desktop UI
+    Serve,
     /// Serve the MCP pipe over stdio, or register/remove agent clients
     Mcp {
         /// Serve tools in this process over control protocol v1 (for tests)
@@ -82,12 +91,14 @@ pub fn run() -> u8 {
         }
     };
     match parsed.command {
+        Some(Command::Ui { tab }) => run_ui(tab.as_deref()),
+        Some(Command::Serve) => run_daemon(),
         Some(Command::Mcp { v1, command }) => run_mcp(v1, command),
         Some(Command::Diagnostics { json }) => run_diagnostics(json),
         Some(Command::State {
             command: StateCommand::Dump { instance },
         }) => run_state_dump(instance.as_deref()),
-        None => run_daemon(),
+        None => run_ui(None),
     }
 }
 
@@ -158,6 +169,90 @@ fn run_state_dump(instance: Option<&str>) -> u8 {
     }
 }
 
+fn run_ui(tab: Option<&str>) -> u8 {
+    let initial_tab = match tab {
+        Some(raw) => {
+            if let Some(parsed) = UiTab::parse(raw) {
+                parsed
+            } else {
+                write_stderr(&format!(
+                    "unknown --tab value {raw:?} (expected peek, viewer, approvals, or setup)\n"
+                ));
+                return 2;
+            }
+        }
+        None => UiTab::Peek,
+    };
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .try_init()
+        .ok();
+    let instance = agent_screen_mcp::endpoint::instance();
+    let core = Arc::new(WindowsCore::open(instance.as_deref()));
+    let pipe = daemon_pipe_name();
+    let shutdown = CancellationToken::new();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+
+    let server_core = Arc::clone(&core);
+    let server_shutdown = shutdown.clone();
+    let server_pipe = pipe.clone();
+    let server_thread = std::thread::Builder::new()
+        .name("agent-screen-win-pipe".into())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    tracing::error!(%err, "failed to start Windows control runtime");
+                    ready_tx.send(Err(err)).ok();
+                    server_shutdown.cancel();
+                    return;
+                }
+            };
+            if let Err(err) = runtime.block_on(run_named_pipe_server_with_ready(
+                server_pipe,
+                server_core,
+                server_shutdown.clone(),
+                Some(ready_tx),
+            )) {
+                tracing::error!(%err, "Windows control pipe server stopped");
+                server_shutdown.cancel();
+            }
+        });
+    let server_handle = match server_thread {
+        Ok(handle) => handle,
+        Err(err) => {
+            write_stderr(&format!("failed to start control server thread: {err}\n"));
+            return 1;
+        }
+    };
+
+    match ready_rx.recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            write_stderr(&format!(
+                "failed to bind Windows control pipe {pipe:?}: {err}\nAnother Agent Screen daemon or UI instance may already be running.\n"
+            ));
+            shutdown.cancel();
+            server_handle.join().ok();
+            return 1;
+        }
+        Err(_) => {
+            write_stderr("Windows control pipe server exited before signaling readiness\n");
+            shutdown.cancel();
+            server_handle.join().ok();
+            return 1;
+        }
+    }
+
+    run_desktop_app(core, shutdown.clone(), initial_tab);
+    shutdown.cancel();
+    server_handle.join().ok();
+    0
+}
+
 fn run_daemon() -> u8 {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -206,6 +301,8 @@ mod tests {
     #[test]
     fn cli_parses_mcp_diagnostics_and_state_subcommands() {
         assert!(parse_args(["AgentScreen"]).is_ok());
+        assert!(parse_args(["AgentScreen", "ui", "--tab", "setup"]).is_ok());
+        assert!(parse_args(["AgentScreen", "serve"]).is_ok());
         assert!(parse_args(["AgentScreen", "mcp"]).is_ok());
         assert!(parse_args(["AgentScreen", "diagnostics", "--json"]).is_ok());
         assert!(parse_args(["AgentScreen", "state", "dump", "--instance", "e2e"]).is_ok());

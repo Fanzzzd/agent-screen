@@ -256,7 +256,7 @@ impl WindowsCore {
         params: &Map<String, Value>,
     ) -> Result<Map<String, Value>, CoreError> {
         let req: ClickRequest = parse_request(params)?;
-        let managed = self.live_owned_display(connection, req.display_id)?;
+        let managed = self.live_owned_display_for_action(connection, req.display_id)?;
         let button = match req.button.as_str() {
             "" | "left" => MouseButton::Left,
             "right" => MouseButton::Right,
@@ -287,7 +287,7 @@ impl WindowsCore {
         params: &Map<String, Value>,
     ) -> Result<Map<String, Value>, CoreError> {
         let req: MoveRequest = parse_request(params)?;
-        let managed = self.live_owned_display(connection, req.display_id)?;
+        let managed = self.live_owned_display_for_action(connection, req.display_id)?;
         let modifier_vks = parse_modifiers(&req.modifiers)?;
         let (screen_x, screen_y) = display_point_to_screen(managed.bounds, req.x, req.y)?;
         let target = self.resolve_window_at(&managed, screen_x, screen_y, req.x, req.y)?;
@@ -336,7 +336,7 @@ impl WindowsCore {
         params: &Map<String, Value>,
     ) -> Result<Map<String, Value>, CoreError> {
         let req: DragRequest = parse_request(params)?;
-        let managed = self.live_owned_display(connection, req.display_id)?;
+        let managed = self.live_owned_display_for_action(connection, req.display_id)?;
         let modifier_vks = parse_modifiers(&req.modifiers)?;
         let (from_sx, from_sy) = display_point_to_screen(managed.bounds, req.from_x, req.from_y)?;
         let (to_sx, to_sy) = display_point_to_screen(managed.bounds, req.to_x, req.to_y)?;
@@ -452,7 +452,7 @@ impl WindowsCore {
         down: bool,
     ) -> Result<Map<String, Value>, CoreError> {
         let req: MouseButtonRequest = parse_request(params)?;
-        let managed = self.live_owned_display(connection, req.display_id)?;
+        let managed = self.live_owned_display_for_action(connection, req.display_id)?;
         let modifier_vks = parse_modifiers(&req.modifiers)?;
         let (x, y) = match (req.x, req.y, managed.cursor_pos) {
             (Some(x), Some(y), _) => (x, y),
@@ -528,7 +528,7 @@ impl WindowsCore {
         params: &Map<String, Value>,
     ) -> Result<Map<String, Value>, CoreError> {
         let req: ScrollRequest = parse_request(params)?;
-        let managed = self.live_owned_display(connection, req.display_id)?;
+        let managed = self.live_owned_display_for_action(connection, req.display_id)?;
         let modifier_vks = parse_modifiers(&req.modifiers)?;
         if !req.delta_x.is_finite() || !req.delta_y.is_finite() {
             return Err(CoreError::invalid("scroll deltas must be finite"));
@@ -623,7 +623,7 @@ impl WindowsCore {
         params: &Map<String, Value>,
     ) -> Result<Map<String, Value>, CoreError> {
         let req: TypeRequest = parse_request(params)?;
-        let managed = self.live_owned_display(connection, req.display_id)?;
+        let managed = self.live_owned_display_for_action(connection, req.display_id)?;
         if req.via_input_method {
             return Err(CoreError::invalid(
                 "viaInputMethod is not yet supported on Windows",
@@ -672,7 +672,7 @@ impl WindowsCore {
         params: &Map<String, Value>,
     ) -> Result<Map<String, Value>, CoreError> {
         let req: KeyRequest = parse_request(params)?;
-        let managed = self.live_owned_display(connection, req.display_id)?;
+        let managed = self.live_owned_display_for_action(connection, req.display_id)?;
         if req.via_input_method {
             return Err(CoreError::invalid(
                 "viaInputMethod is not yet supported on Windows",
@@ -725,7 +725,7 @@ impl WindowsCore {
         if !req.seconds.is_finite() || req.seconds <= 0.0 || req.seconds > 10.0 {
             return Err(CoreError::invalid("holdKey seconds must be in (0, 10]"));
         }
-        let managed = self.live_owned_display(connection, req.display_id)?;
+        let managed = self.live_owned_display_for_action(connection, req.display_id)?;
         let chord = parse_key_chord(&req.keys).map_err(CoreError::invalid)?;
         let target = self.resolve_keyboard_target(&managed)?;
         let sleep_ms = (req.seconds * 1000.0).min(10_000.0);

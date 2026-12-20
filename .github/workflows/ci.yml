@@ -301,6 +301,9 @@ jobs:
         run: cargo nextest run --profile ci -p agent-screen-model -p agent-screen-store -p agent-screen-mcp -p agent-screen-windows --locked
       - shell: bash
         run: cargo test --doc -p agent-screen-model -p agent-screen-store -p agent-screen-mcp -p agent-screen-windows --locked
+      - name: Does the Windows app compile without debug assertions?
+        shell: bash
+        run: cargo check --release --locked -p agent-screen-windows
 
   # One macOS job per pull request: each extra one is another chance that
   # no runner takes it. The job id stays `rust` so the cache key does too.
