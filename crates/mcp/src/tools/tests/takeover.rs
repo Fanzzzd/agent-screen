@@ -355,3 +355,23 @@ async fn resume_never_falls_through_to_wait_for_control() {
     assert_eq!(out["resumed"], false);
     assert_eq!(*called.lock(), ["requestControl"]);
 }
+
+#[tokio::test]
+async fn request_control_rejects_mixing_user_instruction_with_resume() {
+    let (control, called) = scripted(vec![]);
+    let args = json!({
+        "display_id": 7,
+        "user_instruction": "go ahead",
+        "resume": "The inbox shows.",
+        "signal_id": 3
+    });
+    let Err(err) = request_control(decode(args.as_object().unwrap()).unwrap(), &control).await
+    else {
+        panic!("mixed user_instruction + resume must fail");
+    };
+    assert!(
+        err.to_string().contains("user_instruction"),
+        "unexpected error: {err}"
+    );
+    assert!(called.lock().is_empty());
+}

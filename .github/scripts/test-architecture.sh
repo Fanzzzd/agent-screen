@@ -171,8 +171,21 @@ expect "control/debug test harness may reach ui" pass run
 printf 'fn a() { crate::ui::shell::current(); }\n' > "$src/control/agent/mod.rs"
 expect "production control/agent naming ui fails" fail run
 
-# Model no_std facade structural checks.
+# apps/linux unidirectional layering checks.
 rm -f "$src/control/agent/mod.rs"
+linux_src="$tmp/apps/linux/src"
+mkdir -p "$linux_src/linux" "$linux_src/core" "$linux_src/control"
+printf 'use crate::linux::compositor;\n' > "$linux_src/core/mod.rs"
+printf 'use crate::core::Core;\n' > "$linux_src/control/mod.rs"
+expect "linux core->linux and control->core pass" pass run
+printf 'use crate::core::Core;\n' > "$linux_src/linux/bad.rs"
+expect "linux bridge reaching up to core fails" fail run
+rm -f "$linux_src/linux/bad.rs"
+printf 'use crate::control::server;\n' > "$linux_src/core/bad.rs"
+expect "linux core reaching up to control fails" fail run
+rm -f "$linux_src/core/bad.rs"
+
+# Model no_std facade structural checks.
 model_src="$tmp/crates/model/src"
 mkdir -p "$model_src"
 printf '#![cfg_attr(not(test), no_std)]\nmod host;\n' > "$model_src/lib.rs"
