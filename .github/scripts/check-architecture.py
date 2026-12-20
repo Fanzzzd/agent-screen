@@ -71,6 +71,11 @@ CRATE_DEPS: Dict[str, Set[str]] = {
         "agent-screen-model",
         "agent-screen-store",
     },
+    "agent-screen-windows": {
+        "agent-screen-mcp",
+        "agent-screen-model",
+        "agent-screen-store",
+    },
 }
 
 # crates/model holds OS-free domain rules: pure crates (serde, thiserror,
@@ -125,6 +130,12 @@ ALLOWED_HOST_STD_ITEMS = frozenset({
 })
 
 APP_SRC = "apps/macos/src"
+WINDOWS_APP_SRC = "apps/windows/src"
+
+WINDOWS_FORBIDDEN: Dict[str, Set[str]] = {
+    "win": {"core", "control", "cli"},
+    "core": {"control", "cli"},
+}
 
 # Module -> modules it must not name. A module is a top-level folder or a
 # root file (by stem) of apps/macos/src. Lower layers first.
@@ -205,33 +216,41 @@ def module_of(rel: str) -> str:
 
 def scan_modules(root: Path) -> Set[Site]:
     sites: Set[Site] = set()
-    src = root / APP_SRC
-    for path in sorted(src.rglob("*.rs")):
-        rel = path.relative_to(root).as_posix()
-        source = module_of(rel)
-        forbidden = FORBIDDEN.get(source)
-        if not forbidden:
+    for base, rules in ((APP_SRC, FORBIDDEN), (WINDOWS_APP_SRC, WINDOWS_FORBIDDEN)):
+        src = root / base
+        if not src.is_dir():
             continue
-        lines = [strip_comment(l) for l in path.read_text().splitlines()]
-        text = "\n".join(lines)
-        line_starts = [0]
-        for l in lines:
-            line_starts.append(line_starts[-1] + len(l) + 1)
-        for m in CRATE_PATH.finditer(text):
-            names = grouped_heads(text, m.start(1)) if m.group(1) == "{" else [m.group(1)]
-            for target in names:
-                if target in forbidden:
-                    line = next(n for n, s in enumerate(line_starts[1:], 1) if s > m.start())
-                    col = m.start() - line_starts[line - 1] + 1
-                    sites.add(
-                        (
-                            f"{source}->{target}",
-                            rel,
-                            line,
-                            col,
-                            f"`{source}` must not reach up to `crate::{target}` (ARCHITECTURE.md)",
+        for path in sorted(src.rglob("*.rs")):
+            rel = path.relative_to(root).as_posix()
+            if base == APP_SRC:
+                source = module_of(rel)
+            else:
+                inner = rel[len(base) + 1 :]
+                head = inner.split("/", 1)[0]
+                source = head[:-3] if head.endswith(".rs") else head
+            forbidden = rules.get(source)
+            if not forbidden:
+                continue
+            lines = [strip_comment(l) for l in path.read_text().splitlines()]
+            text = "\n".join(lines)
+            line_starts = [0]
+            for l in lines:
+                line_starts.append(line_starts[-1] + len(l) + 1)
+            for m in CRATE_PATH.finditer(text):
+                names = grouped_heads(text, m.start(1)) if m.group(1) == "{" else [m.group(1)]
+                for target in names:
+                    if target in forbidden:
+                        line = next(n for n, s in enumerate(line_starts[1:], 1) if s > m.start())
+                        col = m.start() - line_starts[line - 1] + 1
+                        sites.add(
+                            (
+                                f"{source}->{target}",
+                                rel,
+                                line,
+                                col,
+                                f"`{source}` must not reach up to `crate::{target}` (ARCHITECTURE.md)",
+                            )
                         )
-                    )
     return sites
 
 

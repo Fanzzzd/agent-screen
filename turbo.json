@@ -23,6 +23,7 @@
         ".github/scripts/file-lines-ratchet.txt",
         ".github/scripts/ratchet_lib.py",
         "apps/macos/**",
+        "apps/windows/**",
         "apps/website/src/**",
         "apps/website/scripts/**",
         "crates/**",

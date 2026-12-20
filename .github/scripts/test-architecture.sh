@@ -199,4 +199,19 @@ printf 'extern crate std;\n' > "$model_src/host.rs"
 printf 'extern crate std;\n' > "$model_src/leak.rs"
 expect "model extern crate std outside host.rs fails" fail run
 
+# Windows app internal layering checks.
+rm -f "$model_src/leak.rs"
+win_src="$tmp/apps/windows/src"
+mkdir -p "$win_src/win" "$win_src/core" "$win_src/control"
+printf 'use crate::win::sudovda;\n' > "$win_src/core/mod.rs"
+expect "windows core referencing win passes" pass run
+
+printf 'use crate::core::WindowsCore;\n' > "$win_src/win/leak.rs"
+expect "windows win referencing core fails" fail run
+rm -f "$win_src/win/leak.rs"
+
+printf 'use crate::control::server;\n' > "$win_src/core/leak.rs"
+expect "windows core referencing control fails" fail run
+rm -f "$win_src/core/leak.rs"
+
 exit "$failed"
