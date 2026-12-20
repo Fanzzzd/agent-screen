@@ -3,7 +3,10 @@
 
 use super::DisplayRegistry;
 use super::backend::HostBackend;
+use super::elements::ElementTable;
+use super::queue::{InputQueueState, unregister_queue_display_locked};
 use crate::win::ccd::find_by_target;
+use crate::win::cursor_guard::build_guard_layout;
 use crate::win::sudovda::{VirtualDisplayWatchdog, WinGuid};
 use parking_lot::{Condvar, Mutex};
 use std::collections::HashSet;
@@ -27,11 +30,17 @@ impl WatchdogState {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal watchdog lifecycle coordinator with explicit shared state arcs"
+)]
 pub(super) fn ensure_running(
     thread_slot: &Mutex<Option<JoinHandle<()>>>,
     watchdog_state: &Arc<(Mutex<WatchdogState>, Condvar)>,
     backend: &Arc<dyn HostBackend>,
     registry: &Arc<Mutex<DisplayRegistry>>,
+    queue_state: &Arc<Mutex<InputQueueState>>,
+    elements: &Arc<Mutex<ElementTable>>,
     pending_cleanup: &Arc<Mutex<Vec<WinGuid>>>,
     last_err: &Arc<Mutex<Option<String>>>,
     interval_override: Option<Duration>,
@@ -62,6 +71,8 @@ pub(super) fn ensure_running(
     });
     let backend = Arc::clone(backend);
     let registry = Arc::clone(registry);
+    let queue_state = Arc::clone(queue_state);
+    let elements = Arc::clone(elements);
     let pending_cleanup = Arc::clone(pending_cleanup);
     let state_arc = Arc::clone(watchdog_state);
     let last_err = Arc::clone(last_err);
@@ -71,6 +82,8 @@ pub(super) fn ensure_running(
             run_watchdog_loop(
                 &backend,
                 &registry,
+                &queue_state,
+                &elements,
                 &pending_cleanup,
                 &state_arc,
                 &last_err,
@@ -86,9 +99,15 @@ pub(super) fn ensure_running(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal watchdog thread entry with explicit shared state references"
+)]
 fn run_watchdog_loop(
     backend: &Arc<dyn HostBackend>,
     registry: &Arc<Mutex<DisplayRegistry>>,
+    queue_state: &Arc<Mutex<InputQueueState>>,
+    elements: &Arc<Mutex<ElementTable>>,
     pending_cleanup: &Arc<Mutex<Vec<WinGuid>>>,
     watchdog_state: &Arc<(Mutex<WatchdogState>, Condvar)>,
     last_err: &Arc<Mutex<Option<String>>>,
@@ -133,7 +152,7 @@ fn run_watchdog_loop(
                     *last_err.lock() = Some(format!(
                         "SudoVDA watchdog heartbeat failed {consecutive_failures} times: {err}"
                     ));
-                    reconcile_displays_against_ccd(backend, registry);
+                    reconcile_displays_against_ccd(backend, registry, queue_state, elements);
                 }
             }
         }
@@ -169,6 +188,8 @@ fn retry_pending_cleanup(
 pub(super) fn reconcile_displays_against_ccd(
     backend: &Arc<dyn HostBackend>,
     registry: &Arc<Mutex<DisplayRegistry>>,
+    queue_state: &Arc<Mutex<InputQueueState>>,
+    elements: &Arc<Mutex<ElementTable>>,
 ) {
     let snapshot_ids: HashSet<u64> = registry.lock().displays.keys().copied().collect();
     if snapshot_ids.is_empty() {
@@ -176,10 +197,30 @@ pub(super) fn reconcile_displays_against_ccd(
     }
     match backend.query_active_displays() {
         Ok(active) => {
-            registry.lock().displays.retain(|id, d| {
-                !snapshot_ids.contains(id)
-                    || find_by_target(&active, d.adapter_luid, d.target_id).is_some()
-            });
+            let (evicted_ids, remaining_targets) = {
+                let mut reg = registry.lock();
+                let mut evicted = Vec::new();
+                reg.displays.retain(|id, d| {
+                    let keep = !snapshot_ids.contains(id)
+                        || find_by_target(&active, d.adapter_luid, d.target_id).is_some();
+                    if !keep {
+                        evicted.push(*id);
+                    }
+                    keep
+                });
+                let targets = reg
+                    .displays
+                    .values()
+                    .map(|d| (d.adapter_luid, d.target_id))
+                    .collect::<HashSet<_>>();
+                (evicted, targets)
+            };
+            for display_id in evicted_ids {
+                elements.lock().clear_display(display_id);
+                unregister_queue_display_locked(queue_state, display_id);
+            }
+            let layout = build_guard_layout(&active, &remaining_targets, &HashSet::new());
+            backend.update_cursor_guard(layout);
         }
         Err(err) => {
             tracing::warn!(

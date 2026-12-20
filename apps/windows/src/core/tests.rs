@@ -12,6 +12,7 @@ use agent_screen_mcp::protocol::{
     PlaceWindowRequest, TypeRequest,
 };
 use parking_lot::Mutex;
+use serde::Serialize;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -268,6 +269,10 @@ impl HostBackend for MockBackend {
             d3d11_available: true,
             detail: "mock".into(),
         }
+    }
+
+    fn process_image_name(&self, _pid: u32) -> Option<String> {
+        Some(r"C:\Program Files\Mock\mock.exe".into())
     }
 
     fn ccd_poll_interval(&self) -> Duration {

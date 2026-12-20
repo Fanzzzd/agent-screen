@@ -266,6 +266,8 @@ pub enum WindowError {
     Io(#[from] io::Error),
     #[error("invalid window handle {0}")]
     InvalidHandle(u64),
+    #[error("target window {0} could not take foreground focus; SendInput aborted")]
+    ForegroundDenied(u64),
     #[error("Win32 window APIs are only available on Windows")]
     UnsupportedPlatform,
 }
