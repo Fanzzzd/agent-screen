@@ -153,6 +153,7 @@ fn spawn_debug(env: &[(&str, &str)]) -> Result<Child> {
     sign_step("starting the test app", "正在启动测试 app");
     // Its own process group, so Ctrl-C on a script leaves it running.
     command(binary_of(&debug_app()))
+        .env_remove("ELECTRON_RUN_AS_NODE")
         .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(stdout)

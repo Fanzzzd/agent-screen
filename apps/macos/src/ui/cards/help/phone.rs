@@ -4,7 +4,7 @@ use super::HelpCard;
 use super::body::{buttons, caption, card};
 use super::picture;
 use crate::i18n::t;
-use crate::ui::kit::{Badge, HINT_DELAY, Tone, card_button, hint};
+use crate::ui::kit::{Badge, HINT_DELAY, THUMB_RADIUS, Tone, card_button, corner_mask, hint};
 use crate::ui::shell::tell;
 use crate::ui::theme::{self, Theme};
 use agent_screen_model::phone::{PhoneCard, PhoneId};
@@ -201,16 +201,16 @@ impl HelpCard {
                         .relative()
                         .w(px(fit.0))
                         .h(px(fit.1))
-                        .rounded(px(9.))
+                        .rounded(px(THUMB_RADIUS))
                         .overflow_hidden()
                         .bg(theme.screen_empty)
                         .child(picture)
-                        .child(theme::round_corners(9., theme.card))
+                        .child(corner_mask(THUMB_RADIUS, theme.asking_card))
                         .child(
                             div()
                                 .absolute()
                                 .inset_0()
-                                .rounded(px(9.))
+                                .rounded(px(THUMB_RADIUS))
                                 .hover(|s| s.border(px(2.)).border_color(theme.orange)),
                         ),
                 ),

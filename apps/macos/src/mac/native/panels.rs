@@ -5,12 +5,18 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, Message, msg_send, sel};
 use objc2_app_kit::{
-    NSAnimationContext, NSApplication, NSColor, NSEvent, NSEventMask, NSEventModifierFlags,
-    NSEventType, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSAnimationContext, NSApplication, NSColor, NSEvent, NSEventMask, NSView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use std::cell::RefCell;
 use std::ptr::NonNull;
+use std::sync::atomic::AtomicU32;
+
+mod events;
+mod viewer_hit;
+
+pub(crate) use events::{post_click, post_mouse_event, post_scroll_wheel};
 
 // MARK: Windows that draw their own shadow
 
@@ -51,7 +57,13 @@ pub(crate) fn own_shadow(window: &NSWindow, margin: [f64; 4]) {
         m.len() == 1
     });
     if first {
-        let follow = |_: &NSEvent| follow_pointer(NSEvent::mouseLocation());
+        let follow = |_: &NSEvent| {
+            if PORTAL_MOUSE_WINDOW.load(std::sync::atomic::Ordering::Acquire) == 0
+                || !viewer_hit::has_region()
+            {
+                follow_pointer(NSEvent::mouseLocation());
+            }
+        };
         let mask =
             NSEventMask::MouseMoved | NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp;
         // SAFETY: AppKit passes the handler a non-null pointer to an `NSEvent` that outlives the call.
@@ -101,6 +113,21 @@ pub(crate) fn outset(content: NSRect, [top, left, bottom, right]: [f64; 4]) -> N
     inset(content, [-top, -left, -bottom, -right])
 }
 
+/// Window number pinned to `ignoresMouseEvents = false` while the Viewer
+/// Pointer Portal is active, so `follow_pointer` does not make the Viewer
+/// click-through while the real system cursor is on an Agent Display.
+static PORTAL_MOUSE_WINDOW: AtomicU32 = AtomicU32::new(0);
+
+/// Pin `window_number` to accept mouse events for the duration of an active
+/// Viewer Pointer Portal session, or pass `None` on Portal exit to resume
+/// normal shadow-margin hit-testing. Safe to call from any thread (lock-free).
+pub(crate) fn set_portal_mouse_window(window_number: Option<u32>) {
+    PORTAL_MOUSE_WINDOW.store(
+        window_number.unwrap_or(0),
+        std::sync::atomic::Ordering::Release,
+    );
+}
+
 /// Each visible window with a margin takes mouse events only with the
 /// pointer over its content. Called on every move, and when a window moves
 /// or resizes. Skips hidden windows to avoid WindowServer fence IPCs while
@@ -109,17 +136,97 @@ pub(crate) fn follow_pointer(at: NSPoint) {
     // A press keeps its window: a drag in the Viewer's picture that leaves
     // the card still ends there.
     let pressed = NSEvent::pressedMouseButtons() != 0;
+    let portal_window = PORTAL_MOUSE_WINDOW.load(std::sync::atomic::Ordering::Acquire);
     // A copy, so no AppKit call below runs with `MARGINS` borrowed: one
     // that calls back into `own_shadow` or `margin` would find it taken.
     let windows = MARGINS.with(|m| m.borrow().clone());
     for (window, margin) in windows {
-        if !window.isVisible() {
+        if viewer_hit::installed(&window) || !window.isVisible() {
             continue;
         }
-        let over = contains(inset(window.frame(), margin), at);
+        let pinned = portal_window != 0 && super::window_number(&window) == portal_window;
+        let over = pinned || contains(inset(window.frame(), margin), at);
         if let Some(ignore) = ignore_mouse(over, pressed, window.ignoresMouseEvents()) {
             window.setIgnoresMouseEvents(ignore);
         }
+    }
+}
+
+/// Synchronously refresh `window`'s `ignoresMouseEvents` for global top-left
+/// point `at_top_left`: sets it to `false` when `at_top_left` lies inside the
+/// inset card rect (preventing click pass-through on the very first header or
+/// menu-strip click after leaving the Portal), and restores margin pass-through
+/// when outside and unpinned.
+pub(crate) fn ensure_viewer_accepts_mouse(window: &NSWindow, at_top_left: (f64, f64)) {
+    if viewer_hit::installed(window) || !window.isVisible() {
+        return;
+    }
+    let portal_window = PORTAL_MOUSE_WINDOW.load(std::sync::atomic::Ordering::Acquire);
+    let pinned = portal_window != 0 && super::window_number(window) == portal_window;
+    let over = pinned
+        || card_contains_top_left(
+            window.frame(),
+            margin(window),
+            super::primary_height(),
+            at_top_left,
+        );
+    let pressed = NSEvent::pressedMouseButtons() != 0;
+    if let Some(ignore) = ignore_mouse(over, pressed, window.ignoresMouseEvents()) {
+        window.setIgnoresMouseEvents(ignore);
+    }
+}
+
+fn card_contains_top_left(
+    frame: NSRect,
+    margin: [f64; 4],
+    primary_height: f64,
+    at_top_left: (f64, f64),
+) -> bool {
+    let at = NSPoint::new(at_top_left.0, primary_height - at_top_left.1);
+    contains(inset(frame, margin), at)
+}
+
+/// Observe `window` moves, resizes, screen changes, and closes so the Viewer
+/// geometry publisher updates immediately. Observer tokens are retained via
+/// `keep`.
+///
+/// Notifications fire synchronously on the main thread inside AppKit calls
+/// such as `setFrame_display` and `orderOut`, while GPUI `App` or `STATE`
+/// may already be borrowed: `on_change` must use `try_borrow` (deferring via
+/// `native::main_async` on contention) and never borrow GPUI `App` directly.
+pub(crate) fn observe_viewer_geometry(window: &NSWindow, on_change: impl Fn() + 'static) {
+    let center = objc2_foundation::NSNotificationCenter::defaultCenter();
+    let viewer = window.retain();
+    let block = RcBlock::new(move |_: NonNull<objc2_foundation::NSNotification>| {
+        viewer_hit::refresh(&viewer);
+        on_change();
+    });
+    // SAFETY: immutable AppKit notification name constants initialized at load.
+    let names = unsafe {
+        [
+            objc2_app_kit::NSWindowDidMoveNotification,
+            objc2_app_kit::NSWindowDidResizeNotification,
+            objc2_app_kit::NSWindowDidChangeScreenNotification,
+            objc2_app_kit::NSWindowDidChangeBackingPropertiesNotification,
+            objc2_app_kit::NSWindowWillCloseNotification,
+        ]
+    };
+    let viewer = window.retain();
+    later(move || viewer_hit::refresh(&viewer));
+    for name in names {
+        // SAFETY: `block` matches `void (^)(NSNotification *)`, `window` is a
+        // live `NSWindow` sender filter, and each observer token is retained
+        // by `keep`.
+        let observer = unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(name),
+                Some(window),
+                None,
+                &block,
+            )
+        };
+        let observer: Retained<AnyObject> = observer.into();
+        keep(observer);
     }
 }
 
@@ -566,129 +673,6 @@ pub(crate) fn has_shadow(window: &NSWindow) -> bool {
     window.hasShadow()
 }
 
-/// Tests: a left click at `(x, y)`, in points from `window`'s top-left
-/// corner, queued on AppKit's event loop as the user's click arrives, so
-/// it passes the app's event monitors and the window's hit testing. The
-/// real pointer stays where it is.
-pub(crate) fn post_click(window: &NSWindow, (x, y): (f64, f64)) -> Result<(), String> {
-    let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
-    let height = window
-        .contentView()
-        .ok_or("no content view")?
-        .frame()
-        .size
-        .height;
-    let at = NSPoint::new(x, height - y);
-    let app = NSApplication::sharedApplication(mtm);
-    for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
-        let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
-            kind,
-            at,
-            NSEventModifierFlags::empty(),
-            0.0,
-            window.windowNumber(),
-            None,
-            0,
-            1,
-            if kind == NSEventType::LeftMouseDown { 1.0 } else { 0.0 },
-        )
-        .ok_or("no event")?;
-        app.postEvent_atStart(&event, false);
-    }
-    Ok(())
-}
-
-/// Queue one mouse event (down, dragged or up) for `window` at `(x, y)`,
-/// in window points from the top-left corner. Like [`post_click`] it only
-/// enters AppKit's event queue: the real pointer stays where it is.
-pub(crate) fn post_mouse_event(
-    window: &NSWindow,
-    kind: NSEventType,
-    (x, y): (f64, f64),
-    pressure: f32,
-) -> Result<(), String> {
-    let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
-    let height = window
-        .contentView()
-        .ok_or("no content view")?
-        .frame()
-        .size
-        .height;
-    let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
-        kind,
-        NSPoint::new(x, height - y),
-        NSEventModifierFlags::empty(),
-        0.0,
-        window.windowNumber(),
-        None,
-        0,
-        1,
-        pressure,
-    )
-    .ok_or("no event")?;
-    NSApplication::sharedApplication(mtm).postEvent_atStart(&event, false);
-    Ok(())
-}
-
-/// Queue one trackpad-style scroll event for `window` at `(x, y)`, in
-/// window points from the top-left corner. `phase` is the `NSEvent` scroll
-/// phase (1 began, 2 changed, 4 ended). The event is built from a
-/// CoreGraphics scroll event addressed to the window and handed to AppKit's
-/// queue only: nothing reaches the HID system, so the real pointer stays
-/// where it is.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "one scroll step is a few hundred points, far inside i32"
-)]
-pub(crate) fn post_scroll_wheel(
-    window: &NSWindow,
-    (x, y): (f64, f64),
-    (dx, dy): (f64, f64),
-    phase: u32,
-) -> Result<(), String> {
-    use objc2_core_foundation::CGPoint;
-    use objc2_core_graphics::{CGEvent, CGEventField, CGScrollEventUnit};
-    let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
-    let height = window
-        .contentView()
-        .ok_or("no content view")?
-        .frame()
-        .size
-        .height;
-    // Window point -> Cocoa screen point -> CoreGraphics global point.
-    let screen = window.convertPointToScreen(NSPoint::new(x, height - y));
-    let cg_at = CGPoint::new(screen.x, super::primary_height() - screen.y);
-    let cg = CGEvent::new_scroll_wheel_event2(
-        None,
-        CGScrollEventUnit::Pixel,
-        2,
-        dy.round() as i32,
-        dx.round() as i32,
-        0,
-    )
-    .ok_or("no scroll event")?;
-    let e = Some(&*cg);
-    CGEvent::set_location(e, cg_at);
-    CGEvent::set_integer_value_field(e, CGEventField::ScrollWheelEventIsContinuous, 1);
-    CGEvent::set_integer_value_field(
-        e,
-        CGEventField::ScrollWheelEventScrollPhase,
-        i64::from(phase),
-    );
-    CGEvent::set_double_value_field(e, CGEventField::ScrollWheelEventPointDeltaAxis1, dy);
-    CGEvent::set_double_value_field(e, CGEventField::ScrollWheelEventPointDeltaAxis2, dx);
-    let number = window.windowNumber() as i64;
-    CGEvent::set_integer_value_field(e, CGEventField::MouseEventWindowUnderMousePointer, number);
-    CGEvent::set_integer_value_field(
-        e,
-        CGEventField::MouseEventWindowUnderMousePointerThatCanHandleThisEvent,
-        number,
-    );
-    let event = NSEvent::eventWithCGEvent(&cg).ok_or("no event")?;
-    NSApplication::sharedApplication(mtm).postEvent_atStart(&event, false);
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -715,5 +699,46 @@ mod tests {
         assert_eq!(ignore_mouse(false, true, false), None);
         // A press from elsewhere that comes over the content takes it.
         assert_eq!(ignore_mouse(true, true, true), Some(false));
+    }
+
+    #[test]
+    fn card_contains_top_left_converts_screen_coords_and_applies_margin() {
+        // Primary screen height 1000; window frame in Cocoa: x=100..500, y=300..700
+        // => top-left y is 300..700. With margin [10, 20, 30, 40] (top, left, bottom, right):
+        // inset Cocoa rect is x=120..460, y=330..690 => top-left y is 310..670.
+        let frame = NSRect::new(NSPoint::new(100.0, 300.0), NSSize::new(400.0, 400.0));
+        let margin = [10.0, 20.0, 30.0, 40.0];
+        let primary_height = 1000.0;
+
+        assert!(card_contains_top_left(
+            frame,
+            margin,
+            primary_height,
+            (120.0, 310.0)
+        ));
+        assert!(card_contains_top_left(
+            frame,
+            margin,
+            primary_height,
+            (460.0, 670.0)
+        ));
+        assert!(!card_contains_top_left(
+            frame,
+            margin,
+            primary_height,
+            (119.0, 400.0)
+        ));
+        assert!(!card_contains_top_left(
+            frame,
+            margin,
+            primary_height,
+            (200.0, 309.0)
+        ));
+        assert!(!card_contains_top_left(
+            frame,
+            margin,
+            primary_height,
+            (200.0, 671.0)
+        ));
     }
 }

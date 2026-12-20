@@ -355,6 +355,7 @@ impl Shell {
         source: crate::autonomy::Source,
         cx: &mut Context<Self>,
     ) {
+        let _ = crate::mac::viewer_input::portal::force_exit("stop_autonomy");
         crate::mac::ime::stop_typing();
         let switched = self.core.update(cx, |core, cx| {
             if core.input_queue.hold().is_some() {

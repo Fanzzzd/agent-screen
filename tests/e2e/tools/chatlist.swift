@@ -31,6 +31,9 @@ final class Row: NSView {
   let name: String
   weak var list: List?
   var pressed = false { didSet { needsDisplay = true } }
+  let avatar = NSRect(x: 10, y: 10, width: 32, height: 32)
+  var pressedAvatar = false
+  var dragPoint: NSPoint?
 
   init(_ name: String) {
     self.name = name
@@ -44,7 +47,16 @@ final class Row: NSView {
     let on = list?.selected == name
     (pressed ? NSColor(white: 0.65, alpha: 1) : on ? NSColor.systemBlue : NSColor(white: 0.92, alpha: 1)).setFill()
     bounds.insetBy(dx: 4, dy: 3).fill()
-    name.draw(at: NSPoint(x: 18, y: 16), withAttributes: [.font: NSFont.boldSystemFont(ofSize: 15)])
+    NSColor.systemOrange.setFill()
+    NSBezierPath(ovalIn: avatar).fill()
+    name.draw(at: NSPoint(x: 54, y: 16), withAttributes: [.font: NSFont.boldSystemFont(ofSize: 15)])
+    if list?.profile == name {
+      "Profile: \(name)".draw(at: NSPoint(x: 152, y: 16))
+    }
+    if let point = dragPoint {
+      NSColor.systemGreen.setFill()
+      NSRect(x: point.x - 2, y: 3, width: 4, height: 46).fill()
+    }
   }
 
   /// Whether the pointer itself is inside, as WeCom's mouseUp: reads it.
@@ -55,9 +67,16 @@ final class Row: NSView {
   }
 
   override func mouseDown(with event: NSEvent) {
+    pressedAvatar = avatar.contains(convert(event.locationInWindow, from: nil))
+    dragPoint = nil
     pressed = true
     list?.downs.append(["row": name, "clickCount": event.clickCount, "postNs": UInt64((event.timestamp * 1e9).rounded())])
     list?.save()
+  }
+
+  override func mouseDragged(with event: NSEvent) {
+    dragPoint = convert(event.locationInWindow, from: nil)
+    needsDisplay = true
   }
 
   override func mouseUp(with event: NSEvent) {
@@ -68,9 +87,19 @@ final class Row: NSView {
     let real = pointerInside(pointer)
     list?.ups.append([
       "row": name, "eventInside": eventInside, "pointerInside": real, "pointer": pointerTopLeft(pointer),
+      "drag": dragPoint.map { [$0.x, $0.y] } ?? [],
+      "release": [event.locationInWindow.x, event.locationInWindow.y],
       "postNs": UInt64((event.timestamp * 1e9).rounded()), "delayMs": delay,
     ])
-    if real {
+    if dragPoint != nil {
+      list?.save()
+    } else if pressedAvatar {
+      if let window, avatar.contains(convert(window.convertPoint(fromScreen: pointer), from: nil)) {
+        list?.profile = name
+        list?.rows.forEach { $0.needsDisplay = true }
+      }
+      list?.save()
+    } else if real {
       list?.select(name)
     } else {
       list?.save()
@@ -81,12 +110,14 @@ final class Row: NSView {
 final class List: NSView {
   var rows: [Row] = []
   var selected = names[0]
+  var profile: String?
   var downs: [[String: Any]] = []
   var ups: [[String: Any]] = []
 
   override var isFlipped: Bool { true }
 
   func select(_ name: String) {
+    profile = nil
     selected = name
     rows.forEach { $0.needsDisplay = true }
     window?.title = "chatlist selected=\(name)"
@@ -106,7 +137,7 @@ final class List: NSView {
       let top = Double(fromTop + titleBar)
       frames[row.name] = [Double(inContent.minX), top, Double(inContent.width), Double(inContent.height)]
     }
-    let state: [String: Any] = ["selected": selected, "rows": frames, "downs": downs, "ups": ups]
+    let state: [String: Any] = ["selected": selected, "profile": profile ?? "", "rows": frames, "downs": downs, "ups": ups]
     if let data = try? JSONSerialization.data(withJSONObject: state) {
       try? data.write(to: URL(fileURLWithPath: statePath), options: .atomic)
     }

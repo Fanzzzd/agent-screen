@@ -1,61 +1,26 @@
 use super::focus::display_of;
-use super::routing::{Hit, hits, is_list, menu_pids_for, topmost_hit_in};
+use super::routing::{Hit, hits, menu_pids_for, topmost_hit_in};
 use super::stamping::{deliver_if, post_now, post_now_if, scroll_event, stamp_routing};
 use super::worker::{PostedDown, Press, Worker};
 use super::{Button, SSEventSetWindowLocation, activations, is_front};
-use crate::mac::click_diagnostics::Event as ClickEvent;
-use crate::mac::viewer_input::GESTURE;
-use crate::mac::windows::Grab;
-use crate::mac::{cg, click_diagnostics as diagnostics};
+use crate::mac::cg;
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::app_turn::{What, release_button};
 use agent_screen_model::open_menu::press_reaches;
 use agent_screen_model::shared_app::{bound_click_reaches, press_still_bound};
-use agent_screen_model::viewer_gesture::{GrabProgress, Post, Token, global};
 use objc2_core_foundation::CGPoint;
-use objc2_core_graphics::{
-    CGEvent, CGEventFlags, CGEventType, CGWindowLevelForKey, CGWindowLevelKey,
-};
+use objc2_core_graphics::{CGEventFlags, CGEventType, CGWindowLevelForKey, CGWindowLevelKey};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
 #[derive(Clone, Copy)]
-pub(super) enum ViewerHit {
-    Press,
-    Hover,
-}
-
-/// Takeover stops queued agent input. The user's own Viewer input
-/// must still get through.
-#[derive(Clone, Copy)]
-pub(super) enum PointerSource<'a> {
-    Viewer,
-    Press(Token),
-    Release(Token),
-    Agent(&'a AtomicBool),
-}
-
+pub(super) struct PointerSource<'a>(pub(super) &'a AtomicBool);
 impl PointerSource<'_> {
     pub(super) fn allowed(self) -> bool {
-        match self {
-            Self::Viewer => true,
-            Self::Press(t) => GESTURE.lock().live(t),
-            Self::Release(t) => GESTURE.lock().current(t),
-            Self::Agent(stopped) => !stopped.load(Ordering::Relaxed),
-        }
+        !self.0.load(Ordering::Relaxed)
     }
 }
-
-pub(super) fn record_hit(hit: Option<Hit>) {
-    diagnostics::emit(|| ClickEvent::Hit {
-        target: hit.map(|h| h.target),
-        host: hit.map(|h| h.host),
-        layer: hit.map(|h| h.layer),
-        bounds: hit.map(|h| h.bounds),
-    });
-}
-
 /// AppKit and .appex menus ignore posted clicks outside their window
 /// (#207). Cancel them first, even when the click hits empty space.
 fn cancel_outside(
@@ -108,8 +73,8 @@ impl Worker {
         if !self.ready_for_press() {
             return None;
         }
-        let hit = self.hit(at, true).or_else(|| self.edge_hit(at));
-        record_hit(hit);
+        let hit = self.hit(at, true);
+        let hit = hit.or_else(|| self.edge_hit(at));
         // A click for an element's press goes only to the element's own
         // window, checked here, as the press goes out: another window that
         // covers it since, or none, gets nothing.
@@ -184,27 +149,12 @@ impl Worker {
         if !crate::mac::app_turn::take_while(target.pid, What::Pointer, || source.allowed()) {
             return None;
         }
-        // A list of the front app takes the user's press as it is: making it key
-        // would take key from the window it belongs to, and a list that
-        // closes then closes before the press lands. An app in the
-        // background drops a press on a window that isn't key, and a file
-        // panel is another process's, so there the focus goes as before.
-        // Only for the user's press: an agent's click focuses as before, so
-        // the user's key window is remembered and handed back.
-        if !matches!(source, PointerSource::Agent(_))
-            && hit.target == hit.host
-            && is_front(target.pid)
-            && is_list(&windows, at)
-        {
-            tracing::debug!("input: press on a list of the front app at {at:?}, focus kept");
-        } else {
-            // The turn can wait for another display's input to the app:
-            // check an element's click again before the focus goes out.
-            if !self.still_goes(at, hit) {
-                return None;
-            }
-            self.focus_waking_checked(target, hit.host, true, &|| !source.allowed());
+        // The turn can wait for another display's input to the app:
+        // check an element's click again before the focus goes out.
+        if !self.still_goes(at, hit) {
+            return None;
         }
+        self.focus_waking_checked(target, hit.host, true, &|| !source.allowed());
         if !source.allowed() || !self.send_press(hit, at, button, clicks, flags, source) {
             return None;
         }
@@ -241,11 +191,7 @@ impl Worker {
         else {
             return false;
         };
-        if matches!(source, PointerSource::Agent(_))
-            && !is_front(target.pid)
-            && opens_menu(hit, at, button, flags)
-            && source.allowed()
-        {
+        if !is_front(target.pid) && opens_menu(hit, at, button, flags) && source.allowed() {
             crate::mac::menu_guard::before_menu(target.pid);
         }
         if !self.still_goes(at, hit) || !source.allowed() {
@@ -257,20 +203,10 @@ impl Worker {
         if !post_now_if(&down, target.pid, false, || source.allowed()) {
             return false;
         }
-        if let PointerSource::Press(token) = source {
-            crate::mac::real_input::release_log::posted(
-                token,
-                true,
-                CGEvent::timestamp(Some(&down)),
-            );
-        }
         self.posted = Some(PostedDown {
             target,
             group,
-            press: match source {
-                PointerSource::Press(t) | PointerSource::Release(t) => Press::Viewer(t),
-                _ => Press::SingleCall,
-            },
+            press: Press::SingleCall,
             at,
             moved: false,
         });
@@ -314,55 +250,6 @@ impl Worker {
             self.front_took = Some(hit.host);
             return false;
         }
-        true
-    }
-
-    pub(super) fn posted_for(&self, token: Token) -> bool {
-        self.posted
-            .as_ref()
-            .is_some_and(|p| p.press == Press::Viewer(token))
-    }
-
-    /// Hold the window whose title bar the user pressed in the Viewer, to
-    /// move it as they drag. The window gets key focus as a click would
-    /// give it; nothing is posted until the release.
-    pub(super) fn grab(
-        &mut self,
-        at: (f64, f64),
-        button: Button,
-        source: PointerSource<'_>,
-    ) -> bool {
-        self.grab = None;
-        self.grab_progress = GrabProgress::Stationary;
-        if button != Button::Left {
-            return false;
-        }
-        let hit = self.hit(at, true);
-        record_hit(hit);
-        let Some(hit) = hit else {
-            return false;
-        };
-        let Some(display) = cg::active_displays()
-            .into_iter()
-            .find(|&id| cg::display_bounds(id).contains(at))
-        else {
-            return false;
-        };
-        if hit.layer != 0 || hit.target != hit.host {
-            return false;
-        }
-        let Some(grab) = Grab::title_bar(hit.target, hit.bounds, at, display) else {
-            return false;
-        };
-        if !crate::mac::app_turn::take_while(hit.target.pid, What::Pointer, || source.allowed()) {
-            return false;
-        }
-        self.focus_waking_checked(hit.target, hit.host, false, &|| !source.allowed());
-        tracing::debug!(
-            "input: holding window {} by its title bar",
-            hit.target.window_id
-        );
-        self.grab = Some(grab);
         true
     }
 
@@ -418,20 +305,6 @@ impl Worker {
         let Some(from) = self.posted.as_ref().map(|g| g.at) else {
             return false;
         };
-        self.drag_steps((from, to), None, button, flags, allowed, Some)
-    }
-
-    /// Viewer easing stays display-local even if the display moves during
-    /// an App Turn wait or between two steps. Agent drags use global points.
-    pub(super) fn drag_steps(
-        &mut self,
-        (from, to): ((f64, f64), (f64, f64)),
-        viewer: Option<Post>,
-        button: Button,
-        flags: CGEventFlags,
-        allowed: impl Fn() -> bool,
-        global: impl Fn((f64, f64)) -> Option<(f64, f64)>,
-    ) -> bool {
         let Some(g) = &self.posted else { return false };
         let first = !g.moved;
         let (target, group) = (g.target, g.group);
@@ -442,20 +315,12 @@ impl Worker {
             if !allowed() {
                 return false;
             }
-            let Some(at) = global(at) else {
-                return false;
-            };
             let Some(event) =
                 self.mouse_event(button.dragged(), at, target, button, 1, group, flags)
             else {
                 return false;
             };
-            let sent = if let Some(p) = viewer.filter(|p| p.moved && p.button == 0) {
-                super::stamping::viewer_post(&event, target, p)
-            } else {
-                post_now_if(&event, target.pid, false, &allowed)
-            };
-            if !sent {
+            if !post_now_if(&event, target.pid, false, &allowed) {
                 return false;
             }
             if let Some(g) = &mut self.posted {
@@ -499,40 +364,12 @@ impl Worker {
         clicks: i64,
         flags: CGEventFlags,
     ) -> bool {
-        self.finish_up(at, button, clicks, flags, None)
-    }
-
-    pub(super) fn finish_up(
-        &mut self,
-        at: (f64, f64),
-        button: Button,
-        clicks: i64,
-        flags: CGEventFlags,
-        viewer: Option<Post>,
-    ) -> bool {
         let Some(g) = &self.posted else { return false };
         let event = self.mouse_event(button.up(), at, g.target, button, clicks, g.group, flags);
-        // Only a split agent press has a retry path. The Viewer has
-        // already ended its gesture and must be free to hover again.
         let retryable = g.press.split();
         let sent = release_button(&mut self.posted, |press| {
             let Some(event) = event else { return false };
-            let posted = if let Some(post) = viewer.filter(|p| p.button == 0) {
-                super::stamping::viewer_post(&event, press.target, post)
-            } else {
-                super::stamping::deliver(&event, press.target.pid, false)
-            };
-            if let Press::Viewer(token) = press.press {
-                crate::mac::real_input::stop_tracking(token);
-                if posted {
-                    crate::mac::real_input::release_log::posted(
-                        token,
-                        false,
-                        CGEvent::timestamp(Some(&event)),
-                    );
-                }
-            }
-            posted
+            super::stamping::deliver(&event, press.target.pid, false)
         });
         if !retryable {
             self.posted = None;
@@ -543,36 +380,6 @@ impl Worker {
             press.press = Press::ReleaseOnly;
         }
         sent
-    }
-
-    /// Resolve the Viewer point only after any pending release. A display
-    /// can move or go offline while the previous app holds its turn.
-    pub(super) fn viewer_hit_point(
-        &mut self,
-        local: (f64, f64),
-        action: ViewerHit,
-        bounds: impl FnOnce() -> Rect,
-    ) -> Option<(f64, f64)> {
-        let ready = match action {
-            ViewerHit::Press => self.ready_for_press(),
-            // Hover alone is not Takeover (ADR 0004).
-            ViewerHit::Hover => {
-                if self
-                    .posted
-                    .as_ref()
-                    .is_some_and(|g| g.press == Press::TakeoverRelease)
-                {
-                    self.release_agent_button();
-                    self.cache = None;
-                }
-                self.posted.is_none()
-            }
-        };
-        if !ready {
-            return None;
-        }
-        let current = bounds();
-        global(local, current).filter(|&at| current.contains(at))
     }
 
     pub(super) fn mouse_moved(

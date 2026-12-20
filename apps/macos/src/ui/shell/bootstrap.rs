@@ -68,19 +68,19 @@ pub(super) fn panel_options() -> WindowOptions {
     }
 }
 
-/// Watch the user's HID input and take the Viewer's presses (ADR 0014),
+/// Watch the user's HID input and install the Viewer Pointer Portal's tap
 /// once Accessibility is on: at launch, or as soon as the user turns it
 /// on. Without it, a tap that listens to keys makes macOS ask for Input
-/// Monitoring ("Keystroke Receiving") at launch. The press tap can't be
+/// Monitoring ("Keystroke Receiving") at launch. The Portal tap can't be
 /// made without Accessibility anyway.
 pub(super) fn watch_input() {
     static WATCHING: std::sync::Once = std::sync::Once::new();
     WATCHING.call_once(|| {
         crate::mac::real_input::watch();
-        // After real_input::watch, before private_press: a tap inserted later
-        // runs first, so Viewer private presses stay first (ADR 0014).
+        // macOS runs the last tap inserted at the head first, so the
+        // Viewer Pointer Portal must be installed last.
         crate::mac::cursor_guard::install_tap();
-        viewer_input::install_private_press();
+        viewer_input::install_portal_tap();
     });
 }
 
@@ -177,7 +177,7 @@ fn open_card<V: gpui::Render + 'static>(
     cx: &mut App,
     what: &str,
     keys: fn(&NSWindow),
-    build: impl FnOnce(&mut gpui::Window, &mut App) -> Entity<V> + 'static,
+    build: impl FnOnce(&mut gpui::Window, &mut App) -> Entity<V>,
 ) -> anyhow::Result<(gpui::WindowHandle<V>, Retained<NSWindow>)> {
     let handle = cx.open_window(panel_options(), build)?;
     let ns = handle
@@ -195,12 +195,11 @@ fn open_notice<V: gpui::Render + 'static>(
     shell: &WeakEntity<Shell>,
     build: fn(WeakEntity<Shell>) -> V,
 ) -> anyhow::Result<(gpui::WindowHandle<V>, Retained<NSWindow>)> {
-    let weak = shell.clone();
     open_card(
         cx,
         what,
         |ns| native::set_keyable(ns, false),
-        move |_, cx| cx.new(|_| build(weak)),
+        |_, cx| cx.new(|_| build(shell.clone())),
     )
 }
 
@@ -212,37 +211,31 @@ fn open_panels(
     phone_streams: &Entity<PhoneStreams>,
     cx: &mut App,
 ) -> anyhow::Result<()> {
-    let peek = {
-        let (weak, core, streams, phone_streams) = (
+    let sources = || {
+        (
             weak.clone(),
             core.clone(),
             streams.clone(),
             phone_streams.clone(),
-        );
-        cx.open_window(panel_options(), move |window, cx| {
-            cx.new(|cx| Peek::new(weak, core, streams, phone_streams, window, cx))
-        })?
+        )
     };
-    let viewer = {
-        let (weak, core, streams, phone_streams) = (
-            weak.clone(),
-            core.clone(),
-            streams.clone(),
-            phone_streams.clone(),
-        );
-        cx.open_window(panel_options(), move |window, cx| {
-            cx.new(|cx| Viewer::new(weak, core, streams, phone_streams, window, cx))
-        })?
-    };
-    let (card, card_ns) = open_card(cx, "Help Card window", native::set_keyable_while_typing, {
-        let (weak, core, streams, phone_streams) = (
-            weak.clone(),
-            core.clone(),
-            streams.clone(),
-            phone_streams.clone(),
-        );
-        move |window, cx| cx.new(|cx| HelpCard::new(weak, core, streams, phone_streams, window, cx))
+    let peek = cx.open_window(panel_options(), |window, cx| {
+        let (shell, core, streams, phones) = sources();
+        cx.new(|cx| Peek::new(shell, core, streams, phones, window, cx))
     })?;
+    let viewer = cx.open_window(panel_options(), |window, cx| {
+        let (shell, core, streams, phones) = sources();
+        cx.new(|cx| Viewer::new(shell, core, streams, phones, window, cx))
+    })?;
+    let (card, card_ns) = open_card(
+        cx,
+        "Help Card window",
+        native::set_keyable_while_typing,
+        |window, cx| {
+            let (shell, core, streams, phones) = sources();
+            cx.new(|cx| HelpCard::new(shell, core, streams, phones, window, cx))
+        },
+    )?;
     let (report, report_ns) = open_notice(cx, "Bug Report Card window", weak, ReportCard::new)?;
     let (resumed, resumed_ns) = open_notice(cx, "Resumed card window", weak, ResumedCard::new)?;
     let (update_card, update_ns) = open_notice(cx, "Update card window", weak, UpdateCard::new)?;
@@ -250,11 +243,7 @@ fn open_panels(
         cx,
         "Add Device card window",
         native::set_keyable_while_typing,
-        {
-            let weak = weak.clone();
-            let core = core.clone();
-            move |window, cx| cx.new(|cx| DeviceCard::new(weak, core, window, cx))
-        },
+        |window, cx| cx.new(|cx| DeviceCard::new(weak.clone(), core.clone(), window, cx)),
     )?;
     let (crash, crash_ns) = open_notice(cx, "crash card window", weak, CrashCard::new)?;
     let picker = {
@@ -302,6 +291,13 @@ fn open_panels(
     native::set_keyable(&peek_ns, false);
     native::set_keyable(&viewer_ns, true);
     viewer_input::attach(&viewer_ns);
+    // macOS moves visible windows to a surviving display as their screen disappears.
+    let closing = viewer_ns.clone();
+    cx.on_app_quit(move |_| {
+        native::order_out(&closing);
+        async {}
+    })
+    .detach();
     shell.update(cx, |shell, cx| {
         shell.peek.attach(peek, peek_ns);
         shell.viewer = Some((viewer, viewer_ns));
@@ -333,6 +329,7 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
         // thread: the AeroSpace CLI it calls queries this app over AX.
         let (core, app) = (core.clone(), cx.to_async());
         native::intercept_terminate(mtm, move || {
+            viewer_input::portal::shutdown();
             let plans: Vec<Item> = app.update(|cx| {
                 core.read(cx)
                     .displays
@@ -380,6 +377,7 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
         let core = core.clone();
         // A fallback for a quit that skipped applicationShouldTerminate.
         cx.on_app_quit(move |cx| {
+            viewer_input::portal::shutdown();
             // Finishes what the terminate handler hasn't, and does nothing
             // when it already has.
             crate::mac::recording::stop_all();

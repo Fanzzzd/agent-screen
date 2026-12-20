@@ -4,7 +4,7 @@
 // (scripts/version-media.mjs writes them), so browsers may keep it for a year.
 // /blog and /blog/<slug> redirect to their slash form, and /blog/rss.xml is served as RSS.
 // /ingest/ forwards the site's cookie-free analytics to PostHog's EU region (public/analytics.js).
-const LATEST = "0.1.56";
+const LATEST = "0.1.59";
 const LATEST_DMG = `https://github.com/Fanzzzd/agent-screen/releases/download/v${LATEST}/AgentScreen-${LATEST}.dmg`;
 const VERSIONED = "public, max-age=31536000, immutable";
 const DAY_CACHE = "public, max-age=86400";

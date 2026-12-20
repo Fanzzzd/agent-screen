@@ -67,13 +67,9 @@ _Avoid_: MCP server (the tools, in the app), proxy, bridge
 The floating panel that shows one display live and sends the user's input in its picture to the display's apps. Chinese copy keeps the English name.
 _Avoid_: control panel, popup, window
 
-**Release Pointer**:
-On the user's left click or drag in the Viewer, Agent Screen briefly places the user's pointer at the matching display point as the button goes up, then returns it.
+**Viewer Pointer Portal** (Viewer 指针传送门):
+When the user's pointer enters the Viewer's live picture below the menu bar strip with no button held and no window covering it, Agent Screen moves the real system cursor onto the Agent Display once while drawing a live surrogate cursor layer in the Viewer. Clicks, drags, scrolls, pop-ups and hover run natively on the Agent Display until the pointer leaves the picture or hits a covering window, when it returns to the matching User Display point. A window drag respects the edges of the Agent Display while the button is down.
 _Avoid_: Viewer Passthrough, warp click
-
-**Held**:
-Release Pointer's drag state, after a press crosses the click slop.
-_Avoid_: drag passthrough
 
 **Peek**:
 The strip of live display thumbnails under the menu bar icon. Displays in use come first, Review Displays after.

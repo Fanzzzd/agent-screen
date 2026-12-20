@@ -16,11 +16,11 @@ use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{App, AppContext, AsyncApp, Context, Entity, EventEmitter};
 use plan::{Stream, WantPlan, backoff, grows, is_ui_subscriber};
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-/// A display has a new frame.
+/// The latest picture changed or was cleared.
 pub(crate) struct NewFrame(pub DisplayId);
 
 thread_local! {
@@ -34,8 +34,8 @@ pub(crate) fn global() -> Option<Entity<Streams>> {
 }
 
 pub(crate) struct Streams {
-    active: HashMap<DisplayId, Stream>,
-    frames: HashMap<DisplayId, CVPixelBuffer>,
+    active: FxHashMap<DisplayId, Stream>,
+    refresh: Option<gpui::Task<()>>,
     wake: mpsc::UnboundedSender<DisplayId>,
     /// A capture, by display and serial, needs starting again.
     broken: mpsc::UnboundedSender<(DisplayId, u64)>,
@@ -43,13 +43,25 @@ pub(crate) struct Streams {
 
 impl EventEmitter<NewFrame> for Streams {}
 
+impl Stream {
+    fn notify_frame(&mut self, id: DisplayId, cx: &mut Context<Streams>) {
+        let Some(from) = self.latest.take_pending_serial() else {
+            return;
+        };
+        if self.capture.as_ref().is_some_and(|c| c.serial() == from) {
+            self.breaks = 0;
+        }
+        cx.emit(NewFrame(id));
+    }
+}
+
 impl Streams {
     pub(crate) fn new(cx: &mut App) -> Entity<Self> {
         let (wake, mut woken) = mpsc::unbounded::<DisplayId>();
         let (broken, mut breaks) = mpsc::unbounded::<(DisplayId, u64)>();
         let entity = cx.new(|_| Self {
-            active: HashMap::new(),
-            frames: HashMap::new(),
+            active: FxHashMap::default(),
+            refresh: None,
             wake,
             broken,
         });
@@ -63,19 +75,8 @@ impl Streams {
                     let Some(stream) = streams.active.get_mut(&id) else {
                         return;
                     };
-                    // Clear before `take()` so any frame arriving concurrently
-                    // queues another wake rather than being missed.
-                    stream.wake_pending.store(false, Ordering::SeqCst);
-                    let from = stream.latest.from.load(Ordering::Relaxed);
-                    if let Some(frame) = stream.latest.take() {
-                        // Only the current capture's frame shows that it
-                        // works: the one it replaced may still deliver.
-                        if stream.capture.as_ref().is_some_and(|c| c.serial() == from) {
-                            stream.breaks = 0;
-                        }
-                        streams.frames.insert(id, frame);
-                        cx.emit(NewFrame(id));
-                    }
+                    stream.wake_pending.store(false, Ordering::Release);
+                    stream.notify_frame(id, cx);
                 });
             }
         })
@@ -103,12 +104,19 @@ impl Streams {
 
     /// Leave out of every running capture the status items that appeared
     /// since it started. Lists shareable content off the main thread.
-    pub(crate) fn refresh_filters(&self, cx: &mut Context<Self>) {
-        for (&id, stream) in &self.active {
-            if let Some(capture) = stream.capture.clone() {
-                cx.background_spawn(async move { capture.refresh_filter(id) })
-                    .detach();
-            }
+    pub(crate) fn refresh_filters(&mut self, cx: &mut Context<Self>) {
+        if self.refresh.as_ref().is_some_and(|task| !task.is_ready()) {
+            return;
+        }
+        let captures: Vec<_> = self
+            .active
+            .iter()
+            .filter_map(|(&id, s)| Some((id, s.capture.clone()?)))
+            .collect();
+        if !captures.is_empty() {
+            self.refresh = Some(cx.background_spawn(async move {
+                crate::mac::capture::Capture::refresh_filters(captures);
+            }));
         }
     }
 
@@ -122,7 +130,11 @@ impl Streams {
 
     /// The newest frame of a display.
     pub(crate) fn frame(&self, id: DisplayId) -> Option<CVPixelBuffer> {
-        self.frames.get(&id).cloned()
+        self.active
+            .get(&id)?
+            .latest
+            .current()
+            .map(|(frame, _)| frame.0)
     }
 
     /// `who` wants frames of `id` at `fps` and `pixels`; 0 fps stops
@@ -136,7 +148,6 @@ impl Streams {
         pixels: (u32, u32),
         cx: &mut Context<Self>,
     ) {
-        let has_frame = self.frames.contains_key(&id);
         let stream = self.active.entry(id).or_insert_with(Stream::new);
         let has_capture = stream.capture.is_some();
         let plan = stream.apply_want(
@@ -144,18 +155,11 @@ impl Streams {
             fps,
             pixels,
             has_capture,
-            has_frame,
+            stream.latest.has_frame(),
             std::time::Instant::now(),
         );
-        // When a UI view subscribes while a background stream was already
-        // producing frames at a throttled UI rate, hand it the newest frame
-        // immediately so opening Viewer/Peek shows no stale frame.
-        if fps > 0
-            && is_ui_subscriber(who)
-            && let Some(frame) = stream.latest.take()
-        {
-            self.frames.insert(id, frame);
-            cx.emit(NewFrame(id));
+        if fps > 0 && is_ui_subscriber(who) {
+            stream.notify_frame(id, cx);
         }
         // Starting, stopping and reconfiguring a stream each block for
         // 100 ms or more, so they run off the main thread.
@@ -273,8 +277,9 @@ impl Streams {
                         // frame so the surfaces say they wait for a picture
                         // (`peek::waiting`) instead of showing a stale image.
                         if (stream.failures > 0 || crate::mac::cg::unit_twin(id).is_some())
-                            && streams.frames.remove(&id).is_some()
+                            && stream.latest.clear()
                         {
+                            cx.emit(NewFrame(id));
                             cx.notify();
                         }
                         // A just-created display can take a moment to show
@@ -347,7 +352,6 @@ impl Streams {
             // A feed can serve a cached JPEG or take its own first
             // screenshot even when the shared stream has no frame.
             crate::web::expire_display(id);
-            self.frames.remove(&id);
             cx.emit(NewFrame(id));
             cx.notify();
             return;
@@ -359,7 +363,8 @@ impl Streams {
             cx.background_spawn(async move { drop(capture) }).detach();
         }
         let (drop_cached_frame, wait) = stream.plan_repair(serial);
-        if drop_cached_frame && self.frames.remove(&id).is_some() {
+        if drop_cached_frame && stream.latest.clear() {
+            cx.emit(NewFrame(id));
             cx.notify();
         }
         tracing::info!(
@@ -405,7 +410,7 @@ impl Streams {
                     "misrouted": s.capture.as_ref().is_some_and(|c| c.misrouted()),
                     "broken": s.capture.as_ref().is_some_and(|c| c.broken()),
                     "delivered": s.latest.delivered.load(Ordering::Relaxed),
-                    "hasFrame": self.frames.contains_key(id),
+                    "hasFrame": s.latest.has_frame(),
                     "breaks": s.breaks,
                     "repairs": s.repairs,
                     "fps": s.running.0,
@@ -438,6 +443,5 @@ impl Streams {
                 cx.background_spawn(async move { drop(capture) }).detach();
             }
         }
-        self.frames.remove(&id);
     }
 }

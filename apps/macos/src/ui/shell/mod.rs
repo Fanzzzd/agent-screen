@@ -408,14 +408,6 @@ fn thumbnail_pixels(display: (f64, f64)) -> (u32, u32) {
     )
 }
 
-/// Pixel size a display is captured at.
-fn pixels(display: (f64, f64)) -> (u32, u32) {
-    (
-        crate::num::trunc_u32(display.0 * 2.0),
-        crate::num::trunc_u32(display.1 * 2.0),
-    )
-}
-
 fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
 }

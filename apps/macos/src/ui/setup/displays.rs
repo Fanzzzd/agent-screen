@@ -6,7 +6,7 @@ use super::{Blocks, Setup};
 use crate::i18n::t;
 use crate::mac::aerospace::Ignoring;
 use crate::mac::native::{self, MenuAction, Native};
-use crate::ui::kit::{Keyboard, key_button};
+use crate::ui::kit::{Keyboard, corner_mask, key_button};
 use crate::ui::shell::{Shell, tell};
 use crate::ui::theme::Theme;
 use agent_screen_model::arrangement::{ParkChoice, ParkMode, ParkSetting, Side};
@@ -287,6 +287,11 @@ impl Setup {
             },
         };
         let chosen = self.wallpaper_choice == choice;
+        let frame = if chosen {
+            theme.accent
+        } else {
+            theme.card.blend(theme.control).blend(theme.card_border)
+        };
         let shell = self.shell.clone();
         div()
             .id(gpui::ElementId::Name(
@@ -301,17 +306,14 @@ impl Setup {
             .gap(px(4.))
             .rounded(px(7.))
             .child(
-                div()
-                    .h(px(36.))
-                    .rounded(px(6.))
-                    .overflow_hidden()
-                    .border_2()
-                    .border_color(if chosen {
-                        theme.accent
-                    } else {
-                        theme.card_border
-                    })
-                    .child(picture),
+                div().h(px(36.)).rounded(px(6.)).p(px(2.)).bg(frame).child(
+                    div()
+                        .relative()
+                        .size_full()
+                        .overflow_hidden()
+                        .child(picture)
+                        .child(corner_mask(4., frame)),
+                ),
             )
             .child(
                 div()

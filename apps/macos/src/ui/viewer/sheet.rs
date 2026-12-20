@@ -4,6 +4,7 @@ use super::{INSET, SCREEN_RADIUS, Sheet, Viewer};
 use crate::dismissal::Item;
 use crate::i18n::t;
 use crate::model::Fate;
+use crate::ui::kit::control_radius;
 use crate::ui::shell::tell;
 use crate::ui::theme::Theme;
 use gpui::{
@@ -226,7 +227,7 @@ pub(super) fn sheet_button(
         .px(px(14.))
         .flex()
         .items_center()
-        .rounded_full()
+        .rounded(control_radius(28.))
         .bg(bg)
         .hover(move |s| s.bg(hover))
         .active(|s| s.opacity(0.7))

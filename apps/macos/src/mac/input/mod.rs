@@ -22,12 +22,11 @@ pub(crate) use agent_pointer::{AgentClickRoute, PrepareError};
 pub(crate) use click_target::{
     host_at, real_click_at, real_click_hit_pid, real_drag_window_at, remote_panel_pid_at, window_at,
 };
-pub(crate) use drag::ViewerDragGuard;
-pub(crate) use drag::{DragScene, DragSight, viewer_watching_window};
+pub(crate) use drag::{DragScene, DragSight};
 pub(crate) use forwarder::Forwarder;
 pub(crate) use probe::lookup_ms;
 pub(crate) use routing::{
-    aimed_press_reaches, click_check_at, foreign_window_at, on_list, press_hit_at, reachable_listed,
+    aimed_press_reaches, click_check_at, foreign_window_at, press_hit_at, reachable_listed,
 };
 
 #[cfg(test)]
@@ -316,32 +315,6 @@ pub(crate) fn note_activation(front: Option<i32>) {
     SEQ.fetch_add(1, Ordering::SeqCst);
     crate::mac::activation_hold::note_activation();
     tracing::debug!("input: front app changed ({n}): {front:?}");
-}
-
-/// The user pressed in the Viewer, window number `viewer`, which brings
-/// Agent Screen to the front with the press (issue #41).
-///
-/// macOS says so only after the press is on its way: until then the app
-/// the press goes to still counts as the front one, which gets no wake
-/// click. And Agent Screen, a menu bar app, becomes active without
-/// becoming WindowServer's front process: an app that made itself active
-/// before, as aTrust does when it shows its login window, stays that, and
-/// a Chromium window of it then drops every press. So Agent Screen takes
-/// that too, as the app the user is clicking. The Viewer is its key window
-/// by then (`viewer_input::pressed_viewer`): AppKit takes this for an
-/// activation by a click, and without a key window it would wait for the
-/// press, which the Viewer's monitor keeps, to make one.
-pub(crate) fn note_viewer_press(viewer: u32) {
-    let own = crate::num::own_pid();
-    if front() != Some(own) {
-        note_activation(Some(own));
-    }
-    // SAFETY: takes no arguments; the native side only reads WindowServer's front process.
-    let server = unsafe { SSFrontPid() };
-    // SAFETY: a plain window number in; the native side checks SkyLight's symbols and the window before acting on it.
-    if server != own && !unsafe { SSMakeSelfFront(viewer) } {
-        tracing::warn!("input: WindowServer's front process stays {server}");
-    }
 }
 
 /// WindowServer's front process, -1 if it can't say.

@@ -72,7 +72,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/mac/launch_front.rs", &[Windows]),
     ("apps/macos/src/mac/cg/**", &[Displays]),
     ("apps/macos/src/mac/claims.rs", &[Windows]),
-    ("apps/macos/src/mac/click_diagnostics.rs", &[ViewerInput]),
+    ("apps/macos/src/mac/hand_times.csv", &[ViewerInput]),
     ("apps/macos/src/mac/clock.rs", &[ViewerInput, InputQueue]),
     ("apps/macos/src/mac/colorsync.rs", &[Displays]),
     (
@@ -97,6 +97,10 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/mac/playback.rs", &[Recording]),
     ("apps/macos/src/mac/popups.rs", &[InputQueue, AgentInput]),
     ("apps/macos/src/mac/real_input/**", &[InputQueue]),
+    (
+        "apps/macos/src/mac/real_input/portal_return.rs",
+        &[ViewerInput],
+    ),
     ("apps/macos/src/mac/recording/**", &[Recording]),
     ("apps/macos/src/mac/relocate.rs", &[Settings, Release]),
     ("apps/macos/src/mac/scan_bench.rs", &[Performance]),
@@ -188,6 +192,10 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/claims.rs", &[Windows]),
     ("crates/model/src/claims/**", &[Windows]),
     ("crates/model/src/connect_policy.rs", &[Displays]),
+    (
+        "crates/model/src/continuous_corner.rs",
+        &[Viewer, Peek, Recording, InputQueue],
+    ),
     ("crates/model/src/cursor_guard.rs", &[Displays, InputQueue]),
     // Which debug methods each build answers: every script drives them.
     ("crates/model/src/debug_gate.rs", &[]),
@@ -289,11 +297,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/user_activity.rs", &[Autonomy]),
     ("crates/model/src/viewer_frame.rs", &[Viewer, Displays]),
     (
-        "crates/model/src/viewer_gesture.rs",
-        &[ViewerInput, InputMethod],
-    ),
-    (
-        "crates/model/src/viewer_gesture/**",
+        "crates/model/src/viewer_portal/**",
         &[ViewerInput, InputMethod],
     ),
     ("crates/model/src/viewer_press.rs", &[ViewerInput]),

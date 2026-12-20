@@ -2,18 +2,14 @@
 //! puts the keyboard in that field (issue #41): the user clicked the
 //! password field of aTrust's login window, an Electron app, on the Agent
 //! Display and had to click again before typing reached it. The user's
-//! last click went to another app on the display. A real click activates
-//! Agent Screen, which a `debugViewerInput` click doesn't, so this one is
-//! real: the pointer goes to the Viewer on the stage display for the click
-//! and comes back. `ONECLICK_INJECT=1` clicks through the Viewer's handler
-//! instead. The key afterwards goes through the Viewer's handler.
+//! last click went to another app on the display. This drives the live Portal.
 //!
 //! Needs `target/e2e/Electron.app` (or `E2E_ELECTRON`) and Field.app,
 //! which `cargo e2e ime` makes.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e oneclick
 //!
-//! Makes 2 displays: the stage and the login window's. A sign on your
+//! Makes one display. A sign on your
 //! screen counts down from 3, then shows each step while the test moves
 //! your pointer and makes the fixture and the test app active, and says
 //! when you have the machine back; your front app is activated again.
@@ -22,9 +18,9 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, allow_on_your_screen, check, e2e_eprintln, e2e_main, fixture, hid, json, kill_ours,
-    open_stage, our_binary, out, probe, require_electron, run, sh_lenient, sign_step, sleep_ms,
-    start_test_app, stop_test_app,
+    Control, allow_on_your_screen, check, e2e_eprintln, e2e_main, fixture, json, kill_ours,
+    our_binary, out, probe, require_electron, run, sh_lenient, sign_step, sleep_ms, start_test_app,
+    stop_test_app,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -113,30 +109,11 @@ fn wait_login_window(control: &Control, id: u64) -> Result<Value> {
 fn click_password_field(
     control: &Control,
     id: u64,
-    login_pid: i64,
     at: (f64, f64),
     (dw, dh): (f64, f64),
 ) -> Result<()> {
-    let viewer = control.call("debugViewer", json!({}))?;
-    let image: Vec<f64> = viewer["image"]
-        .as_array()
-        .context("image")?
-        .iter()
-        .filter_map(Value::as_f64)
-        .collect();
-    let (px, py) = at;
-    if std::env::var_os("ONECLICK_INJECT").is_some() {
-        control.call("debugFront", json!({ "pid": login_pid }))?;
-        control.call(
-            "debugViewerInput",
-            json!({ "kind": "click", "x": px / dw, "y": py / dh }),
-        )?;
-    } else {
-        sign_step("3/3 one click on the password field", "点密码框");
-        let at = (image[0] + px / dw * image[2], image[1] + py / dh * image[3]);
-        hid(&["click", &at.0.to_string(), &at.1.to_string()])?;
-        sleep_ms(600);
-    }
+    sign_step("3/3 one click on the password field", "点密码框");
+    agent_screen_tests::viewer_pointer(control, id, (at.0 / dw, at.1 / dh), None)?;
     sleep_ms(600);
     check(
         "one click puts the keyboard in the password field",
@@ -169,7 +146,7 @@ fn check_key_lands(control: &Control, id: u64) -> Result<()> {
 fn test(electron: &Path, field: &Path) -> Result<()> {
     let control = Control::connect()?;
     let key = "oneclick";
-    open_stage(&control)?;
+
     let display = control.call(
         "createDisplay",
         json!({ "sessionKey": key, "title": "One click", "width": 1280, "height": 600 }),
@@ -179,24 +156,20 @@ fn test(electron: &Path, field: &Path) -> Result<()> {
         display["width"].as_f64().unwrap_or(1280.0),
         display["height"].as_f64().unwrap_or(600.0),
     );
-    let real = std::env::var_os("ONECLICK_INJECT").is_none();
     // A real run: aTrust makes itself the active app as it shows its
     // window, and a click makes the test app active, so keys typed
     // meanwhile would go to them: the sign `run` counted down first.
-    if real {
-        sign_step("1/3 Opening the login window", "1/3 打开登录窗口");
-    }
-    let launched = control.call(
+    sign_step("1/3 Opening the login window", "1/3 打开登录窗口");
+    control.call(
         "launchApp",
         json!({
             "sessionKey": key,
             "displayId": id,
             "app": electron.to_str(),
             "arguments": [fixture("login").to_str()],
-            "environment": { "LOGIN_ACTIVATE": if real { "1" } else { "0" } },
+            "environment": { "LOGIN_ACTIVATE": "1" },
         }),
     )?;
-    let login_pid = launched["pid"].as_i64().context("the login app's pid")?;
     let window = wait_login_window(&control, id)?;
     // The app made itself the active app: AeroSpace, holding a window it
     // doesn't know for a second, must leave this one as it is. Laid out,
@@ -217,9 +190,7 @@ fn test(electron: &Path, field: &Path) -> Result<()> {
     );
 
     // The user's last click goes to another app on the display.
-    if real {
-        sign_step("2/3 a click on another app on the display", "点另一个应用");
-    }
+    sign_step("2/3 a click on another app on the display", "点另一个应用");
     let other = control.call(
         "launchApp",
         json!({ "sessionKey": key, "displayId": id, "app": field.to_str() }),
@@ -246,10 +217,7 @@ fn test(electron: &Path, field: &Path) -> Result<()> {
     );
     control.call("debugShow", json!({ "surface": "viewer", "displayId": id }))?;
     sleep_ms(1200);
-    control.call(
-        "debugViewerInput",
-        json!({ "kind": "click", "x": 320.0 / dw, "y": 430.0 / dh }),
-    )?;
+    agent_screen_tests::viewer_pointer(&control, id, (320.0 / dw, 430.0 / dh), None)?;
     sleep_ms(800);
     check(
         "the user field holds the login window's keyboard",
@@ -260,7 +228,6 @@ fn test(electron: &Path, field: &Path) -> Result<()> {
     click_password_field(
         &control,
         id,
-        login_pid,
         (wx + 180.0, wy + (wh - 200.0) + 122.0),
         (dw, dh),
     )?;

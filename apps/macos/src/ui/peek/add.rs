@@ -99,7 +99,7 @@ pub(super) fn reminder(
                     div()
                         .px(px(10.))
                         .py(px(3.))
-                        .rounded_full()
+                        .rounded(kit::control_radius(20.))
                         .bg(gpui::black().opacity(0.6))
                         .hover(|s| s.bg(gpui::black().opacity(0.8)))
                         .text_size(px(11.))

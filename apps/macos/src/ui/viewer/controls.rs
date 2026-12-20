@@ -4,6 +4,7 @@ use super::display::recording_badge;
 use super::{HEADER, LET_CONTINUE, MENU_BUTTONS};
 use crate::i18n::t;
 use crate::model::DisplayId;
+use crate::ui::kit::control_radius;
 use crate::ui::shell::{Shell, tell};
 use crate::ui::status::{Kind, Wait};
 use crate::ui::theme::Theme;
@@ -156,7 +157,7 @@ pub(super) fn header(
     parts: HeaderParts<'_>,
     theme: &Theme,
     shell: &WeakEntity<Shell>,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     let HeaderParts {
         id,
         label,
@@ -217,7 +218,7 @@ pub(super) fn header(
                 .flex_none()
                 .h(px(28.))
                 .flex()
-                .rounded_full()
+                .rounded(control_radius(28.))
                 .overflow_hidden()
                 .bg(theme.control)
                 .child(menu_button(
@@ -320,8 +321,8 @@ pub(super) fn menu_button(
         // GPUI clips children to rectangles, so each half rounds its own
         // outer side for the hover to match the capsule.
         .map(|d| match menu {
-            WindowMenu::Give => d.rounded_l_full(),
-            WindowMenu::TakeBack => d.rounded_r_full(),
+            WindowMenu::Give => d.rounded_l(control_radius(28.)),
+            WindowMenu::TakeBack => d.rounded_r(control_radius(28.)),
         })
         .text_size(px(12.))
         .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -383,7 +384,7 @@ pub(super) fn button(
         .flex()
         .items_center()
         .gap(px(4.))
-        .rounded_full()
+        .rounded(control_radius(28.))
         .bg(bg)
         .hover(move |s| s.bg(hover))
         .active(|s| s.opacity(0.7))

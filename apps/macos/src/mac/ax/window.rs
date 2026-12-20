@@ -356,8 +356,7 @@ pub(crate) fn belongs(
 /// mouse drags only, so drags made for an agent, or through the Viewer, move
 /// it through here.
 pub(crate) fn on_title_bar(target: WindowTarget, bounds: Rect, at: (f64, f64)) -> bool {
-    // Unified toolbars are up to 52 pt tall.
-    if at.1 - bounds.y > 52.0 {
+    if !in_title_strip(bounds, at) {
         return false;
     }
     let app = application(target.pid);
@@ -417,6 +416,11 @@ const TITLE_BUTTONS: [&str; 4] = [
     "AXZoomButton",
     "AXFullScreenButton",
 ];
+
+pub(crate) fn in_title_strip(bounds: Rect, at: (f64, f64)) -> bool {
+    // Unified toolbars are up to 52 pt tall.
+    at.1 - bounds.y <= 52.
+}
 
 /// Whether a window has a title bar: one of its buttons. A borderless
 /// window, such as a Qt pop-up list or a custom-drawn panel, answers for

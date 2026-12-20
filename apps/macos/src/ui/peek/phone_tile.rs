@@ -73,6 +73,7 @@ pub(super) fn phone_tile(
                         .rounded(px(radius))
                         .overflow_hidden()
                         .child(picture)
+                        .child(kit::corner_mask(radius, theme.card))
                         // Open in the Viewer, reached with the arrow keys, or
                         // hovered: a ring, as on a display's tile.
                         .child(
@@ -263,11 +264,9 @@ fn thumbnail(
         ),
     );
     let picture = match frame {
-        Some(frame) if phone.info.available => div()
-            .size_full()
-            .child(theme::phone_picture(frame, phone.info.screen_size))
-            .child(theme::round_phone_corners(radius, theme.card))
-            .into_any_element(),
+        Some(frame) if phone.info.available => {
+            theme::phone_picture(frame, phone.info.screen_size).into_any_element()
+        }
         _ => div()
             .size_full()
             .bg(theme.screen_empty)

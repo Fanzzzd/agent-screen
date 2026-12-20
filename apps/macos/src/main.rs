@@ -237,6 +237,7 @@ fn install_panic_hook() {
         lifecycle::critical_line(&format!("panic: {info}\n{backtrace}"));
         let _ = lifecycle::flush();
         report(info);
+        mac::viewer_input::portal::restore_after_panic();
         mac::display::restore_connect_policy_after_panic();
         mac::claims::delete();
         web::delete_state();
@@ -249,6 +250,7 @@ fn install_panic_hook() {
         if unsafe { libc::pthread_main_np() } == 0 {
             mac::native::main_async(|| {
                 tracing::warn!("the app lives on after a panic: claims and state written again");
+                mac::viewer_input::portal::reconcile_after_panic();
                 crash::lived_on();
                 mac::claims::republish();
                 web::restore_state();
@@ -268,10 +270,6 @@ fn start_logging() {
                 .map(|p| p.display().to_string())
                 .unwrap_or_default()
         );
-    }
-    if mac::click_diagnostics::enabled() {
-        tracing::info!(target: mac::click_diagnostics::TARGET,
-            "Viewer click diagnostics enabled. Metadata only; no text, titles, keys or screenshots. Stamps do not confirm that the app executed an action.");
     }
 }
 

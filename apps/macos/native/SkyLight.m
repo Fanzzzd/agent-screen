@@ -15,6 +15,9 @@ typedef struct {
     uint32_t low;
 } SSProcessSerialNumber;
 
+typedef int32_t (*NewRegionFn)(const CGRect *, void **);
+typedef int32_t (*SetEventShapeFn)(uint32_t, CGWindowID, const void *);
+typedef void (*ReleaseRegionFn)(void *);
 typedef void (*PostToPidFn)(pid_t, CGEventRef);
 typedef void (*SetAuthMessageFn)(CGEventRef, id);
 typedef void (*SetWindowLocationFn)(CGEventRef, CGPoint);
@@ -35,6 +38,9 @@ typedef AXError (*AXGetWindowFn)(AXUIElementRef, CGWindowID *);
 typedef void (*PerformBridgedFn)(id);
 
 static struct {
+    NewRegionFn newRegion;
+    SetEventShapeFn setEventShape;
+    ReleaseRegionFn releaseRegion;
     PostToPidFn postToPid;
     SetAuthMessageFn setAuthMessage;
     SetWindowLocationFn setWindowLocation;
@@ -60,6 +66,9 @@ static void SSResolve(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         void *skylight = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY | RTLD_GLOBAL);
+        SS.newRegion = (NewRegionFn)dlsym(RTLD_DEFAULT, "CGSNewRegionWithRect");
+        SS.setEventShape = (SetEventShapeFn)dlsym(RTLD_DEFAULT, "SLSSetWindowEventShape");
+        SS.releaseRegion = (ReleaseRegionFn)dlsym(RTLD_DEFAULT, "CGSReleaseRegion");
         SS.postToPid = (PostToPidFn)dlsym(RTLD_DEFAULT, "SLEventPostToPid");
         SS.setAuthMessage = (SetAuthMessageFn)dlsym(RTLD_DEFAULT, "SLEventSetAuthenticationMessage");
         SS.setWindowLocation = (SetWindowLocationFn)dlsym(RTLD_DEFAULT, "CGEventSetWindowLocation");
@@ -121,6 +130,18 @@ bool SSPostEventToPid(pid_t pid, CGEventRef event, bool authenticate) {
     if (authenticate) SSAttachAuthMessage(pid, event);
     SS.postToPid(pid, event);
     return true;
+}
+
+bool SSSetWindowHitRect(CGWindowID windowID, CGRect rect) {
+    SSResolve();
+    if (!windowID || !SS.mainConnectionID || !SS.newRegion || !SS.setEventShape || !SS.releaseRegion) return false;
+    uint32_t cid = SS.mainConnectionID();
+    void *region = NULL;
+    bool applied = !CGRectIsEmpty(rect) && SS.newRegion(&rect, &region) == 0 && region &&
+                   SS.setEventShape(cid, windowID, region) == 0;
+    if (region) SS.releaseRegion(region);
+    if (!applied) SS.setEventShape(cid, windowID, NULL);
+    return applied;
 }
 
 bool SSEventSetWindowLocation(CGEventRef event, CGPoint point) {

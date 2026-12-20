@@ -6,6 +6,7 @@ use super::super::setup_view::{setup_button, setup_view};
 use super::super::{Viewer, measure};
 use crate::i18n::t;
 use crate::phone::setup::SetupPlan;
+use crate::ui::kit::paint_corner_mask;
 use crate::ui::theme::{self, Theme};
 use agent_screen_model::phone::PhoneSession;
 use core_video::pixel_buffer::CVPixelBuffer;
@@ -44,12 +45,8 @@ impl Viewer {
             |_, _, _| {},
             move |bounds, (), window: &mut Window, _| {
                 let c = content_rect(bounds, size);
-                theme::paint_phone_shape(
-                    window,
-                    c,
-                    theme::phone_screen_radius(ratio, c),
-                    well_color,
-                );
+                let radius = theme::phone_screen_radius(ratio, c);
+                window.paint_quad(gpui::fill(c, well_color).corner_radii(px(radius)));
             },
         )
         .absolute()
@@ -72,14 +69,6 @@ impl Viewer {
                     f32::from(c.size.width),
                     f32::from(c.size.height),
                 )));
-                if has_frame {
-                    theme::paint_phone_corners(
-                        window,
-                        c,
-                        theme::phone_screen_radius(ratio, c),
-                        card,
-                    );
-                }
                 if let Some(pt) = pointer {
                     #[expect(
                         clippy::cast_possible_truncation,
@@ -104,6 +93,7 @@ impl Viewer {
                             .border_color(accent),
                     );
                 }
+                paint_corner_mask(window, c, theme::phone_screen_radius(ratio, c), card);
             },
         )
         .absolute()

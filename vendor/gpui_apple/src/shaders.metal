@@ -23,14 +23,46 @@ float4 distance_from_clip_rect_transformed(float2 unit_vertex, Bounds_ScaledPixe
 float corner_dash_velocity(float dv1, float dv2);
 float dash_alpha(float t, float period, float length, float dash_velocity,
                  float antialias_threshold);
-float quarter_ellipse_sdf(float2 point, float2 radii);
+// Agent Screen: the same superellipse as ContinuousCorner in crates/model.
+// Curvature vanishes at the transition to a straight edge for powers above 2.
+struct ContinuousCorner {
+  float reach;
+  float power;
+};
+
+ContinuousCorner continuous_corner(float radius, float2 half_size) {
+  float limit = min(half_size.x, half_size.y);
+  if (radius <= 0.0 || radius >= limit) {
+    return {clamp(radius, 0.0, limit), 2.0};
+  }
+  float reach = min(1.2 * radius, limit);
+  return {reach, 2.0 + 2.5 * (reach / radius - 1.0)};
+}
+
+// The implicit surface divided by its gradient gives distances in pixels
+// near the boundary, including when adjacent border widths differ.
+float corner_distance(float2 p, float2 axes, float power) {
+  if (min(p.x, p.y) <= 0.0 || min(axes.x, axes.y) <= 0.0)
+    return max(p.x - axes.x, p.y - axes.y);
+  if (power == 2.0 && axes.x == axes.y)
+    return length(p) - axes.x;
+
+  float2 unit = p / axes;
+  float2 slope = powr(unit, float2(power - 1.0));
+  float norm = powr(dot(unit, slope), 1.0 / power);
+  float2 gradient = slope / axes;
+  return (norm - 1.0) * powr(norm, power - 1.0) / max(length(gradient), 1e-8);
+}
+
+float corner_sdf(float2 edge, ContinuousCorner corner) {
+  return corner_distance(edge + corner.reach, float2(corner.reach), corner.power);
+}
 float pick_corner_radius(float2 center_to_point, Corners_ScaledPixels corner_radii);
 float quad_sdf(float2 point, Bounds_ScaledPixels bounds,
                Corners_ScaledPixels corner_radii);
-float quad_sdf_impl(float2 center_to_point, float corner_radius);
 float gaussian(float x, float sigma);
 float2 erf(float2 x);
-float blur_along_x(float x, float y, float sigma, float corner,
+float blur_along_x(float x, float y, float sigma, ContinuousCorner corner,
                    float2 half_size);
 float4 over(float4 below, float4 above);
 float radians(float degrees);
@@ -129,6 +161,7 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
 
   // Radius of the nearest corner
   float corner_radius = pick_corner_radius(center_to_point, quad.corner_radii);
+  ContinuousCorner corner = continuous_corner(corner_radius, half_size);
 
   // Width of the nearest borders
   float2 border = float2(
@@ -146,14 +179,8 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
   // the point into the bottom right quadrant. Both components are <= 0.
   float2 corner_to_point = fabs(center_to_point) - half_size;
 
-  // Vector from the point to the center of the rounded corner's circle, also
-  // mirrored into bottom right quadrant.
-  float2 corner_center_to_point = corner_to_point + corner_radius;
-
-  // Whether the nearest point on the border is rounded
-  bool is_near_rounded_corner =
-    corner_center_to_point.x >= 0.0 &&
-    corner_center_to_point.y >= 0.0;
+  float2 curve_point = corner_to_point + corner.reach;
+  bool near_curve = min(curve_point.x, curve_point.y) > 0.0;
 
   // Vector from straight border inner corner to point.
   //
@@ -174,23 +201,18 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
     straight_border_inner_corner_to_point.y < -antialias_threshold;
 
   // Fast path for points that must be part of the background
-  if (is_within_inner_straight_border && !is_near_rounded_corner) {
+  if (is_within_inner_straight_border && !near_curve) {
     return background_color;
   }
 
   // Signed distance of the point to the outside edge of the quad's border
-  float outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
+  float outer_sdf = corner_sdf(corner_to_point, corner);
 
   // Approximate signed distance of the point to the inside edge of the quad's
   // border. It is negative outside this edge (within the border), and
   // positive inside.
-  //
-  // This is not always an accurate signed distance:
-  // * The rounded portions with varying border width use an approximation of
-  //   nearest-point-on-ellipse.
-  // * When it is quickly known to be outside the edge, -1.0 is used.
   float inner_sdf = 0.0;
-  if (corner_center_to_point.x <= 0.0 || corner_center_to_point.y <= 0.0) {
+  if (!near_curve) {
     // Fast paths for straight borders
     inner_sdf = -max(straight_border_inner_corner_to_point.x,
                      straight_border_inner_corner_to_point.y);
@@ -198,11 +220,11 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
     // Fast path for points that must be outside the inner edge
     inner_sdf = -1.0;
   } else if (reduced_border.x == reduced_border.y) {
-    // Fast path for circular inner edge.
+    // A uniform stroke follows the outer contour at a constant distance.
     inner_sdf = -(outer_sdf + reduced_border.x);
   } else {
-    float2 ellipse_radii = max(float2(0.0), float2(corner_radius) - reduced_border);
-    inner_sdf = quarter_ellipse_sdf(corner_center_to_point, ellipse_radii);
+    float2 axes = max(float2(0.0), float2(corner.reach) - reduced_border);
+    inner_sdf = -corner_distance(curve_point, axes, corner.power);
   }
 
   // Negative when inside the border
@@ -214,6 +236,9 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
 
     // Dashed border logic when border_style == 1
     if (quad.border_style == 1) {
+      // Keep the dash phase in the original radius's coordinate system.
+      float2 corner_center_to_point = corner_to_point + corner_radius;
+      bool is_near_rounded_corner = min(corner_center_to_point.x, corner_center_to_point.y) >= 0.0;
       // Position along the perimeter in "dash space", where each dash
       // period has length 1
       float t = 0.0;
@@ -430,22 +455,6 @@ float dash_alpha(
   return saturate(antialias_threshold - signed_distance / dash_velocity);
 }
 
-// This approximates distance to the nearest point to a quarter ellipse in a way
-// that is sufficient for anti-aliasing when the ellipse is not very eccentric.
-// The components of `point` are expected to be positive.
-//
-// Negative on the outside and positive on the inside.
-float quarter_ellipse_sdf(float2 point, float2 radii) {
-  // Scale the space to treat the ellipse like a unit circle
-  float2 circle_vec = point / radii;
-  float unit_circle_sdf = length(circle_vec) - 1.0;
-  // Approximate up-scaling of the length by using the average of the radii.
-  //
-  // TODO: A better solution would be to use the gradient of the implicit
-  // function for an ellipse to approximate a scaling factor.
-  return unit_circle_sdf * (radii.x + radii.y) * -0.5;
-}
-
 struct ShadowVertexOutput {
   float4 position [[position]];
   float4 color [[flat]];
@@ -504,24 +513,17 @@ fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
   float2 half_size = size / 2.;
   float2 center = origin + half_size;
   float2 point = input.position.xy - center;
-  float corner_radius;
-  if (point.x < 0.) {
-    if (point.y < 0.) {
-      corner_radius = shadow.corner_radii.top_left;
-    } else {
-      corner_radius = shadow.corner_radii.bottom_left;
-    }
-  } else {
-    if (point.y < 0.) {
-      corner_radius = shadow.corner_radii.top_right;
-    } else {
-      corner_radius = shadow.corner_radii.bottom_right;
-    }
+  float radius = pick_corner_radius(point, shadow.corner_radii);
+  if (shadow.inset == 0u && radius > 0.0) {
+    // GPUI expands the drop shadow bounds for spread, but leaves the
+    // element's radii unchanged. Expand focus rings with their controls.
+    radius = max(0.0, radius + (size.x - shadow.element_bounds.size.width) * 0.5);
   }
+  ContinuousCorner corner = continuous_corner(radius, half_size);
 
   float alpha;
   if (shadow.blur_radius == 0.) {
-    float distance = quad_sdf(input.position.xy, shadow.bounds, shadow.corner_radii);
+    float distance = corner_sdf(abs(point) - half_size, corner);
     alpha = saturate(0.5 - distance);
   } else {
     // The signal is only non-zero in a limited range, so don't waste samples
@@ -536,7 +538,7 @@ fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
     alpha = 0.;
     for (int i = 0; i < 4; i++) {
       alpha += blur_along_x(point.x, point.y - y, shadow.blur_radius,
-                            corner_radius, half_size) *
+                            corner, half_size) *
                gaussian(y, shadow.blur_radius) * step;
       y += step;
     }
@@ -1076,26 +1078,7 @@ float quad_sdf(float2 point, Bounds_ScaledPixels bounds,
     float2 center_to_point = point - center;
     float corner_radius = pick_corner_radius(center_to_point, corner_radii);
     float2 corner_to_point = fabs(center_to_point) - half_size;
-    float2 corner_center_to_point = corner_to_point + corner_radius;
-    return quad_sdf_impl(corner_center_to_point, corner_radius);
-}
-
-// Implementation of quad signed distance field
-float quad_sdf_impl(float2 corner_center_to_point, float corner_radius) {
-    if (corner_radius == 0.0) {
-        // Fast path for unrounded corners
-        return max(corner_center_to_point.x, corner_center_to_point.y);
-    } else {
-        // Signed distance of the point from a quad that is inset by corner_radius
-        // It is negative inside this quad, and positive outside
-        float signed_distance_to_inset_quad =
-            // 0 inside the inset quad, and positive outside
-            length(max(float2(0.0), corner_center_to_point)) +
-            // 0 outside the inset quad, and negative inside
-            min(0.0, max(corner_center_to_point.x, corner_center_to_point.y));
-
-        return signed_distance_to_inset_quad - corner_radius;
-    }
+    return corner_sdf(corner_to_point, continuous_corner(corner_radius, half_size));
 }
 
 // A standard gaussian function, used for weighting samples
@@ -1112,11 +1095,15 @@ float2 erf(float2 x) {
   return s - s / (r2 * r2);
 }
 
-float blur_along_x(float x, float y, float sigma, float corner,
+float blur_along_x(float x, float y, float sigma, ContinuousCorner corner,
                    float2 half_size) {
-  float delta = min(half_size.y - corner - abs(y), 0.);
-  float curved =
-      half_size.x - corner + sqrt(max(0., corner * corner - delta * delta));
+  float delta = abs(y) - (half_size.y - corner.reach);
+  float curved = half_size.x;
+  if (delta > 0.0 && corner.reach > 0.0) {
+    float t = saturate(delta / corner.reach);
+    float span = powr(saturate(1.0 - powr(t, corner.power)), 1.0 / corner.power);
+    curved -= corner.reach * (1.0 - span);
+  }
   float2 integral =
       0.5 + 0.5 * erf((x + float2(-curved, curved)) * (sqrt(0.5) / sigma));
   return integral.y - integral.x;

@@ -53,6 +53,9 @@ impl Shell {
         docked: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Task<Vec<DisplayId>> {
+        if !docked && crate::mac::viewer_input::portal_focus::allows_pid(pid) {
+            return gpui::Task::ready(Vec::new());
+        }
         let core = self.core.read(cx);
         let places: Vec<(DisplayId, Rect, String)> = core
             .displays

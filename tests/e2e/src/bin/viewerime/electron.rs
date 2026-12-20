@@ -69,7 +69,7 @@ pub(super) fn electron_field(
         "launchApp",
         json!({ "sessionKey": key, "displayId": id, "app": electron.to_str(),
                 "arguments": [fixture("electron").to_str()],
-                "environment": { "HARNESS_BACKGROUND": "1", "HARNESS_DISPLAY": id.to_string() } }),
+                "environment": { "HARNESS_BACKGROUND": "1", "HARNESS_PASSWORD_FOCUS": "1", "HARNESS_DISPLAY": id.to_string() } }),
     )?;
     let harness = || -> Option<Value> {
         let list = control
@@ -96,7 +96,7 @@ pub(super) fn electron_field(
     let click = |x: f64| {
         control.call(
             "debugViewerInput",
-            json!({ "kind": "click", "source": "inputMethod",
+            json!({ "kind": "stageFocus", "source": "inputMethod",
                     "x": (number("x") + x) / width,
                     "y": (number("y") + number("height") - 8.0 - 15.0) / height }),
         )
@@ -116,7 +116,10 @@ pub(super) fn electron_field(
     // The password field first, before anything asked Electron for its
     // page: until the page is up, the lookup can't see the field, and a
     // letter typed at once must not compose.
-    click(380.0)?;
+    control.call(
+        "debugViewerInput",
+        json!({"kind":"stageFocus","source":"inputMethod"}),
+    )?;
     let (from, found) = (routes(control).len(), secure_found(control));
     let typed = key(0, "a", "mark:a");
     // The letter waits for the lookup up to `HOLD_MS` (400 ms), and the

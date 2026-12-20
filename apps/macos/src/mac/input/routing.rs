@@ -1,5 +1,5 @@
 use super::drag::{PanelKey, foreign_recorded_top_window_in};
-use crate::mac::{cg, click_diagnostics as diagnostics};
+use crate::mac::cg;
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::open_menu::press_reaches;
 use objc2_core_graphics::{CGWindowLevelForKey, CGWindowLevelKey};
@@ -55,7 +55,7 @@ impl Hit {
     /// WindowServer reports for the target, else to the content or window
     /// frame hit-tested.
     pub(super) fn scroll_location(&self, at: (f64, f64), routed: Option<Rect>) -> (f64, f64) {
-        diagnostics::local_point(at, routed.or(self.content).or(Some(self.bounds)))
+        super::stamping::local_point(at, routed.or(self.content).or(Some(self.bounds)))
     }
 }
 
@@ -336,26 +336,4 @@ pub(super) fn hits_fresh() -> Vec<Hit> {
     ));
     mark_panels(&mut list, &panels, popup_menu);
     list
-}
-
-/// Whether a press at a global point hits a list or panel, so Agent Screen
-/// takes the front only after its release (`viewer_press`).
-pub(crate) fn on_list(at: (f64, f64)) -> bool {
-    // Pid and bounds are all the rule reads: no panel lookup, as this runs
-    // on the main thread at every press.
-    is_list(&hits_on_screen(), at)
-}
-
-/// Whether a press at `at` hits a list or panel of `list`'s windows, front
-/// to back (`viewer_press`).
-pub(super) fn is_list(list: &[Hit], at: (f64, f64)) -> bool {
-    use agent_screen_model::viewer_press::{Front, Window, front_for_press};
-    let windows: Vec<Window> = list
-        .iter()
-        .map(|h| Window {
-            pid: h.host.pid,
-            bounds: h.bounds,
-        })
-        .collect();
-    front_for_press(&windows, at) == Front::AfterRelease
 }

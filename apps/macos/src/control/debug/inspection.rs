@@ -61,6 +61,8 @@ pub(super) fn debug_viewer(core: &Entity<Core>, cx: &mut AsyncApp) -> Result<Val
             .and_then(|shell| shell.upgrade())
             .map(|shell| shell.read(cx).picker_debug(cx))
     });
+    let (portal_active, portal_display, portal_mode, portal_surrogate) =
+        crate::mac::viewer_input::portal::debug_state();
     Ok(json!({
         "frame": frame,
         "image": image,
@@ -68,6 +70,10 @@ pub(super) fn debug_viewer(core: &Entity<Core>, cx: &mut AsyncApp) -> Result<Val
         "takeover": state.map(|(takeover, _)| takeover),
         "ended": state.and_then(|(_, ended)| ended),
         "giveMenu": give_menu,
+        "portalActive": portal_active,
+        "portalDisplay": portal_display,
+        "portalMode": portal_mode,
+        "portalSurrogate": portal_surrogate,
         // The header's Let the agent continue button, likewise, while a
         // waiting line shows.
         "letContinue": let_continue,
@@ -76,9 +82,7 @@ pub(super) fn debug_viewer(core: &Entity<Core>, cx: &mut AsyncApp) -> Result<Val
         // target's caret, where it shows, in points from the
         // Viewer's top-left corner.
         "marked": crate::mac::viewer_input::marked(),
-        // The tap that keeps presses in the Viewer from other apps
-        // is installed and enabled (ADR 0014).
-        "privatePress": crate::mac::viewer_input::private_press(),
+        "portalTap": crate::mac::viewer_input::portal_tap_active(),
         // The Viewer's input context is AppKit's current one: the
         // input method composes only then.
         "inputContext": crate::mac::viewer_input::input_context_current(),
@@ -143,12 +147,27 @@ pub(super) async fn debug_viewer_input(
         }
     };
     match p.string("kind").as_deref() {
-        Some("click") => viewer_input::inject_click(
-            p.number("x").unwrap_or(0.5),
-            p.number("y").unwrap_or(0.5),
-            p.int("key").unwrap_or(0) == 1,
-            source,
-        ),
+        #[cfg(debug_assertions)]
+        Some("stageFocus") => {
+            if agent_screen_mcp::endpoint::instance().as_deref() != Some("e2e") {
+                return Err(ControlError::invalid(
+                    "stageFocus requires the e2e instance",
+                ));
+            }
+            super::super::debug_visual::stage(cx)?;
+            let display =
+                viewer_input::shown_display().ok_or_else(|| ControlError::failed("no Viewer"))?;
+            let at = if let (Some(x), Some(y)) = (p.number("x"), p.number("y")) {
+                Some(
+                    off(cx, move || focus_fixture(display, x, y))
+                        .await
+                        .map_err(ControlError::failed)?,
+                )
+            } else {
+                None
+            };
+            viewer_input::prepare_keyboard_fixture(display, source, p.int("key") == Some(1), at)
+        }
         // `characters` are what the key types, and `ime` what the
         // input method does with it: "pass", "nothing",
         // "mark:TEXT", "insert:TEXT" or "insertcommand:TEXT". The
@@ -187,30 +206,6 @@ pub(super) async fn debug_viewer_input(
             secrecy = Some(secrecy_name(viewer_input::secrecy()));
             viewer_input::inject_shift(p.int("down").unwrap_or(0) == 1, source)
         }
-        // A press, a drag in steps and a release, as a hand on
-        // the trackpad makes them.
-        Some("drag") => {
-            let from = (p.number("x").unwrap_or(0.5), p.number("y").unwrap_or(0.5));
-            let to = (
-                p.number("toX").unwrap_or(0.5),
-                p.number("toY").unwrap_or(0.5),
-            );
-            viewer_input::inject_mouse(NSEventType::LeftMouseDown, from.0, from.1)
-                .map_err(ControlError::failed)?;
-            for step in 1..=20 {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-                let t = f64::from(step) / 20.0;
-                viewer_input::inject_mouse(
-                    NSEventType::LeftMouseDragged,
-                    from.0 + (to.0 - from.0) * t,
-                    from.1 + (to.1 - from.1) * t,
-                )
-                .map_err(ControlError::failed)?;
-            }
-            viewer_input::inject_mouse(NSEventType::LeftMouseUp, to.0, to.1)
-        }
         // The input method's calls on the Viewer's view while the
         // user composes: text marked, or the composition ended.
         Some(kind @ ("mark" | "commit")) => {
@@ -221,11 +216,35 @@ pub(super) async fn debug_viewer_input(
                 .await;
             viewer_input::inject_text_input(&p.string("text").unwrap_or_default(), kind == "commit")
         }
-        _ => Err("kind is click, key, shift, drag, mark or commit".into()),
+        _ => Err("kind is key, shift, mark, commit or stageFocus".into()),
     }
     .map_err(ControlError::failed)?;
     // `secrecy`: what the key was routed by.
     Ok(json!({ "route": routed, "secrecy": secrecy }))
+}
+
+#[cfg(debug_assertions)]
+fn focus_fixture(display: u32, x: f64, y: f64) -> Result<(f64, f64), &'static str> {
+    use crate::mac::ax;
+    if cg::window_display_role(display) != crate::model::DisplayRole::Agent {
+        return Err("expected an Agent Display");
+    }
+    let b = cg::display_bounds(display);
+    let at = (b.x + x * b.width, b.y + y * b.height);
+    let w = cg::hit_window_at(at)
+        .filter(|_| b.contains(at))
+        .and_then(cg::listed)
+        .filter(|w| w.layer >= 0 && b.contains(w.bounds.mid()))
+        .ok_or("no fixture window")?;
+    let element = ax::element_at(w.pid, at).ok_or("missing fixture field")?;
+    if !ax::set_attribute(
+        &element,
+        "AXFocused",
+        objc2_core_foundation::CFBoolean::new(true),
+    ) {
+        return Err("fixture field refused focus");
+    }
+    Ok(at)
 }
 
 fn tap_probe(

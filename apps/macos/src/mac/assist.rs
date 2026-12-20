@@ -67,9 +67,15 @@ fn set_ignores_mouse(ignores: bool) {
     });
 }
 
+fn continuous_corners(layer: &objc2_quartz_core::CALayer, radius: f64) {
+    // SAFETY: QuartzCore exports this immutable constant since macOS 10.15.
+    layer.setCornerCurve(unsafe { objc2_quartz_core::kCACornerCurveContinuous });
+    layer.setCornerRadius(radius);
+}
+
 fn style_tile(tile: &DragTile) {
     if let Some(layer) = tile.layer() {
-        layer.setCornerRadius(14.0);
+        continuous_corners(&layer, 14.0);
         layer.setBackgroundColor(Some(&NSColor::quaternaryLabelColor().CGColor()));
         layer.setBorderWidth(1.0);
         layer.setBorderColor(Some(&NSColor::separatorColor().CGColor()));
@@ -288,7 +294,7 @@ fn build(mtm: MainThreadMarker) -> Assist {
     card.setState(NSVisualEffectState::Active);
     card.setWantsLayer(true);
     if let Some(layer) = card.layer() {
-        layer.setCornerRadius(14.0);
+        continuous_corners(&layer, 14.0);
         layer.setMasksToBounds(true);
     }
 

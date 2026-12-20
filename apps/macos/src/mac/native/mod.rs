@@ -20,8 +20,7 @@ pub(crate) use glow::{
 };
 pub(crate) use monitors::set_reopen_pid_activated_hook;
 pub(crate) use monitors::{
-    mouse_location, primary_height, report_mouse, screens, watch_activations, watch_mouse,
-    watch_screens,
+    mouse_location, primary_height, screens, watch_activations, watch_mouse, watch_screens,
 };
 pub(crate) use panels::{
     Curve, LEVEL_FLOATING, LEVEL_POP_UP_MENU, animate, animate_alpha, animate_frame, card_keys_for,
@@ -30,6 +29,9 @@ pub(crate) use panels::{
     order_out, own_shadow, post_click, post_mouse_event, post_scroll_wheel, reply_terminate,
     set_alpha, set_frame, set_frame_later, set_keyable, set_keyable_while_typing, style_panel,
     window_frame,
+};
+pub(crate) use panels::{
+    ensure_viewer_accepts_mouse, observe_viewer_geometry, set_portal_mouse_window,
 };
 #[cfg(test)]
 pub(crate) use status_menu::status_icon_event;

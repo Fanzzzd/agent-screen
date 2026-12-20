@@ -7,6 +7,7 @@ use super::{HEADER_IN, IMAGE, INSET, RADIUS, SCREEN_RADIUS, SHEET_IN, SHEET_OUT,
 use crate::i18n::t;
 use crate::mac::viewer_input;
 use crate::model::DisplayId;
+use crate::ui::kit::corner_mask;
 use crate::ui::pointer;
 use crate::ui::shell::{Shell, tell};
 use crate::ui::status::{AccessLine, Kind, Status};
@@ -35,24 +36,22 @@ impl Viewer {
             return div().size_full().into_any_element();
         };
         let (status, waiting) =
-            crate::ui::status::with_waits(core, id, Status::of(display, self.count, &theme));
+            crate::ui::status::with_waits(core, display, Status::of(display, self.count, &theme));
         let label = crate::ui::peek::label(core, id);
-        let agent = display.agent_name().to_string();
+        let agent = display.agent_name();
         // The Help Request's steps, for the user to follow while in control.
-        let steps = if display.takeover {
-            display
-                .requests
-                .help()
-                .map(|(_, steps)| steps.to_vec())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let steps = display
+            .requests
+            .help()
+            .filter(|(_, steps)| display.takeover && !steps.is_empty())
+            .map(|(_, steps)| steps_view(steps, &theme));
         let session_access = core.displays.access(id);
-        let access = AccessLine::of(display, session_access);
-        let instruction = session_access
-            .and_then(|a| a.last.as_ref())
-            .map(|i| i.text.clone());
+        let access = AccessLine::of(display, session_access).map(|line| {
+            let words = session_access
+                .and_then(|a| a.last.as_ref())
+                .map(|i| i.text.as_str());
+            access_view(id, line, words, &theme, &self.shell)
+        });
         let size = (display.width, display.height);
         let pointer = (!display.takeover && !display.is_ended())
             .then_some(display.pointer)
@@ -65,10 +64,7 @@ impl Viewer {
         let typing = display.user_operable()
             && self.sheet.is_none()
             && crate::mac::permissions::last().screen;
-        let input = self.sync_typing(typing, window, cx);
-        let status_line = self.status_line(&status, &agent, &theme);
-
-        let aria = SharedString::from(label.clone());
+        let status_line = self.status_line(&status, agent, &theme);
         let header = header(
             HeaderParts {
                 id,
@@ -77,16 +73,17 @@ impl Viewer {
                 status: status_line,
                 kind: status.kind,
                 waiting,
-                agent: &agent,
+                agent,
             },
             &theme,
             &self.shell,
         );
+        let input = self.sync_typing(typing, window, cx);
         let screen = self.screen(id, size, frame, pointer, input, &theme);
         let card = div()
             .id("viewer")
             .role(Role::Group)
-            .aria_label(aria)
+            .aria_label(SharedString::from(label))
             .size_full()
             .flex()
             .flex_col()
@@ -102,10 +99,8 @@ impl Viewer {
                     move |header, t| header.opacity(if morphing { 0. } else { t }),
                 )
             })
-            .when_some(access, |d, access| {
-                d.child(access_view(id, access, instruction, &theme, &self.shell))
-            })
-            .when(!steps.is_empty(), |d| d.child(steps_view(&steps, &theme)))
+            .children(access)
+            .children(steps)
             .child(
                 div()
                     .relative()
@@ -177,10 +172,10 @@ impl Viewer {
     ) -> Option<(FocusHandle, Entity<Self>)> {
         // A composition ends when the keys can't reach the image; the
         // Takeover's end drops it as it happens.
-        if !typing && (self.marked.is_some() || viewer_input::marked().is_some()) {
+        if !typing && (self.marked.is_some() || viewer_input::has_marked_text()) {
             viewer_input::drop_composition();
         }
-        if viewer_input::marked().is_none() {
+        if !viewer_input::has_marked_text() {
             self.marked = None;
         }
         if typing && !self.typing.is_focused(window) {
@@ -204,13 +199,6 @@ impl Viewer {
         } else {
             None
         };
-        let frame_pixels = crate::mac::click_diagnostics::enabled()
-            .then(|| {
-                frame
-                    .as_ref()
-                    .map(|f| [f.get_width_of_plane(0), f.get_height_of_plane(0)])
-            })
-            .flatten();
         let picture = match frame {
             Some(frame) => surface(frame)
                 .object_fit(ObjectFit::Contain)
@@ -218,13 +206,13 @@ impl Viewer {
                 .into_any_element(),
             None => crate::ui::peek::waiting(id, 13.).into_any_element(),
         };
-        // The native input monitor needs to know where the image is.
-        // Without Screen Recording the picture stops; the notice over it
-        // takes the clicks.
-        let denied = !crate::mac::permissions::last().screen;
-        // Posting input to an app needs Accessibility, the Viewer's too.
-        let no_input = !crate::mac::permissions::last().accessibility;
-        let blocked = self.sheet.is_some() || denied || no_input;
+        let perms = crate::mac::permissions::last();
+        let blocked = self.sheet.is_some() || !perms.screen || !perms.accessibility;
+        let portal_blocked = blocked
+            || self.leaving.is_some()
+            || self.morphing
+            || self.collapsing
+            || self.drop_target;
         let input = canvas(
             |_, _, _| {},
             move |bounds, (), window: &mut Window, cx| {
@@ -241,7 +229,7 @@ impl Viewer {
                 });
                 let rect = [c.origin.x, c.origin.y, c.size.width, c.size.height]
                     .map(|v| f64::from(f32::from(v)));
-                viewer_input::layout(Some(rect), blocked, frame_pixels);
+                viewer_input::layout(Some(rect), blocked, portal_blocked);
             },
         )
         .absolute()
@@ -259,7 +247,6 @@ impl Viewer {
             .overflow_hidden()
             .bg(theme.screen_empty)
             .child(picture)
-            .child(theme::round_corners(SCREEN_RADIUS, theme.card))
             // The capture leaves out the user's menu bar; the agent app's
             // own menus go in its place, where a click opens them.
             .when_some(IMAGE.with(Cell::get), |d, image| {
@@ -273,6 +260,7 @@ impl Viewer {
                 ))
             })
             .child(pointer::layer(id, pointer, size, theme.accent))
+            .child(corner_mask(SCREEN_RADIUS, theme.card))
             .when_some(outline, |d, (color, width)| {
                 d.child(
                     div()
@@ -284,10 +272,10 @@ impl Viewer {
                 )
             })
             .child(input)
-            .when(denied, |d| {
+            .when(!perms.screen, |d| {
                 d.child(denied_notice(self.shell.clone(), theme))
             })
-            .when(!denied && no_input, |d| {
+            .when(perms.screen && !perms.accessibility, |d| {
                 d.child(ax_notice(self.shell.clone(), theme))
             })
     }
@@ -313,7 +301,7 @@ pub(crate) fn recording_badge(theme: &Theme) -> gpui::Div {
 pub(super) fn access_view(
     id: DisplayId,
     access: AccessLine,
-    instruction: Option<String>,
+    instruction: Option<&str>,
     theme: &Theme,
     shell: &WeakEntity<Shell>,
 ) -> gpui::Div {

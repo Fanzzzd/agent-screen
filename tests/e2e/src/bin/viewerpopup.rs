@@ -29,12 +29,7 @@ const INSET: f64 = 40.0;
 
 fn main() -> ExitCode {
     run_e2e(|| {
-        // AGENTSCREEN_NO_PRIVATE_PRESS=1 leaves the tap out, to see this fail.
-        let off = std::env::var("AGENTSCREEN_NO_PRIVATE_PRESS").unwrap_or_default();
-        start_test_app(&[
-            ("AGENTSCREEN_LANG", "en"),
-            ("AGENTSCREEN_NO_PRIVATE_PRESS", &off),
-        ])?;
+        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
         let result = test();
         kill_ours(our_binary("Dropdown"));
         stop_test_app();
@@ -123,8 +118,8 @@ fn test() -> Result<()> {
     let viewer = control.call("debugViewer", json!({}))?;
     check(
         "the tap that keeps Viewer presses from other apps is on",
-        viewer["privatePress"] == true,
-        viewer["privatePress"].to_string(),
+        viewer["portalTap"] == true,
+        viewer["portalTap"].to_string(),
     );
     let image: Rect = serde_json::from_value(viewer["image"].clone()).context("image")?;
     // item2 covers row2 of the main window: the list starts one row down.

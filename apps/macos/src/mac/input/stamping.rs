@@ -1,5 +1,5 @@
 use super::{SSEventSetIntegerField, SSEventSetWindowLocation, SSPostEventToPid};
-use crate::mac::{cg, click_diagnostics as diagnostics};
+use crate::mac::cg;
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::app_turn::What;
 use agent_screen_model::scroll::wheel_steps;
@@ -43,7 +43,7 @@ pub(super) fn stamp_routing_using(
     location: impl FnOnce((f64, f64)),
 ) -> (Option<Rect>, (f64, f64)) {
     let bounds = lookup(target.window_id);
-    let local = diagnostics::local_point(at, bounds);
+    let local = local_point(at, bounds);
     let window = i64::from(target.window_id);
     field(40, i64::from(target.pid)); // target pid
     field(51, window); // window number
@@ -131,25 +131,6 @@ fn prepare_post(event: &CGEvent, pid: i32) {
     ) {
         crate::mac::menu_guard::after_input(pid);
     }
-}
-
-/// Wait for the App Turn and do all window lookups before taking Pointer Turn.
-pub(super) fn viewer_post(
-    event: &CGEvent,
-    target: WindowTarget,
-    post: agent_screen_model::viewer_gesture::Post,
-) -> bool {
-    // A drag step already has the turn for the whole interpolation.
-    if post.phase == agent_screen_model::viewer_press::Phase::Up
-        && !crate::mac::app_turn::take(target.pid, What::Pointer)
-    {
-        crate::mac::real_input::release_log::refused(post.token, "app_turn_denied");
-        return false;
-    }
-    prepare_post(event, target.pid);
-    crate::mac::real_input::post_viewer(post, target, CGEvent::location(Some(event)), || {
-        send_event(event, target.pid, false);
-    })
 }
 
 fn send_event(event: &CGEvent, pid: i32, authenticate: bool) {
@@ -242,4 +223,8 @@ fn only_presses_arm_the_activation_hold() {
     ] {
         assert!(!activation_press(kind));
     }
+}
+
+pub(super) fn local_point(at: (f64, f64), bounds: Option<Rect>) -> (f64, f64) {
+    bounds.map_or(at, |b| (at.0 - b.x, at.1 - b.y))
 }

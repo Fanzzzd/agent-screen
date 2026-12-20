@@ -16,7 +16,6 @@ use tracing_subscriber::registry::LookupSpan;
 #[derive(Clone, Copy, Debug)]
 struct Config {
     debug: bool,
-    diagnostics: bool,
     all: bool,
 }
 
@@ -35,7 +34,6 @@ impl TracingLayer {
         Self {
             config: Box::new(|| Config {
                 debug: cfg!(debug_assertions) || super::debug_switch(),
-                diagnostics: crate::mac::click_diagnostics::enabled(),
                 all: super::log_all(),
             }),
             sink: Box::new(super::write_formatted),
@@ -145,7 +143,7 @@ fn allows_target(level: log::Level, target: &str, config: Config) -> bool {
         return false;
     }
     if is_own_target(target) {
-        return super::Logger::allows(level, target, config.debug, config.diagnostics);
+        return super::Logger::allows(level, target, config.debug);
     }
     // Third-party libraries (such as GPUI) surface only warnings and errors
     // when `AGENTSCREEN_LOG_ALL=1` is set, never debug/info payloads.
@@ -214,8 +212,7 @@ where
 
         // Machine-parsed targets (`displays.log` and `viewer_click` JSON) keep
         // their raw line shape even when emitted inside an active span.
-        let raw_line =
-            target == crate::lifecycle::TARGET || target == crate::mac::click_diagnostics::TARGET;
+        let raw_line = target == crate::lifecycle::TARGET;
         let mut scope = String::new();
         if !raw_line && let Some(iter) = ctx.event_scope(event) {
             for span in iter.from_root() {
@@ -270,7 +267,6 @@ mod tests {
         let subscriber = tracing_subscriber::registry().with(TracingLayer::with_sink(
             Config {
                 debug: true,
-                diagnostics: false,
                 all: false,
             },
             move |_target, level, body| {
@@ -324,7 +320,6 @@ mod tests {
         let subscriber = tracing_subscriber::registry().with(TracingLayer::with_sink(
             Config {
                 debug: false,
-                diagnostics: false,
                 all: false,
             },
             move |_target, level, body| {
@@ -375,7 +370,6 @@ mod tests {
         let subscriber = tracing_subscriber::registry().with(TracingLayer::with_sink(
             Config {
                 debug: true,
-                diagnostics: true,
                 all: true,
             },
             move |_target, level, body| {
@@ -418,7 +412,6 @@ mod tests {
         let subscriber = tracing_subscriber::registry().with(TracingLayer::with_sink(
             Config {
                 debug: true,
-                diagnostics: false,
                 all: true,
             },
             move |target, level, body| {
@@ -479,7 +472,6 @@ mod tests {
         let subscriber = tracing_subscriber::registry().with(TracingLayer::with_sink(
             Config {
                 debug: false,
-                diagnostics: true,
                 all: false,
             },
             move |target, _level, body| {
@@ -500,25 +492,15 @@ mod tests {
                 target: crate::lifecycle::TARGET,
                 "ended display=3 kind=virtual reason=agent"
             );
-            tracing::info!(
-                target: crate::mac::click_diagnostics::TARGET,
-                "{{\"stage\":\"stamp\"}}"
-            );
         });
 
         let captured = lines.lock().clone();
         assert_eq!(
             captured,
-            vec![
-                (
-                    crate::lifecycle::TARGET.to_string(),
-                    "ended display=3 kind=virtual reason=agent".to_string(),
-                ),
-                (
-                    crate::mac::click_diagnostics::TARGET.to_string(),
-                    "{\"stage\":\"stamp\"}".to_string(),
-                ),
-            ]
+            vec![(
+                crate::lifecycle::TARGET.to_string(),
+                "ended display=3 kind=virtual reason=agent".to_string(),
+            ),]
         );
     }
 }

@@ -214,11 +214,11 @@ impl Viewer {
         // Light and dark switch while the panel is up.
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
-        // Leaving the Viewer, as with cmd-tab, hands an app shared with an
-        // agent its key window back, so the user's typing goes to theirs.
         cx.observe_window_activation(window, |viewer: &mut Self, window, cx| {
             if !window.is_window_active() {
-                viewer.core.read(cx).hand_back_keys();
+                if !viewer_input::portal_focus::any_active() {
+                    viewer.core.read(cx).hand_back_keys();
+                }
                 // Leaving the window commits the composition, as in a
                 // native field. A hand-back dropped it first.
                 if viewer.marked.take().is_some() {

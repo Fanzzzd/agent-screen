@@ -90,7 +90,7 @@ impl Ime<'_> {
 
     fn at(&self, down: f64) -> Value {
         json!({
-            "kind": "click",
+            "kind": "stageFocus",
             "x": (self.number("x") + self.number("width") / 2.0) / self.width,
             "y": (self.content_top + down) / self.height,
             "source": "inputMethod",
@@ -160,7 +160,7 @@ impl Ime<'_> {
         self.marked()
     }
 
-    fn click_looks_nothing_up(&self) -> Result<()> {
+    fn layout_focus_needs_no_lookup(&self) -> Result<()> {
         let Self { key, id, .. } = *self;
         // The user clicks Field's text in the Viewer with a keyboard layout: a
         // Takeover, and no lookup of the focus.
@@ -171,7 +171,7 @@ impl Ime<'_> {
         self.input(click)?;
         sleep_ms(600);
         check(
-            "a click with a keyboard layout looks nothing up",
+            "a staged field with a keyboard layout needs no lookup",
             before.is_some() && inspections() == before,
             format!("{before:?} then {:?}", inspections()),
         );
@@ -180,7 +180,7 @@ impl Ime<'_> {
             json!({ "sessionKey": key, "displayId": id, "text": "x" }),
         );
         check(
-            "the click took the display over",
+            "the keyboard fixture took the display over",
             typed.is_err(),
             format!("{typed:?}"),
         );
@@ -712,7 +712,7 @@ fn test(field: &std::path::Path) -> Result<()> {
         content_top,
         routed_by: RefCell::new(String::new()),
     };
-    ime.click_looks_nothing_up()?;
+    ime.layout_focus_needs_no_lookup()?;
     ime.first_letter_composes()?;
     ime.caret_under_title_bar()?;
     ime.commit_and_plain_layout();

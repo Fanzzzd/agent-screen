@@ -1,10 +1,11 @@
 //! Still images for agents: a whole display or one window, at one pixel per
 //! point so screenshot pixels and input coordinates are the same numbers.
 
-use crate::model::{DisplayId, WindowTarget};
+use crate::model::{DisplayId, Rect, WindowTarget};
 use parking_lot::Mutex;
 use screencapturekit::prelude::*;
 use screencapturekit::screenshot_manager::{CGImage, SCScreenshotManager};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -39,7 +40,7 @@ pub(crate) struct Shot {
 struct Listing<T> {
     content: Arc<T>,
     at: Instant,
-    ids: std::collections::HashSet<u32>,
+    ids: HashSet<u32>,
     stamp: u64,
 }
 
@@ -73,9 +74,9 @@ impl<T> ContentCache<T> {
 
     fn get_or_fetch<E>(
         &self,
-        ids: Option<std::collections::HashSet<u32>>,
+        ids: Option<HashSet<u32>>,
         stamp: u64,
-        load_ids: impl FnOnce() -> std::collections::HashSet<u32>,
+        load_ids: impl FnOnce() -> HashSet<u32>,
         fetch: impl FnOnce() -> Result<T, E>,
     ) -> Result<Arc<T>, E> {
         let generation = {
@@ -124,9 +125,7 @@ fn content(fresh: bool) -> Result<Arc<SCShareableContent>, String> {
     content_with_ids(ids)
 }
 
-fn content_with_ids(
-    ids: Option<std::collections::HashSet<u32>>,
-) -> Result<Arc<SCShareableContent>, String> {
+fn content_with_ids(ids: Option<HashSet<u32>>) -> Result<Arc<SCShareableContent>, String> {
     // A listing from before a display change describes displays as they
     // were: a stream built from it after an unlock can show another
     // display (FB17797423).
@@ -151,132 +150,120 @@ fn forget() {
     CONTENT.forget();
 }
 
-/// What a display shows, without the menu bar macOS draws on it: that bar,
-/// its clock and status items belong to the user's front app, not to the
-/// agent. Its strip shows the wallpaper instead. `plain` also leaves out the
-/// wallpaper and desktop icons, for agents: a photo makes up most of a
-/// screenshot's bytes and tells them nothing. Blocking.
-pub(crate) fn filter(id: DisplayId, fresh: bool, plain: bool) -> Result<SCContentFilter, String> {
-    filter_counting(id, fresh, plain).map(|(filter, _)| filter)
+type WindowFrame = (u32, i64, Rect);
+
+#[derive(PartialEq)]
+pub(super) struct FilterPlan {
+    id: DisplayId,
+    stamp: u64,
+    area: Rect,
+    agent: bool,
+    bar: HashSet<u32>,
 }
 
-/// The filter, and how many windows on the display it leaves in.
-fn filter_counting(
-    id: DisplayId,
-    fresh: bool,
-    plain: bool,
-) -> Result<(SCContentFilter, usize), String> {
-    // ScreenCaptureKit would capture either display, maybe the other one.
-    if let Some(twin) = super::cg::unit_twin(id) {
-        tracing::debug!(
-            "display {id} shares its unit number with display {twin}; not capturing it"
-        );
-        return Err("macOS mixes this display up with another one right now, so Agent Screen won't capture it".into());
-    }
-    let area = super::cg::display_bounds(id);
-    // Where windows are now, from the window server. Include desktop elements
-    // so the same single WindowServer call supplies both frames and the exact
-    // on-screen id set `content_with_ids` compares against (wallpaper windows
-    // sit below layer 0 and are excluded by the `layer >= 24` and `0..1000`
-    // filters below).
-    let frames = super::cg::on_screen_frames_with_desktop();
-    let across = |f: crate::model::Rect| {
-        f.x < area.max_x() && f.max_x() > area.x && f.y < area.max_y() && f.max_y() > area.y
-    };
-    let is_agent = super::cg::is_agent_screen(id);
-    // The bar is one Window Server window at level 24, the status items
-    // level-25 windows and the recording indicator a dot far above, all
-    // within the top 40 pt. Full-screen windows at those levels, such as
-    // the screenshot tool's, stay. Physical User Displays keep the menu bar
-    // and desktop so agents can see status items, dialogs and the Dock.
-    let in_bar: std::collections::HashSet<u32> = if is_agent {
-        frames
-            .iter()
-            .filter(|&&(_, layer, f)| {
-                across(f)
-                    && layer >= 24
-                    && f.height <= 40.0
-                    && f.y >= area.y - 1.0
-                    && f.y < area.y + 40.0
-            })
-            .map(|&(window_id, _, _)| window_id)
-            .collect()
-    } else {
-        std::collections::HashSet::new()
-    };
-    let screen_ids: Option<std::collections::HashSet<u32>> =
-        fresh.then(|| frames.iter().map(|&(window_id, _, _)| window_id).collect());
-    let mut content = content_with_ids(screen_ids.clone())?;
-    let mut windows = content.windows();
-    // A bar window the listing doesn't have yet can't be left out: list anew.
-    let all_listed = |windows: &[SCWindow]| {
-        if in_bar.is_empty() {
-            return true;
-        }
-        let ids: std::collections::HashSet<u32> = windows.iter().map(SCWindow::window_id).collect();
-        in_bar.iter().all(|w| ids.contains(w))
-    };
-    if !all_listed(&windows) {
-        forget();
-        let retry_ids = screen_ids
-            .unwrap_or_else(|| frames.iter().map(|&(window_id, _, _)| window_id).collect());
-        content = content_with_ids(Some(retry_ids))?;
-        windows = content.windows();
-        if !all_listed(&windows) {
-            tracing::debug!("display {id}: a menu bar window is not in the listing yet");
+impl FilterPlan {
+    pub(super) fn read(id: DisplayId, frames: &[WindowFrame]) -> Self {
+        let area = super::cg::display_bounds(id);
+        let agent = super::cg::is_agent_screen(id);
+        Self {
+            id,
+            stamp: super::cg::display_change_stamp(),
+            area,
+            agent,
+            bar: bar_windows(area, agent, frames),
         }
     }
-    let display = content
-        .displays()
-        .into_iter()
-        .find(|d| d.display_id() == id)
-        .ok_or("display is not capturable yet; retry in a moment")?;
-    let bar: Vec<SCWindow> = if is_agent {
-        windows
+
+    /// Only a complete filter can suppress the next refresh. ScreenCaptureKit
+    /// can lag behind WindowServer when a status item first appears.
+    pub(super) fn build(
+        self,
+        frames: &[WindowFrame],
+        plain: bool,
+    ) -> Result<(SCContentFilter, Option<Self>), String> {
+        let id = self.id;
+        if let Some(twin) = super::cg::unit_twin(id) {
+            tracing::debug!(
+                "display {id} shares its unit number with display {twin}; not capturing it"
+            );
+            return Err("macOS mixes this display up with another one right now, so Agent Screen won't capture it".into());
+        }
+        let list = || content_with_ids(Some(frames.iter().map(|f| f.0).collect()));
+        let mut content = list()?;
+        let mut windows = content.windows();
+        let in_bar = |w: &&SCWindow| self.bar.contains(&w.window_id());
+        let mut excluded: Vec<_> = windows.iter().filter(in_bar).collect();
+        if excluded.len() != self.bar.len() {
+            forget();
+            content = list()?;
+            windows = content.windows();
+            excluded = windows.iter().filter(in_bar).collect();
+        }
+        let complete = excluded.len() == self.bar.len();
+        let display = content
+            .displays()
             .into_iter()
-            .filter(|w| {
-                // The wallpaper and desktop icons sit below every normal level,
-                // and stay where they are.
+            .find(|d| d.display_id() == id)
+            .ok_or("display is not capturable yet; retry in a moment")?;
+        if plain && self.agent {
+            excluded.extend(windows.iter().filter(|w| w.window_layer() < 0).filter(|w| {
                 let f = w.frame();
-                let desktop = plain
-                    && w.window_layer() < 0
-                    && across(crate::model::Rect::new(
-                        f.origin.x,
-                        f.origin.y,
-                        f.size.width,
-                        f.size.height,
-                    ));
-                in_bar.contains(&w.window_id()) || desktop
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    // What an agent could see: app windows, panels and menus. The cursor,
-    // the recording indicator and other overlays from layer 1000 up, and
-    // 1-point status windows, don't make a picture. A physical User Display
-    // always captures its live desktop, menu bar and Dock.
-    let left = if is_agent {
-        frames
-            .into_iter()
-            .filter(|&(window_id, layer, f)| {
-                (0..1000).contains(&layer)
-                    && f.width > 1.0
-                    && f.height > 1.0
-                    && across(f)
-                    && !in_bar.contains(&window_id)
-            })
-            .count()
-    } else {
-        1
-    };
-    let refs: Vec<&SCWindow> = bar.iter().collect();
-    let filter = SCContentFilter::create()
-        .with_display(&display)
-        .with_excluding_windows(&refs)
-        .build()
-        .map_err(|e| e.to_string())?;
-    Ok((filter, left))
+                self.area.intersects(&Rect::new(
+                    f.origin.x,
+                    f.origin.y,
+                    f.size.width,
+                    f.size.height,
+                ))
+            }));
+        }
+        let filter = SCContentFilter::create()
+            .with_display(&display)
+            .with_excluding_windows(&excluded)
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok((filter, complete.then_some(self)))
+    }
+}
+
+// The system bar, its status items and the recording dot occupy the top
+// 40 pt. Full-screen overlays and the user's own displays keep their bars.
+fn bar_windows(area: Rect, agent: bool, frames: &[WindowFrame]) -> HashSet<u32> {
+    if !agent {
+        return HashSet::new();
+    }
+    frames
+        .iter()
+        .filter(|&&(_, layer, f)| {
+            layer >= 24
+                && f.height <= 40.
+                && f.y >= area.y - 1.
+                && f.y < area.y + 40.
+                && area.intersects(&f)
+        })
+        .map(|f| f.0)
+        .collect()
+}
+
+pub(super) fn filter(id: DisplayId) -> Result<(SCContentFilter, Option<FilterPlan>), String> {
+    let frames = super::cg::on_screen_frames_with_desktop();
+    FilterPlan::read(id, &frames).build(&frames, false)
+}
+
+/// Agent screenshots leave out wallpaper and desktop icons. ScreenCaptureKit
+/// refuses to capture an empty picture.
+fn plain_filter(id: DisplayId) -> Result<Option<SCContentFilter>, String> {
+    let frames = super::cg::on_screen_frames_with_desktop();
+    let plan = FilterPlan::read(id, &frames);
+    let empty = plan.agent
+        && !frames.iter().any(|(window, layer, f)| {
+            (0..1000).contains(layer)
+                && f.width > 1.
+                && f.height > 1.
+                && plan.area.intersects(f)
+                && !plan.bar.contains(window)
+        });
+    let (filter, _) = plan.build(&frames, true)?;
+    Ok((!empty).then_some(filter))
 }
 
 /// Blocking: call off the main thread. `source` limits the capture to a
@@ -285,39 +272,35 @@ pub(crate) fn display(
     id: DisplayId,
     size: (f64, f64),
     format: Format,
-    source: Option<crate::model::Rect>,
+    source: Option<Rect>,
 ) -> Result<Shot, String> {
     // Pixels `size` of `source`, in the display's points (the whole display
     // when none). None: nothing but the desktop.
-    let capture =
-        |size: (f64, f64), source: Option<crate::model::Rect>| -> Result<Option<CGImage>, String> {
-            // A fresh listing every time: a cached one misses the wallpaper and
-            // menu bar windows a new display gets, so they'd show, and names
-            // windows that closed since, which fails the capture.
-            let (filter, left) = filter_counting(id, true, true)?;
-            // Nothing but the desktop: ScreenCaptureKit refuses to capture
-            // an empty picture, and the answer is plain anyway.
-            if left == 0 {
-                return Ok(None);
-            }
-            let mut config = SCStreamConfiguration::new()
-                .with_width(whole(size.0))
-                .with_height(whole(size.1))
-                .with_shows_cursor(false);
-            // Where the wallpaper was: the dark gray of a window background.
-            config.set_background_color(0.13, 0.13, 0.14);
-            // Without the wallpaper, the content would shrink to the windows'
-            // bounds; pin it to the whole display. The source is in the
-            // display's points, `size` in the image's pixels.
-            let r = source.unwrap_or_else(|| {
-                let bounds = super::cg::display_bounds(id);
-                crate::model::Rect::new(0.0, 0.0, bounds.width, bounds.height)
-            });
-            config.set_source_rect(CGRect::new(r.x, r.y, r.width, r.height));
-            SCScreenshotManager::capture_image(&filter, &config)
-                .map(Some)
-                .map_err(|e| e.to_string())
+    let capture = |size: (f64, f64), source: Option<Rect>| -> Result<Option<CGImage>, String> {
+        // A fresh listing every time: a cached one misses the wallpaper and
+        // menu bar windows a new display gets, so they'd show, and names
+        // windows that closed since, which fails the capture.
+        let Some(filter) = plain_filter(id)? else {
+            return Ok(None);
         };
+        let mut config = SCStreamConfiguration::new()
+            .with_width(whole(size.0))
+            .with_height(whole(size.1))
+            .with_shows_cursor(false);
+        // Where the wallpaper was: the dark gray of a window background.
+        config.set_background_color(0.13, 0.13, 0.14);
+        // Without the wallpaper, the content would shrink to the windows'
+        // bounds; pin it to the whole display. The source is in the
+        // display's points, `size` in the image's pixels.
+        let r = source.unwrap_or_else(|| {
+            let bounds = super::cg::display_bounds(id);
+            Rect::new(0.0, 0.0, bounds.width, bounds.height)
+        });
+        config.set_source_rect(CGRect::new(r.x, r.y, r.width, r.height));
+        SCScreenshotManager::capture_image(&filter, &config)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    };
     let mut result = capture(size, source);
     // ScreenCaptureKit sometimes fails to start the capture for a moment,
     // after a window on the display was resized: try again a few times.
@@ -342,7 +325,7 @@ pub(crate) fn display(
         );
         match capture(whole, None) {
             Ok(Some(image)) => {
-                let pixels = crate::model::Rect::new(
+                let pixels = Rect::new(
                     region.x * scale,
                     region.y * scale,
                     region.width * scale,
@@ -365,13 +348,9 @@ pub(crate) fn display(
 /// as PNG: the wallpaper and the windows over it as they show, without
 /// the menu bar macOS draws on an Agent Display or the cursor. For
 /// `debugSnapshot`, which compares two in a row byte for byte. Blocking.
-pub(crate) fn region_as_shown(
-    id: DisplayId,
-    region: crate::model::Rect,
-    scale: f64,
-) -> Result<Shot, String> {
+pub(crate) fn region_as_shown(id: DisplayId, region: Rect, scale: f64) -> Result<Shot, String> {
     let capture = || -> Result<CGImage, String> {
-        let (filter, _) = filter_counting(id, true, false)?;
+        let (filter, _) = filter(id)?;
         let mut config = SCStreamConfiguration::new()
             .with_width(whole((region.width * scale).round()))
             .with_height(whole((region.height * scale).round()))
@@ -396,7 +375,7 @@ pub(crate) fn region_as_shown(
 /// agent's screenshot shows it:
 /// a real click compares it before and after the user's answer (ADR 0013,
 /// "Clicks"). Blocking: call off the main thread.
-pub(crate) fn samples(id: DisplayId, source: crate::model::Rect) -> Result<Vec<u8>, String> {
+pub(crate) fn samples(id: DisplayId, source: Rect) -> Result<Vec<u8>, String> {
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use objc2_core_graphics::{CGBitmapContextGetData, CGContext};
     let (width, height) = (whole(source.width) as usize, whole(source.height) as usize);
@@ -404,10 +383,9 @@ pub(crate) fn samples(id: DisplayId, source: crate::model::Rect) -> Result<Vec<u
         return Err("nothing to capture".into());
     }
     let capture = || -> Result<Option<CGImage>, String> {
-        let (filter, left) = filter_counting(id, true, true)?;
-        if left == 0 {
+        let Some(filter) = plain_filter(id)? else {
             return Ok(None);
-        }
+        };
         let mut config = SCStreamConfiguration::new()
             .with_width(px(width))
             .with_height(px(height))
@@ -465,12 +443,7 @@ pub(crate) fn samples(id: DisplayId, source: crate::model::Rect) -> Result<Vec<u
 }
 
 /// `rect` of an image, in its pixels, drawn at `size` and encoded.
-fn crop(
-    image: &CGImage,
-    rect: crate::model::Rect,
-    size: (f64, f64),
-    format: Format,
-) -> Result<Shot, String> {
+fn crop(image: &CGImage, rect: Rect, size: (f64, f64), format: Format) -> Result<Shot, String> {
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     let (width, height) = (whole(size.0) as usize, whole(size.1) as usize);
     // SAFETY: `image` is a live CGImage; `cut` is checked non-null, is a +1 CGImage that `draw_and_encode` only reads, and is released exactly once after it.
@@ -500,7 +473,7 @@ pub(crate) fn window(target: WindowTarget, size: (f64, f64)) -> Result<Shot, Str
 /// above or below it. Blocking.
 pub(crate) fn window_region_png(
     target: WindowTarget,
-    source: crate::model::Rect,
+    source: Rect,
     size: (f64, f64),
 ) -> Result<Shot, String> {
     window_impl(target, Some(source), size)
@@ -520,7 +493,7 @@ fn scaled_capture_dimensions(size: (f64, f64), scale: f64) -> (u32, u32) {
 
 fn window_impl(
     target: WindowTarget,
-    source: Option<crate::model::Rect>,
+    source: Option<Rect>,
     size: (f64, f64),
 ) -> Result<Shot, String> {
     let started = Instant::now();

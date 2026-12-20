@@ -1,10 +1,7 @@
 use super::super::RealClickHit;
 use super::super::agent_keys::wait_typeahead;
 use super::super::click_target::{checked_click_hit, resolve_real_click};
-use super::super::drag::{
-    VIEWER_DRAG_GUARD_TTL, ViewerDragGuard, foreign_recorded_top_window_in, resolve_drag_under,
-    viewer_watching_window, viewer_watching_window_at,
-};
+use super::super::drag::{foreign_recorded_top_window_in, resolve_drag_under};
 use super::super::routing::{
     Hit, PANEL_CACHE_TTL, PanelCacheEntry, click_check_in, panel_cache_valid, panel_keys,
     resolve_menu_pids, topmost_hit_in,
@@ -268,35 +265,6 @@ fn hit_routing_follows_visual_z_order_and_agent_check_refuses_foreign_top_window
         foreign_recorded_top_window_in(&stack_own_on_top, 8, pt, &owners),
         None
     );
-}
-
-#[test]
-fn viewer_drag_guard_scopes_pause_to_watched_window_only() {
-    assert!(!viewer_watching_window(777_001));
-    assert!(!viewer_watching_window(777_002));
-    {
-        let _g1 = ViewerDragGuard::new(777_001);
-        assert!(viewer_watching_window(777_001));
-        assert!(!viewer_watching_window(777_002));
-        {
-            let _g2 = ViewerDragGuard::new(777_001);
-            assert!(viewer_watching_window(777_001));
-        }
-        assert!(viewer_watching_window(777_001));
-    }
-    assert!(!viewer_watching_window(777_001));
-
-    // Leaked guards auto-expire after VIEWER_DRAG_GUARD_TTL (L7).
-    let t0 = Instant::now();
-    let _leaked = ViewerDragGuard::new_at(777_003, t0);
-    assert!(viewer_watching_window_at(
-        777_003,
-        t0 + Duration::from_secs(9)
-    ));
-    assert!(!viewer_watching_window_at(
-        777_003,
-        t0 + VIEWER_DRAG_GUARD_TTL
-    ));
 }
 
 #[test]
