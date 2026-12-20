@@ -1,5 +1,6 @@
 use super::*;
 use crate::win::windows::parse_key_chord;
+use std::io::BufRead as _;
 use std::net::TcpListener;
 use std::thread;
 
@@ -13,7 +14,7 @@ fn rfc6455_accept_vector_matches_spec() {
 }
 
 #[test]
-fn loopback_ws_url_rejects_remote_hosts() {
+fn loopback_ws_url_rejects_remote_hosts_and_crlf_injection() {
     assert!(parse_loopback_ws_url("ws://127.0.0.1:9222/devtools/page/1").is_ok());
     assert!(parse_loopback_ws_url("ws://localhost:9222/devtools/page/1").is_ok());
     assert!(parse_loopback_ws_url("ws://[::1]:9222/devtools/page/1").is_ok());
@@ -25,6 +26,127 @@ fn loopback_ws_url_rejects_remote_hosts() {
         parse_loopback_ws_url("ws://evil.example.com:9222/devtools/page/1"),
         Err(CdpError::NonLoopback(_))
     ));
+    assert!(matches!(
+        parse_loopback_ws_url("ws://127.0.0.1:9222/page\r\nX-Injected: 1"),
+        Err(CdpError::InvalidUrl(_))
+    ));
+    assert!(matches!(
+        parse_loopback_ws_url("ws://127.0.0.1:9222/page with space"),
+        Err(CdpError::InvalidUrl(_))
+    ));
+}
+
+#[test]
+fn select_page_target_requires_unambiguous_match() {
+    let targets = vec![
+        CdpTarget {
+            id: "1".into(),
+            kind: "page".into(),
+            title: "Docs A".into(),
+            url: "http://localhost/a".into(),
+            web_socket_debugger_url: Some("ws://127.0.0.1:9222/devtools/page/1".into()),
+        },
+        CdpTarget {
+            id: "2".into(),
+            kind: "page".into(),
+            title: "Docs B".into(),
+            url: "http://localhost/b".into(),
+            web_socket_debugger_url: Some("ws://127.0.0.1:9222/devtools/page/2".into()),
+        },
+    ];
+    assert_eq!(
+        select_page_target(&targets, Some("Docs A"), 9222)
+            .unwrap()
+            .id,
+        "1"
+    );
+    assert!(matches!(
+        select_page_target(&targets, Some("Unrelated Window"), 9222),
+        Err(CdpError::NoTarget(9222))
+    ));
+    assert!(matches!(
+        select_page_target(&targets, Some("Docs"), 9222),
+        Err(CdpError::AmbiguousTarget(9222))
+    ));
+    assert!(matches!(
+        select_page_target(&targets, None, 9222),
+        Err(CdpError::AmbiguousTarget(9222))
+    ));
+}
+
+fn accept_ws_and_send_raw(raw_frame: Vec<u8>) -> Result<Value, CdpError> {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        let (ws_sock, _) = listener.accept().unwrap();
+        let mut writer = ws_sock.try_clone().unwrap();
+        let mut reader = BufReader::new(ws_sock);
+        let mut key = String::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
+            if let Some((k, v)) = line.trim().split_once(':')
+                && k.trim().eq_ignore_ascii_case("sec-websocket-key")
+            {
+                key = v.trim().to_string();
+            }
+        }
+        let accept = websocket_accept(&key);
+        let up = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        writer.write_all(up.as_bytes()).unwrap();
+        writer.flush().unwrap();
+        let _ = read_client_frame(&mut reader);
+        writer.write_all(&raw_frame).unwrap();
+        writer.flush().unwrap();
+    });
+    let mut sess = CdpSession::connect_ws(&format!("ws://127.0.0.1:{port}/devtools/page/1"))?;
+    let res = sess.send_command("Runtime.evaluate", &json!({}));
+    handle.join().unwrap();
+    res
+}
+
+#[test]
+fn rfc6455_rejects_masked_rsv_and_fragmented_control_frames() {
+    // Masked server text frame (RFC 6455 §5.1 violation).
+    let err = accept_ws_and_send_raw(vec![0x81, 0x82, 1, 2, 3, 4, 0, 0]).unwrap_err();
+    assert!(!err.is_pre_dispatch());
+    assert!(matches!(err, CdpError::Protocol(_)));
+
+    // Non-zero RSV1 bit (RFC 6455 §5.2 violation).
+    let err = accept_ws_and_send_raw(vec![0xC1, 0x02, b'{', b'}']).unwrap_err();
+    assert!(!err.is_pre_dispatch());
+    assert!(matches!(err, CdpError::Protocol(_)));
+
+    // Fragmented Ping control frame (FIN=0, opcode=9: RFC 6455 §5.5 violation).
+    let err = accept_ws_and_send_raw(vec![0x09, 0x02, b'h', b'i']).unwrap_err();
+    assert!(!err.is_pre_dispatch());
+    assert!(matches!(err, CdpError::Protocol(_)));
+}
+
+#[test]
+fn handshake_rejects_oversized_header_line_without_unbounded_read() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 512];
+        let n = sock.read(&mut buf).unwrap_or(0);
+        assert!(n > 0);
+        let mut oversized = b"HTTP/1.1 101 Switching Protocols\r\nX-Big: ".to_vec();
+        oversized.resize(oversized.len() + MAX_HEADER_LINE_BYTES + 256, b'a');
+        oversized.extend_from_slice(b"\r\n\r\n");
+        sock.write_all(&oversized).ok();
+    });
+    let err = CdpSession::connect_ws(&format!("ws://127.0.0.1:{port}/devtools/page/1"))
+        .err()
+        .expect("oversized header must fail");
+    assert!(err.is_pre_dispatch());
+    handle.join().unwrap();
 }
 
 fn write_server_frame(stream: &mut TcpStream, fin: bool, opcode: u8, payload: &[u8]) {

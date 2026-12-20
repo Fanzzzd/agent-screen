@@ -72,7 +72,50 @@ fn screen_to_window_local_f64(target: &WindowInfo, screen_x: i32, screen_y: i32)
     )
 }
 
+fn modifier_vks_key(vks: &[u16]) -> String {
+    let mut sorted = vks.to_vec();
+    sorted.sort_unstable();
+    sorted
+        .iter()
+        .map(|vk| format!("{vk:02x}"))
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
 impl WindowsCore {
+    fn try_dispatch_cdp(
+        &self,
+        port: u16,
+        title: &str,
+        action: &CdpAction,
+    ) -> Result<bool, CoreError> {
+        match self.backend.dispatch_cdp(port, Some(title), action) {
+            Ok(()) => Ok(true),
+            Err(err) if err.is_pre_dispatch() => Ok(false),
+            Err(err) => Err(CoreError::failed(format!(
+                "CDP dispatch failed after delivery started: {err}"
+            ))),
+        }
+    }
+
+    fn find_window_at(
+        &self,
+        managed: &ManagedDisplay,
+        screen_x: i32,
+        screen_y: i32,
+    ) -> Result<Option<WindowInfo>, CoreError> {
+        let all = self
+            .backend
+            .list_windows()
+            .map_err(|e| CoreError::failed(e.to_string()))?;
+        let _ = self.sync_window_tracking(managed.display_id, &all, managed.bounds);
+        Ok(all.into_iter().find(|w| {
+            !w.minimized
+                && window_belongs_to_display(w.bounds, managed.bounds)
+                && w.bounds.contains_point(screen_x, screen_y)
+        }))
+    }
+
     pub(super) fn resolve_window_at(
         &self,
         managed: &ManagedDisplay,
@@ -81,17 +124,7 @@ impl WindowsCore {
         req_x: f64,
         req_y: f64,
     ) -> Result<WindowInfo, CoreError> {
-        let all = self
-            .backend
-            .list_windows()
-            .map_err(|e| CoreError::failed(e.to_string()))?;
-        let _ = self.sync_window_tracking(managed.display_id, &all, managed.bounds);
-        all.into_iter()
-            .find(|w| {
-                !w.minimized
-                    && window_belongs_to_display(w.bounds, managed.bounds)
-                    && w.bounds.contains_point(screen_x, screen_y)
-            })
+        self.find_window_at(managed, screen_x, screen_y)?
             .ok_or_else(|| {
                 CoreError::not_found(format!(
                     "no window on display {} covers ({req_x}, {req_y})",
@@ -138,21 +171,22 @@ impl WindowsCore {
         }
 
         let route = choose_input_route(cdp_port.is_some(), real_input, !modifier_vks.is_empty());
-        let actual_route = if route == InputRoute::Cdp
+        let cdp_sent = if route == InputRoute::Cdp
             && let Some(port) = cdp_port
-            && {
-                let (lx, ly) = screen_to_window_local_f64(&target, screen_x, screen_y);
-                let action = CdpAction::Click {
-                    x: lx,
-                    y: ly,
-                    button,
-                    count: count.max(1),
-                    modifiers: cdp_modifiers_mask(modifiers),
-                };
-                self.backend
-                    .dispatch_cdp(port, Some(&target.title), &action)
-                    .is_ok()
-            } {
+        {
+            let (lx, ly) = screen_to_window_local_f64(&target, screen_x, screen_y);
+            let action = CdpAction::Click {
+                x: lx,
+                y: ly,
+                button,
+                count: count.max(1),
+                modifiers: cdp_modifiers_mask(modifiers),
+            };
+            self.try_dispatch_cdp(port, &target.title, &action)?
+        } else {
+            false
+        };
+        let actual_route = if cdp_sent {
             InputRoute::Cdp
         } else {
             match choose_input_route(false, real_input, !modifier_vks.is_empty()) {
@@ -163,10 +197,16 @@ impl WindowsCore {
                     InputRoute::PostMessage
                 }
                 InputRoute::SendInput => {
+                    let mods_key = modifier_vks_key(&modifier_vks);
                     self.with_foreground_loan(
                         managed,
                         target.pid,
-                        &format!("click:{}:{x:.0},{y:.0}", target.hwnd),
+                        None,
+                        &format!(
+                            "click:{}:{button:?}:{}:{mods_key}:{screen_x},{screen_y}",
+                            target.hwnd,
+                            count.max(1)
+                        ),
                         format!("foreground click on {}", target.title),
                         purpose,
                         expect_seconds,
@@ -242,18 +282,18 @@ impl WindowsCore {
             ));
         }
         let cdp_port = self.lookup_cdp_port(target.hwnd, target.pid);
-        let route = if let Some(port) = cdp_port
-            && {
-                let (lx, ly) = screen_to_window_local_f64(&target, screen_x, screen_y);
-                let action = CdpAction::Move {
-                    x: lx,
-                    y: ly,
-                    modifiers: cdp_modifiers_mask(&req.modifiers),
-                };
-                self.backend
-                    .dispatch_cdp(port, Some(&target.title), &action)
-                    .is_ok()
-            } {
+        let cdp_sent = if let Some(port) = cdp_port {
+            let (lx, ly) = screen_to_window_local_f64(&target, screen_x, screen_y);
+            let action = CdpAction::Move {
+                x: lx,
+                y: ly,
+                modifiers: cdp_modifiers_mask(&req.modifiers),
+            };
+            self.try_dispatch_cdp(port, &target.title, &action)?
+        } else {
+            false
+        };
+        let route = if cdp_sent {
             InputRoute::Cdp
         } else if !modifier_vks.is_empty() {
             return Err(CoreError::invalid(
@@ -285,35 +325,46 @@ impl WindowsCore {
         let (from_sx, from_sy) = display_point_to_screen(managed.bounds, req.from_x, req.from_y)?;
         let (to_sx, to_sy) = display_point_to_screen(managed.bounds, req.to_x, req.to_y)?;
         let target = self.resolve_window_at(&managed, from_sx, from_sy, req.from_x, req.from_y)?;
-        let policy = self.check_target_policy(target.pid)?;
+        let mut policy = self.check_target_policy(target.pid)?;
+        let dest_window = self.find_window_at(&managed, to_sx, to_sy)?;
+        let dest_pid = dest_window
+            .as_ref()
+            .filter(|w| w.pid != target.pid)
+            .map(|w| w.pid);
+        if let Some(pid) = dest_pid {
+            let dest_policy = self.check_target_policy(pid)?;
+            policy.protected |= dest_policy.protected;
+        }
         if policy.blocks_background() && !req.real_input {
             return Err(CoreError::forbidden(
-                "target belongs to a Protected App; use real_input with user approval or enable unrestricted mode",
+                "drag endpoint belongs to a Protected App; use real_input with user approval or enable unrestricted mode",
             ));
         }
-        let cross_window = !target.bounds.contains_point(to_sx, to_sy);
+        let cross_window = !target.bounds.contains_point(to_sx, to_sy)
+            || dest_window.as_ref().is_some_and(|w| w.hwnd != target.hwnd);
         let cdp_port = self.lookup_cdp_port(target.hwnd, target.pid);
         let route = choose_input_route(
             cdp_port.is_some() && !cross_window,
             req.real_input,
             !modifier_vks.is_empty() || cross_window,
         );
-        let actual_route = if route == InputRoute::Cdp
+        let cdp_sent = if route == InputRoute::Cdp
             && let Some(port) = cdp_port
-            && {
-                let (fx, fy) = screen_to_window_local_f64(&target, from_sx, from_sy);
-                let (tx, ty) = screen_to_window_local_f64(&target, to_sx, to_sy);
-                let action = CdpAction::Drag {
-                    from_x: fx,
-                    from_y: fy,
-                    to_x: tx,
-                    to_y: ty,
-                    modifiers: cdp_modifiers_mask(&req.modifiers),
-                };
-                self.backend
-                    .dispatch_cdp(port, Some(&target.title), &action)
-                    .is_ok()
-            } {
+        {
+            let (fx, fy) = screen_to_window_local_f64(&target, from_sx, from_sy);
+            let (tx, ty) = screen_to_window_local_f64(&target, to_sx, to_sy);
+            let action = CdpAction::Drag {
+                from_x: fx,
+                from_y: fy,
+                to_x: tx,
+                to_y: ty,
+                modifiers: cdp_modifiers_mask(&req.modifiers),
+            };
+            self.try_dispatch_cdp(port, &target.title, &action)?
+        } else {
+            false
+        };
+        let actual_route = if cdp_sent {
             InputRoute::Cdp
         } else {
             match choose_input_route(
@@ -328,12 +379,15 @@ impl WindowsCore {
                     InputRoute::PostMessage
                 }
                 InputRoute::SendInput => {
+                    let mods_key = modifier_vks_key(&modifier_vks);
+                    let dest_hwnd = dest_window.as_ref().map_or(0, |w| w.hwnd);
                     self.with_foreground_loan(
                         &managed,
                         target.pid,
+                        dest_pid,
                         &format!(
-                            "drag:{}:{:.0},{:.0}->{:.0},{:.0}",
-                            target.hwnd, req.from_x, req.from_y, req.to_x, req.to_y
+                            "drag:{}->{}:{mods_key}:{from_sx},{from_sy}->{to_sx},{to_sy}",
+                            target.hwnd, dest_hwnd
                         ),
                         format!("foreground drag on {}", target.title),
                         req.purpose.as_deref(),
@@ -395,21 +449,22 @@ impl WindowsCore {
         let cdp_port = self.lookup_cdp_port(target.hwnd, target.pid);
         let route =
             choose_input_route(cdp_port.is_some(), req.real_input, !modifier_vks.is_empty());
-        let actual_route = if route == InputRoute::Cdp
+        let cdp_sent = if route == InputRoute::Cdp
             && let Some(port) = cdp_port
-            && {
-                let (lx, ly) = screen_to_window_local_f64(&target, screen_x, screen_y);
-                let action = CdpAction::MouseButton {
-                    x: lx,
-                    y: ly,
-                    button: MouseButton::Left,
-                    down,
-                    modifiers: cdp_modifiers_mask(&req.modifiers),
-                };
-                self.backend
-                    .dispatch_cdp(port, Some(&target.title), &action)
-                    .is_ok()
-            } {
+        {
+            let (lx, ly) = screen_to_window_local_f64(&target, screen_x, screen_y);
+            let action = CdpAction::MouseButton {
+                x: lx,
+                y: ly,
+                button: MouseButton::Left,
+                down,
+                modifiers: cdp_modifiers_mask(&req.modifiers),
+            };
+            self.try_dispatch_cdp(port, &target.title, &action)?
+        } else {
+            false
+        };
+        let actual_route = if cdp_sent {
             InputRoute::Cdp
         } else {
             match choose_input_route(false, req.real_input, !modifier_vks.is_empty()) {
@@ -426,29 +481,9 @@ impl WindowsCore {
                     InputRoute::PostMessage
                 }
                 InputRoute::SendInput => {
-                    let kind = if down { "mouseDown" } else { "mouseUp" };
-                    self.with_foreground_loan(
-                        &managed,
-                        target.pid,
-                        &format!("{kind}:{}:{x:.0},{y:.0}", target.hwnd),
-                        format!("foreground {kind} on {}", target.title),
-                        req.purpose.as_deref(),
-                        req.expect_seconds,
-                        |permit| {
-                            self.backend
-                                .send_input_mouse_button(
-                                    permit,
-                                    target.hwnd,
-                                    screen_x,
-                                    screen_y,
-                                    MouseButton::Left,
-                                    down,
-                                    &modifier_vks,
-                                )
-                                .map_err(|e| CoreError::failed(e.to_string()))
-                        },
-                    )?;
-                    InputRoute::SendInput
+                    return Err(CoreError::invalid(
+                        "split mouseDown/mouseUp is not supported over foreground SendInput; use click or drag instead",
+                    ));
                 }
                 InputRoute::Cdp => unreachable!("CDP disabled in fallback route"),
             }
@@ -483,21 +518,22 @@ impl WindowsCore {
         }
         let cdp_port = self.lookup_cdp_port(target.hwnd, target.pid);
         let route = choose_input_route(cdp_port.is_some(), false, !modifier_vks.is_empty());
-        let actual_route = if route == InputRoute::Cdp
+        let cdp_sent = if route == InputRoute::Cdp
             && let Some(port) = cdp_port
-            && {
-                let (lx, ly) = screen_to_window_local_f64(&target, screen_x, screen_y);
-                let action = CdpAction::Scroll {
-                    x: lx,
-                    y: ly,
-                    delta_x: req.delta_x,
-                    delta_y: req.delta_y,
-                    modifiers: cdp_modifiers_mask(&req.modifiers),
-                };
-                self.backend
-                    .dispatch_cdp(port, Some(&target.title), &action)
-                    .is_ok()
-            } {
+        {
+            let (lx, ly) = screen_to_window_local_f64(&target, screen_x, screen_y);
+            let action = CdpAction::Scroll {
+                x: lx,
+                y: ly,
+                delta_x: req.delta_x,
+                delta_y: req.delta_y,
+                modifiers: cdp_modifiers_mask(&req.modifiers),
+            };
+            self.try_dispatch_cdp(port, &target.title, &action)?
+        } else {
+            false
+        };
+        let actual_route = if cdp_sent {
             InputRoute::Cdp
         } else {
             match choose_input_route(false, false, !modifier_vks.is_empty()) {
@@ -514,10 +550,15 @@ impl WindowsCore {
                     InputRoute::PostMessage
                 }
                 InputRoute::SendInput => {
+                    let mods_key = modifier_vks_key(&modifier_vks);
                     self.with_foreground_loan(
                         &managed,
                         target.pid,
-                        &format!("scroll:{}:{:.0},{:.0}", target.hwnd, req.x, req.y),
+                        None,
+                        &format!(
+                            "scroll:{}:{mods_key}:{screen_x},{screen_y}:{:.2},{:.2}",
+                            target.hwnd, req.delta_x, req.delta_y
+                        ),
                         format!("modified scroll on {}", target.title),
                         req.purpose.as_deref(),
                         req.expect_seconds,
@@ -574,22 +615,16 @@ impl WindowsCore {
             ));
         }
         let cdp_port = self.lookup_cdp_port(target.hwnd, target.pid);
-        let actual_route = if let Some(port) = cdp_port {
+        let cdp_sent = if let Some(port) = cdp_port {
             let action = CdpAction::InsertText {
                 text: req.text.clone(),
             };
-            if self
-                .backend
-                .dispatch_cdp(port, Some(&target.title), &action)
-                .is_ok()
-            {
-                InputRoute::Cdp
-            } else {
-                self.backend
-                    .post_text(target.hwnd, &req.text)
-                    .map_err(|e| CoreError::failed(e.to_string()))?;
-                InputRoute::PostMessage
-            }
+            self.try_dispatch_cdp(port, &target.title, &action)?
+        } else {
+            false
+        };
+        let actual_route = if cdp_sent {
+            InputRoute::Cdp
         } else {
             self.backend
                 .post_text(target.hwnd, &req.text)
@@ -630,22 +665,16 @@ impl WindowsCore {
             ));
         }
         let cdp_port = self.lookup_cdp_port(target.hwnd, target.pid);
-        let actual_route = if let Some(port) = cdp_port {
+        let cdp_sent = if let Some(port) = cdp_port {
             let action = CdpAction::KeyChord {
                 chord: chord.clone(),
             };
-            if self
-                .backend
-                .dispatch_cdp(port, Some(&target.title), &action)
-                .is_ok()
-            {
-                InputRoute::Cdp
-            } else {
-                self.backend
-                    .post_key_chord(target.hwnd, &chord)
-                    .map_err(|e| CoreError::failed(e.to_string()))?;
-                InputRoute::PostMessage
-            }
+            self.try_dispatch_cdp(port, &target.title, &action)?
+        } else {
+            false
+        };
+        let actual_route = if cdp_sent {
+            InputRoute::Cdp
         } else {
             self.backend
                 .post_key_chord(target.hwnd, &chord)
@@ -682,7 +711,8 @@ impl WindowsCore {
         self.with_foreground_loan(
             &managed,
             target.pid,
-            &format!("holdKey:{}:{}", target.hwnd, req.keys),
+            None,
+            &format!("holdKey:{}:{}:{}", target.hwnd, req.keys, dur.as_millis()),
             format!("hold key {} on {}", req.keys, target.title),
             req.purpose.as_deref(),
             req.expect_seconds,

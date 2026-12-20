@@ -676,7 +676,12 @@ fn watchdog_reconciliation_does_not_evict_display_registered_during_ccd_query() 
     }));
 
     let dyn_backend: Arc<dyn HostBackend> = backend;
-    watchdog::reconcile_displays_against_ccd(&dyn_backend, &core.registry);
+    watchdog::reconcile_displays_against_ccd(
+        &dyn_backend,
+        &core.registry,
+        &core.queue_state,
+        &core.elements,
+    );
 
     let reg = core.registry.lock();
     assert!(

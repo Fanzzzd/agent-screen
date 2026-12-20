@@ -271,6 +271,10 @@ impl HostBackend for MockBackend {
         }
     }
 
+    fn process_image_name(&self, _pid: u32) -> Option<String> {
+        Some(r"C:\Program Files\Mock\mock.exe".into())
+    }
+
     fn ccd_poll_interval(&self) -> Duration {
         Duration::ZERO
     }

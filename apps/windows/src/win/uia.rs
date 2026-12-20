@@ -233,6 +233,9 @@ impl ElementNumbers {
 }
 
 fn is_named_node(node: &UiaNode) -> bool {
+    if node.runtime_id.is_empty() {
+        return false;
+    }
     let role = control_type_role(node.control_type);
     let interactive = node.patterns.invoke
         || node.patterns.toggle
@@ -262,6 +265,9 @@ fn is_named_node(node: &UiaNode) -> bool {
 
 /// Find a node matching `target_id` inside `root` (depth-first, bounded).
 pub fn find_node_by_runtime_id<'a>(root: &'a UiaNode, target_id: &[i32]) -> Option<&'a UiaNode> {
+    if target_id.is_empty() {
+        return None;
+    }
     let mut stack = vec![root];
     let mut visited = 0usize;
     while let Some(node) = stack.pop() {

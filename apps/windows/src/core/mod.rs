@@ -68,8 +68,8 @@ pub struct WindowsCore {
     watchdog_thread: Mutex<Option<JoinHandle<()>>>,
     watchdog_error: Arc<Mutex<Option<String>>>,
     watchdog_interval_override: Option<Duration>,
-    queue_state: Mutex<InputQueueState>,
-    elements: Mutex<ElementTable>,
+    queue_state: Arc<Mutex<InputQueueState>>,
+    elements: Arc<Mutex<ElementTable>>,
 }
 
 /// Default per-user application data directory for Windows state files.
@@ -160,8 +160,8 @@ impl WindowsCore {
             watchdog_thread: Mutex::new(None),
             watchdog_error: Arc::new(Mutex::new(None)),
             watchdog_interval_override,
-            queue_state: Mutex::new(queue_state),
-            elements: Mutex::new(ElementTable::default()),
+            queue_state: Arc::new(Mutex::new(queue_state)),
+            elements: Arc::new(Mutex::new(ElementTable::default())),
         }
     }
 
@@ -623,6 +623,8 @@ impl WindowsCore {
             &self.watchdog_state,
             &self.backend,
             &self.registry,
+            &self.queue_state,
+            &self.elements,
             &self.pending_cleanup,
             &self.watchdog_error,
             self.watchdog_interval_override,

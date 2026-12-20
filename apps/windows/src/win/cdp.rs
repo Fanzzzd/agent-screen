@@ -8,20 +8,28 @@
 //! Implemented directly over `std::net::TcpStream` + RFC 6455 WebSocket so
 //! `apps/windows` requires no external HTTP or WebSocket crates.
 
+#[path = "cdp_proto.rs"]
+mod proto;
+
+pub use self::proto::websocket_accept;
+use self::proto::{
+    cdp_button_mask, cdp_button_name, cdp_key_names, read_bounded_line, remaining_until,
+};
 use crate::win::input::{drag_waypoints, parse_modifier_vk};
 use crate::win::windows::{KeyChord, MouseButton};
 use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use uuid::Uuid;
 
-const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HTTP_BYTES: usize = 2 * 1024 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_UPGRADE_HEADER_BYTES: usize = 16 * 1024;
 const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Error)]
@@ -30,14 +38,35 @@ pub enum CdpError {
     NonLoopback(String),
     #[error("invalid CDP URL: {0}")]
     InvalidUrl(String),
+    #[error("CDP pre-dispatch failure: {0}")]
+    PreDispatch(String),
+    #[error("no matching CDP page target found on port {0}")]
+    NoTarget(u16),
+    #[error("multiple ambiguous CDP page targets matched on port {0}")]
+    AmbiguousTarget(u16),
     #[error("CDP I/O error: {0}")]
     Io(#[from] io::Error),
     #[error("CDP protocol error: {0}")]
     Protocol(String),
     #[error("CDP command failed: {0}")]
     Command(String),
-    #[error("no matching CDP page target found on port {0}")]
-    NoTarget(u16),
+    #[error("CDP operation timed out")]
+    Timeout,
+}
+
+impl CdpError {
+    /// True only when the failure happened strictly before any CDP input command
+    /// frame was transmitted, making fallback to another input tier safe.
+    pub fn is_pre_dispatch(&self) -> bool {
+        matches!(
+            self,
+            Self::NonLoopback(_)
+                | Self::InvalidUrl(_)
+                | Self::PreDispatch(_)
+                | Self::NoTarget(_)
+                | Self::AmbiguousTarget(_)
+        )
+    }
 }
 
 /// One debuggable target returned by `GET http://127.0.0.1:<port>/json/list`.
@@ -63,8 +92,13 @@ pub struct LoopbackWsUrl {
     pub path: String,
 }
 
-/// Validate and parse a `ws://` URL, rejecting any non-loopback host.
+/// Validate and parse a `ws://` URL, rejecting non-loopback hosts and HTTP control characters.
 pub fn parse_loopback_ws_url(url: &str) -> Result<LoopbackWsUrl, CdpError> {
+    if url.bytes().any(|b| !(0x21..=0x7E).contains(&b)) {
+        return Err(CdpError::InvalidUrl(
+            "CDP URL contains whitespace or control characters".into(),
+        ));
+    }
     let rest = url
         .strip_prefix("ws://")
         .ok_or_else(|| CdpError::InvalidUrl(format!("expected ws:// scheme in {url}")))?;
@@ -72,7 +106,7 @@ pub fn parse_loopback_ws_url(url: &str) -> Result<LoopbackWsUrl, CdpError> {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
-    if authority.is_empty() || authority.contains('@') {
+    if authority.is_empty() || authority.contains('@') || path.contains('#') {
         return Err(CdpError::InvalidUrl(url.to_string()));
     }
     let (host, port_str) = if let Some(after_bracket) = authority.strip_prefix('[') {
@@ -111,33 +145,51 @@ pub fn discover_targets(port: u16) -> Result<Vec<CdpTarget>, CdpError> {
     if port == 0 {
         return Err(CdpError::InvalidUrl("CDP port must be non-zero".into()));
     }
+    let deadline = Instant::now() + IO_TIMEOUT;
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-    let mut stream = TcpStream::connect_timeout(&addr, IO_TIMEOUT)?;
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    let mut stream = TcpStream::connect_timeout(&addr, IO_TIMEOUT)
+        .map_err(|e| CdpError::PreDispatch(e.to_string()))?;
+    stream
+        .set_write_timeout(Some(
+            remaining_until(deadline).map_err(|e| CdpError::PreDispatch(e.to_string()))?,
+        ))
+        .map_err(|e| CdpError::PreDispatch(e.to_string()))?;
     let request =
         format!("GET /json/list HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
-    stream.write_all(request.as_bytes())?;
-    stream.flush()?;
+    stream
+        .write_all(request.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|e| CdpError::PreDispatch(e.to_string()))?;
 
     let mut raw = Vec::new();
-    stream
-        .take((MAX_HTTP_BYTES + 1) as u64)
-        .read_to_end(&mut raw)?;
-    if raw.len() > MAX_HTTP_BYTES {
-        return Err(CdpError::Protocol(
-            "HTTP /json/list response too large".into(),
-        ));
+    let mut chunk = [0u8; 8192];
+    loop {
+        let rem = remaining_until(deadline).map_err(|e| CdpError::PreDispatch(e.to_string()))?;
+        stream
+            .set_read_timeout(Some(rem))
+            .map_err(|e| CdpError::PreDispatch(e.to_string()))?;
+        let n = stream
+            .read(&mut chunk)
+            .map_err(|e| CdpError::PreDispatch(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        if raw.len().saturating_add(n) > MAX_HTTP_BYTES {
+            return Err(CdpError::PreDispatch(
+                "HTTP /json/list response too large".into(),
+            ));
+        }
+        raw.extend_from_slice(&chunk[..n]);
     }
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| CdpError::Protocol("malformed HTTP response".into()))?;
+        .ok_or_else(|| CdpError::PreDispatch("malformed HTTP response".into()))?;
     let header_text = std::str::from_utf8(&raw[..split])
-        .map_err(|_| CdpError::Protocol("non-UTF-8 HTTP headers".into()))?;
+        .map_err(|_| CdpError::PreDispatch("non-UTF-8 HTTP headers".into()))?;
     let status_line = header_text.lines().next().unwrap_or_default();
     if !status_line.contains(" 200 ") {
-        return Err(CdpError::Protocol(format!(
+        return Err(CdpError::PreDispatch(format!(
             "unexpected HTTP status: {status_line}"
         )));
     }
@@ -147,12 +199,12 @@ pub fn discover_targets(port: u16) -> Result<Vec<CdpTarget>, CdpError> {
     });
     let body_slice = &raw[split + 4..];
     let body = if chunked {
-        decode_chunked_body(body_slice)?
+        decode_chunked_body(body_slice).map_err(|e| CdpError::PreDispatch(e.to_string()))?
     } else {
         body_slice.to_vec()
     };
     serde_json::from_slice(&body)
-        .map_err(|err| CdpError::Protocol(format!("invalid /json/list JSON: {err}")))
+        .map_err(|err| CdpError::PreDispatch(format!("invalid /json/list JSON: {err}")))
 }
 
 fn decode_chunked_body(mut data: &[u8]) -> Result<Vec<u8>, CdpError> {
@@ -181,25 +233,51 @@ fn decode_chunked_body(mut data: &[u8]) -> Result<Vec<u8>, CdpError> {
     }
 }
 
-/// Select the best `page` target from `targets`, preferring a non-empty `title_hint` match.
+/// Select an unambiguous `page` target from `targets` matching `title_hint`.
+///
+/// Never falls back to an unrelated page when `title_hint` does not match, and
+/// rejects ambiguous multi-page matches so input never lands in the wrong tab.
 pub fn select_page_target<'a>(
     targets: &'a [CdpTarget],
     title_hint: Option<&str>,
-) -> Option<&'a CdpTarget> {
+    port: u16,
+) -> Result<&'a CdpTarget, CdpError> {
     let pages: Vec<&CdpTarget> = targets
         .iter()
         .filter(|t| t.kind == "page" && t.web_socket_debugger_url.is_some())
         .collect();
     if let Some(hint) = title_hint.map(str::trim).filter(|s| !s.is_empty()) {
         let lower = hint.to_ascii_lowercase();
-        if let Some(matched) = pages.iter().copied().find(|t| {
-            let t_title = t.title.to_ascii_lowercase();
-            !t_title.is_empty() && (lower.contains(&t_title) || t_title.contains(&lower))
-        }) {
-            return Some(matched);
+        let exact: Vec<&CdpTarget> = pages
+            .iter()
+            .copied()
+            .filter(|t| t.title.trim().eq_ignore_ascii_case(hint))
+            .collect();
+        if exact.len() == 1 {
+            return Ok(exact[0]);
         }
+        if exact.len() > 1 {
+            return Err(CdpError::AmbiguousTarget(port));
+        }
+        let partial: Vec<&CdpTarget> = pages
+            .iter()
+            .copied()
+            .filter(|t| {
+                let t_title = t.title.trim().to_ascii_lowercase();
+                !t_title.is_empty() && (lower.contains(&t_title) || t_title.contains(&lower))
+            })
+            .collect();
+        return match partial.len() {
+            1 => Ok(partial[0]),
+            0 => Err(CdpError::NoTarget(port)),
+            _ => Err(CdpError::AmbiguousTarget(port)),
+        };
     }
-    pages.into_iter().next()
+    match pages.len() {
+        1 => Ok(pages[0]),
+        0 => Err(CdpError::NoTarget(port)),
+        _ => Err(CdpError::AmbiguousTarget(port)),
+    }
 }
 
 /// Map modifier names (`alt`, `ctrl`, `meta`/`win`, `shift`) into CDP's bitmask:
@@ -244,7 +322,7 @@ impl CdpSession {
     /// Discover the target page on `127.0.0.1:<port>` and open a WebSocket CDP session.
     pub fn connect_port(port: u16, title_hint: Option<&str>) -> Result<Self, CdpError> {
         let targets = discover_targets(port)?;
-        let target = select_page_target(&targets, title_hint).ok_or(CdpError::NoTarget(port))?;
+        let target = select_page_target(&targets, title_hint, port)?;
         let ws_url = target
             .web_socket_debugger_url
             .as_deref()
@@ -255,10 +333,16 @@ impl CdpSession {
     /// Connect directly to a loopback `ws://` CDP WebSocket URL and validate handshake.
     pub fn connect_ws(ws_url: &str) -> Result<Self, CdpError> {
         let parsed = parse_loopback_ws_url(ws_url)?;
-        let stream = TcpStream::connect_timeout(&parsed.addr, IO_TIMEOUT)?;
-        stream.set_read_timeout(Some(IO_TIMEOUT))?;
-        stream.set_write_timeout(Some(IO_TIMEOUT))?;
-        let mut writer = stream.try_clone()?;
+        let deadline = Instant::now() + IO_TIMEOUT;
+        let stream = TcpStream::connect_timeout(&parsed.addr, IO_TIMEOUT)
+            .map_err(|e| CdpError::PreDispatch(e.to_string()))?;
+        let rem = remaining_until(deadline).map_err(|e| CdpError::PreDispatch(e.to_string()))?;
+        stream
+            .set_write_timeout(Some(rem))
+            .map_err(|e| CdpError::PreDispatch(e.to_string()))?;
+        let mut writer = stream
+            .try_clone()
+            .map_err(|e| CdpError::PreDispatch(e.to_string()))?;
         let mut reader = BufReader::new(stream);
 
         let nonce = *Uuid::new_v4().as_bytes();
@@ -274,13 +358,15 @@ impl CdpSession {
              Sec-WebSocket-Version: 13\r\n\r\n",
             parsed.path, parsed.host_header, ws_key
         );
-        writer.write_all(upgrade.as_bytes())?;
-        writer.flush()?;
+        writer
+            .write_all(upgrade.as_bytes())
+            .and_then(|()| writer.flush())
+            .map_err(|e| CdpError::PreDispatch(e.to_string()))?;
 
-        let mut status = String::new();
-        reader.read_line(&mut status)?;
+        let status = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES, deadline)
+            .map_err(|e| CdpError::PreDispatch(e.to_string()))?;
         if !status.contains(" 101 ") {
-            return Err(CdpError::Protocol(format!(
+            return Err(CdpError::PreDispatch(format!(
                 "WebSocket upgrade rejected: {}",
                 status.trim()
             )));
@@ -288,11 +374,12 @@ impl CdpSession {
         let mut accept_header = None;
         let mut header_bytes = status.len();
         loop {
-            let mut line = String::new();
-            let n = reader.read_line(&mut line)?;
-            header_bytes += n;
-            if n == 0 || header_bytes > 16 * 1024 {
-                return Err(CdpError::Protocol(
+            let line = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES, deadline)
+                .map_err(|e| CdpError::PreDispatch(e.to_string()))?;
+            let n = line.len();
+            header_bytes = header_bytes.saturating_add(n);
+            if n == 0 || header_bytes > MAX_UPGRADE_HEADER_BYTES {
+                return Err(CdpError::PreDispatch(
                     "malformed WebSocket upgrade headers".into(),
                 ));
             }
@@ -307,7 +394,7 @@ impl CdpSession {
             }
         }
         if accept_header.as_deref() != Some(expected_accept.as_str()) {
-            return Err(CdpError::Protocol(
+            return Err(CdpError::PreDispatch(
                 "Sec-WebSocket-Accept mismatch in handshake".into(),
             ));
         }
@@ -321,6 +408,7 @@ impl CdpSession {
 
     /// Send one CDP command and wait for its matching JSON-RPC response, skipping events.
     pub fn send_command(&mut self, method: &str, params: &Value) -> Result<Value, CdpError> {
+        let deadline = Instant::now() + IO_TIMEOUT;
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         let payload = serde_json::to_vec(&json!({
@@ -329,14 +417,13 @@ impl CdpSession {
             "params": params,
         }))
         .map_err(|e| CdpError::Protocol(e.to_string()))?;
-        self.write_frame(0x1, &payload)?;
+        self.write_frame(0x1, &payload, deadline)?;
 
         for _ in 0..256 {
-            let text = self.read_text_message()?;
+            let text = self.read_text_message(deadline)?;
             let msg: Value = serde_json::from_str(&text)
                 .map_err(|e| CdpError::Protocol(format!("invalid CDP JSON: {e}")))?;
             if msg.get("id").and_then(Value::as_u64) != Some(id) {
-                // Ignore unsolicited CDP event notifications (`method` frames).
                 continue;
             }
             if let Some(err) = msg.get("error") {
@@ -528,7 +615,14 @@ impl CdpSession {
         Ok(())
     }
 
-    fn write_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), CdpError> {
+    fn write_frame(
+        &mut self,
+        opcode: u8,
+        payload: &[u8],
+        deadline: Instant,
+    ) -> Result<(), CdpError> {
+        let rem = remaining_until(deadline).map_err(|_| CdpError::Timeout)?;
+        self.writer.set_write_timeout(Some(rem))?;
         let mask_bytes = Uuid::new_v4().as_bytes()[0..4]
             .try_into()
             .unwrap_or([0x12, 0x34, 0x56, 0x78]);
@@ -556,16 +650,16 @@ impl CdpSession {
         Ok(())
     }
 
-    fn read_text_message(&mut self) -> Result<String, CdpError> {
+    fn read_text_message(&mut self, deadline: Instant) -> Result<String, CdpError> {
         let mut assembled = Vec::new();
         let mut in_fragment = false;
         loop {
-            let (fin, opcode, payload) = self.read_frame()?;
+            let (fin, opcode, payload) = self.read_frame(deadline)?;
             match opcode {
                 0x8 => return Err(CdpError::Protocol("CDP WebSocket closed by peer".into())),
                 0x9 => {
                     // RFC 6455 Ping -> reply with Pong carrying the same payload.
-                    self.write_frame(0xA, &payload)?;
+                    self.write_frame(0xA, &payload, deadline)?;
                 }
                 0xA => {}
                 0x1 => {
@@ -601,167 +695,70 @@ impl CdpSession {
         }
     }
 
-    fn read_frame(&mut self) -> Result<(bool, u8, Vec<u8>), CdpError> {
+    fn read_exact_deadline(&mut self, buf: &mut [u8], deadline: Instant) -> Result<(), CdpError> {
+        let rem = remaining_until(deadline).map_err(|_| CdpError::Timeout)?;
+        self.reader.get_ref().set_read_timeout(Some(rem))?;
+        self.reader.read_exact(buf).map_err(|err| {
+            if matches!(
+                err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) {
+                CdpError::Timeout
+            } else {
+                CdpError::Io(err)
+            }
+        })
+    }
+
+    fn read_frame(&mut self, deadline: Instant) -> Result<(bool, u8, Vec<u8>), CdpError> {
         let mut head = [0u8; 2];
-        self.reader.read_exact(&mut head)?;
+        self.read_exact_deadline(&mut head, deadline)?;
         let fin = (head[0] & 0x80) != 0;
+        let rsv = head[0] & 0x70;
+        if rsv != 0 {
+            return Err(CdpError::Protocol(
+                "non-zero WebSocket RSV bits without negotiated extension".into(),
+            ));
+        }
         let opcode = head[0] & 0x0F;
         let masked = (head[1] & 0x80) != 0;
+        if masked {
+            return Err(CdpError::Protocol(
+                "server-to-client WebSocket frame must not be masked".into(),
+            ));
+        }
         let len_code = head[1] & 0x7F;
         let payload_len = match len_code {
             0..=125 => usize::from(len_code),
             126 => {
                 let mut ext = [0u8; 2];
-                self.reader.read_exact(&mut ext)?;
+                self.read_exact_deadline(&mut ext, deadline)?;
                 usize::from(u16::from_be_bytes(ext))
             }
             127 => {
                 let mut ext = [0u8; 8];
-                self.reader.read_exact(&mut ext)?;
+                self.read_exact_deadline(&mut ext, deadline)?;
                 let raw = u64::from_be_bytes(ext);
                 usize::try_from(raw)
                     .map_err(|_| CdpError::Protocol("WebSocket frame exceeds usize".into()))?
             }
             _ => unreachable!(),
         };
+        let is_control = (opcode & 0x08) != 0;
+        if is_control && (!fin || payload_len > 125) {
+            return Err(CdpError::Protocol(
+                "invalid RFC 6455 control frame (fragmented or >125 bytes)".into(),
+            ));
+        }
         if payload_len > MAX_WS_FRAME_BYTES {
             return Err(CdpError::Protocol(
                 "WebSocket frame exceeds 4 MiB cap".into(),
             ));
         }
-        let mask = if masked {
-            let mut key = [0u8; 4];
-            self.reader.read_exact(&mut key)?;
-            Some(key)
-        } else {
-            None
-        };
         let mut payload = vec![0u8; payload_len];
-        self.reader.read_exact(&mut payload)?;
-        if let Some(key) = mask {
-            for (idx, byte) in payload.iter_mut().enumerate() {
-                *byte ^= key[idx & 3];
-            }
-        }
+        self.read_exact_deadline(&mut payload, deadline)?;
         Ok((fin, opcode, payload))
     }
-}
-
-fn cdp_button_name(button: MouseButton) -> &'static str {
-    match button {
-        MouseButton::Left => "left",
-        MouseButton::Right => "right",
-        MouseButton::Middle => "middle",
-    }
-}
-
-fn cdp_button_mask(button: MouseButton) -> u8 {
-    match button {
-        MouseButton::Left => 1,
-        MouseButton::Right => 2,
-        MouseButton::Middle => 4,
-    }
-}
-
-fn cdp_key_names(vk: u16) -> (String, String) {
-    match vk {
-        0x0D => ("Enter".into(), "Enter".into()),
-        0x1B => ("Escape".into(), "Escape".into()),
-        0x09 => ("Tab".into(), "Tab".into()),
-        0x20 => (" ".into(), "Space".into()),
-        0x08 => ("Backspace".into(), "Backspace".into()),
-        0x2E => ("Delete".into(), "Delete".into()),
-        0x25 => ("ArrowLeft".into(), "ArrowLeft".into()),
-        0x26 => ("ArrowUp".into(), "ArrowUp".into()),
-        0x27 => ("ArrowRight".into(), "ArrowRight".into()),
-        0x28 => ("ArrowDown".into(), "ArrowDown".into()),
-        0x24 => ("Home".into(), "Home".into()),
-        0x23 => ("End".into(), "End".into()),
-        0x21 => ("PageUp".into(), "PageUp".into()),
-        0x22 => ("PageDown".into(), "PageDown".into()),
-        0x41..=0x5A => {
-            let ch = char::from(u8::try_from(vk).unwrap_or(b'A'));
-            (ch.to_ascii_lowercase().to_string(), format!("Key{ch}"))
-        }
-        0x30..=0x39 => {
-            let ch = char::from(u8::try_from(vk).unwrap_or(b'0'));
-            (ch.to_string(), format!("Digit{ch}"))
-        }
-        0x70..=0x7B => {
-            let num = vk - 0x6F;
-            (format!("F{num}"), format!("F{num}"))
-        }
-        _ => ("Unidentified".into(), String::new()),
-    }
-}
-
-/// Compute RFC 6455 `Sec-WebSocket-Accept = base64(SHA-1(key || WS_GUID))`.
-pub fn websocket_accept(key: &str) -> String {
-    let mut input = Vec::with_capacity(key.len() + WS_GUID.len());
-    input.extend_from_slice(key.as_bytes());
-    input.extend_from_slice(WS_GUID.as_bytes());
-    let digest = sha1_digest(&input);
-    base64::engine::general_purpose::STANDARD.encode(digest)
-}
-
-/// Minimal pure-Rust RFC 3174 SHA-1 used exclusively for RFC 6455 WebSocket handshake.
-fn sha1_digest(data: &[u8]) -> [u8; 20] {
-    let mut state: [u32; 5] = [
-        0x6745_2301,
-        0xEFCD_AB89,
-        0x98BA_DCFE,
-        0x1032_5476,
-        0xC3D2_E1F0,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in msg.as_chunks::<64>().0 {
-        let mut words = [0u32; 80];
-        for (idx, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
-            words[idx] = u32::from_be_bytes(*word);
-        }
-        for idx in 16..80 {
-            words[idx] = (words[idx - 3] ^ words[idx - 8] ^ words[idx - 14] ^ words[idx - 16])
-                .rotate_left(1);
-        }
-        let [mut reg0, mut reg1, mut reg2, mut reg3, mut reg4] = state;
-        for (round, &word) in words.iter().enumerate() {
-            let (mix, constant) = match round {
-                0..=19 => ((reg1 & reg2) | ((!reg1) & reg3), 0x5A82_7999),
-                20..=39 => (reg1 ^ reg2 ^ reg3, 0x6ED9_EBA1),
-                40..=59 => ((reg1 & reg2) | (reg1 & reg3) | (reg2 & reg3), 0x8F1B_BCDC),
-                _ => (reg1 ^ reg2 ^ reg3, 0xCA62_C1D6),
-            };
-            let next = reg0
-                .rotate_left(5)
-                .wrapping_add(mix)
-                .wrapping_add(reg4)
-                .wrapping_add(constant)
-                .wrapping_add(word);
-            reg4 = reg3;
-            reg3 = reg2;
-            reg2 = reg1.rotate_left(30);
-            reg1 = reg0;
-            reg0 = next;
-        }
-        state[0] = state[0].wrapping_add(reg0);
-        state[1] = state[1].wrapping_add(reg1);
-        state[2] = state[2].wrapping_add(reg2);
-        state[3] = state[3].wrapping_add(reg3);
-        state[4] = state[4].wrapping_add(reg4);
-    }
-
-    let mut out = [0u8; 20];
-    for (idx, word) in state.iter().enumerate() {
-        out[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
 }
 
 #[cfg(test)]

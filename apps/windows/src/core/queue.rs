@@ -12,6 +12,7 @@ use agent_screen_model::model::DisplayId;
 use agent_screen_model::user_activity::Hands;
 use agent_screen_store::Store;
 use agent_screen_store::seal::{Sealed, Sealer};
+use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -33,7 +34,12 @@ impl TargetPolicy {
 pub(super) struct InputQueueState {
     pub(super) queue: Queue,
     pub(super) setting: Setting,
-    pub(super) hands: Hands,
+    pub(super) last_observed_idle_ms: Option<u64>,
+    pub(super) interrupted: bool,
+    #[cfg(test)]
+    pub(super) test_hands: Option<Hands>,
+    #[cfg(test)]
+    pub(super) clock_offset_ms: u64,
     pub(super) started_at: Instant,
     pub(super) next_op_seq: u64,
     pub(super) cdp_pid_ports: HashMap<u32, u16>,
@@ -47,14 +53,15 @@ impl InputQueueState {
             Sealed::Rejected { raw, .. } => Setting::unsealed(Some(&raw)),
             Sealed::Missing => Setting::default(),
         };
-        let hands = Hands {
-            unrestricted: setting.unrestricted,
-            ..Hands::default()
-        };
         Self {
             queue: Queue::default(),
             setting,
-            hands,
+            last_observed_idle_ms: None,
+            interrupted: false,
+            #[cfg(test)]
+            test_hands: None,
+            #[cfg(test)]
+            clock_offset_ms: 0,
             started_at: Instant::now(),
             next_op_seq: 0,
             cdp_pid_ports: HashMap::new(),
@@ -63,7 +70,31 @@ impl InputQueueState {
     }
 
     pub(super) fn now_ms(&self) -> u64 {
-        u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+        let base = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        #[cfg(test)]
+        {
+            base.saturating_add(self.clock_offset_ms)
+        }
+        #[cfg(not(test))]
+        {
+            base
+        }
+    }
+
+    fn effective_hands(&self, probed: Hands) -> Hands {
+        let mut hands = {
+            #[cfg(test)]
+            {
+                self.test_hands.unwrap_or(probed)
+            }
+            #[cfg(not(test))]
+            {
+                probed
+            }
+        };
+        hands.unrestricted = self.setting.unrestricted;
+        hands.interrupted = hands.interrupted || self.interrupted;
+        hands
     }
 
     pub(super) fn peer_label(owner: &Owner) -> String {
@@ -93,15 +124,47 @@ impl<'a> ActiveLoanGuard<'a> {
     }
 }
 
+fn reconcile_queue(qs: &mut InputQueueState, now: u64) {
+    let _ = qs.queue.tick(now);
+    if let Some(end) = qs.queue.pending_end()
+        && qs.queue.active().is_none()
+    {
+        let _ = qs.queue.acknowledge_end(end.id);
+    }
+}
+
+fn operation_base(operation: &str) -> &str {
+    operation
+        .rsplit_once('#')
+        .map_or(operation, |(base, _)| base)
+}
+
+pub(super) fn unregister_queue_display_locked(
+    queue_state: &Mutex<InputQueueState>,
+    display_id: u64,
+) {
+    let mut qs = queue_state.lock();
+    let now = qs.now_ms();
+    qs.queue.end_display(to_model_display_id(display_id), now);
+    reconcile_queue(&mut qs, now);
+}
+
 impl Drop for ActiveLoanGuard<'_> {
     fn drop(&mut self) {
         self.core.backend.set_cursor_guard_loan(false);
         let mut qs = self.core.queue_state.lock();
         let now = qs.now_ms();
+        let had_mode_grant = qs.queue.mode_grant().is_some();
         qs.queue.finish(self.request_id, now);
-        if let Some(end) = qs.queue.pending_end() {
-            qs.queue.acknowledge_end(end.id);
+        if had_mode_grant
+            && qs
+                .queue
+                .request(self.request_id)
+                .is_some_and(|r| r.status == Status::Completed)
+        {
+            qs.interrupted = false;
         }
+        reconcile_queue(&mut qs, now);
     }
 }
 
@@ -143,9 +206,18 @@ impl WindowsCore {
 
     /// Approve currently waiting Input Queue requests (called from the user approval UI).
     pub fn allow_input_queue(&self, approval: u64) -> bool {
+        let unrestricted = self.queue_state.lock().setting.unrestricted;
+        let probed = self.backend.probe_user_hands(unrestricted);
         let mut qs = self.queue_state.lock();
         let now = qs.now_ms();
-        qs.queue.allow_matching(approval, now, |_| true)
+        reconcile_queue(&mut qs, now);
+        let allowed = qs.queue.allow_matching(approval, now, |_| true);
+        if allowed {
+            let hands = qs.effective_hands(probed);
+            qs.last_observed_idle_ms = Some(hands.idle_ms);
+        }
+        reconcile_queue(&mut qs, now);
+        allowed
     }
 
     /// Current Input Queue approval revision (carried by user approval UI cards).
@@ -156,24 +228,21 @@ impl WindowsCore {
     /// Notify the Input Queue of physical user input, revoking any open grant.
     pub fn notify_user_input(&self) {
         let mut qs = self.queue_state.lock();
-        qs.queue.user_input();
-        if let Some(end) = qs.queue.pending_end()
-            && qs.queue.active().is_none()
-        {
-            qs.queue.acknowledge_end(end.id);
+        let now = qs.now_ms();
+        if qs.queue.mode_grant().is_some() {
+            qs.interrupted = true;
         }
+        qs.queue.user_input();
+        reconcile_queue(&mut qs, now);
     }
 
     /// Stop Autonomy Mode (resets to Ask and ends any open grant).
     pub fn stop_autonomy(&self) {
         let mut qs = self.queue_state.lock();
+        let now = qs.now_ms();
         qs.setting.stop();
         qs.queue.stop();
-        if let Some(end) = qs.queue.pending_end()
-            && qs.queue.active().is_none()
-        {
-            qs.queue.acknowledge_end(end.id);
-        }
+        reconcile_queue(&mut qs, now);
     }
 
     #[cfg(test)]
@@ -182,7 +251,21 @@ impl WindowsCore {
         let mut merged_hands = hands;
         merged_hands.unrestricted = setting.unrestricted;
         qs.setting = setting;
-        qs.hands = merged_hands;
+        qs.test_hands = Some(merged_hands);
+        qs.interrupted = merged_hands.interrupted;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_autonomy_mode_only_for_test(&self, setting: Setting) {
+        let mut qs = self.queue_state.lock();
+        qs.setting = setting;
+        qs.test_hands = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_queue_clock_for_test(&self, delta_ms: u64) {
+        let mut qs = self.queue_state.lock();
+        qs.clock_offset_ms = qs.clock_offset_ms.saturating_add(delta_ms);
     }
 
     pub(super) fn register_queue_display(&self, managed: &ManagedDisplay) {
@@ -195,25 +278,14 @@ impl WindowsCore {
     }
 
     pub(super) fn unregister_queue_display(&self, display_id: u64) {
-        let mut qs = self.queue_state.lock();
-        let now = qs.now_ms();
-        qs.queue.end_display(to_model_display_id(display_id), now);
-        if let Some(end) = qs.queue.pending_end()
-            && qs.queue.active().is_none()
-        {
-            qs.queue.acknowledge_end(end.id);
-        }
+        unregister_queue_display_locked(&self.queue_state, display_id);
     }
 
     pub(super) fn disconnect_queue_connection(&self, connection: u64) {
         let mut qs = self.queue_state.lock();
         let now = qs.now_ms();
         qs.queue.disconnect(connection, now);
-        if let Some(end) = qs.queue.pending_end()
-            && qs.queue.active().is_none()
-        {
-            qs.queue.acknowledge_end(end.id);
-        }
+        reconcile_queue(&mut qs, now);
     }
 
     /// Rebuild and push the `WH_MOUSE_LL` cursor guard display layout from CCD + registry.
@@ -245,9 +317,13 @@ impl WindowsCore {
         }
         let image = self.backend.process_image_name(pid);
         let qs = self.queue_state.lock();
-        let protected = image
-            .as_deref()
-            .is_some_and(|name| is_protected_process_name(name, &qs.setting.protected));
+        let protected = match image.as_deref() {
+            Some(name) if !name.trim().is_empty() => {
+                is_protected_process_name(name, &qs.setting.protected)
+            }
+            // Fail closed when target process identity cannot be resolved.
+            _ => true,
+        };
         Ok(TargetPolicy {
             protected,
             unrestricted: qs.setting.unrestricted,
@@ -265,108 +341,159 @@ impl WindowsCore {
         &self,
         managed: &ManagedDisplay,
         target_pid: u32,
+        extra_target_pid: Option<u32>,
         operation: &str,
         reason: String,
         purpose: Option<&str>,
         expect_seconds: Option<u64>,
         op: impl FnOnce(&LoanPermit) -> Result<T, CoreError>,
     ) -> Result<T, CoreError> {
-        let policy = self.check_target_policy(target_pid)?;
-        let ask_only = policy.blocks_background();
-        let display = to_model_display_id(managed.display_id);
-
-        let request_id = {
-            let mut qs = self.queue_state.lock();
-            let now = qs.now_ms();
-            let owner = qs
-                .queue
-                .owner(display)
-                .cloned()
-                .or_else(|| {
-                    qs.queue.register(
-                        managed.session_key.clone(),
-                        managed.owner_connection,
-                        display,
-                    )
-                })
-                .ok_or_else(|| {
-                    CoreError::failed("display is no longer registered in input queue")
-                })?;
-
-            // Reuse an existing waiting request owned by this same display/connection
-            // with matching `ask_only` policy so retrying after user approval or
-            // `input_queue(request)` consumes the FIFO slot instead of duplicating it.
-            let existing_id = qs
-                .queue
-                .waiting()
-                .find(|r| r.owner == owner && r.ask_only == ask_only)
-                .map(|r| r.id);
-            let req_id = if let Some(id) = existing_id {
-                id
-            } else {
-                qs.next_op_seq = qs.next_op_seq.wrapping_add(1);
-                let token = format!("{operation}#{}", qs.next_op_seq);
-                qs.queue
-                    .enqueue_for(owner.clone(), token, reason, ask_only, now)
-                    .map_err(map_enqueue_error)?
-            };
-            qs.queue.set_intent(req_id, &owner, purpose, expect_seconds);
-
-            let subject = Subject {
-                protected: policy.protected,
-                ..Subject::default()
-            };
-            let decision =
-                autonomy::decide(qs.setting.mode(), Crossing::RealInput, subject, &qs.hands);
-
-            if qs.queue.grant().is_none() && !ask_only && decision == Decision::Go {
-                let mode = qs.setting.mode();
-                let _ = qs.queue.open_by_mode(mode, now);
-            }
-
-            // Only call `start` when our own request is the next covered FIFO
-            // candidate; never pop and orphan another peer's queued request.
-            let next_covered_id = qs
-                .queue
-                .waiting()
-                .find(|r| qs.queue.grant_covers(r))
-                .map(|r| r.id);
-            let started = if qs.queue.ready() && next_covered_id == Some(req_id) {
-                qs.queue.start(now)
-            } else {
-                None
-            };
-
-            if started == Some(req_id) && qs.queue.may_send(req_id, &owner) {
-                req_id
-            } else {
-                let waiting_on = match decision {
-                    Decision::AskPath => "userApproval",
-                    Decision::WaitHands(busy) => busy.waiting_on(),
-                    Decision::WaitWindow => "windowInUse",
-                    Decision::Go => "queue",
-                };
-                let summary = qs.queue_summary(now);
-                let msg = if ask_only {
-                    format!(
-                        "foreground input on a Protected App requires user approval (requestId {req_id}); call input_queue status/wait or ask the user to allow"
-                    )
-                } else if qs.setting.mode() == Mode::Ask {
-                    format!(
-                        "foreground input requires user approval in Ask mode (requestId {req_id}); call input_queue status/wait"
-                    )
-                } else {
-                    format!(
-                        "foreground input queued while {waiting_on} (requestId {req_id}); call input_queue status/wait"
-                    )
-                };
-                return Err(CoreError::input_pending(req_id, waiting_on, msg, summary));
-            }
+        let mut policy = self.check_target_policy(target_pid)?;
+        if let Some(other_pid) = extra_target_pid
+            && other_pid != target_pid
+        {
+            let other = self.check_target_policy(other_pid)?;
+            policy.protected |= other.protected;
+        }
+        let op_key = match extra_target_pid.filter(|&p| p != target_pid) {
+            Some(other) => format!("pid:{target_pid}+{other}:{operation}"),
+            None => format!("pid:{target_pid}:{operation}"),
         };
-
+        let request_id =
+            self.admit_foreground_loan(managed, policy, &op_key, reason, purpose, expect_seconds)?;
         let _loan_guard = ActiveLoanGuard::enter(self, request_id);
         let permit = LoanPermit::new_authorized(request_id);
         op(&permit)
+    }
+
+    fn admit_foreground_loan(
+        &self,
+        managed: &ManagedDisplay,
+        policy: TargetPolicy,
+        op_key: &str,
+        reason: String,
+        purpose: Option<&str>,
+        expect_seconds: Option<u64>,
+    ) -> Result<RequestId, CoreError> {
+        let ask_only = policy.blocks_background();
+        let display = to_model_display_id(managed.display_id);
+        let unrestricted = self.queue_state.lock().setting.unrestricted;
+        let probed = self.backend.probe_user_hands(unrestricted);
+
+        let mut qs = self.queue_state.lock();
+        let now = qs.now_ms();
+        reconcile_queue(&mut qs, now);
+
+        let mut hands = qs.effective_hands(probed);
+        let new_input = qs
+            .last_observed_idle_ms
+            .is_some_and(|prev| hands.idle_ms < prev);
+        let physical_activity = hands.button_down
+            || hands.key_down
+            || hands.composing
+            || hands.locked
+            || (!hands.unrestricted && (hands.secure_input || hands.system_prompt))
+            || new_input;
+        qs.last_observed_idle_ms = Some(hands.idle_ms);
+        if physical_activity && qs.queue.grant().is_some() {
+            if qs.queue.mode_grant().is_some() {
+                qs.interrupted = true;
+                hands.interrupted = true;
+            }
+            qs.queue.user_input();
+            reconcile_queue(&mut qs, now);
+        }
+
+        let owner = qs
+            .queue
+            .owner(display)
+            .cloned()
+            .or_else(|| {
+                qs.queue.register(
+                    managed.session_key.clone(),
+                    managed.owner_connection,
+                    display,
+                )
+            })
+            .ok_or_else(|| CoreError::failed("display is no longer registered in input queue"))?;
+
+        // Reuse an existing waiting request only when owner, `ask_only`, and exact
+        // target-bound operation key match so an approved protected action can never
+        // authorize a different operation or target.
+        let existing_id = qs
+            .queue
+            .waiting()
+            .find(|r| {
+                r.owner == owner && r.ask_only == ask_only && operation_base(&r.operation) == op_key
+            })
+            .map(|r| r.id);
+        let req_id = if let Some(id) = existing_id {
+            id
+        } else {
+            qs.next_op_seq = qs.next_op_seq.wrapping_add(1);
+            let token = format!("{op_key}#{}", qs.next_op_seq);
+            let id = qs
+                .queue
+                .enqueue_for(owner.clone(), token, reason, ask_only, now)
+                .map_err(map_enqueue_error)?;
+            reconcile_queue(&mut qs, now);
+            id
+        };
+        qs.queue.set_intent(req_id, &owner, purpose, expect_seconds);
+
+        let subject = Subject {
+            protected: policy.protected,
+            ..Subject::default()
+        };
+        let decision = autonomy::decide(qs.setting.mode(), Crossing::RealInput, subject, &hands);
+
+        if qs.queue.mode_grant().is_some() && decision != Decision::Go {
+            qs.queue.user_input();
+            reconcile_queue(&mut qs, now);
+        }
+        if qs.queue.grant().is_none() && !ask_only && decision == Decision::Go {
+            let mode = qs.setting.mode();
+            let _ = qs.queue.open_by_mode(mode, now);
+        }
+
+        // Only call `start` when our own request is the next covered FIFO
+        // candidate; never pop and orphan another peer's queued request.
+        let next_covered_id = qs
+            .queue
+            .waiting()
+            .find(|r| qs.queue.grant_covers(r))
+            .map(|r| r.id);
+        let started = if qs.queue.ready() && next_covered_id == Some(req_id) {
+            qs.queue.start(now)
+        } else {
+            None
+        };
+
+        if started == Some(req_id) && qs.queue.may_send(req_id, &owner) {
+            Ok(req_id)
+        } else {
+            let waiting_on = match decision {
+                Decision::AskPath => "userApproval",
+                Decision::WaitHands(busy) => busy.waiting_on(),
+                Decision::WaitWindow => "windowInUse",
+                Decision::Go => "queue",
+            };
+            let summary = qs.queue_summary(now);
+            let msg = if ask_only {
+                format!(
+                    "foreground input on a Protected App requires user approval (requestId {req_id}); call input_queue status/wait or ask the user to allow"
+                )
+            } else if qs.setting.mode() == Mode::Ask {
+                format!(
+                    "foreground input requires user approval in Ask mode (requestId {req_id}); call input_queue status/wait"
+                )
+            } else {
+                format!(
+                    "foreground input queued while {waiting_on} (requestId {req_id}); call input_queue status/wait"
+                )
+            };
+            Err(CoreError::input_pending(req_id, waiting_on, msg, summary))
+        }
     }
 
     pub(super) fn handle_input_queue(
@@ -386,6 +513,7 @@ impl WindowsCore {
 
         let mut qs = self.queue_state.lock();
         let now = qs.now_ms();
+        reconcile_queue(&mut qs, now);
         let owner = qs
             .queue
             .owner(display)
@@ -411,6 +539,7 @@ impl WindowsCore {
                     .queue
                     .enqueue_for(owner.clone(), operation, reason, false, now)
                     .map_err(map_enqueue_error)?;
+                reconcile_queue(&mut qs, now);
                 qs.queue
                     .set_intent(id, &owner, req.purpose.as_deref(), req.expect_seconds);
                 out.insert("requestId".into(), json!(id));
@@ -432,17 +561,22 @@ impl WindowsCore {
                 }
             }
             Action::Wait(id) => {
+                let next_covered_id = qs
+                    .queue
+                    .waiting()
+                    .find(|r| qs.queue.grant_covers(r))
+                    .map(|r| r.id);
                 let item = qs
                     .queue
                     .request(id)
                     .filter(|r| r.owner.connection == connection)
                     .ok_or_else(|| CoreError::not_found(format!("request {id} not found")))?;
+                let ready = qs.queue.ready()
+                    && qs.queue.grant_covers(item)
+                    && next_covered_id == Some(item.id);
                 out.insert("requestId".into(), json!(item.id));
                 out.insert("status".into(), json!(status_label(item.status)));
-                out.insert(
-                    "ready".into(),
-                    json!(item.approved || qs.queue.grant().is_some_and(|g| g.admits(&item.owner))),
-                );
+                out.insert("ready".into(), json!(ready));
             }
             Action::Withdraw(id) => {
                 if !qs.queue.withdraw(id, &owner, now) {
@@ -450,6 +584,7 @@ impl WindowsCore {
                         "request {id} is not active or does not belong to this display"
                     )));
                 }
+                reconcile_queue(&mut qs, now);
                 out.insert("requestId".into(), json!(id));
                 out.insert("withdrawn".into(), json!(true));
             }
@@ -467,11 +602,7 @@ impl WindowsCore {
             }
             Action::Done => {
                 qs.queue.done(&owner, now);
-                if let Some(end) = qs.queue.pending_end()
-                    && qs.queue.active().is_none()
-                {
-                    qs.queue.acknowledge_end(end.id);
-                }
+                reconcile_queue(&mut qs, now);
                 out.insert("done".into(), json!(true));
             }
         }

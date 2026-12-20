@@ -224,33 +224,42 @@ mod win_hook {
     use parking_lot::Mutex;
     use std::io;
     use std::ptr::null_mut;
-    use std::sync::Arc;
-    use std::sync::mpsc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
     use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, HHOOK, LLMHF_INJECTED, MSG,
-        MSLLHOOKSTRUCT, PostThreadMessageW, SetCursorPos, SetWindowsHookExW, TranslateMessage,
-        UnhookWindowsHookEx, WH_MOUSE_LL, WM_MOUSEMOVE, WM_QUIT,
+        MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetCursorPos,
+        SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WM_MOUSEMOVE,
+        WM_QUIT,
     };
 
     static ACTIVE_STATE: Mutex<Option<Arc<Mutex<CursorGuardState>>>> = Mutex::new(None);
 
     pub(super) struct HookThread {
         thread_id: u32,
+        exited: Arc<AtomicBool>,
         handle: Option<JoinHandle<()>>,
     }
 
     impl HookThread {
         pub(super) fn spawn(state: Arc<Mutex<CursorGuardState>>) -> io::Result<Self> {
             let (tx, rx) = mpsc::sync_channel::<io::Result<u32>>(1);
+            let exited = Arc::new(AtomicBool::new(false));
+            let exited_bg = Arc::clone(&exited);
             let handle = thread::Builder::new()
                 .name("agent-screen-cursor-guard".into())
-                .spawn(move || run_hook_loop(state, &tx))?;
+                .spawn(move || {
+                    run_hook_loop(state, &tx);
+                    exited_bg.store(true, Ordering::SeqCst);
+                })?;
             match rx.recv() {
                 Ok(Ok(thread_id)) => Ok(Self {
                     thread_id,
+                    exited,
                     handle: Some(handle),
                 }),
                 Ok(Err(err)) => {
@@ -265,11 +274,33 @@ mod win_hook {
         }
 
         pub(super) fn stop(mut self) {
-            // SAFETY: `PostThreadMessageW(WM_QUIT)` is safe for a valid thread ID with a message queue.
-            unsafe {
-                PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+            let mut posted = false;
+            for _ in 0..5 {
+                if self.exited.load(Ordering::SeqCst) {
+                    posted = true;
+                    break;
+                }
+                // SAFETY: `PostThreadMessageW(WM_QUIT)` targets a thread whose message
+                // queue was created via `PeekMessageW` prior to signaling readiness.
+                if unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) } != 0 {
+                    posted = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
             }
-            if let Some(handle) = self.handle.take() {
+            if !posted {
+                tracing::warn!(
+                    thread_id = self.thread_id,
+                    "windows: failed to post WM_QUIT to WH_MOUSE_LL cursor guard thread"
+                );
+                let deadline = Instant::now() + Duration::from_millis(200);
+                while !self.exited.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            if (posted || self.exited.load(Ordering::SeqCst))
+                && let Some(handle) = self.handle.take()
+            {
                 drop(handle.join());
             }
         }
@@ -281,6 +312,13 @@ mod win_hook {
     ) {
         // SAFETY: `GetCurrentThreadId` has no preconditions.
         let thread_id = unsafe { GetCurrentThreadId() };
+        // SAFETY: `MSG` is a C POD struct.
+        let mut msg: MSG = unsafe { std::mem::zeroed() };
+        // SAFETY: `PeekMessageW(..., PM_NOREMOVE)` forces Windows to create this thread's
+        // message queue before `ready` is signaled.
+        unsafe {
+            PeekMessageW(&raw mut msg, null_mut(), 0, 0, PM_NOREMOVE);
+        }
         *ACTIVE_STATE.lock() = Some(state);
 
         // SAFETY: `low_level_mouse_proc` matches `HOOKPROC`; `hmod` is null for `WH_MOUSE_LL`.
@@ -294,8 +332,6 @@ mod win_hook {
         }
         drop(ready.send(Ok(thread_id)));
 
-        // SAFETY: `MSG` is a C POD struct whose all-zero bit pattern is valid.
-        let mut msg: MSG = unsafe { std::mem::zeroed() };
         // SAFETY: standard Win32 thread message loop for a low-level hook.
         while unsafe { GetMessageW(&raw mut msg, null_mut(), 0, 0) } > 0 {
             // SAFETY: `msg` was populated by `GetMessageW` on this thread.

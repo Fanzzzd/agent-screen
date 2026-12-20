@@ -191,10 +191,17 @@ impl WindowsCore {
 
         let parsed = UiaAction::parse(&req.action, req.value.clone()).map_err(map_uia_error)?;
         let real_input = req.real_input.unwrap_or(false);
-        if policy.blocks_background() && !real_input {
-            return Err(CoreError::forbidden(
-                "window belongs to a Protected App; use real_input with user approval or enable unrestricted mode",
-            ));
+        if policy.blocks_background() {
+            if parsed.is_some() {
+                return Err(CoreError::forbidden(
+                    "window belongs to a Protected App; semantic UI Automation actions are blocked while restrictions are active (use pointer actions with real_input and user approval or enable unrestricted mode)",
+                ));
+            }
+            if !real_input {
+                return Err(CoreError::forbidden(
+                    "window belongs to a Protected App; use real_input with user approval or enable unrestricted mode",
+                ));
+            }
         }
 
         if let Some(uia_action) = parsed {

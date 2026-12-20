@@ -12,8 +12,8 @@ use crate::win::cdp::{CdpError, CdpSession};
 use crate::win::cursor_guard::WindowsCursorGuard;
 use crate::win::input::{
     LoanPermit, is_process_elevated, post_drag_screen, post_mouse_button_screen, post_move_screen,
-    post_scroll_screen, process_image_name, send_input_click, send_input_drag, send_input_hold_key,
-    send_input_key_chord, send_input_mouse_button, send_input_scroll, send_input_text,
+    post_scroll_screen, probe_user_hands, process_image_name, send_input_click, send_input_drag,
+    send_input_hold_key, send_input_key_chord, send_input_scroll, send_input_text,
 };
 use crate::win::sudovda::{
     AdapterLuid, ProtocolVersion, SudoVdaError, VirtualDisplayAddOut, VirtualDisplayAddParams,
@@ -27,6 +27,7 @@ use crate::win::windows::{
     post_click_screen, post_key_chord, post_text,
 };
 use agent_screen_model::cursor_guard::GuardLayout;
+use agent_screen_model::user_activity::Hands;
 #[cfg(windows)]
 use parking_lot::Mutex;
 use std::time::Duration;
@@ -237,24 +238,6 @@ pub trait HostBackend: Send + Sync {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirrors Win32 SendInput button parameters plus authorization permit"
-    )]
-    fn send_input_mouse_button(
-        &self,
-        permit: &LoanPermit,
-        hwnd: u64,
-        screen_x: i32,
-        screen_y: i32,
-        button: MouseButton,
-        down: bool,
-        modifier_vks: &[u16],
-    ) -> Result<(), WindowError> {
-        let _ = (permit, hwnd, screen_x, screen_y, button, down, modifier_vks);
-        Err(WindowError::UnsupportedPlatform)
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
         reason = "mirrors Win32 SendInput scroll parameters plus authorization permit"
     )]
     fn send_input_scroll(
@@ -343,6 +326,13 @@ pub trait HostBackend: Send + Sync {
     fn process_image_name(&self, pid: u32) -> Option<String> {
         let _ = pid;
         None
+    }
+
+    fn probe_user_hands(&self, unrestricted: bool) -> Hands {
+        Hands {
+            unrestricted,
+            ..Hands::default()
+        }
     }
 
     fn update_cursor_guard(&self, _layout: GuardLayout) {}
@@ -588,19 +578,6 @@ impl HostBackend for LiveWindowsBackend {
         send_input_drag(permit, hwnd, from_x, from_y, to_x, to_y, modifier_vks)
     }
 
-    fn send_input_mouse_button(
-        &self,
-        permit: &LoanPermit,
-        hwnd: u64,
-        screen_x: i32,
-        screen_y: i32,
-        button: MouseButton,
-        down: bool,
-        modifier_vks: &[u16],
-    ) -> Result<(), WindowError> {
-        send_input_mouse_button(permit, hwnd, screen_x, screen_y, button, down, modifier_vks)
-    }
-
     fn send_input_scroll(
         &self,
         permit: &LoanPermit,
@@ -670,6 +647,10 @@ impl HostBackend for LiveWindowsBackend {
 
     fn process_image_name(&self, pid: u32) -> Option<String> {
         process_image_name(pid)
+    }
+
+    fn probe_user_hands(&self, unrestricted: bool) -> Hands {
+        probe_user_hands(unrestricted)
     }
 
     fn update_cursor_guard(&self, layout: GuardLayout) {

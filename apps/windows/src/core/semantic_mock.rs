@@ -9,6 +9,7 @@ use crate::win::sudovda::{
 use crate::win::uia::{UiaAction, UiaActionOutcome, UiaError, UiaNode, UiaPatterns};
 use crate::win::windows::{KeyChord, MouseButton, WindowError, WindowInfo};
 use agent_screen_model::cursor_guard::GuardLayout;
+use agent_screen_model::user_activity::Hands;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -16,7 +17,6 @@ use std::time::Duration;
 
 pub(crate) type SendClickCall = (u64, u64, i32, i32, MouseButton, u8, Vec<u16>);
 pub(crate) type SendDragCall = (u64, u64, i32, i32, i32, i32, Vec<u16>);
-pub(crate) type SendButtonCall = (u64, u64, i32, i32, MouseButton, bool, Vec<u16>);
 pub(crate) type SendScrollCall = (u64, u64, i32, i32, f64, f64, Vec<u16>);
 
 #[derive(Default)]
@@ -28,6 +28,7 @@ pub(crate) struct SemanticState {
     pub(crate) uia_actions: Vec<(u64, Vec<i32>, UiaAction)>,
     pub(crate) elevated_pids: HashSet<u32>,
     pub(crate) process_names: HashMap<u32, String>,
+    pub(crate) hands: Hands,
     pub(crate) post_clicks: Vec<(u64, i32, i32, MouseButton, u8)>,
     pub(crate) post_moves: Vec<(u64, i32, i32)>,
     pub(crate) post_buttons: Vec<(u64, i32, i32, MouseButton, bool)>,
@@ -37,11 +38,11 @@ pub(crate) struct SemanticState {
     pub(crate) post_keys: Vec<(u64, KeyChord)>,
     pub(crate) send_clicks: Vec<SendClickCall>,
     pub(crate) send_drags: Vec<SendDragCall>,
-    pub(crate) send_buttons: Vec<SendButtonCall>,
     pub(crate) send_scrolls: Vec<SendScrollCall>,
     pub(crate) send_keys: Vec<(u64, u64, KeyChord)>,
     pub(crate) send_hold_keys: Vec<(u64, u64, KeyChord, Duration)>,
     pub(crate) fail_send_input: bool,
+    pub(crate) fail_ping: bool,
     pub(crate) guard_layouts: Vec<GuardLayout>,
     pub(crate) guard_loans: Vec<bool>,
 }
@@ -222,6 +223,9 @@ impl HostBackend for SemanticMockBackend {
     }
 
     fn ping_driver(&self) -> Result<(), SudoVdaError> {
+        if self.state.lock().fail_ping {
+            return Err(SudoVdaError::DriverUnavailable);
+        }
         Ok(())
     }
 
@@ -415,28 +419,6 @@ impl HostBackend for SemanticMockBackend {
         Ok(())
     }
 
-    fn send_input_mouse_button(
-        &self,
-        permit: &LoanPermit,
-        hwnd: u64,
-        screen_x: i32,
-        screen_y: i32,
-        button: MouseButton,
-        down: bool,
-        modifier_vks: &[u16],
-    ) -> Result<(), WindowError> {
-        self.state.lock().send_buttons.push((
-            permit.request_id(),
-            hwnd,
-            screen_x,
-            screen_y,
-            button,
-            down,
-            modifier_vks.to_vec(),
-        ));
-        Ok(())
-    }
-
     fn send_input_scroll(
         &self,
         permit: &LoanPermit,
@@ -550,6 +532,12 @@ impl HostBackend for SemanticMockBackend {
 
     fn process_image_name(&self, pid: u32) -> Option<String> {
         self.state.lock().process_names.get(&pid).cloned()
+    }
+
+    fn probe_user_hands(&self, unrestricted: bool) -> Hands {
+        let mut h = self.state.lock().hands;
+        h.unrestricted = unrestricted;
+        h
     }
 
     fn update_cursor_guard(&self, layout: GuardLayout) {

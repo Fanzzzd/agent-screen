@@ -430,3 +430,161 @@ fn loopback_cdp_tier_routes_click_and_falls_back_safely_on_disconnect() {
     assert_eq!(backend.state.lock().post_texts.len(), 1);
     assert_eq!(backend.state.lock().post_keys.len(), 1);
 }
+
+#[test]
+fn protected_app_blocks_semantic_uia_even_with_real_input_and_rejects_split_send_input_button() {
+    let backend = SemanticMockBackend::with_primary_and_window();
+    let core = WindowsCore::with_backend_and_watchdog(backend.clone(), Duration::from_secs(60));
+    let display_id = create_default_display(&core, 6, "prot-uia-s")["displayId"]
+        .as_i64()
+        .unwrap();
+
+    // Populate element table while unprotected, then mark the process as Protected.
+    core.dispatch(
+        6,
+        "windowState",
+        &to_params(&WindowStateRequest {
+            display_id,
+            window_id: 9001,
+            root: None,
+            max_depth: None,
+            image: Some(false),
+        }),
+    )
+    .unwrap();
+    backend
+        .state
+        .lock()
+        .process_names
+        .insert(4200, r"C:\Program Files\1Password\1Password.exe".into());
+
+    // 1. Semantic UIA `press` with `real_input: true` MUST still be forbidden (no UIA bypass).
+    let mut press_real = element_action_req(display_id, 1, "press");
+    press_real.real_input = Some(true);
+    let err = core
+        .dispatch(6, "elementAction", &to_params(&press_real))
+        .unwrap_err();
+    assert_eq!(err.code, "forbidden");
+    assert!(backend.state.lock().uia_actions.is_empty());
+
+    // 2. Pointer `click` with `real_input: true` routes to Input Queue approval (`input_pending`).
+    let mut click_real = element_action_req(display_id, 1, "click");
+    click_real.real_input = Some(true);
+    let pending = core
+        .dispatch(6, "elementAction", &to_params(&click_real))
+        .unwrap_err();
+    assert_eq!(pending.code, "input_pending");
+
+    // 3. Split mouseDown over foreground SendInput is rejected with `invalid`.
+    backend
+        .state
+        .lock()
+        .process_names
+        .insert(4200, r"C:\Program Files\Sample\sample.exe".into());
+    let split_err = core
+        .dispatch(
+            6,
+            "mouseDown",
+            &to_params(&MouseButtonRequest {
+                display_id,
+                modifiers: vec![],
+                real_input: true,
+                x: Some(120.0),
+                y: Some(120.0),
+                purpose: None,
+                expect_seconds: None,
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(split_err.code, "invalid");
+}
+
+#[test]
+fn cdp_in_flight_failure_does_not_fallback_to_post_message() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        // 1. Serve /json/list with matching target.
+        {
+            let (mut http, _) = listener.accept().unwrap();
+            let mut r = BufReader::new(http.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                if r.read_line(&mut line).unwrap() == 0 || line.trim().is_empty() {
+                    break;
+                }
+            }
+            let body = serde_json::to_string(&json!([{
+                "id": "tab-1",
+                "type": "page",
+                "title": "Sample App",
+                "url": "http://localhost/",
+                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/tab-1")
+            }]))
+            .unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            http.write_all(resp.as_bytes()).unwrap();
+            http.flush().unwrap();
+        }
+        // 2. Complete WS handshake, read one command frame, then drop connection mid-flight.
+        let (ws, _) = listener.accept().unwrap();
+        let mut w = ws.try_clone().unwrap();
+        let mut r = BufReader::new(ws);
+        let mut key = String::new();
+        loop {
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
+            if let Some((k, v)) = line.trim().split_once(':')
+                && k.trim().eq_ignore_ascii_case("sec-websocket-key")
+            {
+                key = v.trim().to_string();
+            }
+        }
+        let accept = websocket_accept(&key);
+        let upgrade = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        w.write_all(upgrade.as_bytes()).unwrap();
+        w.flush().unwrap();
+        let mut hdr = [0u8; 2];
+        r.read_exact(&mut hdr).ok();
+        // Drop immediately without sending response -> post-dispatch I/O error!
+    });
+
+    let backend = SemanticMockBackend::with_primary_and_window();
+    let core = WindowsCore::with_backend_and_watchdog(backend.clone(), Duration::from_secs(60));
+    let display_id = create_default_display(&core, 7, "cdp-drop")["displayId"]
+        .as_i64()
+        .unwrap();
+    core.register_cdp_window_port(9001, port).unwrap();
+
+    let err = core
+        .dispatch(
+            7,
+            "click",
+            &to_params(&ClickRequest {
+                display_id,
+                x: 120.0,
+                y: 120.0,
+                button: "left".into(),
+                count: 1,
+                modifiers: vec![],
+                real_input: false,
+                purpose: None,
+                expect_seconds: None,
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "failed");
+    assert!(
+        backend.state.lock().post_clicks.is_empty(),
+        "mid-flight CDP failure must NOT fall back to PostMessage"
+    );
+    server.join().unwrap();
+}

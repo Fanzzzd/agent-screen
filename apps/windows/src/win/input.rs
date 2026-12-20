@@ -8,6 +8,7 @@
 
 use crate::win::ccd::ScreenRect;
 use crate::win::windows::{KeyChord, MouseButton, WindowError};
+use agent_screen_model::user_activity::Hands;
 use std::collections::BTreeSet;
 
 /// Built-in Windows protected executables that agents may never act on without
@@ -281,35 +282,6 @@ pub fn send_input_drag(
     }
 }
 
-/// Execute a guarded foreground `SendInput` mouse button press or release.
-pub fn send_input_mouse_button(
-    permit: &LoanPermit,
-    hwnd: u64,
-    screen_x: i32,
-    screen_y: i32,
-    button: MouseButton,
-    down: bool,
-    modifier_vks: &[u16],
-) -> Result<(), WindowError> {
-    #[cfg(windows)]
-    {
-        win_impl::send_input_mouse_button(
-            permit,
-            hwnd,
-            screen_x,
-            screen_y,
-            button,
-            down,
-            modifier_vks,
-        )
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (permit, hwnd, screen_x, screen_y, button, down, modifier_vks);
-        Err(WindowError::UnsupportedPlatform)
-    }
-}
-
 /// Execute a guarded foreground `SendInput` scroll.
 pub fn send_input_scroll(
     permit: &LoanPermit,
@@ -420,6 +392,22 @@ pub fn process_image_name(pid: u32) -> Option<String> {
     {
         let _ = pid;
         None
+    }
+}
+
+/// Snapshot current physical user activity (`idle_ms` and physical mouse-button state)
+/// for Autonomy Mode (`Auto` / `YOLO`) eligibility checks.
+pub fn probe_user_hands(unrestricted: bool) -> Hands {
+    #[cfg(windows)]
+    {
+        win_impl::probe_user_hands(unrestricted)
+    }
+    #[cfg(not(windows))]
+    {
+        Hands {
+            unrestricted,
+            ..Hands::default()
+        }
     }
 }
 

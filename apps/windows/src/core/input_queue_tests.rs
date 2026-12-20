@@ -4,7 +4,8 @@ use super::tests::{create_default_display, to_params};
 use crate::win::ccd::ScreenRect;
 use crate::win::windows::WindowInfo;
 use agent_screen_mcp::protocol::{
-    ClickRequest, DisplayOnlyRequest, HoldKeyRequest, InputQueueRequest, ScrollRequest,
+    ClickRequest, DisplayOnlyRequest, DragRequest, HoldKeyRequest, InputQueueRequest,
+    ScrollRequest, WindowStateRequest,
 };
 use agent_screen_model::autonomy::{Mode, Setting};
 use agent_screen_model::cursor_guard::GuardLayout;
@@ -276,16 +277,21 @@ fn two_peers_queuing_simultaneously_never_orphan_earlier_loan() {
     let disp_b = disp_b_res["displayId"].as_i64().unwrap();
     let b_x = i32::try_from(disp_b_res["bounds"]["x"].as_i64().unwrap()).unwrap();
     let b_y = i32::try_from(disp_b_res["bounds"]["y"].as_i64().unwrap()).unwrap();
-    backend.state.lock().windows.push(WindowInfo {
-        hwnd: 9002,
-        pid: 4201,
-        title: "Peer B App".into(),
-        class_name: "SampleClass".into(),
-        bounds: ScreenRect::new(b_x + 40, b_y + 40, 800, 600),
-        visible: true,
-        minimized: false,
-        cloaked: false,
-    });
+    {
+        let mut st = backend.state.lock();
+        st.windows.push(WindowInfo {
+            hwnd: 9002,
+            pid: 4201,
+            title: "Peer B App".into(),
+            class_name: "SampleClass".into(),
+            bounds: ScreenRect::new(b_x + 40, b_y + 40, 800, 600),
+            visible: true,
+            minimized: false,
+            cloaked: false,
+        });
+        st.process_names
+            .insert(4201, r"C:\Program Files\PeerB\peerb.exe".into());
+    }
 
     // Peer A queues a foreground request in Ask mode.
     let err_a = core
@@ -302,7 +308,26 @@ fn two_peers_queuing_simultaneously_never_orphan_earlier_loan() {
         .dispatch(11, "click", &to_params(&real_click(disp_b, vec![])))
         .unwrap_err();
     assert_eq!(err_b.code, "input_pending");
+    let req_b = err_b.into_wire()["requestId"].as_u64().unwrap();
     assert!(backend.state.lock().send_clicks.is_empty());
+
+    // Wait on Peer B reports ready=false while Peer A holds the FIFO head; Peer A reports ready=true.
+    let wait_b = core
+        .dispatch(
+            11,
+            "inputQueue",
+            &to_params(&queue_req(disp_b, "wait", Some(req_b))),
+        )
+        .unwrap();
+    assert_eq!(wait_b["ready"], false);
+    let wait_a = core
+        .dispatch(
+            10,
+            "inputQueue",
+            &to_params(&queue_req(disp_a, "wait", Some(req_a))),
+        )
+        .unwrap();
+    assert_eq!(wait_a["ready"], true);
 
     // Peer A's queued request is still `queued` (never orphaned into `running`).
     let status_a = core
@@ -326,4 +351,271 @@ fn two_peers_queuing_simultaneously_never_orphan_earlier_loan() {
     assert_eq!(backend.state.lock().send_clicks.len(), 2);
     assert_eq!(backend.state.lock().send_clicks[0].1, 9001);
     assert_eq!(backend.state.lock().send_clicks[1].1, 9002);
+}
+
+#[test]
+fn protected_approval_binds_to_operation_and_unknown_image_fails_closed() {
+    let backend = SemanticMockBackend::with_primary_and_window();
+    let core = WindowsCore::with_backend_and_watchdog(backend.clone(), Duration::from_secs(60));
+    let display_id = create_default_display(&core, 12, "bind-s")["displayId"]
+        .as_i64()
+        .unwrap();
+
+    // 1. Unknown process image name fails closed as Protected.
+    backend.state.lock().process_names.remove(&4200);
+    let bg_unknown = core
+        .dispatch(
+            12,
+            "click",
+            &to_params(&ClickRequest {
+                real_input: false,
+                ..real_click(display_id, vec![])
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(bg_unknown.code, "forbidden");
+
+    // 2. Approved protected click at (120, 120) must NOT authorize a different click at (200, 200).
+    let click_a = real_click(display_id, vec![]);
+    let mut click_b = real_click(display_id, vec![]);
+    click_b.x = 200.0;
+    click_b.y = 200.0;
+
+    let pending_a = core
+        .dispatch(12, "click", &to_params(&click_a))
+        .unwrap_err();
+    assert_eq!(pending_a.code, "input_pending");
+    let rev = core.input_queue_approval();
+    assert!(core.allow_input_queue(rev));
+
+    // Trying a different coordinate must replace click_a and require fresh approval instead of
+    // consuming click_a's approval.
+    let pending_b = core
+        .dispatch(12, "click", &to_params(&click_b))
+        .unwrap_err();
+    assert_eq!(pending_b.code, "input_pending");
+    assert!(backend.state.lock().send_clicks.is_empty());
+
+    // After releasing the prior grant, approving click_b specifically lets click_b succeed.
+    core.dispatch(
+        12,
+        "inputQueue",
+        &to_params(&queue_req(display_id, "done", None)),
+    )
+    .unwrap();
+    let rev_b = core.input_queue_approval();
+    assert!(core.allow_input_queue(rev_b));
+    let ok_b = core.dispatch(12, "click", &to_params(&click_b)).unwrap();
+    assert_eq!(ok_b["route"], "send_input");
+    assert_eq!(backend.state.lock().send_clicks.len(), 1);
+}
+
+#[test]
+fn live_hands_probe_and_idle_grant_expiration_reconcile_cleanly() {
+    let backend = SemanticMockBackend::with_primary_and_window();
+    let core = WindowsCore::with_backend_and_watchdog(backend.clone(), Duration::from_secs(60));
+    let display_id = create_default_display(&core, 13, "hands-s")["displayId"]
+        .as_i64()
+        .unwrap();
+    let params = to_params(&real_click(display_id, vec![]));
+
+    // Drive through production `backend.probe_user_hands` (no `test_hands` override).
+    core.set_autonomy_mode_only_for_test(Setting {
+        mode: Mode::Auto,
+        ..Setting::default()
+    });
+    backend.state.lock().hands = Hands {
+        idle_ms: 100,
+        ..Hands::default()
+    };
+    let wait = core.dispatch(13, "click", &params).unwrap_err();
+    assert_eq!(wait.code, "input_pending");
+    assert_eq!(wait.into_wire()["waitingOn"], "userActive");
+
+    // Once idle reaches AtRest, Auto runs via live hands.
+    backend.state.lock().hands = Hands {
+        idle_ms: 10_000,
+        ..Hands::default()
+    };
+    assert_eq!(
+        core.dispatch(13, "click", &params).unwrap()["route"],
+        "send_input"
+    );
+
+    // In YOLO mode, physical button held MUST block with buttonHeld even if idle is high.
+    core.set_autonomy_mode_only_for_test(Setting {
+        mode: Mode::Yolo,
+        ..Setting::default()
+    });
+    backend.state.lock().hands = Hands {
+        idle_ms: 10_000,
+        button_down: true,
+        ..Hands::default()
+    };
+    let held = core.dispatch(13, "click", &params).unwrap_err();
+    assert_eq!(held.code, "input_pending");
+    assert_eq!(held.into_wire()["waitingOn"], "userActive");
+
+    // Idle grant expiration: open a user grant in Ask mode, advance clock past IDLE_MS so
+    // `enqueue_for` ticks the expired grant into `pending_end`, and verify subsequent grants open.
+    core.set_autonomy_mode_only_for_test(Setting {
+        mode: Mode::Ask,
+        ..Setting::default()
+    });
+    backend.state.lock().hands = Hands {
+        idle_ms: 10_000,
+        ..Hands::default()
+    };
+    let rev = core.input_queue_approval();
+    assert!(core.allow_input_queue(rev));
+    // Consume the approved click so the user grant becomes idle.
+    assert_eq!(
+        core.dispatch(13, "click", &params).unwrap()["route"],
+        "send_input"
+    );
+    // Advance clock past Queue idle timeout (60s) and switch to Auto; pending_end must reconcile!
+    core.advance_queue_clock_for_test(120_000);
+    core.set_autonomy_mode_only_for_test(Setting {
+        mode: Mode::Auto,
+        ..Setting::default()
+    });
+    assert_eq!(
+        core.dispatch(13, "click", &params).unwrap()["route"],
+        "send_input"
+    );
+}
+
+#[test]
+fn cross_window_drag_enforces_destination_uipi_and_protected_policy() {
+    let backend = SemanticMockBackend::with_primary_and_window();
+    let core = WindowsCore::with_backend_and_watchdog(backend.clone(), Duration::from_secs(60));
+    let display_id = create_default_display(&core, 14, "drag-s")["displayId"]
+        .as_i64()
+        .unwrap();
+
+    // Add a second window on the same display at (2600+1100, -1000) -> local x in [1140, 1540].
+    {
+        let mut st = backend.state.lock();
+        st.windows.push(WindowInfo {
+            hwnd: 9010,
+            pid: 5500,
+            title: "Vault".into(),
+            class_name: "VaultClass".into(),
+            bounds: ScreenRect::new(3700, -1000, 400, 500),
+            visible: true,
+            minimized: false,
+            cloaked: false,
+        });
+        st.process_names
+            .insert(5500, r"C:\Program Files\1Password\1Password.exe".into());
+        st.hands = Hands {
+            idle_ms: 10_000,
+            ..Hands::default()
+        };
+    }
+    core.set_autonomy_mode_only_for_test(Setting {
+        mode: Mode::Yolo,
+        ..Setting::default()
+    });
+
+    let drag_req = DragRequest {
+        display_id,
+        from_x: 120.0,
+        from_y: 120.0,
+        to_x: 1200.0,
+        to_y: 120.0,
+        modifiers: vec![],
+        real_input: true,
+        purpose: None,
+        expect_seconds: None,
+    };
+
+    // 1. Protected destination requires user approval even in YOLO mode.
+    let prot_drag = core
+        .dispatch(14, "drag", &to_params(&drag_req))
+        .unwrap_err();
+    assert_eq!(prot_drag.code, "input_pending");
+    assert_eq!(prot_drag.into_wire()["waitingOn"], "userApproval");
+
+    // 2. Elevated destination is ALWAYS rejected with forbidden (UIPI).
+    backend.state.lock().elevated_pids.insert(5500);
+    let elev_drag = core
+        .dispatch(14, "drag", &to_params(&drag_req))
+        .unwrap_err();
+    assert_eq!(elev_drag.code, "forbidden");
+    assert!(elev_drag.message.contains("request_help"));
+}
+
+#[test]
+fn watchdog_ccd_eviction_clears_input_queue_head_and_element_table() {
+    let backend = SemanticMockBackend::with_primary_and_window();
+    let core = WindowsCore::with_backend_and_watchdog(backend.clone(), Duration::from_millis(10));
+    let disp_a = create_default_display(&core, 20, "evict-a")["displayId"]
+        .as_i64()
+        .unwrap();
+    let disp_b_res = create_default_display(&core, 21, "evict-b");
+    let disp_b = disp_b_res["displayId"].as_i64().unwrap();
+    let b_x = i32::try_from(disp_b_res["bounds"]["x"].as_i64().unwrap()).unwrap();
+    let b_y = i32::try_from(disp_b_res["bounds"]["y"].as_i64().unwrap()).unwrap();
+    {
+        let mut st = backend.state.lock();
+        st.windows.push(WindowInfo {
+            hwnd: 9020,
+            pid: 4220,
+            title: "Peer B".into(),
+            class_name: "SampleClass".into(),
+            bounds: ScreenRect::new(b_x + 40, b_y + 40, 800, 600),
+            visible: true,
+            minimized: false,
+            cloaked: false,
+        });
+        st.process_names
+            .insert(4220, r"C:\Program Files\PeerB\peerb.exe".into());
+    }
+
+    // Populate element table on disp_a and enqueue disp_a at the FIFO head, followed by disp_b.
+    core.dispatch(
+        20,
+        "windowState",
+        &to_params(&WindowStateRequest {
+            display_id: disp_a,
+            window_id: 9001,
+            root: None,
+            max_depth: None,
+            image: Some(false),
+        }),
+    )
+    .unwrap();
+    let _ = core
+        .dispatch(20, "click", &to_params(&real_click(disp_a, vec![])))
+        .unwrap_err();
+    let _ = core
+        .dispatch(21, "click", &to_params(&real_click(disp_b, vec![])))
+        .unwrap_err();
+    let rev = core.input_queue_approval();
+    assert!(core.allow_input_queue(rev));
+
+    // Remove disp_a (target_id 100) from CCD and trigger watchdog failures so CCD reconciliation evicts disp_a.
+    {
+        let mut st = backend.state.lock();
+        st.ccd_displays.retain(|d| d.target_id != 100);
+        st.fail_ping = true;
+    }
+
+    // Wait up to 2s for the watchdog to evict disp_a and unblock disp_b at the FIFO head.
+    let mut unblocked = false;
+    for _ in 0..40 {
+        if core
+            .dispatch(21, "click", &to_params(&real_click(disp_b, vec![])))
+            .is_ok()
+        {
+            unblocked = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        unblocked,
+        "evicting disp_a must unblock disp_b in input queue"
+    );
 }

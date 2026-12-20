@@ -124,7 +124,8 @@ fn read_node_recursive(
         });
         let enabled = elem.CurrentIsEnabled().is_ok_and(BOOL::as_bool);
         let focused = elem.CurrentHasKeyboardFocus().is_ok_and(BOOL::as_bool);
-        let is_password = elem.CurrentIsPassword().is_ok_and(BOOL::as_bool);
+        // Fail closed: if UIA cannot report `IsPassword`, treat the control as a password field.
+        let is_password = elem.CurrentIsPassword().map(BOOL::as_bool).unwrap_or(true);
 
         let value_pat = elem
             .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
@@ -276,10 +277,16 @@ pub(super) fn perform_uia_action(
     // SAFETY: `ControlViewWalker` returns the COM control-view tree walker.
     let walker = unsafe { uia.ControlViewWalker() }
         .map_err(|e| UiaError::Platform(format!("ControlViewWalker: {e}")))?;
+    if runtime_id.is_empty() {
+        return Err(UiaError::ElementStale(0));
+    }
     let elem = find_live_element(&walker, &root, runtime_id).ok_or(UiaError::ElementStale(0))?;
 
     // SAFETY: querying `CurrentIsPassword` on a valid COM `IUIAutomationElement`.
-    let is_password = unsafe { elem.CurrentIsPassword() }.is_ok_and(BOOL::as_bool);
+    // Fail closed when the property cannot be read.
+    let is_password = unsafe { elem.CurrentIsPassword() }
+        .map(BOOL::as_bool)
+        .unwrap_or(true);
     if is_password
         && !unrestricted
         && matches!(
