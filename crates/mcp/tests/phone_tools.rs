@@ -2,7 +2,6 @@
 //! (ADR 0033): `use_display` with `phone` attaches, and `computer`,
 //! `get_window_state` and `end_display` take the phone's `display_id`,
 //! against an in-process fake app.
-#![cfg(unix)]
 
 use agent_screen_mcp::AppLink;
 use agent_screen_mcp::endpoint::{Reader, Writer};

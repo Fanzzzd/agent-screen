@@ -23,10 +23,14 @@ fn frontmatter(skill: &str) -> &str {
     &skill[..3 + end + close.len()]
 }
 
+fn normalize(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
 #[test]
 fn the_skill_body_is_the_agents_snippet() {
-    let snippet = fs_err::read_to_string(repo().join(SNIPPET)).unwrap();
-    let skill = fs_err::read_to_string(repo().join(SKILL)).unwrap();
+    let snippet = normalize(&fs_err::read_to_string(repo().join(SNIPPET)).unwrap());
+    let skill = normalize(&fs_err::read_to_string(repo().join(SKILL)).unwrap());
     let head = frontmatter(&skill);
     let expected = format!("{head}{snippet}");
     if std::env::var_os("AGENTSCREEN_BLESS_SKILL").is_some() {
@@ -42,7 +46,7 @@ fn the_skill_body_is_the_agents_snippet() {
 
 #[test]
 fn the_description_names_the_triggers() {
-    let skill = fs_err::read_to_string(repo().join(SKILL)).unwrap();
+    let skill = normalize(&fs_err::read_to_string(repo().join(SKILL)).unwrap());
     let head = frontmatter(&skill);
     assert!(head.contains("\nname: agent-screen\n"), "{head}");
     let description = head

@@ -458,8 +458,14 @@ fn refreshes_skills_only_for_the_installed_app() {
         .is_empty()
     );
     let e2e = env.clone().with_var("AGENTSCREEN_INSTANCE", "e2e");
-    assert!(refresh_skills_in(Path::new(EXE), &e2e).is_empty());
-    assert_eq!(refresh_skills_in(Path::new(EXE), env), vec![shared.clone()]);
+    #[cfg(not(windows))]
+    let installed_exe = PathBuf::from(EXE);
+    #[cfg(windows)]
+    let installed_exe = env
+        .home
+        .join(r"AppData\Local\Programs\Agent Screen\AgentScreen.exe");
+    assert!(refresh_skills_in(&installed_exe, &e2e).is_empty());
+    assert_eq!(refresh_skills_in(&installed_exe, env), vec![shared.clone()]);
     assert_eq!(fs_err::read_to_string(&shared).unwrap(), SKILL);
 }
 
@@ -640,13 +646,59 @@ fn each_snippet_is_the_entry_the_registry_writes() {
         toml["mcp_servers"]["agent-screen"]["command"].as_str(),
         Some(EXE)
     );
-    assert_eq!(snippet(Snippet::Command, exe), format!("'{EXE}' mcp\n"));
-    assert_eq!(
-        snippet(Snippet::Command, Path::new("/x/it's/AgentScreen")),
-        "'/x/it'\\''s/AgentScreen' mcp\n"
-    );
+    #[cfg(not(windows))]
+    {
+        assert_eq!(snippet(Snippet::Command, exe), format!("'{EXE}' mcp\n"));
+        assert_eq!(
+            snippet(Snippet::Command, Path::new("/x/it's/AgentScreen")),
+            "'/x/it'\\''s/AgentScreen' mcp\n"
+        );
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(snippet(Snippet::Command, exe), format!("\"{EXE}\" mcp\n"));
+        assert_eq!(
+            snippet(
+                Snippet::Command,
+                Path::new(r"C:\Program Files\Agent Screen\AgentScreen.exe")
+            ),
+            "\"C:\\Program Files\\Agent Screen\\AgentScreen.exe\" mcp\n"
+        );
+    }
     // The development build's entry keeps its own name.
     let dev: serde_json::Value =
         serde_json::from_str(&snippet(Snippet::Json, Path::new(DEV))).unwrap();
     assert!(dev["mcpServers"]["agent-screen-dev"].is_object());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_paths_and_cli_extensions_are_detected() {
+    let home = Home::new("win");
+    let appdata = home.0.home.join("CustomAppData");
+    let env = home.0.with_var("APPDATA", &appdata);
+    assert_eq!(
+        client("claude-desktop").unwrap().config(&env),
+        appdata.join("Claude/claude_desktop_config.json")
+    );
+    assert_eq!(
+        client("zed").unwrap().config(&env),
+        appdata.join("Zed/settings.json")
+    );
+    assert_eq!(
+        client("cline").unwrap().config(&env),
+        appdata.join(
+            "Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json"
+        )
+    );
+    fs_err::create_dir_all(appdata.join("Claude")).unwrap();
+    fs_err::create_dir_all(appdata.join("Zed")).unwrap();
+    assert!(client("claude-desktop").unwrap().detected(&env));
+    assert!(client("zed").unwrap().detected(&env));
+    let bin = env.home.join(".local/bin");
+    fs_err::create_dir_all(&bin).unwrap();
+    fs_err::write(bin.join("codex.cmd"), "").unwrap();
+    fs_err::write(bin.join("goose.exe"), "").unwrap();
+    assert!(client("codex").unwrap().detected(&env));
+    assert!(client("goose").unwrap().detected(&env));
 }

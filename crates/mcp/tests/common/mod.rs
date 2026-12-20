@@ -14,26 +14,96 @@ use std::process::Command;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-pub(crate) struct Fixture(pub PathBuf);
+pub(crate) struct Fixture {
+    pub home: PathBuf,
+    #[cfg(windows)]
+    test_user: String,
+}
+
+impl std::ops::Deref for Fixture {
+    type Target = PathBuf;
+
+    fn deref(&self) -> &Self::Target {
+        &self.home
+    }
+}
+
+pub(crate) struct TestListener {
+    #[cfg(unix)]
+    inner: tokio::net::UnixListener,
+    #[cfg(windows)]
+    pipe_name: String,
+    #[cfg(windows)]
+    server: tokio::net::windows::named_pipe::NamedPipeServer,
+}
+
+impl TestListener {
+    pub(crate) async fn accept(&mut self) -> std::io::Result<(Reader, Writer)> {
+        #[cfg(unix)]
+        {
+            let (stream, _) = self.inner.accept().await?;
+            let (reader, writer) = stream.into_split();
+            Ok((Box::new(reader), Box::new(writer)))
+        }
+        #[cfg(windows)]
+        {
+            self.server.connect().await?;
+            let next =
+                tokio::net::windows::named_pipe::ServerOptions::new().create(&self.pipe_name)?;
+            let connected = std::mem::replace(&mut self.server, next);
+            let (reader, writer) = tokio::io::split(connected);
+            Ok((Box::new(reader), Box::new(writer)))
+        }
+    }
+}
 
 impl Fixture {
     pub(crate) fn new(name: &str) -> Self {
-        let path = PathBuf::from("/tmp").join(format!("as-{name}-{}", std::process::id()));
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(unix)]
+        let root = PathBuf::from("/tmp");
+        #[cfg(windows)]
+        let root = std::env::temp_dir();
+        let path = root.join(format!("as-{name}-{}-{seq}", std::process::id()));
         fs_err::remove_dir_all(&path).ok();
-        fs_err::create_dir(&path).expect("create the fixture home directory");
-        Self(path)
+        fs_err::create_dir_all(&path).expect("create the fixture home directory");
+        Self {
+            home: path,
+            #[cfg(windows)]
+            test_user: format!("as{}-{seq}", std::process::id()),
+        }
     }
 
-    pub(crate) fn listener(&self, instance: &str) -> tokio::net::UnixListener {
-        tokio::net::UnixListener::bind(self.socket(instance)).expect("bind the fake app socket")
+    pub(crate) fn listener(&self, instance: &str) -> TestListener {
+        #[cfg(unix)]
+        {
+            TestListener {
+                inner: tokio::net::UnixListener::bind(self.socket(instance))
+                    .expect("bind the fake app socket"),
+            }
+        }
+        #[cfg(windows)]
+        {
+            let pipe_name = format!(
+                r"\\.\pipe\agent-screen-control-{}-{instance}",
+                self.test_user
+            );
+            let server = tokio::net::windows::named_pipe::ServerOptions::new()
+                .first_pipe_instance(true)
+                .create(&pipe_name)
+                .expect("create the fake app named pipe");
+            TestListener { pipe_name, server }
+        }
     }
 
     /// Where a pipe started by `command` looks for the app's socket.
+    #[cfg(unix)]
     pub(crate) fn socket(&self, instance: &str) -> PathBuf {
         #[cfg(target_os = "macos")]
-        let base = self.0.join("Library/Application Support/Agent Screen");
+        let base = self.home.join("Library/Application Support/Agent Screen");
         #[cfg(not(target_os = "macos"))]
-        let base = self.0.join("agent-screen");
+        let base = self.home.join("agent-screen");
         fs_err::create_dir_all(&base).expect("create the app socket directory");
         base.join(format!("control-{instance}.sock"))
     }
@@ -41,18 +111,23 @@ impl Fixture {
     pub(crate) fn command(&self, program: &str, instance: &str) -> Command {
         let mut command = Command::new(program);
         command
-            .env("HOME", &self.0)
-            .env("XDG_RUNTIME_DIR", &self.0)
+            .env("HOME", &self.home)
+            .env("XDG_RUNTIME_DIR", &self.home)
             .env("AGENTSCREEN_INSTANCE", instance)
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env_remove("CLAUDE_PROJECT_DIR");
+        #[cfg(windows)]
+        command
+            .env("USERPROFILE", &self.home)
+            .env("LOCALAPPDATA", self.home.join("AppData/Local"))
+            .env("USERNAME", &self.test_user);
         command
     }
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        fs_err::remove_dir_all(&self.0).ok();
+        fs_err::remove_dir_all(&self.home).ok();
     }
 }
 

@@ -93,13 +93,33 @@ impl Default for GitHub {
     }
 }
 
-/// One HTTP request through the system's curl, which every Mac has: the
-/// status and the body. `post` sends a JSON body.
+#[cfg(windows)]
+fn curl_program() -> std::path::PathBuf {
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let candidate = std::path::PathBuf::from(root).join(r"System32\curl.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    std::path::PathBuf::from("curl.exe")
+}
+
+/// One HTTP request through the system's curl: the status and the body.
+/// `post` sends a JSON body.
 async fn curl(url: &str, post: Option<String>) -> Result<(u16, String), String> {
     let url = url.to_string();
     tokio::task::spawn_blocking(move || {
         use std::io::Write;
         use std::process::{Command, Stdio};
+        #[cfg(windows)]
+        let mut command = {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let mut cmd = Command::new(curl_program());
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd
+        };
+        #[cfg(not(windows))]
         let mut command = Command::new("/usr/bin/curl");
         command
             .args(["-sS", "--max-time"])
@@ -334,7 +354,10 @@ pub fn tool_names() -> Vec<String> {
 
 /// The account name, which paths and logs can carry.
 fn account() -> Option<String> {
-    std::env::var("USER").ok()
+    std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .ok()
+        .filter(|name| !name.is_empty())
 }
 
 /// Run `report_issue`: redact, check for duplicates and fixes once the user
