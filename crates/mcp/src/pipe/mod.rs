@@ -612,7 +612,7 @@ pub fn exit_with_parent() {
     if parent == 0 {
         return;
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     spawn_parent_watch(move || {
         let watched = i32::try_from(parent).is_ok_and(|pid| watch_exit(pid).is_ok());
         if !watched {
@@ -620,7 +620,7 @@ pub fn exit_with_parent() {
         }
         std::process::exit(0);
     });
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
     spawn_parent_watch(move || {
         poll_parent(parent);
         std::process::exit(0);
@@ -710,6 +710,59 @@ fn watch_exit(pid: i32) -> std::io::Result<()> {
         libc::close(queue);
     }
     Ok(())
+}
+
+/// Block until `pid` exits, through `pidfd_open(2)` + `poll(2)`.
+#[cfg(target_os = "linux")]
+fn watch_exit(pid: i32) -> std::io::Result<()> {
+    struct PidFd(libc::c_int);
+    impl Drop for PidFd {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is an open file descriptor owned by `PidFd`.
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+
+    // SAFETY: `SYS_pidfd_open` takes `(pid_t, unsigned int)` and returns a new fd or -1.
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+    if raw < 0 {
+        let error = std::io::Error::last_os_error();
+        // ESRCH: parent exited before the watch began.
+        return if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else {
+            Err(error)
+        };
+    }
+    let fd =
+        i32::try_from(raw).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+    let _guard = PidFd(fd);
+
+    // Re-check ppid after opening the pidfd to close any PID-reuse race.
+    if i32::try_from(parent_pid()).ok() != Some(pid) {
+        return Ok(());
+    }
+
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: `pfd` points to one valid `pollfd` entry for the duration of the call.
+        let n = unsafe { libc::poll(&raw mut pfd, 1, -1) };
+        if n > 0 {
+            return Ok(());
+        }
+        if n < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
 }
 
 /// Wait until this process is no longer `parent`'s child.

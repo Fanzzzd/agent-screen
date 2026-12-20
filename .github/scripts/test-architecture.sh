@@ -138,6 +138,10 @@ for mac in objc2-app-kit objc apple-cf apple-metal cgl raw-window-metal gpui_ren
   metadata "$(pkg agent-screen-store agent-screen-model "$mac")"
   expect "store depending on macOS binding $mac fails" fail run
 done
+metadata "$(pkg agent-screen-linux agent-screen-model agent-screen-store agent-screen-mcp)"
+expect "linux crate depending on portable workspace crates passes" pass run
+metadata "$(pkg agent-screen-linux agent-screen-colorsync)"
+expect "linux crate depending on macOS colorsync fails" fail run
 metadata "$(pkg agent-screen-new)"
 expect "a workspace crate without a rule fails" fail run
 good_crates
