@@ -462,7 +462,6 @@ impl Shell {
         };
         let weak = cx.entity().downgrade();
         let park = self.park_state(cx);
-        let (generation, tx) = self.dock_opens.displays.begin();
         self.dock_opens.displays_pending = None;
         let open = cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
@@ -471,50 +470,33 @@ impl Shell {
                 displays
             })
         });
-        cx.spawn(async move |this, cx| {
-            let opened = open.await;
-            this.update(cx, |shell, cx| {
-                if !shell.dock_opens.displays.finish(generation) {
-                    if let Ok(handle) = opened {
-                        cx.defer(move |cx| {
-                            handle
-                                .update(cx, |_, window, _| window.remove_window())
-                                .ok();
-                        });
-                    }
-                    return;
-                }
+        self.spawn_dock_open(
+            |d| &mut d.displays,
+            open,
+            move |shell, handle, cx| {
                 let pending = shell.dock_opens.displays_pending.take();
-                match opened {
-                    Ok(handle) => {
-                        shell.displays = Some(handle);
-                        let park = shell.park_state(cx);
-                        let should_activate = activate || pending.is_some_and(|(_, a)| a);
-                        handle
-                            .update(cx, |displays, window, cx| {
-                                if let Some((pending_preview, _)) = pending {
-                                    displays.show(pending_preview, cx);
-                                }
-                                displays.set_park(park, cx);
-                                super::show_dock_window(window, should_activate);
-                            })
-                            .ok();
-                        if should_activate {
-                            cx.activate(true);
+                shell.displays = Some(handle);
+                let park = shell.park_state(cx);
+                let should_activate = activate || pending.is_some_and(|(_, a)| a);
+                handle
+                    .update(cx, |displays, window, cx| {
+                        if let Some((pending_preview, _)) = pending {
+                            displays.show(pending_preview, cx);
                         }
-                    }
-                    Err(error) => {
-                        if !shell.dock_windows_open() {
-                            super::bootstrap::leave_dock(cx);
-                        }
-                        tracing::warn!("displays window: {error}");
-                    }
+                        displays.set_park(park, cx);
+                        super::show_dock_window(window, should_activate);
+                    })
+                    .ok();
+                if should_activate {
+                    cx.activate(true);
                 }
-            })
-            .ok();
-            tx.send(()).ok();
-        })
-        .detach();
+            },
+            |shell, error| {
+                shell.dock_opens.displays_pending = None;
+                tracing::warn!("displays window: {error}");
+            },
+            cx,
+        );
     }
 
     /// A script's action in the Displays window's arrangement editor
@@ -572,40 +554,19 @@ impl Shell {
             kind: WindowKind::Normal,
             ..Default::default()
         };
-        let (generation, tx) = self.dock_opens.recordings.begin();
         let open = cx.open_window(options, |_, cx| cx.new(Recordings::new));
-        cx.spawn(async move |this, cx| {
-            let opened = open.await;
-            this.update(cx, |shell, cx| {
-                if !shell.dock_opens.recordings.finish(generation) {
-                    if let Ok(handle) = opened {
-                        cx.defer(move |cx| {
-                            handle
-                                .update(cx, |_, window, _| window.remove_window())
-                                .ok();
-                        });
-                    }
-                    return;
-                }
-                match opened {
-                    Ok(handle) => {
-                        shell.recordings = Some(handle);
-                        handle
-                            .update(cx, |_, window, _| super::show_dock_window(window, true))
-                            .ok();
-                        cx.activate(true);
-                    }
-                    Err(error) => {
-                        if !shell.dock_windows_open() {
-                            super::bootstrap::leave_dock(cx);
-                        }
-                        tracing::warn!("recordings window: {error}");
-                    }
-                }
-            })
-            .ok();
-            tx.send(()).ok();
-        })
-        .detach();
+        self.spawn_dock_open(
+            |d| &mut d.recordings,
+            open,
+            |shell, handle, cx| {
+                shell.recordings = Some(handle);
+                handle
+                    .update(cx, |_, window, _| super::show_dock_window(window, true))
+                    .ok();
+                cx.activate(true);
+            },
+            |_, error| tracing::warn!("recordings window: {error}"),
+            cx,
+        );
     }
 }

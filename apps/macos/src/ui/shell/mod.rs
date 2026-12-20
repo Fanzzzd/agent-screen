@@ -708,6 +708,46 @@ impl DockOpens {
 }
 
 impl Shell {
+    /// Spawn an async Dock-window open tracked by `slot` so cancelled opens
+    /// silently remove their late window and errors restore Dock policy.
+    pub(super) fn spawn_dock_open<V: 'static>(
+        &mut self,
+        slot: fn(&mut DockOpens) -> &mut DockSlot,
+        open: gpui::Task<anyhow::Result<WindowHandle<V>>>,
+        on_open: impl FnOnce(&mut Self, WindowHandle<V>, &mut Context<Self>) + 'static,
+        on_err: impl FnOnce(&mut Self, anyhow::Error) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let (generation, tx) = slot(&mut self.dock_opens).begin();
+        cx.spawn(async move |this, cx| {
+            let opened = open.await;
+            this.update(cx, |shell, cx| {
+                if !slot(&mut shell.dock_opens).finish(generation) {
+                    if let Ok(handle) = opened {
+                        cx.defer(move |cx| {
+                            handle
+                                .update(cx, |_, window, _| window.remove_window())
+                                .ok();
+                        });
+                    }
+                    return;
+                }
+                match opened {
+                    Ok(handle) => on_open(shell, handle, cx),
+                    Err(error) => {
+                        on_err(shell, error);
+                        if !shell.dock_windows_open() {
+                            bootstrap::leave_dock(cx);
+                        }
+                    }
+                }
+            })
+            .ok();
+            tx.send(()).ok();
+        })
+        .detach();
+    }
+
     /// In-flight Dock-window opens, so `debugShow` waits for them before replying.
     pub(crate) fn pending_window_opens(&self) -> Vec<WindowOpen> {
         [

@@ -140,53 +140,34 @@ impl Shell {
             is_minimizable: false,
             ..Default::default()
         };
-        let (generation, tx) = self.dock_opens.setup.begin();
         let open = cx.open_window(options, move |window, cx| {
             cx.new(|cx| Setup::new(weak, status, window, cx))
         });
-        cx.spawn(async move |this, cx| {
-            let opened = open.await;
-            this.update(cx, |shell, cx| {
-                if !shell.dock_opens.setup.finish(generation) {
-                    if let Ok(handle) = opened {
-                        cx.defer(move |cx| {
-                            handle
-                                .update(cx, |_, window, _| window.remove_window())
-                                .ok();
-                        });
-                    }
-                    return;
-                }
-                match opened {
-                    Ok(handle) => {
-                        shell.setup = Some(handle);
-                        shell.push_setup(cx);
-                        Self::probe_agents(cx);
-                        Self::check_aerospace(cx);
-                        let action = shell.dock_opens.setup_action.take();
-                        handle
-                            .update(cx, |setup, window, cx| {
-                                if let Some(action) = action {
-                                    action(setup, cx);
-                                }
-                                super::show_dock_window(window, true);
-                            })
-                            .ok();
-                        cx.activate(true);
-                    }
-                    Err(error) => {
-                        shell.dock_opens.setup_action = None;
-                        if !shell.dock_windows_open() {
-                            leave_dock(cx);
+        self.spawn_dock_open(
+            |d| &mut d.setup,
+            open,
+            |shell, handle, cx| {
+                shell.setup = Some(handle);
+                shell.push_setup(cx);
+                Self::probe_agents(cx);
+                Self::check_aerospace(cx);
+                let action = shell.dock_opens.setup_action.take();
+                handle
+                    .update(cx, |setup, window, cx| {
+                        if let Some(action) = action {
+                            action(setup, cx);
                         }
-                        tracing::info!("setup window: {error}");
-                    }
-                }
-            })
-            .ok();
-            tx.send(()).ok();
-        })
-        .detach();
+                        super::show_dock_window(window, true);
+                    })
+                    .ok();
+                cx.activate(true);
+            },
+            |shell, error| {
+                shell.dock_opens.setup_action = None;
+                tracing::info!("setup window: {error}");
+            },
+            cx,
+        );
     }
 
     /// An agent's call failed for want of `state`'s permissions or a
