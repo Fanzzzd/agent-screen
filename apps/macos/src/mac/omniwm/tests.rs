@@ -38,6 +38,17 @@ fn write_ack(root: &Path, id: &str, document: &ClaimDocument, skipped: Vec<Skipp
     fs_err::write(ack_path(root, id), serde_json::to_vec(&ack).unwrap()).unwrap();
 }
 
+#[test]
+fn a_capability_without_a_running_provider_does_not_gate_actions() {
+    let root = root();
+    let capability = read_capability(root.path()).unwrap();
+    assert!(!provider_available(Some(&capability), false));
+    assert!(provider_available(Some(&capability), true));
+    assert!(!provider_available(None, true));
+    assert_eq!(provider_status(Some(capability), false), None);
+    assert_eq!(provider_status(None, true), Some(Status::Off));
+}
+
 struct FakeProvider {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,

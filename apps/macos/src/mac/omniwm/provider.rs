@@ -24,6 +24,9 @@ impl ClaimProvider for OmniWMClaims {
     }
 
     fn reserve_display(&self, name: &str, serial: u32) -> Result<Option<DisplayClaim>, String> {
+        if !super::available() {
+            return Ok(None);
+        }
         let Some(reservation) = super::reserve_display(name, serial)? else {
             return Ok(None);
         };
@@ -34,6 +37,9 @@ impl ClaimProvider for OmniWMClaims {
     }
 
     fn reserve_window_owner(&self, owner_pid: i32) -> Result<Option<Box<dyn Any + Send>>, String> {
+        if !super::available() {
+            return Ok(None);
+        }
         Ok(super::reserve_window_owner(owner_pid)?
             .map(|guard| Box::new(guard) as Box<dyn Any + Send>))
     }

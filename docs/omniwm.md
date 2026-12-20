@@ -24,6 +24,6 @@ The protocol and its limits are described in OmniWM's
 [external claims document](https://github.com/OmniNull/OmniWM/blob/main/docs/external-claims.md).
 Agent Screen checks the capability OmniWM advertises at
 `~/Library/Application Support/com.barut.OmniWM/external-claims/capability.json`.
-When the capability is absent or disabled, Agent Screen skips OmniWM's
-acknowledgement and keeps its previous behavior. It still waits when OmniWM
-was active and the capability disappears during an action.
+When the capability is absent or disabled, or OmniWM is not running, Agent
+Screen skips OmniWM's acknowledgement and keeps its previous behavior. It still
+waits when OmniWM was active and disappears during an action.

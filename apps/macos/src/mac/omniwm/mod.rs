@@ -119,22 +119,33 @@ pub(super) fn read_capability(root: &Path) -> Option<Capability> {
 }
 
 pub(crate) fn available() -> bool {
-    read_capability(&root()).is_some()
+    provider_available(read_capability(&root()).as_ref(), omniwm_running())
 }
 
 fn omniwm_running() -> bool {
     super::app::is_running("com.barut.OmniWM") || super::app::is_running("com.barut.OmniWM.dev")
 }
 
-pub(crate) fn status() -> Option<Status> {
-    if let Some(capability) = read_capability_raw(&root()) {
+fn provider_available(capability: Option<&Capability>, running: bool) -> bool {
+    running && capability.is_some()
+}
+
+fn provider_status(capability: Option<Capability>, running: bool) -> Option<Status> {
+    if !running {
+        return None;
+    }
+    if let Some(capability) = capability {
         return Some(if capability.supports_version() {
             Status::Ready
         } else {
             Status::Unsupported
         });
     }
-    omniwm_running().then_some(Status::Off)
+    Some(Status::Off)
+}
+
+pub(crate) fn status() -> Option<Status> {
+    provider_status(read_capability_raw(&root()), omniwm_running())
 }
 
 pub(super) fn ack_path(root: &Path, producer: &str) -> PathBuf {
