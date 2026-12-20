@@ -53,13 +53,17 @@ impl Core {
     }
 
     /// Enter explicit user Takeover on `id`, cancelling any in-flight agent input immediately.
-    pub(crate) fn ui_take_over(&self, id: DisplayId) -> Result<()> {
+    /// Returns the active Takeover generation.
+    pub(crate) fn ui_take_over(&self, id: DisplayId) -> Result<u64> {
         let display = self
             .get_display(id)
             .with_context(|| format!("display {id} not found"))?;
         display.set_user_control(true);
+        let generation = display
+            .takeover_generation_if_active()
+            .with_context(|| format!("display {id} failed to enter Takeover"))?;
         self.persist_display_ownership();
-        Ok(())
+        Ok(generation)
     }
 
     /// Hand control back to the agent (resolving any open Help Request as well).
@@ -87,13 +91,24 @@ impl Core {
         display.capture.capture_now()
     }
 
-    /// Forward one user Viewer Pointer Portal input command while Takeover is active.
-    pub(crate) async fn ui_send_portal(&self, id: DisplayId, cmd: InputCommand) -> Result<()> {
+    /// Return the active Takeover generation for `id`, or `None` if Takeover is not active.
+    pub(crate) fn ui_takeover_generation(&self, id: DisplayId) -> Option<u64> {
+        self.get_display(id)
+            .and_then(|d| d.takeover_generation_if_active())
+    }
+
+    /// Forward one user Viewer Pointer Portal input command bound to a specific Takeover generation.
+    pub(crate) async fn ui_send_portal(
+        &self,
+        id: DisplayId,
+        generation: u64,
+        cmd: InputCommand,
+    ) -> Result<()> {
         let display = self
             .get_display(id)
             .with_context(|| format!("display {id} not found"))?;
-        if !display.is_in_takeover() {
-            anyhow::bail!("display {id} is not in Takeover");
+        if !display.is_same_takeover(generation) {
+            anyhow::bail!("display {id} Takeover generation changed");
         }
         display.input.send_portal(cmd).await
     }
@@ -104,39 +119,44 @@ impl Core {
             .is_some_and(|d| d.is_same_takeover(generation))
     }
 
-    /// Read text from an isolated display's Wayland clipboard while user Takeover is active.
+    /// Read text from an isolated display's Wayland clipboard bound to `generation`.
     ///
-    /// Cancels immediately if Takeover ends mid-flight and returns the verified Takeover
-    /// generation so the UI can recheck ownership immediately before writing the host clipboard.
+    /// Cancels immediately if Takeover ends or advances mid-flight.
     pub(crate) async fn ui_copy_from_display(
         &self,
         id: DisplayId,
-    ) -> Result<Option<(String, u64)>> {
+        generation: u64,
+    ) -> Result<Option<String>> {
         let display = self
             .get_display(id)
             .with_context(|| format!("display {id} not found"))?;
-        let Some(generation) = display.takeover_generation_if_active() else {
-            anyhow::bail!("clipboard bridge is only allowed during active user Takeover");
-        };
+        if !display.is_same_takeover(generation) {
+            anyhow::bail!("clipboard bridge is only allowed during the active user Takeover");
+        }
         let env = display.display_env();
         let text =
             run_while_in_takeover(&display, generation, clipboard::read_display_text(&env)).await?;
         if !display.is_same_takeover(generation) {
             anyhow::bail!("Takeover ended before clipboard read completed");
         }
-        Ok(text.map(|t| (t, generation)))
+        Ok(text)
     }
 
-    /// Write text into an isolated display's Wayland clipboard while user Takeover is active.
+    /// Write text into an isolated display's Wayland clipboard bound to `generation`.
     ///
-    /// Cancels immediately if Takeover ends mid-flight.
-    pub(crate) async fn ui_paste_to_display(&self, id: DisplayId, text: &str) -> Result<()> {
+    /// Cancels immediately if Takeover ends or advances mid-flight.
+    pub(crate) async fn ui_paste_to_display(
+        &self,
+        id: DisplayId,
+        generation: u64,
+        text: &str,
+    ) -> Result<()> {
         let display = self
             .get_display(id)
             .with_context(|| format!("display {id} not found"))?;
-        let Some(generation) = display.takeover_generation_if_active() else {
-            anyhow::bail!("clipboard bridge is only allowed during active user Takeover");
-        };
+        if !display.is_same_takeover(generation) {
+            anyhow::bail!("clipboard bridge is only allowed during the active user Takeover");
+        }
         let env = display.display_env();
         run_while_in_takeover(
             &display,

@@ -40,11 +40,17 @@ pub(super) struct Viewer {
     last_move: Instant,
     password_focused: bool,
     status_notice: Option<String>,
-    pressed_buttons: Vec<(DisplayId, LinuxMouseButton)>,
+    pressed_buttons: Vec<(DisplayId, u64, LinuxMouseButton)>,
     last_portal_pos: Option<(DisplayId, f64, f64)>,
-    portal_tx: tokio::sync::mpsc::UnboundedSender<(DisplayId, InputCommand)>,
+    portal_tx: tokio::sync::mpsc::UnboundedSender<(DisplayId, u64, InputCommand)>,
     _focus_sub: Subscription,
     stream_task: Option<Task<()>>,
+}
+
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        self.release_pressed_buttons();
+    }
 }
 
 impl Focusable for Viewer {
@@ -68,11 +74,11 @@ impl Viewer {
             this.release_pressed_buttons();
         });
         let (portal_tx, mut portal_rx) =
-            tokio::sync::mpsc::unbounded_channel::<(DisplayId, InputCommand)>();
+            tokio::sync::mpsc::unbounded_channel::<(DisplayId, u64, InputCommand)>();
         let portal_core = core.clone();
         rt.spawn(async move {
-            while let Some((id, cmd)) = portal_rx.recv().await {
-                if let Err(err) = portal_core.ui_send_portal(id, cmd).await {
+            while let Some((id, generation, cmd)) = portal_rx.recv().await {
+                if let Err(err) = portal_core.ui_send_portal(id, generation, cmd).await {
                     tracing::debug!("portal input skipped for display {id}: {err}");
                 }
             }
@@ -263,19 +269,20 @@ impl Viewer {
         Some((disp.id, dx, dy))
     }
 
-    fn send_portal(&self, id: DisplayId, cmd: InputCommand) {
-        self.portal_tx.send((id, cmd)).ok();
+    fn send_portal(&self, id: DisplayId, generation: u64, cmd: InputCommand) {
+        self.portal_tx.send((id, generation, cmd)).ok();
     }
 
     fn release_pressed_buttons(&mut self) {
         let held = std::mem::take(&mut self.pressed_buttons);
-        for (id, button) in held {
+        for (id, generation, button) in held {
             let (x, y) = self
                 .last_portal_pos
                 .filter(|(pos_id, _, _)| *pos_id == id)
                 .map_or((0.0, 0.0), |(_, x, y)| (x, y));
             self.send_portal(
                 id,
+                generation,
                 InputCommand::PortalButton {
                     x,
                     y,
@@ -293,18 +300,19 @@ impl Viewer {
         pos: gpui::Point<Pixels>,
         modifiers: gpui::Modifiers,
     ) {
-        let held_ids: Vec<DisplayId> = self
+        let held_entries: Vec<(DisplayId, u64)> = self
             .pressed_buttons
             .iter()
-            .filter(|(_, b)| *b == button)
-            .map(|(id, _)| *id)
+            .filter(|(_, _, b)| *b == button)
+            .map(|(id, generation, _)| (*id, *generation))
             .collect();
-        if held_ids.is_empty() {
-            if let Some((id, in_takeover, x, y)) = self.project_pointer(pos)
-                && in_takeover
+        if held_entries.is_empty() {
+            if let Some((id, _, x, y)) = self.project_pointer(pos)
+                && let Some(generation) = self.core.ui_takeover_generation(id)
             {
                 self.send_portal(
                     id,
+                    generation,
                     InputCommand::PortalButton {
                         x,
                         y,
@@ -316,9 +324,9 @@ impl Viewer {
             }
             return;
         }
-        self.pressed_buttons.retain(|(_, b)| *b != button);
+        self.pressed_buttons.retain(|(_, _, b)| *b != button);
         let clamped = self.project_pointer_clamped(pos);
-        for id in held_ids {
+        for (id, generation) in held_entries {
             let (x, y) = clamped
                 .filter(|(cid, _, _)| *cid == id)
                 .map(|(_, x, y)| (x, y))
@@ -330,6 +338,7 @@ impl Viewer {
                 .unwrap_or((0.0, 0.0));
             self.send_portal(
                 id,
+                generation,
                 InputCommand::PortalButton {
                     x,
                     y,
@@ -347,28 +356,33 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((id, in_takeover, x, y)) = self.project_pointer(ev.position) else {
+        let Some((id, _in_takeover, x, y)) = self.project_pointer(ev.position) else {
             return;
         };
         let Some(button) = map_mouse_button(ev.button) else {
             return;
         };
         window.focus(&self.focus_handle, cx);
-        if !in_takeover {
-            if let Err(err) = self.core.ui_take_over(id) {
+        let generation = if let Some(generation) = self.core.ui_takeover_generation(id) {
+            generation
+        } else {
+            let Ok(generation) = self.core.ui_take_over(id).inspect_err(|err| {
                 tracing::warn!("takeover on viewer click failed: {err}");
+            }) else {
                 return;
-            }
+            };
             self.displays = self.core.ui_snapshots();
             cx.notify();
-        }
+            generation
+        };
         self.last_portal_pos = Some((id, x, y));
-        if !self.pressed_buttons.contains(&(id, button)) {
-            self.pressed_buttons.push((id, button));
+        if !self.pressed_buttons.contains(&(id, generation, button)) {
+            self.pressed_buttons.push((id, generation, button));
         }
         let modifiers = gpui_mods(ev.modifiers);
         self.send_portal(
             id,
+            generation,
             InputCommand::PortalButton {
                 x,
                 y,
@@ -400,16 +414,17 @@ impl Viewer {
         if self.last_move.elapsed() < MOVE_THROTTLE {
             return;
         }
-        let Some((id, in_takeover, x, y)) = self.project_pointer(ev.position) else {
+        let Some((id, _, x, y)) = self.project_pointer(ev.position) else {
             return;
         };
-        if !in_takeover {
+        let Some(generation) = self.core.ui_takeover_generation(id) else {
             return;
-        }
+        };
         self.last_move = Instant::now();
         self.last_portal_pos = Some((id, x, y));
         self.send_portal(
             id,
+            generation,
             InputCommand::Move {
                 x,
                 y,
@@ -424,12 +439,12 @@ impl Viewer {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
-        let Some((id, in_takeover, x, y)) = self.project_pointer(ev.position) else {
+        let Some((id, _, x, y)) = self.project_pointer(ev.position) else {
             return;
         };
-        if !in_takeover {
+        let Some(generation) = self.core.ui_takeover_generation(id) else {
             return;
-        }
+        };
         let (dx, dy) = match ev.delta {
             ScrollDelta::Lines(p) => (f64::from(p.x), f64::from(p.y)),
             ScrollDelta::Pixels(p) => (
@@ -439,6 +454,7 @@ impl Viewer {
         };
         self.send_portal(
             id,
+            generation,
             InputCommand::Scroll {
                 x,
                 y,
@@ -458,10 +474,10 @@ impl Viewer {
         let Some(disp) = self.current_display() else {
             return;
         };
-        if !disp.in_takeover {
-            return;
-        }
         let id = disp.id;
+        let Some(generation) = self.core.ui_takeover_generation(id) else {
+            return;
+        };
         let ks = &ev.keystroke;
         let action = translate_key(KeyInput {
             key: &ks.key,
@@ -472,19 +488,23 @@ impl Viewer {
             Some(PortalKeyAction::Chord(chord)) => {
                 self.send_portal(
                     id,
+                    generation,
                     InputCommand::Key {
                         chords: vec![chord],
                     },
                 );
             }
             Some(PortalKeyAction::Text(text)) => {
-                self.send_portal(id, InputCommand::TypeText { text });
+                self.send_portal(id, generation, InputCommand::TypeText { text });
             }
             None => {}
         }
     }
 
     fn paste_host_clipboard(&mut self, id: DisplayId, cx: &mut Context<Self>) {
+        let Some(generation) = self.core.ui_takeover_generation(id) else {
+            return;
+        };
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             self.status_notice = Some(t("Host clipboard is empty", "本机剪贴板为空").into());
             cx.notify();
@@ -492,7 +512,7 @@ impl Viewer {
         };
         let core = self.core.clone();
         self.rt.spawn(async move {
-            if let Err(err) = core.ui_paste_to_display(id, &text).await {
+            if let Err(err) = core.ui_paste_to_display(id, generation, &text).await {
                 tracing::warn!("paste host clipboard to display {id} failed: {err}");
             }
         });
@@ -512,14 +532,17 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(generation) = self.core.ui_takeover_generation(id) else {
+            return;
+        };
         let core = self.core.clone();
         let rt = self.rt.clone();
         cx.spawn_in(window, async move |view, cx| {
             let result = rt
-                .spawn(async move { core.ui_copy_from_display(id).await })
+                .spawn(async move { core.ui_copy_from_display(id, generation).await })
                 .await;
             view.update(cx, |this, cx| match result {
-                Ok(Ok(Some((text, generation)))) => {
+                Ok(Ok(Some(text))) => {
                     if !this.core.ui_is_same_takeover(id, generation) {
                         this.status_notice = Some(
                             t(

@@ -346,7 +346,7 @@ fn spawn_bridge(
                     }
                     let snaps = core.ui_snapshots();
                     ui_tx.send(UiEvent::DisplaysChanged(snaps.clone())).ok();
-                    notify_new_help_requests(&snaps, &mut seen_help).await;
+                    notify_new_help_requests(&snaps, &mut seen_help);
                     if let Some(ref handle) = tray {
                         tokio::select! {
                             biased;
@@ -393,7 +393,7 @@ fn handle_tray_action(
             let res = if is_takeover {
                 core.ui_hand_back(id)
             } else {
-                core.ui_take_over(id)
+                core.ui_take_over(id).map(|_| ())
             };
             if let Err(err) = res {
                 tracing::warn!("tray takeover toggle failed for {id}: {err}");
@@ -444,7 +444,7 @@ fn to_tray_snapshot(displays: &[UiDisplaySnapshot]) -> TraySnapshot {
 }
 
 #[cfg(target_os = "linux")]
-async fn notify_new_help_requests(
+fn notify_new_help_requests(
     snaps: &[UiDisplaySnapshot],
     seen: &mut HashMap<DisplayId, Option<String>>,
 ) {
@@ -455,7 +455,10 @@ async fn notify_new_help_requests(
             && prev != Some(reason)
         {
             let summary = format!("{} {}", snap.label, t("requested help", "请求人工协助"));
-            notify::send_notification(&summary, reason, true).await;
+            let body = reason.to_string();
+            tokio::spawn(async move {
+                notify::send_notification(&summary, &body, true).await;
+            });
         }
         seen.insert(snap.id, snap.help_reason.clone());
     }
