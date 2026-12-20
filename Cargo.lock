@@ -171,6 +171,7 @@ dependencies = [
  "toml_edit",
  "tracing",
  "url",
+ "windows-sys 0.61.2",
  "yaml-rust2",
 ]
 
@@ -197,6 +198,7 @@ dependencies = [
  "agent-screen-model",
  "base64 0.22.1",
  "fs-err",
+ "getrandom 0.4.3",
  "hex",
  "hmac 0.12.1",
  "insta",

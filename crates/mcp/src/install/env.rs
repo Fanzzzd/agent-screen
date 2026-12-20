@@ -13,12 +13,24 @@ pub struct Env {
     pub bin_dirs: Vec<PathBuf>,
 }
 
-const VARS: [&str; 5] = [
+#[cfg(not(windows))]
+const VARS: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
     "XDG_CONFIG_HOME",
     "COPILOT_HOME",
     "AGENTSCREEN_INSTANCE",
+];
+#[cfg(windows)]
+const VARS: &[&str] = &[
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "XDG_CONFIG_HOME",
+    "COPILOT_HOME",
+    "AGENTSCREEN_INSTANCE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMFILES",
 ];
 
 /// Where installers put a CLI, relative to home. An app opened from Finder
@@ -46,12 +58,32 @@ impl Env {
             .map(|p| std::env::split_paths(&p).collect())
             .unwrap_or_default();
         bin_dirs.extend(HOME_BINS.iter().map(|d| home.join(d)));
-        bin_dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+        #[cfg(not(windows))]
+        let app_dirs = {
+            bin_dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+            vec![PathBuf::from("/Applications"), home.join("Applications")]
+        };
+        #[cfg(windows)]
+        let app_dirs = {
+            if let Some(appdata) = std::env::var_os("APPDATA") {
+                bin_dirs.push(PathBuf::from(appdata).join("npm"));
+            }
+            let mut dirs = vec![home.join("Applications")];
+            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                let programs = PathBuf::from(local).join("Programs");
+                bin_dirs.push(programs.clone());
+                dirs.push(programs);
+            }
+            if let Some(program_files) = std::env::var_os("PROGRAMFILES") {
+                dirs.push(PathBuf::from(program_files));
+            }
+            dirs
+        };
         Self {
-            app_dirs: vec![PathBuf::from("/Applications"), home.join("Applications")],
-            bin_dirs,
-            vars,
             home,
+            vars,
+            app_dirs,
+            bin_dirs,
         }
     }
 
@@ -100,7 +132,16 @@ impl Env {
     }
 
     pub(super) fn app_support(&self) -> PathBuf {
-        self.home.join("Library/Application Support")
+        #[cfg(windows)]
+        {
+            self.var("APPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| self.home.join("AppData/Roaming"))
+        }
+        #[cfg(not(windows))]
+        {
+            self.home.join("Library/Application Support")
+        }
     }
 
     pub(super) fn has_app(&self, bundle: &str) -> bool {
@@ -108,6 +149,18 @@ impl Env {
     }
 
     pub(super) fn has_cli(&self, name: &str) -> bool {
-        self.bin_dirs.iter().any(|d| d.join(name).is_file())
+        #[cfg(windows)]
+        {
+            self.bin_dirs.iter().any(|d| {
+                d.join(name).is_file()
+                    || ["exe", "cmd", "bat"]
+                        .iter()
+                        .any(|ext| d.join(format!("{name}.{ext}")).is_file())
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            self.bin_dirs.iter().any(|d| d.join(name).is_file())
+        }
     }
 }

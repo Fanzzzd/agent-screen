@@ -169,7 +169,14 @@ impl AppLink {
                 // wait for its socket.
                 #[cfg(target_os = "macos")]
                 Err(first) if start => start_app(first).await,
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(windows)]
+                Err(first) if start => {
+                    if !should_launch_windows_app(&first) {
+                        return Err(closed(&first.to_string()));
+                    }
+                    start_app(first).await
+                }
+                #[cfg(not(any(target_os = "macos", windows)))]
                 Err(error) if start => Err(ControlError::new(
                     "unavailable",
                     format!(
@@ -611,6 +618,93 @@ async fn start_app(first: std::io::Error) -> Result<(Reader, Writer), ControlErr
     for _ in 0..75 {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         if let Ok(ends) = endpoint::connect().await {
+            return Ok(ends);
+        }
+    }
+    Err(unavailable("it did not answer within 15 s".into()))
+}
+
+#[cfg(any(windows, test))]
+/// Only launch `AgentScreen.exe` when the control named pipe is absent.
+/// `ERROR_PIPE_BUSY` means a server already owns the pipe, so spawning a
+/// second app instance would race with it.
+fn should_launch_windows_app(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound && !endpoint::is_pipe_busy(error)
+}
+
+#[cfg(any(windows, test))]
+/// Resolve the Windows `AgentScreen.exe` to launch without fork-looping a
+/// standalone `agent-screen-mcp.exe` binary.
+fn windows_app_exe_in(
+    current: &std::path::Path,
+    fallbacks: &[std::path::PathBuf],
+) -> Option<std::path::PathBuf> {
+    let name = current.file_name().and_then(std::ffi::OsStr::to_str)?;
+    if name.eq_ignore_ascii_case("AgentScreen.exe") {
+        return Some(current.to_path_buf());
+    }
+    if let Some(sibling) = current.parent().map(|dir| dir.join("AgentScreen.exe"))
+        && sibling.is_file()
+    {
+        return Some(sibling);
+    }
+    fallbacks
+        .iter()
+        .map(|dir| dir.join("AgentScreen.exe"))
+        .find(|candidate| candidate.is_file())
+}
+
+#[cfg(windows)]
+/// Start `AgentScreen.exe` detached with null stdio handles and wait for its
+/// named pipe to answer.
+async fn start_app(first: std::io::Error) -> Result<(Reader, Writer), ControlError> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let unavailable = |detail: String| {
+        ControlError::new(
+            "unavailable",
+            format!(
+                "The Agent Screen app is not running and could not be started ({detail}). Ask the user to open Agent Screen."
+            ),
+        )
+    };
+    let mut fallbacks = Vec::new();
+    if endpoint::instance().is_none() {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            fallbacks.push(std::path::PathBuf::from(local).join(r"Programs\Agent Screen"));
+        }
+        if let Some(program_files) = std::env::var_os("PROGRAMFILES") {
+            fallbacks.push(std::path::PathBuf::from(program_files).join("Agent Screen"));
+        }
+    }
+    let Some(app) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| windows_app_exe_in(&exe, &fallbacks))
+    else {
+        return Err(unavailable(format!(
+            "AgentScreen.exe not found; first error: {first}"
+        )));
+    };
+    std::process::Command::new(&app)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| unavailable(format!("{}: {e}; first error: {first}", app.display())))?;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let sleep = std::time::Duration::from_millis(200).min(deadline - now);
+        tokio::time::sleep(sleep).await;
+        if let Ok(ends) = endpoint::connect_until(deadline).await {
             return Ok(ends);
         }
     }

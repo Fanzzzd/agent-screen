@@ -1,7 +1,6 @@
 //! The pipe binary against a socket that plays the app: the hello carries
 //! the client's environment, an MCP host serves it as the app does, and the
 //! pipe ends with its parent. No app, display or input.
-#![cfg(unix)]
 
 use agent_screen_mcp::host::{self, Client};
 use agent_screen_mcp::pipe::{self, FirstLine};
@@ -19,15 +18,14 @@ use common::{Fixture, fake_app};
 #[tokio::test]
 async fn the_app_identifies_the_session_from_the_pipes_environment() {
     let fixture = Fixture::new("pipe-session");
-    let project = fixture.0.join("where-the-client-works");
+    let project = fixture.home.join("where-the-client-works");
     fs_err::create_dir(&project).unwrap();
-    let listener = fixture.listener("pipe-session");
+    let mut listener = fixture.listener("pipe-session");
     let requests: Arc<Mutex<Vec<Value>>> = Arc::default();
     let app_requests = requests.clone();
     let test_pid = std::process::id();
     let app = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let (reader, mut writer) = stream.into_split();
+        let (reader, mut writer) = listener.accept().await.unwrap();
         let mut reader = BufReader::new(reader);
         let mut first = String::new();
         reader.read_line(&mut first).await.unwrap();
@@ -116,11 +114,13 @@ async fn the_app_identifies_the_session_from_the_pipes_environment() {
     assert!(requests.iter().any(|r| r["method"] == "agentReady"));
 }
 
+#[cfg(unix)]
 fn alive(pid: i32) -> bool {
     // SAFETY: signal 0 only checks that the process exists.
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
+#[cfg(unix)]
 #[test]
 fn killing_the_parent_ends_the_pipe_while_stdin_stays_open() {
     let fixture = Fixture::new("pipe-parent");
@@ -177,6 +177,82 @@ fn killing_the_parent_ends_the_pipe_while_stdin_stays_open() {
         unsafe { libc::kill(pipe, libc::SIGKILL) };
     }
     assert!(ended, "the pipe outlived its parent by 5 s");
+    writeln!(
+        std::io::stderr(),
+        "the pipe ended {:?} after its parent",
+        start.elapsed()
+    )
+    .ok();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn killing_the_parent_ends_the_pipe_while_stdin_stays_open() {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+    };
+
+    let fixture = Fixture::new("pipe-parent");
+    let mut listener = fixture.listener("pipe-parent");
+    let script = "$psi = [System.Diagnostics.ProcessStartInfo]::new($env:MCP_BIN); \
+        $psi.UseShellExecute = $false; \
+        $p = [System.Diagnostics.Process]::Start($psi); \
+        [Console]::Out.WriteLine($p.Id); \
+        [Console]::Out.Flush(); \
+        $p.WaitForExit()";
+    let mut shell = fixture
+        .command("powershell.exe", "pipe-parent")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("MCP_BIN", env!("CARGO_BIN_EXE_agent-screen-mcp"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start parent powershell for agent-screen-mcp");
+    let mut stdin = shell.stdin.take().unwrap();
+    let stdout = shell.stdout.take().unwrap();
+    let pipe_pid = tokio::task::spawn_blocking(move || {
+        let mut first = String::new();
+        std::io::BufReader::new(stdout)
+            .read_line(&mut first)
+            .unwrap();
+        first.trim().parse::<u32>().unwrap()
+    })
+    .await
+    .unwrap();
+
+    let accept = tokio::spawn(async move { listener.accept().await });
+    writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}})).unwrap();
+    let _app = tokio::time::timeout(Duration::from_secs(30), accept)
+        .await
+        .expect("the pipe never connected to the app")
+        .unwrap()
+        .unwrap();
+
+    // SAFETY: `OpenProcess` returns null or an owned process handle closed below.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pipe_pid) };
+    assert!(!handle.is_null(), "open pipe process {pipe_pid}");
+    // SAFETY: `handle` is valid and opened with `PROCESS_SYNCHRONIZE`.
+    let initial = unsafe { WaitForSingleObject(handle, 0) };
+    assert_eq!(initial, WAIT_TIMEOUT, "the pipe ended while its parent ran");
+
+    shell.kill().unwrap();
+    shell.wait().unwrap();
+    let start = Instant::now();
+    // SAFETY: `handle` is valid and owned by this test until `CloseHandle`.
+    let state = unsafe { WaitForSingleObject(handle, 5_000) };
+    if state != WAIT_OBJECT_0 {
+        // SAFETY: terminate the leaked test child before failing the assertion.
+        unsafe {
+            TerminateProcess(handle, 1);
+        }
+    }
+    // SAFETY: `handle` was opened by `OpenProcess` above and is closed once.
+    unsafe {
+        CloseHandle(handle);
+    }
+    assert_eq!(state, WAIT_OBJECT_0, "the pipe outlived its parent by 5 s");
+    drop(stdin);
     writeln!(
         std::io::stderr(),
         "the pipe ended {:?} after its parent",

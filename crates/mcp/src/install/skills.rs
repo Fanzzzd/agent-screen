@@ -227,21 +227,24 @@ mod tests {
         assert!(matches!(write(&env, &path), Ok(Skill::Current(_))));
         fs_err::write(&path, "an older skill").unwrap();
         assert!(matches!(write(&env, &path), Ok(Skill::Written(_))));
-        // A folder linked by another installer keeps that installer's copy.
-        let elsewhere = env.home.join("elsewhere");
-        fs_err::create_dir_all(&elsewhere).unwrap();
-        fs_err::write(elsewhere.join("SKILL.md"), "theirs").unwrap();
-        let linked = env.home.join("linked/agent-screen");
-        fs_err::create_dir_all(linked.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, &linked).unwrap();
-        assert!(matches!(
-            write(&env, &linked.join("SKILL.md")),
-            Ok(Skill::Linked(_))
-        ));
-        assert_eq!(
-            fs_err::read_to_string(elsewhere.join("SKILL.md")).unwrap(),
-            "theirs"
-        );
+        #[cfg(unix)]
+        {
+            // A folder linked by another installer keeps that installer's copy.
+            let elsewhere = env.home.join("elsewhere");
+            fs_err::create_dir_all(&elsewhere).unwrap();
+            fs_err::write(elsewhere.join("SKILL.md"), "theirs").unwrap();
+            let linked = env.home.join("linked/agent-screen");
+            fs_err::create_dir_all(linked.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &linked).unwrap();
+            assert!(matches!(
+                write(&env, &linked.join("SKILL.md")),
+                Ok(Skill::Linked(_))
+            ));
+            assert_eq!(
+                fs_err::read_to_string(elsewhere.join("SKILL.md")).unwrap(),
+                "theirs"
+            );
+        }
     }
 
     #[test]
@@ -287,6 +290,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn never_writes_through_a_linked_folder_anywhere_on_the_path() {
         let (_dir, env) = home("dotfiles");

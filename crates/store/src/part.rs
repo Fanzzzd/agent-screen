@@ -420,21 +420,19 @@ impl From<LockError> for Failure {
 /// Acquire a bounded `flock` on `lock_path` (mode 0600 inside a mode 0700
 /// parent directory), held until the returned file drops.
 pub(crate) fn lock_file(lock_path: &Path, lock: Lock) -> Result<std::fs::File, LockError> {
-    use fs_err::os::unix::fs::OpenOptionsExt;
     if let Some(dir) = lock_path.parent()
         && let Err(error) = make_private_dir(dir)
     {
         tracing::warn!("store: make {} private: {error}", dir.display());
     }
-    let file = fs_err::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(lock_path)
-        .map_err(LockError::Open)?
-        .into_file();
+    let mut opts = fs_err::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use fs_err::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(lock_path).map_err(LockError::Open)?.into_file();
     let deadline = Instant::now() + RECOVER_WAIT;
     loop {
         let tried = match lock {
@@ -550,25 +548,53 @@ fn open_disk(
     Ok(conn)
 }
 
+/// Flush a directory entry update on Unix; Windows returns access denied on directory handles.
+#[cfg_attr(
+    not(unix),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "Unix returns io::Result from sync_all"
+    )
+)]
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs_err::File::open(dir)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
 /// The state folder, made only the user can open it when it isn't there.
 fn make_private_dir(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        fs_err::create_dir_all(dir)
+    }
 }
 
 /// The database file, made only the user can read it before SQLite opens
 /// it. SQLite gives its `-wal` and `-shm` the same mode.
 fn create_private(path: &Path) -> std::io::Result<()> {
-    use fs_err::os::unix::fs::OpenOptionsExt;
-    match fs_err::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
+    let mut opts = fs_err::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
     {
+        use fs_err::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(path) {
         Ok(_) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(e),
@@ -578,17 +604,22 @@ fn create_private(path: &Path) -> std::io::Result<()> {
 /// A file others may read or write, such as a database an earlier build or
 /// a copy left readable, made the user's alone. Folders are left alone.
 fn tighten(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let Ok(meta) = fs_err::metadata(path) else {
-        return;
-    };
-    let group_and_other = meta.permissions().mode() & 0o077;
-    if !meta.is_file() || group_and_other == 0 {
-        return;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(meta) = fs_err::metadata(path) else {
+            return;
+        };
+        let group_and_other = meta.permissions().mode() & 0o077;
+        if !meta.is_file() || group_and_other == 0 {
+            return;
+        }
+        if let Err(error) = fs_err::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            tracing::warn!("store: make {} private: {error}", path.display());
+        }
     }
-    if let Err(error) = fs_err::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
-        tracing::warn!("store: make {} private: {error}", path.display());
-    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Whether a corrupt copy of `path` was set aside: the database existed
@@ -693,9 +724,9 @@ pub(super) fn quarantine(path: &Path, unix: i64) -> bool {
         return false;
     };
     let marker = dir.join(format!("{}.corrupt-{unix}.marker", stems[2]));
-    let marked = fs_err::write(&marker, b"")
-        .and_then(|()| fs_err::File::open(&marker)?.sync_all())
-        .and_then(|()| fs_err::File::open(dir)?.sync_all());
+    let marked = fs_err::File::create(&marker)
+        .and_then(|file| file.sync_all())
+        .and_then(|()| sync_dir(dir));
     if let Err(error) = marked {
         tracing::warn!("store: mark {} corrupt: {error}", path.display());
         return false;

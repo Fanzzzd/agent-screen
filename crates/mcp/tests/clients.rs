@@ -3,7 +3,6 @@
 //! does. Each client lists the tools and calls one; the sessions the app
 //! hears must follow the rules in `session.rs`, and each protocol version
 //! must get its own wire shape. No app, display or input.
-#![cfg(unix)]
 
 mod common;
 
@@ -37,7 +36,7 @@ impl Pipe {
         let mut child = fixture
             .command(env!("CARGO_BIN_EXE_agent-screen-mcp"), INSTANCE)
             .envs(env.iter().copied())
-            .current_dir(&fixture.0)
+            .current_dir(&fixture.home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -152,17 +151,16 @@ impl Drop for Pipe {
 /// createDisplay the hosts send lands in `requests`.
 fn start_app(fixture: &Fixture, runtime: &tokio::runtime::Runtime) -> Arc<Mutex<Vec<Value>>> {
     let requests: Arc<Mutex<Vec<Value>>> = Arc::default();
-    let listener = {
+    let mut listener = {
         let _guard = runtime.enter();
         fixture.listener(INSTANCE)
     };
     let app_requests = requests.clone();
     runtime.spawn(async move {
         loop {
-            let (stream, _) = listener.accept().await.expect("accept the pipe");
+            let (reader, mut writer) = listener.accept().await.expect("accept the pipe");
             let app_requests = app_requests.clone();
             tokio::spawn(async move {
-                let (reader, mut writer) = stream.into_split();
                 let mut reader = tokio::io::BufReader::new(reader);
                 let mut first = String::new();
                 reader

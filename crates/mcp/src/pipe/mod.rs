@@ -573,13 +573,20 @@ async fn forward(
     fail_leftover(&inflight, &to_client);
 }
 
+#[cfg(windows)]
+mod windows;
+
 /// The pid of this process's parent.
 pub fn parent_pid() -> u32 {
     #[cfg(unix)]
     {
         std::os::unix::process::parent_id()
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows::parent_pid()
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         0
     }
@@ -588,7 +595,7 @@ pub fn parent_pid() -> u32 {
 /// End this process when the parent it started under exits, even if stdin
 /// stays open in another process (ADR 0021).
 #[cfg_attr(
-    unix,
+    any(unix, windows),
     expect(
         clippy::exit,
         reason = "the watcher thread has no caller to return to: the process must end when the client's parent does"
@@ -596,8 +603,13 @@ pub fn parent_pid() -> u32 {
 )]
 pub fn exit_with_parent() {
     let parent = parent_pid();
-    // Already adopted by launchd or init: no client to wait for.
+    // Unix: already adopted by launchd or init. Windows: PID 0 is System Idle Process.
+    #[cfg(unix)]
     if parent <= 1 {
+        return;
+    }
+    #[cfg(not(unix))]
+    if parent == 0 {
         return;
     }
     #[cfg(target_os = "macos")]
@@ -613,9 +625,21 @@ pub fn exit_with_parent() {
         poll_parent(parent);
         std::process::exit(0);
     });
+    #[cfg(windows)]
+    spawn_parent_watch(move || {
+        if let Err(error) = windows::watch_exit(parent) {
+            writeln!(
+                std::io::stderr(),
+                "agent-screen-mcp: cannot watch parent process {parent}: {error}"
+            )
+            .ok();
+            return;
+        }
+        std::process::exit(0);
+    });
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn spawn_parent_watch(watch: impl FnOnce() + Send + 'static) {
     if let Err(error) = std::thread::Builder::new()
         .name("parent-watch".into())
