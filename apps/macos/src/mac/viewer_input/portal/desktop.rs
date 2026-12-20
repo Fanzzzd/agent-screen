@@ -89,44 +89,27 @@ enum Hit {
     Sheet,
 }
 
-fn title_hit(window: Listed, at: Point) -> Hit {
+fn window_hit(window: Listed, at: Point, hit: ax::PointerHit) -> Hit {
+    let ax::PointerHit::Other(element) = hit else {
+        return Hit::Control;
+    };
+    if !ax::in_title_strip(window.bounds, at) {
+        return Hit::Unclassified;
+    }
     let target = WindowTarget {
         pid: window.pid,
         window_id: window.window,
     };
-    if let Some(e) = ax::element_at(window.pid, at)
-        && matches!(
-            ax::string_attribute(&e, "AXRole").as_deref(),
-            Some(
-                "AXButton"
-                    | "AXPopUpButton"
-                    | "AXMenuButton"
-                    | "AXTextField"
-                    | "AXTextArea"
-                    | "AXComboBox"
-                    | "AXSlider"
-                    | "AXScrollBar"
-                    | "AXLink"
-                    | "AXRow"
-                    | "AXCell"
-                    | "AXRadioButton"
-                    | "AXCheckBox"
-                    | "AXSplitter"
-            )
-        )
-    {
-        return Hit::Control;
-    }
     if ax::host_window_target(target) != target {
         Hit::Sheet
-    } else if ax::on_title_bar(target, window.bounds, at) {
+    } else if element.is_some_and(|e| ax::title_bar_element(target, window.bounds, at, e)) {
         Hit::Title
     } else {
         Hit::Unclassified
     }
 }
 
-pub(super) struct TitleSample {
+pub(super) struct HitSample {
     window: Listed,
     at: Point,
     checked: Instant,
@@ -135,15 +118,20 @@ pub(super) struct TitleSample {
 
 // AppKit controls can block AX queries while tracking the mouse. Use
 // the settled hover hit only for the same point, window and visit.
-pub(in crate::mac::viewer_input) fn sample_title(visit: u64, window: Listed, at: Point) {
-    if !ax::in_title_strip(window.bounds, at) || !matches!(window.layer, 0 | 3 | 8) {
+pub(in crate::mac::viewer_input) fn sample_hit(
+    visit: u64,
+    window: Listed,
+    at: Point,
+    pointer: ax::PointerHit,
+) {
+    if !matches!(window.layer, 0 | 3 | 8) {
         return;
     }
     let checked = Instant::now();
-    let hit = title_hit(window, at);
+    let hit = window_hit(window, at, pointer);
     let mut rt = PORTAL.lock();
     if rt.visit == visit && rt.model.target() == Some(at) && !rt.model.has_buttons_held() {
-        rt.title = Some(TitleSample {
+        rt.hit = Some(HitSample {
             window,
             at,
             checked,
@@ -252,17 +240,18 @@ impl Press {
     }
 
     fn confirm_translation(self, rt: &mut PortalRuntime, live: Option<Rect>) {
-        if !self.same_press(rt, DragState::Observing) {
+        let Some(press) = rt
+            .press
+            .as_mut()
+            .filter(|p| p.start == self.start && p.state == DragState::Observing)
+        else {
             return;
-        }
+        };
         if live.is_some_and(|frame| self.translated(frame)) {
             if !rt.model.dragging_window() {
                 rt.model.grab_window(self.window.bounds, self.from);
             }
-            rt.press = Some(Self {
-                state: DragState::Moving,
-                ..self
-            });
+            press.state = DragState::Moving;
         } else {
             rt.model.release_window();
             if live.is_none_or(|f| f != self.window.bounds) {
@@ -324,28 +313,39 @@ impl PortalRuntime {
         if !window.bounds.inset(4., 4.).contains(from) {
             return;
         }
+        let hit = self
+            .hit
+            .take()
+            .filter(|s| {
+                s.window == window
+                    && s.at == from
+                    && s.checked.elapsed() < Duration::from_millis(500)
+            })
+            .map(|s| s.hit);
+        if matches!(hit, Some(Hit::Control | Hit::Sheet)) {
+            return;
+        }
         let press = Press {
             window,
             from,
             start: Instant::now(),
             last_drag: None,
-            state: DragState::Pressed,
+            state: if hit == Some(Hit::Title) {
+                DragState::Title
+            } else {
+                DragState::Pressed
+            },
         };
         self.press = Some(press);
         // AppKit permits performDrag from any view, including borderless
         // content. The first packet can cross a seam before a frame update.
         self.model.grab_window(window.bounds, from);
-        if !ax::in_title_strip(window.bounds, from) {
-            return;
-        }
-        if let Some(sample) = self.title.take().filter(|s| {
-            s.window == window && s.at == from && s.checked.elapsed() < Duration::from_millis(500)
-        }) {
-            press.resolve_title(self, sample.hit);
-        } else {
+        if hit.is_none() {
             queue().exec_async(move || {
-                let hit = title_hit(window, from);
-                press.resolve_title(&mut PORTAL.lock(), hit);
+                if let Ok(pointer) = ax::pointer_hit(window.pid, from) {
+                    let hit = window_hit(window, from, pointer);
+                    press.resolve_title(&mut PORTAL.lock(), hit);
+                }
             });
         }
     }
@@ -515,17 +515,16 @@ mod tests {
     }
 
     #[test]
-    fn a_slider_in_the_title_strip_owns_the_first_drag_even_at_the_screen_edge() {
+    fn a_control_on_a_full_size_window_owns_its_first_drag() {
         use agent_screen_model::viewer_portal::{PortalInput, PortalMotion};
         let mut rt = pressed(Rect::new(1280., -800., 1280., 800.));
         let from = rt.model.target().unwrap();
-        let mut window = rt.press.take().unwrap().window;
+        let window = rt.press.take().unwrap().window;
         rt.model.release_window();
-        window.bounds = Rect::new(1310., from.1 - 46., 1250., 320.);
-        rt.title = Some(TitleSample {
+        rt.hit = Some(HitSample {
             window,
             at: from,
-            hit: Hit::Control,
+            hit: window_hit(window, from, ax::PointerHit::Control(None)),
             checked: Instant::now(),
         });
         rt.press_window(window, from);
@@ -536,7 +535,7 @@ mod tests {
             timestamp: crate::mac::clock::now(),
             any_button_down: true,
         };
-        assert!(rt.title.is_none());
+        assert!(rt.hit.is_none());
         assert!(!rt.model.dragging_window());
         assert!(
             matches!(rt.model.step(input, &[]), PortalStep::Route { target, .. } if target.0 > from.0 + 23.)

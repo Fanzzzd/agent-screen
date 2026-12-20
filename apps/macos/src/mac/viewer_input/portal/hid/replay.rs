@@ -6,7 +6,7 @@ use objc2_core_foundation::{CFData, CFRetained};
 
 const USERS: &[Rect] = &[Rect::new(0., 0., 1440., 900.)];
 const IMAGE: Rect = Rect::new(200., 200., 640., 400.);
-const DISPLAY: Rect = Rect::new(1440., 0., 1281., 801.);
+const DISPLAY: Rect = Rect::new(1440., 0., 1280., 800.);
 
 fn packet(kind: CGEventType, delta: (i32, i32), absolute: bool) -> CFRetained<CGEvent> {
     // Quartz field 0x6d contains a 28-byte header and two 32-byte IOHID events.
@@ -66,7 +66,7 @@ fn button_entry_keeps_its_native_press_and_click_slop() {
     };
     assert!(matches!(
         portal.step(sample, USERS),
-        PortalStep::Swallow { .. }
+        PortalStep::Hold { .. }
     ));
     sample.kind = PortalEventKind::Up(0);
     sample.motion = PortalMotion::Quartz((0., 0.));
@@ -99,7 +99,7 @@ fn relative_drag_keeps_hardware_and_event_aligned_after_a_reversal() {
 }
 
 #[test]
-fn quartz_motion_only_warps_across_a_display_seam() {
+fn quartz_motion_keeps_its_origin_until_a_seam_or_button_transition() {
     let motion = PortalMotion::Quartz((1., 2.));
     let g = PortalGeometry::new(7, 42, IMAGE, DISPLAY, 24., true);
     let raw = (1600., 250.);
@@ -132,15 +132,15 @@ fn quartz_motion_only_warps_across_a_display_seam() {
             no_sample
         ));
     }
-    for kind in [
-        PortalEventKind::Down(0),
-        PortalEventKind::Up(0),
-        PortalEventKind::Scroll,
-    ] {
+    for kind in [PortalEventKind::Down(0), PortalEventKind::Up(0)] {
         assert!(needs_warp(kind, motion, &g, raw, target, || Some(raw)));
-        assert!(!needs_warp(kind, motion, &g, raw, target, || Some(target)));
+        assert!(needs_warp(kind, motion, &g, raw, target, || Some(target)));
         assert!(!needs_warp(kind, motion, &g, target, target, no_sample));
     }
+    let scroll = PortalEventKind::Scroll;
+    assert!(needs_warp(scroll, motion, &g, raw, target, || Some(raw)));
+    let delivered = || Some(target);
+    assert!(!needs_warp(scroll, motion, &g, raw, target, delivered));
 }
 
 #[test]
@@ -162,6 +162,77 @@ fn check_delta(event: &CGEvent, at: Point, target: Point) {
             (got - expected).abs() <= 1.,
             "delta {got}, expected {expected}"
         );
+    }
+}
+
+#[test]
+fn fractional_motion_preserves_every_prefix_and_reverses_to_zero() {
+    let start = (1752.5, -741.5);
+    for kind in [CGEventType::MouseMoved, CGEventType::LeftMouseDragged] {
+        let event = packet(kind, (0, 0), false);
+        let mut deltas = MotionDeltas::new(start);
+        let mut sum = (0., 0.);
+        for i in (1..=1000).chain((0..1000).rev()) {
+            let travel = f64::from(i) * 0.25 * 1280. / 1_052.800_048_828_125;
+            let target = (start.0 + travel, start.1 - travel / 3.);
+            deltas.write(&event, portal_event_kind(kind, &event).unwrap(), target);
+            let p = CGEvent::location(Some(&event));
+            assert!((p.x - target.0).hypot(p.y - target.1) < 0.001);
+            sum.0 += CGEvent::double_value_field(Some(&event), CGEventField::MouseEventDeltaX);
+            sum.1 += CGEvent::double_value_field(Some(&event), CGEventField::MouseEventDeltaY);
+            assert!(
+                (sum.0 - (target.0 - start.0)).abs() <= 0.5,
+                "step {i}: {sum:?}"
+            );
+            assert!(
+                (sum.1 - (target.1 - start.1)).abs() <= 0.5,
+                "step {i}: {sum:?}"
+            );
+        }
+        assert_eq!(sum, (0., 0.));
+    }
+}
+
+#[test]
+fn moving_the_viewer_during_a_drag_updates_limits_and_preserves_travel() {
+    let mut rt = PortalRuntime::new();
+    let time = Stamp(Duration::ZERO);
+    let g = PortalGeometry::new(7, 42, IMAGE, DISPLAY, 24., true);
+    rt.model.set_geometry(Some(g), USERS);
+    let start = rt
+        .model
+        .activate(
+            g,
+            PortalEventKind::Down(0),
+            IMAGE.mid(),
+            time,
+            USERS,
+            vec![],
+        )
+        .unwrap();
+    rt.deltas = MotionDeltas::new(start);
+    rt.model
+        .grab_window(Rect::new(start.0 - 100., start.1 - 20., 480., 280.), start);
+    let kind = PortalEventKind::Drag(0);
+    let event = packet(CGEventType::LeftMouseDragged, (0, 0), false);
+    let mut total = 0.;
+    for (shift, dx, travel) in [(0., 4.125, 8.25), (20., 0.25, -31.25), (20., 500., 260.)] {
+        let moved = PortalGeometry::new(7, 42, IMAGE.offset(shift, 0.), DISPLAY, 24., true);
+        assert_eq!(rt.model.set_geometry(Some(moved), USERS), None);
+        let input = PortalInput {
+            kind,
+            raw: start,
+            motion: PortalMotion::Relative((dx, 0.)),
+            timestamp: time,
+            any_button_down: true,
+        };
+        let PortalStep::Route { target, .. } = rt.model.step(input, USERS) else {
+            panic!("lost drag")
+        };
+        check(target, (start.0 + travel, start.1));
+        rt.deltas.write(&event, kind, target);
+        total += CGEvent::double_value_field(Some(&event), CGEventField::MouseEventDeltaX);
+        assert!((total - travel).abs() <= 0.5);
     }
 }
 
@@ -198,6 +269,7 @@ fn relative_hid_replay_tracks_each_frame_through_drag_reversal_and_exit() {
                 vec![],
             )
             .unwrap();
+        let mut deltas = MotionDeltas::new(at);
         let mut time = Duration::ZERO;
         let mut step = |kind, raw, motion| {
             time += Duration::from_millis(8);
@@ -258,7 +330,7 @@ fn relative_hid_replay_tracks_each_frame_through_drag_reversal_and_exit() {
                     target,
                     (1440. + 2. * (expected.0 - 200.), 2. * (expected.1 - 200.)),
                 );
-                apply_route_event(&event, target, Some(at));
+                deltas.write(&event, kind, target);
                 check_delta(&event, at, target);
                 let routed = CGEvent::location(Some(&event));
                 at = (routed.x, routed.y);

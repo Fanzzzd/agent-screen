@@ -1,4 +1,4 @@
-//! Check native contact and avatar selection on a local Mac.
+//! Check native contact, avatar and window button clicks on a local Mac.
 use agent_screen_model::model::shot_scale;
 use agent_screen_tests::{
     Control, Rect, chat_list_app, e2e_println, hid, json, kill_ours, on_screen, our_binary, out,
@@ -107,22 +107,11 @@ impl List {
     }
 
     fn contacts(&self, state: &Value, size: (f64, f64), x: f64, y: f64, pid: u64) -> Result<()> {
-        for (index, row) in ["bob", "carol", "dave", "alice", "carol", "bob", "dave"]
-            .into_iter()
-            .enumerate()
-        {
+        let play = |dx: f64, dy: f64, operation: &str| -> Result<()> {
             let viewer = self.control.call("debugViewer", json!({}))?;
             ensure!(viewer["display"] == self.id, "Viewer changed displays");
             let image: Rect = serde_json::from_value(viewer["image"].clone())?;
-            let [left, top, width, height]: Rect =
-                serde_json::from_value(state["rows"][row].clone())?;
-            let avatar = index % 2 == 1;
-            let offset = if avatar { 26. } else { width / 2. };
-            let (px, py) = on_screen(image, size, x + left + offset, y + top + height / 2.);
-            let drag = index == 6;
-            let field = if avatar { "profile" } else { "selected" };
-            let before = self.read()?;
-            ensure!(before[field] != row, "already on {field}={row}");
+            let (px, py) = on_screen(image, size, x + dx, y + dy);
             let result = hid(&[
                 "portal",
                 &self.id.to_string(),
@@ -132,15 +121,34 @@ impl List {
                 &image[3].to_string(),
                 &px.to_string(),
                 &py.to_string(),
-                if drag { "drag" } else { "click" },
+                operation,
                 &pid.to_string(),
             ])?;
-            e2e_println!("{index} {row} {result}");
+            e2e_println!("{operation} {result}");
             let after = self.control.call("debugViewer", json!({}))?;
             ensure!(
                 after["portalActive"] == false && after["portalSurrogate"].is_null(),
                 "cursor still inside after exit"
             );
+            Ok(())
+        };
+        for (index, row) in ["bob", "carol", "dave", "alice", "carol", "bob", "dave"]
+            .into_iter()
+            .enumerate()
+        {
+            let [left, top, width, height]: Rect =
+                serde_json::from_value(state["rows"][row].clone())?;
+            let avatar = index % 2 == 1;
+            let offset = if avatar { 26. } else { width / 2. };
+            let drag = index == 6;
+            let field = if avatar { "profile" } else { "selected" };
+            let before = self.read()?;
+            ensure!(before[field] != row, "already on {field}={row}");
+            play(
+                left + offset,
+                top + height / 2.,
+                if drag { "drag" } else { "click" },
+            )?;
             let log = self.wait_up(index)?;
             let up = &log["ups"][index];
             let effect = if drag {
@@ -157,6 +165,14 @@ impl List {
                     && up["pointerInside"] == true
                     && effect,
                 "click {index} expected {field}={row}, observed {log}"
+            );
+        }
+        let [cx, cy]: [f64; 2] = serde_json::from_value(state["close"].clone())?;
+        for count in 1..=3 {
+            play(cx, cy - 3., "close")?;
+            ensure!(
+                self.read()?["closeRequests"] == count,
+                "missed close request {count}"
             );
         }
         Ok(())
