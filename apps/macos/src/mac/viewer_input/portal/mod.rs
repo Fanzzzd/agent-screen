@@ -11,7 +11,7 @@ mod events;
 mod hid;
 mod motion;
 
-pub(super) use desktop::sample_title;
+pub(super) use desktop::sample_hit;
 pub(super) use hid::{handle_hid_event, on_hid_key_down};
 
 use super::portal_cursor;
@@ -46,13 +46,14 @@ pub(super) struct RetryExit {
 
 pub(super) struct PortalRuntime {
     pub(super) model: ViewerPortal,
+    deltas: events::MotionDeltas,
     pub(super) visit: u64,
     pub(super) serial: Option<PortalToken>,
     pub(super) pending_exit: Option<(PortalToken, Point)>,
     pub(super) retry_exit: Option<RetryExit>,
     pub(super) last_occluder_refresh: Option<Instant>,
     held_display: Option<u32>,
-    title: Option<desktop::TitleSample>,
+    hit: Option<desktop::HitSample>,
     press: Option<desktop::Press>,
     pub(super) last_motion_report: Option<Instant>,
 }
@@ -61,19 +62,21 @@ impl PortalRuntime {
     const fn new() -> Self {
         Self {
             model: ViewerPortal::new(),
+            deltas: events::MotionDeltas::new((0., 0.)),
             visit: 0,
             serial: None,
             pending_exit: None,
             retry_exit: None,
             last_occluder_refresh: None,
             held_display: None,
-            title: None,
+            hit: None,
             press: None,
             last_motion_report: None,
         }
     }
 
     fn report(&mut self, display: u32, takes_over: bool, held: bool, press: Option<Point>) {
+        self.last_motion_report = Some(Instant::now());
         self.held_display = held.then_some(display);
         events::notify_main_input(display, takes_over, held, press);
     }
@@ -219,7 +222,7 @@ pub(super) fn complete_exit_locked(
     if let Some(display) = rt.held_display.take() {
         events::notify_main_input(display, false, false, None);
     }
-    rt.title = None;
+    rt.hit = None;
     rt.end_window_tracking(preempted);
     let visit = std::mem::take(&mut rt.visit);
     ACTIVE_VISIT.store(0, Ordering::Release);

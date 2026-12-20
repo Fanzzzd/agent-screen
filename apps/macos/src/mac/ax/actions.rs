@@ -344,8 +344,13 @@ pub(crate) struct CursorRegion {
     pub bounds: Option<Rect>,
 }
 
-/// A failed query does not establish that the hovered control disappeared.
-pub(crate) fn cursor_hint(pid: i32, at: (f64, f64)) -> Result<Option<CursorRegion>, AXError> {
+pub(crate) enum PointerHit {
+    Control(Option<CursorRegion>),
+    Other(Option<Element>),
+}
+
+/// The cursor and the drag owner must refer to the same hit test.
+pub(crate) fn pointer_hit(pid: i32, at: (f64, f64)) -> Result<PointerHit, AXError> {
     use super::ffi::{CURSOR_NAMES, CURSOR_NAMES_ARRAY, multiple_values_result};
     let budget = Budget(std::time::Instant::now() + std::time::Duration::from_millis(20));
     let arm = |element: &AXUIElement| {
@@ -356,7 +361,8 @@ pub(crate) fn cursor_hint(pid: i32, at: (f64, f64)) -> Result<Option<CursorRegio
     };
     let app = application(pid);
     arm(&app)?;
-    let mut current = try_element_at_in(&app, at)?;
+    let leaf = try_element_at_in(&app, at)?;
+    let mut current = leaf.clone();
     for depth in 0..3 {
         let Some(element) = current else { break };
         arm(&element)?;
@@ -367,6 +373,9 @@ pub(crate) fn cursor_hint(pid: i32, at: (f64, f64)) -> Result<Option<CursorRegio
         let shape = match role.to_string().as_str() {
             "AXTextArea" | "AXTextField" | "AXSearchField" => CursorHint::Text,
             "AXLink" => CursorHint::Link,
+            "AXButton" | "AXPopUpButton" | "AXMenuButton" | "AXComboBox" | "AXSlider"
+            | "AXScrollBar" | "AXRow" | "AXCell" | "AXRadioButton" | "AXCheckBox"
+            | "AXSplitter" => return Ok(PointerHit::Control(None)),
             "AXStaticText" | "AXGroup" | "AXImage" if depth < 2 => {
                 arm(&element)?;
                 current = try_element_attribute(&element, "AXParent")?;
@@ -376,9 +385,9 @@ pub(crate) fn cursor_hint(pid: i32, at: (f64, f64)) -> Result<Option<CursorRegio
         };
         let bounds =
             super::window::frame_from(&values[1], &values[2]).filter(|rect| rect.contains(at));
-        return Ok(Some(CursorRegion { shape, bounds }));
+        return Ok(PointerHit::Control(Some(CursorRegion { shape, bounds })));
     }
-    Ok(None)
+    Ok(PointerHit::Other(leaf))
 }
 
 /// A quick role check for a posted click. A slow app must not delay
