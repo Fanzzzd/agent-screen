@@ -31,6 +31,10 @@ fn document() -> ClaimDocument {
             id: 9001,
             owner_pid: 8123,
         }],
+        window_owner_reservations: vec![WindowOwnerReservation {
+            token: "6F1C20D4-37AE-42EF-BDDF-4E4387939DE6".into(),
+            owner_pid: 7422,
+        }],
     }
 }
 
@@ -48,6 +52,7 @@ fn the_wire_names_match_the_swift_provider() {
         "\"displayReservations\"",
         "\"displays\":[{\"id\":42",
         "\"windows\":[{\"id\":9001,\"ownerPID\":8123}]",
+        "\"windowOwnerReservations\":[{\"token\":\"6F1C20D4-37AE-42EF-BDDF-4E4387939DE6\",\"ownerPID\":7422}]",
     ] {
         assert!(json.contains(field), "missing {field} in {json}");
     }
@@ -87,6 +92,14 @@ fn an_incomplete_capability_grants_nothing() {
     )
     .unwrap();
     assert!(capability.supports_version());
+    assert!(!capability.window_owner_reservations);
+    let with_owners: Capability = serde_json::from_str(
+        r#"{"protocol":"omniwm.external-claims","versions":[1],
+            "session":"S","claimsDirectory":"v1/claims",
+            "windowOwnerReservations":true}"#,
+    )
+    .unwrap();
+    assert!(with_owners.window_owner_reservations);
     let mut other = capability;
     other.versions = vec![2];
     assert!(!other.supports_version());

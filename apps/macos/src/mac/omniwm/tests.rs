@@ -13,7 +13,8 @@ fn root() -> tempfile::TempDir {
     fs_err::write(
         root.path().join("capability.json"),
         r#"{"protocol":"omniwm.external-claims","versions":[1],
-            "session":"SESSION-A","claimsDirectory":"v1/claims"}"#,
+            "session":"SESSION-A","claimsDirectory":"v1/claims",
+            "windowOwnerReservations":true}"#,
     )
     .unwrap();
     root
@@ -374,4 +375,43 @@ fn a_dropped_reservation_removes_its_token() {
     assert!(after.display_reservations.is_empty());
     assert_eq!(after.generation, 2);
     drop(provider);
+}
+
+#[test]
+fn a_window_owner_reservation_waits_and_is_removed_on_drop() {
+    let temp = root();
+    let publisher = Arc::new(Publisher::new(temp.path().to_path_buf()));
+    let id = publisher.state.lock().id.clone();
+    let provider = FakeProvider::start(temp.path(), &id);
+    let reservation = publisher.reserve_window_owner(4242).unwrap().unwrap();
+    let document = claim_file(temp.path(), &publisher);
+    assert_eq!(document.window_owner_reservations.len(), 1);
+    assert_eq!(document.window_owner_reservations[0].owner_pid, 4242);
+    let generation = document.generation;
+    drop(reservation);
+    let after = claim_file(temp.path(), &publisher);
+    assert!(after.window_owner_reservations.is_empty());
+    assert_eq!(after.generation, generation + 1);
+    drop(provider);
+}
+
+#[test]
+fn a_provider_without_window_owner_reservations_does_not_make_one() {
+    let temp = root();
+    fs_err::write(
+        temp.path().join("capability.json"),
+        r#"{"protocol":"omniwm.external-claims","versions":[1],
+            "session":"SESSION-A","claimsDirectory":"v1/claims"}"#,
+    )
+    .unwrap();
+    let publisher = Arc::new(Publisher::new(temp.path().to_path_buf()));
+    assert!(publisher.reserve_window_owner(4242).unwrap().is_none());
+    assert!(
+        publisher
+            .state
+            .lock()
+            .desired
+            .window_owner_reservations
+            .is_empty()
+    );
 }

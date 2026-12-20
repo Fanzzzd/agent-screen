@@ -42,6 +42,14 @@ pub struct WindowClaim {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WindowOwnerReservation {
+    pub token: String,
+    #[serde(rename = "ownerPID")]
+    pub owner_pid: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DisplayReservation {
     pub token: String,
     #[serde(rename = "vendorID")]
@@ -67,6 +75,8 @@ pub struct ClaimDocument {
     pub displays: Vec<DisplayClaim>,
     #[serde(default)]
     pub windows: Vec<WindowClaim>,
+    #[serde(default)]
+    pub window_owner_reservations: Vec<WindowOwnerReservation>,
 }
 
 impl ClaimDocument {
@@ -83,6 +93,8 @@ pub struct Capability {
     pub versions: Vec<u32>,
     pub session: String,
     pub claims_directory: String,
+    #[serde(default)]
+    pub window_owner_reservations: bool,
 }
 
 impl Capability {

@@ -54,6 +54,10 @@ impl ProcessOrigin {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one launch handshake orders reservation, cold start, catching, and window opening"
+)]
 pub(super) async fn launch_now(
     core: &Entity<Core>,
     id: DisplayId,
@@ -136,6 +140,10 @@ pub(super) async fn launch_now(
     if !s.was_running {
         claim_cold_start(core, id, pid, start, cx);
     }
+    // OmniWM can admit a first window in the gap between macOS creating it
+    // and the catch claiming its exact ID. Reserve new windows of this
+    // process with the provider before opening or catching its window.
+    let _window_owner = reserve_launch_windows(pid, windowless, cx).await;
     // A starting app takes accessibility observers only once it has set
     // up; until then, try again, and move any window that beats it.
     let catching = Catching {
@@ -162,7 +170,15 @@ pub(super) async fn launch_now(
     }
     // Started hidden: once its windows sit on the display, show them there.
     if !s.was_running && !windowless {
-        show_on_display(pid, s.bounds, cx).await;
+        show_on_display(
+            pid,
+            s.bounds,
+            s.catcher.id,
+            s.before.clone(),
+            s.catcher.tabs.clone(),
+            cx,
+        )
+        .await;
     }
 
     open_window(
@@ -199,6 +215,30 @@ pub(super) async fn launch_now(
         cx,
     )
     .await
+}
+
+async fn reserve_launch_windows(
+    pid: i32,
+    windowless: bool,
+    cx: &mut AsyncApp,
+) -> Option<crate::mac::omniwm::WindowOwnerReservationGuard> {
+    if windowless {
+        return None;
+    }
+    match off(cx, move || crate::mac::omniwm::reserve_window_owner(pid)).await {
+        Ok(Some(owner)) => {
+            tracing::debug!("launch: window owner reservation for pid {pid} applied");
+            Some(owner)
+        }
+        Ok(None) => {
+            tracing::debug!("launch: window owner reservations unsupported");
+            None
+        }
+        Err(error) => {
+            tracing::warn!("launch: OmniWM window owner reservation for pid {pid} failed: {error}");
+            None
+        }
+    }
 }
 
 /// What a launch reads before it starts the app.
@@ -514,6 +554,7 @@ impl Catching<'_> {
     ) -> Option<crate::mac::catch::Catch> {
         let (pid, bounds, hide, asked_for_window) =
             (self.pid, self.bounds, self.hide, self.asked_for_window);
+        let id = self.catcher.id;
         for _ in 0..100 {
             if catch.is_some()
                 || self.single_instance_risk && off(cx, self.process_origin.quit_check(pid)).await
@@ -536,6 +577,7 @@ impl Catching<'_> {
                         }) {
                             if !seen.contains(&window_id)
                                 && !tabs.blocks(WindowTarget { pid, window_id })
+                                && crate::mac::claims::claim(window_id, id)
                                 && let Err(e) =
                                     ax::move_into(WindowTarget { pid, window_id }, bounds)
                             {
@@ -555,14 +597,33 @@ impl Catching<'_> {
     }
 }
 
-async fn show_on_display(pid: i32, bounds: crate::model::Rect, cx: &mut AsyncApp) {
+async fn show_on_display(
+    pid: i32,
+    bounds: crate::model::Rect,
+    display: DisplayId,
+    before: std::collections::HashSet<u32>,
+    tabs: TabGuard,
+    cx: &mut AsyncApp,
+) {
     for _ in 0..150 {
         // Browsers show themselves as they start, which draws their
         // first window on the user's screen: hide them again until it
         // sits on the display.
+        let before = before.clone();
+        let tabs = tabs.clone();
         let moved = off(cx, move || {
             if !app::is_hidden(pid) {
                 app::hide(pid);
+            }
+            // The AX element can lag the WindowServer entry. Claim from the
+            // WindowServer inventory first so OmniWM withholds the window
+            // before its first admission.
+            for window_id in cg::on_screen_ids_where(|p, layer, bounds| {
+                p == pid && layer == 0 && bounds.width > 40.0 && bounds.height > 40.0
+            }) {
+                if !before.contains(&window_id) && !tabs.blocks(WindowTarget { pid, window_id }) {
+                    crate::mac::claims::claim(window_id, display);
+                }
             }
             ax::move_all_into(pid, bounds)
         })

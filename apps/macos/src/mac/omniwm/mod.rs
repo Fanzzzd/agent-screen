@@ -8,7 +8,7 @@ mod tests;
 use agent_screen_model::claims::Claims;
 use agent_screen_model::omniwm_claims::{
     Acknowledgement, Capability, ClaimDocument, DisplayClaim, DisplayReservation, PROTOCOL,
-    ProducerIdentity, StartTime, VERSION, WindowClaim,
+    ProducerIdentity, StartTime, VERSION, WindowClaim, WindowOwnerReservation,
 };
 use fs_err::os::unix::fs::OpenOptionsExt;
 use parking_lot::Mutex;
@@ -38,6 +38,7 @@ pub(super) struct Desired {
     pub(super) reservations: Vec<DisplayReservation>,
     pub(super) displays: Vec<DisplayClaim>,
     pub(super) windows: Vec<WindowClaim>,
+    pub(super) window_owner_reservations: Vec<WindowOwnerReservation>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,6 +187,7 @@ impl Client {
             display_reservations: self.desired.reservations.clone(),
             displays: self.desired.displays.clone(),
             windows: self.desired.windows.clone(),
+            window_owner_reservations: self.desired.window_owner_reservations.clone(),
         };
         write_atomic(
             &self.root.join(&capability.claims_directory),
@@ -399,6 +401,108 @@ impl Publisher {
         )
     }
 
+    fn wait_window_owner(&self, token: &str) -> Result<(), String> {
+        self.wait_loop(
+            &format!("window owner reservation {token}"),
+            || {},
+            |client| {
+                let Some(capability) = read_capability(&client.root) else {
+                    return Ok(None);
+                };
+                if !capability.window_owner_reservations {
+                    return Err(
+                        "OmniWM does not advertise window owner reservations; the launch was not started"
+                            .into(),
+                    );
+                }
+                let Some(last) = client
+                    .last
+                    .as_ref()
+                    .filter(|last| last.session == capability.session)
+                else {
+                    return Ok(None);
+                };
+                if !last
+                    .desired
+                    .window_owner_reservations
+                    .iter()
+                    .any(|r| r.token == token)
+                {
+                    return Ok(None);
+                }
+                let Some(_ack) = client.matching_ack(&capability) else {
+                    return Ok(None);
+                };
+                Ok(Some(()))
+            },
+        )
+    }
+
+    fn reserve_window_owner(
+        self: &Arc<Self>,
+        owner_pid: i32,
+    ) -> Result<Option<WindowOwnerReservationGuard>, String> {
+        let supported = {
+            let client = self.state.lock();
+            read_capability(&client.root)
+                .is_some_and(|capability| capability.window_owner_reservations)
+        };
+        if self.is_stopped() || !supported {
+            return Ok(None);
+        }
+        let token = new_id();
+        {
+            let mut client = self.state.lock();
+            client
+                .desired
+                .window_owner_reservations
+                .push(WindowOwnerReservation {
+                    token: token.clone(),
+                    owner_pid,
+                });
+            match self.write_locked(&mut client) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    client
+                        .desired
+                        .window_owner_reservations
+                        .retain(|r| r.token != token);
+                    return Ok(None);
+                }
+                Err(error) => {
+                    client
+                        .desired
+                        .window_owner_reservations
+                        .retain(|r| r.token != token);
+                    return Err(error);
+                }
+            }
+        }
+        if let Err(error) = self.wait_window_owner(&token) {
+            self.release_window_owner(&token);
+            return Err(error);
+        }
+        Ok(Some(WindowOwnerReservationGuard {
+            publisher: Arc::clone(self),
+            token,
+            armed: true,
+        }))
+    }
+
+    fn release_window_owner(&self, token: &str) {
+        let mut client = self.state.lock();
+        let before = client.desired.window_owner_reservations.len();
+        client
+            .desired
+            .window_owner_reservations
+            .retain(|r| r.token != token);
+        if client.desired.window_owner_reservations.len() != before
+            && let Err(error) = self.write_locked(&mut client)
+        {
+            tracing::warn!("omniwm: {error}");
+        }
+    }
+
     fn reserve_display(
         self: &Arc<Self>,
         name: &str,
@@ -458,6 +562,21 @@ pub(crate) struct Reservation {
     token: String,
     serial_number: u32,
     armed: bool,
+}
+
+pub(crate) struct WindowOwnerReservationGuard {
+    publisher: Arc<Publisher>,
+    token: String,
+    armed: bool,
+}
+
+impl Drop for WindowOwnerReservationGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.publisher.release_window_owner(&self.token);
+        }
+    }
 }
 
 impl Reservation {
@@ -533,6 +652,7 @@ pub(crate) fn sync_from_claims(claims: &Claims) {
         reservations: client.desired.reservations.clone(),
         displays,
         windows,
+        window_owner_reservations: client.desired.window_owner_reservations.clone(),
     };
     if desired != client.desired {
         client.desired = desired;
@@ -564,9 +684,27 @@ pub(crate) fn reserve_display(name: &str, serial: u32) -> Result<Option<Reservat
     publisher().reserve_display(name, serial)
 }
 
+pub(crate) fn reserve_window_owner(
+    owner_pid: i32,
+) -> Result<Option<WindowOwnerReservationGuard>, String> {
+    publisher().reserve_window_owner(owner_pid)
+}
+
 pub(crate) fn wait_window(window: u32) -> Result<(), String> {
+    let started = Instant::now();
     let refresh = || crate::mac::claims::omniwm_sync();
-    publisher().wait_window(window, refresh)
+    let result = publisher().wait_window(window, refresh);
+    match &result {
+        Ok(()) => tracing::debug!(
+            "omniwm: window {window} claim applied after {} ms",
+            started.elapsed().as_millis()
+        ),
+        Err(error) => tracing::warn!(
+            "omniwm: window {window} claim not applied after {} ms: {error}",
+            started.elapsed().as_millis()
+        ),
+    }
+    result
 }
 
 pub(crate) fn confirm_display(
