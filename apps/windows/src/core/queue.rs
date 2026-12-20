@@ -259,13 +259,18 @@ impl WindowsCore {
     }
 
     pub(super) fn unregister_queue_display(&self, display_id: u64) {
-        unregister_queue_display_locked(&self.queue_state, display_id);
+        let mut qs = self.queue_state.lock();
+        let now = qs.now_ms();
+        qs.queue.end_display(to_model_display_id(display_id), now);
+        self.loan_cancel.trigger();
+        reconcile_queue(&mut qs, now);
     }
 
     pub(super) fn disconnect_queue_connection(&self, connection: u64) {
         let mut qs = self.queue_state.lock();
         let now = qs.now_ms();
         qs.queue.disconnect(connection, now);
+        self.loan_cancel.trigger();
         reconcile_queue(&mut qs, now);
     }
 
@@ -340,11 +345,24 @@ impl WindowsCore {
             Some(other) => format!("pid:{target_pid}+{other}:{operation}"),
             None => format!("pid:{target_pid}:{operation}"),
         };
-        let request_id =
+        let permit =
             self.admit_foreground_loan(managed, policy, &op_key, reason, purpose, expect_seconds)?;
-        let _loan_guard = ActiveLoanGuard::enter(self, request_id);
-        let permit = LoanPermit::new_authorized_with_cancel(request_id, self.loan_cancel.clone());
+        let _loan_guard = ActiveLoanGuard::enter(self, permit.request_id());
         op(&permit)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admit_test_foreground_permit(
+        &self,
+        connection: u64,
+        display_id: i64,
+        target_pid: u32,
+        operation: &str,
+    ) -> Result<LoanPermit, CoreError> {
+        let managed = self.owned_display(connection, display_id)?;
+        let policy = self.check_target_policy(target_pid)?;
+        let op_key = format!("pid:{target_pid}:{operation}");
+        self.admit_foreground_loan(&managed, policy, &op_key, "test loan".into(), None, None)
     }
 
     fn admit_foreground_loan(
@@ -355,7 +373,7 @@ impl WindowsCore {
         reason: String,
         purpose: Option<&str>,
         expect_seconds: Option<u64>,
-    ) -> Result<RequestId, CoreError> {
+    ) -> Result<LoanPermit, CoreError> {
         let ask_only = policy.blocks_background();
         let display = to_model_display_id(managed.display_id);
         let unrestricted = self.queue_state.lock().setting.unrestricted;
@@ -457,7 +475,13 @@ impl WindowsCore {
         };
 
         if started == Some(req_id) && qs.queue.may_send(req_id, &owner) {
-            Ok(req_id)
+            // Mint the permit while still holding `queue_state` so any subsequent
+            // Takeover, Stop Autonomy, or physical-input cancellation that acquires
+            // `queue_state` is guaranteed to advance the epoch past this snapshot.
+            Ok(LoanPermit::new_authorized_with_cancel(
+                req_id,
+                self.loan_cancel.clone(),
+            ))
         } else {
             let waiting_on = match decision {
                 Decision::AskPath => "userApproval",

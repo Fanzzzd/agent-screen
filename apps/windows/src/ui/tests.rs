@@ -203,6 +203,40 @@ fn loan_permit_wait_is_immediately_interrupted_on_cancel() {
 }
 
 #[test]
+fn takeover_right_after_loan_admission_cancels_minted_permit() {
+    let (_backend, core, display_id) = setup_core_with_display();
+    let disp_i64 = i64::try_from(display_id).expect("display_id");
+
+    // Enqueue and approve a foreground loan on display_id.
+    let err = core
+        .admit_test_foreground_permit(1, disp_i64, 42, "hold_key:a")
+        .expect_err("first request in Ask mode queues");
+    assert_eq!(err.code, "input_pending");
+    let snap = core.ui_snapshot().queue;
+    let ids: Vec<u64> = snap.pending.iter().map(|i| i.request_id).collect();
+    assert!(core.allow_input_queue_reviewed(snap.approval, &ids));
+
+    // Admission mints the permit under `queue_state` lock, then releases the lock.
+    let permit = core
+        .admit_test_foreground_permit(1, disp_i64, 42, "hold_key:a")
+        .expect("approved foreground loan must admit");
+    assert!(!permit.is_cancelled());
+
+    // Interleaving: Takeover runs immediately after admission returns and BEFORE
+    // the input backend executes `op(&permit)`.
+    core.set_takeover(display_id, true)
+        .expect("set_takeover succeeds");
+
+    assert!(
+        permit.is_cancelled(),
+        "permit minted under admission lock must observe Takeover fired right after admission"
+    );
+    let start = Instant::now();
+    assert!(permit.wait_or_cancel(Duration::from_secs(10)));
+    assert!(start.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
 fn approval_and_decline_require_every_affected_request_to_be_reviewed() {
     let backend = SemanticMockBackend::with_primary_and_window();
     let core = WindowsCore::with_backend(backend.clone());

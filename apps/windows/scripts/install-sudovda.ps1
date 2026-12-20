@@ -240,7 +240,7 @@ if ($PSCmdlet.ShouldProcess($resolvedInf, "Stage SudoVDA driver package via pnpu
     }
 }
 
-$existingDevices = Get-SudoVdaDevices
+$existingDevices = @(Get-SudoVdaDevices)
 $needCreateDevice = ($existingDevices.Count -eq 0)
 $deviceAction = if ($needCreateDevice) {
     "Create root-enumerated device ($HardwareId) and bind SudoVDA driver"
@@ -261,7 +261,7 @@ if ($PSCmdlet.ShouldProcess($HardwareId, $deviceAction)) {
 }
 
 if (-not $WhatIfPreference) {
-    $devicesAfter = Get-SudoVdaDevices
+    $devicesAfter = @(Get-SudoVdaDevices)
     if ($devicesAfter.Count -eq 0) {
         throw "Root-enumerated device '$HardwareId' was not found after installation."
     }

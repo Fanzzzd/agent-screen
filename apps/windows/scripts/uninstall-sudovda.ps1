@@ -33,13 +33,13 @@ $rebootRequired = $false
 $oemInfs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 
 # 1. Record signed driver OEM INFs before device removal, plus all driver store packages via DISM.
+# Match strictly on SudoVDA hardware/device/INF identity (never provider name alone).
 $signedDrivers = @(Get-CimInstance -ClassName Win32_PnPSignedDriver)
 foreach ($drv in $signedDrivers) {
     $hwId = [string]$drv.HardwareID
     $devName = [string]$drv.DeviceName
-    $provider = [string]$drv.DriverProviderName
     $infName = [string]$drv.InfName
-    if (($hwId -match "(?i)sudovda" -or $devName -match "(?i)sudovda" -or $provider -match "(?i)sudomaker|sudovda") -and
+    if (($hwId -ieq $HardwareId -or $hwId -match "(?i)sudovda" -or $devName -match "(?i)sudovda") -and
         $infName -match "(?i)^oem\d+\.inf$") {
         [void]$oemInfs.Add($infName)
     }
@@ -48,9 +48,8 @@ foreach ($drv in $signedDrivers) {
 $dismDrivers = @(Get-WindowsDriver -Online)
 foreach ($drv in $dismDrivers) {
     $orig = [string]$drv.OriginalFileName
-    $provider = [string]$drv.ProviderName
     $published = [string]$drv.Driver
-    if (($orig -match "(?i)sudovda" -or $provider -match "(?i)sudomaker|sudovda") -and
+    if ($orig -match "(?i)(?:^|[\\/])sudovda[^\\/]*\.inf$" -and
         $published -match "(?i)^oem\d+\.inf$") {
         [void]$oemInfs.Add($published)
     }
@@ -78,7 +77,7 @@ foreach ($dev in $devices) {
 # 3. Uninstall and delete all matching OEM INF packages from the Windows driver store.
 
 $removedPackages = 0
-foreach ($oemInf in ($oemInfs | Sort-Object)) {
+foreach ($oemInf in @($oemInfs | Sort-Object)) {
     if ($PSCmdlet.ShouldProcess($oemInf, "Uninstall and delete SudoVDA driver package")) {
         & pnputil /delete-driver $oemInf /uninstall /force
         if ($LASTEXITCODE -eq 3010) {
