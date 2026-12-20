@@ -283,6 +283,26 @@ impl LinuxDisplay {
         self.in_takeover.load(Ordering::Acquire)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn ui_takeover_state(&self) -> (bool, bool, Option<String>) {
+        let state = self.takeover.lock();
+        (
+            self.in_takeover.load(Ordering::Acquire),
+            state.user_takeover,
+            state.help_reason.clone(),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn client_name(&self) -> String {
+        self.client.lock().clone()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn display_env(&self) -> crate::linux::DisplayEnv {
+        self.compositor.lock().env.clone()
+    }
+
     /// Atomically snapshot `(in_takeover, has_open_help, last_resolution)` under the Takeover lock.
     pub(crate) fn takeover_snapshot(&self) -> (bool, bool, Option<&'static str>) {
         let state = self.takeover.lock();
@@ -339,6 +359,8 @@ impl LinuxDisplay {
             ended
         };
         if ended_takeover {
+            #[cfg(target_os = "linux")]
+            self.input.cancel_all();
             self.takeover_notify.notify_waiters();
         }
         Ok(())
@@ -359,9 +381,7 @@ impl LinuxDisplay {
             }
         }
         #[cfg(target_os = "linux")]
-        if to_user {
-            self.input.cancel_all();
-        }
+        self.input.cancel_all();
         self.takeover_notify.notify_waiters();
     }
 

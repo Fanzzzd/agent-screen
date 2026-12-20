@@ -151,31 +151,7 @@ async fn accept_connection(stream: UnixStream, connection: u64, shared: Arc<Shar
     let first = String::from_utf8_lossy(&bytes).into_owned();
     match agent_screen_mcp::pipe::first_line(&first) {
         FirstLine::Pipe(hello) => {
-            tracing::info!(
-                "control: pipe {} (parent {}) on connection {connection}",
-                hello.client.pid,
-                hello.parent_pid
-            );
-            if writer
-                .write_all(&agent_screen_mcp::pipe::accept_line())
-                .await
-                .is_ok()
-            {
-                let closed = CancellationToken::new();
-                let link = in_process_link(shared.clone(), closed.clone());
-                let reader = UntilEnd {
-                    inner: reader,
-                    closed: closed.clone(),
-                };
-                let client = agent_screen_mcp::host::Client::piped(hello);
-                let ledger = shared.ledger.clone();
-                if let Err(error) =
-                    agent_screen_mcp::host::serve(reader, writer, client, link, ledger).await
-                {
-                    tracing::info!("control: pipe {connection} ended: {error}");
-                }
-                closed.cancel();
-            }
+            serve_pipe(reader, writer, hello, connection, shared).await;
         }
         FirstLine::Refused(reply) => {
             writer.write_all(&reply).await.ok();
@@ -184,6 +160,39 @@ async fn accept_connection(stream: UnixStream, connection: u64, shared: Arc<Shar
             serve_v1(reader, writer, Some(first), connection, shared, None).await;
         }
     }
+}
+
+async fn serve_pipe(
+    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    mut writer: tokio::net::unix::OwnedWriteHalf,
+    hello: agent_screen_mcp::pipe::Hello,
+    connection: u64,
+    shared: Arc<Shared>,
+) {
+    tracing::info!(
+        "control: pipe {} (parent {}) on connection {connection}",
+        hello.client.pid,
+        hello.parent_pid
+    );
+    if writer
+        .write_all(&agent_screen_mcp::pipe::accept_line())
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let closed = CancellationToken::new();
+    let link = in_process_link(shared.clone(), closed.clone());
+    let reader = UntilEnd {
+        inner: reader,
+        closed: closed.clone(),
+    };
+    let client = agent_screen_mcp::host::Client::piped(hello);
+    let ledger = shared.ledger.clone();
+    if let Err(error) = agent_screen_mcp::host::serve(reader, writer, client, link, ledger).await {
+        tracing::info!("control: pipe {connection} ended: {error}");
+    }
+    closed.cancel();
 }
 
 fn in_process_link(shared: Arc<Shared>, closed: CancellationToken) -> AppLink {

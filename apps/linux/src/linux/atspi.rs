@@ -253,7 +253,6 @@ pub(crate) async fn perform_action(
 
 /// Return `true` when the currently focused accessible element in `window` is a
 /// password field (`ATSPI_ROLE_PASSWORD_TEXT`).
-#[expect(dead_code, reason = "used by future password/secrecy audit hooks")]
 pub(crate) async fn is_password_focused(atspi_address: &str, window: &SwayWindow) -> bool {
     let Ok(conn) = connect_atspi(atspi_address).await else {
         return false;

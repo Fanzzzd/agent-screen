@@ -3,6 +3,8 @@
 
 pub(crate) mod display;
 #[cfg(target_os = "linux")]
+pub(crate) mod ui_api;
+#[cfg(target_os = "linux")]
 pub(crate) mod windows;
 
 use self::display::LinuxDisplay;
@@ -26,6 +28,8 @@ pub(crate) struct Core {
     inner: Mutex<CoreState>,
     #[cfg(target_os = "linux")]
     persist_lock: Mutex<()>,
+    #[cfg(target_os = "linux")]
+    ui_rev: tokio::sync::watch::Sender<u64>,
 }
 
 struct CoreState {
@@ -41,6 +45,8 @@ struct CoreState {
 
 impl Core {
     pub(crate) fn new() -> Arc<Self> {
+        #[cfg(target_os = "linux")]
+        let (ui_rev, _) = tokio::sync::watch::channel(0_u64);
         Arc::new(Self {
             inner: Mutex::new(CoreState {
                 next_id: 1,
@@ -54,7 +60,19 @@ impl Core {
             }),
             #[cfg(target_os = "linux")]
             persist_lock: Mutex::new(()),
+            #[cfg(target_os = "linux")]
+            ui_rev,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn subscribe_ui(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.ui_rev.subscribe()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn notify_ui(&self) {
+        self.ui_rev.send_modify(|rev| *rev = rev.saturating_add(1));
     }
 
     #[cfg(target_os = "linux")]
@@ -113,6 +131,7 @@ impl Core {
         };
         entries.sort_by_key(|m| m.display_id);
         crate::state::save_displays(&entries);
+        self.notify_ui();
     }
 
     pub(crate) fn bind_connection_session(&self, connection: u64, session_key: &str) {
