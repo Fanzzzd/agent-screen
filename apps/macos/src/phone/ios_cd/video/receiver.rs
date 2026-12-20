@@ -10,6 +10,7 @@ use idevice::services::core_device::display_stream::{
     build_keyframe_request, build_liveness, build_rctl, is_rtcp,
 };
 use idevice::tcp::handle::UdpSocketHandle;
+use objc2_core_video::{CVPixelBufferGetHeight, CVPixelBufferGetWidth};
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -176,8 +177,8 @@ impl VideoReceiver {
                 continue;
             }
             if let Some(pb) = outcome.buffer {
-                let w = u32::try_from(pb.get_width()).unwrap_or(u32::MAX);
-                let h = u32::try_from(pb.get_height()).unwrap_or(u32::MAX);
+                let w = u32::try_from(CVPixelBufferGetWidth(&pb)).unwrap_or(u32::MAX);
+                let h = u32::try_from(CVPixelBufferGetHeight(&pb)).unwrap_or(u32::MAX);
                 let cb = {
                     let current = self.parts.frame_cb.lock();
                     let Some(cb) = current.as_ref() else { return };

@@ -342,13 +342,18 @@ fn start_app(cx: &mut App, reopen_setup: bool) {
     core::watch_colorsync(core.clone(), cx);
     core::watch_idle(core.clone(), cx);
     core::watch_uc(core.clone(), cx);
-    if let Err(error) = ui::shell::start(&core, reopen_setup, cx) {
-        tracing::error!("Agent Screen: UI failed: {error}");
-    }
-    start_web_preview(cx);
-    mac::update::start();
-    app_menu(cx);
-    start_control_socket(core, cx);
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        if let Err(error) = ui::shell::start(&core, reopen_setup, cx).await {
+            tracing::error!("Agent Screen: UI failed: {error}");
+        }
+        cx.update(|cx| {
+            start_web_preview(cx);
+            mac::update::start();
+            app_menu(cx);
+            start_control_socket(core, cx);
+        });
+    })
+    .detach();
 }
 
 fn start_web_preview(cx: &mut App) {

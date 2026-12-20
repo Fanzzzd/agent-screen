@@ -10,7 +10,7 @@ use agent_screen_model::phone::{
 use agent_screen_model::phone_caps::PointerMode;
 use gpui::{
     App, Context, InteractiveElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ScrollDelta, ScrollWheelEvent, TouchPhase, WeakEntity, Window,
+    MouseUpEvent, ScrollDelta, ScrollEvent, TouchPhase, WeakEntity, Window,
 };
 use std::time::Instant;
 
@@ -60,7 +60,7 @@ impl Viewer {
                     viewer.phone_release(&pid_up, pointer_mode, screen_size, ev, cx);
                 }),
             )
-            .on_scroll_wheel(cx.listener(move |viewer, ev: &ScrollWheelEvent, _, cx| {
+            .on_scroll(cx.listener(move |viewer, ev: &ScrollEvent, _, cx| {
                 if available {
                     viewer.phone_scroll(&pid_scroll, ev, screen_size, cx);
                 }
@@ -127,7 +127,7 @@ impl Viewer {
     fn phone_scroll(
         &mut self,
         pid: &PhoneId,
-        ev: &ScrollWheelEvent,
+        ev: &ScrollEvent,
         screen_size: (u32, u32),
         cx: &mut App,
     ) {

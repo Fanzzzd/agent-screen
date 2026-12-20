@@ -8,7 +8,6 @@ pub(crate) use decoder::center_strip_hash_and_luma;
 pub(crate) use stats::{StreamNegotiationMeta, VideoStats};
 
 use super::session::is_media_busy;
-use core_video::pixel_buffer::CVPixelBuffer;
 use decoder::CdVideoDecoder;
 use idevice::ReadWrite;
 use idevice::services::core_device::display_stream::{
@@ -18,6 +17,8 @@ use idevice::services::core_device::display_stream::{
 };
 use idevice::services::rsd::RsdHandshake;
 use idevice::tcp::handle::{AdapterHandle, UdpSocketHandle};
+use objc2_core_foundation::CFRetained;
+use objc2_core_video::CVPixelBuffer;
 use parking_lot::Mutex;
 use receiver::{LIVENESS_INTERVAL, ReceiverParts, VideoReceiver};
 use std::sync::Arc;
@@ -30,7 +31,7 @@ const OUR_AUDIO_SSRC: u32 = 0x1234_5679;
 const RTCP_CNAME: &str = "agent-screen@host";
 
 /// Callback receiving each hardware-decoded `420f` `IOSurface`-backed `CVPixelBuffer`.
-pub(crate) type FrameCallback = Arc<dyn Fn(CVPixelBuffer) + Send + Sync>;
+pub(crate) type FrameCallback = Arc<dyn Fn(CFRetained<CVPixelBuffer>) + Send + Sync>;
 
 /// Running `com.apple.coredevice.displayservice` audio+video stream with RTCP feedback
 /// and VideoToolbox HEVC decoding.

@@ -537,10 +537,6 @@ fn only_explicit_single_right_clicks_can_request_a_context_menu() {
 }
 
 #[test]
-#[expect(
-    clippy::float_cmp,
-    reason = "exact float equality in wait rounding test"
-)]
 fn the_wait_is_reported_in_tenths_of_a_second() {
     assert_eq!(waited_seconds(1_000, 13_470), 12.4);
     assert_eq!(waited_seconds(5_000, 4_000), 0.0);

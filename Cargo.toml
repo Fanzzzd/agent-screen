@@ -48,9 +48,9 @@ tracing = "0.1"
 tracing-log = "0.2"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 
-# Frames present off the main thread; see vendor/gpui_apple/Cargo.toml.
-[patch."https://github.com/zed-industries/zed"]
-gpui_apple = { path = "vendor/gpui_apple" }
+# Continuous superellipse corners in Metal shaders; see vendor/gpui_renderer_metal/Cargo.toml.
+[patch."https://github.com/zed-industries/gpui"]
+gpui_renderer_metal = { path = "vendor/gpui_renderer_metal" }
 
 # Skip full variable debuginfo for faster local incremental builds while keeping
 # file names and line numbers in backtraces (same strategy as astral-sh/uv#21546).
@@ -73,9 +73,10 @@ debug = 0
 # draw at near-release speed without forcing opt-level = 2 on unrelated crates.
 [profile.dev.package]
 gpui = { opt-level = 2, debug = 0 }
-gpui_apple = { opt-level = 2, debug = 0 }
-gpui_macos = { opt-level = 2, debug = 0 }
 gpui_platform = { opt-level = 2, debug = 0 }
+gpui_platform_apple = { opt-level = 2, debug = 0 }
+gpui_platform_macos = { opt-level = 2, debug = 0 }
+gpui_renderer_metal = { opt-level = 2, debug = 0 }
 taffy = { opt-level = 2, debug = 0 }
 etagere = { opt-level = 2, debug = 0 }
 image = { opt-level = 2, debug = 0 }
@@ -101,6 +102,7 @@ all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 
 # uv's pedantic allows (high noise, low signal)
+assert_is_empty = "allow"
 if_not_else = "allow"
 implicit_hasher = "allow"
 map_unwrap_or = "allow"

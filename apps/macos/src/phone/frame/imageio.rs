@@ -12,8 +12,8 @@ use core_foundation::data::CFData;
 use core_foundation::dictionary::CFDictionary;
 use core_foundation::number::CFNumber;
 use core_foundation::string::CFString;
-use core_video::pixel_buffer::CVPixelBuffer;
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
+use objc2_core_video::CVPixelBuffer;
 use std::ffi::c_void;
 
 // kCGBitmapByteOrder32Little (2 << 12) | kCGImageAlphaNoneSkipFirst (6) -> native BGRA8.
@@ -184,7 +184,7 @@ fn draw_to_420f(
     cg_image: *const c_void,
     dst_w: usize,
     dst_h: usize,
-) -> Result<CVPixelBuffer, String> {
+) -> Result<CFRetained<CVPixelBuffer>, String> {
     let (space, _space_guard) = draw_space(cg_image)?;
     let bytes_per_row = aligned_bytes_per_row(dst_w);
     with_scratch(bytes_per_row * dst_h, |buf| {
@@ -218,7 +218,7 @@ fn draw_to_420f(
 pub(super) fn decode(
     bytes: &[u8],
     max_dim: Option<usize>,
-) -> Result<(CVPixelBuffer, usize, usize), String> {
+) -> Result<(CFRetained<CVPixelBuffer>, usize, usize), String> {
     let cf_data = CFData::from_buffer(bytes);
     let no_cache_opts =
         CFDictionary::from_CFType_pairs(&[cf_bool_pair("kCGImageSourceShouldCache", false)]);

@@ -10,10 +10,15 @@
 
 use agent_screen_model::hidden::{CellRect, hidden_rects, still_diff};
 use agent_screen_model::phone::visible_frame;
-use core_video::pixel_buffer::{CVPixelBuffer, kCVPixelBufferLock_ReadOnly};
 use idevice::IdeviceService;
 use idevice::provider::IdeviceProvider;
 use idevice::services::lockdown::LockdownClient;
+use objc2_core_video::{
+    CVPixelBuffer, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
+    CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane, CVPixelBufferGetWidth,
+    CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+    CVPixelBufferUnlockBaseAddress,
+};
 
 use crate::phone::stream::SendPixelBuffer;
 
@@ -61,24 +66,34 @@ pub(crate) async fn is_locked(udid: &str) -> Result<bool, String> {
 
 /// Plane 0 (luma) of a `420f` buffer, locked for reading while `f` runs.
 fn with_luma<R>(pb: &CVPixelBuffer, f: impl FnOnce(&[u8], usize, usize, usize) -> R) -> Option<R> {
-    if pb.lock_base_address(kCVPixelBufferLock_ReadOnly) != 0 {
+    struct ReadLock<'a>(&'a CVPixelBuffer);
+    impl Drop for ReadLock<'_> {
+        fn drop(&mut self) {
+            // SAFETY: matches the successful `CVPixelBufferLockBaseAddress` call below.
+            unsafe {
+                CVPixelBufferUnlockBaseAddress(self.0, CVPixelBufferLockFlags::ReadOnly);
+            }
+        }
+    }
+
+    // SAFETY: `pb` is a valid CVPixelBuffer; `_lock` unlocks it on all exit paths.
+    if unsafe { CVPixelBufferLockBaseAddress(pb, CVPixelBufferLockFlags::ReadOnly) } != 0 {
         return None;
     }
-    // SAFETY: the base address is locked above, and plane 0 exists in every
-    // `420f` buffer; a null result is checked before use.
-    let base = unsafe { pb.get_base_address_of_plane(0) } as *const u8;
+    let _lock = ReadLock(pb);
+    let base = CVPixelBufferGetBaseAddressOfPlane(pb, 0)
+        .cast::<u8>()
+        .cast_const();
     let (stride, w, h) = (
-        pb.get_bytes_per_row_of_plane(0),
-        pb.get_width_of_plane(0),
-        pb.get_height_of_plane(0),
+        CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
+        CVPixelBufferGetWidthOfPlane(pb, 0),
+        CVPixelBufferGetHeightOfPlane(pb, 0),
     );
-    let out = (!base.is_null() && stride >= w && w > 0 && h > 0).then(|| {
+    (!base.is_null() && stride >= w && w > 0 && h > 0).then(|| {
         // SAFETY: the base address is locked and holds `h` rows of `stride` bytes.
         let data = unsafe { std::slice::from_raw_parts(base, stride * h) };
         f(data, stride, w, h)
-    });
-    pb.unlock_base_address(kCVPixelBufferLock_ReadOnly);
-    out
+    })
 }
 
 /// The parts of `shot` the stream lacks, in the screenshot's pixels, from
@@ -94,14 +109,14 @@ pub(crate) fn hidden_in(
     after: &CVPixelBuffer,
     shot: &CVPixelBuffer,
 ) -> Vec<(f32, f32, f32, f32)> {
-    let (sw, sh) = (shot.get_width(), shot.get_height());
-    let (fw, fh) = (after.get_width(), after.get_height());
+    let (sw, sh) = (CVPixelBufferGetWidth(shot), CVPixelBufferGetHeight(shot));
+    let (fw, fh) = (CVPixelBufferGetWidth(after), CVPixelBufferGetHeight(after));
     if sw == 0
         || sh == 0
         || fw == 0
         || fh == 0
-        || before.get_width() != fw
-        || before.get_height() != fh
+        || CVPixelBufferGetWidth(before) != fw
+        || CVPixelBufferGetHeight(before) != fh
     {
         return Vec::new();
     }

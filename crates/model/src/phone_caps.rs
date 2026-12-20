@@ -607,10 +607,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "exact pixel coordinates and input deltas are part of this test"
-    )]
     fn ios_edge_back_path_swipes_from_left_edge_at_vertical_midpoint() {
         let ((x1, y1), (x2, y2)) = ios_edge_back_path((1179, 2556));
         assert_eq!(x1, 6.0);

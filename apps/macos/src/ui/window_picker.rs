@@ -295,7 +295,7 @@ impl WindowPicker {
             .entry(pid)
             .or_insert_with(|| {
                 crate::mac::native::app_icon_png(pid, 16.)
-                    .map(|png| Arc::new(Image::from_bytes(ImageFormat::Png, png)))
+                    .map(|png| Arc::new(Image::from_bytes(ImageFormat::PNG, png)))
             })
             .clone()
     }

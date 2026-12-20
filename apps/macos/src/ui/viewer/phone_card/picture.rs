@@ -9,12 +9,13 @@ use crate::phone::setup::SetupPlan;
 use crate::ui::kit::paint_corner_mask;
 use crate::ui::theme::{self, Theme};
 use agent_screen_model::phone::PhoneSession;
-use core_video::pixel_buffer::CVPixelBuffer;
 use gpui::{
     Bounds, Context, InteractiveElement, IntoElement, ParentElement, Role,
     StatefulInteractiveElement, Styled, Window, canvas, div, point, prelude::FluentBuilder, px,
     svg,
 };
+use objc2_core_foundation::CFRetained;
+use objc2_core_video::CVPixelBuffer;
 
 impl Viewer {
     /// The phone's screen. It sits straight on the card, inset on each
@@ -23,7 +24,7 @@ impl Viewer {
     pub(super) fn phone_screen(
         &self,
         phone: &PhoneSession,
-        frame: Option<CVPixelBuffer>,
+        frame: Option<CFRetained<CVPixelBuffer>>,
         size: (f64, f64),
         screen_size: (u32, u32),
         theme: &Theme,
@@ -117,7 +118,7 @@ impl Viewer {
     fn phone_picture(
         &self,
         phone: &PhoneSession,
-        frame: Option<CVPixelBuffer>,
+        frame: Option<CFRetained<CVPixelBuffer>>,
         setup_preview: Option<SetupPlan>,
         theme: &Theme,
     ) -> gpui::AnyElement {

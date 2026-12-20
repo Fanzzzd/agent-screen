@@ -4,8 +4,9 @@ use super::control::Wire;
 use super::{Session, is_live};
 use crate::phone::android;
 use agent_screen_model::scrcpy::TouchAction;
-use core_foundation::base::TCFType;
-use core_video::pixel_buffer::CVPixelBufferRef;
+use objc2_core_video::{
+    CVPixelBuffer, CVPixelBufferGetPixelFormatType, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+};
 use parking_lot::Mutex;
 use std::ffi::c_void;
 use std::io::Write as _;
@@ -92,14 +93,14 @@ fn live_one(serial: &str) {
 
 /// Start a session on `serial` and wait for its first decoded frame.
 fn start(serial: &str, size: (u32, u32), frames: &Arc<Frames>) -> Session {
-    use core_video::pixel_buffer::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
     let started = Instant::now();
     let session = {
         let frames = frames.clone();
         Session::start(serial, move |pb| {
             // SAFETY: `pb` is a live pixel buffer for the whole callback.
-            let surface = unsafe { CVPixelBufferGetIOSurface(pb.as_concrete_TypeRef()) };
-            let ok = pb.get_pixel_format() == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            let surface = unsafe { CVPixelBufferGetIOSurface(&raw const *pb) };
+            let ok = CVPixelBufferGetPixelFormatType(&pb)
+                == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
                 && !surface.is_null();
             if !ok {
                 frames.bad.fetch_add(1, Ordering::Relaxed);
@@ -255,5 +256,5 @@ fn input_latency(serial: &str, size: (u32, u32), arrivals: &Mutex<Vec<Instant>>)
 }
 
 unsafe extern "C" {
-    fn CVPixelBufferGetIOSurface(pb: CVPixelBufferRef) -> *const c_void;
+    fn CVPixelBufferGetIOSurface(pb: *const CVPixelBuffer) -> *const c_void;
 }

@@ -7,11 +7,11 @@ use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::CFDictionary;
 use core_foundation::number::CFNumber;
 use core_foundation::string::CFString;
-use core_video::pixel_buffer::{
-    CVPixelBuffer, CVPixelBufferRef, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-};
+use objc2_core_foundation::CFRetained;
+use objc2_core_video::{CVPixelBuffer, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange};
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::ptr::NonNull;
 
 pub(super) const BGRA_PERMUTE_TO_ARGB: [u8; 4] = [3, 2, 1, 0];
 pub(super) const RGBA_PERMUTE_TO_ARGB: [u8; 4] = [3, 0, 1, 2];
@@ -23,7 +23,7 @@ unsafe extern "C" {
         height: usize,
         src_bpr: usize,
         permute: *const u8,
-        dst_pb: CVPixelBufferRef,
+        dst_pb: *mut CVPixelBuffer,
     ) -> i32;
     fn ASScalePixelsARGB8888(
         src: *const u8,
@@ -50,7 +50,7 @@ unsafe extern "C" {
         height: usize,
         pixel_format: u32,
         pixel_buffer_attributes: *const c_void,
-        pixel_buffer_out: *mut CVPixelBufferRef,
+        pixel_buffer_out: *mut *mut CVPixelBuffer,
     ) -> i32;
     fn CVPixelBufferPoolCreate(
         allocator: *const c_void,
@@ -61,7 +61,7 @@ unsafe extern "C" {
     fn CVPixelBufferPoolCreatePixelBuffer(
         allocator: *const c_void,
         pool: *mut c_void,
-        pixel_buffer_out: *mut CVPixelBufferRef,
+        pixel_buffer_out: *mut *mut CVPixelBuffer,
     ) -> i32;
 }
 
@@ -170,7 +170,7 @@ fn create_pool(width: usize, height: usize) -> Result<CachedPixelPool, String> {
     })
 }
 
-fn alloc_from_pool(width: usize, height: usize) -> Result<CVPixelBuffer, String> {
+fn alloc_from_pool(width: usize, height: usize) -> Result<CFRetained<CVPixelBuffer>, String> {
     PIXEL_POOL.with(|slot| {
         let mut guard = slot.borrow_mut();
         if guard.as_ref().is_none_or(|p| p.dims != (width, height)) {
@@ -181,13 +181,13 @@ fn alloc_from_pool(width: usize, height: usize) -> Result<CVPixelBuffer, String>
             .as_ref()
             .ok_or_else(|| format!("CVPixelBufferPool missing for {width}x{height}"))?
             .pool;
-        let mut raw: CVPixelBufferRef = std::ptr::null_mut();
+        let mut raw: *mut CVPixelBuffer = std::ptr::null_mut();
         // SAFETY: `pool` is alive in this thread's cache and `raw` is a valid out pointer.
         let status =
             unsafe { CVPixelBufferPoolCreatePixelBuffer(std::ptr::null(), pool, &raw mut raw) };
-        if status == 0 && !raw.is_null() {
-            // SAFETY: the pool handed back a +1 reference that the wrapper now owns.
-            Ok(unsafe { CVPixelBuffer::wrap_under_create_rule(raw) })
+        if let Some(ptr) = NonNull::new(raw).filter(|_| status == 0) {
+            // SAFETY: the pool handed back a +1 reference that `CFRetained` now owns.
+            Ok(unsafe { CFRetained::from_raw(ptr) })
         } else {
             Err(format!(
                 "CVPixelBufferPoolCreatePixelBuffer failed for {width}x{height} (CVReturn={status})"
@@ -201,7 +201,10 @@ fn alloc_from_pool(width: usize, height: usize) -> Result<CVPixelBuffer, String>
 ///
 /// Reusing 4 pooled `IOSurface` IDs achieves near-100% `CVMetalTextureCache` hit
 /// rate in GPUI's renderer instead of allocating fresh `MTLTexture`s every frame.
-fn alloc_pooled_420f_buffer(width: usize, height: usize) -> Result<CVPixelBuffer, String> {
+fn alloc_pooled_420f_buffer(
+    width: usize,
+    height: usize,
+) -> Result<CFRetained<CVPixelBuffer>, String> {
     match alloc_from_pool(width, height) {
         Ok(pb) => return Ok(pb),
         Err(pool_err) => WARN.warn_steady("pixel-pool", || {
@@ -210,7 +213,7 @@ fn alloc_pooled_420f_buffer(width: usize, height: usize) -> Result<CVPixelBuffer
     }
 
     let pb_attrs = pixel_buffer_attrs(width, height);
-    let mut raw: CVPixelBufferRef = std::ptr::null_mut();
+    let mut raw: *mut CVPixelBuffer = std::ptr::null_mut();
     // SAFETY: the attributes outlive the call and `raw` is a valid out pointer.
     let status = unsafe {
         CVPixelBufferCreate(
@@ -222,11 +225,11 @@ fn alloc_pooled_420f_buffer(width: usize, height: usize) -> Result<CVPixelBuffer
             &raw mut raw,
         )
     };
-    if status != 0 || raw.is_null() {
+    let Some(ptr) = NonNull::new(raw).filter(|_| status == 0) else {
         return Err(format!("CVPixelBufferCreate failed (CVReturn={status})"));
-    }
-    // SAFETY: `CVPixelBufferCreate` returned a +1 reference that the wrapper now owns.
-    Ok(unsafe { CVPixelBuffer::wrap_under_create_rule(raw) })
+    };
+    // SAFETY: `CVPixelBufferCreate` returned a +1 reference that `CFRetained` now owns.
+    Ok(unsafe { CFRetained::from_raw(ptr) })
 }
 
 /// Convert 32-bit pixels laid out per `permute` into a pooled `420f` buffer.
@@ -236,7 +239,7 @@ pub(super) fn pixels_to_420f_pixel_buffer(
     height: usize,
     bytes_per_row: usize,
     permute: &[u8; 4],
-) -> Result<CVPixelBuffer, String> {
+) -> Result<CFRetained<CVPixelBuffer>, String> {
     if width < 2 || height < 2 || pixels.len() < bytes_per_row.saturating_mul(height) {
         return Err("pixel buffer dimensions or length invalid".into());
     }
@@ -250,7 +253,7 @@ pub(super) fn pixels_to_420f_pixel_buffer(
             height,
             bytes_per_row,
             permute.as_ptr(),
-            pb.as_concrete_TypeRef(),
+            CFRetained::as_ptr(&pb).as_ptr(),
         )
     };
     if status != 0 {
@@ -266,7 +269,7 @@ pub(super) fn scale_to_420f_pixel_buffer(
     (src_w, src_h): (usize, usize),
     (dst_w, dst_h): (usize, usize),
     permute: &[u8; 4],
-) -> Result<CVPixelBuffer, String> {
+) -> Result<CFRetained<CVPixelBuffer>, String> {
     let src_bpr = src_w * 4;
     if src.len() < src_bpr.saturating_mul(src_h) {
         return Err("source pixel length invalid".into());
@@ -300,7 +303,7 @@ pub(super) fn rgba_to_nv12_pixel_buffer(
     rgba: &[u8],
     width: usize,
     height: usize,
-) -> Result<CVPixelBuffer, String> {
+) -> Result<CFRetained<CVPixelBuffer>, String> {
     pixels_to_420f_pixel_buffer(rgba, width, height, width * 4, &RGBA_PERMUTE_TO_ARGB)
 }
 
@@ -310,15 +313,27 @@ mod tests {
 
     /// Lock `pb` and read its first luma byte and first chroma pair.
     fn first_y_and_uv(pb: &CVPixelBuffer) -> (u8, [u8; 2]) {
-        assert_eq!(pb.lock_base_address(0), 0);
+        use objc2_core_video::{
+            CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferLockBaseAddress,
+            CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
+        };
+        // SAFETY: `pb` is valid; unlocked below before returning.
+        let status = unsafe { CVPixelBufferLockBaseAddress(pb, CVPixelBufferLockFlags::ReadOnly) };
+        assert_eq!(status, 0);
         // SAFETY: the buffer is locked, and a 4x4 420f buffer has at least one
         // luma byte and one interleaved CbCr pair.
         let read = unsafe {
-            let y0 = *pb.get_base_address_of_plane(0).cast::<u8>();
-            let uv = std::slice::from_raw_parts(pb.get_base_address_of_plane(1).cast::<u8>(), 2);
+            let y0 = *CVPixelBufferGetBaseAddressOfPlane(pb, 0).cast::<u8>();
+            let uv = std::slice::from_raw_parts(
+                CVPixelBufferGetBaseAddressOfPlane(pb, 1).cast::<u8>(),
+                2,
+            );
             (y0, [uv[0], uv[1]])
         };
-        pb.unlock_base_address(0);
+        // SAFETY: matches the lock call above.
+        unsafe {
+            CVPixelBufferUnlockBaseAddress(pb, CVPixelBufferLockFlags::ReadOnly);
+        }
         read
     }
 
@@ -328,7 +343,7 @@ mod tests {
         let white = vec![255u8; 4 * 4 * 4];
         let pb = rgba_to_nv12_pixel_buffer(&white, 4, 4).expect("white 420f");
         assert_eq!(
-            pb.get_pixel_format(),
+            objc2_core_video::CVPixelBufferGetPixelFormatType(&pb),
             kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
         );
         let (y0, uv) = first_y_and_uv(&pb);

@@ -10,10 +10,11 @@ use crate::phone::stream::WARN;
 use crate::phone::stream::slot::FrameSink;
 use crate::phone::{ios_mirroring, ios_sim};
 use agent_screen_model::phone::{PhoneInfo, PhoneRoute};
-use core_foundation::base::TCFType;
-use core_video::pixel_buffer::CVPixelBuffer;
+use objc2_core_foundation::CFRetained;
+use objc2_core_video::CVPixelBuffer;
 use screencapturekit::cm::{CMTime, SCFrameStatus};
 use screencapturekit::prelude::*;
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -268,12 +269,12 @@ impl WindowCapture {
                         return;
                     }
                     let raw = sample.image_buffer_ptr_borrowed();
-                    if raw.is_null() {
+                    let Some(ptr) = NonNull::new(raw.cast::<CVPixelBuffer>()) else {
                         return;
-                    }
+                    };
                     // SAFETY: `raw` is a non-null CVPixelBuffer borrowed from
-                    // the sample; the get rule retains it for the wrapper.
-                    let buffer = unsafe { CVPixelBuffer::wrap_under_get_rule(raw.cast()) };
+                    // the sample; `CFRetained::retain` retains it for the wrapper.
+                    let buffer = unsafe { CFRetained::retain(ptr) };
                     sink_out.publish_if_not_broken(buffer, &broken_out);
                 },
                 SCStreamOutputType::Screen,

@@ -6,7 +6,8 @@ use crate::phone::stream::WARN;
 use crate::phone::stream::slot::FrameSink;
 use crate::phone::{android, frame};
 use agent_screen_model::phone::{PhoneInfo, PhoneRoute};
-use core_video::pixel_buffer::CVPixelBuffer;
+use objc2_core_foundation::CFRetained;
+use objc2_core_video::CVPixelBuffer;
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -89,7 +90,10 @@ pub(super) fn open(
     }))
 }
 
-fn capture(info: &PhoneInfo, max_dim: usize) -> Result<(CVPixelBuffer, u32, u32), String> {
+fn capture(
+    info: &PhoneInfo,
+    max_dim: usize,
+) -> Result<(CFRetained<CVPixelBuffer>, u32, u32), String> {
     match info.route {
         PhoneRoute::Adb | PhoneRoute::AdbEndpoint => {
             android::capture_pixel_buffer(&info.serial, Some(max_dim))

@@ -7,11 +7,12 @@ use crate::i18n::t;
 use crate::model::DisplayId;
 use crate::num::to_f32;
 use crate::ui::theme::Theme;
-use core_video::pixel_buffer::CVPixelBuffer;
 use gpui::{
     Bounds, InteractiveElement, IntoElement, ObjectFit, ParentElement, Pixels, Role, SharedString,
     StatefulInteractiveElement, Styled, canvas, div, prelude::FluentBuilder, px, surface, svg,
 };
+use objc2_core_foundation::CFRetained;
+use objc2_core_video::CVPixelBuffer;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -101,7 +102,7 @@ pub(crate) fn button_row() -> gpui::Div {
 /// The mask covers the picture and its overlays. Add strokes afterwards.
 pub(crate) fn display_thumb(
     id: DisplayId,
-    frame: Option<CVPixelBuffer>,
+    frame: Option<CFRetained<CVPixelBuffer>>,
     fit: (f32, f32),
     theme: &Theme,
     surround: gpui::Hsla,

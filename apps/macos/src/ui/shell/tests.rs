@@ -234,3 +234,36 @@ mod onboarding_tests {
         assert_eq!(agents_home_for(true, Some("rel/home".into())), None);
     }
 }
+
+#[cfg(test)]
+mod dock_slot_tests {
+    use super::DockSlot;
+
+    #[test]
+    fn finish_accepts_only_active_generation_and_cancel_invalidates_it() {
+        let mut slot = DockSlot::default();
+        assert!(!slot.is_opening());
+
+        let (g1, _tx1) = slot.begin();
+        assert!(slot.is_opening());
+        assert!(slot.pending().is_some());
+        assert!(!slot.finish(g1.wrapping_add(1)));
+        assert!(slot.is_opening());
+        assert!(slot.finish(g1));
+        assert!(!slot.is_opening());
+        assert!(!slot.finish(g1));
+
+        // Cancel invalidates an in-flight open and keeps a subsequent open isolated.
+        let (g2, _tx2) = slot.begin();
+        slot.cancel();
+        assert!(!slot.is_opening());
+        assert!(!slot.finish(g2));
+
+        let (g3, _tx3) = slot.begin();
+        assert_ne!(g2, g3);
+        assert!(!slot.finish(g2));
+        assert!(slot.is_opening());
+        assert!(slot.finish(g3));
+        assert!(!slot.is_opening());
+    }
+}

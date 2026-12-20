@@ -3,7 +3,8 @@
 
 use super::compute_target_dims;
 use super::pixel::{RGBA_PERMUTE_TO_ARGB, rgba_to_nv12_pixel_buffer, scale_to_420f_pixel_buffer};
-use core_video::pixel_buffer::CVPixelBuffer;
+use objc2_core_foundation::CFRetained;
+use objc2_core_video::CVPixelBuffer;
 
 /// Parse Android's uncompressed `adb exec-out screencap` output directly into an
 /// IOSurface-backed 420f `CVPixelBuffer`, bypassing slow on-device PNG compression
@@ -17,7 +18,7 @@ use core_video::pixel_buffer::CVPixelBuffer;
 pub(crate) fn decode_android_raw_screencap(
     bytes: &[u8],
     max_dim: Option<usize>,
-) -> Result<(CVPixelBuffer, u32, u32), String> {
+) -> Result<(CFRetained<CVPixelBuffer>, u32, u32), String> {
     let header = parse_android_raw_header(bytes)?;
     let (w, h) = (header.width, header.height);
     let (dst_w, dst_h) = compute_target_dims(w, h, max_dim);

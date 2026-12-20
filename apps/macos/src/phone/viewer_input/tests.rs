@@ -168,10 +168,6 @@ fn scroll_gesture_drops_stale_events_after_disconnect_bumps_generation() {
 }
 
 #[test]
-#[expect(
-    clippy::float_cmp,
-    reason = "exact pixel coordinates and input deltas are part of this test"
-)]
 fn live_scroll_queue_coalesces_backlog() {
     let info = PhoneInfo {
         id: "ios-sim:udid-1".into(),
@@ -293,10 +289,6 @@ fn coalesced_swipe_scroll_maps_accumulated_deltas_to_direction_and_clamped_amoun
 }
 
 #[test]
-#[expect(
-    clippy::float_cmp,
-    reason = "exact pixel coordinates and input deltas are part of this test"
-)]
 fn swipe_scroll_queue_scales_pixels_debounces_caps_reverses_and_drops_post_ended_momentum() {
     let info = PhoneInfo {
         id: "android:udid-scroll".into(),

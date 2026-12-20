@@ -106,7 +106,7 @@ impl ObserverState {
         // The update always succeeds, so `Ok` and `Err` both hold the previous state.
         let (Ok(prev) | Err(prev)) =
             self.state
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
                     Some((s & !1).wrapping_add(2))
                 });
         let preparing = (prev & !1).wrapping_add(2);
@@ -138,7 +138,7 @@ impl ObserverState {
     pub(super) fn disable(&self) {
         // The update always succeeds.
         self.state
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
                 Some((s & !1).wrapping_add(2))
             })
             .ok();
@@ -150,7 +150,7 @@ impl ObserverState {
         if on {
             // Already down is the expected `Err`.
             self.debug
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
                     (s & 1 == 0).then_some(s.wrapping_add(1))
                 })
                 .ok();
@@ -159,7 +159,7 @@ impl ObserverState {
             self.watching_since_us.store(at_us, Ordering::SeqCst);
             // Already up is the expected `Err`.
             self.debug
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
                     (s & 1 != 0).then_some(s.wrapping_add(1))
                 })
                 .ok();

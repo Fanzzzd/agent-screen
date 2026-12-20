@@ -3,14 +3,15 @@
 
 use super::WARN;
 use agent_screen_model::phone::PhoneId;
-use core_video::pixel_buffer::CVPixelBuffer;
 use futures::channel::mpsc;
+use objc2_core_foundation::CFRetained;
+use objc2_core_video::CVPixelBuffer;
 use parking_lot::{Mutex, MutexGuard};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Owning wrapper to transfer an unlocked `CVPixelBuffer` across threads.
-pub(crate) struct SendPixelBuffer(pub(crate) CVPixelBuffer);
+pub(crate) struct SendPixelBuffer(pub(crate) CFRetained<CVPixelBuffer>);
 
 // SAFETY: `CVPixelBuffer` is reference-counted with atomic retain/release and
 // is stored/transferred exclusively after writing completes.
@@ -133,7 +134,7 @@ impl<T> LatestSlot<T> {
 pub(crate) type LatestPhoneFrame = LatestSlot<SendPixelBuffer>;
 
 impl LatestPhoneFrame {
-    pub(super) fn get(&self) -> Option<CVPixelBuffer> {
+    pub(super) fn get(&self) -> Option<CFRetained<CVPixelBuffer>> {
         self.lock().as_ref().map(|b| b.0.clone())
     }
 }
@@ -187,15 +188,19 @@ impl FrameSink {
         self.latest.halt(flag);
     }
 
-    pub(crate) fn publish(&self, pb: CVPixelBuffer) -> bool {
+    pub(crate) fn publish(&self, pb: CFRetained<CVPixelBuffer>) -> bool {
         self.publish_inner(pb, None)
     }
 
-    pub(crate) fn publish_if_not_broken(&self, pb: CVPixelBuffer, broken: &AtomicBool) -> bool {
+    pub(crate) fn publish_if_not_broken(
+        &self,
+        pb: CFRetained<CVPixelBuffer>,
+        broken: &AtomicBool,
+    ) -> bool {
         self.publish_inner(pb, Some(broken))
     }
 
-    fn publish_inner(&self, pb: CVPixelBuffer, broken: Option<&AtomicBool>) -> bool {
+    fn publish_inner(&self, pb: CFRetained<CVPixelBuffer>, broken: Option<&AtomicBool>) -> bool {
         let stored = self.latest.store_if_active(
             SendPixelBuffer(pb),
             &self.halted,
@@ -222,11 +227,28 @@ impl FrameSink {
 pub(super) mod tests {
     use super::*;
     use crate::phone::stream::tiers::{StreamHealth, StreamTransport};
-    use core_video::pixel_buffer::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+    use objc2_core_video::{
+        CVPixelBufferCreate, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVReturnSuccess,
+    };
+    use std::ptr::NonNull;
 
-    pub(in crate::phone::stream) fn tiny_pixel_buffer() -> CVPixelBuffer {
-        CVPixelBuffer::new(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, 2, 2, None)
-            .expect("allocate 2x2 CVPixelBuffer")
+    pub(in crate::phone::stream) fn tiny_pixel_buffer() -> CFRetained<CVPixelBuffer> {
+        let mut raw: *mut CVPixelBuffer = std::ptr::null_mut();
+        // SAFETY: `raw` is a valid out-pointer; `kCVReturnSuccess` guarantees a
+        // +1 owned `CVPixelBuffer` is written to it.
+        let status = unsafe {
+            CVPixelBufferCreate(
+                None,
+                2,
+                2,
+                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                None,
+                NonNull::from(&mut raw),
+            )
+        };
+        assert_eq!(status, kCVReturnSuccess, "allocate 2x2 CVPixelBuffer");
+        // SAFETY: non-null +1 pixel buffer owned by us.
+        unsafe { CFRetained::from_raw(NonNull::new(raw).expect("non-null CVPixelBuffer")) }
     }
 
     #[test]

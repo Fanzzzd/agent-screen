@@ -188,7 +188,7 @@ impl Viewer {
         &self,
         id: DisplayId,
         size: (f64, f64),
-        frame: Option<core_video::pixel_buffer::CVPixelBuffer>,
+        frame: Option<objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>>,
         pointer: Option<crate::model::AgentPointer>,
         typing: Option<(FocusHandle, Entity<Self>)>,
         theme: &Theme,

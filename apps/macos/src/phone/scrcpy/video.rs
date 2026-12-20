@@ -3,8 +3,8 @@
 use super::control::Control;
 use super::{MAX_DECODE_ERRORS, MAX_PACKET};
 use agent_screen_model::scrcpy::{self as proto, HEADER_LEN, Header};
-use core_foundation::base::TCFType;
-use core_video::pixel_buffer::{CVPixelBuffer, CVPixelBufferRef};
+use objc2_core_foundation::CFRetained;
+use objc2_core_video::CVPixelBuffer;
 use std::ffi::c_void;
 use std::io::{BufReader, Read};
 use std::net::TcpStream;
@@ -28,7 +28,7 @@ unsafe extern "C" {
         data: *const u8,
         len: usize,
         status: *mut i32,
-    ) -> CVPixelBufferRef;
+    ) -> *mut CVPixelBuffer;
 }
 
 /// `kVTInvalidSessionErr`: the decoder rebuilt its session and needs a key frame.
@@ -66,15 +66,15 @@ impl Decoder {
     }
 
     /// Decode one AVCC access unit synchronously.
-    pub(super) fn decode(&mut self, avcc: &[u8]) -> Result<Option<CVPixelBuffer>, i32> {
+    pub(super) fn decode(&mut self, avcc: &[u8]) -> Result<Option<CFRetained<CVPixelBuffer>>, i32> {
         let mut status = 0;
         // SAFETY: `self.0` is a live decoder, `avcc` outlives the call, and
         // `status` is a valid `i32` the decoder writes once.
         let raw = unsafe {
             ASVideoDecoderDecodeAvcc(self.0.as_ptr(), avcc.as_ptr(), avcc.len(), &raw mut status)
         };
-        // SAFETY: a non-null return is a +1 `CVPixelBufferRef` the caller owns.
-        let frame = (!raw.is_null()).then(|| unsafe { CVPixelBuffer::wrap_under_create_rule(raw) });
+        // SAFETY: a non-null return is a +1 `CVPixelBuffer` the caller owns.
+        let frame = NonNull::new(raw).map(|ptr| unsafe { CFRetained::from_raw(ptr) });
         if status != 0 {
             return Err(status);
         }
@@ -95,7 +95,7 @@ pub(super) fn read_video(
     control: &Control,
     stop: &AtomicBool,
     frames: &AtomicU64,
-    on_frame: &dyn Fn(CVPixelBuffer),
+    on_frame: &dyn Fn(CFRetained<CVPixelBuffer>),
 ) -> String {
     let mut video = BufReader::with_capacity(64 * 1024, video);
     let mut stream = match StreamDecoder::new(control) {
@@ -185,7 +185,7 @@ impl<'a> StreamDecoder<'a> {
         packet: &[u8],
         config: bool,
         key_frame: bool,
-    ) -> Result<Option<CVPixelBuffer>, String> {
+    ) -> Result<Option<CFRetained<CVPixelBuffer>>, String> {
         let (param_changed, has_idr) =
             proto::parse_annex_b_frame_into(&mut self.param_sets, packet, &mut self.avcc);
         if param_changed {
@@ -271,7 +271,7 @@ impl<'a> StreamDecoder<'a> {
         Ok(())
     }
 
-    fn decode(&mut self) -> Result<Option<CVPixelBuffer>, String> {
+    fn decode(&mut self) -> Result<Option<CFRetained<CVPixelBuffer>>, String> {
         let status = match self.decoder.decode(&self.avcc) {
             Ok(frame) => {
                 if frame.is_some() {

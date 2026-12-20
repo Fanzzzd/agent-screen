@@ -17,9 +17,9 @@ mod pixel;
 pub(crate) use android_raw::decode_android_raw_screencap;
 
 use super::WarnThrottle;
-use core_video::pixel_buffer::CVPixelBuffer;
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGBitmapContextCreateImage, CGColorSpace, CGContext};
+use objc2_core_video::CVPixelBuffer;
 use std::time::Duration;
 
 /// Per-frame decode fallbacks log at most once per path in this interval.
@@ -63,7 +63,7 @@ pub(crate) fn png_dimensions(data: &[u8]) -> Option<(u32, u32)> {
 pub(crate) fn decode_to_pixel_buffer(
     bytes: &[u8],
     max_dim: Option<usize>,
-) -> Result<(CVPixelBuffer, u32, u32), String> {
+) -> Result<(CFRetained<CVPixelBuffer>, u32, u32), String> {
     if bytes.is_empty() {
         return Err("empty image data".into());
     }
@@ -126,7 +126,10 @@ pub(crate) fn solid_test_png(width: u32, height: u32) -> Result<Vec<u8>, String>
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use core_video::pixel_buffer::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+    use objc2_core_video::{
+        CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
+        kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    };
 
     /// Encode a solid `width` x `height` JPEG through the app's screenshot encoder.
     pub(super) fn encode_test_jpeg(width: u32, height: u32) -> Vec<u8> {
@@ -177,9 +180,12 @@ pub(super) mod tests {
         let (pb, orig_w, orig_h) = decode_to_pixel_buffer(&jpg, Some(320)).expect("decode jpeg");
         assert_eq!((orig_w, orig_h), (320, 640));
         assert_eq!(
-            pb.get_pixel_format(),
+            CVPixelBufferGetPixelFormatType(&pb),
             kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
         );
-        assert_eq!((pb.get_width(), pb.get_height()), (160, 320));
+        assert_eq!(
+            (CVPixelBufferGetWidth(&pb), CVPixelBufferGetHeight(&pb)),
+            (160, 320)
+        );
     }
 }

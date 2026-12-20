@@ -11,9 +11,8 @@ name = "AgentScreen"
 path = "src/main.rs"
 
 [dependencies]
-gpui = { git = "https://github.com/zed-industries/zed", rev = "c83abe7d0e060de08db386fbf86f7e95bfe6cb09", default-features = false, features = ["font-kit"] }
-gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "c83abe7d0e060de08db386fbf86f7e95bfe6cb09" }
-gpui_macos = { git = "https://github.com/zed-industries/zed", rev = "c83abe7d0e060de08db386fbf86f7e95bfe6cb09", features = ["runtime_shaders", "font-kit"] }
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "0905f884a690af7dd70e260767bad81ec3d8c862", default-features = false, features = ["font-kit", "image"] }
+gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "0905f884a690af7dd70e260767bad81ec3d8c862", default-features = false, features = ["image", "runtime_shaders", "font-kit"] }
 futures.workspace = true
 agent-screen-model.workspace = true
 serde.workspace = true
@@ -62,7 +61,6 @@ insta.workspace = true
 tempfile.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-core-video = { version = "0.5.2", features = ["metal"] }
 core-foundation.workspace = true
 screencapturekit = { version = "11", features = ["macos_15_0"] }
 objc2 = "0.6"
@@ -72,6 +70,7 @@ objc2-foundation = "0.3"
 objc2-app-kit = "0.3"
 objc2-core-foundation = "0.3"
 objc2-core-graphics = "0.3"
+objc2-core-video = { version = "0.3", default-features = false, features = ["CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
 objc2-application-services = "0.3"
 libc.workspace = true
 rustc-demangle = "0.1"
@@ -84,8 +83,3 @@ cc = "1"
 
 [lints]
 workspace = true
-
-[package.metadata.cargo-shear]
-# `gpui_macos` is not imported directly, but its entry activates the
-# `runtime_shaders` and `font-kit` features on GPUI's macOS backend.
-ignored = ["gpui_macos"]

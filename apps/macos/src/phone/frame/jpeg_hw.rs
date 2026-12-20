@@ -3,10 +3,11 @@
 //! to pooled `IOSurface` `420f`.
 
 use super::{WARN, compute_target_dims};
-use core_foundation::base::TCFType;
-use core_video::pixel_buffer::{CVPixelBuffer, CVPixelBufferRef};
+use objc2_core_foundation::CFRetained;
+use objc2_core_video::CVPixelBuffer;
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::ptr::NonNull;
 
 unsafe extern "C" {
     fn ASJpegDecoderCreate(
@@ -22,7 +23,7 @@ unsafe extern "C" {
         data: *const u8,
         len: usize,
         status_out: *mut i32,
-    ) -> CVPixelBufferRef;
+    ) -> *mut CVPixelBuffer;
 }
 
 struct CachedJpegDecoder {
@@ -56,7 +57,7 @@ struct JpegHeader {
 pub(super) fn try_decode(
     bytes: &[u8],
     max_dim: Option<usize>,
-) -> Option<(CVPixelBuffer, u32, u32)> {
+) -> Option<(CFRetained<CVPixelBuffer>, u32, u32)> {
     let Some(hdr) = parse_jpeg_header(bytes) else {
         WARN.warn_steady("jpeg-header", || {
             format!(
@@ -198,7 +199,7 @@ fn decode_jpeg_hardware(
     src_h: u32,
     dst_w: u32,
     dst_h: u32,
-) -> Result<CVPixelBuffer, String> {
+) -> Result<CFRetained<CVPixelBuffer>, String> {
     let key = (src_w, src_h, dst_w, dst_h);
     JPEG_DECODER.with(|slot| {
         let mut guard = slot.borrow_mut();
@@ -224,7 +225,7 @@ fn decode_jpeg_hardware(
         // SAFETY: `raw` is this thread's live decoder and `bytes` outlives the call.
         let pb_ref =
             unsafe { ASJpegDecoderDecode(raw, bytes.as_ptr(), bytes.len(), &raw mut status) };
-        if pb_ref.is_null() {
+        let Some(ptr) = NonNull::new(pb_ref) else {
             // Reset broken session so the next frame retries cleanly or falls back.
             if status != 0 {
                 *guard = None;
@@ -233,9 +234,9 @@ fn decode_jpeg_hardware(
                 "VideoToolbox JPEG decode failed for {src_w}x{src_h}->{dst_w}x{dst_h} (OSStatus={status}, bytes={})",
                 bytes.len()
             ));
-        }
-        // SAFETY: the decoder returns a +1 reference that the wrapper now owns.
-        Ok(unsafe { CVPixelBuffer::wrap_under_create_rule(pb_ref) })
+        };
+        // SAFETY: the decoder returns a +1 reference that `CFRetained` now owns.
+        Ok(unsafe { CFRetained::from_raw(ptr) })
     })
 }
 
@@ -243,7 +244,10 @@ fn decode_jpeg_hardware(
 mod tests {
     use super::super::tests::encode_test_jpeg;
     use super::*;
-    use core_video::pixel_buffer::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+    use objc2_core_video::{
+        CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
+        kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    };
 
     #[test]
     fn parses_jpeg_sof0_dimensions_and_exif_orientation() {
@@ -289,10 +293,16 @@ mod tests {
         let pb_hw = decode_jpeg_hardware(&jpg, 320, 640, 160, 320)
             .expect("VideoToolbox JPEG decoder should emit 420f buffer");
         assert_eq!(
-            pb_hw.get_pixel_format(),
+            CVPixelBufferGetPixelFormatType(&pb_hw),
             kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
         );
-        assert_eq!((pb_hw.get_width(), pb_hw.get_height()), (160, 320));
+        assert_eq!(
+            (
+                CVPixelBufferGetWidth(&pb_hw),
+                CVPixelBufferGetHeight(&pb_hw)
+            ),
+            (160, 320)
+        );
     }
 
     #[test]

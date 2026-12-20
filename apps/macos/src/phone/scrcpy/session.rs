@@ -5,7 +5,8 @@ use super::video::read_video;
 use super::{BIT_RATE, CONNECT_DEADLINE, CONTROL_WRITE_TIMEOUT, DEVICE_JAR, MAX_SIZE, server_path};
 use crate::phone::android;
 use agent_screen_model::scrcpy::{self as proto, CODEC_H264, DEVICE_NAME_LEN, HEADER_LEN, Header};
-use core_video::pixel_buffer::CVPixelBuffer;
+use objc2_core_foundation::CFRetained;
+use objc2_core_video::CVPixelBuffer;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Read};
 use std::net::{Shutdown, SocketAddr, TcpStream};
@@ -40,7 +41,7 @@ impl Session {
     /// second while `app_process` boots): call off the main thread.
     pub(crate) fn start(
         serial: &str,
-        on_frame: impl Fn(CVPixelBuffer) + Send + 'static,
+        on_frame: impl Fn(CFRetained<CVPixelBuffer>) + Send + 'static,
     ) -> Result<Self, String> {
         let jar = server_path().ok_or(
             "scrcpy-server is missing; run apps/macos/scripts/scrcpy.sh or set AGENTSCREEN_SCRCPY_SERVER",

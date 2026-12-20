@@ -2,8 +2,13 @@
 //! `420f` `IOSurface`-backed `CVPixelBuffer`s out, plus the centre-strip
 //! hash the `debugIosCd` gate uses to see the picture change.
 
-use core_foundation::base::TCFType;
-use core_video::pixel_buffer::{CVPixelBuffer, CVPixelBufferRef, kCVPixelBufferLock_ReadOnly};
+use objc2_core_foundation::CFRetained;
+use objc2_core_video::{
+    CVPixelBuffer, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
+    CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane, CVPixelBufferGetWidth,
+    CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+    CVPixelBufferUnlockBaseAddress,
+};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::time::Instant;
@@ -25,18 +30,18 @@ unsafe extern "C" {
         data: *const u8,
         len: usize,
         status_out: *mut i32,
-    ) -> CVPixelBufferRef;
+    ) -> *mut CVPixelBuffer;
 }
 
 #[link(name = "CoreVideo", kind = "framework")]
 unsafe extern "C" {
-    fn CVPixelBufferGetIOSurface(pixel_buffer: CVPixelBufferRef) -> *const c_void;
+    fn CVPixelBufferGetIOSurface(pixel_buffer: *const CVPixelBuffer) -> *const c_void;
 }
 
 /// Result of decoding one assembled HEVC access unit through VideoToolbox.
 pub(crate) struct DecodeOutcome {
     pub at: Instant,
-    pub buffer: Option<CVPixelBuffer>,
+    pub buffer: Option<CFRetained<CVPixelBuffer>>,
     pub status: i32,
 }
 
@@ -184,10 +189,8 @@ impl CdVideoDecoder {
                 &raw mut status,
             )
         };
-        // SAFETY: a non-null result is a +1 retained `CVPixelBuffer` the
-        // wrapper now owns.
-        let buffer =
-            (!raw_pb.is_null()).then(|| unsafe { CVPixelBuffer::wrap_under_create_rule(raw_pb) });
+        // SAFETY: a non-null result is a +1 retained `CVPixelBuffer` that `CFRetained` now owns.
+        let buffer = NonNull::new(raw_pb).map(|ptr| unsafe { CFRetained::from_raw(ptr) });
 
         self.seen_irap = status == 0;
 
@@ -238,22 +241,22 @@ fn split_annexb(buf: &[u8]) -> Vec<&[u8]> {
 /// Compute FNV-1a center-strip luma hash and luma sum over plane 0 of a `420f` `CVPixelBuffer`
 /// for live input-to-frame latency checks.
 pub(crate) fn center_strip_hash_and_luma(pb: &CVPixelBuffer) -> (u64, u64, u32, u32, bool) {
-    let w = u32::try_from(pb.get_width()).unwrap_or(u32::MAX);
-    let h = u32::try_from(pb.get_height()).unwrap_or(u32::MAX);
+    let w = u32::try_from(CVPixelBufferGetWidth(pb)).unwrap_or(u32::MAX);
+    let h = u32::try_from(CVPixelBufferGetHeight(pb)).unwrap_or(u32::MAX);
     // SAFETY: `pb` is a live pixel buffer for the call.
-    let has_iosurface = unsafe { !CVPixelBufferGetIOSurface(pb.as_concrete_TypeRef()).is_null() };
+    let has_iosurface = unsafe { !CVPixelBufferGetIOSurface(std::ptr::from_ref(pb)).is_null() };
 
     let mut hash: u64 = 1_469_598_103_934_665_603;
     let mut luma_sum: u64 = 0;
 
-    if pb.lock_base_address(kCVPixelBufferLock_ReadOnly) == 0 {
-        // SAFETY: the base address is locked above until the unlock below.
-        let y_base = unsafe { pb.get_base_address_of_plane(0) }
+    // SAFETY: `pb` is valid; unlocked below before returning.
+    if unsafe { CVPixelBufferLockBaseAddress(pb, CVPixelBufferLockFlags::ReadOnly) } == 0 {
+        let y_base = CVPixelBufferGetBaseAddressOfPlane(pb, 0)
             .cast::<u8>()
             .cast_const();
-        let y_stride = pb.get_bytes_per_row_of_plane(0);
-        let y_w = pb.get_width_of_plane(0);
-        let y_h = pb.get_height_of_plane(0);
+        let y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+        let y_w = CVPixelBufferGetWidthOfPlane(pb, 0);
+        let y_h = CVPixelBufferGetHeightOfPlane(pb, 0);
         if !y_base.is_null() && y_w > 0 && y_h > 0 && y_stride >= y_w {
             let r0 = (y_h * 35) / 100;
             let r1 = (y_h * 65) / 100;
@@ -271,7 +274,9 @@ pub(crate) fn center_strip_hash_and_luma(pb: &CVPixelBuffer) -> (u64, u64, u32, 
                 }
             }
         }
-        let unlock_status = pb.unlock_base_address(kCVPixelBufferLock_ReadOnly);
+        // SAFETY: matches the successful lock call above.
+        let unlock_status =
+            unsafe { CVPixelBufferUnlockBaseAddress(pb, CVPixelBufferLockFlags::ReadOnly) };
         if unlock_status != 0 {
             tracing::debug!("ios_cd: CVPixelBuffer unlock returned {unlock_status}");
         }

@@ -430,10 +430,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "exact pixel coordinates and input deltas are part of this test"
-    )]
     fn mirroring_content_rect_crops_titlebar_and_bezel_margin() {
         let win = Rect::new(3010.0, 1147.0, 446.0, 978.0);
         let local = local_content_rect(win);

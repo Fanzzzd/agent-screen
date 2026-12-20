@@ -6,7 +6,7 @@ Agent Screen is a Cargo workspace:
 - `crates/store/`: SQLite persistence and sealed records (`part`, `records`, `dump`, `seal`, `migration`).
 - `crates/mcp/`: the stdio pipe (`AgentScreen mcp`), MCP host, wire protocol (`src/protocol/`), tool schemas and dispatch (`src/tools/`), and client installer (`src/install/`).
 - `crates/colorsync/`: the root helper that keeps ColorSync's display registry short.
-- `vendor/gpui_apple/`: Agent Screen's patched copy of GPUI's macOS platform.
+- `vendor/gpui_renderer_metal/`: Agent Screen's patched copy of GPUI's Metal renderer (continuous superellipse corners).
 - `apps/macos/`: the macOS GPUI app:
   - `src/core/`: the shared `Core` entity (display handles, spares, reparking, handover returns, phones).
   - `src/mac/`: macOS bridges (SkyLight, CoreGraphics, Accessibility, AppKit, ScreenCaptureKit, VideoToolbox, DevTools).

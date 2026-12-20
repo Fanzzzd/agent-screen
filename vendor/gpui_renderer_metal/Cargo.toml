@@ -1,0 +1,63 @@
+# Agent Screen: Zed's gpui_renderer_metal at 0905f884a690af7dd70e260767bad81ec3d8c862,
+# patched for superellipse continuous corners matching crates/model/src/continuous_corner.rs
+# (see `ContinuousCorner` in src/shaders.metal), BT.709/BT.601 YCbCr surface decoding
+# (src/ycbcr.rs), and periodic CVMetalTextureCacheFlush. Off-main-thread drawable
+# acquisition now lives upstream in gpui_platform_macos (`DrawableRequest`, GPUI #728).
+# Dependencies are GPUI's workspace ones, written out.
+[package]
+name = "gpui_renderer_metal"
+version = "0.3.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[lib]
+path = "src/gpui_renderer_metal.rs"
+doctest = false
+
+[features]
+bench-support = ["gpui/bench-support", "headless-renderer"]
+test-support = ["gpui/test-support", "headless-renderer"]
+headless-renderer = ["gpui/headless-renderer"]
+runtime_shaders = []
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+anyhow = "1.0.86"
+block2 = "0.6"
+dispatch2 = { version = "0.3", default-features = false, features = ["std", "block2"] }
+etagere = "0.3"
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "0905f884a690af7dd70e260767bad81ec3d8c862", default-features = false }
+log = { version = "0.4", default-features = false, features = ["std"] }
+objc2 = "0.6"
+objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std", "CFCGTypes", "CFString"] }
+objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["CGColorSpace"] }
+objc2-core-video = { version = "=0.3.2", default-features = false, features = ["CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVMetalTexture", "CVMetalTextureCache", "CVReturn", "objc2", "objc2-metal"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSArray", "NSAttributedString", "NSBundle", "NSCoder", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSError", "NSGeometry", "NSNull", "NSObjCRuntime", "NSObject", "NSProcessInfo", "NSRange", "NSRunLoop", "NSSet", "NSString", "NSURL", "NSValue", "objc2-core-foundation", "std"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "dispatch2",
+    "objc2-core-foundation",
+    "MTLAllocation",
+    "MTLBlitCommandEncoder",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLDepthStencil",
+    "MTLDevice",
+    "MTLDrawable",
+    "MTLLibrary",
+    "MTLPixelFormat",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPass",
+    "MTLRenderPipeline",
+    "MTLResource",
+    "MTLTexture",
+    "MTLTypes",
+] }
+objc2-quartz-core = { version = "=0.3.2", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "objc2-core-foundation", "objc2-core-graphics", "objc2-metal"] }
+parking_lot = "0.12.1"
+
+[build-dependencies]
+cbindgen = { version = "0.29.4", default-features = false }

@@ -4,10 +4,11 @@
 use super::entry::PhoneEntry;
 use super::{PhoneFrame, PhoneSurface, supervisor, tiers};
 use agent_screen_model::phone::{PhoneId, PhoneInfo};
-use core_video::pixel_buffer::CVPixelBuffer;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{Context, EventEmitter};
+use objc2_core_foundation::CFRetained;
+use objc2_core_video::CVPixelBuffer;
 use std::collections::HashMap;
 
 pub(crate) struct PhoneStreams {
@@ -64,7 +65,7 @@ impl PhoneStreams {
         self.entries.get(id).is_some_and(|e| !e.wants.is_empty())
     }
 
-    pub(crate) fn frame(&self, id: &str) -> Option<CVPixelBuffer> {
+    pub(crate) fn frame(&self, id: &str) -> Option<CFRetained<CVPixelBuffer>> {
         self.entries.get(id).and_then(|e| e.latest.get())
     }
 

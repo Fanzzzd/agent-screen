@@ -12,7 +12,7 @@ crates/colorsync/  the root helper that keeps ColorSync's display registry short
 crates/store/      the SQLite state store and sealed records
 tests/e2e/         MCP scripts, user-side e2e tests and the README demo recorder
 fuzz/              standalone cargo-fuzz targets for parsers and control wire input (offline)
-vendor/            Zed's gpui_apple, patched
+vendor/            GPUI's Metal renderer (`gpui_renderer_metal`), patched for continuous corners
 docs/              the agent snippet, client setup, Linux and Windows feasibility notes
 skills/            the agent-screen skill, docs/agents/AGENTS.md with frontmatter
 .claude-plugin/    the Claude Code marketplace that serves the skill as a plugin
