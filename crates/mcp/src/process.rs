@@ -115,7 +115,64 @@ pub fn identity(pid: i64) -> Option<Identity> {
     })
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(any(target_os = "linux", test))]
+/// Extract `starttime` (field 22, clock ticks since boot) from `/proc/<pid>/stat`.
+/// Splits after the final `)` so spaces or parentheses inside `comm` never shift fields.
+fn parse_proc_stat_starttime(stat: &str) -> Option<u64> {
+    let close = stat.rfind(')')?;
+    let after = stat.get(close + 1..)?.trim_start();
+    // Fields after `)` begin at field 3 (`state`), so field 22 (`starttime`) is index 19.
+    after.split_ascii_whitespace().nth(19)?.parse().ok()
+}
+
+#[cfg(any(target_os = "linux", test))]
+/// Extract `btime` (Unix epoch seconds at boot) from `/proc/stat`.
+fn parse_proc_btime(proc_stat: &str) -> Option<u64> {
+    proc_stat
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))
+        .and_then(|s| s.trim().parse().ok())
+        .filter(|secs| *secs > 0)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_boot_secs() -> Option<u64> {
+    let text = fs_err::read_to_string("/proc/stat").ok()?;
+    parse_proc_btime(&text)
+}
+
+#[cfg(target_os = "linux")]
+pub fn identity(pid: i64) -> Option<Identity> {
+    let pid = i32::try_from(pid).ok().filter(|p| *p > 0)?;
+    let stat_path = format!("/proc/{pid}/stat");
+    let stat_before = fs_err::read_to_string(&stat_path).ok()?;
+    let starttime_ticks = parse_proc_stat_starttime(&stat_before)?;
+    let executable = fs_err::read_link(format!("/proc/{pid}/exe"))
+        .ok()?
+        .to_string_lossy()
+        .into_owned();
+    if executable.is_empty() {
+        return None;
+    }
+    // Re-read starttime after `/proc/<pid>/exe` so PID reuse between lookups is rejected.
+    let stat_after = fs_err::read_to_string(&stat_path).ok()?;
+    if parse_proc_stat_starttime(&stat_after) != Some(starttime_ticks) {
+        return None;
+    }
+    let boot_secs = linux_boot_secs()?;
+    // SAFETY: `sysconf(_SC_CLK_TCK)` is a read-only POSIX query for clock ticks per second.
+    let ticks_per_sec = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) })
+        .ok()
+        .filter(|t| *t > 0)?;
+    let offset_us = (u128::from(starttime_ticks) * 1_000_000) / u128::from(ticks_per_sec);
+    let start_us = u64::try_from(u128::from(boot_secs) * 1_000_000 + offset_us).ok()?;
+    Some(Identity {
+        start_us,
+        executable,
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn identity(_pid: i64) -> Option<Identity> {
     None
 }
@@ -155,15 +212,34 @@ pub fn boot_time() -> Option<SystemTime> {
     SystemTime::now().checked_sub(std::time::Duration::from_millis(uptime_ms))
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(target_os = "linux")]
+pub fn boot_time() -> Option<SystemTime> {
+    let secs = linux_boot_secs()?;
+    Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn boot_time() -> Option<SystemTime> {
     None
 }
 
-#[cfg(all(test, any(target_os = "macos", windows)))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn parses_linux_proc_stat_with_spaces_and_parens() {
+        let stat = "4242 (Web Content (1)) S 1 4242 4242 0 -1 4194304 100 0 0 0 10 5 0 0 20 0 4 0 987654 12345 100";
+        assert_eq!(parse_proc_stat_starttime(stat), Some(987_654));
+        assert_eq!(parse_proc_stat_starttime("1 (init) S 0"), None);
+        assert_eq!(
+            parse_proc_btime("cpu 1 2 3\nbtime 1700000000\nprocesses 50\n"),
+            Some(1_700_000_000)
+        );
+        assert_eq!(parse_proc_btime("cpu 1 2 3\nbtime 0\n"), None);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[test]
     fn this_process_has_an_identity_after_boot() {
         let me = identity(i64::from(std::process::id())).expect("this process");

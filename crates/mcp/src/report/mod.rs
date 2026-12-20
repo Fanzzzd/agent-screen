@@ -104,6 +104,16 @@ fn curl_program() -> std::path::PathBuf {
     std::path::PathBuf::from("curl.exe")
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+fn curl_program() -> std::path::PathBuf {
+    let default = std::path::PathBuf::from("/usr/bin/curl");
+    if default.is_file() {
+        default
+    } else {
+        std::path::PathBuf::from("curl")
+    }
+}
+
 /// One HTTP request through the system's curl: the status and the body.
 /// `post` sends a JSON body.
 async fn curl(url: &str, post: Option<String>) -> Result<(u16, String), String> {
@@ -119,8 +129,10 @@ async fn curl(url: &str, post: Option<String>) -> Result<(u16, String), String> 
             cmd.creation_flags(CREATE_NO_WINDOW);
             cmd
         };
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
         let mut command = Command::new("/usr/bin/curl");
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let mut command = Command::new(curl_program());
         command
             .args(["-sS", "--max-time"])
             .arg(TIMEOUT.as_secs().to_string())

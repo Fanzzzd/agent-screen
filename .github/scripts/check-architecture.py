@@ -66,6 +66,11 @@ CRATE_DEPS: Dict[str, Set[str]] = {
         "agent-screen-model",
         "agent-screen-store",
     },
+    "agent-screen-linux": {
+        "agent-screen-mcp",
+        "agent-screen-model",
+        "agent-screen-store",
+    },
 }
 
 # crates/model holds OS-free domain rules: pure crates (serde, thiserror,
