@@ -131,6 +131,189 @@ if args[1] == "warp" {
   exit(0)
 }
 
+// Local Mac only. Each step starts from WindowServer's live location. The
+// independent expected path stays in Viewer points throughout the gesture.
+if args[1] == "portal" || args[1] == "viewer" {
+  struct Miss: Error, CustomStringConvertible { let description: String }
+  let id = CGDirectDisplayID(args[2])!
+  let display = CGDisplayBounds(id)
+  let image = CGRect(x: Double(args[3])!, y: Double(args[4])!, width: Double(args[5])!, height: Double(args[6])!)
+  let goal = CGPoint(x: Double(args[7])!, y: Double(args[8])!)
+  let drag = args[9] == "drag"
+  let pid = Int(args[10]) ?? 0
+  func live() -> CGPoint { CGEvent(source: nil)!.location }
+  func onDisplay(_ p: CGPoint) -> CGPoint {
+    CGPoint(x: display.minX + (p.x - image.minX) * display.width / image.width,
+            y: display.minY + (p.y - image.minY) * display.height / image.height)
+  }
+  var checks = 0
+  var maxError = 0.0
+  func verify(_ point: CGPoint, phase: String, tolerance: Double = 2.5) throws {
+    let start = ProcessInfo.processInfo.systemUptime
+    let deadline = args[1] == "viewer" ? 0.5 : 0.12
+    while true {
+      let seen = live()
+      let error = hypot(seen.x - point.x, seen.y - point.y)
+      let elapsed = ProcessInfo.processInfo.systemUptime - start
+      if error <= tolerance {
+        if elapsed > 0.12 { print("\(phase) step \(checks) waited \(Int(elapsed * 1000)) ms") }
+        maxError = max(error, maxError)
+        checks += 1
+        return
+      }
+      if elapsed > deadline {
+        throw Miss(description: "\(phase) step \(checks) expected \(point), got \(seen)")
+      }
+      usleep(2000)
+    }
+  }
+  func relative(_ dx: Double, _ dy: Double, held: Bool) throws {
+    let p = live()
+    guard display.contains(p) else { throw Miss(description: "lost display before step \(checks)") }
+    // Quartz v2 event with a relative IOHID pointer and accelerated child.
+    let kind: CGEventType = held ? .leftMouseDragged : .mouseMoved
+    var data = Data([0, 0, 0, 2, 0, 1, 0x40, 0x37])
+    withUnsafeBytes(of: kind.rawValue.bigEndian) { data.append(contentsOf: $0) }
+    data.append(contentsOf: [0, 92, 0x10, 0x6d])
+    data.append(Data(count: 24))
+    func word(_ n: Int32) {
+      withUnsafeBytes(of: n.littleEndian) { data.append(contentsOf: $0) }
+    }
+    word(2)
+    for child: Int32 in [0, 1] {
+      word(32); word(17); word(16 | (child << 16)); word(child)
+      word(Int32(dx * 65536)); word(Int32(dy * 65536)); word(0); word(held ? 1 : 0)
+    }
+    guard let e = CGEvent(withDataAllocator: nil, data: data as CFData) else {
+      throw Miss(description: "macOS cannot decode the relative pointer fixture")
+    }
+    e.timestamp = DispatchTime.now().uptimeNanoseconds
+    e.location = CGPoint(x: p.x + dx, y: p.y + dy)
+    e.setDoubleValueField(.mouseEventDeltaX, value: dx.rounded())
+    e.setDoubleValueField(.mouseEventDeltaY, value: dy.rounded())
+    e.post(tap: .cghidEventTap)
+    usleep(16000)
+  }
+  func checkWindowEdges(_ window: CGWindowID) throws {
+    var reached = Set<Int>()
+    func sample() throws {
+      guard let row = (CGWindowListCopyWindowInfo(.optionIncludingWindow, window) as? [[String: Any]])?.first,
+            let bounds = row[kCGWindowBounds as String] as? NSDictionary,
+            let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary) else {
+        throw Miss(description: "lost dragged window")
+      }
+      let distances = [frame.minX - display.minX, frame.minY - display.minY,
+                       display.maxX - frame.maxX, display.maxY - frame.maxY]
+      for (side, distance) in distances.enumerated() {
+        if distance < 0 { throw Miss(description: "window escaped at side \(side): \(frame)") }
+        if distance <= (side == 1 ? 55.0 : 2.0) { reached.insert(side) }
+      }
+    }
+    for (x, y) in [(-1.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)] {
+      for _ in 1...24 {
+        try relative(x * image.width / 20, y * image.height / 20, held: true)
+        try sample()
+      }
+      usleep(90000)
+      try sample()
+    }
+    if reached.count != 4 { throw Miss(description: "did not reach every edge: \(reached)") }
+  }
+  func runPortal() throws {
+    if args[1] == "viewer" {
+      guard image.contains(goal), !display.contains(saved) else {throw Miss(description:"unsafe Viewer press")}
+      defer { post(.mouseMoved, saved) }
+      let approach = CGPoint(x: goal.x + (goal.x < image.midX ? 12 : -12), y: goal.y)
+      post(.mouseMoved, approach)
+      usleep(90000)
+      try verify(onDisplay(approach), phase: "Viewer entry")
+      let dx = (goal.x - approach.x) / 4
+      for step in 1...4 {
+        try relative(dx, 0, held: false)
+        let point = CGPoint(x: approach.x + Double(step) * dx, y: goal.y)
+        try verify(onDisplay(point), phase: "Viewer approach", tolerance: 1)
+      }
+      guard display.contains(live()) else { throw Miss(description:"expected the Agent Display") }
+      do {
+        post(.leftMouseDown, live())
+        defer { post(.leftMouseUp, live()) }
+        usleep(60000)
+        if args[9] == "edges" {
+          try checkWindowEdges(CGWindowID(args[10])!)
+        } else if let dx = Double(args[9]), let dy = Double(args[10]), dx != 0 || dy != 0 {
+          for _ in 1...24 { try relative(dx / 24, dy / 24, held: true) }
+        }
+      }
+      usleep(240000)
+      let released = live()
+      if display.contains(released) {
+        let dy = (released.y - display.minY) * image.height / display.height
+        try relative(0, -dy - 4, held: false)
+        let x = image.minX + (released.x - display.minX) * image.width / display.width
+        try verify(CGPoint(x: x, y: image.minY - 4), phase: "Viewer exit")
+      }
+      return
+    }
+    var point = CGPoint(x: image.minX + 8, y: goal.y)
+    post(.mouseMoved, point)
+    usleep(90000)
+    try verify(onDisplay(point), phase: "entry")
+    func move(_ end: CGPoint, steps: Int, held: Bool = false) throws {
+      let start = point
+      for i in 1...steps {
+        let t = Double(i) / Double(steps)
+        let f = t * t * (3 - 2 * t)
+        let next = CGPoint(x: start.x + (end.x - start.x) * f, y: start.y + (end.y - start.y) * f)
+        try relative(next.x - point.x, next.y - point.y, held: held)
+        point = next
+        try verify(onDisplay(next), phase: held ? "drag" : "move")
+      }
+    }
+    // Quartz rounds every quarter-point delta to zero. A reader ignoring the
+    // accelerated child misses the full four-point movement.
+    for _ in 0..<16 {
+      try relative(0.25, 0, held: false)
+      point.x += 0.25
+      try verify(onDisplay(point), phase: "subpixel")
+    }
+    try move(goal, steps: 24)
+    let p = live()
+    var hit: AXUIElement?
+    var owner: pid_t = 0
+    guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(p.x), Float(p.y), &hit) == .success,
+          let hit, AXUIElementGetPid(hit, &owner) == .success, owner == pid else {
+      throw Miss(description: "refusing to press outside the test chat list at \(p)")
+    }
+    do {
+      post(.leftMouseDown, p)
+      // Replay a release still carrying the corresponding Viewer coordinates.
+      defer { post(.leftMouseUp, args[9] == "close" ? goal : live()) }
+      usleep(60000)
+      let anchor = live()
+      try relative(0.75, 0.25, held: true)
+      point = CGPoint(x: goal.x + 0.75, y: goal.y + 0.25)
+      try verify(anchor, phase: "click slop", tolerance: 0.25)
+      if drag {
+        try move(CGPoint(x: goal.x + 32, y: goal.y + 6), steps: 6, held: true)
+        try move(CGPoint(x: goal.x - 12, y: goal.y - 4), steps: 7, held: true)
+      }
+    }
+    usleep(180000)
+    if !drag { point = goal }
+    try verify(onDisplay(point), phase: "release")
+    try move(CGPoint(x: point.x, y: image.minY + image.height * 0.08), steps: 15)
+    let exit = CGPoint(x: point.x, y: image.minY - 4)
+    try relative(0, exit.y - point.y, held: false)
+    try verify(exit, phase: "exit")
+    print("relative replay: \(checks) cursor checks, max error \(maxError) pt")
+  }
+  do { try runPortal() } catch {
+    fputs("portal: \(error)\n", stderr)
+    exit(1)
+  }
+  exit(0)
+}
+
 let p = CGPoint(x: Double(args[args[1] == "replay" ? 5 : 2])!, y: Double(args[args[1] == "replay" ? 6 : 3])!)
 glide(to: p)
 switch args[1] {

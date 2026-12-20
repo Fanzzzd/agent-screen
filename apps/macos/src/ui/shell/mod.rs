@@ -17,17 +17,6 @@ mod input_queue;
 mod menus;
 mod peek;
 mod peek_state;
-#[expect(
-    clippy::let_underscore_must_use,
-    clippy::needless_pass_by_value,
-    clippy::redundant_closure_for_method_calls,
-    clippy::semicolon_if_nothing_returned,
-    clippy::unused_self,
-    clippy::use_self,
-    unreachable_pub,
-    unused_qualifications,
-    reason = "ui/shell/phone/ is deferred for parallel branch feat/simplify-usb-phone-setup"
-)]
 mod phone;
 mod regather;
 mod requests;
@@ -146,7 +135,7 @@ pub(crate) fn current() -> Option<WeakEntity<Shell>> {
     CURRENT.with(|c| c.borrow().as_ref().map(Entity::downgrade))
 }
 
-// `ui/viewer.rs` and `ui/device_card.rs` still reach the hint through here.
+// `ui/viewer` and `ui/device_card` still reach the hint through here.
 pub(crate) use crate::ui::kit::{HINT_DELAY, hint};
 
 /// Hints over thumbnails wait longer, so scanning the tiles shows none.
@@ -278,6 +267,7 @@ pub(crate) struct Shell {
     viewer_display: Option<DisplayId>,
     viewer_phone: Option<PhoneId>,
     phone_discovering: bool,
+    phone_refresh_pending: bool,
     phone_ticks: u64,
     /// The display new windows go to after the user typed in a launcher
     /// while working in the Viewer, and until when.
@@ -420,14 +410,6 @@ fn thumbnail_pixels(display: (f64, f64)) -> (u32, u32) {
     )
 }
 
-/// Pixel size a display is captured at.
-fn pixels(display: (f64, f64)) -> (u32, u32) {
-    (
-        crate::num::trunc_u32(display.0 * 2.0),
-        crate::num::trunc_u32(display.1 * 2.0),
-    )
-}
-
 fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
 }
@@ -472,6 +454,23 @@ fn keep_inside(card: NSRect, screen: NSRect) -> NSRect {
 
 fn offset(r: NSRect, dy: f64) -> NSRect {
     rect(r.origin.x, r.origin.y + dy, r.size.width, r.size.height)
+}
+
+/// One queued pointer event for `debugPhoneViewerPointer`. Positions are
+/// fractions of the phone screen; `Click` names a control in `viewerControls`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum DebugPointerEvent {
+    Down(f64, f64),
+    Drag(f64, f64),
+    Up(f64, f64),
+    Scroll {
+        x: f64,
+        y: f64,
+        dx: f64,
+        dy: f64,
+        phase: u32,
+    },
+    Click(String),
 }
 
 /// Who moves the Viewer: the user, by a click or a debug script standing

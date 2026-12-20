@@ -3,7 +3,7 @@
 //! `CGEventGetTimestamp` is documented as nanoseconds since boot but can
 //! carry Mach absolute ticks: both readings are kept, and the one inside
 //! the capture window wins (`Stamp::resolve`).
-pub(crate) use agent_screen_model::viewer_gesture::Stamp;
+pub(crate) use agent_screen_model::pointer_turn::Stamp;
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGEvent;
 use std::{sync::LazyLock, time::Duration};
@@ -37,8 +37,6 @@ static SCALE: LazyLock<(u32, u32)> = LazyLock::new(|| {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Capture {
-    pub(super) raw: u64,
-    pub(super) tap_now: Stamp,
     pub(crate) decoded: Result<Stamp, &'static str>,
 }
 
@@ -47,8 +45,6 @@ impl Capture {
         let raw = CGEvent::timestamp(Some(event));
         let tap_now = now();
         Self {
-            raw,
-            tap_now,
             decoded: event_uptime_ns(raw, tap_now, *SCALE),
         }
     }
@@ -112,7 +108,7 @@ mod tests {
 
     #[test]
     fn measured_hand_release_delays() {
-        let rows = include_str!("../../../../crates/model/src/viewer_gesture/hand_times.csv");
+        let rows = include_str!("hand_times.csv");
         let mut delays = rows
             .lines()
             .map(|row| {

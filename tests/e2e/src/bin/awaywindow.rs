@@ -128,7 +128,10 @@ fn test(pids: &mut Vec<u64>) -> Result<()> {
     let mut came: Option<(u64, PathBuf, String, String, bool)> = None;
     for case in cases {
         let name = case.name;
-        sign_step(&format!("Field put away: {name} / Field 已收起：{name}"));
+        sign_step(
+            &format!("Field put away: {name}"),
+            &format!("Field 已收起：{name}"),
+        );
         // The one that came before goes: the last one checks the way home.
         if let Some((earlier, ..)) = came.take() {
             sh_lenient("/bin/kill", &["-TERM", &format!("{earlier}")]);

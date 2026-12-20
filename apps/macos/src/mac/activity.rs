@@ -370,19 +370,19 @@ pub(crate) fn live_guards() -> (bool, bool, bool) {
 /// overrides in tests. Every grant step and borrowed key checks it, so
 /// input never lands behind the lock screen or in another session.
 pub(crate) fn session_pause() -> Option<&'static str> {
-    let over = state().over.clone();
-    let flag = |key: &str| {
-        over.as_ref()
-            .and_then(|o| o.get(key))
-            .and_then(Value::as_bool)
+    let (locked, awake, console) = {
+        let state = state();
+        let flag = |key: &str| state.over.as_ref()?.get(key)?.as_bool();
+        (flag("locked"), flag("awake"), flag("onConsole"))
     };
-    if flag("locked").unwrap_or_else(super::cg::screen_locked) {
+    let (locked_now, on_console) = super::cg::session_input_flags();
+    if locked.unwrap_or(locked_now) {
         return Some("the Mac's screen is locked");
     }
-    if !flag("awake").unwrap_or_else(super::cg::users_awake) {
+    if !awake.unwrap_or_else(super::cg::users_awake) {
         return Some("the Mac's displays are asleep");
     }
-    if !flag("onConsole").unwrap_or_else(super::cg::on_console_session) {
+    if !console.unwrap_or(on_console) {
         return Some("another user's session is in front");
     }
     None

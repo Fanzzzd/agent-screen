@@ -159,7 +159,7 @@ pub struct Script {
     /// and Chinese: its sign shows this in orange instead of asking them to
     /// keep their hands off, and their input doesn't count against the run.
     /// Empty for none.
-    pub user_acts: &'static str,
+    pub user_acts: Option<(&'static str, &'static str)>,
     /// `run` builds the debug app for it before the countdown.
     pub app: bool,
     /// The most displays it makes. `suite` holds it back until the display
@@ -177,8 +177,8 @@ impl Script {
         self
     }
 
-    const fn user_acts(mut self, text: &'static str) -> Self {
-        self.user_acts = text;
+    const fn user_acts(mut self, en: &'static str, zh: &'static str) -> Self {
+        self.user_acts = Some((en, zh));
         self
     }
 
@@ -216,7 +216,7 @@ const fn script(
         tier,
         drive,
         hands_off: false,
-        user_acts: "",
+        user_acts: None,
         app: true,
         displays,
         env: &[],
@@ -261,7 +261,7 @@ pub const SCRIPTS: &[Script] = &[
     script("browsers", &[Browser, AgentInput], Full, Agent, 1).hands_off(),
     script("changecost", &[Performance, Displays], Full, Agent, 1).manual(MEASURES),
     script("chrome", &[Browser, AgentInput], Full, Agent, 2).hands_off(),
-    script("chrometakeover", &[Browser, Takeover], Full, Hook, 2).hands_off(),
+    script("chrometakeover", &[Browser, Takeover], Full, Real, 2).hands_off(),
     script("claims", &[Windows], Full, Hook, 1).hands_off(),
     script("closetwindow", &[WindowAccess, Windows], Full, Hook, 1).hands_off(),
     script("coldflash", &[Windows, Browser], Full, Agent, 1).hands_off(),
@@ -273,7 +273,7 @@ pub const SCRIPTS: &[Script] = &[
     script("demo", &[], Full, Hook, 3)
         .manual("it records the README's demo and writes docs/media/demo.gif"),
     script("diafocused", &[AgentInput, Browser], Full, Agent, 1)
-        .user_acts("Keep typing in your browser window / 请在你的浏览器窗口里继续打字")
+        .user_acts("Keep typing in your browser window", "请在你的浏览器窗口里继续打字")
         .manual(
         "it needs your own browser in front: run it with E2E_BROWSER=\"Google Chrome\" E2E_CHROME=1 while a Chrome window of yours has focus; Dia skips until it is verified",
     ),
@@ -287,7 +287,7 @@ pub const SCRIPTS: &[Script] = &[
         .hands_off()
         .manual("it drives your own Dia: run it with E2E_DIA=1; it moves your pointer twice and brings Dia forward twice"),
     script("diashared", &[AgentInput, Browser], Full, Agent, 1)
-        .user_acts("Keep typing in your Dia window / 请在你的 Dia 窗口里继续打字")
+        .user_acts("Keep typing in your Dia window", "请在你的 Dia 窗口里继续打字")
         .manual(
         "it drives your own Dia: run it with E2E_DIA=1 while you type in another Dia window",
     ),
@@ -314,6 +314,11 @@ pub const SCRIPTS: &[Script] = &[
     script("ime", &[InputMethod, AgentInput], Core, Real, 1).hands_off(),
     script("inputfront", &[Windows, AgentInput], Full, Hook, 1).hands_off(),
     script("inputqueue", &[InputQueue], Full, Hook, 1).hands_off(),
+    script("ioscd", &[Phones, Viewer], Full, Hook, 0).hands_off(),
+    script("iosclean", &[Phones, Viewer], Full, Hook, 0).hands_off(),
+    script("iosreplug", &[Phones, Viewer], Full, Agent, 0)
+        .user_acts("Keep the cable connected until prompted", "请按提示操作，暂时不要拔线")
+        .manual("it needs you to unplug and replug a USB iPhone on iOS 27 or later"),
     script("keys", &[AgentInput, Browser], Full, Agent, 1),
     script("lastapp", &[Displays, Windows], Full, Agent, 1),
     script("latewindow", &[Windows], Full, Agent, 1).hands_off(),
@@ -330,8 +335,8 @@ pub const SCRIPTS: &[Script] = &[
     script("menuclosed", &[Elements, Browser], Full, Agent, 1),
     script("menupress", &[Elements, InputQueue], Full, Real, 1).hands_off(),
     script("mirrorsafe", &[Displays], Full, Agent, 1),
-    script("nativeclick", &[ViewerInput], Full, Hook, 2),
-    script("oneclick", &[ViewerInput], Core, Real, 2).hands_off(),
+    script("nativeclick", &[ViewerInput], Full, Real, 1).hands_off(),
+    script("oneclick", &[ViewerInput], Core, Real, 1).hands_off(),
     script("openpanel", &[AgentInput, Elements], Full, Agent, 1).hands_off(),
     script("parksafe", &[Displays], Full, Agent, 2),
     script("parkside", &[Displays, Settings], Full, Hook, 2),
@@ -415,7 +420,7 @@ pub const SCRIPTS: &[Script] = &[
     script("panelshadow", &[Peek, Viewer, Settings], Core, Hook, 0).hands_off(),
     script("userscreens", &[Autonomy, Settings, Displays], Full, Hook, 0).hands_off(),
     script("viewerchatlist", &[ViewerInput], Core, Real, 1).hands_off(),
-    script("viewerdrag", &[ViewerInput], Full, Hook, 2),
+    script("viewerdrag", &[ViewerInput], Full, Real, 2).hands_off(),
     script("viewerheader", &[Viewer, Takeover], Full, Hook, 1).hands_off(),
     script("viewerime", &[InputMethod, ViewerInput], Core, Hook, 2).hands_off(),
     script("viewerkey", &[ViewerInput], Full, Hook, 2),
@@ -446,9 +451,11 @@ pub fn hands_off(name: &str) -> bool {
 /// What the script's sign asks the user to do during the run, if anything.
 pub fn user_acts(name: &str) -> Option<&'static str> {
     if name == "viewerchatlist" && std::env::args().nth(1).as_deref() == Some("hand") {
-        return Some("click a row when prompted / 按提示点击列表行");
+        return Some(crate::t("Click a row when prompted", "按提示点击列表行"));
     }
-    find(name).map(|s| s.user_acts).filter(|t| !t.is_empty())
+    find(name)
+        .and_then(|s| s.user_acts)
+        .map(|(en, zh)| crate::t(en, zh))
 }
 
 /// Whether `run` builds the debug app for the script.

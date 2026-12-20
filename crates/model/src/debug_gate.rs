@@ -86,10 +86,11 @@ pub const METHODS: &[(&str, Reach)] = &[
     ("debugFocusUnknown", Reach::E2e),
     ("debugFrontWait", Reach::E2e),
     ("debugInputObserver", Reach::E2e),
+    ("debugIosCd", Reach::E2e),
     ("debugLocale", Reach::E2e),
     ("debugMoveApp", Reach::E2e),
+    ("debugPhoneViewerPointer", Reach::E2e),
     ("debugPressDelay", Reach::E2e),
-    ("debugReleasePointer", Reach::E2e),
     ("debugResetHelper", Reach::E2e),
     ("debugSnapshot", Reach::E2e),
     ("debugTransit", Reach::E2e),
@@ -120,6 +121,19 @@ const PREVIEW_SURFACES: &[&str] = &[
     "phone-card",
     "phone-peek",
     "phone-request",
+    "phone-setup-ios-ddi",
+    "phone-setup-ios-ddi-download",
+    "phone-setup-ios-ddi-hash",
+    "phone-setup-ios-ddi-install",
+    "phone-setup-ios-ddi-tss-offline",
+    "phone-setup-ios-ddi-tss-rejected",
+    "phone-setup-ios-ddi-xcode-loop",
+    "phone-setup-ios-devmode",
+    "phone-setup-ios-locked",
+    "phone-setup-ios-no-services",
+    "phone-setup-ios-trust",
+    "phone-setup-ios-usb-lost",
+    "phone-setup-ios-usb-needs-27",
     "phone-viewer",
     "pretend-ax-off",
     "pretend-clear",
@@ -536,6 +550,34 @@ mod tests {
         ] {
             assert_eq!(reach("debugShow", Some(surface)), Some(Reach::Test));
         }
+    }
+
+    #[test]
+    fn phone_setup_previews_are_test_surfaces() {
+        let codes = [
+            "ios-ddi",
+            "ios-ddi-download",
+            "ios-ddi-hash",
+            "ios-ddi-install",
+            "ios-ddi-tss-offline",
+            "ios-ddi-tss-rejected",
+            "ios-ddi-xcode-loop",
+            "ios-devmode",
+            "ios-locked",
+            "ios-no-services",
+            "ios-trust",
+            "ios-usb-lost",
+            "ios-usb-needs-27",
+        ];
+        for code in codes {
+            let surface = format!("phone-setup-{code}");
+            assert_eq!(reach("debugShow", Some(&surface)), Some(Reach::Test));
+            assert!(allowed("debugShow", Some(&surface), true, false, None));
+        }
+        assert_eq!(
+            reach("debugShow", Some("phone-setup-future")),
+            Some(Reach::E2e)
+        );
     }
 
     #[test]

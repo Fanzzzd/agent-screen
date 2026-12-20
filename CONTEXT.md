@@ -18,6 +18,9 @@ _Avoid_: host screen, real monitor, primary display
 A phone connected to this Mac (Android, iPhone over USB, iPhone Mirroring or an iOS Simulator), attached with `use_display` and `phone`. Input to it never moves the Mac's pointer or focus.
 _Avoid_: mobile display, mirrored window, device bay
 
+**Phone Route** (连接方式):
+The driver used for a Phone Screen. USB control requires iOS 27 or later and uses CoreDevice. Earlier versions can use iPhone Mirroring on compatible devices. The route stays fixed until the device disconnects.
+
 **Spare**:
 An Agent Display that closed while empty and stays connected, out of sight, for the next display of its size to reuse.
 _Avoid_: pooled display, idle display
@@ -64,8 +67,8 @@ _Avoid_: MCP server (the tools, in the app), proxy, bridge
 The floating panel that shows one display live and sends the user's input in its picture to the display's apps. Chinese copy keeps the English name.
 _Avoid_: control panel, popup, window
 
-**Release Pointer**:
-On the user's left click in the Viewer, Agent Screen briefly places the user's pointer at the matching display point as the button goes up, then returns it. A drag keeps the pointer on the User Display.
+**Viewer Pointer Portal** (Viewer 指针传送门):
+When the user's pointer enters the Viewer's live picture below the menu bar strip with no button held and no window covering it, Agent Screen moves the real system cursor onto the Agent Display once while drawing a live surrogate cursor layer in the Viewer. Clicks, drags, scrolls, pop-ups and hover run natively on the Agent Display until the pointer leaves the picture or hits a covering window, when it returns to the matching User Display point. A window drag respects the edges of the Agent Display while the button is down.
 _Avoid_: Viewer Passthrough, warp click
 
 **Peek**:

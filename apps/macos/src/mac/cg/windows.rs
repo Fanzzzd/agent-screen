@@ -1,4 +1,4 @@
-use super::{active_displays, cf, display_bounds, rect, window_display_role};
+use super::{cf, rect};
 use crate::model::{Rect, WindowTarget};
 use crate::num::{buffer_len_u32, nonneg, own_pid};
 use objc2_core_foundation::CGRect;
@@ -443,45 +443,6 @@ pub(in crate::mac) fn window_bounds_using(
         })
 }
 
-/// What a press at `at`, in global top-left points, meets on `window`:
-/// None when the window is not on screen, else its bounds, whether a
-/// visible window above it covers the point, and whether a menu is open
-/// above it on the user's screens. A menu on an Agent Display, which the
-/// window may show, doesn't count. Any thread; one window list call.
-pub(crate) fn above(window: u32, at: (f64, f64)) -> Option<(Rect, bool, bool)> {
-    let me = own_pid();
-    let agent_screens: Vec<Rect> = active_displays()
-        .into_iter()
-        .filter(|&id| window_display_role(id) == crate::model::DisplayRole::Agent)
-        .map(display_bounds)
-        .collect();
-    let mut bounds = None;
-    let (mut covered, mut menu) = (false, false);
-    list_raw(
-        CGWindowListOption::OptionOnScreenAboveWindow | CGWindowListOption::OptionIncludingWindow,
-        window,
-        |pid, id, layer, b, info| {
-            if id == window {
-                bounds = Some(b);
-                return;
-            }
-            // Agent Screen's Red Glow lets every click through, and the
-            // Input Bar just above it is no window of the user's.
-            if pid == me && layer >= crate::mac::native::BORDER_LEVEL as i64 {
-                return;
-            }
-            let alpha = alpha_of(info);
-            if alpha <= 0.0 {
-                return;
-            }
-            menu |= layer == crate::mac::native::LEVEL_POP_UP_MENU as i64
-                && !agent_screens.iter().any(|s| s.contains(b.mid()));
-            covered |= b.contains(at);
-        },
-    );
-    bounds.map(|b| (b, covered, menu))
-}
-
 fn window_list(options: CGWindowListOption) -> Vec<WindowInfo> {
     window_list_where(options, 0, |_, _, _| true)
 }
@@ -552,7 +513,7 @@ fn window_list_where(
 }
 
 /// Each window's pid, id, layer and bounds, and its description for more.
-fn list_raw(
+pub(super) fn list_raw(
     options: CGWindowListOption,
     relative: u32,
     mut each: impl FnMut(i32, u32, i64, Rect, cf::Ref),
@@ -593,12 +554,12 @@ fn entry(info: cf::Ref) -> Option<(i32, u32, i64, Rect)> {
     Some((pid, window_id, layer, rect(r)))
 }
 
-fn alpha_of(info: cf::Ref) -> f64 {
+pub(super) fn alpha_of(info: cf::Ref) -> f64 {
     // SAFETY: only called with a window-info dictionary `list_raw` lends its callback, which stays alive for the call; the key is a CG constant.
     unsafe { cf::float(info, cf::kCGWindowAlpha) }.unwrap_or(1.0)
 }
 
-fn owner_of(info: cf::Ref) -> String {
+pub(super) fn owner_of(info: cf::Ref) -> String {
     // SAFETY: only called with a window-info dictionary `list_raw` lends its callback, which stays alive for the call; the key is a CG constant.
     unsafe { cf::string(info, cf::kCGWindowOwnerName) }
 }

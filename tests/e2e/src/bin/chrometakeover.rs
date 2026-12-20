@@ -155,7 +155,7 @@ fn main() -> ExitCode {
 fn test(stand_in: bool, port: u16, user_profile: &Path) -> Result<()> {
     let control = Control::connect()?;
     // The Viewer opens on a stage display, out of the user's sight.
-    open_stage(&control)?;
+    let stage = open_stage(&control)?;
     let made = control.call(
         "createDisplay",
         json!({ "sessionKey": KEY, "client": "Claude Code", "title": "Chrome takeover", "width": 1280, "height": 800 }),
@@ -230,7 +230,14 @@ fn test(stand_in: bool, port: u16, user_profile: &Path) -> Result<()> {
         ),
     ];
     for (name, steps) in rounds {
+        let live = steps.iter().any(|(action, _)| *action == "click");
+        if live {
+            control.call("debugShow", json!({"surface":"stage","displayId":0}))?;
+        }
         round(&control, id, display, pid, window, start, name, steps)?;
+        if live {
+            control.call("debugShow", json!({"surface":"stage","displayId":stage}))?;
+        }
         // The Help Card and the Viewer close between rounds.
         control.call(
             "debugShow",
@@ -318,14 +325,9 @@ fn round(
                 stranded = true;
             }
             "click" => {
-                // 60% across the window's top strip, 6 points down: where
-                // a wake click would go.
                 let x = (start[0] - display[0] + start[2] * 0.6) / display[2];
                 let y = (start[1] - display[1] + 6.0) / display[3];
-                control.call(
-                    "debugViewerInput",
-                    json!({ "kind": "click", "x": x, "y": y }),
-                )?;
+                agent_screen_tests::viewer_pointer(control, id, (x, y), None)?;
             }
             "takeover" => {
                 control.call(

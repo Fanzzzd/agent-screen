@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.59 (2026-12-19)
+
+### Fixes
+
+- Dragging a window in the Viewer could carry it onto another screen. The Viewer now keeps the window inside the Agent Display as you drag. Clicks, scrolling and drags all use the native pointer. Dragged items also stay aligned with the cursor in a scaled Viewer.
+
+## 0.1.58 (2026-12-19)
+
+### Fixes
+
+- The Viewer cursor could stutter with the picture or flicker between shapes over text and links. It now moves independently of the picture and keeps its shape within the same control. A slight movement under 3 points stays at the press point until a drag begins.
+- In the Viewer, a contact or avatar could highlight without opening, especially when the mouse button was released before the pointer finished crossing screens. The system pointer now enters the Agent Display with you, so apps receive clicks and drags at the point you see. The pointer follows macOS acceleration across the Viewer edge and returns to the matching spot when you leave. A click that closes a menu no longer selects the item underneath or counts toward a double-click. Clicking empty wallpaper no longer reveals the desktop on every screen.
+- When capture restarts, a late frame could make the Viewer jump back to an older picture. The Viewer now keeps the newest verified frame and clears it if capture repeatedly fails.
+
 ## 0.1.57 (2026-12-17)
 
 ### Fixes

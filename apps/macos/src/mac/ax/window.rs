@@ -356,15 +356,23 @@ pub(crate) fn belongs(
 /// mouse drags only, so drags made for an agent, or through the Viewer, move
 /// it through here.
 pub(crate) fn on_title_bar(target: WindowTarget, bounds: Rect, at: (f64, f64)) -> bool {
-    // Unified toolbars are up to 52 pt tall.
-    if at.1 - bounds.y > 52.0 {
+    if !in_title_strip(bounds, at) {
         return false;
     }
     let app = application(target.pid);
     input_timeout(&app);
-    let Some(mut element) = element_at_in(&app, at) else {
+    let Some(element) = element_at_in(&app, at) else {
         return false;
     };
+    title_bar_element(target, bounds, at, element)
+}
+
+pub(crate) fn title_bar_element(
+    target: WindowTarget,
+    bounds: Rect,
+    at: (f64, f64),
+    mut element: Element,
+) -> bool {
     // AppKit's AXUIElementCopyElementAtPosition includes a resizable sibling's
     // outside resize apron (roughly 4 pt; bounded at 8 pt in the model) beyond
     // its Core Graphics frame. Even a child control there describes the sibling,
@@ -375,6 +383,8 @@ pub(crate) fn on_title_bar(target: WindowTarget, bounds: Rect, at: (f64, f64)) -
         let sibling = crate::mac::cg::on_screen_window_frame(other)
             .filter(|(pid, _, _)| *pid == target.pid)
             .map(|(_, _, frame)| frame);
+        let app = application(target.pid);
+        input_timeout(&app);
         return pid_of(&element) == Some(target.pid)
             && agent_screen_model::viewer_press::sibling_apron_title_bar(bounds, sibling, at)
             && input_window(&app, target.window_id).is_some_and(|w| plain_title_bar_at(&w, at));
@@ -417,6 +427,11 @@ const TITLE_BUTTONS: [&str; 4] = [
     "AXZoomButton",
     "AXFullScreenButton",
 ];
+
+pub(crate) fn in_title_strip(bounds: Rect, at: (f64, f64)) -> bool {
+    // Unified toolbars are up to 52 pt tall.
+    at.1 - bounds.y <= 52.
+}
 
 /// Whether a window has a title bar: one of its buttons. A borderless
 /// window, such as a Qt pop-up list or a custom-drawn panel, answers for

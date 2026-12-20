@@ -42,7 +42,7 @@ fn main() -> ExitCode {
 
 fn test(pid: &mut Option<u64>) -> Result<()> {
     let stage = Control::connect()?;
-    sign_step("opening the user stand-in stage / 打开模拟用户显示器");
+    sign_step("opening the user stand-in stage", "打开模拟用户显示器");
     let stage_id = open_user_stage(&stage)?;
     let field = stage.call(
         "launchApp",
@@ -69,7 +69,7 @@ fn test(pid: &mut Option<u64>) -> Result<()> {
     let id = made.display_id().context("display id")?;
     // The target session did not launch Field. It must ask for this
     // stage window through the same request path as a physical user window.
-    sign_step("declining then granting the Window Request / 拒绝后同意窗口请求");
+    sign_step("Declining, then allowing access", "先拒绝再允许窗口请求");
     // Not Now: the window stays where it is.
     let answer = answer_soon(id, false);
     let refused = client.tool("place_window", json!({ "display_id": id, "app": "Field" }))?;

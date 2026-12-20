@@ -1,12 +1,13 @@
 use super::{CGAssociateMouseAndMouseCursorPosition, CGWarpMouseCursorPosition, watching};
 use agent_screen_model::pointer_turn::{PointerTurn, Session};
 use objc2_core_foundation::CGPoint;
+use objc2_core_graphics::{CGEventSource, CGEventSourceStateID};
 use parking_lot::Mutex;
 use std::sync::LazyLock;
 
 static TURN: LazyLock<Mutex<PointerTurn>> = LazyLock::new(Mutex::default);
 
-pub(super) struct TurnGuard(parking_lot::MutexGuard<'static, PointerTurn>);
+pub(in crate::mac) struct TurnGuard(parking_lot::MutexGuard<'static, PointerTurn>);
 impl std::ops::Deref for TurnGuard {
     type Target = PointerTurn;
     fn deref(&self) -> &PointerTurn {
@@ -19,7 +20,7 @@ impl std::ops::DerefMut for TurnGuard {
     }
 }
 impl TurnGuard {
-    pub(super) fn sync_busy(&self) {
+    pub(in crate::mac) fn sync_busy(&self) {
         use crate::mac::activation_hold::{Slot, set_slot};
         set_slot(Slot::Turn, self.is_busy());
     }
@@ -36,8 +37,30 @@ fn try_lock_turn() -> Option<TurnGuard> {
     TURN.try_lock().map(TurnGuard)
 }
 
+pub(in crate::mac) fn lock_turn_for_portal() -> TurnGuard {
+    lock_turn()
+}
+
+pub(in crate::mac) fn warp_cursor_raw(to: (f64, f64)) -> bool {
+    // Quartz snapshots the session source's suppression interval at warp
+    // time. Re-association alone leaves up to 250 ms of motion frozen.
+    let source = CGEventSource::new(CGEventSourceStateID::CombinedSessionState);
+    let saved = source.as_deref().map(|s| {
+        let interval = CGEventSource::local_events_suppression_interval(Some(s));
+        CGEventSource::set_local_events_suppression_interval(Some(s), 0.);
+        interval
+    });
+    let ok = warp(to);
+    if let Some(interval) = saved {
+        CGEventSource::set_local_events_suppression_interval(source.as_deref(), interval);
+    } else if ok {
+        let _ = associate();
+    }
+    ok
+}
+
 pub(super) fn warp(home: (f64, f64)) -> bool {
-    // SAFETY: the displaced holder supplied a global point. TURN excludes a new placement.
+    // SAFETY: the displaced holder supplied a global point. TURN excludes a new Portal visit.
     unsafe { CGWarpMouseCursorPosition(CGPoint::new(home.0, home.1)) == 0 }
 }
 
@@ -91,8 +114,7 @@ pub(crate) fn keyboard_borrow() -> Option<SessionTurn> {
 }
 
 pub(super) fn session(kind: Session) -> Option<SessionTurn> {
-    let mut turn = super::placement::for_loan();
-    super::placement::preempt(&mut turn);
+    let (mut turn, _) = super::portal_return::for_loan();
     turn.start(kind)?;
     Some(SessionTurn)
 }
@@ -145,17 +167,19 @@ pub(crate) fn detach_mouse() -> Result<Detached, &'static str> {
     Ok(Detached)
 }
 
-pub(crate) fn try_cursor_guard_turn<R>(at: (f64, f64), f: impl FnOnce() -> R) -> Option<R> {
+pub(crate) fn try_cursor_guard_turn<R>(f: impl FnOnce() -> R) -> Option<R> {
     let turn = try_lock_turn()?;
-    turn.guards(at).then(f)
+    turn.guards().then(f)
 }
 
 pub(crate) fn with_cursor_guard_turn<R>(
     f: impl FnOnce(&PointerTurn, (f64, f64)) -> Option<R>,
 ) -> Option<R> {
     let turn = lock_turn();
-    let at = super::cursor_location()?;
-    if turn.guards(at) { f(&turn, at) } else { None }
+    if !turn.guards() {
+        return None;
+    }
+    f(&turn, super::cursor_location()?)
 }
 
 #[test]

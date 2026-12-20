@@ -34,7 +34,7 @@ const SESSION: &str = "e2e-phoneviewer";
 fn main() -> ExitCode {
     run_e2e_only(|| {
         stop_test_app();
-        let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test());
+        let result = start_test_app(&[]).and_then(|()| test());
         if let Ok(control) = Control::connect() {
             control
                 .call("debugShow", json!({ "surface": "collapse" }))
@@ -266,6 +266,18 @@ fn app_in_front(control: &Control) -> Result<()> {
         .as_ref()
         .and_then(|r| r["displayId"].as_u64())
         .context(format!("useDisplay: {:?}", attached.error))?;
+    let note = attached
+        .result
+        .as_ref()
+        .and_then(|r| r["note"].as_str())
+        .unwrap_or_default();
+    check(
+        "a mirror attachment directs the agent to screenshots without advertising a native tree",
+        note.contains("screenshot")
+            && !note.contains("get_window_state")
+            && !note.contains("act_on_element"),
+        note,
+    );
     let refused = control.send("key", json!({ "displayId": handle, "keys": "home" }))?;
     check(
         "an agent's key to a phone whose app is in front is refused",
@@ -304,8 +316,12 @@ fn refused_input_says_why(control: &Control) -> Result<()> {
     let layout = control.call("debugPhones", json!({}))?;
     let notice = layout["viewerNotice"].as_str().unwrap_or_default();
     check(
-        "a refused Home says why in the Viewer",
-        notice.contains("iPhone Mirroring"),
+        "a closed mirroring window shows a localized recovery instruction",
+        notice
+            == agent_screen_tests::t(
+                "Open iPhone Mirroring on this Mac to reconnect.",
+                "请在这台 Mac 上打开“iPhone 镜像”以重新连接。",
+            ),
         layout["viewerNotice"].to_string(),
     );
     register(control, MIRRORING, &json!({}))?;

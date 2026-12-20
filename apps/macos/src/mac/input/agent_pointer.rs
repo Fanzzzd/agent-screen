@@ -87,8 +87,7 @@ impl Forwarder {
                 }
                 // A double click on Close takes the window away after the
                 // first click; the first hit is the answer.
-                let Some(down) =
-                    w.mouse_down(at, button, index, flags(m), PointerSource::Agent(&stopped))
+                let Some(down) = w.mouse_down(at, button, index, flags(m), PointerSource(&stopped))
                 else {
                     stopped_now = stopped.load(std::sync::atomic::Ordering::Relaxed);
                     break;
@@ -138,13 +137,7 @@ impl Forwarder {
             }
             w.aim = aim;
             w.closed = false;
-            let pressed = w.mouse_down(
-                from,
-                Button::Left,
-                1,
-                flags(m),
-                PointerSource::Agent(&stopped),
-            );
+            let pressed = w.mouse_down(from, Button::Left, 1, flags(m), PointerSource(&stopped));
             w.aim = None;
             if std::mem::take(&mut w.closed) {
                 return Err(PopupClosed);
@@ -257,13 +250,7 @@ impl Forwarder {
                 if down {
                     w.aim = aim;
                     w.closed = false;
-                    let hit = w.mouse_down(
-                        at,
-                        Button::Left,
-                        1,
-                        flags(m),
-                        PointerSource::Agent(&stopped),
-                    );
+                    let hit = w.mouse_down(at, Button::Left, 1, flags(m), PointerSource(&stopped));
                     w.aim = None;
                     if std::mem::take(&mut w.closed) {
                         return Err(PopupClosed);
@@ -308,7 +295,7 @@ impl Forwarder {
     pub(crate) async fn move_to(&self, to: (f64, f64), m: Modifiers) -> Result<bool, Interrupted> {
         let stopped = self.stopped.clone();
         self.run(move |w| {
-            let source = PointerSource::Agent(&stopped);
+            let source = PointerSource(&stopped);
             if !source.allowed() {
                 return Err(Interrupted { sent: false });
             }
@@ -341,7 +328,7 @@ impl Forwarder {
     ) -> Result<(), Interrupted> {
         let stopped = self.stopped.clone();
         self.run(move |w| {
-            let source = PointerSource::Agent(&stopped);
+            let source = PointerSource(&stopped);
             let mut sent = false;
             for (i, step) in wheel_chunks(delta).into_iter().enumerate() {
                 if i > 0 {

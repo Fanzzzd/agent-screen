@@ -1,7 +1,8 @@
 # Agent Screen: Zed's gpui_renderer_metal at 0905f884a690af7dd70e260767bad81ec3d8c862,
 # patched for superellipse continuous corners matching crates/model/src/continuous_corner.rs
-# (see `ContinuousCorner` in src/shaders.metal). Off-main-thread drawable acquisition
-# now lives upstream in gpui_platform_macos (`DrawableRequest`, GPUI #728).
+# (see `ContinuousCorner` in src/shaders.metal), BT.709/BT.601 YCbCr surface decoding
+# (src/ycbcr.rs), and periodic CVMetalTextureCacheFlush. Off-main-thread drawable
+# acquisition now lives upstream in gpui_platform_macos (`DrawableRequest`, GPUI #728).
 # Dependencies are GPUI's workspace ones, written out.
 [package]
 name = "gpui_renderer_metal"
@@ -28,9 +29,9 @@ etagere = "0.3"
 gpui = { git = "https://github.com/zed-industries/gpui", rev = "0905f884a690af7dd70e260767bad81ec3d8c862", default-features = false }
 log = { version = "0.4", default-features = false, features = ["std"] }
 objc2 = "0.6"
-objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std", "CFCGTypes"] }
+objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std", "CFCGTypes", "CFString"] }
 objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["CGColorSpace"] }
-objc2-core-video = { version = "=0.3.2", default-features = false, features = ["CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVMetalTexture", "CVMetalTextureCache", "CVReturn", "objc2", "objc2-metal"] }
+objc2-core-video = { version = "=0.3.2", default-features = false, features = ["CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVMetalTexture", "CVMetalTextureCache", "CVReturn", "objc2", "objc2-metal"] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSArray", "NSAttributedString", "NSBundle", "NSCoder", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSError", "NSGeometry", "NSNull", "NSObjCRuntime", "NSObject", "NSProcessInfo", "NSRange", "NSRunLoop", "NSSet", "NSString", "NSURL", "NSValue", "objc2-core-foundation", "std"] }
 objc2-metal = { version = "0.3.2", default-features = false, features = [
     "std",

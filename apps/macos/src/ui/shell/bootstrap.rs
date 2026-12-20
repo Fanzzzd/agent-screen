@@ -9,7 +9,6 @@ use crate::dismissal::{self, Item};
 use crate::mac::native::{self, Native, StatusIcon};
 use crate::mac::permissions::{self, Permission};
 use crate::mac::{notify, update, viewer_input};
-use crate::phone;
 use crate::phone::stream::PhoneStreams;
 use crate::ui::cards::crash::CrashCard;
 use crate::ui::cards::help::HelpCard;
@@ -69,19 +68,19 @@ pub(super) fn panel_options() -> WindowOptions {
     }
 }
 
-/// Watch the user's HID input and take the Viewer's presses (ADR 0014),
+/// Watch the user's HID input and install the Viewer Pointer Portal's tap
 /// once Accessibility is on: at launch, or as soon as the user turns it
 /// on. Without it, a tap that listens to keys makes macOS ask for Input
-/// Monitoring ("Keystroke Receiving") at launch. The press tap can't be
+/// Monitoring ("Keystroke Receiving") at launch. The Portal tap can't be
 /// made without Accessibility anyway.
 pub(super) fn watch_input() {
     static WATCHING: std::sync::Once = std::sync::Once::new();
     WATCHING.call_once(|| {
         crate::mac::real_input::watch();
-        // After real_input::watch, before private_press: a tap inserted later
-        // runs first, so Viewer private presses stay first (ADR 0014).
+        // macOS runs the last tap inserted at the head first, so the
+        // Viewer Pointer Portal must be installed last.
         crate::mac::cursor_guard::install_tap();
-        viewer_input::install_private_press();
+        viewer_input::install_portal_tap();
     });
 }
 
@@ -116,9 +115,7 @@ pub(crate) async fn start(
         native::debug_appearance();
 
         let streams = Streams::new(cx);
-        let phone_streams = cx.new(|_| PhoneStreams::new());
-        phone::stream::set_global(&phone_streams);
-        phone::reap_leftovers();
+        let phone_streams = core.read(cx).phone_streams.clone();
         let shell = cx.new(|cx| {
             cx.observe(core, |shell: &mut Shell, _, cx| shell.sync(cx))
                 .detach();
@@ -139,10 +136,16 @@ pub(crate) async fn start(
         (shell, weak, streams, phone_streams, native_events)
     });
 
-    open_panels(&shell, &weak, core, &streams, &phone_streams, cx).await?;
+    let viewer_ns = open_panels(&shell, &weak, core, &streams, &phone_streams, cx).await?;
 
     cx.update(|cx| {
         let mtm = MainThreadMarker::new().expect("main thread");
+        // macOS moves visible windows to a surviving display as their screen disappears.
+        cx.on_app_quit(move |_| {
+            native::order_out(&viewer_ns);
+            async {}
+        })
+        .detach();
         cx.spawn(async move |cx: &mut AsyncApp| {
             while let Some(event) = native_events.next().await {
                 if weak
@@ -194,16 +197,33 @@ async fn open_panel_window<V: gpui::Render + 'static>(
     Ok((handle, ns))
 }
 
-async fn open_keyless_card<V: gpui::Render + 'static>(
+async fn open_card<V: gpui::Render + 'static>(
     cx: &mut AsyncApp,
     what: &str,
+    keys: fn(&NSWindow),
     build: impl FnOnce(&mut gpui::Window, &mut App) -> Entity<V> + 'static,
 ) -> anyhow::Result<(gpui::WindowHandle<V>, Retained<NSWindow>)> {
     let (handle, ns) = open_panel_window(cx, what, build).await?;
     native::style_panel(&ns, native::LEVEL_POP_UP_MENU);
     native::own_shadow(&ns, Panel::Floating.margin());
-    native::set_keyable(&ns, false);
+    keys(&ns);
     Ok((handle, ns))
+}
+
+async fn open_notice<V: gpui::Render + 'static>(
+    cx: &mut AsyncApp,
+    what: &str,
+    shell: &WeakEntity<Shell>,
+    build: fn(WeakEntity<Shell>) -> V,
+) -> anyhow::Result<(gpui::WindowHandle<V>, Retained<NSWindow>)> {
+    let shell = shell.clone();
+    open_card(
+        cx,
+        what,
+        |ns| native::set_keyable(ns, false),
+        move |_, cx| cx.new(|_| build(shell)),
+    )
+    .await
 }
 
 async fn open_panels(
@@ -213,66 +233,47 @@ async fn open_panels(
     streams: &Entity<Streams>,
     phone_streams: &Entity<PhoneStreams>,
     cx: &mut AsyncApp,
-) -> anyhow::Result<()> {
-    let (peek, peek_ns) = open_panel_window(cx, "Peek window", {
-        let (weak, core, streams, phone_streams) = (
+) -> anyhow::Result<Retained<NSWindow>> {
+    let sources = || {
+        (
             weak.clone(),
             core.clone(),
             streams.clone(),
             phone_streams.clone(),
-        );
-        move |window, cx| cx.new(|cx| Peek::new(weak, core, streams, phone_streams, window, cx))
+        )
+    };
+    let (peek, peek_ns) = open_panel_window(cx, "Peek window", {
+        let (shell, core, streams, phones) = sources();
+        move |window, cx| cx.new(|cx| Peek::new(shell, core, streams, phones, window, cx))
     })
     .await?;
     let (viewer, viewer_ns) = open_panel_window(cx, "Viewer window", {
-        let (weak, core, streams, phone_streams) = (
-            weak.clone(),
-            core.clone(),
-            streams.clone(),
-            phone_streams.clone(),
-        );
-        move |window, cx| cx.new(|cx| Viewer::new(weak, core, streams, phone_streams, window, cx))
+        let (shell, core, streams, phones) = sources();
+        move |window, cx| cx.new(|cx| Viewer::new(shell, core, streams, phones, window, cx))
     })
     .await?;
-    let (card, card_ns) = open_panel_window(cx, "Help Card window", {
-        let (weak, core, streams, phone_streams) = (
-            weak.clone(),
-            core.clone(),
-            streams.clone(),
-            phone_streams.clone(),
-        );
-        move |window, cx| cx.new(|cx| HelpCard::new(weak, core, streams, phone_streams, window, cx))
+    let (card, card_ns) = open_card(cx, "Help Card window", native::set_keyable_while_typing, {
+        let (shell, core, streams, phones) = sources();
+        move |window, cx| cx.new(|cx| HelpCard::new(shell, core, streams, phones, window, cx))
     })
     .await?;
-    native::style_panel(&card_ns, native::LEVEL_POP_UP_MENU);
-    native::own_shadow(&card_ns, Panel::Floating.margin());
-    native::set_keyable_while_typing(&card_ns);
-    let (report, report_ns) = open_keyless_card(cx, "Bug Report Card window", {
-        let weak = weak.clone();
-        move |_, cx| cx.new(|_| ReportCard::new(weak))
-    })
+    let (report, report_ns) =
+        open_notice(cx, "Bug Report Card window", weak, ReportCard::new).await?;
+    let (resumed, resumed_ns) =
+        open_notice(cx, "Resumed card window", weak, ResumedCard::new).await?;
+    let (update_card, update_ns) =
+        open_notice(cx, "Update card window", weak, UpdateCard::new).await?;
+    let (device_card, device_card_ns) = open_card(
+        cx,
+        "Add Device card window",
+        native::set_keyable_while_typing,
+        {
+            let (weak, core) = (weak.clone(), core.clone());
+            move |window, cx| cx.new(|cx| DeviceCard::new(weak, core, window, cx))
+        },
+    )
     .await?;
-    let (resumed, resumed_ns) = open_keyless_card(cx, "Resumed card window", {
-        let weak = weak.clone();
-        move |_, cx| cx.new(|_| ResumedCard::new(weak))
-    })
-    .await?;
-    let (update_card, update_ns) = open_keyless_card(cx, "Update card window", {
-        let weak = weak.clone();
-        move |_, cx| cx.new(|_| UpdateCard::new(weak))
-    })
-    .await?;
-    let (device_card, device_card_ns) = open_keyless_card(cx, "Add Device card window", {
-        let weak = weak.clone();
-        let core = core.clone();
-        move |_, cx| cx.new(|cx| DeviceCard::new(weak, core, cx))
-    })
-    .await?;
-    let (crash, crash_ns) = open_keyless_card(cx, "crash card window", {
-        let weak = weak.clone();
-        move |_, cx| cx.new(|_| CrashCard::new(weak))
-    })
-    .await?;
+    let (crash, crash_ns) = open_notice(cx, "crash card window", weak, CrashCard::new).await?;
     let (picker, picker_ns) = open_panel_window(cx, "Give menu window", {
         let weak = weak.clone();
         move |window, cx| cx.new(|cx| WindowPicker::new(weak, window, cx))
@@ -304,6 +305,7 @@ async fn open_panels(
     native::set_keyable(&peek_ns, false);
     native::set_keyable(&viewer_ns, true);
     viewer_input::attach(&viewer_ns);
+    let closing = viewer_ns.clone();
     shell.update(cx, |shell, cx| {
         shell.peek.attach(peek, peek_ns);
         shell.viewer = Some((viewer, viewer_ns));
@@ -322,7 +324,7 @@ async fn open_panels(
             shell.after(Duration::from_secs(1), cx, Shell::sync_card);
         }
     });
-    Ok(())
+    Ok(closing)
 }
 
 /// A normal quit, the menu's or a logout's, tidies up as Dismissal would,
@@ -335,6 +337,7 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
         // thread: the AeroSpace CLI it calls queries this app over AX.
         let (core, app) = (core.clone(), cx.to_async());
         native::intercept_terminate(mtm, move || {
+            viewer_input::portal::shutdown();
             let plans: Vec<Item> = app.update(|cx| {
                 core.read(cx)
                     .displays
@@ -382,6 +385,7 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
         let core = core.clone();
         // A fallback for a quit that skipped applicationShouldTerminate.
         cx.on_app_quit(move |cx| {
+            viewer_input::portal::shutdown();
             // Finishes what the terminate handler hasn't, and does nothing
             // when it already has.
             crate::mac::recording::stop_all();
@@ -457,6 +461,7 @@ impl Shell {
             viewer_display: None,
             viewer_phone: None,
             phone_discovering: false,
+            phone_refresh_pending: false,
             phone_ticks: 0,
             launch_here: None,
             viewer_settled_at: Instant::now(),
@@ -530,9 +535,7 @@ impl Shell {
             reports: crate::reports::load(),
             perm_wait: PermissionWait::default(),
             previews: Previews::default(),
-            permissions_seen: crate::state::store()
-                .get::<agent_screen_store::records::PermissionsSeen>()
-                .unwrap_or_default(),
+            permissions_seen: crate::state::store().get().unwrap_or_default(),
             restart: false,
             debug_menu_at: None,
             debug_phone: None,

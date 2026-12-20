@@ -1,16 +1,14 @@
 use super::STATE;
-use super::events::{AfterList, flags};
-use super::{Down, Held, State, report_input_with, send_input};
-use crate::mac::click_diagnostics::Click;
+use super::events::flags;
+use super::{Down, Held, State};
 use crate::mac::input::Forwarder;
 use crate::mac::{cg, native};
-use agent_screen_model::viewer_gesture::{Admission, Cancel, Post};
 use objc2_app_kit::{NSEvent, NSEventType};
 use objc2_core_graphics::CGEventFlags;
 use std::collections::VecDeque;
 
 /// The display the Viewer shows, if any.
-pub(super) fn shown_display() -> Option<u32> {
+pub(crate) fn shown_display() -> Option<u32> {
     STATE.with(|s| {
         s.try_borrow()
             .ok()
@@ -18,11 +16,6 @@ pub(super) fn shown_display() -> Option<u32> {
     })
 }
 
-/// A Takeover ended on `display`: any held mouse press and keys the target
-/// got the press of come up there now, as their releases may never reach the
-/// Viewer. Always bumps the private-tap epoch when `display` is shown so a
-/// tap press queued before handback cannot land after Takeover ends. Retries
-/// only for the same `display` if `STATE` is currently borrowed.
 pub(super) fn release_after_takeover(display: u32) {
     let plan = STATE.with(|s| match s.try_borrow_mut() {
         Ok(mut s) => Ok(plan_release_after_takeover(&mut s, display)),
@@ -33,11 +26,10 @@ pub(super) fn release_after_takeover(display: u32) {
         return;
     };
     let Some(plan) = plan else { return };
-    crate::mac::real_input::cancel_release();
     if plan.sent_keys {
         tracing::debug!("viewer: keys released as the Takeover ended");
     }
-    execute_release_plan(plan, "takeover ended");
+    execute_release_plan(plan);
 }
 
 /// Discard the held key events; a release of a key held down goes nowhere.
@@ -61,7 +53,7 @@ pub(super) fn clear_held() {
         Some(plan)
     });
     if let Some(plan) = plan {
-        execute_release_plan(plan, "held keys dropped");
+        execute_release_plan(plan);
     }
 }
 
@@ -124,13 +116,9 @@ pub(super) fn dropped_keys_from(dropped: &VecDeque<Held>) -> Vec<DroppedKey> {
         .collect()
 }
 
-/// Deferred adapter effects. The gesture has already ended.
 pub(super) struct ReleasePlan<F> {
-    pub(super) release: Option<(F, Post, Option<Click>)>,
     pub(super) key_ups: Vec<(u32, F, u16, u64)>,
     pub(super) flags_changed: Option<(F, u16)>,
-    pub(super) notify: Option<(F, u32, bool)>,
-    pub(super) after: Option<AfterList>,
     sent_keys: bool,
     had_dropped: bool,
 }
@@ -138,42 +126,12 @@ pub(super) struct ReleasePlan<F> {
 impl<F> Default for ReleasePlan<F> {
     fn default() -> Self {
         Self {
-            release: None,
             key_ups: Vec::new(),
             flags_changed: None,
-            notify: None,
-            after: None,
             sent_keys: false,
             had_dropped: false,
         }
     }
-}
-
-pub(super) fn cancel<F: Clone>(
-    s: &mut State<F>,
-    notify: bool,
-    cause: Cancel,
-    plan: &mut ReleasePlan<F>,
-) {
-    let end = s.gesture.lock().cancel(cause);
-    if let Some(up) = end {
-        plan.release = s
-            .display
-            .as_ref()
-            .map(|(_, f)| (f.clone(), up, s.click.take()));
-        plan.after = s.front_after_release.take();
-    }
-    if notify
-        && (end.is_some() || (cause == Cancel::Reset && s.reported.is_some_and(|(_, held)| held)))
-    {
-        report_input_with(s, |f, d, held| {
-            plan.notify = Some((f.clone(), d, held));
-        });
-    }
-}
-
-fn plan_release_mouse<F: Clone>(s: &mut State<F>, notify: bool, plan: &mut ReleasePlan<F>) {
-    cancel(s, notify, Cancel::Reset, plan);
 }
 
 /// Apply `forget_downs` semantics to `dropped` without calling into forwarders
@@ -227,15 +185,7 @@ fn plan_release_downs<F: Clone>(s: &mut State<F>, plan: &mut ReleasePlan<F>) {
 
 /// Execute every side effect of a [`ReleasePlan`] strictly outside `STATE`'s
 /// `RefCell` borrow.
-pub(super) fn execute_release_plan(plan: ReleasePlan<Forwarder>, reason: &str) {
-    if let Some((forwarder, display, held)) = plan.notify {
-        send_input(&forwarder, display, false, held);
-    }
-    if let Some((forwarder, post, click)) = plan.release {
-        crate::mac::real_input::stop_tracking(post.token);
-        tracing::debug!("viewer: released held mouse press ({reason})");
-        forwarder.viewer_post(post, 1, CGEventFlags::empty(), click);
-    }
+pub(super) fn execute_release_plan(plan: ReleasePlan<Forwarder>) {
     for (display, forwarder, code, raw_flags) in plan.key_ups {
         forwarder.key(
             code,
@@ -247,7 +197,6 @@ pub(super) fn execute_release_plan(plan: ReleasePlan<Forwarder>, reason: &str) {
     if let Some((forwarder, code)) = plan.flags_changed {
         forwarder.flags_changed(code, modifiers_now());
     }
-    drop(plan.after);
 }
 
 pub(super) fn plan_release_after_takeover<F: Clone>(
@@ -258,25 +207,15 @@ pub(super) fn plan_release_after_takeover<F: Clone>(
         return None;
     }
     let mut plan = ReleasePlan::default();
-    s.gesture.lock().invalidate();
-    plan_release_mouse(s, true, &mut plan);
     plan_release_downs(s, &mut plan);
     Some(plan)
 }
 
-/// The display changes or a modal sheet blocks the Viewer: any held mouse
-/// button and keys sent down to the shown display come up there, and held
-/// lookup keys are reconciled and dropped.
-fn plan_release_all<F: Clone>(
-    s: &mut State<F>,
-    notify: bool,
-    dropped: &[DroppedKey],
-) -> ReleasePlan<F> {
+fn plan_release_all<F: Clone>(s: &mut State<F>, dropped: &[DroppedKey]) -> ReleasePlan<F> {
     let mut plan = ReleasePlan {
         had_dropped: !dropped.is_empty(),
         ..ReleasePlan::default()
     };
-    plan_release_mouse(s, notify, &mut plan);
     s.held_since = None;
     plan_forget_downs(s, dropped, &mut plan);
     plan_release_downs(s, &mut plan);
@@ -292,8 +231,8 @@ pub(super) fn apply_show_plan<F: Clone>(
 ) -> ReleasePlan<F> {
     let id = |d: &Option<(u32, F)>| d.as_ref().map(|(id, _)| *id);
     let old_display = id(&s.display);
-    let mut plan = if old_display != id(&display) {
-        let plan = plan_release_all(s, false, dropped);
+    let plan = if old_display != id(&display) {
+        let plan = plan_release_all(s, dropped);
         if let Some(old_id) = old_display
             && (plan.sent_keys || plan.had_dropped)
         {
@@ -301,20 +240,12 @@ pub(super) fn apply_show_plan<F: Clone>(
         }
         plan
     } else {
-        // Same-ID reshow: shell's viewer_back does not clear Takeover's held
-        // watch for the same display, so notify `held = false` here.
-        let mut plan = ReleasePlan::default();
-        plan_release_mouse(s, true, &mut plan);
-        plan
+        ReleasePlan::default()
     };
-    s.display = display;
-    s.reported = None;
-    s.click = None;
-    // A press on a list that never comes up holds no key.
-    let stale_after = s.front_after_release.take();
-    if plan.after.is_none() {
-        plan.after = stale_after;
+    if display.is_none() {
+        s.content = None;
     }
+    s.display = display;
     plan
 }
 
@@ -322,15 +253,13 @@ pub(super) fn apply_layout_plan<F: Clone>(
     s: &mut State<F>,
     content: Option<[f64; 4]>,
     blocked: bool,
-    frame_pixels: Option<[usize; 2]>,
     dropped: &[DroppedKey],
 ) -> (bool, ReleasePlan<F>) {
     let newly_blocked = !s.blocked && blocked;
     s.content = content;
     s.blocked = blocked;
-    s.frame_pixels = frame_pixels;
     let plan = if newly_blocked {
-        let plan = plan_release_all(s, true, dropped);
+        let plan = plan_release_all(s, dropped);
         if let Some((display_id, _)) = &s.display
             && (plan.sent_keys || plan.had_dropped)
         {
@@ -343,53 +272,4 @@ pub(super) fn apply_layout_plan<F: Clone>(
         ReleasePlan::default()
     };
     (newly_blocked, plan)
-}
-
-/// Button-filtered recovery for an unhandled local, modal-dropped, or outside
-/// global mouse-up: never bumps the gesture epoch so releasing
-/// one button (such as an auxiliary button >= 3 on `global_up`) cannot
-/// invalidate an unrelated queued press accepted by the private tap.
-pub(super) fn release_lost_press_matching(epoch: u64, only_button: Option<i64>) {
-    release_lost_press_inner(epoch, only_button.map_or(Cancel::Modal, Cancel::Missed));
-}
-
-pub(super) fn release_lost_press_after_disable(epoch: u64) {
-    release_lost_press_inner(epoch, Cancel::TapDisabled);
-}
-
-pub(super) fn release_replaced_press(next: Admission) {
-    let epoch = super::GESTURE.lock().epoch();
-    release_lost_press_inner(
-        epoch,
-        Cancel::Replaced {
-            button: next.button,
-            next: next.token,
-        },
-    );
-}
-
-fn release_lost_press_inner(epoch: u64, cause: Cancel) {
-    let outcome = STATE.with(|s| match s.try_borrow_mut() {
-        Ok(mut s) => {
-            if s.gesture.lock().epoch() != epoch {
-                return Ok(None);
-            }
-            let mut plan = ReleasePlan::default();
-            cancel(&mut s, true, cause, &mut plan);
-            Ok(Some(plan))
-        }
-        Err(_) => Err(()),
-    });
-    let Ok(matched) = outcome else {
-        native::main_async(move || {
-            release_lost_press_inner(epoch, cause);
-        });
-        return;
-    };
-    let Some(plan) = matched else {
-        // Stale retry from a superseded epoch (or a fresh press already started
-        // in the post-disable epoch): leave current menu/press state alone.
-        return;
-    };
-    execute_release_plan(plan, "private tap missed release");
 }

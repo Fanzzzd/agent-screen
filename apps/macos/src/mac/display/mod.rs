@@ -746,6 +746,11 @@ fn knob(name: &str) -> Option<String> {
         .flatten()
 }
 
+/// Keep the Viewer and the test display on the same frame budget.
+pub(crate) fn viewer_fps() -> i32 {
+    crate::num::trunc_i32(mode_settings().0.round()).clamp(1, 120)
+}
+
 fn class(name: &str) -> Option<&'static AnyClass> {
     let name = std::ffi::CString::new(name).ok()?;
     AnyClass::get(&name)

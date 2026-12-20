@@ -158,7 +158,7 @@ struct Rig {
 
 fn test(tag: &str) -> Result<()> {
     let stage = Control::connect()?;
-    sign_step("opening the user stand-in stage / 打开模拟用户显示器");
+    sign_step("opening the user stand-in stage", "打开模拟用户显示器");
     let stage_id = open_user_stage(&stage)?;
     let (pid1, w1) = user_field(&stage, stage_id, tag, "one")?;
     let (pid2, w2) = user_field(&stage, stage_id, tag, "two")?;
@@ -207,7 +207,7 @@ fn test(tag: &str) -> Result<()> {
 
 fn handover_waits_in_transit(rig: &Rig, a: &McpClient) -> Result<u64> {
     let (stage, pid1, w1) = (&rig.stage, rig.pid1, rig.w1);
-    sign_step("1: a Handover waits in transit / 交出的窗口进入中转区");
+    sign_step("1: a Handover waits in transit", "交出的窗口进入中转区");
     let a1 = display(a, "Transit A")?;
     let took = take(a, a1, w1)?;
     sleep_ms(800);
@@ -242,7 +242,7 @@ fn handover_waits_in_transit(rig: &Rig, a: &McpClient) -> Result<u64> {
 
 fn second_return_joins(rig: &Rig, a: &McpClient, t: u64) -> Result<()> {
     let (pid2, w2) = (rig.pid2, rig.w2);
-    sign_step("2: a second return joins it / 第二个窗口进入同一中转区");
+    sign_step("2: a second return joins it", "第二个窗口进入同一中转区");
     let a2 = display(a, "Transit A again")?;
     let took = take(a, a2, w2)?;
     sleep_ms(800);
@@ -267,7 +267,7 @@ fn second_return_joins(rig: &Rig, a: &McpClient, t: u64) -> Result<()> {
 
 fn user_activation_brings_home(rig: &Rig) -> Result<()> {
     let (stage, pid1, w1) = (&rig.stage, rig.pid1, rig.w1);
-    sign_step("3: the user's activation brings it home / 用户激活后窗口回家");
+    sign_step("3/8 The user restores the window", "3/8 用户还原窗口");
     let sent = stage.call("debugActivated", json!({ "pid": pid1, "user": true }))?;
     let home = within(6, || on(pid1, w1, rig.stage_id));
     check(
@@ -293,7 +293,7 @@ fn user_activation_brings_home(rig: &Rig) -> Result<()> {
 
 fn own_activation_moves_nothing(rig: &Rig, t: u64) -> Result<()> {
     let (stage, pid2, w2) = (&rig.stage, rig.pid2, rig.w2);
-    sign_step("4: Agent Screen's own activation moves nothing / 程序自身激活不移动");
+    sign_step("4/8 Checking app activation", "4/8 检查应用激活");
     let sent = stage.call("debugActivated", json!({ "pid": pid2, "user": false }))?;
     sleep_ms(800);
     check(
@@ -317,7 +317,7 @@ fn own_activation_moves_nothing(rig: &Rig, t: u64) -> Result<()> {
 
 fn auto_takes_from_transit(rig: &Rig, b: &McpClient) -> Result<u64> {
     let (stage, pid2, w2) = (&rig.stage, rig.pid2, rig.w2);
-    sign_step("5: Auto takes it from transit / 自动模式从中转区取走");
+    sign_step("5: Auto takes it from transit", "自动模式从中转区取走");
     stage.call("debugActivity", json!({ "clear": true }))?;
     stage.call("debugActivity", json!({ "idleMs": 9000 }))?;
     stage.call("debugShow", json!({ "surface": "autonomy-auto" }))?;
@@ -337,7 +337,7 @@ fn auto_takes_from_transit(rig: &Rig, b: &McpClient) -> Result<u64> {
 
 fn last_window_leaves(rig: &Rig, b: &McpClient, b1: u64) -> Result<()> {
     let (stage, pid2, w2) = (&rig.stage, rig.pid2, rig.w2);
-    sign_step("6: the last window left / 最后一个窗口离开");
+    sign_step("6: the last window left", "最后一个窗口离开");
     let gone = within(6, || transit(stage)["displayId"].is_null());
     check(
         "no Transit Display is left",
@@ -372,7 +372,7 @@ fn last_window_leaves(rig: &Rig, b: &McpClient, b1: u64) -> Result<()> {
 
 fn setting_off_sends_home(rig: &Rig, b: &McpClient, b1: u64) -> Result<()> {
     let (stage, pid1, w1) = (&rig.stage, rig.pid1, rig.w1);
-    sign_step("7: setting off sends it home / 关闭设置后窗口回家");
+    sign_step("7: setting off sends it home", "关闭设置后窗口回家");
     stage.call("debugShow", json!({ "surface": "autonomy-ask" }))?;
     let took = take(b, b1, w1)?;
     sleep_ms(800);
@@ -406,7 +406,7 @@ fn setting_off_sends_home(rig: &Rig, b: &McpClient, b1: u64) -> Result<()> {
 
 fn app_quits_in_transit(rig: &Rig, b: &McpClient, tag: &str) -> Result<()> {
     let (stage, pid1, w1) = (&rig.stage, rig.pid1, rig.w1);
-    sign_step("8: its app quits in transit / 中转区里的 app 退出");
+    sign_step("8: its app quits in transit", "中转区里的 app 退出");
     stage.call("debugTransit", json!({ "on": true }))?;
     let b2 = display(b, "Transit B again")?;
     let took = take(b, b2, w1)?;

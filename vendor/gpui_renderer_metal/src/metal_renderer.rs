@@ -143,6 +143,7 @@ pub struct MetalRenderer {
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     sprite_atlas: Rc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
+    frames: u64,
     /// Offscreen render target reused across `render_scene` calls when
     /// rendering headlessly without reading pixels back.
     #[cfg(any(test, feature = "headless-renderer"))]
@@ -401,6 +402,7 @@ impl MetalRenderer {
             instance_buffer_pool,
             sprite_atlas,
             core_video_texture_cache,
+            frames: 0,
             #[cfg(any(test, feature = "headless-renderer"))]
             headless_render_target: None,
         })
@@ -521,6 +523,10 @@ impl MetalRenderer {
         } else {
             command_buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
             command_buffer.commit();
+        }
+        self.frames = self.frames.wrapping_add(1);
+        if self.frames.is_multiple_of(60) {
+            self.core_video_texture_cache.flush(0);
         }
     }
 
@@ -1259,9 +1265,15 @@ impl MetalRenderer {
             let cb_cr_metal_texture = CVMetalTextureGetTexture(&cb_cr_texture)
                 .context("retrieving chroma Metal texture")?;
 
-            // SAFETY: The size is copied from a live value, and both planes match their shader texture slots.
+            let bt709 = u32::from(crate::ycbcr::is_bt709(image_buffer));
+            // SAFETY: The size and matrix flag are copied from live values, and both planes match their shader texture slots.
             // The frame completion handler retains the CoreVideo wrappers until GPU reads finish.
             unsafe {
+                command_encoder.setFragmentBytes_length_atIndex(
+                    ptr::NonNull::from(&bt709).cast(),
+                    mem::size_of_val(&bt709),
+                    SurfaceInputIndex::Bt709 as usize,
+                );
                 command_encoder.setVertexBytes_length_atIndex(
                     ptr::NonNull::from(&texture_size).cast(),
                     mem::size_of_val(&texture_size),
@@ -1638,6 +1650,7 @@ enum SurfaceInputIndex {
     TextureSize = 3,
     YTexture = 4,
     CbCrTexture = 5,
+    Bt709 = 6,
 }
 
 #[repr(C)]

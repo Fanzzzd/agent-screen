@@ -39,7 +39,7 @@ fn main() -> ExitCode {
         let before = set_autonomy_file(&json!({
             "mode": "ask", "protected": [],
         }))?;
-        let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test());
+        let result = start_test_app(&[]).and_then(|()| test());
         if let Ok(control) = Control::connect() {
             control
                 .call("debugRemovePhone", json!({ "phoneId": PHONE }))
@@ -104,6 +104,12 @@ fn attach_phone(control: &Control) -> Result<u64> {
         answered.to_string(),
     );
     let attached = asked.wait()?;
+    let note = attached["note"].as_str().unwrap_or_default();
+    check(
+        "an Android attachment still offers element actions",
+        note.contains("get_window_state") && note.contains("act_on_element"),
+        note,
+    );
     check(
         "useDisplay with phone attaches it as a phone display",
         attached["displayKind"] == "phone"
@@ -168,6 +174,12 @@ fn input_reaches_phone(control: &Control, d: u64) -> Result<()> {
         actions.to_string(),
     );
     let shot = control.call("screenshot", json!({ "displayId": d }))?;
+    let state = control.call("debugPhones", json!({}))?;
+    check(
+        "agent screenshots do not populate an unwatched phone stream",
+        state["phoneStreams"][PHONE].is_null(),
+        state["phoneStreams"][PHONE].to_string(),
+    );
     check(
         "screenshot returns the phone's picture",
         shot["width"] == 1080 && shot["data"].as_str().is_some(),

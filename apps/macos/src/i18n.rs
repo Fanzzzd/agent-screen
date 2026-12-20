@@ -10,37 +10,7 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Lang {
-    En,
-    ZhHans,
-}
-
-impl Lang {
-    #[cfg(any(debug_assertions, test))]
-    /// `en` or `zh`, as `AGENTSCREEN_LANG` and `debugLocale` take them.
-    pub(crate) fn code(self) -> &'static str {
-        match self {
-            Self::En => "en",
-            Self::ZhHans => "zh",
-        }
-    }
-
-    fn bits(self) -> u8 {
-        match self {
-            Self::En => 1,
-            Self::ZhHans => 2,
-        }
-    }
-
-    fn from_bits(bits: u8) -> Option<Self> {
-        match bits {
-            1 => Some(Self::En),
-            2 => Some(Self::ZhHans),
-            _ => None,
-        }
-    }
-}
+pub(crate) use agent_screen_model::i18n::{Lang, choose, parse};
 
 /// The one language every string reads: 0 until first use, which reads
 /// `AGENTSCREEN_LANG` or the system's languages.
@@ -101,24 +71,6 @@ pub(crate) fn set_for_test(lang: Lang) {
     set(lang);
 }
 
-/// `AGENTSCREEN_LANG` and `debugLocale`: `en` or `zh`.
-pub(crate) fn parse(value: &str) -> Option<Lang> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "en" => Some(Lang::En),
-        "zh" | "zh-hans" => Some(Lang::ZhHans),
-        _ => None,
-    }
-}
-
-/// The language for a preferred-languages list, most preferred first:
-/// Chinese if that is the first entry, English otherwise.
-pub(crate) fn choose<S: AsRef<str>>(preferred: &[S]) -> Lang {
-    match preferred.first() {
-        Some(first) if first.as_ref().to_ascii_lowercase().starts_with("zh") => Lang::ZhHans,
-        _ => Lang::En,
-    }
-}
-
 fn preferred_languages() -> Vec<String> {
     objc2_foundation::NSLocale::preferredLanguages()
         .iter()
@@ -128,10 +80,7 @@ fn preferred_languages() -> Vec<String> {
 
 /// One of the two forms of a fixed string.
 pub(crate) fn t(en: &'static str, zh: &'static str) -> &'static str {
-    match lang() {
-        Lang::En => en,
-        Lang::ZhHans => zh,
-    }
+    lang().t(en, zh)
 }
 
 /// `format!` in the app's language. Both forms take the same arguments:

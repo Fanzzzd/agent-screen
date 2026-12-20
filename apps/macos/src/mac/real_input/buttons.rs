@@ -129,7 +129,15 @@ pub(super) fn buttons() -> UserButtons {
 /// The user holds a mouse button, as the observer saw it or the armed hold
 /// swallowed it.
 pub(crate) fn user_button_down() -> bool {
-    buttons().any_down()
+    button_down_except(None)
+}
+
+pub(crate) fn button_down_except(except: Option<u8>) -> bool {
+    USER_DOWN.slots.iter().enumerate().any(|(i, slot)| {
+        Some(i) != except.map(usize::from)
+            && slot.load(Ordering::SeqCst) & (UserButtonState::DELIVERED | UserButtonState::HELD)
+                != 0
+    })
 }
 
 /// Test helper: note one delivered mouse button transition by event type alone.
@@ -169,7 +177,7 @@ pub(super) fn event_button_slot(event: &CGEvent) -> Option<(bool, usize)> {
     button_slot_change(kind, button_number)
 }
 
-fn button_slot_change(kind: CGEventType, button_number: i64) -> Option<(bool, usize)> {
+pub(crate) fn button_slot_change(kind: CGEventType, button_number: i64) -> Option<(bool, usize)> {
     Some(match kind {
         CGEventType::LeftMouseDown => (true, 0),
         CGEventType::LeftMouseUp => (false, 0),

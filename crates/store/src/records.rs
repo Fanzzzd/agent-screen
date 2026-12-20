@@ -7,6 +7,7 @@ use agent_screen_model::app_notes::AppNotes;
 use agent_screen_model::autonomy::Setting;
 use agent_screen_model::landing::{BadUnits, RecentMirrors, StoredSets};
 use agent_screen_model::model::SerialSizes;
+use agent_screen_model::remote_phone::RemotePhones;
 use agent_screen_model::report::Reports;
 use agent_screen_model::update::Channel;
 use serde_json::{Value, json};
@@ -138,6 +139,18 @@ impl Record for DismissedPhones {
     }
     fn encode(&self) -> String {
         self.0.to_string()
+    }
+}
+
+/// User-configured remote phones reachable over EraMesh or Tailscale (ADR 0035).
+impl Record for RemotePhones {
+    const KEY: &'static str = "remote-phones";
+    const SCOPE: Scope = Scope::Instance;
+    fn decode(text: &str) -> Option<Self> {
+        parse(text).map(|v| Self::from_json(&v))
+    }
+    fn encode(&self) -> String {
+        self.to_json().to_string()
     }
 }
 

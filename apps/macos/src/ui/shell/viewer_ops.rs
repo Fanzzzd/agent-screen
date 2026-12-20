@@ -1,13 +1,32 @@
-use super::{By, Shell, contains, fit_into, keep_inside, pixels, rect};
+use super::{By, Shell, contains, fit_into, keep_inside, rect};
 use crate::mac::native;
 use crate::mac::viewer_input;
 use crate::model::{DisplayId, Rect};
-use crate::ui::viewer::Viewer;
+use crate::phone::stream::PhoneSurface;
+use crate::ui::viewer::{HEADER, INSET, Viewer};
 use gpui::{App, Context};
 use objc2::rc::Retained;
 use objc2_app_kit::NSWindow;
 use objc2_foundation::NSRect;
 use std::time::{Duration, Instant};
+
+// Retain Retina detail even if the card moves between displays. Chroma
+// samples in a 420f frame cover two pixels in each direction.
+fn viewer_pixels(display: (f64, f64), card: (f64, f64)) -> (u32, u32) {
+    let width = card.0 - 2. * f64::from(INSET);
+    let height = card.1 - f64::from(HEADER + INSET);
+    let scale = (width / display.0).min(height / display.1).min(1.);
+    let pixels = |side: f64| crate::num::trunc_u32((side * scale).ceil().max(1.)) * 2;
+    (pixels(display.0), pixels(display.1))
+}
+
+#[test]
+fn viewer_capture_fits_the_picture_without_upscaling() {
+    assert_eq!(viewer_pixels((2560., 1600.), (816., 560.)), (1600, 1000));
+    assert_eq!(viewer_pixels((1080., 1920.), (600., 860.)), (900, 1600));
+    assert_eq!(viewer_pixels((640., 400.), (816., 560.)), (1280, 800));
+    assert_eq!(viewer_pixels((1280., 800.), (794., 547.)), (1556, 974));
+}
 
 impl Shell {
     /// The display the Viewer shows, open or not.
@@ -140,7 +159,7 @@ impl Shell {
             self.phone_direct_input(phone_id, input, cx);
         }
         if self.viewer_phone.take().is_some() {
-            self.stop_phone_subscriber("viewer", cx);
+            self.stop_phone_subscriber(PhoneSurface::Viewer, cx);
         }
         self.viewer_display = Some(id);
         let count = self
@@ -196,8 +215,15 @@ impl Shell {
         // Until the open animation lands, the window's frame is in flight.
         self.resting = Some(frame);
         self.viewer_settled_at = Instant::now() + Duration::from_millis(460);
-        self.streams
-            .update(cx, |s, cx| s.want(id, "viewer", 60, pixels(size), cx));
+        self.streams.update(cx, |s, cx| {
+            s.want(
+                id,
+                "viewer",
+                crate::mac::display::viewer_fps(),
+                viewer_pixels(size, (w, h)),
+                cx,
+            );
+        });
         self.refresh_menu_bar(cx);
         if let Some(peek) = self.peek.handle() {
             peek.update(cx, |peek, _, cx| {
@@ -323,7 +349,7 @@ impl Shell {
                 .update(cx, |s, cx| s.want(id, "viewer", 0, (0, 0), cx));
         }
         if self.viewer_phone.take().is_some() {
-            self.stop_phone_subscriber("viewer", cx);
+            self.stop_phone_subscriber(PhoneSurface::Viewer, cx);
         }
         self.viewer_generation += 1;
         let generation = self.viewer_generation;
@@ -347,6 +373,7 @@ impl Shell {
                     .update(cx, |viewer, _, cx| {
                         viewer.collapsing = false;
                         viewer.phone = None;
+                        viewer.clear_phone_setup_preview();
                         cx.notify();
                     })
                     .ok();

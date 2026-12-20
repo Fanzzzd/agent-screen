@@ -5,7 +5,6 @@ use alloc::string::String;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Attempts {
     sequence: u64,
-    // These order WDA responses, independently of request starts and UI commits.
     confirmed_at: u64,
     // Discovery can overwrite the phone's status while an older shot is decoding.
     latest_loss: Option<(u64, String)>,

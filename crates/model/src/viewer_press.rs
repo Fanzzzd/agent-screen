@@ -1,54 +1,5 @@
-//! When a press the user makes in the Viewer makes Agent Screen the front
-//! process (ADR 0008, ADR 0014). Taking the front makes the app on the
-//! display lose active, if it had it, and some apps close a list on that:
-//! a Qt tool window hides with its app, and `WeCom`'s search results closed
-//! before the press reached them, which then picked the chat under the
-//! list. An app that made itself the front process, as aTrust does, drops
-//! every press Agent Screen posts to its main window until Agent Screen
-//! takes the front (issue #41).
-//!
-//! So a press on a list or panel over its own app's window reaches it first, and Agent Screen takes
-//! the front once the release is delivered. Any other press keeps #41's
-//! order: the front first, then the press.
-
-use crate::model::{Rect, WindowTarget};
-
-/// A window a press can reach, as the window list reports it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Window {
-    pub pid: i32,
-    pub bounds: Rect,
-}
-
-/// When Agent Screen takes the front for a press.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Front {
-    /// Before the press goes out.
-    BeforePress,
-    /// After the release is delivered.
-    AfterRelease,
-}
-
-/// When to take the front for a press at `at`, given the windows a press
-/// can reach, front to back. The window the press hits is a list or panel
-/// when it lies over a larger window of its own app at that point, as a
-/// pop-up, a search's results or a sheet over the window it belongs to.
-/// Two document windows of an app, stacked, are about the same size, and a
-/// window that floats over other apps' windows has none of its own under
-/// it: both keep #41's order.
-pub fn front_for_press(windows: &[Window], at: (f64, f64)) -> Front {
-    let mut under = windows.iter().filter(|w| w.bounds.contains(at));
-    let Some(hit) = under.next() else {
-        return Front::BeforePress;
-    };
-    let area = |r: &Rect| r.width * r.height;
-    if under.any(|w| w.pid == hit.pid && area(&hit.bounds) <= LIST_SHARE * area(&w.bounds)) {
-        Front::AfterRelease
-    } else {
-        Front::BeforePress
-    }
-}
-
+//! Viewer controls and window drag geometry.
+use crate::model::Rect;
 /// The most of its own app's window under it a list covers.
 pub const LIST_SHARE: f64 = 0.6;
 
@@ -58,46 +9,24 @@ const MIN_TITLE_STRIP: f64 = 60.0;
 
 /// Convert a Viewer window location `at` (`AppKit` bottom-left origin in a view
 /// of `view_height`) into normalized `[0.0, 1.0]` coordinates within `content`
-/// (`[x, y, w, h]`, top-left origin). Presses (`!clamp`) outside the image
-/// return `None`; drags and releases (`clamp`) clamp to `[0.0, 1.0]` so a drag
-/// ending outside the Viewer image stops cleanly at the display edge.
+/// (`[x, y, w, h]`, top-left origin).
 pub fn normalize_viewer_point(
     at: (f64, f64),
     view_height: f64,
     content: [f64; 4],
-    clamp: bool,
 ) -> Option<(f64, f64)> {
     let [cx, cy, cw, ch] = content;
     if cw <= 0.0 || ch <= 0.0 {
         return None;
     }
     let (x, y) = (at.0, view_height - at.1);
-    let mut nx = (x - cx) / cw;
-    let mut ny = (y - cy) / ch;
-    if clamp {
-        nx = nx.clamp(0.0, 1.0);
-        ny = ny.clamp(0.0, 1.0);
-    } else if !(0.0..=1.0).contains(&nx) || !(0.0..=1.0).contains(&ny) {
+    let nx = (x - cx) / cw;
+    let ny = (y - cy) / ch;
+    if !(0.0..=1.0).contains(&nx) || !(0.0..=1.0).contains(&ny) {
         return None;
     }
     Some((nx, ny))
 }
-
-/// Map a normalized `[0.0, 1.0]` Viewer image coordinate onto a display's
-/// global `bounds`. Returns `None` when `bounds` is empty or offline
-/// (`CGDisplayBounds` returns `(0, 0, 0, 0)` while a display is offline or
-/// reconfiguring, which would otherwise map presses onto `(0, 0)` of the
-/// user's primary display).
-pub fn map_viewer_point(normalized: (f64, f64), bounds: Rect) -> Option<(f64, f64)> {
-    if bounds.width < 1.0 || bounds.height < 1.0 {
-        return None;
-    }
-    Some((
-        bounds.x + normalized.0 * (bounds.width - 1.0),
-        bounds.y + normalized.1 * (bounds.height - 1.0),
-    ))
-}
-
 /// Whether a window with global `bounds` pressed at `at` inside `area` can be
 /// held by a Viewer drag. Allows windows taller or wider than `area` and
 /// windows partly off `area` as long as they belong to `area` (and not to
@@ -162,19 +91,6 @@ pub fn sibling_apron_title_bar(bounds: Rect, sibling: Option<Rect>, at: (f64, f6
     };
     dx <= SIBLING_RESIZE_APRON && dy <= SIBLING_RESIZE_APRON
 }
-
-/// Window target `keep_on_display` should watch after a Viewer press: when the
-/// press hits an attached modal sheet (`hit != host`), watch the parent `host`
-/// window so dragging a sheet cannot carry the host window onto the user's
-/// screen.
-pub fn press_watch_target(hit: WindowTarget, host: WindowTarget) -> WindowTarget {
-    if hit.pid == host.pid && hit.window_id != host.window_id {
-        host
-    } else {
-        hit
-    }
-}
-
 /// Re-anchor a grab's `(initial_frame, from, to, area)` when its display
 /// reconfigures from `initial_area` to `current_area` mid-drag. If `to` was
 /// mapped right before the display moved (still inside `initial_area` and
@@ -221,6 +137,14 @@ pub fn dragged_window_origin(
     to: (f64, f64),
     area: Rect,
 ) -> (f64, f64) {
+    let ((min_x, min_y), (max_x, max_y)) = window_origin_limits(initial_frame, area);
+    (
+        (initial_frame.x + to.0 - from.0).clamp(min_x, max_x),
+        (initial_frame.y + to.1 - from.1).clamp(min_y, max_y),
+    )
+}
+
+pub(crate) fn window_origin_limits(initial_frame: Rect, area: Rect) -> ((f64, f64), (f64, f64)) {
     let (min_x, max_x) = if initial_frame.width <= area.width {
         (area.x, area.max_x() - initial_frame.width)
     } else if initial_frame.width <= 2.0 * area.width - 2.0 {
@@ -252,23 +176,7 @@ pub fn dragged_window_origin(
         let centered = area.mid().1 - initial_frame.height * 0.5;
         (centered, centered)
     };
-    let x = (initial_frame.x + to.0 - from.0).clamp(min_x, max_x.max(min_x));
-    let y = (initial_frame.y + to.1 - from.1).clamp(min_y, max_y.max(min_y));
-    (x, y)
-}
-
-/// Whether a non-grabbed Viewer press on a display window needs post-release
-/// monitoring (`keep_on_display`) after `LeftMouseUp`. Posted drag events are
-/// processed asynchronously by `AppKit`, Chromium IPC, and `WindowServer`, so the
-/// window can leave the Agent Display tens of milliseconds after `mouse_up`
-/// even when `left_now` is still `false` at `t = 0 ms`.
-pub fn should_watch_after_release(
-    drag_moved: bool,
-    from: (f64, f64),
-    release_at: (f64, f64),
-    left_now: bool,
-) -> bool {
-    left_now || drag_moved || (release_at.0 - from.0).hypot(release_at.1 - from.1) >= 3.0
+    ((min_x, min_y), (max_x.max(min_x), max_y.max(min_y)))
 }
 
 /// A mouse event's part in a press.
@@ -474,104 +382,11 @@ mod tests {
         assert!(!sibling_apron_title_bar(target, sibling, (f64::NAN, 10.0),));
     }
 
-    fn window(pid: i32, x: f64, y: f64, w: f64, h: f64) -> Window {
-        Window {
-            pid,
-            bounds: Rect::new(x, y, w, h),
-        }
-    }
-
     #[test]
-    fn a_press_on_an_app_window_takes_the_front_first() {
-        let windows = [window(10, 0.0, 0.0, 600.0, 500.0)];
-        assert_eq!(
-            front_for_press(&windows, (100.0, 100.0)),
-            Front::BeforePress
-        );
-    }
-
-    #[test]
-    fn a_press_on_a_list_over_its_own_app_reaches_it_first() {
-        // WeCom's search results: a borderless window over the main one.
-        let windows = [
-            window(10, 20.0, 70.0, 560.0, 206.0),
-            window(10, 0.0, 0.0, 600.0, 500.0),
-        ];
-        assert_eq!(
-            front_for_press(&windows, (100.0, 120.0)),
-            Front::AfterRelease
-        );
-        // Beside the list, the press hits the main window.
-        assert_eq!(
-            front_for_press(&windows, (100.0, 400.0)),
-            Front::BeforePress
-        );
-    }
-
-    #[test]
-    fn stacked_documents_and_floating_windows_take_the_front_first() {
-        // Two document windows of one app, one over the other.
-        let stacked = [
-            window(10, 30.0, 30.0, 580.0, 480.0),
-            window(10, 0.0, 0.0, 600.0, 500.0),
-        ];
-        assert_eq!(
-            front_for_press(&stacked, (100.0, 100.0)),
-            Front::BeforePress
-        );
-        // An always-on-top window over another app's window.
-        let floating = [
-            window(10, 20.0, 70.0, 560.0, 206.0),
-            window(20, 0.0, 0.0, 600.0, 500.0),
-        ];
-        assert_eq!(
-            front_for_press(&floating, (100.0, 120.0)),
-            Front::BeforePress
-        );
-    }
-
-    #[test]
-    fn a_window_over_another_apps_window_is_an_app_window() {
-        let windows = [
-            window(10, 0.0, 0.0, 600.0, 500.0),
-            window(20, 0.0, 0.0, 900.0, 700.0),
-        ];
-        assert_eq!(
-            front_for_press(&windows, (100.0, 100.0)),
-            Front::BeforePress
-        );
-    }
-
-    #[test]
-    fn a_press_on_no_window_takes_the_front_first() {
-        assert_eq!(front_for_press(&[], (5.0, 5.0)), Front::BeforePress);
-    }
-
-    #[test]
-    fn empty_or_offline_display_bounds_never_map_to_main_screen_origin() {
-        assert_eq!(
-            map_viewer_point((0.5, 0.5), Rect::new(0.0, 0.0, 0.0, 0.0)),
-            None
-        );
-        assert_eq!(
-            map_viewer_point((0.5, 0.5), Rect::new(4288.0, -800.0, 1280.0, 800.0)),
-            Some((4288.0 + 0.5 * 1279.0, -800.0 + 0.5 * 799.0))
-        );
-    }
-
-    #[test]
-    fn drag_ending_outside_viewer_image_clamps_while_outside_press_is_ignored() {
+    fn outside_press_is_ignored() {
         let content = [20.0, 40.0, 640.0, 400.0];
         // Press outside the image returns None.
-        assert_eq!(
-            normalize_viewer_point((5.0, 300.0), 500.0, content, false),
-            None
-        );
-        // Drag/release past the right and bottom of the Viewer image clamps to (1.0, 1.0).
-        assert_eq!(
-            normalize_viewer_point((900.0, 10.0), 500.0, content, true),
-            Some((1.0, 1.0))
-        );
+        assert_eq!(normalize_viewer_point((5.0, 300.0), 500.0, content), None);
     }
 
     #[test]
@@ -653,17 +468,6 @@ mod tests {
             false,
             false
         ));
-
-        // Pressing an attached sheet watches its parent host window.
-        let sheet = WindowTarget {
-            pid: 50,
-            window_id: 201,
-        };
-        let host = WindowTarget {
-            pid: 50,
-            window_id: 200,
-        };
-        assert_eq!(press_watch_target(sheet, host), host);
     }
 
     #[test]
@@ -723,22 +527,6 @@ mod tests {
             Rect::new(0.0, 0.0, 0.0, 0.0),
         );
         assert_eq!(fallback, old_area);
-    }
-
-    #[test]
-    fn post_release_watch_arms_whenever_drag_moved_even_before_async_windowserver_move() {
-        assert!(!should_watch_after_release(
-            false,
-            (4500.0, -500.0),
-            (4501.0, -500.0),
-            false
-        ));
-        assert!(should_watch_after_release(
-            true,
-            (4500.0, -500.0),
-            (4620.0, -440.0),
-            false
-        ));
     }
 
     #[test]

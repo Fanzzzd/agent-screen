@@ -41,7 +41,7 @@ Every script shows a countdown sign on your main screen before it starts. Orange
 
 ## Rules the code keeps
 
-- Agent Screen exists so agents never take the user's pointer, keyboard or focus. Agent input goes to the target process through SkyLight. The exceptions are the user-approved Input Queue and Keyboard Borrow, what the user's Autonomy Mode permits, Popup Hold, User Displays the user switched on (and `No restrictions`), the user's own pointer through the Viewer (Release Pointer), and Phone Screens, which take no Mac input. Outside those, nothing may warp the cursor, activate an app or raise a window on the user's screen to get a job done.
+- Agent Screen exists so agents never take the user's pointer, keyboard or focus. Agent input goes to the target process through SkyLight. The exceptions are the user-approved Input Queue and Keyboard Borrow, what the user's Autonomy Mode permits, Popup Hold, User Displays the user switched on (and `No restrictions`), the user's own pointer through the Viewer (Viewer Pointer Portal), and Phone Screens, which take no Mac input. Outside those, nothing may warp the cursor, activate an app or raise a window on the user's screen to get a job done.
 - A hard-to-reverse system choice gets one row in [ARCHITECTURE.md](ARCHITECTURE.md)'s Core trade-offs table, changed in the same pull request. A constraint from macOS or another vendor goes in a comment beside the code it shapes. There is no `docs/adr/`.
 - `crates/model` holds domain rules with no OS calls. Put a rule there when it can be tested without macOS, and test it there.
 - UI copy is in both languages at the call site: `t("English", "中文")` or `tf!(…)`. Text sent to agents and log lines are English only.

@@ -5,7 +5,8 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Child, Stdio};
+use std::time::{Duration, Instant};
 
 /// `AGENTSCREEN_INSTANCE=e2e` talks to a test app beside the user's, on its
 /// own socket.
@@ -78,8 +79,25 @@ fn listening_at(socket: &Path) -> bool {
     std::os::unix::net::UnixStream::connect(socket).is_ok()
 }
 
-fn wait_listening() -> bool {
-    wait_listening_at(&socket_path())
+fn wait_for_test_app(child: &mut Child, socket: &Path, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            bail!("the test app exited before opening its control socket ({status})");
+        }
+        if listening_at(socket) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            child.kill().context("stop the unresponsive test app")?;
+            child.wait()?;
+            bail!(
+                "the test app did not open {} within {timeout:?}",
+                socket.display()
+            );
+        }
+        sleep_ms(250);
+    }
 }
 
 fn wait_listening_at(socket: &Path) -> bool {
@@ -100,7 +118,8 @@ pub fn build_debug_bundle() -> Result<()> {
     BUILT
         .get_or_init(|| {
             sign_step(
-                "building the test app, you can keep working / 正在编译测试 app，可以继续操作",
+                "building the test app, you can keep working",
+                "正在编译测试 app，可以继续操作",
             );
             sh(root().join("apps/macos/scripts/bundle.sh"), &["debug"])
                 .map(|_| ())
@@ -123,7 +142,7 @@ pub fn bundle_debug() -> Result<()> {
 
 /// Start the debug app's binary. Started from here, it borrows this
 /// terminal's privacy grants. `E2E_LOG=FILE` keeps its log.
-fn spawn_debug(env: &[(&str, &str)]) -> Result<()> {
+fn spawn_debug(env: &[(&str, &str)]) -> Result<Child> {
     let (stdout, stderr): (Stdio, Stdio) = match std::env::var("E2E_LOG") {
         Ok(file) => {
             let log = fs_err::File::create(file)?.into_file();
@@ -131,16 +150,17 @@ fn spawn_debug(env: &[(&str, &str)]) -> Result<()> {
         }
         Err(_) => (Stdio::null(), Stdio::null()),
     };
-    sign_step("starting the test app / 正在启动测试 app");
+    sign_step("starting the test app", "正在启动测试 app");
     // Its own process group, so Ctrl-C on a script leaves it running.
     command(binary_of(&debug_app()))
+        .env_remove("ELECTRON_RUN_AS_NODE")
         .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(stdout)
         .stderr(stderr)
         .process_group(0)
-        .spawn()?;
-    Ok(())
+        .spawn()
+        .context("launch the debug app")
 }
 
 /// Build the debug bundle and run it in place of the installed app.
@@ -148,8 +168,8 @@ pub fn start_debug_app(env: &[(&str, &str)]) -> Result<()> {
     bundle_debug()?;
     stop_app(Path::new(INSTALLED_APP));
     stop_app(&debug_app());
-    spawn_debug(env)?;
-    wait_listening();
+    let _app = spawn_debug(env)?;
+    wait_listening_at(&socket_path());
     Ok(())
 }
 
@@ -246,12 +266,9 @@ pub fn start_test_app(env: &[(&str, &str)]) -> Result<()> {
     }
     fs_err::remove_file(env_marker()).ok();
     let envs: Vec<(&str, &str)> = all.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    spawn_debug(&envs)?;
-    if !wait_listening() {
-        bail!("the test app didn't start");
-    }
-    let pid = debug_pid().context("find the test app's pid")?;
-    fs_err::write(env_marker(), env_note(pid, &all)).context("note the test app's env")?;
+    let mut app = spawn_debug(&envs)?;
+    wait_for_test_app(&mut app, &socket_path(), Duration::from_secs(45))?;
+    fs_err::write(env_marker(), env_note(app.id(), &all)).context("note the test app's env")?;
     Ok(())
 }
 
@@ -367,5 +384,35 @@ pub fn start_ungranted_app() -> Result<PathBuf> {
 pub fn reopen_installed() {
     if Path::new(INSTALLED_APP).exists() {
         sh_lenient("/usr/bin/open", &[INSTALLED_APP]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_reports_an_early_exit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut child = command("/usr/bin/false").spawn()?;
+        let err = wait_for_test_app(
+            &mut child,
+            &dir.path().join("app.sock"),
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("exited before"));
+        Ok(())
+    }
+
+    #[test]
+    fn startup_timeout_reaps_the_child() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut child = command("/bin/sleep").arg("10").spawn()?;
+        let err = wait_for_test_app(&mut child, &dir.path().join("app.sock"), Duration::ZERO)
+            .unwrap_err();
+        assert!(err.to_string().contains("did not open"));
+        assert!(child.try_wait()?.is_some());
+        Ok(())
     }
 }

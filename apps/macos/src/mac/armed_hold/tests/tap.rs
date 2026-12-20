@@ -67,6 +67,8 @@ fn draining_held_button_accounting_runs_under_state_lock() {
     let _serial = TEST_LOCK.lock();
     reset_test_state();
 
+    let key_ev = synthetic_event(CGEventType::KeyDown);
+    let mouse_ev = synthetic_event(CGEventType::LeftMouseDown);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let mut armed = Armed::new();
     assert_eq!(
@@ -80,10 +82,7 @@ fn draining_held_button_accounting_runs_under_state_lock() {
         armed,
         started: Instant::now(),
         deadline: None,
-        held: vec![Queued::pre_expiry(
-            Kind::KeyDown,
-            Held::new(synthetic_event(CGEventType::KeyDown)),
-        )],
+        held: vec![Queued::pre_expiry(Kind::KeyDown, Held::new(key_ev))],
         tap_failed: false,
         tap_broken: false,
     };
@@ -101,7 +100,6 @@ fn draining_held_button_accounting_runs_under_state_lock() {
         if !triggered && kind == CGEventType::KeyDown {
             triggered = true;
             // STATE is now State::Draining; queue a user LeftMouseDown into it.
-            let mouse_ev = synthetic_event(CGEventType::LeftMouseDown);
             swallowed = handle_seen_with(CGEventType::LeftMouseDown, &mouse_ev, |cg_ev| {
                 called_under_lock = STATE.try_lock().is_none();
                 noted_under_lock = crate::mac::real_input::noted_here();

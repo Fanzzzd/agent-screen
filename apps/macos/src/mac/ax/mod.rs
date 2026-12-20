@@ -12,11 +12,11 @@ mod text;
 mod tree;
 mod window;
 
-pub(crate) use actions::menu_opener_at;
 pub(crate) use actions::{
     Action, action_result_if, actions, drag_slider, element_at, on_screen_at,
     open_in_address_field, perform, perform_if, target_at, try_action, try_action_if,
 };
+pub(crate) use actions::{CursorHint, CursorRegion, PointerHit, menu_opener_at, pointer_hit};
 pub(crate) use ffi::{
     MIN_READ_TIMEOUT, StringRead, app_flag, application, attribute, element_attribute,
     elements_attribute, ensure_web_tree, focused_app_pid, is_trusted, pid_of, same, set_attribute,
@@ -51,10 +51,11 @@ pub(crate) use tree::{
 };
 pub(crate) use window::{
     belongs, close, document_path, frame, has_sheet, host_window_element, host_window_target,
-    in_window, is_main, is_minimized, is_minimized_or_fullscreen, is_standard_window, make_main,
-    make_main_if, minimize, on_title_bar, set_minimized, set_minimized_if, set_position, set_size,
-    show_app, show_app_if, window_element, window_is_standard, window_of, window_or_sheet,
-    windows_minimized, windows_minimized_for, windows_quick,
+    in_title_strip, in_window, is_main, is_minimized, is_minimized_or_fullscreen,
+    is_standard_window, make_main, make_main_if, minimize, on_title_bar, set_minimized,
+    set_minimized_if, set_position, set_size, show_app, show_app_if, title_bar_element,
+    window_element, window_is_standard, window_of, window_or_sheet, windows_minimized,
+    windows_minimized_for, windows_quick,
 };
 
 use objc2_application_services::AXUIElement;

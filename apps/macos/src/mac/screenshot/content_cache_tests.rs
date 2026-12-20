@@ -1,9 +1,24 @@
 use super::*;
-use std::collections::HashSet;
 use std::sync::Barrier;
 
 fn set(ids: &[u32]) -> HashSet<u32> {
     ids.iter().copied().collect()
+}
+
+#[test]
+fn bar_filter_tracks_moving_items_without_hiding_overlays_or_other_screens() {
+    let area = Rect::new(-800., 100., 800., 600.);
+    let mut frames = [
+        (1, 24, Rect::new(-800., 100., 800., 25.)),
+        (2, 25, Rect::new(-30., 102., 25., 22.)),
+        (3, 25, area),
+        (4, 25, Rect::new(0., 100., 25., 22.)),
+        (5, 0, Rect::new(-100., 100., 60., 30.)),
+    ];
+    assert!(bar_windows(area, false, &frames).is_empty());
+    assert_eq!(bar_windows(area, true, &frames), set(&[1, 2]));
+    frames[1].2.y += 40.;
+    assert_eq!(bar_windows(area, true, &frames), set(&[1]));
 }
 
 #[test]
@@ -136,5 +151,27 @@ fn frames_with_desktop_matches_on_screen_ids_set() {
         "expected high overlap between on_screen_frames_with_desktop ({}) and on_screen_ids ({}), got {overlap}",
         from_frames.len(),
         from_ids.len()
+    );
+}
+
+#[test]
+fn png_encode_produces_png_magic_bytes_and_retina_scaling_clamps_cleanly() {
+    let png = plain((8.0, 8.0), Format::Png).expect("encode PNG");
+    assert_eq!(png.mime_type, "image/png");
+    assert!(
+        png.data.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "expected PNG magic header, got {:?}",
+        &png.data[..png.data.len().min(8)]
+    );
+    let jpg = plain((8.0, 8.0), Format::Jpeg).expect("encode JPEG");
+    assert_eq!(jpg.mime_type, "image/jpeg");
+    assert!(jpg.data.starts_with(&[0xFF, 0xD8]));
+
+    assert_eq!(scaled_capture_dimensions((428.0, 930.0), 1.0), (428, 930));
+    assert_eq!(scaled_capture_dimensions((428.0, 930.0), 2.0), (856, 1860));
+    assert_eq!(scaled_capture_dimensions((428.0, 930.0), 0.0), (428, 930));
+    assert_eq!(
+        scaled_capture_dimensions((428.0, 930.0), f64::NAN),
+        (428, 930)
     );
 }

@@ -37,7 +37,10 @@ allow = [
     "Zlib",
     "bzip2-1.0.6",
 ]
-exceptions = []
+exceptions = [
+    # idevice's TLS trust store. bundle.sh ships the data license beside the roots.
+    { crate = "webpki-roots@1.0.12", allow = ["CDLA-Permissive-2.0"] },
+]
 
 # Vulnerabilities and unsound code always fail. An unmaintained crate is
 # listed here only when no maintained release exists and it reaches us

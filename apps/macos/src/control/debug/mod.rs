@@ -55,11 +55,6 @@ macro_rules! required {
 }
 
 mod inspection;
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "control/debug/phone.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
-)]
 mod phone;
 mod surfaces;
 mod windows_debug;
@@ -281,11 +276,6 @@ async fn space_methods(
             let window = cast::id32(required!(p.require_int("windowId")));
             let spaces = off(cx, move || crate::mac::cg::window_spaces(window)).await;
             Ok(json!({ "spaces": spaces }))
-        }
-        "debugReleasePointer" => {
-            let ms = cast::ms(required!(p.require_int("ms")).clamp(0, 120));
-            let samples = crate::mac::real_input::set_release_cap(ms);
-            Ok(json!({ "ms": ms, "samples": samples }))
         }
         "debugViewerInput" => debug_viewer_input(p, cx).await,
         // Test hook: the front app's focused window reads as unknown, as

@@ -116,7 +116,7 @@ fn test(field: &std::path::Path) -> Result<()> {
     let image: Rect = serde_json::from_value(shown["image"].clone()).context("image")?;
     let at = on_screen(image, (width, height), text_view.0, text_view.1);
 
-    sign_step("a click on Field and typing 123 / 点 Field 并输入 123");
+    sign_step("a click on Field and typing 123", "点 Field 并输入 123");
     hid(&["click", &at.0.to_string(), &at.1.to_string()])?;
     sleep_ms(500);
     hid(&["type", "123", "60"])?;

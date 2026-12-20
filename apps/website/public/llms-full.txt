@@ -1,6 +1,6 @@
 # Agent Screen: full reference
 
-> Give every AI agent its own screen. Agents run your real apps on separate virtual displays while you keep using your desktop. Watch from the side, or click straight in to take over. This file describes release 0.1.57 (2026-12-17). The repository README is the source of truth: https://github.com/Fanzzzd/agent-screen/blob/main/README.md
+> Give every AI agent its own screen. Agents run your real apps on separate virtual displays while you keep using your desktop. Watch from the side, or click straight in to take over. This file describes release 0.1.59 (2026-12-19). The repository README is the source of truth: https://github.com/Fanzzzd/agent-screen/blob/main/README.md
 
 ## Facts
 
@@ -155,11 +155,12 @@ An agent calls `use_display` with `phone` ("any", a phone id, part of its name, 
 | Backend | Phones | Input |
 | --- | --- | --- |
 | ADB | Android devices (USB, wireless) and emulators; live stream up to 60 fps through the bundled scrcpy server | sent to the phone over ADB |
-| WebDriverAgent | iPhones and iPads over USB, through a managed iproxy tunnel | WebDriverAgent |
+| CoreDevice | iPhones and iPads over USB running iOS or iPadOS 27 or later | Touch and key events through HID |
 | iPhone Mirroring | An iPhone through macOS Continuity | SkyLight events posted to its process |
 | Xcode Simulator | Booted iOS Simulators | SkyLight events posted to Simulator; simctl for apps and URLs |
 
-- Tools on a phone: `computer` (tap, double-tap, long-press, swipe, scroll, type, phone keys, screenshot), `list_windows`, `get_window_state`, `act_on_element`, `launch_app` (package or bundle id, or a URL), `request_help`, `request_control`, `wait_for_control`, `end_display` (detaches; nothing on the phone closes).
+- Tools on a phone: `computer` (tap, double-tap, long-press, swipe, scroll, type, phone keys, screenshot), `list_windows`, `get_window_state` and `act_on_element` (Android only), `launch_app` (Android and Simulator only), `request_help`, `request_control`, `wait_for_control`, `end_display` (detaches; nothing on the phone closes).
+- On iOS, use screenshots and coordinates. For iPhones running earlier versions of iOS, use iPhone Mirroring if available.
 - Refused on a phone: `mouse_move`, split presses, `hold_key`, `wait_for_change`, `place_window`, `set_disposition`, `window_access`, `record_display`, the Input Queue.
 - None of the backends warps the Mac's pointer, activates an app, or raises a window. An agent's input to iPhone Mirroring or a Simulator is refused while that app is the user's front app.
 - Peek shows each phone live. In the Viewer, the user's taps, drags, scrolls, keys, Home or Back (Android), and side keys go to the phone and start a Takeover.

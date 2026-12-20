@@ -1,7 +1,8 @@
 use super::Element;
 use super::ffi::{
     Budget, application, attribute, element_attribute, elements_attribute, pid_of, set_attribute,
-    set_attribute_answer_if, settable, string_attribute, try_string_attribute, window_id,
+    set_attribute_answer_if, settable, string_attribute, try_element_attribute,
+    try_string_attribute, window_id,
 };
 use super::guarded::{Outcome, write_action};
 use super::menus::item_name;
@@ -329,6 +330,64 @@ pub(super) fn with_moves_direct<T>(
 /// it: the deepest one accessibility knows.
 pub(crate) fn element_at(pid: i32, at: (f64, f64)) -> Option<Element> {
     element_at_in(&application(pid), at)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CursorHint {
+    Text,
+    Link,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CursorRegion {
+    pub shape: CursorHint,
+    pub bounds: Option<Rect>,
+}
+
+pub(crate) enum PointerHit {
+    Control(Option<CursorRegion>),
+    Other(Option<Element>),
+}
+
+/// The cursor and the drag owner must refer to the same hit test.
+pub(crate) fn pointer_hit(pid: i32, at: (f64, f64)) -> Result<PointerHit, AXError> {
+    use super::ffi::{CURSOR_NAMES, CURSOR_NAMES_ARRAY, multiple_values_result};
+    let budget = Budget(std::time::Instant::now() + std::time::Duration::from_millis(20));
+    let arm = |element: &AXUIElement| {
+        budget
+            .arm(element)
+            .then_some(())
+            .ok_or(AXError::CannotComplete)
+    };
+    let app = application(pid);
+    arm(&app)?;
+    let leaf = try_element_at_in(&app, at)?;
+    let mut current = leaf.clone();
+    for depth in 0..3 {
+        let Some(element) = current else { break };
+        arm(&element)?;
+        let values = multiple_values_result(&element, &CURSOR_NAMES, &CURSOR_NAMES_ARRAY)?;
+        let role = values[0]
+            .downcast_ref::<CFString>()
+            .ok_or(AXError::CannotComplete)?;
+        let shape = match role.to_string().as_str() {
+            "AXTextArea" | "AXTextField" | "AXSearchField" => CursorHint::Text,
+            "AXLink" => CursorHint::Link,
+            "AXButton" | "AXPopUpButton" | "AXMenuButton" | "AXComboBox" | "AXSlider"
+            | "AXScrollBar" | "AXRow" | "AXCell" | "AXRadioButton" | "AXCheckBox"
+            | "AXSplitter" => return Ok(PointerHit::Control(None)),
+            "AXStaticText" | "AXGroup" | "AXImage" if depth < 2 => {
+                arm(&element)?;
+                current = try_element_attribute(&element, "AXParent")?;
+                continue;
+            }
+            _ => break,
+        };
+        let bounds =
+            super::window::frame_from(&values[1], &values[2]).filter(|rect| rect.contains(at));
+        return Ok(PointerHit::Control(Some(CursorRegion { shape, bounds })));
+    }
+    Ok(PointerHit::Other(leaf))
 }
 
 /// A quick role check for a posted click. A slow app must not delay

@@ -20,6 +20,12 @@ final class Keys: NSView {
   var typed = ""
   var down = Set<UInt16>()
   override var acceptsFirstResponder: Bool { true }
+  override func isAccessibilityElement() -> Bool { true }
+  override func accessibilityRole() -> NSAccessibility.Role? { .group }
+  override func isAccessibilityFocused() -> Bool { window?.firstResponder === self }
+  override func setAccessibilityFocused(_ focused: Bool) {
+    if focused { window?.makeFirstResponder(self) }
+  }
   override func mouseDown(with event: NSEvent) { window?.makeFirstResponder(self) }
   override func keyDown(with event: NSEvent) {
     typed += event.characters ?? ""

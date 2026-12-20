@@ -5,6 +5,7 @@ use crate::i18n::t;
 use crate::mac::native::{self, Native};
 use crate::model::{DEFAULT_SIZE, DisplayId};
 use crate::num::{to_f32 as narrow, trunc_u32 as whole};
+use crate::phone::stream::PhoneSurface;
 use crate::ui::peek::{self, Peek};
 use agent_screen_model::peek as peek_intent;
 use agent_screen_model::phone::{PhoneId, PhoneInfo};
@@ -329,17 +330,17 @@ impl Shell {
                 .get(*id)
                 .map_or(DEFAULT_SIZE, |d| (d.width, d.height));
             self.streams.update(cx, |s, cx| {
-                s.want(*id, "peek", 12, thumbnail_pixels(size), cx);
+                s.want(*id, "peek", peek::THUMB_FPS, thumbnail_pixels(size), cx);
             });
         }
         // A phone Peek no longer shows, as the swapped-out entry of an
         // iPhone seen two ways, stops its picture.
         let keep: Vec<PhoneId> = phone_infos.iter().map(|i| i.id.clone()).collect();
         self.phone_streams
-            .update(cx, |s, _| s.keep_subscriber("peek", &keep));
+            .update(cx, |s, _| s.keep_subscriber(PhoneSurface::Peek, &keep));
         for info in phone_infos {
             self.phone_streams
-                .update(cx, |s, cx| s.want(info, "peek", 1200, cx));
+                .update(cx, |s, cx| s.subscribe(info, PhoneSurface::Peek, cx));
         }
         self.peek.bump();
         if self.peek.shown() {
@@ -459,7 +460,7 @@ impl Shell {
                     .streams
                     .update(cx, |s, cx| s.want(id, "peek", 0, (0, 0), cx));
             }
-            shell.stop_phone_subscriber("peek", cx);
+            shell.stop_phone_subscriber(PhoneSurface::Peek, cx);
             if let Some(peek) = shell.peek.handle() {
                 peek.update(cx, |peek, _, _| peek.shown = false).ok();
             }

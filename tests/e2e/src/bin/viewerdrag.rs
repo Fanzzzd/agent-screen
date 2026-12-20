@@ -4,9 +4,7 @@
 //! mouseUp, a window taller than the display dragged past the Viewer image
 //! edge, and a window with an attached modal sheet. Also checks Takeover
 //! Viewer clicks through an empty host window into an `.appex` pop-up menu and
-//! click-outside menu dismissal (#205, #207). The Viewer opens on a stage
-//! display and input goes through its own handler, so the user's pointer and
-//! screen are untouched.
+//! click-outside menu dismissal (#205, #207). This moves the real pointer on a local Mac.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e viewerdrag
 
@@ -14,8 +12,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Window, check, e2e_eprintln, e2e_main, json, kill_ours, menu_choice_app, open_stage,
-    our_binary, out, quit_app, run, running, sh, skip, sleep_ms, start_test_app, stop_test_app,
+    Control, Window, check, e2e_eprintln, e2e_main, hid, json, kill_ours, menu_choice_app,
+    our_binary, out, probe, quit_app, run, running, skip, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
@@ -26,6 +24,7 @@ fn main() -> ExitCode {
         }
         run(|| {
             let fixture = menu_choice_app()?;
+            let home = hid(&["where"])?;
             start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
             let result = test(&fixture);
             std::process::Command::new("/usr/bin/pkill")
@@ -35,6 +34,9 @@ fn main() -> ExitCode {
             kill_ours(our_binary("MenuChoice"));
             quit_app("Calculator");
             stop_test_app();
+            if let [x, y] = home.split_whitespace().collect::<Vec<_>>()[..] {
+                hid(&["warp", x, y])?;
+            }
             result
         })
     })
@@ -63,7 +65,10 @@ impl Ctx<'_> {
     }
 
     fn titled(&self, name: &str) -> Result<Option<Window>> {
-        Ok(self.windows_on()?.into_iter().find(|w| w.title == name))
+        Ok(self
+            .windows_on()?
+            .into_iter()
+            .find(|w| w.title == name && w.width > 0. && w.height > 0.))
     }
 }
 
@@ -71,7 +76,6 @@ fn check_calculator_drag(ctx: &Ctx) -> Result<()> {
     let control = ctx.control;
     let w = ctx.w;
     let h = ctx.h;
-    let image = control.call("debugViewer", json!({}))?["image"].clone();
     let before = ctx.calculator()?;
     check("Calculator opened on the display", before.is_some(), "");
     if let Some(before) = before {
@@ -82,18 +86,12 @@ fn check_calculator_drag(ctx: &Ctx) -> Result<()> {
             (before.y + before.height * 0.03) / h,
         );
         let by = (0.15, 0.1);
-        control.call(
-            "debugViewerInput",
-            json!({
-                "kind": "drag",
-                "x": from.0,
-                "y": from.1,
-                "toX": from.0 + by.0,
-                "toY": from.1 + by.1,
-            }),
+        agent_screen_tests::viewer_pointer(
+            control,
+            ctx.id,
+            from,
+            Some((from.0 + by.0, from.1 + by.1)),
         )?;
-        // Each move is an Accessibility write, which Calculator can take tens of
-        // milliseconds to answer under load: wait for the last one to land.
         let close = |a: &Window| {
             let moved = ((a.x - before.x) / w, (a.y - before.y) / h);
             (moved.0 - by.0).abs() < 0.02 && (moved.1 - by.1).abs() < 0.02
@@ -106,8 +104,7 @@ fn check_calculator_drag(ctx: &Ctx) -> Result<()> {
                 break;
             }
         }
-        // Then read once more after the old 500 ms: a window pulled back
-        // after landing still fails.
+        // Check the settled frame after AppKit finishes the drag.
         sleep_ms(500);
         if after.is_some() {
             after = ctx.calculator()?;
@@ -119,6 +116,21 @@ fn check_calculator_drag(ctx: &Ctx) -> Result<()> {
             json!(after).to_string(),
         );
         if let Some(after) = after {
+            let image = control.call("debugViewer", json!({}))?["image"].clone();
+            let [left, top, width, height]: agent_screen_tests::Rect =
+                serde_json::from_value(image.clone())?;
+            hid(&[
+                "viewer",
+                &ctx.id.to_string(),
+                &left.to_string(),
+                &top.to_string(),
+                &width.to_string(),
+                &height.to_string(),
+                &(left + width * (after.x + before.width * 0.17) / ctx.w).to_string(),
+                &(top + height * (after.y + before.height * 0.03) / ctx.h).to_string(),
+                "edges",
+                &after.window_id.to_string(),
+            ])?;
             let moved = ((after.x - before.x) / w, (after.y - before.y) / h);
             check(
                 "it moved as far as the drag went",
@@ -137,16 +149,7 @@ fn check_tall_window_clamps(ctx: &Ctx) -> Result<()> {
     let before_tall = ctx.titled("TallDrag")?.context("TallDrag on display")?;
     let t_from = ((before_tall.x + 110.0) / w, (before_tall.y + 20.0) / h);
     let expected_max_y = h - 1.0 - before_tall.height * 0.5;
-    control.call(
-        "debugViewerInput",
-        json!({
-            "kind": "drag",
-            "x": t_from.0,
-            "y": t_from.1,
-            "toX": 1.2,
-            "toY": t_from.1 + 0.4,
-        }),
-    )?;
+    agent_screen_tests::viewer_pointer(control, ctx.id, t_from, Some((1.2, t_from.1 + 0.4)))?;
     sleep_ms(200);
     let mut after_tall = None;
     let mut tall_ok = false;
@@ -179,15 +182,11 @@ fn check_sheet_window_drag(ctx: &Ctx) -> Result<()> {
     let before_sheet = ctx.titled("SheetDrag")?.context("SheetDrag on display")?;
     let s_from = ((before_sheet.x + 110.0) / w, (before_sheet.y + 12.0) / h);
     let s_by = (-0.32, 0.10);
-    control.call(
-        "debugViewerInput",
-        json!({
-            "kind": "drag",
-            "x": s_from.0,
-            "y": s_from.1,
-            "toX": s_from.0 + s_by.0,
-            "toY": s_from.1 + s_by.1,
-        }),
+    agent_screen_tests::viewer_pointer(
+        control,
+        ctx.id,
+        s_from,
+        Some((s_from.0 + s_by.0, s_from.1 + s_by.1)),
     )?;
     let close = |after: &Window| {
         let moved = (
@@ -226,15 +225,11 @@ fn check_custom_drag_window(ctx: &Ctx, custom_state: &Path) -> Result<()> {
         (before_custom.y + before_custom.height - 10.0) / h,
     );
     let c_by = (0.10, 0.14);
-    control.call(
-        "debugViewerInput",
-        json!({
-            "kind": "drag",
-            "x": c_from.0,
-            "y": c_from.1,
-            "toX": c_from.0 + c_by.0,
-            "toY": c_from.1 + c_by.1,
-        }),
+    agent_screen_tests::viewer_pointer(
+        control,
+        ctx.id,
+        c_from,
+        Some((c_from.0 + c_by.0, c_from.1 + c_by.1)),
     )?;
     sleep_ms(260);
     let mut after_custom = None;
@@ -270,37 +265,14 @@ fn check_custom_drag_window(ctx: &Ctx, custom_state: &Path) -> Result<()> {
     Ok(())
 }
 
-fn menu_bounds(id: u64) -> Option<(f64, f64, f64, f64)> {
-    for _ in 0..15 {
-        let out = sh(
-                    "/usr/bin/swift",
-                    &[
-                        "-e",
-                        &format!(
-                            "import CoreGraphics
-    let disp = CGDisplayBounds({id})
-    let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
-    for w in list {{
-      guard let layer = w[kCGWindowLayer as String] as? Int, layer == 101,
-            let b = w[kCGWindowBounds as String] as? [String: Double],
-            let x = b[\"X\"], let y = b[\"Y\"], let width = b[\"Width\"], let height = b[\"Height\"] else {{ continue }}
-      let r = CGRect(x: x, y: y, width: width, height: height)
-      if disp.intersects(r) {{ print(x - disp.origin.x, y - disp.origin.y, width, height); break }}
-    }}"
-                        ),
-                    ],
-                )
-                .ok()?;
-        let nums: Vec<f64> = out
-            .split_whitespace()
-            .filter_map(|s| s.parse().ok())
-            .collect();
-        if let [mx, my, mw, mh] = nums[..] {
-            return Some((mx, my, mw, mh));
-        }
-        sleep_ms(50);
+fn menu_bounds(id: u64) -> Result<Option<agent_screen_tests::Rect>> {
+    let out = probe(&["popup", &id.to_string(), "725", "134"])?;
+    if out.is_empty() {
+        return Ok(None);
     }
-    None
+    serde_json::from_str(&out)
+        .map(Some)
+        .context("invalid popup bounds")
 }
 
 fn check_appex_menu_clicks(ctx: &Ctx, pane_state: &Path) -> Result<()> {
@@ -313,10 +285,7 @@ fn check_appex_menu_clicks(ctx: &Ctx, pane_state: &Path) -> Result<()> {
         json!({ "sessionKey": "viewerdrag", "displayId": id, "active": true }),
     )?;
     let pop_pt = ((610.0 + 115.0) / w, (60.0 + 74.0) / h);
-    control.call(
-        "debugViewerInput",
-        json!({ "kind": "click", "x": pop_pt.0, "y": pop_pt.1, "key": 1 }),
-    )?;
+    agent_screen_tests::viewer_pointer(control, ctx.id, pop_pt, None)?;
     let mut state = String::new();
     for _ in 0..25 {
         state = fs_err::read_to_string(pane_state).unwrap_or_default();
@@ -325,14 +294,14 @@ fn check_appex_menu_clicks(ctx: &Ctx, pane_state: &Path) -> Result<()> {
         }
         sleep_ms(50);
     }
-    if let Some((mx, my, mw, mh)) = menu_bounds(id) {
-        control.call(
-            "debugViewerInput",
-            json!({
-                "kind": "click",
-                "x": (mx + mw * 0.5) / w,
-                "y": (my + mh * 0.82) / h,
-            }),
+    if state.contains("paneMenu=1")
+        && let Some([mx, my, mw, mh]) = menu_bounds(id)?
+    {
+        agent_screen_tests::viewer_pointer(
+            control,
+            ctx.id,
+            ((mx + mw * 0.5) / w, (my + mh * 0.82) / h),
+            None,
         )?;
         for _ in 0..25 {
             state = fs_err::read_to_string(pane_state).unwrap_or_default();
@@ -349,10 +318,7 @@ fn check_appex_menu_clicks(ctx: &Ctx, pane_state: &Path) -> Result<()> {
     );
 
     // AppKit calls menuWillOpen before WindowServer maps the menu.
-    control.call(
-        "debugViewerInput",
-        json!({ "kind": "click", "x": pop_pt.0, "y": pop_pt.1 }),
-    )?;
+    agent_screen_tests::viewer_pointer(control, ctx.id, pop_pt, None)?;
     for _ in 0..25 {
         state = fs_err::read_to_string(pane_state).unwrap_or_default();
         if state.contains("paneMenu=1") {
@@ -361,13 +327,9 @@ fn check_appex_menu_clicks(ctx: &Ctx, pane_state: &Path) -> Result<()> {
         sleep_ms(50);
     }
     let menu_opened = state.contains("paneMenu=1");
-    let menu_mapped = menu_opened && menu_bounds(id).is_some();
-    let reopened = menu_mapped;
+    let reopened = menu_opened && menu_bounds(id)?.is_some();
     if reopened {
-        control.call(
-            "debugViewerInput",
-            json!({ "kind": "click", "x": 0.92, "y": 0.88 }),
-        )?;
+        agent_screen_tests::viewer_pointer(control, ctx.id, (0.92, 0.88), None)?;
         for _ in 0..25 {
             state = fs_err::read_to_string(pane_state).unwrap_or_default();
             if state.contains("paneMenu=0") {
@@ -379,14 +341,19 @@ fn check_appex_menu_clicks(ctx: &Ctx, pane_state: &Path) -> Result<()> {
     check(
         "Takeover Viewer click outside an open .appex NSMenu dismisses it (#207)",
         reopened && state.contains("pane=Manually") && state.contains("paneMenu=0"),
-        format!("menu_opened={menu_opened} menu_mapped={menu_mapped} state={state}"),
+        format!("menu_opened={menu_opened} menu_mapped={reopened} state={state}"),
     );
     Ok(())
 }
 
 fn test(fixture: &Path) -> Result<()> {
     let control = Control::connect()?;
-    let stage_id = open_stage(&control)?;
+    let stage_id = control.call(
+        "createDisplay",
+        json!({"sessionKey":"stage","title":"Adjacent","width":1728,"height":1117}),
+    )?["displayId"]
+        .as_u64()
+        .context("adjacent display")?;
     let display = control.call(
         "createDisplay",
         json!({
@@ -406,6 +373,7 @@ fn test(fixture: &Path) -> Result<()> {
         "launchApp",
         json!({ "sessionKey": "viewerdrag", "displayId": id, "app": "Calculator" }),
     )?;
+    hid(&["warp", "8", "100"])?;
     control.call("debugShow", json!({ "surface": "viewer", "displayId": id }))?;
     sleep_ms(600);
     let ctx = Ctx {
@@ -415,6 +383,10 @@ fn test(fixture: &Path) -> Result<()> {
         h,
     };
     check_calculator_drag(&ctx)?;
+    control.call(
+        "debugShow",
+        json!({ "surface": "collapse", "displayId": id }),
+    )?;
     quit_app("Calculator");
     control
         .call(
@@ -443,18 +415,33 @@ fn test(fixture: &Path) -> Result<()> {
             }
         }),
     )?;
-    sleep_ms(700);
-    for _ in 0..30 {
-        if ctx.titled("CustomDrag")?.is_some()
-            && ctx.titled("TallDrag")?.is_some()
-            && ctx.titled("SheetDrag")?.is_some()
-            && pane_state.exists()
-        {
-            break;
+    let mut ready = false;
+    for _ in 0..80 {
+        if custom_state.exists() {
+            if fs_err::read_to_string(&custom_state)? == "ready" {
+                ready = true;
+                break;
+            }
+        } else if pane_state.exists() {
+            let windows = ctx.windows_on()?;
+            if ["CustomDrag", "TallDrag", "SheetDrag"].iter().all(|name| {
+                windows
+                    .iter()
+                    .any(|w| w.title == *name && w.width > 0. && w.height > 0.)
+            }) {
+                fs_err::write(&custom_state, "layout")?;
+            }
         }
         sleep_ms(50);
     }
+    let windows = ctx.windows_on()?;
+    anyhow::ensure!(ready, "drag fixtures unavailable: {windows:?}");
+    e2e_eprintln!("viewerdrag: ready {windows:?}");
 
+    // Quitting Calculator can raise the previous app's floating windows
+    // above the Viewer. Bring up the next fixture only once it is ready.
+    control.call("debugShow", json!({ "surface": "viewer", "displayId": id }))?;
+    sleep_ms(600);
     check_tall_window_clamps(&ctx)?;
     check_sheet_window_drag(&ctx)?;
     check_custom_drag_window(&ctx, &custom_state)?;

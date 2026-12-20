@@ -1,6 +1,6 @@
 [package]
 name = "agent-screen"
-version = "0.1.57"
+version = "0.1.59"
 edition.workspace = true
 license.workspace = true
 publish = false
@@ -29,7 +29,7 @@ plist.workspace = true
 rustc-hash.workspace = true
 scopeguard = "1"
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "sync", "time", "fs"] }
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-log.workspace = true
@@ -39,6 +39,22 @@ regex.workspace = true
 agent-screen-mcp.workspace = true
 agent-screen-colorsync.workspace = true
 agent-screen-store.workspace = true
+
+uuid = { version = "1", features = ["v4"] }
+idevice = { version = "0.1.68", default-features = false, features = [
+    "ring",
+    "usbmuxd",
+    "tcp",
+    "amfi",
+    "cryptexd",
+    "mobile_image_mounter",
+    "tss",
+    "core_device",
+    "core_device_proxy",
+    "tunnel_tcp_stack",
+    "rsd",
+    "display_stream",
+] }
 
 [dev-dependencies]
 insta.workspace = true
