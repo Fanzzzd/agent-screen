@@ -98,28 +98,52 @@ impl Core {
         display.input.send_portal(cmd).await
     }
 
+    /// Check whether `id` is still in the exact same Takeover generation.
+    pub(crate) fn ui_is_same_takeover(&self, id: DisplayId, generation: u64) -> bool {
+        self.get_display(id)
+            .is_some_and(|d| d.is_same_takeover(generation))
+    }
+
     /// Read text from an isolated display's Wayland clipboard while user Takeover is active.
-    pub(crate) async fn ui_copy_from_display(&self, id: DisplayId) -> Result<Option<String>> {
+    ///
+    /// Cancels immediately if Takeover ends mid-flight and returns the verified Takeover
+    /// generation so the UI can recheck ownership immediately before writing the host clipboard.
+    pub(crate) async fn ui_copy_from_display(
+        &self,
+        id: DisplayId,
+    ) -> Result<Option<(String, u64)>> {
         let display = self
             .get_display(id)
             .with_context(|| format!("display {id} not found"))?;
-        if !display.is_in_takeover() {
+        let Some(generation) = display.takeover_generation_if_active() else {
             anyhow::bail!("clipboard bridge is only allowed during active user Takeover");
-        }
+        };
         let env = display.display_env();
-        clipboard::read_display_text(&env).await
+        let text =
+            run_while_in_takeover(&display, generation, clipboard::read_display_text(&env)).await?;
+        if !display.is_same_takeover(generation) {
+            anyhow::bail!("Takeover ended before clipboard read completed");
+        }
+        Ok(text.map(|t| (t, generation)))
     }
 
     /// Write text into an isolated display's Wayland clipboard while user Takeover is active.
+    ///
+    /// Cancels immediately if Takeover ends mid-flight.
     pub(crate) async fn ui_paste_to_display(&self, id: DisplayId, text: &str) -> Result<()> {
         let display = self
             .get_display(id)
             .with_context(|| format!("display {id} not found"))?;
-        if !display.is_in_takeover() {
+        let Some(generation) = display.takeover_generation_if_active() else {
             anyhow::bail!("clipboard bridge is only allowed during active user Takeover");
-        }
+        };
         let env = display.display_env();
-        clipboard::write_display_text(&env, text).await
+        run_while_in_takeover(
+            &display,
+            generation,
+            clipboard::write_display_text(&env, text),
+        )
+        .await
     }
 
     /// Check whether the currently focused window on `id` has focus inside a password field.
@@ -138,5 +162,33 @@ impl Core {
             return false;
         };
         atspi::is_password_focused(&env.atspi_address, &focused).await
+    }
+}
+
+async fn run_while_in_takeover<T, F>(
+    display: &super::display::LinuxDisplay,
+    generation: u64,
+    fut: F,
+) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    tokio::pin!(fut);
+    loop {
+        let notified = display.takeover_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !display.is_same_takeover(generation) {
+            anyhow::bail!("Takeover ended before clipboard operation completed");
+        }
+        tokio::select! {
+            biased;
+            res = &mut fut => return res,
+            () = &mut notified => {
+                if !display.is_same_takeover(generation) {
+                    anyhow::bail!("Takeover ended before clipboard operation completed");
+                }
+            }
+        }
     }
 }

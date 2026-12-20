@@ -81,6 +81,28 @@ pub(crate) fn map_point(
     ))
 }
 
+/// Project a container-local pointer position onto native display pixels, clamping
+/// coordinates that fall in the letterbox margin or outside the container (used for
+/// mouse-up releases that end a drag outside the image).
+pub(crate) fn map_point_clamped(
+    container_w: f64,
+    container_h: f64,
+    local_x: f64,
+    local_y: f64,
+    display_w: u32,
+    display_h: u32,
+) -> Option<(f64, f64)> {
+    let rect = fit_aspect(container_w, container_h, display_w, display_h)?;
+    let rx = ((local_x - rect.left) / rect.width).clamp(0.0, 1.0);
+    let ry = ((local_y - rect.top) / rect.height).clamp(0.0, 1.0);
+    let max_x = f64::from(display_w.saturating_sub(1));
+    let max_y = f64::from(display_h.saturating_sub(1));
+    Some((
+        (rx * max_x).clamp(0.0, max_x),
+        (ry * max_y).clamp(0.0, max_y),
+    ))
+}
+
 /// Translate one GPUI keystroke into a `KeyChord` or UTF-8 text payload.
 /// Never logs key characters so password fields remain private.
 pub(crate) fn translate_key(input: KeyInput<'_>) -> Option<PortalKeyAction> {
@@ -200,6 +222,10 @@ mod tests {
 
         let (xc, yc) = map_point(1000.0, 1000.0, 500.0, 500.0, 1280, 800).unwrap();
         assert!((xc - 639.5).abs() < 0.5 && (yc - 399.5).abs() < 0.5);
+
+        let (clamped_x, clamped_y) =
+            map_point_clamped(1000.0, 1000.0, -50.0, 999.0, 1280, 800).unwrap();
+        assert!(clamped_x.abs() < 0.01 && (clamped_y - 799.0).abs() < 0.01);
     }
 
     #[test]

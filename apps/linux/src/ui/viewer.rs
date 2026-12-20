@@ -5,7 +5,7 @@
 mod header;
 
 use super::i18n::t;
-use super::portal::{KeyInput, PortalKeyAction, map_point, translate_key};
+use super::portal::{KeyInput, PortalKeyAction, map_point, map_point_clamped, translate_key};
 use super::theme::Theme;
 use crate::core::Core;
 use crate::core::ui_api::UiDisplaySnapshot;
@@ -15,7 +15,8 @@ use gpui::{
     AnyElement, Bounds, ClipboardItem, Context, FocusHandle, Focusable, ImageFrame, ImageSource,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ObjectFit, ParentElement, Pixels, Render, RenderImage, ScrollDelta, ScrollEvent,
-    Styled, StyledImage as _, Task, Window, canvas, div, img, prelude::FluentBuilder as _, px,
+    Styled, StyledImage as _, Subscription, Task, Window, canvas, div, img,
+    prelude::FluentBuilder as _, px,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -39,6 +40,10 @@ pub(super) struct Viewer {
     last_move: Instant,
     password_focused: bool,
     status_notice: Option<String>,
+    pressed_buttons: Vec<(DisplayId, LinuxMouseButton)>,
+    last_portal_pos: Option<(DisplayId, f64, f64)>,
+    portal_tx: tokio::sync::mpsc::UnboundedSender<(DisplayId, InputCommand)>,
+    _focus_sub: Subscription,
     stream_task: Option<Task<()>>,
 }
 
@@ -59,6 +64,19 @@ impl Viewer {
         let displays = core.ui_snapshots();
         let selected_id = pick_selected(&displays, initial_display);
         let focus_handle = cx.focus_handle();
+        let focus_sub = cx.on_focus_out(&focus_handle, window, |this, _ev, _window, _cx| {
+            this.release_pressed_buttons();
+        });
+        let (portal_tx, mut portal_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(DisplayId, InputCommand)>();
+        let portal_core = core.clone();
+        rt.spawn(async move {
+            while let Some((id, cmd)) = portal_rx.recv().await {
+                if let Err(err) = portal_core.ui_send_portal(id, cmd).await {
+                    tracing::debug!("portal input skipped for display {id}: {err}");
+                }
+            }
+        });
         let stream_task = Self::start_stream(core.clone(), rt.clone(), window, cx);
         Self {
             core,
@@ -74,6 +92,10 @@ impl Viewer {
                 .unwrap_or_else(Instant::now),
             password_focused: false,
             status_notice: None,
+            pressed_buttons: Vec::new(),
+            last_portal_pos: None,
+            portal_tx,
+            _focus_sub: focus_sub,
             stream_task: Some(stream_task),
         }
     }
@@ -87,6 +109,7 @@ impl Viewer {
         self.displays = self.core.ui_snapshots();
         let next = pick_selected(&self.displays, id.or(self.selected_id));
         if next != self.selected_id {
+            self.release_pressed_buttons();
             self.clear_frame(window, cx);
             self.selected_id = next;
             self.password_focused = false;
@@ -103,14 +126,18 @@ impl Viewer {
         self.displays = displays;
         let next = pick_selected(&self.displays, self.selected_id);
         if next != self.selected_id {
+            self.release_pressed_buttons();
             self.clear_frame(window, cx);
             self.selected_id = next;
             self.password_focused = false;
+        } else if self.current_display().is_none_or(|d| !d.in_takeover) {
+            self.pressed_buttons.clear();
         }
         cx.notify();
     }
 
     pub(super) fn prepare_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.release_pressed_buttons();
         self.stream_task = None;
         self.clear_frame(window, cx);
     }
@@ -218,13 +245,100 @@ impl Viewer {
         Some((disp.id, disp.in_takeover, dx, dy))
     }
 
+    fn project_pointer_clamped(&self, pos: gpui::Point<Pixels>) -> Option<(DisplayId, f64, f64)> {
+        let disp = self.current_display()?;
+        let bounds = self.screen_bounds.get()?;
+        let container_w = f64::from(f32::from(bounds.size.width));
+        let container_h = f64::from(f32::from(bounds.size.height));
+        let local_x = f64::from(f32::from(pos.x - bounds.origin.x));
+        let local_y = f64::from(f32::from(pos.y - bounds.origin.y));
+        let (dx, dy) = map_point_clamped(
+            container_w,
+            container_h,
+            local_x,
+            local_y,
+            disp.width,
+            disp.height,
+        )?;
+        Some((disp.id, dx, dy))
+    }
+
     fn send_portal(&self, id: DisplayId, cmd: InputCommand) {
-        let core = self.core.clone();
-        self.rt.spawn(async move {
-            if let Err(err) = core.ui_send_portal(id, cmd).await {
-                tracing::debug!("portal input skipped for display {id}: {err}");
+        self.portal_tx.send((id, cmd)).ok();
+    }
+
+    fn release_pressed_buttons(&mut self) {
+        let held = std::mem::take(&mut self.pressed_buttons);
+        for (id, button) in held {
+            let (x, y) = self
+                .last_portal_pos
+                .filter(|(pos_id, _, _)| *pos_id == id)
+                .map_or((0.0, 0.0), |(_, x, y)| (x, y));
+            self.send_portal(
+                id,
+                InputCommand::PortalButton {
+                    x,
+                    y,
+                    button,
+                    pressed: false,
+                    modifiers: agent_screen_model::keychord::Modifiers::default(),
+                },
+            );
+        }
+    }
+
+    fn release_button(
+        &mut self,
+        button: LinuxMouseButton,
+        pos: gpui::Point<Pixels>,
+        modifiers: gpui::Modifiers,
+    ) {
+        let held_ids: Vec<DisplayId> = self
+            .pressed_buttons
+            .iter()
+            .filter(|(_, b)| *b == button)
+            .map(|(id, _)| *id)
+            .collect();
+        if held_ids.is_empty() {
+            if let Some((id, in_takeover, x, y)) = self.project_pointer(pos)
+                && in_takeover
+            {
+                self.send_portal(
+                    id,
+                    InputCommand::PortalButton {
+                        x,
+                        y,
+                        button,
+                        pressed: false,
+                        modifiers: gpui_mods(modifiers),
+                    },
+                );
             }
-        });
+            return;
+        }
+        self.pressed_buttons.retain(|(_, b)| *b != button);
+        let clamped = self.project_pointer_clamped(pos);
+        for id in held_ids {
+            let (x, y) = clamped
+                .filter(|(cid, _, _)| *cid == id)
+                .map(|(_, x, y)| (x, y))
+                .or_else(|| {
+                    self.last_portal_pos
+                        .filter(|(pid, _, _)| *pid == id)
+                        .map(|(_, x, y)| (x, y))
+                })
+                .unwrap_or((0.0, 0.0));
+            self.send_portal(
+                id,
+                InputCommand::PortalButton {
+                    x,
+                    y,
+                    button,
+                    pressed: false,
+                    modifiers: gpui_mods(modifiers),
+                },
+            );
+        }
     }
 
     fn on_screen_mouse_down(
@@ -248,6 +362,10 @@ impl Viewer {
             self.displays = self.core.ui_snapshots();
             cx.notify();
         }
+        self.last_portal_pos = Some((id, x, y));
+        if !self.pressed_buttons.contains(&(id, button)) {
+            self.pressed_buttons.push((id, button));
+        }
         let modifiers = gpui_mods(ev.modifiers);
         self.send_portal(
             id,
@@ -267,25 +385,10 @@ impl Viewer {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
-        let Some((id, in_takeover, x, y)) = self.project_pointer(ev.position) else {
-            return;
-        };
-        if !in_takeover {
-            return;
-        }
         let Some(button) = map_mouse_button(ev.button) else {
             return;
         };
-        self.send_portal(
-            id,
-            InputCommand::PortalButton {
-                x,
-                y,
-                button,
-                pressed: false,
-                modifiers: gpui_mods(ev.modifiers),
-            },
-        );
+        self.release_button(button, ev.position, ev.modifiers);
     }
 
     fn on_screen_mouse_move(
@@ -304,6 +407,7 @@ impl Viewer {
             return;
         }
         self.last_move = Instant::now();
+        self.last_portal_pos = Some((id, x, y));
         self.send_portal(
             id,
             InputCommand::Move {
@@ -415,7 +519,18 @@ impl Viewer {
                 .spawn(async move { core.ui_copy_from_display(id).await })
                 .await;
             view.update(cx, |this, cx| match result {
-                Ok(Ok(Some(text))) => {
+                Ok(Ok(Some((text, generation)))) => {
+                    if !this.core.ui_is_same_takeover(id, generation) {
+                        this.status_notice = Some(
+                            t(
+                                "Takeover ended before clipboard copy completed",
+                                "接管已结束，已取消剪贴板复制",
+                            )
+                            .into(),
+                        );
+                        cx.notify();
+                        return;
+                    }
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                     this.status_notice = Some(
                         t(
@@ -536,6 +651,9 @@ impl Viewer {
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::on_screen_mouse_up))
                     .on_mouse_up(MouseButton::Right, cx.listener(Self::on_screen_mouse_up))
                     .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_screen_mouse_up))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_screen_mouse_up))
+                    .on_mouse_up_out(MouseButton::Right, cx.listener(Self::on_screen_mouse_up))
+                    .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::on_screen_mouse_up))
                     .on_mouse_move(cx.listener(Self::on_screen_mouse_move))
                     .on_scroll(cx.listener(Self::on_screen_scroll))
                     .on_key_down(cx.listener(Self::on_screen_key_down))

@@ -37,6 +37,7 @@ pub(crate) struct TakeoverState {
     pub help_reason: Option<String>,
     pub user_takeover: bool,
     pub last_resolution: Option<&'static str>,
+    pub generation: u64,
 }
 
 /// Runtime state for a single active Linux Agent Display.
@@ -129,6 +130,7 @@ impl LinuxDisplay {
                 help_reason: None,
                 user_takeover: false,
                 last_resolution: None,
+                generation: 0,
             }),
             takeover_notify: Arc::new(tokio::sync::Notify::new()),
             profile_token,
@@ -219,6 +221,7 @@ impl LinuxDisplay {
                 help_reason,
                 user_takeover: user_takeover_flag,
                 last_resolution: None,
+                generation: 0,
             }),
             takeover_notify: Arc::new(tokio::sync::Notify::new()),
             profile_token,
@@ -284,6 +287,20 @@ impl LinuxDisplay {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn takeover_generation_if_active(&self) -> Option<u64> {
+        let state = self.takeover.lock();
+        self.in_takeover
+            .load(Ordering::Acquire)
+            .then_some(state.generation)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_same_takeover(&self, generation: u64) -> bool {
+        let state = self.takeover.lock();
+        self.in_takeover.load(Ordering::Acquire) && state.generation == generation
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn ui_takeover_state(&self) -> (bool, bool, Option<String>) {
         let state = self.takeover.lock();
         (
@@ -319,7 +336,9 @@ impl LinuxDisplay {
             let mut state = self.takeover.lock();
             state.help_reason = Some(reason);
             state.last_resolution = None;
-            self.in_takeover.store(true, Ordering::Release);
+            if !self.in_takeover.swap(true, Ordering::AcqRel) {
+                state.generation = state.generation.wrapping_add(1);
+            }
         }
         #[cfg(target_os = "linux")]
         self.input.cancel_all();
@@ -334,11 +353,14 @@ impl LinuxDisplay {
             let ended = had && !state.user_takeover;
             if ended {
                 state.last_resolution = Some("withdrawn");
+                state.generation = state.generation.wrapping_add(1);
                 self.in_takeover.store(false, Ordering::Release);
             }
             (had, ended)
         };
         if ended_takeover {
+            #[cfg(target_os = "linux")]
+            self.input.cancel_all();
             self.takeover_notify.notify_waiters();
         }
         had
@@ -354,6 +376,7 @@ impl LinuxDisplay {
             let ended = !state.user_takeover;
             if ended {
                 state.last_resolution = Some("continue");
+                state.generation = state.generation.wrapping_add(1);
                 self.in_takeover.store(false, Ordering::Release);
             }
             ended
@@ -373,10 +396,13 @@ impl LinuxDisplay {
             state.user_takeover = to_user;
             if to_user {
                 state.last_resolution = None;
-                self.in_takeover.store(true, Ordering::Release);
+                if !self.in_takeover.swap(true, Ordering::AcqRel) {
+                    state.generation = state.generation.wrapping_add(1);
+                }
             } else {
                 state.help_reason = None;
                 state.last_resolution = Some("handedBack");
+                state.generation = state.generation.wrapping_add(1);
                 self.in_takeover.store(false, Ordering::Release);
             }
         }

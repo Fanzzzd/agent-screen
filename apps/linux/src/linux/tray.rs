@@ -19,11 +19,42 @@ pub(crate) struct TrayDisplayItem {
     pub help_requested: bool,
 }
 
+/// Localized menu copy provided by the UI layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TrayLabels {
+    pub no_displays: &'static str,
+    pub help_requested: &'static str,
+    pub takeover: &'static str,
+    pub working: &'static str,
+    pub open_viewer: &'static str,
+    pub let_agent_continue: &'static str,
+    pub take_over: &'static str,
+    pub end_display: &'static str,
+    pub quit: &'static str,
+}
+
+impl Default for TrayLabels {
+    fn default() -> Self {
+        Self {
+            no_displays: "No active Agent Displays",
+            help_requested: "Help Requested",
+            takeover: "Takeover",
+            working: "Working",
+            open_viewer: "Open Viewer",
+            let_agent_continue: "Let Agent Continue",
+            take_over: "Take Over",
+            end_display: "End Display",
+            quit: "Quit Agent Screen",
+        }
+    }
+}
+
 /// Complete tray state pushed from the UI coordinator whenever displays change.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TraySnapshot {
     pub displays: Vec<TrayDisplayItem>,
     pub active_display: Option<DisplayId>,
+    pub labels: TrayLabels,
 }
 
 /// User actions emitted by the system tray icon or menu.
@@ -125,10 +156,11 @@ impl Tray for AgentScreenTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
+        let labels = &self.snapshot.labels;
         let mut items: Vec<MenuItem<Self>> = Vec::new();
         if self.snapshot.displays.is_empty() {
             items.push(MenuItem::Standard(StandardItem {
-                label: "No active Agent Displays".into(),
+                label: labels.no_displays.into(),
                 enabled: false,
                 ..Default::default()
             }));
@@ -136,11 +168,11 @@ impl Tray for AgentScreenTray {
             for disp in &self.snapshot.displays {
                 let id = disp.id;
                 let suffix = if disp.help_requested {
-                    "Help Requested"
+                    labels.help_requested
                 } else if disp.in_takeover {
-                    "Takeover"
+                    labels.takeover
                 } else {
-                    "Working"
+                    labels.working
                 };
                 items.push(MenuItem::Standard(StandardItem {
                     label: format!("{} - {suffix}", disp.label),
@@ -155,7 +187,7 @@ impl Tray for AgentScreenTray {
         items.push(MenuItem::Separator);
 
         items.push(MenuItem::Standard(StandardItem {
-            label: "Open Viewer".into(),
+            label: labels.open_viewer.into(),
             activate: Box::new(|tray: &mut Self| {
                 let target = tray.target_display().map(|d| d.id);
                 tray.tx.send(TrayAction::OpenViewer(target)).ok();
@@ -165,20 +197,20 @@ impl Tray for AgentScreenTray {
 
         if let Some(target) = self.target_display() {
             let id = target.id;
-            let label = if target.in_takeover {
-                format!("Let Agent Continue ({})", target.label)
+            let action_label = if target.in_takeover {
+                labels.let_agent_continue
             } else {
-                format!("Take Over ({})", target.label)
+                labels.take_over
             };
             items.push(MenuItem::Standard(StandardItem {
-                label,
+                label: format!("{action_label} ({})", target.label),
                 activate: Box::new(move |tray: &mut Self| {
                     tray.tx.send(TrayAction::ToggleTakeover(id)).ok();
                 }),
                 ..Default::default()
             }));
             items.push(MenuItem::Standard(StandardItem {
-                label: format!("End Display ({})", target.label),
+                label: format!("{} ({})", labels.end_display, target.label),
                 activate: Box::new(move |tray: &mut Self| {
                     tray.tx.send(TrayAction::EndDisplay(id)).ok();
                 }),
@@ -188,7 +220,7 @@ impl Tray for AgentScreenTray {
 
         items.push(MenuItem::Separator);
         items.push(MenuItem::Standard(StandardItem {
-            label: "Quit Agent Screen".into(),
+            label: labels.quit.into(),
             activate: Box::new(|tray: &mut Self| {
                 tray.tx.send(TrayAction::Quit).ok();
             }),

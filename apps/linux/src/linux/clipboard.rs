@@ -7,7 +7,7 @@ use super::DisplayEnv;
 use anyhow::{Context, Result};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::Command;
 
 const CLIPBOARD_IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -24,18 +24,37 @@ pub(crate) async fn read_display_text(env: &DisplayEnv) -> Result<Option<String>
             .env("WAYLAND_DISPLAY", &env.wayland_display)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .kill_on_drop(true);
-        let output = tokio::time::timeout(CLIPBOARD_IO_TIMEOUT, cmd.output())
-            .await
-            .context("timed out reading isolated display clipboard")?
-            .context("failed to run wl-paste")?;
-        if output.status.success() {
-            if output.stdout.len() > MAX_CLIPBOARD_BYTES {
+        let read_fut = async {
+            let mut child = cmd.spawn().context("failed to run wl-paste")?;
+            let stdout = child
+                .stdout
+                .take()
+                .context("wl-paste stdout pipe unavailable")?;
+            let mut buf = Vec::new();
+            let limit = (MAX_CLIPBOARD_BYTES + 1) as u64;
+            stdout
+                .take(limit)
+                .read_to_end(&mut buf)
+                .await
+                .context("failed to read wl-paste output")?;
+            if buf.len() > MAX_CLIPBOARD_BYTES {
+                child.kill().await.ok();
                 anyhow::bail!("isolated display clipboard exceeds 1 MiB limit");
             }
-            let text = String::from_utf8(output.stdout)
-                .context("isolated display clipboard is not valid UTF-8")?;
+            let status = child.wait().await.context("failed to wait for wl-paste")?;
+            if status.success() {
+                let text = String::from_utf8(buf)
+                    .context("isolated display clipboard is not valid UTF-8")?;
+                return Ok(Some(text));
+            }
+            Ok(None)
+        };
+        if let Some(text) = tokio::time::timeout(CLIPBOARD_IO_TIMEOUT, read_fut)
+            .await
+            .context("timed out reading isolated display clipboard")??
+        {
             return Ok(Some(text));
         }
     }
@@ -55,23 +74,25 @@ pub(crate) async fn write_display_text(env: &DisplayEnv, text: &str) -> Result<(
         .env("WAYLAND_DISPLAY", &env.wayland_display)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .kill_on_drop(true);
-    let mut child = cmd.spawn().context("failed to run wl-copy")?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(text.as_bytes())
-            .await
-            .context("failed to write clipboard text to wl-copy")?;
-        stdin.shutdown().await.ok();
-    }
-    let output = tokio::time::timeout(CLIPBOARD_IO_TIMEOUT, child.wait_with_output())
+    let payload = text.as_bytes();
+    let write_fut = async {
+        let mut child = cmd.spawn().context("failed to run wl-copy")?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(payload)
+                .await
+                .context("failed to write clipboard text to wl-copy")?;
+            stdin.shutdown().await.ok();
+        }
+        let status = child.wait().await.context("failed to wait for wl-copy")?;
+        if !status.success() {
+            anyhow::bail!("wl-copy exited with {status}");
+        }
+        Ok(())
+    };
+    tokio::time::timeout(CLIPBOARD_IO_TIMEOUT, write_fut)
         .await
         .context("timed out writing isolated display clipboard")?
-        .context("failed to wait for wl-copy")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("wl-copy exited with {}: {}", output.status, stderr.trim());
-    }
-    Ok(())
 }

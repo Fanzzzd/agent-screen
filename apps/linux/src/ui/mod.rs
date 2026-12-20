@@ -14,6 +14,8 @@ mod theme;
 mod viewer;
 
 #[cfg(target_os = "linux")]
+use self::i18n::t;
+#[cfg(target_os = "linux")]
 use self::overlay::{PeekOverlay, open_layer_shell_overlay};
 #[cfg(target_os = "linux")]
 use self::viewer::Viewer;
@@ -24,12 +26,12 @@ use crate::core::ui_api::UiDisplaySnapshot;
 #[cfg(target_os = "linux")]
 use crate::linux::notify;
 #[cfg(target_os = "linux")]
-use crate::linux::tray::{TrayAction, TrayDisplayItem, TrayHandle, TraySnapshot};
+use crate::linux::tray::{TrayAction, TrayDisplayItem, TrayHandle, TrayLabels, TraySnapshot};
 #[cfg(target_os = "linux")]
 use agent_screen_model::model::DisplayId;
 #[cfg(target_os = "linux")]
 use gpui::{
-    App, AppContext as _, AsyncApp, Bounds, TitlebarOptions, WindowBounds, WindowHandle,
+    App, AppContext as _, AsyncApp, Bounds, QuitMode, TitlebarOptions, WindowBounds, WindowHandle,
     WindowKind, WindowOptions, px, size,
 };
 #[cfg(target_os = "linux")]
@@ -47,6 +49,8 @@ use tokio_util::sync::CancellationToken;
 const VIEWER_WIDTH: f32 = 1040.0;
 #[cfg(target_os = "linux")]
 const VIEWER_HEIGHT: f32 = 680.0;
+#[cfg(target_os = "linux")]
+const TRAY_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Startup behavior options for the Linux desktop shell.
 #[cfg(target_os = "linux")]
@@ -229,14 +233,23 @@ pub(crate) fn run_desktop(
     }
 
     let rt_handle = rt.clone();
-    let app = gpui_platform::application();
+    let app = gpui_platform::application().with_quit_mode(QuitMode::Explicit);
     app.run(move |cx: &mut App| {
+        // Pinned GPUI treats WindowKind::LayerShell as a managed window on X11,
+        // so only enable the passive Peek overlay when running on Wayland.
+        let layer_shell_supported = cx.compositor_name() == "Wayland";
+        if !layer_shell_supported {
+            tracing::info!(
+                "host compositor is {} (not Wayland); disabling Peek overlay to prevent focus theft",
+                cx.compositor_name()
+            );
+        }
         let mut shell = ShellState {
             core: core.clone(),
             rt: rt_handle,
             viewer: None,
             overlay: None,
-            layer_shell_supported: true,
+            layer_shell_supported,
             open_viewer_tx,
         };
         cx.spawn(async move |cx| {
@@ -279,20 +292,36 @@ fn spawn_bridge(
     mut open_viewer_rx: mpsc::UnboundedReceiver<Option<DisplayId>>,
 ) {
     rt.spawn(async move {
+        // Subscribe before awaiting tray registration so startup display updates
+        // are never missed while D-Bus is initializing.
+        let mut rev_rx = core.subscribe_ui();
         let (tray_tx, mut tray_rx) = mpsc::unbounded_channel::<TrayAction>();
         let initial_snaps = core.ui_snapshots();
-        let tray = match TrayHandle::spawn(to_tray_snapshot(&initial_snaps), tray_tx).await {
-            Ok(handle) => {
-                tracing::info!("ksni StatusNotifierItem tray registered");
-                Some(handle)
+        let tray = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => {
+                ui_tx.send(UiEvent::Quit).ok();
+                return;
             }
-            Err(err) => {
-                tracing::info!("{err}; continuing without system tray (GNOME/headless fallback)");
-                None
+            res = tokio::time::timeout(
+                TRAY_RPC_TIMEOUT,
+                TrayHandle::spawn(to_tray_snapshot(&initial_snaps), tray_tx),
+            ) => match res {
+                Ok(Ok(handle)) => {
+                    tracing::info!("ksni StatusNotifierItem tray registered");
+                    Some(handle)
+                }
+                Ok(Err(err)) => {
+                    tracing::info!("{err}; continuing without system tray (GNOME/headless fallback)");
+                    None
+                }
+                Err(_) => {
+                    tracing::warn!("StatusNotifierItem registration timed out; continuing without system tray");
+                    None
+                }
             }
         };
 
-        let mut rev_rx = core.subscribe_ui();
         let mut seen_help: HashMap<DisplayId, Option<String>> = HashMap::new();
         for snap in &initial_snaps {
             seen_help.insert(snap.id, snap.help_reason.clone());
@@ -301,11 +330,14 @@ fn spawn_bridge(
 
         loop {
             tokio::select! {
+                biased;
                 () = shutdown.cancelled() => {
-                    if let Some(ref handle) = tray {
-                        handle.shutdown().await;
-                    }
+                    // Deliver Quit to GPUI before bounded tray teardown so a stalled
+                    // session bus can never block daemon exit.
                     ui_tx.send(UiEvent::Quit).ok();
+                    if let Some(ref handle) = tray {
+                        tokio::time::timeout(TRAY_RPC_TIMEOUT, handle.shutdown()).await.ok();
+                    }
                     break;
                 }
                 changed = rev_rx.changed() => {
@@ -313,11 +345,26 @@ fn spawn_bridge(
                         break;
                     }
                     let snaps = core.ui_snapshots();
+                    ui_tx.send(UiEvent::DisplaysChanged(snaps.clone())).ok();
                     notify_new_help_requests(&snaps, &mut seen_help).await;
                     if let Some(ref handle) = tray {
-                        handle.update(to_tray_snapshot(&snaps)).await;
+                        tokio::select! {
+                            biased;
+                            () = shutdown.cancelled() => {
+                                ui_tx.send(UiEvent::Quit).ok();
+                                tokio::time::timeout(TRAY_RPC_TIMEOUT, handle.shutdown()).await.ok();
+                                break;
+                            }
+                            res = tokio::time::timeout(
+                                TRAY_RPC_TIMEOUT,
+                                handle.update(to_tray_snapshot(&snaps)),
+                            ) => {
+                                if res.is_err() {
+                                    tracing::warn!("timed out updating StatusNotifierItem tray");
+                                }
+                            }
+                        }
                     }
-                    ui_tx.send(UiEvent::DisplaysChanged(snaps)).ok();
                 }
                 Some(target) = open_viewer_rx.recv() => {
                     ui_tx.send(UiEvent::OpenViewer(target)).ok();
@@ -382,6 +429,17 @@ fn to_tray_snapshot(displays: &[UiDisplaySnapshot]) -> TraySnapshot {
     TraySnapshot {
         displays: items,
         active_display,
+        labels: TrayLabels {
+            no_displays: t("No active Agent Displays", "当前没有运行中的 Agent 屏幕"),
+            help_requested: t("Help Requested", "请求协助"),
+            takeover: t("Takeover", "已接管"),
+            working: t("Working", "运行中"),
+            open_viewer: t("Open Viewer", "打开查看器"),
+            let_agent_continue: t("Let Agent Continue", "交还给 Agent"),
+            take_over: t("Take Over", "接管"),
+            end_display: t("End Display", "结束屏幕"),
+            quit: t("Quit Agent Screen", "退出 Agent Screen"),
+        },
     }
 }
 
@@ -396,7 +454,7 @@ async fn notify_new_help_requests(
         if let Some(reason) = curr
             && prev != Some(reason)
         {
-            let summary = format!("{} requested help", snap.label);
+            let summary = format!("{} {}", snap.label, t("requested help", "请求人工协助"));
             notify::send_notification(&summary, reason, true).await;
         }
         seen.insert(snap.id, snap.help_reason.clone());
