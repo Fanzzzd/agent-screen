@@ -149,7 +149,8 @@ impl List {
                 top + height / 2.,
                 if drag { "drag" } else { "click" },
             )?;
-            let log = self.wait_up(index)?;
+            let log = self.wait_for(&format!("mouseUp {index}"), |s| !s["ups"][index].is_null())?;
+            ensure!(log["ups"][index + 1].is_null(), "extra up at {index}");
             let up = &log["ups"][index];
             let effect = if drag {
                 up["drag"].as_array().is_some_and(|p| p.len() == 2)
@@ -170,26 +171,29 @@ impl List {
         let [cx, cy]: [f64; 2] = serde_json::from_value(state["close"].clone())?;
         for count in 1..=3 {
             play(cx, cy - 3., "close")?;
+            let log = self.wait_for(&format!("close request {count}"), |s| {
+                s["closeRequests"].as_u64().is_some_and(|n| n >= count)
+            })?;
             ensure!(
-                self.read()?["closeRequests"] == count,
-                "missed close request {count}"
+                log["closeRequests"] == count,
+                "expected {count} close requests, got {}",
+                log["closeRequests"]
             );
         }
         Ok(())
     }
 
-    fn wait_up(&self, index: usize) -> Result<Value> {
+    fn wait_for(&self, event: &str, ready: impl Fn(&Value) -> bool) -> Result<Value> {
         let timeout = Duration::from_secs(2);
         let began = Instant::now();
         loop {
             let log = self.read()?;
-            if !log["ups"][index].is_null() {
-                ensure!(log["ups"][index + 1].is_null(), "extra up at {index}");
+            if ready(&log) {
                 return Ok(log);
             }
             ensure!(
                 began.elapsed() < timeout,
-                "no mouseUp at index {index} after {timeout:?}"
+                "no {event} after {timeout:?}, observed {log}"
             );
             sleep_ms(20);
         }

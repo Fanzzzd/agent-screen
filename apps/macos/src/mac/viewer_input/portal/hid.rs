@@ -228,7 +228,9 @@ fn route_event(
             // the raw position, even while AppKit tracks a stationary click.
             CGEvent::set_type(Some(cg), CGEventType::MouseMoved);
             rt.deltas.write(cg, PortalEventKind::Move, target);
-            Some(false)
+            let visit = rt.visit;
+            drop(rt);
+            Some(swallow_if_preempted(visit, cg, PortalEventKind::Move))
         }
         PortalStep::Exit { to, rewrite } => {
             let mut turn = real_input::lock_turn_for_portal();
@@ -490,10 +492,11 @@ fn finish_route_unlocked(
     if let Some(window) = meta.scan_window {
         spawn_occluder_refresh(meta.visit, window, out.surrogate, None);
     }
-    if ACTIVE_VISIT.load(Ordering::Acquire) != meta.visit {
-        return reconcile_preempted_event(cg, event_kind);
-    }
-    false
+    swallow_if_preempted(meta.visit, cg, event_kind)
+}
+
+fn swallow_if_preempted(visit: u64, cg: &CGEvent, kind: PortalEventKind) -> bool {
+    ACTIVE_VISIT.load(Ordering::Acquire) != visit && reconcile_preempted_event(cg, kind)
 }
 
 fn reconcile_preempted_event(cg: &CGEvent, event_kind: PortalEventKind) -> bool {
@@ -575,11 +578,7 @@ fn try_enter_and_route(
     ) {
         return Some(true);
     }
-    Some(if ACTIVE_VISIT.load(Ordering::Acquire) != visit {
-        reconcile_preempted_event(cg, event_kind)
-    } else {
-        false
-    })
+    Some(swallow_if_preempted(visit, cg, event_kind))
 }
 
 #[derive(Clone, Copy)]

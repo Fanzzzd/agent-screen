@@ -265,9 +265,14 @@ fn check_custom_drag_window(ctx: &Ctx, custom_state: &Path) -> Result<()> {
     Ok(())
 }
 
-fn menu_bounds(id: u64) -> Option<(f64, f64, f64, f64)> {
-    let out = probe(&["popup", &id.to_string(), "725", "134"]).ok()?;
-    serde_json::from_str(&out).ok()
+fn menu_bounds(id: u64) -> Result<Option<agent_screen_tests::Rect>> {
+    let out = probe(&["popup", &id.to_string(), "725", "134"])?;
+    if out.is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str(&out)
+        .map(Some)
+        .context("invalid popup bounds")
 }
 
 fn check_appex_menu_clicks(ctx: &Ctx, pane_state: &Path) -> Result<()> {
@@ -290,7 +295,7 @@ fn check_appex_menu_clicks(ctx: &Ctx, pane_state: &Path) -> Result<()> {
         sleep_ms(50);
     }
     if state.contains("paneMenu=1")
-        && let Some((mx, my, mw, mh)) = menu_bounds(id)
+        && let Some([mx, my, mw, mh]) = menu_bounds(id)?
     {
         agent_screen_tests::viewer_pointer(
             control,
@@ -322,7 +327,7 @@ fn check_appex_menu_clicks(ctx: &Ctx, pane_state: &Path) -> Result<()> {
         sleep_ms(50);
     }
     let menu_opened = state.contains("paneMenu=1");
-    let reopened = menu_opened && menu_bounds(id).is_some();
+    let reopened = menu_opened && menu_bounds(id)?.is_some();
     if reopened {
         agent_screen_tests::viewer_pointer(control, ctx.id, (0.92, 0.88), None)?;
         for _ in 0..25 {

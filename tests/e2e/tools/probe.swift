@@ -56,7 +56,10 @@ case "popup":
   let anchor = CGPoint(x: display.minX + Double(args[3])!, y: display.minY + Double(args[4])!)
   // AppKit sends menuWillOpen before WindowServer maps the popup over its button.
   for _ in 0..<15 {
-    let list = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] ?? []
+    guard let list = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] else {
+      fputs("Could not read the window list while looking for the popup.\n", stderr)
+      exit(1)
+    }
     for row in list where row[kCGWindowLayer as String] as? Int == 101 {
       guard let bounds = row[kCGWindowBounds as String] as? NSDictionary,
             let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
