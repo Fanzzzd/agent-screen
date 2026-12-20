@@ -161,10 +161,13 @@ mod win_impl {
     use std::collections::HashMap;
     use std::collections::hash_map::Entry;
     use std::ffi::c_void;
+    use std::io;
     use std::sync::OnceLock;
     use std::sync::mpsc::{self, Sender};
     use std::thread::{self, JoinHandle};
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Foundation::{
+        GetLastError, HWND, LPARAM, LRESULT, POINT, SetLastError, WPARAM,
+    };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Shell::{
         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -196,14 +199,31 @@ mod win_impl {
         }
         let hwnd = hwnd_raw as HWND;
         // SAFETY: `hwnd` is checked non-null and owned by this process's GPUI window.
-        let current = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+        let current = unsafe {
+            SetLastError(0);
+            let value = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if value == 0 && GetLastError() != 0 {
+                return Err(PopupStyleError::Platform(format!(
+                    "GetWindowLongPtrW(GWL_EXSTYLE) failed: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+            value
+        };
         let desired = with_no_activate_ex_style(current);
         if desired != current {
             // SAFETY: applying standard Win32 extended styles (`WS_EX_NOACTIVATE`,
             // `WS_EX_TOOLWINDOW`, `WS_EX_TOPMOST`) to a live window handle.
             unsafe {
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
-                SetWindowPos(
+                SetLastError(0);
+                let prev = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
+                if prev == 0 && GetLastError() != 0 {
+                    return Err(PopupStyleError::Platform(format!(
+                        "SetWindowLongPtrW(GWL_EXSTYLE) failed: {}",
+                        io::Error::last_os_error()
+                    )));
+                }
+                if SetWindowPos(
                     hwnd,
                     HWND_TOPMOST,
                     0,
@@ -211,7 +231,13 @@ mod win_impl {
                     0,
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                );
+                ) == 0
+                {
+                    return Err(PopupStyleError::Platform(format!(
+                        "SetWindowPos(HWND_TOPMOST) failed: {}",
+                        io::Error::last_os_error()
+                    )));
+                }
             }
         }
 
@@ -220,13 +246,20 @@ mod win_impl {
             let new_proc = (no_activate_wndproc as *const () as usize).cast_signed();
             // SAFETY: replacing the window procedure for a live window in this process
             // while preserving the previous procedure in `ORIGINAL_WNDPROCS`.
-            let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, new_proc) };
-            if prev != 0 {
-                // SAFETY: Win32 `SetWindowLongPtrW(GWLP_WNDPROC)` returns a valid
-                // `WNDPROC` pointer (or 0 on failure) for the previous procedure.
-                let prev_fn: WNDPROC = unsafe { std::mem::transmute(prev) };
-                slot.insert(prev_fn);
+            let prev = unsafe {
+                SetLastError(0);
+                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, new_proc)
+            };
+            if prev == 0 {
+                return Err(PopupStyleError::Platform(format!(
+                    "SetWindowLongPtrW(GWLP_WNDPROC) failed: {}",
+                    io::Error::last_os_error()
+                )));
             }
+            // SAFETY: Win32 `SetWindowLongPtrW(GWLP_WNDPROC)` returns a valid
+            // `WNDPROC` pointer for the previous procedure when non-zero.
+            let prev_fn: WNDPROC = unsafe { std::mem::transmute(prev) };
+            slot.insert(prev_fn);
         }
         Ok(())
     }

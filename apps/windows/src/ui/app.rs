@@ -3,14 +3,14 @@
 //! and background WGC frame refresh loop.
 
 use super::components::ApprovalPopupView;
-use super::state::{UiAction, UiTab};
+use super::state::{UiAction, UiTab, render_image_from_bgra};
 use super::views::WindowsShellView;
 use crate::core::WindowsCore;
 use crate::i18n::t;
-use crate::win::window_style::{SystemTrayHandle, TrayEvent, TrayLabels};
+use crate::win::window_style::{PopupStyleError, SystemTrayHandle, TrayEvent, TrayLabels};
 use gpui::{
-    App, AppContext, AsyncApp, Bounds, TitlebarOptions, WindowBounds, WindowHandle, WindowKind,
-    WindowOptions, point, px, size,
+    App, AppContext, AsyncApp, Bounds, RenderImage, TitlebarOptions, WindowBounds, WindowHandle,
+    WindowKind, WindowOptions, point, px, size,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -103,7 +103,7 @@ async fn open_approval_popup(
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
             point(px(40.), px(40.)),
-            size(px(380.), px(240.)),
+            size(px(400.), px(320.)),
         ))),
         titlebar: None,
         kind: WindowKind::PopUp,
@@ -112,14 +112,29 @@ async fn open_approval_popup(
         is_movable: true,
         ..Default::default()
     };
+    let styled_ok = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let styled_flag = Arc::clone(&styled_ok);
     match cx
         .open_window(options, move |window, cx| {
-            apply_win_no_activate(window);
+            if let Err(err) = apply_win_no_activate(window) {
+                tracing::error!(
+                    %err,
+                    "windows ui: suppressing approval popup because WS_EX_NOACTIVATE could not be enforced"
+                );
+                styled_flag.store(false, std::sync::atomic::Ordering::Release);
+                window.remove_window();
+            }
             cx.new(|_cx| ApprovalPopupView::new(core))
         })
         .await
     {
-        Ok(handle) => Some(handle),
+        Ok(handle) => {
+            if styled_ok.load(std::sync::atomic::Ordering::Acquire) {
+                Some(handle)
+            } else {
+                None
+            }
+        }
         Err(err) => {
             tracing::warn!(%err, "windows ui: failed to open non-activating approval popup");
             None
@@ -128,18 +143,24 @@ async fn open_approval_popup(
 }
 
 #[cfg(windows)]
-fn apply_win_no_activate(window: &gpui::Window) {
+fn apply_win_no_activate(window: &gpui::Window) -> Result<(), PopupStyleError> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    if let Ok(handle) = HasWindowHandle::window_handle(window)
-        && let RawWindowHandle::Win32(win32) = handle.as_raw()
-        && let Err(err) = crate::win::window_style::apply_no_activate_style(win32.hwnd.get())
-    {
-        tracing::warn!(%err, "windows ui: failed to apply WS_EX_NOACTIVATE to popup");
-    }
+    let handle = HasWindowHandle::window_handle(window)
+        .map_err(|err| PopupStyleError::Platform(err.to_string()))?;
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return Err(PopupStyleError::InvalidHandle);
+    };
+    crate::win::window_style::apply_no_activate_style(win32.hwnd.get())
 }
 
 #[cfg(not(windows))]
-fn apply_win_no_activate(_window: &gpui::Window) {}
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "matches the Windows signature returning Result<(), PopupStyleError>"
+)]
+fn apply_win_no_activate(_window: &gpui::Window) -> Result<(), PopupStyleError> {
+    Ok(())
+}
 
 async fn handle_tray_events(
     core: &Arc<WindowsCore>,
@@ -181,7 +202,18 @@ async fn handle_tray_events(
                 }
             }
             TrayEvent::StopAutonomy => {
-                core.stop_autonomy();
+                let handled = main_handle.as_ref().is_some_and(|handle| {
+                    cx.update(|cx| {
+                        handle
+                            .update(cx, |view, _, cx| {
+                                view.trigger(UiAction::StopAutonomy, cx);
+                            })
+                            .is_ok()
+                    })
+                });
+                if !handled && let Err(err) = core.stop_autonomy() {
+                    tracing::error!(%err, "windows ui: tray Stop Autonomy persistence error");
+                }
             }
             TrayEvent::Quit => {
                 shutdown.cancel();
@@ -249,15 +281,16 @@ async fn run_ui_sync_loop(
         tick_count = tick_count.wrapping_add(1);
         if tick_count.is_multiple_of(2) && !frame_targets.is_empty() {
             let core_cap = Arc::clone(&core);
-            let captured: Vec<(u64, u32, u32, Vec<u8>)> = cx
+            let captured: Vec<(u64, u32, u32, Arc<RenderImage>)> = cx
                 .background_executor()
                 .spawn(async move {
                     let mut out = Vec::new();
                     for display_id in frame_targets {
                         if let Ok(frame) = core_cap.capture_display_frame(display_id)
-                            && let Ok(png) = frame.encode_png()
+                            && let Some(image) =
+                                render_image_from_bgra(frame.width, frame.height, frame.bgra)
                         {
-                            out.push((display_id, frame.width, frame.height, png));
+                            out.push((display_id, frame.width, frame.height, image));
                         }
                     }
                     out
@@ -265,14 +298,19 @@ async fn run_ui_sync_loop(
                 .await;
             if !captured.is_empty() {
                 cx.update(|cx| {
-                    if let Some(handle) = main_handle.as_ref() {
+                    let applied = main_handle.as_ref().is_some_and(|handle| {
                         handle
                             .update(cx, |view, _, cx| {
-                                for (display_id, width, height, png) in captured {
-                                    view.apply_frame(display_id, width, height, png, cx);
+                                for (display_id, width, height, image) in captured.iter().cloned() {
+                                    view.apply_frame(display_id, width, height, image, cx);
                                 }
                             })
-                            .ok();
+                            .is_ok()
+                    });
+                    if !applied {
+                        for (_, _, _, image) in captured {
+                            cx.drop_image(image, None);
+                        }
                     }
                 });
             }

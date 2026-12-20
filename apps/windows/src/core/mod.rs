@@ -73,6 +73,7 @@ pub struct WindowsCore {
     queue_state: Arc<Mutex<InputQueueState>>,
     elements: Arc<Mutex<ElementTable>>,
     takeover_displays: Arc<Mutex<HashSet<u64>>>,
+    loan_cancel: crate::win::input::LoanCancel,
 }
 
 /// Default per-user application data directory for Windows state files.
@@ -144,6 +145,15 @@ impl WindowsCore {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_store_and_sealer(
+        store: Store,
+        sealer: Arc<dyn Sealer>,
+        backend: Arc<dyn HostBackend>,
+    ) -> Self {
+        Self::from_parts(store, sealer, backend, None)
+    }
+
     fn from_parts(
         store: Store,
         sealer: Arc<dyn Sealer>,
@@ -166,6 +176,7 @@ impl WindowsCore {
             queue_state: Arc::new(Mutex::new(queue_state)),
             elements: Arc::new(Mutex::new(ElementTable::default())),
             takeover_displays: Arc::new(Mutex::new(HashSet::new())),
+            loan_cancel: crate::win::input::LoanCancel::new(),
         }
     }
 
@@ -231,6 +242,9 @@ impl WindowsCore {
                 .collect()
         };
         let mut had_retry = false;
+        if !owned.is_empty() {
+            self.loan_cancel.trigger();
+        }
         for disp in owned {
             self.takeover_displays.lock().remove(&disp.display_id);
             self.elements.lock().clear_display(disp.display_id);
@@ -562,6 +576,7 @@ impl WindowsCore {
         self.takeover_displays.lock().remove(&managed.display_id);
         self.elements.lock().clear_display(managed.display_id);
         self.unregister_queue_display(managed.display_id);
+        self.loan_cancel.trigger();
         self.refresh_cursor_guard();
         let (_, cvar) = &*self.watchdog_state;
         cvar.notify_all();

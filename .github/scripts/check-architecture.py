@@ -138,6 +138,7 @@ WINDOWS_FORBIDDEN: Dict[str, Set[str]] = {
     "i18n": {"win", "core", "control", "ui", "cli"},
     "core": {"control", "ui", "cli"},
     "control": {"ui", "cli"},
+    "ui": {"cli"},
 }
 
 # Module -> modules it must not name. A module is a top-level folder or a

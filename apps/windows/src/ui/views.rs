@@ -11,7 +11,8 @@ use crate::i18n::t;
 use crate::tf;
 use agent_screen_model::autonomy::Mode;
 use gpui::{
-    Context, Div, IntoElement, ParentElement, Render, SharedString, Styled, Window, div, img, px,
+    Context, Div, ImageSource, IntoElement, ParentElement, Render, RenderImage, SharedString,
+    Styled, Window, div, img, px,
 };
 use std::sync::Arc;
 
@@ -28,7 +29,8 @@ impl WindowsShellView {
     }
 
     pub fn sync_from_core(&mut self, cx: &mut Context<Self>) {
-        self.state.sync(&self.core);
+        let evicted = self.state.sync(&self.core);
+        drop_evicted_images(evicted, cx);
         cx.notify();
     }
 
@@ -37,15 +39,18 @@ impl WindowsShellView {
         display_id: u64,
         width: u32,
         height: u32,
-        png_bytes: Vec<u8>,
+        image: Arc<RenderImage>,
         cx: &mut Context<Self>,
     ) {
-        self.state.store_frame(display_id, width, height, png_bytes);
+        if let Some(evicted) = self.state.store_frame(display_id, width, height, image) {
+            cx.drop_image(evicted, None);
+        }
         cx.notify();
     }
 
     pub fn trigger(&mut self, action: UiAction, cx: &mut Context<Self>) {
-        self.state.apply_action(&self.core, action);
+        let evicted = self.state.apply_action(&self.core, action);
+        drop_evicted_images(evicted, cx);
         cx.notify();
     }
 
@@ -199,7 +204,7 @@ impl WindowsShellView {
                 .rounded(px(8.))
                 .overflow_hidden()
                 .bg(theme.screen_empty)
-                .child(img(frame.image.clone()).size_full())
+                .child(img(ImageSource::Render(frame.image.clone())).size_full())
         } else {
             div()
                 .w(px(280.))
@@ -305,7 +310,7 @@ impl WindowsShellView {
                 .rounded(px(10.))
                 .overflow_hidden()
                 .bg(theme.screen_empty)
-                .child(img(frame.image.clone()).size_full())
+                .child(img(ImageSource::Render(frame.image.clone())).size_full())
         } else {
             div()
                 .w_full()
@@ -466,6 +471,9 @@ impl WindowsShellView {
             for item in &queue.pending {
                 card = card.child(render_approval_row(item, theme));
             }
+            let reviewed_ids: Vec<u64> = queue.pending.iter().map(|i| i.request_id).collect();
+            let allow_ids = reviewed_ids.clone();
+            let decline_ids = reviewed_ids;
             card = card.child(
                 div()
                     .flex()
@@ -477,7 +485,13 @@ impl WindowsShellView {
                         theme.green,
                         theme.label,
                         cx.listener(move |this, _, _, cx| {
-                            this.trigger(UiAction::ApproveInputQueue(approval), cx);
+                            this.trigger(
+                                UiAction::ApproveInputQueue {
+                                    approval,
+                                    reviewed_ids: allow_ids.clone(),
+                                },
+                                cx,
+                            );
                         }),
                     ))
                     .child(action_button(
@@ -486,7 +500,13 @@ impl WindowsShellView {
                         theme.control,
                         theme.label,
                         cx.listener(move |this, _, _, cx| {
-                            this.trigger(UiAction::DeclineInputQueue(approval), cx);
+                            this.trigger(
+                                UiAction::DeclineInputQueue {
+                                    approval,
+                                    reviewed_ids: decline_ids.clone(),
+                                },
+                                cx,
+                            );
                         }),
                     ))
                     .child(action_button(
@@ -675,5 +695,11 @@ impl Render for WindowsShellView {
             .child(self.render_header(theme, cx))
             .child(self.render_tabs(theme, cx))
             .child(body)
+    }
+}
+
+fn drop_evicted_images(evicted: Vec<Arc<RenderImage>>, cx: &mut Context<WindowsShellView>) {
+    for image in evicted {
+        cx.drop_image(image, None);
     }
 }

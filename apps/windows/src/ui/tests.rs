@@ -1,17 +1,22 @@
 //! Unit tests for the Windows GPUI desktop shell view-model, Takeover
 //! enforcement, Input Queue approval actions, and sealed Autonomy Mode UI.
 
-use super::state::{UiAction, UiTab, WindowsUiState, autonomy_mode_label};
+use super::state::{UiAction, UiTab, WindowsUiState, autonomy_mode_label, render_image_from_bgra};
 use crate::core::WindowsCore;
 use crate::core::semantic_mock::SemanticMockBackend;
 use crate::i18n::{Lang, set_for_test};
 use crate::win::capture::CapturedFrame;
 use crate::win::ccd::ScreenRect;
+use crate::win::input::{LoanCancel, LoanPermit};
 use crate::win::windows::WindowInfo;
 use agent_screen_mcp::protocol::ClickRequest;
 use agent_screen_model::autonomy::Mode;
+use agent_screen_store::Store;
+use agent_screen_store::seal::{Check, SEAL_LEN, Sealer};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 fn map(val: Value) -> Map<String, Value> {
     match val {
@@ -65,6 +70,43 @@ fn setup_core_with_display() -> (Arc<SemanticMockBackend>, WindowsCore, u64) {
     (backend, core, display_id)
 }
 
+struct FailingWriteSealer {
+    fail_seals: AtomicBool,
+    retire_calls: AtomicUsize,
+}
+
+impl FailingWriteSealer {
+    fn new() -> Self {
+        Self {
+            fail_seals: AtomicBool::new(false),
+            retire_calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Sealer for FailingWriteSealer {
+    fn seal(&self, _domain: &str, _payload: &[u8]) -> Option<Vec<u8>> {
+        if self.fail_seals.load(Ordering::Acquire) {
+            None
+        } else {
+            Some(vec![7u8; SEAL_LEN])
+        }
+    }
+
+    fn check(&self, _domain: &str, _payload: &[u8], _seal: &[u8]) -> Check {
+        if self.retire_calls.load(Ordering::Acquire) == 0 {
+            Check::Good
+        } else {
+            Check::Stale
+        }
+    }
+
+    fn retire(&self, _domain: &str) -> bool {
+        self.retire_calls.fetch_add(1, Ordering::AcqRel);
+        true
+    }
+}
+
 #[test]
 fn ui_state_starts_on_peek_when_driver_ready_and_setup_when_missing() {
     let (backend, core, display_id) = setup_core_with_display();
@@ -82,19 +124,39 @@ fn ui_state_starts_on_peek_when_driver_ready_and_setup_when_missing() {
 }
 
 #[test]
-fn takeover_toggle_blocks_agent_input_and_resumes_on_let_continue() {
+fn takeover_toggle_blocks_agent_input_revokes_open_grant_and_resumes_on_let_continue() {
     let (_backend, core, display_id) = setup_core_with_display();
     let mut ui = WindowsUiState::new(&core, UiTab::Peek);
 
-    ui.apply_action(&core, UiAction::OpenViewer(display_id));
+    // Open a user Input Queue grant on display_id first.
+    let _ = core
+        .dispatch(1, "click", &click_params(display_id, 100.0, 100.0, true))
+        .expect_err("realInput click should queue");
+    let _ = ui.sync(&core);
+    let approval = ui.queue().approval;
+    let reviewed_ids: Vec<u64> = ui.queue().pending.iter().map(|i| i.request_id).collect();
+    let _ = ui.apply_action(
+        &core,
+        UiAction::ApproveInputQueue {
+            approval,
+            reviewed_ids,
+        },
+    );
+    assert!(ui.queue().grant_open);
+
+    let _ = ui.apply_action(&core, UiAction::OpenViewer(display_id));
     assert_eq!(ui.tab, UiTab::Viewer);
     assert_eq!(ui.selected_display, Some(display_id));
 
-    ui.apply_action(&core, UiAction::ToggleTakeover(display_id));
+    // Enabling Takeover must immediately revoke the open grant and block input.
+    let _ = ui.apply_action(&core, UiAction::ToggleTakeover(display_id));
     assert!(core.is_takeover_active(display_id));
     assert!(ui.active_display().is_some_and(|d| d.takeover_active));
+    assert!(
+        !ui.queue().grant_open,
+        "takeover must revoke existing open grant"
+    );
 
-    // Agent pointer/keyboard actions are blocked while the user holds Takeover.
     let err = core
         .dispatch(1, "click", &click_params(display_id, 100.0, 100.0, false))
         .expect_err("click must be rejected during takeover");
@@ -107,9 +169,14 @@ fn takeover_toggle_blocks_agent_input_and_resumes_on_let_continue() {
             .is_ok()
     );
 
-    // Letting the agent continue clears Takeover and restores input delivery.
-    ui.apply_action(&core, UiAction::ToggleTakeover(display_id));
+    // Letting the agent continue clears Takeover without reviving the revoked grant.
+    let _ = ui.apply_action(&core, UiAction::ToggleTakeover(display_id));
     assert!(!core.is_takeover_active(display_id));
+    assert!(!ui.queue().grant_open);
+    let retry_err = core
+        .dispatch(1, "click", &click_params(display_id, 100.0, 100.0, true))
+        .expect_err("revoked grant must not survive takeover toggle");
+    assert_eq!(retry_err.code, "input_pending");
     assert!(
         core.dispatch(1, "click", &click_params(display_id, 100.0, 100.0, false))
             .is_ok()
@@ -117,76 +184,216 @@ fn takeover_toggle_blocks_agent_input_and_resumes_on_let_continue() {
 }
 
 #[test]
-fn approval_and_decline_actions_drive_input_queue() {
-    let (_backend, core, display_id) = setup_core_with_display();
+fn loan_permit_wait_is_immediately_interrupted_on_cancel() {
+    let cancel = LoanCancel::new();
+    let permit = LoanPermit::new_authorized_with_cancel(7, cancel.clone());
+    let trigger = cancel;
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(25));
+        trigger.trigger();
+    });
+    let start = Instant::now();
+    let interrupted = permit.wait_or_cancel(Duration::from_secs(10));
+    handle.join().expect("trigger thread");
+    assert!(interrupted);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "hold_key sleep must wake immediately on Takeover/Stop cancellation"
+    );
+}
+
+#[test]
+fn approval_and_decline_require_every_affected_request_to_be_reviewed() {
+    let backend = SemanticMockBackend::with_primary_and_window();
+    let core = WindowsCore::with_backend(backend.clone());
+    let mut display_ids = Vec::new();
+    for conn in 1..=4u64 {
+        let created = core
+            .dispatch(
+                conn,
+                "createDisplay",
+                &map(json!({
+                    "client": "codex",
+                    "title": format!("Agent {conn}"),
+                    "sessionKey": format!("sess-ui-{conn}"),
+                    "width": 1280,
+                    "height": 720,
+                    "new": true
+                })),
+            )
+            .expect("createDisplay");
+        let display_id = created["displayId"].as_u64().expect("displayId");
+        display_ids.push((conn, display_id));
+    }
+    {
+        let snapshot = core.ui_snapshot();
+        let mut st = backend.state.lock();
+        st.windows.clear();
+        for (idx, disp) in snapshot.displays.iter().enumerate() {
+            let pid = 100 + u32::try_from(idx).expect("idx");
+            st.windows.push(WindowInfo {
+                hwnd: 500 + u64::try_from(idx).expect("idx"),
+                pid,
+                title: format!("Editor {idx}"),
+                class_name: "Chrome_WidgetWin_1".into(),
+                bounds: ScreenRect::new(disp.bounds.x + 20, disp.bounds.y + 20, 800, 600),
+                visible: true,
+                minimized: false,
+                cloaked: false,
+            });
+            st.process_names
+                .insert(pid, r"C:\Program Files\Editor\editor.exe".into());
+        }
+    }
+
     let mut ui = WindowsUiState::new(&core, UiTab::Peek);
 
-    // Request a guarded foreground click in Ask mode -> queues approval.
-    let pending_err = core
-        .dispatch(1, "click", &click_params(display_id, 100.0, 100.0, true))
-        .expect_err("realInput click in Ask mode should queue");
-    assert_eq!(pending_err.code, "input_pending");
+    // Enqueue 4 foreground requests across 4 distinct agent displays so >3 are pending.
+    for &(conn, display_id) in &display_ids {
+        let err = core
+            .dispatch(conn, "click", &click_params(display_id, 100.0, 100.0, true))
+            .expect_err("realInput click in Ask mode should queue");
+        assert_eq!(err.code, "input_pending");
+    }
 
-    ui.sync(&core);
+    let _ = ui.sync(&core);
     assert!(ui.has_pending_approvals());
-    assert_eq!(ui.queue().pending.len(), 1);
+    assert_eq!(ui.queue().pending.len(), 4);
     let approval = ui.queue().approval;
+    let all_ids: Vec<u64> = ui.queue().pending.iter().map(|i| i.request_id).collect();
+    let partial_ids = all_ids[..3].to_vec();
 
-    // Approve from UI -> retry succeeds immediately.
-    ui.apply_action(&core, UiAction::ApproveInputQueue(approval));
+    // Approving or declining with only 3 of 4 reviewed IDs must fail closed.
+    let _ = ui.apply_action(
+        &core,
+        UiAction::ApproveInputQueue {
+            approval,
+            reviewed_ids: partial_ids.clone(),
+        },
+    );
+    assert!(ui.last_error.is_some());
+    assert_eq!(ui.queue().pending.len(), 4);
+
+    let _ = ui.apply_action(
+        &core,
+        UiAction::DeclineInputQueue {
+            approval,
+            reviewed_ids: partial_ids,
+        },
+    );
+    assert!(ui.last_error.is_some());
+    assert_eq!(ui.queue().pending.len(), 4);
+
+    // Reviewing all 4 IDs approves the batch cleanly.
+    let _ = ui.apply_action(
+        &core,
+        UiAction::ApproveInputQueue {
+            approval,
+            reviewed_ids: all_ids,
+        },
+    );
     assert!(ui.last_error.is_none());
+    let (first_conn, first_display) = display_ids[0];
     assert!(
-        core.dispatch(1, "click", &click_params(display_id, 100.0, 100.0, true))
-            .is_ok()
+        core.dispatch(
+            first_conn,
+            "click",
+            &click_params(first_display, 100.0, 100.0, true)
+        )
+        .is_ok()
     );
 
-    // Queue another request and decline it via Not Now.
+    // Queue another request and decline it with its full reviewed ID list.
     core.notify_user_input();
     let _ = core
-        .dispatch(1, "click", &click_params(display_id, 120.0, 120.0, true))
+        .dispatch(
+            first_conn,
+            "click",
+            &click_params(first_display, 180.0, 120.0, true),
+        )
         .expect_err("second realInput click should queue after interrupt");
-    ui.sync(&core);
+    let _ = ui.sync(&core);
     assert!(ui.has_pending_approvals());
     let next_approval = ui.queue().approval;
-    ui.apply_action(&core, UiAction::DeclineInputQueue(next_approval));
+    let next_ids: Vec<u64> = ui.queue().pending.iter().map(|i| i.request_id).collect();
+    let _ = ui.apply_action(
+        &core,
+        UiAction::DeclineInputQueue {
+            approval: next_approval,
+            reviewed_ids: next_ids,
+        },
+    );
+    assert!(ui.last_error.is_none());
     assert!(!ui.has_pending_approvals());
 }
 
 #[test]
-fn autonomy_mode_switches_seal_to_store_and_stop_resets_to_ask() {
-    let (_backend, core, _display_id) = setup_core_with_display();
+fn autonomy_mode_switches_seal_to_store_and_stop_retires_seal_on_write_failure() {
+    let backend = SemanticMockBackend::with_primary_and_window();
+    let sealer = Arc::new(FailingWriteSealer::new());
+    let core = WindowsCore::with_store_and_sealer(Store::open_in_memory(), sealer.clone(), backend);
     let mut ui = WindowsUiState::new(&core, UiTab::Setup);
     assert_eq!(ui.queue().mode, Mode::Ask);
 
-    ui.apply_action(&core, UiAction::SetAutonomyMode(Mode::Auto));
+    let _ = ui.apply_action(&core, UiAction::SetAutonomyMode(Mode::Auto));
     assert_eq!(ui.queue().mode, Mode::Auto);
     assert!(ui.last_error.is_none());
 
-    ui.apply_action(&core, UiAction::SetAutonomyMode(Mode::Yolo));
+    let _ = ui.apply_action(&core, UiAction::SetAutonomyMode(Mode::Yolo));
     assert_eq!(ui.queue().mode, Mode::Yolo);
 
-    ui.apply_action(&core, UiAction::StopAutonomy);
+    // Simulate sealed persistence failure during Stop Autonomy: in-memory mode
+    // resets to Ask, the stored seal domain is retired, and the UI surfaces an error.
+    sealer.fail_seals.store(true, Ordering::Release);
+    let _ = ui.apply_action(&core, UiAction::StopAutonomy);
     assert_eq!(ui.queue().mode, Mode::Ask);
+    assert_eq!(sealer.retire_calls.load(Ordering::Acquire), 1);
+    assert!(ui.last_error.is_some());
+    assert!(ui.last_notice.is_none());
 }
 
 #[test]
-fn frame_cache_prunes_when_display_is_ended_from_ui() {
+fn frame_cache_evicts_replaced_unknown_and_ended_display_render_images() {
     let (_backend, core, display_id) = setup_core_with_display();
     let mut ui = WindowsUiState::new(&core, UiTab::Peek);
 
-    let frame = CapturedFrame {
-        width: 2,
-        height: 2,
-        bgra: vec![
-            0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255, 255, 255, 255, 255,
-        ],
+    let make_image = || {
+        let frame = CapturedFrame {
+            width: 2,
+            height: 2,
+            bgra: vec![
+                0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255, 255, 255, 255, 255,
+            ],
+        };
+        render_image_from_bgra(frame.width, frame.height, frame.bgra).expect("render image")
     };
-    let png = frame.encode_png().expect("encode png");
-    ui.store_frame(display_id, 2, 2, png);
+
+    let first = make_image();
+    assert!(
+        ui.store_frame(display_id, 2, 2, Arc::clone(&first))
+            .is_none()
+    );
     assert!(ui.frames.contains_key(&display_id));
     assert_eq!(ui.visible_frame_targets(), vec![display_id]);
 
-    ui.apply_action(&core, UiAction::EndDisplay(display_id));
+    // Replacing a frame returns the prior RenderImage for immediate GPU eviction.
+    let second = make_image();
+    let replaced = ui
+        .store_frame(display_id, 2, 2, Arc::clone(&second))
+        .expect("replaced frame must be evicted");
+    assert_eq!(replaced.id, first.id);
+
+    // Unknown displays return the image immediately without retaining it.
+    let orphan = make_image();
+    let rejected = ui
+        .store_frame(999_999, 2, 2, Arc::clone(&orphan))
+        .expect("unknown display frame must be evicted immediately");
+    assert_eq!(rejected.id, orphan.id);
+
+    // Ending a display returns its cached RenderImage for GPU eviction.
+    let evicted = ui.apply_action(&core, UiAction::EndDisplay(display_id));
+    assert_eq!(evicted.len(), 1);
+    assert_eq!(evicted[0].id, second.id);
     assert!(ui.snapshot.displays.is_empty());
     assert!(!ui.frames.contains_key(&display_id));
     assert_eq!(ui.selected_display, None);

@@ -5,6 +5,7 @@ use super::state::{UiAction, UiTab, WindowsUiState, autonomy_mode_label};
 use super::theme::Theme;
 use crate::core::{PendingApprovalItem, WindowsCore};
 use crate::i18n::t;
+use crate::tf;
 use agent_screen_model::autonomy::Mode;
 use gpui::{
     Context, Div, InteractiveElement, IntoElement, ParentElement, Render,
@@ -25,7 +26,7 @@ impl ApprovalPopupView {
     }
 
     pub fn sync_from_core(&mut self, cx: &mut Context<Self>) {
-        self.state.sync(&self.core);
+        let _ = self.state.sync(&self.core);
         cx.notify();
     }
 }
@@ -35,6 +36,21 @@ impl Render for ApprovalPopupView {
         let theme = Theme::from_appearance(window.appearance());
         let queue = self.state.queue();
         let approval = queue.approval;
+        let reviewed_ids: Vec<u64> = queue.pending.iter().map(|item| item.request_id).collect();
+        let allow_ids = reviewed_ids.clone();
+        let decline_ids = reviewed_ids;
+
+        let mut list = div()
+            .id("popup-pending-list")
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .flex_1()
+            .overflow_y_scroll();
+        for item in &queue.pending {
+            list = list.child(render_approval_row(item, theme));
+        }
+
         let mut card = div()
             .size_full()
             .p(px(14.))
@@ -50,14 +66,18 @@ impl Render for ApprovalPopupView {
                     .text_sm()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme.label)
-                    .child(t("Agent Requests Real Input", "Agent 请求前台输入借用")),
+                    .child(tf!(
+                        "Agent Requests Real Input ({})",
+                        "Agent 请求前台输入借用（{} 项）",
+                        queue.pending.len()
+                    )),
             );
 
-        for item in queue.pending.iter().take(3) {
-            card = card.child(render_approval_row(item, theme));
+        if let Some(err) = &self.state.last_error {
+            card = card.child(banner(err.clone(), theme.red, theme));
         }
 
-        card.child(
+        card.child(list).child(
             div()
                 .flex()
                 .items_center()
@@ -68,8 +88,13 @@ impl Render for ApprovalPopupView {
                     theme.green,
                     theme.label,
                     cx.listener(move |this, _, _, cx| {
-                        this.state
-                            .apply_action(&this.core, UiAction::ApproveInputQueue(approval));
+                        let _ = this.state.apply_action(
+                            &this.core,
+                            UiAction::ApproveInputQueue {
+                                approval,
+                                reviewed_ids: allow_ids.clone(),
+                            },
+                        );
                         cx.notify();
                     }),
                 ))
@@ -79,8 +104,13 @@ impl Render for ApprovalPopupView {
                     theme.control,
                     theme.label,
                     cx.listener(move |this, _, _, cx| {
-                        this.state
-                            .apply_action(&this.core, UiAction::DeclineInputQueue(approval));
+                        let _ = this.state.apply_action(
+                            &this.core,
+                            UiAction::DeclineInputQueue {
+                                approval,
+                                reviewed_ids: decline_ids.clone(),
+                            },
+                        );
                         cx.notify();
                     }),
                 )),

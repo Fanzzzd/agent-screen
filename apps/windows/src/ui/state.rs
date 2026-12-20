@@ -4,9 +4,10 @@
 use crate::core::{CoreUiSnapshot, DisplaySummary, QueueUiSnapshot, WindowsCore};
 use crate::i18n::t;
 use agent_screen_model::autonomy::Mode;
-use gpui::{Image, ImageFormat};
+use gpui::{ImageFrame, RenderImage};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Active tab in the main Windows desktop window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -40,25 +41,41 @@ pub struct DiagnosticCheck {
 }
 
 /// User actions emitted by buttons, tabs, and system tray events.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiAction {
     SelectTab(UiTab),
     OpenViewer(u64),
     ToggleTakeover(u64),
     EndDisplay(u64),
-    ApproveInputQueue(u64),
-    DeclineInputQueue(u64),
+    ApproveInputQueue {
+        approval: u64,
+        reviewed_ids: Vec<u64>,
+    },
+    DeclineInputQueue {
+        approval: u64,
+        reviewed_ids: Vec<u64>,
+    },
     InterruptInputQueue,
     SetAutonomyMode(Mode),
     StopAutonomy,
 }
 
-/// Cached PNG preview frame ready for GPUI [`gpui::img`] rendering.
+/// Cached GPU-ready preview frame rendered via [`gpui::ImageSource::Render`].
+///
+/// Direct `RenderImage` frames bypass GPUI's unbounded `App::loading_assets`
+/// cache and are explicitly dropped with `cx.drop_image` when replaced or pruned.
 #[derive(Clone)]
 pub struct CachedFrame {
     pub width: u32,
     pub height: u32,
-    pub image: Arc<Image>,
+    pub image: Arc<RenderImage>,
+}
+
+/// Wrap a tightly packed BGRA8 capture buffer in a GPUI [`RenderImage`]
+/// without copying or PNG round-tripping.
+pub fn render_image_from_bgra(width: u32, height: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
+    let frame = ImageFrame::from_bgra(width, height, bgra, Duration::ZERO).ok()?;
+    Some(Arc::new(RenderImage::from_frames([frame])))
 }
 
 /// Pure view-model driving the Windows GPUI shell and floating approval popup.
@@ -91,8 +108,9 @@ impl WindowsUiState {
         }
     }
 
-    /// Refresh live state from `core` and prune stale selection and frame entries.
-    pub fn sync(&mut self, core: &WindowsCore) {
+    /// Refresh live state from `core`, returning any pruned [`RenderImage`]s
+    /// that the caller must release via `cx.drop_image`.
+    pub fn sync(&mut self, core: &WindowsCore) -> Vec<Arc<RenderImage>> {
         self.snapshot = core.ui_snapshot();
         let live_ids: Vec<u64> = self
             .snapshot
@@ -100,7 +118,15 @@ impl WindowsUiState {
             .iter()
             .map(|d| d.display_id)
             .collect();
-        self.frames.retain(|id, _| live_ids.contains(id));
+        let mut evicted = Vec::new();
+        self.frames.retain(|id, frame| {
+            if live_ids.contains(id) {
+                true
+            } else {
+                evicted.push(Arc::clone(&frame.image));
+                false
+            }
+        });
         if let Some(selected) = self.selected_display
             && !live_ids.contains(&selected)
         {
@@ -109,27 +135,36 @@ impl WindowsUiState {
         if self.selected_display.is_none() {
             self.selected_display = live_ids.first().copied();
         }
+        evicted
     }
 
-    /// Update the cached live PNG preview frame for `display_id`.
-    pub fn store_frame(&mut self, display_id: u64, width: u32, height: u32, png_bytes: Vec<u8>) {
+    /// Update the cached preview frame for `display_id`, returning any replaced
+    /// or rejected [`RenderImage`] that the caller must release via `cx.drop_image`.
+    pub fn store_frame(
+        &mut self,
+        display_id: u64,
+        width: u32,
+        height: u32,
+        image: Arc<RenderImage>,
+    ) -> Option<Arc<RenderImage>> {
         if !self
             .snapshot
             .displays
             .iter()
             .any(|d| d.display_id == display_id)
         {
-            return;
+            return Some(image);
         }
-        let image = Arc::new(Image::from_bytes(ImageFormat::PNG, png_bytes));
-        self.frames.insert(
-            display_id,
-            CachedFrame {
-                width,
-                height,
-                image,
-            },
-        );
+        self.frames
+            .insert(
+                display_id,
+                CachedFrame {
+                    width,
+                    height,
+                    image,
+                },
+            )
+            .map(|prev| prev.image)
     }
 
     /// Currently selected Agent Display in the Viewer tab, if any.
@@ -157,10 +192,12 @@ impl WindowsUiState {
         }
     }
 
-    /// Apply a user action against `core`, updating notices, errors, and snapshot.
-    pub fn apply_action(&mut self, core: &WindowsCore, action: UiAction) {
+    /// Apply a user action against `core`, updating notices, errors, and snapshot,
+    /// and returning any evicted [`RenderImage`]s for GPU texture cleanup.
+    pub fn apply_action(&mut self, core: &WindowsCore, action: UiAction) -> Vec<Arc<RenderImage>> {
         self.last_error = None;
         self.last_notice = None;
+        let mut evicted = Vec::new();
         match action {
             UiAction::SelectTab(tab) => {
                 self.tab = tab;
@@ -197,7 +234,9 @@ impl WindowsUiState {
             }
             UiAction::EndDisplay(display_id) => match core.end_display_from_ui(display_id) {
                 Ok(()) => {
-                    self.frames.remove(&display_id);
+                    if let Some(removed) = self.frames.remove(&display_id) {
+                        evicted.push(removed.image);
+                    }
                     self.last_notice =
                         Some(t("Virtual display ended.", "虚拟显示器已关闭。").to_owned());
                 }
@@ -205,24 +244,38 @@ impl WindowsUiState {
                     self.last_error = Some(err.message);
                 }
             },
-            UiAction::ApproveInputQueue(approval) => {
-                if core.allow_input_queue(approval) {
+            UiAction::ApproveInputQueue {
+                approval,
+                reviewed_ids,
+            } => {
+                if core.allow_input_queue_reviewed(approval, &reviewed_ids) {
                     self.last_notice =
                         Some(t("Input request approved.", "已批准输入请求。").to_owned());
                 } else {
                     self.last_error = Some(
                         t(
-                            "Approval revision changed before confirmation; review the updated queue.",
-                            "确认前队列已更新，请重新核对请求。",
+                            "Pending requests changed before confirmation; review the updated queue.",
+                            "确认前队列已更新，请重新核对所有待审批请求。",
                         )
                         .to_owned(),
                     );
                 }
             }
-            UiAction::DeclineInputQueue(approval) => {
-                if core.decline_input_queue(approval) {
+            UiAction::DeclineInputQueue {
+                approval,
+                reviewed_ids,
+            } => {
+                if core.decline_input_queue_reviewed(approval, &reviewed_ids) {
                     self.last_notice =
                         Some(t("Input request declined.", "已拒绝输入请求。").to_owned());
+                } else {
+                    self.last_error = Some(
+                        t(
+                            "Pending requests changed before declining; review the updated queue.",
+                            "拒绝前队列已更新，请重新核对所有待审批请求。",
+                        )
+                        .to_owned(),
+                    );
                 }
             }
             UiAction::InterruptInputQueue => {
@@ -238,18 +291,23 @@ impl WindowsUiState {
                     self.last_error = Some(err.message);
                 }
             },
-            UiAction::StopAutonomy => {
-                core.stop_autonomy();
-                self.last_notice = Some(
-                    t(
-                        "Autonomy stopped and reset to Ask.",
-                        "自动模式已停止并恢复为询问模式。",
-                    )
-                    .to_owned(),
-                );
-            }
+            UiAction::StopAutonomy => match core.stop_autonomy() {
+                Ok(()) => {
+                    self.last_notice = Some(
+                        t(
+                            "Autonomy stopped and reset to Ask.",
+                            "自动模式已停止并恢复为询问模式。",
+                        )
+                        .to_owned(),
+                    );
+                }
+                Err(err) => {
+                    self.last_error = Some(err.message);
+                }
+            },
         }
-        self.sync(core);
+        evicted.extend(self.sync(core));
+        evicted
     }
 
     /// Build the ordered readiness checklist shown on the Setup & Diagnostics tab.

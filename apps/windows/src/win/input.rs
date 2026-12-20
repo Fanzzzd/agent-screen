@@ -9,7 +9,10 @@
 use crate::win::ccd::ScreenRect;
 use crate::win::windows::{KeyChord, MouseButton, WindowError};
 use agent_screen_model::user_activity::Hands;
+use parking_lot::{Condvar, Mutex};
 use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Built-in Windows protected executables that agents may never act on without
 /// explicit user approval (unless `unrestricted` is enabled).
@@ -30,21 +33,107 @@ pub const WINDOWS_PROTECTED_EXECUTABLES: &[&str] = &[
     "keeperpasswordmanager.exe",
 ];
 
+/// Broadcast cancellation signal used to interrupt in-flight foreground loans
+/// (such as long `hold_key` durations) immediately upon user Takeover,
+/// physical input, Stop Autonomy, or display teardown.
+#[derive(Clone, Default)]
+pub struct LoanCancel {
+    state: Arc<(Mutex<u64>, Condvar)>,
+}
+
+impl std::fmt::Debug for LoanCancel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoanCancel")
+            .field("generation", &self.snapshot())
+            .finish()
+    }
+}
+
+impl LoanCancel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn snapshot(&self) -> u64 {
+        *self.state.0.lock()
+    }
+
+    pub fn trigger(&self) {
+        let (lock, cvar) = &*self.state;
+        let mut epoch = lock.lock();
+        *epoch = epoch.wrapping_add(1);
+        cvar.notify_all();
+    }
+
+    pub fn is_triggered_since(&self, since: u64) -> bool {
+        *self.state.0.lock() != since
+    }
+
+    /// Wait up to `duration` unless `trigger()` advances the generation beyond `since`.
+    /// Returns `true` if interrupted by cancellation, `false` if the full duration elapsed.
+    pub fn wait_or_cancel(&self, since: u64, duration: Duration) -> bool {
+        let (lock, cvar) = &*self.state;
+        let deadline = Instant::now() + duration;
+        let mut epoch = lock.lock();
+        while *epoch == since {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let _ = cvar.wait_until(&mut epoch, deadline);
+        }
+        true
+    }
+}
+
 /// Capability token proving the core Input Queue and Autonomy Mode authorized
 /// a foreground `SendInput` loan.
 #[derive(Debug)]
 pub struct LoanPermit {
     request_id: u64,
+    cancel: Option<(LoanCancel, u64)>,
 }
 
 impl LoanPermit {
     /// Mint a loan permit after authorization checks pass in `core`.
     pub fn new_authorized(request_id: u64) -> Self {
-        Self { request_id }
+        Self {
+            request_id,
+            cancel: None,
+        }
+    }
+
+    /// Mint a loan permit bound to `cancel` so Takeover or Stop Autonomy can
+    /// interrupt in-flight foreground holds immediately.
+    pub fn new_authorized_with_cancel(request_id: u64, cancel: LoanCancel) -> Self {
+        let since = cancel.snapshot();
+        Self {
+            request_id,
+            cancel: Some((cancel, since)),
+        }
     }
 
     pub fn request_id(&self) -> u64 {
         self.request_id
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|(cancel, since)| cancel.is_triggered_since(*since))
+    }
+
+    /// Sleep up to `duration`, waking immediately if the loan is cancelled.
+    /// Returns `true` if cancelled before `duration` elapsed.
+    pub fn wait_or_cancel(&self, duration: Duration) -> bool {
+        if let Some((cancel, since)) = &self.cancel {
+            cancel.wait_or_cancel(*since, duration)
+        } else {
+            if !duration.is_zero() {
+                std::thread::sleep(duration);
+            }
+            false
+        }
     }
 }
 
@@ -355,7 +444,7 @@ pub fn send_input_hold_key(
     permit: &LoanPermit,
     hwnd: u64,
     chord: &KeyChord,
-    duration: std::time::Duration,
+    duration: Duration,
 ) -> Result<(), WindowError> {
     #[cfg(windows)]
     {

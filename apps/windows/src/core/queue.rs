@@ -2,7 +2,6 @@
 //! foreground `SendInput` loan permits, and `WH_MOUSE_LL` cursor guard syncing
 //! for [`super::WindowsCore`].
 
-use super::ui_snapshot::{PendingApprovalItem, QueueUiSnapshot};
 use super::{CoreError, ManagedDisplay, WindowsCore, parse_request};
 use crate::win::cursor_guard::build_guard_layout;
 use crate::win::input::{LoanPermit, UserHandsSnapshot, is_protected_process_name};
@@ -84,7 +83,7 @@ impl InputQueueState {
         }
     }
 
-    fn effective_hands(&self, probed: UserHandsSnapshot) -> (Hands, Option<u64>) {
+    pub(super) fn effective_hands(&self, probed: UserHandsSnapshot) -> (Hands, Option<u64>) {
         let (mut hands, stamp) = {
             #[cfg(test)]
             {
@@ -130,7 +129,7 @@ impl<'a> ActiveLoanGuard<'a> {
     }
 }
 
-fn reconcile_queue(qs: &mut InputQueueState, now: u64) {
+pub(super) fn reconcile_queue(qs: &mut InputQueueState, now: u64) {
     let _ = qs.queue.tick(now);
     if let Some(end) = qs.queue.pending_end()
         && qs.queue.active().is_none()
@@ -139,7 +138,7 @@ fn reconcile_queue(qs: &mut InputQueueState, now: u64) {
     }
 }
 
-fn operation_base(operation: &str) -> &str {
+pub(super) fn operation_base(operation: &str) -> &str {
     operation
         .rsplit_once('#')
         .map_or(operation, |(base, _)| base)
@@ -174,7 +173,7 @@ impl Drop for ActiveLoanGuard<'_> {
     }
 }
 
-fn to_model_display_id(display_id: u64) -> DisplayId {
+pub(super) fn to_model_display_id(display_id: u64) -> DisplayId {
     u32::try_from(display_id).unwrap_or(u32::MAX)
 }
 
@@ -210,23 +209,6 @@ impl WindowsCore {
             .or_else(|| qs.cdp_pid_ports.get(&pid).copied())
     }
 
-    /// Approve currently waiting Input Queue requests (called from the user approval UI).
-    pub fn allow_input_queue(&self, approval: u64) -> bool {
-        let unrestricted = self.queue_state.lock().setting.unrestricted;
-        let probed = self.backend.probe_user_hands(unrestricted);
-        let mut qs = self.queue_state.lock();
-        let now = qs.now_ms();
-        reconcile_queue(&mut qs, now);
-        let allowed = qs.queue.allow_matching(approval, now, |_| true);
-        if allowed {
-            let (hands, stamp) = qs.effective_hands(probed);
-            qs.last_observed_input_stamp = stamp;
-            qs.last_observed_idle_ms = Some(hands.idle_ms);
-        }
-        reconcile_queue(&mut qs, now);
-        allowed
-    }
-
     /// Current Input Queue approval revision (carried by user approval UI cards).
     pub fn input_queue_approval(&self) -> u64 {
         self.queue_state.lock().queue.approval()
@@ -240,73 +222,8 @@ impl WindowsCore {
             qs.interrupted = true;
         }
         qs.queue.user_input();
+        self.loan_cancel.trigger();
         reconcile_queue(&mut qs, now);
-    }
-
-    /// Stop Autonomy Mode (resets to Ask, persists sealed state, and ends any open grant).
-    pub fn stop_autonomy(&self) {
-        let mut qs = self.queue_state.lock();
-        let now = qs.now_ms();
-        qs.setting.stop();
-        qs.queue.stop();
-        self.store.put_sealed(&qs.setting, self.sealer.as_ref());
-        reconcile_queue(&mut qs, now);
-    }
-
-    /// Update the user's Autonomy Mode from the desktop UI and seal it to the store.
-    pub fn set_autonomy_mode(&self, mode: Mode) -> Result<Mode, CoreError> {
-        let mut qs = self.queue_state.lock();
-        let now = qs.now_ms();
-        let previous = qs.setting.clone();
-        qs.setting.choose(mode);
-        if !self.store.put_sealed(&qs.setting, self.sealer.as_ref()) {
-            qs.setting = previous;
-            return Err(CoreError::failed(
-                "failed to persist sealed Autonomy Mode setting",
-            ));
-        }
-        if mode == Mode::Ask {
-            qs.queue.stop();
-        }
-        reconcile_queue(&mut qs, now);
-        Ok(qs.setting.mode())
-    }
-
-    /// Decline currently waiting Input Queue requests matching `approval` from the UI.
-    pub fn decline_input_queue(&self, approval: u64) -> bool {
-        let mut qs = self.queue_state.lock();
-        let now = qs.now_ms();
-        reconcile_queue(&mut qs, now);
-        let before = qs.queue.approval();
-        qs.queue.decline_matching(approval, now, |_| true);
-        reconcile_queue(&mut qs, now);
-        qs.queue.approval() != before
-    }
-
-    /// Snapshot Input Queue state and pending user approval items for the desktop UI.
-    pub(super) fn queue_ui_snapshot(&self) -> QueueUiSnapshot {
-        let mut qs = self.queue_state.lock();
-        let now = qs.now_ms();
-        reconcile_queue(&mut qs, now);
-        let pending = qs
-            .queue
-            .waiting()
-            .map(|req| PendingApprovalItem {
-                request_id: req.id,
-                display_id: req.owner.display,
-                owner_label: InputQueueState::peer_label(&req.owner),
-                operation: operation_base(&req.operation).to_owned(),
-                reason: req.reason.clone(),
-                purpose: req.purpose.clone(),
-                ask_only: req.ask_only,
-            })
-            .collect();
-        QueueUiSnapshot {
-            mode: qs.setting.mode(),
-            approval: qs.queue.approval(),
-            grant_open: qs.queue.grant().is_some(),
-            pending,
-        }
     }
 
     #[cfg(test)]
@@ -426,7 +343,7 @@ impl WindowsCore {
         let request_id =
             self.admit_foreground_loan(managed, policy, &op_key, reason, purpose, expect_seconds)?;
         let _loan_guard = ActiveLoanGuard::enter(self, request_id);
-        let permit = LoanPermit::new_authorized(request_id);
+        let permit = LoanPermit::new_authorized_with_cancel(request_id, self.loan_cancel.clone());
         op(&permit)
     }
 

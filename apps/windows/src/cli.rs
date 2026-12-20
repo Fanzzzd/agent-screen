@@ -1,6 +1,6 @@
 //! Command-line interface for the Windows Agent Screen binary (`mcp`, `diagnostics`, `state`).
 
-use crate::control::server::run_named_pipe_server;
+use crate::control::server::{run_named_pipe_server, run_named_pipe_server_with_ready};
 use crate::core::WindowsCore;
 use crate::ui::{UiTab, run_desktop_app};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -191,9 +191,11 @@ fn run_ui(tab: Option<&str>) -> u8 {
     let core = Arc::new(WindowsCore::open(instance.as_deref()));
     let pipe = daemon_pipe_name();
     let shutdown = CancellationToken::new();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
 
     let server_core = Arc::clone(&core);
     let server_shutdown = shutdown.clone();
+    let server_pipe = pipe.clone();
     let server_thread = std::thread::Builder::new()
         .name("agent-screen-win-pipe".into())
         .spawn(move || {
@@ -204,26 +206,50 @@ fn run_ui(tab: Option<&str>) -> u8 {
                 Ok(rt) => rt,
                 Err(err) => {
                     tracing::error!(%err, "failed to start Windows control runtime");
+                    ready_tx.send(Err(err)).ok();
                     server_shutdown.cancel();
                     return;
                 }
             };
-            if let Err(err) =
-                runtime.block_on(run_named_pipe_server(pipe, server_core, server_shutdown))
-            {
-                tracing::warn!(%err, "Windows control pipe server stopped");
+            if let Err(err) = runtime.block_on(run_named_pipe_server_with_ready(
+                server_pipe,
+                server_core,
+                server_shutdown.clone(),
+                Some(ready_tx),
+            )) {
+                tracing::error!(%err, "Windows control pipe server stopped");
+                server_shutdown.cancel();
             }
         });
-    if let Err(err) = server_thread {
-        write_stderr(&format!("failed to start control server thread: {err}\n"));
-        return 1;
+    let server_handle = match server_thread {
+        Ok(handle) => handle,
+        Err(err) => {
+            write_stderr(&format!("failed to start control server thread: {err}\n"));
+            return 1;
+        }
+    };
+
+    match ready_rx.recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            write_stderr(&format!(
+                "failed to bind Windows control pipe {pipe:?}: {err}\nAnother Agent Screen daemon or UI instance may already be running.\n"
+            ));
+            shutdown.cancel();
+            server_handle.join().ok();
+            return 1;
+        }
+        Err(_) => {
+            write_stderr("Windows control pipe server exited before signaling readiness\n");
+            shutdown.cancel();
+            server_handle.join().ok();
+            return 1;
+        }
     }
 
     run_desktop_app(core, shutdown.clone(), initial_tab);
     shutdown.cancel();
-    if let Ok(handle) = server_thread {
-        handle.join().ok();
-    }
+    server_handle.join().ok();
     0
 }
 
