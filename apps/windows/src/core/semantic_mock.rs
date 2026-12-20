@@ -44,6 +44,7 @@ pub(crate) struct SemanticState {
     pub(crate) send_hold_keys: Vec<(u64, u64, KeyChord, Duration)>,
     pub(crate) fail_send_input: bool,
     pub(crate) fail_ping: bool,
+    pub(crate) fail_probe_driver: bool,
     pub(crate) guard_layouts: Vec<GuardLayout>,
     pub(crate) guard_loans: Vec<bool>,
 }
@@ -184,6 +185,9 @@ pub(crate) fn sample_uia_tree() -> UiaNode {
 
 impl HostBackend for SemanticMockBackend {
     fn probe_driver(&self) -> Result<ProtocolVersion, SudoVdaError> {
+        if self.state.lock().fail_probe_driver {
+            return Err(SudoVdaError::DriverUnavailable);
+        }
         Ok(EXPECTED_PROTOCOL)
     }
 

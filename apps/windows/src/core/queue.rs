@@ -2,6 +2,7 @@
 //! foreground `SendInput` loan permits, and `WH_MOUSE_LL` cursor guard syncing
 //! for [`super::WindowsCore`].
 
+use super::ui_snapshot::{PendingApprovalItem, QueueUiSnapshot};
 use super::{CoreError, ManagedDisplay, WindowsCore, parse_request};
 use crate::win::cursor_guard::build_guard_layout;
 use crate::win::input::{LoanPermit, UserHandsSnapshot, is_protected_process_name};
@@ -242,13 +243,70 @@ impl WindowsCore {
         reconcile_queue(&mut qs, now);
     }
 
-    /// Stop Autonomy Mode (resets to Ask and ends any open grant).
+    /// Stop Autonomy Mode (resets to Ask, persists sealed state, and ends any open grant).
     pub fn stop_autonomy(&self) {
         let mut qs = self.queue_state.lock();
         let now = qs.now_ms();
         qs.setting.stop();
         qs.queue.stop();
+        self.store.put_sealed(&qs.setting, self.sealer.as_ref());
         reconcile_queue(&mut qs, now);
+    }
+
+    /// Update the user's Autonomy Mode from the desktop UI and seal it to the store.
+    pub fn set_autonomy_mode(&self, mode: Mode) -> Result<Mode, CoreError> {
+        let mut qs = self.queue_state.lock();
+        let now = qs.now_ms();
+        let previous = qs.setting.clone();
+        qs.setting.choose(mode);
+        if !self.store.put_sealed(&qs.setting, self.sealer.as_ref()) {
+            qs.setting = previous;
+            return Err(CoreError::failed(
+                "failed to persist sealed Autonomy Mode setting",
+            ));
+        }
+        if mode == Mode::Ask {
+            qs.queue.stop();
+        }
+        reconcile_queue(&mut qs, now);
+        Ok(qs.setting.mode())
+    }
+
+    /// Decline currently waiting Input Queue requests matching `approval` from the UI.
+    pub fn decline_input_queue(&self, approval: u64) -> bool {
+        let mut qs = self.queue_state.lock();
+        let now = qs.now_ms();
+        reconcile_queue(&mut qs, now);
+        let before = qs.queue.approval();
+        qs.queue.decline_matching(approval, now, |_| true);
+        reconcile_queue(&mut qs, now);
+        qs.queue.approval() != before
+    }
+
+    /// Snapshot Input Queue state and pending user approval items for the desktop UI.
+    pub(super) fn queue_ui_snapshot(&self) -> QueueUiSnapshot {
+        let mut qs = self.queue_state.lock();
+        let now = qs.now_ms();
+        reconcile_queue(&mut qs, now);
+        let pending = qs
+            .queue
+            .waiting()
+            .map(|req| PendingApprovalItem {
+                request_id: req.id,
+                display_id: req.owner.display,
+                owner_label: InputQueueState::peer_label(&req.owner),
+                operation: operation_base(&req.operation).to_owned(),
+                reason: req.reason.clone(),
+                purpose: req.purpose.clone(),
+                ask_only: req.ask_only,
+            })
+            .collect();
+        QueueUiSnapshot {
+            mode: qs.setting.mode(),
+            approval: qs.queue.approval(),
+            grant_open: qs.queue.grant().is_some(),
+            pending,
+        }
     }
 
     #[cfg(test)]

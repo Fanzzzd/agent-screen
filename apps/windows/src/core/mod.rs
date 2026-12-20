@@ -17,9 +17,11 @@ pub(crate) mod semantic_mock;
 #[cfg(test)]
 pub(crate) mod tests;
 mod types;
+pub mod ui_snapshot;
 mod watchdog;
 
 pub use self::types::{CoreError, ManagedDisplay, WindowsDiagnostics};
+pub use self::ui_snapshot::{CoreUiSnapshot, DisplaySummary, PendingApprovalItem, QueueUiSnapshot};
 pub use self::watchdog::watchdog_ping_interval;
 
 use self::backend::{HostBackend, LiveWindowsBackend};
@@ -70,6 +72,7 @@ pub struct WindowsCore {
     watchdog_interval_override: Option<Duration>,
     queue_state: Arc<Mutex<InputQueueState>>,
     elements: Arc<Mutex<ElementTable>>,
+    takeover_displays: Arc<Mutex<HashSet<u64>>>,
 }
 
 /// Default per-user application data directory for Windows state files.
@@ -162,6 +165,7 @@ impl WindowsCore {
             watchdog_interval_override,
             queue_state: Arc::new(Mutex::new(queue_state)),
             elements: Arc::new(Mutex::new(ElementTable::default())),
+            takeover_displays: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -228,6 +232,7 @@ impl WindowsCore {
         };
         let mut had_retry = false;
         for disp in owned {
+            self.takeover_displays.lock().remove(&disp.display_id);
             self.elements.lock().clear_display(disp.display_id);
             self.unregister_queue_display(disp.display_id);
             if let Err(err) = self.backend.remove_display(disp.monitor_guid) {
@@ -554,6 +559,7 @@ impl WindowsCore {
             .map_err(|e| CoreError::failed(e.to_string()))?;
 
         self.registry.lock().displays.remove(&managed.display_id);
+        self.takeover_displays.lock().remove(&managed.display_id);
         self.elements.lock().clear_display(managed.display_id);
         self.unregister_queue_display(managed.display_id);
         self.refresh_cursor_guard();
@@ -625,6 +631,7 @@ impl WindowsCore {
             &self.registry,
             &self.queue_state,
             &self.elements,
+            &self.takeover_displays,
             &self.pending_cleanup,
             &self.watchdog_error,
             self.watchdog_interval_override,

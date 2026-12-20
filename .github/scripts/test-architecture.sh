@@ -227,4 +227,12 @@ printf 'use crate::control::server;\n' > "$win_src/core/leak.rs"
 expect "windows core referencing control fails" fail run
 rm -f "$win_src/core/leak.rs"
 
+printf 'use crate::ui::WindowsUiState;\n' > "$win_src/core/leak_ui.rs"
+expect "windows core referencing ui fails" fail run
+rm -f "$win_src/core/leak_ui.rs"
+
+printf 'use crate::ui::WindowsUiState;\n' > "$win_src/control/leak_ui.rs"
+expect "windows control referencing ui fails" fail run
+rm -f "$win_src/control/leak_ui.rs"
+
 exit "$failed"

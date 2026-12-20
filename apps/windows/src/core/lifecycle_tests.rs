@@ -681,6 +681,7 @@ fn watchdog_reconciliation_does_not_evict_display_registered_during_ccd_query() 
         &core.registry,
         &core.queue_state,
         &core.elements,
+        &core.takeover_displays,
     );
 
     let reg = core.registry.lock();
