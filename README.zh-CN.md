@@ -152,13 +152,13 @@ brew install --cask agent-screen
 
 - **macOS（现已可用）。** 目前支持 macOS 15 及以上版本。
 
-- **Linux（下一阶段）。** 为每个 agent 运行独立的无头合成器，在 GNOME、KDE、Sway 或 Hyprland 上实现输入隔离。可行性笔记与技术验证见 [docs/feasibility/linux.md](docs/feasibility/linux.md)。
+- **Linux（Beta）。** 为每个 agent 运行独立的无头 Wayland 合成器（`sway`）以及隔离的 D-Bus/AT-SPI2 总线、Web Preview 和 GPUI 桌面查看器，支持 GNOME、KDE、Sway、Hyprland 与 X11。安装步骤、架构说明与 Beta 限制见 [docs/linux.md](docs/linux.md)。
 
 - **Windows（探索中）。** 通过 IddCx 虚拟显示器与 UI Automation 实现。当前后台输入的限制记录在 [docs/feasibility/windows.md](docs/feasibility/windows.md)。
 
 ## 文档与开发
 
-[CONTEXT.md](CONTEXT.md)（领域概念） · [ARCHITECTURE.md](ARCHITECTURE.md)（架构与取舍） · [docs/clients.md](docs/clients.md)（MCP 客户端） · [docs/aerospace.md](docs/aerospace.md)（AeroSpace） · [docs/REPORTING_BUGS.md](docs/REPORTING_BUGS.md)（问题排查） · [CHANGELOG.md](CHANGELOG.md)（更新日志）
+[CONTEXT.md](CONTEXT.md)（领域概念） · [ARCHITECTURE.md](ARCHITECTURE.md)（架构与取舍） · [docs/clients.md](docs/clients.md)（MCP 客户端） · [docs/linux.md](docs/linux.md)（Linux Beta） · [docs/aerospace.md](docs/aerospace.md)（AeroSpace） · [docs/REPORTING_BUGS.md](docs/REPORTING_BUGS.md)（问题排查） · [CHANGELOG.md](CHANGELOG.md)（更新日志）
 
 如需从源码构建，请先安装 Rust，然后运行 `apps/macos/scripts/install.sh`。详见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) 与 [CONTRIBUTING.md](CONTRIBUTING.md)。
 

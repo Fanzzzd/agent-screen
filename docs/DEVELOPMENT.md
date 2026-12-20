@@ -3,14 +3,17 @@
 ## Layout
 
 ```
-apps/macos/        the app: GPUI UI, control socket and the MCP hosts, `AgentScreen mcp`
+apps/macos/        the macOS app: GPUI UI, control socket and the MCP hosts, `AgentScreen mcp`
+apps/linux/        the Linux Beta daemon, GPUI desktop viewer/Peek, Web Preview and `agent-screen-linux mcp`
+apps/windows/      the Windows app crate
 apps/website/      agentscreen.app, a Cloudflare Worker with static assets
 crates/mcp/        the pipe (`AgentScreen mcp`) and the MCP host with the tools (rmcp), built into the app binary
                    and `install/`, the client registry behind `mcp status | install | uninstall` and Settings' Connect
 crates/model/      domain rules with no OS calls: displays, windows, key chords
 crates/colorsync/  the root helper that keeps ColorSync's display registry short
 crates/store/      the SQLite state store and sealed records
-tests/e2e/         MCP scripts, user-side e2e tests and the README demo recorder
+tests/e2e/         macOS MCP scripts, user-side e2e tests and the README demo recorder
+tests/linux-e2e/   automated Linux Beta headless E2E and GPUI lavapipe UI smoke suite
 fuzz/              standalone cargo-fuzz targets for parsers and control wire input (offline)
 vendor/            GPUI's Metal renderer (`gpui_renderer_metal`), patched for continuous corners
 docs/              the agent snippet, client setup, Linux and Windows feasibility notes
@@ -151,6 +154,16 @@ cargo test -p agent-screen-model screen_edge # the Input Grant edge's outline: s
 The pages list the MCP tools and clients by hand, and `published_lists` fails CI when they drift from the code. When you add, rename or remove a tool or client, update `apps/website/public/mcp-clients/index.html` (the `#tools` cards and their counts, or the per-client sections), `llms.txt`, `llms-full.txt`, `virtual-display/index.html`, `README.md` and `docs/clients.md`; set `dateModified` and the Updated date on each changed page and its `lastmod` in `sitemap.xml`. The test's message names each file and line that disagrees.
 
 `mcp install` and Settings' Connect write the real clients' configs in your home folder. To try a change by hand, run the CLI with a temporary home, which keeps every config path inside it: `env -i HOME=$(mktemp -d) PATH=/usr/bin:/bin target/debug/AgentScreen mcp install --client cursor,goose`. No e2e script runs either.
+
+### Linux E2E
+
+The Linux Beta daemon and GPUI desktop shell have an automated end-to-end suite in `tests/linux-e2e/` (see [tests/linux-e2e/README.md](../tests/linux-e2e/README.md) and [docs/linux.md](linux.md)):
+
+```sh
+cargo build -p agent-screen-linux --locked
+python3 tests/linux-e2e/run_e2e.py --tier ci --with-ui-smoke     # what Linux CI runs (GTK4 + GPUI lavapipe smoke)
+python3 tests/linux-e2e/run_e2e.py --tier full --require-all-apps # full matrix (+ kwrite, code, firefox)
+```
 
 ### Offline verification, benchmarks, and analysis
 
