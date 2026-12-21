@@ -177,6 +177,17 @@ pub enum CaptureError {
     UnsupportedPlatform,
 }
 
+/// Pin the process-wide COM / `WinRT` MTA for the process lifetime on Windows.
+///
+/// `windows-rs` caches `WinRT` activation factories in process-global statics
+/// (`FactoryCache`). Keeping the process MTA pinned via `CoIncrementMTAUsage`
+/// prevents scoped `RoUninitialize` / `CoUninitialize` calls on worker threads
+/// from tearing down the MTA and leaving dangling factory pointers.
+#[cfg(windows)]
+pub(crate) fn pin_process_mta() -> Result<(), String> {
+    win_impl::pin_process_mta()
+}
+
 /// Probe whether WGC and D3D11 are available on this machine.
 pub fn probe_capabilities() -> CaptureCapabilities {
     #[cfg(windows)]
@@ -256,7 +267,7 @@ mod win_impl {
         unpack_bgra_rows,
     };
     use crate::win::ccd::ScreenRect;
-    use std::sync::mpsc;
+    use std::sync::{OnceLock, mpsc};
     use std::time::Duration;
     use windows::Foundation::TypedEventHandler;
     use windows::Graphics::Capture::{
@@ -276,6 +287,7 @@ mod win_impl {
     };
     use windows::Win32::Graphics::Dxgi::IDXGIDevice;
     use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONULL, MonitorFromRect};
+    use windows::Win32::System::Com::CoIncrementMTAUsage;
     use windows::Win32::System::WinRT::Direct3D11::{
         CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
     };
@@ -283,14 +295,30 @@ mod win_impl {
     use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
     use windows::core::Interface as _;
 
+    pub(super) fn pin_process_mta() -> Result<(), String> {
+        static PINNED: OnceLock<Result<usize, String>> = OnceLock::new();
+        match PINNED.get_or_init(|| {
+            // SAFETY: `CoIncrementMTAUsage` increments the process-wide MTA usage
+            // count and returns an opaque cookie intentionally held until exit.
+            unsafe { CoIncrementMTAUsage() }
+                .map(|cookie| cookie.0 as usize)
+                .map_err(|err| err.to_string())
+        }) {
+            Ok(_) => Ok(()),
+            Err(err) => Err(err.clone()),
+        }
+    }
+
     /// Scoped RAII guard pairing every successful `RoInitialize` (`S_OK` or `S_FALSE`)
-    /// with a matching `RoUninitialize` on drop.
+    /// with a matching `RoUninitialize` on drop, backed by [`pin_process_mta`].
     struct WinRtGuard {
         should_uninit: bool,
     }
 
     impl WinRtGuard {
         fn init() -> Result<Self, CaptureError> {
+            pin_process_mta()
+                .map_err(|err| CaptureError::Backend(format!("CoIncrementMTAUsage: {err}")))?;
             // SAFETY: `RoInitialize` initializes the WinRT apartment for the calling thread.
             match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
                 Ok(()) => Ok(Self {
@@ -659,5 +687,14 @@ mod tests {
     fn probe_capabilities_runs_cleanly_on_windows_runner() {
         let caps = probe_capabilities();
         assert!(!caps.detail.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn probe_capabilities_survives_repeated_cross_thread_calls() {
+        let first = std::thread::spawn(probe_capabilities).join().unwrap();
+        let second = std::thread::spawn(probe_capabilities).join().unwrap();
+        assert!(!first.detail.is_empty());
+        assert!(!second.detail.is_empty());
     }
 }

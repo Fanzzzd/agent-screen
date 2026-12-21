@@ -89,6 +89,10 @@ pub const fn tray_event_from_command(cmd_id: usize) -> Option<TrayEvent> {
     }
 }
 
+pub use super::window_placement::{
+    WindowRect, WorkArea, compute_main_window_rect, compute_popup_rect, primary_work_area,
+};
+
 /// Apply `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST` and intercept
 /// `WM_MOUSEACTIVATE` to return `MA_NOACTIVATE` so clicking a floating approval
 /// or peek surface never steals foreground focus from the user's app.
@@ -167,6 +171,9 @@ mod win_impl {
     use std::thread::{self, JoinHandle};
     use windows_sys::Win32::Foundation::{
         GetLastError, HWND, LPARAM, LRESULT, POINT, SetLastError, WPARAM,
+    };
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Shell::{
@@ -260,6 +267,17 @@ mod win_impl {
             // `WNDPROC` pointer for the previous procedure when non-zero.
             let prev_fn: WNDPROC = unsafe { std::mem::transmute(prev) };
             slot.insert(prev_fn);
+        }
+        // Best-effort Windows 11 rounded corners + native DWM shadow for floating cards.
+        let corner_pref = DWMWCP_ROUND;
+        // SAFETY: `hwnd` is a live window handle and `corner_pref` lives for the call.
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE.cast_unsigned(),
+                (&raw const corner_pref).cast::<c_void>(),
+                u32::try_from(size_of::<i32>()).unwrap_or(4),
+            );
         }
         Ok(())
     }

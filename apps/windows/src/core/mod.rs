@@ -241,14 +241,16 @@ impl WindowsCore {
                 .map(|(_, d)| d)
                 .collect()
         };
-        let mut had_retry = false;
-        if !owned.is_empty() {
-            self.loan_cancel.trigger();
-        }
-        for disp in owned {
+        // Cancel any active foreground loan and clear queued state for this
+        // connection before blocking SudoVDA driver removal loops over displays.
+        self.disconnect_queue_connection(connection);
+        for disp in &owned {
             self.takeover_displays.lock().remove(&disp.display_id);
             self.elements.lock().clear_display(disp.display_id);
             self.unregister_queue_display(disp.display_id);
+        }
+        let mut had_retry = false;
+        for disp in owned {
             if let Err(err) = self.backend.remove_display(disp.monitor_guid) {
                 tracing::warn!(
                     %err,
@@ -260,7 +262,6 @@ impl WindowsCore {
                 had_retry = true;
             }
         }
-        self.disconnect_queue_connection(connection);
         self.refresh_cursor_guard();
         if had_retry {
             self.ensure_watchdog_running();
@@ -576,7 +577,6 @@ impl WindowsCore {
         self.takeover_displays.lock().remove(&managed.display_id);
         self.elements.lock().clear_display(managed.display_id);
         self.unregister_queue_display(managed.display_id);
-        self.loan_cancel.trigger();
         self.refresh_cursor_guard();
         let (_, cvar) = &*self.watchdog_state;
         cvar.notify_all();
@@ -647,6 +647,7 @@ impl WindowsCore {
             &self.queue_state,
             &self.elements,
             &self.takeover_displays,
+            &self.loan_cancel,
             &self.pending_cleanup,
             &self.watchdog_error,
             self.watchdog_interval_override,

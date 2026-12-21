@@ -23,7 +23,8 @@ b='https://github.com/user-attachments/assets/7d2e4f6a-2222-4b6c-8d9e-bbbbbbbbbb
 old='https://user-images.githubusercontent.com/12345/200000000-abcdef.png'
 priv='https://private-user-images.githubusercontent.com/12345/300000000-abcdef.png?jwt=eyJ0eXAi.x.y'
 ui='apps/macos/src/ui/settings.rs'
-asset='apps/macos/assets/icons/pointer.png'
+shared_ui='crates/ui/src/button.rs'
+asset='crates/ui/assets/icons/pointer.svg'
 other='apps/macos/src/control/debug.rs
 crates/model/src/placement.rs
 docs/DEVELOPMENT.md'
@@ -49,6 +50,8 @@ expect "img tags" pass "$(table "<img width=\"400\" alt=\"before\" src=\"$a\" />
 expect "bare attachment links" pass "$(table "$a" "$b")" "$ui"
 expect "older user-images hosts" pass "$(table "![b]($old)" "![a]($priv)")" "$ui"
 expect "an asset changed" pass "$(table "![b]($a)" "![a]($b)")" "$asset"
+expect "a shared UI kit file changed without screenshots" fail "" "$shared_ui"
+expect "a shared UI kit file changed with screenshots" pass "$(table "![b]($a)" "![a]($b)")" "$shared_ui"
 expect "CRLF line endings from the web editor" pass "$(table "![b]($a)" "![a]($b)" | sed 's/$/\r/')" "$ui"
 expect "table without outer pipes" pass "$(printf 'Surface | Before | After\n--- | --- | ---\nViewer | ![b](%s) | ![a](%s)\n' "$a" "$b")" "$ui"
 expect "aligned delimiter row and case" pass "$(printf '| surface | BEFORE | after |\n|:---|:---:|---:|\n| Viewer | ![b](%s) | ![a](%s) |\n' "$a" "$b")" "$ui"

@@ -59,22 +59,26 @@ CRATE_DEPS: Dict[str, Set[str]] = {
     "agent-screen-colorsync": set(),
     "agent-screen-store": {"agent-screen-model"},
     "agent-screen-mcp": {"agent-screen-model", "agent-screen-store"},
+    "agent-screen-ui": {"agent-screen-model"},
     "agent-screen-tests": {"agent-screen-model", "agent-screen-store"},
     "agent-screen": {
         "agent-screen-colorsync",
         "agent-screen-mcp",
         "agent-screen-model",
         "agent-screen-store",
+        "agent-screen-ui",
     },
     "agent-screen-linux": {
         "agent-screen-mcp",
         "agent-screen-model",
         "agent-screen-store",
+        "agent-screen-ui",
     },
     "agent-screen-windows": {
         "agent-screen-mcp",
         "agent-screen-model",
         "agent-screen-store",
+        "agent-screen-ui",
     },
 }
 
@@ -102,6 +106,12 @@ MODEL_TRANSITIVE_FORBIDDEN = re.compile(
 )
 
 PORTABLE_CRATES = {"agent-screen-model", "agent-screen-store", "agent-screen-mcp"}
+UI_FORBIDDEN_CRATES = re.compile(
+    r"^(objc.*|block2?|cocoa.*|core-foundation.*|core-graphics.*|core-text.*|"
+    r"core-video.*|core-media.*|dispatch2?|screencapturekit.*|metal.*|"
+    r"windows.*|winapi.*|wayland.*|x11|x11rb.*|xcb|xkbcommon.*|ashpd|zbus.*|"
+    r"ksni|pipewire.*|libspa.*|gpui_platform.*)$"
+)
 MACOS_CRATES = re.compile(
     r"^(objc.*|block2?|cocoa.*|core-foundation.*|core-graphics.*|core-text.*|"
     r"core-video.*|core-media.*|dispatch2?|screencapturekit.*|gpui|"
@@ -427,6 +437,10 @@ def check_crates(root: Path, metadata: Optional[Path]) -> List[str]:
                 continue
             if name in PORTABLE_CRATES and MACOS_CRATES.match(dname):
                 errors.append(f"{name} must stay portable but depends on {dname}")
+            if name == "agent-screen-ui" and UI_FORBIDDEN_CRATES.match(dname):
+                errors.append(
+                    f"agent-screen-ui must stay OS-agnostic; {dname} is forbidden ({SCRIPT})"
+                )
             if name == "agent-screen-model" and dep.get("kind") is None:
                 if MODEL_TRANSITIVE_FORBIDDEN.match(dname):
                     errors.append(

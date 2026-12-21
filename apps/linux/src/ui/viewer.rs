@@ -8,11 +8,11 @@ use self::header::{gpui_mods, map_mouse_button, pick_selected};
 
 use super::i18n::t;
 use super::portal::{KeyInput, PortalKeyAction, map_point, map_point_clamped, translate_key};
-use super::theme::Theme;
 use crate::core::Core;
 use crate::core::ui_api::UiDisplaySnapshot;
 use crate::linux::input::{InputCommand, MouseButton as LinuxMouseButton};
 use agent_screen_model::model::DisplayId;
+use agent_screen_ui::{Theme, empty_state, theme_for_appearance};
 use gpui::{
     AnyElement, Bounds, ClipboardItem, Context, FocusHandle, Focusable, ImageFrame, ImageSource,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -613,25 +613,19 @@ impl Viewer {
             return div()
                 .flex_1()
                 .flex()
-                .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .text_size(px(15.0))
-                        .text_color(theme.label)
-                        .child(t("No active Agent Displays", "当前没有运行中的 Agent 屏幕")),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(theme.secondary)
-                        .child(t(
-                            "Agent Screen daemon is ready for MCP clients.",
-                            "Agent Screen 守护进程已就绪，等待 MCP 客户端连接。",
-                        )),
-                )
+                .p(px(24.0))
+                .child(empty_state(
+                    "icons/display.svg",
+                    t("No active Agent Displays", "当前没有运行中的 Agent 屏幕"),
+                    t(
+                        "Agent Screen daemon is ready for MCP clients.",
+                        "Agent Screen 守护进程已就绪，等待 MCP 客户端连接。",
+                    ),
+                    Some("agent-screen-linux mcp".into()),
+                    theme,
+                ))
                 .into_any_element();
         };
 
@@ -664,8 +658,8 @@ impl Viewer {
 
         let hint = if disp.in_takeover {
             t(
-                "Viewer Pointer Portal active - mouse and keyboard forward to this display",
-                "指针传送已启用，键鼠输入将直接发送到该隔离屏幕",
+                "Viewer Pointer Portal active · mouse and keyboard forward to this display",
+                "指针传送已启用 · 键鼠输入将直接发送到该隔离屏幕",
             )
         } else {
             t(
@@ -735,7 +729,7 @@ impl Viewer {
 
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::for_appearance(window.appearance());
+        let theme = theme_for_appearance(window.appearance());
         let help_banner = self
             .current_display()
             .and_then(|d| d.help_reason.clone())

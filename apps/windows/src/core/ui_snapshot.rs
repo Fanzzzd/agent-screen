@@ -164,7 +164,6 @@ impl WindowsCore {
         self.takeover_displays.lock().remove(&managed.display_id);
         self.elements.lock().clear_display(managed.display_id);
         self.unregister_queue_display(managed.display_id);
-        self.loan_cancel.trigger();
         self.refresh_cursor_guard();
         let (_, cvar) = &*self.watchdog_state;
         cvar.notify_all();

@@ -1,7 +1,10 @@
 //! Unit tests for the Windows GPUI desktop shell view-model, Takeover
 //! enforcement, Input Queue approval actions, and sealed Autonomy Mode UI.
 
-use super::state::{UiAction, UiTab, WindowsUiState, autonomy_mode_label, render_image_from_bgra};
+use super::state::{
+    UiAction, UiTab, WindowsUiState, active_displays_summary, autonomy_mode_label,
+    render_image_from_bgra, window_count_label,
+};
 use crate::core::WindowsCore;
 use crate::core::semantic_mock::SemanticMockBackend;
 use crate::i18n::{Lang, set_for_test};
@@ -13,6 +16,8 @@ use agent_screen_mcp::protocol::ClickRequest;
 use agent_screen_model::autonomy::Mode;
 use agent_screen_store::Store;
 use agent_screen_store::seal::{Check, SEAL_LEN, Sealer};
+use agent_screen_ui::Assets;
+use gpui::AssetSource as _;
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -449,5 +454,70 @@ fn ui_tab_parser_and_bilingual_mode_labels() {
     set_for_test(Lang::ZhHans);
     assert_eq!(autonomy_mode_label(Mode::Ask), "询问");
     assert_eq!(autonomy_mode_label(Mode::Auto), "自动");
-    assert_eq!(autonomy_mode_label(Mode::Yolo), "全自动 (YOLO)");
+    assert_eq!(autonomy_mode_label(Mode::Yolo), "YOLO");
+}
+
+#[test]
+fn yolo_confirmation_flow_and_pluralized_summaries() {
+    let (_backend, core, _display_id) = setup_core_with_display();
+    let mut ui = WindowsUiState::new(&core, UiTab::Setup);
+    assert!(!ui.confirming_yolo);
+    assert_eq!(ui.queue().mode, Mode::Ask);
+
+    let _ = ui.apply_action(&core, UiAction::RequestYoloConfirm);
+    assert!(ui.confirming_yolo);
+    assert_eq!(ui.queue().mode, Mode::Ask);
+
+    let _ = ui.apply_action(&core, UiAction::CancelYoloConfirm);
+    assert!(!ui.confirming_yolo);
+    assert_eq!(ui.queue().mode, Mode::Ask);
+
+    let _ = ui.apply_action(&core, UiAction::RequestYoloConfirm);
+    let _ = ui.apply_action(&core, UiAction::ConfirmYolo);
+    assert!(!ui.confirming_yolo);
+    assert_eq!(ui.queue().mode, Mode::Yolo);
+
+    let _ = ui.apply_action(&core, UiAction::DismissNotice);
+    assert!(ui.last_notice.is_none());
+    assert!(ui.last_error.is_none());
+
+    set_for_test(Lang::En);
+    assert_eq!(active_displays_summary(0), "No active virtual displays");
+    assert_eq!(active_displays_summary(1), "1 virtual display active");
+    assert_eq!(active_displays_summary(3), "3 virtual displays active");
+    assert_eq!(window_count_label(1), "1 window");
+    assert_eq!(window_count_label(2), "2 windows");
+
+    set_for_test(Lang::ZhHans);
+    assert_eq!(active_displays_summary(1), "当前 1 个虚拟显示器运行中");
+    assert_eq!(window_count_label(1), "1 个窗口");
+}
+
+#[test]
+fn embedded_svg_assets_load_all_shell_icons() {
+    let icons = [
+        "icons/alert.svg",
+        "icons/autonomy.svg",
+        "icons/bell.svg",
+        "icons/check.svg",
+        "icons/chevron-right.svg",
+        "icons/clients.svg",
+        "icons/close.svg",
+        "icons/display.svg",
+        "icons/hand.svg",
+        "icons/lock.svg",
+        "icons/overview.svg",
+        "icons/play.svg",
+        "icons/pointer.svg",
+        "icons/stop.svg",
+        "icons/tiles.svg",
+    ];
+    for path in icons {
+        let bytes = Assets
+            .load(path)
+            .expect("asset load")
+            .expect("icon bytes present");
+        assert!(!bytes.is_empty(), "icon {path} must be non-empty");
+    }
+    assert!(Assets.load("icons/missing.svg").unwrap().is_none());
 }

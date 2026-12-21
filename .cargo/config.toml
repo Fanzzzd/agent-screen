@@ -3,3 +3,8 @@
 [alias]
 e2e = "run --quiet --package agent-screen-tests --bin"
 suite = "run --quiet --package agent-screen-tests --bin suite --"
+
+# Link the MSVC CRT statically so Windows binaries run on clean Windows 10/11
+# hosts without requiring the Visual C++ Redistributable (VCRUNTIME140.dll).
+[target.'cfg(all(target_os = "windows", target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

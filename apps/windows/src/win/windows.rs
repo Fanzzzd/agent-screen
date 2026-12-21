@@ -272,6 +272,16 @@ pub enum WindowError {
     UnsupportedPlatform,
 }
 
+/// Windows Explorer shell chrome classes (desktop background and primary or
+/// secondary taskbars) that should never be exposed as application windows.
+#[cfg(any(windows, test))]
+pub(crate) fn is_shell_chrome_class(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW"
+    )
+}
+
 /// Enumerate visible, non-cloaked top-level windows.
 pub fn list_windows() -> Result<Vec<WindowInfo>, WindowError> {
     #[cfg(windows)]
@@ -488,6 +498,10 @@ mod win_impl {
         if width == 0 || height == 0 {
             return 1;
         }
+        let class_name = read_class_name(hwnd);
+        if super::is_shell_chrome_class(&class_name) {
+            return 1;
+        }
         let mut pid = 0u32;
         // SAFETY: Writes owning PID into `pid`.
         unsafe {
@@ -499,7 +513,7 @@ mod win_impl {
             hwnd: hwnd as usize as u64,
             pid,
             title: read_title(hwnd),
-            class_name: read_class_name(hwnd),
+            class_name,
             bounds: ScreenRect::new(rect.left, rect.top, width, height),
             visible,
             minimized,
@@ -722,6 +736,16 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn shell_chrome_classes_are_filtered_from_window_enumeration() {
+        assert!(is_shell_chrome_class("Shell_TrayWnd"));
+        assert!(is_shell_chrome_class("Shell_SecondaryTrayWnd"));
+        assert!(is_shell_chrome_class("Progman"));
+        assert!(is_shell_chrome_class("WorkerW"));
+        assert!(!is_shell_chrome_class("Notepad"));
+        assert!(!is_shell_chrome_class("Chrome_WidgetWin_1"));
+    }
+
     #[cfg(windows)]
     #[test]
     fn list_windows_succeeds_on_windows_runner() {
@@ -729,6 +753,7 @@ mod tests {
         for w in &windows {
             assert_ne!(w.hwnd, 0);
             assert!(w.bounds.width > 0 && w.bounds.height > 0);
+            assert!(!is_shell_chrome_class(&w.class_name));
         }
     }
 }

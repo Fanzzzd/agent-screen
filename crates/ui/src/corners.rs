@@ -1,12 +1,12 @@
-//! GPUI clips video surfaces and their overlays to rectangles. Paint the
-//! four cutouts above them, under any stroke on the same bounds.
+//! Continuous superellipse corner masks painted over rectangular media frames.
 
-use crate::ui::theme::count_f32;
+use crate::theme::count_f32;
 use agent_screen_model::continuous_corner::ContinuousCorner;
 use gpui::{Bounds, Hsla, IntoElement, PathBuilder, Pixels, Styled, Window, canvas, point, px};
 
 /// The outside of a rounded picture, in the surrounding card's color.
-pub(crate) fn corner_mask(radius: f32, color: Hsla) -> impl IntoElement {
+#[must_use]
+pub fn corner_mask(radius: f32, color: Hsla) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, (), window, _| paint_corner_mask(window, bounds, radius, color),
@@ -15,13 +15,8 @@ pub(crate) fn corner_mask(radius: f32, color: Hsla) -> impl IntoElement {
     .inset_0()
 }
 
-/// Like `corner_mask` for a picture fitted inside a larger canvas.
-pub(crate) fn paint_corner_mask(
-    window: &mut Window,
-    bounds: Bounds<Pixels>,
-    radius: f32,
-    color: Hsla,
-) {
+/// Paint continuous rounded corner cutouts over `bounds` in `color`.
+pub fn paint_corner_mask(window: &mut Window, bounds: Bounds<Pixels>, radius: f32, color: Hsla) {
     let start = window.pixel_snap_point(bounds.origin);
     let end = window.pixel_snap_point(bounds.bottom_right());
     let short = f32::from((end.x - start.x).min(end.y - start.y));

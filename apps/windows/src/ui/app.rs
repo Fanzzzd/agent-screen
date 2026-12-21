@@ -1,22 +1,28 @@
-//! GPUI 0.3 application runner for Windows: main shell window, floating
-//! non-activating Input Queue approval popup, Win32 system tray integration,
-//! and background WGC frame refresh loop.
+//! GPUI 0.3 application runner for Windows: main shell window, bottom-right
+//! floating non-activating Input Queue approval popup, Win32 system tray
+//! integration, embedded SVG icons, and background WGC frame refresh loop.
 
-use super::components::ApprovalPopupView;
+use super::popup::ApprovalPopupView;
 use super::state::{UiAction, UiTab, render_image_from_bgra};
 use super::views::WindowsShellView;
 use crate::core::WindowsCore;
 use crate::i18n::t;
-use crate::win::window_style::{PopupStyleError, SystemTrayHandle, TrayEvent, TrayLabels};
+use crate::win::window_style::{
+    PopupStyleError, SystemTrayHandle, TrayEvent, TrayLabels, compute_main_window_rect,
+    compute_popup_rect, primary_work_area,
+};
+use agent_screen_ui::Assets;
 use gpui::{
-    App, AppContext, AsyncApp, Bounds, RenderImage, TitlebarOptions, WindowBounds, WindowHandle,
-    WindowKind, WindowOptions, point, px, size,
+    App, AppContext, AsyncApp, Bounds, Focusable as _, RenderImage, TitlebarOptions, WindowBounds,
+    WindowHandle, WindowKind, WindowOptions, point, px, size,
 };
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 const UI_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const POPUP_WIDTH: i32 = 396;
+const POPUP_HEIGHT: i32 = 296;
 
 /// Run the GPUI 0.3 desktop shell on the main thread until the user quits or
 /// `shutdown` is cancelled.
@@ -24,13 +30,16 @@ pub fn run_desktop_app(core: Arc<WindowsCore>, shutdown: CancellationToken, init
     let tray = match SystemTrayHandle::start(&tray_labels()) {
         Ok(handle) => Some(handle),
         Err(err) => {
-            tracing::warn!(%err, "windows ui: system tray unavailable; continuing with main window");
+            tracing::warn!(
+                error = %format!("{err:#}"),
+                "windows ui: system tray unavailable; continuing with main window"
+            );
             None
         }
     };
 
     let platform = gpui_platform::current_platform(false);
-    let app = gpui::Application::with_platform(platform);
+    let app = gpui::Application::with_platform(platform).with_assets(Assets);
     let shutdown_on_exit = shutdown.clone();
     app.run(move |cx: &mut App| {
         let core_bg = Arc::clone(&core);
@@ -58,15 +67,45 @@ fn tray_labels() -> TrayLabels {
     }
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "desktop window pixel coordinates stay well within f32 exact integer range"
+)]
+fn to_px(value: i32) -> gpui::Pixels {
+    px(value as f32)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "monitor bounds fit comfortably within i32 logical pixels"
+)]
+fn resolve_primary_work_area(cx: &mut AsyncApp) -> Option<crate::win::window_placement::WorkArea> {
+    let from_gpui = cx.update(|cx| {
+        let bounds = cx.primary_display()?.visible_bounds();
+        let left = f32::from(bounds.origin.x).round() as i32;
+        let top = f32::from(bounds.origin.y).round() as i32;
+        let width = f32::from(bounds.size.width).round() as i32;
+        let height = f32::from(bounds.size.height).round() as i32;
+        (width > 0 && height > 0).then_some(crate::win::window_placement::WorkArea {
+            left,
+            top,
+            right: left.saturating_add(width),
+            bottom: top.saturating_add(height),
+        })
+    });
+    from_gpui.or_else(primary_work_area)
+}
+
 async fn open_main_window(
     core: Arc<WindowsCore>,
     initial_tab: UiTab,
     cx: &mut AsyncApp,
 ) -> Option<WindowHandle<WindowsShellView>> {
+    let rect = compute_main_window_rect(resolve_primary_work_area(cx));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-            point(px(120.), px(90.)),
-            size(px(960.), px(640.)),
+            point(to_px(rect.x), to_px(rect.y)),
+            size(to_px(rect.width), to_px(rect.height)),
         ))),
         titlebar: Some(TitlebarOptions {
             title: Some(
@@ -83,14 +122,20 @@ async fn open_main_window(
         ..Default::default()
     };
     match cx
-        .open_window(options, move |_window, cx| {
-            cx.new(|_cx| WindowsShellView::new(core, initial_tab))
+        .open_window(options, move |window, cx| {
+            let view = cx.new(|cx| WindowsShellView::new(core, initial_tab, cx));
+            let focus = view.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+            view
         })
         .await
     {
         Ok(handle) => Some(handle),
         Err(err) => {
-            tracing::error!(%err, "windows ui: failed to open main window");
+            tracing::error!(
+                error = %format!("{err:#}"),
+                "windows ui: failed to open main window"
+            );
             None
         }
     }
@@ -100,10 +145,11 @@ async fn open_approval_popup(
     core: Arc<WindowsCore>,
     cx: &mut AsyncApp,
 ) -> Option<WindowHandle<ApprovalPopupView>> {
+    let rect = compute_popup_rect(resolve_primary_work_area(cx), POPUP_WIDTH, POPUP_HEIGHT);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-            point(px(40.), px(40.)),
-            size(px(400.), px(320.)),
+            point(to_px(rect.x), to_px(rect.y)),
+            size(to_px(rect.width), to_px(rect.height)),
         ))),
         titlebar: None,
         kind: WindowKind::PopUp,
@@ -118,7 +164,7 @@ async fn open_approval_popup(
         .open_window(options, move |window, cx| {
             if let Err(err) = apply_win_no_activate(window) {
                 tracing::error!(
-                    %err,
+                    error = %format!("{err:#}"),
                     "windows ui: suppressing approval popup because WS_EX_NOACTIVATE could not be enforced"
                 );
                 styled_flag.store(false, std::sync::atomic::Ordering::Release);
@@ -136,7 +182,10 @@ async fn open_approval_popup(
             }
         }
         Err(err) => {
-            tracing::warn!(%err, "windows ui: failed to open non-activating approval popup");
+            tracing::warn!(
+                error = %format!("{err:#}"),
+                "windows ui: failed to open non-activating approval popup"
+            );
             None
         }
     }
@@ -212,7 +261,10 @@ async fn handle_tray_events(
                     })
                 });
                 if !handled && let Err(err) = core.stop_autonomy() {
-                    tracing::error!(%err, "windows ui: tray Stop Autonomy persistence error");
+                    tracing::error!(
+                        error = %format!("{err:#}"),
+                        "windows ui: tray Stop Autonomy persistence error"
+                    );
                 }
             }
             TrayEvent::Quit => {

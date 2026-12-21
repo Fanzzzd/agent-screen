@@ -1,10 +1,13 @@
-//! GPUI 0.3 Windows desktop shell: Peek, Viewer, Takeover, floating
-//! non-activating Input Queue Approval Card, and Setup & Diagnostics.
+//! GPUI 0.3 Windows desktop shell backed by the shared `agent_screen_ui` design
+//! system: sidebar navigation, Peek, Viewer, Takeover, floating non-activating
+//! Input Queue Approval Card, and Setup & Diagnostics.
 
 pub mod app;
-pub mod components;
+pub mod displays_view;
+pub mod kit;
+pub mod popup;
+pub mod setup_view;
 pub mod state;
-pub mod theme;
 pub mod views;
 
 #[cfg(test)]

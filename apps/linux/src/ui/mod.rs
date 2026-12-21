@@ -9,8 +9,6 @@ mod overlay;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod portal;
 #[cfg(target_os = "linux")]
-mod theme;
-#[cfg(target_os = "linux")]
 mod viewer;
 
 #[cfg(target_os = "linux")]
@@ -253,7 +251,9 @@ pub(crate) fn run_desktop(
     }
 
     let rt_handle = rt.clone();
-    let app = gpui_platform::application().with_quit_mode(QuitMode::Explicit);
+    let app = gpui_platform::application()
+        .with_assets(agent_screen_ui::Assets)
+        .with_quit_mode(QuitMode::Explicit);
     app.run(move |cx: &mut App| {
         // Pinned GPUI treats WindowKind::LayerShell as a managed window on X11,
         // so only enable the passive Peek overlay when running on Wayland.

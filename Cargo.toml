@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["apps/macos", "apps/linux", "apps/windows", "crates/model", "crates/mcp", "crates/store", "crates/colorsync", "tests/e2e"]
+members = ["apps/macos", "apps/linux", "apps/windows", "crates/model", "crates/mcp", "crates/store", "crates/ui", "crates/colorsync", "tests/e2e"]
 # Zed's code (patched in below) and standalone cargo-fuzz targets; run separately.
 exclude = ["vendor", "fuzz"]
 
@@ -15,6 +15,7 @@ agent-screen-colorsync = { path = "crates/colorsync" }
 agent-screen-mcp = { path = "crates/mcp" }
 agent-screen-model = { path = "crates/model" }
 agent-screen-store = { path = "crates/store" }
+agent-screen-ui = { path = "crates/ui" }
 
 anyhow = "1"
 base64 = "0.22"

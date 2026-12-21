@@ -144,14 +144,26 @@ pub(super) fn operation_base(operation: &str) -> &str {
         .map_or(operation, |(base, _)| base)
 }
 
+/// Unregister `display_id` from the Input Queue and cancel the active
+/// foreground loan while still holding the queue lock so a peer acquiring a
+/// permit right after cannot be interrupted by a stale trigger.
 pub(super) fn unregister_queue_display_locked(
     queue_state: &Mutex<InputQueueState>,
+    loan_cancel: &crate::win::input::LoanCancel,
     display_id: u64,
 ) {
     let mut qs = queue_state.lock();
     let now = qs.now_ms();
-    qs.queue.end_display(to_model_display_id(display_id), now);
+    let target = to_model_display_id(display_id);
+    let cancels_active_loan = qs
+        .queue
+        .active()
+        .is_some_and(|req| req.owner.display == target);
+    qs.queue.end_display(target, now);
     reconcile_queue(&mut qs, now);
+    if cancels_active_loan {
+        loan_cancel.trigger();
+    }
 }
 
 impl Drop for ActiveLoanGuard<'_> {
@@ -259,19 +271,21 @@ impl WindowsCore {
     }
 
     pub(super) fn unregister_queue_display(&self, display_id: u64) {
-        let mut qs = self.queue_state.lock();
-        let now = qs.now_ms();
-        qs.queue.end_display(to_model_display_id(display_id), now);
-        self.loan_cancel.trigger();
-        reconcile_queue(&mut qs, now);
+        unregister_queue_display_locked(&self.queue_state, &self.loan_cancel, display_id);
     }
 
     pub(super) fn disconnect_queue_connection(&self, connection: u64) {
         let mut qs = self.queue_state.lock();
         let now = qs.now_ms();
+        let active_owned = qs
+            .queue
+            .active()
+            .is_some_and(|req| req.owner.connection == connection);
         qs.queue.disconnect(connection, now);
-        self.loan_cancel.trigger();
         reconcile_queue(&mut qs, now);
+        if active_owned {
+            self.loan_cancel.trigger();
+        }
     }
 
     /// Rebuild and push the `WH_MOUSE_LL` cursor guard display layout from CCD + registry.
@@ -412,14 +426,10 @@ impl WindowsCore {
         let owner = qs
             .queue
             .owner(display)
-            .cloned()
-            .or_else(|| {
-                qs.queue.register(
-                    managed.session_key.clone(),
-                    managed.owner_connection,
-                    display,
-                )
+            .filter(|o| {
+                o.session == managed.session_key && o.connection == managed.owner_connection
             })
+            .cloned()
             .ok_or_else(|| CoreError::failed("display is no longer registered in input queue"))?;
 
         // Reuse an existing waiting request only when owner, `ask_only`, and exact
@@ -528,14 +538,10 @@ impl WindowsCore {
         let owner = qs
             .queue
             .owner(display)
-            .cloned()
-            .or_else(|| {
-                qs.queue.register(
-                    managed.session_key.clone(),
-                    managed.owner_connection,
-                    display,
-                )
+            .filter(|o| {
+                o.session == managed.session_key && o.connection == managed.owner_connection
             })
+            .cloned()
             .ok_or_else(|| CoreError::failed("display is not registered in input queue"))?;
 
         let mut out = Map::new();
