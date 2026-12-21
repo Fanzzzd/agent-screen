@@ -351,14 +351,19 @@ jobs:
             upload_appcast
           fi
           rm -rf .release-tools
-          discussion_url=""
-          if raw_url="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$VERSION" --jq '.discussion_url // ""')"; then
-            discussion_url="$raw_url"
-          fi
-          if [[ -n "$discussion_url" ]]; then
-            echo "Linked release discussion: $discussion_url"
+          edit_url="https://github.com/$GITHUB_REPOSITORY/releases/edit/v$VERSION"
+          if discussion_url="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$VERSION" --jq '.discussion_url // ""')"; then
+            if [[ -n "$discussion_url" ]]; then
+              echo "Linked release discussion: $discussion_url"
+            else
+              msg="v$VERSION published without a linked Announcements discussion. Attach one at $edit_url (enable \"Create a discussion for this release\" in Announcements)."
+              echo "::warning::$msg"
+              if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+                echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+              fi
+            fi
           else
-            msg="v$VERSION published without a linked Announcements discussion. Attach one with: gh release edit \"v$VERSION\" --discussion-category Announcements"
+            msg="Could not verify whether v$VERSION has a linked Announcements discussion (GitHub API lookup failed). Check or attach one at $edit_url."
             echo "::warning::$msg"
             if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
               echo "$msg" >> "$GITHUB_STEP_SUMMARY"

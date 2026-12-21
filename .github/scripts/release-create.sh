@@ -26,7 +26,8 @@ tag="v$version"
 
 tmp_dir="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
 err_file="$(mktemp "${tmp_dir%/}/release-create.XXXXXX")"
-trap 'rm -f "$err_file"' EXIT
+view_err_file="$(mktemp "${tmp_dir%/}/release-view.XXXXXX")"
+trap 'rm -f "$err_file" "$view_err_file"' EXIT
 
 status=0
 gh release create "$tag" "$dmg" \
@@ -43,10 +44,21 @@ if ((status == 0)); then
   exit 0
 fi
 
-# Retry without --discussion-category only when the release still does not
-# exist and stderr reports the GITHUB_TOKEN integration 403 rejection.
-if ! gh release view "$tag" > /dev/null 2>&1 \
-  && grep -Eq 'Resource not accessible by integration|HTTP 403|403 Forbidden' "$err_file"; then
+# Retry without --discussion-category only when stderr reports the GITHUB_TOKEN
+# integration 403 rejection and gh release view explicitly confirms the release
+# does not exist (not an inconclusive API or network error).
+if ! grep -Eq 'Resource not accessible by integration|HTTP 403|403 Forbidden' "$err_file"; then
+  exit "$status"
+fi
+
+view_status=0
+gh release view "$tag" > /dev/null 2> "$view_err_file" || view_status=$?
+
+if ((view_status == 0)); then
+  exit "$status"
+fi
+
+if grep -Eiq 'release not found|HTTP 404|404 Not Found' "$view_err_file"; then
   echo "::warning::gh release create with --discussion-category \"$category\" failed under GITHUB_TOKEN (HTTP 403 / integration restriction); retrying without --discussion-category."
   gh release create "$tag" "$dmg" \
     --target "$target" \
@@ -55,4 +67,8 @@ if ! gh release view "$tag" > /dev/null 2>&1 \
   exit 0
 fi
 
+if [[ -s "$view_err_file" ]]; then
+  cat "$view_err_file" >&2
+fi
+echo "::error::Could not confirm whether $tag exists after HTTP 403; refusing to retry release creation." >&2
 exit "$status"
