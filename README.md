@@ -115,6 +115,8 @@ If the focused window leaves an Agent Display, keyboard input stops until the ag
 
 ## Known limits
 
+- **Third-party virtual displays.** A display that shares Agent Screen's vendor ID but reports a different nonzero product ID stays in your display list. A matching product ID or an unknown one can still hide it. See [display identity and window managers](docs/display-identity.md).
+
 - **Display mirroring.** If macOS mirrors a new Agent Display, Agent Screen releases it when it cannot check the saved arrangement or save the mirror history.
 
 - **Private macOS APIs.** Relies on SkyLight and `CGVirtualDisplay`, so it cannot ship on the Mac App Store and future macOS releases may require patches.

@@ -1,6 +1,6 @@
 //! The Displays window, through `debugShow` and `debugDisplaysState`. With
-//! one e2e display up, the snapshot draws no tile of vendor 0x5353 (Agent
-//! Displays) or 0x4145 (AeroSpace's closet), counts the hidden ones, and
+//! one e2e display up, the snapshot draws no tile for an Agent Display
+//! or AeroSpace's closet, counts the hidden ones, and
 //! classes the e2e display as this instance's. Each `displays-*` surface
 //! renders in English and Chinese with its made-up diagnosis, its buttons
 //! and its lines, and is captured under target/e2e. The real Universal
@@ -106,16 +106,22 @@ fn snapshot(control: &Control) -> Result<()> {
     sleep_ms(800);
     let s = state(control)?;
     let tiles = s["tiles"].as_array().cloned().unwrap_or_default();
-    let vendors: Vec<u64> = tiles.iter().filter_map(|t| t["vendor"].as_u64()).collect();
+    let visible = tiles
+        .iter()
+        .all(|t| match (t["vendor"].as_u64(), t["model"].as_u64()) {
+            (Some(0x5353), Some(0 | 1)) | (Some(0x4145), Some(1)) => false,
+            (Some(_), Some(_)) => true,
+            _ => false,
+        });
     check(
         "the window is closed, so the state is a fresh read",
         s["window"]["open"] == false,
         s["window"].to_string(),
     );
     check(
-        "at least one tile, none of vendor 0x5353 or 0x4145",
-        !tiles.is_empty() && vendors.iter().all(|v| *v != 0x5353 && *v != 0x4145),
-        format!("vendors {vendors:x?}"),
+        "at least one tile and no hidden display",
+        !tiles.is_empty() && visible,
+        format!("tiles {tiles:?}"),
     );
     check(
         "the e2e display is no tile",
