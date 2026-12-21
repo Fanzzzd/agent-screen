@@ -5,10 +5,17 @@
 //! parent of every app `LaunchServices` starts, with exactly the arguments
 //! asked for.
 
-use crate::host::{Path, PathBuf};
 #[cfg(not(test))]
 use crate::prelude::*;
 
+mod lookup;
+pub use lookup::{
+    AppCandidate, AppLookup, AppLookupError, InstalledBundle, app_folders, find_app, resolve_app,
+};
+
+#[cfg(test)]
+use crate::host::Path;
+use crate::host::PathBuf;
 use crate::model::{Rect, WindowTarget};
 
 #[derive(Clone, Copy, Debug)]
@@ -427,66 +434,6 @@ pub fn browser_window_switches(display: Rect) -> Vec<String> {
     ]
 }
 
-/// What `launch_app` asks macOS while it finds the app an agent named.
-pub trait AppLookup {
-    fn by_bundle_id(&self, id: &str) -> Option<PathBuf>;
-    /// The app bundle at `path`, spelled as on disk: the file system
-    /// ignores case, and "finder" should name Finder.app.
-    fn bundle_at(&self, path: &Path) -> Option<PathBuf>;
-    fn by_name(&self, name: &str) -> Option<PathBuf>;
-}
-
-/// The folders searched for `<name>.app` before `LaunchServices` is asked by
-/// name, in order. `LaunchServices` reports some apps at a path other than the
-/// one the user knows, as Safari in its cryptex, so the familiar folders
-/// come first.
-pub fn app_folders(home: &str) -> Vec<PathBuf> {
-    let system = [
-        "/System/Applications",
-        "/System/Applications/Utilities",
-        "/System/Library/CoreServices",
-        "/System/Library/CoreServices/Applications",
-    ];
-    ["/Applications", "/Applications/Utilities"]
-        .iter()
-        .map(PathBuf::from)
-        .chain([Path::new(home).join("Applications")])
-        .chain(system.iter().map(PathBuf::from))
-        .collect()
-}
-
-/// The app bundle `launch_app` opens for `app`: an .app path (absolute or
-/// from `~/`), a bundle id, or a name, with or without `.app`, found in
-/// [`app_folders`] or by `LaunchServices`. Finder lives in
-/// /System/Library/CoreServices, which the folders used to leave out
-/// (#168).
-pub fn find_app(app: &str, home: &str, lookup: &impl AppLookup) -> Option<PathBuf> {
-    let app = app.trim();
-    if app.is_empty() {
-        return None;
-    }
-    let by_path = match app.strip_prefix("~/") {
-        Some(rest) => Some(Path::new(home).join(rest)),
-        None => app.starts_with('/').then(|| PathBuf::from(app)),
-    };
-    if let Some(path) = by_path {
-        return lookup.bundle_at(&path);
-    }
-    if let Some(path) = lookup.by_bundle_id(app) {
-        return Some(path);
-    }
-    let name = app.strip_suffix(".app").unwrap_or(app);
-    // A name with a slash isn't a name; Path::join would read it as a path.
-    if name.is_empty() || name.contains('/') {
-        return None;
-    }
-    let bundle = format!("{name}.app");
-    app_folders(home)
-        .into_iter()
-        .find_map(|folder| lookup.bundle_at(&folder.join(&bundle)))
-        .or_else(|| lookup.by_name(name))
-}
-
 /// A file URL for an absolute path, as a browser takes it in its address
 /// field: everything but unreserved characters and `/` percent-encoded.
 pub fn file_url(path: &str) -> String {
@@ -702,5 +649,7 @@ pub fn undescribed_window(known: Option<u32>, listed: &[Listed]) -> Option<u32> 
     }
 }
 
+#[cfg(test)]
+mod lookup_tests;
 #[cfg(test)]
 mod tests;

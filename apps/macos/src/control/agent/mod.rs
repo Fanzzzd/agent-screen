@@ -508,22 +508,13 @@ async fn on_phone(
     )
 }
 
-/// The timeline line an agent action adds to a recording of its display:
-/// the action and its arguments, in screenshot pixels as the agent gave them.
 fn recorded(method: Option<ControlMethod>, p: &Params) -> Option<(DisplayId, Value)> {
     let m = method.filter(|m| m.is_recorded_action())?;
     let id = wire::opt_display_id(&Args::new(p))?;
     if !crate::mac::recording::is_recording(id) {
         return None;
     }
-    let mut event = Map::new();
-    event.insert("action".into(), json!(m.as_ref()));
-    for (key, value) in p {
-        if key != "displayId" && key != "sessionKey" && !value.is_null() {
-            event.insert(key.clone(), value.clone());
-        }
-    }
-    Some((id, Value::Object(event)))
+    Some((id, crate::mac::recording::sanitize_action(m.as_ref(), p)))
 }
 
 /// Methods that see or drive the display. The rest (ending a display,
@@ -637,4 +628,50 @@ fn reply(value: Value) -> Reply {
 pub(crate) fn forget_display(id: DisplayId) {
     forget_action(id);
     forget_grab(id);
+}
+
+#[cfg(test)]
+mod recorded_tests {
+    use super::*;
+
+    #[test]
+    fn every_recorded_control_method_redacts_secret_sentinels() {
+        let s = "SECRET_SENTINEL_918273";
+        let payload = json!({
+            "displayId": 1, "sessionKey": s, "text": s, "keys": s, "key": s,
+            "value": s, "reason": s, "steps": [s], "resume": s, "words": s,
+            "userInstruction": s, "purpose": s, "open": s, "url": s,
+            "args": [s], "arguments": [s], "environment": {"K": s}, "path": s,
+            "inputSource": s, "apps": [s]
+        })
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+        let recorded_methods = [
+            ControlMethod::Click,
+            ControlMethod::MouseDown,
+            ControlMethod::MouseUp,
+            ControlMethod::Move,
+            ControlMethod::Drag,
+            ControlMethod::Scroll,
+            ControlMethod::Type,
+            ControlMethod::Key,
+            ControlMethod::HoldKey,
+            ControlMethod::ElementAction,
+            ControlMethod::LaunchApp,
+            ControlMethod::PlaceWindow,
+            ControlMethod::RequestHelp,
+            ControlMethod::WithdrawHelp,
+            ControlMethod::RequestControl,
+            ControlMethod::WithdrawControlRequest,
+            ControlMethod::WindowAccess,
+        ];
+        for method in recorded_methods {
+            assert!(method.is_recorded_action(), "{method:?}");
+            let event = crate::mac::recording::sanitize_action(method.as_ref(), &payload);
+            let serialized = event.to_string();
+            assert!(!serialized.contains(s), "{method:?}: {serialized}");
+            assert_eq!(event["action"], json!(method.as_ref()));
+        }
+    }
 }

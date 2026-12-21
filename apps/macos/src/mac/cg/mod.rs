@@ -30,7 +30,7 @@ pub(crate) fn rect(r: CGRect) -> Rect {
 }
 
 // The `safe` functions take only integers and answer from WindowServer's
-// tables: an unknown display id gives 0, never a fault.
+// tables: an unknown display id returns 0 or a sentinel value, never a fault.
 unsafe extern "C" {
     safe fn CGDisplayVendorNumber(display: u32) -> u32;
     safe fn CGDisplaySerialNumber(display: u32) -> u32;
@@ -153,6 +153,14 @@ mod display_state_tests {
         // Already clear: second call is a no-op.
         assert!(!clear_stale_reconfiguring(g + 1));
     }
+
+    #[test]
+    fn mirror_set_from_raw_classifies_boolean_and_sentinel_values() {
+        assert_eq!(MirrorSet::from_raw(0), MirrorSet::NotMirrored);
+        assert_eq!(MirrorSet::from_raw(1), MirrorSet::Mirrored);
+        assert_eq!(MirrorSet::from_raw(u32::MAX), MirrorSet::Unknown);
+        assert_eq!(MirrorSet::from_raw(2), MirrorSet::Unknown);
+    }
 }
 
 /// Start noting display changes, once. Call on the main thread, whose run
@@ -203,10 +211,28 @@ pub(crate) fn unit_twin(id: DisplayId) -> Option<DisplayId> {
         .find(|&other| other != id && CGDisplayUnitNumber(other) == unit)
 }
 
-/// Whether display `id` is in a mirror set: it mirrors another display,
-/// or another mirrors it.
-pub(crate) fn in_mirror_set(id: DisplayId) -> bool {
-    CGDisplayIsInMirrorSet(id) != 0
+/// Tri-state result of `CGDisplayIsInMirrorSet`: macOS returns `0` when not
+/// mirrored, `1` when mirrored, and `-1` (`u32::MAX`) for invalid or destroyed
+/// display IDs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MirrorSet {
+    NotMirrored,
+    Mirrored,
+    Unknown,
+}
+
+impl MirrorSet {
+    pub(crate) const fn from_raw(raw: u32) -> Self {
+        match raw {
+            0 => Self::NotMirrored,
+            1 => Self::Mirrored,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+pub(crate) fn mirror_set(id: DisplayId) -> MirrorSet {
+    MirrorSet::from_raw(CGDisplayIsInMirrorSet(id))
 }
 
 /// The display `id` mirrors, None when it mirrors none (it may be the
@@ -221,13 +247,18 @@ pub(crate) fn is_online(id: DisplayId) -> bool {
     online().contains(&id)
 }
 
-/// The online displays, the closet included.
-pub(crate) fn online() -> Vec<DisplayId> {
+/// The online displays, the closet included, or `None` when CoreGraphics fails.
+pub(crate) fn try_online() -> Option<Vec<DisplayId>> {
     let mut ids = [0u32; 64];
     let mut count = 0u32;
     // SAFETY: `ids` has room for the 64 ids passed as `max` and `count` is a live `u32`; CoreGraphics writes at most 64 ids and the number written.
-    unsafe { CGGetOnlineDisplayList(64, ids.as_mut_ptr(), &raw mut count) };
-    ids[..count as usize].to_vec()
+    let status = unsafe { CGGetOnlineDisplayList(64, ids.as_mut_ptr(), &raw mut count) };
+    (status == 0).then(|| ids[..count as usize].to_vec())
+}
+
+/// The online displays, the closet included.
+pub(crate) fn online() -> Vec<DisplayId> {
+    try_online().unwrap_or_default()
 }
 
 fn hardware_role(id: DisplayId) -> DisplayRole {

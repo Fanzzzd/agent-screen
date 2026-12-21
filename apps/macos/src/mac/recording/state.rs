@@ -53,6 +53,12 @@ pub(super) struct Ticket<'a, R> {
     pub(super) token: u64,
 }
 
+#[derive(Debug)]
+pub(super) enum PromoteError<R> {
+    Cancelled(R),
+    Rejected { recording: R, reason: String },
+}
+
 /// An active recording extracted from the registry to be finalized. Holding
 /// this guard keeps `in_flight > 0` so `any_active()` stays true and
 /// `stop_all()` waits for MP4, timeline, and sound finalization to finish.
@@ -60,6 +66,7 @@ pub(super) struct Finishing<'a, R> {
     shared: &'a Shared<R>,
     pub(super) id: DisplayId,
     recording: Option<Arc<Mutex<Option<R>>>>,
+    privacy_failure: Option<String>,
 }
 
 /// Tracks a detached background cleanup task (such as a deferred partial-file
@@ -179,17 +186,38 @@ impl<R> Shared<R> {
         guard.as_mut().map(f)
     }
 
-    /// Take the active recording of `id` out wrapped in a `Finishing` guard,
-    /// or cancel a start in flight (`None`).
-    pub(super) fn take(&self, id: DisplayId) -> Option<Finishing<'_, R>> {
+    pub(super) fn with_active_token<T>(
+        &self,
+        id: DisplayId,
+        token: u64,
+        f: impl FnOnce(&mut R) -> T,
+    ) -> Option<T> {
+        let handle = match self.lock().slots.get(&id) {
+            Some(Slot::Active {
+                token: current,
+                recording,
+            }) if *current == token => recording.clone(),
+            _ => return None,
+        };
+        let mut guard = handle.lock();
+        guard.as_mut().map(f)
+    }
+
+    pub(super) fn take_under_lock(
+        &self,
+        id: DisplayId,
+        on_take: impl FnOnce(u64) -> Option<String>,
+    ) -> Option<Finishing<'_, R>> {
         let mut all = self.lock();
         match all.slots.remove(&id)? {
-            Slot::Active { recording, .. } => {
+            Slot::Active { token, recording } => {
+                let privacy_failure = on_take(token);
                 all.in_flight += 1;
                 Some(Finishing {
                     shared: self,
                     id,
                     recording: Some(recording),
+                    privacy_failure,
                 })
             }
             Slot::Starting { token, .. } => {
@@ -205,33 +233,49 @@ impl<R> Shared<R> {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn take(&self, id: DisplayId) -> Option<Finishing<'_, R>> {
+        self.take_under_lock(id, |_| None)
+    }
+
     /// Take the active recording of `id` out, if it is still the one with
     /// `token`: a timer of an older recording finds a newer one and leaves it.
-    pub(super) fn take_token(&self, id: DisplayId, token: u64) -> Option<Finishing<'_, R>> {
+    pub(super) fn take_token_under_lock(
+        &self,
+        id: DisplayId,
+        token: u64,
+        on_take: impl FnOnce(u64) -> Option<String>,
+    ) -> Option<Finishing<'_, R>> {
         let mut all = self.lock();
         match all.slots.get(&id) {
             Some(Slot::Active { token: t, .. }) if *t == token => {}
             _ => return None,
         }
         match all.slots.remove(&id) {
-            Some(Slot::Active { recording, .. }) => {
+            Some(Slot::Active { token, recording }) => {
+                let privacy_failure = on_take(token);
                 all.in_flight += 1;
                 Some(Finishing {
                     shared: self,
                     id,
                     recording: Some(recording),
+                    privacy_failure,
                 })
             }
             _ => None,
         }
     }
 
-    /// Refuse new starts, cancel those in flight, initialize the shared
-    /// shutdown deadline on the first call, and take out every active
-    /// recording wrapped in `Finishing`. Repeating it finds nothing new and
-    /// returns the same shared deadline so `on_app_quit` never waits a second
-    /// full budget after `applicationShouldTerminate` already timed out.
-    pub(super) fn begin_shutdown_with(&self, budget: Duration) -> (Vec<Finishing<'_, R>>, Instant) {
+    #[cfg(test)]
+    pub(super) fn take_token(&self, id: DisplayId, token: u64) -> Option<Finishing<'_, R>> {
+        self.take_token_under_lock(id, token, |_| None)
+    }
+
+    pub(super) fn begin_shutdown_under_lock(
+        &self,
+        budget: Duration,
+        mut on_take: impl FnMut(DisplayId, u64) -> Option<String>,
+    ) -> (Vec<Finishing<'_, R>>, Instant) {
         let mut all = self.lock();
         all.shutting_down = true;
         let deadline = *all
@@ -241,12 +285,14 @@ impl<R> Shared<R> {
         let ids: Vec<DisplayId> = all.slots.keys().copied().collect();
         for id in ids {
             match all.slots.remove(&id) {
-                Some(Slot::Active { recording, .. }) => {
+                Some(Slot::Active { token, recording }) => {
+                    let privacy_failure = on_take(id, token);
                     all.in_flight += 1;
                     taken.push(Finishing {
                         shared: self,
                         id,
                         recording: Some(recording),
+                        privacy_failure,
                     });
                 }
                 Some(Slot::Starting { token, .. }) => {
@@ -262,6 +308,11 @@ impl<R> Shared<R> {
             }
         }
         (taken, deadline)
+    }
+
+    #[cfg(test)]
+    pub(super) fn begin_shutdown_with(&self, budget: Duration) -> (Vec<Finishing<'_, R>>, Instant) {
+        self.begin_shutdown_under_lock(budget, |_, _| None)
     }
 
     #[cfg(test)]
@@ -299,18 +350,23 @@ impl<R> Ticket<'_, R> {
             )
     }
 
-    /// Make the recording active, unless the start was cancelled or the app
-    /// is quitting. On `Err(recording)`, the `Starting` slot and `in_flight`
-    /// count stay active until `Ticket` drops after teardown finishes.
-    pub(super) fn promote(&self, recording: R) -> Result<(), R> {
+    pub(super) fn promote_under_lock<T>(
+        &self,
+        mut recording: R,
+        on_promote: impl FnOnce(&mut R) -> Result<T, String>,
+    ) -> Result<T, PromoteError<R>> {
         let mut all = self.shared.lock();
         let ours = matches!(
             all.slots.get(&self.id),
             Some(Slot::Starting { token, cancelled: false, .. }) if *token == self.token
         );
         if !ours || all.shutting_down {
-            return Err(recording);
+            return Err(PromoteError::Cancelled(recording));
         }
+        let outcome = match on_promote(&mut recording) {
+            Ok(outcome) => outcome,
+            Err(reason) => return Err(PromoteError::Rejected { recording, reason }),
+        };
         all.slots.insert(
             self.id,
             Slot::Active {
@@ -318,7 +374,15 @@ impl<R> Ticket<'_, R> {
                 recording: Arc::new(Mutex::new(Some(recording))),
             },
         );
-        Ok(())
+        Ok(outcome)
+    }
+
+    #[cfg(test)]
+    pub(super) fn promote(&self, recording: R) -> Result<(), R> {
+        self.promote_under_lock(recording, |_| Ok(()))
+            .map_err(|err| match err {
+                PromoteError::Cancelled(r) | PromoteError::Rejected { recording: r, .. } => r,
+            })
     }
 }
 
@@ -338,6 +402,10 @@ impl<R> Drop for Ticket<'_, R> {
 }
 
 impl<R> Finishing<'_, R> {
+    pub(super) fn take_privacy_failure(&mut self) -> Option<String> {
+        self.privacy_failure.take()
+    }
+
     pub(super) fn take_recording(&mut self) -> R {
         self.recording
             .take()

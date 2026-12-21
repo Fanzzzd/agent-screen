@@ -11,11 +11,13 @@ use crate::protocol::{
 use crate::session::Session;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
+use tokio_util::sync::CancellationToken;
 
 pub(super) async fn create_display(
     p: CreateDisplayParams,
     session: &Session,
     control: &Control,
+    cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
     let title = p.title.unwrap_or_else(|| session.folder.clone());
     let new = p.new.unwrap_or(false);
@@ -38,7 +40,7 @@ pub(super) async fn create_display(
     let turns = Some(control.ledger().orphan_turns(&session.key)).filter(|t| !t.is_empty());
     let has_turns = turns.is_some();
     let reply = control
-        .call(
+        .call_cancellable(
             ControlMethod::CreateDisplay,
             &CreateDisplayRequest {
                 session_key: session.key.clone(),
@@ -50,6 +52,7 @@ pub(super) async fn create_display(
                 adopt_groups: groups,
                 turns,
             },
+            cancel,
         )
         .await?;
     let reused = reply.get("reused").and_then(Value::as_bool) == Some(true);
@@ -99,6 +102,7 @@ pub(super) async fn use_display(
     p: UseDisplayParams,
     session: &Session,
     control: &Control,
+    cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
     if p.screen.is_some() && p.screen_id.is_some() {
         return Err(ControlError::invalid(
@@ -114,10 +118,10 @@ pub(super) async fn use_display(
                 "pass phone, or screen or screen_id, not both",
             ));
         }
-        return use_phone(p, session, control, title, purpose, expect_seconds).await;
+        return use_phone(p, session, control, title, purpose, expect_seconds, cancel).await;
     }
     let reply = control
-        .call(
+        .call_cancellable(
             ControlMethod::UseDisplay,
             &UseScreenDisplayRequest {
                 session_key: session.key.clone(),
@@ -128,6 +132,7 @@ pub(super) async fn use_display(
                 purpose,
                 expect_seconds,
             },
+            cancel,
         )
         .await?;
     let reused = reply.get("reused").and_then(Value::as_bool) == Some(true);
@@ -187,9 +192,10 @@ async fn use_phone(
     title: String,
     purpose: Option<String>,
     expect_seconds: Option<u64>,
+    cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
     let reply = control
-        .call(
+        .call_cancellable(
             ControlMethod::UseDisplay,
             &UsePhoneDisplayRequest {
                 session_key: session.key.clone(),
@@ -202,6 +208,7 @@ async fn use_phone(
                 purpose,
                 expect_seconds,
             },
+            cancel,
         )
         .await?;
     let reused = reply.get("reused").and_then(Value::as_bool) == Some(true);
@@ -264,17 +271,19 @@ async fn use_phone(
 pub(super) async fn record_display(
     p: RecordDisplayParams,
     control: &Control,
+    cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
     let method = match p.action {
         RecordActionParam::Start => ControlMethod::RecordStart,
         RecordActionParam::Stop => ControlMethod::RecordStop,
     };
     let reply = control
-        .call(
+        .call_cancellable(
             method,
             &DisplayOnlyRequest {
                 display_id: p.display_id.0,
             },
+            cancel,
         )
         .await?;
     Ok(Output::Object(Value::Object(reply)))
@@ -283,13 +292,15 @@ pub(super) async fn record_display(
 pub(super) async fn end_display(
     p: EndDisplayParams,
     control: &Control,
+    cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
     let reply = control
-        .call(
+        .call_cancellable(
             ControlMethod::EndDisplay,
             &DisplayOnlyRequest {
                 display_id: p.display_id.0,
             },
+            cancel,
         )
         .await?;
     Ok(Output::Object(end_reply_output(&reply)))

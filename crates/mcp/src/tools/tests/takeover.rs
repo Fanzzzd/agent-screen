@@ -5,6 +5,7 @@ use crate::tools::takeover::{
 };
 use crate::tools::{Output, definitions};
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 #[test]
 fn a_help_request_says_how_the_user_answered() {
@@ -265,7 +266,9 @@ async fn a_done_signal_comes_from_one_call_with_its_id_and_screenshot() {
         ("screenshot", Ok(shot())),
         ("waitForControl", Ok(may_be_done(4))),
     ]);
-    let (out, image) = wait_for_control(&control, 7, Some(20.0)).await.unwrap();
+    let (out, image) = wait_for_control(&control, 7, Some(20.0), &CancellationToken::new())
+        .await
+        .unwrap();
     assert_eq!(out["state"], "user_may_be_done");
     assert_eq!(out["signal_id"], 3);
     assert_eq!(image.unwrap()["type"], "image");
@@ -275,7 +278,9 @@ async fn a_done_signal_comes_from_one_call_with_its_id_and_screenshot() {
 #[tokio::test]
 async fn a_done_signal_without_a_screenshot_still_tells_the_news() {
     let (control, called) = scripted(vec![("waitForControl", Ok(may_be_done(3)))]);
-    let (out, image) = wait_for_control(&control, 7, Some(20.0)).await.unwrap();
+    let (out, image) = wait_for_control(&control, 7, Some(20.0), &CancellationToken::new())
+        .await
+        .unwrap();
     assert_eq!(out["state"], "user_may_be_done");
     assert!(image.is_none());
     assert_eq!(*called.lock(), ["waitForControl"]);
@@ -286,7 +291,7 @@ async fn a_done_signal_without_a_screenshot_still_tells_the_news() {
 #[tokio::test]
 async fn a_display_that_ends_during_the_wait_is_not_user_may_be_done() {
     let (control, _) = scripted(vec![("waitForControl", Err("display 7 ended"))]);
-    let error = wait_for_control(&control, 7, Some(20.0))
+    let error = wait_for_control(&control, 7, Some(20.0), &CancellationToken::new())
         .await
         .expect_err("the display's end, not user_may_be_done");
     assert!(error.to_string().contains("ended"), "{error}");
@@ -299,7 +304,9 @@ async fn a_keep_is_the_waits_answer_and_carries_no_screenshot() {
     let mut kept = json!({ "resolution": "kept", "request": "control", "outcome": "kept" });
     kept["screenshot"] = shot();
     let (control, _) = scripted(vec![("waitForControl", Ok(kept))]);
-    let (out, image) = wait_for_control(&control, 7, Some(20.0)).await.unwrap();
+    let (out, image) = wait_for_control(&control, 7, Some(20.0), &CancellationToken::new())
+        .await
+        .unwrap();
     assert_eq!(out["control"], "user");
     assert_eq!(out["kept"], true);
     assert!(image.is_none());
@@ -324,11 +331,13 @@ async fn a_refused_resume_asks_the_user_nothing() {
             ("waitForControl", Ok(may_be_done(9))),
         ]);
         let args = json!({ "display_id": 7, "resume": "The inbox shows.", "signal_id": 3 });
-        let Output::Object(out) =
-            request_control(decode(args.as_object().unwrap()).unwrap(), &control)
-                .await
-                .unwrap()
-        else {
+        let Output::Object(out) = request_control(
+            decode(args.as_object().unwrap()).unwrap(),
+            &control,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap() else {
             panic!("an object");
         };
         assert_eq!(out["control"], "user", "{out}");
@@ -345,10 +354,13 @@ async fn resume_never_falls_through_to_wait_for_control() {
         Ok(json!({ "resumed": false, "refused": "notInTakeover" })),
     )]);
     let args = json!({ "display_id": 7, "resume": "The inbox shows.", "signal_id": 3 });
-    let Output::Object(out) = request_control(decode(args.as_object().unwrap()).unwrap(), &control)
-        .await
-        .unwrap()
-    else {
+    let Output::Object(out) = request_control(
+        decode(args.as_object().unwrap()).unwrap(),
+        &control,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap() else {
         panic!("an object");
     };
     assert_eq!(out["control"], "agent", "{out}");
@@ -365,7 +377,12 @@ async fn request_control_rejects_mixing_user_instruction_with_resume() {
         "resume": "The inbox shows.",
         "signal_id": 3
     });
-    let Err(err) = request_control(decode(args.as_object().unwrap()).unwrap(), &control).await
+    let Err(err) = request_control(
+        decode(args.as_object().unwrap()).unwrap(),
+        &control,
+        &CancellationToken::new(),
+    )
+    .await
     else {
         panic!("mixed user_instruction + resume must fail");
     };

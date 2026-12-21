@@ -82,6 +82,14 @@ pub(crate) async fn handle_request(
         | ControlMethod::RequestControl
         | ControlMethod::WithdrawControlRequest
         | ControlMethod::WaitForControl => handle_takeover(&core, connection, parsed, &args).await,
+        ControlMethod::CancelWaitForControl => {
+            let wait_id = args
+                .opt_u64("waitId")
+                .ok_or_else(|| ControlError::invalid("waitId is required"))?;
+            Ok(obj(
+                json!({ "cancelled": core.cancel_wait(connection, wait_id) }),
+            ))
+        }
         ControlMethod::AppNotesGet | ControlMethod::AppNotesSet | ControlMethod::AppNotesDelete => {
             handle_app_notes(parsed, &args)
         }
@@ -660,31 +668,47 @@ async fn handle_takeover(
                 );
             let deadline =
                 tokio::time::Instant::now() + std::time::Duration::from_secs_f64(wait_secs);
-            loop {
+            let reg = args
+                .opt_u64("waitId")
+                .map(|wait_id| (wait_id, core.register_wait(connection, wait_id)));
+            let outcome = loop {
                 let notified = display.takeover_notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
 
                 if core.get_display(id).is_none() || display.is_closing() {
-                    return Ok(obj(json!({ "resolution": "ended" })));
+                    break Ok(obj(json!({ "resolution": "ended" })));
                 }
                 let (in_takeover, has_help, last_resolution) = display.takeover_snapshot();
                 if !in_takeover {
                     let resolution = last_resolution.unwrap_or("handedBack");
-                    return Ok(obj(json!({ "resolution": resolution })));
+                    break Ok(obj(json!({ "resolution": resolution })));
                 }
                 if tokio::time::Instant::now() >= deadline {
                     let mut out = obj(json!({ "resolution": "timedOut" }));
                     if has_help {
                         out.insert("request".into(), json!("help"));
                     }
-                    return Ok(out);
+                    break Ok(out);
                 }
+                let cancelled = async {
+                    if let Some((_, (_, ref tok))) = reg {
+                        tok.cancelled().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
                 tokio::select! {
+                    biased;
+                    () = cancelled => break Err(ControlError::failed("the wait was cancelled")),
                     () = &mut notified => {}
                     () = tokio::time::sleep_until(deadline) => {}
                 }
+            };
+            if let Some((wait_id, (seq, _))) = reg {
+                core.finish_wait(connection, wait_id, seq);
             }
+            outcome
         }
         _ => Err(ControlError::invalid("unexpected takeover method")),
     }

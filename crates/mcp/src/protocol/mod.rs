@@ -59,6 +59,7 @@ pub enum ControlMethod {
     RequestControl,
     WithdrawControlRequest,
     WaitForControl,
+    CancelWaitForControl,
     AppNotesGet,
     AppNotesSet,
     AppNotesDelete,
@@ -213,6 +214,7 @@ impl ControlMethod {
                 | Self::RequestControl
                 | Self::WithdrawControlRequest
                 | Self::WaitForControl
+                | Self::CancelWaitForControl
                 | Self::SetDisposition
                 | Self::WindowAccess
                 | Self::ListWindows
@@ -343,6 +345,7 @@ impl ControlMethod {
             | Self::CreateDisplay
             | Self::UseDisplay
             | Self::CancelWaitForChange
+            | Self::CancelWaitForControl
             | Self::ReportContext
             | Self::FileReport
             | Self::ResetPermissions

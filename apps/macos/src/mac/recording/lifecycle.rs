@@ -3,8 +3,9 @@ use super::completion::{
     cleanup_partial_output, defer_unlink_after_terminal, defer_wait_after_terminal, detach_output,
     stop_stream, wait_for_terminal_with, write_timeline_footer,
 };
-use super::sound::{Sound, finish_sound, start_sound, stop_sound_stream};
-use super::state::Finishing;
+use super::privacy::{self, redacted_filter};
+use super::sound::{Sound, SoundControl, finish_sound, start_sound, stop_sound_stream};
+use super::state::{Finishing, PromoteError};
 use super::{Done, LONGEST, PartialFiles, RECORDINGS, StartTicket, folder};
 use agent_screen_model::model::DisplayId;
 use agent_screen_model::recording_playback::{self, Size};
@@ -18,12 +19,26 @@ use screencapturekit::recording_output::{
 use serde_json::{Value, json};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+#[derive(Clone)]
+pub(super) struct VideoControl {
+    pub(super) id: DisplayId,
+    pub(super) stream: SCStream,
+    pub(super) redacted: SCContentFilter,
+    pub(super) running: Arc<AtomicBool>,
+    pub(super) privacy_failure: Arc<Mutex<Option<String>>>,
+}
+
 pub(super) struct Recording {
+    id: DisplayId,
     sound: Option<Sound>,
     stream: SCStream,
+    redacted: SCContentFilter,
+    running: Arc<AtomicBool>,
+    privacy_failure: Arc<Mutex<Option<String>>>,
     output: SCRecordingOutput,
     video: PathBuf,
     timeline: PathBuf,
@@ -38,7 +53,87 @@ pub(super) struct Recording {
     actions: usize,
 }
 
+impl Recording {
+    pub(super) fn privacy_targets(&self) -> (VideoControl, Option<SoundControl>) {
+        (
+            VideoControl {
+                id: self.id,
+                stream: self.stream.clone(),
+                redacted: self.redacted.clone(),
+                running: self.running.clone(),
+                privacy_failure: self.privacy_failure.clone(),
+            },
+            self.sound.as_ref().map(Sound::control),
+        )
+    }
+}
+
 const CANCELLED: &str = "the recording was cancelled before it started";
+
+fn initial_video_stream(
+    id: DisplayId,
+    pixels: (u32, u32),
+    redacted: &SCContentFilter,
+    started_redacted: bool,
+) -> Result<SCStream, String> {
+    let filter = if started_redacted {
+        redacted.clone()
+    } else {
+        crate::mac::screenshot::filter(id)?.0
+    };
+    let configuration = SCStreamConfiguration::new()
+        .with_width(pixels.0)
+        .with_height(pixels.1)
+        .with_pixel_format(PixelFormat::BGRA)
+        .with_minimum_frame_interval(&CMTime::new(1, 30))
+        .with_shows_cursor(false)
+        .with_queue_depth(6);
+    SCStream::new(&filter, &configuration).map_err(|e| e.to_string())
+}
+
+fn apply_pre_start_privacy(
+    id: DisplayId,
+    stream: &SCStream,
+    redacted: &SCContentFilter,
+    started_redacted: &mut bool,
+) -> Result<u64, String> {
+    let snap = privacy::snapshot(id);
+    if !*started_redacted && snap.active {
+        stream
+            .update_content_filter(redacted)
+            .map_err(|e| format!("Takeover privacy blackout before recording start failed: {e}"))?;
+        *started_redacted = true;
+    }
+    Ok(snap.epoch)
+}
+
+fn recording_startup_compromised(
+    id: DisplayId,
+    started_redacted: bool,
+    capture_epoch: u64,
+) -> bool {
+    !started_redacted && privacy::snapshot(id).epoch != capture_epoch
+}
+
+fn recording_callbacks(
+    id: DisplayId,
+    began: &Arc<Mutex<Option<Instant>>>,
+    sink: super::completion::CallbackSink,
+) -> RecordingCallbacks {
+    let failed_sink = sink.clone();
+    let start_mark = began.clone();
+    RecordingCallbacks::new()
+        .on_start(move || {
+            start_mark.lock().get_or_insert_with(Instant::now);
+        })
+        .on_fail(move |error| {
+            tracing::warn!("recording of display {id} failed: {error}");
+            failed_sink.complete(Err(error));
+        })
+        .on_finish(move || {
+            sink.complete(Ok(()));
+        })
+}
 
 /// Start recording the display reserved by `ticket`, whose label names the
 /// files. Blocking.
@@ -56,32 +151,13 @@ pub(crate) fn start_reserved(
 
     let bounds = crate::mac::cg::display_bounds(id);
     let pixels = capture_pixels(id, bounds.width, bounds.height);
-    let (filter, _) = crate::mac::screenshot::filter(id)?;
-    let configuration = SCStreamConfiguration::new()
-        .with_width(pixels.0)
-        .with_height(pixels.1)
-        .with_pixel_format(PixelFormat::BGRA)
-        .with_minimum_frame_interval(&CMTime::new(1, 30))
-        .with_shows_cursor(false)
-        .with_queue_depth(6);
-    let stream = SCStream::new(&filter, &configuration).map_err(|e| e.to_string())?;
+    let redacted = redacted_filter(id)?;
+    let mut started_redacted = privacy::snapshot(id).active;
+    let stream = initial_video_stream(id, pixels, &redacted, started_redacted)?;
     let (output_configuration, codec) = output_configuration(&video)?;
     let began = Arc::new(Mutex::new(None));
     let (sink, cb_handle, finished) = CallbackHandle::new();
-    let failed_sink = sink.clone();
-    let finish_sink = sink;
-    let start_mark = began.clone();
-    let callbacks = RecordingCallbacks::new()
-        .on_start(move || {
-            start_mark.lock().get_or_insert_with(Instant::now);
-        })
-        .on_fail(move |error| {
-            tracing::warn!("recording of display {id} failed: {error}");
-            failed_sink.complete(Err(error));
-        })
-        .on_finish(move || {
-            finish_sink.complete(Ok(()));
-        });
+    let callbacks = recording_callbacks(id, &began, sink);
     let output = SCRecordingOutput::new_with_delegate(&output_configuration, callbacks)
         .ok_or("ScreenCaptureKit wouldn't make a recording output")?;
     stream
@@ -96,7 +172,25 @@ pub(crate) fn start_reserved(
         height: bounds.height,
     };
     let (writer, mut partial) = open_timeline(&timeline, &video, logical, pixels, codec)?;
-    if let Err(error) = stream.start_capture() {
+    let capture_epoch = match apply_pre_start_privacy(id, &stream, &redacted, &mut started_redacted)
+    {
+        Ok(epoch) => epoch,
+        Err(error) => {
+            abandon_timeline(writer, &mut partial, &timeline);
+            detach_output(&stream, &output);
+            return Err(error);
+        }
+    };
+    let start_abort = match stream.start_capture() {
+        Err(error) => Some(error.to_string()),
+        Ok(()) if ticket.0.is_cancelled() => Some(CANCELLED.into()),
+        Ok(()) if recording_startup_compromised(id, started_redacted, capture_epoch) => Some(
+            "Takeover started while recording was initializing; recording aborted to protect privacy"
+                .into(),
+        ),
+        Ok(()) => None,
+    };
+    if let Some(reason) = start_abort {
         abandon_timeline(writer, &mut partial, &timeline);
         cleanup_partial_output(
             stream,
@@ -106,22 +200,9 @@ pub(crate) fn start_reserved(
             video,
             Duration::from_secs(5),
         );
-        return Err(error.to_string());
+        return Err(reason);
     }
-    if ticket.0.is_cancelled() {
-        // Stop video immediately without starting the blocking sound stream.
-        abandon_timeline(writer, &mut partial, &timeline);
-        cleanup_partial_output(
-            stream,
-            output,
-            finished,
-            cb_handle,
-            video,
-            Duration::from_secs(5),
-        );
-        return Err(CANCELLED.into());
-    }
-    let sound = match start_sound(id, &sound_file) {
+    let sound = match start_sound(id, &sound_file, redacted.clone(), started_redacted) {
         Ok(sound) => Some(sound),
         Err(error) => {
             tracing::warn!("recording of display {id} has no sound: {error}");
@@ -133,8 +214,12 @@ pub(crate) fn start_reserved(
         video.display()
     );
     let recording = Recording {
+        id,
         sound,
         stream,
+        redacted,
+        running: Arc::new(AtomicBool::new(true)),
+        privacy_failure: Arc::new(Mutex::new(None)),
         output,
         video: video.clone(),
         timeline: timeline.clone(),
@@ -147,14 +232,24 @@ pub(crate) fn start_reserved(
         cb_handle,
         actions: 0,
     };
-    if let Err(recording) = ticket.0.promote(recording) {
-        discard(recording);
-        partial.keep();
-        return Err(CANCELLED.into());
-    }
+    let token = ticket.0.token;
+    let pending_drain = match ticket.0.promote_under_lock(recording, |_| {
+        privacy::try_attach_for_promote(id, token, started_redacted, capture_epoch)
+    }) {
+        Ok(drain) => drain,
+        Err(err) => {
+            let (recording, reason) = match err {
+                PromoteError::Cancelled(r) => (r, CANCELLED.into()),
+                PromoteError::Rejected { recording, reason } => (recording, reason),
+            };
+            discard(recording);
+            partial.keep();
+            return Err(reason);
+        }
+    };
+    pending_drain.dispatch();
     partial.keep();
     // Stop a forgotten recording, if it is still this one.
-    let token = ticket.0.token;
     drop(ticket);
     stop_when_forgotten(id, token);
     Ok((video, timeline, codec))
@@ -277,7 +372,9 @@ fn open_timeline(
 fn stop_when_forgotten(id: DisplayId, token: u64) {
     std::thread::spawn(move || {
         std::thread::sleep(LONGEST);
-        if let Some(active) = RECORDINGS.take_token(id, token) {
+        if let Some(active) =
+            RECORDINGS.take_token_under_lock(id, token, |tok| privacy::detach_recording(id, tok))
+        {
             tracing::info!(
                 "recording of display {id} reached {} min; stopping it",
                 LONGEST.as_secs() / 60
@@ -296,6 +393,7 @@ fn discard(recording: Recording) {
     let Recording {
         sound,
         stream,
+        running,
         output,
         video,
         timeline,
@@ -304,12 +402,11 @@ fn discard(recording: Recording) {
         cb_handle,
         ..
     } = recording;
+    running.store(false, Ordering::Release);
     std::thread::scope(|scope| {
         let sound_handle = sound.map(|sound| {
             scope.spawn(move || {
-                sound
-                    .running
-                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                sound.running.store(false, Ordering::Release);
                 cleanup_partial_output(
                     sound.stream,
                     sound.output,
@@ -342,9 +439,7 @@ fn begin_sound_stop(sound: Sound) -> SoundHandoffSlot {
     // Stop the sound follower immediately BEFORE spawning so even if
     // thread creation fails, the follower exits and releases its stream
     // clone instead of polling forever.
-    sound
-        .running
-        .store(false, std::sync::atomic::Ordering::Relaxed);
+    sound.running.store(false, Ordering::Release);
     let slot: SoundHandoffSlot = Arc::new((Mutex::new(SoundHandoff::Pending), Condvar::new()));
     let worker_slot = slot.clone();
     let stop_guard = RECORDINGS.track_in_flight();
@@ -466,11 +561,39 @@ fn finish_sound_handoff(
     }
 }
 
+fn discard_for_privacy(
+    mut done: Done,
+    reason: String,
+    timed_out: bool,
+    (finished, cb_handle, mut writer): (
+        mpsc::Receiver<Result<(), String>>,
+        CallbackHandle,
+        BufWriter<std::fs::File>,
+    ),
+    (sound_handoff, video_began): (Option<SoundHandoffSlot>, Option<Instant>),
+) -> Done {
+    if timed_out {
+        defer_unlink_after_terminal(finished, done.video.clone(), cb_handle);
+    } else {
+        cb_handle.release_sender();
+        super::discard(&done.video);
+    }
+    write_timeline_footer(&mut writer, &done.video, done.seconds, false);
+    let (_, _, sound_problem) =
+        finish_sound_handoff(sound_handoff, &done.video, video_began, false);
+    done.problem = Some(reason);
+    done.sound_problem = sound_problem;
+    done
+}
+
 pub(super) fn finish(mut active: Finishing<'_, Recording>) -> Done {
     let id = active.id;
+    let tracker_failure = active.take_privacy_failure();
     let Recording {
         sound,
         stream,
+        running,
+        privacy_failure,
         output,
         video,
         timeline,
@@ -483,6 +606,8 @@ pub(super) fn finish(mut active: Finishing<'_, Recording>) -> Done {
         actions,
         ..
     } = active.take_recording();
+    let privacy_problem = privacy_failure.lock().clone().or(tracker_failure);
+    running.store(false, Ordering::Release);
     let last_clock = recorded_seconds(&began, &output).unwrap_or(0.0);
     let sound_handoff = sound.map(begin_sound_stop);
     detach_output(&stream, &output);
@@ -491,6 +616,27 @@ pub(super) fn finish(mut active: Finishing<'_, Recording>) -> Done {
     if let Err(error) = writer.flush() {
         timeline_failed = true;
         tracing::warn!("timeline flush: {error}");
+    }
+    let video_began = *began.lock();
+    let mut done = Done {
+        codec,
+        video,
+        timeline,
+        seconds,
+        actions,
+        problem: None,
+        heard: Vec::new(),
+        left_out: Vec::new(),
+        sound_problem: None,
+    };
+    if let Some(reason) = privacy_problem {
+        return discard_for_privacy(
+            done,
+            reason,
+            matches!(video_wait, Err(mpsc::RecvTimeoutError::Timeout)),
+            (finished, cb_handle, writer),
+            (sound_handoff, video_began),
+        );
     }
     let problem = match video_wait {
         Ok(Ok(())) => {
@@ -510,20 +656,15 @@ pub(super) fn finish(mut active: Finishing<'_, Recording>) -> Done {
                 .shutdown_deadline()
                 .is_some_and(|dl| Instant::now() >= dl);
             if !shutdown_expired {
-                let video_began = *began.lock();
-                let sound_problem = if sound_handoff.is_some() {
-                    Some("waiting for the video to finish before merging sound".into())
+                done.sound_problem = Some(if sound_handoff.is_some() {
+                    "waiting for the video to finish before merging sound".into()
                 } else {
-                    Some("the sound stream didn't start".into())
-                };
-                // Hand `writer` and `sound_handoff` to the late-video watcher
-                // so it writes the accurate `complete` flag AND muxes audio
-                // once the late writer finishes (including when Quit extends
-                // the wait past 5 s).
+                    "the sound stream didn't start".into()
+                });
                 defer_wait_after_terminal(
                     finished,
                     cb_handle,
-                    video.clone(),
+                    done.video.clone(),
                     writer,
                     seconds,
                     timeline_failed,
@@ -534,46 +675,30 @@ pub(super) fn finish(mut active: Finishing<'_, Recording>) -> Done {
                     "recorded display {id}: {:.1} s, {} actions (video finalizing in background), {}",
                     seconds,
                     actions,
-                    video.display()
+                    done.video.display()
                 );
-                return Done {
-                    codec,
-                    video,
-                    timeline,
-                    seconds,
-                    actions,
-                    problem: Some("the video took more than 5 s to finish writing".into()),
-                    heard: Vec::new(),
-                    left_out: Vec::new(),
-                    sound_problem,
-                };
+                done.problem = Some("the video took more than 5 s to finish writing".into());
+                return done;
             }
             cb_handle.release_sender();
             Some("the video took more than 5 s to finish writing".into())
         }
     };
     let complete = !timeline_failed && problem.is_none();
-    write_timeline_footer(&mut writer, &video, seconds, complete);
-    let video_began = *began.lock();
+    write_timeline_footer(&mut writer, &done.video, seconds, complete);
     let (heard, left_out, sound_problem) =
-        finish_sound_handoff(sound_handoff, &video, video_began, problem.is_none());
+        finish_sound_handoff(sound_handoff, &done.video, video_began, problem.is_none());
     tracing::info!(
         "recorded display {id}: {:.1} s, {} actions, sound of {heard:?}, {}",
         seconds,
         actions,
-        video.display()
+        done.video.display()
     );
-    Done {
-        codec,
-        video,
-        timeline,
-        seconds,
-        actions,
-        problem,
-        heard,
-        left_out,
-        sound_problem,
-    }
+    done.problem = problem;
+    done.heard = heard;
+    done.left_out = left_out;
+    done.sound_problem = sound_problem;
+    done
 }
 
 /// Local time as 2026-10-15 02-30-05, for file names.

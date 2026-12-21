@@ -13,8 +13,9 @@ use super::launch::launch_app;
 use super::queue::input_queue_action;
 use super::screenshot::{record_start, record_stop, screenshot, settle_screenshot};
 use super::takeover::{
-    agent_ready, answer_help, file_report, report_context, request_control, request_help,
-    reset_permissions, wait_for_control, withdraw_control_request, withdraw_help,
+    agent_ready, answer_help, cancel_wait_for_control, file_report, report_context,
+    request_control, request_help, reset_permissions, wait_for_control, withdraw_control_request,
+    withdraw_help,
 };
 use super::user_display::{
     DisplayBinding, is_user_display, live_user_display_guard, use_display, user_displays_off,
@@ -374,12 +375,13 @@ async fn route_plain(
         ControlMethod::WaitForChange => wait_for_change(core, connection, p, cx).await,
         ControlMethod::CancelWaitForChange => cancel_wait_for_change(connection, p),
         ControlMethod::LaunchApp => launch_app(core, p, cx).await,
-        other => route_help(core, other, p, cx).await,
+        other => route_help(core, connection, other, p, cx).await,
     }
 }
 
 async fn route_help(
     core: &Entity<Core>,
+    connection: u64,
     method: ControlMethod,
     p: &Args<'_>,
     cx: &mut AsyncApp,
@@ -395,7 +397,8 @@ async fn route_help(
         ControlMethod::RequestControl => request_control(core, p, cx),
         ControlMethod::WindowAccess => window_access(core, p, cx).await,
         ControlMethod::WithdrawControlRequest => withdraw_control_request(core, p, cx),
-        ControlMethod::WaitForControl => wait_for_control(core, p, cx).await,
+        ControlMethod::WaitForControl => wait_for_control(core, connection, p, cx).await,
+        ControlMethod::CancelWaitForControl => cancel_wait_for_control(connection, p),
         other => Err(ControlError::invalid(format!(
             "unknown method {}",
             other.as_ref()

@@ -114,8 +114,11 @@ fn test(made: &mut Vec<String>) -> Result<()> {
         format!("{times:?} of {seconds} s"),
     );
     check(
-        "a click keeps its coordinates and typing its text",
-        lines[0]["x"] == 640 && lines[0]["y"] == 400 && lines[1]["text"] == "12",
+        "a click keeps its coordinates and typing records char count without plaintext",
+        lines[0]["x"] == 640
+            && lines[0]["y"] == 400
+            && lines[1]["chars"] == 2
+            && lines[1].get("text").is_none(),
         format!("{} {}", lines[0], lines[1]),
     );
     let info = probe(&["video", &video])?;

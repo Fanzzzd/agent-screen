@@ -16,6 +16,7 @@ use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 /// The client as `initialize` named it, or the request's `_meta` for a
 /// client on MCP 2026-07-28.
@@ -373,8 +374,8 @@ fn account() -> Option<String> {
 }
 
 /// Run `report_issue`: redact, check for duplicates and fixes once the user
-/// has agreed to reports, then send. `cancelled` resolves when the client
-/// cancels the call.
+/// has agreed to reports, then send. `cancel` fires when the client cancels
+/// the call.
 #[expect(
     clippy::too_many_arguments,
     reason = "report_issue entrypoint wires the MCP tool dependencies explicitly"
@@ -387,15 +388,16 @@ pub async fn run(
     diagnostics: Value,
     github: &GitHub,
     sender: &dyn Sender,
-    cancelled: crate::tools::Cancelled,
+    cancel: CancellationToken,
 ) -> Result<Value, ControlError> {
     let draft = crate::tools::decode::<crate::tools::ReportIssueParams>(args)?.into_draft()?;
     let context = control
-        .call(
+        .call_cancellable(
             ControlMethod::ReportContext,
             &ReportContextRequest {
                 session_key: session.key.clone(),
             },
+            &cancel,
         )
         .await?;
     let Prepared {
@@ -420,7 +422,7 @@ pub async fn run(
     // opened a report from the card: before that nothing leaves the Mac.
     // Without an answer the report goes on, saying the check couldn't run.
     let (found, latest, checked) = if consent {
-        look_up(github, &report.fingerprint, cancelled).await?
+        look_up(github, &report.fingerprint, &cancel).await?
     } else {
         (
             Vec::new(),
@@ -479,7 +481,14 @@ pub async fn run(
         agent,
         session_key: session.key.clone(),
     };
-    let sent = sender.send(control, &out).await?;
+    if cancel.is_cancelled() {
+        return Err(ControlError::cancelled());
+    }
+    let sent = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(ControlError::cancelled()),
+        sent = sender.send(control, &out) => sent?,
+    };
     let (status, note) = sent_status(&sent);
     let mut result = outcome(status, &out.report, Some(&checked), &note);
     result["sender"] = json!(sender.name());
@@ -581,12 +590,13 @@ fn finish(mut out: Value, pipe: Option<&str>, version: &str) -> Value {
 async fn look_up(
     github: &GitHub,
     fingerprint: &str,
-    cancelled: crate::tools::Cancelled,
+    cancel: &CancellationToken,
 ) -> Result<(Vec<Found>, Option<String>, String), ControlError> {
     let lookups = async { tokio::join!(github.search(fingerprint), github.latest_release()) };
     let (found, latest) = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(ControlError::cancelled()),
         both = lookups => both,
-        () = cancelled => return Err(ControlError::new("failed", "the call was cancelled")),
     };
     let checked = match (&found, &latest) {
         (Ok(_), Ok(_)) => "checked".to_string(),

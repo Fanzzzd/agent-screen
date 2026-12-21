@@ -438,6 +438,14 @@ pub struct WaitForControlRequest {
     pub display_id: i64,
     pub timeout_seconds: Option<f64>,
     pub done_signals: bool,
+    pub wait_id: u64,
+}
+
+/// Request for `cancelWaitForControl`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelWaitForControlRequest {
+    pub wait_id: u64,
 }
 
 /// Request for `appNotesGet` (omit `bundleId` to list all notes).

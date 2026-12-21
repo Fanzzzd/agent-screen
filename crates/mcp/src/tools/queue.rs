@@ -1,16 +1,22 @@
+use super::Output;
 use super::args::{parse_expect_seconds, parse_purpose};
 use super::schema::apps::{AppNotesActionParam, AppNotesParams};
 use super::schema::input_queue::{InputQueueActionParam, InputQueueParams};
-use super::{Cancelled, Output};
 use crate::control::{self, Control, ControlError, Object};
 use crate::protocol::{
     AppNotesDeleteRequest, AppNotesGetRequest, AppNotesSetRequest, ControlMethod, InputQueueRequest,
 };
 use crate::session::Session;
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
-pub(super) async fn get_diagnostics() -> Output {
-    Output::Object(diagnostics().await)
+pub(super) async fn get_diagnostics(cancel: &CancellationToken) -> Result<Output, ControlError> {
+    let report = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(ControlError::cancelled()),
+        report = diagnostics() => report,
+    };
+    Ok(Output::Object(report))
 }
 
 async fn diagnostics() -> Value {
@@ -28,10 +34,14 @@ pub(crate) async fn report_issue(
     control: &Control,
     client: crate::report::ClientInfo,
     pipe: Value,
-    cancelled: Cancelled,
+    cancel: CancellationToken,
 ) -> Result<Value, ControlError> {
     let (github, sender) = (crate::report::GitHub::new(), crate::report::sender());
-    let mut diagnostics = diagnostics().await;
+    let mut diagnostics = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(ControlError::cancelled()),
+        report = diagnostics() => report,
+    };
     diagnostics["pipe"] = pipe;
     let run = crate::report::run(
         args,
@@ -41,7 +51,7 @@ pub(crate) async fn report_issue(
         diagnostics,
         &github,
         sender.as_ref(),
-        cancelled,
+        cancel,
     );
     control::SESSION_KEY.scope(session.key.clone(), run).await
 }
@@ -49,6 +59,7 @@ pub(crate) async fn report_issue(
 pub(super) async fn input_queue(
     p: InputQueueParams,
     control: &Control,
+    cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
     if p.request_id.is_some_and(|id| id < 1) {
         return Err(ControlError::invalid("request_id must be positive"));
@@ -90,7 +101,7 @@ pub(super) async fn input_queue(
         ));
     }
     let result = control
-        .call(
+        .call_cancellable(
             ControlMethod::InputQueue,
             &InputQueueRequest {
                 display_id: p.display_id.0,
@@ -103,6 +114,7 @@ pub(super) async fn input_queue(
                 purpose,
                 expect_seconds,
             },
+            cancel,
         )
         .await?;
     Ok(Output::Object(Value::Object(result)))
@@ -154,11 +166,16 @@ pub(super) async fn app_notes(
     p: AppNotesParams,
     session: &Session,
     control: &Control,
+    cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
     use agent_screen_model::app_notes as notes;
     if p.action == AppNotesActionParam::List {
         let reply = control
-            .call(ControlMethod::AppNotesGet, &AppNotesGetRequest::default())
+            .call_cancellable(
+                ControlMethod::AppNotesGet,
+                &AppNotesGetRequest::default(),
+                cancel,
+            )
             .await?;
         return Ok(Output::Object(Value::Object(reply)));
     }
@@ -169,11 +186,12 @@ pub(super) async fn app_notes(
     let reply = match p.action {
         AppNotesActionParam::Get => {
             control
-                .call(
+                .call_cancellable(
                     ControlMethod::AppNotesGet,
                     &AppNotesGetRequest {
                         bundle_id: Some(bundle),
                     },
+                    cancel,
                 )
                 .await?
         }
@@ -182,24 +200,26 @@ pub(super) async fn app_notes(
             let note = p.note.unwrap_or_default();
             notes::note_text(&note).map_err(|e| ControlError::invalid(e.to_string()))?;
             control
-                .call(
+                .call_cancellable(
                     ControlMethod::AppNotesSet,
                     &AppNotesSetRequest {
                         bundle_id: bundle,
                         note,
                         append: p.action == AppNotesActionParam::Append,
                     },
+                    cancel,
                 )
                 .await?
         }
         AppNotesActionParam::Delete | AppNotesActionParam::Reset => {
             control
-                .call(
+                .call_cancellable(
                     ControlMethod::AppNotesDelete,
                     &AppNotesDeleteRequest {
                         bundle_id: bundle,
                         reset_defaults: p.action == AppNotesActionParam::Reset,
                     },
+                    cancel,
                 )
                 .await?
         }

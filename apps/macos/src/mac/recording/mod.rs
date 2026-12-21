@@ -18,14 +18,20 @@ use std::time::Duration;
 
 mod completion;
 mod lifecycle;
+mod privacy;
+#[cfg(test)]
+mod privacy_tests;
 mod sound;
 mod state;
 #[cfg(test)]
 mod tests;
+mod timeline;
 
 use lifecycle::{Recording, finish};
 pub(crate) use lifecycle::{note, pointer, start_reserved};
+pub(crate) use privacy::{clear_takeover, set_takeover};
 use state::{Finishing, Shared, Ticket};
+pub(crate) use timeline::sanitize_action;
 
 /// A recording stops by itself after this long, so a forgotten one doesn't
 /// fill the disk.
@@ -117,7 +123,9 @@ pub(crate) fn reserve(id: DisplayId) -> Result<StartTicket, String> {
 /// Cancel a start of display `id` in flight, or take its active recording
 /// synchronously so a background worker finishes only this recording.
 pub(crate) fn take_for_stop(id: DisplayId) -> Option<PendingStop> {
-    RECORDINGS.take(id).map(PendingStop)
+    RECORDINGS
+        .take_under_lock(id, |tok| privacy::detach_recording(id, tok))
+        .map(PendingStop)
 }
 
 /// Bounded shutdown budget for `stop_all()` so Quit and first-SIGTERM wait
@@ -130,7 +138,8 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(180);
 /// and wait up to `SHUTDOWN_WAIT` for all in-flight starts and finalizers to
 /// settle. Blocking, and safe to call again.
 pub(crate) fn stop_all() {
-    let (active, deadline) = RECORDINGS.begin_shutdown_with(SHUTDOWN_WAIT);
+    let (active, deadline) =
+        RECORDINGS.begin_shutdown_under_lock(SHUTDOWN_WAIT, privacy::detach_recording);
     for rec in active {
         std::thread::spawn(move || {
             finish(rec);

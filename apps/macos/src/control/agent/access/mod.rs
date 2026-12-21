@@ -67,6 +67,10 @@ pub(super) fn look_at(
     }
 }
 
+fn agent_resumed_note(signal_tag: &str) -> Value {
+    json!({ "action": "agentResumed", "signal": signal_tag })
+}
+
 /// requestControl with `resume`: the agent ends the Takeover itself after
 /// a Done Signal, having seen its step done (ADR 0027). The user sees the
 /// Resumed card with Take Over.
@@ -81,10 +85,7 @@ pub(super) fn resume_control(
     let resumed = core.update(cx, |c, cx| c.agent_resume(id, signal, &why, cx));
     match resumed {
         Ok(signal) => {
-            crate::mac::recording::note(
-                id,
-                json!({ "action": "agentResumed", "signal": signal.tag(), "reason": why }),
-            );
+            crate::mac::recording::note(id, agent_resumed_note(signal.tag()));
             crate::control::ui_bridge::agent_resumed(id, why, cx);
             json!({ "resumed": true, "signal": signal.tag() })
         }
@@ -416,5 +417,23 @@ impl AccessAsk<'_> {
             );
         }
         Ok(extra)
+    }
+}
+
+#[cfg(test)]
+mod resume_timeline_tests {
+    use super::agent_resumed_note;
+    use agent_screen_model::recording_playback::{Support, Timeline};
+
+    #[test]
+    fn agent_resumed_note_omits_reason_and_parses_in_timeline() {
+        let note = agent_resumed_note("idle");
+        let serialized = note.to_string();
+        assert_eq!(
+            note,
+            serde_json::json!({ "action": "agentResumed", "signal": "idle" })
+        );
+        assert!(!serialized.contains("reason"));
+        assert_eq!(Timeline::parse(Some(&serialized)).support, Support::Legacy);
     }
 }

@@ -6,7 +6,7 @@ use super::schema::elements::{
 };
 use super::schema::parameters::tree_scope;
 use super::windows::strayed_note;
-use super::{Cancelled, Output, reply_image, text};
+use super::{Output, reply_image, text};
 use crate::control::{Control, ControlError, ErrorCode, Object};
 use crate::protocol::{
     CancelWaitForChangeRequest, ControlMethod, DisplayOnlyRequest, ElementActionRequest,
@@ -16,11 +16,13 @@ use crate::session::Session;
 use agent_screen_model::tree::Scope;
 use serde_json::Value;
 use std::fmt::Write as _;
+use tokio_util::sync::CancellationToken;
 
 pub(super) async fn get_window_state(
     p: GetWindowStateParams,
     session: &Session,
     control: &Control,
+    cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
     let scope = tree_scope(p.root, p.max_depth);
     let depth = scope.max_depth;
@@ -30,6 +32,7 @@ pub(super) async fn get_window_state(
         p.window_id.0,
         scope,
         p.image.unwrap_or(true),
+        cancel,
     )
     .await?;
     let mut content = state.content(depth);
@@ -39,12 +42,10 @@ pub(super) async fn get_window_state(
     Ok(Output::Content(content))
 }
 
-static NEXT_WAIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
 pub(super) async fn wait_for_change(
     p: WaitForChangeParams,
     control: &Control,
-    cancelled: Cancelled,
+    cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
     let display = p.display_id.0;
     let window = p.window_id.0;
@@ -66,7 +67,7 @@ pub(super) async fn wait_for_change(
         .map_err(ControlError::invalid)?;
     let timeout =
         agent_screen_model::watch::timeout(p.timeout_seconds).map_err(ControlError::invalid)?;
-    let wait = NEXT_WAIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let wait = super::next_wait_id();
     let baseline = control.last_tree(display, window, scope);
     let wait_request = WaitForChangeRequest {
         display_id: display,
@@ -79,21 +80,16 @@ pub(super) async fn wait_for_change(
         baseline_truncated: baseline.as_ref().is_some_and(|(_, cut)| *cut),
         wait_id: wait,
     };
-    let call = control.call(ControlMethod::WaitForChange, &wait_request);
     // The client cancelled the call: stop the app's reads too.
-    let reply = tokio::select! {
-        reply = call => reply?,
-        () = cancelled => {
-            control
-                .call_open(
-                    ControlMethod::CancelWaitForChange,
-                    &CancelWaitForChangeRequest { wait_id: wait },
-                )
-                .await
-                .ok();
-            return Err(ControlError::new("failed", "the call was cancelled"));
-        }
-    };
+    let reply = control
+        .call_cancellable_wait(
+            ControlMethod::WaitForChange,
+            &wait_request,
+            ControlMethod::CancelWaitForChange,
+            &CancelWaitForChangeRequest { wait_id: wait },
+            cancel,
+        )
+        .await?;
     // The tree becomes the one the agent got only if it saw every
     // change; otherwise the next comparison still shows the rest.
     let fired = reply.get("outcome").and_then(Value::as_str) == Some("fired");
@@ -114,6 +110,7 @@ pub(super) async fn act_on_element(
     p: ActOnElementParams,
     purpose: Option<String>,
     control: &Control,
+    cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
     let display = p.display_id.0;
     let window = p.window_id.0;
@@ -131,7 +128,7 @@ pub(super) async fn act_on_element(
     }
     let expect_seconds = parse_expect_seconds(p.expect_seconds.map(|v| v.0))?;
     let reply = control
-        .call(
+        .call_cancellable(
             ControlMethod::ElementAction,
             &ElementActionRequest {
                 display_id: display,
@@ -145,6 +142,7 @@ pub(super) async fn act_on_element(
                 purpose,
                 expect_seconds,
             },
+            cancel,
         )
         .await?;
     if p.action == ElementActionParam::ReadText {
@@ -163,6 +161,9 @@ pub(super) async fn act_on_element(
             "The menu's items, still closed; press one to choose it. Numbers continue the window's tree.\n\n{menu}"
         ))]));
     }
+    if cancel.is_cancelled() {
+        return Err(ControlError::cancelled());
+    }
     // A word on how the app took the action, before what it shows.
     let note = reply.get("note").and_then(Value::as_str).map(String::from);
     let noted = |output: Result<Output, ControlError>| match (output, &note) {
@@ -179,17 +180,24 @@ pub(super) async fn act_on_element(
         && result != ElementResultParam::None
     {
         let mut output =
-            noted(read_after_action(control, display, window, scope, result, false).await)?;
+            noted(read_after_action(control, display, window, scope, result, false, cancel).await)?;
+        if cancel.is_cancelled() {
+            return Err(ControlError::cancelled());
+        }
         let shot = control
-            .call(
+            .call_cancellable(
                 ControlMethod::Screenshot,
                 &crate::protocol::FollowUpRequest {
                     display_id: display,
                     settle: true,
                     news: true,
                 },
+                cancel,
             )
             .await;
+        if cancel.is_cancelled() {
+            return Err(ControlError::cancelled());
+        }
         if let Output::Content(content) = &mut output {
             if let Some(image) = shot.ok().as_ref().and_then(reply_image) {
                 content.push(text(format!("Screenshot of display {display}.")));
@@ -205,21 +213,25 @@ pub(super) async fn act_on_element(
     // The window state shows the action's result once the display
     // stops changing. Skip the window picture when result is "none".
     if let Err(error) = control
-        .call(
+        .call_cancellable(
             ControlMethod::Settle,
             &DisplayOnlyRequest {
                 display_id: display,
             },
+            cancel,
         )
         .await
     {
+        if cancel.is_cancelled() {
+            return Err(error);
+        }
         return noted(Ok(Output::Content(vec![text(format!(
             "Done. The action ran, but waiting for the display to settle failed: {}. Do not repeat the action; check with get_window_state.",
             error.message
         ))])));
     }
     let need_image = result != ElementResultParam::None;
-    noted(read_after_action(control, display, window, scope, result, need_image).await)
+    noted(read_after_action(control, display, window, scope, result, need_image, cancel).await)
 }
 
 async fn read_after_action(
@@ -229,9 +241,11 @@ async fn read_after_action(
     scope: Scope,
     result: ElementResultParam,
     need_image: bool,
+    cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
     let depth = scope.max_depth;
-    match window_state(control, display, window, scope, need_image).await {
+    match window_state(control, display, window, scope, need_image, cancel).await {
+        Err(error) if cancel.is_cancelled() => Err(error),
         // The action ran: a stale or busy root afterward must not
         // read as a failure the agent would retry.
         Err(error)
@@ -260,20 +274,22 @@ async fn read_after_action(
                 && !error.message.contains("to another agent session") =>
         {
             match control
-                .call(
+                .call_cancellable(
                     ControlMethod::ListWindows,
                     &DisplayOnlyRequest {
                         display_id: display,
                     },
+                    cancel,
                 )
                 .await
             {
                 Ok(list) => match control
-                    .call(
+                    .call_cancellable(
                         ControlMethod::Screenshot,
                         &DisplayOnlyRequest {
                             display_id: display,
                         },
+                        cancel,
                     )
                     .await
                 {
@@ -284,6 +300,7 @@ async fn read_after_action(
                         }
                         Ok(Output::Content(content))
                     }
+                    Err(err) if cancel.is_cancelled() => Err(err),
                     Err(err) => Ok(Output::Content(vec![text(format!(
                         "Done; the action closed window {window}. Windows on the display now: {}{} Taking a follow-up screenshot failed: {}. Do not repeat the action; check with computer(screenshot).",
                         list.get("windows").cloned().unwrap_or(Value::Null),
@@ -291,6 +308,7 @@ async fn read_after_action(
                         err.message
                     ))])),
                 },
+                Err(err) if cancel.is_cancelled() => Err(err),
                 Err(err) => Ok(Output::Content(vec![text(format!(
                     "Done; the action closed window {window}, but listing the remaining windows failed: {}. Do not repeat the action; check with list_windows.",
                     err.message
@@ -586,9 +604,10 @@ async fn window_state(
     window: i64,
     scope: Scope,
     want_image: bool,
+    cancel: &CancellationToken,
 ) -> Result<WindowState, ControlError> {
     let state = control
-        .call(
+        .call_cancellable(
             ControlMethod::WindowState,
             &WindowStateRequest {
                 display_id: display,
@@ -597,6 +616,7 @@ async fn window_state(
                 max_depth: scope.max_depth,
                 image: (!want_image).then_some(false),
             },
+            cancel,
         )
         .await?;
     let is_truncated = state.get("truncated") == Some(&Value::Bool(true));

@@ -143,7 +143,7 @@ async fn run_form(
     consent: bool,
     diagnostics: Value,
     api: &str,
-    cancelled: crate::tools::Cancelled,
+    cancel: CancellationToken,
 ) -> (Result<Value, ControlError>, Arc<Mutex<Vec<Value>>>) {
     let args = json!({
         "title": "left_click on Salaries 2026 - Numbers does nothing",
@@ -172,7 +172,7 @@ async fn run_form(
         diagnostics,
         &GitHub::at(api),
         &Form,
-        cancelled,
+        cancel,
     )
     .await;
     (out, requests)
@@ -190,7 +190,7 @@ async fn run_mocked(
         consent,
         diagnostics,
         &api,
-        Box::pin(std::future::pending()),
+        CancellationToken::new(),
     )
     .await;
     (out.unwrap(), seen, requests)
@@ -417,7 +417,7 @@ async fn without_github_the_report_still_waits() {
         true,
         json!({}),
         "http://127.0.0.1:9",
-        Box::pin(std::future::pending()),
+        CancellationToken::new(),
     )
     .await;
     let result = result.unwrap();
@@ -443,14 +443,13 @@ async fn a_cancelled_call_stops_waiting_for_github() {
         drop(held);
     });
     let started = std::time::Instant::now();
-    let (out, requests) = run_form(
-        true,
-        true,
-        json!({}),
-        &api,
-        Box::pin(tokio::time::sleep(Duration::from_millis(200))),
-    )
-    .await;
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        trigger.cancel();
+    });
+    let (out, requests) = run_form(true, true, json!({}), &api, cancel).await;
     let error = out.unwrap_err();
     assert!(error.message.contains("cancelled"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(3));
@@ -549,7 +548,7 @@ async fn run_rejects_non_english_text_exposed_by_session_redactor() {
             json!({}),
             &GitHub::at(&api),
             &Form,
-            Box::pin(std::future::pending()),
+            CancellationToken::new(),
         )
         .await
         .unwrap_err();
