@@ -223,7 +223,12 @@ type Sending<'a> = Pin<Box<dyn Future<Output = Result<Sent, ControlError>> + Sen
 /// Where a report goes. Adapters: `Form`, and `Relay`, which is off.
 pub trait Sender: Send + Sync {
     fn name(&self) -> &'static str;
-    fn send<'a>(&'a self, control: &'a Control, out: &'a Outgoing) -> Sending<'a>;
+    fn send<'a>(
+        &'a self,
+        control: &'a Control,
+        out: &'a Outgoing,
+        cancel: &'a CancellationToken,
+    ) -> Sending<'a>;
 }
 
 /// Ask the app to take the report: `fileReport`. Its answer, and whether
@@ -232,9 +237,10 @@ async fn file_report(
     control: &Control,
     out: &Outgoing,
     via: &str,
+    cancel: &CancellationToken,
 ) -> Result<(Sent, bool), ControlError> {
     let reply = control
-        .call(
+        .call_cancellable(
             ControlMethod::FileReport,
             &FileReportRequest {
                 session_key: out.session_key.clone(),
@@ -245,6 +251,7 @@ async fn file_report(
                 body: out.report.review(),
                 via: via.to_string(),
             },
+            cancel,
         )
         .await?;
     Ok(match reply.get("status").and_then(Value::as_str) {
@@ -275,8 +282,13 @@ impl Sender for Form {
         "github_form"
     }
 
-    fn send<'a>(&'a self, control: &'a Control, out: &'a Outgoing) -> Sending<'a> {
-        Box::pin(async move { Ok(file_report(control, out, "form").await?.0) })
+    fn send<'a>(
+        &'a self,
+        control: &'a Control,
+        out: &'a Outgoing,
+        cancel: &'a CancellationToken,
+    ) -> Sending<'a> {
+        Box::pin(async move { Ok(file_report(control, out, "form", cancel).await?.0) })
     }
 }
 
@@ -297,7 +309,12 @@ impl Sender for Relay {
         "relay"
     }
 
-    fn send<'a>(&'a self, control: &'a Control, out: &'a Outgoing) -> Sending<'a> {
+    fn send<'a>(
+        &'a self,
+        control: &'a Control,
+        out: &'a Outgoing,
+        cancel: &'a CancellationToken,
+    ) -> Sending<'a> {
         Box::pin(async move {
             let Some(endpoint) = &self.endpoint else {
                 return Err(ControlError::new(
@@ -305,7 +322,7 @@ impl Sender for Relay {
                     "the report relay is not enabled in this build",
                 ));
             };
-            let (sent, may_send) = file_report(control, out, "relay").await?;
+            let (sent, may_send) = file_report(control, out, "relay", cancel).await?;
             if !may_send {
                 return Ok(sent);
             }
@@ -316,9 +333,11 @@ impl Sender for Relay {
                 "version": out.report.version,
             })
             .to_string();
-            let (status, reply) = curl(endpoint, Some(body))
-                .await
-                .map_err(|e| ControlError::new("unavailable", e))?;
+            let (status, reply) = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(ControlError::cancelled()),
+                res = curl(endpoint, Some(body)) => res.map_err(|e| ControlError::new("unavailable", e))?,
+            };
             let reply: Value = serde_json::from_str(&reply).unwrap_or_default();
             match (status, reply.get("number").and_then(Value::as_u64)) {
                 (200 | 201, Some(number)) => Ok(Sent::Filed {
@@ -481,14 +500,7 @@ pub async fn run(
         agent,
         session_key: session.key.clone(),
     };
-    if cancel.is_cancelled() {
-        return Err(ControlError::cancelled());
-    }
-    let sent = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(ControlError::cancelled()),
-        sent = sender.send(control, &out) => sent?,
-    };
+    let sent = sender.send(control, &out, &cancel).await?;
     let (status, note) = sent_status(&sent);
     let mut result = outcome(status, &out.report, Some(&checked), &note);
     result["sender"] = json!(sender.name());

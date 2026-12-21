@@ -472,6 +472,48 @@ impl PrivacyTracker {
         self.changed.notify_all();
     }
 
+    pub(super) fn mark_compromised(&self, id: DisplayId, token: u64, reason: String) -> bool {
+        let marked = {
+            let mut state = self.state.lock();
+            if let Some(entry) = state.entries.get_mut(&id)
+                && entry.recordings.contains_key(&token)
+            {
+                entry.recordings.insert(
+                    token,
+                    AttachedRecording::Compromised {
+                        reason,
+                        handled: true,
+                    },
+                );
+                true
+            } else {
+                false
+            }
+        };
+        if marked {
+            self.changed.notify_all();
+        }
+        marked
+    }
+
+    pub(super) fn compromise_reason(&self, id: DisplayId, token: u64) -> Option<String> {
+        let state = self.state.lock();
+        let entry = state.entries.get(&id)?;
+        match entry.recordings.get(&token) {
+            Some(AttachedRecording::Compromised { reason, .. }) => Some(reason.clone()),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_attached(&self, id: DisplayId, token: u64) -> bool {
+        self.state
+            .lock()
+            .entries
+            .get(&id)
+            .is_some_and(|e| e.recordings.contains_key(&token))
+    }
+
     pub(super) fn drain(
         &self,
         id: DisplayId,

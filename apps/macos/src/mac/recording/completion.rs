@@ -1,5 +1,6 @@
 use super::RECORDINGS;
 use super::lifecycle::Recording;
+use super::privacy_runtime::{PrivacyDetachGuard, discard_compromised_file};
 use super::sound::{Sound, StoppedSound, finish_sound, stop_sound_stream};
 use super::state::InFlightGuard;
 use agent_screen_model::recording_playback;
@@ -249,12 +250,13 @@ fn wait_for_deferred_with(
     }
 }
 
-/// Stop `stream`; one that already stopped is fine, so a failure is only
-/// logged.
-pub(super) fn stop_stream(stream: &SCStream) {
+/// Stop `stream`; returns `true` only when macOS confirmed `stop_capture`.
+pub(super) fn stop_stream(stream: &SCStream) -> bool {
     if let Err(error) = stream.stop_capture() {
         tracing::debug!("recording: stopping the stream failed: {error:?}");
+        return false;
     }
+    true
 }
 
 /// Detach `output` from `stream`; false when macOS refused.
@@ -278,9 +280,9 @@ fn stop_and_detach(
     finished: &mpsc::Receiver<Result<(), String>>,
     drain: Duration,
 ) -> bool {
-    stop_stream(&stream);
+    let _ = stop_stream(&stream);
     if !detach_output(&stream, &output) {
-        stop_stream(&stream);
+        let _ = stop_stream(&stream);
         detach_output(&stream, &output);
     }
     drop(output);
@@ -392,8 +394,10 @@ pub(super) fn defer_unlink_after_terminal(
     finished: mpsc::Receiver<Result<(), String>>,
     file: PathBuf,
     cb_handle: CallbackHandle,
+    detach: Option<PrivacyDetachGuard>,
 ) {
     if cb_handle.arm_delete(&file) {
+        drop(detach);
         return;
     }
     tracing::warn!(
@@ -402,19 +406,23 @@ pub(super) fn defer_unlink_after_terminal(
         DEFERRED_CLEANUP_WAIT.as_secs()
     );
     let in_flight = RECORDINGS.track_in_flight();
-    let payload = Arc::new(Mutex::new(Some((finished, file, cb_handle, in_flight))));
+    let payload = Arc::new(Mutex::new(Some((
+        finished, file, cb_handle, in_flight, detach,
+    ))));
     let worker_payload = payload.clone();
     let spawned = std::thread::Builder::new()
         .name("recording-deferred-cleanup".into())
         .spawn(move || {
-            if let Some((finished, file, cb_handle, guard)) = worker_payload.lock().take() {
+            if let Some((finished, file, cb_handle, guard, detach)) = worker_payload.lock().take() {
                 run_deferred_unlink(&finished, &file, &cb_handle, guard);
+                drop(detach);
             }
         });
     if spawned.is_err() {
         tracing::warn!("recording: failed to spawn deferred cleanup watcher; waiting inline");
-        if let Some((finished, file, cb_handle, guard)) = payload.lock().take() {
+        if let Some((finished, file, cb_handle, guard, detach)) = payload.lock().take() {
             run_deferred_unlink(&finished, &file, &cb_handle, guard);
+            drop(detach);
         }
     }
 }
@@ -434,21 +442,67 @@ pub(super) enum SoundHandoff {
 
 pub(super) type SoundHandoffSlot = Arc<(Mutex<SoundHandoff>, Condvar)>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SoundStopStatus {
+    Confirmed,
+    Unconfirmed,
+    Pending,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StopConfirmation {
+    DetachNow,
+    KeepAttachedPendingSound,
+    FailClosedKeepAttached,
+}
+
+pub(super) const fn evaluate_stop_confirmation(
+    video_detached: bool,
+    video_stopped: bool,
+    sound_status: SoundStopStatus,
+) -> StopConfirmation {
+    if !(video_detached || video_stopped) || matches!(sound_status, SoundStopStatus::Unconfirmed) {
+        StopConfirmation::FailClosedKeepAttached
+    } else if matches!(sound_status, SoundStopStatus::Confirmed) {
+        StopConfirmation::DetachNow
+    } else {
+        StopConfirmation::KeepAttachedPendingSound
+    }
+}
+
 /// Wait up to `limit` for the background sound-stop worker to finish stopping
-/// sound capture (`SoundHandoff::Ready`). Returns `false` if sound capture is
-/// still running (including `Inline` fallback), so privacy tracking stays
-/// attached until `claim_sound_handoff` stops it.
-pub(super) fn wait_sound_capture_stopped(slot: &SoundHandoffSlot, limit: Duration) -> bool {
+/// sound capture. Returns `Unconfirmed` if sound stop ran but neither output
+/// removal nor `stop_capture` succeeded, and `Pending` if sound is still
+/// capturing (`Pending` or `Inline`).
+pub(super) fn wait_sound_capture_stopped(
+    slot: &SoundHandoffSlot,
+    limit: Duration,
+) -> SoundStopStatus {
     let (lock, cv) = &**slot;
     let deadline = Instant::now() + limit;
     let mut state = lock.lock();
     loop {
-        match *state {
-            SoundHandoff::Ready(_) | SoundHandoff::Abandoned => return true,
-            SoundHandoff::Inline(_) => return false,
+        match &*state {
+            SoundHandoff::Ready(stopped) => {
+                return if stopped.capture_stop_confirmed {
+                    SoundStopStatus::Confirmed
+                } else {
+                    SoundStopStatus::Unconfirmed
+                };
+            }
+            SoundHandoff::Abandoned => return SoundStopStatus::Unconfirmed,
+            SoundHandoff::Inline(_) => return SoundStopStatus::Pending,
             SoundHandoff::Pending => {
                 if cv.wait_until(&mut state, deadline).timed_out() {
-                    return matches!(*state, SoundHandoff::Ready(_) | SoundHandoff::Abandoned);
+                    return match &*state {
+                        SoundHandoff::Ready(stopped) if stopped.capture_stop_confirmed => {
+                            SoundStopStatus::Confirmed
+                        }
+                        SoundHandoff::Ready(_) | SoundHandoff::Abandoned => {
+                            SoundStopStatus::Unconfirmed
+                        }
+                        SoundHandoff::Pending | SoundHandoff::Inline(_) => SoundStopStatus::Pending,
+                    };
                 }
             }
         }
@@ -476,9 +530,15 @@ pub(super) fn write_timeline_footer(
 /// Claim and discard any sound track on a failed/timed-out video path,
 /// waiting inline (bounded by `FINISH_WAIT` / `shutdown_deadline`) so
 /// `.sound.mov` is unlinked before the caller's `InFlightGuard` drops.
-fn discard_sound_handoff(slot: &SoundHandoffSlot, video: &Path) {
-    if let Some(sound) = claim_sound_handoff(slot, false) {
-        let _ = finish_sound(sound, video, None, false);
+/// Returns `true` when sound capture was confirmed stopped cleanly.
+fn discard_sound_handoff(slot: &SoundHandoffSlot, video: &Path) -> bool {
+    match claim_sound_handoff(slot, false) {
+        Some(sound) => {
+            let confirmed = sound.capture_stop_confirmed;
+            let _ = finish_sound(sound, video, None, false);
+            confirmed
+        }
+        None => false,
     }
 }
 
@@ -519,27 +579,77 @@ pub(super) fn claim_sound_handoff(slot: &SoundHandoffSlot, video_ok: bool) -> Op
     }
 }
 
-struct LateVideoState {
-    guard: InFlightGuard<'static, Recording>,
-    finished: mpsc::Receiver<Result<(), String>>,
-    cb_handle: CallbackHandle,
-    video: PathBuf,
-    writer: BufWriter<std::fs::File>,
-    seconds: f64,
-    timeline_failed: bool,
-    sound_handoff: Option<SoundHandoffSlot>,
-    video_began: Option<Instant>,
+pub(super) struct LateVideoState {
+    pub(super) guard: InFlightGuard<'static, Recording>,
+    pub(super) detach: PrivacyDetachGuard,
+    pub(super) privacy_failure: Arc<Mutex<Option<String>>>,
+    pub(super) finished: mpsc::Receiver<Result<(), String>>,
+    pub(super) cb_handle: CallbackHandle,
+    pub(super) video: PathBuf,
+    pub(super) writer: BufWriter<std::fs::File>,
+    pub(super) seconds: f64,
+    pub(super) timeline_failed: bool,
+    pub(super) sound_handoff: Option<SoundHandoffSlot>,
 }
 
-/// Hold `in_flight`, the timeline `writer`, and any `sound_handoff` for a real
-/// video recording whose interactive 5 s wait timed out, so a subsequent Quit
-/// (`stop_all`) waits for the late writer to finish (extending to
-/// `shutdown_deadline` if Quit starts), muxes audio if the late video succeeds,
-/// and writes the accurate `timeline_end(seconds, complete)` footer before
-/// releasing the wait guard.
+pub(super) fn finalize_late_video(mut state: LateVideoState, wait_limit: Duration) {
+    let video_ok = loop {
+        let outcome = wait_for_terminal_with(&state.finished, wait_limit, || {
+            RECORDINGS.shutdown_deadline()
+        });
+        match outcome {
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if RECORDINGS
+                    .shutdown_deadline()
+                    .is_some_and(|dl| Instant::now() < dl)
+                {
+                    continue;
+                }
+                if matches!(state.finished.try_recv(), Ok(Ok(()))) {
+                    state.cb_handle.release_sender();
+                    break true;
+                }
+                state.cb_handle.release_sender();
+                tracing::warn!(
+                    "late video writer for {} did not report completion before wait limit; discarding incomplete video",
+                    state.video.display()
+                );
+                break false;
+            }
+            Ok(Ok(())) => {
+                state.cb_handle.release_sender();
+                break true;
+            }
+            _ => {
+                state.cb_handle.release_sender();
+                break false;
+            }
+        }
+    };
+    // Never merge audio after a video stop timeout; keep privacy attached until
+    // sound capture has also stopped and its temporary file is unlinked.
+    let sound_confirmed = state
+        .sound_handoff
+        .as_ref()
+        .is_none_or(|slot| discard_sound_handoff(slot, &state.video));
+    let late_tracker = state.detach.detach_now();
+    let compromised =
+        state.privacy_failure.lock().is_some() || late_tracker.is_some() || !sound_confirmed;
+    if compromised || !video_ok {
+        discard_compromised_file(&state.video, &state.cb_handle);
+    }
+    let complete = !state.timeline_failed && video_ok && !compromised;
+    write_timeline_footer(&mut state.writer, &state.video, state.seconds, complete);
+    drop(state.guard);
+}
+
+/// Hold `in_flight`, the privacy detach guard, the timeline `writer`, and any
+/// `sound_handoff` for a video recording whose interactive 5 s wait timed out.
+/// Audio is never merged on this path, privacy stays attached until sound
+/// capture stops, and compromised or timed-out video files are unlinked.
 #[expect(
     clippy::too_many_arguments,
-    reason = "deferred recording cleanup threads channels, file path, and completion callbacks"
+    reason = "deferred recording cleanup threads channels, privacy guard, file path, and callbacks"
 )]
 pub(super) fn defer_wait_after_terminal(
     finished: mpsc::Receiver<Result<(), String>>,
@@ -549,11 +659,14 @@ pub(super) fn defer_wait_after_terminal(
     seconds: f64,
     timeline_failed: bool,
     sound_handoff: Option<SoundHandoffSlot>,
-    video_began: Option<Instant>,
+    detach: PrivacyDetachGuard,
+    privacy_failure: Arc<Mutex<Option<String>>>,
 ) {
     let guard = RECORDINGS.track_in_flight();
     let state_box = Arc::new(Mutex::new(Some(LateVideoState {
         guard,
+        detach,
+        privacy_failure,
         finished,
         cb_handle,
         video,
@@ -561,85 +674,32 @@ pub(super) fn defer_wait_after_terminal(
         seconds,
         timeline_failed,
         sound_handoff,
-        video_began,
     })));
     let worker_box = state_box.clone();
     let spawned = std::thread::Builder::new()
         .name("recording-late-video-wait".into())
         .spawn(move || {
-            let Some(mut state) = worker_box.lock().take()
-            else {
-                return;
-            };
-            let guard = state.guard;
-            let video_ok = loop {
-                let outcome =
-                    wait_for_terminal_with(&state.finished, DEFERRED_CLEANUP_WAIT, || {
-                        RECORDINGS.shutdown_deadline()
-                    });
-                match outcome {
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        // Never perform filesystem I/O under the registry lock:
-                        // if Quit already published an unexpired deadline, keep
-                        // waiting; otherwise exit the wait loop STILL HOLDING
-                        // `guard` so Quit waits for the timeout footer and
-                        // sound cleanup (while remaining able to acquire the
-                        // registry lock and enforce `shutdown_deadline`).
-                        if RECORDINGS
-                            .shutdown_deadline()
-                            .is_some_and(|dl| Instant::now() < dl)
-                        {
-                            continue;
-                        }
-                        if matches!(state.finished.try_recv(), Ok(Ok(()))) {
-                            state.cb_handle.release_sender();
-                            break true;
-                        }
-                        state.cb_handle.release_sender();
-                        tracing::warn!(
-                            "late video writer for {} did not report completion before wait limit; writing incomplete footer",
-                            state.video.display()
-                        );
-                        break false;
-                    }
-                    Ok(Ok(())) => {
-                        state.cb_handle.release_sender();
-                        break true;
-                    }
-                    _ => {
-                        state.cb_handle.release_sender();
-                        break false;
-                    }
-                }
-            };
-            let complete = !state.timeline_failed && video_ok;
-            write_timeline_footer(&mut state.writer, &state.video, state.seconds, complete);
-            if let Some(slot) = state.sound_handoff {
-                if video_ok {
-                    if let Some(sound) = claim_sound_handoff(&slot, true) {
-                        let _ = finish_sound(sound, &state.video, state.video_began, true);
-                    }
-                } else {
-                    discard_sound_handoff(&slot, &state.video);
-                }
+            if let Some(state) = worker_box.lock().take() {
+                finalize_late_video(state, DEFERRED_CLEANUP_WAIT);
             }
-            drop(guard);
         });
     if spawned.is_err() {
         tracing::warn!("recording: failed to spawn late video watcher; finalizing inline");
         if let Some(mut state) = state_box.lock().take() {
-            write_timeline_footer(&mut state.writer, &state.video, state.seconds, false);
-            state.cb_handle.release_sender();
-            if let Some(slot) = state.sound_handoff {
-                discard_sound_handoff(&slot, &state.video);
+            if let Some(slot) = &state.sound_handoff {
+                let _ = discard_sound_handoff(slot, &state.video);
             }
+            let _ = state.detach.detach_now();
+            discard_compromised_file(&state.video, &state.cb_handle);
+            state.cb_handle.release_sender();
+            write_timeline_footer(&mut state.writer, &state.video, state.seconds, false);
             drop(state.guard);
         }
     }
 }
 
-/// Tear down an unpromoted stream/output and remove `file` once the recording
-/// delegate confirms completion or deallocates without starting.
+/// Arm deletion and immediately unlink `file` before stopping an unpromoted
+/// stream/output, then confirm delegate completion or defer finalization wait.
 pub(super) fn cleanup_partial_output(
     stream: SCStream,
     output: SCRecordingOutput,
@@ -648,12 +708,13 @@ pub(super) fn cleanup_partial_output(
     file: PathBuf,
     drain: Duration,
 ) {
+    discard_compromised_file(&file, &cb_handle);
     if stop_and_detach(stream, output, &finished, drain) {
         cb_handle.release_sender();
         super::discard(&file);
         return;
     }
-    defer_unlink_after_terminal(finished, file, cb_handle);
+    defer_unlink_after_terminal(finished, file, cb_handle, None);
 }
 
 pub(super) fn finish_sound_handoff(
@@ -689,16 +750,19 @@ pub(super) fn discard_for_privacy(
         BufWriter<std::fs::File>,
     ),
     (sound_handoff, video_began): (Option<SoundHandoffSlot>, Option<Instant>),
+    detach: Option<PrivacyDetachGuard>,
 ) -> super::Done {
-    if timed_out {
-        defer_unlink_after_terminal(finished, done.video.clone(), cb_handle);
-    } else {
-        cb_handle.release_sender();
-        super::discard(&done.video);
-    }
+    discard_compromised_file(&done.video, &cb_handle);
     write_timeline_footer(&mut writer, &done.video, done.seconds, false);
     let (_, _, sound_problem) =
         finish_sound_handoff(sound_handoff, &done.video, video_began, false);
+    if timed_out {
+        defer_unlink_after_terminal(finished, done.video.clone(), cb_handle, detach);
+    } else {
+        cb_handle.release_sender();
+        super::discard(&done.video);
+        drop(detach);
+    }
     done.problem = Some(reason);
     done.sound_problem = sound_problem;
     done

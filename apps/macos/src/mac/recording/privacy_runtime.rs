@@ -6,6 +6,7 @@ use agent_screen_model::model::DisplayId;
 use parking_lot::Mutex;
 use screencapturekit::prelude::*;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -14,7 +15,12 @@ use std::time::Duration;
 /// immediately rather than allowing unredacted Takeover frames or audio.
 const BLACKOUT_SYNC_TIMEOUT: Duration = Duration::from_secs(2);
 
-pub(super) type PrivacyTargets = (VideoControl, Option<SoundControl>);
+#[derive(Clone)]
+pub(super) struct PrivacyTargets {
+    pub(super) video: VideoControl,
+    pub(super) sound_file: PathBuf,
+    pub(super) sound: Option<SoundControl>,
+}
 
 static PRIVACY: PrivacyTracker = PrivacyTracker::new();
 static PRIVACY_TARGETS: Mutex<BTreeMap<u64, PrivacyTargets>> = Mutex::new(BTreeMap::new());
@@ -76,7 +82,10 @@ pub(crate) fn clear_takeover(id: DisplayId) {
     PRIVACY.clear_display(id);
 }
 
-pub(super) fn try_attach_for_promote(
+/// Register `targets` with `PRIVACY` BEFORE video capture starts. If Takeover
+/// began after `capture_epoch`, immediately arm deletion and unlink both video
+/// and sound files before returning `Err`.
+pub(super) fn attach_before_start(
     id: DisplayId,
     token: u64,
     targets: PrivacyTargets,
@@ -89,10 +98,63 @@ pub(super) fn try_attach_for_promote(
             (dispatch == WorkerDispatch::Spawn).then_some(id),
         )),
         Err(reason) => {
-            PRIVACY_TARGETS.lock().remove(&token);
+            if let Some(targets) = PRIVACY_TARGETS.lock().remove(&token) {
+                discard_compromised_file(&targets.video.video, &targets.video.cb_handle);
+                super::discard(&targets.sound_file);
+            }
             Err(reason)
         }
     }
+}
+
+pub(super) fn attach_sound_control(token: u64, sound: SoundControl) -> bool {
+    let mut targets = PRIVACY_TARGETS.lock();
+    let Some(entry) = targets.get_mut(&token) else {
+        return false;
+    };
+    entry.sound = Some(sound);
+    true
+}
+
+pub(super) fn clear_sound_control(token: u64) {
+    if let Some(entry) = PRIVACY_TARGETS.lock().get_mut(&token) {
+        entry.sound = None;
+    }
+}
+
+pub(super) fn confirm_for_promote(id: DisplayId, token: u64) -> Result<(), String> {
+    if let Some(reason) = PRIVACY.compromise_reason(id, token) {
+        return Err(reason);
+    }
+    let targets = PRIVACY_TARGETS.lock();
+    let Some(entry) = targets.get(&token) else {
+        return Err("recording privacy registration was lost before promotion".into());
+    };
+    if let Some(reason) = entry.video.privacy_failure.lock().clone() {
+        return Err(reason);
+    }
+    if !entry.video.running.load(Ordering::Acquire) {
+        return Err("recording stream stopped before promotion".into());
+    }
+    Ok(())
+}
+
+pub(super) fn fail_closed_on_stop_failure(id: DisplayId, token: u64, reason: &str) {
+    let _ = PRIVACY.mark_compromised(id, token, reason.to_string());
+    fail_closed_privacy(id, token, reason);
+}
+
+#[cfg(test)]
+pub(super) fn is_attached(id: DisplayId, token: u64) -> bool {
+    PRIVACY.is_attached(id, token)
+}
+
+#[cfg(test)]
+pub(super) fn test_attach_token(id: DisplayId, token: u64) {
+    let epoch = PRIVACY.snapshot(id).epoch;
+    PRIVACY
+        .try_attach_recording(id, token, false, epoch)
+        .unwrap();
 }
 
 pub(super) fn detach_recording(id: DisplayId, token: u64) -> Option<String> {
@@ -101,9 +163,9 @@ pub(super) fn detach_recording(id: DisplayId, token: u64) -> Option<String> {
     reason
 }
 
-/// Keeps a stopping recording attached to `PRIVACY` until its capture streams
-/// have actually stopped, while guaranteeing detachment on any early return or
-/// panic.
+/// Keeps a starting or stopping recording attached to `PRIVACY` until its
+/// capture streams have actually stopped, while guaranteeing detachment on any
+/// early return or panic unless handed off via `disarm`.
 pub(super) struct PrivacyDetachGuard {
     id: DisplayId,
     token: u64,
@@ -117,6 +179,14 @@ impl PrivacyDetachGuard {
             token,
             detached: false,
         }
+    }
+
+    pub(super) const fn is_detached(&self) -> bool {
+        self.detached
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.detached = true;
     }
 
     pub(super) fn detach_now(&mut self) -> Option<String> {
@@ -155,34 +225,79 @@ pub(super) fn discard_compromised_file(
     super::discard(path);
 }
 
+/// Arm delegate deletion and unlink compromised files BEFORE invoking native
+/// `stop_stream` teardown so a blocked `stop_stream` or crash never leaves
+/// sensitive media paths on disk.
+pub(super) fn fail_closed_order(unlink_files: impl FnOnce(), stop_streams: impl FnOnce()) {
+    unlink_files();
+    stop_streams();
+}
+
 pub(super) fn fail_closed_privacy(id: DisplayId, token: u64, reason: &str) {
-    let Some((video, sound)) = PRIVACY_TARGETS.lock().get(&token).cloned() else {
+    let Some(targets) = PRIVACY_TARGETS.lock().get(&token).cloned() else {
         return;
     };
+    let PrivacyTargets {
+        video,
+        sound_file,
+        sound,
+    } = targets;
     tracing::warn!("recording of display {id}: failing closed: {reason}");
     video
         .privacy_failure
         .lock()
         .get_or_insert_with(|| reason.to_string());
     video.running.store(false, Ordering::Release);
-    stop_stream(&video.stream);
-    discard_compromised_file(&video.video, &video.cb_handle);
-    if let Some(sound) = sound {
-        sound.halt_and_discard();
+    if let Some(sound) = &sound {
+        sound.stop_polling();
     }
+    fail_closed_order(
+        || {
+            discard_compromised_file(&video.video, &video.cb_handle);
+            if let Some(sound) = &sound {
+                sound.discard_file();
+            } else {
+                super::discard(&sound_file);
+            }
+        },
+        || {
+            // Offload potentially blocking native `SCStream::stop_capture`
+            // teardown so synchronous fail-closed paths (including
+            // `wait_for_blackout`) never block Takeover past the 2 s budget.
+            let stop_video = video.stream.clone();
+            let stop_sound = sound.clone();
+            let spawned = std::thread::Builder::new()
+                .name(format!("recording-fail-closed-stop-{id}"))
+                .spawn(move || {
+                    let _ = stop_stream(&stop_video);
+                    if let Some(sound) = stop_sound {
+                        sound.stop_capture_stream();
+                    }
+                });
+            if spawned.is_err() {
+                tracing::warn!(
+                    "recording of display {id}: failed to spawn fail-closed stop thread; stopping inline"
+                );
+                let _ = stop_stream(&video.stream);
+                if let Some(sound) = &sound {
+                    sound.stop_capture_stream();
+                }
+            }
+        },
+    );
 }
 
 fn apply_privacy(id: DisplayId, token: u64, mode: PrivacyMode) -> ApplyOutcome {
-    let Some((video, sound)) = PRIVACY_TARGETS.lock().get(&token).cloned() else {
+    let Some(targets) = PRIVACY_TARGETS.lock().get(&token).cloned() else {
         return ApplyOutcome::Failed(format!(
             "no attached recording target for display {id} privacy update"
         ));
     };
-    match apply_video(&video, mode) {
+    match apply_video(&targets.video, mode) {
         ApplyOutcome::Applied => {}
         other => return other,
     }
-    match sound {
+    match targets.sound {
         None => ApplyOutcome::Applied,
         Some(sound) => {
             let res = match mode {

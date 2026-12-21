@@ -533,13 +533,25 @@ mod lookup_smoke_tests {
         );
         let chrome = Path::new("/Applications/Google Chrome.app");
         if chrome.join("Contents/Info.plist").exists() {
-            let resolved = resolve_detailed("Chrome").expect("Chrome resolves when installed");
-            assert_eq!(resolved, chrome);
-            assert_eq!(
-                bundle_id_at(&resolved).as_deref(),
-                Some("com.google.Chrome")
-            );
-            assert!(agent_browser_profile(&resolved).is_some());
+            match resolve_detailed("Chrome") {
+                Ok(resolved) => {
+                    assert_eq!(resolved, chrome);
+                    assert_eq!(
+                        bundle_id_at(&resolved).as_deref(),
+                        Some("com.google.Chrome")
+                    );
+                    assert!(agent_browser_profile(&resolved).is_some());
+                }
+                Err(agent_screen_model::launch::AppLookupError::Ambiguous(candidates)) => {
+                    assert!(
+                        candidates.iter().any(|c| c.path == chrome),
+                        "ambiguous Chrome candidates must include {chrome:?}: {candidates:?}"
+                    );
+                }
+                Err(other) => {
+                    panic!("Chrome should resolve or report ambiguity when installed: {other:?}")
+                }
+            }
         }
     }
 }

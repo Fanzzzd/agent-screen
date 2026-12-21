@@ -498,3 +498,271 @@ fn timeline_sanitizer_allowlists_safe_fields_and_strips_all_secrets() {
         json!({"action": "type", "chars": 2})
     );
 }
+
+#[test]
+fn pre_start_privacy_registration_and_immediate_unlink_on_epoch_rejection() {
+    use super::privacy::{ApplyOutcome, PrivacyMode, PrivacyTracker, WorkerDispatch};
+    use super::privacy_runtime::discard_compromised_file;
+
+    let tracker = PrivacyTracker::new();
+    let dir = tempfile::tempdir().unwrap();
+    let video = dir.path().join("epoch_reject.mp4");
+    let sound = dir.path().join(".epoch_reject.sound.mov");
+    fs_err::write(&video, b"raw-video").unwrap();
+    fs_err::write(&sound, b"raw-sound").unwrap();
+    let (sink, cb_handle, _rx) = CallbackHandle::new();
+
+    // Epoch advances when Takeover fires before capture starts: pre-start
+    // attachment rejects and files are armed+unlinked immediately before any
+    // writer termination wait.
+    let epoch_before = tracker.snapshot(9101).epoch;
+    assert_eq!(tracker.set_takeover(9101, true), WorkerDispatch::Spawn);
+    tracker.drain(9101, |_, _, _| ApplyOutcome::Applied, |_, _, _| {});
+    let rejected = tracker.try_attach_recording(9101, 1, false, epoch_before);
+    assert!(rejected.is_err());
+    discard_compromised_file(&video, &cb_handle);
+    super::discard(&sound);
+    assert!(
+        !video.exists(),
+        "video must unlink immediately on epoch rejection"
+    );
+    assert!(
+        !sound.exists(),
+        "sound must unlink immediately on epoch rejection"
+    );
+
+    // Late delegate completion after recreation still cleans the file.
+    fs_err::write(&video, b"late-writer").unwrap();
+    sink.complete(Ok(()));
+    assert!(!video.exists());
+
+    // Registering BEFORE video capture starts lets a Takeover occurring during
+    // sound startup (before promotion) immediately black out the recording.
+    assert_eq!(tracker.set_takeover(9101, false), WorkerDispatch::Spawn);
+    tracker.drain(9101, |_, _, _| ApplyOutcome::Applied, |_, _, _| {});
+    let epoch_clean = tracker.snapshot(9101).epoch;
+    assert_eq!(
+        tracker.try_attach_recording(9101, 2, false, epoch_clean),
+        Ok(WorkerDispatch::None)
+    );
+    assert!(tracker.is_attached(9101, 2));
+    assert_eq!(tracker.set_takeover(9101, true), WorkerDispatch::Spawn);
+    let mut seen = Vec::new();
+    tracker.drain(
+        9101,
+        |_, tok, mode| {
+            seen.push((tok, mode));
+            ApplyOutcome::Applied
+        },
+        |_, _, _| panic!("pre-registered recording should black out cleanly"),
+    );
+    assert_eq!(seen, vec![(2, PrivacyMode::Blackout)]);
+    assert!(tracker.detach_recording(9101, 2).is_none());
+    tracker.clear_display(9101);
+}
+
+#[test]
+fn deferred_video_timeout_keeps_privacy_guard_alive_and_never_merges_audio() {
+    use super::completion::{LateVideoState, SoundHandoff, finalize_late_video};
+    use super::privacy_runtime::{PrivacyDetachGuard, is_attached, test_attach_token};
+    use super::sound::StoppedSound;
+    use parking_lot::{Condvar, Mutex};
+    use std::io::BufWriter;
+    use std::sync::Arc;
+
+    // Case 1: video completes late while sound is still Pending -> privacy
+    // guard MUST stay attached until sound stops, and audio is NEVER merged.
+    let dir = tempfile::tempdir().unwrap();
+    let video = dir.path().join("late_ok.mp4");
+    let sound = dir.path().join(".late_ok.sound.mov");
+    let timeline = dir.path().join("late_ok.timeline.jsonl");
+    fs_err::write(&video, b"original-video-bytes").unwrap();
+    fs_err::write(&sound, b"unprotected-audio-bytes").unwrap();
+    let writer = BufWriter::new(fs_err::File::create(&timeline).unwrap().into_file());
+
+    let (video_sink, video_cb, video_rx) = CallbackHandle::new();
+    let (sound_sink, sound_cb, sound_rx) = CallbackHandle::new();
+    let slot = Arc::new((Mutex::new(SoundHandoff::Pending), Condvar::new()));
+    let worker_slot = slot.clone();
+    let privacy_failure = Arc::new(Mutex::new(None));
+
+    let id = 9102;
+    let tok = 91021;
+    test_attach_token(id, tok);
+    let state = LateVideoState {
+        guard: super::RECORDINGS.track_in_flight(),
+        detach: PrivacyDetachGuard::new(id, tok),
+        privacy_failure,
+        finished: video_rx,
+        cb_handle: video_cb,
+        video: video.clone(),
+        writer,
+        seconds: 1.5,
+        timeline_failed: false,
+        sound_handoff: Some(slot),
+    };
+
+    let worker = std::thread::spawn(move || {
+        finalize_late_video(state, Duration::from_secs(2));
+    });
+    video_sink.complete(Ok(()));
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(
+        is_attached(id, tok),
+        "privacy guard must stay attached across deferred timeout until sound stops"
+    );
+
+    sound_sink.complete(Ok(()));
+    {
+        let (lock, cv) = &*worker_slot;
+        *lock.lock() = SoundHandoff::Ready(StoppedSound::for_test(
+            sound.clone(),
+            sound_rx,
+            sound_cb,
+            true,
+        ));
+        cv.notify_all();
+    }
+    worker.join().unwrap();
+
+    assert!(!is_attached(id, tok), "privacy detaches once sound stopped");
+    assert!(
+        !sound.exists(),
+        "temporary sound must be discarded, never merged"
+    );
+    assert_eq!(
+        fs_err::read(&video).unwrap(),
+        b"original-video-bytes",
+        "audio must never be merged into video after a video stop timeout"
+    );
+
+    // Case 2: compromised during deferred wait -> both video and sound deleted.
+    let video2 = dir.path().join("late_compromised.mp4");
+    let sound2 = dir.path().join(".late_compromised.sound.mov");
+    let timeline2 = dir.path().join("late_compromised.timeline.jsonl");
+    fs_err::write(&video2, b"sensitive-video").unwrap();
+    fs_err::write(&sound2, b"sensitive-audio").unwrap();
+    let writer2 = BufWriter::new(fs_err::File::create(&timeline2).unwrap().into_file());
+
+    let (video_sink2, video_cb2, video_rx2) = CallbackHandle::new();
+    let (sound_sink2, sound_cb2, sound_rx2) = CallbackHandle::new();
+    sound_sink2.complete(Ok(()));
+    let slot2 = Arc::new((
+        Mutex::new(SoundHandoff::Ready(StoppedSound::for_test(
+            sound2.clone(),
+            sound_rx2,
+            sound_cb2,
+            true,
+        ))),
+        Condvar::new(),
+    ));
+    let tok2 = 91022;
+    test_attach_token(id, tok2);
+    video_sink2.complete(Ok(()));
+    finalize_late_video(
+        LateVideoState {
+            guard: super::RECORDINGS.track_in_flight(),
+            detach: PrivacyDetachGuard::new(id, tok2),
+            privacy_failure: Arc::new(Mutex::new(Some("Takeover during deferred stop".into()))),
+            finished: video_rx2,
+            cb_handle: video_cb2,
+            video: video2.clone(),
+            writer: writer2,
+            seconds: 2.0,
+            timeline_failed: false,
+            sound_handoff: Some(slot2),
+        },
+        Duration::from_secs(1),
+    );
+    assert!(
+        !video2.exists(),
+        "compromised deferred video must be deleted"
+    );
+    assert!(
+        !sound2.exists(),
+        "compromised deferred sound must be deleted"
+    );
+    assert!(!is_attached(id, tok2));
+}
+
+#[test]
+fn stop_failure_keeps_privacy_attached_and_marks_compromised() {
+    use super::completion::{SoundStopStatus, StopConfirmation, evaluate_stop_confirmation};
+    use super::privacy::{PrivacyTracker, WorkerDispatch};
+
+    assert_eq!(
+        evaluate_stop_confirmation(false, false, SoundStopStatus::Confirmed),
+        StopConfirmation::FailClosedKeepAttached
+    );
+    assert_eq!(
+        evaluate_stop_confirmation(true, true, SoundStopStatus::Unconfirmed),
+        StopConfirmation::FailClosedKeepAttached
+    );
+    assert_eq!(
+        evaluate_stop_confirmation(true, false, SoundStopStatus::Pending),
+        StopConfirmation::KeepAttachedPendingSound
+    );
+    assert_eq!(
+        evaluate_stop_confirmation(false, true, SoundStopStatus::Confirmed),
+        StopConfirmation::DetachNow
+    );
+    assert_eq!(
+        evaluate_stop_confirmation(true, false, SoundStopStatus::Confirmed),
+        StopConfirmation::DetachNow
+    );
+
+    let tracker = PrivacyTracker::new();
+    assert_eq!(
+        tracker.try_attach_recording(9103, 1, false, 0),
+        Ok(WorkerDispatch::None)
+    );
+    assert!(tracker.mark_compromised(9103, 1, "capture stop failed".into()));
+    assert!(
+        tracker.is_attached(9103, 1),
+        "privacy tracking must remain attached fail-closed when capture stop fails"
+    );
+    assert_eq!(
+        tracker.compromise_reason(9103, 1).as_deref(),
+        Some("capture stop failed")
+    );
+    assert!(tracker.detach_recording(9103, 1).is_some());
+}
+
+#[test]
+fn fail_closed_arms_and_unlinks_both_files_before_stop_stream() {
+    use super::privacy_runtime::{discard_compromised_file, fail_closed_order};
+
+    let dir = tempfile::tempdir().unwrap();
+    let video = dir.path().join("order.mp4");
+    let sound = dir.path().join(".order.sound.mov");
+    fs_err::write(&video, b"video").unwrap();
+    fs_err::write(&sound, b"sound").unwrap();
+    let (_vs, video_cb, _vrx) = CallbackHandle::new();
+    let (_ss, sound_cb, _srx) = CallbackHandle::new();
+
+    let events = std::cell::RefCell::new(Vec::new());
+    fail_closed_order(
+        || {
+            discard_compromised_file(&video, &video_cb);
+            events.borrow_mut().push("unlink_video");
+            discard_compromised_file(&sound, &sound_cb);
+            events.borrow_mut().push("unlink_sound");
+        },
+        || {
+            assert!(
+                !video.exists(),
+                "video file must already be unlinked BEFORE stop_stream runs"
+            );
+            assert!(
+                !sound.exists(),
+                "sound file must already be unlinked BEFORE stop_stream runs"
+            );
+            events.borrow_mut().push("stop_video");
+            events.borrow_mut().push("stop_sound");
+        },
+    );
+    assert_eq!(
+        *events.borrow(),
+        vec!["unlink_video", "unlink_sound", "stop_video", "stop_sound"]
+    );
+}

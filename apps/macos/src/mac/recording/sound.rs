@@ -1,7 +1,7 @@
 use super::RECORDINGS;
 use super::completion::{
     CallbackHandle, FINISH_WAIT, MUX_TIMEOUT, cleanup_partial_output, defer_unlink_after_terminal,
-    stop_stream, wait_for_terminal_with, writer_shutdown_deadline,
+    detach_output, stop_stream, wait_for_terminal_with, writer_shutdown_deadline,
 };
 use super::privacy_runtime::{self, apply_redacted_filter};
 use agent_screen_model::model::DisplayId;
@@ -70,10 +70,16 @@ impl Sound {
 }
 
 impl SoundControl {
-    pub(super) fn halt_and_discard(&self) {
+    pub(super) fn stop_polling(&self) {
         self.running.store(false, Ordering::Release);
-        stop_stream(&self.stream);
+    }
+
+    pub(super) fn discard_file(&self) {
         privacy_runtime::discard_compromised_file(&self.file, &self.cb_handle);
+    }
+
+    pub(super) fn stop_capture_stream(&self) {
+        let _ = stop_stream(&self.stream);
     }
 
     pub(super) fn mute(&self) -> Result<(), String> {
@@ -148,8 +154,29 @@ pub(super) struct StoppedSound {
     began: Arc<Mutex<Option<Instant>>>,
     pub(super) finished: mpsc::Receiver<Result<(), String>>,
     pub(super) cb_handle: CallbackHandle,
+    pub(super) capture_stop_confirmed: bool,
     heard: Vec<String>,
     left_out: Vec<String>,
+}
+
+#[cfg(test)]
+impl StoppedSound {
+    pub(super) fn for_test(
+        file: PathBuf,
+        finished: mpsc::Receiver<Result<(), String>>,
+        cb_handle: CallbackHandle,
+        capture_stop_confirmed: bool,
+    ) -> Self {
+        Self {
+            file,
+            began: Arc::new(Mutex::new(Some(Instant::now()))),
+            finished,
+            cb_handle,
+            capture_stop_confirmed,
+            heard: Vec::new(),
+            left_out: Vec::new(),
+        }
+    }
 }
 
 /// The apps display `id` lets a recording hear, as ScreenCaptureKit
@@ -195,14 +222,56 @@ fn sound_filter(
         .map_err(|e| e.to_string())
 }
 
-/// Start the sound stream for display `id`, writing to `file`.
+fn abort_unstarted_sound(token: u64, clear_target: bool, sound: &Sound) {
+    if clear_target {
+        privacy_runtime::clear_sound_control(token);
+    }
+    detach_output(&sound.stream, &sound.output);
+    privacy_runtime::discard_compromised_file(&sound.file, &sound.cb_handle);
+}
+
+fn prepare_sound_privacy(
+    id: DisplayId,
+    token: u64,
+    initially_muted: bool,
+    video_running: &AtomicBool,
+    sound: &Sound,
+) -> Result<(), String> {
+    if !video_running.load(Ordering::Acquire)
+        || !privacy_runtime::attach_sound_control(token, sound.control())
+    {
+        abort_unstarted_sound(token, false, sound);
+        return Err("recording stopped before sound capture started".into());
+    }
+    if !initially_muted && privacy_runtime::is_active(id) {
+        let mut applied = sound.filter_gate.lock();
+        if !matches!(*applied, AppliedSoundFilter::Muted) {
+            if let Err(error) = sound.stream.update_content_filter(&sound.redacted) {
+                drop(applied);
+                abort_unstarted_sound(token, true, sound);
+                return Err(format!("Takeover sound mute before start failed: {error}"));
+            }
+            *applied = AppliedSoundFilter::Muted;
+        }
+    }
+    if !video_running.load(Ordering::Acquire) || !sound.running.load(Ordering::Acquire) {
+        abort_unstarted_sound(token, true, sound);
+        return Err("recording failed closed before sound capture started".into());
+    }
+    Ok(())
+}
+/// Start the sound stream for display `id`, registering its `SoundControl`
+/// with `privacy_runtime` BEFORE starting capture so Takeover always mutes or
+/// fails closed on audio as well as video.
 pub(super) fn start_sound(
     id: DisplayId,
+    token: u64,
     file: &Path,
     redacted: SCContentFilter,
     initially_muted: bool,
+    video_running: &AtomicBool,
 ) -> Result<Sound, String> {
-    let (filter, mut initial_filter, names, left) = if initially_muted {
+    let (filter, initial_filter, names, left) = if initially_muted {
         (
             redacted.clone(),
             AppliedSoundFilter::Muted,
@@ -263,36 +332,11 @@ pub(super) fn start_sound(
     stream
         .add_recording_output(&output)
         .map_err(|e| e.to_string())?;
-    if !initially_muted && privacy_runtime::is_active(id) {
-        stream
-            .update_content_filter(&redacted)
-            .map_err(|e| format!("Takeover sound mute before start failed: {e}"))?;
-        initial_filter = AppliedSoundFilter::Muted;
-    }
-    if let Err(error) = stream.start_capture() {
-        cleanup_partial_output(
-            stream,
-            output,
-            finished,
-            cb_handle,
-            file.to_path_buf(),
-            Duration::from_secs(2),
-        );
-        return Err(error.to_string());
-    }
     let heard = Arc::new(Mutex::new(names.into_iter().collect::<BTreeSet<_>>()));
     let left_out = Arc::new(Mutex::new(left.into_iter().collect::<BTreeSet<_>>()));
     let running = Arc::new(AtomicBool::new(true));
     let filter_gate = Arc::new(Mutex::new(initial_filter));
-    spawn_sound_follower(
-        id,
-        stream.clone(),
-        heard.clone(),
-        left_out.clone(),
-        running.clone(),
-        filter_gate.clone(),
-    );
-    Ok(Sound {
+    let sound = Sound {
         id,
         stream,
         output,
@@ -305,7 +349,29 @@ pub(super) fn start_sound(
         left_out,
         running,
         filter_gate,
-    })
+    };
+    prepare_sound_privacy(id, token, initially_muted, video_running, &sound)?;
+    if let Err(error) = sound.stream.start_capture() {
+        privacy_runtime::clear_sound_control(token);
+        cleanup_partial_output(
+            sound.stream,
+            sound.output,
+            sound.finished,
+            sound.cb_handle,
+            sound.file,
+            Duration::from_secs(2),
+        );
+        return Err(error.to_string());
+    }
+    spawn_sound_follower(
+        id,
+        sound.stream.clone(),
+        sound.heard.clone(),
+        sound.left_out.clone(),
+        sound.running.clone(),
+        sound.filter_gate.clone(),
+    );
+    Ok(sound)
 }
 
 fn spawn_sound_follower(
@@ -366,12 +432,20 @@ fn spawn_sound_follower(
 /// on video finalization.
 pub(super) fn stop_sound_stream(sound: Sound) -> StoppedSound {
     sound.running.store(false, Ordering::Release);
-    if let Err(error) = sound.stream.remove_recording_output(&sound.output) {
-        tracing::debug!("recording sound: detaching the output failed: {error:?}");
-    }
-    if let Err(error) = sound.stream.stop_capture() {
-        tracing::debug!("recording sound: stopping the stream failed: {error:?}");
-    }
+    let detached = match sound.stream.remove_recording_output(&sound.output) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::debug!("recording sound: detaching the output failed: {error:?}");
+            false
+        }
+    };
+    let stopped = match sound.stream.stop_capture() {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::debug!("recording sound: stopping the stream failed: {error:?}");
+            false
+        }
+    };
     let Sound {
         stream,
         output,
@@ -392,6 +466,7 @@ pub(super) fn stop_sound_stream(sound: Sound) -> StoppedSound {
         began,
         finished,
         cb_handle,
+        capture_stop_confirmed: detached || stopped,
         heard,
         left_out,
     }
@@ -409,6 +484,7 @@ pub(super) fn finish_sound(
         began,
         finished,
         cb_handle,
+        capture_stop_confirmed: _,
         heard,
         left_out,
     } = sound;
@@ -462,7 +538,7 @@ pub(super) fn finish_sound(
         _ => Some("the sound stream never started".into()),
     };
     if timed_out {
-        defer_unlink_after_terminal(finished, file, cb_handle);
+        defer_unlink_after_terminal(finished, file, cb_handle, None);
     } else {
         cb_handle.release_sender();
         super::discard(&file);

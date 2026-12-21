@@ -22,6 +22,7 @@ mod privacy;
 mod privacy_runtime;
 #[cfg(test)]
 mod privacy_tests;
+mod setup;
 mod sound;
 mod state;
 #[cfg(test)]
