@@ -283,4 +283,28 @@ if AGENTSCREEN_INSTALL_DIR="$work/EmptyApps" \
 fi
 grep -Fq "must end in .app" "$work/log"
 
+mkdir -p "$release/Contents/Resources/Helper.app"
+echo "keep-helper" >"$release/Contents/Resources/Helper.app/sentinel"
+if AGENTSCREEN_BUNDLE_OUT="$release/Contents/Resources/Helper.app" \
+  "$root/apps/macos/scripts/bundle.sh" release >"$work/log" 2>&1; then
+  exit 1
+fi
+grep -Fq "must not be inside an existing .app bundle" "$work/log"
+[[ "$(cat "$release/Contents/Resources/Helper.app/sentinel")" == "keep-helper" ]]
+
+ln -s "$release/Contents/Resources" "$work/nested-resources-link"
+if AGENTSCREEN_BUNDLE_OUT="$work/nested-resources-link/Helper.app" \
+  "$root/apps/macos/scripts/bundle.sh" release >"$work/log" 2>&1; then
+  exit 1
+fi
+grep -Fq "must not be inside an existing .app bundle" "$work/log"
+[[ "$(cat "$release/Contents/Resources/Helper.app/sentinel")" == "keep-helper" ]]
+
+ln -s "$release" "$work/installed-app-link"
+if AGENTSCREEN_BUNDLE_OUT="$work/installed-app-link/Helper.app" \
+  "$root/apps/macos/scripts/bundle.sh" release >"$work/log" 2>&1; then
+  exit 1
+fi
+grep -Fq "must not be inside an existing .app bundle" "$work/log"
+
 echo "test-signing: all passed"
