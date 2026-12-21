@@ -8,7 +8,7 @@ mod actions;
 mod direct;
 
 use crate::mac::real_input::{self, Outcome};
-use crate::mac::{app_turn, armed_hold, ax, cg, input};
+use crate::mac::{app_turn, ax, cg, input};
 use crate::model::{DisplayId, Rect, WindowTarget};
 use actions::{execute_click, execute_drag, execute_menu_item};
 use agent_screen_model::app_turn::What;
@@ -103,10 +103,7 @@ pub(crate) fn take_turns(
         Plan::Direct(_) => return Ok(Vec::new()),
     };
     let since = std::time::Instant::now();
-    // YOLO's armed hold is on for the whole grant: its held press is no
-    // touch, and a loan must not start behind one.
-    let _wait = armed_hold::turn_wait();
-    let go = || ok.load(Ordering::SeqCst) && !real_input::touched() && !armed_hold::holding();
+    let go = || ok.load(Ordering::SeqCst) && !real_input::touched();
     let take = |pid: i32, busy: &'static str| {
         app_turn::hold_while(pid, display, What::Loan, since, go).map_err(|stop| match stop {
             app_turn::Stop::Busy(_) => Outcome::Refused(busy),

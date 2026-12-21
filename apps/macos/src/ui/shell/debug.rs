@@ -128,9 +128,9 @@ impl Shell {
                 self.answer_input(approval, true, cx);
                 self.sync_card(cx);
             }
-            // The Input Bar's Stop, as a click presses it.
             "input-bar-stop" => {
                 self.glow.stop_pressed();
+                input_bar::clear_preview();
                 if self.core.read(cx).input_queue.queue.grant().is_some() {
                     self.revoke_input(cx);
                 } else {
@@ -138,10 +138,12 @@ impl Shell {
                     self.sync_glow(cx);
                 }
             }
-            // The Input Bar as during a Keyboard Borrow, with no keys going
-            // and no glow; its Stop or `input-bar-stop` ends it.
             "input-bar-keyboard" => {
                 input_bar::preview_keyboard(Some(id));
+                self.sync_glow(cx);
+            }
+            "input-bar-locked" => {
+                input_bar::preview_locked(Some(id));
                 self.sync_glow(cx);
             }
             "glow-live" => self.preview_glow(Glow::Live, cx),

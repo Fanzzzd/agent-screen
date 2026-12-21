@@ -11,6 +11,7 @@ pub mod chrome;
 pub mod corners;
 pub mod elevation;
 pub mod hint;
+pub mod kbd;
 pub mod metrics;
 pub mod theme;
 pub mod widgets;
@@ -24,6 +25,7 @@ pub use chrome::{BadgeTone, display_bezel, empty_state, notice_banner, status_ba
 pub use corners::{corner_mask, paint_corner_mask};
 pub use elevation::{FOCUS_RING, Panel, focus_ring, inset_glow, inset_ring};
 pub use hint::{HINT_DELAY, hint};
+pub use kbd::{Keycap, kbd_chord};
 pub use metrics::{
     BUTTONS, ButtonSize, GAP, LABEL, PADDING, RADIUS, REASON, THUMB_RADIUS, TITLE, clock, tabular,
 };

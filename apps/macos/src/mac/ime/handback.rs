@@ -1,5 +1,5 @@
 use super::borrow::{SetupStop, sleep_watching};
-use super::bounded::{BoundedCheck, BoundedOp};
+use super::bounded::BoundedOp;
 use super::source::{Source, restore_source_if_still};
 use crate::mac::{app, ax};
 use crate::model::WindowTarget;
@@ -34,7 +34,7 @@ pub(super) fn save_front() -> SavedFront {
     SavedFront { pid, window, main }
 }
 
-fn restore_allowed(hold_id: Option<u64>, deadline: Instant) -> bool {
+fn restore_allowed(hold_id: Option<crate::mac::armed_hold::LockId>, deadline: Instant) -> bool {
     Instant::now() < deadline
         && hold_id.is_none_or(|id| crate::mac::armed_hold::within_hold_budget(id, deadline))
 }
@@ -44,7 +44,7 @@ fn restore_saved_windows(
     saved: SavedFront,
     target: WindowTarget,
     deadline: Instant,
-    hold_id: Option<u64>,
+    hold_id: Option<crate::mac::armed_hold::LockId>,
     cancelled: &dyn Fn() -> bool,
 ) {
     let make = |window_id| WindowTarget {
@@ -101,16 +101,9 @@ pub(crate) fn read_handback_focus_with(
     (front_now, focused_app_now, focused_window_now)
 }
 
-pub(super) fn finish_borrow_hold(
-    id: u64,
-    confirmed: bool,
-    saved: SavedFront,
-    target: WindowTarget,
-) -> bool {
-    let mut checker = BoundedCheck::new(move || handback_confirmed_now(saved, target));
-    crate::mac::armed_hold::finish_id_checked(id, None, confirmed, |deadline| {
-        checker.run_until(deadline)
-    })
+pub(super) fn finish_borrow_hold(id: crate::mac::armed_hold::LockId, confirmed: bool) -> bool {
+    crate::mac::armed_hold::unlock_id(id);
+    confirmed
 }
 
 pub(super) fn handback_confirmed_now(saved: SavedFront, target: WindowTarget) -> bool {
@@ -300,7 +293,7 @@ pub(super) fn give_back(
     saved: SavedFront,
     target: WindowTarget,
     source: Option<(&Source, &str)>,
-    hold_id: Option<u64>,
+    hold_id: Option<crate::mac::armed_hold::LockId>,
     cancelled: &std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> bool {
     let our_pid = crate::num::own_pid();
@@ -351,7 +344,7 @@ type FocusRead = (Option<i32>, Option<i32>, Option<u32>);
 struct HandBack<'a> {
     saved: SavedFront,
     target: WindowTarget,
-    hold_id: Option<u64>,
+    hold_id: Option<crate::mac::armed_hold::LockId>,
     cancelled: &'a std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
     our_pid: i32,
     /// The front app when the hand-back began.
@@ -370,8 +363,8 @@ impl HandBack<'_> {
         let Some(id) = self.hold_id else {
             return Some(Instant::now() + fallback);
         };
+        let _ = fallback;
         match crate::mac::armed_hold::hold_budget(id) {
-            crate::mac::armed_hold::HoldBudget::Unheld => Some(Instant::now() + fallback),
             crate::mac::armed_hold::HoldBudget::Until(dl) => Some(
                 dl.checked_sub(Duration::from_millis(margin_ms))
                     .unwrap_or(dl),
@@ -557,10 +550,10 @@ impl HandBack<'_> {
     fn finish_hold(&self, confirmed: bool) -> bool {
         if let Some(id) = self.hold_id {
             if self.cancelled() {
-                crate::mac::armed_hold::finish_id(id, None, false);
+                crate::mac::armed_hold::unlock_id(id);
                 false
             } else {
-                finish_borrow_hold(id, confirmed, self.saved, self.target)
+                finish_borrow_hold(id, confirmed)
             }
         } else {
             confirmed
@@ -577,7 +570,7 @@ impl HandBack<'_> {
 fn return_front_before(
     front: i32,
     deadline: Instant,
-    hold_id: Option<u64>,
+    hold_id: Option<crate::mac::armed_hold::LockId>,
     cancelled: &std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
 ) {
     if cancelled() {

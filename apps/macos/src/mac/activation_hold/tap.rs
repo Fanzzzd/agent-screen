@@ -1,5 +1,5 @@
 use super::{ACK_CV, PREFIX, Phase, Runtime, START, STATE, Watch, context, is_replay};
-use crate::mac::{armed_hold, clock::Held, hotkey, key_hold, native, real_input};
+use crate::mac::{clock::Held, hotkey, key_hold, native, real_input};
 use agent_screen_model::activation_hold::{Action, Edge, Key, Mouse, Shortcut, shortcut};
 use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopCommonModes};
 use objc2_core_graphics::{
@@ -317,7 +317,7 @@ fn source(mark: i64, own: impl FnOnce() -> bool) -> Source {
     if is_replay(mark) {
         return Source::Echo(u32::try_from(mark ^ PREFIX).unwrap_or_default());
     }
-    let upstream = key_hold::is_replay(mark) || mark == armed_hold::TAG;
+    let upstream = key_hold::is_replay(mark);
     if mark == real_input::TAG || !upstream && own() {
         Source::Bypass
     } else {
@@ -409,7 +409,6 @@ fn handle(kind: CGEventType, cg: &CGEvent) -> Action {
 fn replay_filter_precedes_source_pid_bypass() {
     assert_eq!(source(PREFIX | 7, || true), Source::Echo(7));
     for mark in [
-        armed_hold::TAG,
         key_hold::TAG,
         key_hold::replay_tag(8),
         key_hold::replay_tag(u64::MAX),

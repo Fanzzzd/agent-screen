@@ -79,7 +79,11 @@ fn auto_and_yolo_refuse_borrow_when_armed_hold_fails() {
         start_hold_for_borrow(Mode::Auto, |_| None),
         Err(HOLD_UNAVAILABLE.into())
     );
-    assert_eq!(start_hold_for_borrow(Mode::Yolo, |_| Some(7)), Ok(Some(7)));
+    let id = crate::mac::armed_hold::LockId::for_test(7);
+    assert_eq!(
+        start_hold_for_borrow(Mode::Yolo, |_| Some(id)),
+        Ok(Some(id))
+    );
     assert_eq!(start_hold_for_borrow(Mode::Ask, |_| None), Ok(None));
 }
 

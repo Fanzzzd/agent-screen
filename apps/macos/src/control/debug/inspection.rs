@@ -393,7 +393,7 @@ pub(super) fn debug_autonomy(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
             if running.is_none() {
                 return Some("the expected request isn't running");
             }
-            if !armed_hold::armed() {
+            if !armed_hold::locked() {
                 return Some("no armed hold");
             }
             None
@@ -423,14 +423,14 @@ pub(super) fn debug_autonomy(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
         reply["clients"] = json!(crate::autonomy::clients());
         reply["tracker"] = crate::mac::activity::debug_json();
         reply["armedHold"] = json!({
-            "armed": armed_hold::armed(),
+            "armed": armed_hold::locked(),
             "held": armed_hold::held(),
             "last": armed_hold::last().map(|s| json!({
                 "events": s.events,
                 "keyDowns": s.key_downs,
                 "ms": s.ms,
-                "sent": s.sent,
-                "discarded": s.discarded,
+                "sent": false,
+                "discarded": s.events,
             })),
         });
         reply["grant"] = json!(

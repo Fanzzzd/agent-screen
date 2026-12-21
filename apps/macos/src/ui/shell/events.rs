@@ -65,7 +65,8 @@ impl Shell {
             Native::UserTookInput => self.user_took_input(cx),
             Native::SessionPaused(why) => self.session_paused(why, cx),
             Native::StopChord => self.stop_autonomy(crate::autonomy::Source::Chord, cx),
-            Native::GraceOver => self.grace_over(cx),
+            Native::LockTimedOut => self.lock_timed_out(cx),
+            Native::LockModsChanged => self.repaint_bar(cx),
             Native::NotificationClicked {
                 display,
                 request,
@@ -147,22 +148,6 @@ impl Shell {
             if !on_icon && !on_device_card {
                 self.dismiss_device_card(cx);
             }
-        }
-    }
-
-    fn grace_over(&mut self, cx: &mut Context<Self>) {
-        // An armed grant, even one Allow made the user's.
-        if self
-            .core
-            .read(cx)
-            .input_queue
-            .queue
-            .grant()
-            .is_some_and(|g| g.armed)
-        {
-            crate::mac::activity::interrupted();
-            tracing::info!("autonomy: YOLO's grace is over; the grant ends");
-            self.revoke_input(cx);
         }
     }
 

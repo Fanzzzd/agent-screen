@@ -26,13 +26,13 @@ use crate::open_menu::{Listed, MENU_LAYER, Menu};
 #[cfg(not(test))]
 use crate::prelude::*;
 
-/// The longest a held grant keeps the agent's app in front, in ms, from
-/// the click that began the hold or from the session's last typing.
-pub const POPUP_HOLD_CAP_MS: u64 = 20_000;
+/// Idle hold duration for an open pop-up, in ms, renewed by typing up to
+/// `POPUP_HOLD_MAX_MS`.
+pub const POPUP_HOLD_CAP_MS: u64 = 5_000;
 
-/// The longest a hold lasts from the click that began it, in ms, however
-/// long the session types.
-pub const POPUP_HOLD_MAX_MS: u64 = 60_000;
+/// Absolute bound on a pop-up hold from the click that opened it, in ms,
+/// matching the hard input-lock dead-man switch (`MAX_LOCK_MS`).
+pub const POPUP_HOLD_MAX_MS: u64 = crate::input_lock::MAX_LOCK_MS;
 
 /// How long a real click's pop-up gets to show before the loan ends, in
 /// ms, and how often to look.

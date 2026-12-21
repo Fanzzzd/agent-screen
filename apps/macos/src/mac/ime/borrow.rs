@@ -84,19 +84,17 @@ pub(super) fn may_borrow_with(
     Ok(())
 }
 
-/// Start the armed hold required by Auto and YOLO (ADR 0025). Refuses to
-/// proceed without a working hold when `mode.acts()`, so YOLO can never take
-/// focus without holding the user's keys. Returns the active hold id.
 pub(super) fn start_hold_for_borrow(
     mode: agent_screen_model::autonomy::Mode,
-    start_hold: impl FnOnce(agent_screen_model::autonomy::Mode) -> Option<u64>,
-) -> Result<Option<u64>, String> {
-    if !mode.acts() {
-        return Ok(None);
+    start_hold: impl FnOnce(
+        agent_screen_model::autonomy::Mode,
+    ) -> Option<crate::mac::armed_hold::LockId>,
+) -> Result<Option<crate::mac::armed_hold::LockId>, String> {
+    match start_hold(mode) {
+        Some(id) => Ok(Some(id)),
+        None if !mode.acts() => Ok(None),
+        None => Err(HOLD_UNAVAILABLE.into()),
     }
-    start_hold(mode)
-        .map(Some)
-        .ok_or_else(|| HOLD_UNAVAILABLE.into())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -385,9 +383,7 @@ pub(crate) fn type_keys(
         Ok(admitted) => admitted,
         Err(done) => return done,
     };
-    // In Auto and YOLO an armed hold is required (ADR 0025): without it the
-    // borrow refuses before touching focus.
-    let hold_id = start_hold_for_borrow(mode, crate::mac::armed_hold::start_borrow_id)?;
+    let hold_id = start_hold_for_borrow(mode, crate::mac::armed_hold::start_borrow)?;
     let yolo = hold_id.is_some() && mode == agent_screen_model::autonomy::Mode::Yolo;
     let mut borrow = Borrow {
         target,
@@ -398,7 +394,7 @@ pub(crate) fn type_keys(
         saved: save_front(),
         watch: Watch {
             yolo,
-            hold_id,
+            hold_id: hold_id.map(|_| 1),
             started_token: admitted.baseline.token,
             started_seq: admitted.baseline.seq,
             started_untapped: admitted.baseline.untapped,
@@ -413,7 +409,7 @@ pub(crate) fn type_keys(
 
 struct Borrow {
     target: WindowTarget,
-    hold_id: Option<u64>,
+    hold_id: Option<crate::mac::armed_hold::LockId>,
     enforced_mode: Option<agent_screen_model::autonomy::Mode>,
     cancelled: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
     clock: Instant,
@@ -493,13 +489,13 @@ impl Borrow {
     fn release_early(&self, is_cancelled: bool) -> bool {
         if is_cancelled {
             if let Some(id) = self.hold_id {
-                crate::mac::armed_hold::finish_id(id, None, false);
+                crate::mac::armed_hold::unlock_id(id);
             }
             return false;
         }
         let confirmed = handback_confirmed_now(self.saved, self.target);
         if let Some(id) = self.hold_id {
-            finish_borrow_hold(id, confirmed, self.saved, self.target)
+            finish_borrow_hold(id, confirmed)
         } else {
             confirmed
         }

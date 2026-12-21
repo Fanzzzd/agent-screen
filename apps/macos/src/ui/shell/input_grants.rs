@@ -109,11 +109,10 @@ impl Shell {
                     shell.mode_blocked(Blocker::Observer, cx);
                     return;
                 }
-                // Armed hold first: without it no grant opens.
-                if !armed_hold::start(mode) {
+                let Some(lock_id) = armed_hold::start_grant(mode, saved.pointer()) else {
                     shell.mode_blocked(Blocker::ArmedHold, cx);
                     return;
-                }
+                };
                 saved.arm();
                 let opened = shell.core.update(cx, |core, cx| {
                     let opened = core.input_queue.open_by_mode(mode);
@@ -121,7 +120,7 @@ impl Shell {
                     opened
                 });
                 if !opened {
-                    armed_hold::finish(None, true);
+                    armed_hold::unlock_id(lock_id);
                     shell.relook_mode(sample_ms, cx);
                     return;
                 }
@@ -133,6 +132,7 @@ impl Shell {
                 shell.mode_waiting = None;
                 shell.mode_retry.clear();
                 shell.real_saved = Some(saved);
+                shell.loan_lock_id = Some(lock_id);
                 shell.mode_opened = true;
                 shell.glow.reset_lead();
                 shell.drive_queue(cx);
@@ -264,9 +264,8 @@ impl Shell {
         .detach();
     }
 
-    /// A grant the mode opened ended: put the pointer, front app and
-    /// focused window back, touched or not, then send what the armed hold
-    /// kept, and let the next grant wait `HOLD_GAP_MS`.
+    /// Put the pointer, front app and focused window back after a mode-opened
+    /// grant ends, release its input lock, and enforce `HOLD_GAP_MS`.
     pub(super) fn end_mode_grant(
         &mut self,
         end: agent_screen_model::input_queue::GrantEnd,
@@ -284,25 +283,21 @@ impl Shell {
                 core.input_queue.take_ended_only_direct(),
             )
         });
-        // Kept even when nothing is put back: the held keys go out only to
-        // the saved front (#342).
         let saved = self.real_saved.take();
-        // When a mode-opened grant ran only direct User Display input and the
-        // user did not interrupt, atomically disarm the armed hold if zero
-        // events were captured so no key can slip into `held` after we decide
-        // to skip restoring focus. If any key is already held, keep the tap
-        // armed and restore the saved front so held keys replay cleanly.
-        let has_held_keys = if only_direct && !touched {
-            !armed_hold::disarm_if_empty()
-        } else {
-            armed_hold::held() > 0
-        };
+        let lock_id = self.loan_lock_id.take();
+        if only_direct && !touched {
+            if let Some(id) = lock_id {
+                armed_hold::unlock_id(id);
+            } else {
+                armed_hold::unlock();
+            }
+        }
         let close = agent_screen_model::autonomy::grant_close_for_grant(
             saved.as_ref().and_then(|s| s.front),
             end.restore,
             only_direct,
             touched,
-            has_held_keys,
+            false,
         );
         self.mode_opened = false;
         self.glow.reset_lead();
@@ -314,7 +309,6 @@ impl Shell {
             cx.background_executor()
                 .spawn(async move {
                     use agent_screen_model::autonomy::GrantClose;
-                    // Read before anything is put back.
                     let popup = popup.map(|held| {
                         crate::mac::popups::Held::at_end(held.pid, held.window, held.acted)
                     });
@@ -323,10 +317,6 @@ impl Shell {
                         (GrantClose::Verify, Some(saved)) => real_input::still_front(saved),
                         _ => false,
                     };
-                    // Only a confirmed restore to a known app teaches: a
-                    // grant whose end only checked the front, or could not
-                    // put it back, closed no pop-up that way
-                    // (`popup_hold::learned_from_hold`).
                     if let Some(popup) = popup {
                         let restored_to = saved
                             .as_ref()
@@ -334,12 +324,11 @@ impl Shell {
                             .and_then(|saved| saved.front);
                         popup.learn_after(restored_to);
                     }
-                    if !confirmed && armed_hold::held() > 0 {
-                        tracing::info!(
-                            "autonomy: restoration unconfirmed; dropping held key downs"
-                        );
+                    if let Some(id) = lock_id {
+                        armed_hold::unlock_id(id);
+                    } else {
+                        armed_hold::unlock();
                     }
-                    armed_hold::finish(saved.as_ref(), confirmed);
                     activity::hold_ended();
                     if !touched {
                         activity::completed_untouched();

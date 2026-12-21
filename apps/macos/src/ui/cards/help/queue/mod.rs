@@ -420,13 +420,14 @@ fn scope_lines(
 fn popup_hold_copy_explains_renewal_in_both_languages() {
     use crate::i18n::{Lang, set_for_test};
 
+    let max_s = agent_screen_model::popup_hold::POPUP_HOLD_MAX_MS / 1_000;
     set_for_test(Lang::En);
     let en = popup_wait_reason();
     assert!(en.contains("Typing resets the timer"), "{en}");
-    assert!(en.contains("60 s from the click"), "{en}");
+    assert!(en.contains(&format!("{max_s} s from the click")), "{en}");
 
     set_for_test(Lang::ZhHans);
     let zh = popup_wait_reason();
     assert!(zh.contains("键入会重新计时"), "{zh}");
-    assert!(zh.contains("从点击起最多 60 秒"), "{zh}");
+    assert!(zh.contains(&format!("从点击起最多 {max_s} 秒")), "{zh}");
 }

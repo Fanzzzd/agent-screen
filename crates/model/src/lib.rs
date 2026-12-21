@@ -48,6 +48,7 @@ pub mod hold_takeover;
 pub mod i18n;
 pub mod ime;
 pub mod input_front;
+pub mod input_lock;
 pub mod input_queue;
 pub mod inventory;
 pub mod key_hold;

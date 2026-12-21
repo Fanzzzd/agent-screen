@@ -481,7 +481,6 @@ fn decide_input(
     }
     let own = i32::try_from(std::process::id()).unwrap_or(-1);
     let ours = super::ime::holding(pid)
-        || super::armed_hold::holding()
         || super::real_input::holding(pid)
         || super::catch::ours_lately(pid);
     let user_chose = super::catch::user_brought_forward(pid, input_at);
@@ -615,7 +614,7 @@ fn test_panel() -> Vec<&'static str> {
 /// (`launch_front::panel_give_back_to`).
 fn decide_panel(pid: i32, previous: Option<i32>, agent_at: Instant, now: Instant) -> Option<i32> {
     let own = i32::try_from(std::process::id()).unwrap_or(-1);
-    let ours = super::armed_hold::holding() || super::real_input::holding(pid);
+    let ours = super::real_input::holding(pid);
     let user_at = super::catch::last_focus_press();
     let to = launch_front::panel_give_back_to(previous, pid, own, agent_at, user_at, ours, now);
     if to.is_none() {
@@ -630,8 +629,7 @@ fn decide_panel(pid: i32, previous: Option<i32>, agent_at: Instant, now: Instant
 /// Blocking.
 fn decide(pid: i32, previous: Option<i32>, since: Instant) -> Option<i32> {
     let own = i32::try_from(std::process::id()).unwrap_or(-1);
-    let ours =
-        super::ime::holding(pid) || super::armed_hold::holding() || super::real_input::holding(pid);
+    let ours = super::ime::holding(pid) || super::real_input::holding(pid);
     let user_chose = super::catch::user_brought_forward(pid, since);
     if user_chose {
         tracing::info!("launch: the user brought pid {pid} forward; it stays in front");

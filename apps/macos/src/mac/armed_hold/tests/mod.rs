@@ -1,186 +1,264 @@
-mod delivery;
-mod expiry;
-mod tap;
-
-use super::{Held, NEXT, Queued, State, state};
+use super::tap::handle_seen;
+use super::{
+    HoldBudget, LOCKED, State, held, held_stop_mods, hold_active_with, hold_budget, locked,
+    post_while_armed_with, start_lock_with, state, unlock, unlock_id, unlock_matching,
+    within_hold_budget,
+};
+use crate::mac::real_input::{self, TAG as REAL_INPUT_TAG};
 use agent_screen_model::autonomy::Mode;
-use agent_screen_model::key_hold::{Armed, ArmedEvent, ArmedVerdict, Kind};
-use objc2_core_foundation::{CFRetained, CGPoint};
-use objc2_core_graphics::{CGEvent, CGEventType};
-use parking_lot::{Mutex, MutexGuard};
-use std::sync::atomic::Ordering;
+use agent_screen_model::input_lock::{MAX_LOCK_MS, Modifiers};
+use objc2_core_foundation::CGPoint;
+use objc2_core_graphics::{CGEvent, CGEventField, CGEventFlags, CGEventType, CGMouseButton};
+use parking_lot::Mutex;
 use std::time::{Duration, Instant};
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
-struct TestGuard {
-    _lock: MutexGuard<'static, ()>,
-}
-
-impl Drop for TestGuard {
-    fn drop(&mut self) {
-        reset_test_state();
-    }
-}
-
-fn serial() -> TestGuard {
-    let lock = TEST_LOCK.lock();
-    reset_test_state();
-    TestGuard { _lock: lock }
-}
-
-fn reset_test_state() {
+fn reset() {
+    let _ = unlock_matching(None, false);
     *state() = State::Idle;
-    crate::mac::real_input::clear_held_user_buttons();
-    for up in [
-        CGEventType::LeftMouseUp,
-        CGEventType::RightMouseUp,
-        CGEventType::OtherMouseUp,
-    ] {
-        crate::mac::real_input::user_buttons(up);
-    }
+    LOCKED.store(false, std::sync::atomic::Ordering::SeqCst);
+    real_input::clear_held_user_buttons();
 }
 
-fn synthetic_event(kind: CGEventType) -> CFRetained<CGEvent> {
-    let ev = CGEvent::new(None).expect("CGEvent::new");
-    CGEvent::set_type(Some(&ev), kind);
-    ev
-}
+#[test]
+fn swallows_in_lock_events_without_dirtying_user_buttons_or_seq() {
+    let _g = TEST_LOCK.lock();
+    reset();
 
-const KEY_DOWN: CGEventType = CGEventType::KeyDown;
-const KEY_UP: CGEventType = CGEventType::KeyUp;
-const MOUSE_DOWN: CGEventType = CGEventType::LeftMouseDown;
-const MOUSE_UP: CGEventType = CGEventType::LeftMouseUp;
-
-fn held_ev(kind: Kind, cg: CGEventType) -> (Kind, Held) {
-    (kind, Held::new(synthetic_event(cg)))
-}
-
-fn held_key() -> (Kind, Held) {
-    held_ev(Kind::KeyDown, KEY_DOWN)
-}
-
-fn held_key_up() -> (Kind, Held) {
-    held_ev(Kind::KeyUp, KEY_UP)
-}
-
-fn held_mouse_down() -> (Kind, Held) {
-    held_ev(Kind::MouseDown, MOUSE_DOWN)
-}
-
-fn held_mouse_up() -> (Kind, Held) {
-    held_ev(Kind::MouseUp, MOUSE_UP)
-}
-
-fn arm(mode: Mode, armed: Armed, held: Vec<(Kind, Held)>) -> u64 {
-    arm_kind(mode, false, armed, held)
-}
-
-fn arm_borrow(mode: Mode, armed: Armed, held: Vec<(Kind, Held)>) -> u64 {
-    arm_kind(mode, true, armed, held)
-}
-
-fn arm_auto(held: Vec<(Kind, Held)>) -> u64 {
-    arm(Mode::Auto, Armed::new(), held)
-}
-
-fn arm_auto_borrow(held: Vec<(Kind, Held)>) -> u64 {
-    arm_borrow(Mode::Auto, Armed::new(), held)
-}
-
-fn arm_auto_seen(kind: Kind, held: Vec<(Kind, Held)>) -> u64 {
-    let mut armed = Armed::new();
-    assert_eq!(
-        armed.see(ArmedEvent::Input(kind), Mode::Auto, 100),
-        ArmedVerdict::Hold
-    );
-    arm(Mode::Auto, armed, held)
-}
-
-fn arm_kind(mode: Mode, borrow: bool, armed: Armed, held: Vec<(Kind, Held)>) -> u64 {
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    *state() = State::Armed {
+    let id = start_lock_with(
+        Mode::Yolo,
+        MAX_LOCK_MS,
+        Some((120.0, 240.0)),
+        0,
+        Modifiers::empty(),
+        |_| true,
+        || true,
+        || {},
+    )
+    .expect("lock starts");
+    assert!(locked());
+    assert!(hold_active_with(id, || true));
+    assert!(matches!(hold_budget(id), HoldBudget::Until(_)));
+    assert!(within_hold_budget(
         id,
-        mode,
-        borrow,
-        armed,
-        started: Instant::now(),
-        deadline: None,
-        held: held
-            .into_iter()
-            .map(|(k, e)| Queued::pre_expiry(k, e))
-            .collect(),
-        tap_failed: false,
-        tap_broken: false,
-    };
-    id
+        Instant::now() + Duration::from_secs(10)
+    ));
+
+    let seq_before = real_input::user_input_seq();
+    let click = CGEvent::new_mouse_event(
+        None,
+        CGEventType::LeftMouseDown,
+        CGPoint::new(50.0, 60.0),
+        CGMouseButton::Left,
+    )
+    .unwrap();
+    assert!(handle_seen(CGEventType::LeftMouseDown, &click));
+    assert!(!real_input::user_button_down());
+
+    let key = CGEvent::new_keyboard_event(None, 0, true).unwrap();
+    assert!(handle_seen(CGEventType::KeyDown, &key));
+    assert_eq!(held(), 2);
+    assert_eq!(real_input::user_input_seq(), seq_before);
+
+    let ours = CGEvent::new_mouse_event(
+        None,
+        CGEventType::LeftMouseDown,
+        CGPoint::new(300.0, 400.0),
+        CGMouseButton::Left,
+    )
+    .unwrap();
+    CGEvent::set_integer_value_field(
+        Some(&ours),
+        CGEventField::EventSourceUserData,
+        REAL_INPUT_TAG,
+    );
+    assert!(!handle_seen(CGEventType::LeftMouseDown, &ours));
+
+    unlock_id(id);
+    assert!(!locked());
+    assert_eq!(held(), 0);
+    assert_eq!(hold_budget(id), HoldBudget::Ended);
 }
 
-fn expire_armed_deadline() {
-    if let State::Armed { deadline, .. } = &mut *state() {
-        *deadline = Instant::now().checked_sub(Duration::from_millis(1));
-    }
+#[test]
+fn passes_prelock_releases_and_preserves_non_modifier_flags() {
+    let _g = TEST_LOCK.lock();
+    reset();
+
+    let saved = (333.0, 444.0);
+    let id = start_lock_with(
+        Mode::Auto,
+        MAX_LOCK_MS,
+        Some(saved),
+        1_u32 << 0,
+        Modifiers::SHIFT,
+        |_| true,
+        || true,
+        || {},
+    )
+    .expect("lock starts");
+
+    let up = CGEvent::new_mouse_event(
+        None,
+        CGEventType::LeftMouseUp,
+        CGPoint::new(999.0, 888.0),
+        CGMouseButton::Left,
+    )
+    .unwrap();
+    assert!(!handle_seen(CGEventType::LeftMouseUp, &up));
+    let loc = CGEvent::location(Some(&up));
+    assert!((loc.x - saved.0).abs() < 0.01 && (loc.y - saved.1).abs() < 0.01);
+
+    let up2 = CGEvent::new_mouse_event(
+        None,
+        CGEventType::LeftMouseUp,
+        CGPoint::new(999.0, 888.0),
+        CGMouseButton::Left,
+    )
+    .unwrap();
+    assert!(handle_seen(CGEventType::LeftMouseUp, &up2));
+
+    let cmd_down = CGEvent::new_keyboard_event(None, 55, true).unwrap();
+    CGEvent::set_flags(
+        Some(&cmd_down),
+        CGEventFlags::MaskShift | CGEventFlags::MaskCommand | CGEventFlags::MaskAlphaShift,
+    );
+    assert!(handle_seen(CGEventType::FlagsChanged, &cmd_down));
+    assert_eq!(held_stop_mods(), Modifiers::COMMAND);
+
+    let shift_up = CGEvent::new_keyboard_event(None, 56, false).unwrap();
+    CGEvent::set_flags(
+        Some(&shift_up),
+        CGEventFlags::MaskCommand | CGEventFlags::MaskAlphaShift,
+    );
+    assert!(!handle_seen(CGEventType::FlagsChanged, &shift_up));
+    let out = CGEvent::flags(Some(&shift_up));
+    assert!(!out.intersects(CGEventFlags::MaskShift | CGEventFlags::MaskCommand));
+    assert!(out.contains(CGEventFlags::MaskAlphaShift));
+
+    let pre_key_up = CGEvent::new_keyboard_event(None, 12, false).unwrap();
+    assert!(!handle_seen(CGEventType::KeyUp, &pre_key_up));
+
+    let in_key_down = CGEvent::new_keyboard_event(None, 13, true).unwrap();
+    let in_key_up = CGEvent::new_keyboard_event(None, 13, false).unwrap();
+    assert!(handle_seen(CGEventType::KeyDown, &in_key_down));
+    assert!(handle_seen(CGEventType::KeyUp, &in_key_up));
+
+    unlock_id(id);
+    assert_eq!(held_stop_mods(), Modifiers::empty());
 }
 
-fn see_event(kind: CGEventType) -> bool {
-    let ev = synthetic_event(kind);
-    super::tap::handle_seen_with(kind, &ev, |_| {})
+#[test]
+fn stop_chord_unlocks_immediately_and_swallows_the_chord_event() {
+    let _g = TEST_LOCK.lock();
+    reset();
+
+    let id = start_lock_with(
+        Mode::Yolo,
+        MAX_LOCK_MS,
+        None,
+        0,
+        Modifiers::empty(),
+        |_| true,
+        || true,
+        || {},
+    )
+    .expect("lock starts");
+    assert!(locked());
+
+    let chord = CGEvent::new_keyboard_event(None, 47, true).unwrap();
+    CGEvent::set_flags(
+        Some(&chord),
+        CGEventFlags::MaskControl | CGEventFlags::MaskAlternate | CGEventFlags::MaskCommand,
+    );
+    assert!(handle_seen(CGEventType::KeyDown, &chord));
+    assert!(!locked());
+    assert!(!hold_active_with(id, || true));
 }
 
-fn see_click_at(x: f64, y: f64) -> bool {
-    let ev = synthetic_event(CGEventType::LeftMouseDown);
-    CGEvent::set_location(Some(&ev), CGPoint::new(x, y));
-    super::tap::handle_seen_with(CGEventType::LeftMouseDown, &ev, |_| {})
+#[test]
+fn dead_man_expiry_unlocks_and_swallows_boundary_event() {
+    let _g = TEST_LOCK.lock();
+    reset();
+
+    let _id = start_lock_with(
+        Mode::Auto,
+        0,
+        None,
+        0,
+        Modifiers::empty(),
+        |_| true,
+        || true,
+        || {},
+    )
+    .expect("lock starts");
+    assert!(locked());
+
+    let key = CGEvent::new_keyboard_event(None, 0, true).unwrap();
+    assert!(handle_seen(CGEventType::KeyDown, &key));
+    assert!(!locked());
 }
 
-fn push_expired_post_expiry(events: Vec<(Kind, Held)>) {
-    if let State::Draining {
-        expired,
-        pending_tail,
-        held,
-        ..
-    } = &mut *state()
-    {
-        *expired = true;
-        *pending_tail += events.len();
-        for (kind, ev) in events {
-            held.push(Queued::post_expiry(kind, ev));
-        }
-    }
-}
+#[test]
+fn rollback_and_turn_refusal_never_leave_lock_active() {
+    let _g = TEST_LOCK.lock();
+    reset();
 
-fn drain_types(id: u64, confirmed: bool) -> (bool, Vec<CGEventType>) {
-    let mut posted = Vec::new();
-    let ok = super::delivery::finish_matching(Some(id), None, confirmed, None, |ev| {
-        posted.push(CGEvent::r#type(Some(ev)));
-    });
-    (ok, posted)
-}
+    assert!(
+        start_lock_with(
+            Mode::Auto,
+            MAX_LOCK_MS,
+            None,
+            0,
+            Modifiers::empty(),
+            |_| false,
+            || true,
+            || {},
+        )
+        .is_none()
+    );
+    assert!(!locked());
 
-fn drain_with(id: u64, mut on_post: impl FnMut(CGEventType)) -> Vec<CGEventType> {
-    let mut posted = Vec::new();
-    super::delivery::finish_matching(Some(id), None, true, None, |ev| {
-        let kind = CGEvent::r#type(Some(ev));
-        posted.push(kind);
-        on_post(kind);
-    });
-    posted
-}
+    let mut synced = false;
+    assert!(
+        start_lock_with(
+            Mode::Auto,
+            MAX_LOCK_MS,
+            None,
+            0,
+            Modifiers::empty(),
+            |_| true,
+            || false,
+            || synced = true,
+        )
+        .is_none()
+    );
+    assert!(synced);
+    assert!(!locked());
 
-fn drain_once_on(id: u64, trigger: CGEventType, mut on_trigger: impl FnMut()) -> Vec<CGEventType> {
-    let mut fired = false;
-    drain_with(id, |kind| {
-        if kind == trigger && !fired {
-            fired = true;
-            on_trigger();
-        }
-    })
-}
+    let id = start_lock_with(
+        Mode::Auto,
+        MAX_LOCK_MS,
+        None,
+        0,
+        Modifiers::empty(),
+        |_| true,
+        || true,
+        || {},
+    )
+    .expect("lock starts");
+    let mut posted = false;
+    assert_eq!(
+        post_while_armed_with(id, || true, |active| active, || posted = true),
+        Ok(())
+    );
+    assert!(posted);
+    assert_eq!(
+        post_while_armed_with(id, || false, |active| active, || {}),
+        Err(false)
+    );
 
-fn drain_located(id: u64, pointer: Option<(f64, f64)>) -> Vec<(CGEventType, CGPoint)> {
-    let mut events = Vec::new();
-    super::delivery::finish_matching(Some(id), pointer, false, None, |ev| {
-        events.push((CGEvent::r#type(Some(ev)), CGEvent::location(Some(ev))));
-    });
-    events
+    unlock();
+    assert!(!locked());
 }

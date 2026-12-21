@@ -60,8 +60,10 @@ impl Shell {
         let Some((bar, window)) = self.bar.clone() else {
             return;
         };
-        // A Keyboard Borrow keeps it, whatever the grant does.
-        let on = on || input_bar::previewing() || crate::mac::ime::borrowing();
+        let on = on
+            || input_bar::previewing()
+            || crate::mac::ime::borrowing()
+            || crate::mac::armed_hold::locked();
         if !on {
             if self.bar_shown {
                 self.bar_shown = false;
@@ -102,6 +104,15 @@ impl Shell {
         native::later(move || {
             native::animate_frame(&window, frame, 0.12, native::Curve::Settle);
         });
+    }
+
+    /// Repaint the visible Input Bar (e.g., when held Stop-chord modifiers change).
+    pub(super) fn repaint_bar(&self, cx: &mut Context<Self>) {
+        if self.bar_shown
+            && let Some((bar, _)) = &self.bar
+        {
+            bar.update(cx, |_, _, cx| cx.notify()).ok();
+        }
     }
 
     fn bar_frame(&self) -> Option<NSRect> {
@@ -291,14 +302,8 @@ impl Shell {
             };
             saved.arm();
         }
-        // In YOLO, once the user's first input is held, no further loan
-        // starts: the running one has its grace, then the grant ends.
-        if self.mode_opened && crate::mac::armed_hold::holding() {
-            return;
-        }
-        // In Auto the Red Glow shows Armed for `LEAD_MS` before the first
-        // event of a grant the mode opened; a touch meanwhile cancels it.
         if self.mode_opened
+            && !crate::mac::armed_hold::locked()
             && self.core.read(cx).input_queue.queue.mode_grant()
                 == Some(agent_screen_model::autonomy::Mode::Auto)
         {
@@ -308,6 +313,11 @@ impl Shell {
                 return;
             }
         }
+        self.start_next_loan(cx);
+    }
+
+    fn start_next_loan(&mut self, cx: &mut Context<Self>) {
+        use crate::mac::real_input;
         let loan = self.core.update(cx, |core, cx| {
             let loan = core.input_queue.start_loan();
             let display = loan
@@ -317,16 +327,34 @@ impl Shell {
             loan.zip(display)
         });
         let Some(((id, plan), display)) = loan else {
+            if self.core.read(cx).input_queue.queue.popup_hold().is_none()
+                && let Some(lock_id) = self.loan_lock_id.take()
+            {
+                crate::mac::armed_hold::unlock_id(lock_id);
+                self.sync_glow(cx);
+                self.sync_bar(true, cx);
+            }
             return;
         };
         let is_auto = self.mode_opened
             && self.core.read(cx).input_queue.queue.mode_grant()
                 == Some(agent_screen_model::autonomy::Mode::Auto);
+        if !self.mode_opened && !crate::mac::armed_hold::locked() {
+            let saved_ptr = self
+                .real_saved
+                .as_ref()
+                .and_then(real_input::Saved::pointer);
+            self.loan_lock_id = crate::mac::armed_hold::start_loan_lock(saved_ptr);
+        }
+        let locked = crate::mac::armed_hold::locked();
         self.glow.loan_started();
         self.loan_running = true;
         let shown = self.sync_glow_result(cx);
-        if !shown.covered || (is_auto && shown.fresh) {
+        if !shown.covered || (is_auto && shown.fresh && !locked) {
             self.loan_running = false;
+            if let Some(lock_id) = self.loan_lock_id.take() {
+                crate::mac::armed_hold::unlock_id(lock_id);
+            }
             let why = if !shown.covered {
                 "the Red Glow could not cover every user screen"
             } else {
@@ -349,12 +377,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         use crate::mac::real_input;
-        // No hold belongs to a grant the user opened; one left armed
-        // would swallow their next key.
-        if crate::mac::armed_hold::armed() && !crate::mac::ime::borrowing() {
-            tracing::warn!("armed hold: still on at a user grant's end; letting go");
-            crate::mac::armed_hold::finish(None, false);
-        }
+        let loan_lock_id = self.loan_lock_id.take();
         // Keep observing through restoration: a user touch during
         // cleanup must prevent restoring over their new action.
         // When an Ask grant ran only direct User Display input and the
@@ -383,6 +406,12 @@ impl Shell {
             shell.drive_queue(cx);
         };
         let Some(saved) = saved else {
+            if let Some(lock_id) = loan_lock_id {
+                crate::mac::armed_hold::unlock_id(lock_id);
+            } else if crate::mac::armed_hold::locked() && !crate::mac::ime::borrowing() {
+                tracing::warn!("armed hold: still on at a user grant's end; letting go");
+                crate::mac::armed_hold::unlock();
+            }
             self.glow.restored(None);
             cleaned(self, cx);
             self.sync_bar(false, cx);
@@ -390,13 +419,19 @@ impl Shell {
         };
         self.sync_bar(false, cx);
         self.restoring = true;
-        // The grant is over; the glow stays, Armed, until the pointer
-        // and front are back.
+        // The grant is over; the glow stays until the pointer and front are back.
         self.sync_glow(cx);
         let started = Instant::now();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .spawn(async move { real_input::restore(&saved) })
+                .spawn(async move {
+                    real_input::restore(&saved);
+                    if let Some(lock_id) = loan_lock_id {
+                        crate::mac::armed_hold::unlock_id(lock_id);
+                    } else if crate::mac::armed_hold::locked() && !crate::mac::ime::borrowing() {
+                        crate::mac::armed_hold::unlock();
+                    }
+                })
                 .await;
             this.update(cx, |shell, cx| {
                 shell.glow.restored(Some(started.elapsed()));
@@ -444,9 +479,11 @@ impl Shell {
             "input queue: running request {id} on display {display_id}, {} ms into the approval",
             grant_ms.unwrap_or_default()
         );
-        // In YOLO the mouse is detached from the cursor for the loan.
-        let detach = self.core.read(cx).input_queue.queue.mode_grant()
-            == Some(agent_screen_model::autonomy::Mode::Yolo);
+        // Detach the physical mouse from the cursor whenever input is hard-locked
+        // (or in YOLO) so cursor movement never drifts during the loan.
+        let detach = crate::mac::armed_hold::locked()
+            || self.core.read(cx).input_queue.queue.mode_grant()
+                == Some(agent_screen_model::autonomy::Mode::Yolo);
         // A real click may open a pop-up its app shows only while in
         // front: the loan looks for it, and the grant is then held for the
         // agent's next action (ADR 0028).

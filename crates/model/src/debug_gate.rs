@@ -477,6 +477,7 @@ mod tests {
             "input-queue-running",
             "input-bar-stop",
             "input-bar-keyboard",
+            "input-bar-locked",
             "glow-live",
             "displays-left",
             "update-nightly",

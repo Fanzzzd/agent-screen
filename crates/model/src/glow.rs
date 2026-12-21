@@ -50,6 +50,8 @@ pub struct Facts {
     pub keyboard_borrow: bool,
     /// A front hold has the front.
     pub front_hold: bool,
+    /// User mouse and keyboard input are hard-locked.
+    pub input_locked: bool,
     /// A preview `debugShow` asked for.
     pub preview: Option<Glow>,
 }
@@ -57,7 +59,7 @@ pub struct Facts {
 /// The state the facts call for. The real state wins over a preview: the
 /// result is the stronger of the two.
 pub fn state(f: &Facts) -> Glow {
-    let real = if f.loan || f.keyboard_borrow || f.front_hold {
+    let real = if f.loan || f.keyboard_borrow || f.front_hold || f.input_locked {
         Glow::Live
     } else if f.grant_open || f.restoring {
         Glow::Armed
@@ -467,6 +469,11 @@ mod tests {
             },
             Facts {
                 front_hold: true,
+                ..facts()
+            },
+            Facts {
+                grant_open: true,
+                input_locked: true,
                 ..facts()
             },
             // A loan stopping after the grant ended.

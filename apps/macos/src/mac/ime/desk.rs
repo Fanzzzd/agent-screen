@@ -216,8 +216,7 @@ pub(super) struct Mac {
     pub(super) clock: Instant,
     /// The agent's target window.
     pub(super) target: WindowTarget,
-    /// Active armed-hold id when running under Auto or YOLO.
-    pub(super) hold_id: Option<u64>,
+    pub(super) hold_id: Option<crate::mac::armed_hold::LockId>,
     /// Autonomy Mode that authorized this borrow (Auto or YOLO); None for Ask.
     pub(super) enforced_mode: Option<agent_screen_model::autonomy::Mode>,
     /// True once Takeover cancelled or ended this display.
@@ -270,11 +269,11 @@ impl Desk for Mac {
     }
 
     fn grace_over(&mut self) -> bool {
-        crate::mac::armed_hold::grace_over()
+        false
     }
 
     fn holding(&mut self) -> bool {
-        crate::mac::armed_hold::holding()
+        false
     }
 
     fn hold_active(&mut self) -> bool {
@@ -282,8 +281,7 @@ impl Desk for Mac {
     }
 
     fn hold_status(&mut self) -> (bool, bool, bool) {
-        self.hold_id
-            .map_or((true, false, false), crate::mac::armed_hold::hold_status)
+        (self.hold_active(), false, false)
     }
 
     fn observer_token(&mut self) -> Option<ObserverToken> {
@@ -346,8 +344,8 @@ impl Desk for Mac {
             let mut stop_out = None;
             let posted = crate::mac::armed_hold::post_while_armed(
                 hold_id,
-                |hold_active, grace_over, holding| {
-                    if let Some(stop) = authorize(self, hold_active, grace_over, holding) {
+                |hold_active| {
+                    if let Some(stop) = authorize(self, hold_active, false, false) {
                         stop_out = Some(stop);
                         false
                     } else {

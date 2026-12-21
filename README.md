@@ -132,7 +132,7 @@ If the focused window leaves an Agent Display, keyboard input stops until the ag
 
 - **Focus changes.** If an agent's app comes to the front, Agent Screen blocks stray clicks on its new windows and sends held keys only after it can confirm your window has focus again.
 
-- **Context menus.** If a background right click fails on an Agent Display, Auto or YOLO can retry with your pointer and keep the app in front for up to 20 seconds while the agent chooses an item. Manual Allow does not keep the menu open, so Agent Screen refuses this retry in Ask.
+- **Context menus.** If a background right click fails on an Agent Display, Auto or YOLO can retry with your pointer and keep the app in front for 5 seconds idle (up to 8 seconds while typing) while the agent chooses an item. While the Red Glow is live, your keyboard and mouse input is locked and discarded (up to an 8-second dead-man timeout) so stray clicks cannot close the menu; press `⌃⌥⌘.` at any time to unlock immediately and stop. Manual Allow does not keep the menu open, so Agent Screen refuses this retry in Ask.
 
 - **Stopped pointer actions.** When Agent Screen stops a click, drag or menu selection, it tells the agent which check failed. If a pop-up closes before the screenshot, Agent Screen still refuses a real click aimed at the reported pop-up so it cannot hit the window underneath. If another window of the same app covers a click, the agent gets a reminder to dismiss any pop-up and check a fresh screenshot before retrying.
 - **Drags and shared browsers.** Cross-window drags and unsupported web drags wait in the Input Queue. Non-Chrome browsers that you are typing in defer conflicting clicks and keys until you switch away.

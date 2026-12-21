@@ -165,6 +165,7 @@ pub(crate) struct Shell {
     /// is under way.
     real_saved: Option<crate::mac::real_input::Saved>,
     loan_running: bool,
+    loan_lock_id: Option<crate::mac::armed_hold::LockId>,
     restoring: bool,
     /// The first loan of a grant waits for the user's hand to rest; a
     /// check is set for the moment it will have.

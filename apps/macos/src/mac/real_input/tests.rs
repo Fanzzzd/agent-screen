@@ -226,7 +226,6 @@ fn observer_ignores_agent_screen_and_hold_replay_tags() {
         crate::mac::key_hold::TAG,
         crate::mac::key_hold::replay_tag(7),
         crate::mac::key_hold::replay_tag(u64::MAX),
-        crate::mac::armed_hold::TAG,
         0x4153_4156_0000_0001,
     ] {
         let here = noted_here();

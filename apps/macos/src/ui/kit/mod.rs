@@ -9,9 +9,9 @@ pub(crate) use agent_screen_ui::elevation;
 #[cfg(test)]
 pub(crate) use agent_screen_ui::small_key_button;
 pub(crate) use agent_screen_ui::{
-    BUTTONS, ButtonSize, Fill, GAP, HINT_DELAY, Keyboard, LABEL, PADDING, Panel, RADIUS, REASON,
-    THUMB_RADIUS, TITLE, Tone, button, click_button, clock, corner_mask, hint, key_button,
-    key_button_if, paint_corner_mask, tabular,
+    BUTTONS, ButtonSize, Fill, GAP, HINT_DELAY, Keyboard, Keycap, LABEL, PADDING, Panel, RADIUS,
+    REASON, THUMB_RADIUS, TITLE, Tone, button, click_button, clock, corner_mask, hint, kbd_chord,
+    key_button, key_button_if, paint_corner_mask, tabular,
 };
 pub(crate) use card::{
     button_row, card_button, dialog, display_thumb, forget_painted, label_row, painted,

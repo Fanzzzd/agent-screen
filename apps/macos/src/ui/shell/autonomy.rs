@@ -37,6 +37,7 @@ impl Shell {
             // From the workers: one can still type after its display ended.
             keyboard_borrow: crate::mac::ime::borrowing(),
             front_hold: input.hold().is_some(),
+            input_locked: crate::mac::armed_hold::locked(),
             preview: self.glow.previewing(),
         };
         let shown = self.glow.show(facts);
@@ -44,7 +45,7 @@ impl Shell {
             let mode_grant = self.core.read(cx).input_queue.queue.mode_grant();
             let is_auto =
                 self.mode_opened && mode_grant == Some(agent_screen_model::autonomy::Mode::Auto);
-            if !shown.covered || (is_auto && shown.fresh) {
+            if !shown.covered || (is_auto && shown.fresh && !facts.input_locked) {
                 tracing::warn!(
                     "red glow: sync during a loan was not ready (covered={}, fresh={}); revoking grant",
                     shown.covered,
@@ -59,9 +60,7 @@ impl Shell {
                 });
             }
         }
-        // The bar names the agent during a Keyboard Borrow too; during a
-        // grant `drive_queue` shows it.
-        if facts.keyboard_borrow || input_bar::previewing() {
+        if facts.keyboard_borrow || facts.input_locked || input_bar::previewing() {
             self.sync_bar(true, cx);
         } else if !facts.grant_open {
             self.sync_bar(false, cx);
@@ -357,6 +356,9 @@ impl Shell {
     ) {
         let _ = crate::mac::viewer_input::portal::force_exit("stop_autonomy");
         crate::mac::ime::stop_typing();
+        if let Some(id) = self.loan_lock_id.take() {
+            crate::mac::armed_hold::unlock_id(id);
+        }
         let switched = self.core.update(cx, |core, cx| {
             if core.input_queue.hold().is_some() {
                 core.input_queue.end_hold();
@@ -364,7 +366,11 @@ impl Shell {
             core.stop_autonomy(source, cx)
         });
         if self.core.read(cx).input_queue.queue.grant().is_some() {
-            self.revoke_input(cx);
+            self.core.update(cx, |core, cx| {
+                core.input_queue.stop();
+                cx.notify();
+            });
+            self.drive_queue(cx);
         }
         // The Input Bar says "Switched to Ask" for 3 s, only when the mode
         // changed: in Ask the chord only stops input on a User Display.
@@ -390,6 +396,32 @@ impl Shell {
         .detach();
         self.drive_queue(cx);
         self.push_setup(cx);
+    }
+
+    pub(super) fn lock_timed_out(&mut self, cx: &mut Context<Self>) {
+        tracing::warn!(
+            "input lock: dead-man timeout reached; ending active grant or borrow and restoring"
+        );
+        crate::mac::ime::stop_typing();
+        if let Some(id) = self.loan_lock_id.take() {
+            crate::mac::armed_hold::unlock_id(id);
+        }
+        let had_grant = self.core.update(cx, |core, cx| {
+            let had = core.input_queue.queue.grant().is_some();
+            if had {
+                core.input_queue.stop();
+            }
+            if core.input_queue.hold().is_some() {
+                core.input_queue.end_hold();
+            }
+            cx.notify();
+            had
+        });
+        if had_grant {
+            self.sync_glow(cx);
+            self.sync_bar(false, cx);
+        }
+        self.drive_queue(cx);
     }
 
     /// Whether an inline confirmation is active for a pane other than `pane`.
