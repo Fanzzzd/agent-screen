@@ -9,6 +9,7 @@ mod phones;
 mod repark;
 mod spares;
 
+pub(crate) use handover::EndSeed;
 pub(crate) use lifecycle::{WakeTx, wake_channel};
 pub(crate) use repark::{park_fillers, watch_uc};
 pub(crate) use spares::evacuate_window_to_user;
@@ -111,6 +112,13 @@ pub(crate) struct Core {
     /// already been attempted (`give_back` ran) so a failed return stays for
     /// dismissal and is never retried across later rollbacks or ticks (#414).
     attempted_end_handovers: FxHashSet<(DisplayId, u64, WindowId)>,
+    /// Explicit `end_display` transaction states keyed by `(display, lifetime)`.
+    pub(crate) end_transactions: agent_screen_model::end_transaction::EndTransactions,
+    /// `end_display` calls awaiting settlement of an in-flight transaction.
+    end_transaction_waiters:
+        FxHashMap<(DisplayId, u64), Vec<futures::channel::oneshot::Sender<()>>>,
+    /// End-transaction handovers piggybacking on a concurrent user Take Back.
+    concurrent_end_return_waits: FxHashSet<(DisplayId, u64, WindowId)>,
     forwarders: FxHashMap<DisplayId, Forwarder>,
     /// Lifetime-scoped live flags flipped permanently to `false` the moment a
     /// display ends, enters Review, or is removed, so off-thread placement,
@@ -247,6 +255,9 @@ impl Core {
             returning_handovers: FxHashMap::default(),
             deferred_end_handovers: FxHashSet::default(),
             attempted_end_handovers: FxHashSet::default(),
+            end_transactions: agent_screen_model::end_transaction::EndTransactions::new(),
+            end_transaction_waiters: FxHashMap::default(),
+            concurrent_end_return_waits: FxHashSet::default(),
             forwarders: FxHashMap::default(),
             live_flags: FxHashMap::default(),
             elements: FxHashMap::default(),

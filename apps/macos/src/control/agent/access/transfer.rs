@@ -608,6 +608,9 @@ impl Xfer<'_> {
                 );
                 committed = true;
                 kick_turn = settle_ended_holder(c, to, w, true, cx);
+                if from_same_lt {
+                    c.return_deferred_end_handover(from, w, cx);
+                }
             } else {
                 if let Some(tok) = move_token {
                     c.displays.turns.stop_moving(w, tok);
@@ -645,6 +648,12 @@ impl Xfer<'_> {
         let _ = c
             .displays
             .turn_moved_if(w, to, why, record, now, move_token, Some(from_lifetime));
+        if c.displays
+            .get(from)
+            .is_some_and(|d| d.lifetime == from_lifetime && d.is_ended())
+        {
+            c.return_deferred_end_handover(from, w, cx);
+        }
         cx.notify();
         (None, false, false)
     }

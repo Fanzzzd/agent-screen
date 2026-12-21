@@ -1,25 +1,23 @@
 //! Creation, reuse, and ending of Agent Displays.
 
 pub(super) mod changes;
+pub(super) mod end;
 pub(super) mod lifetime;
 
 use super::Args;
-use super::displays::lifetime::{display, ended_error};
-use super::screenshot::display_scale;
-use super::user_display::{DisplayBinding, display_binding};
 use crate::control::off;
 use crate::control::server::ControlError;
 use crate::core::Core;
 use crate::mac::{app, windows};
-use crate::model::{
-    DEFAULT_SIZE, DisplayId, Disposition, EndReason, Owner, WindowTarget, shot_scale,
-};
+use crate::model::{DEFAULT_SIZE, DisplayId, Owner, WindowTarget, shot_scale};
 use agent_screen_model::session::Orphans;
 use agent_screen_model::window_turn;
 use gpui::{AsyncApp, Entity};
 use objc2::MainThreadMarker;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
+
+pub(super) use end::end_display;
 
 async fn create_display(
     core: &Entity<Core>,
@@ -400,123 +398,4 @@ pub(super) async fn create(
     restore_turns(core, id, p, cx);
     reply["autonomyMode"] = json!(crate::autonomy::mode().as_str());
     Ok(reply)
-}
-
-pub(super) async fn end_display(
-    core: &Entity<Core>,
-    p: &Args<'_>,
-    cx: &mut AsyncApp,
-) -> Result<Value, ControlError> {
-    let id = display(core, p, false, cx)?;
-    let binding = display_binding(core, id, cx);
-    if binding.kind == crate::model::DisplayKind::User {
-        return Ok(end_user_display(core, id, &binding, cx));
-    }
-    let pre = core.read_with(cx, |core, _| {
-        let d = core.displays.get(id)?;
-        let not_its = ends_here(d, &binding)?;
-        let recorded: Vec<_> = d.records.values().map(|r| r.target).collect();
-        Some((recorded, not_its))
-    });
-    let Some((recorded, pre_not_its)) = pre else {
-        return Err(virtual_ended(core, id, cx));
-    };
-    let scale = display_scale(core, id, cx);
-    let (shown, away) = off(cx, move || {
-        let shown = windows::on_display(id);
-        let ids = shown.iter().map(|w| w.target.window_id).collect();
-        let away = windows::held_off_screen(id, &recorded, &ids, &pre_not_its);
-        (shown, away)
-    })
-    .await;
-    let snapshot = core.update(cx, |core, cx| {
-        let d = core.displays.get(id)?;
-        let not_its = ends_here(d, &binding)?;
-        let records = d.records.clone();
-        let started = d.started.clone();
-        core.end(id, EndReason::Finished, cx);
-        Some((records, started, not_its))
-    });
-    let Some((records, started, not_its)) = snapshot else {
-        return Err(virtual_ended(core, id, cx));
-    };
-    let origin = |json: &mut Value, w: &windows::Window| {
-        let record = records.get(&w.target.window_id);
-        let unrecorded = if started.contains(&w.target.pid) {
-            "launched"
-        } else {
-            "unknown"
-        };
-        json["origin"] = json!(record.map_or(unrecorded, |r| r.origin.as_str()));
-        json["disposition"] = json!(record.and_then(|r| r.disposition).map(Disposition::as_str));
-    };
-    let away_json = away.iter().filter_map(|(w, p)| {
-        if not_its.contains(&w.target.window_id) {
-            return None;
-        }
-        let mut json = w.off_screen_json(p.off_screen()?);
-        origin(&mut json, w);
-        Some(json)
-    });
-    let list: Vec<Value> = shown
-        .iter()
-        .filter(|w| !not_its.contains(&w.target.window_id))
-        .map(|w| {
-            let mut json = w.display_json(scale);
-            origin(&mut json, w);
-            json
-        })
-        .chain(away_json)
-        .collect();
-    Ok(json!({
-        "ended": true,
-        "displayKind": "virtual",
-        "windows": list,
-    }))
-}
-
-fn end_user_display(
-    core: &Entity<Core>,
-    id: DisplayId,
-    binding: &DisplayBinding,
-    cx: &mut AsyncApp,
-) -> Value {
-    core.update(cx, |core, cx| {
-        if core
-            .displays
-            .get(id)
-            .is_some_and(|d| d.lifetime == binding.lifetime && d.is_user_display())
-        {
-            core.end(id, EndReason::Finished, cx);
-        }
-    });
-    json!({
-        "ended": true,
-        "displayKind": "user",
-        "note": "Detached from the user's screen. No window was closed or moved.",
-    })
-}
-
-fn ends_here<H>(
-    d: &crate::model::Display<H>,
-    binding: &DisplayBinding,
-) -> Option<std::collections::HashSet<u32>> {
-    if d.lifetime != binding.lifetime
-        || !d.is_virtual()
-        || d.is_ended()
-        || binding
-            .session
-            .as_deref()
-            .is_some_and(|s| d.session() != Some(s))
-    {
-        return None;
-    }
-    Some(d.returned.iter().chain(d.given.iter()).copied().collect())
-}
-
-fn virtual_ended(core: &Entity<Core>, id: DisplayId, cx: &AsyncApp) -> ControlError {
-    let reason = core
-        .read_with(cx, |c, _| c.displays.ended_reason(id))
-        .unwrap_or(EndReason::Finished);
-    ended_error(id, crate::model::DisplayKind::Virtual, reason, true)
 }

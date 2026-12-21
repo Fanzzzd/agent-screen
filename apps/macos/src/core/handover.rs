@@ -1,9 +1,12 @@
 mod park;
+pub(crate) mod transaction;
+
+pub(crate) use transaction::EndSeed;
 
 use super::Core;
 use crate::model::{DisplayId, WindowId};
 use agent_screen_model::request::{Answer, Effect, Kind, RequestId, Unanswered};
-use gpui::Context;
+use gpui::{AsyncApp, Context, Entity, WeakEntity};
 use rustc_hash::FxHashMap;
 
 impl Core {
@@ -23,7 +26,9 @@ impl Core {
                 .attempted_end_handovers
                 .contains(&(id, d.lifetime, window))
         {
-            self.deferred_end_handovers.insert((id, d.lifetime, window));
+            let lt = d.lifetime;
+            self.deferred_end_handovers.insert((id, lt, window));
+            self.defer_end_transaction_handover(id, lt, window);
         }
     }
 
@@ -47,9 +52,11 @@ impl Core {
         if !self.deferred_end_handovers.remove(&(id, lt, window)) {
             return;
         }
-        if self.attempted_end_handovers.contains(&(id, lt, window))
-            || self.is_returning_handover(id, lt, window)
-        {
+        if self.attempted_end_handovers.contains(&(id, lt, window)) {
+            return;
+        }
+        if self.is_returning_handover(id, lt, window) {
+            self.concurrent_end_return_waits.insert((id, lt, window));
             return;
         }
         let Some(target) = self
@@ -58,8 +65,10 @@ impl Core {
             .into_iter()
             .find(|t| t.window_id == window)
         else {
+            self.reconcile_ineligible_end_handover(id, lt, window);
             return;
         };
+        self.begin_end_transaction_handover(id, lt, target);
         self.return_handover_targets(id, lt, vec![target], cx);
     }
 
@@ -82,15 +91,18 @@ impl Core {
                 .is_some_and(|d| d.lifetime == lt && d.is_ended());
             if !still_ended {
                 self.deferred_end_handovers.remove(&(id, lt, w));
+                self.reconcile_ineligible_end_handover(id, lt, w);
                 continue;
             }
             if self.displays.turn_leaving(id).contains(&w) {
                 continue;
             }
             self.deferred_end_handovers.remove(&(id, lt, w));
-            if self.attempted_end_handovers.contains(&(id, lt, w))
-                || self.is_returning_handover(id, lt, w)
-            {
+            if self.attempted_end_handovers.contains(&(id, lt, w)) {
+                continue;
+            }
+            if self.is_returning_handover(id, lt, w) {
+                self.concurrent_end_return_waits.insert((id, lt, w));
                 continue;
             }
             if let Some(target) = self
@@ -99,7 +111,10 @@ impl Core {
                 .into_iter()
                 .find(|t| t.window_id == w)
             {
+                self.begin_end_transaction_handover(id, lt, target);
                 ready.entry((id, lt)).or_default().push(target);
+            } else {
+                self.reconcile_ineligible_end_handover(id, lt, w);
             }
         }
         for ((id, lt), targets) in ready {
@@ -131,6 +146,7 @@ impl Core {
                     .contains(&(id, from_lifetime, w))
                 {
                     self.deferred_end_handovers.insert((id, from_lifetime, w));
+                    self.defer_end_transaction_handover(id, from_lifetime, w);
                 }
             }
         }
@@ -144,16 +160,39 @@ impl Core {
                 {
                     self.deferred_end_handovers
                         .insert((id, from_lifetime, target.window_id));
+                    self.defer_end_transaction_handover(id, from_lifetime, target.window_id);
                 }
+            } else if self.is_returning_handover(id, from_lifetime, target.window_id) {
+                self.concurrent_end_return_waits
+                    .insert((id, from_lifetime, target.window_id));
             } else if !self
                 .attempted_end_handovers
                 .contains(&(id, from_lifetime, target.window_id))
-                && !self.is_returning_handover(id, from_lifetime, target.window_id)
             {
                 self.deferred_end_handovers
                     .remove(&(id, from_lifetime, target.window_id));
                 targets.push(target);
             }
+        }
+        let missing: Vec<WindowId> = self
+            .end_transactions
+            .get(id, from_lifetime)
+            .map(|tx| {
+                tx.returning_ids()
+                    .into_iter()
+                    .filter(|w| {
+                        !moving.contains(w)
+                            && !targets.iter().any(|t| t.window_id == *w)
+                            && !self
+                                .attempted_end_handovers
+                                .contains(&(id, from_lifetime, *w))
+                            && !self.is_returning_handover(id, from_lifetime, *w)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for w in missing {
+            self.reconcile_ineligible_end_handover(id, from_lifetime, w);
         }
         if targets.is_empty() {
             return;
@@ -175,10 +214,16 @@ impl Core {
         cx: &mut Context<Self>,
     ) {
         use agent_screen_model::transit::{Dest, ReturnCause, dest};
-        if !super::hooks::ui_ready() {
+        if targets.is_empty() {
             return;
         }
-        if targets.is_empty() {
+        if !super::hooks::ui_ready() {
+            self.fail_end_handovers(
+                id,
+                from_lifetime,
+                &targets,
+                "window return runner is unavailable",
+            );
             return;
         }
         let wants_transit = self.displays.transit.enabled
@@ -205,97 +250,36 @@ impl Core {
             } else {
                 None
             };
-            for target in targets {
-                let window = target.window_id;
-                // Only one still a Handover: the user may have taken it
-                // back while an earlier window moved, and a second give-back
-                // would race their move.
-                let Ok(given) = this.update(cx, |core, _| {
-                    let same_display = core
-                        .displays
-                        .get(id)
-                        .is_some_and(|d| d.lifetime == from_lifetime);
-                    if same_display && core.displays.turn_leaving(id).contains(&window) {
-                        // A Window Turn transfer (or late waiter) claimed this
-                        // window while an earlier window returned; defer it even
-                        // if `Displays::transfer` temporarily moved its record
-                        // off `id` so rollback still returns it once (#414).
-                        core.defer_end_handover(id, window);
-                        return None;
-                    }
-                    let eligible = core.displays.get(id).is_some_and(|d| {
-                        d.lifetime == from_lifetime && d.handovers().contains(&target)
-                    });
-                    let given = eligible
-                        .then(|| core.displays.give_back(id, target))
-                        .flatten();
-                    if given.is_some() {
-                        core.attempted_end_handovers
-                            .insert((id, from_lifetime, window));
-                        core.begin_returning_handover(id, from_lifetime, window);
-                    }
-                    given
-                }) else {
-                    return;
-                };
-                let Some(given) = given else {
-                    continue;
-                };
-                let home = given.home();
-                // Read again for each window: the user may turn the setting
-                // off while an earlier one moves (rule 10).
-                let enabled = core.read_with(cx, |c, _| c.displays.transit.enabled);
-                if let Some(to) = transit
-                    && dest(enabled, ReturnCause::SessionStopped, home.as_ref(), true)
-                        == Dest::Transit
+            let ctx = ReturnCtx {
+                id,
+                lifetime: from_lifetime,
+                transit,
+                from_label,
+            };
+            for (idx, target) in targets.iter().copied().enumerate() {
+                if run_one_handover_return(&this, &core, &ctx, target, cx).await
+                    == TargetStep::RunnerUnavailable
                 {
-                    match crate::transit::send(&core, to, target, home, &from_label, cx).await {
-                        crate::transit::Sent::Waits => {
-                            this.update(cx, |core, _| {
-                                core.end_returning_handover(id, from_lifetime, window);
-                            }).ok();
-                            tracing::info!("display {id}: window {window} waits on the Transit Display as the display ended");
-                            continue;
-                        }
-                        crate::transit::Sent::Home(back) => {
-                            let Some(task) = super::hooks::send_home(target, to, Some(*back), cx)
-                            else {
-                                this.update(cx, |core, _| {
-                                    core.end_returning_handover(id, from_lifetime, window);
-                                }).ok();
-                                return;
-                            };
-                            let home = task.await;
-                            this.update(cx, |core, _| {
-                                core.end_returning_handover(id, from_lifetime, window);
-                            }).ok();
-                            tracing::info!("display {id}: window {window} went home from the Transit Display as its setting went off: {home}");
-                            continue;
-                        }
-                        crate::transit::Sent::Failed => {}
-                    }
-                }
-                let Some(task) = super::hooks::send_home_if_there(target, id, Some(given), cx)
-                else {
                     this.update(cx, |core, _| {
-                        core.end_returning_handover(id, from_lifetime, window);
-                    }).ok();
-                    return;
-                };
-                let left = task.await;
-                this.update(cx, |core, _| {
-                    core.end_returning_handover(id, from_lifetime, window);
-                }).ok();
-                if left {
-                    tracing::info!("display {id}: window {window} went back to the user as the display ended");
-                } else {
-                    tracing::warn!("display {id}: window {window} didn't leave the ended display; it stays a Handover there");
+                        core.fail_end_handovers(
+                            id,
+                            from_lifetime,
+                            &targets[idx..],
+                            "window return runner is unavailable",
+                        );
+                    })
+                    .ok();
+                    break;
                 }
             }
             if transit.is_some() {
                 crate::transit::arrived(&core, cx);
             }
-            this.update(cx, Self::sweep_ended).ok();
+            this.update(cx, |core, cx| {
+                core.wake_end_transaction_waiters(id, from_lifetime);
+                core.sweep_ended(cx);
+            })
+            .ok();
         })
         .detach();
     }
@@ -318,6 +302,7 @@ impl Core {
         lifetime: u64,
         window: WindowId,
     ) {
+        let mut finished = false;
         if let Some(count) = self
             .returning_handovers
             .get_mut(&(display, lifetime, window))
@@ -325,9 +310,13 @@ impl Core {
             if *count <= 1 {
                 self.returning_handovers
                     .remove(&(display, lifetime, window));
+                finished = true;
             } else {
                 *count -= 1;
             }
+        }
+        if finished {
+            self.resolve_concurrent_end_return(display, lifetime, window);
         }
     }
 
@@ -555,4 +544,146 @@ impl Core {
             cx.notify();
         }
     }
+}
+
+struct ReturnCtx {
+    id: DisplayId,
+    lifetime: u64,
+    transit: Option<DisplayId>,
+    from_label: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TargetStep {
+    Done,
+    RunnerUnavailable,
+}
+
+async fn run_one_handover_return(
+    this: &WeakEntity<Core>,
+    core: &Entity<Core>,
+    ctx: &ReturnCtx,
+    target: crate::model::WindowTarget,
+    cx: &mut AsyncApp,
+) -> TargetStep {
+    use agent_screen_model::transit::{Dest, ReturnCause, dest};
+
+    let (id, from_lifetime, window) = (ctx.id, ctx.lifetime, target.window_id);
+    // Only one still a Handover: the user may have taken it back while an
+    // earlier window moved, and a second give-back would race their move.
+    let Ok(given) = this.update(cx, |core, _| {
+        let same_display = core
+            .displays
+            .get(id)
+            .is_some_and(|d| d.lifetime == from_lifetime);
+        if same_display && core.displays.turn_leaving(id).contains(&window) {
+            core.defer_end_handover(id, window);
+            return None;
+        }
+        let eligible = core
+            .displays
+            .get(id)
+            .is_some_and(|d| d.lifetime == from_lifetime && d.handovers().contains(&target));
+        let given = eligible
+            .then(|| core.displays.give_back(id, target))
+            .flatten();
+        if given.is_some() {
+            core.attempted_end_handovers
+                .insert((id, from_lifetime, window));
+            core.begin_returning_handover(id, from_lifetime, window);
+            core.begin_end_transaction_handover(id, from_lifetime, target);
+        } else {
+            core.reconcile_ineligible_end_handover(id, from_lifetime, window);
+        }
+        given
+    }) else {
+        return TargetStep::Done;
+    };
+    let Some(given) = given else {
+        return TargetStep::Done;
+    };
+    let home = given.home();
+    // Read again for each window: the user may turn the setting off while an
+    // earlier one moves (rule 10).
+    let enabled = core.read_with(cx, |c, _| c.displays.transit.enabled);
+    if let Some(to) = ctx.transit
+        && dest(enabled, ReturnCause::SessionStopped, home.as_ref(), true) == Dest::Transit
+    {
+        match crate::transit::send(core, to, target, home, &ctx.from_label, cx).await {
+            crate::transit::Sent::Waits => {
+                this.update(cx, |core, _| {
+                    core.end_returning_handover(id, from_lifetime, window);
+                    core.confirm_end_handover_transit(id, from_lifetime, window, to);
+                })
+                .ok();
+                tracing::info!(
+                    "display {id}: window {window} waits on the Transit Display as the display ended"
+                );
+                return TargetStep::Done;
+            }
+            crate::transit::Sent::Home(back) => {
+                let rollback = (*back).clone();
+                let Some(task) = super::hooks::send_home(target, to, Some(*back), cx) else {
+                    this.update(cx, |core, _| {
+                        core.displays.give_back_failed_on(to, rollback);
+                        core.end_returning_handover(id, from_lifetime, window);
+                    })
+                    .ok();
+                    return TargetStep::RunnerUnavailable;
+                };
+                let moved = task.await;
+                this.update(cx, |core, _| {
+                    core.end_returning_handover(id, from_lifetime, window);
+                    if moved {
+                        core.confirm_end_handover_returned(id, from_lifetime, window);
+                    } else {
+                        core.fail_end_handover(
+                            id,
+                            from_lifetime,
+                            window,
+                            "window did not leave the Transit Display",
+                        );
+                    }
+                })
+                .ok();
+                tracing::info!(
+                    "display {id}: window {window} went home from the Transit Display as its setting went off: {moved}"
+                );
+                return TargetStep::Done;
+            }
+            crate::transit::Sent::Failed => {}
+        }
+    }
+    let rollback = given.clone();
+    let Some(task) = super::hooks::send_home_if_there(target, id, Some(given), cx) else {
+        this.update(cx, |core, _| {
+            core.displays.give_back_failed_on(id, rollback);
+            core.end_returning_handover(id, from_lifetime, window);
+        })
+        .ok();
+        return TargetStep::RunnerUnavailable;
+    };
+    let left = task.await;
+    this.update(cx, |core, _| {
+        core.end_returning_handover(id, from_lifetime, window);
+        if left {
+            core.confirm_end_handover_returned(id, from_lifetime, window);
+        } else {
+            core.fail_end_handover(
+                id,
+                from_lifetime,
+                window,
+                "window did not leave the ended display and stays there for review",
+            );
+        }
+    })
+    .ok();
+    if left {
+        tracing::info!("display {id}: window {window} went back to the user as the display ended");
+    } else {
+        tracing::warn!(
+            "display {id}: window {window} didn't leave the ended display; it stays a Handover there"
+        );
+    }
+    TargetStep::Done
 }

@@ -506,3 +506,203 @@ mod turn_refused_tests {
         assert_eq!(reply.unwrap_err().message, "no such display");
     }
 }
+
+#[cfg(test)]
+mod end_display_transaction_tests {
+    use super::super::displays::end::{
+        EndRequestPlan, classify_end_request, end_transaction_reply,
+    };
+    use crate::model::{
+        DEFAULT_SIZE, Displays, Disposition, EndReason, Home, Origin, Owner, Rect, WindowTarget,
+    };
+    use agent_screen_model::end_transaction::{
+        EndDisplayState, EndDisplayTransaction, EndTransactions, ReviewWindow,
+    };
+    use rustc_hash::FxHashMap;
+    use serde_json::json;
+
+    fn owner(session: &str, conn: u64) -> Owner {
+        Owner {
+            session_key: session.into(),
+            client: "Codex".into(),
+            title: "Task".into(),
+            connection: conn,
+        }
+    }
+
+    #[test]
+    fn classify_end_request_handles_idempotent_reentrant_transit_swept_and_user_closed() {
+        let mut displays = Displays::<()>::default();
+        let mut txs = EndTransactions::new();
+        let mut sessions = FxHashMap::default();
+        sessions.insert(1, "s1".into());
+        displays.transit.enabled = true;
+
+        displays.add(7, "Agent 1".into(), DEFAULT_SIZE, Some(owner("s1", 1)), ());
+        let lt1 = displays.get(7).unwrap().lifetime;
+        let w = WindowTarget {
+            pid: 50,
+            window_id: 100,
+        };
+        let home = Home {
+            display: None,
+            frame: Rect::new(10.0, 10.0, 500.0, 400.0),
+            workspace: None,
+            minimized: false,
+            space: None,
+        };
+        displays.claim_on(7, w, Origin::HandedOver, Some(home));
+
+        // 1. Live display starts a fresh transaction.
+        assert!(matches!(
+            classify_end_request(&displays, &txs, &sessions, 1, 7, Some("s1"), |_| false),
+            EndRequestPlan::VirtualStart { .. }
+        ));
+
+        // 2. While ended and returning, a re-entrant call from the same session joins `(7, lt1)`.
+        assert!(displays.end(7, EndReason::Finished));
+        assert!(txs.begin(EndDisplayTransaction::new(
+            7,
+            lt1,
+            EndReason::Finished,
+            Some("s1".into()),
+            Vec::new(),
+            [(w, Some("Notes".into()), false)],
+        )));
+        assert!(matches!(
+            classify_end_request(&displays, &txs, &sessions, 1, 7, Some("s1"), |_| false),
+            EndRequestPlan::JoinTransaction { lifetime } if lifetime == lt1
+        ));
+        // Another session cannot join or read s1's transaction.
+        assert!(matches!(
+            classify_end_request(&displays, &txs, &sessions, 2, 7, Some("s2"), |_| false),
+            EndRequestPlan::Error(err) if err.code == "ended"
+        ));
+
+        // 3. After parking in place as Transit Display, repeat end_display from s1 joins `(7, lt1)`.
+        let cand = displays.transit_candidate(7, &[w]).unwrap();
+        assert!(displays.park_in_transit(&cand, &[w], 10));
+        txs.confirm_all_parked_in_transit(7, lt1, &[w], 7).unwrap();
+        assert!(matches!(
+            classify_end_request(&displays, &txs, &sessions, 1, 7, Some("s1"), |_| false),
+            EndRequestPlan::JoinTransaction { lifetime } if lifetime == lt1
+        ));
+        assert!(matches!(
+            classify_end_request(&displays, &txs, &sessions, 2, 7, Some("s2"), |_| false),
+            EndRequestPlan::Error(_)
+        ));
+
+        // 4. After display 7 is swept, repeat end_display from s1 still joins `(7, lt1)`.
+        displays.remove(7);
+        assert!(matches!(
+            classify_end_request(&displays, &txs, &sessions, 1, 7, Some("s1"), |_| false),
+            EndRequestPlan::JoinTransaction { lifetime } if lifetime == lt1
+        ));
+
+        // 5. After Spare reuse + user close, end_display returns ClosedByUser error (never lt1).
+        txs.clear_latest_for_display(7);
+        displays.add(7, "Agent 1".into(), DEFAULT_SIZE, Some(owner("s1", 1)), ());
+        let lt3 = displays.get(7).unwrap().lifetime;
+        assert!(displays.end(7, EndReason::ClosedByUser));
+        assert!(txs.begin(EndDisplayTransaction::new(
+            7,
+            lt3,
+            EndReason::ClosedByUser,
+            Some("s1".into()),
+            Vec::new(),
+            Vec::new(),
+        )));
+        assert!(matches!(
+            classify_end_request(&displays, &txs, &sessions, 1, 7, Some("s1"), |_| false),
+            EndRequestPlan::Error(err) if err.message.contains("the user closed display 7")
+        ));
+    }
+
+    #[test]
+    fn end_transaction_reply_never_leaks_unconfirmed_transit_or_failed_into_returned() {
+        let mut tx = EndDisplayTransaction::new(
+            7,
+            1,
+            EndReason::Finished,
+            Some("s1".into()),
+            vec![ReviewWindow {
+                window_id: 10,
+                app: Some("Safari".into()),
+                origin: "launched".into(),
+                disposition: Some(Disposition::Keep),
+                off_screen: None,
+            }],
+            [
+                (
+                    WindowTarget {
+                        pid: 1,
+                        window_id: 20,
+                    },
+                    Some("Notes".into()),
+                    false,
+                ),
+                (
+                    WindowTarget {
+                        pid: 2,
+                        window_id: 21,
+                    },
+                    Some("Mail".into()),
+                    false,
+                ),
+                (
+                    WindowTarget {
+                        pid: 3,
+                        window_id: 22,
+                    },
+                    Some("Slack".into()),
+                    false,
+                ),
+                (
+                    WindowTarget {
+                        pid: 4,
+                        window_id: 23,
+                    },
+                    Some("Finder".into()),
+                    false,
+                ),
+            ],
+        );
+        // While all are returning, compat `windows` contains only review window 10.
+        let early = end_transaction_reply(&tx);
+        assert_eq!(early["state"], json!("returning"));
+        assert_eq!(early["returned"], json!([]));
+        assert_eq!(early["returning"], json!([20, 21, 22, 23]));
+        assert_eq!(early["windows"].as_array().unwrap().len(), 1);
+
+        tx.confirm_returned(20).unwrap();
+        tx.confirm_transit(21, 9).unwrap();
+        tx.fail(22, "window stayed on display").unwrap();
+        // Window 23 still returning -> overall state stays `returning`.
+        let mid = end_transaction_reply(&tx);
+        assert_eq!(mid["state"], json!("returning"));
+        assert_eq!(mid["returned"], json!([20]));
+        assert_eq!(mid["transit"], json!([21]));
+        assert_eq!(mid["transitDisplayId"], json!(9));
+        assert_eq!(mid["returning"], json!([23]));
+        assert_eq!(mid["failed"][0]["windowId"], json!(22));
+        assert_eq!(
+            mid["failed"][0]["reason"],
+            json!("window stayed on display")
+        );
+        // Compat `windows` includes review window 10 + confirmed-returned 20 ONLY.
+        let compat_ids: Vec<u64> = mid["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|w| w["windowId"].as_u64())
+            .collect();
+        assert_eq!(compat_ids, vec![10, 20]);
+
+        tx.confirm_returned(23).unwrap();
+        assert_eq!(tx.state(), EndDisplayState::Failed);
+        let final_reply = end_transaction_reply(&tx);
+        assert_eq!(final_reply["state"], json!("failed"));
+        assert_eq!(final_reply["returned"], json!([20, 23]));
+        assert_eq!(final_reply["returning"], json!([]));
+    }
+}

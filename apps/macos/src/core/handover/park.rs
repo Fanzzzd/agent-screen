@@ -63,6 +63,11 @@ impl Core {
                 .await;
             this.update(cx, |core, cx| {
                 if core.transit_opening != reservation {
+                    core.fail_all_returning_end_handovers(
+                        id,
+                        lifetime,
+                        "transit parking check was superseded before completion",
+                    );
                     return;
                 }
                 core.transit_opening = None;
@@ -72,6 +77,11 @@ impl Core {
                     .get(id)
                     .filter(|d| d.lifetime == lifetime && d.is_ended())
                 else {
+                    core.fail_all_returning_end_handovers(
+                        id,
+                        lifetime,
+                        "display ended or was removed before transit check finished",
+                    );
                     return;
                 };
                 let moving = core.displays.turn_leaving(id);
@@ -82,6 +92,9 @@ impl Core {
                     .iter()
                     .any(|t| d.records.get(&t.window_id).is_some_and(|r| r.target == *t))
                 {
+                    for target in &targets {
+                        core.reconcile_ineligible_end_handover(id, lifetime, target.window_id);
+                    }
                     return;
                 }
                 let now = core.elapsed_ms();
@@ -96,6 +109,7 @@ impl Core {
                         .unwrap_or(false)
                     })
                 {
+                    core.confirm_end_parked_in_transit(id, lifetime, &targets);
                     core.forget_display_windows(id);
                     crate::transit::clear_viewer_input();
                     crate::lifecycle::note("transit", id, "in place");

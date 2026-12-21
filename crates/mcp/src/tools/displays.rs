@@ -325,16 +325,26 @@ pub(super) fn end_reply_output(reply: &Object) -> Value {
             "note": note,
         });
     }
-    if reply.contains_key("windows") {
+    if reply.contains_key("state") || reply.contains_key("windows") {
         end_output(reply)
     } else {
         json!({ "ended": true })
     }
 }
 
-/// What `end_display` tells the agent, from the display's windows as it
-/// ended: which went back to the user and which wait for their review.
+/// What `end_display` tells the agent, from the display's transaction state
+/// (or legacy window list for older app binaries): which handovers are still
+/// returning, confirmed returned, parked in transit, or failed, and which
+/// windows wait for review.
 pub(super) fn end_output(list: &Object) -> Value {
+    if let Some(state) = list
+        .get("state")
+        .and_then(Value::as_str)
+        .and_then(agent_screen_model::end_transaction::EndDisplayState::from_tag)
+    {
+        return end_transaction_output(state, list);
+    }
+
     let windows = list
         .get("windows")
         .and_then(Value::as_array)
@@ -378,6 +388,127 @@ pub(super) fn end_output(list: &Object) -> Value {
         note.push_str(" The windows the user handed over go back to them.");
     }
     json!({ "ended": true, "review": review, "returned": returned, "note": note })
+}
+
+fn end_transaction_output(
+    state: agent_screen_model::end_transaction::EndDisplayState,
+    list: &Object,
+) -> Value {
+    use agent_screen_model::end_transaction::{FailedHandover, ReviewWindow, TransactionSummary};
+    use agent_screen_model::model::Disposition;
+
+    let parse_ids = |key: &str| -> Vec<u32> {
+        list.get(key)
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let raw_review = list
+        .get("review")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let review_models: Vec<ReviewWindow> = raw_review
+        .iter()
+        .filter_map(|w| {
+            let window_id = w
+                .get("windowId")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())?;
+            Some(ReviewWindow {
+                window_id,
+                app: w.get("app").and_then(Value::as_str).map(String::from),
+                origin: w
+                    .get("origin")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .into(),
+                disposition: w
+                    .get("disposition")
+                    .and_then(Value::as_str)
+                    .and_then(Disposition::parse),
+                off_screen: w.get("offScreen").and_then(Value::as_str).map(String::from),
+            })
+        })
+        .collect();
+    let review_json: Vec<Value> = raw_review
+        .iter()
+        .map(|w| {
+            json!({
+                "window_id": w["windowId"],
+                "app": w.get("app").cloned().unwrap_or(Value::Null),
+                "disposition": w["disposition"],
+            })
+        })
+        .collect();
+    let failed_models: Vec<FailedHandover> = list
+        .get("failed")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|f| {
+                    let window_id = f
+                        .get("windowId")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok())?;
+                    let reason = f
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("handover return failed")
+                        .to_string();
+                    Some(FailedHandover {
+                        window_id,
+                        app: f.get("app").and_then(Value::as_str).map(String::from),
+                        reason,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let failed_json: Vec<Value> = failed_models
+        .iter()
+        .map(|f| {
+            json!({
+                "window_id": f.window_id,
+                "app": f.app,
+                "reason": f.reason,
+            })
+        })
+        .collect();
+    let transit_display = list
+        .get("transitDisplayId")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+    let summary = TransactionSummary {
+        state,
+        review: review_models,
+        returning: parse_ids("returning"),
+        returned: parse_ids("returned"),
+        transit: parse_ids("transit"),
+        transit_display,
+        failed: failed_models,
+    };
+    let note = summary.note();
+    let mut out = json!({
+        "ended": true,
+        "state": state.as_str(),
+        "review": review_json,
+        "returning": summary.returning,
+        "returned": summary.returned,
+        "transit": summary.transit,
+        "failed": failed_json,
+        "note": note,
+    });
+    if let Some(transit_display) = summary.transit_display {
+        out["transit_display_id"] = json!(transit_display);
+    }
+    out
 }
 
 const RESTARTED: &str = "Agent Screen quit since your last call and restarted; your earlier display ended with it, and macOS moved its windows to the user's screen. Windows of apps you launched there are strays now: list_windows with strays: true, then place_window.";

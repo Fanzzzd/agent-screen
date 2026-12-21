@@ -214,3 +214,161 @@ fn wake_channel_coalesces_many_notifications_without_unbounded_growth() {
     assert!(rx.try_recv().is_ok());
     assert!(rx.try_recv().is_err());
 }
+
+#[test]
+fn end_transaction_builder_tracks_handovers_turns_and_ineligible_reconciliation() {
+    use super::handover::transaction::{
+        IneligibleResolution, build_end_transaction, classify_ineligible_handover,
+    };
+    use crate::model::{EndReason, Home, Origin, Owner};
+    use agent_screen_model::end_transaction::{EndDisplayState, EndTransactions, ReviewWindow};
+
+    let mut displays = Displays::<()>::default();
+    let owner1 = Owner {
+        session_key: "s1".into(),
+        client: "Claude".into(),
+        title: "Work".into(),
+        connection: 1,
+    };
+    let owner2 = Owner {
+        session_key: "s2".into(),
+        client: "Codex".into(),
+        title: "Peer".into(),
+        connection: 2,
+    };
+    displays.add(7, "Agent 1".into(), (1280.0, 800.0), Some(owner1), ());
+    displays.add(8, "Agent 2".into(), (1280.0, 800.0), Some(owner2), ());
+
+    let h_home = WindowTarget {
+        pid: 50,
+        window_id: 100,
+    };
+    let h_turn = WindowTarget {
+        pid: 51,
+        window_id: 101,
+    };
+    let launched = WindowTarget {
+        pid: 52,
+        window_id: 102,
+    };
+    let home = Home {
+        display: None,
+        frame: Rect::new(20.0, 20.0, 500.0, 400.0),
+        workspace: None,
+        minimized: false,
+        space: None,
+    };
+    displays.claim_on(7, h_home, Origin::HandedOver, Some(home.clone()));
+    displays.claim_on(7, h_turn, Origin::HandedOver, Some(home));
+    displays.claim_on(7, launched, Origin::Launched, None);
+
+    let lt = displays.get(7).unwrap().lifetime;
+    assert!(displays.end(7, EndReason::Finished));
+
+    let seed = EndSeed {
+        review_windows: vec![ReviewWindow {
+            window_id: 102,
+            app: Some("Login".into()),
+            origin: "launched".into(),
+            disposition: None,
+            off_screen: None,
+        }],
+        handover_apps: FxHashMap::from_iter([(100, "Notes".into()), (101, "Mail".into())]),
+    };
+    let tx = build_end_transaction(&displays, 7, &[101], Some(seed)).unwrap();
+    assert_eq!(tx.state(), EndDisplayState::Returning);
+    assert!(!tx.allows_sweep());
+    assert_eq!(tx.returning_ids(), vec![100, 101]);
+    assert_eq!(tx.handovers[&100].app.as_deref(), Some("Notes"));
+    assert_eq!(tx.handovers[&101].app.as_deref(), Some("Mail"));
+
+    let mut reg = EndTransactions::new();
+    assert!(reg.begin(tx));
+    assert!(reg.is_returning(7, lt));
+
+    // While a concurrent Take Back is in flight on window 100, classification waits for it.
+    assert_eq!(
+        classify_ineligible_handover(&displays, 7, lt, 100, true),
+        IneligibleResolution::WaitConcurrentReturn
+    );
+    // Once give_back completes, window 100 classifies as Returned.
+    assert!(displays.give_back(7, h_home).is_some());
+    assert_eq!(
+        classify_ineligible_handover(&displays, 7, lt, 100, false),
+        IneligibleResolution::Returned
+    );
+    reg.confirm_returned(7, lt, 100).unwrap();
+    assert!(reg.is_returning(7, lt));
+
+    // Window 101 transfers to display 8 by Window Turn -> classifies as HandedOff, not Returned.
+    displays.get_mut(7).unwrap().given.insert(101);
+    displays.forget_on(7, 101);
+    displays.claim_on(8, h_turn, Origin::HandedOver, None);
+    assert_eq!(
+        classify_ineligible_handover(&displays, 7, lt, 101, false),
+        IneligibleResolution::HandedOff
+    );
+    reg.mark_handed_off(7, lt, 101).unwrap();
+
+    // All handovers settled; non-handover window 102 keeps display 7 in Review.
+    let settled = reg.get(7, lt).unwrap();
+    assert_eq!(settled.state(), EndDisplayState::Review);
+    assert!(settled.allows_sweep());
+    assert_eq!(settled.returned_ids(), vec![100]);
+    assert!(settled.handed_off.contains(&101));
+}
+
+#[test]
+fn in_place_transit_parking_transitions_end_transaction_and_survives_lifetime_swap() {
+    use super::handover::transaction::{
+        IneligibleResolution, build_end_transaction, classify_ineligible_handover,
+    };
+    use crate::model::{EndReason, Home, Origin, Owner};
+    use agent_screen_model::end_transaction::{EndDisplayState, EndTransactions};
+
+    let mut displays = Displays::<()>::default();
+    displays.transit.enabled = true;
+    let owner = Owner {
+        session_key: "s1".into(),
+        client: "Codex".into(),
+        title: "Transit".into(),
+        connection: 1,
+    };
+    displays.add(9, "Agent 1".into(), (1280.0, 800.0), Some(owner), ());
+    let w = WindowTarget {
+        pid: 60,
+        window_id: 200,
+    };
+    let home = Home {
+        display: None,
+        frame: Rect::new(30.0, 30.0, 600.0, 400.0),
+        workspace: None,
+        minimized: false,
+        space: None,
+    };
+    displays.claim_on(9, w, Origin::HandedOver, Some(home));
+    let lt = displays.get(9).unwrap().lifetime;
+    assert!(displays.end(9, EndReason::Finished));
+
+    let mut reg = EndTransactions::new();
+    let tx = build_end_transaction(&displays, 9, &[], None).unwrap();
+    assert!(reg.begin(tx));
+    assert_eq!(reg.get(9, lt).unwrap().state(), EndDisplayState::Returning);
+
+    let candidate = displays.transit_candidate(9, &[w]).unwrap();
+    assert!(displays.park_in_transit(&candidate, &[w], 50));
+    // Display 9 now has a fresh sessionless Transit lifetime, while the transaction
+    // records Transit on display 9 and resolves idempotently for session "s1".
+    assert_ne!(displays.get(9).unwrap().lifetime, lt);
+    assert_eq!(
+        classify_ineligible_handover(&displays, 9, lt, 200, false),
+        IneligibleResolution::Transit(9)
+    );
+    reg.confirm_all_parked_in_transit(9, lt, &[w], 9).unwrap();
+
+    let parked = reg.idempotent_for_display(9, Some("s1"), true).unwrap();
+    assert_eq!(parked.state(), EndDisplayState::Transit);
+    assert_eq!(parked.transit_display(), Some(9));
+    assert_eq!(parked.transit_ids(), vec![200]);
+    assert!(parked.returned_ids().is_empty());
+}
