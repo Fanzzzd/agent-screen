@@ -183,7 +183,7 @@ pub fn primary_work_area() -> Option<WorkArea> {
         if hdc.is_null() {
             96
         } else {
-            let px = GetDeviceCaps(hdc, LOGPIXELSX);
+            let px = GetDeviceCaps(hdc, i32::try_from(LOGPIXELSX).unwrap_or(88));
             ReleaseDC(std::ptr::null_mut(), hdc);
             u32::try_from(px).unwrap_or(96)
         }
