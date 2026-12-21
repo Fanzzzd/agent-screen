@@ -542,6 +542,96 @@ impl Core {
     }
 }
 
+/// Snapshot of an ended display's sweep-relevant ownership state captured
+/// before an off-thread `sweep_ended` probe runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SweepProbe {
+    pub(crate) id: DisplayId,
+    pub(crate) lifetime: u64,
+    pub(crate) recorded: Vec<WindowTarget>,
+    pub(crate) not_its: std::collections::HashSet<WindowId>,
+    record_stamp: (u64, u64),
+    record_keys: Vec<(WindowId, Origin)>,
+}
+
+impl SweepProbe {
+    pub(crate) fn from_display<H>(d: &Display<H>) -> Self {
+        Self {
+            id: d.id,
+            lifetime: d.lifetime,
+            recorded: d.records.values().map(|r| r.target).collect(),
+            not_its: d.returned.iter().chain(d.given.iter()).copied().collect(),
+            record_stamp: d.record_serial_stamp(),
+            record_keys: d.records.iter().map(|(&w, r)| (w, r.origin)).collect(),
+        }
+    }
+
+    fn matches_display<H>(&self, d: &Display<H>) -> bool {
+        d.is_ended()
+            && d.lifetime == self.lifetime
+            && d.record_serial_stamp() == self.record_stamp
+            && d.records.len() == self.record_keys.len()
+            && d.records
+                .iter()
+                .zip(&self.record_keys)
+                .all(|((&w, r), &(pw, po))| w == pw && r.origin == po)
+            && d.returned
+                .iter()
+                .chain(d.given.iter())
+                .all(|w| self.not_its.contains(w))
+            && self
+                .not_its
+                .iter()
+                .all(|w| d.returned.contains(w) || d.given.contains(w))
+    }
+}
+
+/// Collect ended virtual displays eligible for an off-thread `sweep_ended`
+/// probe, excluding any display with an active (`Returning`) `end_display`
+/// transaction, an in-flight handover return, or a pending Window Turn.
+pub(crate) fn collect_ended_sweep_probes<H>(
+    displays: &Displays<H>,
+    end_transactions: &EndTransactions,
+    returning_handovers: &FxHashMap<(DisplayId, u64, WindowId), u32>,
+) -> Vec<SweepProbe> {
+    displays
+        .virtual_displays()
+        .filter(|d| {
+            d.is_ended()
+                && !end_transactions.is_returning(d.id, d.lifetime)
+                && !returning_handovers
+                    .keys()
+                    .any(|&(disp, lt, _)| disp == d.id && lt == d.lifetime)
+                && !displays.turn_waits_on(d.id)
+        })
+        .map(SweepProbe::from_display)
+        .collect()
+}
+
+/// Revalidate a completed off-thread `sweep_ended` probe against current model
+/// state before removing `probe.id`. Rejects stale zero-count probes if the
+/// display lifetime changed, a handover return or `end_display` transaction is
+/// active, a Window Turn waits, or record/returned/given ownership mutated
+/// during the probe.
+pub(crate) fn can_sweep_ended_probe<H>(
+    displays: &Displays<H>,
+    end_transactions: &EndTransactions,
+    returning_handovers: &FxHashMap<(DisplayId, u64, WindowId), u32>,
+    probe: &SweepProbe,
+    shown_count: Option<usize>,
+    held_away: usize,
+) -> bool {
+    agent_screen_model::ended::sweepable(shown_count, held_away)
+        && displays.get(probe.id).is_some_and(|d| {
+            probe.matches_display(d)
+                && !end_transactions.is_returning(d.id, d.lifetime)
+                && !returning_handovers
+                    .keys()
+                    .any(|&(disp, lt, _)| disp == d.id && lt == d.lifetime)
+        })
+        && !displays.turn_waits_on(probe.id)
+}
+
 fn log_transition<T>(
     id: DisplayId,
     lifetime: u64,

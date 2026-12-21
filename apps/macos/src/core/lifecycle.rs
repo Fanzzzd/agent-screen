@@ -651,24 +651,22 @@ impl Core {
         // back or gave away, as end_display lists them: one minimized, of a
         // hidden app or on another Space shows nowhere and still holds it
         // (#453).
-        let held: Vec<(DisplayId, Vec<WindowTarget>, HashSet<u32>)> = self
-            .displays
-            .virtual_displays()
-            .filter(|d| d.is_ended())
-            .map(|d| {
-                let recorded = d.records.values().map(|r| r.target).collect();
-                let not_its = d.returned.iter().chain(d.given.iter()).copied().collect();
-                (d.id, recorded, not_its)
-            })
+        let probes = super::handover::transaction::collect_ended_sweep_probes(
+            &self.displays,
+            &self.end_transactions,
+            &self.returning_handovers,
+        );
+        let held: Vec<(DisplayId, Vec<WindowTarget>, HashSet<u32>)> = probes
+            .iter()
+            .map(|p| (p.id, p.recorded.clone(), p.not_its.clone()))
             .collect();
-        let ended: Vec<DisplayId> = held.iter().map(|(id, _, _)| *id).collect();
         let transit = self.displays.transit.display;
         let waiting: Vec<WindowTarget> =
             self.displays.transit.windows().map(|w| w.target).collect();
-        if ended.is_empty() && transit.is_none() {
+        if probes.is_empty() && transit.is_none() {
             return;
         }
-        let mut probe_ids = ended.clone();
+        let mut probe_ids: Vec<DisplayId> = probes.iter().map(|p| p.id).collect();
         for id in self.spare_ids().into_iter().chain(transit) {
             if !probe_ids.contains(&id) {
                 probe_ids.push(id);
@@ -702,7 +700,8 @@ impl Core {
                 })
                 .await;
             this.update(cx, |core, cx| {
-                for id in ended {
+                for probe in &probes {
+                    let id = probe.id;
                     let held_away = away.get(&id).copied().unwrap_or(0);
                     // Asked on every tick while it waits: debug only.
                     if held_away > 0 {
@@ -710,14 +709,17 @@ impl Core {
                             "display {id}: ended, still holding {held_away} window(s) off screen; it stays for review"
                         );
                     }
-                    // Still ended and not in the middle of an active handover return:
-                    // the user may have taken it back or a handover may still be moving.
-                    if agent_screen_model::ended::sweepable(snap.counts.get(&id).copied(), held_away)
-                        && core.displays.get(id).is_some_and(|d| {
-                            d.is_ended() && !core.end_transactions.is_returning(id, d.lifetime)
-                        })
-                        && !core.displays.turn_waits_on(id)
-                    {
+                    // Revalidate the captured ownership snapshot so a stale probe
+                    // from before a failed Take Back or record restoration never
+                    // sweeps the display.
+                    if super::handover::transaction::can_sweep_ended_probe(
+                        &core.displays,
+                        &core.end_transactions,
+                        &core.returning_handovers,
+                        probe,
+                        snap.counts.get(&id).copied(),
+                        held_away,
+                    ) {
                         core.remove_with(id, &snap, cx);
                     }
                 }

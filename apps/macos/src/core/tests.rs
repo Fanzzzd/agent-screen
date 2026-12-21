@@ -710,3 +710,90 @@ fn end_transaction_waiters_only_wake_on_settlement_and_prune_closed_senders() {
     assert!(waiters.is_empty());
     assert!(register_end_transaction_waiter_in(&reg, &mut waiters, 7, 1).is_none());
 }
+
+#[test]
+fn stale_sweep_probe_from_inflight_take_back_never_removes_display_after_failed_restore() {
+    use super::handover::transaction::{
+        SweepProbe, build_end_transaction, can_sweep_ended_probe, collect_ended_sweep_probes,
+    };
+    use crate::model::{EndReason, Origin};
+    use agent_screen_model::end_transaction::{EndDisplayState, EndTransactions};
+
+    let mut displays = Displays::<()>::default();
+    displays.add(
+        7,
+        "Agent 1".into(),
+        (1280.0, 800.0),
+        Some(test_owner("s1", 1)),
+        (),
+    );
+    let hidden = WindowTarget {
+        pid: 95,
+        window_id: 600,
+    };
+    displays.claim_on(7, hidden, Origin::HandedOver, Some(test_home()));
+    let lt = displays.get(7).unwrap().lifetime;
+
+    // 1. User Take Back starts: removes `hidden` from `records` into `returned_records`.
+    let given = displays.give_back(7, hidden).unwrap();
+    let mut returning_handovers: FxHashMap<(DisplayId, u64, WindowId), u32> =
+        FxHashMap::from_iter([((7, lt, 600), 1)]);
+    assert!(displays.end(7, EndReason::Finished));
+    let (tx, _) = build_end_transaction(&displays, 7, &[], &[600], None).unwrap();
+    let mut reg = EndTransactions::new();
+    assert!(reg.begin(tx));
+    assert!(reg.is_returning(7, lt));
+
+    // Collector skips display 7 while Take Back / transaction is in flight.
+    assert!(collect_ended_sweep_probes(&displays, &reg, &returning_handovers).is_empty());
+
+    // Even if a stale probe snapshot was captured before Take Back failed (empty `records`),
+    // restoring the record and settling the transaction must reject that stale probe.
+    let stale_probe = SweepProbe::from_display(displays.get(7).unwrap());
+    assert!(stale_probe.recorded.is_empty());
+
+    // 2. Take Back fails: restores Handover record and settles transaction to `Failed`.
+    assert!(displays.give_back_failed_on(7, given));
+    returning_handovers.remove(&(7, lt, 600));
+    reg.fail(
+        7,
+        lt,
+        600,
+        "window did not leave the ended display and stays there for review",
+    )
+    .unwrap();
+    assert_eq!(reg.get(7, lt).unwrap().state(), EndDisplayState::Failed);
+    assert!(!reg.is_returning(7, lt));
+
+    // 3. Stale probe finishes with zero counts: rejected because record state mutated mid-probe.
+    assert!(!can_sweep_ended_probe(
+        &displays,
+        &reg,
+        &returning_handovers,
+        &stale_probe,
+        Some(0),
+        0,
+    ));
+
+    // 4. Fresh probe now sees the restored Handover in `recorded` (and not in `not_its`).
+    let fresh = collect_ended_sweep_probes(&displays, &reg, &returning_handovers);
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].recorded, vec![hidden]);
+    assert!(!fresh[0].not_its.contains(&600));
+    assert!(!can_sweep_ended_probe(
+        &displays,
+        &reg,
+        &returning_handovers,
+        &fresh[0],
+        Some(0),
+        1
+    ));
+    assert!(can_sweep_ended_probe(
+        &displays,
+        &reg,
+        &returning_handovers,
+        &fresh[0],
+        Some(0),
+        0
+    ));
+}
