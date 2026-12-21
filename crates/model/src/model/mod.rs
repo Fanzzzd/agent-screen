@@ -12,6 +12,7 @@ mod displays_handover;
 mod displays_lifecycle;
 mod displays_placement;
 mod displays_records;
+mod displays_transit;
 mod geometry;
 mod serials;
 mod types;
@@ -19,6 +20,7 @@ mod types;
 pub use crate::request::{ControlAsk, Wait};
 pub use display::Display;
 pub use displays::{Displays, RecordSerialsMap, SpaceEligibleMap, UnheldMap};
+pub use displays_transit::TransitCandidate;
 pub use geometry::{FrameRequest, Rect, frame_in_shot, shot_scale, usable_area};
 pub use serials::{
     HELP_STEP_CHARS, HELP_STEPS, SIZE_SLOTS, SerialBook, SerialSizes, heard_apps, help_steps,

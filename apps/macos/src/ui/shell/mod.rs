@@ -276,6 +276,7 @@ pub(crate) struct Shell {
     viewer_settled_at: Instant,
     /// Displays known to have ended, to notice one ending.
     ended: HashSet<DisplayId>,
+    review_lifetimes: HashMap<DisplayId, u64>,
     viewer_open: bool,
     viewer_generation: u64,
     /// Where the card rests, so it comes back where the user dragged it.

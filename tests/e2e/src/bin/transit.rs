@@ -3,12 +3,10 @@
 //! setting on (`debugTransit`):
 //!
 //! 1. Session A takes the first with the user's words and ends its display:
-//!    the window waits on the Transit Display, not on the stage, and one
-//!    Transit Display exists. The test build fails this first move after
-//!    the window got there (`AGENTSCREEN_TEST_TRANSIT_PLACE`): it still waits
-//!    there and is listed, and step 6 sees that display close (#454).
+//!    that display becomes the Transit Display with the same window frame.
 //! 2. A's next display takes the second and ends: it joins the same Transit
-//!    Display.
+//!    Display even when this first move fails after arrival
+//!    (`AGENTSCREEN_TEST_TRANSIT_PLACE`, #454).
 //! 3. `debugActivated` with `user: true`, as the user's Dock click: the
 //!    first is back at its old frame on the stage.
 //! 4. With `user: false`, as Agent Screen's own activation: the second
@@ -216,6 +214,7 @@ fn handover_waits_in_transit(rig: &Rig, a: &McpClient) -> Result<u64> {
         took && on(pid1, w1, a1),
         format!("{:?}", frame(pid1, w1)),
     );
+    let before = frame(pid1, w1);
     a.call("end_display", json!({ "display_id": a1 }))?;
     let mut state = Value::Null;
     let waiting = within(8, || {
@@ -223,9 +222,15 @@ fn handover_waits_in_transit(rig: &Rig, a: &McpClient) -> Result<u64> {
         waits(&state, w1) && state["displayId"].as_u64().is_some_and(|t| on(pid1, w1, t))
     });
     check(
-        "end_display sends it to the Transit Display, though its move failed after it got there",
-        waiting,
-        state.to_string(),
+        "the source becomes Transit with the window still in place",
+        waiting && state["displayId"] == a1 && same_frame(before, frame(pid1, w1)),
+        format!("source {a1}, {before:?} to {:?}, {state}", frame(pid1, w1)),
+    );
+    let old_session = a.tool("list_windows", json!({ "display_id": a1 }))?;
+    check(
+        "the former session no longer has access to that display",
+        old_session.is_error,
+        old_session.text(),
     );
     check(
         "it isn't back on the stage",
@@ -258,8 +263,11 @@ fn second_return_joins(rig: &Rig, a: &McpClient, t: u64) -> Result<()> {
         waits(&state, w2) && on(pid2, w2, t)
     });
     check(
-        "the second waits on the same Transit Display",
-        joined && state["displayId"] == t && state["windows"].as_array().map(Vec::len) == Some(2),
+        "a move that fails after arrival still joins the existing Transit Display",
+        a2 != t
+            && joined
+            && state["displayId"] == t
+            && state["windows"].as_array().map(Vec::len) == Some(2),
         state.to_string(),
     );
     Ok(())

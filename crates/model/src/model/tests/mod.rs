@@ -7,6 +7,7 @@ mod handover;
 mod lifecycle;
 mod placement;
 mod records;
+mod transit;
 
 #[expect(
     clippy::unnecessary_wraps,

@@ -75,6 +75,18 @@ pub(super) async fn debug_show(
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let surface = p.string("surface").unwrap_or_else(|| "viewer".into());
+    if surface == "parking-edge" {
+        let mask = crate::mac::edge_mask::preview()
+            .ok_or_else(|| ControlError::failed("no safe screen edge for a parking mask"))?;
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1500))
+                .await;
+            drop(mask);
+        })
+        .detach();
+        return Ok(json!({}));
+    }
     let id = cast::display_id(p.int("displayId").unwrap_or(0));
     // The glow and Input Bar previews show on the user's real screens, and
     // the Input Queue, Autonomy and saved-setting surfaces answer for the

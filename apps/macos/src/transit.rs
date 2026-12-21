@@ -13,6 +13,12 @@ use agent_screen_store::records::Transit as Setting;
 use gpui::{AsyncApp, Entity};
 use std::time::Duration;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Opening {
+    Checking(DisplayId, u64),
+    Making,
+}
+
 /// The setting, off without one.
 pub(crate) fn load() -> bool {
     crate::state::store()
@@ -44,7 +50,7 @@ pub(crate) async fn open(core: &Entity<Core>, cx: &mut AsyncApp) -> Option<Displ
                 }
                 _ => None,
             };
-            (reuse, c.transit_making)
+            (reuse, c.transit_opening.is_some())
         });
         if reuse.is_some() {
             return reuse;
@@ -59,10 +65,10 @@ pub(crate) async fn open(core: &Entity<Core>, cx: &mut AsyncApp) -> Option<Displ
             .timer(Duration::from_millis(100))
             .await;
     }
-    core.update(cx, |c, _| c.transit_making = true);
+    core.update(cx, |c, _| c.transit_opening = Some(Opening::Making));
     let made = crate::core::make_display(core, DEFAULT_SIZE, cx).await;
     core.update(cx, |c, cx| {
-        c.transit_making = false;
+        c.transit_opening = None;
         let id = match made {
             Ok(Some((handle, name))) => c.adopt(handle, name, DEFAULT_SIZE, None, cx),
             Ok(None) => None,

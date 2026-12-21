@@ -103,14 +103,14 @@ impl Drop for ConfirmDeadline {
     }
 }
 
-/// While the guard lives, the moves this thread makes return windows to
-/// the user: none claims, and one onto a claimed display is refused
-/// (`move_claim`).
 /// Whether the moves on this thread return windows to the user.
 pub(crate) fn is_returning() -> bool {
     RETURNING.get()
 }
 
+/// While the guard lives, the moves this thread makes return windows to
+/// the user: none claims, and one onto a claimed display is refused
+/// (`move_claim`).
 pub(crate) fn returning() -> Returning {
     Returning(RETURNING.replace(true))
 }
@@ -123,35 +123,70 @@ impl Drop for Returning {
     }
 }
 
+/// Result of [`moving_into_claimed`], capturing the display and live
+/// `claim_generation` atomically under the claims lock before provider
+/// confirmation waits run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaimedMove {
+    Claim { display: u32, generation: u64 },
+    Leave,
+    Refuse,
+}
+
 /// A window about to move into `bounds`. Going onto one of the claimed
 /// displays for an agent, it is claimed for it first; going there to the
 /// user, the move is refused. Going anywhere else, it keeps its claim until
 /// [`release_once_off`] sees it off.
 pub(crate) fn moving_into(window: u32, bounds: crate::model::Rect) -> Result<MoveClaim, String> {
+    moving_into_claimed(window, bounds).map(|outcome| match outcome {
+        ClaimedMove::Claim { .. } => MoveClaim::Claim,
+        ClaimedMove::Leave => MoveClaim::Leave,
+        ClaimedMove::Refuse => MoveClaim::Refuse,
+    })
+}
+
+/// Like [`moving_into`], returning the `(display, claim_generation)` acquired
+/// atomically under the claims lock before provider acknowledgement waits run.
+pub(crate) fn moving_into_claimed(
+    window: u32,
+    bounds: crate::model::Rect,
+) -> Result<ClaimedMove, String> {
     let online = online();
     let purpose = if RETURNING.get() {
         MoveFor::User
     } else {
         MoveFor::Agent
     };
-    let mut decision = MoveClaim::Leave;
+    let mut outcome = ClaimedMove::Leave;
     change(|c| {
         // A return refuses any frame whose middle is on a claimed display,
         // a window smaller than the display included (`Claims::claimed_at`).
         let onto = c.display_at(bounds, &online).is_some()
             || (purpose == MoveFor::User && c.claimed_at(bounds.mid(), &online));
-        decision = move_claim(purpose, onto);
-        decision == MoveClaim::Claim && c.moving_into(window, bounds, &online)
+        let decision = move_claim(purpose, onto);
+        let changed = decision == MoveClaim::Claim && c.moving_into(window, bounds, &online);
+        outcome = match decision {
+            MoveClaim::Claim => match c.live_claim(window) {
+                Some((display, generation)) => ClaimedMove::Claim {
+                    display,
+                    generation,
+                },
+                None => ClaimedMove::Refuse,
+            },
+            MoveClaim::Leave => ClaimedMove::Leave,
+            MoveClaim::Refuse => ClaimedMove::Refuse,
+        };
+        changed
     });
-    if decision == MoveClaim::Refuse {
+    if outcome == ClaimedMove::Refuse {
         tracing::warn!(
             "claims: window {window} goes back to the user and would land on an Agent Display; not moved"
         );
     }
-    if decision == MoveClaim::Claim {
+    if matches!(outcome, ClaimedMove::Claim { .. }) {
         providers::confirm_window(window)?;
     }
-    Ok(decision)
+    Ok(outcome)
 }
 
 /// Display bounds and window frames can disagree after a layout change.
@@ -242,6 +277,28 @@ impl Observation {
 pub(crate) fn display_of(window: u32) -> Option<u32> {
     let claims = CLAIMS.lock();
     claims.desired().display_of(window)
+}
+
+/// The display with a live (non-released) claim on `window`, and its claim
+/// generation. None when unclaimed or held only `UntilMoveEnds`.
+pub(crate) fn live_claim(window: u32) -> Option<(u32, u64)> {
+    let claims = CLAIMS.lock();
+    claims.desired().live_claim(window)
+}
+
+/// Keep a main-thread ownership commit atomic with respect to moves and
+/// claim changes. A pending file write or an unpublished change refuses it.
+pub(crate) fn with_settled<R>(
+    display: u32,
+    targets: &[crate::model::WindowTarget],
+    commit: impl FnOnce(Vec<u64>) -> R,
+) -> Option<R> {
+    let claims = CLAIMS.try_lock()?;
+    if claims.is_dirty() {
+        return None;
+    }
+    let generations = claims.desired().settled_on(display, targets)?;
+    Some(commit(generations))
 }
 
 /// Whether a window that was to leave the claimed displays is off all of

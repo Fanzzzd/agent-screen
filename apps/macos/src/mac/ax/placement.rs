@@ -1,3 +1,5 @@
+mod batch;
+
 use super::actions::{with_moves_direct, with_moves_direct_if};
 use super::ffi::{
     application, attribute, elements_attribute, set_attribute_answer_if, string_attribute,
@@ -56,10 +58,9 @@ impl MoveError {
 
 /// Human-readable reason when macOS Accessibility is blocked by a locked screen
 /// or a sustained stuck lock-screen shield (#423). Blocking: a suspected
-/// stuck shield waits up to 300 ms to confirm. The window primitives here
-/// never call it, since the Viewer input worker and background tidies call
-/// them and discard their errors; only agent-facing callers ask it once a
-/// move or lookup has failed.
+/// stuck shield waits up to 300 ms to confirm. Viewer input and background
+/// tidies skip this check. Hidden-app placement also checks the shield
+/// before a SkyLight transaction, since it bypasses `AXPosition`.
 pub(crate) fn lock_shield_error_message() -> Option<&'static str> {
     lock_shield_move_error().and_then(MoveError::lock_message)
 }
@@ -145,8 +146,19 @@ pub(crate) fn move_all_into_if(
             ..MoveAllOutcome::default()
         };
     }
+    let windows = elements_attribute(&application(pid), "AXWindows");
+    if !still_valid() {
+        return MoveAllOutcome {
+            cancelled: true,
+            ..MoveAllOutcome::default()
+        };
+    }
+    match batch::move_hidden(pid, bounds, &windows, still_valid) {
+        batch::BatchResult::Done(outcome) => return outcome,
+        batch::BatchResult::NotApplicable => {}
+    }
     let mut outcome = MoveAllOutcome::default();
-    for w in elements_attribute(&application(pid), "AXWindows") {
+    for w in windows {
         if !still_valid() {
             outcome.cancelled = true;
             break;
@@ -333,6 +345,14 @@ fn move_element_with(
     }
 }
 
+fn fitted_frame(bounds: Rect, size: CGSize) -> Rect {
+    let area = bounds.inset(40.0, 40.0);
+    let width = size.width.min(area.width);
+    let height = size.height.min(area.height);
+    let (x, y) = area.mid();
+    Rect::new(x - width / 2.0, y - height / 2.0, width, height)
+}
+
 fn fit_into_if(
     window: &AXUIElement,
     bounds: Rect,
@@ -348,24 +368,26 @@ fn fit_into_if(
     ) {
         return still_valid().then_some(()).ok_or(MoveError::Cancelled);
     }
-    let area = bounds.inset(40.0, 40.0);
     let size = attribute(window, "AXSize")
         .and_then(|v| size_value(&v))
         .unwrap_or(CGSize::new(800.0, 600.0));
-    let fitted = (size.width.min(area.width), size.height.min(area.height));
-    let (mid_x, mid_y) = area.mid();
-    match set_position_if(
-        window,
-        mid_x - fitted.0 / 2.0,
-        mid_y - fitted.1 / 2.0,
-        still_valid,
-    ) {
+    let fitted = fitted_frame(bounds, size);
+    match set_position_if(window, fitted.x, fitted.y, still_valid) {
         None if !still_valid() => return Err(MoveError::Cancelled),
         None | Some(false) => return Err(MoveError::Rejected),
         Some(true) => {}
     }
-    if fitted != (size.width, size.height)
-        && set_size_if(window, fitted.0, fitted.1, still_valid).is_none()
+    finish_size(window, size, fitted, still_valid)
+}
+
+fn finish_size(
+    window: &AXUIElement,
+    size: CGSize,
+    fitted: Rect,
+    still_valid: &dyn Fn() -> bool,
+) -> Result<(), MoveError> {
+    if (fitted.width, fitted.height) != (size.width, size.height)
+        && set_size_if(window, fitted.width, fitted.height, still_valid).is_none()
         && !still_valid()
     {
         return Err(MoveError::Cancelled);

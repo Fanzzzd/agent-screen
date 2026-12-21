@@ -308,6 +308,11 @@ impl Core {
     /// The Agent Session stops using display `id`: by `end_display`, or the
     /// user closing it. Its other displays go on.
     pub(crate) fn end(&mut self, id: DisplayId, reason: EndReason, cx: &mut Context<Self>) {
+        if reason == EndReason::ClosedByUser
+            && matches!(self.transit_opening, Some(crate::transit::Opening::Checking(d, _)) if d == id)
+        {
+            self.transit_opening = None;
+        }
         if self.displays.end(id, reason) {
             self.finished(&[id], cx);
         }
@@ -561,7 +566,7 @@ impl Core {
             if let Some(forwarder) = self.forwarders.remove(&id) {
                 forwarder.stop_agent(true);
             }
-            self.elements.retain(|(display, _), _| *display != id);
+            self.forget_display_windows(id);
             self.tucked.remove(&id);
             // The old side may have thawed: what waits there crosses.
             if self.side_switched {
@@ -570,11 +575,6 @@ impl Core {
             self.repark_state.remove_display(id);
             self.reparks.succeeded(&id);
             self.remodes.succeeded(&id);
-            self.kept_catches.retain(|(display, _)| *display != id);
-            self.returning.retain(|(display, _)| *display != id);
-            self.pending_returns.remove_display(id);
-            self.told.retain(|(display, _)| *display != id);
-            self.left_alone.retain(|(display, _)| *display != id);
             // The agents' browser instance goes once its last page has, so
             // it never takes the user's Dock click or links (ADR 0022).
             cx.background_executor()
@@ -582,6 +582,15 @@ impl Core {
                 .detach();
             cx.notify();
         }
+    }
+
+    pub(super) fn forget_display_windows(&mut self, id: DisplayId) {
+        self.elements.retain(|(display, _), _| *display != id);
+        self.kept_catches.retain(|(display, _)| *display != id);
+        self.returning.retain(|(display, _)| *display != id);
+        self.pending_returns.remove_display(id);
+        self.told.retain(|(display, _)| *display != id);
+        self.left_alone.retain(|(display, _)| *display != id);
     }
 
     /// The Transit Display closes once its last window left (ADR 0031).

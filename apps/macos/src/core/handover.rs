@@ -1,3 +1,5 @@
+mod park;
+
 use super::Core;
 use crate::model::{DisplayId, WindowId};
 use agent_screen_model::request::{Answer, Effect, Kind, RequestId, Unanswered};
@@ -156,7 +158,13 @@ impl Core {
         if targets.is_empty() {
             return;
         }
-        self.return_handover_targets(id, from_lifetime, targets, cx);
+        if moving.is_empty()
+            && let Some(candidate) = self.parking_candidate(id, from_lifetime, &targets)
+        {
+            self.check_transit(id, from_lifetime, candidate, targets, cx);
+        } else {
+            self.return_handover_targets(id, from_lifetime, targets, cx);
+        }
     }
 
     fn return_handover_targets(

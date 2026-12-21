@@ -1,0 +1,146 @@
+use super::Core;
+use crate::core::{DisplayHandle, hooks};
+use crate::mac::{cg, claims, display, windows};
+use crate::model::{DisplayId, TransitCandidate, WindowTarget};
+use crate::transit::Opening;
+use gpui::Context;
+
+impl Core {
+    pub(super) fn parking_candidate(
+        &self,
+        id: DisplayId,
+        lifetime: u64,
+        targets: &[WindowTarget],
+    ) -> Option<TransitCandidate> {
+        if self.transit_opening.is_some()
+            || !self.displays.transit.enabled
+            || !hooks::ui_ready()
+            || !self.can_park(id, lifetime)
+            || targets.len() > MAX_NESTED_LANES
+        {
+            return None;
+        }
+        self.displays.transit_candidate(id, targets)
+    }
+
+    fn can_park(&self, id: DisplayId, lifetime: u64) -> bool {
+        let same = |&(d, lt, _): &(DisplayId, u64, u32)| d == id && lt == lifetime;
+        self.tucked.contains(&id)
+            && self.displays.get(id).is_some_and(|d| {
+                d.lifetime == lifetime
+                    && matches!(&d.handle, DisplayHandle::Virtual(h) if h.id == id)
+            })
+            && !self.input_queue.holds_geometry()
+            && self.input_queue.queue.owner(id).is_none()
+            && self.input_queue.hold().is_none_or(|h| h.display != id)
+            && !self.returning_handovers.keys().any(same)
+            && !self.deferred_end_handovers.iter().any(same)
+            && !self.attempted_end_handovers.iter().any(same)
+    }
+
+    pub(super) fn check_transit(
+        &mut self,
+        id: DisplayId,
+        lifetime: u64,
+        candidate: TransitCandidate,
+        targets: Vec<WindowTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(before) = claims::with_settled(id, &targets, std::convert::identity) else {
+            return self.return_handover_targets(id, lifetime, targets, cx);
+        };
+        let reservation = Some(Opening::Checking(id, lifetime));
+        self.transit_opening = reservation;
+        let ids = self.virtual_ids();
+        cx.spawn(async move |this, cx| {
+            let (layout, physical) = cx
+                .background_executor()
+                .spawn(async move {
+                    let layout = cg::display_change_state();
+                    let physical = physical_windows(id, &ids);
+                    (layout, physical)
+                })
+                .await;
+            this.update(cx, |core, cx| {
+                if core.transit_opening != reservation {
+                    return;
+                }
+                core.transit_opening = None;
+                cx.notify();
+                let Some(d) = core
+                    .displays
+                    .get(id)
+                    .filter(|d| d.lifetime == lifetime && d.is_ended())
+                else {
+                    return;
+                };
+                let moving = core.displays.turn_leaving(id);
+                if !moving.is_empty() {
+                    return core.return_handovers(id, &moving, cx);
+                }
+                if !targets
+                    .iter()
+                    .any(|t| d.records.get(&t.window_id).is_some_and(|r| r.target == *t))
+                {
+                    return;
+                }
+                let now = core.elapsed_ms();
+                if !layout.reconfiguring
+                    && core.can_park(id, lifetime)
+                    && with_idle_windows(&targets, &mut || {
+                        claims::with_settled(id, &targets, |after| {
+                            before == after
+                                && layout == cg::display_change_state()
+                                && core.displays.park_in_transit(&candidate, &physical, now)
+                        })
+                        .unwrap_or(false)
+                    })
+                {
+                    core.forget_display_windows(id);
+                    crate::transit::clear_viewer_input();
+                    crate::lifecycle::note("transit", id, "in place");
+                    tracing::info!(
+                        "transit: display {id} keeps {} returning windows in place",
+                        targets.len()
+                    );
+                } else {
+                    core.return_handover_targets(id, lifetime, targets, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
+fn physical_windows(id: DisplayId, ids: &[DisplayId]) -> Vec<WindowTarget> {
+    if !display::is_tucked(id, ids) || cg::unit_twin(id).is_some() || cg::in_mirror_set(id) {
+        return Vec::new();
+    }
+    let online = windows::online_display_areas();
+    if !online.iter().any(|&(d, _, agent)| d == id && agent) {
+        return Vec::new();
+    }
+    windows::filter_on_display(
+        id,
+        &windows::all(),
+        &online,
+        &std::collections::BTreeMap::new(),
+    )
+    .into_iter()
+    .map(|w| w.target)
+    .collect()
+}
+
+const MAX_NESTED_LANES: usize = 32;
+
+fn with_idle_windows(targets: &[WindowTarget], commit: &mut dyn FnMut() -> bool) -> bool {
+    let Some((target, rest)) = targets.split_first() else {
+        return commit();
+    };
+    let w = target.window_id;
+    windows::try_in_window_lane(w, || {
+        !windows::is_users(w) && with_idle_windows(rest, commit)
+    })
+    .unwrap_or(false)
+}

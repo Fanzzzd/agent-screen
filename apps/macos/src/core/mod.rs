@@ -195,9 +195,8 @@ pub(crate) struct Core {
     /// lists them (#477).
     making: Making,
     reclaim: Reclaim,
-    /// The Transit Display is being made: a second return waits for it
-    /// (ADR 0031).
-    pub transit_making: bool,
+    /// A second return waits for the first to check or make the Transit Display.
+    pub transit_opening: Option<crate::transit::Opening>,
 }
 
 /// Runs of the ColorSync helper (ADR 0009): one at a time, those asked for
@@ -279,7 +278,7 @@ impl Core {
             made: MadeLimit::new(MADE, MADE_WINDOW),
             making: Making::default(),
             reclaim: Reclaim::default(),
-            transit_making: false,
+            transit_opening: None,
         }
     }
 

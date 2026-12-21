@@ -467,6 +467,7 @@ impl Shell {
             launch_here: None,
             viewer_settled_at: Instant::now(),
             ended: HashSet::new(),
+            review_lifetimes: HashMap::new(),
             viewer_open: false,
             viewer_generation: 0,
             resting: None,

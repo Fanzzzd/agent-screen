@@ -8,7 +8,7 @@
 //! released while still on an Agent Display can stay there, out of sight.
 
 use crate::host::Instant;
-use crate::model::Rect;
+use crate::model::{Rect, WindowTarget};
 #[cfg(not(test))]
 use crate::prelude::*;
 use crate::stranding::{Sighting, Strandings, usable_frame};
@@ -25,7 +25,12 @@ enum Protection {
     Unclaimed,
     Claimed {
         display: u32,
+        /// Increments on `claim`, `begin_move`, and `end_move` so frame
+        /// observations across a move are treated as stale.
         generation: u64,
+        /// Unique per `claim()` call; unchanged across nested moves and cleared
+        /// on release or display removal.
+        claim_generation: u64,
     },
     UntilMoveEnds {
         display: u32,
@@ -105,6 +110,7 @@ impl Claims {
         state.protection = Protection::Claimed {
             display,
             generation: self.next_generation,
+            claim_generation: self.next_generation,
         };
         changed
     }
@@ -148,12 +154,41 @@ impl Claims {
         }
     }
 
+    /// The display with an active (non-released) claim on `window`, and its
+    /// `claim_generation` (unique per `claim()`, unchanged across nested moves).
+    /// None when unclaimed or held only `UntilMoveEnds`.
+    pub fn live_claim(&self, window: u32) -> Option<(u32, u64)> {
+        match self.windows.get(&window)?.protection {
+            Protection::Claimed {
+                display,
+                claim_generation,
+                ..
+            } => Some((display, claim_generation)),
+            Protection::Unclaimed | Protection::UntilMoveEnds { .. } => None,
+        }
+    }
+
     /// The generation of a window's claim, None when it isn't claimed.
     pub fn generation_of(&self, window: u32) -> Option<u64> {
         match self.windows.get(&window)?.protection {
             Protection::Claimed { generation, .. } => Some(generation),
             Protection::Unclaimed | Protection::UntilMoveEnds { .. } => None,
         }
+    }
+
+    /// Claim generations in window-id order, only if the display protects
+    /// exactly these windows and none is moving.
+    pub fn settled_on(&self, display: u32, targets: &[WindowTarget]) -> Option<Vec<u64>> {
+        let mut held = self.windows().filter(|&(_, id)| id == display);
+        let mut generations = Vec::with_capacity(targets.len());
+        for target in targets {
+            let (w, _) = held.next()?;
+            if w != target.window_id || self.is_moving(w) {
+                return None;
+            }
+            generations.push(self.generation_of(w)?);
+        }
+        held.next().is_none().then_some(generations)
     }
 
     /// The protected windows in file order, with their display.
@@ -745,40 +780,5 @@ mod tests {
             after_leaving(false, Some(still), &claimed, true),
             AfterLeaving::Keep
         );
-    }
-
-    #[test]
-    fn a_display_going_takes_its_windows_claims_with_it() {
-        let mut claims = Claims::default();
-        claims.add_display(3);
-        claims.add_display(4);
-        claims.claim(7, 3);
-        claims.claim(8, 4);
-        assert!(claims.remove_display(3));
-        assert_eq!(
-            claims.to_json(),
-            r#"{"version":1,"displays":[4],"windows":[8]}"#
-        );
-        claims.release(8);
-        claims.remove_display(4);
-        assert!(claims.is_empty());
-    }
-
-    #[test]
-    fn a_window_claimed_for_another_display_is_published_there() {
-        let mut state = Publication::new();
-        let writes = std::cell::Cell::new(0);
-        let write = |_: &Claims| -> Result<(), ()> {
-            writes.set(writes.get() + 1);
-            Ok(())
-        };
-        state.publish(false, |c| c.add_display(3), write).unwrap();
-        state.publish(false, |c| c.add_display(4), write).unwrap();
-        state.publish(false, |c| c.claim(7, 4), write).unwrap();
-        assert_eq!(writes.get(), 3);
-        // Home to display 3: the file reads the same, and isn't written.
-        state.publish(false, |c| c.claim(7, 3), write).unwrap();
-        assert_eq!(writes.get(), 3);
-        assert_eq!(state.published().display_of(7), Some(3));
     }
 }

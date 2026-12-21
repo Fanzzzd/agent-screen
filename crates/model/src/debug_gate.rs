@@ -479,6 +479,7 @@ mod tests {
             "input-bar-stop",
             "input-bar-keyboard",
             "glow-live",
+            "parking-edge",
             "displays-left",
             "update-nightly",
             "setup-autonomy",
