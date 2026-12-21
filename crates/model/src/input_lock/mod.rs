@@ -212,7 +212,10 @@ impl InputLock {
         for &kc in live_mod_keycodes {
             if !self.is_swallowed_mod_keycode(kc) {
                 let bit = modifier_for_keycode(kc);
-                if !bit.is_empty() && !self.released_prelock_mods.contains(bit) {
+                if !bit.is_empty()
+                    && !self.released_prelock_mods.contains(bit)
+                    && !self.ambiguous_mods.contains(bit)
+                {
                     extra_mods |= bit;
                 }
             }
@@ -221,6 +224,7 @@ impl InputLock {
             if live_mods.contains(bit)
                 && !self.released_prelock_mods.contains(bit)
                 && !self.has_swallowed_mod_for(bit)
+                && !self.ambiguous_mods.contains(bit)
             {
                 extra_mods |= bit;
             }
@@ -385,6 +389,7 @@ impl InputLock {
                 && mods.contains(bit)
                 && !self.has_swallowed_mod_for(bit)
                 && !self.released_prelock_mods.contains(bit)
+                && !self.ambiguous_mods.contains(bit)
             {
                 self.prelock_mods |= bit;
             }
@@ -403,6 +408,7 @@ impl InputLock {
         let was_swallowed = self.remove_swallowed_mod_keycode(kc);
         if (!was_swallowed || !self.has_swallowed_mod_for(changed))
             && !self.released_prelock_mods.contains(changed)
+            && !self.ambiguous_mods.contains(changed)
         {
             self.prelock_mods |= changed;
         }

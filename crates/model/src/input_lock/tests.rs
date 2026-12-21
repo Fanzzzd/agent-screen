@@ -586,6 +586,91 @@ fn ambiguous_pressed_none_left_shift_release_before_snapshot_passes_final_clear(
 }
 
 #[test]
+fn ambiguous_in_lock_shifts_never_promote_to_prelock_or_leak_on_command_release() {
+    // Astra Round 5 scenario: Command held before lock -> press Left & Right
+    // Shift during lock (`pressed: None`) -> release either Shift (`pressed: None`,
+    // aggregate SHIFT still 1) -> release Command: Command release MUST NOT
+    // leak SHIFT=1, and the final Shift 1 -> 0 release still clears cleanly.
+    for (first_down, second_down, first_up, second_up) in [
+        (L_SHIFT, R_SHIFT, L_SHIFT, R_SHIFT),
+        (L_SHIFT, R_SHIFT, R_SHIFT, L_SHIFT),
+        (R_SHIFT, L_SHIFT, R_SHIFT, L_SHIFT),
+        (R_SHIFT, L_SHIFT, L_SHIFT, R_SHIFT),
+    ] {
+        let mut lock = InputLock::new(100, MAX_LOCK_MS, 0, Modifiers::COMMAND);
+        assert_eq!(
+            lock.see(
+                mod_ev(
+                    Modifiers::COMMAND | Modifiers::SHIFT,
+                    Some(first_down),
+                    None
+                ),
+                110
+            ),
+            LockAction::Swallow
+        );
+        assert_eq!(
+            lock.see(
+                mod_ev(
+                    Modifiers::COMMAND | Modifiers::SHIFT,
+                    Some(second_down),
+                    None
+                ),
+                120
+            ),
+            LockAction::Swallow
+        );
+        assert_eq!(
+            lock.see(
+                mod_ev(Modifiers::COMMAND | Modifiers::SHIFT, Some(first_up), None),
+                130
+            ),
+            LockAction::Swallow
+        );
+        // Even if union_post_enable or an unrelated in-lock modifier (Option)
+        // runs while SHIFT is ambiguous, SHIFT must never be promoted to prelock.
+        lock.union_post_enable(
+            0,
+            Modifiers::COMMAND | Modifiers::SHIFT,
+            &[L_CMD, second_up],
+        );
+        assert_eq!(
+            lock.see(
+                mod_ev(
+                    Modifiers::COMMAND | Modifiers::SHIFT | Modifiers::OPTION,
+                    Some(L_OPT),
+                    Some(true),
+                ),
+                135
+            ),
+            LockAction::Swallow
+        );
+        // Releasing pre-lock Command must NOT leak SHIFT=1 (or OPTION=1).
+        assert_eq!(
+            lock.see(
+                mod_ev(
+                    Modifiers::SHIFT | Modifiers::OPTION,
+                    Some(L_CMD),
+                    Some(false)
+                ),
+                140
+            ),
+            LockAction::PassModifiers(Modifiers::empty())
+        );
+        // Final Shift 1 -> 0 release still clears cleanly with OPTION stripped.
+        assert_eq!(
+            lock.see(mod_ev(Modifiers::OPTION, Some(second_up), Some(false)), 150),
+            LockAction::PassModifiers(Modifiers::empty())
+        );
+        // Releasing in-lock Option stays swallowed.
+        assert_eq!(
+            lock.see(mod_ev(Modifiers::empty(), Some(L_OPT), Some(false)), 160),
+            LockAction::Swallow
+        );
+    }
+}
+
+#[test]
 fn only_yolo_locks_at_grant_open_preserving_auto_lead() {
     assert!(lock_at_grant_open(Mode::Yolo));
     assert!(!lock_at_grant_open(Mode::Auto));
