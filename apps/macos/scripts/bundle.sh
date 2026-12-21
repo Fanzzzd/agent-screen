@@ -115,7 +115,11 @@ installed_phys=""
 if [[ -d "$installed" ]]; then
   installed_phys="$(cd "$installed" && pwd -P)"
 fi
-if [[ "$app_parent_phys" == "$install_dir_phys" || "$app" -ef "$installed" ]]; then
+if [[ "$app" -ef "$installed" ]] \
+  || [[ "$app_parent_phys" == "$install_dir_phys" ]] \
+  || [[ "$app_parent_phys" == "$install_dir_phys"/* \
+    && ( "$app_parent_phys" != "$install_dir_phys"/.agent-screen.* \
+      || "$app_parent_phys" == "$install_dir_phys"/.agent-screen.*/* ) ]]; then
   echo "error: the bundle output directory must be separate from the install directory" >&2
   exit 1
 fi

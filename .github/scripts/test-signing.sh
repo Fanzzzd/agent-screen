@@ -300,11 +300,23 @@ fi
 grep -Fq "must not be inside an existing .app bundle" "$work/log"
 [[ "$(cat "$release/Contents/Resources/Helper.app/sentinel")" == "keep-helper" ]]
 
+mkdir -p "$release/Helper.app"
+echo "keep-app-helper" >"$release/Helper.app/sentinel"
 ln -s "$release" "$work/installed-app-link"
 if AGENTSCREEN_BUNDLE_OUT="$work/installed-app-link/Helper.app" \
   "$root/apps/macos/scripts/bundle.sh" release >"$work/log" 2>&1; then
   exit 1
 fi
 grep -Fq "must not be inside an existing .app bundle" "$work/log"
+[[ "$(cat "$release/Helper.app/sentinel")" == "keep-app-helper" ]]
+
+mkdir -p "$AGENTSCREEN_INSTALL_DIR/Subfolder/Helper.app"
+echo "keep-subfolder-helper" >"$AGENTSCREEN_INSTALL_DIR/Subfolder/Helper.app/sentinel"
+if AGENTSCREEN_BUNDLE_OUT="$AGENTSCREEN_INSTALL_DIR/Subfolder/Helper.app" \
+  "$root/apps/macos/scripts/bundle.sh" release >"$work/log" 2>&1; then
+  exit 1
+fi
+grep -Fq "must be separate from the install directory" "$work/log"
+[[ "$(cat "$AGENTSCREEN_INSTALL_DIR/Subfolder/Helper.app/sentinel")" == "keep-subfolder-helper" ]]
 
 echo "test-signing: all passed"
