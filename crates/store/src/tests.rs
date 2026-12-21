@@ -3,6 +3,19 @@ use crate::migration::legacy_files;
 use crate::part::{prune_set_aside, quarantine, set_aside_exists};
 
 #[test]
+fn display_layouts_survive_restart_only_in_their_own_instance() {
+    use agent_screen_model::display_drag::Layouts;
+
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Store::open(dir.path(), Some("e2e"));
+    let text = r#"[{"left":[-1920.0,0.0,1920.0,1080.0],"main":[0.0,0.0,1728.0,1117.0]}]"#;
+    let layouts = Layouts::decode(text).unwrap();
+    assert!(open().put(&layouts));
+    assert_eq!(open().get::<Layouts>().unwrap().encode(), text);
+    assert!(Store::open(dir.path(), None).get::<Layouts>().is_none());
+}
+
+#[test]
 fn markers_match_without_case() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();

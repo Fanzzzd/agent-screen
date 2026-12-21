@@ -18,6 +18,8 @@
 mod arrange;
 mod fix;
 mod map;
+mod motion;
+mod parking;
 mod previews;
 mod snapshot;
 #[cfg(test)]
@@ -25,14 +27,13 @@ mod tests;
 mod text;
 
 use self::arrange::Grab;
-use self::map::Fit;
 use self::previews::made_up;
 use super::shell::{Shell, tell};
 use super::theme;
 use crate::i18n::t;
 use crate::mac::uc::Snapshot;
 use agent_screen_model::arrangement::{ParkSetting, Side};
-use agent_screen_model::display_drag::{Draft, Tile};
+use agent_screen_model::display_drag::{Draft, Layouts, Tile};
 use agent_screen_model::inventory::Inventory;
 use agent_screen_model::model::DisplayId;
 use agent_screen_model::uc::{self, Diagnosis};
@@ -43,7 +44,9 @@ use gpui::{
     WeakEntity, Window, div, px,
 };
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub(crate) use self::previews::PREVIEWS;
@@ -64,11 +67,35 @@ enum Applied {
     Failed(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Desktop,
+    Metadata,
+    Example(&'static str),
+}
+
+impl Source {
+    fn for_open(preview: Option<&'static str>, user_opened: bool) -> Self {
+        match preview {
+            Some(name) => Self::Example(name),
+            None if user_opened => Self::Desktop,
+            None => Self::Metadata,
+        }
+    }
+
+    fn example(self) -> Option<&'static str> {
+        match self {
+            Self::Example(name) => Some(name),
+            Self::Desktop | Self::Metadata => None,
+        }
+    }
+}
+
 pub(crate) struct Displays {
     shell: WeakEntity<Shell>,
     snapshot: Option<Snapshot>,
-    /// The made-up surface shown instead of a real read, if any.
-    preview: Option<&'static str>,
+    source: Source,
+    pictures: HashMap<DisplayId, Arc<gpui::Image>>,
     /// Whether How to Fix shows.
     fix: bool,
     /// Reads finished, for scripts.
@@ -76,12 +103,12 @@ pub(crate) struct Displays {
     generation: u64,
     /// The arrangement the user is making.
     draft: Draft,
+    layouts: Layouts,
+    show_targets: bool,
     /// The screen last pressed, which Set as Main applies to.
     selected: Option<DisplayId>,
     grab: Option<Grab>,
-    /// The scale the canvas keeps while a drag is under way, so the screens
-    /// don't rescale under the pointer.
-    held_fit: Option<Fit>,
+    motion: motion::Motion,
     /// The canvas's bounds in the window at the last paint.
     canvas_at: Rc<Cell<Option<Bounds<Pixels>>>>,
     applying: bool,
@@ -91,6 +118,7 @@ pub(crate) struct Displays {
     /// The side setting and Universal Control's side, as the shell last
     /// told it (`set_park`).
     park_real: (ParkSetting, Option<Side>),
+    preview_side: Option<Side>,
     _watch: Task<()>,
 }
 
@@ -98,12 +126,17 @@ impl Displays {
     pub(crate) fn new(
         shell: WeakEntity<Shell>,
         preview: Option<&'static str>,
+        desktops: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.on_release(|this: &mut Self, cx| this.clear_pictures(cx))
+            .detach();
         cx.observe_window_activation(window, |this: &mut Self, window, cx| {
             if window.is_window_active() {
                 this.refresh(cx);
+            } else {
+                this.cancel_pointer_drag(cx);
             }
         })
         .detach();
@@ -138,35 +171,57 @@ impl Displays {
         let mut this = Self {
             shell,
             snapshot: None,
-            preview: None,
+            source: Source::Metadata,
+            pictures: HashMap::new(),
             fix: false,
             reads: 0,
             generation: 0,
             draft: Draft::new(Vec::new(), None),
+            layouts: Layouts::default(),
+            show_targets: false,
             selected: None,
             grab: None,
-            held_fit: None,
+            motion: motion::Motion::default(),
             canvas_at: Rc::new(Cell::new(None)),
             applying: false,
             applied: None,
             applies: 0,
             park_real: Default::default(),
+            preview_side: None,
             _watch: watch,
         };
-        this.show(preview, cx);
+        this.show(preview, desktops, cx);
         this
     }
 
+    fn clear_pictures(&mut self, cx: &mut gpui::App) {
+        for (_, picture) in self.pictures.drain() {
+            picture.remove_asset(cx);
+        }
+    }
+
     /// Show a made-up surface, or the real displays.
-    pub(crate) fn show(&mut self, preview: Option<&'static str>, cx: &mut Context<Self>) {
-        let switched = preview != self.preview;
-        self.preview = preview;
+    pub(crate) fn show(
+        &mut self,
+        preview: Option<&'static str>,
+        desktops: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_pictures(cx);
+        let source = Source::for_open(preview, desktops);
+        let switched = source != self.source;
+        self.source = source;
+
         self.fix = preview == Some("displays-fix");
         if switched {
+            self.layouts = Layouts::default();
+            self.motion = motion::Motion::default();
+            self.snapshot = None;
+            self.preview_side = None;
+            self.show_targets = false;
             self.draft = Draft::new(Vec::new(), None);
             self.selected = None;
             self.grab = None;
-            self.held_fit = None;
             self.applied = None;
         }
         match preview.and_then(made_up) {
@@ -183,7 +238,20 @@ impl Displays {
     /// A new snapshot: the draft follows it unless the user changed it.
     fn take(&mut self, snapshot: Snapshot) {
         let (tiles, main) = live_tiles(&snapshot.inventory);
-        self.draft.update_live(tiles, main);
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|old| !same_screens(&old.inventory, &snapshot.inventory))
+        {
+            self.grab = None;
+            self.motion = motion::Motion::default();
+            self.selected = None;
+            self.show_targets = false;
+            self.applied = None;
+            self.draft = Draft::new(tiles, main);
+        } else if self.grab.is_none() {
+            self.draft.update_live(tiles, main);
+        }
         if self
             .selected
             .is_some_and(|id| self.draft.rect(id).is_none())
@@ -196,35 +264,59 @@ impl Displays {
     /// Read the displays and the stored link off the main thread. A
     /// preview keeps its made-up data.
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.preview.is_some() {
+        if self.source.example().is_some() {
             return;
         }
         self.generation += 1;
         let generation = self.generation;
+        let desktops = self.source == Source::Desktop;
         let names = crate::mac::native::screen_names();
         cx.spawn(async move |this, cx| {
-            let snapshot = cx
+            let (snapshot, layouts) = cx
                 .background_executor()
-                .spawn(async move { crate::mac::uc::snapshot(&names) })
+                .spawn(async move {
+                    (
+                        crate::mac::uc::snapshot(&names),
+                        crate::state::store().get().unwrap_or_default(),
+                    )
+                })
+                .await;
+            let inventory = this.update(cx, |d, cx| {
+                if d.generation != generation {
+                    return None;
+                }
+                let inventory = desktops.then(|| snapshot.inventory.clone());
+                d.layouts = layouts;
+                d.clear_pictures(cx);
+                // A repaired link shows its confirmation, not the card.
+                if !snapshot.diagnoses.iter().any(Diagnosis::needs_fix) {
+                    d.fix = false;
+                }
+                // Auto follows what this read found at once.
+                let recommended = crate::park_side::recommended_in(&snapshot.diagnoses);
+                tell(&d.shell, cx, move |shell, cx| {
+                    shell.uc_read(recommended, cx);
+                });
+                d.take(snapshot);
+                d.reads += 1;
+                cx.notify();
+                inventory
+            });
+            let Ok(Some(inventory)) = inventory else {
+                return;
+            };
+            let pictures = cx
+                .background_executor()
+                .spawn(async move { crate::mac::screenshot::desktop_previews(&inventory) })
                 .await;
             this.update(cx, |d, cx| {
-                if d.generation == generation {
-                    // A repaired link shows its confirmation, not the card.
-                    if !snapshot.diagnoses.iter().any(Diagnosis::needs_fix) {
-                        d.fix = false;
+                if d.generation == generation && !pictures.is_empty() {
+                    for (id, bytes) in pictures {
+                        d.pictures.insert(
+                            id,
+                            Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::JPEG, bytes)),
+                        );
                     }
-                    // Auto follows what this read found at once.
-                    let recommended = crate::park_side::recommended_in(&snapshot.diagnoses);
-                    tell(&d.shell, cx, move |shell, cx| {
-                        shell.uc_read(recommended, cx);
-                    });
-                    // A drag under way keeps its draft; the read lands after.
-                    if d.grab.is_none() {
-                        d.take(snapshot);
-                    } else {
-                        d.snapshot = Some(snapshot);
-                    }
-                    d.reads += 1;
                     cx.notify();
                 }
             })
@@ -249,15 +341,21 @@ impl Displays {
     /// The side setting and Universal Control's side: made up for a
     /// preview, so it shows the same on every Mac.
     fn park(&self) -> (ParkSetting, Option<Side>) {
-        if self.preview.is_some() {
+        if self.source.example().is_some() {
             let recommended = self
                 .snapshot
                 .as_ref()
                 .and_then(|s| uc::recommended_side(&s.diagnoses));
-            let setting = ParkSetting {
+            let mut setting = ParkSetting {
                 side: recommended.unwrap_or_default(),
                 ..ParkSetting::default()
             };
+            if let Some(side) = self.preview_side {
+                setting = setting.chosen(
+                    agent_screen_model::arrangement::ParkChoice::Side(side),
+                    recommended,
+                );
+            }
             return (setting, recommended);
         }
         self.park_real
@@ -277,6 +375,20 @@ impl Displays {
                 .filter(|side| *side != setting.side)
         })
     }
+}
+
+fn same_screens(before: &Inventory, after: &Inventory) -> bool {
+    let visible = |s: &&agent_screen_model::inventory::Online| !s.class.hidden();
+    before.displays.iter().filter(visible).count() == after.displays.iter().filter(visible).count()
+        && before.displays.iter().filter(visible).all(|a| {
+            after.get(a.id).is_some_and(|b| {
+                a.uuid == b.uuid
+                    && a.active == b.active
+                    && a.class == b.class
+                    && a.mirror_of == b.mirror_of
+                    && (a.bounds.width, a.bounds.height) == (b.bounds.width, b.bounds.height)
+            })
+        })
 }
 
 /// The user's screens as the editor takes them: one tile per mirror set,
@@ -300,6 +412,18 @@ fn live_tiles(inventory: &Inventory) -> (Vec<Tile>, Option<DisplayId>) {
 impl Render for Displays {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme::theme(window);
+        if !self.fix && self.snapshot.is_some() {
+            let fit = self.fit();
+            if self.motion.advance(
+                &self.draft,
+                fit,
+                std::time::Instant::now(),
+                objc2_app_kit::NSWorkspace::sharedWorkspace()
+                    .accessibilityDisplayShouldReduceMotion(),
+            ) {
+                window.request_animation_frame();
+            }
+        }
         let snapshot = self.snapshot.clone();
         let body: AnyElement = match &snapshot {
             None => div()
@@ -327,6 +451,18 @@ impl Render for Displays {
             .pt(px(36.))
             .pb(px(18.))
             .gap(px(10.))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(9.))
+                    .left_0()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .text_size(px(13.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(t("Arrange Displays", "排列显示器")),
+            )
             .when(dragging, |d| d.cursor(CursorStyle::ClosedHand))
             .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, cx| {
                 let at = (f32::from(e.position.x), f32::from(e.position.y));
@@ -334,11 +470,13 @@ impl Render for Displays {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.release(cx)),
+                cx.listener(|this, e: &gpui::MouseUpEvent, _, cx| {
+                    this.mouse_up(Some((f32::from(e.position.x), f32::from(e.position.y))), cx);
+                }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.release(cx)),
+                cx.listener(|this, _, _, cx| this.mouse_up(None, cx)),
             )
             .child(body)
     }

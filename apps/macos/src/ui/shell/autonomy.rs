@@ -14,6 +14,12 @@ use gpui::{
 };
 use std::time::Duration;
 
+fn local_desktop_preview() -> bool {
+    cfg!(debug_assertions)
+        && agent_screen_mcp::endpoint::instance().as_deref() == Some("e2e")
+        && std::env::var("AGENTSCREEN_LOCAL_DESKTOP_PREVIEW").as_deref() == Ok("1")
+}
+
 impl Shell {
     /// Show the Red Glow as the Input Queue, a Keyboard Borrow, a front
     /// hold and a preview call for (`agent_screen_model::glow`). Returns
@@ -443,10 +449,11 @@ impl Shell {
         activate: bool,
         cx: &mut Context<Self>,
     ) {
+        let desktops = self.stage.is_none() && (activate || local_desktop_preview());
         if let Some(handle) = self.displays
             && handle
                 .update(cx, |displays, window, cx| {
-                    displays.show(preview, cx);
+                    displays.show(preview, desktops, cx);
                     if activate {
                         window.activate_window();
                     }
@@ -498,7 +505,7 @@ impl Shell {
         self.dock_opens.displays_pending = None;
         let open = cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
-                let mut displays = Displays::new(weak, preview, window, cx);
+                let mut displays = Displays::new(weak, preview, desktops, window, cx);
                 displays.set_park(park, cx);
                 displays
             })
@@ -513,8 +520,12 @@ impl Shell {
                 let should_activate = activate || pending.is_some_and(|(_, a)| a);
                 handle
                     .update(cx, |displays, window, cx| {
-                        if let Some((pending_preview, _)) = pending {
-                            displays.show(pending_preview, cx);
+                        if let Some((pending_preview, requested)) = pending {
+                            displays.show(
+                                pending_preview,
+                                shell.stage.is_none() && (requested || local_desktop_preview()),
+                                cx,
+                            );
                         }
                         displays.set_park(park, cx);
                         super::show_dock_window(window, should_activate);
@@ -554,8 +565,26 @@ impl Shell {
     /// What the Displays window shows, or None while it is closed.
     pub(crate) fn displays_state(&self, cx: &mut Context<Self>) -> Option<serde_json::Value> {
         let handle = self.displays?;
+        // GPUI stops the display link while the window is covered. Its
+        // Metal layer belongs to the child of AppKit's content view.
         handle
-            .read_with(cx, |displays, _| displays.debug_state())
+            .update(cx, |displays, window, _| {
+                if !window.is_visible()
+                    && let Some(view) = native::ns_window(window).and_then(|ns| ns.contentView())
+                {
+                    window.refresh();
+                    native::main_async(move || {
+                        if view.window().is_some() {
+                            for child in &view.subviews() {
+                                if let Some(layer) = child.layer() {
+                                    layer.display();
+                                }
+                            }
+                        }
+                    });
+                }
+                displays.debug_state()
+            })
             .ok()
     }
 

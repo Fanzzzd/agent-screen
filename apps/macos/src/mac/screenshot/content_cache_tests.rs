@@ -1,6 +1,28 @@
 use super::*;
 use std::sync::Barrier;
 
+#[test]
+#[ignore = "captures a small in-memory thumbnail of each user screen with Screen Recording granted"]
+fn desktop_previews_match_active_user_screens() {
+    let inventory = crate::mac::uc::read_inventory(&std::collections::HashMap::new());
+    let expected: Vec<_> = inventory
+        .ui_tiles()
+        .iter()
+        .filter(|tile| tile.active)
+        .map(|tile| tile.display.id())
+        .filter(|&id| crate::mac::cg::unit_twin(id).is_none())
+        .collect();
+    assert!(!expected.is_empty());
+    let pictures = desktop_previews(&inventory);
+    let ids: Vec<_> = pictures.iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids, expected);
+    assert!(
+        pictures
+            .iter()
+            .all(|(_, data)| data.starts_with(&[0xff, 0xd8]) && data.ends_with(&[0xff, 0xd9]))
+    );
+}
+
 fn set(ids: &[u32]) -> HashSet<u32> {
     ids.iter().copied().collect()
 }

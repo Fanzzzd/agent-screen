@@ -249,6 +249,71 @@ pub(super) fn filter(id: DisplayId) -> Result<(SCContentFilter, Option<FilterPla
     FilterPlan::read(id, &frames).build(&frames, false)
 }
 
+/// One local thumbnail per active user screen for the Displays window.
+/// Excluding this app keeps the arrangement editor out of its own picture.
+pub(crate) fn desktop_previews(
+    inventory: &agent_screen_model::inventory::Inventory,
+) -> Vec<(DisplayId, Vec<u8>)> {
+    use super::cg;
+    let state = cg::display_change_state();
+    if state.reconfiguring || cg::screen_locked() || !super::permissions::screen_recording() {
+        return Vec::new();
+    }
+    let Ok(content) = content(true) else {
+        return Vec::new();
+    };
+    let apps = content.applications();
+    let excluded: Vec<_> = apps
+        .iter()
+        .filter(|a| a.process_id() == crate::num::own_pid())
+        .collect();
+    let displays = content.displays();
+    let physical = cg::physical_displays();
+    let mut pictures = Vec::new();
+    for tile in inventory.ui_tiles() {
+        let id = tile.display.id();
+        if !tile.active || !physical.contains(&id) || cg::unit_twin(id).is_some() {
+            continue;
+        }
+        let Some(display) = displays.iter().find(|d| d.display_id() == id) else {
+            continue;
+        };
+        let frame = display.frame();
+        let bounds = tile.bounds;
+        if Rect::new(
+            frame.origin.x,
+            frame.origin.y,
+            frame.size.width,
+            frame.size.height,
+        ) != bounds
+            || cg::display_change_state() != state
+        {
+            continue;
+        }
+        let Ok(filter) = SCContentFilter::create()
+            .with_display(display)
+            .with_excluding_applications(&excluded, &[])
+            .build()
+        else {
+            continue;
+        };
+        let scale = (800. / bounds.width).min(480. / bounds.height).min(1.);
+        let config = SCStreamConfiguration::new()
+            .with_width(whole((bounds.width * scale).round().max(1.)))
+            .with_height(whole((bounds.height * scale).round().max(1.)))
+            .with_shows_cursor(false);
+        if let Ok(image) = SCScreenshotManager::capture_image(&filter, &config)
+            && let Ok(shot) = encode(&image, Format::Jpeg)
+        {
+            pictures.push((id, shot.data));
+        }
+    }
+    if cg::display_change_state() != state || cg::screen_locked() {
+        pictures.clear();
+    }
+    pictures
+}
+
 /// Agent screenshots leave out wallpaper and desktop icons. ScreenCaptureKit
 /// refuses to capture an empty picture.
 fn plain_filter(id: DisplayId) -> Result<Option<SCContentFilter>, String> {

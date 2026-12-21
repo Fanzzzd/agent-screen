@@ -38,7 +38,7 @@ impl Displays {
         let buttons = self.buttons(park);
         let offer = self.park_offer(park);
         let (park_text, park_warn) = park_detail(park.0, park.1);
-        let live = self.preview.is_none();
+        let live = self.source.example().is_none();
         div()
             .flex_1()
             .flex()
@@ -46,59 +46,60 @@ impl Displays {
             .gap(px(8.))
             .child(canvas)
             .child(self.arrange_bar(arrange_line, hidden, theme, cx))
-            .child(section(t("Agent Displays", "Agent 显示器"), theme))
             .child(
                 div()
+                    .mt(px(4.))
+                    .rounded(px(12.))
+                    .bg(theme.sidebar)
+                    .px(px(14.))
                     .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(status_icon(
-                        if park_warn {
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .py(px(11.))
+                            .child(status_icon(
+                                if park_warn {
+                                    ("icons/alert.svg", theme.orange)
+                                } else {
+                                    ("icons/display.svg", theme.secondary)
+                                },
+                                0.,
+                            ))
+                            .child(detail(
+                                t("Agent Displays", "Agent 显示器"),
+                                park_text,
+                                theme,
+                            ))
+                            .child(park_segments(
+                                "displays-side",
+                                park.0,
+                                &self.shell,
+                                live,
+                                theme,
+                            )),
+                    )
+                    .children(diagnoses.map(|(fix, ok, text)| {
+                        let icon = if fix {
                             ("icons/alert.svg", theme.orange)
+                        } else if ok {
+                            ("icons/check.svg", theme.green)
                         } else {
-                            ("icons/display.svg", theme.secondary)
-                        },
-                        0.,
-                    ))
-                    .child(
+                            ("icons/pointer.svg", theme.secondary)
+                        };
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(12.5))
-                            .line_height(px(18.))
-                            .child(park_text),
-                    )
-                    .child(park_segments(
-                        "displays-side",
-                        park.0,
-                        &self.shell,
-                        live,
-                        theme,
-                    )),
+                            .flex()
+                            .gap(px(12.))
+                            .items_center()
+                            .py(px(11.))
+                            .border_t_1()
+                            .border_color(theme.hairline)
+                            .child(status_icon(icon, 0.))
+                            .child(detail(t("Universal Control", "通用控制"), text, theme))
+                    })),
             )
-            .child(section(t("Universal Control", "通用控制"), theme))
-            .children(diagnoses.map(|(fix, ok, text)| {
-                let icon = if fix {
-                    ("icons/alert.svg", theme.orange)
-                } else if ok {
-                    ("icons/check.svg", gpui::rgb(0x0034_c759).into())
-                } else {
-                    ("icons/display.svg", theme.secondary)
-                };
-                div()
-                    .flex()
-                    .gap(px(10.))
-                    .items_start()
-                    .child(status_icon(icon, 2.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(12.5))
-                            .line_height(px(18.))
-                            .child(text),
-                    )
-            }))
             .child(div().flex_1())
             .child(self.button_row(buttons, offer, theme, cx))
     }
@@ -177,6 +178,7 @@ impl Displays {
                             .update(cx, |d, cx| match id {
                                 "displays-apply" => d.apply(false, cx),
                                 "displays-reset" => d.reset(cx),
+                                "displays-recall" => d.recall(cx),
                                 "displays-main" => {
                                     if let Some(selected) = d.selected {
                                         d.set_main(selected, cx);
@@ -196,7 +198,7 @@ impl Displays {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let preview = self.preview.is_some();
+        let preview = self.source.example().is_some();
         div()
             .flex_none()
             .flex()
@@ -255,6 +257,7 @@ impl Displays {
                     TileLook::Hidden
                 } else {
                     TileLook::User {
+                        picture: self.pictures.get(&d.id).cloned(),
                         linked: target_here,
                         selected: false,
                         dragging: false,
@@ -325,14 +328,27 @@ impl Displays {
     }
 }
 
-/// A small heading over a part of the window.
-fn section(title: &'static str, theme: &Theme) -> impl IntoElement {
+fn detail(title: &'static str, text: String, theme: &Theme) -> impl IntoElement {
     div()
-        .mt(px(4.))
-        .text_size(px(11.))
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(theme.secondary)
-        .child(title)
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(
+            div()
+                .text_size(px(13.))
+                .line_height(px(17.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(title),
+        )
+        .child(
+            div()
+                .text_size(px(11.5))
+                .line_height(px(16.))
+                .text_color(theme.secondary)
+                .child(text),
+        )
 }
 
 fn status_icon((path, color): (&'static str, gpui::Hsla), top: f32) -> impl IntoElement {

@@ -68,9 +68,10 @@ impl Displays {
         let rect = |r: &Rect| serde_json::json!([r.x, r.y, r.width, r.height]);
         state["window"] = serde_json::json!({
             "open": true,
-            "preview": self.preview,
+            "preview": self.source.example(),
             "fix": self.fix,
             "reads": self.reads,
+            "desktopPreviews": self.pictures.len(),
             "lines": self.lines(park),
             "buttons": self.buttons(park).iter().map(|(id, _)| *id).collect::<Vec<_>>(),
             "arrangeButtons": self.arrange_buttons().iter().map(|(id, _)| *id).collect::<Vec<_>>(),
@@ -83,6 +84,7 @@ impl Displays {
                 })).collect::<Vec<_>>(),
                 "main": self.draft.main(),
                 "selected": self.selected,
+                "targets": self.targets().iter().map(rect).collect::<Vec<_>>(),
                 "changed": self.draft.changed(),
                 "moves": self.draft.moves().iter().map(|(id, (x, y))| serde_json::json!([id, x, y])).collect::<Vec<_>>(),
                 "valid": agent_screen_model::display_drag::valid(&self.draft.applied()),

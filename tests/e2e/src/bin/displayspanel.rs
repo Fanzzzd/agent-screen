@@ -15,7 +15,8 @@
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e displayspanel
 //!
-//! Makes 1 display, once, in the English pass.
+//! Makes 1 display, once, in the English pass. `--previews-only` skips
+//! the real display creation and checks the window without reconfiguring macOS.
 
 use std::process::ExitCode;
 
@@ -30,7 +31,7 @@ use anyhow::{Context, Result};
 const SURFACES: &[(&str, &str, &[&str])] = &[
     (
         "displays-ok",
-        "uc: peer#1 linked to user display (main), right edge",
+        "uc: peer#1 linked to user display (main)",
         &["displays-open"],
     ),
     (
@@ -67,6 +68,7 @@ const SURFACES: &[(&str, &str, &[&str])] = &[
 ];
 
 fn main() -> ExitCode {
+    let previews_only = std::env::args().any(|arg| arg == "--previews-only");
     run_e2e(|| {
         let mut result = Ok(());
         for lang in ["en", "zh-Hans"] {
@@ -74,7 +76,7 @@ fn main() -> ExitCode {
             start_test_app(&[("AGENTSCREEN_LANG", lang)])?;
             let pid = debug_pid().context("no test app")?;
             let control = Control::connect()?;
-            if lang == "en" {
+            if lang == "en" && !previews_only {
                 let snap = snapshot(&control);
                 result = result.and(snap);
             }
@@ -192,14 +194,15 @@ fn surfaces(control: &Control, pid: u32, lang: &str) -> Result<()> {
     sleep_ms(1200);
     let s = state(control)?;
     check(
-        &format!("{lang}: displays opens and reads the real displays"),
+        &format!("{lang}: debugShow reads real display geometry without desktop images"),
         s["window"]["open"] == true
             && s["window"]["preview"].is_null()
+            && s["window"]["desktopPreviews"] == 0
             && s["window"]["reads"].as_u64().unwrap_or(0) >= 1
             && window(pid).is_some(),
         s["window"].to_string(),
     );
-    capture(pid, &format!("displayspanel-real-{lang}"))?;
+    capture(control, pid, &format!("displayspanel-real-{lang}"))?;
     for (surface, first, buttons) in SURFACES {
         control.call("debugShow", json!({ "surface": surface }))?;
         sleep_ms(500);
@@ -219,7 +222,7 @@ fn surfaces(control: &Control, pid: u32, lang: &str) -> Result<()> {
             .unwrap_or_default();
         check(
             &format!("{lang}: {surface} shows its made-up diagnosis"),
-            w["preview"] == *surface && s["diagnosis"][0] == *first,
+            w["preview"] == *surface && w["desktopPreviews"] == 0 && s["diagnosis"][0] == *first,
             format!("{} {}", w["preview"], s["diagnosis"]),
         );
         check(
@@ -252,7 +255,7 @@ fn surfaces(control: &Control, pid: u32, lang: &str) -> Result<()> {
                 s["tiles"].to_string(),
             );
         }
-        capture(pid, &format!("displayspanel-{surface}-{lang}"))?;
+        capture(control, pid, &format!("displayspanel-{surface}-{lang}"))?;
         if *surface == "displays-closet-link" {
             lone(control, lang)?;
         }
@@ -318,6 +321,87 @@ fn lone(control: &Control, lang: &str) -> Result<()> {
         lines.contains(one),
         lines,
     );
+    let side = state(control)?["window"]["park"]["side"].clone();
+    let other = if side == "left" { "right" } else { "left" };
+    arrange_call(control, json!({ "action": format!("park-{other}") }))?;
+    let after = state(control)?["window"].clone();
+    check(
+        &format!("{lang}: dragging the parking marker switches sides on a single screen"),
+        after["park"]["side"] == other
+            && after["park"]["mode"] == "manual"
+            && after["arrange"]["changed"] == false,
+        after.to_string(),
+    );
+    Ok(())
+}
+
+fn place(control: &Control, pid: u32, lang: &str) -> Result<()> {
+    arrange_call(control, json!({ "action": "select", "id": 3 }))?;
+    let before = arrange_state(control)?;
+    let unknown = arrange_call(
+        control,
+        json!({ "action": "drag", "id": 9999, "x": 0, "y": 0 }),
+    );
+    check(
+        &format!("{lang}: dragging a missing screen preserves the selected screen and its targets"),
+        unknown.is_err() && arrange_state(control)? == before,
+        format!("{unknown:?}"),
+    );
+    sleep_ms(250);
+    capture(control, pid, &format!("displayspanel-targets-{lang}"))?;
+    let picture = |id: &str| fs_err::read(out().join(format!("displayspanel-{id}-{lang}.png")));
+    check(
+        &format!("{lang}: selecting a display redraws the map"),
+        picture("targets")? != picture("displays-multi")?,
+        "the two window captures must differ",
+    );
+    let rejected = arrange_call(control, json!({ "action": "place", "x": 0, "y": 0 }));
+    arrange_call(control, json!({ "action": "place", "x": 864, "y": 1657 }))?;
+    let after = arrange_state(control)?;
+    check(
+        &format!("{lang}: a free position stages the centered display without applying"),
+        before["changed"] == false
+            && rejected.is_err()
+            && after["valid"] == true
+            && tile(&after, 3) == vec![-96., 1117., 1920., 1080.]
+            && before["applies"] == after["applies"],
+        after.to_string(),
+    );
+    arrange_call(control, json!({ "action": "reset" }))?;
+    Ok(())
+}
+
+fn drag_below(control: &Control, pid: u32, lang: &str) -> Result<()> {
+    let a = arrange_state(control)?;
+    arrange_call(
+        control,
+        json!({ "action": "drag", "id": 3, "x": 0, "y": 1117, "hold": true }),
+    )?;
+    let interrupted = arrange_call(control, json!({ "action": "park-right" }));
+    arrange_call(control, json!({ "action": "reset" }))?;
+    check(
+        &format!("{lang}: another gesture cannot steal a drag and Reset clears it"),
+        interrupted.is_err() && arrange_state(control)? == a,
+        format!("{interrupted:?}"),
+    );
+    let moving = arrange_call(
+        control,
+        json!({ "action": "drag", "id": 3, "x": 1300, "y": 300, "hold": true }),
+    )?;
+    // Held: the dashed outline shows where the DELL started.
+    let held = arrange_call(
+        control,
+        json!({ "action": "drag", "id": 3, "x": 10, "y": 1130, "hold": true }),
+    )?;
+    sleep_ms(300);
+    capture(control, pid, &format!("displayspanel-drag-{lang}"))?;
+    arrange_call(control, json!({ "action": "drop" }))?;
+    check(
+        &format!("{lang}: dropped below the built-in, it snaps flush, left edges aligned"),
+        moving["snapped"] == json!([1728.0, 300.0, 1920.0, 1080.0])
+            && held["snapped"] == json!([0.0, 1117.0, 1920.0, 1080.0]),
+        held.to_string(),
+    );
     Ok(())
 }
 
@@ -332,19 +416,8 @@ fn arrange(control: &Control, pid: u32, lang: &str) -> Result<()> {
             && a["tiles"].as_array().map(Vec::len) == Some(3),
         a.to_string(),
     );
-    // Held: the dashed outline shows where the DELL started.
-    let held = arrange_call(
-        control,
-        json!({ "action": "drag", "id": 3, "x": 10, "y": 1130, "hold": true }),
-    )?;
-    sleep_ms(300);
-    capture(pid, &format!("displayspanel-drag-{lang}"))?;
-    arrange_call(control, json!({ "action": "drop" }))?;
-    check(
-        &format!("{lang}: dropped below the built-in, it snaps flush, left edges aligned"),
-        held["snapped"] == json!([0.0, 1117.0, 1920.0, 1080.0]),
-        held.to_string(),
-    );
+    place(control, pid, lang)?;
+    drag_below(control, pid, lang)?;
     let a = arrange_state(control)?;
     let buttons = state(control)?["window"]["arrangeButtons"].clone();
     check(
@@ -368,7 +441,7 @@ fn arrange(control: &Control, pid: u32, lang: &str) -> Result<()> {
         control,
         json!({ "action": "drag", "id": 3, "x": 10, "y": 1130 }),
     )?;
-    capture(pid, &format!("displayspanel-arranged-{lang}"))?;
+    capture(control, pid, &format!("displayspanel-arranged-{lang}"))?;
     let main = arrange_call(control, json!({ "action": "main", "id": 2 }))?;
     let a = arrange_state(control)?;
     check(
@@ -376,7 +449,7 @@ fn arrange(control: &Control, pid: u32, lang: &str) -> Result<()> {
         main["changed"] == true && a["main"] == 2,
         a.to_string(),
     );
-    capture(pid, &format!("displayspanel-main-{lang}"))?;
+    capture(control, pid, &format!("displayspanel-main-{lang}"))?;
     arrange_call(control, json!({ "action": "apply", "fail": true }))?;
     sleep_ms(200);
     let a = arrange_state(control)?;
@@ -386,7 +459,7 @@ fn arrange(control: &Control, pid: u32, lang: &str) -> Result<()> {
         a["applied"] == "failed" && a["changed"] == true && lines.contains("1001"),
         format!("{a} {lines}"),
     );
-    capture(pid, &format!("displayspanel-error-{lang}"))?;
+    capture(control, pid, &format!("displayspanel-error-{lang}"))?;
     arrange_call(control, json!({ "action": "reset" }))?;
     let a = arrange_state(control)?;
     check(
@@ -412,17 +485,34 @@ fn arrange(control: &Control, pid: u32, lang: &str) -> Result<()> {
             && tile(&a, 1) == vec![0., -1117., 1728., 1117.],
         a.to_string(),
     );
-    capture(pid, &format!("displayspanel-applied-{lang}"))?;
+    capture(control, pid, &format!("displayspanel-applied-{lang}"))?;
     check(
         &format!("{lang}: nothing left to apply"),
         real.is_ok() && arrange_state(control)?["applies"] == a["applies"],
         format!("{real:?}"),
     );
+    control.call("debugShow", json!({ "surface": "displays-multi" }))?;
+    let before = state(control)?["window"].clone();
+    arrange_call(control, json!({ "action": "recall" }))?;
+    let restored = arrange_state(control)?;
+    check(
+        &format!("{lang}: loading a saved arrangement only edits the draft"),
+        before["arrangeButtons"]
+            .as_array()
+            .is_some_and(|buttons| buttons.contains(&json!("displays-recall")))
+            && restored["changed"] == true
+            && restored["valid"] == true
+            && restored["main"] == 3
+            && restored["applies"] == a["applies"],
+        format!("{before} {restored}"),
+    );
     Ok(())
 }
 
 /// The window's own picture, whatever covers it.
-fn capture(pid: u32, name: &str) -> Result<()> {
+fn capture(control: &Control, pid: u32, name: &str) -> Result<()> {
+    state(control)?;
+    sleep_ms(100);
     let Some(w) = window(pid) else {
         e2e_println!("  no window to capture for {name}");
         return Ok(());
