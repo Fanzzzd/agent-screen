@@ -112,8 +112,23 @@ pub(crate) struct MoveAllOutcome {
     pub(crate) moved: Vec<u32>,
     /// Eligible `AXWindow` elements whose move failed or lacked a window ID.
     pub(crate) failed: usize,
+    /// Elements in `AXWindows` whose `AXRole` could not be read yet.
+    pub(crate) undescribed: usize,
     /// True when `still_valid()` turned false and cancelled placement.
     pub(crate) cancelled: bool,
+}
+
+impl MoveAllOutcome {
+    /// True only when at least one eligible window moved and no window failed,
+    /// stayed undescribed, or was cancelled.
+    pub(crate) fn is_complete(&self) -> bool {
+        !self.cancelled && self.failed == 0 && self.undescribed == 0 && !self.moved.is_empty()
+    }
+
+    /// True when `AXWindows` exposed any moved, failed, or undescribed window.
+    pub(crate) fn saw_window(&self) -> bool {
+        self.failed > 0 || self.undescribed > 0 || !self.moved.is_empty()
+    }
 }
 
 /// Move every window of `pid` into `bounds`, re-checking `still_valid()` before
@@ -131,16 +146,21 @@ pub(crate) fn move_all_into_if(
         };
     }
     let mut outcome = MoveAllOutcome::default();
-    for w in elements_attribute(&application(pid), "AXWindows")
-        .iter()
-        .filter(|w| string_attribute(w, "AXRole").as_deref() == Some("AXWindow"))
-    {
+    for w in elements_attribute(&application(pid), "AXWindows") {
         if !still_valid() {
             outcome.cancelled = true;
             break;
         }
-        match move_element_into_if(w, bounds, still_valid) {
-            Ok(()) => match window_id(w) {
+        match string_attribute(&w, "AXRole").as_deref() {
+            Some("AXWindow") => {}
+            Some(_) => continue,
+            None => {
+                outcome.undescribed += 1;
+                continue;
+            }
+        }
+        match move_element_into_if(&w, bounds, still_valid) {
+            Ok(()) => match window_id(&w) {
                 Some(id) => outcome.moved.push(id),
                 None => outcome.failed += 1,
             },

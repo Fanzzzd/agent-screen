@@ -230,13 +230,22 @@ pub(super) fn remove_claim_file(root: &Path, producer: &str) {
     }
 }
 
+/// Process liveness state for deciding whether a stale claim file may be removed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProducerLiveness {
+    Alive,
+    Dead,
+    Unknown,
+}
+
 /// Remove claim files in `v1/claims/` left behind by dead Agent Screen
 /// processes (killed or crashed past the panic hook). Leaves live Agent Screen
-/// instances, other producers' claim files, and symlinks untouched.
+/// instances, processes with indeterminate liveness, other producers' claim
+/// files, and symlinks untouched.
 pub(super) fn sweep_dead_in(
     root: &Path,
     own_producer_id: Option<&str>,
-    is_live: impl Fn(i32, StartTime) -> bool,
+    liveness: impl Fn(i32, StartTime) -> ProducerLiveness,
 ) -> usize {
     let Ok(directory) = validate_subdir(root, CLAIMS_SUBDIR) else {
         return 0;
@@ -270,7 +279,7 @@ pub(super) fn sweep_dead_in(
         if own_producer_id == Some(document.producer.id.as_str()) {
             continue;
         }
-        if is_live(document.producer.pid, document.producer.start_time) {
+        if liveness(document.producer.pid, document.producer.start_time) != ProducerLiveness::Dead {
             continue;
         }
         let path = directory.join(&name);

@@ -7,6 +7,24 @@ use std::any::Any;
 type DisplayConfirmation = Box<dyn FnOnce(u32) -> Result<(), String> + Send>;
 type WindowOwnerGuard = Box<dyn Any + Send>;
 
+/// Why reserving a launching process's future windows with a claim provider failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OwnerReservationError {
+    /// The provider explicitly refused/skipped the reservation in an applied acknowledgement.
+    Refused(String),
+    /// Transient failure: provider stopped running, capability disappeared, I/O error,
+    /// or acknowledgement timed out.
+    Unavailable(String),
+}
+
+impl std::fmt::Display for OwnerReservationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(message) | Self::Unavailable(message) => f.write_str(message),
+        }
+    }
+}
+
 pub(crate) trait ClaimProvider: Send + Sync {
     /// Send the current ownership to the window manager.
     fn publish(&self, claims: &Claims) -> Result<(), String>;
@@ -31,7 +49,10 @@ pub(crate) trait ClaimProvider: Send + Sync {
 
     /// Reserve admission of a process's future windows. The guard lives for
     /// the launch and releases the reservation when dropped.
-    fn reserve_window_owner(&self, _owner_pid: i32) -> Result<Option<WindowOwnerGuard>, String> {
+    fn reserve_window_owner(
+        &self,
+        _owner_pid: i32,
+    ) -> Result<Option<WindowOwnerGuard>, OwnerReservationError> {
         Ok(None)
     }
 
@@ -133,7 +154,9 @@ pub(super) fn reserve_display(name: &str, serial: u32) -> Result<DisplayClaims, 
     Ok(DisplayClaims { claims })
 }
 
-pub(super) fn reserve_window_owner(owner_pid: i32) -> Result<WindowOwnerClaims, String> {
+pub(super) fn reserve_window_owner(
+    owner_pid: i32,
+) -> Result<WindowOwnerClaims, OwnerReservationError> {
     let mut guards = Vec::new();
     for provider in PROVIDERS {
         if let Some(guard) = provider.reserve_window_owner(owner_pid)? {

@@ -1,7 +1,8 @@
 use super::fs::{
-    ack_path, claim_path, create_exclusive_temp, read_ack, read_capability, read_capability_raw,
-    sweep_dead_in, write_atomic,
+    ProducerLiveness, ack_path, claim_path, create_exclusive_temp, read_ack, read_capability,
+    read_capability_raw, sweep_dead_in, write_atomic,
 };
+use super::publisher::format_wait_budget;
 use super::*;
 use agent_screen_model::omniwm_claims::{
     Acknowledgement, ClaimDocument, PROTOCOL, ProducerIdentity, StartTime, VERSION, WindowClaim,
@@ -247,7 +248,7 @@ fn display_uuid_cache_does_not_pin_none_permanently() {
 }
 
 #[test]
-fn sweep_dead_removes_only_dead_agent_screen_claim_files() {
+fn sweep_dead_removes_only_definitely_dead_agent_screen_claim_files() {
     let temp = secure_root();
     let make_doc = |id: &str, pid: i32, sec: u64, name: Option<&str>| ClaimDocument {
         protocol: PROTOCOL.into(),
@@ -270,6 +271,7 @@ fn sweep_dead_removes_only_dead_agent_screen_claim_files() {
     };
     let dead_path = claim_path(temp.path(), "v1/claims", "DEAD-PROD");
     let live_path = claim_path(temp.path(), "v1/claims", "LIVE-PROD");
+    let unknown_path = claim_path(temp.path(), "v1/claims", "UNKNOWN-PROD");
     let other_path = claim_path(temp.path(), "v1/claims", "OTHER-TOOL");
     fs_err::write(
         &dead_path,
@@ -279,6 +281,11 @@ fn sweep_dead_removes_only_dead_agent_screen_claim_files() {
     fs_err::write(
         &live_path,
         make_doc("LIVE-PROD", 1234, 200, Some("Agent Screen")).json(),
+    )
+    .unwrap();
+    fs_err::write(
+        &unknown_path,
+        make_doc("UNKNOWN-PROD", 5678, 300, Some("Agent Screen")).json(),
     )
     .unwrap();
     fs_err::write(
@@ -297,19 +304,58 @@ fn sweep_dead_removes_only_dead_agent_screen_claim_files() {
     let link_path = claim_path(temp.path(), "v1/claims", "LINK-PROD");
     symlink(&outside, &link_path).unwrap();
 
-    let removed = sweep_dead_in(temp.path(), None, |pid, start| {
-        pid == 1234 && start.seconds == 200
+    let removed = sweep_dead_in(temp.path(), None, |pid, start| match (pid, start.seconds) {
+        (1234, 200) => ProducerLiveness::Alive,
+        (5678, 300) => ProducerLiveness::Unknown,
+        _ => ProducerLiveness::Dead,
     });
     assert_eq!(removed, 1);
     assert!(!dead_path.exists());
     assert!(live_path.exists());
+    assert!(
+        unknown_path.exists(),
+        "indeterminate process liveness must preserve the claim file"
+    );
     assert!(other_path.exists());
     assert!(link_path.symlink_metadata().is_ok());
     assert!(outside.exists());
+
+    // Direct checks on classify_liveness transitions.
+    let expected = StartTime {
+        seconds: 200,
+        microseconds: 5,
+    };
+    assert_eq!(
+        classify_liveness(Some(expected), expected, None),
+        ProducerLiveness::Alive
+    );
+    assert_eq!(
+        classify_liveness(
+            Some(StartTime {
+                seconds: 201,
+                microseconds: 0
+            }),
+            expected,
+            None
+        ),
+        ProducerLiveness::Dead
+    );
+    assert_eq!(
+        classify_liveness(None, expected, Some(libc::ESRCH)),
+        ProducerLiveness::Dead
+    );
+    assert_eq!(
+        classify_liveness(None, expected, Some(libc::EPERM)),
+        ProducerLiveness::Unknown
+    );
+    assert_eq!(
+        classify_liveness(None, expected, None),
+        ProducerLiveness::Unknown
+    );
 }
 
 #[test]
-fn confirm_before_caps_wait_window_deadline() {
+fn confirm_before_caps_wait_window_deadline_and_reports_actual_budget() {
     let temp = secure_root();
     let publisher = Publisher::with_running(temp.path().to_path_buf(), Arc::new(|| true));
     publisher.state.lock().desired.windows.push(WindowClaim {
@@ -323,8 +369,36 @@ fn confirm_before_caps_wait_window_deadline() {
     let err = publisher.wait_window(7, || {}).unwrap_err();
     assert!(err.contains("did not apply"), "{err}");
     assert!(
+        !err.contains("within 5 s"),
+        "capped timeout message must reflect capped budget, got: {err}"
+    );
+    assert!(
+        err.contains("ms"),
+        "sub-second capped timeout should report ms, got: {err}"
+    );
+    assert!(
         started.elapsed() < Duration::from_secs(1),
         "wait_window should honor confirm_before deadline, took {:?}",
         started.elapsed()
+    );
+    assert_eq!(format_wait_budget(Duration::from_secs(5)), "5 s");
+    assert_eq!(format_wait_budget(Duration::from_millis(1500)), "1.5 s");
+    assert_eq!(format_wait_budget(Duration::from_millis(80)), "80 ms");
+    assert_eq!(format_wait_budget(Duration::ZERO), "0 ms");
+}
+
+#[test]
+fn reserve_window_owner_distinguishes_transient_unavailability_from_refusal() {
+    let temp = secure_root();
+    let publisher = Arc::new(Publisher::with_running(
+        temp.path().to_path_buf(),
+        Arc::new(|| false),
+    ));
+    let Err(err) = publisher.reserve_window_owner(4242) else {
+        panic!("stopped OmniWM must fail reservation wait");
+    };
+    assert!(
+        matches!(err, OwnerReservationError::Unavailable(_)),
+        "stopped OmniWM must be Unavailable, not Refused: {err:?}"
     );
 }

@@ -11,24 +11,44 @@ External Claims support is proposed upstream in
 [OmniNull/OmniWM#1603](https://github.com/OmniNull/OmniWM/pull/1603). Until
 that pull request merges and ships in an official OmniWM release, install the
 temporary preview build from
-[Fanzzzd/OmniWM v0.9.6-agent-screen-preview.1](https://github.com/Fanzzzd/OmniWM/releases/tag/v0.9.6-agent-screen-preview.1):
+[Fanzzzd/OmniWM v0.9.6-agent-screen-preview.1](https://github.com/Fanzzzd/OmniWM/releases/tag/v0.9.6-agent-screen-preview.1)
+(**macOS 26+ on Apple Silicon** required):
 
-1. Download `OmniWM.app` from the preview release and move it to
-   `/Applications/OmniWM.app`.
-2. Because this temporary preview build uses ad-hoc signing, clear macOS's
-   quarantine attribute before launching it:
+1. Quit your current OmniWM instance.
+2. Download `OmniWM-0.9.6-agent-screen-preview.1-arm64.zip` and
+   `OmniWM-0.9.6-agent-screen-preview.1-arm64.zip.sha256` from the release page
+   and verify the checksum before clearing quarantine:
 
    ```sh
-   xattr -dr com.apple.quarantine /Applications/OmniWM.app
+   shasum -a 256 -c OmniWM-0.9.6-agent-screen-preview.1-arm64.zip.sha256
    ```
 
-3. Open OmniWM and turn on **Settings > Advanced > External Claims**.
-4. In Agent Screen, check that **Settings > Displays > Keep OmniWM Off Agent
-   Displays** shows **On** (it shows **Off** while the setting is disabled).
+3. Extract `OmniWM.app` into `/Applications`, remove the Gatekeeper quarantine
+   attribute (required because this temporary preview uses ad-hoc signing), and
+   launch OmniWM:
+
+   ```sh
+   ditto -x -k OmniWM-0.9.6-agent-screen-preview.1-arm64.zip /Applications
+   xattr -dr com.apple.quarantine /Applications/OmniWM.app
+   open /Applications/OmniWM.app
+   ```
+
+4. Because the ad-hoc signing identity differs from official releases,
+   re-enable **Accessibility** (and any other granted permissions) for OmniWM
+   in System Settings when prompted.
+5. In OmniWM, turn on **Settings -> Advanced -> External Claims** (this setting
+   **defaults to off**).
+6. In Agent Screen, check that **Settings > Agent Displays > Keep OmniWM Off
+   Agent Displays** shows **On** (it shows **Off** while the setting is
+   disabled).
 
 Once [OmniNull/OmniWM#1603](https://github.com/OmniNull/OmniWM/pull/1603) ships
-in an official release, replace the preview build with official OmniWM and keep
-**External Claims** enabled.
+in an official release, follow the **Install** and **Roll Back to Official
+OmniWM** sections on
+[v0.9.6-agent-screen-preview.1](https://github.com/Fanzzzd/OmniWM/releases/tag/v0.9.6-agent-screen-preview.1)
+to switch back to the signed official release from
+[OmniNull/OmniWM Releases](https://github.com/OmniNull/OmniWM/releases), and
+keep **External Claims** enabled.
 
 ## How it works
 
@@ -49,8 +69,9 @@ not use a display name rule or a vendor-ID exception, and OmniWM does not need
 an Agent Screen-specific allowlist. AeroSpace's existing support remains
 separate.
 
-The protocol and its limits are described in OmniWM's
-[external claims document](https://github.com/OmniNull/OmniWM/blob/main/docs/external-claims.md).
+The protocol and its limits are described in the
+[external claims document](https://github.com/Fanzzzd/OmniWM/blob/feat/agent-screen-external-claims/docs/external-claims.md)
+(proposed in [OmniNull/OmniWM#1603](https://github.com/OmniNull/OmniWM/pull/1603)).
 Agent Screen checks the capability OmniWM advertises at
 `~/Library/Application Support/com.barut.OmniWM/external-claims/capability.json`.
 When the capability is absent or disabled, or OmniWM is not running, Agent

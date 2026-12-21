@@ -3,6 +3,7 @@
 
 use super::fs::{read_ack, read_capability, write_atomic};
 use super::{new_id, omniwm_running, own_start_time};
+use crate::mac::claims::OwnerReservationError;
 use agent_screen_model::inventory::{AGENT_PRODUCT, AGENT_VENDOR};
 use agent_screen_model::omniwm_claims::{
     Acknowledgement, Capability, ClaimDocument, DisplayClaim, DisplayReservation, PROTOCOL,
@@ -17,6 +18,39 @@ use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_millis(20);
 const ACK_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum WaitError {
+    Refused(String),
+    Unavailable(String),
+}
+
+impl WaitError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Refused(message) | Self::Unavailable(message) => message,
+        }
+    }
+
+    fn into_owner_error(self) -> OwnerReservationError {
+        match self {
+            Self::Refused(message) => OwnerReservationError::Refused(message),
+            Self::Unavailable(message) => OwnerReservationError::Unavailable(message),
+        }
+    }
+}
+
+pub(super) fn format_wait_budget(budget: Duration) -> String {
+    if budget.is_zero() {
+        "0 ms".into()
+    } else if budget.subsec_millis() == 0 {
+        format!("{} s", budget.as_secs())
+    } else if budget < Duration::from_secs(1) {
+        format!("{} ms", budget.as_millis())
+    } else {
+        format!("{:.1} s", budget.as_secs_f64())
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Desired {
@@ -197,33 +231,36 @@ impl Publisher {
         &self,
         what: &str,
         refresh: impl Fn(),
-        mut inspect: impl FnMut(&mut Client) -> Result<Option<()>, String>,
-    ) -> Result<(), String> {
+        mut inspect: impl FnMut(&mut Client) -> Result<Option<()>, WaitError>,
+    ) -> Result<(), WaitError> {
         if objc2::MainThreadMarker::new().is_some() {
-            return Err(
+            return Err(WaitError::Unavailable(
                 "OmniWM's acknowledgement wait would block the UI thread; retry from a background task"
                     .into(),
-            );
+            ));
         }
-        let default_deadline = Instant::now() + ACK_TIMEOUT;
+        let started = Instant::now();
+        let default_deadline = started + ACK_TIMEOUT;
         let deadline = crate::mac::claims::confirm_deadline()
             .map_or(default_deadline, |cap| cap.min(default_deadline));
+        let budget = deadline.saturating_duration_since(started);
         loop {
             if !self.still_running() {
-                return Err(
+                return Err(WaitError::Unavailable(
                     "OmniWM stopped running; the action needs its acknowledgement and did not run"
                         .into(),
-                );
+                ));
             }
             refresh();
             let outcome = {
                 let mut client = self.state.lock();
-                self.write_locked(&mut client)?;
+                self.write_locked(&mut client)
+                    .map_err(WaitError::Unavailable)?;
                 if read_capability(&client.root).is_none() {
-                    return Err(
+                    return Err(WaitError::Unavailable(
                         "OmniWM external claims became unavailable; the action needs its acknowledgement and did not run"
                             .into(),
-                    );
+                    ));
                 }
                 inspect(&mut client)
             };
@@ -233,10 +270,10 @@ impl Publisher {
                 Err(error) => return Err(error),
             }
             if Instant::now() >= deadline {
-                return Err(format!(
-                    "OmniWM did not apply the claim for {what} within {} s",
-                    ACK_TIMEOUT.as_secs()
-                ));
+                return Err(WaitError::Unavailable(format!(
+                    "OmniWM did not apply the claim for {what} within {}",
+                    format_wait_budget(budget)
+                )));
             }
             std::thread::sleep(POLL);
         }
@@ -261,12 +298,13 @@ impl Publisher {
                 return Ok(None);
             };
             match ack.window_skip(window, claim.owner_pid) {
-                Some(reason) => Err(format!(
+                Some(reason) => Err(WaitError::Refused(format!(
                     "OmniWM refused the claim for window {window}: {reason}"
-                )),
+                ))),
                 None => Ok(Some(())),
             }
         })
+        .map_err(WaitError::into_message)
     }
 
     pub(super) fn wait_reservation(&self, token: &str) -> Result<(), String> {
@@ -291,13 +329,14 @@ impl Publisher {
                     return Ok(None);
                 };
                 match ack.reservation_skip(token) {
-                    Some(reason) => Err(format!(
+                    Some(reason) => Err(WaitError::Refused(format!(
                         "OmniWM refused the display reservation {token}: {reason}"
-                    )),
+                    ))),
                     None => Ok(Some(())),
                 }
             },
         )
+        .map_err(WaitError::into_message)
     }
 
     pub(super) fn wait_display(&self, id: u32, token: &str) -> Result<(), String> {
@@ -324,21 +363,22 @@ impl Publisher {
                     return Ok(None);
                 };
                 if let Some(reason) = ack.display_skip(id) {
-                    return Err(format!(
+                    return Err(WaitError::Refused(format!(
                         "OmniWM refused the claim for display {id}: {reason}"
-                    ));
+                    )));
                 }
                 if let Some(reason) = ack.reservation_skip(token) {
-                    return Err(format!(
+                    return Err(WaitError::Refused(format!(
                         "OmniWM refused the display reservation {token}: {reason}"
-                    ));
+                    )));
                 }
                 Ok(Some(()))
             },
         )
+        .map_err(WaitError::into_message)
     }
 
-    pub(super) fn wait_window_owner(&self, token: &str) -> Result<(), String> {
+    pub(super) fn wait_window_owner(&self, token: &str) -> Result<(), WaitError> {
         self.wait_loop(
             &format!("window owner reservation {token}"),
             || {},
@@ -347,10 +387,10 @@ impl Publisher {
                     return Ok(None);
                 };
                 if !capability.window_owner_reservations {
-                    return Err(
+                    return Err(WaitError::Unavailable(
                         "OmniWM does not advertise window owner reservations; the launch was not started"
                             .into(),
-                    );
+                    ));
                 }
                 let Some(last) = client
                     .last
@@ -371,9 +411,9 @@ impl Publisher {
                     return Ok(None);
                 };
                 if let Some(reason) = ack.reservation_skip(token) {
-                    return Err(format!(
+                    return Err(WaitError::Refused(format!(
                         "OmniWM refused the window owner reservation {token}: {reason}"
-                    ));
+                    )));
                 }
                 Ok(Some(()))
             },
@@ -383,7 +423,7 @@ impl Publisher {
     pub(super) fn reserve_window_owner(
         self: &Arc<Self>,
         owner_pid: i32,
-    ) -> Result<Option<WindowOwnerReservationGuard>, String> {
+    ) -> Result<Option<WindowOwnerReservationGuard>, OwnerReservationError> {
         let supported = {
             let client = self.state.lock();
             read_capability(&client.root)
@@ -416,13 +456,13 @@ impl Publisher {
                         .desired
                         .window_owner_reservations
                         .retain(|r| r.token != token);
-                    return Err(error);
+                    return Err(OwnerReservationError::Unavailable(error));
                 }
             }
         }
         if let Err(error) = self.wait_window_owner(&token) {
             self.release_window_owner(&token);
-            return Err(error);
+            return Err(error.into_owner_error());
         }
         Ok(Some(WindowOwnerReservationGuard {
             publisher: Arc::clone(self),

@@ -1,8 +1,9 @@
 //! Starts or finds the target process and arms its window catch.
 
 use super::first_window::{
-    ColdLaunchAction, Placement, ShowOnDisplay, ValidityCheck, cold_launch_action,
-    hide_while_starting, launch_recovery, reserve_launch_windows, show_on_display,
+    Placement, ReservationOutcome, ShowOnDisplay, ValidityCheck, hide_while_starting,
+    launch_validity_guard, reservation_decision, reserve_launch_windows,
+    should_unhide_after_incomplete, show_on_display,
 };
 use super::open_window::open_window;
 use super::running::{note_launching, spawn_piped_browser, unclaim_and_already_running};
@@ -144,7 +145,7 @@ pub(super) async fn launch_now(
     if !s.was_running {
         claim_cold_start(core, id, pid, start, cx);
     }
-    let still_valid = validity_guard(core, id, cx);
+    let still_valid = launch_validity_guard(core, id, pid, started, cx);
     // NSApp.activate can unhide a launching app while a provider wait or the
     // catch is still pending. Start hiding before waiting for admission.
     let hide = !s.was_running && !windowless;
@@ -152,16 +153,20 @@ pub(super) async fn launch_now(
         hide.then(|| hide_while_starting(pid, std::sync::Arc::clone(&still_valid), cx));
     // The process is known now; a window from `open` may already exist, but
     // hidden. The provider's owner reservation covers windows created from
-    // here on, and the exact-window claim still gates moving any window. A
-    // refusal is not an unsupported provider: future windows are unprotected.
-    let _window_owner = match reserve_launch_windows(pid, windowless, cx).await {
-        Ok(owner) => owner,
-        Err(error) => {
+    // here on, and the exact-window claim still gates moving any window. Only
+    // an explicit OmniWM refusal aborts the launch; transient unavailability
+    // logs and falls through so provider disappearance does not break launches.
+    let _window_owner = match reservation_decision(
+        reserve_launch_windows(pid, windowless, cx).await,
+        name,
+        hide,
+    ) {
+        ReservationOutcome::Continue(owner) => owner,
+        ReservationOutcome::Fail(message) => {
             if let Some(guard) = hide_guard.take() {
                 guard.stop().await;
             }
-            let detail = format!("Agent Screen could not reserve its windows with OmniWM: {error}");
-            return Err(ControlError::failed(launch_recovery(name, &detail, hide)));
+            return Err(ControlError::failed(message));
         }
     };
     // A starting app takes accessibility observers only once it has set
@@ -212,10 +217,12 @@ pub(super) async fn launch_now(
             let check = std::sync::Arc::clone(&still_valid);
             off(cx, move || {
                 let provider_confirmation = crate::mac::claims::requires_confirmation();
-                let has_unplaced = cg::has_normal_window(pid);
-                if let ColdLaunchAction::Continue { unhide: true } =
-                    cold_launch_action(false, placement, provider_confirmation, has_unplaced)
-                    && check()
+                let has_normal_window = cg::has_normal_window(pid);
+                if should_unhide_after_incomplete(
+                    placement,
+                    provider_confirmation,
+                    has_normal_window,
+                ) && check()
                 {
                     app::unhide(pid);
                 }
@@ -532,23 +539,6 @@ impl PidSearch<'_> {
             ));
         };
         Ok(Found::Pid(pid))
-    }
-}
-
-fn validity_guard(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncApp) -> ValidityCheck {
-    let guards = core.update(cx, |c, _| {
-        let d = c.displays.get(id)?;
-        let lifetime = d.lifetime;
-        if d.takeover || !c.displays.is_same_live_display(id, lifetime) {
-            return None;
-        }
-        Some((c.live_flag(id, lifetime)?, c.forwarder(id)))
-    });
-    match guards {
-        Some((live_flag, forwarder)) => std::sync::Arc::new(move || {
-            live_flag.load(std::sync::atomic::Ordering::Acquire) && !forwarder.agent_stopped()
-        }),
-        None => std::sync::Arc::new(|| false),
     }
 }
 

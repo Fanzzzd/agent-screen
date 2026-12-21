@@ -12,7 +12,7 @@ use parking_lot::Mutex;
 use std::time::{Duration, Instant};
 
 pub(crate) mod providers;
-pub(crate) use providers::{DisplayClaims, WindowOwnerClaims};
+pub(crate) use providers::{DisplayClaims, OwnerReservationError, WindowOwnerClaims};
 
 static CLAIMS: Mutex<Publication> = Mutex::new(Publication::new());
 
@@ -56,7 +56,9 @@ pub(crate) fn confirm_display(
     reservations.confirm(display)
 }
 
-pub(crate) fn reserve_window_owner(owner_pid: i32) -> Result<WindowOwnerClaims, String> {
+pub(crate) fn reserve_window_owner(
+    owner_pid: i32,
+) -> Result<WindowOwnerClaims, OwnerReservationError> {
     providers::reserve_window_owner(owner_pid)
 }
 

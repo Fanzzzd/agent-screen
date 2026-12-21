@@ -4,7 +4,7 @@
 use agent_screen_model::claims::Claims;
 use std::any::Any;
 
-use crate::mac::claims::providers::{ClaimProvider, DisplayClaim};
+use crate::mac::claims::providers::{ClaimProvider, DisplayClaim, OwnerReservationError};
 
 pub(crate) struct OmniWMClaims;
 pub(crate) static PROVIDER: OmniWMClaims = OmniWMClaims;
@@ -35,7 +35,10 @@ impl ClaimProvider for OmniWMClaims {
         })))
     }
 
-    fn reserve_window_owner(&self, owner_pid: i32) -> Result<Option<Box<dyn Any + Send>>, String> {
+    fn reserve_window_owner(
+        &self,
+        owner_pid: i32,
+    ) -> Result<Option<Box<dyn Any + Send>>, OwnerReservationError> {
         if !super::available() {
             return Ok(None);
         }

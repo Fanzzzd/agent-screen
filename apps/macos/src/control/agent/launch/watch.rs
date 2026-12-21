@@ -317,24 +317,35 @@ pub(in crate::control::agent) fn watch_cold_start(
     .detach();
 }
 
+fn select_hidden_recovery_windows(
+    mut hidden: Vec<u32>,
+    ax_status: Option<&ax::QuickWindows>,
+) -> Vec<u32> {
+    if let Some(status) = ax_status
+        && !status.incomplete
+    {
+        let recoverable: std::collections::HashSet<u32> = status
+            .windows
+            .iter()
+            .filter(|w| w.role != ax::QuickRole::Other)
+            .map(|w| w.id)
+            .collect();
+        hidden.retain(|id| recoverable.contains(id));
+    }
+    hidden.sort_unstable();
+    hidden
+}
+
 fn hidden_recovery_windows(pid: i32) -> Vec<u32> {
     let on_screen = cg::on_screen_ids();
-    let mut hidden: Vec<u32> = cg::windows_of(pid)
+    let hidden: Vec<u32> = cg::windows_of(pid)
         .into_iter()
         .filter(|w| w.layer == 0 && w.bounds.width > 40.0 && w.bounds.height > 40.0)
         .map(|w| w.target.window_id)
         .filter(|id| !on_screen.contains(id))
         .collect();
-    if let Some(listed) = ax::windows_quick(pid) {
-        let described: std::collections::HashSet<u32> = listed
-            .into_iter()
-            .filter(|w| w.described)
-            .map(|w| w.id)
-            .collect();
-        hidden.retain(|id| described.contains(id));
-    }
-    hidden.sort_unstable();
-    hidden
+    let ax_status = ax::windows_quick_status(pid);
+    select_hidden_recovery_windows(hidden, ax_status.as_ref())
 }
 
 async fn show_hidden_if_valid(
@@ -359,11 +370,7 @@ async fn show_hidden_if_valid(
         // AX reports its write before WindowServer lists the new frame. Show
         // the app only once every eligible window moved onto the display and
         // ownership still holds.
-        if !outcome.cancelled
-            && outcome.failed == 0
-            && !outcome.moved.is_empty()
-            && cg::ax_windows_in(pid, bounds, &outcome.moved)
-            && still_valid()
+        if outcome.is_complete() && cg::ax_windows_in(pid, bounds, &outcome.moved) && still_valid()
         {
             app::unhide(pid);
         }
@@ -720,5 +727,62 @@ impl ColdStart<'_> {
                 core.update(cx, |c, _| c.left_alone.push((id, target.window_id)));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn quick(id: u32, role: ax::QuickRole) -> ax::QuickWindow {
+        ax::QuickWindow {
+            id,
+            frame: None,
+            described: role == ax::QuickRole::Window,
+            role,
+        }
+    }
+
+    #[test]
+    fn hidden_recovery_keeps_undescribed_and_incomplete_ax_windows() {
+        // Responsive app whose hidden window failed AXRole lookup must stay recoverable
+        // so recover_hidden_app keeps pendingRecovery marked instead of returning silently.
+        let undescribed = ax::QuickWindows {
+            windows: vec![quick(11, ax::QuickRole::Undescribed)],
+            incomplete: false,
+        };
+        assert_eq!(
+            select_hidden_recovery_windows(vec![11, 99], Some(&undescribed)),
+            vec![11]
+        );
+
+        // Partial AX enumeration (element missing window_id) preserves all hidden CG windows.
+        let incomplete = ax::QuickWindows {
+            windows: Vec::new(),
+            incomplete: true,
+        };
+        assert_eq!(
+            select_hidden_recovery_windows(vec![22, 11], Some(&incomplete)),
+            vec![11, 22]
+        );
+
+        // Busy app (AXWindows timed out) preserves all hidden CG windows.
+        assert_eq!(
+            select_hidden_recovery_windows(vec![22, 11], None),
+            vec![11, 22]
+        );
+
+        // Explicitly non-window roles and non-AX helper windows are still excluded.
+        let mixed = ax::QuickWindows {
+            windows: vec![
+                quick(10, ax::QuickRole::Window),
+                quick(20, ax::QuickRole::Other),
+            ],
+            incomplete: false,
+        };
+        assert_eq!(
+            select_hidden_recovery_windows(vec![30, 20, 10], Some(&mixed)),
+            vec![10]
+        );
     }
 }

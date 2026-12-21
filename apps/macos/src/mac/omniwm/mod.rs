@@ -13,8 +13,11 @@ mod tests;
 pub(crate) use provider::PROVIDER;
 pub(crate) use publisher::{Reservation, WindowOwnerReservationGuard};
 
-use self::fs::{read_capability, read_capability_raw, remove_claim_file, sweep_dead_in};
+use self::fs::{
+    ProducerLiveness, read_capability, read_capability_raw, remove_claim_file, sweep_dead_in,
+};
 use self::publisher::{Desired, Publisher};
+use crate::mac::claims::OwnerReservationError;
 use agent_screen_model::claims::Claims;
 use agent_screen_model::omniwm_claims::{Capability, DisplayClaim, StartTime, WindowClaim};
 use std::collections::BTreeSet;
@@ -69,15 +72,42 @@ pub(super) fn own_start_time() -> StartTime {
     }
 }
 
-fn process_matches(pid: i32, start_time: StartTime) -> bool {
-    let Some(identity) = agent_screen_mcp::process::identity(i64::from(pid)) else {
-        return false;
-    };
-    let current = StartTime {
+fn classify_liveness(
+    observed_start: Option<StartTime>,
+    expected: StartTime,
+    kill_errno: Option<i32>,
+) -> ProducerLiveness {
+    if let Some(current) = observed_start {
+        return if current == expected {
+            ProducerLiveness::Alive
+        } else {
+            ProducerLiveness::Dead
+        };
+    }
+    match kill_errno {
+        Some(libc::ESRCH) => ProducerLiveness::Dead,
+        _ => ProducerLiveness::Unknown,
+    }
+}
+
+fn producer_liveness(pid: i32, start_time: StartTime) -> ProducerLiveness {
+    if pid <= 0 {
+        return ProducerLiveness::Unknown;
+    }
+    let observed = agent_screen_mcp::process::identity(i64::from(pid)).map(|identity| StartTime {
         seconds: identity.start_us / 1_000_000,
         microseconds: identity.start_us % 1_000_000,
+    });
+    if observed.is_some() {
+        return classify_liveness(observed, start_time, None);
+    }
+    // SAFETY: `pid > 0` and signal 0 only checks whether the process exists without sending a signal.
+    let kill_errno = if unsafe { libc::kill(pid, 0) } == 0 {
+        None
+    } else {
+        std::io::Error::last_os_error().raw_os_error()
     };
-    current == start_time
+    classify_liveness(None, start_time, kill_errno)
 }
 
 pub(crate) fn available() -> bool {
@@ -117,7 +147,7 @@ pub(crate) fn status() -> Option<Status> {
 /// (killed or crashed past the panic hook). At start.
 pub(crate) fn sweep_dead() {
     let own_id = PUBLISHER.get().map(|p| p.state.lock().id.clone());
-    let _ = sweep_dead_in(&root(), own_id.as_deref(), process_matches);
+    let _ = sweep_dead_in(&root(), own_id.as_deref(), producer_liveness);
 }
 
 pub(crate) fn start() {
@@ -254,7 +284,7 @@ pub(crate) fn reserve_display(name: &str, serial: u32) -> Result<Option<Reservat
 
 pub(crate) fn reserve_window_owner(
     owner_pid: i32,
-) -> Result<Option<WindowOwnerReservationGuard>, String> {
+) -> Result<Option<WindowOwnerReservationGuard>, OwnerReservationError> {
     publisher().reserve_window_owner(owner_pid)
 }
 

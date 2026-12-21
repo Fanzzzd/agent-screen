@@ -551,16 +551,17 @@ fn live_pending_windows(
         if unsafe { libc::kill(pid, 0) } != 0 {
             continue;
         }
-        match ax::windows_quick(pid) {
-            Some(listed) => {
+        match ax::windows_quick_status(pid) {
+            Some(status) if !status.incomplete => {
                 active.extend(
-                    listed
+                    status
+                        .windows
                         .into_iter()
-                        .filter(|w| w.described && pending.contains(&w.id))
+                        .filter(|w| w.role != ax::QuickRole::Other && pending.contains(&w.id))
                         .map(|w| w.id),
                 );
             }
-            None => active.extend(pending),
+            Some(_) | None => active.extend(pending),
         }
     }
     active

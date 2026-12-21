@@ -680,5 +680,8 @@ fn a_skipped_window_owner_reservation_refuses_the_wait() {
         }],
     );
     let error = publisher.wait_window_owner("OWNER-TOKEN").unwrap_err();
-    assert!(error.contains("ownerInstanceUnavailable"), "{error}");
+    assert!(
+        matches!(error, publisher::WaitError::Refused(ref message) if message.contains("ownerInstanceUnavailable")),
+        "{error:?}"
+    );
 }
