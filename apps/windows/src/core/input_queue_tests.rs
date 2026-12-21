@@ -679,3 +679,110 @@ fn watchdog_ccd_eviction_clears_input_queue_head_and_element_table() {
         "evicting disp_a must unblock disp_b in input queue"
     );
 }
+
+#[test]
+fn unrelated_peer_disconnect_does_not_cancel_active_loan_but_owner_disconnect_does() {
+    let backend = SemanticMockBackend::with_primary_and_window();
+    let core = WindowsCore::with_backend_and_watchdog(backend, Duration::from_secs(60));
+    let disp_a = create_default_display(&core, 30, "loan-a")["displayId"]
+        .as_i64()
+        .unwrap();
+    let disp_b = create_default_display(&core, 31, "loan-b")["displayId"]
+        .as_i64()
+        .unwrap();
+
+    // Enqueue and approve a foreground loan owned by connection 30 on disp_a.
+    let err = core
+        .admit_test_foreground_permit(30, disp_a, 4200, "hold_key:a")
+        .expect_err("first request in Ask mode queues");
+    assert_eq!(err.code, "input_pending");
+    let snap = core.ui_snapshot().queue;
+    let ids: Vec<u64> = snap.pending.iter().map(|i| i.request_id).collect();
+    assert!(core.allow_input_queue_reviewed(snap.approval, &ids));
+
+    let permit = core
+        .admit_test_foreground_permit(30, disp_a, 4200, "hold_key:a")
+        .expect("approved foreground loan must admit");
+    assert!(!permit.is_cancelled());
+
+    // Ending unrelated disp_b and disconnecting unrelated connection 31 must NOT cancel conn 30's loan.
+    core.dispatch(
+        31,
+        "endDisplay",
+        &to_params(&DisplayOnlyRequest { display_id: disp_b }),
+    )
+    .unwrap();
+    core.release_connection(31);
+    assert!(
+        !permit.is_cancelled(),
+        "unrelated peer disconnect must not interrupt another peer's active loan"
+    );
+
+    // Disconnecting the loan owner (connection 30) MUST immediately cancel its active loan.
+    core.release_connection(30);
+    assert!(
+        permit.is_cancelled(),
+        "loan owner disconnect must cancel its active loan immediately"
+    );
+}
+
+#[test]
+fn display_end_during_probe_user_hands_does_not_re_register_or_mint_permit() {
+    use std::sync::{Arc, Barrier};
+
+    let backend = SemanticMockBackend::with_primary_and_window();
+    let core = Arc::new(WindowsCore::with_backend_and_watchdog(
+        backend.clone(),
+        Duration::from_secs(60),
+    ));
+    let disp_id = create_default_display(&core, 40, "race-s")["displayId"]
+        .as_i64()
+        .unwrap();
+
+    // Enable YOLO so a resurrected queue owner would otherwise mint a permit immediately.
+    core.set_autonomy_mode_only_for_test(Setting {
+        mode: Mode::Yolo,
+        ..Setting::default()
+    });
+
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    {
+        let entered_hook = Arc::clone(&entered);
+        let release_hook = Arc::clone(&release);
+        backend.state.lock().probe_hands_hook = Some(Arc::new(move || {
+            entered_hook.wait();
+            release_hook.wait();
+        }));
+    }
+
+    let core_worker = Arc::clone(&core);
+    let params = to_params(&real_click(disp_id, vec![]));
+    let handle = std::thread::spawn(move || core_worker.dispatch(40, "click", &params));
+
+    // Wait until admission is paused inside `probe_user_hands` after capturing `ManagedDisplay`.
+    entered.wait();
+    core.dispatch(
+        40,
+        "endDisplay",
+        &to_params(&DisplayOnlyRequest {
+            display_id: disp_id,
+        }),
+    )
+    .unwrap();
+    release.wait();
+
+    let err = handle
+        .join()
+        .expect("worker thread")
+        .expect_err("ended display must not re-register or mint a foreground permit");
+    assert_eq!(err.code, "failed");
+    assert!(
+        err.message.contains("no longer registered in input queue"),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        backend.state.lock().send_clicks.is_empty(),
+        "ended display must never execute SendInput"
+    );
+}

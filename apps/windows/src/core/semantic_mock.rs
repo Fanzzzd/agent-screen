@@ -47,6 +47,7 @@ pub(crate) struct SemanticState {
     pub(crate) fail_probe_driver: bool,
     pub(crate) guard_layouts: Vec<GuardLayout>,
     pub(crate) guard_loans: Vec<bool>,
+    pub(crate) probe_hands_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 pub(crate) struct SemanticMockBackend {
@@ -540,6 +541,10 @@ impl HostBackend for SemanticMockBackend {
     }
 
     fn probe_user_hands(&self, unrestricted: bool) -> UserHandsSnapshot {
+        let hook = self.state.lock().probe_hands_hook.take();
+        if let Some(hook) = hook {
+            hook();
+        }
         let st = self.state.lock();
         let mut h = st.hands;
         h.unrestricted = unrestricted;

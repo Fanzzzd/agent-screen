@@ -5,6 +5,7 @@ Agent Screen is a Cargo workspace:
 - `crates/model/`: OS-free domain rules and state machines (displays, windows, Input Queue, Window Turn, Autonomy Mode, Takeover, Peek, arrangement, reports). Put pure rules and their unit tests here.
 - `crates/store/`: SQLite persistence and sealed records (`part`, `records`, `dump`, `seal`, `migration`).
 - `crates/mcp/`: the stdio pipe (`AgentScreen mcp`), MCP host, wire protocol (`src/protocol/`), tool schemas and dispatch (`src/tools/`), and client installer (`src/install/`).
+- `crates/ui/`: OS-agnostic GPUI 0.3 design system shared by macOS, Windows, and Linux (canonical SVG `Assets`, Light/Dark `Theme`, elevation shadows, AppKit-measured button metrics, keyboard-accessible buttons, floating card anatomy, and Settings/Shell widgets).
 - `crates/colorsync/`: the root helper that keeps ColorSync's display registry short.
 - `vendor/gpui_renderer_metal/`: Agent Screen's patched copy of GPUI's Metal renderer (continuous superellipse corners).
 - `apps/macos/`: the macOS GPUI app:
@@ -32,7 +33,7 @@ Agent Screen is a Cargo workspace:
 
 `.github/scripts/check-architecture.py` enforces these in CI; its messages name the fix.
 
-- Crates: `model` <- `store` <- `mcp` <- `apps/{macos,linux,windows}`; `colorsync` stands alone; `tests/e2e` uses `model` and `store` only. `model` takes no OS, I/O, database or async-runtime crate (`MODEL_TRANSITIVE_FORBIDDEN`). `model`, `store` and `mcp` take no macOS binding crate.
+- Crates: `model` <- `store` <- `mcp` <- `apps/{macos,linux,windows}`; `model` <- `ui` <- `apps/{macos,linux,windows}`; `colorsync` stands alone; `tests/e2e` uses `model` and `store` only. `model` takes no OS, I/O, database or async-runtime crate (`MODEL_TRANSITIVE_FORBIDDEN`). `model`, `store` and `mcp` take no macOS binding crate; `ui` takes no OS FFI or `gpui_platform*` crate (`UI_FORBIDDEN_CRATES`).
 - App modules, lowest first:
   - `apps/macos`: OS bridges (`mac/`, `phone/`) <- services (`web/`, `loan/`, root files such as `state.rs`, `lifecycle.rs`, `autonomy.rs`) <- runtime (`core/` <- production `control/`, plus `transit.rs`) <- `ui/` <- `control/debug/`. Lower layers notify higher ones through callbacks registered in `main.rs` (`core/hooks.rs`, `control/ui_bridge.rs`).
   - `apps/windows`: OS bridges (`win/`) and `i18n.rs` <- `core/` <- `control/` <- `ui/` <- `cli.rs`.

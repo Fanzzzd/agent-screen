@@ -39,6 +39,7 @@ regex.workspace = true
 agent-screen-mcp.workspace = true
 agent-screen-colorsync.workspace = true
 agent-screen-store.workspace = true
+agent-screen-ui.workspace = true
 
 uuid = { version = "1", features = ["v4"] }
 idevice = { version = "0.1.68", default-features = false, features = [

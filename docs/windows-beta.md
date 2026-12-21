@@ -15,7 +15,7 @@ Agent Screen for Windows gives each MCP agent session a dedicated off-screen vir
 
 - `win/`: OS bridges (`SudoVDA` IOCTL, CCD `QueryDisplayConfig`/`SetDisplayConfig` parking, WGC + D3D11 capture, DPAPI sealing, Named Pipe DACL security, UI Automation, loopback CDP, Win32 `PostMessageW`, guarded `SendInput`, `WH_MOUSE_LL` cursor guard, and non-activating popup + `Shell_NotifyIconW` tray helpers).
 - `core/`: Display registry, live CCD isolation checks (rejects primary, cloned, or overlapping displays), `SudoVDA` watchdog heartbeat, Takeover enforcement, Input Queue, and sealed Autonomy Mode state.
-- `control/`: Windows Named Pipe server (`\\.\pipe\AgentScreen-v1-<sid>`) with `reject_remote_clients` and current-user DACL speaking both v2 MCP pipe and v1 NDJSON protocols.
+- `control/`: Windows Named Pipe server (`\\.\pipe\agent-screen-control-<user>`) with `reject_remote_clients` and current-user DACL speaking both v2 MCP pipe and v1 NDJSON protocols.
 - `ui/`: GPUI 0.3 desktop shell (`Peek`, `Viewer`, `Approvals`, `Setup & Diagnostics`) plus a floating non-activating Input Queue approval popup (`WS_EX_NOACTIVATE` and `WM_MOUSEACTIVATE -> MA_NOACTIVATE`).
 - `cli/`: Single-binary CLI (`ui`, `serve`, `mcp`, `diagnostics`, `state`).
 
@@ -24,7 +24,7 @@ Agent Screen for Windows gives each MCP agent session a dedicated off-screen vir
 Unsigned or test-signed `SudoVDA` builds require Windows Test Signing until EV/WHQL signing is in place. Run the helper script from an elevated Administrator PowerShell prompt:
 
 ```powershell
-.\apps\windows\scripts\install-sudovda.ps1 `
+powershell -NoProfile -ExecutionPolicy Bypass -File .\apps\windows\scripts\install-sudovda.ps1 `
     -DriverInf C:\path\to\SudoVDA\SudoVDA.inf `
     -Certificate C:\path\to\SudoVDA\SudoVDA.cer `
     -EnableTestSigning
@@ -36,7 +36,7 @@ Reboot Windows after enabling Test Signing, then verify driver and capture readi
 agent-screen-windows.exe diagnostics --json
 ```
 
-Confirm `"sudovdaAvailable": true` and `"wgcSupported": true` in the JSON output.
+Confirm `"sudovdaAvailable": true` and `"capture": { "wgc_supported": true }` in the JSON output.
 
 ## Running and Packaging
 
@@ -49,7 +49,7 @@ cargo build --release --locked -p agent-screen-windows
 Package a versioned zip archive and SHA-256 checksum into `dist/`:
 
 ```powershell
-.\apps\windows\scripts\package-beta.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\apps\windows\scripts\package-beta.ps1
 ```
 
 Launch modes:
@@ -78,16 +78,16 @@ Additional boundaries enforced on Windows:
 
 ## Known Beta Limits
 
-- **Live Windows host soak pending**: Automated CI validates native `windows-latest` compilation, strict clippy, release builds, and mock-backed unit tests, while physical Windows 10/11 hardware verification of `SudoVDA` IOCTL, CCD parking, WGC D3D11 frame capture, UIA live trees, and GPUI Direct3D11 rendering remains part of the Beta hardware acceptance checklist.
+- **Live Windows host soak**: `SudoVDA` IOCTL, CCD virtual display parking, WGC D3D11 frame capture, UIA live trees, loopback CDP discovery, DPAPI sealing, Named Pipe DACL isolation, GPUI 0.3 Direct3D11 rendering, and clean uninstall have been verified inside a live Windows 11 24H2 VM; multi-GPU and bare-metal Windows 10/11 hardware soak testing remains part of the Beta checklist.
 - **Driver Test Signing**: Beta testing requires `SudoVDA` Test Signing (which conflicts with UEFI Secure Boot on most machines) until a WHQL-signed driver package is distributed.
 - **Platform scope**: Phone Screens (Android/iOS), AeroSpace integration, Sparkle updates, and MP4 recording remain macOS-only in this Beta.
 
 ## Clean Uninstall
 
-To remove `SudoVDA`, disable Test Signing, and clear `%LOCALAPPDATA%\AgentScreen`, run from an elevated Administrator PowerShell prompt:
+To remove `SudoVDA`, disable Test Signing, and clear `%LOCALAPPDATA%\Agent Screen`, run from an elevated Administrator PowerShell prompt:
 
 ```powershell
-.\apps\windows\scripts\uninstall-sudovda.ps1 -DisableTestSigning -PurgeState
+powershell -NoProfile -ExecutionPolicy Bypass -File .\apps\windows\scripts\uninstall-sudovda.ps1 -DisableTestSigning -PurgeState
 ```
 
 Reboot Windows after disabling Test Signing.

@@ -324,6 +324,8 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     // registry short for new displays.
     ("crates/mcp/**", &[]),
     ("crates/colorsync/**", &[Displays]),
+    // Shared cross-platform GPUI design system and icons.
+    ("crates/ui/**", &[]),
     // The saved state: settings, Autonomy Mode, serials and landings.
     ("crates/store/**", &[Settings, Autonomy, Displays]),
     // The scripts' fixtures, and the helpers every script runs on.

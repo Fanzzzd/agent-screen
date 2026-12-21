@@ -7,6 +7,7 @@ use super::elements::ElementTable;
 use super::queue::{InputQueueState, unregister_queue_display_locked};
 use crate::win::ccd::find_by_target;
 use crate::win::cursor_guard::build_guard_layout;
+use crate::win::input::LoanCancel;
 use crate::win::sudovda::{VirtualDisplayWatchdog, WinGuid};
 use parking_lot::{Condvar, Mutex};
 use std::collections::HashSet;
@@ -42,6 +43,7 @@ pub(super) fn ensure_running(
     queue_state: &Arc<Mutex<InputQueueState>>,
     elements: &Arc<Mutex<ElementTable>>,
     takeover_displays: &Arc<Mutex<HashSet<u64>>>,
+    loan_cancel: &LoanCancel,
     pending_cleanup: &Arc<Mutex<Vec<WinGuid>>>,
     last_err: &Arc<Mutex<Option<String>>>,
     interval_override: Option<Duration>,
@@ -75,6 +77,7 @@ pub(super) fn ensure_running(
     let queue_state = Arc::clone(queue_state);
     let elements = Arc::clone(elements);
     let takeover_displays = Arc::clone(takeover_displays);
+    let loan_cancel = loan_cancel.clone();
     let pending_cleanup = Arc::clone(pending_cleanup);
     let state_arc = Arc::clone(watchdog_state);
     let last_err = Arc::clone(last_err);
@@ -87,6 +90,7 @@ pub(super) fn ensure_running(
                 &queue_state,
                 &elements,
                 &takeover_displays,
+                &loan_cancel,
                 &pending_cleanup,
                 &state_arc,
                 &last_err,
@@ -112,6 +116,7 @@ fn run_watchdog_loop(
     queue_state: &Arc<Mutex<InputQueueState>>,
     elements: &Arc<Mutex<ElementTable>>,
     takeover_displays: &Arc<Mutex<HashSet<u64>>>,
+    loan_cancel: &LoanCancel,
     pending_cleanup: &Arc<Mutex<Vec<WinGuid>>>,
     watchdog_state: &Arc<(Mutex<WatchdogState>, Condvar)>,
     last_err: &Arc<Mutex<Option<String>>>,
@@ -162,6 +167,7 @@ fn run_watchdog_loop(
                         queue_state,
                         elements,
                         takeover_displays,
+                        loan_cancel,
                     );
                 }
             }
@@ -201,6 +207,7 @@ pub(super) fn reconcile_displays_against_ccd(
     queue_state: &Arc<Mutex<InputQueueState>>,
     elements: &Arc<Mutex<ElementTable>>,
     takeover_displays: &Arc<Mutex<HashSet<u64>>>,
+    loan_cancel: &LoanCancel,
 ) {
     let snapshot_ids: HashSet<u64> = registry.lock().displays.keys().copied().collect();
     if snapshot_ids.is_empty() {
@@ -229,7 +236,7 @@ pub(super) fn reconcile_displays_against_ccd(
             for display_id in evicted_ids {
                 takeover_displays.lock().remove(&display_id);
                 elements.lock().clear_display(display_id);
-                unregister_queue_display_locked(queue_state, display_id);
+                unregister_queue_display_locked(queue_state, loan_cancel, display_id);
             }
             let layout = build_guard_layout(&active, &remaining_targets, &HashSet::new());
             backend.update_cursor_guard(layout);

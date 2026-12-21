@@ -12,5 +12,6 @@ pub mod input;
 pub mod pipe_security;
 pub mod sudovda;
 pub mod uia;
+pub mod window_placement;
 pub mod window_style;
 pub mod windows;

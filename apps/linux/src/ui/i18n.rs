@@ -5,11 +5,12 @@ use std::sync::OnceLock;
 fn is_chinese() -> bool {
     static ZH: OnceLock<bool> = OnceLock::new();
     *ZH.get_or_init(|| {
-        for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-            if let Ok(val) = std::env::var(var)
-                && !val.trim().is_empty()
-            {
-                return val.to_ascii_lowercase().starts_with("zh");
+        for var in ["LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"] {
+            if let Ok(val) = std::env::var(var) {
+                let first = val.split(':').next().unwrap_or("").trim();
+                if !first.is_empty() {
+                    return first.to_ascii_lowercase().starts_with("zh");
+                }
             }
         }
         false

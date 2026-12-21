@@ -56,7 +56,8 @@ fn a_file_lands_in_its_areas() {
         place("apps/macos/assets/status/idle.svg"),
         Place::Areas(vec![Peek])
     );
-    assert_eq!(place("apps/macos/assets/icons/give.svg"), Place::Everywhere);
+    assert_eq!(place("crates/ui/assets/icons/give.svg"), Place::Everywhere);
+    assert_eq!(place("crates/ui/src/button.rs"), Place::Everywhere);
     assert_eq!(place("crates/model/Cargo.toml"), Place::Everywhere);
     assert_eq!(
         place("tests/e2e/src/bin/viewerime.rs"),
@@ -140,6 +141,7 @@ fn every_source_file_is_mapped() {
         "crates/model/tests",
         "crates/mcp/src",
         "crates/colorsync/src",
+        "crates/ui/src",
     ] {
         let path = root.join(dir);
         if path.is_dir() {

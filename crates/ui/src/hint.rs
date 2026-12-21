@@ -1,20 +1,18 @@
-//! Hover hints, the dark bubble over any control.
+//! Hover hints: the dark tooltip bubble shown over controls.
 
 use gpui::{
     AnyView, App, AppContext, Context, IntoElement, ParentElement, Render, SharedString, Styled,
     Window, div, px,
 };
+use std::time::Duration;
 
 /// How long the pointer rests on a control before its hint shows.
-pub(crate) const HINT_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+pub const HINT_DELAY: Duration = Duration::from_millis(300);
 
-/// A hover hint.
 struct Hint(SharedString);
 
 impl Render for Hint {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        // The same dark bubble in light and dark mode, like a macOS tooltip
-        // over media.
         div()
             .px(px(8.))
             .py(px(4.))
@@ -28,6 +26,8 @@ impl Render for Hint {
     }
 }
 
-pub(crate) fn hint(text: impl Into<SharedString>, cx: &mut App) -> AnyView {
+/// Build a hover hint view displaying `text`.
+#[must_use]
+pub fn hint(text: impl Into<SharedString>, cx: &mut App) -> AnyView {
     cx.new(|_| Hint(text.into())).into()
 }

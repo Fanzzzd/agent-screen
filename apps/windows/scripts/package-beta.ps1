@@ -41,10 +41,15 @@ try {
         throw "Built binary not found at $exePath."
     }
 
-    $distRoot = Join-Path $repoRoot $OutputDir
+    $distRoot = if ([System.IO.Path]::IsPathRooted($OutputDir)) {
+        $OutputDir
+    } else {
+        Join-Path $repoRoot $OutputDir
+    }
     New-Item -ItemType Directory -Path $distRoot -Force | Out-Null
 
-    $bundleName = "agent-screen-windows-$version-x86_64"
+    $arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "x86_64" }
+    $bundleName = "agent-screen-windows-$version-$arch"
     $stageDir = Join-Path $distRoot $bundleName
     if (Test-Path -LiteralPath $stageDir) {
         Remove-Item -LiteralPath $stageDir -Recurse -Force

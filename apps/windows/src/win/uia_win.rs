@@ -26,6 +26,8 @@ struct ComGuard {
 
 impl ComGuard {
     fn init_mta() -> Result<Self, UiaError> {
+        crate::win::capture::pin_process_mta()
+            .map_err(|err| UiaError::Platform(format!("CoIncrementMTAUsage failed: {err}")))?;
         // SAFETY: initializing COM MTA for the current worker call.
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if hr == S_OK || hr == S_FALSE {
