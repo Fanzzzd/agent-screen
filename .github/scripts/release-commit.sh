@@ -5,7 +5,7 @@
 # since that nightly. The squash on main carries the new version, but the
 # code to ship is the pull request's head: the nightly's code with only the
 # version, CHANGELOG.md and changesets changed. check-promoted.sh then
-# checks that head, and knope tags v<version> on it.
+# checks that head, and the publish job tags v<version> on it.
 #
 # Walks main's first parents from <head> back to the commit that set the
 # version, asks GitHub for the pull request merged as it, and fetches that
