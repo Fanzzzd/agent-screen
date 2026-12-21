@@ -60,11 +60,13 @@ fn hidden_recovery_windows(pid: i32) -> Vec<u32> {
 }
 
 /// True only when `outcome` moved every verified window cleanly, every moved
-/// window sits inside `bounds` in WindowServer, and the post-move AX status is
+/// window sits inside `bounds` in WindowServer, the post-move AX status is
 /// complete with zero `QuickRole::Undescribed` windows and zero
-/// `QuickRole::Window` elements outside `allowed ∩ moved`.
+/// `QuickRole::Window` elements outside `allowed ∩ moved`, and every live
+/// normal layer-0 WindowServer window of `pid` is in `allowed ∩ moved` unless
+/// AX explicitly classified that exact window ID as `QuickRole::Other`.
 /// Fails closed so process-wide `app::unhide(pid)` never exposes an unapproved,
-/// unidentified, or undescribed window on the user's screen.
+/// unidentified, undescribed, or AX-lagging window on the user's screen.
 pub(super) fn recovery_unhide_allowed(
     outcome: &ax::MoveAllOutcome,
     allowed: &std::collections::HashSet<u32>,
@@ -84,11 +86,26 @@ pub(super) fn recovery_unhide_allowed(
     if status.incomplete {
         return false;
     }
-    status.windows.iter().all(|w| match w.role {
+    let ax_ok = status.windows.iter().all(|w| match w.role {
         ax::QuickRole::Other => true,
         ax::QuickRole::Window => allowed.contains(&w.id) && outcome.moved.contains(&w.id),
         ax::QuickRole::Undescribed => false,
-    })
+    });
+    if !ax_ok {
+        return false;
+    }
+    let ax_other: std::collections::HashSet<u32> = status
+        .windows
+        .iter()
+        .filter(|w| w.role == ax::QuickRole::Other)
+        .map(|w| w.id)
+        .collect();
+    frames
+        .iter()
+        .filter(|(_, layer, frame)| *layer == 0 && frame.width > 40.0 && frame.height > 40.0)
+        .all(|(wid, _, _)| {
+            (allowed.contains(wid) && outcome.moved.contains(wid)) || ax_other.contains(wid)
+        })
 }
 
 /// Re-query WindowServer frames and live AX window status inside the unhide
@@ -711,6 +728,55 @@ mod tests {
             &frames,
             bounds,
             Some(&complete_with_other),
+        ));
+    }
+
+    #[test]
+    fn hidden_recovery_skips_unhide_when_windowserver_has_ax_lagging_normal_window() {
+        use std::collections::HashSet;
+
+        let bounds = Rect::new(1728.0, 0.0, 1280.0, 800.0);
+        let on_display = Rect::new(1900.0, 100.0, 800.0, 600.0);
+        let on_user_screen = Rect::new(100.0, 100.0, 800.0, 600.0);
+        let allowed = HashSet::from([101]);
+        let clean = ax::MoveAllOutcome {
+            moved: vec![101],
+            failed: 0,
+            undescribed: 0,
+            unapproved: 0,
+            cancelled: false,
+        };
+        let frames_with_lagging = vec![(101, 0, on_display), (999, 0, on_user_screen)];
+
+        // AX lags and reports only approved window 101 while WindowServer already
+        // lists normal layer-0 window 999: fail closed and skip process-wide unhide.
+        let ax_lagging = ax::QuickWindows {
+            windows: vec![quick(101, ax::QuickRole::Window)],
+            incomplete: false,
+        };
+        assert!(!recovery_unhide_allowed(
+            &clean,
+            &allowed,
+            &frames_with_lagging,
+            bounds,
+            Some(&ax_lagging),
+        ));
+
+        // Once AX explicitly classifies exact window ID 999 as QuickRole::Other,
+        // unhide is permitted.
+        let ax_classified_other = ax::QuickWindows {
+            windows: vec![
+                quick(101, ax::QuickRole::Window),
+                quick(999, ax::QuickRole::Other),
+            ],
+            incomplete: false,
+        };
+        assert!(recovery_unhide_allowed(
+            &clean,
+            &allowed,
+            &frames_with_lagging,
+            bounds,
+            Some(&ax_classified_other),
         ));
     }
 }
