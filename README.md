@@ -17,6 +17,7 @@ Agents run your real apps on separate virtual displays while you keep using your
 <a href="#install">Install</a> ·
 <a href="https://agentscreen.app/download">Download</a> ·
 <a href="docs/clients.md">MCP Clients</a> ·
+<a href="docs/windows-beta.md">Windows Beta</a> ·
 <a href="https://glama.ai/mcp/servers/Fanzzzd/agent-screen">Glama MCP</a> ·
 <a href="docs/DEVELOPMENT.md">Develop</a>
 </p>
@@ -83,7 +84,7 @@ With foreground computer use, your real mouse and keyboard are driven while an a
 
 1. **Install.** You can use the Homebrew commands above (`brew trust` authorizes third-party taps), or you can [download the notarized DMG](https://agentscreen.app/download) into `/Applications`. Sparkle updates the app by itself when the app is idle. If you choose **Nightly** in Settings (Updates), the app gets each build of `main` a few hours after it changes, the builds releases are promoted from; choose **Stable** there to go back at the next release.
 
-2. **Grant permissions.** Open Agent Screen and allow **Accessibility** and **Screen & System Audio Recording**.
+2. **Grant permissions.** Open Agent Screen and allow **Accessibility** and **Screen & System Audio Recording**. macOS may separately ask about direct screen and audio access when capture starts. Agent Screen selects the Agent Display automatically, without the system window picker. Review that prompt yourself. If both permissions are on, leave them on.
 
 3. **Connect clients.** In Settings > Agent you can press **Connect All Detected**, or you can run the command below:
 
@@ -135,7 +136,8 @@ If the focused window leaves an Agent Display, keyboard input stops until the ag
 - **Stopped pointer actions.** When Agent Screen stops a click, drag or menu selection, it tells the agent which check failed. If a pop-up closes before the screenshot, Agent Screen still refuses a real click aimed at the reported pop-up so it cannot hit the window underneath. If another window of the same app covers a click, the agent gets a reminder to dismiss any pop-up and check a fresh screenshot before retrying.
 - **Drags and shared browsers.** Cross-window drags and unsupported web drags wait in the Input Queue. Non-Chrome browsers that you are typing in defer conflicting clicks and keys until you switch away.
 
-- **Spaces, window managers, and setup fixes.** With "Displays have separate Spaces" off, desktop switches move agent windows onto the active Space. See [docs/aerospace.md](docs/aerospace.md) for AeroSpace or [docs/omniwm.md](docs/omniwm.md) for OmniWM (yabai is untested). For OmniWM, enable **External Claims** in its **Advanced** settings. After a display change you can get stutter, and then you run `AgentScreen colorsync setup`. After an update you can get permission errors, and then you run `AgentScreen permissions reset`.
+- **Spaces and window managers.** With "Displays have separate Spaces" off, desktop switches move agent windows onto the active Space. See [docs/aerospace.md](docs/aerospace.md) for AeroSpace or [docs/omniwm.md](docs/omniwm.md) for OmniWM (yabai is untested). For OmniWM, enable **External Claims** in its **Advanced** settings. After a display change you can get stutter, and then you run `AgentScreen colorsync setup`.
+- **Permissions after an update.** Keep one copy in Applications and update it in place. A copy launched from another folder can get its own direct access reminder. If a reminder stays after the app quits, save your work and try signing out of macOS and back in. If Agent Screen itself reports a missing permission, open Settings → Permissions and follow the steps for that permission. Reopen the app if asked. Use Reset Permissions only if the app still reports a missing grant after you enable it and reopen.
 
 ## Privacy
 

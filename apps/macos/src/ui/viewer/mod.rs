@@ -32,12 +32,9 @@ use std::rc::Rc;
 use std::time::Instant;
 
 pub(crate) const HEADER: f32 = 52.;
-/// The phone card's geometry. One inset on every side of the screen and
-/// around the header's and dock's 28-pt controls, so each control that
-/// sits in a card corner is concentric with it: 14 + 10 = 24.
-const PHONE_RADIUS: f32 = 24.;
 const PHONE_INSET: f32 = 10.;
-const PHONE_CONTROL: f32 = 28.;
+const PHONE_CONTROL: f32 = super::kit::ButtonSize::Large.height();
+const PHONE_RADIUS: f32 = PHONE_CONTROL / 2. + PHONE_INSET + 1.;
 const PHONE_HEADER: f32 = PHONE_CONTROL + PHONE_INSET * 2.;
 const PHONE_DOCK: f32 = PHONE_CONTROL + PHONE_INSET * 2.;
 /// The phone's side keys stand off the card's left and right edges into a
@@ -61,7 +58,7 @@ pub(crate) const RADIUS: f32 = 22.;
 /// A narrower display shows letterboxed in a Viewer this wide.
 const MIN_WIDTH: f64 = 640.;
 const PHONE_MIN_WIDTH: f64 = 310.;
-const SCREEN_RADIUS: f32 = 13.;
+const SCREEN_RADIUS: f32 = RADIUS - INSET - 1.;
 /// The header fades in after the card lands.
 const HEADER_IN: std::time::Duration = std::time::Duration::from_millis(120);
 /// The Dismissal sheet fades in, and out once answered.

@@ -535,42 +535,26 @@ fn needs_permissions(method: &str, parsed: Option<ControlMethod>) -> bool {
 /// Fail with what the user has to do when a permission is missing, and put
 /// the setup window in front of them once for each state.
 async fn permitted(cx: &mut AsyncApp) -> Result<(), ControlError> {
-    use std::sync::atomic::Ordering;
-    // The permission check's last answer, at most 2 s old. When it says
-    // something is missing, look again off the UI thread: the user may have
-    // just granted it, and the look can cost a window list.
-    let mut missing = crate::mac::permissions::last().missing();
-    if !missing.is_empty() {
-        missing = cx
+    use crate::mac::permissions;
+
+    let mut status = permissions::last();
+    if !status.ready() {
+        status = cx
             .background_executor()
-            .spawn(async { crate::mac::permissions::status().missing() })
+            .spawn(async { permissions::status() })
             .await;
     }
-    let mut reopen = crate::mac::permissions::NEEDS_REOPEN.load(Ordering::Relaxed);
-    // macOS can apply the grant a moment after the first probe failed: look
-    // again before sending the agent to the user.
-    if missing.is_empty() && reopen {
-        let works = cx
-            .background_executor()
-            .spawn(async { crate::mac::screenshot::can_capture() })
-            .await;
-        if works {
-            crate::mac::permissions::NEEDS_REOPEN.store(false, Ordering::Relaxed);
-            crate::control::ui_bridge::capture_works(cx);
-            reopen = false;
-        }
-    }
-    if missing.is_empty() && !reopen {
+    if status.ready() {
         return Ok(());
     }
-    crate::control::ui_bridge::setup_for_agent((missing.clone(), reopen), cx);
-    if missing.is_empty() {
+    crate::control::ui_bridge::setup_for_agent(status, cx);
+    if status.complete() {
         return Err(ControlError::with_code(
             "permission",
             "The user turned on Screen Recording, and macOS applies it only once Agent Screen reopens. Agent Screen has put its Settings window on the user's screen: tell the user to press Reopen Agent Screen there, then retry.",
         ));
     }
-    let names: Vec<&str> = missing.iter().map(|p| p.english()).collect();
+    let names: Vec<&str> = status.missing().iter().map(|p| p.english()).collect();
     Err(ControlError::with_code(
         "permission",
         format!(

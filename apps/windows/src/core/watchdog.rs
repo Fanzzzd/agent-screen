@@ -41,6 +41,7 @@ pub(super) fn ensure_running(
     registry: &Arc<Mutex<DisplayRegistry>>,
     queue_state: &Arc<Mutex<InputQueueState>>,
     elements: &Arc<Mutex<ElementTable>>,
+    takeover_displays: &Arc<Mutex<HashSet<u64>>>,
     pending_cleanup: &Arc<Mutex<Vec<WinGuid>>>,
     last_err: &Arc<Mutex<Option<String>>>,
     interval_override: Option<Duration>,
@@ -73,6 +74,7 @@ pub(super) fn ensure_running(
     let registry = Arc::clone(registry);
     let queue_state = Arc::clone(queue_state);
     let elements = Arc::clone(elements);
+    let takeover_displays = Arc::clone(takeover_displays);
     let pending_cleanup = Arc::clone(pending_cleanup);
     let state_arc = Arc::clone(watchdog_state);
     let last_err = Arc::clone(last_err);
@@ -84,6 +86,7 @@ pub(super) fn ensure_running(
                 &registry,
                 &queue_state,
                 &elements,
+                &takeover_displays,
                 &pending_cleanup,
                 &state_arc,
                 &last_err,
@@ -108,6 +111,7 @@ fn run_watchdog_loop(
     registry: &Arc<Mutex<DisplayRegistry>>,
     queue_state: &Arc<Mutex<InputQueueState>>,
     elements: &Arc<Mutex<ElementTable>>,
+    takeover_displays: &Arc<Mutex<HashSet<u64>>>,
     pending_cleanup: &Arc<Mutex<Vec<WinGuid>>>,
     watchdog_state: &Arc<(Mutex<WatchdogState>, Condvar)>,
     last_err: &Arc<Mutex<Option<String>>>,
@@ -152,7 +156,13 @@ fn run_watchdog_loop(
                     *last_err.lock() = Some(format!(
                         "SudoVDA watchdog heartbeat failed {consecutive_failures} times: {err}"
                     ));
-                    reconcile_displays_against_ccd(backend, registry, queue_state, elements);
+                    reconcile_displays_against_ccd(
+                        backend,
+                        registry,
+                        queue_state,
+                        elements,
+                        takeover_displays,
+                    );
                 }
             }
         }
@@ -190,6 +200,7 @@ pub(super) fn reconcile_displays_against_ccd(
     registry: &Arc<Mutex<DisplayRegistry>>,
     queue_state: &Arc<Mutex<InputQueueState>>,
     elements: &Arc<Mutex<ElementTable>>,
+    takeover_displays: &Arc<Mutex<HashSet<u64>>>,
 ) {
     let snapshot_ids: HashSet<u64> = registry.lock().displays.keys().copied().collect();
     if snapshot_ids.is_empty() {
@@ -216,6 +227,7 @@ pub(super) fn reconcile_displays_against_ccd(
                 (evicted, targets)
             };
             for display_id in evicted_ids {
+                takeover_displays.lock().remove(&display_id);
                 elements.lock().clear_display(display_id);
                 unregister_queue_display_locked(queue_state, display_id);
             }

@@ -288,8 +288,18 @@ fn button_flags(button: MouseButton) -> (u32, u32) {
     }
 }
 
+fn ensure_permit_active(permit: &LoanPermit) -> Result<(), WindowError> {
+    if permit.is_cancelled() {
+        return Err(WindowError::Io(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "input loan interrupted by user takeover or stop",
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn send_input_click(
-    _permit: &LoanPermit,
+    permit: &LoanPermit,
     hwnd: u64,
     screen_x: i32,
     screen_y: i32,
@@ -297,6 +307,7 @@ pub(super) fn send_input_click(
     count: u8,
     modifier_vks: &[u16],
 ) -> Result<(), WindowError> {
+    ensure_permit_active(permit)?;
     let raw = require_window(hwnd)?;
     let _restore = LoanRestoreGuard::capture_and_focus(raw, hwnd)?;
     let (down_flag, up_flag) = button_flags(button);
@@ -327,7 +338,7 @@ pub(super) fn send_input_click(
 }
 
 pub(super) fn send_input_drag(
-    _permit: &LoanPermit,
+    permit: &LoanPermit,
     hwnd: u64,
     from_x: i32,
     from_y: i32,
@@ -335,6 +346,7 @@ pub(super) fn send_input_drag(
     to_y: i32,
     modifier_vks: &[u16],
 ) -> Result<(), WindowError> {
+    ensure_permit_active(permit)?;
     let raw = require_window(hwnd)?;
     let _restore = LoanRestoreGuard::capture_and_focus(raw, hwnd)?;
 
@@ -364,7 +376,7 @@ pub(super) fn send_input_drag(
 }
 
 pub(super) fn send_input_scroll(
-    _permit: &LoanPermit,
+    permit: &LoanPermit,
     hwnd: u64,
     screen_x: i32,
     screen_y: i32,
@@ -372,6 +384,7 @@ pub(super) fn send_input_scroll(
     delta_y: f64,
     modifier_vks: &[u16],
 ) -> Result<(), WindowError> {
+    ensure_permit_active(permit)?;
     let raw = require_window(hwnd)?;
     let _restore = LoanRestoreGuard::capture_and_focus(raw, hwnd)?;
 
@@ -414,10 +427,11 @@ pub(super) fn send_input_scroll(
 }
 
 pub(super) fn send_input_text(
-    _permit: &LoanPermit,
+    permit: &LoanPermit,
     hwnd: u64,
     text: &str,
 ) -> Result<(), WindowError> {
+    ensure_permit_active(permit)?;
     let raw = require_window(hwnd)?;
     let _restore = LoanRestoreGuard::capture_and_focus(raw, hwnd)?;
     let units = encode_unicode_units(text);
@@ -430,10 +444,11 @@ pub(super) fn send_input_text(
 }
 
 pub(super) fn send_input_key_chord(
-    _permit: &LoanPermit,
+    permit: &LoanPermit,
     hwnd: u64,
     chord: &KeyChord,
 ) -> Result<(), WindowError> {
+    ensure_permit_active(permit)?;
     let raw = require_window(hwnd)?;
     let _restore = LoanRestoreGuard::capture_and_focus(raw, hwnd)?;
     let ext = if is_extended_vk(chord.key) {
@@ -502,11 +517,12 @@ impl Drop for InputReleaseGuard {
 }
 
 pub(super) fn send_input_hold_key(
-    _permit: &LoanPermit,
+    permit: &LoanPermit,
     hwnd: u64,
     chord: &KeyChord,
     duration: std::time::Duration,
 ) -> Result<(), WindowError> {
+    ensure_permit_active(permit)?;
     let raw = require_window(hwnd)?;
     let _restore = LoanRestoreGuard::capture_and_focus(raw, hwnd)?;
     let ext = if is_extended_vk(chord.key) {
@@ -527,13 +543,18 @@ pub(super) fn send_input_hold_key(
     }
 
     // Arm the RAII release guard BEFORE injecting any key-down so partial `SendInput`
-    // failures cannot leave physical modifiers or keys stuck down.
+    // failures or Takeover interruptions cannot leave physical modifiers or keys stuck down.
     let guard = InputReleaseGuard::armed(ups);
     dispatch_inputs(&downs)?;
-    if !duration.is_zero() {
-        std::thread::sleep(duration);
+    let interrupted = !duration.is_zero() && permit.wait_or_cancel(duration);
+    guard.release_now()?;
+    if interrupted {
+        return Err(WindowError::Io(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "input loan interrupted by user takeover or stop",
+        )));
     }
-    guard.release_now()
+    Ok(())
 }
 
 fn token_integrity_rid(process: HANDLE) -> Result<u32, io::Error> {

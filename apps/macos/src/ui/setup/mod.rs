@@ -69,9 +69,6 @@ pub(crate) struct Setup {
     pub waiting: Option<Permission>,
     /// Why that permission appears stuck (duplicate entries, already on, etc.).
     pub stuck_reason: Option<agent_screen_model::assist::StuckReason>,
-    /// Screen Recording came on while running, and capture still fails:
-    /// macOS applies it to a new process.
-    pub restart: bool,
     /// The agents that loaded Agent Screen's tools since it started.
     pub agent: Option<String>,
     /// The client that last loaded the tools, maybe before a restart, and
@@ -226,7 +223,6 @@ impl Setup {
             status,
             waiting: None,
             stuck_reason: None,
-            restart: false,
             agent: None,
             earlier: None,
             agents: Agents::default(),
@@ -274,7 +270,7 @@ impl Setup {
 
     /// Permissions are on and need no reopen.
     fn ready(&self) -> bool {
-        self.status.complete() && !self.restart
+        self.status.ready()
     }
 
     /// True while the first-launch wizard is on Step 1 (Turn On Permissions).

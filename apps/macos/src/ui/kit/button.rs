@@ -1,6 +1,6 @@
-//! Pill buttons: the card family's, and Settings' keyboard-reachable ones.
+//! Card and Settings buttons.
 
-use super::{BUTTONS, Tone};
+use super::{ButtonSize, Tone};
 use crate::ui::theme::Theme;
 use gpui::{
     AnyElement, App, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
@@ -33,12 +33,12 @@ pub(crate) trait Keyboard: StatefulInteractiveElement + Styled + Sized {
 
 impl Keyboard for gpui::Stateful<gpui::Div> {}
 
-/// A pill's resting color, its hover and its text.
+/// A button's resting color, its hover and its text.
 #[derive(Clone, Copy)]
-struct Fill {
-    bg: Hsla,
-    hover: Hsla,
-    fg: Hsla,
+pub(crate) struct Fill {
+    pub(crate) bg: Hsla,
+    pub(crate) hover: Hsla,
+    pub(crate) fg: Hsla,
 }
 
 impl Fill {
@@ -50,104 +50,71 @@ impl Fill {
         }
     }
 
-    /// White on `color`.
-    fn solid(color: Hsla) -> Self {
+    fn solid(color: Hsla, theme: &Theme) -> Self {
         Self {
             bg: color.opacity(0.9),
             hover: color,
-            fg: gpui::white(),
+            fg: if color == theme.orange {
+                gpui::rgb(0x0028_1900).into()
+            } else {
+                gpui::white()
+            },
         }
     }
 
-    fn prominent(prominent: Option<Hsla>, theme: &Theme) -> Self {
-        prominent.map_or_else(|| Self::plain(theme), Self::solid)
+    pub(crate) fn prominent(prominent: Option<Hsla>, theme: &Theme) -> Self {
+        prominent.map_or_else(|| Self::plain(theme), |color| Self::solid(color, theme))
     }
 
     fn of(tone: Tone, theme: &Theme) -> Self {
         match tone {
-            Tone::Orange => Self::solid(theme.orange),
+            Tone::Orange => Self::solid(theme.orange, theme),
             Tone::Plain => Self::plain(theme),
             Tone::Stop => Self {
                 bg: theme.red.opacity(0.12),
                 hover: theme.red.opacity(0.2),
                 fg: theme.red,
             },
-            Tone::Accent => Self::solid(theme.accent),
+            Tone::Accent => Self::solid(theme.accent, theme),
         }
     }
 }
 
-/// The three sizes of pill.
-#[derive(Clone, Copy)]
-enum Size {
-    /// A card's: 30 pt, with an optional mark (path, size) before the title.
-    Card(Option<(&'static str, f32)>),
-    /// A Settings button's: 28 pt.
-    Compact,
-    /// A list row's button: 24 pt.
-    Small,
-}
-
-fn pill(
+fn action_button(
     id: impl Into<ElementId>,
     title: SharedString,
-    size: Size,
+    size: ButtonSize,
+    mark: Option<(&'static str, f32)>,
     fill: Fill,
 ) -> gpui::Stateful<gpui::Div> {
-    let height = match size {
-        Size::Card(_) => BUTTONS,
-        Size::Compact => 28.,
-        Size::Small => 24.,
-    };
-    let text = match size {
-        Size::Card(_) => 13.,
-        Size::Compact => 12.,
-        Size::Small => 11.5,
-    };
-    let pill = div()
+    div()
         .id(id)
         .role(Role::Button)
         .aria_label(title.clone())
-        .h(px(height))
+        .map(|d| size.style(d))
         .flex()
         .items_center()
-        .rounded(super::control_radius(height))
+        .justify_center()
+        .gap(px(5.))
         .bg(fill.bg)
         .hover(move |s| s.bg(fill.hover))
         .active(|s| s.opacity(0.7))
-        .text_size(px(text))
-        .font_weight(FontWeight::SEMIBOLD)
+        .when(mark.is_some(), |d| d.font_weight(FontWeight::MEDIUM))
         .text_color(fill.fg)
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-    match size {
-        Size::Card(mark) => pill
-            .relative()
-            .justify_center()
-            .gap(px(5.))
-            .when_some(mark, |d, (path, size)| {
-                d.child(
-                    svg()
-                        .path(path)
-                        .flex_none()
-                        .size(px(size))
-                        .text_color(fill.fg),
-                )
-            })
-            .child(div().whitespace_nowrap().child(title)),
-        Size::Compact => pill
-            .flex_none()
-            .px(px(14.))
-            .whitespace_nowrap()
-            .child(title),
-        Size::Small => pill
-            .flex_none()
-            .px(px(11.))
-            .whitespace_nowrap()
-            .child(title),
-    }
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .when_some(mark, |d, (path, size)| {
+            d.child(
+                svg()
+                    .path(path)
+                    .flex_none()
+                    .size(px(size))
+                    .text_color(fill.fg),
+            )
+        })
+        .child(div().whitespace_nowrap().child(title))
 }
 
-/// A card's pill button, with the mark its tone carries.
+/// A card's button, with the mark its tone carries.
 pub(crate) fn button(
     id: &'static str,
     title: impl Into<SharedString>,
@@ -159,10 +126,18 @@ pub(crate) fn button(
         Tone::Stop => Some(("icons/stop.svg", 10.)),
         Tone::Plain | Tone::Accent => None,
     };
-    pill(id, title.into(), Size::Card(mark), Fill::of(tone, theme))
+    action_button(
+        id,
+        title.into(),
+        ButtonSize::Large,
+        mark,
+        Fill::of(tone, theme),
+    )
+    .relative()
+    .px(px(0.))
 }
 
-/// A Settings pill button for the mouse: plain, or filled with `prominent`.
+/// A Settings button for the mouse: plain, or filled with `prominent`.
 pub(crate) fn click_button(
     id: &'static str,
     title: SharedString,
@@ -170,8 +145,15 @@ pub(crate) fn click_button(
     theme: &Theme,
     action: impl Fn(&mut App) + 'static,
 ) -> impl IntoElement {
-    pill(id, title, Size::Compact, Fill::prominent(prominent, theme))
-        .on_click(move |_, _, cx| action(cx))
+    action_button(
+        id,
+        title,
+        ButtonSize::Large,
+        None,
+        Fill::prominent(prominent, theme),
+    )
+    .flex_none()
+    .on_click(move |_, _, cx| action(cx))
 }
 
 /// A Settings button: 28 pt, filled with `prominent` (blue for the next
@@ -184,12 +166,14 @@ pub(crate) fn key_button(
     theme: &Theme,
     action: impl Fn(&mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
-    pill(
+    action_button(
         id,
         title.into(),
-        Size::Compact,
+        ButtonSize::Large,
+        None,
         Fill::prominent(prominent, theme),
     )
+    .flex_none()
     .keyboard(action, theme)
 }
 
@@ -201,12 +185,14 @@ pub(crate) fn small_key_button(
     theme: &Theme,
     action: impl Fn(&mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
-    pill(
+    action_button(
         id,
         title.into(),
-        Size::Small,
+        ButtonSize::Regular,
+        None,
         Fill::prominent(prominent, theme),
     )
+    .flex_none()
     .keyboard(action, theme)
 }
 
@@ -222,8 +208,15 @@ pub(crate) fn key_button_if(
     if enabled {
         key_button(id, title, prominent, theme, action).into_any_element()
     } else {
-        pill(id, title.into(), Size::Compact, Fill::plain(theme))
-            .opacity(0.4)
-            .into_any_element()
+        action_button(
+            id,
+            title.into(),
+            ButtonSize::Large,
+            None,
+            Fill::plain(theme),
+        )
+        .flex_none()
+        .opacity(0.4)
+        .into_any_element()
     }
 }

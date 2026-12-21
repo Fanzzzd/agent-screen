@@ -181,14 +181,14 @@ impl ReportCard {
                     )
                     .child(
                         card_button("report-later", t("Not Now", "暂不"), Tone::Plain, &theme)
-                            .px(px(14.))
+                            .px(px(12.))
                             .on_click(move |_, _, cx| {
                                 tell(&later, cx, move |shell, cx| shell.decline_report(id, cx));
                             }),
                     )
                     .child(
                         card_button("report-off", t("Turn Off", "关闭报告"), Tone::Plain, &theme)
-                            .px(px(14.))
+                            .px(px(12.))
                             .on_click(move |_, _, cx| {
                                 tell(&off, cx, |shell, cx| shell.set_reports_automatic(false, cx));
                             }),

@@ -251,6 +251,19 @@ fn plan_repair_resets_breaks_from_good_serial_without_ui_wakes() {
 }
 
 #[test]
+fn revocation_discards_a_pending_start_and_preserves_demand() {
+    let mut stream = Stream::new();
+    let _ = stream.apply_want("agent", 30, (416, 260), false, false, Instant::now());
+    let pending = stream.latest.clone();
+    stream.starting = true;
+    assert!(stream.suspend().is_none());
+    assert!(pending.user_stopped());
+    assert!(stream.idle());
+    assert!(stream.latest.counting());
+    assert_eq!(stream.running, (30, (416, 260)));
+}
+
+#[test]
 fn stop_sharing_survives_wake_resize_and_subscriber_changes_for_this_display() {
     use screencapturekit::error::SCStreamErrorCode;
     let mut stream = Stream::new();
@@ -271,7 +284,8 @@ fn stop_sharing_survives_wake_resize_and_subscriber_changes_for_this_display() {
         .latest
         .note_stop(&SCStreamErrorCode::SystemStoppedStream.into());
     assert!(!stream.idle());
-    stream.stop_sharing();
+    assert!(stream.suspend().is_none());
+    assert!(stream.latest.user_stopped());
     assert_eq!(*stream.target.lock(), (0, (0, 0)));
     assert!(stream.wants.is_empty());
     for (who, fps) in [

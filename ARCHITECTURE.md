@@ -21,14 +21,21 @@ Agent Screen is a Cargo workspace:
   - `src/control/`: Unix control socket server and `ControlMethod` dispatch.
   - `src/ui/`: GPUI Desktop Viewer (live frames, serialized Pointer/Keyboard Portal, Takeover clipboard sync) and Wayland-only `zwlr_layer_shell_v1` Peek overlay.
   - `src/web/`: the read-only loopback Web Preview server.
-- `apps/windows/`: the Windows app crate.
+- `apps/windows/`: the Windows Beta daemon and GPUI 0.3 desktop app (see [docs/windows-beta.md](docs/windows-beta.md)):
+  - `src/win/`: Windows OS bridges (`SudoVDA`, CCD, WGC, DPAPI, Named Pipe ACLs, UIA, loopback CDP, Win32 input, `WH_MOUSE_LL` cursor guard, tray and non-activating popup helpers).
+  - `src/core/`: shared `WindowsCore` registry, CCD isolation checks, watchdog, Takeover, Input Queue, and typed control dispatch.
+  - `src/control/`: Windows Named Pipe v1/v2 control server.
+  - `src/ui/`: GPUI 0.3 desktop shell (`Peek`, `Viewer`, `Approvals`, `Setup & Diagnostics`) and floating approval popup.
+  - `src/cli.rs`: single-binary CLI (`ui`, `serve`, `mcp`, `diagnostics`, `state`).
 
 ## Layer rules
 
 `.github/scripts/check-architecture.py` enforces these in CI; its messages name the fix.
 
 - Crates: `model` <- `store` <- `mcp` <- `apps/{macos,linux,windows}`; `colorsync` stands alone; `tests/e2e` uses `model` and `store` only. `model` takes no OS, I/O, database or async-runtime crate (`MODEL_TRANSITIVE_FORBIDDEN`). `model`, `store` and `mcp` take no macOS binding crate.
-- App modules, lowest first: OS bridges (`mac/`, `phone/`) <- services (`web/`, `loan/`, root files such as `state.rs`, `lifecycle.rs`, `autonomy.rs`) <- runtime (`core/` <- production `control/`, plus `transit.rs`) <- `ui/` <- `control/debug/`. Lower layers notify higher ones through callbacks registered in `main.rs` (`core/hooks.rs`, `control/ui_bridge.rs`).
+- App modules, lowest first:
+  - `apps/macos`: OS bridges (`mac/`, `phone/`) <- services (`web/`, `loan/`, root files such as `state.rs`, `lifecycle.rs`, `autonomy.rs`) <- runtime (`core/` <- production `control/`, plus `transit.rs`) <- `ui/` <- `control/debug/`. Lower layers notify higher ones through callbacks registered in `main.rs` (`core/hooks.rs`, `control/ui_bridge.rs`).
+  - `apps/windows`: OS bridges (`win/`) and `i18n.rs` <- `core/` <- `control/` <- `ui/` <- `cli.rs`.
 
 ## Core trade-offs
 

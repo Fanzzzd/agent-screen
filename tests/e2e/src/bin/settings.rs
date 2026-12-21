@@ -182,6 +182,15 @@ fn test(lang: &str) -> Result<()> {
         "",
     );
 
+    check_revocation(tag, &control, window, show)
+}
+
+fn check_revocation(
+    tag: &str,
+    control: &Control,
+    window: impl Fn() -> Option<Frame>,
+    show: impl Fn(&str) -> Result<()>,
+) -> Result<()> {
     show("settings")?;
     show("setup-close")?;
     check(
@@ -189,5 +198,29 @@ fn test(lang: &str) -> Result<()> {
         window().is_none(),
         "",
     );
+    for (surface, permission) in [
+        ("pretend-screen-off", "Screen Recording"),
+        ("pretend-ax-off", "Accessibility"),
+    ] {
+        for _ in 0..2 {
+            show(surface)?;
+            for open in [true, false] {
+                let refused = control.send("screenshot", json!({ "sessionKey": "settings" }))?;
+                let error = refused.error.context("expected a permission error")?;
+                sleep_ms(200);
+                check(
+                    &format!("{tag}: {permission} missing, Settings open = {open}"),
+                    error.code == "permission"
+                        && error.message.contains(permission)
+                        && window().is_some() == open,
+                    error.message,
+                );
+                if open {
+                    show("setup-close")?;
+                }
+            }
+            show("pretend-clear")?;
+        }
+    }
     Ok(())
 }

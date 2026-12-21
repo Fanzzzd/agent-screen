@@ -134,8 +134,11 @@ WINDOWS_APP_SRC = "apps/windows/src"
 LINUX_APP_SRC = "apps/linux/src"
 
 WINDOWS_FORBIDDEN: Dict[str, Set[str]] = {
-    "win": {"core", "control", "cli"},
-    "core": {"control", "cli"},
+    "win": {"i18n", "core", "control", "ui", "cli"},
+    "i18n": {"win", "core", "control", "ui", "cli"},
+    "core": {"control", "ui", "cli"},
+    "control": {"ui", "cli"},
+    "ui": {"cli"},
 }
 
 # Module -> modules it must not name. A module is a top-level folder or a

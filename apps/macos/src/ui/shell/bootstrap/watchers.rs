@@ -15,7 +15,7 @@ pub(super) fn spawn_permission_watcher(checked: WeakEntity<Shell>, cx: &mut App)
                 .update(cx, |shell, _| {
                     (
                         shell.perm_wait.watching_settings(shell.setup.is_some()),
-                        shell.permissions.complete(),
+                        shell.permissions.ready(),
                     )
                 })
                 .unwrap_or((false, false));

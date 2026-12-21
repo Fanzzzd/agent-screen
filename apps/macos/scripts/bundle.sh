@@ -3,12 +3,8 @@
 #
 # Usage: scripts/bundle.sh [debug|release]
 #
-# Signing: macOS ties Screen Recording and Accessibility grants, as well as the
-# Autonomy Mode keychain seal, to the code signature and bundle id. install.sh reuses
-# the installed identity when available. Otherwise release
-# builds prefer the first Developer ID Application identity, else Apple
-# Development; debug builds prefer Apple Development, else Developer ID
-# Application.
+# macOS ties privacy grants and the Autonomy Mode seal to the signature
+# and bundle ID. Debug builds and install.sh reuse the installed identity.
 # Override with AGENTSCREEN_SIGN_IDENTITY (use "-" for ad-hoc).
 #
 # Environment flags:
@@ -71,6 +67,13 @@ fi
 # Resolve and validate the signing identity up front so missing certificates
 # fail immediately instead of after a full cargo build.
 identity="${AGENTSCREEN_SIGN_IDENTITY:-}"
+installed="/Applications/Agent Screen Dev.app"
+if [[ "$config" == debug && -z "$identity" && -d "$installed" ]]; then
+  if ! identity="$(bash scripts/installed-identity.sh "$installed")"; then
+    echo "warning: no matching signing identity for $installed. Replacing it may lose privacy grants." >&2
+    identity=""
+  fi
+fi
 if [[ -z "$identity" ]]; then
   identities="$(security find-identity -v -p codesigning)"
   if [[ "$config" == release ]]; then

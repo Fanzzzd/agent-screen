@@ -6,9 +6,10 @@ mod card;
 mod corners;
 pub(crate) mod elevation;
 mod hint;
+mod metrics;
 
 pub(crate) use button::{
-    Keyboard, button, click_button, key_button, key_button_if, small_key_button,
+    Fill, Keyboard, button, click_button, key_button, key_button_if, small_key_button,
 };
 pub(crate) use card::{
     button_row, card_button, dialog, display_thumb, forget_painted, label_row, painted,
@@ -17,6 +18,7 @@ pub(crate) use card::{
 pub(crate) use corners::{corner_mask, paint_corner_mask};
 pub(crate) use elevation::Panel;
 pub(crate) use hint::{HINT_DELAY, hint};
+pub(crate) use metrics::ButtonSize;
 
 pub(crate) const PADDING: f32 = 14.;
 pub(crate) const GAP: f32 = 8.;
@@ -24,14 +26,9 @@ pub(crate) const TITLE: f32 = 20.;
 /// Two lines of the reason; the tooltip has all of it.
 pub(crate) const REASON: f32 = 36.;
 pub(crate) const LABEL: f32 = 16.;
-pub(crate) const BUTTONS: f32 = 30.;
+pub(crate) const BUTTONS: f32 = ButtonSize::Large.height();
 pub(crate) const RADIUS: f32 = 18.;
 pub(crate) const THUMB_RADIUS: f32 = 9.;
-
-/// Leave room for the continuous curve at both ends of a text control.
-pub(crate) fn control_radius(height: f32) -> gpui::Pixels {
-    gpui::px(height * 0.4)
-}
 
 /// How a card button stands out.
 #[derive(Clone, Copy, PartialEq)]

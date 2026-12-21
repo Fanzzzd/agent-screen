@@ -46,7 +46,7 @@ apps/macos/scripts/release.sh            # the DMG and Homebrew cask for a relea
 
 A debug bundle is a separate app, "Agent Screen Dev" (`app.agentscreen.AgentScreen.dev`), so it runs beside an installed Agent Screen without touching it: its own privacy grants, its own control socket (instance `dev` unless `AGENTSCREEN_INSTANCE` says otherwise), and its own agent registration (`agent-screen-dev`). Its menu bar icon is purple.
 
-The Rust toolchain is pinned in `rust-toolchain.toml`. The bundle script signs with your first Apple Development identity. macOS ties the Screen Recording and Accessibility grants to that signature, so the grants survive rebuilds. An ad-hoc signature would lose them every build.
+The Rust toolchain is pinned in `rust-toolchain.toml`. Debug builds look for the signing identity of `/Applications/Agent Screen Dev.app` before choosing a default. See [Install a local build](#install-a-local-build).
 
 Development switches for the Rust app:
 
@@ -361,7 +361,7 @@ AGENTSCREEN_INSTANCE=e2e cargo e2e panelshadow # every floating card draws one o
 AGENTSCREEN_INSTANCE=e2e cargo e2e appwhere   # an app brought to the front with its windows only on an Agent Display brings Peek down at that display's tile with its window outlined, once a minute for automatic activation; every explicit Dock click reminds again, including while it is already frontmost, and Peek goes by itself; one with a window on your screen, or one the agent started that brings itself forward, gets none (needs Field.app from `ime`)
 AGENTSCREEN_INSTANCE=e2e cargo e2e peekhover   # hover opens a preview; the first icon click pins it, a later click closes it; pointer departure closes only an unpinned preview
 AGENTSCREEN_INSTANCE=e2e cargo e2e peekanim       # "+" shows a waiting tile at once and grows it in at the display's rate, the new display made once it has grown; a closed display's tile shrinks out the same way; neither tile's animation starts over when the card stops sliding, and the stage clip of Peek is kept; 2 displays
-AGENTSCREEN_INSTANCE=e2e cargo e2e peekmisroute  # a stream that shows another screen after a display change (AGENTSCREEN_TEST_MISROUTE, after a real mode switch) starts again by itself and shows the display within 5 s, no Viewer opened, and the display log notes the misroute (debugStreams); 1 display
+AGENTSCREEN_INSTANCE=e2e cargo e2e peekmisroute  # creating a display starts no capture. Peek starts the stream, drops its picture on simulated revocation and resumes on restore. A real mode switch with AGENTSCREEN_TEST_MISROUTE triggers repair within 5 s and a display log entry (debugStreams). Shows Peek. 1 display
 AGENTSCREEN_INSTANCE=e2e cargo e2e peekrapid      # three + in a row with Peek opened by a click: Peek ends as one card filling its window; GAP_MS (1500) between them; 4 displays
 AGENTSCREEN_INSTANCE=e2e cargo e2e statusicon     # the menu bar icon's front screen fills while a display is in use and empties once it ends (debugIcon); the pictures come from `apps/macos/assets/status/make.py`; 1 display
 AGENTSCREEN_INSTANCE=e2e cargo e2e displaychange  # a display comes and goes while Peek is open: Peek draws at its new size at once, with no draw GPUI skipped (AGENTSCREEN_LOG_ALL=1 logs GPUI's own errors), keeps drawing, and the new display gets its wallpaper; 2 displays
@@ -653,6 +653,25 @@ target/e2e/edgefit "MacBook Pro 16.png" 402 303 target/e2e/edge16.txt 4 target/e
 
 The example's arguments are the screen's size, panel pixels per point, the panel's native size and the notch as NSScreen reports it; here the 16-inch panel at one point per pixel, whose bezel image has the screen opening at (402, 303).
 
+### macOS button and corner checks
+
+Use [Apple's control sizes and concentric shapes](https://developer.apple.com/videos/play/wwdc2025/356/?time=229) as the design reference. The measurements below come from AppKit on macOS 26.2. The tolerances belong to Agent Screen.
+
+| Check | Pass condition |
+| --- | --- |
+| Push buttons | Small, Regular and Large match AppKit's height (20, 24, 28 pt) and label size (11, 13, 13 pt). Each horizontal inset matches the native inset rounded to a point for a standalone text button. A row can distribute its remaining width among actions. |
+| Contour | The diagonal crosses the button edge within 0.25 pt of the native sample. The live check draws a push button at 4× in an offscreen window and finds the first pixel at half the bezel's opacity. |
+| Nested corners | For edges that align on both axes, subtract the total inset, including the border once, from the outer radius. Use the same radius for the thumbnail, mask, focus and hover outlines. |
+| Rendered controls | Inspect the changed rows in the snapshot report in both languages and appearances. Check label clipping, spacing around icons, focus rings and whether the primary action is legible. Check hover and keyboard focus separately when the snapshot shows only the resting state. |
+
+```sh
+cargo test -p agent-screen --bin AgentScreen ui::kit
+cargo test -p agent-screen-model continuous_corner
+cargo test -p agent-screen --bin AgentScreen live_appkit_button_metrics -- --ignored
+```
+
+The first two checks run offline in CI. The last one uses [the AppKit probe](../tests/e2e/tools/button-metrics.swift) on a Mac with a graphical session. Compare the same OS build and backing scale for screenshots, following [SnapshotTesting's reference environment guidance](https://github.com/pointfreeco/swift-snapshot-testing/blob/main/README.md). When a system update changes the measurements, review the native output and the screenshots before updating the pinned values.
+
 ### Visual snapshots
 
 `shots` puts each surface of `tests/e2e/src/visual/mod.rs`'s catalog on one stage display with `debugShow` and made-up data, and takes it with `debugSnapshot` in English and Chinese, light and dark. The app switches language and appearance in place, so it never restarts, and captures the stage itself, so the script needs no Screen Recording grant. `debugLocale`, `debugAppearance` and `debugSnapshot` exist only in debug builds on the e2e instance, and only while the stage is live: a virtual display session `stage` made (`open_stage`), named with `debugShow stage`. Only that display is left out of the update's install gate. The stage shows Agent Screen's default wallpaper, so the cards' glass blurs the same picture every run. It writes `<id>.<lang>.<appearance>.png` to `target/e2e/shots` or `--out`, and `manifest.json` (the commit, the macOS build, the scale, and each file's sha256 and size) only once every check passed. Before a run it removes only files with those names and the old manifest. It takes `/tmp/agent-screen-e2e.lock` itself; under `lockf` on that file already, set `AGENTSCREEN_E2E_LOCKED=1`. A new surface gets a `Shot` in the catalog; one that shows live state, such as Peek or Permissions, waits for made-up data of its own.
@@ -835,7 +854,15 @@ The preview generator parses the production Rust control points and stroke const
 
 ## Install a local build
 
-`install.sh` looks for a valid signing identity with the installed app's exact leaf certificate. If there's no installed app or no match, it warns and tries Apple Development, then Developer ID Application, then ad-hoc signing. Set `AGENTSCREEN_SIGN_IDENTITY` to override this choice (`-` for ad-hoc).
+`install.sh` and `bundle.sh debug` look for the installed copy's exact leaf certificate. Without a match, release builds prefer Developer ID Application and debug builds prefer Apple Development. Each tries the other identity type next. Set `AGENTSCREEN_SIGN_IDENTITY` to override the choice. Local installs require a real signature unless you explicitly set `AGENTSCREEN_ALLOW_ADHOC=1`.
+
+Before replacing Dev, check that the candidate satisfies the installed copy's designated requirement. A successful check covers signing continuity. macOS can still show a direct capture reminder for a different path. Named instances share the bundle identity.
+
+```sh
+installed="/Applications/Agent Screen Dev.app"
+req=$(codesign -dr- "$installed" 2>&1 | sed -n 's/^designated => //p')
+test -n "$req" && codesign --verify --deep --strict "-R=$req" "target/Agent Screen Dev.app"
+```
 
 Switching signing identities can make macOS ask for Accessibility and Screen Recording access again and reset Autonomy Mode to Ask. The keychain item that seals Autonomy Mode trusts only the signed app that created it. If the replacement can't read that key, Agent Screen creates a new one and rejects the previous seal.
 

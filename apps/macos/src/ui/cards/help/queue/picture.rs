@@ -6,7 +6,7 @@ use crate::i18n::t;
 use crate::model::DisplayId;
 use crate::num::to_f32;
 use crate::ui::cards::help::picture;
-use crate::ui::kit::{Tone, card_button, display_thumb, tabular};
+use crate::ui::kit::{ButtonSize, THUMB_RADIUS, Tone, card_button, display_thumb, tabular};
 use crate::ui::shell::{self, Shell};
 use crate::ui::theme::Theme;
 use agent_screen_model::input_queue::Plan;
@@ -222,21 +222,32 @@ pub(super) fn queue_picture(
         .flex_none()
         .flex()
         .justify_center()
-        .child(display_thumb(id, frame, fit, theme, background, |d| {
-            d.child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds: Bounds<Pixels>, (), window: &mut Window, _: &mut gpui::App| {
-                        paint_marks(bounds, &marks, &colors, window);
-                    },
+        .child(display_thumb(
+            id,
+            frame,
+            fit,
+            theme,
+            background,
+            THUMB_RADIUS,
+            |d| {
+                d.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds: Bounds<Pixels>,
+                              (),
+                              window: &mut Window,
+                              _: &mut gpui::App| {
+                            paint_marks(bounds, &marks, &colors, window);
+                        },
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
                 )
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full(),
-            )
-            .children(badges)
-        }))
+                .children(badges)
+            },
+        ))
         .into_any_element()
 }
 
@@ -404,9 +415,7 @@ fn waiting_row(
                 theme,
             )
             .flex_none()
-            .h(px(24.))
-            .px(px(10.))
-            .text_size(px(11.))
+            .map(|d| ButtonSize::Regular.style(d))
             .on_click(move |_, window, cx| {
                 shell::let_continue(&shell, display, window, cx);
             }),

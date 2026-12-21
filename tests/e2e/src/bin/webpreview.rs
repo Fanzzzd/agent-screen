@@ -563,8 +563,7 @@ fn check_disconnect_drops_want(rig: &Rig, mjpeg: MjpegClient, window_id: u64) ->
     let after_disconnect = control.call("debugWebPreview", json!({}))?;
     let final_stream = debug_stream_for(control, id)?;
     let web_want_gone = !stream_has_want(final_stream.as_ref(), "web");
-    // Other wants (the agent's own 30 fps settle wait after place_window, the
-    // warm stream) may keep the capture running; with none left it must stop.
+    // The agent's 30 fps settle wait after place_window can still be active.
     let capture_matches_wants = match &final_stream {
         None => true,
         Some(s) => {

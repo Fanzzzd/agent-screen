@@ -53,20 +53,8 @@ fi
 
 installed="/Applications/Agent Screen.app"
 
-# Match the leaf certificate by fingerprint. Renewed certificates can share
-# the same Authority name, and codesign accepts the hash from find-identity.
-installed_identity() (
-  certs="$(mktemp -d)" || return 1
-  trap 'rm -rf "$certs"' EXIT
-  codesign -dvv --extract-certificates="$certs/cert" "$installed" 2>/dev/null || return 1
-  [[ -f "$certs/cert0" ]] || return 1
-  leaf="$(shasum -a 1 < "$certs/cert0")" || return 1
-  security find-identity -v -p codesigning |
-    awk -v hash="${leaf%% *}" '!found && tolower($2) == hash { print $2; found = 1 }'
-)
-
 if [[ -z "${AGENTSCREEN_SIGN_IDENTITY:-}" ]]; then
-  if [[ -d "$installed" ]] && identity="$(installed_identity)" && [[ -n "$identity" ]]; then
+  if [[ -d "$installed" ]] && identity="$(bash scripts/installed-identity.sh "$installed")"; then
     export AGENTSCREEN_SIGN_IDENTITY="$identity"
   else
     echo "warning: no installed app or matching signing identity. Using default signing." >&2
