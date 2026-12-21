@@ -69,6 +69,7 @@ impl Displays {
         state["window"] = serde_json::json!({
             "open": true,
             "preview": self.source.example(),
+            "source": self.source.as_str(),
             "fix": self.fix,
             "reads": self.reads,
             "desktopPreviews": self.pictures.len(),

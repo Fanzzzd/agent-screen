@@ -11,8 +11,41 @@ pub struct Layout(BTreeMap<String, [f64; 4]>);
 
 /// The last applied arrangement for each of the 32 most recent sets of
 /// user screens. Display IDs can change when a screen reconnects.
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize)]
 pub struct Layouts(Vec<Layout>);
+
+impl<'de> Deserialize<'de> for Layouts {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct LayoutsVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for LayoutsVisitor {
+            type Value = Layouts;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a sequence of saved display layouts")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(layout) = seq.next_element::<Layout>()? {
+                    if out.len() < Layouts::MAX
+                        && !out
+                            .iter()
+                            .any(|old: &Layout| old.0.keys().eq(layout.0.keys()))
+                    {
+                        out.push(layout);
+                    }
+                }
+                Ok(Layouts(out))
+            }
+        }
+
+        deserializer.deserialize_seq(LayoutsVisitor)
+    }
+}
 
 impl Layout {
     /// Capture only a settled draft for the current, unmirrored screens.
@@ -48,11 +81,28 @@ impl Layout {
 }
 
 impl Layouts {
+    /// Maximum number of saved screen-set layouts retained.
+    pub const MAX: usize = 32;
+
+    /// Decode a saved layouts record, enforcing [`Self::MAX`] and rejecting
+    /// malformed JSON.
+    pub fn from_json(text: &str) -> Option<Self> {
+        serde_json::from_str(text).ok()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Replace only this set's positions after Apply succeeds.
     pub fn remember(&mut self, next: Layout) {
         self.0.retain(|old| !old.0.keys().eq(next.0.keys()));
         self.0.insert(0, next);
-        self.0.truncate(32);
+        self.0.truncate(Self::MAX);
     }
 
     /// Return an editable draft for the same screens at the same sizes.

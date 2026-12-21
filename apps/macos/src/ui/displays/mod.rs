@@ -89,6 +89,36 @@ impl Source {
             Self::Desktop | Self::Metadata => None,
         }
     }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::Metadata => "metadata",
+            Self::Example(_) => "example",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PreviewPublish {
+    source: Source,
+    generation: u64,
+    request: u64,
+    snapshot: crate::mac::cg::DisplayChangeState,
+    captured: crate::mac::cg::DisplayChangeState,
+    current: crate::mac::cg::DisplayChangeState,
+    locked: bool,
+}
+
+impl PreviewPublish {
+    fn allowed(self) -> bool {
+        self.source == Source::Desktop
+            && self.generation == self.request
+            && !self.snapshot.reconfiguring
+            && self.captured == self.snapshot
+            && self.current == self.captured
+            && !self.locked
+    }
 }
 
 pub(crate) struct Displays {
@@ -272,20 +302,27 @@ impl Displays {
         let desktops = self.source == Source::Desktop;
         let names = crate::mac::native::screen_names();
         cx.spawn(async move |this, cx| {
-            let (snapshot, layouts) = cx
+            let (snapshot, snapshot_change, layouts) = cx
                 .background_executor()
                 .spawn(async move {
+                    let change = crate::mac::cg::display_change_state();
+                    let snapshot = crate::mac::uc::snapshot(&names);
+                    let stable =
+                        !change.reconfiguring && crate::mac::cg::display_change_state() == change;
                     (
-                        crate::mac::uc::snapshot(&names),
+                        snapshot,
+                        stable.then_some(change),
                         crate::state::store().get().unwrap_or_default(),
                     )
                 })
                 .await;
-            let inventory = this.update(cx, |d, cx| {
+            let capture = this.update(cx, |d, cx| {
                 if d.generation != generation {
                     return None;
                 }
-                let inventory = desktops.then(|| snapshot.inventory.clone());
+                let capture = desktops
+                    .then(|| snapshot_change.map(|change| (snapshot.inventory.clone(), change)))
+                    .flatten();
                 d.layouts = layouts;
                 d.clear_pictures(cx);
                 // A repaired link shows its confirmation, not the card.
@@ -300,18 +337,27 @@ impl Displays {
                 d.take(snapshot);
                 d.reads += 1;
                 cx.notify();
-                inventory
+                capture
             });
-            let Ok(Some(inventory)) = inventory else {
+            let Ok(Some((inventory, snapshot_change))) = capture else {
                 return;
             };
-            let pictures = cx
+            let previews = cx
                 .background_executor()
                 .spawn(async move { crate::mac::screenshot::desktop_previews(&inventory) })
                 .await;
             this.update(cx, |d, cx| {
-                if d.generation == generation && !pictures.is_empty() {
-                    for (id, bytes) in pictures {
+                let publish = PreviewPublish {
+                    source: d.source,
+                    generation: d.generation,
+                    request: generation,
+                    snapshot: snapshot_change,
+                    captured: previews.change,
+                    current: crate::mac::cg::display_change_state(),
+                    locked: crate::mac::cg::screen_locked(),
+                };
+                if publish.allowed() && !previews.pictures.is_empty() {
+                    for (id, bytes) in previews.pictures {
                         d.pictures.insert(
                             id,
                             Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::JPEG, bytes)),

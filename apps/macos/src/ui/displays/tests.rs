@@ -41,6 +41,83 @@ fn only_a_user_opened_map_reads_the_desktop() {
 }
 
 #[test]
+fn stale_display_change_stamp_rejects_preview_publication() {
+    use super::{PreviewPublish, Source};
+    use crate::mac::cg::DisplayChangeState;
+
+    let steady = |generation| DisplayChangeState {
+        generation,
+        reconfiguring: false,
+    };
+    let reconfig = |generation| DisplayChangeState {
+        generation,
+        reconfiguring: true,
+    };
+    let base = PreviewPublish {
+        source: Source::Desktop,
+        generation: 3,
+        request: 3,
+        snapshot: steady(10),
+        captured: steady(10),
+        current: steady(10),
+        locked: false,
+    };
+    assert!(base.allowed());
+    assert!(
+        !PreviewPublish {
+            current: steady(11),
+            ..base
+        }
+        .allowed()
+    );
+    assert!(
+        !PreviewPublish {
+            current: reconfig(11),
+            ..base
+        }
+        .allowed()
+    );
+    assert!(
+        !PreviewPublish {
+            captured: steady(11),
+            current: steady(11),
+            ..base
+        }
+        .allowed()
+    );
+    assert!(
+        !PreviewPublish {
+            snapshot: reconfig(10),
+            captured: reconfig(10),
+            current: reconfig(10),
+            ..base
+        }
+        .allowed()
+    );
+    assert!(
+        !PreviewPublish {
+            generation: 4,
+            ..base
+        }
+        .allowed()
+    );
+    assert!(
+        !PreviewPublish {
+            source: Source::Metadata,
+            ..base
+        }
+        .allowed()
+    );
+    assert!(
+        !PreviewPublish {
+            locked: true,
+            ..base
+        }
+        .allowed()
+    );
+}
+
+#[test]
 fn only_the_two_top_corners_accept_the_parking_marker() {
     use super::parking::target;
     assert_eq!(target((35., 20.)), Some(Side::Left));

@@ -68,6 +68,10 @@ impl Displays {
             self.selected = Some(id);
             self.show_targets = false;
         }
+        if !matches!(grip, Grip::Park { .. }) {
+            self.motion
+                .settle(&self.draft, fit, std::time::Instant::now());
+        }
         self.grab = Some(Grab {
             grip,
             start: at,

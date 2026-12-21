@@ -249,18 +249,28 @@ pub(super) fn filter(id: DisplayId) -> Result<(SCContentFilter, Option<FilterPla
     FilterPlan::read(id, &frames).build(&frames, false)
 }
 
+/// In-memory desktop thumbnails captured at one display-change stamp.
+pub(crate) struct DesktopPreviews {
+    pub(crate) change: super::cg::DisplayChangeState,
+    pub(crate) pictures: Vec<(DisplayId, Vec<u8>)>,
+}
+
 /// One local thumbnail per active user screen for the Displays window.
 /// Excluding this app keeps the arrangement editor out of its own picture.
 pub(crate) fn desktop_previews(
     inventory: &agent_screen_model::inventory::Inventory,
-) -> Vec<(DisplayId, Vec<u8>)> {
+) -> DesktopPreviews {
     use super::cg;
     let state = cg::display_change_state();
+    let empty = DesktopPreviews {
+        change: state,
+        pictures: Vec::new(),
+    };
     if state.reconfiguring || cg::screen_locked() || !super::permissions::screen_recording() {
-        return Vec::new();
+        return empty;
     }
     let Ok(content) = content(true) else {
-        return Vec::new();
+        return empty;
     };
     let apps = content.applications();
     let excluded: Vec<_> = apps
@@ -311,7 +321,10 @@ pub(crate) fn desktop_previews(
     if cg::display_change_state() != state || cg::screen_locked() {
         pictures.clear();
     }
-    pictures
+    DesktopPreviews {
+        change: state,
+        pictures,
+    }
 }
 
 /// Agent screenshots leave out wallpaper and desktop icons. ScreenCaptureKit

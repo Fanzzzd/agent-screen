@@ -16,6 +16,62 @@ fn display_layouts_survive_restart_only_in_their_own_instance() {
 }
 
 #[test]
+fn display_layouts_decode_caps_oversized_records_and_rejects_corrupted_json() {
+    use agent_screen_model::display_drag::Layouts;
+
+    let entry = |i: usize| {
+        format!(r#"{{"main-{i}":[0.0,0.0,1728.0,1117.0],"side-{i}":[1728.0,0.0,1920.0,1080.0]}}"#)
+    };
+    let oversized = format!("[{}]", (0..40).map(entry).collect::<Vec<_>>().join(","));
+    let decoded = Layouts::decode(&oversized).unwrap();
+    assert_eq!(decoded.len(), Layouts::MAX);
+    let expected = format!(
+        "[{}]",
+        (0..Layouts::MAX).map(entry).collect::<Vec<_>>().join(",")
+    );
+    assert_eq!(decoded.encode(), expected);
+
+    let dir = tempfile::tempdir().unwrap();
+    assert!(Store::open(dir.path(), Some("e2e")).put(&Layouts::default()));
+    let db = rusqlite::Connection::open(dir.path().join("state-e2e.sqlite3")).unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO record (key, value, updated_ms) VALUES ('display-layouts', ?1, 1)",
+        rusqlite::params![oversized],
+    )
+    .unwrap();
+    let from_disk = Store::open(dir.path(), Some("e2e"))
+        .get::<Layouts>()
+        .unwrap();
+    assert_eq!(from_disk.len(), Layouts::MAX);
+    assert_eq!(from_disk.encode(), expected);
+
+    db.execute(
+        "INSERT OR REPLACE INTO record (key, value, updated_ms) VALUES ('display-layouts', 'not json', 2)",
+        [],
+    )
+    .unwrap();
+    assert!(
+        Store::open(dir.path(), Some("e2e"))
+            .get::<Layouts>()
+            .is_none()
+    );
+
+    let duplicate = format!("[{},{}]", entry(0), entry(0));
+    assert_eq!(Layouts::decode(&duplicate).unwrap().len(), 1);
+
+    assert!(Layouts::decode("not json").is_none());
+    assert!(Layouts::decode("{}").is_none());
+    assert!(Layouts::decode(r#"[{"main":[0.0,0.0]}]"#).is_none());
+    assert!(Layouts::decode(r#"[{"main":["x",0.0,100.0,100.0]}]"#).is_none());
+    let trailing_corrupt = format!(
+        "[{},{}]",
+        (0..Layouts::MAX).map(entry).collect::<Vec<_>>().join(","),
+        r#"{"bad":[1.0,2.0]}"#
+    );
+    assert!(Layouts::decode(&trailing_corrupt).is_none());
+}
+
+#[test]
 fn markers_match_without_case() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();

@@ -22,7 +22,7 @@ impl Record for Layouts {
     const KEY: &'static str = "display-layouts";
     const SCOPE: Scope = Scope::Instance;
     fn decode(text: &str) -> Option<Self> {
-        serde_json::from_str(text).ok()
+        Self::from_json(text)
     }
     fn encode(&self) -> String {
         serde_json::json!(self).to_string()

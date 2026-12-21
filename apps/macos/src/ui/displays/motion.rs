@@ -76,15 +76,35 @@ impl Motion {
             .map(|track| track.shown)
     }
 
+    pub(super) fn settle(&mut self, draft: &Draft, fit: Fit, now: Instant) {
+        let drag = draft.drag();
+        self.tracks = draft
+            .tiles()
+            .iter()
+            .map(|tile| {
+                let rect = match drag {
+                    Some(d) if d.id == tile.id => d.from,
+                    _ => tile.rect,
+                };
+                let target = fit.place(&rect);
+                Track {
+                    id: tile.id,
+                    shown: target,
+                    from: target,
+                    to: target,
+                    start: now,
+                }
+            })
+            .collect();
+    }
+
     pub(super) fn advance(&mut self, draft: &Draft, fit: Fit, now: Instant, reduced: bool) -> bool {
         let drag = draft.drag();
         self.tracks.retain(|track| draft.rect(track.id).is_some());
         if let Some(d) = drag {
             if self.held != Some(d.id) {
                 self.held = Some(d.id);
-                for track in &mut self.tracks {
-                    track.from = track.shown;
-                }
+                self.settle(draft, fit, now);
             }
             let dx = to_f32((d.free.x - d.from.x) * fit.scale);
             let dy = to_f32((d.free.y - d.from.y) * fit.scale);
@@ -211,20 +231,42 @@ mod tests {
     }
 
     #[test]
-    fn regrabbing_starts_at_the_visible_position_and_reduced_motion_skips_easing() {
+    fn dragging_during_settle_transition_settles_tiles_to_match_snap_fit() {
         let (mut draft, fit, mut motion, now) = setup();
-        draft.begin(3);
-        draft.drag_to((0., 1117.));
+        assert!(draft.begin(3));
+        draft.drag_to((0., 1117.)).unwrap();
         draft.end();
-        motion.advance(&draft, fit, now, false);
+        let fit_after = Fit::for_screens(&draft.tiles().iter().map(|t| t.rect).collect::<Vec<_>>());
+        assert_ne!(fit_after.scale, fit.scale);
+        assert!(motion.advance(&draft, fit_after, now, false));
         let half = now + SETTLE / 2;
-        motion.advance(&draft, fit, half, false);
-        let shown = motion.frame(3);
-        draft.begin(3);
-        motion.advance(&draft, fit, half, false);
-        assert_eq!(motion.frame(3), shown);
+        assert!(motion.advance(&draft, fit_after, half, false));
+        assert_ne!(
+            motion.frame(3),
+            Some(fit_after.place(&draft.rect(3).unwrap()))
+        );
+        assert_ne!(
+            motion.frame(1),
+            Some(fit_after.place(&draft.rect(1).unwrap()))
+        );
+
+        assert!(draft.begin(3));
+        draft.drag_to((1728., 0.)).unwrap();
+        assert!(!motion.advance(&draft, fit_after, half, false));
+        for id in [1, 2] {
+            let expected = motion.projected(fit_after.place(&draft.rect(id).unwrap()));
+            assert_eq!(motion.frame(id), Some(expected));
+        }
+        let actual = motion.frame(3).unwrap();
+        let outline = motion.projected(fit_after.place(&draft.rect(3).unwrap()));
+        assert!((actual.0 - outline.0).hypot(actual.1 - outline.1) < 0.001);
+        assert_eq!((actual.2, actual.3), (outline.2, outline.3));
+
         draft.end();
-        assert!(!motion.advance(&draft, fit, half, true));
-        assert_eq!(motion.frame(3), Some(fit.place(&draft.rect(3).unwrap())));
+        assert!(!motion.advance(&draft, fit_after, half, true));
+        assert_eq!(
+            motion.frame(3),
+            Some(fit_after.place(&draft.rect(3).unwrap()))
+        );
     }
 }

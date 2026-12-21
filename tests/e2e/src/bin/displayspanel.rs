@@ -73,7 +73,10 @@ fn main() -> ExitCode {
         let mut result = Ok(());
         for lang in ["en", "zh-Hans"] {
             stop_test_app();
-            start_test_app(&[("AGENTSCREEN_LANG", lang)])?;
+            start_test_app(&[
+                ("AGENTSCREEN_LANG", lang),
+                ("AGENTSCREEN_LOCAL_DESKTOP_PREVIEW", "0"),
+            ])?;
             let pid = debug_pid().context("no test app")?;
             let control = Control::connect()?;
             if lang == "en" && !previews_only {
@@ -193,16 +196,19 @@ fn surfaces(control: &Control, pid: u32, lang: &str) -> Result<()> {
     control.call("debugShow", json!({ "surface": "displays" }))?;
     sleep_ms(1200);
     let s = state(control)?;
-    check(
+    let real_ok = check(
         &format!("{lang}: debugShow reads real display geometry without desktop images"),
         s["window"]["open"] == true
             && s["window"]["preview"].is_null()
+            && s["window"]["source"] == "metadata"
             && s["window"]["desktopPreviews"] == 0
             && s["window"]["reads"].as_u64().unwrap_or(0) >= 1
             && window(pid).is_some(),
         s["window"].to_string(),
     );
-    capture(control, pid, &format!("displayspanel-real-{lang}"))?;
+    if real_ok {
+        capture(control, pid, &format!("displayspanel-real-{lang}"))?;
+    }
     for (surface, first, buttons) in SURFACES {
         control.call("debugShow", json!({ "surface": surface }))?;
         sleep_ms(500);
@@ -220,9 +226,12 @@ fn surfaces(control: &Control, pid: u32, lang: &str) -> Result<()> {
             .as_array()
             .map(|b| b.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
-        check(
+        let preview_ok = check(
             &format!("{lang}: {surface} shows its made-up diagnosis"),
-            w["preview"] == *surface && w["desktopPreviews"] == 0 && s["diagnosis"][0] == *first,
+            w["preview"] == *surface
+                && w["source"] == "example"
+                && w["desktopPreviews"] == 0
+                && s["diagnosis"][0] == *first,
             format!("{} {}", w["preview"], s["diagnosis"]),
         );
         check(
@@ -255,7 +264,9 @@ fn surfaces(control: &Control, pid: u32, lang: &str) -> Result<()> {
                 s["tiles"].to_string(),
             );
         }
-        capture(control, pid, &format!("displayspanel-{surface}-{lang}"))?;
+        if preview_ok {
+            capture(control, pid, &format!("displayspanel-{surface}-{lang}"))?;
+        }
         if *surface == "displays-closet-link" {
             lone(control, lang)?;
         }
@@ -509,10 +520,28 @@ fn arrange(control: &Control, pid: u32, lang: &str) -> Result<()> {
     Ok(())
 }
 
-/// The window's own picture, whatever covers it.
+/// The window's own picture, whatever covers it. Never captures when
+/// desktop thumbnails are enabled or present.
 fn capture(control: &Control, pid: u32, name: &str) -> Result<()> {
-    state(control)?;
+    let before = state(control)?;
+    if before["window"]["source"] == "desktop" || before["window"]["desktopPreviews"] != 0 {
+        check(
+            &format!("{name}: refuse to capture while desktop thumbnails are active"),
+            false,
+            before["window"].to_string(),
+        );
+        return Ok(());
+    }
     sleep_ms(100);
+    let after = state(control)?;
+    if after["window"]["source"] == "desktop" || after["window"]["desktopPreviews"] != 0 {
+        check(
+            &format!("{name}: refuse to capture while desktop thumbnails are active"),
+            false,
+            after["window"].to_string(),
+        );
+        return Ok(());
+    }
     let Some(w) = window(pid) else {
         e2e_println!("  no window to capture for {name}");
         return Ok(());

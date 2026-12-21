@@ -13,11 +13,13 @@ fn desktop_previews_match_active_user_screens() {
         .filter(|&id| crate::mac::cg::unit_twin(id).is_none())
         .collect();
     assert!(!expected.is_empty());
-    let pictures = desktop_previews(&inventory);
-    let ids: Vec<_> = pictures.iter().map(|(id, _)| *id).collect();
+    let previews = desktop_previews(&inventory);
+    assert!(!previews.change.reconfiguring);
+    let ids: Vec<_> = previews.pictures.iter().map(|(id, _)| *id).collect();
     assert_eq!(ids, expected);
     assert!(
-        pictures
+        previews
+            .pictures
             .iter()
             .all(|(_, data)| data.starts_with(&[0xff, 0xd8]) && data.ends_with(&[0xff, 0xd9]))
     );
