@@ -7,6 +7,7 @@ mod display;
 mod ime;
 mod layout;
 mod phone_card;
+mod resize;
 mod setup_view;
 mod sheet;
 

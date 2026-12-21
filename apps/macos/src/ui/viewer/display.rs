@@ -130,6 +130,14 @@ impl Viewer {
                         })
                     }),
             );
+        let card = card.when(!self.morphing && !self.collapsing, |d| {
+            d.child(super::resize::handles(
+                agent_screen_model::viewer_frame::ResizeLimits {
+                    minimum: (super::MIN_WIDTH, 360.),
+                    aspect: size.0 / size.1,
+                },
+            ))
+        });
         // The card draws the one outline and the one shadow (`native::own_shadow`).
         theme::shadowed(crate::ui::kit::Panel::Floating, RADIUS, card).into_any_element()
     }

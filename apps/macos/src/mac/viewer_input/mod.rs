@@ -23,6 +23,7 @@ pub(crate) mod portal_cursor;
 pub(crate) mod portal_focus;
 mod portal_tap;
 mod release;
+mod resize;
 pub(crate) use ime_bridge::{
     caret_in_window, commit, commit_composition, drop_composition, has_marked_text, held_ms,
     ignored, input_context_current, inspections, lookup_answered, marked, secrecy, secure,
@@ -36,6 +37,7 @@ pub(crate) use portal_tap::{
 };
 #[cfg(debug_assertions)]
 pub(crate) use release::shown_display;
+pub(crate) use resize::begin_resize;
 
 #[cfg(test)]
 mod tests;
@@ -435,6 +437,7 @@ fn build_portal_geometry(s: &State) -> Option<agent_screen_model::viewer_portal:
     let bounds = crate::mac::cg::display_bounds(display);
     let menubar = crate::mac::menubar_height(display);
     let eligible = !s.blocked
+        && !resize::active()
         && !s.portal_gate.blocked
         && !s.portal_gate.menu_open
         && interactive(window)
@@ -499,6 +502,7 @@ pub(crate) fn attach(window: &NSWindow) {
 
 /// The display the Viewer shows, or None once it is closed.
 pub(crate) fn show(display: Option<(u32, Forwarder)>) {
+    resize::cancel();
     let (old_display, plan, inspect, geom) = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let old = s.display.as_ref().map(|(id, _)| *id);

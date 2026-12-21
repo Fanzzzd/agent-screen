@@ -61,8 +61,25 @@ fn test() -> Result<()> {
     for &id in &ids {
         control.call("debugShow", json!({ "surface": "viewer", "displayId": id }))?;
         sleep_ms(2500);
+        let before = control.call("debugViewer", json!({}))?;
+        control.call("debugViewerResize", json!({"dx": -89, "dy": 0}))?;
+        sleep_ms(700);
         let viewer = control.call("debugViewer", json!({}))?;
+        let original: Rect = serde_json::from_value(before["frame"].clone())?;
+        let resized: Rect = serde_json::from_value(viewer["frame"].clone())?;
         let image: Rect = serde_json::from_value(viewer["image"].clone())?;
+        let previous: Rect = serde_json::from_value(before["image"].clone())?;
+        check(
+            "a horizontal corner drag shrinks both axes at 16:10 without Takeover",
+            (original[0] - resized[0]).abs() < 1.
+                && (original[1] - resized[1]).abs() < 1.
+                && (original[2] - resized[2] - 64.).abs() < 1.
+                && (original[3] - resized[3] - 40.).abs() < 1.
+                && (previous[2] - image[2] - 64.).abs() < 1.
+                && (previous[3] - image[3] - 40.).abs() < 1.
+                && viewer["takeover"] == false,
+            format!("window {original:?} -> {resized:?}, picture {previous:?} -> {image:?}"),
+        );
         let bounds: Vec<f64> = probe(&["bounds", &id.to_string()])?
             .split(' ')
             .filter_map(|v| v.parse().ok())

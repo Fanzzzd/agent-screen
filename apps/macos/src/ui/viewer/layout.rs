@@ -124,6 +124,55 @@ mod tests {
     use agent_screen_model::phone::map_viewer_point;
 
     #[test]
+    fn resized_picture_maps_corners_and_center_and_excludes_letterboxing() {
+        use agent_screen_model::model::Rect;
+        use agent_screen_model::viewer_frame::{ResizeEdge, ResizeLimits};
+        use agent_screen_model::viewer_portal::{agent_to_viewer, viewer_to_agent};
+        use agent_screen_model::viewer_press::normalize_viewer_point;
+
+        let display = Rect::new(-1280., -800., 1280., 800.);
+        let card = Rect::new(80., 100., 916., 560.);
+        let area = Rect::new(0., 0., 1728., 1100.);
+        let limits = ResizeLimits {
+            aspect: 1.6,
+            minimum: (MIN_WIDTH, 360.),
+        };
+        for delta in [(0., 0.), (-48., 30.), (140., -90.)] {
+            let frame = ResizeEdge::TopLeft.drag(card, area, limits, delta);
+            let bounds = Bounds::new(
+                point(px(INSET), px(HEADER)),
+                size(
+                    px(crate::num::to_f32(frame.width) - 2. * INSET),
+                    px(crate::num::to_f32(frame.height) - HEADER - INSET),
+                ),
+            );
+            let fit = content_rect(bounds, (display.width, display.height));
+            let local = [fit.origin.x, fit.origin.y, fit.size.width, fit.size.height]
+                .map(|v| f64::from(f32::from(v)));
+            let [x, y, w, h] = local;
+            let picture = Rect::new(frame.x + x, area.height - frame.max_y() + y, w, h);
+            assert!(
+                normalize_viewer_point((x - 1., frame.height - y - h / 2.), frame.height, local)
+                    .is_none()
+            );
+            for (u, v) in [
+                (0., 0.),
+                (1279., 0.),
+                (640., 400.),
+                (0., 799.),
+                (1279., 799.),
+            ] {
+                let at = (picture.x + u * w / 1280., picture.y + v * h / 800.);
+                let target = (display.x + u, display.y + v);
+                let mapped = viewer_to_agent(at, picture, display);
+                let back = agent_to_viewer(target, display, picture);
+                assert!((mapped.0 - target.0).abs() < 1e-6 && (mapped.1 - target.1).abs() < 1e-6);
+                assert!((back.0 - at.0).abs() < 1e-6 && (back.1 - at.1).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
     fn landscape_frame_maps_viewer_input_to_landscape_video_edges() {
         let natural = (1080, 2160);
         let video = (1080, 540);

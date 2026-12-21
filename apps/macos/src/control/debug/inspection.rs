@@ -5,6 +5,19 @@ use objc2_app_kit::NSEventType;
 use serde_json::Map;
 use std::time::Duration;
 
+pub(super) fn debug_viewer_resize(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Value, ControlError> {
+    let delta = (p.require("dx")?, p.require("dy")?);
+    cx.update(|cx| {
+        crate::ui::shell::current()
+            .and_then(|shell| shell.upgrade())
+            .ok_or_else(|| "no shell".to_string())?
+            .read(cx)
+            .debug_viewer_resize(delta)
+    })
+    .map(|()| json!({ "posted": true }))
+    .map_err(ControlError::failed)
+}
+
 pub(super) fn debug_viewer(core: &Entity<Core>, cx: &mut AsyncApp) -> Result<Value, ControlError> {
     let (frame, image, key) = crate::mac::viewer_input::debug_layout()
         .ok_or_else(|| ControlError::not_found("the Viewer shows no display"))?;

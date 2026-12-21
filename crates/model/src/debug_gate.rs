@@ -95,6 +95,7 @@ pub const METHODS: &[(&str, Reach)] = &[
     ("debugSnapshot", Reach::E2e),
     ("debugTransit", Reach::E2e),
     ("debugTurn", Reach::E2e),
+    ("debugViewerResize", Reach::E2e),
 ];
 
 /// `debugShow` surfaces that only show something, as the user opening

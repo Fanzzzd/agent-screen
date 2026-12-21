@@ -93,6 +93,7 @@ impl Shell {
             Native::Activated { pid, previous, at } => self.activated(pid, previous, at, cx),
             Native::UserClicked { x, y } => self.user_clicked((x, y), cx).detach(),
             Native::UpdateReady => self.update_ready(cx),
+            Native::ViewerResized => self.viewer_resized(cx),
             Native::MenuBarClick { display, x } => self.menu_bar(display, x, cx),
             // A press in the Viewer: it takes the keyboard, as a click there
             // does.

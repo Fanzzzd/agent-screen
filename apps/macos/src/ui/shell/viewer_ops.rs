@@ -29,6 +29,47 @@ fn viewer_capture_fits_the_picture_without_upscaling() {
 }
 
 impl Shell {
+    /// Queue a drag of the bottom-right corner without moving the pointer.
+    pub(crate) fn debug_viewer_resize(&self, (dx, dy): (f64, f64)) -> Result<(), String> {
+        use objc2_app_kit::NSEventType;
+        let Some((_, window)) = &self.viewer else {
+            return Err("no Viewer".into());
+        };
+        if !self.viewer_open || Instant::now() < self.viewer_settled_at {
+            return Err("the Viewer is not open and settled".into());
+        }
+        let frame = native::window_frame(window);
+        let card = native::frame(window);
+        let x = card.origin.x - frame.origin.x + card.size.width - 17.;
+        let y = frame.origin.y + frame.size.height - card.origin.y - 5.;
+        let to = (x + dx, y + dy);
+        native::post_mouse_event(window, NSEventType::LeftMouseDown, (x, y), 1.)?;
+        native::post_mouse_event(window, NSEventType::LeftMouseDragged, to, 1.)?;
+        native::post_mouse_event(window, NSEventType::LeftMouseUp, to, 0.)
+    }
+
+    pub(super) fn viewer_resized(&mut self, cx: &mut Context<Self>) {
+        let Some((_, window)) = &self.viewer else {
+            return;
+        };
+        if !self.viewer_open {
+            return;
+        }
+        let frame = native::frame(window);
+        self.resting = Some(frame);
+        if let Some(id) = self.viewer_display
+            && let Some(display) = self.core.read(cx).displays.get(id)
+        {
+            let pixels = viewer_pixels(
+                (display.width, display.height),
+                (frame.size.width, frame.size.height),
+            );
+            self.streams.update(cx, |s, cx| {
+                s.want(id, "viewer", crate::mac::display::viewer_fps(), pixels, cx);
+            });
+        }
+    }
+
     /// The display the Viewer shows, open or not.
     pub(crate) fn viewer_display(&self) -> Option<DisplayId> {
         self.viewer_display
