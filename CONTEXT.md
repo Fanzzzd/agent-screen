@@ -42,7 +42,7 @@ How the user tells Agent Displays apart: the client's name plus the agent's task
 _Avoid_: display name, title
 
 **Displays Window** (显示器窗口):
-The window that draws the user's screens to scale, lets them arrange them and holds the Park Side selector.
+The window where the user arranges their screens to scale, loads the last layout they applied for those screens and chooses a Park Side. A marker represents the Park Side. Individual Agent Displays stay off the map.
 _Avoid_: display settings, arrangement panel
 
 **Park Side** (停放侧):

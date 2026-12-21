@@ -209,6 +209,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/devtools.rs", &[Browser]),
     ("crates/model/src/direct_input/**", &[InputQueue, Autonomy]),
     ("crates/model/src/display_drag.rs", &[Settings]),
+    ("crates/model/src/display_drag/**", &[Settings]),
     ("crates/model/src/display_picture.rs", &[Displays]),
     ("crates/model/src/display_policy.rs", &[Displays, Phones]),
     // Every panel's shadow and margin, as `ui/theme.rs`.
