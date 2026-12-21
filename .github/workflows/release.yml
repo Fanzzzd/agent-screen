@@ -1,8 +1,9 @@
 # Publishes a release when a "chore(release): Agent Screen x.y.z" pull
 # request from prepare-release.yml merges: checks the Apple credentials
 # first, then checks, signs and builds the
-# DMG, has knope tag v<version> and publish the GitHub release with the
-# CHANGELOG.md section and the DMG, then points the Homebrew tap at it.
+# DMG, creates the v<version> GitHub release with the CHANGELOG.md section,
+# the DMG and a linked Announcements discussion, then points the Homebrew
+# tap at it.
 #
 # Run it from the Actions tab for a dry run: check, sign and build only,
 # with the DMG kept as an artifact. With "publish" ticked it publishes the
@@ -13,7 +14,7 @@
 # (ADR 0012, Promotion). The release pull request is a nightly's commit plus
 # knope's release commit; the decide job finds that head
 # (release-commit.sh), checks it with check-promoted.sh, and the build and
-# publish jobs check it out, so knope tags it. "skip_soak", for a security
+# publish jobs check it out, so the publish job tags it. "skip_soak", for a security
 # fix, drops the 2 hours but still needs the nightly.
 #
 # Secrets, in the `release` environment, which the owner limits to main:
@@ -258,11 +259,12 @@ jobs:
         if: always()
         run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2> /dev/null || true
 
-  # knope's release binary runs on Linux runners; the DMG comes over as an
-  # artifact.
+  # Creates the stable GitHub release on Linux from the built DMG artifact
+  # with a linked Announcements discussion (knope has no discussion_category_name).
   publish:
     permissions:
       contents: write
+      discussions: write
     needs: [decide, build]
     if: github.event_name != 'workflow_dispatch' || inputs.publish
     runs-on: ubuntu-latest
@@ -270,27 +272,35 @@ jobs:
     concurrency: release-publish
     timeout-minutes: 15
     steps:
-      # knope tags v<version> at the checked-out commit, the one built.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5.1.0  # zizmor: ignore[artipacked] this job pushes with the persisted credentials
+      # gh release create tags v<version> at this checked-out commit, the one built.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
           ref: ${{ needs.decide.outputs.ref }}
       - name: Is this the commit decide checked?
         env:
           COMMIT: ${{ needs.decide.outputs.commit }}
         run: test "$(git rev-parse HEAD)" = "$COMMIT"
+      # Load the release-notes renderer and footer from the workflow revision so
+      # promoting a nightly older than this script still renders notes cleanly.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          path: .release-tools
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            .github/scripts/release-notes.sh
+            .github/release-footer.md
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release
           path: target
-      - uses: knope-dev/action@19617851f9f13ab2f27a05989c55efb18aca3675 # v2.1.2
-        with:
-          version: 0.23.0
 
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-          GITHUB_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.build.outputs.version }}
         run: |
           set -euo pipefail
@@ -323,15 +333,26 @@ jobs:
             fi
             sed -i "s/^  sha256 \".*\"/  sha256 \"$sha\"/" target/agent-screen.rb
           else
-            knope release --verbose
-            # knope titles a release by version and date; add the name and
-            # how to install.
-            notes="$(gh release view "v$VERSION" --json body --jq .body)"
-            printf '%s\n\n%s\n' "$notes" "$(cat .github/release-footer.md)" > "$RUNNER_TEMP/notes.md"
-            gh release edit "v$VERSION" --title "Agent Screen $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
-            # The feed installed apps check, signed for this DMG.
+            # Build notes from the promoted checkout's CHANGELOG.md using the
+            # workflow revision's renderer and footer, then create the release
+            # with --discussion-category "Announcements" so GitHub creates and
+            # links the discussion on publish.
+            .release-tools/.github/scripts/release-notes.sh \
+              "$VERSION" CHANGELOG.md .release-tools/.github/release-footer.md \
+              > "$RUNNER_TEMP/notes.md"
+            gh release create "v$VERSION" "target/AgentScreen-$VERSION.dmg" \
+              --target "$(git rev-parse HEAD)" \
+              --title "Agent Screen $VERSION" \
+              --notes-file "$RUNNER_TEMP/notes.md" \
+              --discussion-category "Announcements"
+            # Upload the Sparkle feed first so a failed verification never
+            # leaves a published release without appcast.xml (#284).
             upload_appcast
           fi
+          rm -rf .release-tools
+          discussion_url="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$VERSION" --jq '.discussion_url // ""')"
+          [[ -n "$discussion_url" ]] || { echo "::error::v$VERSION published without a linked Announcements discussion. Attach one with: gh release edit \"v$VERSION\" --discussion-category Announcements"; exit 1; }
+          echo "Linked release discussion: $discussion_url"
           # What users download must be what the cask names.
           rm -rf "$RUNNER_TEMP/check"
           gh release download "v$VERSION" --pattern '*.dmg' --dir "$RUNNER_TEMP/check"

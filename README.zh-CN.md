@@ -23,7 +23,6 @@ agent 在独立的虚拟显示器里操作你本机的真实 app，你照常使�
 
 [![Latest release](https://img.shields.io/github/v/release/Fanzzzd/agent-screen?label=release)](https://github.com/Fanzzzd/agent-screen/releases/latest)
 [![CI](https://github.com/Fanzzzd/agent-screen/actions/workflows/ci.yml/badge.svg)](https://github.com/Fanzzzd/agent-screen/actions/workflows/ci.yml)
-[![macOS 15 or later](https://img.shields.io/badge/macOS-15%2B-lightgrey)](#安装)
 [![MIT license](https://img.shields.io/github/license/Fanzzzd/agent-screen)](LICENSE)
 
 </div>
@@ -34,7 +33,7 @@ brew trust fanzzzd/agent-screen
 brew install --cask agent-screen
 ```
 
-支持 macOS 15（Sequoia）及以上 · 也可[下载经公证的 DMG](https://agentscreen.app/download) · 打开 Agent Screen，在设置里点击 **一键接入全部（Connect All Detected）**（详见[安装](#安装)）。
+也可[下载经公证的 DMG](https://agentscreen.app/download) · 打开 Agent Screen，在设置里点击 **一键接入全部（Connect All Detected）**（详见[安装](#安装)）。
 
 ![你在编辑器和电子表格里照常工作，而传统 agent 会抢走你的指针。Agent Screen 把每个 agent 放到各自独立的显示器上，你的指针纹丝不动。当某个 agent 需要登录求助时，你点进去接手、完成登录再交还给它。](docs/media/demo.gif)
 
@@ -81,7 +80,7 @@ brew install --cask agent-screen
 
 ## 安装
 
-1. **安装应用。** 使用开头的 Homebrew 命令安装（`brew trust` 用于信任第三方 tap），或[下载经公证的 DMG](https://agentscreen.app/download)，打开后将 Agent Screen 拖入 `/Applications`。应用空闲时会通过 Sparkle 自动更新。如果在“设置（更新）”中切换到 **Nightly**，应用会在 `main` 变更后几小时内获取最新构建（正式版即由这些构建晋升）；切回 **Stable** 则会在下个正式版发布时回到稳定通道。
+1. **安装应用。** 需要 macOS 15 或更高版本。使用开头的 Homebrew 命令安装（`brew trust` 用于信任第三方 tap），或[下载经公证的 DMG](https://agentscreen.app/download)，打开后将 Agent Screen 拖入 `/Applications`。应用空闲时会通过 Sparkle 自动更新。如果在“设置（更新）”中切换到 **Nightly**，应用会在 `main` 变更后几小时内获取最新构建（正式版即由这些构建晋升）；切回 **Stable** 则会在下个正式版发布时回到稳定通道。
 
 2. **授予权限。** 打开 Agent Screen，允许 **辅助功能（Accessibility）** 与 **录屏与系统录音（Screen & System Audio Recording）** 权限。
 
@@ -150,7 +149,7 @@ brew install --cask agent-screen
 
 ## 平台与路线图
 
-- **macOS（现已可用）。** 目前支持 macOS 15 及以上版本。
+- **macOS（现已可用）。** 通过 Homebrew 或经公证的 DMG 安装，详见[安装](#安装)。
 
 - **Linux（Beta）。** 为每个 agent 运行独立的无头 Wayland 合成器（`sway`）以及隔离的 D-Bus/AT-SPI2 总线、Web Preview 和 GPUI 桌面查看器，支持 GNOME、KDE、Sway、Hyprland 与 X11。安装步骤、架构说明与 Beta 限制见 [docs/linux.md](docs/linux.md)。
 
@@ -158,7 +157,7 @@ brew install --cask agent-screen
 
 ## 文档与开发
 
-[CONTEXT.md](CONTEXT.md)（领域概念） · [ARCHITECTURE.md](ARCHITECTURE.md)（架构与取舍） · [docs/clients.md](docs/clients.md)（MCP 客户端） · [docs/linux.md](docs/linux.md)（Linux Beta） · [docs/aerospace.md](docs/aerospace.md)（AeroSpace） · [docs/REPORTING_BUGS.md](docs/REPORTING_BUGS.md)（问题排查） · [CHANGELOG.md](CHANGELOG.md)（更新日志）
+[CONTEXT.md](CONTEXT.md)（领域概念） · [ARCHITECTURE.md](ARCHITECTURE.md)（架构与取舍） · [docs/clients.md](docs/clients.md)（MCP 客户端） · [docs/linux.md](docs/linux.md)（Linux Beta） · [docs/aerospace.md](docs/aerospace.md)（AeroSpace） · [docs/REPORTING_BUGS.md](docs/REPORTING_BUGS.md)（问题排查） · [CHANGELOG.md](CHANGELOG.md)（更新日志） · [llms.txt](https://agentscreen.app/llms.txt) / [llms-full.txt](https://agentscreen.app/llms-full.txt)（LLM 参考）
 
 如需从源码构建，请先安装 Rust，然后运行 `apps/macos/scripts/install.sh`。详见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) 与 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
