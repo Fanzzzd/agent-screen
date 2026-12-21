@@ -634,6 +634,56 @@ fn a_window_still_waiting_is_resolved_or_reported() {
 }
 
 #[test]
+fn a_hidden_app_at_its_deadline_gets_one_recovery_attempt() {
+    assert_eq!(step(tick(31, true, false)), Step::Recover);
+    assert_eq!(
+        step(tick(31, true, true)),
+        Step::Recover,
+        "a window seen while its app stayed hidden is not a confirmed placement"
+    );
+    assert_eq!(
+        step(Tick {
+            waiting: true,
+            ..tick(61, true, true)
+        }),
+        Step::Recover,
+        "the app could not describe its hidden window before the resolution deadline"
+    );
+    assert_eq!(
+        step(Tick {
+            theirs: true,
+            ..tick(31, true, true)
+        }),
+        Step::Stop,
+        "the user hid a placed app or owns its hidden window"
+    );
+    assert_eq!(
+        step(Tick {
+            waiting: true,
+            theirs: true,
+            ..tick(61, true, true)
+        }),
+        Step::GiveUp,
+        "a user's hidden window is still reported, not moved"
+    );
+    assert_eq!(
+        step(Tick {
+            started: false,
+            ..tick(61, true, false)
+        }),
+        Step::Stop
+    );
+    assert_eq!(
+        step(Tick {
+            waiting: true,
+            ..tick(61, false, true)
+        }),
+        Step::GiveUp,
+        "a visible window the app still cannot describe stays reported as before"
+    );
+}
+
+#[test]
 fn a_window_the_app_doesnt_answer_for_is_unanswered() {
     assert_eq!(
         role(Listing::TimedOut),

@@ -270,7 +270,8 @@ fn clean_up_after_last_launch() {
     // An app that died making a display left new displays extending.
     mac::display::restore_connect_policy();
     // One killed, or crashed past the panic hook, left its claim file.
-    mac::claims::sweep_dead();
+    mac::aerospace::claims::sweep_dead();
+    mac::omniwm::sweep_dead();
     // A crash, or a quit that wasn't clean, of the last launch: the crash
     // card offers to report it.
     crash::at_launch();
@@ -329,6 +330,7 @@ fn start_app(cx: &mut App, reopen_setup: bool) {
     // the user through System Settings directly.
     mac::permissions::screen_recording_at_launch();
     mac::ax::set_global_timeout();
+    mac::omniwm::start();
     register_layer_hooks();
     let core = cx.new(core::Core::new);
     core::watch_alerts(core.clone(), cx);

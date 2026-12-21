@@ -2,6 +2,7 @@
 
 mod execute;
 mod find_ours;
+mod first_window;
 mod open_window;
 pub(super) mod plan;
 pub(super) mod running;

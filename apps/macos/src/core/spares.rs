@@ -419,11 +419,16 @@ impl Core {
         let first = if instance.is_some() { 10_001 } else { 1 };
         let serial = display::Serial::lease(first, size);
         let number = serial.get() + 1 - first;
-        let name = match instance {
-            Some(instance) => format!("Agent Screen {instance} {number}"),
-            None => format!("Agent Screen {number}"),
-        };
+        let nonce = crate::mac::omniwm::nonce();
+        let name = display_name(instance.as_deref(), number, &nonce);
         (serial, name)
+    }
+}
+
+fn display_name(instance: Option<&str>, number: u32, nonce: &str) -> String {
+    match instance {
+        Some(instance) => format!("Agent Screen {instance} {number} {nonce}"),
+        None => format!("Agent Screen {number} {nonce}"),
     }
 }
 
@@ -644,4 +649,18 @@ pub(super) fn evacuate_spare_windows(spares: &[DisplayId]) {
         }
     }
     BACKOFF.lock().retain(|wid, _| present.contains(wid));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::display_name;
+
+    #[test]
+    fn a_display_name_keeps_the_prefix_and_adds_the_fresh_nonce() {
+        assert_eq!(display_name(None, 2, "7C4BE19A"), "Agent Screen 2 7C4BE19A");
+        assert_eq!(
+            display_name(Some("e2e"), 12, "7C4BE19A"),
+            "Agent Screen e2e 12 7C4BE19A"
+        );
+    }
 }

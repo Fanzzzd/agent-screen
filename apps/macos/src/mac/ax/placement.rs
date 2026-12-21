@@ -37,6 +37,9 @@ pub(crate) enum MoveError {
     /// claimed there.
     #[error("the window is still on an Agent Display")]
     StillOnAgentDisplay,
+    /// The other window manager did not acknowledge the claim before the move.
+    #[error("the window manager did not confirm its claim: {0}")]
+    ClaimNotApplied(String),
 }
 
 impl MoveError {
@@ -102,13 +105,81 @@ pub(crate) fn move_into_if(
     move_element_into_if(&window, bounds, &still_valid)
 }
 
-/// Move every window of `pid` into `bounds`; how many there were.
-pub(crate) fn move_all_into(pid: i32, bounds: Rect) -> usize {
-    elements_attribute(&application(pid), "AXWindows")
-        .iter()
-        .filter(|w| string_attribute(w, "AXRole").as_deref() == Some("AXWindow"))
-        .filter(|w| move_element_into(w, bounds).is_ok())
-        .count()
+/// Outcome of moving every eligible `AXWindow` of a process into `bounds`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MoveAllOutcome {
+    /// Window IDs of eligible `AXWindow` elements that moved successfully.
+    pub(crate) moved: Vec<u32>,
+    /// Eligible `AXWindow` elements whose move failed or lacked a window ID.
+    pub(crate) failed: usize,
+    /// Elements in `AXWindows` whose `AXRole` could not be read yet.
+    pub(crate) undescribed: usize,
+    /// True when `still_valid()` turned false and cancelled placement.
+    pub(crate) cancelled: bool,
+}
+
+impl MoveAllOutcome {
+    /// True only when at least one eligible window moved and no window failed,
+    /// stayed undescribed, or was cancelled.
+    pub(crate) fn is_complete(&self) -> bool {
+        !self.cancelled && self.failed == 0 && self.undescribed == 0 && !self.moved.is_empty()
+    }
+
+    /// True when `AXWindows` exposed any moved, failed, or undescribed window.
+    pub(crate) fn saw_window(&self) -> bool {
+        self.failed > 0 || self.undescribed > 0 || !self.moved.is_empty()
+    }
+}
+
+/// Move every window of `pid` into `bounds`, re-checking `still_valid()` before
+/// each window and before each AX write so an ended display or Takeover never
+/// moves a window.
+pub(crate) fn move_all_into_if(
+    pid: i32,
+    bounds: Rect,
+    still_valid: &dyn Fn() -> bool,
+) -> MoveAllOutcome {
+    if !still_valid() {
+        return MoveAllOutcome {
+            cancelled: true,
+            ..MoveAllOutcome::default()
+        };
+    }
+    let mut outcome = MoveAllOutcome::default();
+    for w in elements_attribute(&application(pid), "AXWindows") {
+        if !still_valid() {
+            outcome.cancelled = true;
+            break;
+        }
+        match string_attribute(&w, "AXRole").as_deref() {
+            Some("AXWindow") => {}
+            Some(_) => continue,
+            None => {
+                outcome.undescribed += 1;
+                continue;
+            }
+        }
+        match move_element_into_if(&w, bounds, still_valid) {
+            Ok(()) => match window_id(&w) {
+                Some(id) => outcome.moved.push(id),
+                None => outcome.failed += 1,
+            },
+            Err(MoveError::Cancelled) => {
+                outcome.cancelled = true;
+                break;
+            }
+            Err(MoveError::ClaimNotApplied(_)) => {
+                outcome.failed += 1;
+                if crate::mac::claims::confirm_deadline()
+                    .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                {
+                    break;
+                }
+            }
+            Err(_) => outcome.failed += 1,
+        }
+    }
+    outcome
 }
 
 /// Center a window element inside `bounds`, shrunk to fit, unless a pop-up
@@ -224,7 +295,12 @@ fn move_element_with(
     if !still_valid() {
         return Err(MoveError::Cancelled);
     }
-    let claim = id.map(|id| crate::mac::claims::moving_into(id, bounds));
+    let claim = match id {
+        Some(id) => {
+            Some(crate::mac::claims::moving_into(id, bounds).map_err(MoveError::ClaimNotApplied)?)
+        }
+        None => None,
+    };
     if claim == Some(MoveClaim::Refuse) {
         return Err(MoveError::Rejected);
     }

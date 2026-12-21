@@ -203,6 +203,11 @@ pub(super) async fn frame_window(
         }
         Ok(())
     })?;
+    core.update(cx, |c, _| {
+        if let Some(d) = c.displays.get_mut(id) {
+            _ = d.set_pending_recovery(target.window_id, false);
+        }
+    });
     if forwarder.agent_stopped() {
         return Err(ControlError::takeover(format!(
             "the user took over display {id}; the window was not raised. Call wait_for_control to wait until they hand it back."
@@ -411,7 +416,7 @@ pub(super) async fn list_windows(
     // why: minimized, their app hidden, or on another Space.
     let recorded: Vec<_> = records.values().map(|r| r.target).collect();
     let recorded_ids: std::collections::HashSet<u32> = records.keys().copied().collect();
-    let (shown, away, system) = off(cx, move || {
+    let (shown, away, system, on_screen) = off(cx, move || {
         let shown = windows::on_display(id);
         let ids = shown.iter().map(|w| w.target.window_id).collect();
         let away = windows::held_off_screen(id, &recorded, &ids, &not_its);
@@ -428,7 +433,8 @@ pub(super) async fn list_windows(
             })
             .map(|w| w.target.window_id)
             .collect();
-        (shown, away, system)
+        let on_screen = cg::on_screen_ids();
+        (shown, away, system, on_screen)
     })
     .await;
     let advice: Vec<String> = away
@@ -436,6 +442,8 @@ pub(super) async fn list_windows(
         .filter_map(|(w, p)| p.advice(i64::from(w.target.window_id), id))
         .map(|advice| format!("{advice}."))
         .collect();
+    let pending_by_pid = pending_recovery_groups(&records);
+    let active_pending = off(cx, move || live_pending_windows(pending_by_pid)).await;
     let away_json = away.iter().filter_map(|(w, p)| {
         let mut json = w.off_screen_json(p.off_screen()?);
         let record = records.get(&w.target.window_id);
@@ -446,6 +454,11 @@ pub(super) async fn list_windows(
         };
         json["origin"] = json!(record.map_or(unrecorded, |r| r.origin.as_str()));
         json["disposition"] = json!(record.and_then(|r| r.disposition).map(Disposition::as_str));
+        if record.is_some_and(|r| r.pending_recovery)
+            && active_pending.contains(&w.target.window_id)
+        {
+            json["pendingRecovery"] = json!(true);
+        }
         Some(json)
     });
     // A turn other than `use` on the window's row (ADR 0030).
@@ -492,14 +505,91 @@ pub(super) async fn list_windows(
         "scale": scale,
         "autonomyMode": crate::autonomy::mode().as_str(),
     });
+    let pending_recovery = pending_recovery_entries(&records, &active_pending, &on_screen, id);
     // list_windows shows the reply as it is: the note says it.
     let mut notes = Vec::new();
     notes.extend(advice);
     notes.extend(system_notes);
+    if !pending_recovery.is_empty() {
+        notes.extend(
+            pending_recovery
+                .iter()
+                .filter_map(|entry| entry["instruction"].as_str().map(str::to_owned)),
+        );
+        reply["pendingRecovery"] = json!(pending_recovery);
+    }
     if !notes.is_empty() {
         reply["note"] = json!(notes.join(" "));
     }
     Ok(reply)
+}
+
+fn pending_recovery_groups(
+    records: &std::collections::BTreeMap<u32, crate::model::Record>,
+) -> std::collections::HashMap<i32, std::collections::HashSet<u32>> {
+    records
+        .iter()
+        .filter(|(_, record)| record.pending_recovery)
+        .fold(
+            std::collections::HashMap::new(),
+            |mut grouped, (window, record)| {
+                grouped
+                    .entry(record.target.pid)
+                    .or_default()
+                    .insert(*window);
+                grouped
+            },
+        )
+}
+
+fn live_pending_windows(
+    pending_by_pid: std::collections::HashMap<i32, std::collections::HashSet<u32>>,
+) -> std::collections::HashSet<u32> {
+    let mut active = std::collections::HashSet::new();
+    for (pid, pending) in pending_by_pid {
+        // SAFETY: kill with signal 0 only checks whether the named PID exists.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            continue;
+        }
+        match ax::windows_quick_status(pid) {
+            Some(status) if !status.incomplete => {
+                active.extend(
+                    status
+                        .windows
+                        .into_iter()
+                        .filter(|w| w.role != ax::QuickRole::Other && pending.contains(&w.id))
+                        .map(|w| w.id),
+                );
+            }
+            Some(_) | None => active.extend(pending),
+        }
+    }
+    active
+}
+
+fn pending_recovery_entries(
+    records: &std::collections::BTreeMap<u32, crate::model::Record>,
+    active_pending: &std::collections::HashSet<u32>,
+    on_screen: &std::collections::HashSet<u32>,
+    id: DisplayId,
+) -> Vec<Value> {
+    records
+        .iter()
+        .filter(|(window, record)| {
+            record.pending_recovery
+                && active_pending.contains(window)
+                && !on_screen.contains(window)
+        })
+        .map(|(window, record)| {
+            json!({
+                "windowId": window,
+                "pid": record.target.pid,
+                "instruction": format!(
+                    "Call place_window with window_id {window} to bring this hidden window onto display {id}; Agent Screen shows its app only after placement is confirmed."
+                ),
+            })
+        })
+        .collect()
 }
 
 pub(super) async fn set_disposition(

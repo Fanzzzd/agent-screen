@@ -103,3 +103,20 @@ fn a_restored_record_reaches_the_owner_snapshot() {
     d.restore_record_on_if(7, 50, None, None);
     assert_eq!(sink.read().unwrap().get(&50), None);
 }
+
+#[test]
+fn a_pending_recovery_marks_a_record_until_it_is_claimed_or_cleared() {
+    let mut d = two_of_one_session();
+    d.claim_on(7, launched(60), Origin::Launched, None);
+    let before = d.get(7).unwrap().record_serial(60).unwrap();
+    let display = d.get_mut(7).unwrap();
+    assert!(display.set_pending_recovery(60, true));
+    assert!(display.records[&60].pending_recovery);
+    assert!(display.record_serial(60).unwrap() > before);
+    assert!(!display.set_pending_recovery(61, true));
+    d.claim_on(7, launched(60), Origin::Launched, None);
+    assert!(!d.get(7).unwrap().records[&60].pending_recovery);
+    assert!(d.get_mut(7).unwrap().set_pending_recovery(60, true));
+    assert!(d.get_mut(7).unwrap().set_pending_recovery(60, false));
+    assert!(!d.get(7).unwrap().records[&60].pending_recovery);
+}

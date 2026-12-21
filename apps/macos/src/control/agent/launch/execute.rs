@@ -1,5 +1,10 @@
 //! Starts or finds the target process and arms its window catch.
 
+use super::first_window::{
+    Placement, ReservationOutcome, ShowOnDisplay, ValidityCheck, hide_while_starting,
+    launch_validity_guard, reservation_decision, reserve_launch_windows,
+    should_unhide_after_incomplete, show_on_display,
+};
 use super::open_window::open_window;
 use super::running::{note_launching, spawn_piped_browser, unclaim_and_already_running};
 use super::watch::LATE_WINDOW_WAIT;
@@ -54,6 +59,10 @@ impl ProcessOrigin {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one launch handshake orders reservation, cold start, catching, and window opening"
+)]
 pub(super) async fn launch_now(
     core: &Entity<Core>,
     id: DisplayId,
@@ -136,6 +145,30 @@ pub(super) async fn launch_now(
     if !s.was_running {
         claim_cold_start(core, id, pid, start, cx);
     }
+    let still_valid = launch_validity_guard(core, id, pid, started, cx);
+    // NSApp.activate can unhide a launching app while a provider wait or the
+    // catch is still pending. Start hiding before waiting for admission.
+    let hide = !s.was_running && !windowless;
+    let mut hide_guard =
+        hide.then(|| hide_while_starting(pid, std::sync::Arc::clone(&still_valid), cx));
+    // The process is known now; a window from `open` may already exist, but
+    // hidden. The provider's owner reservation covers windows created from
+    // here on, and the exact-window claim still gates moving any window. Only
+    // an explicit OmniWM refusal aborts the launch; transient unavailability
+    // logs and falls through so provider disappearance does not break launches.
+    let _window_owner = match reservation_decision(
+        reserve_launch_windows(pid, windowless, cx).await,
+        name,
+        hide,
+    ) {
+        ReservationOutcome::Continue(owner) => owner,
+        ReservationOutcome::Fail(message) => {
+            if let Some(guard) = hide_guard.take() {
+                guard.stop().await;
+            }
+            return Err(ControlError::failed(message));
+        }
+    };
     // A starting app takes accessibility observers only once it has set
     // up; until then, try again, and move any window that beats it.
     let catching = Catching {
@@ -143,13 +176,13 @@ pub(super) async fn launch_now(
         process_origin: &process_origin,
         single_instance_risk,
         before: &s.before,
-        // `open -j` starts an app hidden; one Agent Screen started itself
-        // is hidden as soon as it can be, so its first window doesn't
-        // draw on the user's screen.
-        hide: spawned.is_some() && !windowless,
+        // `open -j` starts a new app hidden; it is hidden again if the app
+        // activates itself, so its first window doesn't draw on the user's screen.
+        hide,
         asked_for_window: s.asked_for_window,
         bounds: s.bounds,
         pid,
+        still_valid: std::sync::Arc::clone(&still_valid),
     };
     let catch = catching.run(catch, cx).await;
     tracing::debug!(
@@ -158,11 +191,47 @@ pub(super) async fn launch_now(
         catch.is_some()
     );
     if single_instance_risk && off(cx, process_origin.quit_check(pid)).await {
+        if let Some(guard) = hide_guard.take() {
+            guard.stop().await;
+        }
         return unclaim_and_already_running(core, id, pid, name, &s.instances_before, cx).await;
     }
     // Started hidden: once its windows sit on the display, show them there.
     if !s.was_running && !windowless {
-        show_on_display(pid, s.bounds, cx).await;
+        let placement = show_on_display(
+            ShowOnDisplay {
+                pid,
+                bounds: s.bounds,
+                display: s.catcher.id,
+                before: s.before.clone(),
+                tabs: s.catcher.tabs.clone(),
+                attempts: super::first_window::PLACEMENT_ATTEMPTS,
+                budget: super::first_window::PLACEMENT_BUDGET,
+            },
+            hide_guard.take(),
+            std::sync::Arc::clone(&still_valid),
+            cx,
+        )
+        .await;
+        if matches!(placement, Placement::Incomplete { .. }) {
+            let check = std::sync::Arc::clone(&still_valid);
+            off(cx, move || {
+                let provider_confirmation = crate::mac::claims::requires_confirmation();
+                let has_normal_window = cg::has_normal_window(pid);
+                if should_unhide_after_incomplete(
+                    placement,
+                    provider_confirmation,
+                    has_normal_window,
+                ) && check()
+                {
+                    app::unhide(pid);
+                }
+            })
+            .await;
+            tracing::debug!(
+                "launch: {name} (pid {pid}) had no confirmed window after initial placement; continuing to open_window"
+            );
+        }
     }
 
     open_window(
@@ -504,6 +573,7 @@ struct Catching<'a> {
     asked_for_window: bool,
     bounds: crate::model::Rect,
     pid: i32,
+    still_valid: ValidityCheck,
 }
 
 impl Catching<'_> {
@@ -514,8 +584,11 @@ impl Catching<'_> {
     ) -> Option<crate::mac::catch::Catch> {
         let (pid, bounds, hide, asked_for_window) =
             (self.pid, self.bounds, self.hide, self.asked_for_window);
+        let id = self.catcher.id;
+        let deadline = Instant::now() + super::first_window::PLACEMENT_BUDGET;
         for _ in 0..100 {
             if catch.is_some()
+                || !(self.still_valid)()
                 || self.single_instance_risk && off(cx, self.process_origin.quit_check(pid)).await
             {
                 break;
@@ -523,8 +596,13 @@ impl Catching<'_> {
             catch = self.catcher.start(pid).await;
             let seen = self.before.clone();
             let tabs = self.catcher.tabs.clone();
+            let check = std::sync::Arc::clone(&self.still_valid);
             cx.background_executor()
                 .spawn(async move {
+                    if !check() {
+                        return;
+                    }
+                    let _budget = crate::mac::claims::confirm_before(deadline);
                     if hide && !app::is_hidden(pid) {
                         app::hide(pid);
                     }
@@ -534,10 +612,17 @@ impl Catching<'_> {
                         for window_id in cg::on_screen_ids_where(|p, layer, bounds| {
                             p == pid && layer == 0 && bounds.width > 40.0 && bounds.height > 40.0
                         }) {
+                            if !check() || Instant::now() >= deadline {
+                                break;
+                            }
                             if !seen.contains(&window_id)
                                 && !tabs.blocks(WindowTarget { pid, window_id })
-                                && let Err(e) =
-                                    ax::move_into(WindowTarget { pid, window_id }, bounds)
+                                && crate::mac::claims::claim(window_id, id)
+                                && let Err(e) = ax::move_into_if(
+                                    WindowTarget { pid, window_id },
+                                    bounds,
+                                    &*check,
+                                )
                             {
                                 tracing::debug!("launch: couldn't move window {window_id} of pid {pid} into place: {e:?}");
                             }
@@ -553,28 +638,6 @@ impl Catching<'_> {
         }
         catch
     }
-}
-
-async fn show_on_display(pid: i32, bounds: crate::model::Rect, cx: &mut AsyncApp) {
-    for _ in 0..150 {
-        // Browsers show themselves as they start, which draws their
-        // first window on the user's screen: hide them again until it
-        // sits on the display.
-        let moved = off(cx, move || {
-            if !app::is_hidden(pid) {
-                app::hide(pid);
-            }
-            ax::move_all_into(pid, bounds)
-        })
-        .await;
-        if moved > 0 {
-            break;
-        }
-        cx.background_executor()
-            .timer(Duration::from_millis(20))
-            .await;
-    }
-    off(cx, move || app::unhide(pid)).await;
 }
 
 /// One launch's process watch, shared by the scan before the launch and the

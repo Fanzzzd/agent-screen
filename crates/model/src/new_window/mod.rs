@@ -306,8 +306,8 @@ pub fn watch(on: On, decided: bool, role: Role, seen: Seen) -> Watch {
 pub enum Step {
     /// The display ended, or the app is no longer one it started, as once
     /// the user takes a window of it back: every window of the app is the
-    /// user's, and the watch ends. Or the cold start is over, with no
-    /// window waiting.
+    /// user's, and the watch ends. Or the cold start is over while the app
+    /// is visible, with no window waiting.
     Stop,
     /// The app finished starting hidden, as an Electron development build
     /// does after the launch showed it, so its windows are listed nowhere:
@@ -322,8 +322,13 @@ pub enum Step {
     /// Past the cold start: look only at the windows still waiting for
     /// the app to say what they are.
     Resolve,
+    /// The cold start ended while the app is hidden with no confirmed
+    /// placement, or a hidden app's window is still undescribed at its
+    /// deadline. None of its windows is the user's: try one recovery.
+    Recover,
     /// Past `RESOLVE_BY`: leave the windows still waiting where they are,
-    /// and tell the agent.
+    /// and tell the agent. A hidden app with no confirmed placement takes
+    /// `Recover` instead.
     GiveUp,
 }
 
@@ -344,7 +349,7 @@ pub struct Tick {
     /// seen one.
     pub shown: bool,
     /// A window of the hidden app is the user's: they made it, took it
-    /// back, or it was left with them undecided.
+    /// back, left it undecided, or hid the app after a confirmed placement.
     pub theirs: bool,
     /// Windows wait for the app to say what they are.
     pub waiting: bool,
@@ -355,9 +360,19 @@ pub fn step(t: Tick) -> Step {
     if !t.started {
         Step::Stop
     } else if t.elapsed >= RESOLVE_BY {
-        if t.waiting { Step::GiveUp } else { Step::Stop }
+        if t.hidden && !t.theirs {
+            Step::Recover
+        } else if t.waiting {
+            Step::GiveUp
+        } else {
+            Step::Stop
+        }
     } else if past && !t.waiting {
-        Step::Stop
+        if t.hidden && !t.theirs {
+            Step::Recover
+        } else {
+            Step::Stop
+        }
     } else if t.hidden {
         if t.shown || t.theirs || past {
             Step::Skip

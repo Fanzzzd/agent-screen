@@ -191,6 +191,7 @@ impl VirtualDisplay {
         serial: Serial,
         others: &[u32],
         before: &[arrangement::Screen],
+        mut reservations: crate::mac::claims::DisplayClaims,
     ) -> Result<Self, NotMade> {
         // No mirror to flash the user's screen: WindowServer extends onto
         // a new display with no stored arrangement until this returns.
@@ -198,7 +199,7 @@ impl VirtualDisplay {
         let first = serial.1;
         let mut serial = Some(serial);
         let mut twinned: Vec<Self> = Vec::new();
-        for _ in 0..3u32 {
+        for attempt in 0..3u32 {
             // The next display, a unit-twin retry's included, would get a
             // unit number macOS put on the user's screen before.
             if let Some(why) = creation_refusal() {
@@ -207,14 +208,28 @@ impl VirtualDisplay {
                 }
                 return Err(NotMade::Refused(why));
             }
-            let lease = serial
-                .take()
-                .unwrap_or_else(|| Serial::lease(first, (width, height)));
+            let lease = if let Some(lease) = serial.take() {
+                lease
+            } else {
+                let lease = Serial::lease(first, (width, height));
+                reservations = crate::mac::claims::reserve_display(name, lease.get())
+                    .map_err(NotMade::Refused)?;
+                lease
+            };
+            if attempt == 0 && !reservations.serial_matches(lease.get()) {
+                return Err(NotMade::Refused(
+                    "a display claim reservation does not name this display".into(),
+                ));
+            }
             let number = lease.get();
             let mut display =
                 Self::create_once(name, width, height, number).ok_or(NotMade::MacRefused)?;
             display.serial = Some(lease);
-            crate::lifecycle::note("created", display.id, &format!("serial={number}"));
+            let display_id = display.id;
+            // Claim it before any provider wait, then recover a display that
+            // landed on the user's screen before that wait can block.
+            crate::mac::claims::add_display(display_id);
+            crate::lifecycle::note("created", display_id, &format!("serial={number}"));
             twinned.push(display);
             // Every display of this call: macOS may mirror an earlier one
             // once a later one comes, as it did display 65 (#220).
@@ -222,6 +237,8 @@ impl VirtualDisplay {
                 return Err(NotMade::OnUser { unit });
             }
             let display = twinned.pop().expect("just pushed");
+            crate::mac::claims::confirm_display(&mut reservations, display_id)
+                .map_err(NotMade::Refused)?;
             // macOS keeps the resolution last used for a display's serial,
             // and serials repeat across launches: a display that once ran
             // at another size comes back at it, maybe at 1x, and shows
@@ -316,7 +333,6 @@ impl VirtualDisplay {
             if id == 0 {
                 return None;
             }
-            super::claims::add_display(id);
             crate::mac::app::remember_screen_name(id, name);
             Some(Self {
                 id,
@@ -498,6 +514,13 @@ async fn create_parked_inner(
     others: Vec<u32>,
     spare: Option<SpareCheck>,
 ) -> Result<VirtualDisplay, Option<String>> {
+    let reservations = match crate::mac::claims::reserve_display(&name, serial.get()) {
+        Ok(reservations) => reservations,
+        Err(why) => {
+            tracing::warn!("not making {name}: {why}");
+            return Err(Some(why));
+        }
+    };
     // Creation and parking share the display worker. Otherwise two new
     // displays can choose positions from an incomplete set of origins.
     configure(move || {
@@ -518,7 +541,15 @@ async fn create_parked_inner(
             None => None,
         };
         let made = create_if_idle(spare.map(|(_, check)| check), || {
-            VirtualDisplay::create(&name, width, height, serial, &others, &before_screens)
+            VirtualDisplay::create(
+                &name,
+                width,
+                height,
+                serial,
+                &others,
+                &before_screens,
+                reservations,
+            )
         })
         .ok_or(None)?;
         let parked = made.and_then(|made| park_owned(made, others, &before, &before_screens, true));

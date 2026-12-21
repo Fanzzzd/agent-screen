@@ -1,6 +1,6 @@
 # Agent Screen with AeroSpace
 
-Only for AeroSpace users. Without a window manager, nothing here applies.
+Only for AeroSpace users. Without a window manager, nothing here applies. If you prefer OmniWM, see [docs/omniwm.md](omniwm.md).
 
 Stock AeroSpace treats agent displays as monitors. It shows one of your workspaces on each new agent display, and it files an agent's new window in your focused workspace, so the window can pass over your screen for a frame or two before Agent Screen moves it. Agent Screen moves your workspaces back to the monitors they were on.
 

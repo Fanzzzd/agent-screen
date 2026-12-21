@@ -197,6 +197,9 @@ pub struct Record {
     /// later regathers leave it where it is until it is home or placed here
     /// again (`regather`).
     pub left: bool,
+    /// The hidden window this display started has no confirmed placement.
+    /// `list_windows` exposes it for recovery.
+    pub pending_recovery: bool,
 }
 
 /// Where the Agent Session last pointed or clicked, in display points.

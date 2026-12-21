@@ -100,6 +100,7 @@ impl<H> Displays<H> {
             disposition: None,
             home: None,
             left: false,
+            pending_recovery: false,
         });
         let from_lifetime = self.get(from).map_or(0, |d| d.lifetime);
         let to_lifetime = self.get(to).map_or(0, |d| d.lifetime);

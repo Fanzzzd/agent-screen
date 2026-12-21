@@ -215,34 +215,71 @@ fn input_window(app: &AXUIElement, id: u32) -> Option<Element> {
         })
 }
 
+/// What a quick AX probe read for a window's role.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuickRole {
+    /// Its role reads `AXWindow`.
+    Window,
+    /// `AXRole` could not be read within the quick timeout.
+    Undescribed,
+    /// Its role read as something other than `AXWindow` (such as `AXSheet`).
+    Other,
+}
+
 /// A window as [`windows_quick`] lists it.
 pub(crate) struct QuickWindow {
     pub id: u32,
     pub frame: Option<Rect>,
     /// Its role reads `AXWindow`.
     pub described: bool,
+    pub role: QuickRole,
+}
+
+/// Result of a quick `AXWindows` probe, including whether any element lacked a
+/// readable window ID.
+pub(crate) struct QuickWindows {
+    pub windows: Vec<QuickWindow>,
+    pub incomplete: bool,
+}
+
+/// App `pid`'s windows with their numbers, or None while the app doesn't
+/// answer within 0.15 s, as one whose main thread is busy. Also reports
+/// whether any element in `AXWindows` failed to yield a window ID.
+pub(crate) fn windows_quick_status(pid: i32) -> Option<QuickWindows> {
+    let app = application(pid);
+    input_timeout(&app);
+    let raw = try_elements_attribute(&app, "AXWindows").ok()?;
+    let mut windows = Vec::with_capacity(raw.len());
+    let mut incomplete = false;
+    for w in raw {
+        input_timeout(&w);
+        let Some(id) = window_id(&w) else {
+            incomplete = true;
+            continue;
+        };
+        let role = match string_attribute(&w, "AXRole").as_deref() {
+            Some("AXWindow") => QuickRole::Window,
+            Some(_) => QuickRole::Other,
+            None => QuickRole::Undescribed,
+        };
+        windows.push(QuickWindow {
+            id,
+            frame: frame(&w),
+            described: role == QuickRole::Window,
+            role,
+        });
+    }
+    Some(QuickWindows {
+        windows,
+        incomplete,
+    })
 }
 
 /// App `pid`'s windows with their numbers, or None while the app doesn't
 /// answer within 0.15 s, as one whose main thread is busy. A window whose
 /// number it doesn't give is left out.
 pub(crate) fn windows_quick(pid: i32) -> Option<Vec<QuickWindow>> {
-    let app = application(pid);
-    input_timeout(&app);
-    let windows = try_elements_attribute(&app, "AXWindows").ok()?;
-    Some(
-        windows
-            .into_iter()
-            .filter_map(|w| {
-                input_timeout(&w);
-                Some(QuickWindow {
-                    id: window_id(&w)?,
-                    frame: frame(&w),
-                    described: string_attribute(&w, "AXRole").as_deref() == Some("AXWindow"),
-                })
-            })
-            .collect(),
-    )
+    windows_quick_status(pid).map(|status| status.windows)
 }
 
 pub(crate) fn window_element(target: WindowTarget) -> Option<Element> {

@@ -63,6 +63,7 @@ pub mod menu_press;
 pub mod model;
 pub mod new_window;
 pub mod numbers;
+pub mod omniwm_claims;
 pub mod open_menu;
 pub mod physical_display;
 pub mod placement;

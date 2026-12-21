@@ -408,6 +408,7 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
                 crate::mac::devtools::end_agents(true);
             }
             crate::mac::claims::delete();
+            crate::mac::omniwm::shutdown();
             crate::web::delete_state();
             crate::crash::clean_quit();
             // Every display goes with the process: the log says so, as

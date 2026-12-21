@@ -184,8 +184,13 @@ pub(in crate::control::agent) fn adopt_undescribed(
 /// before it took observers, or while too busy to answer Accessibility, as
 /// WeCom's main window, 3.4 s after its loading window, was. Without a kept
 /// catch yet, it tries for one again. A window the app can't describe yet
-/// waits, up to 60 s from the launch. `shown`: `launch_app` answered with a
-/// window of the app. `launched_at`: when the cold start began.
+/// waits, up to 60 s from the launch. At either deadline a hidden app with
+/// no confirmed placement, or a window it still can't describe, makes one
+/// recovery attempt: place its hidden windows on this display, then show it
+/// only after the frames are confirmed. A failed attempt leaves its windows
+/// marked for `list_windows` and `place_window`. `shown`: `launch_app`
+/// answered with a window of the app. `launched_at`: when the cold start
+/// began.
 #[expect(
     clippy::too_many_arguments,
     reason = "cold-start watcher threads core, display, app metadata, and launch timing"
@@ -202,6 +207,9 @@ pub(in crate::control::agent) fn watch_cold_start(
 ) {
     use agent_screen_model::new_window::{Step, Tick, retries_catch, step};
     let core = core.clone();
+    let Some(lifetime) = core.read_with(cx, |c, _| c.displays.live_generation(id)) else {
+        return;
+    };
     let bounds = cg::display_bounds(id);
     cx.spawn(async move |cx: &mut AsyncApp| {
         // Each window the app didn't describe yet: what was known as it
@@ -212,18 +220,20 @@ pub(in crate::control::agent) fn watch_cold_start(
             cx.background_executor()
                 .timer(Duration::from_millis(150))
                 .await;
-            let started = takes_windows(&core, id, cx)
-                && core.read_with(cx, |c, _| {
-                    c.displays.get(id).is_some_and(|d| d.started.contains(&pid))
-                });
+            let started = core.read_with(cx, |c, _| {
+                c.displays.is_same_live_display(id, lifetime)
+                    && c.displays.get(id).is_some_and(|d| d.started.contains(&pid))
+            });
             let hidden = off(cx, move || app::is_hidden(pid)).await;
-            // Only asked when it would move the hidden app's windows.
-            let theirs = hidden && !shown && {
+            // Only asked when it would move the hidden app's windows. A real
+            // user action since the launch also makes its hidden state theirs.
+            let theirs = hidden && {
                 let users = core.update(cx, |c, _| users_windows(c, id));
                 off(cx, move || {
-                    ax::elements_attribute(&ax::application(pid), "AXWindows")
-                        .iter()
-                        .any(|w| ax::window_id(w).is_some_and(|w| users.contains(&w)))
+                    crate::mac::catch::user_acted_since(pid, launched_at)
+                        || ax::elements_attribute(&ax::application(pid), "AXWindows")
+                            .iter()
+                            .any(|w| ax::window_id(w).is_some_and(|w| users.contains(&w)))
                 })
                 .await
             };
@@ -236,7 +246,19 @@ pub(in crate::control::agent) fn watch_cold_start(
                 waiting: !first_seen.is_empty(),
             });
             match now {
-                Step::Stop => return,
+                Step::Stop => {
+                    tracing::debug!(
+                        "launch: cold-start watch stopped for pid {pid} at {} ms: started {started}, hidden {hidden}, shown {shown}, theirs {theirs}, waiting {}",
+                        launched_at.elapsed().as_millis(),
+                        !first_seen.is_empty()
+                    );
+                    return;
+                }
+                Step::Recover => {
+                    recover_hidden_app(&core, id, lifetime, pid, launched_at, seen.clone(), cx)
+                        .await;
+                    return;
+                }
                 Step::GiveUp => {
                     for window in first_seen.keys() {
                         tracing::info!(
@@ -251,12 +273,7 @@ pub(in crate::control::agent) fn watch_cold_start(
                 }
                 // Its windows are listed nowhere: move them in, then show.
                 Step::ShowHidden => {
-                    off(cx, move || {
-                        if ax::move_all_into(pid, bounds) > 0 {
-                            app::unhide(pid);
-                        }
-                    })
-                    .await;
+                    show_hidden_if_valid(&core, id, lifetime, pid, bounds, launched_at, cx).await;
                     continue;
                 }
                 Step::Skip => continue,
@@ -298,6 +315,190 @@ pub(in crate::control::agent) fn watch_cold_start(
         }
     })
     .detach();
+}
+
+fn select_hidden_recovery_windows(
+    mut hidden: Vec<u32>,
+    ax_status: Option<&ax::QuickWindows>,
+) -> Vec<u32> {
+    if let Some(status) = ax_status
+        && !status.incomplete
+    {
+        let recoverable: std::collections::HashSet<u32> = status
+            .windows
+            .iter()
+            .filter(|w| w.role != ax::QuickRole::Other)
+            .map(|w| w.id)
+            .collect();
+        hidden.retain(|id| recoverable.contains(id));
+    }
+    hidden.sort_unstable();
+    hidden
+}
+
+fn hidden_recovery_windows(pid: i32) -> Vec<u32> {
+    let on_screen = cg::on_screen_ids();
+    let hidden: Vec<u32> = cg::windows_of(pid)
+        .into_iter()
+        .filter(|w| w.layer == 0 && w.bounds.width > 40.0 && w.bounds.height > 40.0)
+        .map(|w| w.target.window_id)
+        .filter(|id| !on_screen.contains(id))
+        .collect();
+    let ax_status = ax::windows_quick_status(pid);
+    select_hidden_recovery_windows(hidden, ax_status.as_ref())
+}
+
+async fn show_hidden_if_valid(
+    core: &Entity<Core>,
+    id: DisplayId,
+    lifetime: u64,
+    pid: i32,
+    bounds: Rect,
+    launched_at: Instant,
+    cx: &mut AsyncApp,
+) {
+    let Some(still_valid) = recovery_validity(core, id, lifetime, pid, launched_at, cx) else {
+        return;
+    };
+    let deadline = Instant::now() + super::first_window::RECOVERY_PLACEMENT_BUDGET;
+    off(cx, move || {
+        if !still_valid() {
+            return;
+        }
+        let _budget = crate::mac::claims::confirm_before(deadline);
+        let outcome = ax::move_all_into_if(pid, bounds, &*still_valid);
+        // AX reports its write before WindowServer lists the new frame. Show
+        // the app only once every eligible window moved onto the display and
+        // ownership still holds.
+        if outcome.is_complete() && cg::ax_windows_in(pid, bounds, &outcome.moved) && still_valid()
+        {
+            app::unhide(pid);
+        }
+    })
+    .await;
+}
+
+fn recovery_validity(
+    core: &Entity<Core>,
+    id: DisplayId,
+    lifetime: u64,
+    pid: i32,
+    launched_at: Instant,
+    cx: &mut AsyncApp,
+) -> Option<super::first_window::ValidityCheck> {
+    let (live_flag, forwarder) = core.update(cx, |c, _| {
+        let d = c.displays.get(id)?;
+        if !c.displays.is_same_live_display(id, lifetime) || d.takeover || !d.started.contains(&pid)
+        {
+            return None;
+        }
+        Some((c.live_flag(id, lifetime)?, c.forwarder(id)))
+    })?;
+    if forwarder.agent_stopped() {
+        return None;
+    }
+    Some(std::sync::Arc::new(move || {
+        live_flag.load(std::sync::atomic::Ordering::Acquire)
+            && !forwarder.agent_stopped()
+            && !crate::mac::catch::user_acted_since(pid, launched_at)
+    }))
+}
+
+async fn recover_hidden_app(
+    core: &Entity<Core>,
+    id: DisplayId,
+    lifetime: u64,
+    pid: i32,
+    launched_at: Instant,
+    seen: std::collections::HashSet<u32>,
+    cx: &mut AsyncApp,
+) {
+    if recovery_validity(core, id, lifetime, pid, launched_at, cx).is_none() {
+        return;
+    }
+    let ids = off(cx, move || hidden_recovery_windows(pid)).await;
+    if ids.is_empty() {
+        tracing::info!("launch: pid {pid} is hidden with no recoverable window");
+        return;
+    }
+    let targets: Vec<WindowTarget> = ids
+        .into_iter()
+        .map(|window_id| WindowTarget { pid, window_id })
+        .collect();
+    let all_targets: Vec<WindowTarget> = off(cx, move || {
+        cg::windows_of(pid)
+            .into_iter()
+            .filter(|w| w.layer == 0 && w.bounds.width > 40.0 && w.bounds.height > 40.0)
+            .map(|w| WindowTarget {
+                pid,
+                window_id: w.target.window_id,
+            })
+            .collect()
+    })
+    .await;
+    for target in &all_targets {
+        if windows::is_users(target.window_id) || !still_agents(core, id, *target, cx) {
+            tracing::info!(
+                "launch: pid {pid} is hidden, but at least one window is the user's; left alone"
+            );
+            return;
+        }
+    }
+    let Some(still_valid) = recovery_validity(core, id, lifetime, pid, launched_at, cx) else {
+        return;
+    };
+    if !off(cx, move || app::is_hidden(pid)).await
+        || off(cx, move || {
+            crate::mac::catch::user_acted_since(pid, launched_at)
+        })
+        .await
+    {
+        return;
+    }
+    tracing::info!(
+        "launch: pid {pid} is hidden at its placement deadline; placing windows {targets:?}"
+    );
+    let placed = super::first_window::show_on_display(
+        super::first_window::ShowOnDisplay {
+            pid,
+            bounds: cg::display_bounds(id),
+            display: id,
+            before: seen,
+            tabs: crate::mac::catch::TabGuard::default(),
+            attempts: super::first_window::RECOVERY_PLACEMENT_ATTEMPTS,
+            budget: super::first_window::RECOVERY_PLACEMENT_BUDGET,
+        },
+        None,
+        still_valid,
+        cx,
+    )
+    .await;
+    if placed == super::first_window::Placement::Cancelled {
+        return;
+    }
+    let pending = matches!(placed, super::first_window::Placement::Incomplete { .. });
+    core.update(cx, |c, _| {
+        if !c.displays.is_same_live_display(id, lifetime)
+            || c.displays
+                .get(id)
+                .is_none_or(|d| d.takeover || !d.started.contains(&pid))
+        {
+            return;
+        }
+        let origin = c.displays.adopted_origin(id, pid);
+        for target in &targets {
+            let recorded = c
+                .displays
+                .get(id)
+                .is_some_and(|d| d.records.contains_key(&target.window_id));
+            if !recorded {
+                _ = c.displays.claim_on(id, *target, origin, None);
+            }
+            if let Some(d) = c.displays.get_mut(id) {
+                _ = d.set_pending_recovery(target.window_id, pending);
+            }
+        }
+    });
 }
 
 /// Check whether `document` is already shown in a pre-existing window; if not,
@@ -526,5 +727,62 @@ impl ColdStart<'_> {
                 core.update(cx, |c, _| c.left_alone.push((id, target.window_id)));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn quick(id: u32, role: ax::QuickRole) -> ax::QuickWindow {
+        ax::QuickWindow {
+            id,
+            frame: None,
+            described: role == ax::QuickRole::Window,
+            role,
+        }
+    }
+
+    #[test]
+    fn hidden_recovery_keeps_undescribed_and_incomplete_ax_windows() {
+        // Responsive app whose hidden window failed AXRole lookup must stay recoverable
+        // so recover_hidden_app keeps pendingRecovery marked instead of returning silently.
+        let undescribed = ax::QuickWindows {
+            windows: vec![quick(11, ax::QuickRole::Undescribed)],
+            incomplete: false,
+        };
+        assert_eq!(
+            select_hidden_recovery_windows(vec![11, 99], Some(&undescribed)),
+            vec![11]
+        );
+
+        // Partial AX enumeration (element missing window_id) preserves all hidden CG windows.
+        let incomplete = ax::QuickWindows {
+            windows: Vec::new(),
+            incomplete: true,
+        };
+        assert_eq!(
+            select_hidden_recovery_windows(vec![22, 11], Some(&incomplete)),
+            vec![11, 22]
+        );
+
+        // Busy app (AXWindows timed out) preserves all hidden CG windows.
+        assert_eq!(
+            select_hidden_recovery_windows(vec![22, 11], None),
+            vec![11, 22]
+        );
+
+        // Explicitly non-window roles and non-AX helper windows are still excluded.
+        let mixed = ax::QuickWindows {
+            windows: vec![
+                quick(10, ax::QuickRole::Window),
+                quick(20, ax::QuickRole::Other),
+            ],
+            incomplete: false,
+        };
+        assert_eq!(
+            select_hidden_recovery_windows(vec![30, 20, 10], Some(&mixed)),
+            vec![10]
+        );
     }
 }

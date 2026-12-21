@@ -197,6 +197,17 @@ fn a_model_change_runs_its_area() {
 }
 
 #[test]
+fn shared_claim_changes_cover_displays_and_windows() {
+    for file in [
+        "apps/macos/src/mac/claims.rs",
+        "apps/macos/src/mac/claims/providers.rs",
+        "crates/model/src/claims.rs",
+    ] {
+        assert_eq!(place(file), Place::Areas(vec![Displays, Windows]), "{file}");
+    }
+}
+
+#[test]
 fn a_change_outside_the_code_runs_nothing_and_says_so() {
     let picked = for_change(&["apps/website/public/index.html", "README.md"]);
     assert!(picked.scripts.is_empty() && picked.by_hand.is_empty());

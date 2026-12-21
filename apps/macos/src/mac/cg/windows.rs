@@ -150,6 +150,18 @@ pub(crate) fn listed(window: u32) -> Option<agent_screen_model::open_menu::Liste
     out
 }
 
+/// The app that owns each window in the entire window list. Unlike the
+/// targeted lookup, this includes an app whose window the window manager hid.
+pub(crate) fn window_owners() -> Option<std::collections::HashMap<u32, i32>> {
+    let mut owners = std::collections::HashMap::new();
+    if !list_raw(ALL_BUT_DESKTOP, 0, |pid, id, _, _, _| {
+        owners.insert(id, pid);
+    }) {
+        return None;
+    }
+    Some(owners)
+}
+
 /// On-screen windows input can reach, front to back, without reading window
 /// titles. Filters by layer, alpha and owner before allocating anything.
 pub(crate) fn on_screen_hit_candidates(menu: i64, status: i64) -> Vec<(WindowTarget, i64, Rect)> {
@@ -314,6 +326,52 @@ pub(crate) fn all_windows() -> Vec<WindowInfo> {
 /// Every window of `pid`, at any level and any size, on screen or not.
 pub(crate) fn windows_of(pid: i32) -> Vec<WindowInfo> {
     window_list_where(CGWindowListOption::OptionAll, 0, |p, _, _| p == pid)
+}
+
+/// Whether `pid` currently has any normal layer-0 window larger than 40×40 points
+/// in WindowServer (hidden or on screen).
+pub(crate) fn has_normal_window(pid: i32) -> bool {
+    windows_of(pid)
+        .into_iter()
+        .any(|w| w.layer == 0 && w.bounds.width > 40.0 && w.bounds.height > 40.0)
+}
+
+/// Pure check that every moved Accessibility window id appears in WindowServer
+/// with a non-empty frame centered inside `bounds`, and at least one is a normal
+/// layer-0 window larger than 40×40 points.
+pub(crate) fn all_windows_in_frames(
+    ids: &[u32],
+    windows: &[(u32, i64, Rect)],
+    bounds: Rect,
+) -> bool {
+    if ids.is_empty() {
+        return false;
+    }
+    let mut saw_normal = false;
+    for &id in ids {
+        let Some(&(_, layer, frame)) = windows.iter().find(|&&(wid, _, _)| wid == id) else {
+            return false;
+        };
+        if frame.width <= 0.0 || frame.height <= 0.0 || !bounds.contains(frame.mid()) {
+            return false;
+        }
+        if layer == 0 && frame.width > 40.0 && frame.height > 40.0 {
+            saw_normal = true;
+        }
+    }
+    saw_normal
+}
+
+/// Whether every normal Accessibility window that was moved is centered in
+/// `bounds`, read from WindowServer frames which include a hidden app's
+/// windows. AppKit can also list untitled helper windows that are not
+/// Accessibility windows and cannot be placed with the app's real windows.
+pub(crate) fn ax_windows_in(pid: i32, bounds: Rect, ids: &[u32]) -> bool {
+    let frames: Vec<(u32, i64, Rect)> = windows_of(pid)
+        .into_iter()
+        .map(|w| (w.target.window_id, w.layer, w.bounds))
+        .collect();
+    all_windows_in_frames(ids, &frames, bounds)
 }
 
 /// Every window, on screen or not, desktop elements left out. WindowServer
@@ -517,9 +575,9 @@ pub(super) fn list_raw(
     options: CGWindowListOption,
     relative: u32,
     mut each: impl FnMut(i32, u32, i64, Rect, cf::Ref),
-) {
+) -> bool {
     let Some(list) = CGWindowListCopyWindowInfo(options, relative) else {
-        return;
+        return false;
     };
     // SAFETY: `list` is a live CFArray that this function holds.
     let count = unsafe { cf::CFArrayGetCount(&list) };
@@ -532,6 +590,7 @@ pub(super) fn list_raw(
         };
         each(pid, window_id, layer, bounds, info);
     }
+    true
 }
 
 fn entry(info: cf::Ref) -> Option<(i32, u32, i64, Rect)> {

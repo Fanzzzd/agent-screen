@@ -35,10 +35,10 @@ pub(crate) use menus::{
     press_menu_item_at, press_new_window_with, press_reopen_item, submenu,
 };
 pub(crate) use placement::{
-    MoveError, ReparkMoveError, element_return_size, lock_shield_error_message, move_all_into,
-    move_element_into, move_element_into_if, move_into, move_into_if, restore_frame, return_size,
-    set_element_frame_if, set_frame, set_frame_asked_if, set_frame_holding_gate, set_frame_into_if,
-    set_frame_repark_if, set_window_position,
+    MoveAllOutcome, MoveError, ReparkMoveError, element_return_size, lock_shield_error_message,
+    move_all_into_if, move_element_into, move_element_into_if, move_into, move_into_if,
+    restore_frame, return_size, set_element_frame_if, set_frame, set_frame_asked_if,
+    set_frame_holding_gate, set_frame_into_if, set_frame_repark_if, set_window_position,
 };
 pub(crate) use text::activation_focus;
 pub(crate) use text::{
@@ -49,13 +49,15 @@ pub(crate) use tree::{
     Page, Snapshot, SnapshotError, in_web_area, page, page_digest, snapshot, web_actions, web_area,
     web_area_at, web_url,
 };
+#[cfg(test)]
+pub(crate) use window::QuickWindow;
 pub(crate) use window::{
-    belongs, close, document_path, frame, has_sheet, host_window_element, host_window_target,
-    in_title_strip, in_window, is_main, is_minimized, is_minimized_or_fullscreen,
-    is_standard_window, make_main, make_main_if, minimize, on_title_bar, set_minimized,
-    set_minimized_if, set_position, set_size, show_app, show_app_if, title_bar_element,
-    window_element, window_is_standard, window_of, window_or_sheet, windows_minimized,
-    windows_minimized_for, windows_quick,
+    QuickRole, QuickWindows, belongs, close, document_path, frame, has_sheet, host_window_element,
+    host_window_target, in_title_strip, in_window, is_main, is_minimized,
+    is_minimized_or_fullscreen, is_standard_window, make_main, make_main_if, minimize,
+    on_title_bar, set_minimized, set_minimized_if, set_position, set_size, show_app, show_app_if,
+    title_bar_element, window_element, window_is_standard, window_of, window_or_sheet,
+    windows_minimized, windows_minimized_for, windows_quick, windows_quick_status,
 };
 
 use objc2_application_services::AXUIElement;

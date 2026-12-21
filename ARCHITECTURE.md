@@ -43,7 +43,7 @@ Agent Screen is a Cargo workspace:
 | --- | --- | --- |
 | Agent input goes to the target process through SkyLight | The user's pointer, keyboard and focus stay theirs while agents work | Driving the real cursor, or moving windows to the user's screen |
 | One Rust binary; `AgentScreen mcp` is a pipe into the app | A client registers one path, and an update reaches every session at its next call | A separate MCP server process holding its own build and state |
-| AeroSpace leaves Agent Displays alone through `ignored-monitors` or the `aerospace-claims-v1` fork | Only AeroSpace can stop itself filing windows and workspaces onto virtual displays | Repairing AeroSpace's moves after the fact, which always leaks a frame |
+| A window manager leaves Agent Displays alone through its own claims | Only the manager can stop filing windows and workspaces onto virtual displays. AeroSpace uses `ignored-monitors` or its claim file; OmniWM uses the generic `omniwm.external-claims` protocol, which Agent Screen produces and OmniWM acknowledges before dependent moves | Repairing moves after they happen, or hardcoding a tool name in the window manager |
 | A root helper, run through sudo, trims ColorSync's display registry | Each display change otherwise parses every display identity macOS has seen and stalls WindowServer | Leaving the registry to grow, or asking for the password at every cleanup |
 | Real input waits in a user-approved Input Queue; Autonomy Mode sets how far it runs alone | Some actions need the real pointer, and the user decides when it leaves their hands | Silent real input, or no real input at all |
 | Updates through Sparkle; a release ships only a commit that ran as a Nightly for 2 hours | Users get fixes without looking, and every release soaked first | Manual DMG or `brew upgrade` only |
@@ -53,6 +53,32 @@ Agent Screen is a Cargo workspace:
 | Phone Screens are a third display kind behind `use_display` | Agents use one API, and the user keeps Peek, the Viewer and Takeover | A separate phone tool family |
 | App state lives in one SQLite store; settings that grant agents more are sealed with a Keychain key | Writes are atomic, and a shell with `sqlite3` cannot raise the Autonomy Mode | About fifteen JSON files with ad hoc locking |
 | Each Linux Agent Display runs its own headless `sway` compositor with private D-Bus/AT-SPI2 buses; the host GPUI shell gates `zwlr_layer_shell_v1` Peek to Wayland only | Agent input, focus, clipboard, and accessibility trees never touch the user's seat on GNOME, KDE, Sway, Hyprland, or X11, and X11 never opens a focus-stealing managed Peek window | Injecting single-seat EIS / RemoteDesktop input into the host Wayland compositor, which shares the user's pointer and focus |
+
+## Claim providers
+
+`apps/macos/src/mac/claims.rs` owns the desired displays and windows and their
+move rules. It sends one `Claims` snapshot to every `ClaimProvider` registered
+in `claims/providers.rs`. Each provider owns its transport and its optional
+acknowledgement rule.
+
+- `AeroSpaceClaims` in `mac/aerospace/claims.rs` writes the maintainer fork's
+  per-process claim file. It needs no acknowledgement.
+- `OmniWMClaims` in `mac/omniwm/provider.rs` publishes OmniWM's versioned
+  external-claims protocol. Its `requires_confirmation` is true only while
+  OmniWM advertises its capability. OmniWM is therefore an optional provider,
+  not a dependency of the shared claim path.
+- Display creation uses the same interface. `reserve_display` runs before the
+  display is created and returns a `DisplayClaim` the provider can later
+  confirm. After creating the display, the shared code adds the display to its
+  desired claims and confirms all returned tickets.
+- A new window manager adds a module implementing `ClaimProvider`, adds its
+  provider to `PROVIDERS`, and adds its setup row and documentation. No shared
+  claim or move call names a window manager.
+
+`publish` runs while the claims lock is held. It must stay synchronous and must
+not call back into `claims`. A provider that waits for an acknowledgement does
+that in `confirm_window` after publication, on the calling thread while the
+claims lock is released.
 
 ## Feature-to-folder map
 
