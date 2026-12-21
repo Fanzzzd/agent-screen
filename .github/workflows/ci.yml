@@ -137,6 +137,10 @@ jobs:
       - name: Does the release decision hold?
         run: .github/scripts/test-release-decision.sh
 
+      # release.yml builds stable release notes from CHANGELOG.md and the footer.
+      - name: Do the release notes rules hold?
+        run: .github/scripts/test-release-notes.sh
+
       # nightly.yml's version and feed (ADR 0012).
       - name: Do the nightly version and feed hold?
         run: .github/scripts/test-nightly.sh
