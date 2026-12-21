@@ -141,7 +141,7 @@ If the focused window leaves an Agent Display, keyboard input stops until the ag
 
 ## Privacy
 
-- No telemetry. The app runs on your Mac, and Sparkle checks GitHub for updates at launch and every 4 hours.
+- No telemetry. The app runs on your Mac, and Sparkle checks GitHub for updates at launch and every 4 hours. When mounting a Developer Disk Image for a USB iPhone or iPad (iOS/iPadOS 27 or later), Agent Screen downloads the pinned image (about 18 MB, verified against pinned SHA-384 hashes) from GitHub (`raw.githubusercontent.com`) or jsDelivr (`cdn.jsdelivr.net`) unless it is cached locally or provided by a compatible local Xcode image (build `27B52` or later). On each mount, regardless of image source, Agent Screen sends the device's chip identifiers (including its unique ECID) and a one-time nonce to Apple's signing service (`gs.apple.com`) to personalize the image for that device.
 
 - Agent Screen saves screen recordings and system audio on your Mac. Only your user account can open the local socket that connects your MCP client to Agent Screen.
 
