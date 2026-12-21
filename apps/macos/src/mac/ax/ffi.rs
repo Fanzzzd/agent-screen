@@ -5,8 +5,9 @@ use super::menus::MENU_NAMES;
 use super::tree::web_area;
 use super::window::window_element;
 use crate::model::WindowTarget;
-use objc2_application_services::{AXError, AXUIElement};
-use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType};
+use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
+use objc2_core_foundation::{CFArray, CFBoolean, CFNull, CFRetained, CFString, CFType};
+use std::ffi::c_void;
 use std::ptr::NonNull;
 
 unsafe extern "C" {
@@ -108,6 +109,66 @@ pub(super) fn elements(value: &CFType) -> Vec<Element> {
         .into_iter()
         .filter_map(|v| v.downcast::<AXUIElement>().ok())
         .collect()
+}
+
+/// Extract an embedded `AXError` from an `AXValue` slot returned by
+/// `AXUIElementCopyMultipleAttributeValues`.
+pub(super) fn ax_value_error(value: &CFType) -> Option<AXError> {
+    let ax = value.downcast_ref::<AXValue>()?;
+    // SAFETY: `ax` is a valid `AXValue`; `r#type` reads its discriminant tag.
+    if unsafe { ax.r#type() } != AXValueType::AXError {
+        return None;
+    }
+    let mut err = AXError::Success;
+    // SAFETY: `ax` holds an `AXError` value and `err` is a live local out-pointer.
+    let ok = unsafe {
+        ax.value(
+            AXValueType::AXError,
+            NonNull::from(&mut err).cast::<c_void>(),
+        )
+    };
+    ok.then_some(err)
+}
+
+/// Decode an `AXChildren` slot from `copy_multiple_attribute_values`.
+/// Legitimate leaves (`CFNull`, `AttributeUnsupported`, or `NoValue`) return
+/// `Ok(Vec::new())`; any other `AXError` or non-array payload returns `Err` so
+/// callers record `TruncationReasons::PARTIAL_READ`.
+pub(super) fn children_from_slot(value: &CFType) -> Result<Vec<Element>, AXError> {
+    if value.downcast_ref::<CFNull>().is_some() {
+        return Ok(Vec::new());
+    }
+    if let Some(err) = ax_value_error(value) {
+        return match err {
+            AXError::AttributeUnsupported | AXError::NoValue => Ok(Vec::new()),
+            other => Err(other),
+        };
+    }
+    if value.downcast_ref::<CFArray>().is_some() {
+        Ok(elements(value))
+    } else {
+        Err(AXError::Failure)
+    }
+}
+
+/// Decode a string slot (such as `AXTitle`) from `copy_multiple_attribute_values`.
+/// Legitimate absence (`CFNull`, `AttributeUnsupported`, or `NoValue`) returns
+/// `Ok(None)`; any other `AXError` or non-string payload returns `Err` so
+/// callers record `TruncationReasons::PARTIAL_READ`.
+pub(super) fn string_from_slot(value: &CFType) -> Result<Option<String>, AXError> {
+    if value.downcast_ref::<CFNull>().is_some() {
+        return Ok(None);
+    }
+    if let Some(err) = ax_value_error(value) {
+        return match err {
+            AXError::AttributeUnsupported | AXError::NoValue => Ok(None),
+            other => Err(other),
+        };
+    }
+    value
+        .downcast_ref::<CFString>()
+        .map(|s| Some(s.to_string()))
+        .ok_or(AXError::Failure)
 }
 
 pub(crate) fn string_attribute(element: &AXUIElement, name: &str) -> Option<String> {
@@ -562,6 +623,12 @@ thread_local! {
 
 pub(super) fn multiple_values(element: &AXUIElement) -> Option<Vec<CFRetained<CFType>>> {
     multiple_values_with(element, &NAMES, &NAMES_ARRAY)
+}
+
+pub(super) fn multiple_values_checked(
+    element: &AXUIElement,
+) -> Result<Vec<CFRetained<CFType>>, AXError> {
+    multiple_values_result(element, &NAMES, &NAMES_ARRAY)
 }
 
 pub(super) fn multiple_values_with(

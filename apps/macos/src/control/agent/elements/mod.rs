@@ -5,7 +5,7 @@ mod insert_text;
 mod values_adapter;
 pub(super) mod watch;
 
-use self::act::{ELECTRON_MENU_NOTE, VS_CODE_MENU_NOTE, act};
+use self::act::{ELECTRON_MENU_NOTE, VS_CODE_MENU_NOTE, act, menu_bar_items};
 use super::displays::lifetime::{display, input_display};
 use super::input::keyboard::app_turn;
 use super::input::{Arm, guard_prompt_window};
@@ -85,7 +85,8 @@ pub(super) async fn window_state_action(
         ),
     })?;
     let count = snapshot.elements.len();
-    let complete = scope.root.is_none() && !snapshot.truncated && !snapshot.depth_limited;
+    let complete =
+        scope.root.is_none() && snapshot.completeness.is_complete() && !snapshot.depth_limited;
     if binding.kind == crate::model::DisplayKind::User {
         verify_user_display_window_read(core, &binding, target, cx).await?;
     }
@@ -109,7 +110,11 @@ pub(super) async fn window_state_action(
     result["window"] = in_shot(window.json(), scale);
     result["tree"] = json!(tree);
     result["elements"] = json!(count);
-    result["truncated"] = json!(snapshot.truncated);
+    result["truncated"] = json!(snapshot.completeness.is_truncated());
+    let truncation_reasons = snapshot.completeness.wire_tags();
+    if !truncation_reasons.is_empty() {
+        result["truncationReasons"] = json!(truncation_reasons);
+    }
     result["depthLimited"] = json!(snapshot.depth_limited);
     result["root"] = json!(scope.root);
     // The window's app and its App Note (ADR 0037): the MCP server shows
@@ -201,9 +206,9 @@ pub(super) async fn element_action(
     // A menu bar title lists its items rather than opening a menu
     // on the user's own menu bar.
     if matches!(action.as_str(), "press" | "click" | "show_menu")
-        && let Some(tree) = menu_bar_items(core, id, window.target, &element, cx).await
+        && let Some(out) = menu_bar_items(core, id, window.target, &element, cx).await
     {
-        return Ok(Arm::Early(reply(json!({ "menu": tree }))));
+        return Ok(Arm::Early(reply(out)));
     }
     // Beside the user's window of the same app, a menu would open
     // in their front app and take their keyboard (#110).
@@ -337,24 +342,6 @@ async fn numbered_element(
             "the app didn't answer accessibility in time; it may be busy. Nothing was done; try again shortly",
         )),
     }
-}
-
-async fn menu_bar_items(
-    core: &Entity<Core>,
-    id: DisplayId,
-    target: WindowTarget,
-    element: &ax::Element,
-    cx: &mut AsyncApp,
-) -> Option<String> {
-    let item = ax::Sendable(element.clone());
-    let menu = cx
-        .background_executor()
-        .spawn(async move { ax::menu_items(item.get(), 0) })
-        .await?;
-    Some(core.update(cx, |c, _| {
-        let numbers = c.elements.entry((id, target.window_id)).or_default();
-        numbers::relabel(&menu.tree, &numbers.extend(menu.elements))
-    }))
 }
 
 pub(super) async fn read_element_text(

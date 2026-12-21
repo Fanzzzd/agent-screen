@@ -297,3 +297,90 @@ fn a_slider_step_below_epsilon_counts_as_moved() {
     assert!(super::actions::moved(before + step, before));
     assert!(!super::actions::moved(before, before));
 }
+
+#[test]
+fn children_and_string_slots_distinguish_leaves_and_cfnull_from_ax_errors() {
+    use objc2_application_services::{AXError, AXValue, AXValueType};
+    use objc2_core_foundation::{CFArray, CFBoolean, CFString, kCFNull};
+    use std::ffi::c_void;
+    use std::ptr::NonNull;
+
+    let ax_err = |err: AXError| {
+        // SAFETY: `err` is a live local `AXError` matching `AXValueType::AXError`.
+        unsafe { AXValue::new(AXValueType::AXError, NonNull::from(&err).cast::<c_void>()) }
+            .expect("AXValue::new(AXError)")
+    };
+    // SAFETY: `kCFNull` is CoreFoundation's process-lifetime singleton.
+    let cf_null = unsafe { kCFNull }.expect("kCFNull singleton");
+
+    // Legitimate leaves (CFNull, AttributeUnsupported, NoValue) return Ok(empty).
+    assert!(super::ffi::children_from_slot(cf_null).unwrap().is_empty());
+    assert!(
+        super::ffi::children_from_slot(&ax_err(AXError::AttributeUnsupported))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        super::ffi::children_from_slot(&ax_err(AXError::NoValue))
+            .unwrap()
+            .is_empty()
+    );
+
+    // Real read failures return Err so TreeWalker / list_menu record PARTIAL_READ.
+    assert_eq!(
+        super::ffi::children_from_slot(&ax_err(AXError::CannotComplete)),
+        Err(AXError::CannotComplete)
+    );
+    assert_eq!(
+        super::ffi::children_from_slot(&ax_err(AXError::InvalidUIElement)),
+        Err(AXError::InvalidUIElement)
+    );
+
+    // An empty CFArray is a valid leaf; a non-array CFType fails closed.
+    let empty_array = CFArray::<CFString>::empty();
+    assert!(
+        super::ffi::children_from_slot(&empty_array)
+            .unwrap()
+            .is_empty()
+    );
+    let wrong_type = CFString::from_static_str("not-an-array");
+    assert_eq!(
+        super::ffi::children_from_slot(&wrong_type),
+        Err(AXError::Failure)
+    );
+
+    // Menu `AXTitle` slot: real titles and separators (empty, CFNull, NoValue, AttributeUnsupported)
+    // succeed while embedded AX errors and wrong types return Err for PARTIAL_READ.
+    let title = CFString::from_static_str("Copy");
+    let empty_title = CFString::from_static_str("");
+    assert_eq!(
+        super::ffi::string_from_slot(&title),
+        Ok(Some("Copy".into()))
+    );
+    assert_eq!(
+        super::ffi::string_from_slot(&empty_title),
+        Ok(Some(String::new()))
+    );
+    assert_eq!(super::ffi::string_from_slot(cf_null), Ok(None));
+    assert_eq!(
+        super::ffi::string_from_slot(&ax_err(AXError::NoValue)),
+        Ok(None)
+    );
+    assert_eq!(
+        super::ffi::string_from_slot(&ax_err(AXError::AttributeUnsupported)),
+        Ok(None)
+    );
+    assert_eq!(
+        super::ffi::string_from_slot(&ax_err(AXError::CannotComplete)),
+        Err(AXError::CannotComplete)
+    );
+    assert_eq!(
+        super::ffi::string_from_slot(&ax_err(AXError::InvalidUIElement)),
+        Err(AXError::InvalidUIElement)
+    );
+    let wrong_string = CFBoolean::new(true);
+    assert_eq!(
+        super::ffi::string_from_slot(wrong_string),
+        Err(AXError::Failure)
+    );
+}

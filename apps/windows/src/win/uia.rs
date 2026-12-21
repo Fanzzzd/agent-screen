@@ -7,7 +7,9 @@
 //! acting on an unrelated control.
 
 use crate::win::ccd::ScreenRect;
-use agent_screen_model::tree::{Branch, Scope, cut_line, preview, walk};
+use agent_screen_model::tree::{
+    Branch, Completeness, Scope, TruncationReasons, cut_line, preview, walk,
+};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use thiserror::Error;
@@ -61,12 +63,28 @@ pub struct UiaElementEntry {
     pub patterns: UiaPatterns,
 }
 
+/// A live UIA tree read paired with any truncation hit during COM traversal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiaTreeRead {
+    pub root: UiaNode,
+    pub truncation: TruncationReasons,
+}
+
+impl UiaTreeRead {
+    pub const fn complete(root: UiaNode) -> Self {
+        Self {
+            root,
+            truncation: TruncationReasons::empty(),
+        }
+    }
+}
+
 /// Rendered window accessibility snapshot returned by UIA.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiaSnapshot {
     pub tree: String,
     pub elements: Vec<UiaElementEntry>,
-    pub truncated: bool,
+    pub completeness: Completeness,
     pub depth_limited: bool,
 }
 
@@ -294,10 +312,57 @@ struct RawSnapshotNode {
     selected: Option<bool>,
 }
 
+/// Classification of a UIA COM tree-walker step, separating a legitimate null
+/// terminator (`S_OK`/`S_FALSE` mapped to `windows::core::Error::empty()`) from
+/// a real COM failure HRESULT.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UiaWalkStep<T> {
+    Element(T),
+    End,
+    Error,
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn classify_uia_hresult<T>(res: Result<T, i32>) -> UiaWalkStep<T> {
+    match res {
+        Ok(elem) => UiaWalkStep::Element(elem),
+        Err(hr) if hr >= 0 => UiaWalkStep::End,
+        Err(_) => UiaWalkStep::Error,
+    }
+}
+
+/// Format a [`UiaTreeRead`] into the Agent Screen text snapshot, combining any
+/// COM traversal truncation with `agent_screen_model::tree::walk` limits.
+pub fn render_uia_read(
+    read: &UiaTreeRead,
+    display_origin: (i32, i32),
+    scope: Scope,
+    numbers: &mut ElementNumbers,
+) -> Result<UiaSnapshot, UiaError> {
+    render_uia_snapshot_with_truncation(&read.root, read.truncation, display_origin, scope, numbers)
+}
+
 /// Format a [`UiaNode`] tree into the Agent Screen text snapshot using
 /// `agent_screen_model::tree::walk` and stable [`ElementNumbers`].
 pub fn render_uia_snapshot(
     root: &UiaNode,
+    display_origin: (i32, i32),
+    scope: Scope,
+    numbers: &mut ElementNumbers,
+) -> Result<UiaSnapshot, UiaError> {
+    render_uia_snapshot_with_truncation(
+        root,
+        TruncationReasons::empty(),
+        display_origin,
+        scope,
+        numbers,
+    )
+}
+
+fn render_uia_snapshot_with_truncation(
+    root: &UiaNode,
+    prior_truncation: TruncationReasons,
     display_origin: (i32, i32),
     scope: Scope,
     numbers: &mut ElementNumbers,
@@ -343,7 +408,8 @@ pub fn render_uia_snapshot(
 
     let mut elements: Vec<UiaElementEntry> =
         raw_entries.iter().map(|raw| raw.entry.clone()).collect();
-    let complete = scope.root.is_none() && !walk_res.truncated && !walk_res.depth_limited;
+    let completeness = Completeness::from_reasons(prior_truncation | walk_res.truncation);
+    let complete = scope.root.is_none() && completeness.is_complete() && !walk_res.depth_limited;
     numbers.assign(&mut elements, complete);
 
     let mut cuts_by_after: HashMap<usize, Vec<&agent_screen_model::tree::Cut>> = HashMap::new();
@@ -397,13 +463,13 @@ pub fn render_uia_snapshot(
     Ok(UiaSnapshot {
         tree: lines.join("\n"),
         elements,
-        truncated: walk_res.truncated,
+        completeness,
         depth_limited: walk_res.depth_limited,
     })
 }
 
 /// Read the live UIA tree for top-level window `hwnd`.
-pub fn read_window_uia_tree(hwnd: u64) -> Result<UiaNode, UiaError> {
+pub fn read_window_uia_tree(hwnd: u64) -> Result<UiaTreeRead, UiaError> {
     #[cfg(windows)]
     {
         win_impl::read_window_uia_tree(hwnd)
@@ -514,7 +580,7 @@ mod tests {
         let snap1 =
             render_uia_snapshot(&tree, (2560, 1440), Scope::default(), &mut numbers).unwrap();
         assert_eq!(snap1.elements.len(), 4);
-        assert!(!snap1.truncated);
+        assert_eq!(snap1.completeness, Completeness::Complete);
         assert!(!snap1.depth_limited);
         // Save button center: (2640-2560+30, 1520-1440+15) = (110, 95)
         assert!(snap1.tree.contains("[1] button \"Save\" at (110,95) 60×30"));
@@ -583,5 +649,48 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, UiaError::RootUnavailable));
+    }
+
+    #[test]
+    fn prior_truncation_propagates_completeness_and_keeps_unseen_numbers() {
+        let mut numbers = ElementNumbers::default();
+        let full = sample_tree();
+        let snap1 =
+            render_uia_snapshot(&full, (2560, 1440), Scope::default(), &mut numbers).unwrap();
+        assert_eq!(snap1.completeness, Completeness::Complete);
+        assert!(numbers.get(1).is_some());
+
+        let mut partial_tree = sample_tree();
+        partial_tree.children.remove(0); // Save [1] omitted by a truncated COM walk
+        let read = UiaTreeRead {
+            root: partial_tree,
+            truncation: TruncationReasons::NODE_CAP,
+        };
+        let snap2 = render_uia_read(&read, (2560, 1440), Scope::default(), &mut numbers).unwrap();
+        assert_eq!(
+            snap2.completeness,
+            Completeness::Truncated(TruncationReasons::NODE_CAP)
+        );
+        assert!(
+            numbers.get(1).is_some(),
+            "truncated walk must not retire unseen element numbers"
+        );
+    }
+
+    #[test]
+    fn uia_hresult_classifier_distinguishes_null_end_from_com_errors() {
+        assert_eq!(classify_uia_hresult(Ok(7)), UiaWalkStep::Element(7));
+        // S_OK (0) and S_FALSE (1) with null interface out-pointer mean no more siblings/children.
+        assert_eq!(classify_uia_hresult::<i32>(Err(0)), UiaWalkStep::End);
+        assert_eq!(classify_uia_hresult::<i32>(Err(1)), UiaWalkStep::End);
+        // E_FAIL (0x80004005) and UIA_E_ELEMENTNOTAVAILABLE (0x80040201) are COM errors.
+        assert_eq!(
+            classify_uia_hresult::<i32>(Err(-2_147_467_259)),
+            UiaWalkStep::Error
+        );
+        assert_eq!(
+            classify_uia_hresult::<i32>(Err(-2_147_220_991)),
+            UiaWalkStep::Error
+        );
     }
 }

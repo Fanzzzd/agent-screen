@@ -16,6 +16,7 @@ use crate::linux::launcher;
 use crate::linux::sway_ipc::SwayWindow;
 use agent_screen_model::launch::{LaunchOutcomeKind, resolve_polled_launch};
 use agent_screen_model::numbers::relabel;
+use agent_screen_model::tree::Completeness;
 use agent_screen_model::watch::{Conditions, Read, Watch, poll_gap};
 use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
@@ -353,7 +354,7 @@ async fn window_state_for_window(
     )
     .await?;
 
-    let complete = root.is_none() && max_depth.is_none() && !snap.truncated;
+    let complete = root.is_none() && max_depth.is_none() && snap.completeness.is_complete();
     let assigned = {
         let mut guard = display.numbers.lock();
         let nums = guard.entry(window_id).or_default();
@@ -370,7 +371,11 @@ async fn window_state_for_window(
     out.insert("window".into(), json!(label));
     out.insert("elements".into(), json!(assigned.len()));
     out.insert("tree".into(), json!(relabeled));
-    out.insert("truncated".into(), json!(snap.truncated));
+    out.insert("truncated".into(), json!(snap.completeness.is_truncated()));
+    let reasons = snap.completeness.wire_tags();
+    if !reasons.is_empty() {
+        out.insert("truncationReasons".into(), json!(reasons));
+    }
     out.insert("depthLimited".into(), json!(snap.depth_limited));
     if let Some(note) = crate::state::reply_app_note(Some(&window.app_id)) {
         out.insert("appNote".into(), note);
@@ -553,6 +558,22 @@ async fn poll_window_alive(
     }
 }
 
+fn insert_watch_truncation(out: &mut Map<String, Value>, watch: &Watch) {
+    if let Some(last) = watch.last() {
+        out.insert("tree".into(), json!(last.tree));
+        out.insert("treeTruncated".into(), json!(last.is_truncated()));
+        let tree_reasons = last.completeness.wire_tags();
+        if !tree_reasons.is_empty() {
+            out.insert("treeTruncationReasons".into(), json!(tree_reasons));
+        }
+    }
+    out.insert("truncated".into(), json!(watch.any_cut()));
+    let any_reasons = watch.any_completeness().wire_tags();
+    if !any_reasons.is_empty() {
+        out.insert("truncationReasons".into(), json!(any_reasons));
+    }
+}
+
 fn wait_fired_reply(
     started: Instant,
     baseline_from_agent: bool,
@@ -579,11 +600,7 @@ fn wait_fired_reply(
     if let Some(changes) = watch.changes() {
         out.insert("changes".into(), json!(changes));
     }
-    if let Some(last) = watch.last() {
-        out.insert("tree".into(), json!(last.tree));
-        out.insert("treeTruncated".into(), json!(last.truncated));
-    }
-    out.insert("truncated".into(), json!(watch.any_cut()));
+    insert_watch_truncation(&mut out, watch);
     out.insert("depthLimited".into(), json!(any_depth_limited));
     out
 }
@@ -601,17 +618,14 @@ pub(crate) async fn wait_for_change(
     conditions: Conditions,
     timeout_seconds: f64,
     baseline: Option<String>,
-    baseline_truncated: bool,
+    baseline_completeness: Completeness,
     cancel: CancellationToken,
 ) -> Result<Map<String, Value>> {
     let started = Instant::now();
     let deadline = started + Duration::from_secs_f64(timeout_seconds.clamp(0.0, 120.0));
     let tokio_deadline = tokio::time::Instant::from_std(deadline);
     let baseline_from_agent = baseline.is_some();
-    let initial = baseline.map(|tree| Read {
-        tree,
-        truncated: baseline_truncated,
-    });
+    let initial = baseline.map(|tree| Read::new(tree, baseline_completeness));
     let mut watch = Watch::new(conditions, initial);
     let mut last_elements: Option<usize> = None;
     let mut unanswered = 0u64;
@@ -670,14 +684,17 @@ pub(crate) async fn wait_for_change(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
-            let truncated = state.get("truncated") == Some(&Value::Bool(true));
+            let completeness = Completeness::from_wire_json(
+                state.get("truncated").and_then(Value::as_bool),
+                state.get("truncationReasons"),
+            );
             any_depth_limited |= state.get("depthLimited") == Some(&Value::Bool(true));
             last_elements = state
                 .get("elements")
                 .and_then(Value::as_u64)
                 .and_then(|n| usize::try_from(n).ok());
 
-            let fired = watch.read(Read { tree, truncated });
+            let fired = watch.read(Read::new(tree, completeness));
             if !fired.is_empty() {
                 return Ok(wait_fired_reply(
                     started,
@@ -737,11 +754,7 @@ fn wait_timeout_reply(
     if let Some(changes) = watch.changes() {
         out.insert("changes".into(), json!(changes));
     }
-    if let Some(last) = watch.last() {
-        out.insert("tree".into(), json!(last.tree));
-        out.insert("treeTruncated".into(), json!(last.truncated));
-    }
-    out.insert("truncated".into(), json!(watch.any_cut()));
+    insert_watch_truncation(&mut out, watch);
     out.insert("depthLimited".into(), json!(any_depth_limited));
     out
 }

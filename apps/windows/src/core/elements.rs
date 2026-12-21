@@ -4,7 +4,7 @@
 use super::{CoreError, ManagedDisplay, WindowsCore, parse_request};
 use crate::win::ccd::ScreenRect;
 use crate::win::uia::{
-    ElementNumbers, UiaAction, UiaActionOutcome, UiaElementEntry, UiaError, render_uia_snapshot,
+    ElementNumbers, UiaAction, UiaActionOutcome, UiaElementEntry, UiaError, render_uia_read,
 };
 use crate::win::windows::{MouseButton, WindowInfo, window_belongs_to_display};
 use agent_screen_mcp::protocol::{ElementActionRequest, WindowStateRequest};
@@ -109,7 +109,7 @@ impl WindowsCore {
             ));
         }
 
-        let uia_root = self
+        let uia_read = self
             .backend
             .read_window_uia_tree(win.hwnd)
             .map_err(map_uia_error)?;
@@ -121,8 +121,8 @@ impl WindowsCore {
         let snapshot = {
             let mut tables = self.elements.lock();
             let numbers = tables.entry_mut(managed.display_id, win.hwnd);
-            render_uia_snapshot(
-                &uia_root,
+            render_uia_read(
+                &uia_read,
                 (managed.bounds.x, managed.bounds.y),
                 scope,
                 numbers,
@@ -143,7 +143,14 @@ impl WindowsCore {
         );
         out.insert("tree".into(), json!(snapshot.tree));
         out.insert("elements".into(), json!(snapshot.elements.len()));
-        out.insert("truncated".into(), json!(snapshot.truncated));
+        out.insert(
+            "truncated".into(),
+            json!(snapshot.completeness.is_truncated()),
+        );
+        let reasons = snapshot.completeness.wire_tags();
+        if !reasons.is_empty() {
+            out.insert("truncationReasons".into(), json!(reasons));
+        }
         out.insert("depthLimited".into(), json!(snapshot.depth_limited));
         if let Some(root) = req.root {
             out.insert("root".into(), json!(root));

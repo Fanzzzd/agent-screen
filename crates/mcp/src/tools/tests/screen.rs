@@ -50,14 +50,15 @@ fn durations_past_their_limit_fail_with_it() {
 }
 
 fn state(before: Option<&str>, tree: &str) -> WindowState {
+    use agent_screen_model::tree::TreeSnapshot;
     WindowState {
         window: 7,
         root: None,
         depth_limited: false,
         header: "Window 7: {} 3 elements.".into(),
         strayed: String::new(),
-        tree: tree.into(),
-        before: before.map(String::from),
+        snapshot: TreeSnapshot::complete(tree),
+        before: before.map(TreeSnapshot::complete),
         image: Some(json!({ "type": "image", "data": "AAAA" })),
         app_note: None,
     }

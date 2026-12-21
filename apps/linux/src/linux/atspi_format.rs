@@ -3,8 +3,57 @@
 //! Output lines match `agent_screen_model::tree` and `agent_screen_model::watch::Element::parse`:
 //! `  [n] role "label" value="val" disabled focused at (cx,cy) W×H`
 
-use agent_screen_model::tree::preview;
+use agent_screen_model::tree::{TruncationReasons, preview};
 use std::fmt::Write as _;
+
+/// Maximum number of direct children enumerated per AT-SPI2 node.
+pub(crate) const ATSPI_CHILD_CAP: usize = 256;
+
+/// Classify an AT-SPI2 `Name` property read: genuine empty names are complete,
+/// while D-Bus read failures record `PARTIAL_READ` so containers never collapse
+/// silently.
+pub(crate) fn classify_name_read(res: Result<String, ()>) -> (Option<String>, TruncationReasons) {
+    match res {
+        Ok(name) if !name.is_empty() => (Some(name), TruncationReasons::empty()),
+        Ok(_) => (None, TruncationReasons::empty()),
+        Err(()) => (None, TruncationReasons::PARTIAL_READ),
+    }
+}
+
+/// Filter raw `(bus_name, object_path)` child pairs returned by `GetChildren`,
+/// recording `NODE_CAP` past [`ATSPI_CHILD_CAP`] and `PARTIAL_READ` if any
+/// visited child reference carries an empty bus name.
+pub(crate) fn collect_child_refs(
+    raw: Vec<(String, String)>,
+) -> (Vec<(String, String)>, TruncationReasons) {
+    let mut reasons = if raw.len() > ATSPI_CHILD_CAP {
+        TruncationReasons::NODE_CAP
+    } else {
+        TruncationReasons::empty()
+    };
+    let mut children = Vec::with_capacity(raw.len().min(ATSPI_CHILD_CAP));
+    for (bus_name, path) in raw.into_iter().take(ATSPI_CHILD_CAP) {
+        if bus_name.is_empty() {
+            reasons |= TruncationReasons::PARTIAL_READ;
+        } else {
+            children.push((bus_name, path));
+        }
+    }
+    (children, reasons)
+}
+
+/// Classify a single `GetChildAtIndex` result: empty bus names and D-Bus errors
+/// both record `PARTIAL_READ`.
+pub(crate) fn classify_indexed_child(
+    res: Result<(String, String), ()>,
+) -> (Option<(String, String)>, TruncationReasons) {
+    match res {
+        Ok((bus_name, path)) if !bus_name.is_empty() => {
+            (Some((bus_name, path)), TruncationReasons::empty())
+        }
+        Ok(_) | Err(()) => (None, TruncationReasons::PARTIAL_READ),
+    }
+}
 
 /// AT-SPI2 numeric role IDs (`AtspiRole` from `at-spi2-core`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,5 +229,51 @@ mod tests {
         assert_eq!(map_atspi_role(39), RoleKind::Container("group")); // PANEL
         assert!(is_password_role(40)); // PASSWORD_TEXT
         assert!(!is_password_role(43));
+    }
+
+    #[test]
+    fn atspi_read_helpers_record_partial_read_and_node_cap() {
+        assert_eq!(
+            classify_name_read(Ok("Save".into())),
+            (Some("Save".into()), TruncationReasons::empty())
+        );
+        assert_eq!(
+            classify_name_read(Ok(String::new())),
+            (None, TruncationReasons::empty())
+        );
+        assert_eq!(
+            classify_name_read(Err(())),
+            (None, TruncationReasons::PARTIAL_READ)
+        );
+
+        let (refs, reasons) = collect_child_refs(vec![
+            (":1.2".into(), "/a".into()),
+            (String::new(), "/null".into()),
+        ]);
+        assert_eq!(refs, vec![(":1.2".into(), "/a".into())]);
+        assert_eq!(reasons, TruncationReasons::PARTIAL_READ);
+
+        let oversized: Vec<(String, String)> = (0..=ATSPI_CHILD_CAP)
+            .map(|i| (":1.2".into(), format!("/n/{i}")))
+            .collect();
+        let (capped, cap_reasons) = collect_child_refs(oversized);
+        assert_eq!(capped.len(), ATSPI_CHILD_CAP);
+        assert_eq!(cap_reasons, TruncationReasons::NODE_CAP);
+
+        assert_eq!(
+            classify_indexed_child(Ok((String::new(), "/null".into()))),
+            (None, TruncationReasons::PARTIAL_READ)
+        );
+        assert_eq!(
+            classify_indexed_child(Err(())),
+            (None, TruncationReasons::PARTIAL_READ)
+        );
+        assert_eq!(
+            classify_indexed_child(Ok((":1.2".into(), "/ok".into()))),
+            (
+                Some((":1.2".into(), "/ok".into())),
+                TruncationReasons::empty()
+            )
+        );
     }
 }

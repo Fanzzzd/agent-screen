@@ -478,7 +478,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/takeover_end/**", &[Takeover]),
     ("crates/model/src/tap_health.rs", &[Displays, InputQueue]),
     ("crates/model/src/tcc_reset.rs", &[Settings]),
-    ("crates/model/src/tree.rs", &[Elements]),
+    ("crates/model/src/tree/**", &[Elements]),
     ("crates/model/src/type_ahead.rs", &[Elements, AgentInput]),
     ("crates/model/src/typing.rs", &[AgentInput]),
     ("crates/model/src/uc/**", &[Settings]),
@@ -495,7 +495,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
         &[ViewerInput, InputMethod],
     ),
     ("crates/model/src/wallpaper.rs", &[Settings]),
-    ("crates/model/src/watch.rs", &[Elements]),
+    ("crates/model/src/watch/**", &[Elements]),
     ("crates/model/src/window_turn/**", &[WindowAccess]),
     ("crates/model/src/transit.rs", &[WindowAccess, Windows]),
     (

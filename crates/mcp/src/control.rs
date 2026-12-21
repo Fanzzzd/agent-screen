@@ -21,10 +21,10 @@ pub use error::{AbortOnDrop, Abortable, ControlError, ErrorCode};
 use crate::endpoint::{self, Reader, Writer};
 use crate::ledger::Ledger;
 use crate::protocol::ControlMethod;
+use agent_screen_model::tree::{Scope, TreeBaselines, TreeSnapshot};
 use rustc_hash::FxHashMap;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -109,10 +109,9 @@ pub struct Control {
     /// The displays sessions made here and the apps they started, for a
     /// display that ended when the app quit.
     ledger: Arc<Ledger>,
-    /// The last element tree each window sent, by display, window and read scope, for
-    /// `act_on_element`'s changes and `wait_for_change`, and whether its read
-    /// stopped at the element budget.
-    trees: parking_lot::Mutex<HashMap<TreeKey, (String, bool)>>,
+    /// The last element tree snapshot each window sent, by display, window and
+    /// read scope, for `act_on_element`'s changes and `wait_for_change`.
+    trees: parking_lot::Mutex<TreeBaselines>,
     /// The App Notes each session was shown (ADR 0037).
     notes_seen: crate::session::NotesSeen,
     /// Cancels background tasks owned by this `Control` when dropped.
@@ -124,9 +123,6 @@ impl Drop for Control {
         self.cancel.cancel();
     }
 }
-
-/// A window's tree in one read scope: display, window and scope.
-type TreeKey = (i64, i64, agent_screen_model::tree::Scope);
 
 tokio::task_local! {
     /// The Agent Session whose tool call is running. Every request to the
@@ -292,31 +288,31 @@ impl Control {
         &self.notes_seen
     }
 
-    /// Keep a window's latest tree, and whether its read was truncated;
-    /// the tree before it, if any.
-    pub fn swap_tree(
+    /// Record a window's latest tree snapshot and return the baseline to diff
+    /// against. Truncated snapshots never overwrite a complete baseline.
+    pub fn record_tree(
         &self,
         display: i64,
         window: i64,
-        scope: agent_screen_model::tree::Scope,
-        tree: String,
-        truncated: bool,
-    ) -> Option<String> {
-        self.trees
-            .lock()
-            .insert((display, window, scope), (tree, truncated))
-            .map(|(tree, _)| tree)
+        scope: Scope,
+        snapshot: TreeSnapshot,
+    ) -> Option<TreeSnapshot> {
+        self.trees.lock().record(display, window, scope, snapshot)
     }
 
-    /// A window's latest tree in a scope, and whether its read was
-    /// truncated, kept.
-    pub fn last_tree(
-        &self,
-        display: i64,
-        window: i64,
-        scope: agent_screen_model::tree::Scope,
-    ) -> Option<(String, bool)> {
-        self.trees.lock().get(&(display, window, scope)).cloned()
+    /// A window's latest stored tree snapshot in a scope.
+    pub fn last_tree(&self, display: i64, window: i64, scope: Scope) -> Option<TreeSnapshot> {
+        self.trees.lock().get(display, window, scope).cloned()
+    }
+
+    /// Drop every cached tree baseline for a window that closed or left.
+    pub fn invalidate_window_trees(&self, display: i64, window: i64) {
+        self.trees.lock().invalidate_window(display, window);
+    }
+
+    /// Drop every cached tree baseline for a display that ended.
+    pub fn invalidate_display_trees(&self, display: i64) {
+        self.trees.lock().invalidate_display(display);
     }
 
     /// Invoke a production control method with a typed serializable request.

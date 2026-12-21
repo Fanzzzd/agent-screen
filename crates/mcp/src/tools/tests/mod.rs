@@ -1,4 +1,5 @@
 mod cancellation;
+mod completeness;
 mod displays_and_windows;
 mod launch;
 mod published_lists;

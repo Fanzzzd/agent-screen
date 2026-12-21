@@ -1,12 +1,14 @@
 use super::actions::{element_at_in, try_action, try_element_at_in};
 use super::ffi::{
     Budget, DOCK_NAMES, DOCK_NAMES_ARRAY, ITEM_NAMES, ITEM_NAMES_ARRAY, MENU_NAMES_ARRAY,
-    NEW_WINDOW_NAMES, NEW_WINDOW_NAMES_ARRAY, application, attribute, element_attribute, elements,
-    elements_attribute, multiple_values_with, pid_of, same, string_attribute,
-    try_element_attribute, try_string_attribute,
+    NEW_WINDOW_NAMES, NEW_WINDOW_NAMES_ARRAY, application, attribute, children_from_slot,
+    element_attribute, elements, elements_attribute, multiple_values_result, multiple_values_with,
+    pid_of, same, string_attribute, string_from_slot, try_element_attribute,
+    try_elements_attribute, try_string_attribute,
 };
 use super::{Element, MenuEntry, Snapshot, pick_new_window};
 use agent_screen_model::menu_press::{MenuWalkStep, menu_item_walk_step};
+use agent_screen_model::tree::{Completeness, TruncationReasons};
 use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{CFBoolean, CFNumber, CFRetained, CFString};
 use std::fmt::Write as _;
@@ -223,17 +225,28 @@ pub(crate) fn menu_items(item: &AXUIElement, first: usize) -> Option<Snapshot> {
     if string_attribute(item, "AXRole")? != "AXMenuBarItem" {
         return None;
     }
-    let menu = elements_attribute(item, "AXChildren").into_iter().next()?;
-    let mut snapshot = Snapshot {
-        tree: String::new(),
-        elements: Vec::new(),
-        truncated: false,
-        depth_limited: false,
+    let menu = match try_elements_attribute(item, "AXChildren") {
+        Ok(children) => children.into_iter().next()?,
+        Err(AXError::AttributeUnsupported) => return None,
+        Err(_) => {
+            return Some(Snapshot {
+                tree: String::new(),
+                elements: Vec::new(),
+                completeness: Completeness::Truncated(TruncationReasons::PARTIAL_READ),
+                depth_limited: false,
+            });
+        }
     };
+    let mut truncation = TruncationReasons::empty();
+    let mut elements = Vec::new();
     let mut lines = Vec::new();
-    list_menu(&menu, 0, first, &mut lines, &mut snapshot.elements);
-    snapshot.tree = lines.join("\n");
-    Some(snapshot)
+    list_menu(&menu, 0, first, &mut lines, &mut elements, &mut truncation);
+    Some(Snapshot {
+        tree: lines.join("\n"),
+        elements,
+        completeness: Completeness::from_reasons(truncation),
+        depth_limited: false,
+    })
 }
 
 pub(super) const MENU_NAMES: [&str; 6] = [
@@ -251,24 +264,40 @@ fn list_menu(
     first: usize,
     lines: &mut Vec<String>,
     elements: &mut Vec<Element>,
+    truncation: &mut TruncationReasons,
 ) {
     let indent = "  ".repeat(depth);
-    for element in elements_attribute(menu, "AXChildren") {
-        let Some(values) = multiple_values_with(&element, &MENU_NAMES, &MENU_NAMES_ARRAY) else {
+    let children = match try_elements_attribute(menu, "AXChildren") {
+        Ok(children) => children,
+        Err(AXError::AttributeUnsupported) => return,
+        Err(_) => {
+            *truncation |= TruncationReasons::PARTIAL_READ;
+            return;
+        }
+    };
+    for element in children {
+        let Ok(values) = multiple_values_result(&element, &MENU_NAMES, &MENU_NAMES_ARRAY) else {
+            *truncation |= TruncationReasons::PARTIAL_READ;
             continue;
         };
-        let Some(title) = values[0]
-            .downcast_ref::<CFString>()
-            .map(ToString::to_string)
-            .filter(|t| !t.is_empty())
-        else {
-            continue; // a separator
+        let title = match string_from_slot(&values[0]) {
+            Ok(Some(t)) if !t.is_empty() => t,
+            Ok(_) => continue, // a separator
+            Err(_) => {
+                *truncation |= TruncationReasons::PARTIAL_READ;
+                continue;
+            }
         };
-        let children = super::ffi::elements(&values[1]);
-        if let Some(sub) = children.first() {
+        let sub_children = children_from_slot(&values[1]).unwrap_or_else(|_| {
+            *truncation |= TruncationReasons::PARTIAL_READ;
+            Vec::new()
+        });
+        if let Some(sub) = sub_children.first() {
             if depth < 2 {
                 lines.push(format!("{indent}\"{title}\" submenu:"));
-                list_menu(sub, depth + 1, first, lines, elements);
+                list_menu(sub, depth + 1, first, lines, elements, truncation);
+            } else {
+                *truncation |= TruncationReasons::DEPTH_CAP;
             }
             continue;
         }

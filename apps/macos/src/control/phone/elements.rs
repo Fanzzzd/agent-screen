@@ -61,15 +61,20 @@ pub(super) async fn window_state(
     }
     let tree = tree.map_err(ControlError::failed)?;
     let formatted = tree
-        .format(scope.root, scope.max_depth, 400)
+        .format_snapshot(scope.root, scope.max_depth, 400)
         .map_err(ControlError::invalid)?;
     let total = tree.total_numbered;
     let mut out = json!({
         "window": format!("{} \"{}\"", info.platform.display_name_en(), info.name),
         "elements": total,
-        "tree": formatted,
+        "tree": formatted.tree,
+        "truncated": formatted.is_truncated(),
         "depthLimited": scope.max_depth.is_some(),
     });
+    let truncation_reasons = formatted.completeness.wire_tags();
+    if !truncation_reasons.is_empty() {
+        out["truncationReasons"] = json!(truncation_reasons);
+    }
     if let Some(root) = scope.root {
         out["root"] = json!(root);
     }

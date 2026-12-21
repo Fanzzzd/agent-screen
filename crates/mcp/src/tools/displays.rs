@@ -303,6 +303,7 @@ pub(super) async fn end_display(
             cancel,
         )
         .await?;
+    control.invalidate_display_trees(p.display_id.0);
     Ok(Output::Object(end_reply_output(&reply)))
 }
 
