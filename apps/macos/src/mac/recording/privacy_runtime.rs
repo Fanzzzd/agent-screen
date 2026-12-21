@@ -1,4 +1,4 @@
-use super::completion::stop_stream;
+use super::completion::{CallbackHandle, stop_stream};
 use super::lifecycle::VideoControl;
 use super::privacy::{ApplyOutcome, PrivacyMode, PrivacySnapshot, PrivacyTracker, WorkerDispatch};
 use super::sound::SoundControl;
@@ -23,8 +23,37 @@ pub(super) struct PrivacyTargets {
     pub(super) sound: Option<SoundControl>,
 }
 
+/// Independent handle that arms delegate-side deletion and synchronously
+/// unlinks a recording media file without waiting for stream teardown.
+#[derive(Clone)]
+pub(super) struct MediaDiscard {
+    path: PathBuf,
+    cb_handle: CallbackHandle,
+}
+
+impl MediaDiscard {
+    pub(super) const fn new(path: PathBuf, cb_handle: CallbackHandle) -> Self {
+        Self { path, cb_handle }
+    }
+
+    pub(super) fn discard_now(&self) {
+        discard_compromised_file(&self.path, &self.cb_handle);
+    }
+}
+
 static PRIVACY: PrivacyTracker = PrivacyTracker::new();
 static PRIVACY_TARGETS: Mutex<BTreeMap<u64, PrivacyTargets>> = Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+#[derive(Clone)]
+struct TestPrivacyTarget {
+    privacy_failure: std::sync::Arc<Mutex<Option<String>>>,
+    video: MediaDiscard,
+    sound: Option<MediaDiscard>,
+}
+
+#[cfg(test)]
+static TEST_PRIVACY_TARGETS: Mutex<BTreeMap<u64, TestPrivacyTarget>> = Mutex::new(BTreeMap::new());
 
 const MAX_PENDING_FAIL_CLOSED_STOPS: usize = 64;
 
@@ -178,7 +207,8 @@ pub(super) fn attach_before_start(
             (dispatch == WorkerDispatch::Spawn).then_some(id),
         )),
         Err(reason) => {
-            if let Some(targets) = PRIVACY_TARGETS.lock().remove(&token) {
+            let removed = PRIVACY_TARGETS.lock().remove(&token);
+            if let Some(targets) = removed {
                 discard_compromised_file(&targets.video.video, &targets.video.cb_handle);
                 super::discard(&targets.sound_file);
             }
@@ -197,23 +227,28 @@ pub(super) fn attach_sound_control(token: u64, sound: SoundControl) -> bool {
 }
 
 pub(super) fn clear_sound_control(token: u64) {
-    if let Some(entry) = PRIVACY_TARGETS.lock().get_mut(&token) {
-        entry.sound = None;
-    }
+    let _old = PRIVACY_TARGETS
+        .lock()
+        .get_mut(&token)
+        .and_then(|entry| entry.sound.take());
 }
 
 pub(super) fn confirm_for_promote(id: DisplayId, token: u64) -> Result<(), String> {
     if let Some(reason) = PRIVACY.compromise_reason(id, token) {
         return Err(reason);
     }
-    let targets = PRIVACY_TARGETS.lock();
-    let Some(entry) = targets.get(&token) else {
+    let video = PRIVACY_TARGETS
+        .lock()
+        .get(&token)
+        .map(|entry| entry.video.clone());
+    let Some(video) = video else {
         return Err("recording privacy registration was lost before promotion".into());
     };
-    if let Some(reason) = entry.video.privacy_failure.lock().clone() {
+    let failure = video.privacy_failure.lock().clone();
+    if let Some(reason) = failure {
         return Err(reason);
     }
-    if !entry.video.running.load(Ordering::Acquire) {
+    if !video.running.load(Ordering::Acquire) {
         return Err("recording stream stopped before promotion".into());
     }
     Ok(())
@@ -244,6 +279,28 @@ pub(super) fn test_attach_token(id: DisplayId, token: u64) {
 }
 
 #[cfg(test)]
+pub(super) fn test_attach_target(
+    id: DisplayId,
+    token: u64,
+    privacy_failure: std::sync::Arc<Mutex<Option<String>>>,
+    video: MediaDiscard,
+    sound: Option<MediaDiscard>,
+) {
+    TEST_PRIVACY_TARGETS.lock().insert(
+        token,
+        TestPrivacyTarget {
+            privacy_failure,
+            video,
+            sound,
+        },
+    );
+    let epoch = PRIVACY.snapshot(id).epoch;
+    PRIVACY
+        .try_attach_recording(id, token, false, epoch)
+        .unwrap();
+}
+
+#[cfg(test)]
 pub(super) fn test_clear_display(id: DisplayId, token: u64) {
     let _ = detach_recording(id, token);
     PRIVACY.clear_display(id);
@@ -251,7 +308,9 @@ pub(super) fn test_clear_display(id: DisplayId, token: u64) {
 
 pub(super) fn detach_recording(id: DisplayId, token: u64) -> Option<String> {
     let reason = PRIVACY.detach_recording(id, token);
-    PRIVACY_TARGETS.lock().remove(&token);
+    let _removed = PRIVACY_TARGETS.lock().remove(&token);
+    #[cfg(test)]
+    let _test_removed = TEST_PRIVACY_TARGETS.lock().remove(&token);
     reason
 }
 
@@ -325,10 +384,7 @@ fn spawn_worker(id: DisplayId) {
     }
 }
 
-pub(super) fn discard_compromised_file(
-    path: &std::path::Path,
-    cb_handle: &super::completion::CallbackHandle,
-) {
+pub(super) fn discard_compromised_file(path: &std::path::Path, cb_handle: &CallbackHandle) {
     cb_handle.arm_delete(path);
     super::discard(path);
 }
@@ -341,8 +397,26 @@ pub(super) fn fail_closed_order(unlink_files: impl FnOnce(), stop_streams: impl 
     stop_streams();
 }
 
+#[cfg(test)]
+fn fail_closed_test_target(token: u64, reason: &str) {
+    let target = TEST_PRIVACY_TARGETS.lock().get(&token).cloned();
+    if let Some(target) = target {
+        target
+            .privacy_failure
+            .lock()
+            .get_or_insert_with(|| reason.to_string());
+        target.video.discard_now();
+        if let Some(sound) = &target.sound {
+            sound.discard_now();
+        }
+    }
+}
+
 pub(super) fn fail_closed_privacy(id: DisplayId, token: u64, reason: &str) {
-    let Some(targets) = PRIVACY_TARGETS.lock().get(&token).cloned() else {
+    let targets = PRIVACY_TARGETS.lock().get(&token).cloned();
+    let Some(targets) = targets else {
+        #[cfg(test)]
+        fail_closed_test_target(token, reason);
         return;
     };
     let PrivacyTargets {
@@ -379,7 +453,8 @@ pub(super) fn fail_closed_privacy(id: DisplayId, token: u64, reason: &str) {
 }
 
 fn apply_privacy(id: DisplayId, token: u64, mode: PrivacyMode) -> ApplyOutcome {
-    let Some(targets) = PRIVACY_TARGETS.lock().get(&token).cloned() else {
+    let targets = PRIVACY_TARGETS.lock().get(&token).cloned();
+    let Some(targets) = targets else {
         return ApplyOutcome::Failed(format!(
             "no attached recording target for display {id} privacy update"
         ));

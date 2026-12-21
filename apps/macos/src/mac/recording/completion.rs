@@ -1,5 +1,5 @@
 use super::RECORDINGS;
-pub(super) use super::late::{defer_wait_after_terminal, discard_for_privacy};
+pub(super) use super::late::{defer_timeout_video, discard_for_privacy};
 use super::lifecycle::Recording;
 use super::privacy_runtime::{PrivacyDetachGuard, discard_compromised_file};
 use super::sound::{Sound, StoppedSound, stop_sound_stream};
@@ -427,14 +427,16 @@ pub(super) fn defer_unlink_after_terminal(
     let spawned = std::thread::Builder::new()
         .name("recording-deferred-cleanup".into())
         .spawn(move || {
-            if let Some((finished, file, cb_handle, guard, detach)) = worker_payload.lock().take() {
+            let taken = worker_payload.lock().take();
+            if let Some((finished, file, cb_handle, guard, detach)) = taken {
                 let terminated = run_deferred_unlink(&finished, &file, &cb_handle, guard);
                 finish_deferred_detach(detach, terminated);
             }
         });
     if spawned.is_err() {
         tracing::warn!("recording: failed to spawn deferred cleanup watcher; waiting inline");
-        if let Some((finished, file, cb_handle, guard, detach)) = payload.lock().take() {
+        let taken = payload.lock().take();
+        if let Some((finished, file, cb_handle, guard, detach)) = taken {
             let terminated = run_deferred_unlink(&finished, &file, &cb_handle, guard);
             finish_deferred_detach(detach, terminated);
         }

@@ -1,14 +1,19 @@
 use super::PartialFiles;
+use super::completion::CallbackSink;
 use super::privacy_runtime;
 use agent_screen_model::model::DisplayId;
 use agent_screen_model::recording_playback::{self, Size};
 use fs_err::os::unix::fs::OpenOptionsExt as _;
+use parking_lot::Mutex;
 use screencapturekit::prelude::*;
 use screencapturekit::recording_output::{
-    SCRecordingOutputCodec, SCRecordingOutputConfiguration, SCRecordingOutputFileType,
+    RecordingCallbacks, SCRecordingOutputCodec, SCRecordingOutputConfiguration,
+    SCRecordingOutputFileType,
 };
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
 
 pub(super) fn abandon_timeline(
     writer: BufWriter<std::fs::File>,
@@ -163,6 +168,26 @@ pub(super) fn apply_pre_start_privacy(
         *started_redacted = true;
     }
     Ok(snap.epoch)
+}
+
+pub(super) fn recording_callbacks(
+    id: DisplayId,
+    began: &Arc<Mutex<Option<Instant>>>,
+    sink: CallbackSink,
+) -> RecordingCallbacks {
+    let failed_sink = sink.clone();
+    let start_mark = began.clone();
+    RecordingCallbacks::new()
+        .on_start(move || {
+            start_mark.lock().get_or_insert_with(Instant::now);
+        })
+        .on_fail(move |error| {
+            tracing::warn!("recording of display {id} failed: {error}");
+            failed_sink.complete(Err(error));
+        })
+        .on_finish(move || {
+            sink.complete(Ok(()));
+        })
 }
 
 /// Local time as 2026-10-15 02-30-05, for file names.

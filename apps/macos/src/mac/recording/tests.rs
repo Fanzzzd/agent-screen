@@ -1,40 +1,7 @@
-use super::completion::{CallbackHandle, MUX_SHUTDOWN_RESERVE, writer_deadline_from};
-use super::state::Shared;
-use super::{PartialFiles, SHUTDOWN_WAIT};
-use agent_screen_model::model::DisplayId;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use super::PartialFiles;
+use super::completion::CallbackHandle;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-
-const BUSY: &str = "display is already being recorded; stop that recording first";
-
-#[test]
-fn overlapping_start_is_rejected_while_starting_and_active() {
-    let all: Shared<&str> = Shared::new();
-    let first = all.reserve(1).unwrap();
-    assert_eq!(all.reserve(1).err().as_deref(), Some(BUSY));
-    assert!(all.is_recording(1));
-    assert!(all.reserve(2).is_ok(), "another display is free");
-    first.promote("one").unwrap();
-    assert_eq!(all.reserve(1).err().as_deref(), Some(BUSY));
-    assert_eq!(all.with_active(1, |r| *r), Some("one"));
-}
-
-#[test]
-fn failed_start_frees_its_slot() {
-    let all: Shared<&str> = Shared::new();
-    {
-        let _failed = all.reserve(1).unwrap();
-        assert!(all.is_recording(1));
-    }
-    assert!(!all.is_recording(1));
-    assert!(!all.any_active());
-    let again = all.reserve(1).unwrap();
-    again.promote("two").unwrap();
-    drop(again);
-    let mut active = all.take(1).unwrap();
-    assert_eq!(active.take_recording(), "two");
-}
 
 #[test]
 fn partial_files_go_unless_kept() {
@@ -54,227 +21,6 @@ fn partial_files_go_unless_kept() {
     assert!(!gone_tl.exists());
     assert!(!gone_mp4.exists());
     assert!(kept.exists());
-}
-
-#[test]
-fn stop_while_starting_cancels_and_holds_slot_until_cleanup_drops_ticket() {
-    let all: Shared<&str> = Shared::new();
-    let ticket = all.reserve(1).unwrap();
-    assert!(!ticket.is_cancelled());
-    // The display ends: `take` cancels the starting slot without taking anything.
-    assert!(all.take(1).is_none());
-    assert!(ticket.is_cancelled());
-    assert!(all.is_recording(1), "slot stays held while start cleans up");
-    assert!(all.any_active());
-    let torn_down = AtomicUsize::new(0);
-    if let Err(recording) = ticket.promote("late") {
-        assert_eq!(recording, "late");
-        // Still in_flight while teardown runs.
-        assert!(!all.wait_idle(Duration::from_millis(10)));
-        torn_down.fetch_add(1, Ordering::SeqCst);
-    }
-    assert_eq!(torn_down.load(Ordering::SeqCst), 1);
-    drop(ticket);
-    assert!(!all.is_recording(1), "no orphan stays active after cleanup");
-    assert!(!all.any_active());
-    assert!(all.wait_idle(Duration::from_millis(10)));
-    // A new start may follow once cleanup is done.
-    assert!(all.reserve(1).is_ok());
-}
-
-#[test]
-fn owned_take_never_stops_successor_on_reused_display_id() {
-    let all: Shared<&str> = Shared::new();
-    let t1 = all.reserve(1).unwrap();
-    t1.promote("first").unwrap();
-    drop(t1);
-    // Display ends: main thread takes ownership of "first" synchronously.
-    let mut first_pending = all.take(1).unwrap();
-    assert!(all.take(1).is_none(), "second end call is a no-op");
-    // Display ID 1 is reused and starts a successor recording while "first" is still finalizing.
-    let t2 = all.reserve(1).unwrap();
-    t2.promote("second").unwrap();
-    drop(t2);
-    // "first" finishes in the background without touching "second".
-    assert_eq!(first_pending.take_recording(), "first");
-    drop(first_pending);
-    assert_eq!(all.with_active(1, |r| *r), Some("second"));
-}
-
-#[test]
-fn quit_waits_for_already_finishing_recording_and_any_active_stays_true() {
-    let all: Shared<&str> = Shared::new();
-    let ticket = all.reserve(1).unwrap();
-    ticket.promote("one").unwrap();
-    drop(ticket);
-    // Manual stop / end_display takes the recording before Quit begins.
-    let finishing = all.take(1).unwrap();
-    assert!(!all.is_recording(1));
-    assert!(
-        all.any_active(),
-        "Quit must hold while finish() is in flight"
-    );
-    // Quit calls begin_shutdown() + wait_idle().
-    assert!(all.begin_shutdown().is_empty());
-    assert!(!all.wait_idle(Duration::from_millis(20)));
-    std::thread::scope(|scope| {
-        scope.spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
-            drop(finishing);
-        });
-        assert!(all.wait_idle(Duration::from_secs(5)));
-    });
-    assert!(!all.any_active());
-}
-
-#[test]
-fn stop_all_drains_cancels_blocks_and_repeats() {
-    let all: Shared<&str> = Shared::new();
-    let active = all.reserve(1).unwrap();
-    active.promote("one").unwrap();
-    drop(active);
-    let second = all.reserve(2).unwrap();
-    second.promote("two").unwrap();
-    drop(second);
-    let starting = all.reserve(3).unwrap();
-
-    let mut taken: Vec<(DisplayId, &str)> = all
-        .begin_shutdown()
-        .into_iter()
-        .map(|mut f| (f.id, f.take_recording()))
-        .collect();
-    taken.sort_unstable();
-    assert_eq!(taken, vec![(1, "one"), (2, "two")]);
-    assert!(all.reserve(4).is_err(), "no start after shutdown begins");
-    assert!(all.with_active(1, |_| ()).is_none());
-    assert!(starting.is_cancelled());
-    assert!(
-        !all.wait_idle(Duration::from_millis(20)),
-        "a start is still in flight"
-    );
-    assert!(starting.promote("late").is_err(), "the start is cancelled");
-    drop(starting);
-    assert!(all.wait_idle(Duration::from_millis(20)));
-    assert!(!all.any_active());
-    // A second call, as `on_app_quit` makes, finds nothing and is quick.
-    assert!(all.begin_shutdown().is_empty());
-    assert!(all.wait_idle(Duration::from_millis(20)));
-}
-
-#[test]
-fn wait_idle_wakes_when_the_start_ends() {
-    let all: Shared<&str> = Shared::new();
-    let ticket = all.reserve(1).unwrap();
-    assert!(all.begin_shutdown().is_empty());
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            std::thread::sleep(Duration::from_millis(50));
-            assert!(ticket.promote("late").is_err());
-            drop(ticket);
-        });
-        assert!(all.wait_idle(Duration::from_secs(5)));
-    });
-}
-
-#[test]
-fn timer_only_stops_the_recording_it_was_made_for() {
-    let all: Shared<&str> = Shared::new();
-    let old = all.reserve(1).unwrap();
-    old.promote("old").unwrap();
-    let old_token = old.token;
-    drop(old);
-    let mut taken_old = all.take(1).unwrap();
-    assert_eq!(taken_old.take_recording(), "old");
-    drop(taken_old);
-    let new = all.reserve(1).unwrap();
-    new.promote("new").unwrap();
-    let new_token = new.token;
-    drop(new);
-    assert_ne!(old_token, new_token);
-    assert!(all.take_token(1, old_token).is_none(), "stale timer");
-    assert!(all.is_recording(1));
-    let mut taken_new = all.take_token(1, new_token).unwrap();
-    assert_eq!(taken_new.take_recording(), "new");
-    drop(taken_new);
-    assert!(!all.is_recording(1));
-}
-
-#[test]
-fn shutdown_deadline_is_shared_and_never_blocked_by_active_io_or_deferred_cleanup() {
-    let all: Shared<&str> = Shared::new();
-    let t = all.reserve(1).unwrap();
-    t.promote("one").unwrap();
-    drop(t);
-
-    // 1. A stalled `with_active` callback (e.g. native duration read or
-    // buffered timeline write) must NOT hold the registry lock or block
-    // `begin_shutdown_with` / `wait_idle_until`.
-    let (entered_tx, entered_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let all_ref = &all;
-    std::thread::scope(|scope| {
-        scope.spawn(move || {
-            all_ref.with_active(1, |_| {
-                entered_tx.send(()).ok();
-                release_rx.recv().ok();
-            });
-        });
-        entered_rx.recv().unwrap();
-        let (taken, deadline) = all.begin_shutdown_with(Duration::from_millis(40));
-        assert_eq!(taken.len(), 1);
-        // First shutdown wait times out cleanly while the recording is held.
-        assert!(!all.wait_idle_until(deadline));
-        // Second shutdown call (e.g. `on_app_quit` after terminate timed out)
-        // shares the exact same expired deadline and returns immediately.
-        let second_start = Instant::now();
-        let (taken2, deadline2) = all.begin_shutdown_with(Duration::from_secs(180));
-        assert!(taken2.is_empty());
-        assert_eq!(deadline2, deadline);
-        assert!(!all.wait_idle_until(deadline2));
-        assert!(second_start.elapsed() < Duration::from_millis(50));
-
-        release_tx.send(()).ok();
-        drop(taken);
-    });
-    assert!(all.wait_idle(Duration::from_millis(50)));
-
-    // 2. A deferred cleanup watcher's `InFlightGuard` keeps `any_active()`
-    // true and holds `wait_idle` until it finishes.
-    let guard = all.track_in_flight();
-    assert!(all.any_active());
-    assert!(!all.wait_idle(Duration::from_millis(15)));
-    drop(guard);
-    assert!(!all.any_active());
-    assert!(all.wait_idle(Duration::from_millis(15)));
-}
-
-#[test]
-fn in_flight_guard_refuses_release_during_active_shutdown_and_reserves_mux_budget() {
-    let all: Shared<&str> = Shared::new();
-    let guard = all.track_in_flight();
-    let (_active, dl) = all.begin_shutdown_with(SHUTDOWN_WAIT);
-    let writer_dl = writer_deadline_from(dl, true);
-    assert!(
-        dl.saturating_duration_since(writer_dl) >= MUX_SHUTDOWN_RESERVE,
-        "writer shutdown deadline must reserve >= MUX_SHUTDOWN_RESERVE for audio muxing"
-    );
-    // Active shutdown prevents the watcher from dropping `in_flight` on timeout.
-    let kept = match guard.finish_unless_shutting_down() {
-        Ok(()) => panic!("must not release in_flight while shutdown deadline is active"),
-        Err((g, got_dl)) => {
-            assert_eq!(got_dl, dl);
-            g
-        }
-    };
-    assert!(all.any_active());
-    drop(kept);
-    assert!(!all.any_active());
-
-    // Without shutdown, `finish_unless_shutting_down` releases cleanly.
-    let all2: Shared<&str> = Shared::new();
-    let g2 = all2.track_in_flight();
-    assert!(g2.finish_unless_shutting_down().is_ok());
-    assert!(!all2.any_active());
 }
 
 #[test]
@@ -377,6 +123,10 @@ fn deferred_video_timeout_keeps_privacy_guard_alive_and_never_merges_audio() {
         writer,
         seconds: 1.5,
         sound_handoff: Some(slot),
+        sound_discard: Some(super::privacy_runtime::MediaDiscard::new(
+            sound.clone(),
+            sound_cb.clone(),
+        )),
     };
 
     let worker = std::thread::spawn(move || {
@@ -585,6 +335,7 @@ fn timed_out_video_and_sound_files_unlink_immediately_before_deferred_cleanup() 
         writer,
         seconds: 1.0,
         sound_handoff: None,
+        sound_discard: None,
     };
     let worker = std::thread::spawn(move || {
         finalize_late_video(state, Duration::from_secs(2));
@@ -668,6 +419,7 @@ fn unconfirmed_sound_stop_during_late_video_cleanup_retains_privacy_fail_closed(
             writer: writer_a,
             seconds: 1.0,
             sound_handoff: Some(slot_a.clone()),
+            sound_discard: None,
         },
         Duration::from_secs(1),
     );
@@ -716,6 +468,7 @@ fn unconfirmed_sound_stop_during_late_video_cleanup_retains_privacy_fail_closed(
             writer: writer_b,
             seconds: 1.0,
             sound_handoff: Some(slot_b),
+            sound_discard: None,
         },
         Duration::from_secs(1),
         Duration::from_millis(15),
@@ -737,4 +490,233 @@ fn unconfirmed_sound_stop_during_late_video_cleanup_retains_privacy_fail_closed(
         "privacy detaches once the deferred sound delegate confirms termination"
     );
     test_clear_display(id_b, tok_b);
+}
+
+fn test_done(video: std::path::PathBuf, timeline: std::path::PathBuf, seconds: f64) -> super::Done {
+    super::Done {
+        codec: "hvc1",
+        video,
+        timeline,
+        seconds,
+        actions: 0,
+        problem: None,
+        heard: Vec::new(),
+        left_out: Vec::new(),
+        sound_problem: None,
+    }
+}
+
+fn run_post_video_bounded(ctx: super::lifecycle::PostVideoStop, msg: &str) -> super::Done {
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        done_tx.send(super::lifecycle::finish_post_video(ctx)).ok();
+    });
+    let done = done_rx.recv_timeout(Duration::from_secs(2)).expect(msg);
+    handle.join().unwrap();
+    done
+}
+
+#[test]
+fn discard_for_privacy_with_existing_failure_and_unconfirmed_sound_does_not_deadlock() {
+    use super::completion::SoundHandoff;
+    use super::lifecycle::PostVideoStop;
+    use super::privacy_runtime::{
+        MediaDiscard, PrivacyDetachGuard, is_attached, test_attach_target, test_clear_display,
+    };
+    use super::sound::StoppedSound;
+    use parking_lot::{Condvar, Mutex};
+    use std::io::BufWriter;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // Case A: pre-existing `privacy_failure` + video timeout + Abandoned sound.
+    // Reenters `fail_closed_privacy` -> `privacy_failure.lock()` without deadlock.
+    let video_a = dir.path().join("deadlock_a.mp4");
+    let sound_a = dir.path().join(".deadlock_a.sound.mov");
+    let timeline_a = dir.path().join("deadlock_a.timeline.jsonl");
+    fs_err::write(&video_a, b"video-a").unwrap();
+    fs_err::write(&sound_a, b"sound-a").unwrap();
+    let writer_a = BufWriter::new(fs_err::File::create(&timeline_a).unwrap().into_file());
+    let (video_sink_a, video_cb_a, video_rx_a) = CallbackHandle::new();
+    let (_sound_sink_a, sound_cb_a, _sound_rx_a) = CallbackHandle::new();
+    let sound_discard_a = MediaDiscard::new(sound_a.clone(), sound_cb_a);
+    let privacy_failure_a = Arc::new(Mutex::new(Some("prior Takeover blackout failure".into())));
+    let (id_a, tok_a) = (9108, 91081);
+    test_attach_target(
+        id_a,
+        tok_a,
+        privacy_failure_a.clone(),
+        MediaDiscard::new(video_a.clone(), video_cb_a.clone()),
+        Some(sound_discard_a.clone()),
+    );
+    let slot_a = Arc::new((Mutex::new(SoundHandoff::Abandoned(None)), Condvar::new()));
+    let done_a = run_post_video_bounded(
+        PostVideoStop {
+            id: id_a,
+            token: tok_a,
+            done: test_done(video_a.clone(), timeline_a, 1.0),
+            video_wait: Err(mpsc::RecvTimeoutError::Timeout),
+            finished: video_rx_a,
+            cb_handle: video_cb_a,
+            writer: writer_a,
+            video_began: None,
+            timeline_failed: false,
+            sound_handoff: Some(slot_a),
+            sound_discard: Some(sound_discard_a),
+            detach: PrivacyDetachGuard::new(id_a, tok_a),
+            privacy_failure: privacy_failure_a,
+            tracker_failure: None,
+        },
+        "discard_for_privacy with existing privacy_failure must not deadlock",
+    );
+    assert_eq!(
+        done_a.problem.as_deref(),
+        Some("prior Takeover blackout failure")
+    );
+    assert!(!video_a.exists() && !sound_a.exists());
+    assert!(is_attached(id_a, tok_a));
+    video_sink_a.complete(Ok(()));
+    test_clear_display(id_a, tok_a);
+
+    // Case B: pre-existing `privacy_failure` + unconfirmed sound stop (`!confirmed`).
+    let video_b = dir.path().join("deadlock_b.mp4");
+    let sound_b = dir.path().join(".deadlock_b.sound.mov");
+    let timeline_b = dir.path().join("deadlock_b.timeline.jsonl");
+    fs_err::write(&video_b, b"video-b").unwrap();
+    fs_err::write(&sound_b, b"sound-b").unwrap();
+    let writer_b = BufWriter::new(fs_err::File::create(&timeline_b).unwrap().into_file());
+    let (_video_sink_b, video_cb_b, video_rx_b) = CallbackHandle::new();
+    let (sound_sink_b, sound_cb_b, sound_rx_b) = CallbackHandle::new();
+    sound_sink_b.complete(Ok(()));
+    let sound_discard_b = MediaDiscard::new(sound_b.clone(), sound_cb_b.clone());
+    let privacy_failure_b = Arc::new(Mutex::new(Some("prior Takeover blackout failure".into())));
+    let (id_b, tok_b) = (9109, 91091);
+    test_attach_target(
+        id_b,
+        tok_b,
+        privacy_failure_b.clone(),
+        MediaDiscard::new(video_b.clone(), video_cb_b.clone()),
+        Some(sound_discard_b.clone()),
+    );
+    let slot_b = Arc::new((
+        Mutex::new(SoundHandoff::Ready(StoppedSound::for_test(
+            sound_b.clone(),
+            sound_rx_b,
+            sound_cb_b,
+            false,
+        ))),
+        Condvar::new(),
+    ));
+    let done_b = run_post_video_bounded(
+        PostVideoStop {
+            id: id_b,
+            token: tok_b,
+            done: test_done(video_b.clone(), timeline_b, 1.0),
+            video_wait: Ok(Ok(())),
+            finished: video_rx_b,
+            cb_handle: video_cb_b,
+            writer: writer_b,
+            video_began: None,
+            timeline_failed: false,
+            sound_handoff: Some(slot_b),
+            sound_discard: Some(sound_discard_b),
+            detach: PrivacyDetachGuard::new(id_b, tok_b),
+            privacy_failure: privacy_failure_b,
+            tracker_failure: None,
+        },
+        "discard_for_privacy with unconfirmed sound must not deadlock",
+    );
+    assert!(done_b.problem.is_some());
+    assert!(!video_b.exists() && !sound_b.exists());
+    test_clear_display(id_b, tok_b);
+}
+
+#[test]
+fn video_timeout_arms_and_unlinks_both_video_and_pending_sound_before_deferred_wait() {
+    use super::completion::SoundHandoff;
+    use super::lifecycle::{PostVideoStop, finish_post_video};
+    use super::privacy_runtime::{
+        MediaDiscard, PrivacyDetachGuard, is_attached, test_attach_token, test_clear_display,
+    };
+    use super::sound::StoppedSound;
+    use parking_lot::{Condvar, Mutex};
+    use std::io::BufWriter;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let video = dir.path().join("timeout_both.mp4");
+    let sound = dir.path().join(".timeout_both.sound.mov");
+    let timeline = dir.path().join("timeout_both.timeline.jsonl");
+    fs_err::write(&video, b"pending-video-bytes").unwrap();
+    fs_err::write(&sound, b"pending-sound-bytes").unwrap();
+    let writer = BufWriter::new(fs_err::File::create(&timeline).unwrap().into_file());
+
+    let (video_sink, video_cb, video_rx) = CallbackHandle::new();
+    let (sound_sink, sound_cb, sound_rx) = CallbackHandle::new();
+    let slot = Arc::new((Mutex::new(SoundHandoff::Pending), Condvar::new()));
+    let id = 9110;
+    let tok = 91101;
+    test_attach_token(id, tok);
+
+    let done = finish_post_video(PostVideoStop {
+        id,
+        token: tok,
+        done: test_done(video.clone(), timeline, 2.0),
+        video_wait: Err(mpsc::RecvTimeoutError::Timeout),
+        finished: video_rx,
+        cb_handle: video_cb,
+        writer,
+        video_began: None,
+        timeline_failed: false,
+        sound_handoff: Some(slot.clone()),
+        sound_discard: Some(MediaDiscard::new(sound.clone(), sound_cb.clone())),
+        detach: PrivacyDetachGuard::new(id, tok),
+        privacy_failure: Arc::new(Mutex::new(None)),
+        tracker_failure: None,
+    });
+    assert!(done.problem.is_some());
+    assert!(
+        !video.exists(),
+        "timed-out video must already be absent BEFORE the 30 s deferred wait completes"
+    );
+    assert!(
+        !sound.exists(),
+        "pending sound must already be absent BEFORE the 30 s deferred wait completes"
+    );
+    assert!(
+        is_attached(id, tok),
+        "privacy tracking must remain attached while deferred video and pending sound wait"
+    );
+
+    // Recreate both files before firing delegate callbacks to prove BOTH
+    // delegates were armed before entering the deferred wait.
+    fs_err::write(&video, b"late-video-flush").unwrap();
+    fs_err::write(&sound, b"late-sound-flush").unwrap();
+    video_sink.complete(Ok(()));
+    sound_sink.complete(Ok(()));
+    assert!(
+        !video.exists(),
+        "armed video delegate must unlink recreated video"
+    );
+    assert!(
+        !sound.exists(),
+        "armed sound delegate must unlink recreated sound"
+    );
+
+    {
+        let (lock, cv) = &*slot;
+        *lock.lock() = SoundHandoff::Ready(StoppedSound::for_test(sound, sound_rx, sound_cb, true));
+        cv.notify_all();
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while is_attached(id, tok) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !is_attached(id, tok),
+        "privacy detaches once both deferred video and sound finish cleanly"
+    );
+    assert!(super::RECORDINGS.wait_idle(Duration::from_secs(2)));
+    test_clear_display(id, tok);
 }

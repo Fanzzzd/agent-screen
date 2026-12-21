@@ -435,3 +435,246 @@ impl<R> Drop for Finishing<'_, R> {
         self.shared.idle.notify_all();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Shared;
+    use crate::mac::recording::SHUTDOWN_WAIT;
+    use crate::mac::recording::completion::{MUX_SHUTDOWN_RESERVE, writer_deadline_from};
+    use agent_screen_model::model::DisplayId;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    const BUSY: &str = "display is already being recorded; stop that recording first";
+
+    #[test]
+    fn overlapping_start_is_rejected_while_starting_and_active() {
+        let all: Shared<&str> = Shared::new();
+        let first = all.reserve(1).unwrap();
+        assert_eq!(all.reserve(1).err().as_deref(), Some(BUSY));
+        assert!(all.is_recording(1));
+        assert!(all.reserve(2).is_ok(), "another display is free");
+        first.promote("one").unwrap();
+        assert_eq!(all.reserve(1).err().as_deref(), Some(BUSY));
+        assert_eq!(all.with_active(1, |r| *r), Some("one"));
+    }
+
+    #[test]
+    fn failed_start_frees_its_slot() {
+        let all: Shared<&str> = Shared::new();
+        {
+            let _failed = all.reserve(1).unwrap();
+            assert!(all.is_recording(1));
+        }
+        assert!(!all.is_recording(1));
+        assert!(!all.any_active());
+        let again = all.reserve(1).unwrap();
+        again.promote("two").unwrap();
+        drop(again);
+        let mut active = all.take(1).unwrap();
+        assert_eq!(active.take_recording(), "two");
+    }
+
+    #[test]
+    fn stop_while_starting_cancels_and_holds_slot_until_cleanup_drops_ticket() {
+        let all: Shared<&str> = Shared::new();
+        let ticket = all.reserve(1).unwrap();
+        assert!(!ticket.is_cancelled());
+        assert!(all.take(1).is_none());
+        assert!(ticket.is_cancelled());
+        assert!(all.is_recording(1), "slot stays held while start cleans up");
+        assert!(all.any_active());
+        let torn_down = AtomicUsize::new(0);
+        if let Err(recording) = ticket.promote("late") {
+            assert_eq!(recording, "late");
+            assert!(!all.wait_idle(Duration::from_millis(10)));
+            torn_down.fetch_add(1, Ordering::SeqCst);
+        }
+        assert_eq!(torn_down.load(Ordering::SeqCst), 1);
+        drop(ticket);
+        assert!(!all.is_recording(1), "no orphan stays active after cleanup");
+        assert!(!all.any_active());
+        assert!(all.wait_idle(Duration::from_millis(10)));
+        assert!(all.reserve(1).is_ok());
+    }
+
+    #[test]
+    fn owned_take_never_stops_successor_on_reused_display_id() {
+        let all: Shared<&str> = Shared::new();
+        let t1 = all.reserve(1).unwrap();
+        t1.promote("first").unwrap();
+        drop(t1);
+        let mut first_pending = all.take(1).unwrap();
+        assert!(all.take(1).is_none(), "second end call is a no-op");
+        let t2 = all.reserve(1).unwrap();
+        t2.promote("second").unwrap();
+        drop(t2);
+        assert_eq!(first_pending.take_recording(), "first");
+        drop(first_pending);
+        assert_eq!(all.with_active(1, |r| *r), Some("second"));
+    }
+
+    #[test]
+    fn quit_waits_for_already_finishing_recording_and_any_active_stays_true() {
+        let all: Shared<&str> = Shared::new();
+        let ticket = all.reserve(1).unwrap();
+        ticket.promote("one").unwrap();
+        drop(ticket);
+        let finishing = all.take(1).unwrap();
+        assert!(!all.is_recording(1));
+        assert!(
+            all.any_active(),
+            "Quit must hold while finish() is in flight"
+        );
+        assert!(all.begin_shutdown().is_empty());
+        assert!(!all.wait_idle(Duration::from_millis(20)));
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                drop(finishing);
+            });
+            assert!(all.wait_idle(Duration::from_secs(5)));
+        });
+        assert!(!all.any_active());
+    }
+
+    #[test]
+    fn stop_all_drains_cancels_blocks_and_repeats() {
+        let all: Shared<&str> = Shared::new();
+        let active = all.reserve(1).unwrap();
+        active.promote("one").unwrap();
+        drop(active);
+        let second = all.reserve(2).unwrap();
+        second.promote("two").unwrap();
+        drop(second);
+        let starting = all.reserve(3).unwrap();
+
+        let mut taken: Vec<(DisplayId, &str)> = all
+            .begin_shutdown()
+            .into_iter()
+            .map(|mut f| (f.id, f.take_recording()))
+            .collect();
+        taken.sort_unstable();
+        assert_eq!(taken, vec![(1, "one"), (2, "two")]);
+        assert!(all.reserve(4).is_err(), "no start after shutdown begins");
+        assert!(all.with_active(1, |_| ()).is_none());
+        assert!(starting.is_cancelled());
+        assert!(
+            !all.wait_idle(Duration::from_millis(20)),
+            "a start is still in flight"
+        );
+        assert!(starting.promote("late").is_err(), "the start is cancelled");
+        drop(starting);
+        assert!(all.wait_idle(Duration::from_millis(20)));
+        assert!(!all.any_active());
+        assert!(all.begin_shutdown().is_empty());
+        assert!(all.wait_idle(Duration::from_millis(20)));
+    }
+
+    #[test]
+    fn wait_idle_wakes_when_the_start_ends() {
+        let all: Shared<&str> = Shared::new();
+        let ticket = all.reserve(1).unwrap();
+        assert!(all.begin_shutdown().is_empty());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                assert!(ticket.promote("late").is_err());
+                drop(ticket);
+            });
+            assert!(all.wait_idle(Duration::from_secs(5)));
+        });
+    }
+
+    #[test]
+    fn timer_only_stops_the_recording_it_was_made_for() {
+        let all: Shared<&str> = Shared::new();
+        let old = all.reserve(1).unwrap();
+        old.promote("old").unwrap();
+        let old_token = old.token;
+        drop(old);
+        let mut taken_old = all.take(1).unwrap();
+        assert_eq!(taken_old.take_recording(), "old");
+        drop(taken_old);
+        let new = all.reserve(1).unwrap();
+        new.promote("new").unwrap();
+        let new_token = new.token;
+        drop(new);
+        assert_ne!(old_token, new_token);
+        assert!(all.take_token(1, old_token).is_none(), "stale timer");
+        assert!(all.is_recording(1));
+        let mut taken_new = all.take_token(1, new_token).unwrap();
+        assert_eq!(taken_new.take_recording(), "new");
+        drop(taken_new);
+        assert!(!all.is_recording(1));
+    }
+
+    #[test]
+    fn shutdown_deadline_is_shared_and_never_blocked_by_active_io_or_deferred_cleanup() {
+        let all: Shared<&str> = Shared::new();
+        let t = all.reserve(1).unwrap();
+        t.promote("one").unwrap();
+        drop(t);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let all_ref = &all;
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                all_ref.with_active(1, |_| {
+                    entered_tx.send(()).ok();
+                    release_rx.recv().ok();
+                });
+            });
+            entered_rx.recv().unwrap();
+            let (taken, deadline) = all.begin_shutdown_with(Duration::from_millis(40));
+            assert_eq!(taken.len(), 1);
+            assert!(!all.wait_idle_until(deadline));
+            let second_start = Instant::now();
+            let (taken2, deadline2) = all.begin_shutdown_with(Duration::from_secs(180));
+            assert!(taken2.is_empty());
+            assert_eq!(deadline2, deadline);
+            assert!(!all.wait_idle_until(deadline2));
+            assert!(second_start.elapsed() < Duration::from_millis(50));
+
+            release_tx.send(()).ok();
+            drop(taken);
+        });
+        assert!(all.wait_idle(Duration::from_millis(50)));
+
+        let guard = all.track_in_flight();
+        assert!(all.any_active());
+        assert!(!all.wait_idle(Duration::from_millis(15)));
+        drop(guard);
+        assert!(!all.any_active());
+        assert!(all.wait_idle(Duration::from_millis(15)));
+    }
+
+    #[test]
+    fn in_flight_guard_refuses_release_during_active_shutdown_and_reserves_mux_budget() {
+        let all: Shared<&str> = Shared::new();
+        let guard = all.track_in_flight();
+        let (_active, dl) = all.begin_shutdown_with(SHUTDOWN_WAIT);
+        let writer_dl = writer_deadline_from(dl, true);
+        assert!(
+            dl.saturating_duration_since(writer_dl) >= MUX_SHUTDOWN_RESERVE,
+            "writer shutdown deadline must reserve >= MUX_SHUTDOWN_RESERVE for audio muxing"
+        );
+        let kept = match guard.finish_unless_shutting_down() {
+            Ok(()) => panic!("must not release in_flight while shutdown deadline is active"),
+            Err((g, got_dl)) => {
+                assert_eq!(got_dl, dl);
+                g
+            }
+        };
+        assert!(all.any_active());
+        drop(kept);
+        assert!(!all.any_active());
+
+        let all2: Shared<&str> = Shared::new();
+        let g2 = all2.track_in_flight();
+        assert!(g2.finish_unless_shutting_down().is_ok());
+        assert!(!all2.any_active());
+    }
+}
