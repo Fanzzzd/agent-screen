@@ -1,11 +1,10 @@
-use super::check_containment;
+use super::{LoanAuth, check_containment};
 use crate::mac::real_input::{self, Outcome};
 use crate::mac::{ax, cg, input, screenshot, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
 use agent_screen_model::input_queue::{Click, Drag, MenuItem};
 use agent_screen_model::open_menu::{AIM_GONE, Listed};
 use agent_screen_model::{real_click, real_drag};
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 const OWN_UI: &str = "cannot send input to Agent Screen's own window";
@@ -106,7 +105,7 @@ pub(super) fn execute_click(
     display: DisplayId,
     area: Rect,
     click: &Click,
-    ok: &AtomicBool,
+    auth: LoanAuth<'_>,
     user_allowed: bool,
 ) -> Outcome {
     // A click aimed at a pop-up goes only onto it: the pop-up may have
@@ -166,7 +165,7 @@ pub(super) fn execute_click(
         click.click,
         objc2_core_graphics::CGEventFlags(click.flags),
         &real_input::Checks {
-            loan: || check_containment(display, area, ok, || None),
+            loan: || check_containment(display, area, auth, || None),
             veto: |before_right_down: Option<&[Listed]>| {
                 click_veto(click, user_allowed, before_right_down)
             },
@@ -190,7 +189,7 @@ pub(super) fn execute_menu_item(
     display: DisplayId,
     area: Rect,
     item: &MenuItem,
-    ok: &AtomicBool,
+    auth: LoanAuth<'_>,
     user_allowed: bool,
 ) -> Outcome {
     if area != item.area
@@ -209,7 +208,7 @@ pub(super) fn execute_menu_item(
         area,
         &item.path,
         &real_input::Checks {
-            loan: || check_containment(display, area, ok, || None),
+            loan: || check_containment(display, area, auth, || None),
             veto: |at| {
                 if !area.contains(at) {
                     Some("the display geometry changed")
@@ -251,7 +250,7 @@ pub(super) fn execute_drag(
     display: DisplayId,
     area: Rect,
     plan: Drag,
-    ok: &AtomicBool,
+    auth: LoanAuth<'_>,
     user_allowed: bool,
 ) -> Outcome {
     // As for a click: a drag aimed at a pop-up presses only that pop-up.
@@ -317,7 +316,7 @@ pub(super) fn execute_drag(
         plan.to,
         objc2_core_graphics::CGEventFlags(plan.flags),
         &real_input::Checks {
-            loan: || check_containment(display, area, ok, || None),
+            loan: || check_containment(display, area, auth, || None),
             veto: |at| {
                 // Recheck geometry and the window under the point before every
                 // event. A moved or covered window must not receive input at its

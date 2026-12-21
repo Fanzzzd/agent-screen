@@ -70,7 +70,7 @@ pub(crate) fn stop_keyboard() {
     clear_preview();
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stops {
     Grant,
     Keyboard,
@@ -103,12 +103,14 @@ impl InputBar {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum UnlockedDetail {
     StopChord,
     Text(&'static str),
     Clock(String),
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum BarTrailing {
     Locked,
     Unlocked {
@@ -117,6 +119,7 @@ enum BarTrailing {
     },
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct BarState {
     title: String,
     trailing: BarTrailing,
@@ -133,19 +136,49 @@ fn bar_state(core: &Core) -> Option<BarState> {
         _ => None,
     };
     let locked = crate::mac::armed_hold::locked() || locked_preview.is_some();
+    let grant = core.input_queue.queue.grant().is_some().then(|| {
+        let view = running_view(core, None);
+        (queue_title(&view), view.phase)
+    });
     let borrowing = core
         .displays
         .list
         .iter()
         .find(|d| (d.keyboard_borrowed() || keyboard_preview == Some(d.id)) && !d.is_ended());
-    let mode = crate::autonomy::mode();
-    let state = if core.input_queue.queue.grant().is_some() {
-        let view = running_view(core, None);
-        let title = queue_title(&view);
+    let borrowing_agent = (borrowing.is_some() || crate::mac::ime::borrowing())
+        .then(|| shown_client(borrowing.map_or(UNNAMED_CLIENT, |d| d.agent_name())));
+    let locked_preview_agent = locked_preview.map(|preview_id| {
+        shown_client(
+            core.displays
+                .list
+                .iter()
+                .find(|d| d.id == preview_id && !d.is_ended())
+                .map_or(UNNAMED_CLIENT, |d| d.agent_name()),
+        )
+    });
+    bar_state_from(
+        grant,
+        borrowing_agent,
+        locked_preview_agent,
+        locked,
+        crate::autonomy::mode(),
+        switched(),
+    )
+}
+
+fn bar_state_from(
+    grant: Option<(String, Phase)>,
+    borrowing_agent: Option<String>,
+    locked_preview_agent: Option<String>,
+    locked: bool,
+    mode: Mode,
+    switched: bool,
+) -> Option<BarState> {
+    let state = if let Some((title, phase)) = grant {
         let trailing = if locked {
             BarTrailing::Locked
         } else {
-            let detail = match view.phase {
+            let detail = match phase {
                 _ if mode == Mode::Yolo => Some(UnlockedDetail::StopChord),
                 Phase::Waiting { idle, limit, .. } => Some(UnlockedDetail::Clock(format!(
                     "{} / {}",
@@ -165,8 +198,7 @@ fn bar_state(core: &Core) -> Option<BarState> {
             BarTrailing::Unlocked { detail, stops }
         };
         BarState { title, trailing }
-    } else if borrowing.is_some() || crate::mac::ime::borrowing() {
-        let agent = shown_client(borrowing.map_or(UNNAMED_CLIENT, |d| d.agent_name()));
+    } else if let Some(agent) = borrowing_agent {
         let title = tf!("{agent} is using your keyboard", "{agent} 正在用你的键盘");
         let trailing = if locked {
             BarTrailing::Locked
@@ -184,19 +216,20 @@ fn bar_state(core: &Core) -> Option<BarState> {
             BarTrailing::Unlocked { detail, stops }
         };
         BarState { title, trailing }
-    } else if let Some(preview_id) = locked_preview {
-        let agent = shown_client(
-            core.displays
-                .list
-                .iter()
-                .find(|d| d.id == preview_id && !d.is_ended())
-                .map_or(UNNAMED_CLIENT, |d| d.agent_name()),
-        );
+    } else if let Some(agent) = locked_preview_agent {
         BarState {
             title: tf!("{agent} is using your mouse", "{agent} 正在用你的鼠标"),
             trailing: BarTrailing::Locked,
         }
-    } else if switched() {
+    } else if locked {
+        // Post-grant restoration can keep the HID input lock active after the
+        // grant ends; keep showing the `Input locked` pill and `⌃ + ⌥ + ⌘ + .`
+        // escape chord until the lock actually releases.
+        BarState {
+            title: t("Returning control", "正在归还控制").to_string(),
+            trailing: BarTrailing::Locked,
+        }
+    } else if switched {
         BarState {
             title: t("Switched to Ask", "已切换到询问").to_string(),
             trailing: BarTrailing::Unlocked {
@@ -441,5 +474,45 @@ impl Render for InputBar {
             ),
         )
         .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{Lang, set_for_test};
+
+    #[test]
+    fn bar_stays_visible_with_locked_escape_chord_during_restoration() {
+        set_for_test(Lang::En);
+        let restored_en = bar_state_from(None, None, None, true, Mode::Auto, false)
+            .expect("locked restoration must keep the Input Bar visible");
+        assert_eq!(restored_en.title, "Returning control");
+        assert_eq!(restored_en.trailing, BarTrailing::Locked);
+
+        set_for_test(Lang::ZhHans);
+        let restored_zh = bar_state_from(None, None, None, true, Mode::Auto, false)
+            .expect("locked restoration must keep the Input Bar visible in Chinese");
+        assert_eq!(restored_zh.title, "正在归还控制");
+        assert_eq!(restored_zh.trailing, BarTrailing::Locked);
+
+        // Once the lock releases after restoration, the bar hides cleanly.
+        assert_eq!(
+            bar_state_from(None, None, None, false, Mode::Auto, false),
+            None
+        );
+
+        // Switched-to-Ask banner takes over once unlocked.
+        set_for_test(Lang::En);
+        let switched_state = bar_state_from(None, None, None, false, Mode::Ask, true)
+            .expect("switched banner shows after unlock");
+        assert_eq!(switched_state.title, "Switched to Ask");
+        assert_eq!(
+            switched_state.trailing,
+            BarTrailing::Unlocked {
+                detail: None,
+                stops: Stops::Nothing,
+            }
+        );
     }
 }

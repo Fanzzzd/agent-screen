@@ -167,6 +167,15 @@ pub(crate) fn stop_typing() {
     });
 }
 
+/// Called by `armed_hold` while already holding `armed_hold::STATE` during an
+/// emergency unlock so an active Keyboard Borrow sees `STOP_USER` atomically
+/// with lock teardown.
+pub(in crate::mac) fn mark_emergency_stop() {
+    if borrowing() {
+        STOP.store(STOP_USER, Ordering::SeqCst);
+    }
+}
+
 /// The screen locked, the Mac is going to sleep, or the session was
 /// switched out: stop the borrow without blaming it on a user Stop press.
 /// Never overwrites a user Stop press. `clear_stop` resets it for the next

@@ -1,6 +1,6 @@
 mod element;
 
-use super::{check_containment, resolve_user_display_target, take_direct_element};
+use super::{LoanAuth, check_containment, resolve_user_display_target, take_direct_element};
 use crate::mac::real_input::{self, Outcome};
 use crate::mac::{ax, cg, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
@@ -10,7 +10,6 @@ use agent_screen_model::direct_input::{
 use agent_screen_model::input_queue::{Direct, DirectAction};
 use agent_screen_model::real_click;
 use element::execute_direct_element;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 fn observe_direct(
     display: DisplayId,
@@ -110,10 +109,10 @@ fn direct_containment_ok(
     display: DisplayId,
     area: Rect,
     user_allowed: bool,
-    ok: &AtomicBool,
+    auth: LoanAuth<'_>,
     check: impl FnOnce() -> Option<&'static str>,
 ) -> bool {
-    check_containment(display, area, ok, || {
+    check_containment(display, area, auth, || {
         if !crate::autonomy::user_displays() {
             return Some("access to the user's screens was turned off");
         }
@@ -133,7 +132,7 @@ fn direct_containment_ok(
         }
         // Re-verify cancellation, access toggle, and display geometry after
         // `check()` (which may have performed blocking AX/CG queries).
-        if !ok.load(Ordering::SeqCst) {
+        if !auth.valid() {
             return Some("the loan was cancelled");
         }
         if !crate::autonomy::user_displays() {
@@ -160,9 +159,9 @@ fn pointer_step_ok(
     expect_pids: Option<EndpointPids>,
     expect_window: Option<u32>,
     user_allowed: bool,
-    ok: &AtomicBool,
+    auth: LoanAuth<'_>,
 ) -> bool {
-    direct_containment_ok(display, area, user_allowed, ok, || {
+    direct_containment_ok(display, area, user_allowed, auth, || {
         let live = observe_direct(display, area, Some(point), None, None, false);
         if let Err(why) = verify_execution(
             expected_area,
@@ -286,13 +285,13 @@ struct Run<'a> {
     direct_area: Rect,
     target_pids: Option<EndpointPids>,
     to_pids: Option<EndpointPids>,
-    ok: &'a AtomicBool,
+    auth: LoanAuth<'a>,
     user_allowed: bool,
 }
 
 impl Run<'_> {
     fn contained(&self, check: impl FnOnce() -> Option<&'static str>) -> bool {
-        direct_containment_ok(self.display, self.area, self.user_allowed, self.ok, check)
+        direct_containment_ok(self.display, self.area, self.user_allowed, self.auth, check)
     }
 
     fn observe(
@@ -327,7 +326,7 @@ impl Run<'_> {
             self.target_pids,
             None,
             self.user_allowed,
-            self.ok,
+            self.auth,
         )
     }
 
@@ -539,7 +538,7 @@ impl Run<'_> {
             value,
             secure_field,
             self.user_allowed,
-            self.ok,
+            self.auth,
         )
     }
 }
@@ -548,7 +547,7 @@ pub(super) fn execute_direct(
     display: DisplayId,
     area: Rect,
     direct: Direct,
-    ok: &AtomicBool,
+    auth: LoanAuth<'_>,
     user_allowed: bool,
 ) -> Outcome {
     let run = Run {
@@ -557,7 +556,7 @@ pub(super) fn execute_direct(
         direct_area: direct.area,
         target_pids: direct.target_pids,
         to_pids: direct.to_pids,
-        ok,
+        auth,
         user_allowed,
     };
     match direct.action {

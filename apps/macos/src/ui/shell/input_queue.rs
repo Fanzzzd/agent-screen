@@ -303,7 +303,6 @@ impl Shell {
             saved.arm();
         }
         if self.mode_opened
-            && !crate::mac::armed_hold::locked()
             && self.core.read(cx).input_queue.queue.mode_grant()
                 == Some(agent_screen_model::autonomy::Mode::Auto)
         {
@@ -336,21 +335,47 @@ impl Shell {
             }
             return;
         };
-        let is_auto = self.mode_opened
-            && self.core.read(cx).input_queue.queue.mode_grant()
-                == Some(agent_screen_model::autonomy::Mode::Auto);
-        if !self.mode_opened && !crate::mac::armed_hold::locked() {
-            let saved_ptr = self
-                .real_saved
-                .as_ref()
-                .and_then(real_input::Saved::pointer);
-            self.loan_lock_id = crate::mac::armed_hold::start_loan_lock(saved_ptr);
-        }
-        let locked = crate::mac::armed_hold::locked();
+        let mode_grant = self.core.read(cx).input_queue.queue.mode_grant();
+        let is_auto =
+            self.mode_opened && mode_grant == Some(agent_screen_model::autonomy::Mode::Auto);
+        let saved_ptr = self
+            .real_saved
+            .as_ref()
+            .and_then(real_input::Saved::pointer);
+        let lock_id = match acquire_loan_lock(
+            self.loan_lock_id,
+            crate::mac::armed_hold::is_lock_active,
+            || match mode_grant {
+                Some(mode) if self.mode_opened => {
+                    crate::mac::armed_hold::start_grant(mode, saved_ptr)
+                }
+                _ => crate::mac::armed_hold::start_loan_lock(saved_ptr),
+            },
+        ) {
+            Ok(lock_id) => {
+                self.loan_lock_id = Some(lock_id);
+                lock_id
+            }
+            Err(why) => {
+                self.loan_lock_id = None;
+                tracing::warn!(
+                    "input queue: input lock could not start for request {id}; failing closed"
+                );
+                self.core.update(cx, |core, cx| {
+                    core.input_queue.finish_loan(id, Some(why.into()), false);
+                    cx.notify();
+                });
+                if mode_grant.is_some() {
+                    self.mode_blocked(agent_screen_model::autonomy::Blocker::ArmedHold, cx);
+                }
+                self.revoke_input(cx);
+                return;
+            }
+        };
         self.glow.loan_started();
         self.loan_running = true;
         let shown = self.sync_glow_result(cx);
-        if !shown.covered || (is_auto && shown.fresh && !locked) {
+        if !shown.covered || (is_auto && shown.fresh) {
             self.loan_running = false;
             if let Some(lock_id) = self.loan_lock_id.take() {
                 crate::mac::armed_hold::unlock_id(lock_id);
@@ -368,7 +393,7 @@ impl Shell {
             return;
         }
         self.sync_bar(true, cx);
-        self.run_loan(id, plan, display, cx);
+        self.run_loan(id, plan, display, lock_id, cx);
     }
 
     fn end_user_grant(
@@ -463,10 +488,21 @@ impl Shell {
         id: u64,
         plan: agent_screen_model::input_queue::Plan,
         display: DisplayId,
+        lock_id: crate::mac::armed_hold::LockId,
         cx: &mut Context<Self>,
     ) {
         use crate::mac::real_input::{self, Outcome};
         let ok = self.core.read(cx).input_queue.loan_ok.clone();
+        if !crate::mac::armed_hold::bind_loan(lock_id, &ok) {
+            self.loan_running = false;
+            self.core.update(cx, |core, cx| {
+                core.input_queue
+                    .finish_loan(id, Some("the loan was cancelled".into()), false);
+                cx.notify();
+            });
+            self.drive_queue(cx);
+            return;
+        }
         let grant_ms = {
             let input = &self.core.read(cx).input_queue;
             input
@@ -481,7 +517,7 @@ impl Shell {
         );
         // Detach the physical mouse from the cursor whenever input is hard-locked
         // (or in YOLO) so cursor movement never drifts during the loan.
-        let detach = crate::mac::armed_hold::locked()
+        let detach = crate::mac::armed_hold::is_lock_active(lock_id)
             || self.core.read(cx).input_queue.queue.mode_grant()
                 == Some(agent_screen_model::autonomy::Mode::Yolo);
         // A real click may open a pop-up its app shows only while in
@@ -503,15 +539,23 @@ impl Shell {
             let (outcome, popup) = cx
                 .background_executor()
                 .spawn(async move {
+                    struct Unbind(crate::mac::armed_hold::LockId);
+                    impl Drop for Unbind {
+                        fn drop(&mut self) {
+                            crate::mac::armed_hold::unbind_loan(self.0);
+                        }
+                    }
+                    let _unbind = Unbind(lock_id);
+                    let auth = crate::loan::LoanAuth { ok: &ok, lock_id };
                     // The App Turn comes first (ADR 0030): the user's mouse
                     // is never detached while the loan waits for one.
-                    let turns = match crate::loan::take_turns(display, &plan, &ok) {
+                    let turns = match crate::loan::take_turns(display, &plan, auth) {
                         Ok(turns) => turns,
                         Err(outcome) => return (outcome, None),
                     };
                     let run = || {
                         let before = clicks.map(|pid| (pid, crate::mac::popups::before()));
-                        let outcome = crate::loan::execute(display, plan, &ok, user_allowed);
+                        let outcome = crate::loan::execute(display, plan, auth, user_allowed);
                         drop(turns);
                         let popup = before
                             .filter(|_| matches!(outcome, Outcome::Done))
@@ -521,7 +565,7 @@ impl Shell {
                             });
                         (outcome, popup)
                     };
-                    agent_screen_model::pointer_turn::with_loan_mouse(detach, real_input::detach_mouse, run)
+                    crate::loan::run_gated(auth, detach, real_input::detach_mouse, run)
                         .unwrap_or_else(|why| (Outcome::Refused(why), None))
                 })
                 .await;
@@ -626,5 +670,41 @@ impl Shell {
             }
         })
         .detach();
+    }
+}
+
+fn acquire_loan_lock(
+    existing: Option<crate::mac::armed_hold::LockId>,
+    is_active: impl FnOnce(crate::mac::armed_hold::LockId) -> bool,
+    start: impl FnOnce() -> Option<crate::mac::armed_hold::LockId>,
+) -> Result<crate::mac::armed_hold::LockId, &'static str> {
+    if let Some(id) = existing.filter(|&id| is_active(id)) {
+        return Ok(id);
+    }
+    start().ok_or("the input lock could not start, so nothing was sent")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::acquire_loan_lock;
+    use crate::mac::armed_hold::LockId;
+
+    #[test]
+    fn loan_lock_fails_closed_when_acquisition_fails() {
+        let err = acquire_loan_lock(None, |_| false, || None).unwrap_err();
+        assert!(err.contains("input lock could not start"), "{err}");
+
+        let stale = LockId::for_test(1);
+        assert!(acquire_loan_lock(Some(stale), |_| false, || None).is_err());
+
+        let fresh = LockId::for_test(2);
+        assert_eq!(
+            acquire_loan_lock(Some(stale), |_| false, || Some(fresh)),
+            Ok(fresh)
+        );
+        assert_eq!(
+            acquire_loan_lock(Some(fresh), |_| true, || panic!("must reuse active lock")),
+            Ok(fresh)
+        );
     }
 }

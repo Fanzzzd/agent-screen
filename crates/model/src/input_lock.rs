@@ -4,7 +4,7 @@
 //! events, `⌃⌥⌘.` (`UnlockStopChord`), safe releases of pre-lock keys, buttons,
 //! and modifiers, and automatic unlock at `MAX_LOCK_MS`.
 
-use crate::autonomy::{FLAG_COMMAND, FLAG_CONTROL, FLAG_OPTION, FLAG_SHIFT, stop_chord};
+use crate::autonomy::{FLAG_COMMAND, FLAG_CONTROL, FLAG_OPTION, FLAG_SHIFT, Mode, stop_chord};
 use alloc::collections::BTreeSet;
 
 /// Dead-man switch upper bound for a single locked input span, in ms.
@@ -15,6 +15,13 @@ pub const BUSY_WAIT_MS: u64 = 300;
 
 /// Poll interval during `BUSY_WAIT_MS`, in ms.
 pub const BUSY_POLL_MS: u64 = 15;
+
+/// Whether a mode-opened grant acquires the hard input lock immediately on
+/// grant open (YOLO) or defers locking until Auto's 400 ms Armed lead ends.
+#[must_use]
+pub const fn lock_at_grant_open(mode: Mode) -> bool {
+    matches!(mode, Mode::Yolo)
+}
 
 bitflags::bitflags! {
     /// Device-independent keyboard modifiers tracked across an input lock.
@@ -31,13 +38,34 @@ bitflags::bitflags! {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LockEvent {
     Ours,
-    KeyDown { keycode: u16, mods: Modifiers },
-    KeyUp { keycode: u16 },
+    KeyDown {
+        keycode: u16,
+        mods: Modifiers,
+        is_repeat: bool,
+    },
+    KeyUp {
+        keycode: u16,
+    },
     Modifiers(Modifiers),
-    MouseDown { slot: u8 },
-    MouseUp { slot: u8 },
+    MouseDown {
+        slot: u8,
+    },
+    MouseUp {
+        slot: u8,
+    },
     PointerOrScroll,
     Other,
+}
+
+/// How the boundary event that triggered `LockAction::UnlockExpired` is handled
+/// once the lock releases: pre-lock releases pass through so keys, buttons, and
+/// modifiers never stick, while other boundary events are swallowed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpiryEvent {
+    Swallow,
+    Pass,
+    PassMouseUpAtSaved,
+    PassModifiers(Modifiers),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,7 +79,7 @@ pub enum LockAction {
     PassModifiers(Modifiers),
     Swallow,
     UnlockStopChord,
-    UnlockExpired,
+    UnlockExpired(ExpiryEvent),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,21 +148,28 @@ impl InputLock {
         if event == LockEvent::Ours {
             return LockAction::Pass;
         }
-        if let LockEvent::KeyDown { keycode, mods } = event {
+        if let LockEvent::KeyDown { keycode, mods, .. } = event {
             let effective = mods | self.held_mods;
             if stop_chord(keycode, effective.bits()) {
                 return LockAction::UnlockStopChord;
             }
         }
         if self.expired(now_ms) {
-            return LockAction::UnlockExpired;
+            return LockAction::UnlockExpired(self.boundary_on_expiry(event));
         }
         match event {
             LockEvent::Ours | LockEvent::Other => LockAction::Pass,
-            LockEvent::KeyDown { keycode, .. } => {
-                self.swallowed_keys.insert(keycode);
+            LockEvent::KeyDown {
+                keycode, is_repeat, ..
+            } => {
+                // Autorepeat KeyDown can fire for a key already held before the
+                // lock started; never add repeats to `swallowed_keys`, or its
+                // later KeyUp would be dropped and leave the key stuck.
+                if !is_repeat {
+                    self.swallowed_keys.insert(keycode);
+                    self.swallowed_key_downs += 1;
+                }
                 self.swallowed_events += 1;
-                self.swallowed_key_downs += 1;
                 LockAction::Swallow
             }
             LockEvent::KeyUp { keycode } => {
@@ -183,6 +218,45 @@ impl InputLock {
             }
         }
     }
+
+    fn boundary_on_expiry(&mut self, event: LockEvent) -> ExpiryEvent {
+        match event {
+            LockEvent::Ours | LockEvent::Other => ExpiryEvent::Pass,
+            LockEvent::KeyUp { keycode } => {
+                if self.swallowed_keys.remove(&keycode) {
+                    ExpiryEvent::Swallow
+                } else {
+                    ExpiryEvent::Pass
+                }
+            }
+            LockEvent::MouseUp { slot } => {
+                if let Some(bit) = slot_bit(slot) {
+                    if self.swallowed_buttons & bit != 0 {
+                        self.swallowed_buttons &= !bit;
+                        return ExpiryEvent::Swallow;
+                    }
+                    if self.prelock_buttons & bit != 0 {
+                        self.prelock_buttons &= !bit;
+                        return ExpiryEvent::PassMouseUpAtSaved;
+                    }
+                }
+                ExpiryEvent::Swallow
+            }
+            LockEvent::Modifiers(mods) => {
+                self.held_mods = mods;
+                if !self.prelock_mods.is_empty() && !mods.contains(self.prelock_mods) {
+                    let remaining = mods.intersection(self.prelock_mods);
+                    self.prelock_mods = remaining;
+                    ExpiryEvent::PassModifiers(remaining)
+                } else {
+                    ExpiryEvent::Swallow
+                }
+            }
+            LockEvent::KeyDown { .. }
+            | LockEvent::MouseDown { .. }
+            | LockEvent::PointerOrScroll => ExpiryEvent::Swallow,
+        }
+    }
 }
 
 const fn slot_bit(slot: u8) -> Option<u32> {
@@ -215,6 +289,7 @@ mod tests {
                 LockEvent::KeyDown {
                     keycode: 0,
                     mods: Modifiers::empty(),
+                    is_repeat: false,
                 },
                 130
             ),
@@ -305,6 +380,7 @@ mod tests {
                 LockEvent::KeyDown {
                     keycode: PERIOD_KEYCODE,
                     mods: ctrl_opt,
+                    is_repeat: false,
                 },
                 150
             ),
@@ -320,6 +396,7 @@ mod tests {
                 LockEvent::KeyDown {
                     keycode: PERIOD_KEYCODE,
                     mods: Modifiers::STOP_CHORD,
+                    is_repeat: false,
                 },
                 200
             ),
@@ -347,6 +424,7 @@ mod tests {
                 LockEvent::KeyDown {
                     keycode: PERIOD_KEYCODE,
                     mods: Modifiers::empty(),
+                    is_repeat: false,
                 },
                 150
             ),
@@ -366,7 +444,95 @@ mod tests {
         );
         assert_eq!(
             lock.see(LockEvent::PointerOrScroll, 1_000 + MAX_LOCK_MS),
-            LockAction::UnlockExpired
+            LockAction::UnlockExpired(ExpiryEvent::Swallow)
         );
+    }
+
+    #[test]
+    fn prelock_autorepeat_does_not_swallow_eventual_key_up_during_or_at_expiry() {
+        // Key 12 was already held before the lock started; macOS delivers an
+        // autorepeat KeyDown during the lock, then the user releases key 12.
+        let mut lock = InputLock::new(100, MAX_LOCK_MS, 0, Modifiers::empty());
+        assert_eq!(
+            lock.see(
+                LockEvent::KeyDown {
+                    keycode: 12,
+                    mods: Modifiers::empty(),
+                    is_repeat: true,
+                },
+                200
+            ),
+            LockAction::Swallow
+        );
+        assert_eq!(lock.swallowed_key_downs(), 0);
+        assert_eq!(
+            lock.see(LockEvent::KeyUp { keycode: 12 }, 300),
+            LockAction::Pass
+        );
+
+        // Same pre-lock key released right at/after expiry must still pass!
+        let mut lock_exp = InputLock::new(100, 500, 1 << 0, Modifiers::SHIFT);
+        assert_eq!(
+            lock_exp.see(
+                LockEvent::KeyDown {
+                    keycode: 12,
+                    mods: Modifiers::empty(),
+                    is_repeat: true,
+                },
+                200
+            ),
+            LockAction::Swallow
+        );
+        assert_eq!(
+            lock_exp.see(LockEvent::KeyUp { keycode: 12 }, 600),
+            LockAction::UnlockExpired(ExpiryEvent::Pass)
+        );
+        assert_eq!(
+            lock_exp.see(LockEvent::MouseUp { slot: 0 }, 600),
+            LockAction::UnlockExpired(ExpiryEvent::PassMouseUpAtSaved)
+        );
+        assert_eq!(
+            lock_exp.see(LockEvent::Modifiers(Modifiers::empty()), 600),
+            LockAction::UnlockExpired(ExpiryEvent::PassModifiers(Modifiers::empty()))
+        );
+    }
+
+    #[test]
+    fn in_lock_press_and_repeat_still_swallow_matching_release_even_at_expiry() {
+        let mut lock = InputLock::new(100, 500, 0, Modifiers::empty());
+        assert_eq!(
+            lock.see(
+                LockEvent::KeyDown {
+                    keycode: 13,
+                    mods: Modifiers::empty(),
+                    is_repeat: false,
+                },
+                200
+            ),
+            LockAction::Swallow
+        );
+        assert_eq!(
+            lock.see(
+                LockEvent::KeyDown {
+                    keycode: 13,
+                    mods: Modifiers::empty(),
+                    is_repeat: true,
+                },
+                250
+            ),
+            LockAction::Swallow
+        );
+        assert_eq!(lock.swallowed_key_downs(), 1);
+        assert_eq!(
+            lock.see(LockEvent::KeyUp { keycode: 13 }, 600),
+            LockAction::UnlockExpired(ExpiryEvent::Swallow)
+        );
+    }
+
+    #[test]
+    fn only_yolo_locks_at_grant_open_preserving_auto_lead() {
+        assert!(lock_at_grant_open(Mode::Yolo));
+        assert!(!lock_at_grant_open(Mode::Auto));
+        assert!(!lock_at_grant_open(Mode::Ask));
     }
 }

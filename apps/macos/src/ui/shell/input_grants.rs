@@ -109,7 +109,7 @@ impl Shell {
                     shell.mode_blocked(Blocker::Observer, cx);
                     return;
                 }
-                let Some(lock_id) = armed_hold::start_grant(mode, saved.pointer()) else {
+                let Ok(lock_id) = prepare_mode_grant_lock(mode, saved.pointer()) else {
                     shell.mode_blocked(Blocker::ArmedHold, cx);
                     return;
                 };
@@ -120,7 +120,9 @@ impl Shell {
                     opened
                 });
                 if !opened {
-                    armed_hold::unlock_id(lock_id);
+                    if let Some(id) = lock_id {
+                        armed_hold::unlock_id(id);
+                    }
                     shell.relook_mode(sample_ms, cx);
                     return;
                 }
@@ -132,7 +134,7 @@ impl Shell {
                 shell.mode_waiting = None;
                 shell.mode_retry.clear();
                 shell.real_saved = Some(saved);
-                shell.loan_lock_id = Some(lock_id);
+                shell.loan_lock_id = lock_id;
                 shell.mode_opened = true;
                 shell.glow.reset_lead();
                 shell.drive_queue(cx);
@@ -360,5 +362,20 @@ impl Shell {
     /// for `debugAutonomy`.
     pub(crate) fn saved_front(&self) -> Option<i32> {
         self.real_saved.as_ref().and_then(|s| s.front)
+    }
+}
+
+fn prepare_mode_grant_lock(
+    mode: agent_screen_model::autonomy::Mode,
+    saved_pointer: Option<(f64, f64)>,
+) -> Result<Option<crate::mac::armed_hold::LockId>, ()> {
+    if agent_screen_model::input_lock::lock_at_grant_open(mode) {
+        crate::mac::armed_hold::start_grant(mode, saved_pointer)
+            .map(Some)
+            .ok_or(())
+    } else if crate::mac::armed_hold::prepare() {
+        Ok(None)
+    } else {
+        Err(())
     }
 }

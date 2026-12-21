@@ -259,7 +259,18 @@ impl HelpCard {
                 .children(picture)
                 .child(label_row(label, right, theme))
                 .children(waiting)
-                .child(scope_lines(None, stop_hint(), zh, theme))
+                .child(scope_lines(
+                    None,
+                    stop_hint(
+                        crate::mac::armed_hold::locked()
+                            || matches!(
+                                view.phase,
+                                Phase::Running { .. } | Phase::Waiting { popup: true, .. }
+                            ),
+                    ),
+                    zh,
+                    theme,
+                ))
                 .child(
                     button_row().mt(px(if zh { 3. } else { 2. })).child(
                         card_button("input-revoke", t("Stop", "停止"), Tone::Stop, theme)
@@ -329,8 +340,8 @@ fn approval_scope(can_approve: bool, count: usize, zh: bool, theme: &Theme) -> g
         scope_lines(
             Some((strong, rest)),
             t(
-                "Ends after 30 s idle. Mouse or keyboard stops it.",
-                "空闲 30 秒后自动结束，动鼠标或按键即可停止。",
+                "Ends after 30 s idle. Press ⌃⌥⌘. while locked, or move/type between steps.",
+                "空闲 30 秒后自动结束。锁定期间按 ⌃⌥⌘. 停止，步骤间隙动鼠标或按键也可停止。",
             ),
             zh,
             theme,
@@ -349,11 +360,18 @@ fn approval_scope(can_approve: bool, count: usize, zh: bool, theme: &Theme) -> g
 }
 
 /// How to take the mouse back, on the card during a grant.
-fn stop_hint() -> &'static str {
-    t(
-        "Move the mouse or press a key to stop.",
-        "动鼠标或按任意键即可停止。",
-    )
+fn stop_hint(locked: bool) -> &'static str {
+    if locked {
+        t(
+            "Input locked. Press ⌃⌥⌘. to stop.",
+            "输入已锁定，按 ⌃⌥⌘. 停止。",
+        )
+    } else {
+        t(
+            "Move the mouse or press a key to stop.",
+            "动鼠标或按任意键即可停止。",
+        )
+    }
 }
 
 /// The window around the queue card. GPUI gives the window's root the

@@ -2,7 +2,7 @@ use super::{
     LOCKED, State, dispatch_stop_chord, dispatch_timeout, state, sync_tap_enabled, unlock_matching,
     update_held_stop_mods,
 };
-use agent_screen_model::input_lock::{LockAction, LockEvent, Modifiers};
+use agent_screen_model::input_lock::{ExpiryEvent, LockAction, LockEvent, Modifiers};
 use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, CGPoint, kCFRunLoopCommonModes};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventTapLocation, CGEventTapOptions,
@@ -115,7 +115,13 @@ fn classify(kind: CGEventType, cg: &CGEvent) -> LockEvent {
             ))
             .unwrap_or(u16::MAX);
             let mods = Modifiers::from_bits_truncate(CGEvent::flags(Some(cg)).0);
-            LockEvent::KeyDown { keycode, mods }
+            let is_repeat =
+                CGEvent::integer_value_field(Some(cg), CGEventField::KeyboardEventAutorepeat) != 0;
+            LockEvent::KeyDown {
+                keycode,
+                mods,
+                is_repeat,
+            }
         }
         CGEventType::KeyUp => {
             let keycode = u16::try_from(CGEvent::integer_value_field(
@@ -232,14 +238,32 @@ pub(super) fn handle_seen(kind: CGEventType, cg: &CGEvent) -> bool {
             }
             true
         }
-        LockAction::UnlockExpired => {
+        LockAction::UnlockExpired(boundary) => {
             if unlock_matching(Some(id), true) {
                 tracing::warn!("input lock: dead-man timeout unlocked on tap thread");
                 dispatch_timeout();
             }
-            // Swallow the single boundary event so the observer cannot race
-            // ahead of `LockTimedOut` and suppress pointer/front restoration.
-            true
+            // Pre-lock releases must never be dropped across the expiry
+            // boundary; other boundary events are swallowed so the observer
+            // cannot race ahead of `LockTimedOut` and suppress restoration.
+            match boundary {
+                ExpiryEvent::Swallow => true,
+                ExpiryEvent::Pass => false,
+                ExpiryEvent::PassMouseUpAtSaved => {
+                    if let Some((x, y)) = saved_pointer {
+                        CGEvent::set_location(Some(cg), CGPoint::new(x, y));
+                    }
+                    crate::mac::real_input::user_buttons_event(cg, None);
+                    false
+                }
+                ExpiryEvent::PassModifiers(remaining) => {
+                    let mod_mask = CGEventFlags::from_bits_retain(Modifiers::all().bits());
+                    let preserved = (CGEvent::flags(Some(cg)) - mod_mask)
+                        | CGEventFlags::from_bits_retain(remaining.bits());
+                    CGEvent::set_flags(Some(cg), preserved);
+                    false
+                }
+            }
         }
     }
 }

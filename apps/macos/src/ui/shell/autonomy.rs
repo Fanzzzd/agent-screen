@@ -45,7 +45,7 @@ impl Shell {
             let mode_grant = self.core.read(cx).input_queue.queue.mode_grant();
             let is_auto =
                 self.mode_opened && mode_grant == Some(agent_screen_model::autonomy::Mode::Auto);
-            if !shown.covered || (is_auto && shown.fresh && !facts.input_locked) {
+            if !shown.covered || (is_auto && shown.fresh) {
                 tracing::warn!(
                     "red glow: sync during a loan was not ready (covered={}, fresh={}); revoking grant",
                     shown.covered,

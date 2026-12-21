@@ -18,6 +18,7 @@ use objc2_core_graphics::{
 };
 use parking_lot::{Condvar, Mutex};
 use std::ptr::NonNull;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -44,6 +45,7 @@ enum State {
         started: Instant,
         deadline: Instant,
         saved_pointer: Option<(f64, f64)>,
+        loan_ok: Option<Arc<AtomicBool>>,
     },
 }
 
@@ -54,12 +56,15 @@ static STATE: Mutex<State> = Mutex::new(State::Idle);
 static TAP_CTRL: Mutex<()> = Mutex::new(());
 static NEXT: AtomicU64 = AtomicU64::new(1);
 static LOCKED: AtomicBool = AtomicBool::new(false);
+static ACTIVE_LOCK_ID: AtomicU64 = AtomicU64::new(0);
+static EMERGENCY_SEQ: AtomicU64 = AtomicU64::new(0);
 static HELD_STOP_MODS: AtomicU64 = AtomicU64::new(0);
 
 static WATCHDOG_MU: Mutex<()> = Mutex::new(());
 static WATCHDOG_CV: Condvar = Condvar::new();
 static WATCHDOG_EPOCH: AtomicU64 = AtomicU64::new(0);
-static WATCHDOG_STARTED: std::sync::Once = std::sync::Once::new();
+static WATCHDOG_INIT: Mutex<()> = Mutex::new(());
+static WATCHDOG_RUNNING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Stats {
@@ -117,6 +122,59 @@ fn state() -> parking_lot::MutexGuard<'static, State> {
 
 pub(crate) fn locked() -> bool {
     LOCKED.load(Ordering::Acquire)
+}
+
+/// Lock-free check that `id` is still the active hard input lock generation.
+pub(crate) fn is_lock_active(id: LockId) -> bool {
+    LOCKED.load(Ordering::Acquire) && ACTIVE_LOCK_ID.load(Ordering::Acquire) == id.raw()
+}
+
+/// Monotonic counter incremented synchronously on every emergency unlock.
+pub(crate) fn emergency_seq() -> u64 {
+    EMERGENCY_SEQ.load(Ordering::Acquire)
+}
+
+/// Bind a running loan's cancellation flag to `id` so any emergency unlock
+/// clears `loan_ok` synchronously before releasing the HID lock. If `id` is
+/// already inactive, clears `loan_ok` immediately and returns `false`.
+pub(crate) fn bind_loan(id: LockId, loan_ok: &Arc<AtomicBool>) -> bool {
+    let mut s = state();
+    if let State::Locked {
+        id: current,
+        loan_ok: slot,
+        ..
+    } = &mut *s
+        && *current == id
+    {
+        *slot = Some(Arc::clone(loan_ok));
+        return true;
+    }
+    loan_ok.store(false, Ordering::SeqCst);
+    false
+}
+
+/// Detach a finished loan's cancellation flag from `id`.
+pub(crate) fn unbind_loan(id: LockId) {
+    let mut s = state();
+    if let State::Locked {
+        id: current,
+        loan_ok,
+        ..
+    } = &mut *s
+        && *current == id
+    {
+        *loan_ok = None;
+    }
+}
+
+/// Verify the watchdog and HID tap are available without activating a lock.
+/// Used by Auto mode before opening an Armed grant so `Blocker::ArmedHold`
+/// still reports early while preserving the 400 ms advance-warning lead.
+pub(crate) fn prepare() -> bool {
+    if DEBUG_FAIL.load(Ordering::Relaxed) {
+        return false;
+    }
+    ensure_watchdog() && TAP.get_or_try(install).is_some()
 }
 
 pub(crate) fn held() -> usize {
@@ -194,15 +252,44 @@ pub(crate) fn start_borrow(mode: Mode) -> Option<LockId> {
     start_lock_inner(mode, true, MAX_LOCK_MS, None)
 }
 
-fn ensure_watchdog() {
-    WATCHDOG_STARTED.call_once(|| {
+fn ensure_watchdog() -> bool {
+    ensure_watchdog_with(&WATCHDOG_RUNNING, &WATCHDOG_INIT, || {
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let spawned = std::thread::Builder::new()
             .name("armed-hold-watchdog".into())
-            .spawn(watchdog_loop);
-        if let Err(why) = spawned {
-            tracing::warn!("input lock: could not start watchdog thread: {why}");
+            .spawn(move || {
+                ready_tx.send(()).ok();
+                watchdog_loop();
+            });
+        match spawned {
+            Ok(_) => ready_rx.recv_timeout(Duration::from_secs(1)).is_ok(),
+            Err(why) => {
+                tracing::warn!("input lock: could not start watchdog thread: {why}");
+                false
+            }
         }
-    });
+    })
+}
+
+fn ensure_watchdog_with(
+    running: &AtomicBool,
+    init_lock: &Mutex<()>,
+    spawn_and_verify: impl FnOnce() -> bool,
+) -> bool {
+    if running.load(Ordering::Acquire) {
+        return true;
+    }
+    let _guard = init_lock.lock();
+    if running.load(Ordering::Acquire) {
+        return true;
+    }
+    if spawn_and_verify() {
+        running.store(true, Ordering::Release);
+        true
+    } else {
+        tracing::warn!("input lock: dead-man watchdog is unavailable; refusing lock");
+        false
+    }
 }
 
 fn watchdog_loop() {
@@ -260,8 +347,10 @@ fn start_lock_inner(
     if DEBUG_FAIL.load(Ordering::Relaxed) {
         return None;
     }
+    if !ensure_watchdog() {
+        return None;
+    }
     let tap = TAP.get_or_try(install)?;
-    ensure_watchdog();
     let (prelock_buttons, prelock_mods) = snapshot_prelock();
     start_lock_with(
         mode,
@@ -269,6 +358,7 @@ fn start_lock_inner(
         saved_pointer,
         prelock_buttons,
         prelock_mods,
+        || true,
         |id| super::real_input::start_hold(id.raw(), borrow),
         || sync_tap_enabled(&tap.0),
         || {
@@ -279,7 +369,7 @@ fn start_lock_inner(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal seam separates PointerTurn registration and tap IPC for deterministic tests"
+    reason = "internal seam separates watchdog check, PointerTurn registration, and tap IPC for deterministic tests"
 )]
 fn start_lock_with(
     mode: Mode,
@@ -287,10 +377,14 @@ fn start_lock_with(
     saved_pointer: Option<(f64, f64)>,
     prelock_buttons: u32,
     prelock_mods: Modifiers,
+    watchdog_ready: impl FnOnce() -> bool,
     register_turn: impl FnOnce(LockId) -> bool,
     enable_tap: impl FnOnce() -> bool,
     sync_tap_after_rollback: impl FnOnce(),
 ) -> Option<LockId> {
+    if !watchdog_ready() {
+        return None;
+    }
     let id = LockId(NEXT.fetch_add(1, Ordering::Relaxed));
     if !register_turn(id) {
         tracing::warn!(
@@ -315,6 +409,7 @@ fn start_lock_with(
             prelock_mods.intersection(Modifiers::STOP_CHORD).bits(),
             Ordering::Release,
         );
+        ACTIVE_LOCK_ID.store(id.raw(), Ordering::Release);
         LOCKED.store(true, Ordering::Release);
         *s = State::Locked {
             id,
@@ -322,16 +417,22 @@ fn start_lock_with(
             started,
             deadline,
             saved_pointer,
+            loan_ok: None,
         };
     }
+    // Arm the dead-man watchdog BEFORE calling `enable_tap()` so even a slow
+    // or stalled WindowServer IPC is bounded by `deadline`.
+    wake_watchdog();
     // Enable and verify the tap outside `STATE` so WindowServer IPC never
     // blocks the tap callback thread.
-    if !enable_tap() {
+    let enabled = enable_tap();
+    if !enabled || !is_lock_active(id) {
         let rolled_back = {
             let mut s = state();
             if matches!(&*s, State::Locked { id: current, .. } if *current == id) {
                 *s = State::Idle;
-                LOCKED.store(false, Ordering::Release);
+                ACTIVE_LOCK_ID.store(0, Ordering::SeqCst);
+                LOCKED.store(false, Ordering::SeqCst);
                 clear_held_stop_mods();
                 super::activation_hold::set_slot(super::activation_hold::Slot::ArmedHold, false);
                 true
@@ -340,24 +441,40 @@ fn start_lock_with(
             }
         };
         if rolled_back {
+            wake_watchdog();
             sync_tap_after_rollback();
             super::real_input::drained(id.raw());
+        } else if enabled {
+            // Emergency unlock fired while `enable_tap` was in flight: make
+            // sure the tap is synced back off now that `enable_tap` returned.
+            sync_tap_after_rollback();
         }
-        tracing::warn!("input lock: the tap didn't turn on; no grant");
+        tracing::warn!("input lock: the tap didn't turn on or lock expired during setup; no grant");
         return None;
     }
-    wake_watchdog();
     tracing::info!("input lock: on ({}, max {cap_ms} ms)", mode.as_str());
     Some(id)
 }
 
-pub(super) fn unlock_matching(only_id: Option<LockId>, force_reassociate: bool) -> bool {
+pub(super) fn unlock_matching(only_id: Option<LockId>, emergency: bool) -> bool {
     let taken = {
         let mut s = state();
         match &*s {
             State::Locked { id, .. } if only_id.is_none_or(|want| *id == want) => {
                 let prev = std::mem::replace(&mut *s, State::Idle);
-                LOCKED.store(false, Ordering::Release);
+                ACTIVE_LOCK_ID.store(0, Ordering::SeqCst);
+                LOCKED.store(false, Ordering::SeqCst);
+                if emergency {
+                    EMERGENCY_SEQ.fetch_add(1, Ordering::SeqCst);
+                    if let State::Locked {
+                        loan_ok: Some(ref ok),
+                        ..
+                    } = prev
+                    {
+                        ok.store(false, Ordering::SeqCst);
+                    }
+                    super::ime::mark_emergency_stop();
+                }
                 clear_held_stop_mods();
                 super::activation_hold::set_slot(super::activation_hold::Slot::ArmedHold, false);
                 Some(prev)
@@ -380,7 +497,7 @@ pub(super) fn unlock_matching(only_id: Option<LockId>, force_reassociate: bool) 
         let _ = sync_tap_enabled(&tap.0);
     }
     wake_watchdog();
-    if force_reassociate {
+    if emergency {
         super::real_input::force_associate_mouse();
     }
     super::real_input::drained(id.raw());
@@ -398,6 +515,34 @@ pub(super) fn unlock_matching(only_id: Option<LockId>, force_reassociate: bool) 
     }
     *LAST.lock() = Some(stats);
     true
+}
+
+#[cfg(test)]
+pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn test_start_lock(mode: Mode) -> LockId {
+    let _ = unlock_matching(None, false);
+    *state() = State::Idle;
+    ACTIVE_LOCK_ID.store(0, Ordering::SeqCst);
+    LOCKED.store(false, Ordering::SeqCst);
+    start_lock_with(
+        mode,
+        MAX_LOCK_MS,
+        None,
+        0,
+        Modifiers::empty(),
+        || true,
+        |_| true,
+        || true,
+        || {},
+    )
+    .expect("test lock starts")
+}
+
+#[cfg(test)]
+pub(crate) fn test_emergency_unlock(id: LockId) -> bool {
+    unlock_matching(Some(id), true)
 }
 
 pub(crate) fn unlock() {

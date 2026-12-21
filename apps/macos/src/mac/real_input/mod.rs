@@ -206,6 +206,7 @@ fn secure_blocked() -> bool {
 const ALREADY_HELD: &str = "a mouse button or modifier is already held";
 
 fn wait_for_inputs_free() -> Option<&'static str> {
+    let emg = super::armed_hold::emergency_seq();
     let mut why = inputs_busy()?;
     if why != ALREADY_HELD {
         return Some(why);
@@ -214,10 +215,16 @@ fn wait_for_inputs_free() -> Option<&'static str> {
         + Duration::from_millis(agent_screen_model::input_lock::BUSY_WAIT_MS);
     let poll = Duration::from_millis(agent_screen_model::input_lock::BUSY_POLL_MS);
     while std::time::Instant::now() < deadline {
+        if super::armed_hold::emergency_seq() != emg {
+            return Some("the loan was cancelled");
+        }
         if touched() {
             return Some(interruption().unwrap_or("the approval ended"));
         }
         std::thread::sleep(poll);
+        if super::armed_hold::emergency_seq() != emg {
+            return Some("the loan was cancelled");
+        }
         match inputs_busy() {
             None => return None,
             Some(next) if next != ALREADY_HELD => return Some(next),

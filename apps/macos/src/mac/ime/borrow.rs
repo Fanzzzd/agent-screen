@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 pub(super) const OBSERVER_UNAVAILABLE: &str = "the input observer isn't running, so Agent Screen can't tell when the user touches the keyboard or pointer; keys can't go through the input method now";
 
-pub(super) const HOLD_UNAVAILABLE: &str = "the armed hold couldn't start, so Agent Screen can't protect the user's keys; keys can't go through the input method in this Autonomy Mode now";
+pub(super) const HOLD_UNAVAILABLE: &str = "the input lock couldn't start, so Agent Screen can't protect the user's input; keys can't go through the input method now";
 
 /// Whether `count` keys may borrow the user's keyboard now: why not, else
 /// Ok. Checked before the Red Glow shows, and again by `type_keys`.
@@ -89,12 +89,8 @@ pub(super) fn start_hold_for_borrow(
     start_hold: impl FnOnce(
         agent_screen_model::autonomy::Mode,
     ) -> Option<crate::mac::armed_hold::LockId>,
-) -> Result<Option<crate::mac::armed_hold::LockId>, String> {
-    match start_hold(mode) {
-        Some(id) => Ok(Some(id)),
-        None if !mode.acts() => Ok(None),
-        None => Err(HOLD_UNAVAILABLE.into()),
-    }
+) -> Result<crate::mac::armed_hold::LockId, String> {
+    start_hold(mode).ok_or_else(|| HOLD_UNAVAILABLE.into())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -384,17 +380,17 @@ pub(crate) fn type_keys(
         Err(done) => return done,
     };
     let hold_id = start_hold_for_borrow(mode, crate::mac::armed_hold::start_borrow)?;
-    let yolo = hold_id.is_some() && mode == agent_screen_model::autonomy::Mode::Yolo;
+    let yolo = mode == agent_screen_model::autonomy::Mode::Yolo;
     let mut borrow = Borrow {
         target,
-        hold_id,
+        hold_id: Some(hold_id),
         enforced_mode: mode.acts().then_some(mode),
         cancelled,
         clock: admitted.clock,
         saved: save_front(),
         watch: Watch {
             yolo,
-            hold_id: hold_id.map(|_| 1),
+            hold_id: Some(1),
             started_token: admitted.baseline.token,
             started_seq: admitted.baseline.seq,
             started_untapped: admitted.baseline.untapped,

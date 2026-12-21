@@ -17,13 +17,13 @@
 //!   click runs, with no new call (#342). The housekeeping tick turns off
 //!   (`tickOff`) after the first attempt reports the blocker, so only the
 //!   mode's own retry can open it.
-//! - A key the user presses during a mode's loan, handed to the armed
-//!   hold's handler (`debugAutonomy injectKey`, posted nowhere), ends the
-//!   loan (a long drag); the armed hold delivers it to the stand-in's
-//!   field, `interrupted` is set, and the next grant waits. The key goes
+//! - A key the user presses during a locked mode loan, handed to the input
+//!   lock's handler (`debugAutonomy injectKey`, posted nowhere), is discarded
+//!   without interrupting the drag or replaying into the stand-in's field;
+//!   the drag finishes and the stand-in comes back to front. The key goes
 //!   in only with the stand-in in front at the drag's start, the drag
-//!   running under the mode's grant, the hold armed and the stand-in saved
-//!   as the front app to put back; otherwise the check is skipped, and
+//!   running under the mode's grant, the input lock active and the stand-in
+//!   saved as the front app to put back; otherwise the check is skipped, and
 //!   says so.
 //! - A Protected App's target opens the card in Auto.
 //!
@@ -462,38 +462,28 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
         let queue = status()?;
         let state = control.call("debugAutonomy", json!({}))?;
         check(
-            "the drag ran in a loan the mode opened, and the user's key stopped it",
-            dragged.is_err(),
+            "the drag ran in a locked mode loan, and an ordinary key did not interrupt it",
+            dragged.as_ref().is_ok_and(|r| r["route"] == "real_input"),
             format!("{dragged:?}"),
         );
         check(
-            "the key ends the grant and marks the interruption",
-            queue["grantActive"] == false && state["tracker"]["hands"]["interrupted"] == true,
+            "the discarded key neither marked an interruption nor kept the grant open",
+            queue["grantActive"] == false && state["tracker"]["hands"]["interrupted"] == false,
             format!("{queue} {}", state["tracker"]["hands"]),
         );
         check(
-            "the armed hold delivers the key to the stand-in's field, which is in front again",
-            holder.text() == format!("{typed_before}a")
+            "the input lock discarded the key instead of replaying it, and returned the stand-in to front",
+            state["armedHold"]["last"]["discarded"].as_u64() >= Some(2)
+                && state["armedHold"]["last"]["sent"] == false
+                && holder.text() == typed_before
                 && probe(&["frontpid"])?.trim() == holder.pid().to_string(),
-            format!("{:?} -> {:?}", typed_before, holder.text()),
+            format!(
+                "{:?} -> {:?}; hold {}",
+                typed_before,
+                holder.text(),
+                state["armedHold"]
+            ),
         );
-        let call = control.begin(
-            "click",
-            json!({ "sessionKey": KEY, "displayId": id, "x": middle.0, "y": middle.1,
-                    "button": "left", "count": 1, "realInput": true }),
-        )?;
-        sleep_ms(1200);
-        let queue = status()?;
-        let waiting = queued(&queue);
-        check(
-            "after an interruption the next grant waits for a longer rest",
-            waiting["waitingOn"] == "userActive" && queue["grantActive"] == false,
-            queue.to_string(),
-        );
-        if !waiting["requestId"].is_null() {
-            withdraw(&waiting["requestId"])?;
-        }
-        call.wait().ok();
     }
 
     // A Protected App's target asks, in Auto too.
