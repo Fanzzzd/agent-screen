@@ -450,3 +450,30 @@ pub(in crate::control::agent) const VS_CODE_MENU_NOTE: &str = "This app is built
 
 /// What an agent hears after pressing an Electron app's menu item.
 pub(in crate::control::agent) const ELECTRON_MENU_NOTE: &str = "This is an Electron app. Electron reports a menu item pressed through accessibility to the app as its keyboard shortcut (event.triggeredByAccelerator is true), and some apps ignore shortcuts while a text field has focus. If the window shows no change, press the item again with real_input: true: once the user allows it, Agent Screen chooses it with a real click on the display's menu bar. Or move focus out of the text field, with a click on an empty part of the window, then press it again.";
+
+/// Read a menu bar title's items off the main thread, number them onto the
+/// window's element map, and preserve menu completeness metadata on the wire.
+pub(super) async fn menu_bar_items(
+    core: &Entity<Core>,
+    id: DisplayId,
+    target: WindowTarget,
+    element: &ax::Element,
+    cx: &mut AsyncApp,
+) -> Option<serde_json::Value> {
+    let item = ax::Sendable(element.clone());
+    let menu = cx
+        .background_executor()
+        .spawn(async move { ax::menu_items(item.get(), 0) })
+        .await?;
+    let tree = core.update(cx, |c, _| {
+        let numbers = c.elements.entry((id, target.window_id)).or_default();
+        crate::numbers::relabel(&menu.tree, &numbers.extend(menu.elements))
+    });
+    let mut out =
+        serde_json::json!({ "menu": tree, "truncated": menu.completeness.is_truncated() });
+    let reasons = menu.completeness.wire_tags();
+    if !reasons.is_empty() {
+        out["truncationReasons"] = serde_json::json!(reasons);
+    }
+    Some(out)
+}

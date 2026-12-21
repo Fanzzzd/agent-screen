@@ -312,6 +312,26 @@ struct RawSnapshotNode {
     selected: Option<bool>,
 }
 
+/// Classification of a UIA COM tree-walker step, separating a legitimate null
+/// terminator (`S_OK`/`S_FALSE` mapped to `windows::core::Error::empty()`) from
+/// a real COM failure HRESULT.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UiaWalkStep<T> {
+    Element(T),
+    End,
+    Error,
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn classify_uia_hresult<T>(res: Result<T, i32>) -> UiaWalkStep<T> {
+    match res {
+        Ok(elem) => UiaWalkStep::Element(elem),
+        Err(hr) if hr >= 0 => UiaWalkStep::End,
+        Err(_) => UiaWalkStep::Error,
+    }
+}
+
 /// Format a [`UiaTreeRead`] into the Agent Screen text snapshot, combining any
 /// COM traversal truncation with `agent_screen_model::tree::walk` limits.
 pub fn render_uia_read(
@@ -654,6 +674,23 @@ mod tests {
         assert!(
             numbers.get(1).is_some(),
             "truncated walk must not retire unseen element numbers"
+        );
+    }
+
+    #[test]
+    fn uia_hresult_classifier_distinguishes_null_end_from_com_errors() {
+        assert_eq!(classify_uia_hresult(Ok(7)), UiaWalkStep::Element(7));
+        // S_OK (0) and S_FALSE (1) with null interface out-pointer mean no more siblings/children.
+        assert_eq!(classify_uia_hresult::<i32>(Err(0)), UiaWalkStep::End);
+        assert_eq!(classify_uia_hresult::<i32>(Err(1)), UiaWalkStep::End);
+        // E_FAIL (0x80004005) and UIA_E_ELEMENTNOTAVAILABLE (0x80040201) are COM errors.
+        assert_eq!(
+            classify_uia_hresult::<i32>(Err(-2_147_467_259)),
+            UiaWalkStep::Error
+        );
+        assert_eq!(
+            classify_uia_hresult::<i32>(Err(-2_147_220_991)),
+            UiaWalkStep::Error
         );
     }
 }

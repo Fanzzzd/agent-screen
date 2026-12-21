@@ -579,14 +579,14 @@ async fn truncated_reads_never_emit_fake_deletions_or_corrupt_complete_baselines
             assert!(!text2.contains("- [3]"), "bogus deletion on truncated read: {text2}");
             assert!(text2.contains("element budget"), "{text2}");
 
-            // Complete baseline from read 1 was preserved across read 2, so read 3
-            // sees only `~ [1] button "Saved"` and ZERO fake `+ [3]` churn.
+            // Complete baseline from read 1 merged read 2's edit (~ [1] "Saved") while retaining
+            // unseen [3] "Sent", so read 3 sees zero duplicate edits and zero fake `+ [3]` churn.
             let third = mcp.call(
                 "act_on_element",
                 &json!({"display_id":7,"window_id":8,"element":1,"action":"press","result":"changes"}),
             );
             let text3 = assert_ok(&third);
-            assert!(text3.contains("~ [1] button \"Saved\""), "{text3}");
+            assert!(text3.contains("didn't change"), "{text3}");
             assert!(!text3.contains("+ [3]"), "baseline corrupted by truncated read: {text3}");
 
             // wait_for_change sends complete baseline, receives truncated timeout, and
@@ -597,6 +597,10 @@ async fn truncated_reads_never_emit_fake_deletions_or_corrupt_complete_baselines
             );
             let wait_text = assert_ok(&wait);
             assert!(wait_text.contains("partial read error"), "{wait_text}");
+            assert!(
+                wait_text.contains("No observed changes in visited elements"),
+                "{wait_text}"
+            );
 
             let wait2 = mcp.call(
                 "wait_for_change",
@@ -616,4 +620,105 @@ async fn truncated_reads_never_emit_fake_deletions_or_corrupt_complete_baselines
             .unwrap()
             .contains("[3] row \"Sent\"")
     );
+}
+
+#[tokio::test]
+async fn direct_window_state_not_found_invalidates_baseline_and_legacy_wait_diffs_sanitize() {
+    let seen_baseline = run_session(
+        (0usize, Option::<String>::None),
+        |(state_reads, seen_baseline), method, req| match method {
+            "windowState" => {
+                *state_reads += 1;
+                match *state_reads {
+                    1 => Reply::Ok(json!({
+                        "tree": "[1] button \"Old\"\n[2] row \"Stale\"",
+                        "elements": 2,
+                        "truncated": false
+                    })),
+                    2 => Reply::Err("not_found", "no window 8 on display 7; see list_windows"),
+                    3 => Reply::Ok(json!({
+                        "tree": "[1] button \"Fresh\"",
+                        "elements": 1,
+                        "truncated": false
+                    })),
+                    other => panic!("unexpected windowState #{other}"),
+                }
+            }
+            "elementAction" => Reply::Ok(json!({
+                "menu": "[4] menuitem \"Copy\"",
+                "truncated": true,
+                "truncationReasons": ["depth_cap", "partial_read"]
+            })),
+            "waitForChange" => {
+                *seen_baseline = req["params"]["baseline"].as_str().map(String::from);
+                Reply::Ok(json!({
+                    "outcome": "fired",
+                    "fired": ["changed"],
+                    "baselineFromAgent": true,
+                    "changes": "~ [1] button \"Fresh 2\"\n- [2] row \"BeyondCut\"",
+                    "tree": "[1] button \"Fresh 2\"",
+                    "truncated": true,
+                    "treeTruncated": true,
+                    "waitedSeconds": 0.2
+                }))
+            }
+            other => panic!("unexpected control method {other}"),
+        },
+        |mcp| {
+            // Seed baseline for window 8.
+            let first = mcp.call(
+                "get_window_state",
+                &json!({"display_id":7,"window_id":8,"image":false}),
+            );
+            assert!(assert_ok(&first).contains("[2] row \"Stale\""));
+
+            // Direct get_window_state NotFound must invalidate window 8's baseline.
+            let gone = mcp.call(
+                "get_window_state",
+                &json!({"display_id":7,"window_id":8,"image":false}),
+            );
+            assert!(gone["result"]["isError"] == true, "{gone}");
+
+            // Reused window ID 8 must get fresh state without diffing against stale baseline,
+            // and legacy wait diffs on truncated final trees must drop bogus `-` deletions.
+            let reused = mcp.call(
+                "get_window_state",
+                &json!({"display_id":7,"window_id":8,"image":false}),
+            );
+            assert!(assert_ok(&reused).contains("[1] button \"Fresh\""));
+
+            let wait = mcp.call(
+                "wait_for_change",
+                &json!({"display_id":7,"window_id":8,"timeout_seconds":0.2}),
+            );
+            let wait_text = assert_ok(&wait);
+            assert!(
+                wait_text.contains("~ [1] button \"Fresh 2\""),
+                "{wait_text}"
+            );
+            assert!(
+                !wait_text.contains("- [2]"),
+                "stale or bogus deletion leaked: {wait_text}"
+            );
+            assert!(
+                wait_text.contains("deletions omitted while truncated")
+                    && !wait_text.contains("- gone"),
+                "{wait_text}"
+            );
+
+            // Truncated menu completeness surfaces through MCP act_on_element.
+            let menu = mcp.call(
+                "act_on_element",
+                &json!({"display_id":7,"window_id":8,"element":1,"action":"press"}),
+            );
+            let menu_text = assert_ok(&menu);
+            assert!(
+                menu_text.contains("Menu read was truncated (depth limit, partial read error)"),
+                "{menu_text}"
+            );
+        },
+    )
+    .await
+    .1;
+    assert_eq!(seen_baseline.as_deref(), Some("[1] button \"Fresh\""));
 }

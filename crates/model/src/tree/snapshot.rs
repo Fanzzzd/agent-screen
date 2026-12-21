@@ -232,11 +232,12 @@ impl TreeSnapshot {
 
     /// What changed from `self` (before) to `after`, by element number.
     ///
-    /// Additions (`+`) and edits (`~`) are always reported for elements visited
-    /// in `after`. Deletions (`-`) are emitted ONLY when `after` is
-    /// [`Completeness::Complete`]: when `after` is truncated, absent numbers may
-    /// still exist past the truncation boundary and must never be reported as
-    /// deleted.
+    /// Edits (`~`) are always reported for elements visited in both snapshots.
+    /// Additions (`+`) are emitted only when `self` is [`Completeness::Complete`]:
+    /// when `self` is truncated, newly visible numbers may have already existed
+    /// beyond its truncation boundary. Deletions (`-`) are emitted only when
+    /// `after` is [`Completeness::Complete`]: when `after` is truncated, absent
+    /// numbers may still exist past its truncation boundary.
     pub fn diff(&self, after: &Self) -> Option<String> {
         let old: FxHashMap<usize, &str> = self
             .tree
@@ -250,7 +251,8 @@ impl TreeSnapshot {
             seen.insert(n);
             let line = line.trim_start();
             match old.get(&n) {
-                None => out.push(format!("+ {line}")),
+                None if self.is_complete() => out.push(format!("+ {line}")),
+                None => {}
                 Some(was) if *was != line => out.push(format!("~ {line}")),
                 Some(_) => {}
             }
@@ -266,17 +268,70 @@ impl TreeSnapshot {
         }
         (!out.is_empty()).then(|| out.join("\n"))
     }
+
+    /// Merge visited numbered elements from a truncated `partial` snapshot into
+    /// `self`, keeping any unseen elements from `self`.
+    ///
+    /// When `self` is [`Completeness::Complete`], the merged snapshot remains
+    /// [`Completeness::Complete`] because it still reflects every known element
+    /// updated with all observed edits/additions. When `self` is
+    /// [`Completeness::Truncated`], completeness remains truncated with combined
+    /// reasons.
+    #[must_use]
+    pub fn merge_partial(&self, partial: &Self) -> Self {
+        let mut updates: FxHashMap<usize, &str> = FxHashMap::default();
+        let mut partial_order: Vec<usize> = Vec::new();
+        for line in partial.tree.lines() {
+            let Some(n) = number(line) else { continue };
+            if updates.insert(n, line).is_none() {
+                partial_order.push(n);
+            }
+        }
+        let mut kept = FxHashSet::default();
+        let mut merged = Vec::new();
+        for line in self.tree.lines() {
+            if let Some(n) = number(line) {
+                kept.insert(n);
+                merged.push(updates.get(&n).copied().unwrap_or(line));
+            } else {
+                merged.push(line);
+            }
+        }
+        for n in partial_order {
+            if !kept.contains(&n)
+                && let Some(&line) = updates.get(&n)
+            {
+                merged.push(line);
+            }
+        }
+        let completeness = match self.completeness {
+            Completeness::Complete => Completeness::Complete,
+            Completeness::Truncated(_) => self.completeness.merge(partial.completeness),
+        };
+        Self::new(merged.join("\n"), completeness)
+    }
 }
+
+/// Default maximum number of `(display, window, scope)` baselines retained.
+pub const MAX_BASELINES: usize = 64;
 
 /// Key for a stored baseline tree snapshot: `(display_id, window_id, scope)`.
 pub type BaselineKey = (i64, i64, Scope);
 
 /// Stores the last tree snapshot per `(display, window, scope)` for diffs and
-/// `wait_for_change` baselines without letting truncated reads corrupt complete
-/// baselines.
-#[derive(Debug, Default)]
+/// `wait_for_change` baselines with bounded LRU eviction and partial-read merge
+/// semantics.
+#[derive(Debug)]
 pub struct TreeBaselines {
     entries: HashMap<BaselineKey, TreeSnapshot>,
+    order: Vec<BaselineKey>,
+    max_entries: usize,
+}
+
+impl Default for TreeBaselines {
+    fn default() -> Self {
+        Self::with_capacity(MAX_BASELINES)
+    }
 }
 
 impl TreeBaselines {
@@ -284,14 +339,30 @@ impl TreeBaselines {
         Self::default()
     }
 
+    pub fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: Vec::new(),
+            max_entries,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// Record a new snapshot and return the baseline to diff it against.
     ///
-    /// Invariant: a [`Completeness::Truncated`] snapshot never replaces an
-    /// existing [`Completeness::Complete`] baseline. Keeping the complete
-    /// baseline prevents both false `-` deletions now and false `+` churn when
-    /// a later read completes. A `Complete` snapshot always promotes a
-    /// `Truncated` baseline, and `Truncated -> Truncated` advances to the newer
-    /// truncated snapshot.
+    /// Invariant: a [`Completeness::Truncated`] snapshot merges its visited
+    /// edits and additions into any existing baseline while retaining unseen
+    /// nodes, so repeated identical partial reads are idempotent, reversions
+    /// are detected, and unseen nodes from a complete baseline are never lost.
+    /// A [`Completeness::Complete`] snapshot replaces the stored baseline.
+    /// When at capacity, the least-recently-updated key is evicted.
     pub fn record(
         &mut self,
         display: i64,
@@ -300,13 +371,26 @@ impl TreeBaselines {
         snapshot: TreeSnapshot,
     ) -> Option<TreeSnapshot> {
         let key = (display, window, scope);
-        if let Some(existing) = self.entries.get(&key)
-            && existing.is_complete()
-            && snapshot.is_truncated()
-        {
-            return Some(existing.clone());
+        let before = self.entries.remove(&key);
+        if before.is_some() {
+            self.order.retain(|k| k != &key);
         }
-        self.entries.insert(key, snapshot)
+        let next = match (&before, snapshot.is_truncated()) {
+            (Some(existing), true) => existing.merge_partial(&snapshot),
+            _ => snapshot,
+        };
+        if self.max_entries > 0 {
+            while self.entries.len() >= self.max_entries {
+                if self.order.is_empty() {
+                    break;
+                }
+                let oldest = self.order.remove(0);
+                self.entries.remove(&oldest);
+            }
+            self.entries.insert(key, next);
+            self.order.push(key);
+        }
+        before
     }
 
     pub fn get(&self, display: i64, window: i64, scope: Scope) -> Option<&TreeSnapshot> {
@@ -318,15 +402,19 @@ impl TreeBaselines {
     pub fn invalidate_window(&mut self, display: i64, window: i64) {
         self.entries
             .retain(|&(d, w, _), _| !(d == display && w == window));
+        self.order
+            .retain(|&(d, w, _)| !(d == display && w == window));
     }
 
     /// Drop every cached baseline for a display (for example, when the display
     /// ends or is removed).
     pub fn invalidate_display(&mut self, display: i64) {
         self.entries.retain(|&(d, _, _), _| d != display);
+        self.order.retain(|&(d, _, _)| d != display);
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.order.clear();
     }
 }

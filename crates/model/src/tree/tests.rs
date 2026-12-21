@@ -252,56 +252,96 @@ fn complete_to_truncated_diff_never_emits_deletions_for_any_reason() {
 }
 
 #[test]
-fn truncated_to_truncated_never_emits_deletions_and_truncated_to_complete_does() {
+fn truncated_baseline_suppresses_unprovable_additions_while_keeping_provable_diffs() {
     let t1 = TreeSnapshot::truncated(
         "[0] toolbar\n  [1] button \"Reply\"\n  [2] button \"Forward\"",
         TruncationReasons::NODE_CAP,
     );
-    let t2 = TreeSnapshot::truncated(
-        "[0] toolbar\n  [1] button \"Reply\"",
+    // Truncated -> Truncated suppresses both unprovable `+` and unprovable `-`, keeping `~`.
+    let t2_only_unprovable = TreeSnapshot::truncated(
+        "[0] toolbar\n  [1] button \"Reply\"\n  [9] button \"UnseenBefore\"",
         TruncationReasons::TIME_BUDGET,
     );
-    assert_eq!(t1.diff(&t2), None);
+    assert_eq!(t1.diff(&t2_only_unprovable), None);
+    let t2_edited = TreeSnapshot::truncated(
+        "[0] toolbar\n  [1] button \"Reply All\"\n  [9] button \"UnseenBefore\"",
+        TruncationReasons::TIME_BUDGET,
+    );
+    assert_eq!(
+        t1.diff(&t2_edited).as_deref(),
+        Some("~ [1] button \"Reply All\"")
+    );
 
-    let complete_after =
-        TreeSnapshot::complete("[0] toolbar\n  [1] button \"Reply\"\n  [5] textfield \"Search\"");
+    // Truncated -> Complete suppresses unprovable `+` recovery nodes while emitting provable `~` and `-`.
+    let complete_after = TreeSnapshot::complete(
+        "[0] toolbar\n  [1] button \"Reply All\"\n  [5] textfield \"Search\"",
+    );
     let diff = t1.diff(&complete_after).unwrap();
-    assert_eq!(diff, "+ [5] textfield \"Search\"\n- [2] button \"Forward\"");
+    assert_eq!(diff, "~ [1] button \"Reply All\"\n- [2] button \"Forward\"");
+    assert!(
+        !diff.lines().any(|line| line.starts_with("+ ")),
+        "recovery from truncated baseline must not emit unprovable `+` additions: {diff}"
+    );
 }
 
 #[test]
-fn baselines_preserve_complete_snapshot_across_truncated_reads() {
+fn baselines_merge_partial_edits_idempotently_while_retaining_unseen_complete_nodes() {
     let mut baselines = TreeBaselines::new();
     let scope = Scope::default();
     let c1 = TreeSnapshot::complete(TREE);
-    let t2 = TreeSnapshot::truncated(
-        "[0] toolbar\n  [1] button \"Reply\" at (40,20) 30×30",
+    let p1 = TreeSnapshot::truncated(
+        "[0] toolbar\n  [1] button \"Reply All\" at (40,20) 30×30\n  [8] button \"Drafts\"",
         TruncationReasons::NODE_CAP,
     );
-    let c3 = TreeSnapshot::complete(TREE.replace("row \"Inbox\"", "row \"Inbox (1)\""));
+    let p1_reverted = TreeSnapshot::truncated(
+        "[0] toolbar\n  [1] button \"Reply\" at (40,20) 30×30\n  [8] button \"Drafts\"",
+        TruncationReasons::NODE_CAP,
+    );
 
     // First complete read stores baseline.
     assert_eq!(baselines.record(1, 10, scope, c1.clone()), None);
     assert_eq!(baselines.get(1, 10, scope), Some(&c1));
 
-    // Complete -> Truncated returns c1 for diffing, emits no fake deletions, and keeps c1 stored.
-    let before = baselines.record(1, 10, scope, t2.clone()).unwrap();
+    // Complete -> Truncated diffs observed edit + addition (zero `-`), and merges them into baseline.
+    let before = baselines.record(1, 10, scope, p1.clone()).unwrap();
     assert_eq!(before, c1);
-    assert_eq!(before.diff(&t2), None);
     assert_eq!(
-        baselines.get(1, 10, scope),
-        Some(&c1),
-        "truncated read must not overwrite complete baseline"
+        before.diff(&p1).as_deref(),
+        Some("~ [1] button \"Reply All\" at (40,20) 30×30\n+ [8] button \"Drafts\"")
+    );
+    let stored = baselines.get(1, 10, scope).unwrap();
+    assert!(stored.is_complete(), "merged baseline keeps completeness");
+    assert!(
+        stored.tree.contains("[4] row \"Sent\""),
+        "unseen complete nodes must be retained"
+    );
+    assert!(stored.tree.contains("[1] button \"Reply All\""));
+    assert!(stored.tree.contains("[8] button \"Drafts\""));
+
+    // Repeating the identical partial read must be idempotent (no repeated diff firing).
+    let before_repeat = baselines.record(1, 10, scope, p1.clone()).unwrap();
+    assert_eq!(before_repeat.diff(&p1), None);
+
+    // Reverting an edit in a subsequent partial read is detected cleanly.
+    let before_revert = baselines.record(1, 10, scope, p1_reverted.clone()).unwrap();
+    assert_eq!(
+        before_revert.diff(&p1_reverted).as_deref(),
+        Some("~ [1] button \"Reply\" at (40,20) 30×30")
     );
 
-    // Subsequent Complete -> Complete diffs cleanly against c1 without fake `+` churn for [2..6].
-    let before = baselines.record(1, 10, scope, c3.clone()).unwrap();
-    assert_eq!(before, c1);
+    // Recovering with a complete tree shows zero fake `+` churn for [2..6], and detects real edits/deletions.
+    let c_recovered = TreeSnapshot::complete(format!(
+        "{}\n  [8] button \"Drafts\"",
+        TREE.replace("row \"Inbox\"", "row \"Inbox (1)\"")
+            .replace("    [4] row \"Sent\" at (60,120) 200×20\n", "")
+    ));
+    let before_complete = baselines.record(1, 10, scope, c_recovered.clone()).unwrap();
+    let diff = before_complete.diff(&c_recovered).unwrap();
     assert_eq!(
-        before.diff(&c3).as_deref(),
-        Some("~ [3] row \"Inbox (1)\" at (60,100) 200×20")
+        diff,
+        "~ [3] row \"Inbox (1)\" at (60,100) 200×20\n- [4] row \"Sent\" at (60,120) 200×20"
     );
-    assert_eq!(baselines.get(1, 10, scope), Some(&c3));
+    assert_eq!(baselines.get(1, 10, scope), Some(&c_recovered));
 }
 
 #[test]
@@ -313,20 +353,24 @@ fn baselines_handle_truncated_to_truncated_promotion_and_invalidation() {
         max_depth: Some(1),
     };
     let t1 = TreeSnapshot::truncated("[0] a\n[1] b", TruncationReasons::PARTIAL_READ);
-    let t2 = TreeSnapshot::truncated("[0] a\n[2] c", TruncationReasons::TIME_BUDGET);
-    let c3 = TreeSnapshot::complete("[0] a\n[1] b\n[2] c");
+    let t2 = TreeSnapshot::truncated("[0] a2\n[2] c", TruncationReasons::TIME_BUDGET);
+    let c3 = TreeSnapshot::complete("[0] a2\n[1] b\n[2] c");
 
     assert_eq!(baselines.record(1, 10, full, t1.clone()), None);
-    // Truncated -> Truncated advances baseline and emits only `+`.
+    // Truncated -> Truncated emits only provable edits (`~`), merges observed nodes, stays Truncated.
     let prev = baselines.record(1, 10, full, t2.clone()).unwrap();
     assert_eq!(prev, t1);
-    assert_eq!(prev.diff(&t2).as_deref(), Some("+ [2] c"));
-    assert_eq!(baselines.get(1, 10, full), Some(&t2));
+    assert_eq!(prev.diff(&t2).as_deref(), Some("~ [0] a2"));
+    let merged = baselines.get(1, 10, full).unwrap();
+    assert_eq!(
+        merged.completeness,
+        Completeness::Truncated(TruncationReasons::PARTIAL_READ | TruncationReasons::TIME_BUDGET)
+    );
+    assert!(merged.tree.contains("[1] b") && merged.tree.contains("[2] c"));
 
-    // Truncated -> Complete promotes baseline to Complete.
+    // Truncated -> Complete promotes baseline to Complete with zero fake `+` churn.
     let prev = baselines.record(1, 10, full, c3.clone()).unwrap();
-    assert_eq!(prev, t2);
-    assert_eq!(prev.diff(&c3).as_deref(), Some("+ [1] b"));
+    assert_eq!(prev.diff(&c3), None);
     assert_eq!(baselines.get(1, 10, full), Some(&c3));
 
     // Scopes, windows, and displays invalidate cleanly.
@@ -343,6 +387,37 @@ fn baselines_handle_truncated_to_truncated_promotion_and_invalidation() {
     baselines.invalidate_display(1);
     assert!(baselines.get(1, 20, full).is_none());
     assert!(baselines.get(2, 10, full).is_some());
+}
+
+#[test]
+fn baselines_enforce_bounded_lru_eviction_by_display_window_and_scope() {
+    let mut small = TreeBaselines::with_capacity(2);
+    let full = Scope::default();
+    let sub = Scope {
+        root: Some(1),
+        max_depth: None,
+    };
+    small.record(1, 10, full, TreeSnapshot::complete("[0] a"));
+    small.record(1, 10, sub, TreeSnapshot::complete("[1] b"));
+    // Touch (1, 10, full) so (1, 10, sub) becomes the oldest entry.
+    small.record(1, 10, full, TreeSnapshot::complete("[0] a2"));
+    // Adding a third distinct key evicts (1, 10, sub), not (1, 10, full).
+    small.record(1, 20, full, TreeSnapshot::complete("[0] c"));
+    assert_eq!(small.len(), 2);
+    assert!(small.get(1, 10, sub).is_none());
+    assert!(small.get(1, 10, full).is_some());
+    assert!(small.get(1, 20, full).is_some());
+
+    // Default capacity bounds growth to MAX_BASELINES.
+    let mut default_store = TreeBaselines::new();
+    for win in 0..(MAX_BASELINES + 10) {
+        let wid = i64::try_from(win).unwrap();
+        default_store.record(1, wid, full, TreeSnapshot::complete(format!("[0] w{wid}")));
+    }
+    assert_eq!(default_store.len(), MAX_BASELINES);
+    assert!(default_store.get(1, 0, full).is_none());
+    assert!(default_store.get(1, 9, full).is_none());
+    assert!(default_store.get(1, 10, full).is_some());
 }
 
 #[test]

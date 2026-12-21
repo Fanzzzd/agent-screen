@@ -11,7 +11,9 @@ mod tests;
 use crate::prelude::*;
 use rustc_hash::FxHashSet;
 
-pub use snapshot::{BaselineKey, Completeness, TreeBaselines, TreeSnapshot, TruncationReasons};
+pub use snapshot::{
+    BaselineKey, Completeness, MAX_BASELINES, TreeBaselines, TreeSnapshot, TruncationReasons,
+};
 
 /// Which part of a window a read covers. Depth is relative to its root,
 /// and counts numbered elements; unnamed containers do not add a level.

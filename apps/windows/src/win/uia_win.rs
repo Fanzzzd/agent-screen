@@ -1,4 +1,7 @@
-use super::{UiaAction, UiaActionOutcome, UiaError, UiaNode, UiaPatterns, UiaRuntimeId};
+use super::{
+    UiaAction, UiaActionOutcome, UiaError, UiaNode, UiaPatterns, UiaRuntimeId, UiaTreeRead,
+    UiaWalkStep, classify_uia_hresult,
+};
 use crate::win::ccd::ScreenRect;
 use agent_screen_model::tree::{MAX_DEPTH, MAX_VISITS, TruncationReasons};
 use std::ffi::c_void;
@@ -132,6 +135,10 @@ fn read_node_patterns(
     }
 }
 
+fn classify_step<T>(res: windows::core::Result<T>) -> UiaWalkStep<T> {
+    classify_uia_hresult(res.map_err(|err| err.code().0))
+}
+
 fn read_node_children(
     walker: &IUIAutomationTreeWalker,
     elem: &IUIAutomationElement,
@@ -141,21 +148,32 @@ fn read_node_children(
 ) -> Vec<UiaNode> {
     if depth >= MAX_DEPTH {
         // SAFETY: probing whether any child exists beyond MAX_DEPTH.
-        if unsafe { walker.GetFirstChildElement(elem) }.is_ok() {
-            *truncation |= TruncationReasons::DEPTH_CAP;
+        match classify_step(unsafe { walker.GetFirstChildElement(elem) }) {
+            UiaWalkStep::Element(_) => *truncation |= TruncationReasons::DEPTH_CAP,
+            UiaWalkStep::End => {}
+            UiaWalkStep::Error => *truncation |= TruncationReasons::PARTIAL_READ,
         }
         return Vec::new();
     }
     if *budget >= MAX_VISITS {
         // SAFETY: probing whether any child exists beyond MAX_VISITS.
-        if unsafe { walker.GetFirstChildElement(elem) }.is_ok() {
-            *truncation |= TruncationReasons::NODE_CAP;
+        match classify_step(unsafe { walker.GetFirstChildElement(elem) }) {
+            UiaWalkStep::Element(_) => *truncation |= TruncationReasons::NODE_CAP,
+            UiaWalkStep::End => {}
+            UiaWalkStep::Error => *truncation |= TruncationReasons::PARTIAL_READ,
         }
         return Vec::new();
     }
     let mut children = Vec::new();
     // SAFETY: walking direct control-view children.
-    let mut next = unsafe { walker.GetFirstChildElement(elem) }.ok();
+    let mut next = match classify_step(unsafe { walker.GetFirstChildElement(elem) }) {
+        UiaWalkStep::Element(child) => Some(child),
+        UiaWalkStep::End => None,
+        UiaWalkStep::Error => {
+            *truncation |= TruncationReasons::PARTIAL_READ;
+            None
+        }
+    };
     while let Some(child) = next {
         if *budget >= MAX_VISITS {
             *truncation |= TruncationReasons::NODE_CAP;
@@ -169,7 +187,14 @@ fn read_node_children(
             truncation,
         ));
         // SAFETY: advancing to next sibling in control view.
-        next = unsafe { walker.GetNextSiblingElement(&child) }.ok();
+        next = match classify_step(unsafe { walker.GetNextSiblingElement(&child) }) {
+            UiaWalkStep::Element(sibling) => Some(sibling),
+            UiaWalkStep::End => None,
+            UiaWalkStep::Error => {
+                *truncation |= TruncationReasons::PARTIAL_READ;
+                None
+            }
+        };
     }
     children
 }
@@ -260,7 +285,7 @@ fn read_node_recursive(
     }
 }
 
-pub(super) fn read_window_uia_tree(hwnd: u64) -> Result<super::UiaTreeRead, UiaError> {
+pub(super) fn read_window_uia_tree(hwnd: u64) -> Result<UiaTreeRead, UiaError> {
     let _com = ComGuard::init_mta()?;
     let uia = create_automation()?;
     let raw_hwnd = hwnd_from_u64(hwnd)?;
@@ -273,7 +298,7 @@ pub(super) fn read_window_uia_tree(hwnd: u64) -> Result<super::UiaTreeRead, UiaE
     let mut budget = 0usize;
     let mut truncation = TruncationReasons::empty();
     let root = read_node_recursive(&walker, &root, 0, &mut budget, &mut truncation);
-    Ok(super::UiaTreeRead { root, truncation })
+    Ok(UiaTreeRead { root, truncation })
 }
 
 fn find_live_element(
@@ -284,7 +309,7 @@ fn find_live_element(
     let mut stack = vec![root.clone()];
     let mut visited = 0usize;
     while let Some(elem) = stack.pop() {
-        if visited >= agent_screen_model::tree::MAX_VISITS {
+        if visited >= MAX_VISITS {
             break;
         }
         visited += 1;

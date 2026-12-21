@@ -5,8 +5,9 @@ use super::menus::MENU_NAMES;
 use super::tree::web_area;
 use super::window::window_element;
 use crate::model::WindowTarget;
-use objc2_application_services::{AXError, AXUIElement};
+use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType};
+use std::ffi::c_void;
 use std::ptr::NonNull;
 
 unsafe extern "C" {
@@ -108,6 +109,43 @@ pub(super) fn elements(value: &CFType) -> Vec<Element> {
         .into_iter()
         .filter_map(|v| v.downcast::<AXUIElement>().ok())
         .collect()
+}
+
+/// Extract an embedded `AXError` from an `AXValue` slot returned by
+/// `AXUIElementCopyMultipleAttributeValues`.
+pub(super) fn ax_value_error(value: &CFType) -> Option<AXError> {
+    let ax = value.downcast_ref::<AXValue>()?;
+    // SAFETY: `ax` is a valid `AXValue`; `r#type` reads its discriminant tag.
+    if unsafe { ax.r#type() } != AXValueType::AXError {
+        return None;
+    }
+    let mut err = AXError::Success;
+    // SAFETY: `ax` holds an `AXError` value and `err` is a live local out-pointer.
+    let ok = unsafe {
+        ax.value(
+            AXValueType::AXError,
+            NonNull::from(&mut err).cast::<c_void>(),
+        )
+    };
+    ok.then_some(err)
+}
+
+/// Decode an `AXChildren` slot from `copy_multiple_attribute_values`.
+/// Legitimate leaves (`AttributeUnsupported` or `NoValue`) return `Ok(Vec::new())`;
+/// any other `AXError` or non-array payload returns `Err` so callers record
+/// `TruncationReasons::PARTIAL_READ`.
+pub(super) fn children_from_slot(value: &CFType) -> Result<Vec<Element>, AXError> {
+    if let Some(err) = ax_value_error(value) {
+        return match err {
+            AXError::AttributeUnsupported | AXError::NoValue => Ok(Vec::new()),
+            other => Err(other),
+        };
+    }
+    if value.downcast_ref::<CFArray>().is_some() {
+        Ok(elements(value))
+    } else {
+        Err(AXError::Failure)
+    }
 }
 
 pub(crate) fn string_attribute(element: &AXUIElement, name: &str) -> Option<String> {

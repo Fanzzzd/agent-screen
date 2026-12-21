@@ -512,28 +512,27 @@ fn watch_requests_decode_through_production_parsers() {
     });
     assert_eq!(display_id_arg(&Args(&wait)).unwrap(), 7);
     assert_eq!(wait_id_arg(&Args(&wait)), Some(99));
-    let parsed_wait = wait_for_change_params(&Args(&wait)).unwrap();
-    assert_eq!(parsed_wait.window_id, Some(42));
-    assert_eq!(parsed_wait.scope.root, Some(1));
-    assert_eq!(parsed_wait.scope.max_depth, Some(2));
-    assert_eq!(parsed_wait.timeout, Duration::from_secs(10));
-    assert_eq!(parsed_wait.baseline.as_deref(), Some("[1] button \"Save\""));
+    let w = wait_for_change_params(&Args(&wait)).unwrap();
     assert_eq!(
-        parsed_wait.baseline_completeness,
+        (w.window_id, w.scope.root, w.scope.max_depth, w.timeout),
+        (Some(42), Some(1), Some(2), Duration::from_secs(10))
+    );
+    assert_eq!(w.baseline.as_deref(), Some("[1] button \"Save\""));
+    assert_eq!(
+        w.baseline_completeness,
         Completeness::Truncated(TruncationReasons::NODE_CAP)
     );
-    let init = watch::Read::new(
-        parsed_wait.baseline.unwrap(),
-        parsed_wait.baseline_completeness,
-    );
-    let mut watcher = watch::Watch::new(parsed_wait.conditions, Some(init));
+    let init = watch::Read::new(w.baseline.unwrap(), w.baseline_completeness);
+    let mut watcher = watch::Watch::new(w.conditions, Some(init));
+    let promoted = watch::Read::complete("[1] button \"Save\"");
+    assert!(watcher.read(promoted).is_empty());
     let next = watch::Read::complete("[1] button \"Save\"\n[2] statictext \"Done\"");
     assert!(
         watcher
             .read(next)
             .iter()
             .any(|f| matches!(f, watch::Fired::Appeared(_))),
-        "decoded wait_for_change conditions must fire Appeared on matching update"
+        "decoded wait_for_change conditions must fire Appeared after recovery promotion"
     );
 
     let cancel = wire(&CancelWaitForChangeRequest { wait_id: 99 });

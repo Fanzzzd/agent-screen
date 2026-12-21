@@ -145,14 +145,14 @@ struct Formatter {
 
 impl Formatter {
     fn emit(&mut self, node: &PhoneNode, depth: usize) {
-        if self.lines.len() >= self.limit {
-            self.truncated = true;
-            return;
-        }
         let collapse_wrapper = node.number.is_none() && !node.is_meaningful();
         let next_depth = if collapse_wrapper {
             depth
         } else {
+            if self.lines.len() >= self.limit {
+                self.truncated = true;
+                return;
+            }
             let mut line = format_node_line(node, depth);
             if self.max_depth.is_some_and(|max| depth >= max) && !node.children.is_empty() {
                 line.push_str(" (more inside)");

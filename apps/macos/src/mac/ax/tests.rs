@@ -297,3 +297,52 @@ fn a_slider_step_below_epsilon_counts_as_moved() {
     assert!(super::actions::moved(before + step, before));
     assert!(!super::actions::moved(before, before));
 }
+
+#[test]
+fn children_slot_distinguishes_leaves_from_ax_read_errors() {
+    use objc2_application_services::{AXError, AXValue, AXValueType};
+    use objc2_core_foundation::{CFArray, CFString};
+    use std::ffi::c_void;
+    use std::ptr::NonNull;
+
+    let ax_err = |err: AXError| {
+        // SAFETY: `err` is a live local `AXError` matching `AXValueType::AXError`.
+        unsafe { AXValue::new(AXValueType::AXError, NonNull::from(&err).cast::<c_void>()) }
+            .expect("AXValue::new(AXError)")
+    };
+
+    // Legitimate leaves return Ok(empty).
+    assert!(
+        super::ffi::children_from_slot(&ax_err(AXError::AttributeUnsupported))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        super::ffi::children_from_slot(&ax_err(AXError::NoValue))
+            .unwrap()
+            .is_empty()
+    );
+
+    // Real read failures return Err so TreeWalker / list_menu record PARTIAL_READ.
+    assert_eq!(
+        super::ffi::children_from_slot(&ax_err(AXError::CannotComplete)),
+        Err(AXError::CannotComplete)
+    );
+    assert_eq!(
+        super::ffi::children_from_slot(&ax_err(AXError::InvalidUIElement)),
+        Err(AXError::InvalidUIElement)
+    );
+
+    // An empty CFArray is a valid leaf; a non-array CFType fails closed.
+    let empty_array = CFArray::<CFString>::empty();
+    assert!(
+        super::ffi::children_from_slot(&empty_array)
+            .unwrap()
+            .is_empty()
+    );
+    let wrong_type = CFString::from_static_str("not-an-array");
+    assert_eq!(
+        super::ffi::children_from_slot(&wrong_type),
+        Err(AXError::Failure)
+    );
+}

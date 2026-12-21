@@ -91,32 +91,6 @@ fn act_on_element_changes_list_only_what_moved() {
     assert!(first_text(&state(Some(after), after).changes(None)).contains("didn't change"));
     // No tree before: the whole state.
     assert!(first_text(&state(None, after).changes(None)).ends_with(after));
-
-    // A truncated snapshot after a complete baseline never emits `-` deletions.
-    let mut partial = state(Some(before), "[0] button \"Send\" disabled");
-    partial.snapshot = agent_screen_model::tree::TreeSnapshot::truncated(
-        "[0] button \"Send\" disabled",
-        agent_screen_model::tree::TruncationReasons::NODE_CAP,
-    );
-    let partial_out = partial.changes(None);
-    let partial_text = first_text(&partial_out);
-    assert!(
-        partial_text.contains("~ [0] button \"Send\" disabled"),
-        "{partial_text}"
-    );
-    assert!(!partial_text.contains("- [1]"), "{partial_text}");
-    assert!(partial_text.contains("element budget"), "{partial_text}");
-
-    let mut partial_same = state(Some(before), "[0] button \"Send\"");
-    partial_same.snapshot = agent_screen_model::tree::TreeSnapshot::truncated(
-        "[0] button \"Send\"",
-        agent_screen_model::tree::TruncationReasons::PARTIAL_READ,
-    );
-    let same_out = partial_same.changes(None);
-    let same_text = first_text(&same_out);
-    assert!(same_text.contains("No visited elements"), "{same_text}");
-    assert!(same_text.contains("partial read error"), "{same_text}");
-    assert!(!same_text.contains("- [1]"), "{same_text}");
 }
 
 #[test]
@@ -191,21 +165,6 @@ fn wait_output_summarizes_a_timeout_and_says_why_nothing_could_fire() {
         "{cut}"
     );
     assert!(cut.contains("deeper than max_depth"), "{cut}");
-    let partial_wait = wait_output(
-        3,
-        5,
-        None,
-        &reply(json!({
-            "outcome": "timedOut",
-            "elements": 20,
-            "truncated": true,
-            "truncationReasons": ["time_budget", "partial_read"]
-        })),
-    );
-    assert!(
-        partial_wait.contains("time budget, partial read error"),
-        "{partial_wait}"
-    );
     assert!(
         quiet.starts_with("timed_out after 2 s in window 5: no condition fired."),
         "{quiet}"

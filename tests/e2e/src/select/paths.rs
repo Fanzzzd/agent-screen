@@ -494,7 +494,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
         &[ViewerInput, InputMethod],
     ),
     ("crates/model/src/wallpaper.rs", &[Settings]),
-    ("crates/model/src/watch.rs", &[Elements]),
+    ("crates/model/src/watch/**", &[Elements]),
     ("crates/model/src/window_turn/**", &[WindowAccess]),
     ("crates/model/src/transit.rs", &[WindowAccess, Windows]),
     (

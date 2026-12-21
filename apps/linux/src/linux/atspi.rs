@@ -6,7 +6,8 @@
 
 use super::AtspiRef;
 use super::atspi_format::{
-    FormattedNode, RoleKind, format_node_line, is_password_role, map_atspi_role,
+    ATSPI_CHILD_CAP, FormattedNode, RoleKind, classify_indexed_child, classify_name_read,
+    collect_child_refs, format_node_line, is_password_role, map_atspi_role,
     window_coords_to_display_center,
 };
 use super::sway_ipc::SwayWindow;
@@ -152,18 +153,23 @@ pub(crate) async fn snapshot_window(
         };
 
         if max_depth.is_some_and(|limit| next_depth > limit) {
-            if !info.children.is_empty() && !elements.is_empty() {
+            let hidden = get_child_count(&conn, &node_ref).await;
+            if hidden > 0 && !elements.is_empty() {
                 depth_limited = true;
                 cuts.push(Cut {
                     after: elements.len() - 1,
                     depth: next_depth,
-                    children: info.children.len(),
+                    children: hidden,
                 });
             }
             continue;
         }
 
-        for child in info.children.into_iter().rev() {
+        let (children, child_trunc) = get_children(&conn, &node_ref)
+            .await
+            .unwrap_or_else(|_| (Vec::new(), TruncationReasons::PARTIAL_READ));
+        truncation |= child_trunc;
+        for child in children.into_iter().rev() {
             stack.push((child, next_depth, raw_depth + 1));
         }
     }
@@ -292,7 +298,6 @@ struct NodeInfo {
     disabled: bool,
     focused: bool,
     bounds: Option<(i32, i32, i32, i32)>,
-    children: Vec<AtspiRef>,
     truncation: TruncationReasons,
 }
 
@@ -304,7 +309,7 @@ async fn read_node_info(
 ) -> Result<NodeInfo> {
     let role_id = get_role(conn, node).await?;
     let role_kind = map_atspi_role(role_id);
-    let label = get_name(conn, node).await.ok().filter(|s| !s.is_empty());
+    let (label, truncation) = classify_name_read(get_name(conn, node).await.map_err(|_| ()));
     let states = get_state(conn, node).await.unwrap_or_default();
     let focused = has_state(&states, STATE_FOCUSED);
     let disabled = !states.is_empty()
@@ -318,9 +323,6 @@ async fn read_node_info(
     };
 
     let bounds = get_bounds(conn, node, window_origin, shot_scale).await;
-    let (children, truncation) = get_children(conn, node)
-        .await
-        .unwrap_or_else(|_| (Vec::new(), TruncationReasons::PARTIAL_READ));
     Ok(NodeInfo {
         role_kind,
         label,
@@ -328,7 +330,6 @@ async fn read_node_info(
         disabled,
         focused,
         bounds,
-        children,
         truncation,
     })
 }
@@ -527,6 +528,19 @@ fn has_state(words: &[u32], bit: u32) -> bool {
     words.get(word).is_some_and(|w| (w & mask) != 0)
 }
 
+async fn get_child_count(conn: &Connection, node: &AtspiRef) -> usize {
+    let Ok(proxy) = node_proxy(conn, node, "org.a11y.atspi.Accessible").await else {
+        return 0;
+    };
+    if let Ok(count) = proxy.get_property::<i32>("ChildCount").await {
+        return usize::try_from(count).unwrap_or(0);
+    }
+    proxy
+        .call::<_, _, Vec<(String, OwnedObjectPath)>>("GetChildren", &())
+        .await
+        .map_or(0, |list| list.len())
+}
+
 async fn get_children(
     conn: &Connection,
     node: &AtspiRef,
@@ -536,19 +550,14 @@ async fn get_children(
         .call::<_, _, Vec<(String, OwnedObjectPath)>>("GetChildren", &())
         .await
     {
-        let reasons = if list.len() > 256 {
-            TruncationReasons::NODE_CAP
-        } else {
-            TruncationReasons::empty()
-        };
-        let children = list
+        let raw = list
             .into_iter()
-            .take(256)
-            .filter(|(bus, _)| !bus.is_empty())
-            .map(|(bus_name, path)| AtspiRef {
-                bus_name,
-                path: path.to_string(),
-            })
+            .map(|(bus, path)| (bus, path.to_string()))
+            .collect();
+        let (pairs, reasons) = collect_child_refs(raw);
+        let children = pairs
+            .into_iter()
+            .map(|(bus_name, path)| AtspiRef { bus_name, path })
             .collect();
         return Ok((children, reasons));
     }
@@ -556,24 +565,24 @@ async fn get_children(
     if count <= 0 {
         return Ok((Vec::new(), TruncationReasons::empty()));
     }
-    let mut reasons = if count > 256 {
+    let cap_i32 = i32::try_from(ATSPI_CHILD_CAP).unwrap_or(256);
+    let mut reasons = if count > cap_i32 {
         TruncationReasons::NODE_CAP
     } else {
         TruncationReasons::empty()
     };
-    let capped = count.min(256);
+    let capped = count.min(cap_i32);
     let mut out = Vec::with_capacity(usize::try_from(capped).unwrap_or(0));
     for idx in 0..capped {
-        match proxy
+        let res = proxy
             .call::<_, _, (String, OwnedObjectPath)>("GetChildAtIndex", &(idx,))
             .await
-        {
-            Ok((bus, path)) if !bus.is_empty() => out.push(AtspiRef {
-                bus_name: bus,
-                path: path.to_string(),
-            }),
-            Ok(_) => {}
-            Err(_) => reasons |= TruncationReasons::PARTIAL_READ,
+            .map(|(bus, path)| (bus, path.to_string()))
+            .map_err(|_| ());
+        let (child, child_reason) = classify_indexed_child(res);
+        reasons |= child_reason;
+        if let Some((bus_name, path)) = child {
+            out.push(AtspiRef { bus_name, path });
         }
     }
     Ok((out, reasons))

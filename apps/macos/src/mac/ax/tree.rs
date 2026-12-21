@@ -1,7 +1,8 @@
 use super::actions::actions;
 use super::ffi::{
-    application, ask_for_web_tree, attribute, element_attribute, elements, elements_attribute,
-    multiple_values, multiple_values_checked, string_attribute,
+    application, ask_for_web_tree, attribute, children_from_slot, element_attribute, elements,
+    elements_attribute, multiple_values, multiple_values_checked, string_attribute,
+    try_element_attribute, try_elements_attribute, try_string_attribute,
 };
 use super::window::{frame, frame_from, window_element};
 use super::{Element, in_window, window_or_sheet};
@@ -217,19 +218,38 @@ pub(crate) fn snapshot(
     let titles = if scoped {
         Vec::new()
     } else {
-        element_attribute(&application(target.pid), "AXMenuBar")
-            .map(|bar| elements_attribute(&bar, "AXChildren"))
-            .unwrap_or_default()
+        match try_element_attribute(&application(target.pid), "AXMenuBar") {
+            Ok(Some(bar)) => match try_elements_attribute(&bar, "AXChildren") {
+                Ok(children) => children,
+                Err(AXError::AttributeUnsupported) => Vec::new(),
+                Err(_) => {
+                    walker.partial_read = true;
+                    Vec::new()
+                }
+            },
+            Ok(None) => Vec::new(),
+            Err(_) => {
+                walker.partial_read = true;
+                Vec::new()
+            }
+        }
     };
     // The first title is the Apple menu.
-    for (n, item) in titles.into_iter().skip(1).enumerate() {
-        let Some(title) = string_attribute(&item, "AXTitle").filter(|t| !t.is_empty()) else {
-            continue;
+    let mut menu_header = false;
+    for item in titles.into_iter().skip(1) {
+        let title = match try_string_attribute(&item, "AXTitle") {
+            Ok(Some(t)) if !t.is_empty() => t,
+            Ok(_) => continue,
+            Err(_) => {
+                walker.partial_read = true;
+                continue;
+            }
         };
-        if n == 0 {
+        if !menu_header {
             walker
                 .lines
                 .push("Menu bar (press a title to list its items):".into());
+            menu_header = true;
         }
         walker.lines.push(format!(
             "[{}] menubaritem \"{title}\"",
@@ -293,13 +313,9 @@ impl TreeWalker {
         element: &AXUIElement,
         depth: usize,
     ) -> Option<agent_screen_model::tree::Branch<Element>> {
-        let values = match multiple_values_checked(element) {
-            Ok(values) => values,
-            Err(AXError::InvalidUIElement) => return None,
-            Err(_) => {
-                self.partial_read = true;
-                return None;
-            }
+        let Ok(values) = multiple_values_checked(element) else {
+            self.partial_read = true;
+            return None;
         };
         let string = |i: usize| {
             let text = values[i].downcast_ref::<CFString>()?.to_string();
@@ -330,7 +346,10 @@ impl TreeWalker {
             })
             .or_else(|| boolean(4).map(|b| if b { "1".into() } else { "0".into() }))
             .or_else(|| string(4));
-        let children = elements(&values[9]);
+        let children = children_from_slot(&values[9]).unwrap_or_else(|_| {
+            self.partial_read = true;
+            Vec::new()
+        });
 
         let named = !CONTAINERS.contains(&role.as_str()) || label.is_some();
         if named {

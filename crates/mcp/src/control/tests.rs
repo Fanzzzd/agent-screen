@@ -62,16 +62,19 @@ fn change_baselines_are_separate_for_roots_and_traversal_depths() {
         Some(complete("pane"))
     );
     assert_eq!(
-        control.record_tree(7, 8, full, complete("new full")),
+        control.record_tree(7, 8, full, complete("[0] a\n[1] b")),
         Some(complete("full"))
     );
-    // Truncated read does not replace a complete baseline.
-    let truncated = TreeSnapshot::truncated("partial", TruncationReasons::NODE_CAP);
+    // Truncated read merges observed edits while retaining unseen complete nodes.
+    let truncated = TreeSnapshot::truncated("[0] a2", TruncationReasons::NODE_CAP);
     assert_eq!(
         control.record_tree(7, 8, full, truncated),
-        Some(complete("new full"))
+        Some(complete("[0] a\n[1] b"))
     );
-    assert_eq!(control.last_tree(7, 8, full), Some(complete("new full")));
+    assert_eq!(
+        control.last_tree(7, 8, full),
+        Some(complete("[0] a2\n[1] b"))
+    );
     // Window and display invalidation clear cached baselines.
     control.invalidate_window_trees(7, 8);
     assert_eq!(control.last_tree(7, 8, full), None);
