@@ -398,7 +398,7 @@ fn walk_rust_files(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<
         } else if path.extension().is_some_and(|ext| ext == "rs")
             && let Ok(rel) = path.strip_prefix(root)
         {
-            out.push(rel.to_string_lossy().into_owned());
+            out.push(rel.to_string_lossy().replace('\\', "/"));
         }
     }
 }
@@ -461,7 +461,7 @@ const REVERSE_COVERAGE_CONTRACTS: &[(&str, &[&str])] = &[
     ),
     (
         "apps/macos/src/control/agent/launch/execute.rs",
-        &["launchagain", "launchfront"],
+        &["launchagain", "launchfront", "webdrag"],
     ),
     (
         "apps/macos/src/control/agent/launch/open_window.rs",
@@ -469,7 +469,7 @@ const REVERSE_COVERAGE_CONTRACTS: &[(&str, &[&str])] = &[
     ),
     (
         "apps/macos/src/control/agent/launch/running.rs",
-        &["launchagain", "launchfront"],
+        &["launchagain", "launchfront", "webdrag"],
     ),
     (
         "apps/macos/src/control/agent/launch/watch.rs",
@@ -597,6 +597,10 @@ const REVERSE_COVERAGE_CONTRACTS: &[(&str, &[&str])] = &[
     (
         "apps/macos/src/ui/shell/regather/window.rs",
         &["arrangement", "parksafe", "placeheld", "reopened"],
+    ),
+    (
+        "apps/macos/src/ui/shell/viewer_ops.rs",
+        &["takeoverend", "viewerpicture", "oneclick"],
     ),
     (
         "apps/macos/src/ui/cards/help/phone.rs",

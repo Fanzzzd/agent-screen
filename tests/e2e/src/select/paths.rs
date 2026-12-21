@@ -79,7 +79,9 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
         &[InputMethod],
     ),
     ("apps/macos/src/control/agent/launch/**", &[Windows]),
+    ("apps/macos/src/control/agent/launch/execute.rs", &[Browser]),
     ("apps/macos/src/control/agent/launch/plan.rs", &[Browser]),
+    ("apps/macos/src/control/agent/launch/running.rs", &[Browser]),
     (
         "apps/macos/src/control/agent/launch/shared_retry.rs",
         &[Browser],
@@ -268,7 +270,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ),
     (
         "apps/macos/src/ui/shell/viewer_ops.rs",
-        &[Viewer, ViewerInput, Windows],
+        &[Viewer, ViewerInput, Windows, Takeover],
     ),
     (
         "apps/macos/src/ui/shell/window_menus.rs",
