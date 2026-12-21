@@ -1,7 +1,7 @@
 mod park;
 pub(crate) mod transaction;
 
-pub(crate) use transaction::EndSeed;
+pub(crate) use transaction::{CompatWindowEntry, EndSeed};
 
 use super::Core;
 use crate::model::{DisplayId, WindowId};
@@ -276,7 +276,7 @@ impl Core {
                 crate::transit::arrived(&core, cx);
             }
             this.update(cx, |core, cx| {
-                core.wake_end_transaction_waiters(id, from_lifetime);
+                core.wake_if_end_transaction_settled(id, from_lifetime);
                 core.sweep_ended(cx);
             })
             .ok();
@@ -328,6 +328,20 @@ impl Core {
     ) -> bool {
         self.returning_handovers
             .contains_key(&(display, lifetime, window))
+    }
+
+    pub(crate) fn in_flight_returning_handovers(
+        &self,
+        display: DisplayId,
+        lifetime: u64,
+    ) -> Vec<WindowId> {
+        let mut windows: Vec<WindowId> = self
+            .returning_handovers
+            .keys()
+            .filter_map(|&(d, lt, w)| (d == display && lt == lifetime).then_some(w))
+            .collect();
+        windows.sort_unstable();
+        windows
     }
 
     /// Claim the active Window Request / Auto-wait / Window Turn slot on `id`,

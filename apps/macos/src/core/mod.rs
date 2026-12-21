@@ -9,7 +9,7 @@ mod phones;
 mod repark;
 mod spares;
 
-pub(crate) use handover::EndSeed;
+pub(crate) use handover::{CompatWindowEntry, EndSeed};
 pub(crate) use lifecycle::{WakeTx, wake_channel};
 pub(crate) use repark::{park_fillers, watch_uc};
 pub(crate) use spares::evacuate_window_to_user;
@@ -114,6 +114,9 @@ pub(crate) struct Core {
     attempted_end_handovers: FxHashSet<(DisplayId, u64, WindowId)>,
     /// Explicit `end_display` transaction states keyed by `(display, lifetime)`.
     pub(crate) end_transactions: agent_screen_model::end_transaction::EndTransactions,
+    /// Pre-end legacy window payloads for `end_display`'s compatibility `windows`
+    /// array, bounded alongside `end_transactions`.
+    pub(crate) end_compat_windows: FxHashMap<(DisplayId, u64), Vec<CompatWindowEntry>>,
     /// `end_display` calls awaiting settlement of an in-flight transaction.
     end_transaction_waiters:
         FxHashMap<(DisplayId, u64), Vec<futures::channel::oneshot::Sender<()>>>,
@@ -256,6 +259,7 @@ impl Core {
             deferred_end_handovers: FxHashSet::default(),
             attempted_end_handovers: FxHashSet::default(),
             end_transactions: agent_screen_model::end_transaction::EndTransactions::new(),
+            end_compat_windows: FxHashMap::default(),
             end_transaction_waiters: FxHashMap::default(),
             concurrent_end_return_waits: FxHashSet::default(),
             forwarders: FxHashMap::default(),

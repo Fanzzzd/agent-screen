@@ -512,11 +512,14 @@ impl Xfer<'_> {
                     let _ = c.displays.turns.leave_call_token(w, to, wtok, now);
                 }
             }
-            let kick_turn = if restored_from && from_same_lt {
+            let mut kick_turn = if from_same_lt {
                 settle_ended_holder(c, from, w, false, cx)
             } else {
                 false
             };
+            if same_lt {
+                kick_turn |= settle_ended_holder(c, to, w, false, cx);
+            }
             cx.notify();
             let became_protected = matches!(
                 move_auth,
@@ -620,6 +623,11 @@ impl Xfer<'_> {
                 } else if same_move && from_same_lt {
                     c.displays.undo_transfer(moved);
                     kick_turn = settle_ended_holder(c, from, w, false, cx);
+                } else if from_same_lt {
+                    kick_turn = settle_ended_holder(c, from, w, false, cx);
+                }
+                if same_lt {
+                    kick_turn |= settle_ended_holder(c, to, w, false, cx);
                 }
             }
             cx.notify();
@@ -630,12 +638,21 @@ impl Xfer<'_> {
             );
         }
         if !same_move {
+            let kick_turn = if c
+                .displays
+                .get(from)
+                .is_some_and(|d| d.lifetime == from_lifetime)
+            {
+                settle_ended_holder(c, from, w, false, cx)
+            } else {
+                false
+            };
             cx.notify();
             return (
                 Some(ControlError::failed(format!(
                     "the {app} window was taken back or moved by a newer turn before the transfer completed"
                 ))),
-                false,
+                kick_turn,
                 false,
             );
         }

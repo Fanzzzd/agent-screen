@@ -442,6 +442,19 @@ impl Turns {
     /// transfer's cleanup can clear its `moving` flag. Recording `to` also
     /// blocks overlapping input replay on `to` (#412).
     pub fn start_moving_to(&mut self, window: WindowId, to: DisplayId) -> Option<u64> {
+        self.start_moving_to_with_origin(window, to, None)
+    }
+
+    /// Like [`Turns::start_moving_to`], preserving the source window's
+    /// [`crate::model::Origin`] while the transfer is in flight so
+    /// `end_display` on the source display defers Handover settlement until
+    /// commit or rollback even on a first transfer.
+    pub fn start_moving_to_with_origin(
+        &mut self,
+        window: WindowId,
+        to: DisplayId,
+        origin: Option<crate::model::Origin>,
+    ) -> Option<u64> {
         let holder = self.slots.get(&window)?.holder;
         self.next_move_token += 1;
         let token = self.next_move_token;
@@ -450,6 +463,7 @@ impl Turns {
             slot.moving = true;
             slot.moves += 1;
             slot.moving_to = Some(to);
+            slot.moving_origin = origin;
             slot.moving_short_visit = slot
                 .waiters
                 .iter()
@@ -495,6 +509,7 @@ impl Turns {
         {
             slot.moving = false;
             slot.moving_to = None;
+            slot.moving_origin = None;
             slot.moving_short_visit = false;
             slot.move_token = None;
         }

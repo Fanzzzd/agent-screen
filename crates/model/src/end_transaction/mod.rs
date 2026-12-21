@@ -188,14 +188,10 @@ impl TransactionSummary {
             }
             EndDisplayState::Failed => {
                 let n = self.failed.len();
-                let (noun, verb) = if n == 1 {
-                    ("window", "remains")
-                } else {
-                    ("windows", "remain")
-                };
+                let noun = if n == 1 { "window" } else { "windows" };
                 write!(
                     note,
-                    "The display ended, but {n} handed-over {noun} failed to return and {verb} on the display for the user to review."
+                    "The display ended, but {n} handed-over {noun} failed to return; see failed for details."
                 )
                 .ok();
                 append_review_clause(&mut note, &self.review, true);
@@ -304,14 +300,10 @@ fn append_failed_count(note: &mut String, count: usize) {
     if count == 0 {
         return;
     }
-    let (noun, verb) = if count == 1 {
-        ("window", "remains")
-    } else {
-        ("windows", "remain")
-    };
+    let noun = if count == 1 { "window" } else { "windows" };
     write!(
         note,
-        " {count} handed-over {noun} failed to return and {verb} on the display for review."
+        " {count} handed-over {noun} failed to return; see failed for details."
     )
     .ok();
 }

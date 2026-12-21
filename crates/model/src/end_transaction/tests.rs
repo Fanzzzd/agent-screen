@@ -153,8 +153,12 @@ fn partial_failure_never_collapses_into_returned_or_transit_or_review() {
     );
     let note = summary.note();
     assert!(
-        note.contains("1 handed-over window failed to return"),
+        note.contains("1 handed-over window failed to return; see failed for details."),
         "{note}"
+    );
+    assert!(
+        !note.contains("remains on the display"),
+        "failure note must remain location-neutral across display removal and Transit failures: {note}"
     );
     assert!(
         note.contains("1 handed-over window returned to the user"),
@@ -411,19 +415,39 @@ fn registry_enforces_idempotency_session_isolation_and_spare_reuse_invalidation(
 }
 
 #[test]
-fn registry_stays_bounded_and_prefers_evicting_settled_entries() {
+fn registry_never_evicts_active_returning_transactions_even_past_keep_cap() {
     let mut reg = EndTransactions::new();
-    // Lifetime 1 stays active (`Returning`).
-    assert!(reg.begin(EndDisplayTransaction::new(
-        1,
-        1,
-        EndReason::Finished,
-        Some("s".into()),
-        Vec::new(),
-        [(target(10, 100), None, false)],
-    )));
     let keep = u64::try_from(KEEP).unwrap();
-    for lt in 2..=(keep + 5) {
+    let total_active = keep + 16;
+
+    for lt in 1..=total_active {
+        let display = u32::try_from(lt).unwrap();
+        assert!(reg.begin(EndDisplayTransaction::new(
+            display,
+            lt,
+            EndReason::Finished,
+            Some("s".into()),
+            Vec::new(),
+            [(target(10, u32::try_from(1000 + lt).unwrap()), None, false)],
+        )));
+    }
+
+    assert_eq!(reg.active_len(), usize::try_from(total_active).unwrap());
+    assert_eq!(reg.settled_len(), 0);
+    // Every active transaction keeps sweep protection and idempotent lookup.
+    for lt in 1..=total_active {
+        let display = u32::try_from(lt).unwrap();
+        assert!(reg.is_returning(display, lt), "active ({display}, {lt})");
+        assert!(
+            reg.idempotent_for_display(display, Some("s"), false)
+                .is_some(),
+            "idempotent ({display}, {lt})"
+        );
+    }
+
+    // Adding settled entries beyond KEEP trims settled history only, never active.
+    for offset in 1..=(keep + 5) {
+        let lt = total_active + offset;
         let display = u32::try_from(lt).unwrap();
         assert!(reg.begin(EndDisplayTransaction::new(
             display,
@@ -434,12 +458,68 @@ fn registry_stays_bounded_and_prefers_evicting_settled_entries() {
             Vec::new(),
         )));
     }
-    assert_eq!(reg.len(), KEEP);
-    // Active Returning transaction (1, 1) was preserved while oldest settled ones were evicted.
-    assert!(reg.get(1, 1).is_some());
-    assert!(reg.get(2, 2).is_none());
+    assert_eq!(reg.active_len(), usize::try_from(total_active).unwrap());
+    assert_eq!(reg.settled_len(), KEEP);
+    assert!(reg.is_returning(1, 1));
     assert!(
-        reg.get(u32::try_from(keep + 5).unwrap(), keep + 5)
+        reg.get(u32::try_from(total_active + 1).unwrap(), total_active + 1)
+            .is_none()
+    );
+
+    // Settling all active transactions transitions them into the bounded settled cap.
+    for lt in 1..=total_active {
+        let display = u32::try_from(lt).unwrap();
+        reg.confirm_returned(display, lt, u32::try_from(1000 + lt).unwrap())
+            .unwrap();
+    }
+    assert_eq!(reg.active_len(), 0);
+    assert_eq!(reg.settled_len(), KEEP);
+    assert!(reg.get(1, 1).is_none());
+    assert!(
+        reg.get(u32::try_from(total_active).unwrap(), total_active)
             .is_some()
     );
+}
+
+#[test]
+fn failure_note_is_location_neutral_for_removed_display_and_transit_failures() {
+    let mut removed_tx = EndDisplayTransaction::new(
+        7,
+        1,
+        EndReason::Finished,
+        Some("s".into()),
+        Vec::new(),
+        [(target(10, 100), Some("Notes".into()), false)],
+    );
+    removed_tx
+        .fail(100, "display was removed before handover return completed")
+        .unwrap();
+    let note = removed_tx.summary().note();
+    assert!(
+        note.contains("failed to return; see failed for details"),
+        "{note}"
+    );
+    assert!(!note.contains("on the display"), "{note}");
+
+    let mut partial_returning = EndDisplayTransaction::new(
+        7,
+        2,
+        EndReason::Finished,
+        Some("s".into()),
+        Vec::new(),
+        [
+            (target(10, 100), Some("Notes".into()), false),
+            (target(11, 101), Some("Mail".into()), false),
+        ],
+    );
+    partial_returning
+        .fail(100, "window did not leave the Transit Display")
+        .unwrap();
+    let partial_note = partial_returning.summary().note();
+    assert!(partial_note.contains("still returning"), "{partial_note}");
+    assert!(
+        partial_note.contains("1 handed-over window failed to return; see failed for details."),
+        "{partial_note}"
+    );
+    assert!(!partial_note.contains("on the display"), "{partial_note}");
 }

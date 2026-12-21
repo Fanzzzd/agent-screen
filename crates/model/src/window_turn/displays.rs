@@ -278,8 +278,9 @@ impl<H> Displays<H> {
             self.transfer(from, to, target)?
         };
         let w = target.window_id;
+        let origin = moved.record.origin;
         self.turns.ensure_slot(w, from, target.pid, app);
-        moved.move_token = self.turns.start_moving_to(w, to);
+        moved.move_token = self.turns.start_moving_to_with_origin(w, to, Some(origin));
         Ok(moved)
     }
 
@@ -572,6 +573,7 @@ impl<H> Displays<H> {
         slot.waiters.retain(|w| w.display != to);
         slot.moving = false;
         slot.moving_to = None;
+        slot.moving_origin = None;
         slot.moving_short_visit = false;
         slot.move_token = None;
         // A return saved across a restart whose session is not back: the

@@ -1,7 +1,21 @@
 use super::Core;
 use crate::model::{Display, DisplayId, Displays, Origin, WindowId, WindowTarget};
-use agent_screen_model::end_transaction::{EndDisplayTransaction, ReviewWindow};
+use agent_screen_model::end_transaction::{EndDisplayTransaction, EndTransactions, ReviewWindow};
 use rustc_hash::{FxHashMap, FxHashSet};
+
+pub(crate) type EndWaiters =
+    FxHashMap<(DisplayId, u64), Vec<futures::channel::oneshot::Sender<()>>>;
+
+/// Pre-end legacy window payload captured before `Displays::end` so
+/// `end_display`'s compatibility `windows` array preserves `title`, `kind`,
+/// scaled bounds, `offDisplay`, and `offScreen` metadata for review windows
+/// and confirmed-returned handovers.
+#[derive(Clone, Debug)]
+pub(crate) struct CompatWindowEntry {
+    pub(crate) window_id: WindowId,
+    pub(crate) is_handover: bool,
+    pub(crate) json: serde_json::Value,
+}
 
 /// Pre-end window metadata captured by `end_display` before `Displays::end`
 /// transfers `d.started` onto a sibling live display.
@@ -9,16 +23,22 @@ use rustc_hash::{FxHashMap, FxHashSet};
 pub(crate) struct EndSeed {
     pub(crate) review_windows: Vec<ReviewWindow>,
     pub(crate) handover_apps: FxHashMap<WindowId, String>,
+    pub(crate) compat_windows: Vec<CompatWindowEntry>,
 }
 
 /// Pure helper constructing the initial [`EndDisplayTransaction`] for an ended
 /// display from model state and optional pre-probed window metadata.
+///
+/// Also returns any Handover window IDs seeded from `in_flight_returns` (active
+/// Take Back moves whose records already moved into `d.returned_records`) so
+/// the caller registers them in `concurrent_end_return_waits`.
 pub(crate) fn build_end_transaction<H>(
     displays: &Displays<H>,
     id: DisplayId,
     moving: &[WindowId],
+    in_flight_returns: &[WindowId],
     seed: Option<EndSeed>,
-) -> Option<EndDisplayTransaction> {
+) -> Option<(EndDisplayTransaction, Vec<WindowId>)> {
     let d = displays.get(id)?;
     let reason = d.ended?;
     let session_key = d.owner.as_ref().map(|o| o.session_key.clone());
@@ -33,6 +53,7 @@ pub(crate) fn build_end_transaction<H>(
 
     let mut handovers: Vec<(WindowTarget, Option<String>, bool)> = Vec::new();
     let mut seen: FxHashSet<WindowId> = FxHashSet::default();
+    let mut seeded_concurrent = Vec::new();
     if returns {
         for target in displays.handovers_at_end(id) {
             let wid = target.window_id;
@@ -46,6 +67,32 @@ pub(crate) fn build_end_transaction<H>(
             });
             handovers.push((target, app, moving.contains(&wid)));
         }
+        // A Handover whose Take Back is already in flight had its record moved
+        // from `d.records` to `d.returned_records` before `end_display` ran.
+        // Keep it in `Returning` and wait for its completion callback so
+        // `end_display` never reports premature `returned` or allows sweeping.
+        for &wid in in_flight_returns {
+            if seen.contains(&wid) {
+                continue;
+            }
+            let Some(record) = d
+                .returned_records
+                .get(&wid)
+                .filter(|r| r.origin == Origin::HandedOver)
+            else {
+                continue;
+            };
+            seen.insert(wid);
+            let app = handover_apps.get(&wid).cloned().or_else(|| {
+                displays
+                    .turns
+                    .slot(wid)
+                    .map(|s| s.app.clone())
+                    .filter(|a| !a.is_empty())
+            });
+            handovers.push((record.target, app, false));
+            seeded_concurrent.push(wid);
+        }
         // A Handover whose record was temporarily moved off `id` by an
         // in-flight Window Turn transfer still belongs to this transaction as
         // deferred until the transfer commits or rolls back.
@@ -56,7 +103,9 @@ pub(crate) fn build_end_transaction<H>(
             let Some(slot) = displays.turns.slot(wid) else {
                 continue;
             };
+            let moving_from_here = slot.moving && slot.holder == id;
             let was_handover = handover_apps.contains_key(&wid)
+                || (moving_from_here && slot.moving_origin == Some(Origin::HandedOver))
                 || slot
                     .away
                     .as_ref()
@@ -80,13 +129,16 @@ pub(crate) fn build_end_transaction<H>(
         }
     }
 
-    Some(EndDisplayTransaction::new(
-        id,
-        d.lifetime,
-        reason,
-        session_key,
-        review_windows,
-        handovers,
+    Some((
+        EndDisplayTransaction::new(
+            id,
+            d.lifetime,
+            reason,
+            session_key,
+            review_windows,
+            handovers,
+        ),
+        seeded_concurrent,
     ))
 }
 
@@ -153,20 +205,84 @@ pub(crate) fn classify_ineligible_handover<H>(
     IneligibleResolution::Failed("display was removed before window return completed")
 }
 
+pub(crate) fn prune_closed_waiters_in(waiters: &mut EndWaiters, id: DisplayId, lifetime: u64) {
+    if let Some(list) = waiters.get_mut(&(id, lifetime)) {
+        list.retain(|tx| !tx.is_canceled());
+        if list.is_empty() {
+            waiters.remove(&(id, lifetime));
+        }
+    }
+}
+
+pub(crate) fn register_end_transaction_waiter_in(
+    end_transactions: &EndTransactions,
+    waiters: &mut EndWaiters,
+    id: DisplayId,
+    lifetime: u64,
+) -> Option<futures::channel::oneshot::Receiver<()>> {
+    if !end_transactions.is_returning(id, lifetime) {
+        prune_closed_waiters_in(waiters, id, lifetime);
+        return None;
+    }
+    let list = waiters.entry((id, lifetime)).or_default();
+    list.retain(|tx| !tx.is_canceled());
+    let (tx, rx) = futures::channel::oneshot::channel();
+    list.push(tx);
+    Some(rx)
+}
+
+pub(crate) fn wake_if_settled_in(
+    end_transactions: &EndTransactions,
+    waiters: &mut EndWaiters,
+    id: DisplayId,
+    lifetime: u64,
+) -> usize {
+    if end_transactions.is_returning(id, lifetime) {
+        prune_closed_waiters_in(waiters, id, lifetime);
+        return 0;
+    }
+    let mut woken = 0;
+    if let Some(list) = waiters.remove(&(id, lifetime)) {
+        for tx in list {
+            if !tx.is_canceled() && tx.send(()).is_ok() {
+                woken += 1;
+            }
+        }
+    }
+    woken
+}
+
 impl Core {
     pub(crate) fn start_end_transaction(
         &mut self,
         id: DisplayId,
         moving: &[WindowId],
-        seed: Option<EndSeed>,
+        mut seed: Option<EndSeed>,
     ) {
-        if let Some(tx) = build_end_transaction(&self.displays, id, moving, seed) {
+        let compat_windows = seed
+            .as_mut()
+            .map(|s| std::mem::take(&mut s.compat_windows))
+            .unwrap_or_default();
+        let in_flight_returns = self
+            .displays
+            .get(id)
+            .map(|d| self.in_flight_returning_handovers(id, d.lifetime))
+            .unwrap_or_default();
+        if let Some((tx, seeded_concurrent)) =
+            build_end_transaction(&self.displays, id, moving, &in_flight_returns, seed)
+        {
             let lifetime = tx.lifetime;
-            let settled = tx.is_settled();
-            self.end_transactions.begin(tx);
-            if settled {
-                self.wake_end_transaction_waiters(id, lifetime);
+            for w in seeded_concurrent {
+                self.concurrent_end_return_waits.insert((id, lifetime, w));
             }
+            self.end_transactions.begin(tx);
+            if !compat_windows.is_empty() {
+                self.end_compat_windows
+                    .insert((id, lifetime), compat_windows);
+            }
+            self.end_compat_windows
+                .retain(|&(d, lt), _| self.end_transactions.contains(d, lt));
+            self.wake_if_end_transaction_settled(id, lifetime);
         }
     }
 
@@ -175,29 +291,25 @@ impl Core {
         id: DisplayId,
         lifetime: u64,
     ) -> Option<futures::channel::oneshot::Receiver<()>> {
-        if !self.end_transactions.is_returning(id, lifetime) {
-            return None;
-        }
-        let (tx, rx) = futures::channel::oneshot::channel();
-        self.end_transaction_waiters
-            .entry((id, lifetime))
-            .or_default()
-            .push(tx);
-        Some(rx)
+        register_end_transaction_waiter_in(
+            &self.end_transactions,
+            &mut self.end_transaction_waiters,
+            id,
+            lifetime,
+        )
     }
 
-    pub(crate) fn wake_end_transaction_waiters(&mut self, id: DisplayId, lifetime: u64) {
-        if let Some(waiters) = self.end_transaction_waiters.remove(&(id, lifetime)) {
-            for tx in waiters {
-                tx.send(()).ok();
-            }
-        }
+    pub(crate) fn prune_closed_end_transaction_waiters(&mut self, id: DisplayId, lifetime: u64) {
+        prune_closed_waiters_in(&mut self.end_transaction_waiters, id, lifetime);
     }
 
-    fn wake_if_end_transaction_settled(&mut self, id: DisplayId, lifetime: u64) {
-        if !self.end_transactions.is_returning(id, lifetime) {
-            self.wake_end_transaction_waiters(id, lifetime);
-        }
+    pub(crate) fn wake_if_end_transaction_settled(&mut self, id: DisplayId, lifetime: u64) {
+        let _ = wake_if_settled_in(
+            &self.end_transactions,
+            &mut self.end_transaction_waiters,
+            id,
+            lifetime,
+        );
     }
 
     pub(super) fn begin_end_transaction_handover(
@@ -363,7 +475,7 @@ impl Core {
             self.end_transactions
                 .fail_all_returning(id, lifetime, reason),
         );
-        self.wake_end_transaction_waiters(id, lifetime);
+        self.wake_if_end_transaction_settled(id, lifetime);
     }
 
     pub(super) fn reconcile_ineligible_end_handover(
@@ -424,12 +536,8 @@ impl Core {
                 window,
                 "window did not leave the ended display and stays there for review",
             );
-        } else if self.displays.transit.holds(window)
-            && let Some(t) = self.displays.transit.display
-        {
-            self.confirm_end_handover_transit(id, lifetime, window, t);
         } else {
-            self.confirm_end_handover_returned(id, lifetime, window);
+            self.reconcile_ineligible_end_handover(id, lifetime, window);
         }
     }
 }

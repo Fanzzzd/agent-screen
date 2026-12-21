@@ -335,6 +335,11 @@ pub struct Slot {
     pub moving: bool,
     /// Destination display of the active move, when known (`turn_transfer_on_review`).
     pub moving_to: Option<DisplayId>,
+    /// Source window origin when an in-flight transfer removed the source
+    /// display's record before moving (`turn_transfer_on_review`), so
+    /// `end_display` on the source display knows whether rollback would
+    /// restore a Handover even on a first transfer without `away`.
+    pub moving_origin: Option<crate::model::Origin>,
     /// Whether the active move's destination waiter was a short visit when the
     /// transfer started, preserved even if `display_ended` removes the waiter
     /// before `turn_moved_if` commits (#414).
@@ -374,6 +379,7 @@ impl Slot {
             waiters: Vec::new(),
             moving: false,
             moving_to: None,
+            moving_origin: None,
             moving_short_visit: false,
             move_token: None,
             moves: 0,

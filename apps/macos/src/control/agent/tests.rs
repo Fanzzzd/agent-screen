@@ -668,7 +668,7 @@ mod end_display_transaction_tests {
             ],
         );
         // While all are returning, compat `windows` contains only review window 10.
-        let early = end_transaction_reply(&tx);
+        let early = end_transaction_reply(&tx, None);
         assert_eq!(early["state"], json!("returning"));
         assert_eq!(early["returned"], json!([]));
         assert_eq!(early["returning"], json!([20, 21, 22, 23]));
@@ -678,7 +678,7 @@ mod end_display_transaction_tests {
         tx.confirm_transit(21, 9).unwrap();
         tx.fail(22, "window stayed on display").unwrap();
         // Window 23 still returning -> overall state stays `returning`.
-        let mid = end_transaction_reply(&tx);
+        let mid = end_transaction_reply(&tx, None);
         assert_eq!(mid["state"], json!("returning"));
         assert_eq!(mid["returned"], json!([20]));
         assert_eq!(mid["transit"], json!([21]));
@@ -700,7 +700,7 @@ mod end_display_transaction_tests {
 
         tx.confirm_returned(23).unwrap();
         assert_eq!(tx.state(), EndDisplayState::Failed);
-        let final_reply = end_transaction_reply(&tx);
+        let final_reply = end_transaction_reply(&tx, None);
         assert_eq!(final_reply["state"], json!("failed"));
         assert_eq!(final_reply["returned"], json!([20, 23]));
         assert_eq!(final_reply["returning"], json!([]));
