@@ -28,6 +28,92 @@ pub struct ClientInfo {
 
 // MARK: GitHub's public API
 
+/// Result of searching GitHub's public issues for a report fingerprint.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SearchOutcome {
+    /// Search succeeded and returned these matching issues (possibly empty).
+    Found(Vec<Found>),
+    /// Search hit GitHub's unauthenticated rate limit (403/429).
+    RateLimited,
+    /// Search could not complete (transport failure, HTTP error, or unreadable JSON).
+    Unavailable(String),
+}
+
+impl SearchOutcome {
+    pub fn issues(&self) -> &[Found] {
+        match self {
+            Self::Found(found) => found,
+            Self::RateLimited | Self::Unavailable(_) => &[],
+        }
+    }
+
+    pub fn error_summary(&self) -> Option<&str> {
+        match self {
+            Self::Found(_) => None,
+            Self::RateLimited => Some("GitHub's rate limit for unauthenticated searches"),
+            Self::Unavailable(reason) => Some(reason.as_str()),
+        }
+    }
+}
+
+/// Result of reading GitHub's latest release endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReleaseOutcome {
+    /// Latest published release tag with any leading `v` stripped.
+    Latest(String),
+    /// The repository has no published release (`404` or missing `tag_name`).
+    NonePublished,
+    /// Release lookup hit GitHub's unauthenticated rate limit (403/429).
+    RateLimited,
+    /// Release lookup could not complete (transport failure, HTTP error, or unreadable JSON).
+    Unavailable(String),
+}
+
+impl ReleaseOutcome {
+    pub fn version(&self) -> Option<&str> {
+        match self {
+            Self::Latest(version) => Some(version.as_str()),
+            Self::NonePublished | Self::RateLimited | Self::Unavailable(_) => None,
+        }
+    }
+
+    pub fn error_summary(&self) -> Option<&str> {
+        match self {
+            Self::Latest(_) | Self::NonePublished => None,
+            Self::RateLimited => Some("GitHub's rate limit for unauthenticated requests"),
+            Self::Unavailable(reason) => Some(reason.as_str()),
+        }
+    }
+
+    pub fn is_unavailable(&self) -> bool {
+        matches!(self, Self::RateLimited | Self::Unavailable(_))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct LookupOutcome {
+    search: SearchOutcome,
+    release: ReleaseOutcome,
+}
+
+impl LookupOutcome {
+    fn duplicate_check_status(&self) -> String {
+        match (self.search.error_summary(), self.release.error_summary()) {
+            (None, None) => "checked".to_string(),
+            (Some(search_err), None) => format!("unavailable: {search_err}"),
+            (None, Some(release_err)) => {
+                format!("unavailable: release check failed: {release_err}")
+            }
+            (Some(search_err), Some(release_err)) if search_err == release_err => {
+                format!("unavailable: {search_err}")
+            }
+            (Some(search_err), Some(release_err)) => {
+                format!("unavailable: search: {search_err}; release: {release_err}")
+            }
+        }
+    }
+}
+
 /// Reads GitHub's public issues and releases, unauthenticated. GitHub allows
 /// 10 searches a minute this way, which is plenty for bug reports.
 pub struct GitHub {
@@ -53,38 +139,48 @@ impl GitHub {
         Self { api: api.into() }
     }
 
-    async fn get(&self, path: &str) -> Result<Option<Value>, String> {
+    async fn get_raw(&self, path: &str) -> Result<(u16, String), String> {
         let url = format!("{}{path}", self.api.trim_end_matches('/'));
-        let (status, body) = curl(&url, None).await?;
-        match status {
-            200 => serde_json::from_str(&body)
-                .map(Some)
-                .map_err(|e| format!("GitHub sent unreadable JSON: {e}")),
-            404 => Ok(None),
-            403 | 429 => Err("GitHub's rate limit for unauthenticated searches".into()),
-            other => Err(format!("GitHub answered {other}")),
-        }
+        curl(&url, None).await
     }
 
     /// Issues, open or closed, with the report's fingerprint.
-    pub async fn search(&self, fingerprint: &str) -> Result<Vec<Found>, String> {
+    pub async fn search(&self, fingerprint: &str) -> SearchOutcome {
         let query = model::encode(&model::search_query(fingerprint));
-        let reply = self
-            .get(&format!("/search/issues?q={query}&per_page=10"))
-            .await?;
-        Ok(reply.map(|r| model::parse_search(&r)).unwrap_or_default())
+        match self
+            .get_raw(&format!("/search/issues?q={query}&per_page=10"))
+            .await
+        {
+            Ok((200, body)) => match serde_json::from_str::<Value>(&body) {
+                Ok(reply) => SearchOutcome::Found(model::parse_search(&reply)),
+                Err(e) => SearchOutcome::Unavailable(format!("GitHub sent unreadable JSON: {e}")),
+            },
+            Ok((403 | 429, _)) => SearchOutcome::RateLimited,
+            Ok((other, _)) => SearchOutcome::Unavailable(format!("GitHub answered {other}")),
+            Err(error) => SearchOutcome::Unavailable(error),
+        }
     }
 
-    /// The latest release's version, `None` when there is none.
-    pub async fn latest_release(&self) -> Result<Option<String>, String> {
-        let reply = self
-            .get(&format!("/repos/{}/releases/latest", model::REPO))
-            .await?;
-        Ok(reply.and_then(|r| {
-            r.get("tag_name")
-                .and_then(Value::as_str)
-                .map(|t| t.trim_start_matches('v').to_string())
-        }))
+    /// The latest release's version, distinct from no release published or lookup errors.
+    pub async fn latest_release(&self) -> ReleaseOutcome {
+        match self
+            .get_raw(&format!("/repos/{}/releases/latest", model::REPO))
+            .await
+        {
+            Ok((200, body)) => match serde_json::from_str::<Value>(&body) {
+                Ok(reply) => reply
+                    .get("tag_name")
+                    .and_then(Value::as_str)
+                    .map(|tag| tag.trim_start_matches('v').to_string())
+                    .filter(|tag| !tag.is_empty())
+                    .map_or(ReleaseOutcome::NonePublished, ReleaseOutcome::Latest),
+                Err(e) => ReleaseOutcome::Unavailable(format!("GitHub sent unreadable JSON: {e}")),
+            },
+            Ok((404, _)) => ReleaseOutcome::NonePublished,
+            Ok((403 | 429, _)) => ReleaseOutcome::RateLimited,
+            Ok((other, _)) => ReleaseOutcome::Unavailable(format!("GitHub answered {other}")),
+            Err(error) => ReleaseOutcome::Unavailable(error),
+        }
     }
 }
 
@@ -440,22 +536,32 @@ pub async fn run(
     // The duplicate and fix checks read GitHub, but only once the user has
     // opened a report from the card: before that nothing leaves the Mac.
     // Without an answer the report goes on, saying the check couldn't run.
-    let (found, latest, checked) = if consent {
-        look_up(github, &report.fingerprint, &cancel).await?
+    let lookup = if consent {
+        Some(look_up(github, &report.fingerprint, &cancel).await?)
     } else {
-        (
-            Vec::new(),
+        None
+    };
+    let (found, latest, checked, release_unavailable) = match &lookup {
+        Some(lookup) => (
+            lookup.search.issues(),
+            lookup.release.version(),
+            lookup.duplicate_check_status(),
+            lookup.release.is_unavailable(),
+        ),
+        None => (
+            &[][..],
             None,
             "skipped: nothing is read from GitHub until the user has opened a report from the card once".to_string(),
-        )
+            false,
+        ),
     };
-    match model::judge(&version, &found, latest.as_deref()) {
+    match model::judge(&version, found, latest) {
         Verdict::Duplicate { found } => {
             return Ok(finish(with_issue(
                 outcome(
                     "duplicate",
                     &report,
-                    Some(&checked),
+                    Some("checked"),
                     &format!(
                         "Issue #{} already tracks this failure. Nothing was filed. Tell the user it is known, with its link.",
                         found.number
@@ -482,11 +588,19 @@ pub async fn run(
             regression_of: Some(number),
         } => {
             if let Some(more) = report.fields.iter_mut().find(|f| f.id == "more") {
-                write!(
-                    more.text,
-                    "\nThe same fingerprint is on issue #{number}, closed as fixed: this may be a regression."
-                )
-                .ok();
+                if release_unavailable {
+                    write!(
+                        more.text,
+                        "\nThe same fingerprint is on issue #{number}, closed as fixed (latest release could not be checked)."
+                    )
+                    .ok();
+                } else {
+                    write!(
+                        more.text,
+                        "\nThe same fingerprint is on issue #{number}, closed as fixed: this may be a regression."
+                    )
+                    .ok();
+                }
             }
         }
         Verdict::File { .. } => {}
@@ -603,18 +717,14 @@ async fn look_up(
     github: &GitHub,
     fingerprint: &str,
     cancel: &CancellationToken,
-) -> Result<(Vec<Found>, Option<String>, String), ControlError> {
+) -> Result<LookupOutcome, ControlError> {
     let lookups = async { tokio::join!(github.search(fingerprint), github.latest_release()) };
-    let (found, latest) = tokio::select! {
+    let (search, release) = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(ControlError::cancelled()),
         both = lookups => both,
     };
-    let checked = match (&found, &latest) {
-        (Ok(_), Ok(_)) => "checked".to_string(),
-        (Err(e), _) | (_, Err(e)) => format!("unavailable: {e}"),
-    };
-    Ok((found.unwrap_or_default(), latest.ok().flatten(), checked))
+    Ok(LookupOutcome { search, release })
 }
 
 fn sent_status(sent: &Sent) -> (&'static str, String) {

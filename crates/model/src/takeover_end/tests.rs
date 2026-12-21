@@ -52,7 +52,7 @@ fn take(w: &mut Watch, now: Instant) -> Option<Current> {
 fn take_on(d: &mut Displays<()>, now: Instant) -> Option<Current> {
     let hearing = Hearing::new(now, None, true);
     match d.wait_step(7, &hearing, now) {
-        Step::Look(found) => d.hear_done_signal(7, found.id, now),
+        Step::Look { signal: found, .. } => d.hear_done_signal(7, found.id, now),
         _ => None,
     }
 }
@@ -351,10 +351,21 @@ fn a_signal_is_heard_only_when_it_stands_after_the_look() {
     input(&mut d, t);
     d.note_viewer_left(7, t, Departure::Collapsed);
     let hearing = Hearing::new(t, Some(60.0), true);
-    let Step::Look(found) = d.wait_step(7, &hearing, t + secs(6)) else {
+    let Step::Look {
+        signal: found,
+        budget,
+    } = d.wait_step(7, &hearing, t + secs(6))
+    else {
         panic!("a signal to look at");
     };
-    assert_eq!(d.wait_step(7, &hearing, t + secs(7)), Step::Look(found));
+    assert_eq!(budget, LOOK_LIMIT);
+    assert_eq!(
+        d.wait_step(7, &hearing, t + secs(7)),
+        Step::Look {
+            signal: found,
+            budget: LOOK_LIMIT
+        }
+    );
     d.note_viewer_back(7, t + secs(8));
     assert_eq!(d.hear_done_signal(7, found.id, t + secs(8)), None);
     assert_eq!(
@@ -364,7 +375,7 @@ fn a_signal_is_heard_only_when_it_stands_after_the_look() {
     // Leaving again: a new signal; the user's Keep during its look
     // reaches the waiter in place, and the signal is never told.
     d.note_viewer_left(7, t + secs(9), Departure::Collapsed);
-    let Step::Look(again) = d.wait_step(7, &hearing, t + secs(9)) else {
+    let Step::Look { signal: again, .. } = d.wait_step(7, &hearing, t + secs(9)) else {
         panic!("the new signal");
     };
     assert_ne!(again.id, found.id);
@@ -512,15 +523,30 @@ fn a_withdrawal_just_before_the_deadline_never_waits_past_it() {
     input(&mut d, t);
     d.note_viewer_left(7, t, Departure::Collapsed);
     let hearing = Hearing::new(t, Some(10.0), true);
-    let Step::Look(found) = d.wait_step(7, &hearing, t + ms(9_700)) else {
+    let Step::Look {
+        signal: found,
+        budget,
+    } = d.wait_step(7, &hearing, t + ms(9_700))
+    else {
         panic!("a signal to look at");
     };
+    assert_eq!(budget, ms(300));
     d.note_viewer_back(7, t + ms(9_800));
     assert_eq!(d.hear_done_signal(7, found.id, t + ms(9_900)), None);
     assert_eq!(
         d.wait_step(7, &hearing, t + ms(9_900)),
         Step::Sleep(ms(100))
     );
+    // At exact expiry or after, a standing signal yields TimedOut rather than a fresh Look.
+    d.note_viewer_left(7, t + ms(9_950), Departure::Collapsed);
+    assert_eq!(
+        d.wait_step(7, &hearing, t + ms(9_950)),
+        Step::Look {
+            signal: d.done_signal(7, t + ms(9_950)).unwrap(),
+            budget: ms(50),
+        }
+    );
+    assert_eq!(d.wait_step(7, &hearing, t + ms(10_000)), Step::TimedOut);
     assert_eq!(d.wait_step(7, &hearing, t + ms(10_300)), Step::TimedOut);
 }
 
@@ -547,8 +573,13 @@ fn a_wait_has_one_deadline_and_old_servers_never_look() {
     );
     assert!(matches!(
         step(&d, Some(60.0), true, t + secs(10)),
-        Step::Look(_)
+        Step::Look { budget, .. } if budget == LOOK_LIMIT
     ));
+    // Non-finite asked timeout falls back cleanly to WAIT_SECONDS.
+    assert_eq!(
+        Hearing::new(t, Some(f64::NAN), false).remaining(t),
+        Duration::from_secs_f64(WAIT_SECONDS)
+    );
 }
 
 #[test]
