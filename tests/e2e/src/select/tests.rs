@@ -382,3 +382,344 @@ fn while_you_work_keeps_only_quiet_scripts_and_reports_omitted_hands_off() {
         ["glow", "ime", "viewerime", "viewerwetype"]
     );
 }
+
+fn walk_rust_files(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<String>) {
+    for entry in fs_err::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('.'))
+        {
+            continue;
+        }
+        if path.is_dir() {
+            walk_rust_files(&path, root, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs")
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(rel.to_string_lossy().into_owned());
+        }
+    }
+}
+
+/// Reverse coverage contracts: critical runtime source files must resolve to
+/// explicit areas (never silently falling back to `Everywhere`, which runs
+/// only the Core tier) and select the Full-tier e2e scripts that exercise them.
+const REVERSE_COVERAGE_CONTRACTS: &[(&str, &[&str])] = &[
+    // Handover & transit return paths -> endhandover.
+    (
+        "apps/macos/src/core/handover.rs",
+        &[
+            "endhandover",
+            "handoverfront",
+            "windowaccess",
+            "transit",
+            "requestcontrol",
+            "helpanswers",
+        ],
+    ),
+    (
+        "apps/macos/src/core/handover/park.rs",
+        &["endhandover", "transit", "windowaccess"],
+    ),
+    (
+        "apps/macos/src/control/agent/access/handover.rs",
+        &[
+            "endhandover",
+            "handoverfront",
+            "windowaccess",
+            "requestwindow",
+        ],
+    ),
+    (
+        "apps/macos/src/ui/shell/handover.rs",
+        &["endhandover", "handoverfront", "windowaccess"],
+    ),
+    (
+        "apps/macos/src/ui/shell/transit.rs",
+        &["endhandover", "transit", "transitdock"],
+    ),
+    (
+        "crates/model/src/model/displays_handover.rs",
+        &["endhandover", "handoverfront", "windowaccess"],
+    ),
+    (
+        "crates/model/src/model/displays_transit.rs",
+        &["endhandover", "transit", "transitdock"],
+    ),
+    // Launch settle & sibling launch paths -> launchagain, launchfront.
+    (
+        "apps/macos/src/control/agent/launch/settle.rs",
+        &[
+            "launchagain",
+            "launchfront",
+            "launchflash",
+            "latewindow",
+            "hiddenrecovery",
+        ],
+    ),
+    (
+        "apps/macos/src/control/agent/launch/execute.rs",
+        &["launchagain", "launchfront"],
+    ),
+    (
+        "apps/macos/src/control/agent/launch/open_window.rs",
+        &["launchagain", "launchfront"],
+    ),
+    (
+        "apps/macos/src/control/agent/launch/running.rs",
+        &["launchagain", "launchfront"],
+    ),
+    (
+        "apps/macos/src/control/agent/launch/watch.rs",
+        &["launchagain", "launchfront", "latewindow"],
+    ),
+    (
+        "apps/macos/src/control/agent/launch/shared_retry.rs",
+        &[
+            "launchagain",
+            "launchfront",
+            "agentbrowser",
+            "sharedbrowser",
+        ],
+    ),
+    (
+        "apps/macos/src/mac/launch_front.rs",
+        &["launchagain", "launchfront"],
+    ),
+    (
+        "crates/model/src/launch/mod.rs",
+        &["launchagain", "launchfront"],
+    ),
+    // Takeover, control-request & help-answer paths -> requestcontrol, helpanswers.
+    (
+        "apps/macos/src/control/agent/takeover.rs",
+        &[
+            "requestcontrol",
+            "helpanswers",
+            "helpcard",
+            "takeover",
+            "takeoverend",
+            "reportissue",
+        ],
+    ),
+    (
+        "apps/macos/src/control/agent/wire/takeover.rs",
+        &["requestcontrol", "helpanswers", "takeover"],
+    ),
+    (
+        "apps/macos/src/control/agent/access/mod.rs",
+        &[
+            "requestcontrol",
+            "helpanswers",
+            "windowaccess",
+            "endhandover",
+        ],
+    ),
+    (
+        "apps/macos/src/core/autonomy.rs",
+        &[
+            "requestcontrol",
+            "helpanswers",
+            "takeover",
+            "takeoverend",
+            "autowindow",
+            "autoinput",
+            "userscreens",
+        ],
+    ),
+    (
+        "apps/macos/src/ui/shell/requests.rs",
+        &["requestcontrol", "helpanswers", "helpcard", "requestwindow"],
+    ),
+    (
+        "apps/macos/src/control/phone/takeover.rs",
+        &["phonescreen", "requestcontrol", "helpanswers"],
+    ),
+    // Adjacent split core, agent control, shell, and AX placement modules.
+    (
+        "apps/macos/src/core/phones.rs",
+        &[
+            "phonescreen",
+            "phonesetup",
+            "phoneviewer",
+            "androidstream",
+            "requestcontrol",
+        ],
+    ),
+    (
+        "apps/macos/src/core/lifecycle.rs",
+        &[
+            "endhandover",
+            "endedreason",
+            "endedaway",
+            "takeover",
+            "recording",
+        ],
+    ),
+    (
+        "apps/macos/src/core/repark.rs",
+        &["parksafe", "parkside", "arrangement", "reopened"],
+    ),
+    (
+        "apps/macos/src/core/spares.rs",
+        &["spares", "sparewindow", "claims"],
+    ),
+    (
+        "apps/macos/src/control/agent/windows/place.rs",
+        &["placeheld", "placefront", "placesize", "endhandover"],
+    ),
+    (
+        "apps/macos/src/control/agent/elements/act.rs",
+        &["compactstate", "menuchoice", "selectvalue", "waitchange"],
+    ),
+    (
+        "apps/macos/src/control/agent/input/keyboard_borrow.rs",
+        &["ime", "viewerime", "keys", "inputqueue"],
+    ),
+    (
+        "apps/macos/src/control/agent/queue/gestures.rs",
+        &["inputqueue", "realdrag", "filedrag"],
+    ),
+    (
+        "apps/macos/src/control/agent/screenshot.rs",
+        &["agentshots", "barleak", "recording", "sound"],
+    ),
+    (
+        "apps/macos/src/control/agent/user_display.rs",
+        &["userscreens", "autonomysettings"],
+    ),
+    (
+        "apps/macos/src/ui/shell/regather.rs",
+        &["arrangement", "parksafe", "placeheld", "reopened"],
+    ),
+    (
+        "apps/macos/src/ui/shell/regather/window.rs",
+        &["arrangement", "parksafe", "placeheld", "reopened"],
+    ),
+    (
+        "apps/macos/src/ui/cards/help/phone.rs",
+        &["phonescreen", "phonesetup", "helpanswers"],
+    ),
+    (
+        "apps/macos/src/mac/ax/placement.rs",
+        &["placesize", "placeheld", "launchfront", "compactstate"],
+    ),
+    (
+        "apps/macos/src/mac/ax/placement/batch.rs",
+        &["placesize", "placeheld", "launchfront", "compactstate"],
+    ),
+];
+
+#[test]
+fn reverse_coverage_contracts_hold() {
+    let root = crate::root();
+    for &(file, required) in REVERSE_COVERAGE_CONTRACTS {
+        assert!(
+            root.join(file).is_file(),
+            "reverse-coverage contract file does not exist (update tests.rs if renamed): {file}"
+        );
+        assert!(
+            matches!(place(file), Place::Areas(_)),
+            "{file} must map to explicit areas in select/paths.rs, got {:?}",
+            place(file)
+        );
+        let selected = names(&for_change(&[file]).scripts);
+        for &script in required {
+            let entry = find(script).unwrap_or_else(|| {
+                panic!("reverse-coverage contract names unknown script {script:?} for {file}")
+            });
+            assert_ne!(
+                entry.tier,
+                Tier::Manual,
+                "reverse-coverage contract for {file} requires manual script {script:?}"
+            );
+            assert!(
+                selected.contains(&script),
+                "{file} must select e2e script {script:?} (mapped to {:?})",
+                place(file)
+            );
+        }
+    }
+}
+
+/// Every file under critical split runtime directories keeps its required
+/// reverse-coverage scripts even when new submodules are added later.
+#[test]
+fn critical_subdirectories_keep_reverse_coverage() {
+    const DIR_CONTRACTS: &[(&str, &[&str])] = &[
+        ("apps/macos/src/core/handover", &["endhandover"]),
+        (
+            "apps/macos/src/control/agent/launch",
+            &["launchagain", "launchfront"],
+        ),
+        (
+            "apps/macos/src/control/agent/access",
+            &["endhandover", "requestcontrol", "helpanswers"],
+        ),
+    ];
+
+    let root = crate::root();
+    for &(dir, required) in DIR_CONTRACTS {
+        let mut files = Vec::new();
+        walk_rust_files(&root.join(dir), root, &mut files);
+        assert!(!files.is_empty(), "expected Rust files under {dir}");
+        for file in files {
+            let selected = names(&for_change(&[&file]).scripts);
+            for &script in required {
+                assert!(
+                    selected.contains(&script),
+                    "{file} must select {script:?} (mapped to {:?})",
+                    place(&file)
+                );
+            }
+        }
+    }
+}
+
+/// Splitting `foo.rs` into `foo.rs` + `foo/...` must not leave either side
+/// falling back to `Everywhere`/`Unmapped` or disconnected from its sibling's areas.
+#[test]
+fn split_modules_do_not_drift_from_their_directory_globs() {
+    let root = crate::root();
+    for &(glob, areas) in PATHS {
+        if areas.is_empty() {
+            continue;
+        }
+        if let Some(stem) = glob.strip_suffix("/**") {
+            let sibling = format!("{stem}.rs");
+            if root.join(&sibling).is_file() {
+                match place(&sibling) {
+                    Place::Areas(got) => {
+                        assert!(
+                            areas.iter().any(|a| got.contains(a)),
+                            "{sibling} shares no areas with {glob} ({areas:?}); got {got:?}"
+                        );
+                    }
+                    other => panic!(
+                        "{sibling} drifted from directory glob {glob} ({areas:?}): got {other:?}"
+                    ),
+                }
+            }
+        } else if let Some(stem) = glob.strip_suffix(".rs")
+            && root.join(stem).is_dir()
+        {
+            let mut children = Vec::new();
+            walk_rust_files(&root.join(stem), root, &mut children);
+            for child in children {
+                match place(&child) {
+                    Place::Areas(got) => {
+                        assert!(
+                            areas.iter().any(|a| got.contains(a)),
+                            "{child} shares no areas with {glob} ({areas:?}); got {got:?}"
+                        );
+                    }
+                    other => panic!(
+                        "{child} drifted from module file glob {glob} ({areas:?}): got {other:?}"
+                    ),
+                }
+            }
+        }
+    }
+}
