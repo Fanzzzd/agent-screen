@@ -9,12 +9,14 @@ use agent_screen_model::landing::Outcome;
 use agent_screen_model::model::{SerialBook, SerialSizes};
 use objc2::msg_send;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, Bool};
+use objc2::runtime::{AnyObject, Bool};
 use objc2_foundation::{NSArray, NSSize as CGSize, NSString};
 
 mod arrange;
 mod config;
 mod policy;
+mod preflight;
+mod retire;
 mod unmirror;
 
 pub(crate) use arrange::{
@@ -74,23 +76,7 @@ impl Drop for VirtualDisplay {
         // identity with the one going. The policy comes back once it has
         // gone, or after 3 s.
         let serial = self.serial.take();
-        if serial.is_none() && extend.is_none() {
-            return;
-        }
-        std::thread::spawn(move || {
-            let started = std::time::Instant::now();
-            let mut extend = extend;
-            let mut wait = std::time::Duration::from_millis(50);
-            while cg::is_online(id) {
-                if started.elapsed() > std::time::Duration::from_secs(3) {
-                    drop(extend.take());
-                }
-                std::thread::sleep(wait);
-                wait = (wait * 2).min(std::time::Duration::from_secs(5));
-            }
-            drop(extend);
-            drop(serial);
-        });
+        retire::enqueue(id, extend, serial);
     }
 }
 
@@ -293,13 +279,13 @@ impl VirtualDisplay {
     }
 
     fn create_once(name: &str, width: u32, height: u32, serial: u32) -> Option<Self> {
+        let classes = preflight::verified()?;
         let (_, scale) = mode_settings();
-        // SAFETY: `CGVirtualDisplay` is a private CoreGraphics API; the selectors and argument types below (object,
-        // `u32`, `NSSize`, ...) are those of its descriptor class, which `class` looked up by name and returns None for
-        // when this macOS lacks it. Every object is retained by `Retained`, and the callback queue lives for the app.
+        // SAFETY: `preflight::verified()` confirmed every `CGVirtualDisplay*` class and selector invoked below
+        // (including the matched serial setter) exists on this macOS. Argument types match CoreGraphics' private
+        // descriptor and display API, every object is retained by `Retained`, and the callback queue lives for the app.
         unsafe {
-            let descriptor: Retained<AnyObject> =
-                msg_send![class("CGVirtualDisplayDescriptor")?, new];
+            let descriptor: Retained<AnyObject> = msg_send![classes.descriptor, new];
             // The display's own callbacks run on a queue of Agent Screen's,
             // not the main one, which draws the menu bar icon and Viewer.
             let _: () = msg_send![&descriptor, setQueue: callback_queue()];
@@ -319,9 +305,17 @@ impl VirtualDisplay {
             let _: () = msg_send![&descriptor, setSizeInMillimeters: physical];
             let _: () = msg_send![&descriptor, setVendorID: AGENT_VENDOR];
             let _: () = msg_send![&descriptor, setProductID: AGENT_PRODUCT];
-            let _: () = msg_send![&descriptor, setSerialNum: serial];
+            match classes.serial_setter {
+                preflight::SerialSetter::SerialNum => {
+                    let _: () = msg_send![&descriptor, setSerialNum: serial];
+                }
+                preflight::SerialSetter::SerialNumber => {
+                    let _: () = msg_send![&descriptor, setSerialNumber: serial];
+                }
+            }
 
-            let handle: Option<Retained<AnyObject>> = msg_send![msg_send![class("CGVirtualDisplay")?, alloc], initWithDescriptor: &*descriptor];
+            let handle: Option<Retained<AnyObject>> =
+                msg_send![msg_send![classes.display, alloc], initWithDescriptor: &*descriptor];
             let handle = handle?;
 
             if !apply_mode(&handle, width, height) {
@@ -361,21 +355,19 @@ fn callback_queue() -> &'static AnyObject {
 /// Give the display one mode, `width` × `height` points at the build's
 /// refresh rate and scale.
 fn apply_mode(handle: &AnyObject, width: u32, height: u32) -> bool {
-    let (hz, scale) = mode_settings();
-    let Some((mode_class, settings_class)) =
-        class("CGVirtualDisplayMode").zip(class("CGVirtualDisplaySettings"))
-    else {
+    let Some(classes) = preflight::verified() else {
         return false;
     };
-    // SAFETY: the selectors and argument types are those of the private `CGVirtualDisplay` mode and settings classes,
-    // which were looked up by name above; `handle` is a live `CGVirtualDisplay`, and each object is retained by
-    // `Retained` across the calls.
+    let (hz, scale) = mode_settings();
+    // SAFETY: `preflight::verified()` confirmed every `CGVirtualDisplayMode`, `CGVirtualDisplaySettings`, and
+    // `applySettings:` selector exists on this macOS; `handle` is a live `CGVirtualDisplay`, and each object is
+    // retained by `Retained` across the calls.
     unsafe {
         let mode: Retained<AnyObject> = msg_send![
-            msg_send![mode_class, alloc],
+            msg_send![classes.mode, alloc],
             initWithWidth: width, height: height, refreshRate: hz
         ];
-        let settings: Retained<AnyObject> = msg_send![settings_class, new];
+        let settings: Retained<AnyObject> = msg_send![classes.settings, new];
         let _: () = msg_send![&settings, setHiDPI: u32::from(scale == 2)];
         let modes = NSArray::from_retained_slice(&[mode]);
         let _: () = msg_send![&settings, setModes: &*modes];
@@ -781,9 +773,4 @@ fn knob(name: &str) -> Option<String> {
 /// Keep the Viewer and the test display on the same frame budget.
 pub(crate) fn viewer_fps() -> i32 {
     crate::num::trunc_i32(mode_settings().0.round()).clamp(1, 120)
-}
-
-fn class(name: &str) -> Option<&'static AnyClass> {
-    let name = std::ffi::CString::new(name).ok()?;
-    AnyClass::get(&name)
 }

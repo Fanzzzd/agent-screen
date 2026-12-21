@@ -5,33 +5,42 @@ use super::schema::input_queue::{
 use super::{Output, reply_image};
 use crate::control::{Control, ControlError, Object};
 use crate::protocol::{
-    AnswerHelpRequest, ControlMethod, DisplayOnlyRequest, RequestControlRequest,
-    RequestHelpRequest, WaitForControlRequest,
+    AnswerHelpRequest, CancelWaitForControlRequest, ControlMethod, DisplayOnlyRequest,
+    RequestControlRequest, RequestHelpRequest, WaitForControlRequest,
 };
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 pub(super) async fn wait(
     p: WaitForControlParams,
     control: &Control,
+    cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
-    let (out, shot) =
-        wait_for_control(control, p.display_id.0, p.timeout_seconds.map(|t| t.0)).await?;
+    let (out, shot) = wait_for_control(
+        control,
+        p.display_id.0,
+        p.timeout_seconds.map(|t| t.0),
+        cancel,
+    )
+    .await?;
     Ok(with_shot(out, shot))
 }
 
 pub(super) async fn request_help(
     p: RequestHelpParams,
     control: &Control,
+    cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
     let display = p.display_id.0;
     if let Some(words) = parse_user_instruction(p.user_instruction)? {
         control
-            .call(
+            .call_cancellable(
                 ControlMethod::AnswerHelp,
                 &AnswerHelpRequest {
                     display_id: display,
                     user_instruction: words,
                 },
+                cancel,
             )
             .await?;
         return Ok(Output::Object(json!({
@@ -43,11 +52,12 @@ pub(super) async fn request_help(
     }
     if p.withdraw.unwrap_or(false) {
         let reply = control
-            .call(
+            .call_cancellable(
                 ControlMethod::WithdrawHelp,
                 &DisplayOnlyRequest {
                     display_id: display,
                 },
+                cancel,
             )
             .await?;
         let withdrawn = reply.get("withdrawn") == Some(&Value::Bool(true));
@@ -59,7 +69,7 @@ pub(super) async fn request_help(
     // `answers`: this server tells the agent each answer, so the user
     // is offered Continue, Reply and Give a Window (ADR 0015).
     let asked = control
-        .call(
+        .call_cancellable(
             ControlMethod::RequestHelp,
             &RequestHelpRequest {
                 display_id: display,
@@ -67,8 +77,12 @@ pub(super) async fn request_help(
                 steps: p.steps,
                 answers: true,
             },
+            cancel,
         )
         .await?;
+    if cancel.is_cancelled() {
+        return Err(ControlError::cancelled());
+    }
     // The user answered the last Help Request after its wait ended:
     // that answer stands, and they aren't asked again.
     if let Some(Value::Object(answered)) = asked.get("answered") {
@@ -80,13 +94,15 @@ pub(super) async fn request_help(
         out["answeredEarlier"] = json!(true);
         return Ok(Output::Object(out));
     }
-    let (out, shot) = wait_for_control(control, display, p.timeout_seconds.map(|t| t.0)).await?;
+    let (out, shot) =
+        wait_for_control(control, display, p.timeout_seconds.map(|t| t.0), cancel).await?;
     Ok(with_shot(out, shot))
 }
 
 pub(super) async fn request_control(
     p: RequestControlParams,
     control: &Control,
+    cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
     let display = p.display_id.0;
     let has_resume =
@@ -99,7 +115,7 @@ pub(super) async fn request_control(
         }
         let to = p.control.unwrap_or(ControlOwnerParam::Agent);
         let reply = control
-            .call(
+            .call_cancellable(
                 ControlMethod::RequestControl,
                 &RequestControlRequest {
                     display_id: display,
@@ -109,6 +125,7 @@ pub(super) async fn request_control(
                     resume: None,
                     signal_id: None,
                 },
+                cancel,
             )
             .await?;
         return Ok(Output::Object(chat_control_output(&reply, to.as_ref())));
@@ -120,11 +137,12 @@ pub(super) async fn request_control(
     }
     if p.withdraw.unwrap_or(false) {
         let reply = control
-            .call(
+            .call_cancellable(
                 ControlMethod::WithdrawControlRequest,
                 &DisplayOnlyRequest {
                     display_id: display,
                 },
+                cancel,
             )
             .await?;
         let withdrawn = reply.get("withdrawn") == Some(&Value::Bool(true));
@@ -150,7 +168,7 @@ pub(super) async fn request_control(
         (None, None)
     };
     let asked = control
-        .call(
+        .call_cancellable(
             ControlMethod::RequestControl,
             &RequestControlRequest {
                 display_id: display,
@@ -160,13 +178,17 @@ pub(super) async fn request_control(
                 resume: resume_reason,
                 signal_id,
             },
+            cancel,
         )
         .await?;
+    if cancel.is_cancelled() {
+        return Err(ControlError::cancelled());
+    }
     if resume.is_some() {
         return Ok(Output::Object(resumed_output(&asked)));
     }
     let (mut out, shot) =
-        wait_for_control(control, display, p.timeout_seconds.map(|t| t.0)).await?;
+        wait_for_control(control, display, p.timeout_seconds.map(|t| t.0), cancel).await?;
     if asked.get("alreadyAsked") == Some(&Value::Bool(true)) {
         out["alreadyAsked"] = json!(true);
     }
@@ -184,15 +206,24 @@ pub(super) async fn wait_for_control(
     control: &Control,
     display: i64,
     timeout: Option<f64>,
+    cancel: &CancellationToken,
 ) -> Result<(Value, Option<Value>), ControlError> {
+    if cancel.is_cancelled() {
+        return Err(ControlError::cancelled());
+    }
+    let wait = super::next_wait_id();
     let reply = control
-        .call(
+        .call_cancellable_wait(
             ControlMethod::WaitForControl,
             &WaitForControlRequest {
                 display_id: display,
                 timeout_seconds: timeout,
                 done_signals: true,
+                wait_id: wait,
             },
+            ControlMethod::CancelWaitForControl,
+            &CancelWaitForControlRequest { wait_id: wait },
+            cancel,
         )
         .await?;
     let out = describe_wait(&reply);

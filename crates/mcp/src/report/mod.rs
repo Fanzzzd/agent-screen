@@ -16,6 +16,7 @@ use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 /// The client as `initialize` named it, or the request's `_meta` for a
 /// client on MCP 2026-07-28.
@@ -222,7 +223,12 @@ type Sending<'a> = Pin<Box<dyn Future<Output = Result<Sent, ControlError>> + Sen
 /// Where a report goes. Adapters: `Form`, and `Relay`, which is off.
 pub trait Sender: Send + Sync {
     fn name(&self) -> &'static str;
-    fn send<'a>(&'a self, control: &'a Control, out: &'a Outgoing) -> Sending<'a>;
+    fn send<'a>(
+        &'a self,
+        control: &'a Control,
+        out: &'a Outgoing,
+        cancel: &'a CancellationToken,
+    ) -> Sending<'a>;
 }
 
 /// Ask the app to take the report: `fileReport`. Its answer, and whether
@@ -231,9 +237,10 @@ async fn file_report(
     control: &Control,
     out: &Outgoing,
     via: &str,
+    cancel: &CancellationToken,
 ) -> Result<(Sent, bool), ControlError> {
     let reply = control
-        .call(
+        .call_cancellable(
             ControlMethod::FileReport,
             &FileReportRequest {
                 session_key: out.session_key.clone(),
@@ -244,6 +251,7 @@ async fn file_report(
                 body: out.report.review(),
                 via: via.to_string(),
             },
+            cancel,
         )
         .await?;
     Ok(match reply.get("status").and_then(Value::as_str) {
@@ -274,8 +282,13 @@ impl Sender for Form {
         "github_form"
     }
 
-    fn send<'a>(&'a self, control: &'a Control, out: &'a Outgoing) -> Sending<'a> {
-        Box::pin(async move { Ok(file_report(control, out, "form").await?.0) })
+    fn send<'a>(
+        &'a self,
+        control: &'a Control,
+        out: &'a Outgoing,
+        cancel: &'a CancellationToken,
+    ) -> Sending<'a> {
+        Box::pin(async move { Ok(file_report(control, out, "form", cancel).await?.0) })
     }
 }
 
@@ -296,7 +309,12 @@ impl Sender for Relay {
         "relay"
     }
 
-    fn send<'a>(&'a self, control: &'a Control, out: &'a Outgoing) -> Sending<'a> {
+    fn send<'a>(
+        &'a self,
+        control: &'a Control,
+        out: &'a Outgoing,
+        cancel: &'a CancellationToken,
+    ) -> Sending<'a> {
         Box::pin(async move {
             let Some(endpoint) = &self.endpoint else {
                 return Err(ControlError::new(
@@ -304,7 +322,7 @@ impl Sender for Relay {
                     "the report relay is not enabled in this build",
                 ));
             };
-            let (sent, may_send) = file_report(control, out, "relay").await?;
+            let (sent, may_send) = file_report(control, out, "relay", cancel).await?;
             if !may_send {
                 return Ok(sent);
             }
@@ -315,9 +333,11 @@ impl Sender for Relay {
                 "version": out.report.version,
             })
             .to_string();
-            let (status, reply) = curl(endpoint, Some(body))
-                .await
-                .map_err(|e| ControlError::new("unavailable", e))?;
+            let (status, reply) = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(ControlError::cancelled()),
+                res = curl(endpoint, Some(body)) => res.map_err(|e| ControlError::new("unavailable", e))?,
+            };
             let reply: Value = serde_json::from_str(&reply).unwrap_or_default();
             match (status, reply.get("number").and_then(Value::as_u64)) {
                 (200 | 201, Some(number)) => Ok(Sent::Filed {
@@ -373,8 +393,8 @@ fn account() -> Option<String> {
 }
 
 /// Run `report_issue`: redact, check for duplicates and fixes once the user
-/// has agreed to reports, then send. `cancelled` resolves when the client
-/// cancels the call.
+/// has agreed to reports, then send. `cancel` fires when the client cancels
+/// the call.
 #[expect(
     clippy::too_many_arguments,
     reason = "report_issue entrypoint wires the MCP tool dependencies explicitly"
@@ -387,15 +407,16 @@ pub async fn run(
     diagnostics: Value,
     github: &GitHub,
     sender: &dyn Sender,
-    cancelled: crate::tools::Cancelled,
+    cancel: CancellationToken,
 ) -> Result<Value, ControlError> {
     let draft = crate::tools::decode::<crate::tools::ReportIssueParams>(args)?.into_draft()?;
     let context = control
-        .call(
+        .call_cancellable(
             ControlMethod::ReportContext,
             &ReportContextRequest {
                 session_key: session.key.clone(),
             },
+            &cancel,
         )
         .await?;
     let Prepared {
@@ -420,7 +441,7 @@ pub async fn run(
     // opened a report from the card: before that nothing leaves the Mac.
     // Without an answer the report goes on, saying the check couldn't run.
     let (found, latest, checked) = if consent {
-        look_up(github, &report.fingerprint, cancelled).await?
+        look_up(github, &report.fingerprint, &cancel).await?
     } else {
         (
             Vec::new(),
@@ -479,7 +500,7 @@ pub async fn run(
         agent,
         session_key: session.key.clone(),
     };
-    let sent = sender.send(control, &out).await?;
+    let sent = sender.send(control, &out, &cancel).await?;
     let (status, note) = sent_status(&sent);
     let mut result = outcome(status, &out.report, Some(&checked), &note);
     result["sender"] = json!(sender.name());
@@ -581,12 +602,13 @@ fn finish(mut out: Value, pipe: Option<&str>, version: &str) -> Value {
 async fn look_up(
     github: &GitHub,
     fingerprint: &str,
-    cancelled: crate::tools::Cancelled,
+    cancel: &CancellationToken,
 ) -> Result<(Vec<Found>, Option<String>, String), ControlError> {
     let lookups = async { tokio::join!(github.search(fingerprint), github.latest_release()) };
     let (found, latest) = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(ControlError::cancelled()),
         both = lookups => both,
-        () = cancelled => return Err(ControlError::new("failed", "the call was cancelled")),
     };
     let checked = match (&found, &latest) {
         (Ok(_), Ok(_)) => "checked".to_string(),

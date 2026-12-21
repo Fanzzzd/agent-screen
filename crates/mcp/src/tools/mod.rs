@@ -24,6 +24,8 @@ use crate::control::{Control, ControlError, Object};
 use crate::protocol::{ControlMethod, SetDispositionRequest};
 use crate::session::Session;
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio_util::sync::CancellationToken;
 
 /// What a tool returns: content blocks, or one JSON object that is sent as
 /// both text and `structuredContent`, or such an object with a screenshot
@@ -44,8 +46,11 @@ fn reply_image(reply: &Object) -> Option<Value> {
     Some(json!({ "type": "image", "data": data, "mimeType": mime_type }))
 }
 
-/// Resolves when the client cancels the call.
-pub(crate) type Cancelled = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+static NEXT_WAIT: AtomicU64 = AtomicU64::new(1);
+
+fn next_wait_id() -> u64 {
+    NEXT_WAIT.fetch_add(1, Ordering::Relaxed)
+}
 
 /// The turn a call says for its window takes effect as it ends, done or
 /// failed (ADR 0030). `set_disposition` carries its own.
@@ -54,9 +59,13 @@ async fn with_turn<F: Future<Output = Result<Output, ControlError>>>(
     (display, window): (i64, Option<i64>),
     turn: ValidatedTurn,
     control: &Control,
+    cancel: &CancellationToken,
     work: F,
 ) -> Result<Output, ControlError> {
     let outcome = work.await;
+    if cancel.is_cancelled() {
+        return outcome;
+    }
     if turn.turn.is_some() || (turn.purpose.is_some() && name != "place_window") {
         let placed = match &outcome {
             Ok(Output::Object(out)) => out
@@ -77,7 +86,10 @@ async fn with_turn<F: Future<Output = Result<Output, ControlError>>>(
                 in_seconds: turn.in_seconds,
                 at_step_end: turn.at_step_end.then_some(true),
             };
-            control.call(ControlMethod::SetDisposition, &req).await.ok();
+            control
+                .call_cancellable(ControlMethod::SetDisposition, &req, cancel)
+                .await
+                .ok();
         }
     }
     outcome
@@ -116,9 +128,12 @@ pub(crate) async fn run(
     args: &Object,
     session: &Session,
     control: &Control,
-    cancelled: Cancelled,
+    cancel: CancellationToken,
 ) -> Result<Output, ControlError> {
     Box::pin(async move {
+        if cancel.is_cancelled() {
+            return Err(ControlError::cancelled());
+        }
         match name {
             "computer" => {
                 // ADR 0030: computer acts on every window on the display. Reject
@@ -132,8 +147,8 @@ pub(crate) async fn run(
                 let turn = ValidatedTurn::parse(p.turn, p.purpose.take(), p.in_seconds, p.at_step_end)?;
                 let d = p.display_id.0;
                 let purpose = turn.purpose.clone();
-                with_turn(name, (d, None), turn, control, async {
-                    computer::computer(p, purpose, control)
+                with_turn(name, (d, None), turn, control, &cancel, async {
+                    computer::computer(p, purpose, control, &cancel)
                         .await
                         .map(Output::Content)
                 })
@@ -148,7 +163,8 @@ pub(crate) async fn run(
                     (d, w),
                     turn,
                     control,
-                    windows::place_window(p, purpose, session, control),
+                    &cancel,
+                    windows::place_window(p, purpose, session, control, &cancel),
                 )
                 .await
             }
@@ -161,7 +177,8 @@ pub(crate) async fn run(
                     (d, w),
                     turn,
                     control,
-                    elements::get_window_state(p, session, control),
+                    &cancel,
+                    elements::get_window_state(p, session, control, &cancel),
                 )
                 .await
             }
@@ -174,7 +191,8 @@ pub(crate) async fn run(
                     (d, w),
                     turn,
                     control,
-                    elements::wait_for_change(p, control, cancelled),
+                    &cancel,
+                    elements::wait_for_change(p, control, &cancel),
                 )
                 .await
             }
@@ -187,27 +205,28 @@ pub(crate) async fn run(
                     (d, w),
                     turn,
                     control,
-                    elements::act_on_element(p, purpose, control),
+                    &cancel,
+                    elements::act_on_element(p, purpose, control, &cancel),
                 )
                 .await
             }
             "get_diagnostics" => {
                 let _: EmptyParams = decode(args)?;
-                Ok(queue::get_diagnostics().await)
+                queue::get_diagnostics(&cancel).await
             }
-            "create_display" => displays::create_display(decode(args)?, session, control).await,
-            "use_display" => displays::use_display(decode(args)?, session, control).await,
-            "record_display" => displays::record_display(decode(args)?, control).await,
-            "end_display" => displays::end_display(decode(args)?, control).await,
-            "wait_for_control" => takeover::wait(decode(args)?, control).await,
-            "request_help" => takeover::request_help(decode(args)?, control).await,
-            "request_control" => takeover::request_control(decode(args)?, control).await,
-            "window_access" => windows::window_access(decode(args)?, control).await,
-            "list_windows" => windows::list_windows(decode(args)?, control).await,
-            "app_notes" => queue::app_notes(decode(args)?, session, control).await,
-            "set_disposition" => windows::set_disposition(decode(args)?, control).await,
-            "launch_app" => windows::launch_app(decode(args)?, session, control).await,
-            "input_queue" => queue::input_queue(decode(args)?, control).await,
+            "create_display" => displays::create_display(decode(args)?, session, control, &cancel).await,
+            "use_display" => displays::use_display(decode(args)?, session, control, &cancel).await,
+            "record_display" => displays::record_display(decode(args)?, control, &cancel).await,
+            "end_display" => displays::end_display(decode(args)?, control, &cancel).await,
+            "wait_for_control" => takeover::wait(decode(args)?, control, &cancel).await,
+            "request_help" => takeover::request_help(decode(args)?, control, &cancel).await,
+            "request_control" => takeover::request_control(decode(args)?, control, &cancel).await,
+            "window_access" => windows::window_access(decode(args)?, control, &cancel).await,
+            "list_windows" => windows::list_windows(decode(args)?, control, &cancel).await,
+            "app_notes" => queue::app_notes(decode(args)?, session, control, &cancel).await,
+            "set_disposition" => windows::set_disposition(decode(args)?, control, &cancel).await,
+            "launch_app" => windows::launch_app(decode(args)?, session, control, &cancel).await,
+            "input_queue" => queue::input_queue(decode(args)?, control, &cancel).await,
             other => Err(ControlError::invalid(format!("unknown tool {other}"))),
         }
     })

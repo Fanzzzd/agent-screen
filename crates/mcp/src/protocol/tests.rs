@@ -60,6 +60,7 @@ fn control_method_catalog_snapshot_matches() {
       "requestControl | acting=false rejoin=false replace=false move_replace=false notes=false",
       "withdrawControlRequest | acting=false rejoin=false replace=false move_replace=false notes=false",
       "waitForControl | acting=false rejoin=false replace=false move_replace=false notes=false",
+      "cancelWaitForControl | acting=false rejoin=false replace=false move_replace=false notes=false",
       "appNotesGet | acting=false rejoin=false replace=false move_replace=false notes=true",
       "appNotesSet | acting=false rejoin=false replace=false move_replace=false notes=true",
       "appNotesDelete | acting=false rejoin=false replace=false move_replace=false notes=true"
@@ -92,6 +93,7 @@ fn control_method_app_predicates_match_expected_sets() {
     );
     assert!(ControlMethod::parse("zoom").is_none());
     assert!(!ControlMethod::ResetPermissions.needs_permissions());
+    assert!(!ControlMethod::CancelWaitForControl.needs_permissions());
     assert!(ControlMethod::CreateDisplay.needs_permissions());
     assert!(ControlMethod::Click.waits_for_menu_close());
     assert!(ControlMethod::Drag.checks_aimed_popup());
@@ -137,6 +139,7 @@ fn control_method_maps_exhaustively_to_display_ops_and_front_methods() {
             ControlMethod::FileReport,
             ControlMethod::ResetPermissions,
             ControlMethod::AgentReady,
+            ControlMethod::CancelWaitForControl,
             ControlMethod::AppNotesGet,
             ControlMethod::AppNotesSet,
             ControlMethod::AppNotesDelete,
@@ -612,6 +615,7 @@ fn session_and_notes_requests_serialize_to_expected_wire_json() {
 fn takeover_and_queue_requests_serialize_to_expected_wire_json() {
     let sample = serde_json::json!({
         "answerHelp": AnswerHelpRequest { display_id: 7, user_instruction: "continue".into() },
+        "cancelWaitForControl": CancelWaitForControlRequest { wait_id: 77 },
         "inputQueue": InputQueueRequest {
             display_id: 7,
             action: "wait".into(),
@@ -637,7 +641,7 @@ fn takeover_and_queue_requests_serialize_to_expected_wire_json() {
             steps: Some(vec!["enter 2FA".into()]),
             answers: true,
         },
-        "waitForControl": WaitForControlRequest { display_id: 7, timeout_seconds: Some(60.0), done_signals: true },
+        "waitForControl": WaitForControlRequest { display_id: 7, timeout_seconds: Some(60.0), done_signals: true, wait_id: 77 },
     });
     insta::with_settings!({ sort_maps => true }, {
         insta::assert_json_snapshot!(sample, @r###"
@@ -645,6 +649,9 @@ fn takeover_and_queue_requests_serialize_to_expected_wire_json() {
           "answerHelp": {
             "displayId": 7,
             "userInstruction": "continue"
+          },
+          "cancelWaitForControl": {
+            "waitId": 77
           },
           "inputQueue": {
             "action": "wait",
@@ -671,7 +678,8 @@ fn takeover_and_queue_requests_serialize_to_expected_wire_json() {
           "waitForControl": {
             "displayId": 7,
             "doneSignals": true,
-            "timeoutSeconds": 60.0
+            "timeoutSeconds": 60.0,
+            "waitId": 77
           }
         }
         "###);

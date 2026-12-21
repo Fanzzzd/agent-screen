@@ -143,7 +143,7 @@ async fn run_form(
     consent: bool,
     diagnostics: Value,
     api: &str,
-    cancelled: crate::tools::Cancelled,
+    cancel: CancellationToken,
 ) -> (Result<Value, ControlError>, Arc<Mutex<Vec<Value>>>) {
     let args = json!({
         "title": "left_click on Salaries 2026 - Numbers does nothing",
@@ -172,7 +172,7 @@ async fn run_form(
         diagnostics,
         &GitHub::at(api),
         &Form,
-        cancelled,
+        cancel,
     )
     .await;
     (out, requests)
@@ -190,7 +190,7 @@ async fn run_mocked(
         consent,
         diagnostics,
         &api,
-        Box::pin(std::future::pending()),
+        CancellationToken::new(),
     )
     .await;
     (out.unwrap(), seen, requests)
@@ -264,10 +264,11 @@ async fn the_relay_posts_only_after_the_users_relay_consent() {
         agent: "Codex".into(),
         session_key: "k".into(),
     };
+    let cancel = CancellationToken::new();
     let (control, _) = fake_app(context(true, true), "send");
     assert_eq!(
         Relay { endpoint: None }
-            .send(&control, &out)
+            .send(&control, &out, &cancel)
             .await
             .unwrap_err()
             .code,
@@ -278,16 +279,27 @@ async fn the_relay_posts_only_after_the_users_relay_consent() {
     };
     // Without the consent the app keeps it on the card: no post.
     let (waiting, asked) = fake_app(context(true, true), "waiting");
-    assert_eq!(relay.send(&waiting, &out).await.unwrap(), Sent::Waiting);
+    assert_eq!(
+        relay.send(&waiting, &out, &cancel).await.unwrap(),
+        Sent::Waiting
+    );
     assert!(seen.lock().is_empty());
     assert_eq!(asked.lock()[0]["params"]["via"], "relay");
     assert_eq!(
-        relay.send(&control, &out).await.unwrap(),
+        relay.send(&control, &out, &cancel).await.unwrap(),
         Sent::Filed {
             number: 300,
             url: "u300".into()
         }
     );
+    // Pre-cancelled token short-circuits via `Control::call_cancellable`.
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let (silent, silent_asked) = fake_app(context(true, true), "send");
+    let err = Form.send(&silent, &out, &cancelled).await.unwrap_err();
+    assert_eq!(err.code, "failed");
+    assert!(err.message.contains("cancelled"), "{err}");
+    assert!(silent_asked.lock().is_empty());
     let request = seen.lock().join("\n");
     assert!(request.starts_with("POST /report"));
     assert!(!request.contains("secret") && request.contains("[text]"));
@@ -417,7 +429,7 @@ async fn without_github_the_report_still_waits() {
         true,
         json!({}),
         "http://127.0.0.1:9",
-        Box::pin(std::future::pending()),
+        CancellationToken::new(),
     )
     .await;
     let result = result.unwrap();
@@ -443,14 +455,13 @@ async fn a_cancelled_call_stops_waiting_for_github() {
         drop(held);
     });
     let started = std::time::Instant::now();
-    let (out, requests) = run_form(
-        true,
-        true,
-        json!({}),
-        &api,
-        Box::pin(tokio::time::sleep(Duration::from_millis(200))),
-    )
-    .await;
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        trigger.cancel();
+    });
+    let (out, requests) = run_form(true, true, json!({}), &api, cancel).await;
     let error = out.unwrap_err();
     assert!(error.message.contains("cancelled"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(3));
@@ -549,7 +560,7 @@ async fn run_rejects_non_english_text_exposed_by_session_redactor() {
             json!({}),
             &GitHub::at(&api),
             &Form,
-            Box::pin(std::future::pending()),
+            CancellationToken::new(),
         )
         .await
         .unwrap_err();

@@ -9,6 +9,7 @@ use crate::tools::schema::computer::ComputerParams;
 use crate::tools::schema::elements::GetWindowStateParams;
 use crate::tools::{Output, run, text, with_turns};
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 #[test]
 fn every_element_action_has_a_user_display_classification() {
@@ -386,9 +387,14 @@ async fn mouse_move_on_empty_space_keeps_the_strayed_window_hint() {
         ),
     ]);
     let args = click_args(json!({ "action": "mouse_move" }));
-    let out = computer(decode(&args).unwrap(), None, &control)
-        .await
-        .unwrap();
+    let out = computer(
+        decode(&args).unwrap(),
+        None,
+        &control,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     let said = only_text(&out);
     assert!(said.contains(note), "{said}");
     assert!(said.contains("call place_window with that id"), "{said}");
@@ -403,9 +409,14 @@ async fn a_click_whose_screenshot_fails_reports_that_it_ran() {
         ("click", Ok(json!({ "route": "background" }))),
         ("screenshot", Err("display 7 ended")),
     ]);
-    let out = computer(decode(&click_args(json!({}))).unwrap(), None, &control)
-        .await
-        .unwrap();
+    let out = computer(
+        decode(&click_args(json!({}))).unwrap(),
+        None,
+        &control,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     let said = only_text(&out);
     assert!(said.contains("action ran"), "{said}");
     assert!(
@@ -422,9 +433,14 @@ async fn a_click_whose_settle_fails_reports_that_it_ran() {
         ("settle", Err("display 7 ended")),
     ]);
     let args = click_args(json!({ "screenshot": false }));
-    let out = computer(decode(&args).unwrap(), None, &control)
-        .await
-        .unwrap();
+    let out = computer(
+        decode(&args).unwrap(),
+        None,
+        &control,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     let said = only_text(&out);
     assert!(said.contains("action ran"), "{said}");
     assert!(said.contains("settle failed: display 7 ended"), "{said}");
@@ -444,7 +460,7 @@ async fn a_bad_screenshot_argument_fails_before_the_click() {
                 folder: "proj".into(),
             },
             &control,
-            Box::pin(std::future::pending()),
+            CancellationToken::new(),
         )
         .await
         .is_err()
@@ -456,9 +472,14 @@ async fn a_bad_screenshot_argument_fails_before_the_click() {
 async fn a_failed_screenshot_action_is_still_an_error() {
     let (control, _) = scripted(vec![("screenshot", Err("capture failed"))]);
     let args = object(json!({ "display_id": 7, "action": "screenshot" }));
-    let error = computer(decode(&args).unwrap(), None, &control)
-        .await
-        .unwrap_err();
+    let error = computer(
+        decode(&args).unwrap(),
+        None,
+        &control,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
     assert!(
         error.message.contains("capture failed"),
         "{}",
@@ -487,9 +508,14 @@ async fn an_element_action_whose_settle_fails_reports_that_it_ran() {
         ("elementAction", Ok(json!({ "note": "pressed it" }))),
         ("settle", Err("display 7 ended")),
     ]);
-    let out = act_on_element(decode(&press_args()).unwrap(), None, &control)
-        .await
-        .unwrap();
+    let out = act_on_element(
+        decode(&press_args()).unwrap(),
+        None,
+        &control,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     let said = content_text(out);
     assert!(said.contains("pressed it"), "{said}");
     assert!(said.contains("action ran"), "{said}");
@@ -503,9 +529,14 @@ async fn an_element_action_whose_state_read_fails_reports_that_it_ran() {
         ("settle", Ok(json!({}))),
         ("windowState", Err("capture_failed|capture failed")),
     ]);
-    let out = act_on_element(decode(&press_args()).unwrap(), None, &control)
-        .await
-        .unwrap();
+    let out = act_on_element(
+        decode(&press_args()).unwrap(),
+        None,
+        &control,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     let said = content_text(out);
     assert!(said.contains("action ran"), "{said}");
     assert!(said.contains("capture failed"), "{said}");
@@ -519,9 +550,14 @@ async fn a_closed_window_action_keeps_its_note_when_list_windows_fails() {
         ("windowState", Err("not_found|window 3 is gone")),
         ("listWindows", Err("display 7 ended")),
     ]);
-    let out = act_on_element(decode(&press_args()).unwrap(), None, &control)
-        .await
-        .unwrap();
+    let out = act_on_element(
+        decode(&press_args()).unwrap(),
+        None,
+        &control,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     let said = content_text(out);
     assert!(said.contains("closed dialog"), "{said}");
     assert!(said.contains("closed window 3"), "{said}");
@@ -544,9 +580,14 @@ async fn a_closed_window_action_keeps_list_and_note_when_screenshot_fails() {
         ),
         ("screenshot", Err("capture timed out")),
     ]);
-    let out = act_on_element(decode(&press_args()).unwrap(), None, &control)
-        .await
-        .unwrap();
+    let out = act_on_element(
+        decode(&press_args()).unwrap(),
+        None,
+        &control,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     let said = content_text(out);
     assert!(said.contains("saved and closed"), "{said}");
     assert!(said.contains("closed window 3"), "{said}");
@@ -578,7 +619,7 @@ async fn computer_rejects_window_id_instead_of_releasing_whole_display() {
             &object(bad),
             &session,
             &control,
-            Box::pin(std::future::pending()),
+            CancellationToken::new(),
         )
         .await
         .err()
@@ -600,7 +641,7 @@ async fn computer_rejects_window_id_instead_of_releasing_whole_display() {
             &object(ok_args),
             &session,
             &control,
-            Box::pin(std::future::pending()),
+            CancellationToken::new(),
         )
         .await;
         assert!(ok.is_ok(), "{:?}", ok.err());
@@ -658,6 +699,7 @@ async fn use_display_and_act_on_element_forward_intent_fields() {
         decode(ud_args.as_object().unwrap()).unwrap(),
         &session,
         &control,
+        &CancellationToken::new(),
     )
     .await
     .unwrap();
@@ -669,7 +711,7 @@ async fn use_display_and_act_on_element_forward_intent_fields() {
         &act_args,
         &session,
         &control,
-        Box::pin(std::future::pending()),
+        CancellationToken::new(),
     )
     .await
     .unwrap();

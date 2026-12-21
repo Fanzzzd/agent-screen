@@ -13,14 +13,14 @@ use crate::model::{Disposition, FrameRequest};
 use agent_screen_mcp::ledger::SavedTurn;
 use agent_screen_mcp::protocol::{
     AdoptGroup, AgentReadyRequest, AnswerHelpRequest, AppNotesDeleteRequest, AppNotesGetRequest,
-    AppNotesSetRequest, CancelWaitForChangeRequest, ClickRequest, ControlMethod,
-    CreateDisplayRequest, DisplayOnlyRequest, DragRequest, ElementActionRequest, FileReportRequest,
-    FollowUpRequest, HoldKeyRequest, InputQueueRequest, KeyRequest, LaunchAppRequest,
-    ListWindowsRequest, MouseButtonRequest, MoveRequest, PlaceWindowRequest, ReportContextRequest,
-    RequestControlRequest, RequestHelpRequest, ScrollRequest, SetDispositionRequest, TypeRequest,
-    UsePhoneDisplayRequest, UseScreenDisplayRequest, WaitConditionsRequest,
-    WaitElementMatchRequest, WaitForChangeRequest, WaitForControlRequest, WindowAccessRequest,
-    WindowStateRequest, ZoomScreenshotRequest,
+    AppNotesSetRequest, CancelWaitForChangeRequest, CancelWaitForControlRequest, ClickRequest,
+    ControlMethod, CreateDisplayRequest, DisplayOnlyRequest, DragRequest, ElementActionRequest,
+    FileReportRequest, FollowUpRequest, HoldKeyRequest, InputQueueRequest, KeyRequest,
+    LaunchAppRequest, ListWindowsRequest, MouseButtonRequest, MoveRequest, PlaceWindowRequest,
+    ReportContextRequest, RequestControlRequest, RequestHelpRequest, ScrollRequest,
+    SetDispositionRequest, TypeRequest, UsePhoneDisplayRequest, UseScreenDisplayRequest,
+    WaitConditionsRequest, WaitElementMatchRequest, WaitForChangeRequest, WaitForControlRequest,
+    WindowAccessRequest, WindowStateRequest, ZoomScreenshotRequest,
 };
 use agent_screen_model::input_queue::Action;
 use agent_screen_model::report::{self, Via};
@@ -655,11 +655,16 @@ fn help_and_control_handover_requests_decode_through_production_parsers() {
         display_id: 7,
         timeout_seconds: Some(60.0),
         done_signals: true,
+        wait_id: 77,
     });
     assert_eq!(display_id_arg(&Args(&wait_ctrl)).unwrap(), 7);
     let parsed_wc = wait_for_control_params(&Args(&wait_ctrl));
     assert_eq!(parsed_wc.timeout_seconds, Some(60.0));
     assert!(parsed_wc.done_signals);
+    assert_eq!(parsed_wc.wait_id, Some(77));
+
+    let cancel_ctrl = wire(&CancelWaitForControlRequest { wait_id: 77 });
+    assert_eq!(cancel_wait_params(&Args(&cancel_ctrl)).unwrap(), 77);
 }
 
 #[test]

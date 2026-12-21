@@ -17,15 +17,24 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod completion;
+mod late;
 mod lifecycle;
+mod privacy;
+mod privacy_runtime;
+#[cfg(test)]
+mod privacy_tests;
+mod setup;
 mod sound;
 mod state;
 #[cfg(test)]
 mod tests;
+mod timeline;
 
 use lifecycle::{Recording, finish};
 pub(crate) use lifecycle::{note, pointer, start_reserved};
+pub(crate) use privacy_runtime::{clear_takeover, set_takeover};
 use state::{Finishing, Shared, Ticket};
+pub(crate) use timeline::sanitize_action;
 
 /// A recording stops by itself after this long, so a forgotten one doesn't
 /// fill the disk.

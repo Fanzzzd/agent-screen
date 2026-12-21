@@ -1,7 +1,10 @@
 use super::RECORDINGS;
+pub(super) use super::late::{defer_timeout_video, discard_for_privacy};
 use super::lifecycle::Recording;
-use super::sound::{Sound, StoppedSound, finish_sound, stop_sound_stream};
+use super::privacy_runtime::{PrivacyDetachGuard, discard_compromised_file};
+use super::sound::{Sound, StoppedSound, stop_sound_stream};
 use super::state::InFlightGuard;
+use agent_screen_model::model::DisplayId;
 use agent_screen_model::recording_playback;
 use parking_lot::{Condvar, Mutex};
 use screencapturekit::prelude::SCStream;
@@ -80,6 +83,7 @@ impl CallbackSink {
 /// after an unstarted delegate deallocates, yet can still drop `tx` on timeout
 /// even if ScreenCaptureKit 11's `ActiveRecordingDelegates` retains the
 /// delegate.
+#[derive(Clone)]
 pub(super) struct CallbackHandle {
     tx: WeakCallbackTx,
     delete: Arc<Mutex<DeleteState>>,
@@ -144,7 +148,7 @@ impl CallbackHandle {
 /// ScreenCaptureKit terminal delegate callback before dropping our `in_flight`
 /// guard and channel sender so Quit/SIGTERM never waits indefinitely or
 /// consumes the full 180 s budget when ScreenCaptureKit omits a callback.
-const DEFERRED_CLEANUP_WAIT: Duration = Duration::from_secs(30);
+pub(super) const DEFERRED_CLEANUP_WAIT: Duration = Duration::from_secs(30);
 
 /// Interactive wait for a normal `stop` / `end_display` call; if shutdown
 /// (`stop_all`) is active or starts mid-wait, extends to the remaining writer
@@ -248,12 +252,13 @@ fn wait_for_deferred_with(
     }
 }
 
-/// Stop `stream`; one that already stopped is fine, so a failure is only
-/// logged.
-pub(super) fn stop_stream(stream: &SCStream) {
+/// Stop `stream`; returns `true` only when macOS confirmed `stop_capture`.
+pub(super) fn stop_stream(stream: &SCStream) -> bool {
     if let Err(error) = stream.stop_capture() {
         tracing::debug!("recording: stopping the stream failed: {error:?}");
+        return false;
     }
+    true
 }
 
 /// Detach `output` from `stream`; false when macOS refused.
@@ -277,9 +282,9 @@ fn stop_and_detach(
     finished: &mpsc::Receiver<Result<(), String>>,
     drain: Duration,
 ) -> bool {
-    stop_stream(&stream);
+    let _ = stop_stream(&stream);
     if !detach_output(&stream, &output) {
-        stop_stream(&stream);
+        let _ = stop_stream(&stream);
         detach_output(&stream, &output);
     }
     drop(output);
@@ -295,7 +300,7 @@ fn run_deferred_unlink(
     file: &Path,
     cb_handle: &CallbackHandle,
     mut guard: InFlightGuard<'static, Recording>,
-) {
+) -> bool {
     let cap = Instant::now() + DEFERRED_CLEANUP_WAIT;
     let outcome = loop {
         let outcome = match wait_for_deferred_with(finished, DEFERRED_CLEANUP_WAIT, || {
@@ -317,7 +322,7 @@ fn run_deferred_unlink(
                         DEFERRED_CLEANUP_WAIT.as_secs(),
                         file.display()
                     );
-                    return;
+                    return false;
                 }
                 Err((kept, _)) => {
                     guard = kept;
@@ -332,6 +337,7 @@ fn run_deferred_unlink(
             // `CallbackSink::complete` unlinked `file` before sending.
             cb_handle.release_sender();
             drop(guard);
+            true
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             if let Some(path) = cb_handle.take_armed_delete() {
@@ -356,7 +362,7 @@ fn run_deferred_unlink(
                         let deadline = RECORDINGS.shutdown_deadline().unwrap_or(cap);
                         let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                             match guard.finish_unless_shutting_down() {
-                                Ok(()) => return,
+                                Ok(()) => return true,
                                 Err((kept, _)) => {
                                     guard = kept;
                                     continue;
@@ -375,24 +381,37 @@ fn run_deferred_unlink(
                 }
             }
             drop(guard);
+            true
         }
         Err(mpsc::RecvTimeoutError::Timeout) => unreachable!("handled in loop"),
     }
 }
 
-/// Hand an unconfirmed partial file to a strictly bounded background watcher
-/// tracked in `in_flight` (holding NO `SCStream` / `SCRecordingOutput` and
-/// making NO blocking native calls). On terminal callback, `CallbackSink::complete`
-/// has already unlinked `file` BEFORE signaling `finished`, so the watcher
-/// drops `InFlightGuard` immediately with zero post-wait unlink blocking.
-/// On delegate deallocation (`Disconnected`), any remaining armed path unlinks
-/// within the deadline (or after releasing `InFlightGuard` if at the deadline).
+fn finish_deferred_detach(detach: Option<PrivacyDetachGuard>, terminated: bool) {
+    if let Some(mut guard) = detach {
+        if terminated {
+            let _ = guard.detach_now();
+        } else {
+            guard.disarm();
+        }
+    }
+}
+
+/// Immediately arm deletion and synchronously unlink `file`, then hand any
+/// unconfirmed delegate to a strictly bounded background watcher tracked in
+/// `in_flight` (holding NO `SCStream` / `SCRecordingOutput` and making NO
+/// blocking native calls). Only detaches `detach` once delegate termination is
+/// confirmed; on timeout, disarms `detach` to retain privacy fail-closed.
 pub(super) fn defer_unlink_after_terminal(
     finished: mpsc::Receiver<Result<(), String>>,
     file: PathBuf,
     cb_handle: CallbackHandle,
+    detach: Option<PrivacyDetachGuard>,
 ) {
-    if cb_handle.arm_delete(&file) {
+    let already_terminal = cb_handle.arm_delete(&file);
+    super::discard(&file);
+    if already_terminal {
+        drop(detach);
         return;
     }
     tracing::warn!(
@@ -401,19 +420,25 @@ pub(super) fn defer_unlink_after_terminal(
         DEFERRED_CLEANUP_WAIT.as_secs()
     );
     let in_flight = RECORDINGS.track_in_flight();
-    let payload = Arc::new(Mutex::new(Some((finished, file, cb_handle, in_flight))));
+    let payload = Arc::new(Mutex::new(Some((
+        finished, file, cb_handle, in_flight, detach,
+    ))));
     let worker_payload = payload.clone();
     let spawned = std::thread::Builder::new()
         .name("recording-deferred-cleanup".into())
         .spawn(move || {
-            if let Some((finished, file, cb_handle, guard)) = worker_payload.lock().take() {
-                run_deferred_unlink(&finished, &file, &cb_handle, guard);
+            let taken = worker_payload.lock().take();
+            if let Some((finished, file, cb_handle, guard, detach)) = taken {
+                let terminated = run_deferred_unlink(&finished, &file, &cb_handle, guard);
+                finish_deferred_detach(detach, terminated);
             }
         });
     if spawned.is_err() {
         tracing::warn!("recording: failed to spawn deferred cleanup watcher; waiting inline");
-        if let Some((finished, file, cb_handle, guard)) = payload.lock().take() {
-            run_deferred_unlink(&finished, &file, &cb_handle, guard);
+        let taken = payload.lock().take();
+        if let Some((finished, file, cb_handle, guard, detach)) = taken {
+            let terminated = run_deferred_unlink(&finished, &file, &cb_handle, guard);
+            finish_deferred_detach(detach, terminated);
         }
     }
 }
@@ -428,10 +453,80 @@ pub(super) enum SoundHandoff {
     /// never delay video teardown or timeline finalization.
     Inline(Sound),
     Ready(StoppedSound),
-    Abandoned,
+    /// Caller stopped waiting for the sound-stop worker. Holds an optional
+    /// `(display_id, token)` whose privacy tracking stays retained until the
+    /// late sound worker confirms sound capture termination.
+    Abandoned(Option<(DisplayId, u64)>),
 }
 
 pub(super) type SoundHandoffSlot = Arc<(Mutex<SoundHandoff>, Condvar)>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SoundStopStatus {
+    Confirmed,
+    Unconfirmed,
+    Pending,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StopConfirmation {
+    DetachNow,
+    KeepAttachedPendingSound,
+    FailClosedKeepAttached,
+}
+
+pub(super) const fn evaluate_stop_confirmation(
+    video_detached: bool,
+    video_stopped: bool,
+    sound_status: SoundStopStatus,
+) -> StopConfirmation {
+    if !(video_detached || video_stopped) || matches!(sound_status, SoundStopStatus::Unconfirmed) {
+        StopConfirmation::FailClosedKeepAttached
+    } else if matches!(sound_status, SoundStopStatus::Confirmed) {
+        StopConfirmation::DetachNow
+    } else {
+        StopConfirmation::KeepAttachedPendingSound
+    }
+}
+
+/// Wait up to `limit` for the background sound-stop worker to finish stopping
+/// sound capture. Returns `Unconfirmed` if sound stop ran but neither output
+/// removal nor `stop_capture` succeeded, and `Pending` if sound is still
+/// capturing (`Pending` or `Inline`).
+pub(super) fn wait_sound_capture_stopped(
+    slot: &SoundHandoffSlot,
+    limit: Duration,
+) -> SoundStopStatus {
+    let (lock, cv) = &**slot;
+    let deadline = Instant::now() + limit;
+    let mut state = lock.lock();
+    loop {
+        match &*state {
+            SoundHandoff::Ready(stopped) => {
+                return if stopped.capture_stop_confirmed {
+                    SoundStopStatus::Confirmed
+                } else {
+                    SoundStopStatus::Unconfirmed
+                };
+            }
+            SoundHandoff::Abandoned(_) => return SoundStopStatus::Unconfirmed,
+            SoundHandoff::Inline(_) => return SoundStopStatus::Pending,
+            SoundHandoff::Pending => {
+                if cv.wait_until(&mut state, deadline).timed_out() {
+                    return match &*state {
+                        SoundHandoff::Ready(stopped) if stopped.capture_stop_confirmed => {
+                            SoundStopStatus::Confirmed
+                        }
+                        SoundHandoff::Ready(_) | SoundHandoff::Abandoned(_) => {
+                            SoundStopStatus::Unconfirmed
+                        }
+                        SoundHandoff::Pending | SoundHandoff::Inline(_) => SoundStopStatus::Pending,
+                    };
+                }
+            }
+        }
+    }
+}
 
 pub(super) fn write_timeline_footer(
     writer: &mut BufWriter<std::fs::File>,
@@ -451,19 +546,15 @@ pub(super) fn write_timeline_footer(
     }
 }
 
-/// Claim and discard any sound track on a failed/timed-out video path,
-/// waiting inline (bounded by `FINISH_WAIT` / `shutdown_deadline`) so
-/// `.sound.mov` is unlinked before the caller's `InFlightGuard` drops.
-fn discard_sound_handoff(slot: &SoundHandoffSlot, video: &Path) {
-    if let Some(sound) = claim_sound_handoff(slot, false) {
-        let _ = finish_sound(sound, video, None, false);
-    }
-}
-
 /// Claim a stopped sound from `slot`, waiting up to `FINISH_WAIT` (or the
-/// active shutdown deadline) and marking `Abandoned` on timeout so the worker
-/// cleans up `.sound.mov` without leaking.
-pub(super) fn claim_sound_handoff(slot: &SoundHandoffSlot, video_ok: bool) -> Option<StoppedSound> {
+/// active shutdown deadline) and marking `Abandoned(abandoned_privacy)` on
+/// timeout so the worker cleans up `.sound.mov` and only detaches retained
+/// privacy tracking once sound capture termination is confirmed.
+pub(super) fn claim_sound_handoff(
+    slot: &SoundHandoffSlot,
+    video_ok: bool,
+    abandoned_privacy: Option<(DisplayId, u64)>,
+) -> Option<StoppedSound> {
     let (lock, cv) = &**slot;
     let mut deadline =
         writer_shutdown_deadline(video_ok).unwrap_or_else(|| Instant::now() + FINISH_WAIT);
@@ -471,18 +562,21 @@ pub(super) fn claim_sound_handoff(slot: &SoundHandoffSlot, video_ok: bool) -> Op
     loop {
         if matches!(*state, SoundHandoff::Ready(_))
             && let SoundHandoff::Ready(sound) =
-                std::mem::replace(&mut *state, SoundHandoff::Abandoned)
+                std::mem::replace(&mut *state, SoundHandoff::Abandoned(None))
         {
             return Some(sound);
         }
         if matches!(*state, SoundHandoff::Inline(_))
             && let SoundHandoff::Inline(sound) =
-                std::mem::replace(&mut *state, SoundHandoff::Abandoned)
+                std::mem::replace(&mut *state, SoundHandoff::Abandoned(None))
         {
             drop(state);
             return Some(stop_sound_stream(sound));
         }
-        if matches!(*state, SoundHandoff::Abandoned) {
+        if let SoundHandoff::Abandoned(existing) = &mut *state {
+            if existing.is_none() {
+                *existing = abandoned_privacy;
+            }
             return None;
         }
         let now = Instant::now();
@@ -490,134 +584,15 @@ pub(super) fn claim_sound_handoff(slot: &SoundHandoffSlot, video_ok: bool) -> Op
             deadline = sd;
         }
         let Some(left) = deadline.checked_duration_since(now) else {
-            *state = SoundHandoff::Abandoned;
+            *state = SoundHandoff::Abandoned(abandoned_privacy);
             return None;
         };
         cv.wait_for(&mut state, left.min(Duration::from_millis(250)));
     }
 }
 
-struct LateVideoState {
-    guard: InFlightGuard<'static, Recording>,
-    finished: mpsc::Receiver<Result<(), String>>,
-    cb_handle: CallbackHandle,
-    video: PathBuf,
-    writer: BufWriter<std::fs::File>,
-    seconds: f64,
-    timeline_failed: bool,
-    sound_handoff: Option<SoundHandoffSlot>,
-    video_began: Option<Instant>,
-}
-
-/// Hold `in_flight`, the timeline `writer`, and any `sound_handoff` for a real
-/// video recording whose interactive 5 s wait timed out, so a subsequent Quit
-/// (`stop_all`) waits for the late writer to finish (extending to
-/// `shutdown_deadline` if Quit starts), muxes audio if the late video succeeds,
-/// and writes the accurate `timeline_end(seconds, complete)` footer before
-/// releasing the wait guard.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "deferred recording cleanup threads channels, file path, and completion callbacks"
-)]
-pub(super) fn defer_wait_after_terminal(
-    finished: mpsc::Receiver<Result<(), String>>,
-    cb_handle: CallbackHandle,
-    video: PathBuf,
-    writer: BufWriter<std::fs::File>,
-    seconds: f64,
-    timeline_failed: bool,
-    sound_handoff: Option<SoundHandoffSlot>,
-    video_began: Option<Instant>,
-) {
-    let guard = RECORDINGS.track_in_flight();
-    let state_box = Arc::new(Mutex::new(Some(LateVideoState {
-        guard,
-        finished,
-        cb_handle,
-        video,
-        writer,
-        seconds,
-        timeline_failed,
-        sound_handoff,
-        video_began,
-    })));
-    let worker_box = state_box.clone();
-    let spawned = std::thread::Builder::new()
-        .name("recording-late-video-wait".into())
-        .spawn(move || {
-            let Some(mut state) = worker_box.lock().take()
-            else {
-                return;
-            };
-            let guard = state.guard;
-            let video_ok = loop {
-                let outcome =
-                    wait_for_terminal_with(&state.finished, DEFERRED_CLEANUP_WAIT, || {
-                        RECORDINGS.shutdown_deadline()
-                    });
-                match outcome {
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        // Never perform filesystem I/O under the registry lock:
-                        // if Quit already published an unexpired deadline, keep
-                        // waiting; otherwise exit the wait loop STILL HOLDING
-                        // `guard` so Quit waits for the timeout footer and
-                        // sound cleanup (while remaining able to acquire the
-                        // registry lock and enforce `shutdown_deadline`).
-                        if RECORDINGS
-                            .shutdown_deadline()
-                            .is_some_and(|dl| Instant::now() < dl)
-                        {
-                            continue;
-                        }
-                        if matches!(state.finished.try_recv(), Ok(Ok(()))) {
-                            state.cb_handle.release_sender();
-                            break true;
-                        }
-                        state.cb_handle.release_sender();
-                        tracing::warn!(
-                            "late video writer for {} did not report completion before wait limit; writing incomplete footer",
-                            state.video.display()
-                        );
-                        break false;
-                    }
-                    Ok(Ok(())) => {
-                        state.cb_handle.release_sender();
-                        break true;
-                    }
-                    _ => {
-                        state.cb_handle.release_sender();
-                        break false;
-                    }
-                }
-            };
-            let complete = !state.timeline_failed && video_ok;
-            write_timeline_footer(&mut state.writer, &state.video, state.seconds, complete);
-            if let Some(slot) = state.sound_handoff {
-                if video_ok {
-                    if let Some(sound) = claim_sound_handoff(&slot, true) {
-                        let _ = finish_sound(sound, &state.video, state.video_began, true);
-                    }
-                } else {
-                    discard_sound_handoff(&slot, &state.video);
-                }
-            }
-            drop(guard);
-        });
-    if spawned.is_err() {
-        tracing::warn!("recording: failed to spawn late video watcher; finalizing inline");
-        if let Some(mut state) = state_box.lock().take() {
-            write_timeline_footer(&mut state.writer, &state.video, state.seconds, false);
-            state.cb_handle.release_sender();
-            if let Some(slot) = state.sound_handoff {
-                discard_sound_handoff(&slot, &state.video);
-            }
-            drop(state.guard);
-        }
-    }
-}
-
-/// Tear down an unpromoted stream/output and remove `file` once the recording
-/// delegate confirms completion or deallocates without starting.
+/// Arm deletion and immediately unlink `file` before stopping an unpromoted
+/// stream/output, then confirm delegate completion or defer finalization wait.
 pub(super) fn cleanup_partial_output(
     stream: SCStream,
     output: SCRecordingOutput,
@@ -626,10 +601,100 @@ pub(super) fn cleanup_partial_output(
     file: PathBuf,
     drain: Duration,
 ) {
+    discard_compromised_file(&file, &cb_handle);
     if stop_and_detach(stream, output, &finished, drain) {
         cb_handle.release_sender();
         super::discard(&file);
         return;
     }
-    defer_unlink_after_terminal(finished, file, cb_handle);
+    defer_unlink_after_terminal(finished, file, cb_handle, None);
+}
+
+#[cfg(test)]
+mod callback_tests {
+    use super::{CallbackHandle, wait_for_terminal_with};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn callback_state_releases_sender_on_timeout_and_unlinks_only_on_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("partial.mov");
+        fs_err::write(&file, b"partial").unwrap();
+
+        let (sink, handle, rx) = CallbackHandle::new();
+        assert!(!handle.arm_delete(&file));
+        assert!(file.exists(), "must not unlink before terminal callback");
+
+        // Timeout releases our channel sender so `rx` immediately disconnects,
+        // yet leaves `delete_on_terminal` armed and the file untouched.
+        handle.release_sender();
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        assert!(file.exists(), "must still not unlink on timeout");
+
+        // A late terminal callback unlinks the partial file cleanly.
+        sink.complete(Ok(()));
+        assert!(!file.exists(), "late terminal callback must unlink file");
+
+        // Dropping the delegate's `CallbackSink` while teardown still holds
+        // `CallbackHandle` must immediately disconnect `rx` (unstarted output).
+        let (unstarted_sink, _handle_alive, unstarted_rx) = CallbackHandle::new();
+        drop(unstarted_sink);
+        assert!(matches!(
+            unstarted_rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+
+        // On normal terminal completion, the armed file is already unlinked
+        // BEFORE `rx` observes `Ok(())`.
+        let file2 = dir.path().join("partial2.mov");
+        fs_err::write(&file2, b"partial2").unwrap();
+        let (sink2, handle2, rx2) = CallbackHandle::new();
+        assert!(!handle2.arm_delete(&file2));
+        sink2.complete(Ok(()));
+        assert!(rx2.try_recv().is_ok());
+        assert!(
+            !file2.exists(),
+            "file must already be unlinked when rx observes terminal signal"
+        );
+
+        // Dropping the last `CallbackSink` after `release_sender()` (e.g.
+        // delegate deallocating after the 30 s cleanup watcher already exited)
+        // must still unlink any armed partial file via `CallbackSinkInner::drop`.
+        let file3 = dir.path().join("partial3.mov");
+        fs_err::write(&file3, b"partial3").unwrap();
+        let (sink3, handle3, _rx3) = CallbackHandle::new();
+        assert!(!handle3.arm_delete(&file3));
+        handle3.release_sender();
+        assert!(file3.exists());
+        drop(sink3);
+        assert!(
+            !file3.exists(),
+            "dropping last CallbackSink must unlink armed file even after watcher timeout"
+        );
+    }
+
+    #[test]
+    fn wait_for_terminal_extends_past_interactive_wait_during_shutdown() {
+        let (sink, _handle, rx) = CallbackHandle::new();
+        let shutdown = Instant::now() + Duration::from_secs(2);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            sink.complete(Ok(()));
+        });
+        let outcome = wait_for_terminal_with(&rx, Duration::from_millis(15), || Some(shutdown));
+        assert!(matches!(outcome, Ok(Ok(()))));
+
+        // Already-queued completion is collected even at an expired deadline.
+        let (sink2, _handle2, rx2) = CallbackHandle::new();
+        sink2.complete(Ok(()));
+        let past = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .expect("monotonic clock exceeds 1ms");
+        let outcome2 = wait_for_terminal_with(&rx2, Duration::ZERO, || Some(past));
+        assert!(matches!(outcome2, Ok(Ok(()))));
+    }
 }

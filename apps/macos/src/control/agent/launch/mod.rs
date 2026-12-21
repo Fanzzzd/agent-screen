@@ -543,12 +543,27 @@ pub(super) async fn launch(
 }
 
 async fn resolve_app(name: &str, cx: &mut AsyncApp) -> Result<std::path::PathBuf, ControlError> {
+    use agent_screen_model::launch::AppLookupError;
     let asked = name.to_string();
-    off(cx, move || app::resolve(&asked)).await.ok_or_else(|| {
-        ControlError::not_found(format!(
+    match off(cx, move || app::resolve_detailed(&asked)).await {
+        Ok(path) => Ok(path),
+        Err(AppLookupError::NotFound) => Err(ControlError::not_found(format!(
             "no app named {name}; give its bundle id, or the absolute path of its .app bundle if Launch Services doesn't list it, as for a build under /tmp"
-        ))
-    })
+        ))),
+        Err(AppLookupError::Ambiguous(candidates)) => {
+            let list = candidates
+                .iter()
+                .map(|c| match &c.bundle_id {
+                    Some(id) => format!("{} ({}, {})", c.name, id, c.path.display()),
+                    None => format!("{} ({})", c.name, c.path.display()),
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            Err(ControlError::invalid(format!(
+                "ambiguous app name {name}; matched multiple installed apps: {list}. Pass the exact app name, bundle id, or .app path"
+            )))
+        }
+    }
 }
 
 async fn replace_pipeless(

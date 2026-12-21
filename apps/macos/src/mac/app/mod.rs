@@ -378,8 +378,33 @@ pub(crate) fn unhide_if(pid: i32, still_valid: impl Fn() -> bool) -> bool {
 
 /// An app by bundle id or name, as an .app path.
 pub(crate) fn resolve(app: &str) -> Option<PathBuf> {
+    resolve_detailed(app).ok()
+}
+
+pub(crate) fn resolve_detailed(
+    app: &str,
+) -> Result<PathBuf, agent_screen_model::launch::AppLookupError> {
     let home = std::env::var("HOME").unwrap_or_default();
-    agent_screen_model::launch::find_app(app, &home, &Mac)
+    agent_screen_model::launch::resolve_app(app, &home, &Mac)
+}
+
+fn read_installed_bundle(path: PathBuf) -> Option<agent_screen_model::launch::InstalledBundle> {
+    let plist_path = path.join("Contents/Info.plist");
+    if !plist_path.exists() {
+        return None;
+    }
+    let dict = fs_err::read(&plist_path)
+        .ok()
+        .and_then(|bytes| plist::from_bytes::<plist::Value>(&bytes).ok())
+        .and_then(plist::Value::into_dictionary);
+    let field =
+        |key: &str| -> Option<String> { dict.as_ref()?.get(key)?.as_string().map(String::from) };
+    Some(agent_screen_model::launch::InstalledBundle {
+        path,
+        bundle_id: field("CFBundleIdentifier"),
+        display_name: field("CFBundleDisplayName"),
+        bundle_name: field("CFBundleName"),
+    })
 }
 
 struct Mac;
@@ -420,6 +445,27 @@ impl agent_screen_model::launch::AppLookup for Mac {
         let path =
             NSWorkspace::sharedWorkspace().fullPathForApplication(&NSString::from_str(name))?;
         Some(PathBuf::from(path.to_string()))
+    }
+
+    fn bundles_in(&self, folder: &Path) -> Vec<agent_screen_model::launch::InstalledBundle> {
+        if !folder.is_absolute() {
+            return Vec::new();
+        }
+        let Ok(entries) = fs_err::read_dir(folder) else {
+            return Vec::new();
+        };
+        let mut bundles: Vec<_> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| has_extension(name, &["app"]))
+            })
+            .filter_map(read_installed_bundle)
+            .collect();
+        bundles.sort_by(|a, b| a.path.cmp(&b.path));
+        bundles
     }
 }
 
@@ -472,4 +518,40 @@ pub(crate) fn pids_named(name: &str) -> Vec<i32> {
         .filter(|app| app.localizedName().is_some_and(|n| n.to_string() == name))
         .map(|app| app.processIdentifier())
         .collect()
+}
+
+#[cfg(test)]
+mod lookup_smoke_tests {
+    use super::{agent_browser_profile, bundle_id_at, resolve_detailed};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn resolves_normalized_text_edit_and_chrome_isolated_profile() {
+        assert_eq!(
+            resolve_detailed("text edit"),
+            Ok(PathBuf::from("/System/Applications/TextEdit.app"))
+        );
+        let chrome = Path::new("/Applications/Google Chrome.app");
+        if chrome.join("Contents/Info.plist").exists() {
+            match resolve_detailed("Chrome") {
+                Ok(resolved) => {
+                    assert_eq!(resolved, chrome);
+                    assert_eq!(
+                        bundle_id_at(&resolved).as_deref(),
+                        Some("com.google.Chrome")
+                    );
+                    assert!(agent_browser_profile(&resolved).is_some());
+                }
+                Err(agent_screen_model::launch::AppLookupError::Ambiguous(candidates)) => {
+                    assert!(
+                        candidates.iter().any(|c| c.path == chrome),
+                        "ambiguous Chrome candidates must include {chrome:?}: {candidates:?}"
+                    );
+                }
+                Err(other) => {
+                    panic!("Chrome should resolve or report ambiguity when installed: {other:?}")
+                }
+            }
+        }
+    }
 }

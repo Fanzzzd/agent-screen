@@ -10,13 +10,15 @@ use crate::protocol::{
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 pub(super) async fn computer(
     p: ComputerParams,
     purpose: Option<String>,
     control: &Control,
+    cancel: &CancellationToken,
 ) -> Result<Vec<Value>, ControlError> {
-    let request = Request::parse(p, purpose, control)?;
+    let request = Request::parse(p, purpose, control, cancel)?;
     let done = match request.run().await? {
         Step::Reply(content) => return Ok(content),
         Step::Done(done) => done,
@@ -53,6 +55,7 @@ enum Step {
 struct Request<'a> {
     p: ComputerParams,
     control: &'a Control,
+    cancel: &'a CancellationToken,
     real_input: bool,
     want_shot: bool,
     purpose: Option<String>,
@@ -65,6 +68,7 @@ impl<'a> Request<'a> {
         p: ComputerParams,
         purpose: Option<String>,
         control: &'a Control,
+        cancel: &'a CancellationToken,
     ) -> Result<Self, ControlError> {
         let real_input = p.real_input.unwrap_or(false);
         if real_input && p.action == ComputerActionParam::MiddleClick {
@@ -91,6 +95,7 @@ impl<'a> Request<'a> {
         Ok(Self {
             p,
             control,
+            cancel,
             real_input,
             want_shot,
             purpose,
@@ -141,7 +146,7 @@ impl<'a> Request<'a> {
         };
         let result = self
             .control
-            .call(
+            .call_cancellable(
                 ControlMethod::Click,
                 &ClickRequest {
                     display_id: self.display(),
@@ -154,6 +159,7 @@ impl<'a> Request<'a> {
                     purpose: self.purpose.clone(),
                     expect_seconds: self.expect_seconds,
                 },
+                self.cancel,
             )
             .await?;
         Ok(Step::Done(Done::from_result(&result)))
@@ -163,7 +169,7 @@ impl<'a> Request<'a> {
         let (x, y) = require_coordinate(self.p.coordinate, self.p.action.as_ref())?;
         let result = self
             .control
-            .call(
+            .call_cancellable(
                 ControlMethod::Move,
                 &MoveRequest {
                     display_id: self.display(),
@@ -173,6 +179,7 @@ impl<'a> Request<'a> {
                     purpose: self.purpose.clone(),
                     expect_seconds: self.expect_seconds,
                 },
+                self.cancel,
             )
             .await?;
         Ok(Step::Done(Done::from_result(&result)))
@@ -184,7 +191,7 @@ impl<'a> Request<'a> {
         let (to_x, to_y) = require_coordinate(self.p.coordinate, self.p.action.as_ref())?;
         let result = self
             .control
-            .call(
+            .call_cancellable(
                 ControlMethod::Drag,
                 &DragRequest {
                     display_id: self.display(),
@@ -197,6 +204,7 @@ impl<'a> Request<'a> {
                     purpose: self.purpose.clone(),
                     expect_seconds: self.expect_seconds,
                 },
+                self.cancel,
             )
             .await?;
         Ok(Step::Done(Done {
@@ -216,7 +224,7 @@ impl<'a> Request<'a> {
             None => (None, None),
         };
         self.control
-            .call(
+            .call_cancellable(
                 method,
                 &MouseButtonRequest {
                     display_id: self.display(),
@@ -227,6 +235,7 @@ impl<'a> Request<'a> {
                     purpose: self.purpose.clone(),
                     expect_seconds: self.expect_seconds,
                 },
+                self.cancel,
             )
             .await?;
         Ok(Step::Done(Done::default()))
@@ -234,7 +243,7 @@ impl<'a> Request<'a> {
 
     async fn hold_key(&self) -> Result<Step, ControlError> {
         self.control
-            .call(
+            .call_cancellable(
                 ControlMethod::HoldKey,
                 &HoldKeyRequest {
                     display_id: self.display(),
@@ -243,6 +252,7 @@ impl<'a> Request<'a> {
                     purpose: self.purpose.clone(),
                     expect_seconds: self.expect_seconds,
                 },
+                self.cancel,
             )
             .await?;
         Ok(Step::Done(Done::default()))
@@ -257,12 +267,13 @@ impl<'a> Request<'a> {
         let region_json = json!(region);
         let shot = self
             .control
-            .call(
+            .call_cancellable(
                 ControlMethod::Screenshot,
                 &ZoomScreenshotRequest {
                     display_id: display,
                     region: region.0,
                 },
+                self.cancel,
             )
             .await?;
         let width = shot.get("width").unwrap_or(&Value::Null);
@@ -280,11 +291,12 @@ impl<'a> Request<'a> {
     async fn cursor_position(&self) -> Result<Step, ControlError> {
         let at = self
             .control
-            .call(
+            .call_cancellable(
                 ControlMethod::CursorPosition,
                 &DisplayOnlyRequest {
                     display_id: self.display(),
                 },
+                self.cancel,
             )
             .await?;
         Ok(Step::Reply(vec![text(match (at.get("x"), at.get("y")) {
@@ -317,7 +329,7 @@ impl<'a> Request<'a> {
             ScrollDirectionParam::Left => (amount, 0.0),
         };
         self.control
-            .call(
+            .call_cancellable(
                 ControlMethod::Scroll,
                 &ScrollRequest {
                     display_id: self.display(),
@@ -329,6 +341,7 @@ impl<'a> Request<'a> {
                     purpose: self.purpose.clone(),
                     expect_seconds: self.expect_seconds,
                 },
+                self.cancel,
             )
             .await?;
         Ok(Step::Done(Done::default()))
@@ -340,7 +353,7 @@ impl<'a> Request<'a> {
         let reply = match method {
             ControlMethod::Key => {
                 self.control
-                    .call(
+                    .call_cancellable(
                         ControlMethod::Key,
                         &KeyRequest {
                             display_id: self.display(),
@@ -350,12 +363,13 @@ impl<'a> Request<'a> {
                             purpose: self.purpose.clone(),
                             expect_seconds: self.expect_seconds,
                         },
+                        self.cancel,
                     )
                     .await?
             }
             _ => {
                 self.control
-                    .call(
+                    .call_cancellable(
                         ControlMethod::Type,
                         &TypeRequest {
                             display_id: self.display(),
@@ -365,6 +379,7 @@ impl<'a> Request<'a> {
                             purpose: self.purpose.clone(),
                             expect_seconds: self.expect_seconds,
                         },
+                        self.cancel,
                     )
                     .await?
             }
@@ -377,16 +392,23 @@ impl<'a> Request<'a> {
 
     async fn wait(&self) -> Result<Step, ControlError> {
         let seconds = duration(self.p.duration, "wait", 30.0)?;
-        tokio::time::sleep(Duration::from_secs_f64(seconds)).await;
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return Err(ControlError::cancelled()),
+            () = tokio::time::sleep(Duration::from_secs_f64(seconds)) => {}
+        }
         Ok(Step::Reply(vec![text(format!("Waited {seconds} s."))]))
     }
 
     async fn follow_up(&self, done: Done) -> Result<Vec<Value>, ControlError> {
+        if self.cancel.is_cancelled() {
+            return Err(ControlError::cancelled());
+        }
         let display = self.display();
         let settle = self.settles();
         let followed = self
             .control
-            .call(
+            .call_cancellable(
                 if self.want_shot {
                     ControlMethod::Screenshot
                 } else {
@@ -397,10 +419,12 @@ impl<'a> Request<'a> {
                     settle,
                     news: true,
                 },
+                self.cancel,
             )
             .await;
         let shot = match followed {
             Ok(shot) => shot,
+            Err(error) if self.cancel.is_cancelled() => return Err(error),
             // The screenshot is the action itself: nothing ran.
             Err(error) if !settle => return Err(error),
             // The action ran: say so, or the agent repeats it.

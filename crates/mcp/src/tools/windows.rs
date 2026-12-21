@@ -13,18 +13,21 @@ use crate::protocol::{
 use crate::session::Session;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
+use tokio_util::sync::CancellationToken;
 
 pub(super) async fn list_windows(
     p: ListWindowsParams,
     control: &Control,
+    cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
     let reply = control
-        .call(
+        .call_cancellable(
             ControlMethod::ListWindows,
             &ListWindowsRequest {
                 display_id: p.display_id.0,
                 strays: p.strays.unwrap_or(false),
             },
+            cancel,
         )
         .await?;
     Ok(Output::Object(Value::Object(reply)))
@@ -35,6 +38,7 @@ pub(super) async fn place_window(
     purpose: Option<String>,
     session: &Session,
     control: &Control,
+    cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
     let asked = [
         ("x", p.x),
@@ -49,7 +53,7 @@ pub(super) async fn place_window(
     }
     let expect_seconds = parse_expect_seconds(p.expect_seconds.map(|v| v.0))?;
     let reply = control
-        .call(
+        .call_cancellable(
             ControlMethod::PlaceWindow,
             &PlaceWindowRequest {
                 display_id: p.display_id.0,
@@ -64,6 +68,7 @@ pub(super) async fn place_window(
                 width: p.width,
                 height: p.height,
             },
+            cancel,
         )
         .await?;
     let mut out = place_output(&reply, &asked);
@@ -75,6 +80,7 @@ pub(super) async fn launch_app(
     p: LaunchAppParams,
     session: &Session,
     control: &Control,
+    cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
     let display = p.display_id.0;
     let app = p.app.filter(|s| !s.is_empty());
@@ -85,7 +91,7 @@ pub(super) async fn launch_app(
         return Err(ControlError::invalid("app is required"));
     }
     let reply = control
-        .call(
+        .call_cancellable(
             ControlMethod::LaunchApp,
             &LaunchAppRequest {
                 display_id: display,
@@ -94,6 +100,7 @@ pub(super) async fn launch_app(
                 arguments: p.arguments,
                 environment: p.environment,
             },
+            cancel,
         )
         .await?;
     if let Some(pid) = reply.get("pid").and_then(Value::as_i64) {
@@ -107,6 +114,7 @@ pub(super) async fn launch_app(
 pub(super) async fn set_disposition(
     p: SetDispositionParams,
     control: &Control,
+    cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
     let turn = super::args::ValidatedTurn::parse(p.turn, p.purpose, p.in_seconds, p.at_step_end)?;
     let window = match p.disposition {
@@ -130,7 +138,9 @@ pub(super) async fn set_disposition(
         in_seconds: turn.in_seconds,
         at_step_end: turn.at_step_end.then_some(true),
     };
-    let reply = control.call(ControlMethod::SetDisposition, &req).await?;
+    let reply = control
+        .call_cancellable(ControlMethod::SetDisposition, &req, cancel)
+        .await?;
     let mut out = json!({});
     if let Some(disposition) = p.disposition {
         out["disposition"] = json!(disposition);
@@ -171,10 +181,13 @@ pub(super) fn disposition_output(reply: &Object, mut out: Value) -> Value {
 pub(super) async fn window_access(
     p: WindowAccessParams,
     control: &Control,
+    cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
     let action = p.action;
     let params = window_access_params(p)?;
-    let reply = control.call(ControlMethod::WindowAccess, &params).await?;
+    let reply = control
+        .call_cancellable(ControlMethod::WindowAccess, &params, cancel)
+        .await?;
     Ok(Output::Object(access_output(action.as_ref(), reply)))
 }
 

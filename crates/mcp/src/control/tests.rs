@@ -290,3 +290,57 @@ fn linux_app_only_launches_when_socket_is_absent_or_stale() {
     let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access denied");
     assert!(!launch::should_launch_linux_app(&denied));
 }
+
+#[tokio::test]
+async fn send_cancel_bounded_returns_after_timeout_when_peer_is_silent() {
+    let (_peer, ours) = tokio::io::duplex(4096);
+    let (reader, writer) = tokio::io::split(ours);
+    let control = Control::default();
+    let conn = attach(Box::new(reader), Box::new(writer));
+    let started = std::time::Instant::now();
+    control
+        .send_cancel_bounded(
+            &conn,
+            ControlMethod::CancelWaitForControl,
+            json!({ "waitId": 9 }),
+            std::time::Duration::from_millis(50),
+        )
+        .await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "bounded cancel ack must not hang on silent peer"
+    );
+    assert!(
+        conn.pending.lock().is_empty(),
+        "timed-out cancel ack must clean up its pending map entry"
+    );
+}
+
+#[tokio::test]
+async fn blocked_write_during_cancel_times_out_and_invalidates_connection() {
+    let (_peer, ours) = tokio::io::duplex(16);
+    let (reader, writer) = tokio::io::split(ours);
+    let control = Control::default();
+    let conn = attach(Box::new(reader), Box::new(writer));
+    let started = std::time::Instant::now();
+    control
+        .send_cancel_bounded(
+            &conn,
+            ControlMethod::CancelWaitForControl,
+            json!({ "waitId": 99 }),
+            std::time::Duration::from_millis(50),
+        )
+        .await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "blocked write must respect cancel timeout"
+    );
+    assert!(
+        conn.pending.lock().is_empty(),
+        "cancelled blocked write must clean up pending entry"
+    );
+    assert!(
+        !conn.open.load(Ordering::Relaxed),
+        "partial-write timeout must invalidate the connection"
+    );
+}

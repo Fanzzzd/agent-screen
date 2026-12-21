@@ -114,7 +114,10 @@ impl Core {
 }
 
 fn physical_windows(id: DisplayId, ids: &[DisplayId]) -> Vec<WindowTarget> {
-    if !display::is_tucked(id, ids) || cg::unit_twin(id).is_some() || cg::in_mirror_set(id) {
+    if !display::is_tucked(id, ids)
+        || cg::unit_twin(id).is_some()
+        || cg::mirror_set(id) != cg::MirrorSet::NotMirrored
+    {
         return Vec::new();
     }
     let online = windows::online_display_areas();

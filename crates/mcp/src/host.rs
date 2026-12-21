@@ -168,7 +168,7 @@ impl ServerHandler for Host {
                 &self.control,
                 client.unwrap_or_default(),
                 self.pipe_report(),
-                Box::pin(async move { ct.cancelled().await }),
+                ct,
             )
             .instrument(span)
             .await
@@ -177,14 +177,13 @@ impl ServerHandler for Host {
                     "content": [text(object.to_string())],
                     "structuredContent": object
                 }),
-                Err(error) => json!({ "isError": true, "content": [text(error.to_string())] }),
+                Err(error) => error_reply(&error),
             };
             let mut result = from_json::<CallToolResult>(result);
             result.result_type = Some(ResultType::COMPLETE);
             return Ok(result.into());
         }
         let ct = context.ct.clone();
-        let cancelled: tools::Cancelled = Box::pin(async move { ct.cancelled().await });
         let display_id = args.get("display_id").and_then(Value::as_i64);
         let window_id = args.get("window_id").and_then(Value::as_i64);
         let tool = tools::log_label(&request.name);
@@ -195,7 +194,7 @@ impl ServerHandler for Host {
             display_id,
             window_id
         );
-        let run = tools::run(&request.name, &args, &session, &self.control, cancelled);
+        let run = tools::run(&request.name, &args, &session, &self.control, ct);
         let run = control::TURNS.scope(std::cell::RefCell::default(), async move {
             let outcome = run.await;
             (outcome, control::TURNS.with(std::cell::RefCell::take))
@@ -230,17 +229,7 @@ impl ServerHandler for Host {
                 "structuredContent": object
             }),
             // Domain failures go back to the model as tool errors it can act on.
-            Err(error) => {
-                let mut reply = json!({ "isError": true, "content": [text(error.to_string())] });
-                if let Some(queue) = &error.queue {
-                    reply["structuredContent"] = json!({
-                        "code": error.code,
-                        "message": error.message,
-                        "queue": queue,
-                    });
-                }
-                reply
-            }
+            Err(error) => error_reply(&error),
         };
         let mut result = from_json::<CallToolResult>(result);
         result.result_type = Some(ResultType::COMPLETE);
@@ -279,6 +268,21 @@ impl Host {
         list.with_ttl_ms(3_600_000)
             .with_cache_scope(CacheScope::Public)
     }
+}
+
+fn error_reply(error: &control::ControlError) -> Value {
+    let mut structured = json!({
+        "code": error.code,
+        "message": error.message,
+    });
+    if let Some(queue) = &error.queue {
+        structured["queue"] = json!(queue);
+    }
+    json!({
+        "isError": true,
+        "content": [text(error.to_string())],
+        "structuredContent": structured,
+    })
 }
 
 /// Rewrite an error naming a display that ended when the app quit.
@@ -408,7 +412,29 @@ mod tests {
     }
 
     #[test]
-    fn input_pending_error_carries_structured_queue_summary() {
+    fn all_control_errors_carry_structured_code_message_and_optional_queue() {
+        for (code, message) in [
+            ("ended", "display 7 has ended"),
+            ("takeover", "the user is operating display 7"),
+            ("blocked", "input blocked by protected app"),
+            ("refused", "the user refused the request"),
+            ("locked", "the Mac screen is locked"),
+            ("not_found", "window 9 is not on display 7"),
+            ("input_pending", "waiting in queue without summary"),
+        ] {
+            let error = control::ControlError::new(code, message);
+            let call_result: CallToolResult = from_json(error_reply(&error));
+            let wire = serde_json::to_value(&call_result).unwrap();
+            assert_eq!(wire["isError"], true, "{code}");
+            assert_eq!(wire["content"][0]["text"], format!("{code}: {message}"));
+            assert_eq!(wire["structuredContent"]["code"], code);
+            assert_eq!(wire["structuredContent"]["message"], message);
+            assert!(
+                wire["structuredContent"].get("queue").is_none(),
+                "{code} without queue must omit queue field: {wire}"
+            );
+        }
+
         let queue = vec![json!({
             "id": 1,
             "peer": "Codex · Main",
@@ -419,18 +445,15 @@ mod tests {
         })];
         let error = control::ControlError::new("input_pending", "waiting in queue")
             .with_queue(Some(queue.clone()));
-        let mut reply = json!({ "isError": true, "content": [text(error.to_string())] });
-        if let Some(q) = &error.queue {
-            reply["structuredContent"] = json!({
-                "code": error.code,
-                "message": error.message,
-                "queue": q,
-            });
-        }
-        let call_result: CallToolResult = from_json(reply);
+        let call_result: CallToolResult = from_json(error_reply(&error));
         let wire = serde_json::to_value(&call_result).unwrap();
         assert_eq!(wire["isError"], true);
+        assert_eq!(
+            wire["content"][0]["text"],
+            "input_pending: waiting in queue"
+        );
         assert_eq!(wire["structuredContent"]["code"], "input_pending");
+        assert_eq!(wire["structuredContent"]["message"], "waiting in queue");
         assert_eq!(wire["structuredContent"]["queue"], json!(queue));
     }
 }

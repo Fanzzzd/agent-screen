@@ -30,7 +30,7 @@ fn screens() -> Option<Vec<Screen>> {
             valid(bounds).then(|| Screen {
                 bounds,
                 active_user: ids.contains(&id) && !cg::is_agent_screen(id),
-                mirrored: cg::in_mirror_set(id),
+                mirrored: cg::mirror_set(id) != cg::MirrorSet::NotMirrored,
             })
         })
         .collect()
