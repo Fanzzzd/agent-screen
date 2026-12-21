@@ -4,6 +4,8 @@
 #[path = "viewer_header.rs"]
 mod header;
 
+use self::header::{gpui_mods, map_mouse_button, pick_selected};
+
 use super::i18n::t;
 use super::portal::{KeyInput, PortalKeyAction, map_point, map_point_clamped, translate_key};
 use super::theme::Theme;
@@ -142,10 +144,11 @@ impl Viewer {
         cx.notify();
     }
 
-    pub(super) fn prepare_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn prepare_close(&mut self) {
         self.release_pressed_buttons();
         self.stream_task = None;
-        self.clear_frame(window, cx);
+        self.frame = None;
+        self.frame_size = (0, 0);
     }
 
     fn clear_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -168,15 +171,18 @@ impl Viewer {
     ) -> Task<()> {
         cx.spawn_in(window, async move |view, cx| {
             let mut tick: u32 = 0;
+            let mut last_raw: Option<(DisplayId, Arc<crate::linux::RawFrame>)> = None;
             loop {
                 let target = view
                     .update(cx, |this, _| {
-                        this.current_display().map(|d| (d.id, d.in_takeover))
+                        this.current_display()
+                            .map(|d| (d.id, d.in_takeover, this.frame.is_some()))
                     })
                     .ok()
                     .flatten();
 
-                let Some((id, in_takeover)) = target else {
+                let Some((id, in_takeover, has_frame)) = target else {
+                    last_raw = None;
                     cx.background_executor()
                         .timer(Duration::from_millis(200))
                         .await;
@@ -184,17 +190,31 @@ impl Viewer {
                 };
 
                 let core_cap = core.clone();
+                let prev = has_frame
+                    .then(|| {
+                        last_raw
+                            .as_ref()
+                            .filter(|(pid, _)| *pid == id)
+                            .map(|(_, f)| f.clone())
+                    })
+                    .flatten();
                 let frame_res = rt
                     .spawn_blocking(move || {
                         let raw = core_cap.ui_capture_frame(id)?;
+                        if prev.as_deref().is_some_and(|p| p.same_pixels(&raw)) {
+                            return Ok::<_, anyhow::Error>(None);
+                        }
                         let bgra = raw.to_bgra();
-                        Ok::<_, anyhow::Error>((raw.width, raw.height, bgra))
+                        Ok(Some((raw, bgra)))
                     })
                     .await;
 
-                if let Ok(Ok((w, h, bgra))) = frame_res
-                    && let Ok(frame) = ImageFrame::from_bgra(w, h, bgra, Duration::ZERO)
+                if let Ok(Ok(Some((raw, bgra)))) = frame_res
+                    && let Ok(frame) =
+                        ImageFrame::from_bgra(raw.width, raw.height, bgra, Duration::ZERO)
                 {
+                    let (w, h) = (raw.width, raw.height);
+                    last_raw = Some((id, raw));
                     let render = Arc::new(RenderImage::from_frames([frame]));
                     let alive = view.update_in(cx, |this, window, cx| {
                         if this.selected_id != Some(id) {
@@ -757,40 +777,5 @@ impl Render for Viewer {
             .child(self.render_header(&theme, cx))
             .children(help_banner)
             .child(self.render_screen(&theme, cx))
-    }
-}
-
-fn pick_selected(
-    displays: &[UiDisplaySnapshot],
-    preferred: Option<DisplayId>,
-) -> Option<DisplayId> {
-    if let Some(id) = preferred
-        && displays.iter().any(|d| d.id == id)
-    {
-        return Some(id);
-    }
-    displays
-        .iter()
-        .find(|d| d.help_reason.is_some())
-        .or_else(|| displays.first())
-        .map(|d| d.id)
-}
-
-const fn map_mouse_button(button: MouseButton) -> Option<LinuxMouseButton> {
-    match button {
-        MouseButton::Left => Some(LinuxMouseButton::Left),
-        MouseButton::Right => Some(LinuxMouseButton::Right),
-        MouseButton::Middle => Some(LinuxMouseButton::Middle),
-        MouseButton::Navigate(_) => None,
-    }
-}
-
-const fn gpui_mods(m: gpui::Modifiers) -> agent_screen_model::keychord::Modifiers {
-    agent_screen_model::keychord::Modifiers {
-        control: m.control,
-        alt: m.alt,
-        shift: m.shift,
-        command: m.platform,
-        function: false,
     }
 }

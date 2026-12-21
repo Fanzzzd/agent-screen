@@ -2,10 +2,13 @@
 //! Takeover-gated clipboard sync buttons, and End Display action.
 
 use super::Viewer;
+use crate::core::ui_api::UiDisplaySnapshot;
+use crate::linux::input::MouseButton as LinuxMouseButton;
 use crate::ui::i18n::t;
 use crate::ui::theme::Theme;
+use agent_screen_model::model::DisplayId;
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, px,
 };
 
@@ -176,4 +179,39 @@ fn action_button(
         .text_color(fg)
         .cursor_pointer()
         .child(SharedString::from(label))
+}
+
+pub(super) fn pick_selected(
+    displays: &[UiDisplaySnapshot],
+    preferred: Option<DisplayId>,
+) -> Option<DisplayId> {
+    if let Some(id) = preferred
+        && displays.iter().any(|d| d.id == id)
+    {
+        return Some(id);
+    }
+    displays
+        .iter()
+        .find(|d| d.help_reason.is_some())
+        .or_else(|| displays.first())
+        .map(|d| d.id)
+}
+
+pub(super) const fn map_mouse_button(button: MouseButton) -> Option<LinuxMouseButton> {
+    match button {
+        MouseButton::Left => Some(LinuxMouseButton::Left),
+        MouseButton::Right => Some(LinuxMouseButton::Right),
+        MouseButton::Middle => Some(LinuxMouseButton::Middle),
+        MouseButton::Navigate(_) => None,
+    }
+}
+
+pub(super) const fn gpui_mods(m: gpui::Modifiers) -> agent_screen_model::keychord::Modifiers {
+    agent_screen_model::keychord::Modifiers {
+        control: m.control,
+        alt: m.alt,
+        shift: m.shift,
+        command: m.platform,
+        function: false,
+    }
 }
