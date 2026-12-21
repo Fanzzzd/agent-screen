@@ -108,25 +108,45 @@ pub(super) fn recovery_unhide_allowed(
         })
 }
 
-/// Re-query WindowServer frames and live AX window status inside the unhide
-/// worker immediately before calling `app::unhide(pid)`, failing closed if any
-/// unapproved, unidentified, or undescribed window appeared since placement.
+/// Evaluate recovery unhide eligibility by querying blocking AX IPC first and
+/// refreshing WindowServer frames immediately afterward so a window appearing
+/// during AX enumeration cannot escape both snapshots.
+fn verify_recovery_unhide_with(
+    bounds: Rect,
+    allowed: &std::collections::HashSet<u32>,
+    moved: &[u32],
+    read_ax_status: impl FnOnce() -> Option<ax::QuickWindows>,
+    read_frames: impl FnOnce() -> Vec<(u32, i64, Rect)>,
+) -> bool {
+    let outcome = ax::MoveAllOutcome {
+        moved: moved.to_vec(),
+        ..ax::MoveAllOutcome::default()
+    };
+    let ax_status = read_ax_status();
+    let frames = read_frames();
+    recovery_unhide_allowed(&outcome, allowed, &frames, bounds, ax_status.as_ref())
+}
+
+/// Re-query live AX window status first and WindowServer frames immediately
+/// after inside the unhide worker before calling `app::unhide(pid)`.
 pub(super) fn verify_recovery_unhide(
     pid: i32,
     bounds: Rect,
     allowed: &std::collections::HashSet<u32>,
     moved: &[u32],
 ) -> bool {
-    let outcome = ax::MoveAllOutcome {
-        moved: moved.to_vec(),
-        ..ax::MoveAllOutcome::default()
-    };
-    let frames: Vec<(u32, i64, Rect)> = cg::windows_of(pid)
-        .into_iter()
-        .map(|w| (w.target.window_id, w.layer, w.bounds))
-        .collect();
-    let ax_status = ax::windows_quick_status(pid);
-    recovery_unhide_allowed(&outcome, allowed, &frames, bounds, ax_status.as_ref())
+    verify_recovery_unhide_with(
+        bounds,
+        allowed,
+        moved,
+        || ax::windows_quick_status(pid),
+        || {
+            cg::windows_of(pid)
+                .into_iter()
+                .map(|w| (w.target.window_id, w.layer, w.bounds))
+                .collect()
+        },
+    )
 }
 
 #[expect(
@@ -631,13 +651,10 @@ mod tests {
         let allowed = HashSet::from([101]);
         let frames = vec![(101, 0, on_display)];
 
-        // Any unapproved AXWindow recorded by move_selected_into_if blocks unhide.
         let with_unapproved = ax::MoveAllOutcome {
             moved: vec![101],
-            failed: 0,
-            undescribed: 0,
             unapproved: 1,
-            cancelled: false,
+            ..ax::MoveAllOutcome::default()
         };
         let complete_ax = ax::QuickWindows {
             windows: vec![quick(101, ax::QuickRole::Window)],
@@ -651,70 +668,46 @@ mod tests {
             Some(&complete_ax),
         ));
 
-        // Clean move outcome still skips unhide if post-move AX exposes a newly
-        // appeared unverified window, an undescribed window, or incomplete status.
         let clean = ax::MoveAllOutcome {
             moved: vec![101],
-            failed: 0,
-            undescribed: 0,
-            unapproved: 0,
-            cancelled: false,
+            ..ax::MoveAllOutcome::default()
         };
-        let extra_window = ax::QuickWindows {
-            windows: vec![
-                quick(101, ax::QuickRole::Window),
-                quick(999, ax::QuickRole::Window),
-            ],
-            incomplete: false,
-        };
-        assert!(!recovery_unhide_allowed(
-            &clean,
-            &allowed,
-            &frames,
-            bounds,
-            Some(&extra_window),
-        ));
-        let extra_undescribed = ax::QuickWindows {
-            windows: vec![
-                quick(101, ax::QuickRole::Window),
-                quick(998, ax::QuickRole::Undescribed),
-            ],
-            incomplete: false,
-        };
-        assert!(!recovery_unhide_allowed(
-            &clean,
-            &allowed,
-            &frames,
-            bounds,
-            Some(&extra_undescribed),
-        ));
-        let moved_became_undescribed = ax::QuickWindows {
-            windows: vec![quick(101, ax::QuickRole::Undescribed)],
-            incomplete: false,
-        };
-        assert!(!recovery_unhide_allowed(
-            &clean,
-            &allowed,
-            &frames,
-            bounds,
-            Some(&moved_became_undescribed),
-        ));
-        let incomplete_ax = ax::QuickWindows {
-            windows: vec![quick(101, ax::QuickRole::Window)],
-            incomplete: true,
-        };
-        assert!(!recovery_unhide_allowed(
-            &clean,
-            &allowed,
-            &frames,
-            bounds,
-            Some(&incomplete_ax),
-        ));
+        for status in [
+            ax::QuickWindows {
+                windows: vec![
+                    quick(101, ax::QuickRole::Window),
+                    quick(999, ax::QuickRole::Window),
+                ],
+                incomplete: false,
+            },
+            ax::QuickWindows {
+                windows: vec![
+                    quick(101, ax::QuickRole::Window),
+                    quick(998, ax::QuickRole::Undescribed),
+                ],
+                incomplete: false,
+            },
+            ax::QuickWindows {
+                windows: vec![quick(101, ax::QuickRole::Undescribed)],
+                incomplete: false,
+            },
+            ax::QuickWindows {
+                windows: vec![quick(101, ax::QuickRole::Window)],
+                incomplete: true,
+            },
+        ] {
+            assert!(!recovery_unhide_allowed(
+                &clean,
+                &allowed,
+                &frames,
+                bounds,
+                Some(&status),
+            ));
+        }
         assert!(!recovery_unhide_allowed(
             &clean, &allowed, &frames, bounds, None,
         ));
 
-        // Complete verified coverage (plus non-window QuickRole::Other) permits unhide.
         let complete_with_other = ax::QuickWindows {
             windows: vec![
                 quick(101, ax::QuickRole::Window),
@@ -733,6 +726,7 @@ mod tests {
 
     #[test]
     fn hidden_recovery_skips_unhide_when_windowserver_has_ax_lagging_normal_window() {
+        use std::cell::Cell;
         use std::collections::HashSet;
 
         let bounds = Rect::new(1728.0, 0.0, 1280.0, 800.0);
@@ -741,10 +735,7 @@ mod tests {
         let allowed = HashSet::from([101]);
         let clean = ax::MoveAllOutcome {
             moved: vec![101],
-            failed: 0,
-            undescribed: 0,
-            unapproved: 0,
-            cancelled: false,
+            ..ax::MoveAllOutcome::default()
         };
         let frames_with_lagging = vec![(101, 0, on_display), (999, 0, on_user_screen)];
 
@@ -778,5 +769,26 @@ mod tests {
             bounds,
             Some(&ax_classified_other),
         ));
+
+        // AX IPC must run BEFORE WindowServer frame refresh so a window created
+        // during AX enumeration is observed by WindowServer and blocks unhide.
+        let ax_finished = Cell::new(false);
+        let allowed_unhide = verify_recovery_unhide_with(
+            bounds,
+            &allowed,
+            &[101],
+            || {
+                ax_finished.set(true);
+                Some(ax_lagging)
+            },
+            || {
+                assert!(
+                    ax_finished.get(),
+                    "WindowServer snapshot must run after AX quick status"
+                );
+                frames_with_lagging.clone()
+            },
+        );
+        assert!(!allowed_unhide);
     }
 }

@@ -252,16 +252,20 @@ fn evaluate_move_outcome(
             saw_window: outcome.saw_window(),
         };
     }
-    let frames = frames();
     let covered = match only_windows {
-        Some(allowed) => super::hidden_recovery::recovery_unhide_allowed(
-            outcome,
-            allowed,
-            &frames,
-            bounds,
-            ax_status().as_ref(),
-        ),
-        None => cg::all_windows_in_frames(&outcome.moved, &frames, bounds),
+        Some(allowed) => {
+            // Query AX first, then refresh WindowServer frames immediately after.
+            let status = ax_status();
+            let frames = frames();
+            super::hidden_recovery::recovery_unhide_allowed(
+                outcome,
+                allowed,
+                &frames,
+                bounds,
+                status.as_ref(),
+            )
+        }
+        None => cg::all_windows_in_frames(&outcome.moved, &frames(), bounds),
     };
     if covered {
         AttemptOutcome::Placed(outcome.moved.clone())
@@ -603,26 +607,20 @@ mod tests {
         let bounds = display_bounds();
         let frames = vec![(1, 0, on_display()), (2, 0, on_user_screen())];
 
-        // Window 1 moved onto the display, window 2 failed to move.
         let mixed = ax::MoveAllOutcome {
             moved: vec![1],
             failed: 1,
-            undescribed: 0,
-            unapproved: 0,
-            cancelled: false,
+            ..ax::MoveAllOutcome::default()
         };
         assert_eq!(
             evaluate_move_outcome(&mixed, bounds, None, || frames.clone(), || None),
             AttemptOutcome::Retry { saw_window: true }
         );
 
-        // Window 1 confirmed on display, window 2 failed AXRole lookup (undescribed).
         let with_undescribed = ax::MoveAllOutcome {
             moved: vec![1],
-            failed: 0,
             undescribed: 1,
-            unapproved: 0,
-            cancelled: false,
+            ..ax::MoveAllOutcome::default()
         };
         assert_eq!(
             evaluate_move_outcome(
