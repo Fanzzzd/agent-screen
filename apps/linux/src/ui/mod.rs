@@ -51,6 +51,12 @@ const VIEWER_WIDTH: f32 = 1040.0;
 const VIEWER_HEIGHT: f32 = 680.0;
 #[cfg(target_os = "linux")]
 const TRAY_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(target_os = "linux")]
+const WINDOW_CLOSE_SETTLE: Duration = Duration::from_millis(50);
+#[cfg(target_os = "linux")]
+const GPU_TEARDOWN_WAIT_MAX: Duration = Duration::from_millis(1000);
+#[cfg(target_os = "linux")]
+const GPU_TEARDOWN_POLL: Duration = Duration::from_millis(10);
 
 /// Startup behavior options for the Linux desktop shell.
 #[cfg(target_os = "linux")]
@@ -62,7 +68,7 @@ pub(crate) struct DesktopOptions {
 
 #[cfg(target_os = "linux")]
 enum UiEvent {
-    DisplaysChanged(Vec<UiDisplaySnapshot>),
+    DisplaysChanged,
     OpenViewer(Option<DisplayId>),
     Quit,
 }
@@ -73,6 +79,7 @@ struct ShellState {
     rt: tokio::runtime::Handle,
     viewer: Option<WindowHandle<Viewer>>,
     overlay: Option<WindowHandle<PeekOverlay>>,
+    last_displays: Option<Vec<UiDisplaySnapshot>>,
     layer_shell_supported: bool,
     open_viewer_tx: mpsc::UnboundedSender<Option<DisplayId>>,
 }
@@ -128,7 +135,15 @@ impl ShellState {
         }
     }
 
-    async fn sync_displays(&mut self, displays: Vec<UiDisplaySnapshot>, cx: &mut AsyncApp) {
+    async fn sync_displays(&mut self, cx: &mut AsyncApp) {
+        let displays = self.core.ui_snapshots();
+        let overlay_in_sync =
+            displays.is_empty() || self.overlay.is_some() || !self.layer_shell_supported;
+        if self.last_displays.as_ref() == Some(&displays) && overlay_in_sync {
+            return;
+        }
+        self.last_displays = Some(displays.clone());
+
         let should_open_overlay = cx.update(|cx| {
             if let Some(handle) = self.viewer {
                 let ok = handle.update(cx, |view, window, cx| {
@@ -185,12 +200,12 @@ impl ShellState {
         }
     }
 
-    fn shutdown(&mut self, cx: &mut AsyncApp) {
+    async fn shutdown(&mut self, cx: &mut AsyncApp) {
         cx.update(|cx| {
             if let Some(handle) = self.viewer.take() {
                 handle
-                    .update(cx, |view, window, cx| {
-                        view.prepare_close(window, cx);
+                    .update(cx, |view, window, _| {
+                        view.prepare_close();
                         window.remove_window();
                     })
                     .ok();
@@ -200,8 +215,19 @@ impl ShellState {
                     .update(cx, |_, window, _| window.remove_window())
                     .ok();
             }
-            cx.quit();
+            // Close any remaining GPUI windows before quitting so no
+            // WaylandWindow outlives WaylandConnection when App drops.
+            for window in cx.windows() {
+                window
+                    .update(cx, |_, window, _| window.remove_window())
+                    .ok();
+            }
         });
+        // Let GPUI's foreground executor run WaylandWindow::drop's deferred
+        // `close()` tasks and flush Wayland destroy requests before stopping
+        // the event loop.
+        cx.background_executor().timer(WINDOW_CLOSE_SETTLE).await;
+        cx.update(|cx| cx.quit());
     }
 }
 
@@ -250,6 +276,7 @@ pub(crate) fn run_desktop(
             rt: rt_handle,
             viewer: None,
             overlay: None,
+            last_displays: None,
             layer_shell_supported,
             open_viewer_tx,
         };
@@ -257,20 +284,17 @@ pub(crate) fn run_desktop(
             if opts.open_viewer_on_start {
                 shell.open_or_focus_viewer(None, cx).await;
             }
-            let initial = shell.core.ui_snapshots();
-            if !initial.is_empty() {
-                shell.sync_displays(initial, cx).await;
-            }
+            shell.sync_displays(cx).await;
             while let Some(event) = ui_rx.recv().await {
                 match event {
-                    UiEvent::DisplaysChanged(displays) => {
-                        shell.sync_displays(displays, cx).await;
+                    UiEvent::DisplaysChanged => {
+                        shell.sync_displays(cx).await;
                     }
                     UiEvent::OpenViewer(id) => {
                         shell.open_or_focus_viewer(id, cx).await;
                     }
                     UiEvent::Quit => {
-                        shell.shutdown(cx);
+                        shell.shutdown(cx).await;
                         break;
                     }
                 }
@@ -279,6 +303,7 @@ pub(crate) fn run_desktop(
         .detach();
     });
 
+    wait_for_gpu_teardown_threads();
     shutdown.cancel();
 }
 
@@ -327,7 +352,6 @@ fn spawn_bridge(
         for snap in &initial_snaps {
             seen_help.insert(snap.id, snap.help_reason.clone());
         }
-        ui_tx.send(UiEvent::DisplaysChanged(initial_snaps)).ok();
 
         loop {
             tokio::select! {
@@ -346,7 +370,7 @@ fn spawn_bridge(
                         break;
                     }
                     let snaps = core.ui_snapshots();
-                    ui_tx.send(UiEvent::DisplaysChanged(snaps.clone())).ok();
+                    ui_tx.send(UiEvent::DisplaysChanged).ok();
                     notify_new_help_requests(&snaps, &mut seen_help);
                     if let Some(ref handle) = tray {
                         tokio::select! {
@@ -464,4 +488,68 @@ fn notify_new_help_requests(
         seen.insert(snap.id, snap.help_reason.clone());
     }
     seen.retain(|id, _| snaps.iter().any(|s| s.id == *id));
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_gpu_teardown_thread(comm: &str) -> bool {
+    let name = comm.trim();
+    name == "wgpu-atlas-recl" || name.starts_with("llvmpipe-") || name.contains(":disk$")
+}
+
+/// Wait briefly after GPUI exits for detached GPU teardown threads to finish.
+///
+/// GPUI's `WgpuAtlas` spawns a detached `wgpu-atlas-reclaim` thread holding an
+/// `Arc<wgpu::Device>` that sleeps up to 250 ms between polls and is not joined
+/// on drop. Letting `main()` return into `libc::exit` while that thread still
+/// holds or destroys a Mesa `lavapipe` device races with `libLLVM` / Mesa
+/// process-exit destructors and can `SIGSEGV`.
+#[cfg(target_os = "linux")]
+fn wait_for_gpu_teardown_threads() {
+    let deadline = std::time::Instant::now() + GPU_TEARDOWN_WAIT_MAX;
+    loop {
+        let active = active_gpu_teardown_threads();
+        if active.is_empty() {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            tracing::warn!(
+                threads = ?active,
+                "GPU teardown threads still active after {} ms; continuing exit",
+                GPU_TEARDOWN_WAIT_MAX.as_millis()
+            );
+            return;
+        }
+        std::thread::sleep(GPU_TEARDOWN_POLL);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn active_gpu_teardown_threads() -> Vec<String> {
+    let Ok(entries) = fs_err::read_dir("/proc/self/task") else {
+        return Vec::new();
+    };
+    let mut active = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(comm) = fs_err::read_to_string(entry.path().join("comm")) else {
+            continue;
+        };
+        if is_gpu_teardown_thread(&comm) {
+            active.push(comm.trim().to_owned());
+        }
+    }
+    active
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_gpu_teardown_thread;
+
+    #[test]
+    fn recognizes_gpu_teardown_thread_names() {
+        assert!(is_gpu_teardown_thread("wgpu-atlas-recl\n"));
+        assert!(is_gpu_teardown_thread("llvmpipe-0\n"));
+        assert!(is_gpu_teardown_thread("agent-s:disk$0\n"));
+        assert!(!is_gpu_teardown_thread("tokio-rt-worker\n"));
+        assert!(!is_gpu_teardown_thread("Worker-0\n"));
+    }
 }

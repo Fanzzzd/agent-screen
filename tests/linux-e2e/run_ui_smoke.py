@@ -13,6 +13,7 @@ Verifies on a real simulated host Sway compositor:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import signal
@@ -118,13 +119,19 @@ def run_ui_smoke(binary: Path) -> None:
         )
 
         focused = None
+        last_sway_err: str | None = None
         for _ in range(100):
-            focused = find_focused_app(run_swaymsg(host_sway_sock, "-t", "get_tree"))
+            try:
+                focused = find_focused_app(run_swaymsg(host_sway_sock, "-t", "get_tree"))
+            except (subprocess.CalledProcessError, json.JSONDecodeError) as err:
+                last_sway_err = str(err)
+                time.sleep(0.1)
+                continue
             if focused and "TextEditor" in focused:
                 break
             time.sleep(0.1)
         if not focused or "TextEditor" not in focused:
-            fail(f"host user app did not focus: {focused}")
+            fail(f"host user app did not focus: {focused} (last swaymsg error: {last_sway_err})")
         log(f"   Host focused app before Agent Screen: {focused}")
 
         log(f"3. Starting agent-screen-linux desktop shell (Vulkan ICD: {lavapipe})...")

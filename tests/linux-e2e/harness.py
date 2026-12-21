@@ -164,6 +164,7 @@ class UserDesktopSim:
         self.rt = Path(tempfile.mkdtemp(prefix="as-user-sim-"))
         os.chmod(self.rt, 0o700)
         self.procs: list[subprocess.Popen[bytes]] = []
+        self._temp_logs: list = []
         self.swaysock = self.rt / "sway-ipc.sock"
         self.wayland_display: str | None = None
         self.dbus_address: str | None = None
@@ -204,18 +205,27 @@ class UserDesktopSim:
         )
         self.procs.append(sway)
 
-        deadline = time.time() + 10
-        while time.time() < deadline:
-            if self.swaysock.exists():
+        deadline = time.monotonic() + 10.0
+        last_sway_err: str | None = None
+        sway_ready = False
+        while time.monotonic() < deadline:
+            if sway.poll() is not None:
+                fail(f"simulated user sway exited early (rc={sway.returncode})")
+            if self.swaysock.exists() and not self.wayland_display:
                 for p in self.rt.iterdir():
                     if p.name.startswith("wayland-") and not p.name.endswith(".lock"):
                         self.wayland_display = p.name
                         break
             if self.wayland_display:
-                break
+                try:
+                    run_swaymsg(self.swaysock, "-t", "get_tree")
+                    sway_ready = True
+                    break
+                except (subprocess.CalledProcessError, json.JSONDecodeError) as err:
+                    last_sway_err = str(err)
             time.sleep(0.1)
-        if not self.wayland_display:
-            fail("simulated user sway failed to start")
+        if not self.wayland_display or not sway_ready:
+            fail(f"simulated user sway failed to start (last error: {last_sway_err})")
 
         uenv = self.env()
         uenv["GSK_RENDERER"] = "cairo"
@@ -228,32 +238,76 @@ class UserDesktopSim:
         )
         self.procs.append(host_app)
 
-        deadline = time.time() + 15
-        while time.time() < deadline:
-            fid = self.get_focused_window_id()
+        deadline = time.monotonic() + 15.0
+        last_focus_err: str | None = None
+        while time.monotonic() < deadline:
+            if sway.poll() is not None:
+                fail(f"simulated user sway exited while waiting for host window (rc={sway.returncode})")
+            if host_app.poll() is not None:
+                fail(f"simulated user host window ({host_cmd[0]}) exited early (rc={host_app.returncode})")
+            try:
+                fid = self.get_focused_window_id()
+            except (subprocess.CalledProcessError, json.JSONDecodeError) as err:
+                last_focus_err = str(err)
+                time.sleep(0.15)
+                continue
             if fid is not None:
                 self.focused_id = fid
                 break
             time.sleep(0.15)
         if self.focused_id is None:
-            fail(f"simulated user host window ({host_cmd[0]}) never focused")
+            fail(
+                f"simulated user host window ({host_cmd[0]}) never focused "
+                f"(last swaymsg error: {last_focus_err})"
+            )
 
+        wl_copy_stderr = tempfile.TemporaryFile(mode="w+b")
+        self._temp_logs.append(wl_copy_stderr)
         wl_copy = subprocess.Popen(
             ["wl-copy", "--foreground"],
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=wl_copy_stderr,
             env=uenv,
         )
         assert wl_copy.stdin is not None
         wl_copy.stdin.write(self.sentinel.encode())
         wl_copy.stdin.close()
         self.procs.append(wl_copy)
-        time.sleep(0.3)
 
-        got = self.get_clipboard()
-        if got != self.sentinel:
-            fail(f"user clipboard setup failed: expected {self.sentinel!r}, got {got!r}")
+        def read_wl_copy_stderr() -> str:
+            wl_copy_stderr.flush()
+            wl_copy_stderr.seek(0)
+            return wl_copy_stderr.read().decode("utf-8", errors="replace").strip()
+
+        got: str | None = None
+        last_clip_err: str | None = None
+        deadline = time.monotonic() + 10.0
+        while True:
+            if wl_copy.poll() is not None:
+                err_out = read_wl_copy_stderr()
+                fail(
+                    f"wl-copy exited early (rc={wl_copy.returncode}) before user clipboard was ready"
+                    + (f": {err_out}" if err_out else "")
+                )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                err_out = read_wl_copy_stderr()
+                fail(
+                    f"timed out waiting for user clipboard sentinel {self.sentinel!r} "
+                    f"(last value={got!r}, last wl-paste error={last_clip_err!r}, "
+                    f"wl-copy stderr={err_out!r})"
+                )
+            try:
+                got = self.get_clipboard(timeout=min(5.0, remaining))
+                if got == self.sentinel:
+                    break
+            except subprocess.CalledProcessError as err:
+                stderr_txt = (err.stderr or b"").decode("utf-8", errors="replace").strip()
+                last_clip_err = f"rc={err.returncode} stderr={stderr_txt!r}"
+                if err.returncode != 1:
+                    raise
+            time.sleep(0.05)
         log(
             f"Simulated user desktop ready: display={self.wayland_display} "
             f"app={host_cmd[0]} focused_window={self.focused_id} clipboard=OK"
@@ -282,11 +336,12 @@ class UserDesktopSim:
 
         return walk(tree)
 
-    def get_clipboard(self) -> str:
+    def get_clipboard(self, timeout: float = 5.0) -> str:
         out = subprocess.check_output(
             ["wl-paste", "--no-newline"],
             env=self.env(),
-            timeout=5,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
         )
         return out.decode("utf-8", errors="replace")
 
@@ -307,6 +362,12 @@ class UserDesktopSim:
         for p in reversed(self.procs):
             if p.poll() is None:
                 p.kill()
+        for fh in self._temp_logs:
+            try:
+                fh.close()
+            except OSError:
+                pass
+        self._temp_logs.clear()
         shutil.rmtree(self.rt, ignore_errors=True)
 
 

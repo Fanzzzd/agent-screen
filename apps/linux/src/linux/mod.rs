@@ -69,6 +69,11 @@ impl RawFrame {
         }
         out
     }
+
+    /// Return `true` when two frames have identical dimensions and RGB pixel payloads.
+    pub(crate) fn same_pixels(&self, other: &Self) -> bool {
+        self.width == other.width && self.height == other.height && self.rgb == other.rgb
+    }
 }
 
 /// Encoded image ready to return over the control socket.
