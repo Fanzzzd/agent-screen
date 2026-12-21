@@ -1,5 +1,5 @@
 ---
-default: patch
+default: minor
 ---
 
-Agent Screen can now ask OmniWM to leave Agent Displays and their windows alone through OmniWM's External Claims setting. Agent Screen reserves each display before creating it and claims each window before moving it. It releases the claim after the window returns to your screen. Enable External Claims in OmniWM's Advanced settings. No helper app or AeroSpace installation is needed.
+Agent Screen now supports OmniWM through OmniWM's **External Claims** setting (**Advanced** settings), without a helper app or AeroSpace installation. Agent Screen reserves each Agent Display before creating it, claims windows before moving them, keeps cold-launched apps hidden until their windows are confirmed on the Agent Display (with deadline recovery and `list_windows` recovery instructions for unresponsive apps), and releases claims when windows return or a display ends. AeroSpace claims continue to work independently alongside OmniWM.

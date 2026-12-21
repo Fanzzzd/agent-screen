@@ -1,12 +1,36 @@
 # Agent Screen with OmniWM
 
-OmniWM can leave Agent Screen's displays and their windows alone through its
-External Claims setting. No helper app, AeroSpace installation, or AeroSpace
-configuration is needed.
+OmniWM pairs cleanly with Agent Screen through an explicit external-claims
+handshake for Agent Displays and their windows. While OmniWM manages your own
+displays and workspaces as usual, it leaves Agent Screen's displays and agent
+windows alone with no helper app, AeroSpace installation, or custom rules.
 
-Turn on **External Claims** in OmniWM's **Advanced** settings. In Agent Screen,
-Settings > Displays > Keep OmniWM Off Agent Displays shows **On** once OmniWM
-advertises the capability. It shows **Off** while the setting is disabled.
+## Installing OmniWM (until upstream #1603 merges)
+
+External Claims support is proposed upstream in
+[OmniNull/OmniWM#1603](https://github.com/OmniNull/OmniWM/pull/1603). Until
+that pull request merges and ships in an official OmniWM release, install the
+temporary preview build from
+[Fanzzzd/OmniWM v0.9.6-agent-screen-preview.1](https://github.com/Fanzzzd/OmniWM/releases/tag/v0.9.6-agent-screen-preview.1):
+
+1. Download `OmniWM.app` from the preview release and move it to
+   `/Applications/OmniWM.app`.
+2. Because this temporary preview build uses ad-hoc signing, clear macOS's
+   quarantine attribute before launching it:
+
+   ```sh
+   xattr -dr com.apple.quarantine /Applications/OmniWM.app
+   ```
+
+3. Open OmniWM and turn on **Settings > Advanced > External Claims**.
+4. In Agent Screen, check that **Settings > Displays > Keep OmniWM Off Agent
+   Displays** shows **On** (it shows **Off** while the setting is disabled).
+
+Once [OmniNull/OmniWM#1603](https://github.com/OmniNull/OmniWM/pull/1603) ships
+in an official release, replace the preview build with official OmniWM and keep
+**External Claims** enabled.
+
+## How it works
 
 Agent Screen reserves each Agent Display before creating it, waits for OmniWM
 to apply the reservation, and confirms the display by its ID and UUID. It
