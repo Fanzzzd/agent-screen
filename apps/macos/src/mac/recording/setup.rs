@@ -1,7 +1,9 @@
 use super::PartialFiles;
+use super::privacy_runtime;
 use agent_screen_model::model::DisplayId;
 use agent_screen_model::recording_playback::{self, Size};
 use fs_err::os::unix::fs::OpenOptionsExt as _;
+use screencapturekit::prelude::*;
 use screencapturekit::recording_output::{
     SCRecordingOutputCodec, SCRecordingOutputConfiguration, SCRecordingOutputFileType,
 };
@@ -124,6 +126,43 @@ pub(super) fn open_timeline(
     .map_err(|e| e.to_string())?;
     writer.flush().map_err(|e| e.to_string())?;
     Ok((writer, partial))
+}
+
+pub(super) fn initial_video_stream(
+    id: DisplayId,
+    pixels: (u32, u32),
+    redacted: &SCContentFilter,
+    started_redacted: bool,
+) -> Result<SCStream, String> {
+    let filter = if started_redacted {
+        redacted.clone()
+    } else {
+        crate::mac::screenshot::filter(id)?.0
+    };
+    let configuration = SCStreamConfiguration::new()
+        .with_width(pixels.0)
+        .with_height(pixels.1)
+        .with_pixel_format(PixelFormat::BGRA)
+        .with_minimum_frame_interval(&CMTime::new(1, 30))
+        .with_shows_cursor(false)
+        .with_queue_depth(6);
+    SCStream::new(&filter, &configuration).map_err(|e| e.to_string())
+}
+
+pub(super) fn apply_pre_start_privacy(
+    id: DisplayId,
+    stream: &SCStream,
+    redacted: &SCContentFilter,
+    started_redacted: &mut bool,
+) -> Result<u64, String> {
+    let snap = privacy_runtime::snapshot(id);
+    if !*started_redacted && snap.active {
+        stream
+            .update_content_filter(redacted)
+            .map_err(|e| format!("Takeover privacy blackout before recording start failed: {e}"))?;
+        *started_redacted = true;
+    }
+    Ok(snap.epoch)
 }
 
 /// Local time as 2026-10-15 02-30-05, for file names.

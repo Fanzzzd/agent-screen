@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod completion;
+mod late;
 mod lifecycle;
 mod privacy;
 mod privacy_runtime;

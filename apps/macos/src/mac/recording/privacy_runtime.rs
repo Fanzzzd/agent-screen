@@ -8,6 +8,7 @@ use screencapturekit::prelude::*;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::time::Duration;
 
 /// Bounded wait for synchronous Takeover blackout before Takeover input
@@ -24,6 +25,85 @@ pub(super) struct PrivacyTargets {
 
 static PRIVACY: PrivacyTracker = PrivacyTracker::new();
 static PRIVACY_TARGETS: Mutex<BTreeMap<u64, PrivacyTargets>> = Mutex::new(BTreeMap::new());
+
+const MAX_PENDING_FAIL_CLOSED_STOPS: usize = 64;
+
+struct FailClosedStopJob {
+    video_stream: SCStream,
+    sound: Option<SoundControl>,
+}
+
+struct FailClosedStopWorker {
+    tx: Option<mpsc::Sender<FailClosedStopJob>>,
+    pending: Vec<FailClosedStopJob>,
+}
+
+static FAIL_CLOSED_STOP_WORKER: Mutex<FailClosedStopWorker> = Mutex::new(FailClosedStopWorker {
+    tx: None,
+    pending: Vec::new(),
+});
+
+fn enqueue_fail_closed_stop(id: DisplayId, video_stream: SCStream, sound: Option<SoundControl>) {
+    let mut job = Some(FailClosedStopJob {
+        video_stream,
+        sound,
+    });
+    let mut evicted = None;
+    {
+        let mut worker = FAIL_CLOSED_STOP_WORKER.lock();
+        if worker.tx.is_none() {
+            let (tx, rx) = mpsc::channel::<FailClosedStopJob>();
+            match std::thread::Builder::new()
+                .name("recording-fail-closed-stop".into())
+                .spawn(move || {
+                    while let Ok(next) = rx.recv() {
+                        let _ = stop_stream(&next.video_stream);
+                        if let Some(sound) = next.sound {
+                            sound.stop_capture_stream();
+                        }
+                    }
+                }) {
+                Ok(_) => worker.tx = Some(tx),
+                Err(error) => {
+                    tracing::warn!(
+                        "recording of display {id}: failed to spawn fail-closed stop worker ({error}); retaining already-unlinked targets without blocking caller"
+                    );
+                }
+            }
+        }
+        if let Some(tx) = worker.tx.clone() {
+            let pending = std::mem::take(&mut worker.pending);
+            let mut failed = Vec::new();
+            let mut disconnected = false;
+            for old in pending {
+                if disconnected {
+                    failed.push(old);
+                } else if let Err(mpsc::SendError(old)) = tx.send(old) {
+                    disconnected = true;
+                    failed.push(old);
+                }
+            }
+            if !disconnected
+                && let Some(current) = job.take()
+                && let Err(mpsc::SendError(current)) = tx.send(current)
+            {
+                disconnected = true;
+                job = Some(current);
+            }
+            if disconnected {
+                worker.tx = None;
+                worker.pending = failed;
+            }
+        }
+        if let Some(retained) = job {
+            if worker.pending.len() >= MAX_PENDING_FAIL_CLOSED_STOPS {
+                evicted = Some(worker.pending.remove(0));
+            }
+            worker.pending.push(retained);
+        }
+    }
+    drop(evicted);
+}
 
 #[must_use]
 pub(super) struct PendingPrivacyDrain(Option<DisplayId>);
@@ -142,6 +222,7 @@ pub(super) fn confirm_for_promote(id: DisplayId, token: u64) -> Result<(), Strin
 pub(super) fn fail_closed_on_stop_failure(id: DisplayId, token: u64, reason: &str) {
     let _ = PRIVACY.mark_compromised(id, token, reason.to_string());
     fail_closed_privacy(id, token, reason);
+    PRIVACY.mark_fail_closed_handled(id, token);
 }
 
 #[cfg(test)]
@@ -150,11 +231,22 @@ pub(super) fn is_attached(id: DisplayId, token: u64) -> bool {
 }
 
 #[cfg(test)]
+pub(super) fn compromise_reason(id: DisplayId, token: u64) -> Option<String> {
+    PRIVACY.compromise_reason(id, token)
+}
+
+#[cfg(test)]
 pub(super) fn test_attach_token(id: DisplayId, token: u64) {
     let epoch = PRIVACY.snapshot(id).epoch;
     PRIVACY
         .try_attach_recording(id, token, false, epoch)
         .unwrap();
+}
+
+#[cfg(test)]
+pub(super) fn test_clear_display(id: DisplayId, token: u64) {
+    let _ = detach_recording(id, token);
+    PRIVACY.clear_display(id);
 }
 
 pub(super) fn detach_recording(id: DisplayId, token: u64) -> Option<String> {
@@ -181,12 +273,28 @@ impl PrivacyDetachGuard {
         }
     }
 
+    pub(super) const fn id(&self) -> DisplayId {
+        self.id
+    }
+
+    pub(super) const fn token(&self) -> u64 {
+        self.token
+    }
+
     pub(super) const fn is_detached(&self) -> bool {
         self.detached
     }
 
     pub(super) fn disarm(&mut self) {
         self.detached = true;
+    }
+
+    pub(super) fn take(&mut self) -> Option<Self> {
+        if self.detached {
+            return None;
+        }
+        self.detached = true;
+        Some(Self::new(self.id, self.token))
     }
 
     pub(super) fn detach_now(&mut self) -> Option<String> {
@@ -262,27 +370,10 @@ pub(super) fn fail_closed_privacy(id: DisplayId, token: u64, reason: &str) {
         },
         || {
             // Offload potentially blocking native `SCStream::stop_capture`
-            // teardown so synchronous fail-closed paths (including
-            // `wait_for_blackout`) never block Takeover past the 2 s budget.
-            let stop_video = video.stream.clone();
-            let stop_sound = sound.clone();
-            let spawned = std::thread::Builder::new()
-                .name(format!("recording-fail-closed-stop-{id}"))
-                .spawn(move || {
-                    let _ = stop_stream(&stop_video);
-                    if let Some(sound) = stop_sound {
-                        sound.stop_capture_stream();
-                    }
-                });
-            if spawned.is_err() {
-                tracing::warn!(
-                    "recording of display {id}: failed to spawn fail-closed stop thread; stopping inline"
-                );
-                let _ = stop_stream(&video.stream);
-                if let Some(sound) = &sound {
-                    sound.stop_capture_stream();
-                }
-            }
+            // teardown to the shared background worker so synchronous
+            // fail-closed paths (including `wait_for_blackout`) never block
+            // Takeover past the 2 s budget, even if spawning fails.
+            enqueue_fail_closed_stop(id, video.stream.clone(), sound.clone());
         },
     );
 }

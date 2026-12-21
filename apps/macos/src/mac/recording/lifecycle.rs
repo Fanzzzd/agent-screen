@@ -8,7 +8,8 @@ use super::privacy_runtime::{
     self, PrivacyDetachGuard, PrivacyTargets, discard_compromised_file, redacted_filter,
 };
 use super::setup::{
-    abandon_timeline, capture_pixels, file_names, open_timeline, output_configuration,
+    abandon_timeline, apply_pre_start_privacy, capture_pixels, file_names, initial_video_stream,
+    open_timeline, output_configuration,
 };
 use super::sound::{Sound, finish_sound, start_sound, stop_sound_stream};
 use super::state::{Finishing, PromoteError};
@@ -56,43 +57,6 @@ pub(super) struct Recording {
 }
 
 const CANCELLED: &str = "the recording was cancelled before it started";
-
-fn initial_video_stream(
-    id: DisplayId,
-    pixels: (u32, u32),
-    redacted: &SCContentFilter,
-    started_redacted: bool,
-) -> Result<SCStream, String> {
-    let filter = if started_redacted {
-        redacted.clone()
-    } else {
-        crate::mac::screenshot::filter(id)?.0
-    };
-    let configuration = SCStreamConfiguration::new()
-        .with_width(pixels.0)
-        .with_height(pixels.1)
-        .with_pixel_format(PixelFormat::BGRA)
-        .with_minimum_frame_interval(&CMTime::new(1, 30))
-        .with_shows_cursor(false)
-        .with_queue_depth(6);
-    SCStream::new(&filter, &configuration).map_err(|e| e.to_string())
-}
-
-fn apply_pre_start_privacy(
-    id: DisplayId,
-    stream: &SCStream,
-    redacted: &SCContentFilter,
-    started_redacted: &mut bool,
-) -> Result<u64, String> {
-    let snap = privacy_runtime::snapshot(id);
-    if !*started_redacted && snap.active {
-        stream
-            .update_content_filter(redacted)
-            .map_err(|e| format!("Takeover privacy blackout before recording start failed: {e}"))?;
-        *started_redacted = true;
-    }
-    Ok(snap.epoch)
-}
 
 fn register_pre_start_privacy(
     (id, token): (DisplayId, u64),
@@ -396,23 +360,26 @@ fn begin_sound_stop(sound: Sound) -> SoundHandoffSlot {
             let (lock, cv) = &*worker_slot;
             let abandoned = {
                 let mut state = lock.lock();
-                if let SoundHandoff::Abandoned = *state {
-                    Some(stopped)
+                if let SoundHandoff::Abandoned(privacy) = &mut *state {
+                    Some((stopped, privacy.take()))
                 } else {
                     *state = SoundHandoff::Ready(stopped);
                     cv.notify_all();
                     None
                 }
             };
-            if let Some(orphaned) = abandoned {
-                // `finish()` already timed out waiting for sound stop; arm
-                // delegate-confirmed unlink BEFORE dropping `stop_guard`
-                // so `in_flight` never dips to 0 during handoff.
+            if let Some((orphaned, abandoned_privacy)) = abandoned {
+                // `finish()` already timed out waiting for sound stop;
+                // immediately arm+unlink and hold any retained privacy guard
+                // BEFORE dropping `stop_guard` so `in_flight` never dips to 0.
+                discard_compromised_file(&orphaned.file, &orphaned.cb_handle);
+                let detach =
+                    abandoned_privacy.map(|(id, token)| PrivacyDetachGuard::new(id, token));
                 defer_unlink_after_terminal(
                     orphaned.finished,
                     orphaned.file,
                     orphaned.cb_handle,
-                    None,
+                    detach,
                 );
             }
             drop(stop_guard);
@@ -504,26 +471,39 @@ fn finalize_sound_and_timeline(
         done.sound_problem = Some("the sound stream didn't start".into());
         return;
     };
-    let claimed = claim_sound_handoff(&slot, problem.is_none());
+    let abandoned_privacy = (!detach.is_detached()).then_some((id, token));
+    let claimed = claim_sound_handoff(&slot, problem.is_none(), abandoned_privacy);
     let sound_unconfirmed = claimed.as_ref().is_none_or(|s| !s.capture_stop_confirmed);
-    if sound_unconfirmed {
-        privacy_runtime::fail_closed_on_stop_failure(
-            id,
-            token,
-            "recording sound capture did not confirm stop; recording discarded to protect privacy",
-        );
-    }
+    let mut sound_detach = None;
+    let unconfirmed_reason = if sound_unconfirmed {
+        let reason =
+            "recording sound capture did not confirm stop; recording discarded to protect privacy";
+        privacy_runtime::fail_closed_on_stop_failure(id, token, reason);
+        if claimed.is_some() {
+            sound_detach = detach.take();
+        } else {
+            detach.disarm();
+        }
+        Some(reason.to_string())
+    } else {
+        None
+    };
     let late_tracker = if sound_unconfirmed {
         None
     } else {
         detach.detach_now()
     };
-    if let Some(reason) = privacy_failure.lock().clone().or(late_tracker) {
+    if let Some(reason) = privacy_failure
+        .lock()
+        .clone()
+        .or(late_tracker)
+        .or(unconfirmed_reason)
+    {
         super::discard(&done.video);
         write_timeline_footer(writer, &done.video, done.seconds, false);
         done.sound_problem = claimed.map_or_else(
             || Some("the sound stream took too long to stop".into()),
-            |sound| finish_sound(sound, &done.video, video_began, false).2,
+            |sound| finish_sound(sound, &done.video, video_began, false, sound_detach).2,
         );
         done.problem = Some(reason);
         return;
@@ -535,7 +515,7 @@ fn finalize_sound_and_timeline(
         !timeline_failed && problem.is_none(),
     );
     let (heard, left_out, sound_problem) = match claimed {
-        Some(sound) => finish_sound(sound, &done.video, video_began, problem.is_none()),
+        Some(sound) => finish_sound(sound, &done.video, video_began, problem.is_none(), None),
         None => (
             Vec::new(),
             Vec::new(),
@@ -656,8 +636,8 @@ pub(super) fn finish(mut active: Finishing<'_, Recording>) -> Done {
                     id,
                     done,
                     (finished, cb_handle, writer),
-                    (timeline_failed, sound_handoff),
-                    (detach, privacy_failure),
+                    sound_handoff,
+                    detach,
                 );
             }
             discard_compromised_file(&done.video, &cb_handle);
@@ -692,9 +672,12 @@ fn defer_timeout_video(
         CallbackHandle,
         BufWriter<std::fs::File>,
     ),
-    (timeline_failed, sound_handoff): (bool, Option<SoundHandoffSlot>),
-    (detach, privacy_failure): (PrivacyDetachGuard, Arc<Mutex<Option<String>>>),
+    sound_handoff: Option<SoundHandoffSlot>,
+    detach: PrivacyDetachGuard,
 ) -> Done {
+    // Immediately arm delegate deletion AND synchronously unlink the timed-out
+    // video BEFORE entering the deferred wait.
+    discard_compromised_file(&done.video, &cb_handle);
     done.sound_problem = Some(if sound_handoff.is_some() {
         "audio omitted because the video took more than 5 s to finish writing".into()
     } else {
@@ -706,13 +689,11 @@ fn defer_timeout_video(
         done.video.clone(),
         writer,
         done.seconds,
-        timeline_failed,
         sound_handoff,
         detach,
-        privacy_failure,
     );
     tracing::info!(
-        "recorded display {id}: {:.1} s, {} actions (video finalizing in background), {}",
+        "recorded display {id}: {:.1} s, {} actions (video timed out; cleaning up in background), {}",
         done.seconds,
         done.actions,
         done.video.display()

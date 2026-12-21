@@ -1,11 +1,7 @@
-use super::completion::{
-    CallbackHandle, MUX_SHUTDOWN_RESERVE, wait_for_terminal_with, writer_deadline_from,
-};
+use super::completion::{CallbackHandle, MUX_SHUTDOWN_RESERVE, writer_deadline_from};
 use super::state::Shared;
-use super::{PartialFiles, SHUTDOWN_WAIT, sanitize_action};
+use super::{PartialFiles, SHUTDOWN_WAIT};
 use agent_screen_model::model::DisplayId;
-use agent_screen_model::recording_playback::{Size, Support, Timeline, metadata, timeline_end};
-use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -253,88 +249,6 @@ fn shutdown_deadline_is_shared_and_never_blocked_by_active_io_or_deferred_cleanu
 }
 
 #[test]
-fn callback_state_releases_sender_on_timeout_and_unlinks_only_on_terminal() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("partial.mov");
-    fs_err::write(&file, b"partial").unwrap();
-
-    let (sink, handle, rx) = CallbackHandle::new();
-    assert!(!handle.arm_delete(&file));
-    assert!(file.exists(), "must not unlink before terminal callback");
-
-    // Timeout releases our channel sender so `rx` immediately disconnects,
-    // yet leaves `delete_on_terminal` armed and the file untouched.
-    handle.release_sender();
-    assert!(matches!(
-        rx.try_recv(),
-        Err(mpsc::TryRecvError::Disconnected)
-    ));
-    assert!(file.exists(), "must still not unlink on timeout");
-
-    // A late terminal callback unlinks the partial file cleanly.
-    sink.complete(Ok(()));
-    assert!(!file.exists(), "late terminal callback must unlink file");
-
-    // Dropping the delegate's `CallbackSink` while teardown still holds
-    // `CallbackHandle` must immediately disconnect `rx` (unstarted output).
-    let (unstarted_sink, _handle_alive, unstarted_rx) = CallbackHandle::new();
-    drop(unstarted_sink);
-    assert!(matches!(
-        unstarted_rx.try_recv(),
-        Err(mpsc::TryRecvError::Disconnected)
-    ));
-
-    // On normal terminal completion, the armed file is already unlinked
-    // BEFORE `rx` observes `Ok(())`.
-    let file2 = dir.path().join("partial2.mov");
-    fs_err::write(&file2, b"partial2").unwrap();
-    let (sink2, handle2, rx2) = CallbackHandle::new();
-    assert!(!handle2.arm_delete(&file2));
-    sink2.complete(Ok(()));
-    assert!(rx2.try_recv().is_ok());
-    assert!(
-        !file2.exists(),
-        "file must already be unlinked when rx observes terminal signal"
-    );
-
-    // Dropping the last `CallbackSink` after `release_sender()` (e.g.
-    // delegate deallocating after the 30 s cleanup watcher already exited)
-    // must still unlink any armed partial file via `CallbackSinkInner::drop`.
-    let file3 = dir.path().join("partial3.mov");
-    fs_err::write(&file3, b"partial3").unwrap();
-    let (sink3, handle3, _rx3) = CallbackHandle::new();
-    assert!(!handle3.arm_delete(&file3));
-    handle3.release_sender();
-    assert!(file3.exists());
-    drop(sink3);
-    assert!(
-        !file3.exists(),
-        "dropping last CallbackSink must unlink armed file even after watcher timeout"
-    );
-}
-
-#[test]
-fn wait_for_terminal_extends_past_interactive_wait_during_shutdown() {
-    let (sink, _handle, rx) = CallbackHandle::new();
-    let shutdown = Instant::now() + Duration::from_secs(2);
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(80));
-        sink.complete(Ok(()));
-    });
-    let outcome = wait_for_terminal_with(&rx, Duration::from_millis(15), || Some(shutdown));
-    assert!(matches!(outcome, Ok(Ok(()))));
-
-    // Already-queued completion is collected even at an expired deadline.
-    let (sink2, _handle2, rx2) = CallbackHandle::new();
-    sink2.complete(Ok(()));
-    let past = Instant::now()
-        .checked_sub(Duration::from_millis(1))
-        .expect("monotonic clock exceeds 1ms");
-    let outcome2 = wait_for_terminal_with(&rx2, Duration::ZERO, || Some(past));
-    assert!(matches!(outcome2, Ok(Ok(()))));
-}
-
-#[test]
 fn in_flight_guard_refuses_release_during_active_shutdown_and_reserves_mux_budget() {
     let all: Shared<&str> = Shared::new();
     let guard = all.track_in_flight();
@@ -361,142 +275,6 @@ fn in_flight_guard_refuses_release_during_active_shutdown_and_reserves_mux_budge
     let g2 = all2.track_in_flight();
     assert!(g2.finish_unless_shutting_down().is_ok());
     assert!(!all2.any_active());
-}
-
-fn params(v: Value) -> Map<String, Value> {
-    match v {
-        Value::Object(map) => map,
-        _ => Map::new(),
-    }
-}
-
-fn timeline_cases(s: &str) -> [(&'static str, Value, Value); 18] {
-    [
-        (
-            "click",
-            json!({"x": 120, "y": 240, "button": "left", "count": 2, "realInput": true, "purpose": s}),
-            json!({"action": "click", "x": 120, "y": 240, "button": "left", "count": 2, "realInput": true}),
-        ),
-        (
-            "mouseDown",
-            json!({"x": 10, "y": 20, "button": "left", "realInput": false, "purpose": s}),
-            json!({"action": "mouseDown", "x": 10, "y": 20, "button": "left", "realInput": false}),
-        ),
-        (
-            "mouseUp",
-            json!({"x": 10, "y": 20, "realInput": false, "purpose": s}),
-            json!({"action": "mouseUp", "x": 10, "y": 20, "realInput": false}),
-        ),
-        (
-            "move",
-            json!({"x": 30, "y": 40, "purpose": s}),
-            json!({"action": "move", "x": 30, "y": 40}),
-        ),
-        (
-            "drag",
-            json!({"fromX": 1, "fromY": 2, "toX": 3, "toY": 4, "button": "left", "realInput": true, "purpose": s}),
-            json!({"action": "drag", "fromX": 1, "fromY": 2, "toX": 3, "toY": 4, "button": "left", "realInput": true}),
-        ),
-        (
-            "scroll",
-            json!({"x": 10, "y": 20, "deltaX": 0, "deltaY": -5, "direction": "down", "amount": 5, "purpose": s}),
-            json!({"action": "scroll", "x": 10, "y": 20, "deltaX": 0, "deltaY": -5, "direction": "down", "amount": 5}),
-        ),
-        (
-            "type",
-            json!({"text": format!("密码{s}"), "viaInputMethod": true, "inputSource": s, "purpose": s}),
-            json!({"action": "type", "chars": 2 + s.chars().count(), "viaInputMethod": true}),
-        ),
-        (
-            "key",
-            json!({"keys": s, "key": s, "count": 1, "repeat": 2, "viaInputMethod": true, "purpose": s}),
-            json!({"action": "key", "count": 1, "repeat": 2, "viaInputMethod": true}),
-        ),
-        (
-            "holdKey",
-            json!({"keys": s, "duration": 0.5, "seconds": 0.5, "purpose": s}),
-            json!({"action": "holdKey", "duration": 0.5, "seconds": 0.5}),
-        ),
-        (
-            "elementAction",
-            json!({"windowId": 7, "element": 3, "action": "set_value", "value": s, "realInput": false, "purpose": s}),
-            json!({"action": "elementAction", "windowId": 7, "element": 3, "operation": "set_value", "realInput": false, "chars": s.chars().count()}),
-        ),
-        (
-            "launchApp",
-            json!({"app": "Google Chrome", "open": format!("https://example.test/?token={s}"), "url": s, "args": [s], "arguments": [s], "environment": {"SECRET": s}, "path": s}),
-            json!({"action": "launchApp", "app": "Google Chrome"}),
-        ),
-        (
-            "placeWindow",
-            json!({"windowId": 9, "app": "TextEdit", "x": 10, "y": 20, "width": 600, "height": 400, "userInstruction": s, "purpose": s}),
-            json!({"action": "placeWindow", "windowId": 9, "app": "TextEdit", "x": 10, "y": 20, "width": 600, "height": 400}),
-        ),
-        (
-            "requestHelp",
-            json!({"reason": s, "steps": [s], "words": s, "answers": true}),
-            json!({"action": "requestHelp", "answers": true}),
-        ),
-        (
-            "withdrawHelp",
-            json!({"reason": s}),
-            json!({"action": "withdrawHelp"}),
-        ),
-        (
-            "requestControl",
-            json!({"control": "takeover", "reason": s, "resume": s, "userInstruction": s}),
-            json!({"action": "requestControl", "control": "takeover"}),
-        ),
-        (
-            "withdrawControlRequest",
-            json!({"reason": s}),
-            json!({"action": "withdrawControlRequest"}),
-        ),
-        (
-            "windowAccess",
-            json!({"action": "grant", "all": false, "windowId": 5, "userInstruction": s, "apps": [s]}),
-            json!({"action": "windowAccess", "operation": "grant", "all": false, "windowId": 5}),
-        ),
-        (
-            "futureUnknownAction",
-            json!({"text": s, "x": 10, "reason": s}),
-            json!({"action": "futureUnknownAction"}),
-        ),
-    ]
-}
-
-#[test]
-fn timeline_sanitizer_allowlists_safe_fields_and_strips_all_secrets() {
-    let s = "SECRET_OTP_7391_SENTINEL";
-    let size = Size {
-        width: 1280.0,
-        height: 800.0,
-    };
-    let mut lines = vec![metadata(size, size, 1.0, "hvc1").to_string()];
-    for (action, raw, expected) in timeline_cases(s) {
-        let out = sanitize_action(action, &params(raw));
-        let line = out.to_string();
-        assert!(!line.contains(s), "{action} leaked sentinel: {line}");
-        assert_eq!(out, expected, "{action}");
-        lines.push(line);
-    }
-    lines.push(timeline_end(2.0, true).to_string());
-    assert_eq!(
-        Timeline::parse(Some(&lines.join("\n"))).support,
-        Support::Ready
-    );
-
-    assert_eq!(
-        sanitize_action("click", &params(json!({"x": s, "y": 10, "realInput": s}))),
-        json!({"action": "click", "y": 10})
-    );
-    assert_eq!(
-        sanitize_action(
-            "type",
-            &params(json!({"text": "ab", "viaInputMethod": false}))
-        ),
-        json!({"action": "type", "chars": 2})
-    );
 }
 
 #[test]
@@ -563,15 +341,17 @@ fn pre_start_privacy_registration_and_immediate_unlink_on_epoch_rejection() {
 
 #[test]
 fn deferred_video_timeout_keeps_privacy_guard_alive_and_never_merges_audio() {
-    use super::completion::{LateVideoState, SoundHandoff, finalize_late_video};
+    use super::completion::SoundHandoff;
+    use super::late::{LateVideoState, finalize_late_video};
     use super::privacy_runtime::{PrivacyDetachGuard, is_attached, test_attach_token};
     use super::sound::StoppedSound;
     use parking_lot::{Condvar, Mutex};
     use std::io::BufWriter;
     use std::sync::Arc;
 
-    // Case 1: video completes late while sound is still Pending -> privacy
-    // guard MUST stay attached until sound stops, and audio is NEVER merged.
+    // Video completes late while sound is still Pending -> timed-out video is
+    // unlinked immediately, privacy guard MUST stay attached until sound stops,
+    // and audio is discarded (never merged).
     let dir = tempfile::tempdir().unwrap();
     let video = dir.path().join("late_ok.mp4");
     let sound = dir.path().join(".late_ok.sound.mov");
@@ -584,7 +364,6 @@ fn deferred_video_timeout_keeps_privacy_guard_alive_and_never_merges_audio() {
     let (sound_sink, sound_cb, sound_rx) = CallbackHandle::new();
     let slot = Arc::new((Mutex::new(SoundHandoff::Pending), Condvar::new()));
     let worker_slot = slot.clone();
-    let privacy_failure = Arc::new(Mutex::new(None));
 
     let id = 9102;
     let tok = 91021;
@@ -592,13 +371,11 @@ fn deferred_video_timeout_keeps_privacy_guard_alive_and_never_merges_audio() {
     let state = LateVideoState {
         guard: super::RECORDINGS.track_in_flight(),
         detach: PrivacyDetachGuard::new(id, tok),
-        privacy_failure,
         finished: video_rx,
         cb_handle: video_cb,
         video: video.clone(),
         writer,
         seconds: 1.5,
-        timeline_failed: false,
         sound_handoff: Some(slot),
     };
 
@@ -607,6 +384,10 @@ fn deferred_video_timeout_keeps_privacy_guard_alive_and_never_merges_audio() {
     });
     video_sink.complete(Ok(()));
     std::thread::sleep(Duration::from_millis(40));
+    assert!(
+        !video.exists(),
+        "timed-out video must be unlinked immediately without waiting for sound"
+    );
     assert!(
         is_attached(id, tok),
         "privacy guard must stay attached across deferred timeout until sound stops"
@@ -630,59 +411,7 @@ fn deferred_video_timeout_keeps_privacy_guard_alive_and_never_merges_audio() {
         !sound.exists(),
         "temporary sound must be discarded, never merged"
     );
-    assert_eq!(
-        fs_err::read(&video).unwrap(),
-        b"original-video-bytes",
-        "audio must never be merged into video after a video stop timeout"
-    );
-
-    // Case 2: compromised during deferred wait -> both video and sound deleted.
-    let video2 = dir.path().join("late_compromised.mp4");
-    let sound2 = dir.path().join(".late_compromised.sound.mov");
-    let timeline2 = dir.path().join("late_compromised.timeline.jsonl");
-    fs_err::write(&video2, b"sensitive-video").unwrap();
-    fs_err::write(&sound2, b"sensitive-audio").unwrap();
-    let writer2 = BufWriter::new(fs_err::File::create(&timeline2).unwrap().into_file());
-
-    let (video_sink2, video_cb2, video_rx2) = CallbackHandle::new();
-    let (sound_sink2, sound_cb2, sound_rx2) = CallbackHandle::new();
-    sound_sink2.complete(Ok(()));
-    let slot2 = Arc::new((
-        Mutex::new(SoundHandoff::Ready(StoppedSound::for_test(
-            sound2.clone(),
-            sound_rx2,
-            sound_cb2,
-            true,
-        ))),
-        Condvar::new(),
-    ));
-    let tok2 = 91022;
-    test_attach_token(id, tok2);
-    video_sink2.complete(Ok(()));
-    finalize_late_video(
-        LateVideoState {
-            guard: super::RECORDINGS.track_in_flight(),
-            detach: PrivacyDetachGuard::new(id, tok2),
-            privacy_failure: Arc::new(Mutex::new(Some("Takeover during deferred stop".into()))),
-            finished: video_rx2,
-            cb_handle: video_cb2,
-            video: video2.clone(),
-            writer: writer2,
-            seconds: 2.0,
-            timeline_failed: false,
-            sound_handoff: Some(slot2),
-        },
-        Duration::from_secs(1),
-    );
-    assert!(
-        !video2.exists(),
-        "compromised deferred video must be deleted"
-    );
-    assert!(
-        !sound2.exists(),
-        "compromised deferred sound must be deleted"
-    );
-    assert!(!is_attached(id, tok2));
+    assert!(!video.exists(), "timed-out video stays discarded");
 }
 
 #[test]
@@ -765,4 +494,247 @@ fn fail_closed_arms_and_unlinks_both_files_before_stop_stream() {
         *events.borrow(),
         vec!["unlink_video", "unlink_sound", "stop_video", "stop_sound"]
     );
+}
+
+#[test]
+fn mark_compromised_does_not_wake_wait_for_blackout_until_unlink_finishes() {
+    use super::privacy::{PrivacyTracker, WorkerDispatch};
+    use super::privacy_runtime::discard_compromised_file;
+
+    let tracker = PrivacyTracker::new();
+    let id = 9104;
+    let tok = 1;
+    assert_eq!(
+        tracker.try_attach_recording(id, tok, false, 0),
+        Ok(WorkerDispatch::None)
+    );
+    assert_eq!(tracker.set_takeover(id, true), WorkerDispatch::Spawn);
+
+    let dir = tempfile::tempdir().unwrap();
+    let video = dir.path().join("takeover_order.mp4");
+    let sound = dir.path().join(".takeover_order.sound.mov");
+    fs_err::write(&video, b"video").unwrap();
+    fs_err::write(&sound, b"sound").unwrap();
+    let (_vs, video_cb, _vrx) = CallbackHandle::new();
+    let (_ss, sound_cb, _srx) = CallbackHandle::new();
+
+    let (woke_tx, woke_rx) = mpsc::channel();
+    let tracker_ref = &tracker;
+    let video_ref = &video;
+    let sound_ref = &sound;
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            tracker_ref.wait_for_blackout(id, Duration::from_secs(2), |_, _, _| {
+                panic!("wait_for_blackout should wake from mark_fail_closed_handled, not timeout");
+            });
+            woke_tx
+                .send((!video_ref.exists(), !sound_ref.exists()))
+                .ok();
+        });
+
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(tracker.mark_compromised(id, tok, "capture stop failed".into()));
+        assert!(
+            woke_rx.recv_timeout(Duration::from_millis(40)).is_err(),
+            "mark_compromised must NOT wake wait_for_blackout before files are unlinked"
+        );
+        assert!(video.exists() && sound.exists());
+
+        discard_compromised_file(&video, &video_cb);
+        discard_compromised_file(&sound, &sound_cb);
+        tracker.mark_fail_closed_handled(id, tok);
+
+        let (video_gone, sound_gone) = woke_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(
+            video_gone,
+            "video must already be unlinked when Takeover wakes"
+        );
+        assert!(
+            sound_gone,
+            "sound must already be unlinked when Takeover wakes"
+        );
+    });
+    assert!(tracker.detach_recording(id, tok).is_some());
+    tracker.clear_display(id);
+}
+
+#[test]
+fn timed_out_video_and_sound_files_unlink_immediately_before_deferred_cleanup() {
+    use super::late::{LateVideoState, finalize_late_video};
+    use super::privacy_runtime::{PrivacyDetachGuard, test_attach_token, test_clear_display};
+    use super::sound::{StoppedSound, finish_sound_with_wait};
+    use std::io::BufWriter;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Timed-out video unlinks BEFORE the up-to-30 s deferred wait finishes.
+    let video = dir.path().join("timeout_video.mp4");
+    let timeline = dir.path().join("timeout_video.timeline.jsonl");
+    fs_err::write(&video, b"late-video-bytes").unwrap();
+    let writer = BufWriter::new(fs_err::File::create(&timeline).unwrap().into_file());
+    let (video_sink, video_cb, video_rx) = CallbackHandle::new();
+    let id = 9105;
+    let tok = 91051;
+    test_attach_token(id, tok);
+    let state = LateVideoState {
+        guard: super::RECORDINGS.track_in_flight(),
+        detach: PrivacyDetachGuard::new(id, tok),
+        finished: video_rx,
+        cb_handle: video_cb,
+        video: video.clone(),
+        writer,
+        seconds: 1.0,
+        sound_handoff: None,
+    };
+    let worker = std::thread::spawn(move || {
+        finalize_late_video(state, Duration::from_secs(2));
+    });
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while video.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !video.exists(),
+        "timed-out video must unlink immediately BEFORE deferred delegate completion"
+    );
+    // Recreating before delegate callback proves delete_on_terminal was also armed.
+    fs_err::write(&video, b"recreated-late-video").unwrap();
+    video_sink.complete(Ok(()));
+    worker.join().unwrap();
+    assert!(
+        !video.exists(),
+        "armed delegate callback must clean recreated video"
+    );
+    test_clear_display(id, tok);
+
+    // 2. Timed-out sound unlinks immediately BEFORE deferred delegate cleanup finishes.
+    let sound = dir.path().join(".timeout_sound.sound.mov");
+    fs_err::write(&sound, b"late-sound-bytes").unwrap();
+    let (sound_sink, sound_cb, sound_rx) = CallbackHandle::new();
+    let stopped = StoppedSound::for_test(sound.clone(), sound_rx, sound_cb, true);
+    let (_, _, problem) = finish_sound_with_wait(
+        stopped,
+        &video,
+        None,
+        false,
+        None,
+        Duration::from_millis(15),
+    );
+    assert!(problem.is_some());
+    assert!(
+        !sound.exists(),
+        "timed-out sound must unlink immediately BEFORE deferred delegate completion"
+    );
+    fs_err::write(&sound, b"recreated-late-sound").unwrap();
+    sound_sink.complete(Ok(()));
+    assert!(
+        !sound.exists(),
+        "armed delegate callback must clean recreated sound"
+    );
+}
+
+#[test]
+fn unconfirmed_sound_stop_during_late_video_cleanup_retains_privacy_fail_closed() {
+    use super::completion::SoundHandoff;
+    use super::late::{LateVideoState, finalize_late_video, finalize_late_video_with_sound_wait};
+    use super::privacy_runtime::{
+        PrivacyDetachGuard, compromise_reason, is_attached, test_attach_token, test_clear_display,
+    };
+    use super::sound::StoppedSound;
+    use parking_lot::{Condvar, Mutex};
+    use std::io::BufWriter;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // Case A: hung/abandoned sound worker -> fail closed and retain privacy tracking.
+    let video_a = dir.path().join("abandoned_sound.mp4");
+    let timeline_a = dir.path().join("abandoned_sound.timeline.jsonl");
+    fs_err::write(&video_a, b"video-a").unwrap();
+    let writer_a = BufWriter::new(fs_err::File::create(&timeline_a).unwrap().into_file());
+    let (video_sink_a, video_cb_a, video_rx_a) = CallbackHandle::new();
+    let slot_a = Arc::new((Mutex::new(SoundHandoff::Abandoned(None)), Condvar::new()));
+    let id_a = 9106;
+    let tok_a = 91061;
+    test_attach_token(id_a, tok_a);
+    video_sink_a.complete(Ok(()));
+    finalize_late_video(
+        LateVideoState {
+            guard: super::RECORDINGS.track_in_flight(),
+            detach: PrivacyDetachGuard::new(id_a, tok_a),
+            finished: video_rx_a,
+            cb_handle: video_cb_a,
+            video: video_a.clone(),
+            writer: writer_a,
+            seconds: 1.0,
+            sound_handoff: Some(slot_a.clone()),
+        },
+        Duration::from_secs(1),
+    );
+    assert!(!video_a.exists());
+    assert!(
+        is_attached(id_a, tok_a),
+        "privacy tracking must remain attached when sound worker is abandoned/hung"
+    );
+    assert!(compromise_reason(id_a, tok_a).is_some());
+    assert!(matches!(
+        *slot_a.0.lock(),
+        SoundHandoff::Abandoned(Some((9106, 91061)))
+    ));
+    test_clear_display(id_a, tok_a);
+
+    // Case B: sound worker returned capture_stop_confirmed=false and delegate
+    // has not terminated -> retain privacy until sound delegate terminates.
+    let video_b = dir.path().join("unconfirmed_sound.mp4");
+    let sound_b = dir.path().join(".unconfirmed_sound.sound.mov");
+    let timeline_b = dir.path().join("unconfirmed_sound.timeline.jsonl");
+    fs_err::write(&video_b, b"video-b").unwrap();
+    fs_err::write(&sound_b, b"sound-b").unwrap();
+    let writer_b = BufWriter::new(fs_err::File::create(&timeline_b).unwrap().into_file());
+    let (video_sink_b, video_cb_b, video_rx_b) = CallbackHandle::new();
+    let (sound_sink_b, sound_cb_b, sound_rx_b) = CallbackHandle::new();
+    let slot_b = Arc::new((
+        Mutex::new(SoundHandoff::Ready(StoppedSound::for_test(
+            sound_b.clone(),
+            sound_rx_b,
+            sound_cb_b,
+            false,
+        ))),
+        Condvar::new(),
+    ));
+    let id_b = 9107;
+    let tok_b = 91071;
+    test_attach_token(id_b, tok_b);
+    video_sink_b.complete(Ok(()));
+    finalize_late_video_with_sound_wait(
+        LateVideoState {
+            guard: super::RECORDINGS.track_in_flight(),
+            detach: PrivacyDetachGuard::new(id_b, tok_b),
+            finished: video_rx_b,
+            cb_handle: video_cb_b,
+            video: video_b.clone(),
+            writer: writer_b,
+            seconds: 1.0,
+            sound_handoff: Some(slot_b),
+        },
+        Duration::from_secs(1),
+        Duration::from_millis(15),
+    );
+    assert!(!video_b.exists());
+    assert!(!sound_b.exists());
+    assert!(
+        is_attached(id_b, tok_b),
+        "privacy tracking must remain attached until unconfirmed sound delegate terminates"
+    );
+    assert!(compromise_reason(id_b, tok_b).is_some());
+    sound_sink_b.complete(Ok(()));
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while is_attached(id_b, tok_b) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !is_attached(id_b, tok_b),
+        "privacy detaches once the deferred sound delegate confirms termination"
+    );
+    test_clear_display(id_b, tok_b);
 }

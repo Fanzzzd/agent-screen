@@ -3,7 +3,7 @@ use super::completion::{
     CallbackHandle, FINISH_WAIT, MUX_TIMEOUT, cleanup_partial_output, defer_unlink_after_terminal,
     detach_output, stop_stream, wait_for_terminal_with, writer_shutdown_deadline,
 };
-use super::privacy_runtime::{self, apply_redacted_filter};
+use super::privacy_runtime::{self, PrivacyDetachGuard, apply_redacted_filter};
 use agent_screen_model::model::DisplayId;
 use parking_lot::Mutex;
 use screencapturekit::prelude::*;
@@ -478,6 +478,18 @@ pub(super) fn finish_sound(
     video: &Path,
     video_began: Option<Instant>,
     video_ok: bool,
+    detach: Option<PrivacyDetachGuard>,
+) -> (Vec<String>, Vec<String>, Option<String>) {
+    finish_sound_with_wait(sound, video, video_began, video_ok, detach, FINISH_WAIT)
+}
+
+pub(super) fn finish_sound_with_wait(
+    sound: StoppedSound,
+    video: &Path,
+    video_began: Option<Instant>,
+    video_ok: bool,
+    detach: Option<PrivacyDetachGuard>,
+    wait_limit: Duration,
 ) -> (Vec<String>, Vec<String>, Option<String>) {
     let StoppedSound {
         file,
@@ -488,9 +500,8 @@ pub(super) fn finish_sound(
         heard,
         left_out,
     } = sound;
-    let written = wait_for_terminal_with(&finished, FINISH_WAIT, || {
-        writer_shutdown_deadline(video_ok)
-    });
+    let written =
+        wait_for_terminal_with(&finished, wait_limit, || writer_shutdown_deadline(video_ok));
     let sound_began = *began.lock();
     let timed_out = matches!(written, Err(mpsc::RecvTimeoutError::Timeout));
     let problem = match (written, video_began, sound_began) {
@@ -538,10 +549,15 @@ pub(super) fn finish_sound(
         _ => Some("the sound stream never started".into()),
     };
     if timed_out {
-        defer_unlink_after_terminal(finished, file, cb_handle, None);
+        // Immediately arm delegate deletion AND synchronously unlink the
+        // timed-out `.sound.mov` BEFORE entering any deferred wait so an
+        // unmerged or compromised sound file never sits on disk.
+        privacy_runtime::discard_compromised_file(&file, &cb_handle);
+        defer_unlink_after_terminal(finished, file, cb_handle, detach);
     } else {
         cb_handle.release_sender();
         super::discard(&file);
+        drop(detach);
     }
     if let Some(problem) = &problem {
         tracing::info!("recording sound: {problem}");
