@@ -177,9 +177,9 @@ pub enum CaptureError {
     UnsupportedPlatform,
 }
 
-/// Pin the process-wide COM/WinRT MTA for the process lifetime on Windows.
+/// Pin the process-wide COM / `WinRT` MTA for the process lifetime on Windows.
 ///
-/// `windows-rs` caches WinRT activation factories in process-global statics
+/// `windows-rs` caches `WinRT` activation factories in process-global statics
 /// (`FactoryCache`). Keeping the process MTA pinned via `CoIncrementMTAUsage`
 /// prevents scoped `RoUninitialize` / `CoUninitialize` calls on worker threads
 /// from tearing down the MTA and leaving dangling factory pointers.
