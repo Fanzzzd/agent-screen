@@ -16,10 +16,6 @@
 
 mod answers;
 mod body;
-#[expect(
-    clippy::semicolon_if_nothing_returned,
-    reason = "ui/cards/help/phone.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
-)]
 mod phone;
 pub(crate) mod queue;
 
@@ -186,8 +182,8 @@ impl HelpCard {
             field.update(cx, |field, cx| field.set_text(&draft, cx));
         }
         if keys {
-            native::card_keys(true);
             if let Some(ns) = native::ns_window(window) {
+                native::card_keys_for(&ns, true);
                 native::make_key(&ns);
             }
             window.focus(&field.read(cx).focus.clone(), cx);
@@ -196,12 +192,21 @@ impl HelpCard {
         true
     }
 
+    /// Invalidate button bounds even when the window hides without another paint.
+    pub(crate) fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        kit::forget_painted();
+        self.display = None;
+        self.phone = None;
+        self.input_queue = false;
+        self.close_reply(window, cx);
+        cx.notify();
+    }
+
     /// Put the field away, draft and all, and give the keyboard back to
-    /// the user's app. The Shell calls it too whenever the card hides or
-    /// shows something else, which it may do without a render.
+    /// the user's app.
     pub(crate) fn close_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        native::card_keys(false);
         if let Some(ns) = native::ns_window(window) {
+            native::card_keys_for(&ns, false);
             native::give_up_keys(&ns);
         }
         if self.reply.take().is_some() {
@@ -289,7 +294,7 @@ impl HelpCard {
         let key = native::ns_window(window).is_some_and(|ns| native::is_key(&ns));
         serde_json::json!({
             "key": key,
-            "cardKeys": native::card_keys_on(),
+            "cardKeys": native::ns_window(window).is_some_and(|ns| native::card_keys_on(&ns)),
             "highlighted": self.is_highlighted(cx),
             "reply": self.reply.as_ref().map(|r| serde_json::json!({
                 "displayId": r.display,

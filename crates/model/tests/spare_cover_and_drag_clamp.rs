@@ -189,7 +189,6 @@ fn retry_does_not_undo_a_later_user_move_and_expires_after_five_failures() {
 }
 
 #[test]
-#[expect(clippy::float_cmp, reason = "exact float equality in drag clamp test")]
 fn very_tall_window_follows_drag_direction_and_keeps_center_on_its_display() {
     // Second-row 1280x800 display above a display below it (`y = -800..0`):
     // dragging a 1700 pt tall window downward must keep its center on the

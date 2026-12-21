@@ -31,6 +31,7 @@ const MAX_ROWS: usize = 11;
 /// The empty state's line.
 const EMPTY: f32 = 40.;
 const RADIUS: f32 = 12.;
+const INNER_RADIUS: f32 = RADIUS - PADDING;
 
 /// One of the user's windows in the list.
 #[derive(Clone, Debug)]
@@ -295,7 +296,7 @@ impl WindowPicker {
             .entry(pid)
             .or_insert_with(|| {
                 crate::mac::native::app_icon_png(pid, 16.)
-                    .map(|png| Arc::new(Image::from_bytes(ImageFormat::Png, png)))
+                    .map(|png| Arc::new(Image::from_bytes(ImageFormat::PNG, png)))
             })
             .clone()
     }
@@ -327,7 +328,7 @@ impl WindowPicker {
             .items_center()
             .gap(px(8.))
             .px(px(8.))
-            .rounded(px(7.))
+            .rounded(px(INNER_RADIUS))
             .when(selected, |d| d.bg(theme.accent))
             .text_size(px(13.))
             .text_color(fg)
@@ -429,7 +430,7 @@ impl WindowPicker {
                     .items_center()
                     .gap(px(6.))
                     .px(px(10.))
-                    .rounded(px(8.))
+                    .rounded(px(INNER_RADIUS))
                     .bg(theme.control)
                     .text_size(px(13.))
                     .text_color(theme.label)

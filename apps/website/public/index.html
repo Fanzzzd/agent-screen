@@ -89,7 +89,7 @@
         "Live menu bar thumbnails of every agent screen and connected phone, plus a read-only local browser preview",
         "Click-in takeover, help requests when an agent gets stuck, window handover, and an input queue for apps that need the real pointer",
         "Local stdio MCP server that Connect All Detected or AgentScreen mcp install registers with 16 clients: Claude Code, Codex, Cursor, Claude Desktop, Antigravity, Gemini CLI, OpenCode, VS Code and Copilot CLI, Windsurf, Devin, Zed, Cline, Roo Code, Goose, Kiro, and LM Studio",
-        "Connected phone screens through use_display: Android devices and emulators (ADB), iPhones over USB (WebDriverAgent), iPhone Mirroring, and booted Xcode iOS Simulators",
+        "Connected phone screens through use_display: Android devices and emulators (ADB), iPhones over USB (iOS 27 or later), iPhone Mirroring, and booted Xcode iOS Simulators",
         "Autonomy Modes Ask, Auto, and YOLO, stored in a setting sealed with a key in the login keychain",
         "Shared apps: several agent sessions take turns at one Mac app, per window and per app input",
         "Recovery of most closed, minimized, hidden, and other-Space windows onto the agent's display",
@@ -138,7 +138,7 @@
           "name": "Can agents control an iPhone or Android phone?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Yes. An agent calls use_display with phone to attach to an Android device or emulator, a USB iPhone, iPhone Mirroring or a booted iOS Simulator. It then taps, swipes and types with its usual tools while your Mac's pointer and keyboard stay yours."
+            "text": "Yes. An agent calls use_display with phone to attach to an Android device or emulator, a USB iPhone on iOS 27 or later, iPhone Mirroring or a booted iOS Simulator. It then taps, swipes and types with its usual tools while your Mac's pointer and keyboard stay yours."
           }
         },
         {
@@ -327,7 +327,7 @@
         <div class="sc-panel" role="tabpanel" id="panel-watch" aria-labelledby="tab-watch" hidden><p>Hover the menu bar icon for live thumbnails of every screen and connected phone, open any screen in a window, or copy a read-only link for a local browser tab.</p></div>
         <div class="sc-panel" role="tabpanel" id="panel-step-in" aria-labelledby="tab-step-in" hidden><p>At a sign-in, prompt, or decision it cannot make alone, it pauses and notifies you from the menu bar. Press Continue, reply, or click straight in and hand it back.</p></div>
         <div class="sc-panel" role="tabpanel" id="panel-share" aria-labelledby="tab-share" hidden><p>Drag a window onto the agent's screen, or tell the agent to take it. Press Take Back and it returns right where you left it.</p></div>
-        <div class="sc-panel" role="tabpanel" id="panel-phones" aria-labelledby="tab-phones" hidden><p>Attach to an Android phone or emulator (up to 60&nbsp;fps), USB iPhone, iPhone Mirroring, or iOS Simulator with the same agent tools.</p><p class="sc-more"><a href="/phone-screens/">Phone guide &rarr;</a></p></div>
+        <div class="sc-panel" role="tabpanel" id="panel-phones" aria-labelledby="tab-phones" hidden><p>Attach to an Android phone or emulator (up to 60&nbsp;fps), USB iPhone on iOS 27 or later, iPhone Mirroring, or iOS Simulator with the same agent tools.</p><p class="sc-more"><a href="/phone-screens/">Phone guide &rarr;</a></p></div>
         <div class="sc-panel" role="tabpanel" id="panel-autonomy" aria-labelledby="tab-autonomy" hidden><p>Ask is the default. Auto and YOLO let an agent act when you step away, with a red border glow whenever your pointer or keyboard is in use.</p><p class="sc-more"><a href="/autonomy/">Autonomy guide &rarr;</a></p></div>
       </div>
       <div class="sc-media">
@@ -502,7 +502,7 @@
       <details class="faq-item">
         <summary>Can agents control an iPhone or Android phone?</summary>
         <div class="faq-body">
-          <p>Yes. An agent calls <code>use_display</code> with <code>phone</code> to attach to an Android device or emulator, a USB iPhone, iPhone Mirroring or a booted iOS Simulator. It then taps, swipes and types with its usual tools while your Mac's pointer and keyboard stay yours. <a href="/phone-screens/">Phone guide &rarr;</a></p>
+          <p>Yes. An agent calls <code>use_display</code> with <code>phone</code> to attach to an Android device or emulator, a USB iPhone on iOS 27 or later, iPhone Mirroring or a booted iOS Simulator. It then taps, swipes and types with its usual tools while your Mac's pointer and keyboard stay yours. <a href="/phone-screens/">Phone guide &rarr;</a></p>
         </div>
       </details>
       <details class="faq-item">

@@ -20,13 +20,13 @@ extend-exclude = [
 extend-ignore-re = [
     # Plural "PNGs" triggers a false split on "PN".
     "PNGs",
+    # Windows WMI/CIM class names (Win32_PnPEntity, Win32_PnPSignedDriver) trigger a false split on "Pn".
+    "Win32_PnP",
     # Intentional hyphenated compound ("mis-scan").
     "mis-scan",
     # Polish "nowe okno" (New Window) localization entry.
     "nowe okno",
     "Nowe okno",
-    # Mock dedicated WDA session id in phone unit tests ("ded-sid").
-    "ded-sid",
 ]
 
 [default.extend-words]
@@ -35,6 +35,10 @@ extend-ignore-re = [
 numer = "numer"
 udid = "udid"
 UDID = "UDID"
+# usbmuxd ReadBUID and the Core Audio transport FourCC.
+buid = "buid"
+BUID = "BUID"
+othr = "othr"
 replayd = "replayd"
 EIS = "EIS"
 caf = "caf"

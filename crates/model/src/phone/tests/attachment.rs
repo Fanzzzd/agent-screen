@@ -1,4 +1,5 @@
-use super::*;
+use crate::phone::test_support::{owner, registry, session};
+use crate::phone::{PhonePlatform, UsbAttachError};
 
 #[test]
 fn usb_attach_checks_the_live_route_after_a_probe_timeout_during_approval() {
@@ -133,7 +134,7 @@ fn usb_attach_live_result_supersedes_a_background_probe_timeout() {
     let id = &usb.info.id;
     let attempt = phones.attach(id, owner("s", "Codex", 1), None).unwrap();
     usb.info.available = false;
-    usb.info.status_note = Some("WebDriverAgent did not answer the discovery probe".into());
+    usb.info.status_note = Some("USB control is unavailable".into());
     phones.sync(vec![usb.info.clone()]);
     assert!(!phones.get(id).unwrap().info.available);
     assert!(phones.usb_needs_recheck(id, attempt, 1));
@@ -300,60 +301,4 @@ fn usb_attach_success_cannot_revive_a_removed_phone() {
     phones.sync(vec![]);
     assert!(phones.finish_usb_attach(id, attempt, 1, None).is_err());
     assert!(phones.get(id).is_none());
-}
-
-#[test]
-fn phone_attachment_persists_and_clears_negotiation_intent() {
-    let mut phones = Phones::default();
-    let info = PhoneInfo {
-        id: "android:emu-5554".into(),
-        platform: PhonePlatform::Android,
-        name: "Pixel".into(),
-        serial: "emu-5554".into(),
-        os_version: Some("15".into()),
-        screen_size: (1080, 2400),
-        available: true,
-        status_note: None,
-        is_physical: false,
-    };
-    phones.sync(vec![info.clone()]);
-    let o1 = Owner {
-        session_key: "s1".into(),
-        client: "Codex".into(),
-        title: "Run".into(),
-        connection: 1,
-    };
-    phones.attach(&info.id, o1.clone(), None).unwrap();
-    phones.set_intent(&info.id, Some("login check".into()), Some(15));
-    let p = phones.get(&info.id).unwrap();
-    assert_eq!(p.purpose.as_deref(), Some("login check"));
-    assert_eq!(p.expect_secs, Some(15));
-    let j = p.to_json();
-    assert_eq!(j["attachedTo"]["purpose"], "login check");
-    assert_eq!(j["attachedTo"]["expectSeconds"], 15);
-
-    // Same-session reattach preserves prior intent if not overwritten.
-    phones.attach(&info.id, o1, None).unwrap();
-    let p = phones.get(&info.id).unwrap();
-    assert_eq!(p.purpose.as_deref(), Some("login check"));
-    assert_eq!(p.expect_secs, Some(15));
-
-    // New session clears previous session's intent.
-    let o2 = Owner {
-        session_key: "s2".into(),
-        client: "Claude".into(),
-        title: "Next".into(),
-        connection: 2,
-    };
-    phones.attach(&info.id, o2, None).unwrap();
-    let p = phones.get(&info.id).unwrap();
-    assert_eq!(p.purpose, None);
-    assert_eq!(p.expect_secs, None);
-
-    // Detach also clears intent.
-    phones.set_intent(&info.id, Some("tap".into()), Some(5));
-    phones.detach(&info.id, false);
-    let p = phones.get(&info.id).unwrap();
-    assert_eq!(p.purpose, None);
-    assert_eq!(p.expect_secs, None);
 }

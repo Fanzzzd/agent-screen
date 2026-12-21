@@ -1,11 +1,6 @@
 //! Peek: the strip of live thumbnails of Agent Displays that drops out of the menu bar icon.
 
 mod add;
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::too_many_lines,
-    reason = "ui/peek/phone_tile.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
-)]
 mod phone_tile;
 mod pills;
 mod tile;
@@ -69,6 +64,7 @@ pub(crate) const ROW: agent_screen_model::peek::Row = agent_screen_model::peek::
     narrow_add: NARROW,
 };
 const RADIUS: f32 = 18.;
+const TILE_RADIUS: f32 = RADIUS - PADDING;
 /// A tile grows in or shrinks out over this, as Peek's frame changes with
 /// it (`Shell::show_peek`).
 pub(crate) const RESIZE: Duration = Duration::from_millis(260);
@@ -425,7 +421,7 @@ impl Peek {
                 None => div()
                     .w(px(self.tile))
                     .h(px(thumb_height(self.tile)))
-                    .rounded(px(9.))
+                    .rounded(px(TILE_RADIUS))
                     .bg(theme.screen_empty)
                     .into_any_element(),
             };
@@ -443,7 +439,7 @@ impl Peek {
             let waiting = div().w(px(self.tile)).flex().flex_col().child(
                 div()
                     .h(px(thumb_height(self.tile)))
-                    .rounded(px(9.))
+                    .rounded(px(TILE_RADIUS))
                     .overflow_hidden()
                     .bg(theme.screen_empty)
                     .child(
@@ -516,7 +512,7 @@ impl Render for Peek {
             .shadow(Panel::Floating.shadows())
             .flex()
             .gap(px(SPACING))
-            .p(px(PADDING))
+            .p(px(PADDING - 1.))
             .bg(theme.card)
             .border_1()
             .border_color(theme.card_border)

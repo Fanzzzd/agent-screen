@@ -137,6 +137,14 @@ pub fn dragged_window_origin(
     to: (f64, f64),
     area: Rect,
 ) -> (f64, f64) {
+    let ((min_x, min_y), (max_x, max_y)) = window_origin_limits(initial_frame, area);
+    (
+        (initial_frame.x + to.0 - from.0).clamp(min_x, max_x),
+        (initial_frame.y + to.1 - from.1).clamp(min_y, max_y),
+    )
+}
+
+pub(crate) fn window_origin_limits(initial_frame: Rect, area: Rect) -> ((f64, f64), (f64, f64)) {
     let (min_x, max_x) = if initial_frame.width <= area.width {
         (area.x, area.max_x() - initial_frame.width)
     } else if initial_frame.width <= 2.0 * area.width - 2.0 {
@@ -168,9 +176,7 @@ pub fn dragged_window_origin(
         let centered = area.mid().1 - initial_frame.height * 0.5;
         (centered, centered)
     };
-    let x = (initial_frame.x + to.0 - from.0).clamp(min_x, max_x.max(min_x));
-    let y = (initial_frame.y + to.1 - from.1).clamp(min_y, max_y.max(min_y));
-    (x, y)
+    ((min_x, min_y), (max_x.max(min_x), max_y.max(min_y)))
 }
 
 /// A mouse event's part in a press.

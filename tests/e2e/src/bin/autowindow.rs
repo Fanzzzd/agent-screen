@@ -104,7 +104,7 @@ fn test(pids: &mut Vec<u64>) -> Result<()> {
     let guard = tool_app_as("field", "AutoGuard", "autoguard")?;
     let busy = tool_app_as("field", "AutoBusy", "autobusy")?;
     let held = tool_app_as("field", "AutoHeld", "autoheld")?;
-    sign_step("opening the user stand-in stage / 打开模拟用户显示器");
+    sign_step("opening the user stand-in stage", "打开模拟用户显示器");
     let stage_id = open_user_stage(&stage)?;
     let window = launch(&stage, stage_id, &field, pids)?;
     let guard_window = launch(&stage, stage_id, &guard, pids)?;
@@ -127,7 +127,7 @@ fn test(pids: &mut Vec<u64>) -> Result<()> {
         state["protected"].to_string(),
     );
 
-    sign_step("Auto: a window in use waits / 自动：在用的窗口等待");
+    sign_step("Auto: a window in use waits", "自动：在用的窗口等待");
     stage.call(
         "debugActivity",
         json!({ "idleMs": 0, "activeWindow": window }),
@@ -177,7 +177,7 @@ fn test(pids: &mut Vec<u64>) -> Result<()> {
         format!("{ms} ms"),
     );
 
-    sign_step("Take Back keeps the window / 取回后窗口留下");
+    sign_step("Take Back keeps the window", "取回后窗口留下");
     sleep_ms(800);
     stage.call(
         "debugTakeBack",
@@ -200,7 +200,7 @@ fn test(pids: &mut Vec<u64>) -> Result<()> {
         format!("{answered} {}", placed.text()),
     );
 
-    sign_step("a Protected App opens a card / 受保护的 app 弹出卡片");
+    sign_step("a Protected App opens a card", "受保护的 app 弹出卡片");
     let answer = answer_soon(id, false);
     let refused = client.tool(
         "place_window",
@@ -213,7 +213,7 @@ fn test(pids: &mut Vec<u64>) -> Result<()> {
         format!("{answered} {}", refused.text()),
     );
 
-    sign_step("YOLO takes a window in use / YOLO 立即取用");
+    sign_step("YOLO takes a window in use", "YOLO 立即取用");
     mode(&stage, "autonomy-yolo")?;
     mode(&stage, "autonomy-yolo-confirm")?;
     stage.call(
@@ -237,7 +237,7 @@ fn test(pids: &mut Vec<u64>) -> Result<()> {
         format!("{} ms {}", started.elapsed().as_millis(), placed.text()),
     );
 
-    sign_step("a live session's window moves by turn / 其他会话的窗口按轮用移动");
+    sign_step("Taking turns with the window", "轮流使用窗口");
     // The stage session's own window moves by Window Turn, not by the mode
     // (ADR 0030), once the stage session has made no call on it for the
     // idle line.
@@ -263,7 +263,7 @@ fn test(pids: &mut Vec<u64>) -> Result<()> {
     mode(&stage, "autonomy-ask")?;
     stage.call("debugActivity", json!({ "clear": true }))?;
 
-    sign_step("ending the display returns the windows / 结束显示器后窗口归还");
+    sign_step("Returning the windows", "结束后归还窗口");
     client.call("end_display", json!({ "display_id": id }))?;
     sleep_ms(2500);
     check(

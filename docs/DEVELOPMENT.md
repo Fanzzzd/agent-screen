@@ -3,16 +3,19 @@
 ## Layout
 
 ```
-apps/macos/        the app: GPUI UI, control socket and the MCP hosts, `AgentScreen mcp`
+apps/macos/        the macOS app: GPUI UI, control socket and the MCP hosts, `AgentScreen mcp`
+apps/linux/        the Linux Beta daemon, GPUI desktop viewer/Peek, Web Preview and `agent-screen-linux mcp`
+apps/windows/      the Windows app crate
 apps/website/      agentscreen.app, a Cloudflare Worker with static assets
 crates/mcp/        the pipe (`AgentScreen mcp`) and the MCP host with the tools (rmcp), built into the app binary
                    and `install/`, the client registry behind `mcp status | install | uninstall` and Settings' Connect
 crates/model/      domain rules with no OS calls: displays, windows, key chords
 crates/colorsync/  the root helper that keeps ColorSync's display registry short
 crates/store/      the SQLite state store and sealed records
-tests/e2e/         MCP scripts, user-side e2e tests and the README demo recorder
+tests/e2e/         macOS MCP scripts, user-side e2e tests and the README demo recorder
+tests/linux-e2e/   automated Linux Beta headless E2E and GPUI lavapipe UI smoke suite
 fuzz/              standalone cargo-fuzz targets for parsers and control wire input (offline)
-vendor/            Zed's gpui_apple, patched
+vendor/            GPUI's Metal renderer (`gpui_renderer_metal`), patched for continuous corners
 docs/              the agent snippet, client setup, Linux and Windows feasibility notes
 skills/            the agent-screen skill, docs/agents/AGENTS.md with frontmatter
 .claude-plugin/    the Claude Code marketplace that serves the skill as a plugin
@@ -152,6 +155,16 @@ The pages list the MCP tools and clients by hand, and `published_lists` fails CI
 
 `mcp install` and Settings' Connect write the real clients' configs in your home folder. To try a change by hand, run the CLI with a temporary home, which keeps every config path inside it: `env -i HOME=$(mktemp -d) PATH=/usr/bin:/bin target/debug/AgentScreen mcp install --client cursor,goose`. No e2e script runs either.
 
+### Linux E2E
+
+The Linux Beta daemon and GPUI desktop shell have an automated end-to-end suite in `tests/linux-e2e/` (see [tests/linux-e2e/README.md](../tests/linux-e2e/README.md) and [docs/linux.md](linux.md)):
+
+```sh
+cargo build -p agent-screen-linux --locked
+python3 tests/linux-e2e/run_e2e.py --tier ci --with-ui-smoke     # what Linux CI runs (GTK4 + GPUI lavapipe smoke)
+python3 tests/linux-e2e/run_e2e.py --tier full --require-all-apps # full matrix (+ kwrite, code, firefox)
+```
+
 ### Offline verification, benchmarks, and analysis
 
 Mutation testing, fuzzing, Miri, microbenchmarks, coverage, and binary-size checks stay outside hot PR CI and run on demand:
@@ -213,7 +226,7 @@ Each script is listed under its first area. The lines with `AGENTSCREEN_INSTANCE
 
 ```sh
 # viewer-input: the user's clicks, keys, drags and scrolls in the Viewer
-AGENTSCREEN_INSTANCE=e2e cargo e2e viewerchatlist # local Mac only, moves the pointer. Replay relative motion from each live cursor position, check the path, six contact/avatar clicks with tremor, drag reversal, release and exit. In a VM use only the virtual hardware mouse. A VM pass alone does not verify relative motion.
+AGENTSCREEN_INSTANCE=e2e cargo e2e viewerchatlist # local Mac only, moves the pointer. Replay relative motion from each live cursor position, check the path, six contact/avatar clicks with tremor, drag reversal, a native close button release with stale coordinates and exit. In a VM use only the virtual hardware mouse. A VM pass alone does not verify relative motion.
 cargo e2e run                 # the user's side: scrolling, the menu bar strip, focus, permission setup
 AGENTSCREEN_INSTANCE=e2e cargo e2e viewerdrag  # local Mac only. Drag native, tall, custom and sheet-bearing windows through the Portal and check pop-up menus.
 AGENTSCREEN_INSTANCE=e2e cargo e2e reviewtyping  # on a Disconnected display, a real click and real keys in the Viewer, and text an input method commits, reach the user's window, and nothing takes the display over
@@ -387,8 +400,11 @@ AGENTSCREEN_INSTANCE=e2e cargo e2e barleak        # screenshots right after the 
 
 # phones: connected Phone Screens through use_display, their tiles, Viewer and Takeover
 AGENTSCREEN_INSTANCE=e2e cargo e2e androidstream # each real Android phone adb lists: the Viewer streams it through scrcpy within 6 s, at 20 fps or more while its Settings list scrolls, and sends pointer input as it happens; an agent's scroll moves the picture and its key answers; closing the Viewer leaves no adb forward or server process on the phone; opens Settings and presses Home on each phone, the Viewer and access card show on your screen for a moment, no virtual display; skips without a phone
+AGENTSCREEN_INSTANCE=e2e cargo e2e ioscd       # each real USB iPhone on iOS 27 or later (route ios_coredevice, no Xcode, no Camera): discovery lists it on the CoreDevice route; the Viewer brings it to the cd-hevc tier with the pinned 27B52 image mounted and live frames within 60 s; the 15 s gate decodes with zero errors into an IOSurface; reopening the Viewer streams again and a drag raises hid.sent while the real pointer stays put; use_display attaches it with a PNG screenshot and end_display lets it go; closing the Viewer drops the display lease within 20 s; no xcodebuild, xcrun, iproxy, brew, codesign or idevice_id child or exec: log line, and no prepare_cmio or Camera request; the Viewer and access card show on your screen for a moment, the phone is swiped, no virtual display; skips without such a phone
+AGENTSCREEN_INSTANCE=e2e cargo e2e iosreplug   # one USB iPhone on iOS 27 or later. Follow the guide in the on-screen card. Connect and unlock the phone, wait for live video, unplug when asked, then wait for the reconnect prompt. The script checks screenshot failure and unavailability while unplugged, then a fresh screenshot and advancing frames on the same session within 60 s. Each cable prompt waits up to 180 s.
+AGENTSCREEN_INSTANCE=e2e cargo e2e iosclean    # a Mac without developer tools, `-- --lane all|a|d --gate-seconds N [--replace-ddi]`: the app starts with AGENTSCREEN_NO_XCODE=1, DEVELOPER_DIR=/var/empty, PATH=/usr/bin:/bin:/usr/sbin:/sbin and an empty AGENTSCREEN_DDI_CACHE; lane A (iOS 27+ USB iPhone) reuses a compatible mounted image or fetches 27B52 (add --replace-ddi to replace a working image on an unlocked test phone), streams cd-hevc, holds 45 fps median with zero decode errors and a HID p95 within 5 ms, takes a drag, screenshots through use_display and drops the lease 18 s after the Viewer closes; lane D (Android) uses the bundled adb and streams through scrcpy within 6 s; both lanes: no forbidden child process or exec: line, no Camera request, the real pointer unmoved; the Viewer shows on your screen, lane A may download about 20 MB and swipes the phone; skips without either phone
 AGENTSCREEN_INSTANCE=e2e cargo e2e phonescreen # a synthetic test phone through the one display API: use_display with phone asks on the Phone Access Request card in Ask and attaches as display kind phone with a screenshot and the phone list; click, double click, right click, drag, scroll, type and key reach it as tap, double tap, long press, swipe, scroll, typing and a phone key; mouseDown, placeWindow, recordStart, Mac shortcuts and triple clicks are refused; listWindows, windowState and elementAction read and press its tree; a Takeover refuses input until the hand-back, which waitForControl hears; endDisplay detaches and the handle then answers ended; the card shows on your screen for a moment, no virtual display
-AGENTSCREEN_INSTANCE=e2e cargo e2e phonesetup  # synthetic iPhones (#378): opening a Setup needed USB iPhone in the Viewer, as a click on its Peek tile does, keeps the app running and the Viewer shows it; use_display on it says what is missing; with iPhone Mirroring showing the same iPhone Peek lists it once, through Mirroring while WebDriverAgent is off and over USB once it answers, and agents still see both entries, each naming the other in samePhoneAs; a phone's Peek tile is narrower than a display's; Peek and the Viewer show on your screen for a moment, no virtual display
+AGENTSCREEN_INSTANCE=e2e cargo e2e phonesetup  # synthetic iPhones (#378; the 13 iOS 27 `phone-setup-<code>` screens each show their code and the buttons they own): opening a Setup needed USB iPhone in the Viewer, as a click on its Peek tile does, keeps the app running and the Viewer shows it; use_display on it says what is missing; with iPhone Mirroring showing the same iPhone Peek lists it once, through Mirroring while USB is unavailable and over USB when ready, and agents still see both entries, each naming the other in samePhoneAs; a phone's Peek tile is narrower than a display's; Peek and the Viewer show on your screen for a moment, no virtual display
 AGENTSCREEN_INSTANCE=e2e cargo e2e phoneviewer # synthetic phones: the phone Viewer's window has no WindowServer shadow or outline, its card sits in the window's clear margin with its own shadow, and it shows only the side keys the phone can press (none for iPhone Mirroring); Home, Switcher, Spotlight, Back, Recents, each side key, a click on the screen and Collapse each reach the phone through AppKit and GPUI; the user's input reaches a window-backed phone whose app is in front while an agent's is refused; a refused input says why in the Viewer; captures the Viewer window under target/e2e; the Viewer shows on your screen for a moment, no virtual display
 
 # recording: a Recording's video, sound and timeline
@@ -426,11 +442,11 @@ Test scripts count the displays they make in `/tmp/agent-screen-test-displays`. 
 
 The scripts live in `tests/e2e/src/bin`, one file each, with the helpers they share in `tests/e2e/src/lib.rs`. `cargo e2e` is an alias in `.cargo/config.toml` for `cargo run --quiet --package agent-screen-tests --bin`. The Swift helpers they call (`probe`, `hid`, `flash`, …) are in `tests/e2e/tools` and build into `target/e2e` on first use.
 
-Every script shows a sign (`tests/e2e/tools/overlay.swift`, started by `run` in `lib.rs`). Its badge sits in the bottom-right corner of your screen: the real screen with the front app's window when the script starts, or else the one with the pointer. Agent Displays and AeroSpace's closet never get it. While the script prepares, the badge says "preparing, you can keep working / 准备中，可以继续操作", and you keep using the Mac: the build of the test app and of any Swift helper or fixture app in `tests/e2e/tools` whose source is newer than its binary, the app's start and the script's own setup.
+The test sign follows the app's language rules. It uses the first preferred macOS language unless you set `AGENTSCREEN_LANG=en` or `AGENTSCREEN_LANG=zh`. The badge sits on the physical screen with the front window or pointer. A script calls `sign_step(en, zh)` to say what it is doing. The badge counts passed and failed checks while the terminal keeps each assertion.
 
-Only two kinds of script count down: those that move your pointer, take your keyboard or input source, mute your sound or put windows, alerts, cards or focus on your screen (`.hands_off()` in `tests/e2e/src/manifest.rs`), and those that need you to act during the run (`.user_acts(text)`). The count shows from 3 in the middle of every real screen with the script's name, in orange, with "don't touch the mouse or keyboard / 请勿操作鼠标和键盘" or the script's own instruction, such as "Keep typing in your Dia window / 请在你的 Dia 窗口里继续打字". It comes right before the script acts: when it calls `countdown()` after its setup, or else at its first real input (`hid`, `own_input_now`), `create_display`, `launch_app` or `debugShow`, whichever comes first, once per script. After a hands-off count the script watches for your mouse and keyboard, and says so if you used them. Every other script stays on Agent Displays and the e2e instance: no count, nothing in the middle of the screen, no wait for you to stop and no watch for your input, only the badge saying "running, you can keep working / 运行中，可以继续操作". A change to what a script does to your screen changes its flag too.
+Scripts marked `.hands_off()` count down from three before acting and warn if you use the Mac. A script marked `.user_acts(en, zh)` counts down with its own instructions instead. Other scripts let you keep working. On a real iPhone, `ioscd`, `iosclean` and `iosreplug` keep the current step visible in an upper corner on the side away from the pointer when the sign starts. A timed instruction asks you to act. Wait for the next instruction before changing the cable.
 
-The badge shows the script's name and each `check` label as it passes (✓) or fails (✗), and any step a script names with `sign_step`. At the end it shows the result: green "全部通过 / all passed" with the count of checks, red "N 项失败 / N failed" with the first failing label, or grey "跳过 / skipped" with the reason, and "可以操作了 / you can use the Mac" below. It goes 3 s later, 6 s after a failure. An error, a panic and `skip()` end it the same way. It is a non-activating panel of an accessory process that ignores the mouse, so it never takes focus or a click, and it is one per process however many threads a script runs. `capture` and `hid hover` take it off the screen while they capture, so pictures of any screen never show it. `E2E_NO_SIGN=1` turns it off, for batch runs.
+The sign ignores clicks and never takes focus. Screenshots hide it. Results stay for three seconds, or six after failure. Set `E2E_NO_SIGN=1` for batch runs without the sign.
 
 With `E2E_ABORT_ON_INPUT=1`, a run you touch stops acting: once the script sees your mouse or keyboard, each later click, key, launch, new display and real input it sends fails at once, so it ends through its usual cleanup. Use it when a run starts while you seem away.
 
@@ -636,6 +652,25 @@ target/e2e/edgefit "MacBook Pro 16.png" 402 303 target/e2e/edge16.txt 4 target/e
 
 The example's arguments are the screen's size, panel pixels per point, the panel's native size and the notch as NSScreen reports it; here the 16-inch panel at one point per pixel, whose bezel image has the screen opening at (402, 303).
 
+### macOS button and corner checks
+
+Use [Apple's control sizes and concentric shapes](https://developer.apple.com/videos/play/wwdc2025/356/?time=229) as the design reference. The measurements below come from AppKit on macOS 26.2. The tolerances belong to Agent Screen.
+
+| Check | Pass condition |
+| --- | --- |
+| Push buttons | Small, Regular and Large match AppKit's height (20, 24, 28 pt) and label size (11, 13, 13 pt). Each horizontal inset matches the native inset rounded to a point for a standalone text button. A row can distribute its remaining width among actions. |
+| Contour | The diagonal crosses the button edge within 0.25 pt of the native sample. The live check draws a push button at 4× in an offscreen window and finds the first pixel at half the bezel's opacity. |
+| Nested corners | For edges that align on both axes, subtract the total inset, including the border once, from the outer radius. Use the same radius for the thumbnail, mask, focus and hover outlines. |
+| Rendered controls | Inspect the changed rows in the snapshot report in both languages and appearances. Check label clipping, spacing around icons, focus rings and whether the primary action is legible. Check hover and keyboard focus separately when the snapshot shows only the resting state. |
+
+```sh
+cargo test -p agent-screen --bin AgentScreen ui::kit
+cargo test -p agent-screen-model continuous_corner
+cargo test -p agent-screen --bin AgentScreen live_appkit_button_metrics -- --ignored
+```
+
+The first two checks run offline in CI. The last one uses [the AppKit probe](../tests/e2e/tools/button-metrics.swift) on a Mac with a graphical session. Compare the same OS build and backing scale for screenshots, following [SnapshotTesting's reference environment guidance](https://github.com/pointfreeco/swift-snapshot-testing/blob/main/README.md). When a system update changes the measurements, review the native output and the screenshots before updating the pinned values.
+
 ### Visual snapshots
 
 `shots` puts each surface of `tests/e2e/src/visual/mod.rs`'s catalog on one stage display with `debugShow` and made-up data, and takes it with `debugSnapshot` in English and Chinese, light and dark. The app switches language and appearance in place, so it never restarts, and captures the stage itself, so the script needs no Screen Recording grant. `debugLocale`, `debugAppearance` and `debugSnapshot` exist only in debug builds on the e2e instance, and only while the stage is live: a virtual display session `stage` made (`open_stage`), named with `debugShow stage`. Only that display is left out of the update's install gate. The stage shows Agent Screen's default wallpaper, so the cards' glass blurs the same picture every run. It writes `<id>.<lang>.<appearance>.png` to `target/e2e/shots` or `--out`, and `manifest.json` (the commit, the macOS build, the scale, and each file's sha256 and size) only once every check passed. Before a run it removes only files with those names and the old manifest. It takes `/tmp/agent-screen-e2e.lock` itself; under `lockf` on that file already, set `AGENTSCREEN_E2E_LOCKED=1`. A new surface gets a `Shot` in the catalog; one that shows live state, such as Peek or Permissions, waits for made-up data of its own.
@@ -706,11 +741,13 @@ The control socket accepts these methods in debug builds. `crates/model/src/debu
 | `debugMoveApp` | Move to Applications as the banner's button runs it, from the bundle `from` into the folder `to`, without opening the copy: `{moved}`, `{exists}` when `replace` is false and a copy is there, or `{error}`. `AGENTSCREEN_INSTANCE=e2e` only, and never into an Applications folder. |
 | `debugResetHelper` | Starts Reset Permissions' helper for `bundleId` and `bundlePath`, waiting for process `pid`, and replies with its `steps`; the app doesn't quit. Refused unless the e2e instance has stand-ins in `AGENTSCREEN_TCCUTIL` and `AGENTSCREEN_OPEN`, and for any id Reset Permissions refuses. A named instance never runs the real tccutil: without `AGENTSCREEN_TCCUTIL` its Reset Permissions fails. |
 | `debugRegisterPhone` | Registers a synthetic test phone (`phoneId`, `name`, `platform`, `width`, `height`, `isPhysical`, `available`, `statusNote`, `osVersion`) and replies with its `displayId`, so scripts can test `use_display` with phone, access cards, the Viewer and Takeover without hardware. Registering an id discovery also finds (`ios-mirror:default`) replaces that entry. With `windowPid` and `windowId`, the phone stands in for a window-backed phone (iPhone Mirroring, Simulator) with that window, and its input passes the same check theirs does. With `failWith`, its every action fails with that reason. |
-| `debugPhones` | Every connected phone as agents see it (`phones`, with `samePhoneAs`), the ids Peek shows (`shown`, one per physical phone), the phone the Viewer shows (`viewerPhone`), and Peek's display tile width (`peekTile`) and each phone tile's (`peekPhoneTiles`). While the Viewer shows a phone: its window in global top-left points (`viewerFrame`), whether WindowServer draws its shadow (`viewerShadow`), its card and each control by element id (`viewerControls`, x, y, width, height from the window's corner), and why the phone refused the user's last input while that shows (`viewerNotice`). |
+| `debugPhones` | Every connected phone as agents see it (`phones`, with `samePhoneAs`), the ids Peek shows (`shown`, one per physical phone), the selected phone (`viewerPhone`), the phone still drawn during collapse (`viewerDrawnPhone`), the collapse state (`viewerCollapsing`), and Peek's display tile width (`peekTile`) and each phone tile's (`peekPhoneTiles`). While the Viewer shows a phone: its window in global top-left points (`viewerFrame`), whether WindowServer draws its shadow (`viewerShadow`), its card and each control by element id (`viewerControls`, x, y, width, height from the window's corner), why the phone refused the user's last input while that shows (`viewerNotice`). Also: `viewerSetupCode`, the setup code the Viewer shows (`null` when it streams), each phone's `route` (`ios_usb_pending` until discovery can determine support and trust, `ios_usb_unsupported` for earlier versions, `ios_coredevice` for trusted iPhones and iPads on version 27 or later), `phoneStreams` with the `tier` in use (`cd-hevc`, `scrcpy`, `sc-window` or `poll`), `phoneDirect`, `adbSource` (`env`, `system`, `bundled` or `dev_target`), and `coredevice` by UDID: `stage`, `ddi`, `ddiVersion`, `lease`, `fps`, `framesDecoded`, `decodeErrors`, `dims`, `hid` (`sent`, `p95Ms`) and `failure`. |
 | `debugPanels` | Each floating panel by name (`peek`, `viewer`, `help`, `report`, `resumed`, `update`, `crash`, `picker`, `bar`): its whole `window` and its `card`, the window less the clear margin where the card draws its shadow, in global top-left points, whether it is `visible`, and whether WindowServer draws its `shadow` and outline. |
 | `debugPhoneViewerClick` | Clicks the phone Viewer's control `control`, an element id from `viewerControls`, at its middle. The click is queued on AppKit's event loop as the user's click arrives, so it passes the app's event monitors and GPUI's hit testing. The pointer stays put. |
 | `debugRemovePhone` | Removes a synthetic test phone registered by `debugRegisterPhone`. |
 | `debugPhoneActions` | Returns the recorded actions executed on a synthetic test phone (`phoneId`): `actions` by kind, `keys` by key name, and `direct`, the Viewer's direct pointer and scroll input to a window-backed phone. |
+| `debugIosCd` | The CoreDevice route for USB iPhones on iOS 27 and later, e2e instance only. `op` is `status` (the session and Developer Disk Image state), `mount` (mounts the pinned `27B52` image, with `ddiDir` to use a directory), `gate` (streams for `seconds`, 5 to 180, with `noSwipe` true to leave the screen alone, and replies with `decoded_ok`, `decode_errors`, `first_frame_ms`, `fps_median`, `fps_min`, `max_gap_ms`, `hid_send_p95_ms`, `input_to_frame_p95_ms`, `rss_growth_mb`, `cpu_pct_one_core`, `dims` as width, height and whether frames are IOSurface-backed, and `passed`), `screenshot` (a PNG, to `out` if given), `stop` (ends the session of `udid`, or every session) and `debug`. `udid` defaults to the first USB iPhone. The gate pauses the phone's own session while it runs. |
+| `debugPhoneViewerPointer` | Plays the user's pointer in the phone Viewer without moving the real one, e2e instance only. `op` is `tap` (`x`, `y`), `drag` (`fromX`, `fromY`, `toX`, `toY`, `steps`, `intervalMs`), `scroll` (`x`, `y`, `deltaX`, `deltaY`, `count`, `intervalMs`) or `click` (`control`, an id from `viewerControls`). Coordinates are 0 to 1 across the phone's picture. |
 | `debugAnswerPhone` | Answers the pending Phone Access Request (`allow` true or false, optional `requestId`). |
 | `debugPhoneTakeover` | Begins or ends a Takeover on `phoneId` (`active` true or false). |
 | `debugQuit` | Quits the test app after replying. |
@@ -796,6 +833,7 @@ The control socket accepts these methods in debug builds. `crates/model/src/debu
 | `stage` | Select the test display that stands in for the user's screen. `displayId` 0 clears the selection. |
 | `userStage` | Supply the selected stage's user-display role to window ownership rules. Only debug-assertion builds compile this surface. |
 | `phone-peek`, `phone-viewer`, `phone-request` | Open Peek with connected phones, open the phone Viewer for `phoneId`, or preview the Phone Access Request card on the Help Card. |
+| `phone-setup-ios-trust`, `phone-setup-ios-locked`, `phone-setup-ios-devmode`, `phone-setup-ios-ddi`, `phone-setup-ios-ddi-download`, `phone-setup-ios-ddi-hash`, `phone-setup-ios-ddi-tss-offline`, `phone-setup-ios-ddi-tss-rejected`, `phone-setup-ios-ddi-install`, `phone-setup-ios-ddi-xcode-loop`, `phone-setup-ios-no-services`, `phone-setup-ios-usb-lost`, `phone-setup-ios-usb-needs-27` | Open the phone Viewer for `phoneId` on that iOS 27 setup screen (`phone-setup-<code>`), without a device or a failure to cause it. `debugPhones` then reports the code in `viewerSetupCode` and the screen's buttons in `viewerControls`. |
 | `phone-card`, `phone-help-take-over`, `phone-help-continue`, `phone-help-later`, `phone-control-continue`, `phone-control-keep` | Show the Help Card for phones as it stands (an access, Control or Help Request), or press a phone Help or Control Request card's button for `phoneId`. |
 
 `userStage` requires a selected, live stage owned by the same connection. Layout, capture and the independent sighting watcher keep the real hardware identity. Ending or releasing the stage, closing its connection, or changing the selected stage clears the role. Release builds contain no role override, even with `AGENTSCREEN_DEBUG=1`.
@@ -815,7 +853,7 @@ The preview generator parses the production Rust control points and stroke const
 
 ## Install a local build
 
-`install.sh` and `bundle.sh debug` look for a valid signing identity with the corresponding installed app's exact leaf certificate. Without a match they try Apple Development, then Developer ID Application, then ad-hoc signing. Set `AGENTSCREEN_SIGN_IDENTITY` to override this choice (`-` for ad-hoc).
+`install.sh` and `bundle.sh debug` look for the installed copy's exact leaf certificate. Without a match, release builds prefer Developer ID Application and debug builds prefer Apple Development. Each tries the other identity type next. Set `AGENTSCREEN_SIGN_IDENTITY` to override the choice. Local installs require a real signature unless you explicitly set `AGENTSCREEN_ALLOW_ADHOC=1`.
 
 Before replacing Dev, check that the candidate satisfies the installed copy's designated requirement. A successful check covers signing continuity. macOS can still show a direct capture reminder for a different path. Named instances share the bundle identity.
 

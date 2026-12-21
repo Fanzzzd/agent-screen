@@ -5,15 +5,18 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, Message, msg_send, sel};
 use objc2_app_kit::{
-    NSAnimationContext, NSApplication, NSColor, NSEvent, NSEventMask, NSEventModifierFlags,
-    NSEventType, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSAnimationContext, NSApplication, NSColor, NSEvent, NSEventMask, NSView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use std::cell::RefCell;
 use std::ptr::NonNull;
 use std::sync::atomic::AtomicU32;
 
+mod events;
 mod viewer_hit;
+
+pub(crate) use events::{post_click, post_mouse_event, post_scroll_wheel};
 
 // MARK: Windows that draw their own shadow
 
@@ -337,29 +340,31 @@ fn subclass_later(
     });
 }
 
-/// Whether the Help Card may take the keyboard: only while its reply field
-/// is open.
-static CARD_KEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    static TYPING_CARDS: RefCell<std::collections::BTreeSet<usize>> =
+        const { RefCell::new(std::collections::BTreeSet::new()) };
+}
 
-/// Make `window` keyable only while `card_keys(true)`, as `set_keyable`
-/// does for good: the Help Card takes the keyboard for its reply field and
-/// at no other time, so a click on its buttons leaves the user's app the
-/// keyboard. Never main.
 pub(crate) fn set_keyable_while_typing(window: &NSWindow) {
-    extern "C-unwind" fn typing(_: *mut AnyObject, _: Sel) -> Bool {
-        Bool::new(CARD_KEYS.load(std::sync::atomic::Ordering::Relaxed))
+    extern "C-unwind" fn typing(window: *mut AnyObject, _: Sel) -> Bool {
+        Bool::new(TYPING_CARDS.with_borrow(|cards| cards.contains(&window.addr())))
     }
     subclass_later(window, "Typing", typing);
 }
 
-/// The Help Card's reply field opened (true) or closed.
-pub(crate) fn card_keys(on: bool) {
-    CARD_KEYS.store(on, std::sync::atomic::Ordering::Relaxed);
+pub(crate) fn card_keys_for(window: &NSWindow, on: bool) {
+    let id = std::ptr::from_ref(window).addr();
+    TYPING_CARDS.with_borrow_mut(|cards| {
+        if on {
+            cards.insert(id);
+        } else {
+            cards.remove(&id);
+        }
+    });
 }
 
-/// Whether the Help Card may take the keyboard now.
-pub(crate) fn card_keys_on() -> bool {
-    CARD_KEYS.load(std::sync::atomic::Ordering::Relaxed)
+pub(crate) fn card_keys_on(window: &NSWindow) -> bool {
+    TYPING_CARDS.with_borrow(|cards| cards.contains(&std::ptr::from_ref(window).addr()))
 }
 
 /// Set while the Help Card gives the keyboard back, until the next turn of
@@ -666,38 +671,6 @@ pub(crate) fn is_visible(window: &NSWindow) -> bool {
 /// Whether WindowServer draws `window`'s shadow.
 pub(crate) fn has_shadow(window: &NSWindow) -> bool {
     window.hasShadow()
-}
-
-/// Tests: a left click at `(x, y)`, in points from `window`'s top-left
-/// corner, queued on AppKit's event loop as the user's click arrives, so
-/// it passes the app's event monitors and the window's hit testing. The
-/// real pointer stays where it is.
-pub(crate) fn post_click(window: &NSWindow, (x, y): (f64, f64)) -> Result<(), String> {
-    let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
-    let height = window
-        .contentView()
-        .ok_or("no content view")?
-        .frame()
-        .size
-        .height;
-    let at = NSPoint::new(x, height - y);
-    let app = NSApplication::sharedApplication(mtm);
-    for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
-        let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
-            kind,
-            at,
-            NSEventModifierFlags::empty(),
-            0.0,
-            window.windowNumber(),
-            None,
-            0,
-            1,
-            if kind == NSEventType::LeftMouseDown { 1.0 } else { 0.0 },
-        )
-        .ok_or("no event")?;
-        app.postEvent_atStart(&event, false);
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -113,7 +113,15 @@ fn viewer_agent_coordinate_round_trip_stays_strictly_inside_bounds() {
 
     let interior = (260.0, 300.0);
     let agent = viewer_to_agent(interior, PICTURE, AGENT_BOUNDS);
-    assert_close(agent, (1280.0 + 0.25 * 1279.0, -800.0 + 0.5 * 799.0), 1e-9);
+    assert_close(agent, (1600., -400.), 1e-9);
+    assert_eq!(
+        viewer_to_agent(PICTURE.mid(), PICTURE, AGENT_BOUNDS),
+        AGENT_BOUNDS.mid()
+    );
+    assert_eq!(
+        viewer_to_agent((739.9, 499.9), PICTURE, AGENT_BOUNDS),
+        (2559., -1.)
+    );
     assert_close(
         agent_to_viewer(agent, AGENT_BOUNDS, PICTURE),
         interior,
@@ -214,7 +222,7 @@ fn relative_motion_accumulates_deltas_past_agent_clamp_and_exits_all_four_edges(
         assert_eq!(portal.motion_mode(), Some(MotionMode::Relative));
         assert!(matches!(
             step,
-            PortalStep::Route { surrogate, takes_over: false, held: false, .. }
+            PortalStep::Route { surrogate, held: false, .. }
             if surrogate == (start.0 + 1.0, start.1)
         ));
         let exit = portal.step(mv(clamped_raw, (delta.0 - 1.0, delta.1), 20), USERS);
@@ -242,6 +250,24 @@ fn relative_motion_excludes_the_entry_warp_from_the_first_delta() {
     };
     assert_close(surrogate, (112.0, 299.0), 0.01);
     assert_eq!(portal.motion_mode(), Some(MotionMode::Relative));
+}
+
+#[test]
+fn reentry_does_not_measure_from_the_previous_virtual_screen_click() {
+    let mut portal = ViewerPortal::new();
+    let picture = Rect::new(338.1, 268., 1052.8, 658.);
+    let bounds = Rect::new(1728., -800., 1280., 800.);
+    let g = PortalGeometry::new(7, 42, picture, bounds, 24., true);
+    let start = (718.25, 496.125);
+    enter_at(&mut portal, g, start, 0);
+    let users = &[Rect::new(0., 0., 1728., 1117.)];
+    for (raw, delta, expected) in [
+        ((2166., -534.), (413., 207.), (694.25, 484.125)),
+        ((2142., -546.), (-23., -11.), (670.25, 472.125)),
+    ] {
+        portal.step(mv(raw, delta, 130), users);
+        assert_eq!(portal.surrogate(), Some(expected));
+    }
 }
 
 #[test]
@@ -425,7 +451,6 @@ fn pre_warp_grace_routes_in_flight_events_and_exits_cleanly_after_grace_or_outsi
         PortalStep::Route {
             target: viewer_to_agent((405.0, 302.0), PICTURE, AGENT_BOUNDS),
             surrogate: (405.0, 302.0),
-            takes_over: false,
             held: false,
         }
     );
@@ -476,7 +501,6 @@ fn edge_flush_anti_pingpong_clamps_inside_unless_occluded() {
         PortalStep::Route {
             target: viewer_to_agent((1279.0, 300.0), flush_pic, AGENT_BOUNDS),
             surrogate: (1279.0, 300.0),
-            takes_over: false,
             held: false,
         }
     );
@@ -498,7 +522,6 @@ fn left_click_slop_swallows_tremors_and_releases_at_press_start() {
         PortalStep::Route {
             target: start_target,
             surrogate: start,
-            takes_over: true,
             held: true,
         }
     );
@@ -512,7 +535,9 @@ fn left_click_slop_swallows_tremors_and_releases_at_press_start() {
     ] {
         assert_eq!(
             portal.step(event, USERS),
-            PortalStep::Swallow { surrogate: start }
+            PortalStep::Hold {
+                target: start_target
+            }
         );
         assert_eq!(portal.target(), Some(start_target));
     }
@@ -524,7 +549,6 @@ fn left_click_slop_swallows_tremors_and_releases_at_press_start() {
         PortalStep::Route {
             target: start_target,
             surrogate: start,
-            takes_over: false,
             held: false,
         }
     );
@@ -552,13 +576,13 @@ fn relative_drag_clamps_to_entry_with_zero_pullback_deadzone() {
 
     let _ = portal.step(down(0, target, 15), USERS);
     let clamped = portal.step(drag(0, target, (100.0, 0.0), 20), USERS);
+    let edge = PICTURE.max_x().next_down();
     assert!(portal.is_active());
     assert_eq!(
         clamped,
         PortalStep::Route {
-            target: viewer_to_agent((739.0, 300.0), PICTURE, AGENT_BOUNDS),
-            surrogate: (739.0, 300.0),
-            takes_over: false,
+            target: viewer_to_agent((edge, 300.0), PICTURE, AGENT_BOUNDS),
+            surrogate: (edge, 300.0),
             held: true,
         }
     );
@@ -567,9 +591,8 @@ fn relative_drag_clamps_to_entry_with_zero_pullback_deadzone() {
     assert_eq!(
         pulled,
         PortalStep::Route {
-            target: viewer_to_agent((734.0, 300.0), PICTURE, AGENT_BOUNDS),
-            surrogate: (734.0, 300.0),
-            takes_over: false,
+            target: viewer_to_agent((edge - 5., 300.0), PICTURE, AGENT_BOUNDS),
+            surrogate: (edge - 5., 300.0),
             held: true,
         }
     );
@@ -599,8 +622,7 @@ fn absolute_drag_tracks_unclamped_and_delivers_then_exits_on_outside_up() {
         portal.step(drag(0, r_out, (379.0, 0.0), 25), USERS),
         PortalStep::Route {
             target: expected_target,
-            surrogate: (739.0, 300.0),
-            takes_over: false,
+            surrogate: (PICTURE.max_x().next_down(), 300.0),
             held: true,
         }
     );
@@ -734,36 +756,6 @@ fn force_exit_falls_back_when_no_user_display_is_available() {
     assert_eq!(portal.force_exit(&[]), Some((500.0, 300.0)));
     assert!(!portal.is_active());
     assert_eq!(portal.force_exit(&[]), None);
-}
-
-#[test]
-fn scroll_takes_over_and_multi_button_hold_stays_held_until_last_release() {
-    let g = geom();
-    let mut portal = ViewerPortal::new();
-    let target = enter_at(&mut portal, g, (400.0, 300.0), 10);
-
-    assert_eq!(
-        portal.step(ev(PortalEventKind::Scroll, target, (0.0, 0.0), 15), USERS),
-        PortalStep::Route {
-            target,
-            surrogate: (400.0, 300.0),
-            takes_over: true,
-            held: false,
-        }
-    );
-
-    let _ = portal.step(down(0, target, 20), USERS);
-    let _ = portal.step(down(1, target, 25), USERS);
-    assert!(matches!(
-        portal.step(up(0, target, 30), USERS),
-        PortalStep::Route { held: true, .. }
-    ));
-    assert!(portal.has_buttons_held());
-    assert!(matches!(
-        portal.step(up(1, target, 35), USERS),
-        PortalStep::Route { held: false, .. }
-    ));
-    assert!(!portal.has_buttons_held());
 }
 
 #[test]

@@ -53,6 +53,22 @@ run() { "$check" --root "$tmp" --ratchet "$tmp/r.txt" --metadata "$tmp/meta.json
 good_crates
 expect "allowed crate and module edges pass; comments ignored" pass run
 
+for feature in core_device xctest wda; do
+  cat > "$tmp/meta.json" <<JSON
+{
+  "workspace_members": ["app"],
+  "packages": [
+    {"id": "app", "name": "agent-screen", "dependencies": []},
+    {"id": "device", "name": "idevice", "dependencies": []}
+  ],
+  "resolve": {"nodes": [{"id": "device", "features": ["$feature"]}]}
+}
+JSON
+  want=fail
+  if [[ "$feature" == core_device ]]; then want=pass; fi
+  expect "resolved idevice feature $feature" "$want" run
+done
+
 metadata "$(pkg agent-screen-model agent-screen-store)"
 expect "model depending on store fails" fail run
 for bad in rusqlite tokio rustix async-fs smol libsqlite3-sys tracing objc \
@@ -118,10 +134,14 @@ cat > "$tmp/meta.json" <<'JSON'
 }
 JSON
 expect "external package with same name cannot shadow workspace model in transitive check" fail run
-for mac in objc2-app-kit objc apple-cf apple-metal cgl raw-window-metal; do
+for mac in objc2-app-kit objc apple-cf apple-metal cgl raw-window-metal gpui_renderer_metal gpui_platform_macos; do
   metadata "$(pkg agent-screen-store agent-screen-model "$mac")"
   expect "store depending on macOS binding $mac fails" fail run
 done
+metadata "$(pkg agent-screen-linux agent-screen-model agent-screen-store agent-screen-mcp)"
+expect "linux crate depending on portable workspace crates passes" pass run
+metadata "$(pkg agent-screen-linux agent-screen-colorsync)"
+expect "linux crate depending on macOS colorsync fails" fail run
 metadata "$(pkg agent-screen-new)"
 expect "a workspace crate without a rule fails" fail run
 good_crates
@@ -151,8 +171,21 @@ expect "control/debug test harness may reach ui" pass run
 printf 'fn a() { crate::ui::shell::current(); }\n' > "$src/control/agent/mod.rs"
 expect "production control/agent naming ui fails" fail run
 
-# Model no_std facade structural checks.
+# apps/linux unidirectional layering checks.
 rm -f "$src/control/agent/mod.rs"
+linux_src="$tmp/apps/linux/src"
+mkdir -p "$linux_src/linux" "$linux_src/core" "$linux_src/control"
+printf 'use crate::linux::compositor;\n' > "$linux_src/core/mod.rs"
+printf 'use crate::core::Core;\n' > "$linux_src/control/mod.rs"
+expect "linux core->linux and control->core pass" pass run
+printf 'use crate::core::Core;\n' > "$linux_src/linux/bad.rs"
+expect "linux bridge reaching up to core fails" fail run
+rm -f "$linux_src/linux/bad.rs"
+printf 'use crate::control::server;\n' > "$linux_src/core/bad.rs"
+expect "linux core reaching up to control fails" fail run
+rm -f "$linux_src/core/bad.rs"
+
+# Model no_std facade structural checks.
 model_src="$tmp/crates/model/src"
 mkdir -p "$model_src"
 printf '#![cfg_attr(not(test), no_std)]\nmod host;\n' > "$model_src/lib.rs"
@@ -178,5 +211,33 @@ expect "model host.rs with function body fails" fail run
 printf 'extern crate std;\n' > "$model_src/host.rs"
 printf 'extern crate std;\n' > "$model_src/leak.rs"
 expect "model extern crate std outside host.rs fails" fail run
+
+# Windows app internal layering checks.
+rm -f "$model_src/leak.rs"
+win_src="$tmp/apps/windows/src"
+mkdir -p "$win_src/win" "$win_src/core" "$win_src/control"
+printf 'use crate::win::sudovda;\n' > "$win_src/core/mod.rs"
+expect "windows core referencing win passes" pass run
+
+printf 'use crate::core::WindowsCore;\n' > "$win_src/win/leak.rs"
+expect "windows win referencing core fails" fail run
+rm -f "$win_src/win/leak.rs"
+
+printf 'use crate::control::server;\n' > "$win_src/core/leak.rs"
+expect "windows core referencing control fails" fail run
+rm -f "$win_src/core/leak.rs"
+
+printf 'use crate::ui::WindowsUiState;\n' > "$win_src/core/leak_ui.rs"
+expect "windows core referencing ui fails" fail run
+rm -f "$win_src/core/leak_ui.rs"
+
+printf 'use crate::ui::WindowsUiState;\n' > "$win_src/control/leak_ui.rs"
+expect "windows control referencing ui fails" fail run
+rm -f "$win_src/control/leak_ui.rs"
+
+mkdir -p "$win_src/ui"
+printf 'use crate::cli;\n' > "$win_src/ui/leak_cli.rs"
+expect "windows ui referencing cli fails" fail run
+rm -f "$win_src/ui/leak_cli.rs"
 
 exit "$failed"

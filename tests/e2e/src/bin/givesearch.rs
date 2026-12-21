@@ -51,7 +51,7 @@ fn test(field: &mut Option<u64>) -> Result<()> {
     let id = made.display_id().context("display id")?;
     // A title no other window has, in letters postkeys can type.
     let word = format!("givesearch{}", letters(std::process::id()));
-    sign_step("Field minimized / Field 已最小化");
+    sign_step("Field minimized", "Field 已最小化");
     let (pid, state) = start_field(&word)?;
     *field = Some(pid);
     check(
@@ -64,7 +64,7 @@ fn test(field: &mut Option<u64>) -> Result<()> {
     sleep_ms(800);
 
     // Escape closes it.
-    sign_step("Click Give / 点“交给”");
+    sign_step("Click Give", "点“交给”");
     let viewer_key = control.call("debugViewer", json!({}))?["key"].clone();
     let menu = open(&control)?;
     check(
@@ -108,7 +108,7 @@ fn test(field: &mut Option<u64>) -> Result<()> {
     );
 
     // Its title filters the list down to it; Return picks it.
-    sign_step("Search and pick / 搜索并选取");
+    sign_step("Search and pick", "搜索并选取");
     open(&control)?;
     keys(app, &[&word])?;
     let filtered = wait_menu(&control, |m| m["query"] == word.as_str())?;
@@ -145,7 +145,7 @@ fn test(field: &mut Option<u64>) -> Result<()> {
     );
 
     // Take Back: back into the Dock where it was, as Give found it.
-    sign_step("Take Back / 取回");
+    sign_step("Take Back", "取回");
     let taken = control.call("debugTakeBack", json!({ "displayId": id, "windowId": wid }))?;
     let mut frame_after = String::new();
     for _ in 0..30 {

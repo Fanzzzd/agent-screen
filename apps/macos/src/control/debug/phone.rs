@@ -1,5 +1,19 @@
 use super::{Args, AsyncApp, ControlError, Core, Entity, Value, json, off};
 use crate::model::WindowTarget;
+use crate::ui::shell;
+use std::time::Duration;
+
+fn window_target(p: &Args<'_>) -> Result<Option<WindowTarget>, ControlError> {
+    let pid = p
+        .int("windowPid")
+        .map(i32::try_from)
+        .transpose()
+        .map_err(|_| ControlError::invalid("windowPid is out of range"))?;
+    Ok(pid.map(|pid| WindowTarget {
+        pid,
+        window_id: u32::try_from(p.int("windowId").unwrap_or(0)).unwrap_or(0),
+    }))
+}
 
 pub(super) async fn handle(
     core: &Entity<Core>,
@@ -18,12 +32,15 @@ pub(super) async fn handle(
                 .and_then(|s| agent_screen_model::phone::PhonePlatform::parse(&s))
                 .unwrap_or(agent_screen_model::phone::PhonePlatform::Android);
             let name = p.string("name").unwrap_or_else(|| "Test Pixel".into());
-            let width = p.int("width").unwrap_or(1080).clamp(200, 4000) as u32;
-            let height = p.int("height").unwrap_or(2400).clamp(200, 4000) as u32;
+            let width =
+                u32::try_from(p.int("width").unwrap_or(1080).clamp(200, 4000)).unwrap_or(1080);
+            let height =
+                u32::try_from(p.int("height").unwrap_or(2400).clamp(200, 4000)).unwrap_or(2400);
             let is_physical = p.bool("isPhysical").unwrap_or(true);
             let info = agent_screen_model::phone::PhoneInfo {
                 id: id.clone(),
                 platform,
+                route: agent_screen_model::phone::PhoneRoute::Synthetic,
                 name,
                 serial: id.clone(),
                 os_version: p.string("osVersion").or_else(|| Some("Android 15".into())),
@@ -35,10 +52,7 @@ pub(super) async fn handle(
             // `windowPid` and `windowId`: the phone stands in for a
             // window-backed phone with that window. `failWith`: its every
             // action fails with that reason.
-            let window = p.int("windowPid").map(|pid| WindowTarget {
-                pid: pid as i32,
-                window_id: p.int("windowId").unwrap_or(0) as u32,
-            });
+            let window = required!(window_target(p));
             crate::phone::register_test_phone(info, window, p.string("failWith"));
             let discovered = off(cx, crate::phone::discover_all).await;
             let handle = core.update(cx, |c, cx| {
@@ -58,6 +72,13 @@ pub(super) async fn handle(
             });
             Ok(json!({ "phoneId": id }))
         }
+        "debugIosCd" => {
+            let op = p.string("op").unwrap_or_else(|| "status".into());
+            let args = p.0.clone();
+            let res = off(cx, move || crate::phone::ios_cd::debug_handle(&op, &args)).await;
+            res.map_err(ControlError::invalid)
+        }
+        "debugPhoneViewerPointer" => debug_phone_viewer_pointer(p, cx).await,
         "debugPhoneActions" => {
             let id = p
                 .string("phoneId")
@@ -69,7 +90,7 @@ pub(super) async fn handle(
             let allow = p.bool("allow").unwrap_or(true);
             let req_id = p
                 .int("requestId")
-                .map(|v| v as u64)
+                .map(|v| u64::try_from(v).unwrap_or(u64::MAX))
                 .or_else(|| core.read_with(cx, |c, _| c.phones.front_request().map(|r| r.id)));
             let answered =
                 req_id.and_then(|id| core.update(cx, |c, cx| c.answer_phone_access(id, allow, cx)));
@@ -84,7 +105,7 @@ pub(super) async fn handle(
                 c.phones.shown().iter().map(|p| p.info.id.clone()).collect()
             });
             let ui = cx.update(|cx| {
-                crate::ui::shell::current()
+                shell::current()
                     .and_then(|shell| shell.upgrade())
                     .map(|shell| shell.read(cx).debug_phones(cx))
                     .unwrap_or_else(|| json!({}))
@@ -104,7 +125,7 @@ pub(super) async fn handle(
         "debugPhoneViewerClick" => {
             let control = required!(p.require_str("control"));
             cx.update(|cx| {
-                crate::ui::shell::current()
+                shell::current()
                     .and_then(|shell| shell.upgrade())
                     .ok_or_else(|| "no shell".to_string())
                     .and_then(|shell| shell.read(cx).debug_phone_viewer_click(control))
@@ -127,4 +148,100 @@ pub(super) async fn handle(
         _ => return None,
     };
     Some(result)
+}
+
+/// `debugPhoneViewerPointer`: synthetic taps, drags, scrolls and control
+/// clicks on the phone Viewer, real or synthetic phone. Events are queued
+/// on AppKit's loop only and never move the user's pointer.
+async fn debug_phone_viewer_pointer(
+    p: &Args<'_>,
+    cx: &mut AsyncApp,
+) -> Result<Value, ControlError> {
+    use shell::DebugPointerEvent as Ev;
+    let op = p.string("op").unwrap_or_else(|| "tap".into());
+    let unit = |key: &str, default: f64| p.number(key).unwrap_or(default).clamp(0.0, 1.0);
+    let steps_of = |key: &str, default: i64, lo: i64, hi: i64| {
+        u32::try_from(p.int(key).unwrap_or(default).clamp(lo, hi)).unwrap_or(1)
+    };
+    let send = |cx: &mut AsyncApp, event: Ev| -> Result<[f64; 4], ControlError> {
+        cx.update(|cx| {
+            shell::current()
+                .and_then(|shell| shell.upgrade())
+                .ok_or_else(|| "no shell".to_string())
+                .and_then(|shell| shell.read(cx).debug_phone_viewer_pointer(&event))
+        })
+        .map_err(ControlError::failed)
+    };
+    match op.as_str() {
+        "tap" => {
+            let (x, y) = (unit("x", 0.5), unit("y", 0.5));
+            let screen = send(cx, Ev::Down(x, y))?;
+            cx.background_executor()
+                .timer(Duration::from_millis(30))
+                .await;
+            send(cx, Ev::Up(x, y))?;
+            Ok(json!({ "op": "tap", "posted": 2, "screenRect": screen }))
+        }
+        "drag" => {
+            let (fx, fy) = (unit("fromX", 0.5), unit("fromY", 0.5));
+            let (tx, ty) = (unit("toX", 0.5), unit("toY", 0.5));
+            let steps = steps_of("steps", 60, 1, 240);
+            let interval = steps_of("intervalMs", 16, 1, 100);
+            let screen = send(cx, Ev::Down(fx, fy))?;
+            for step in 1..=steps {
+                cx.background_executor()
+                    .timer(Duration::from_millis(u64::from(interval)))
+                    .await;
+                let t = f64::from(step) / f64::from(steps);
+                send(cx, Ev::Drag(fx + (tx - fx) * t, fy + (ty - fy) * t))?;
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(u64::from(interval)))
+                .await;
+            send(cx, Ev::Up(tx, ty))?;
+            Ok(json!({ "op": "drag", "posted": steps + 2, "screenRect": screen }))
+        }
+        "scroll" => {
+            let (x, y) = (unit("x", 0.5), unit("y", 0.5));
+            let dx = p.number("deltaX").unwrap_or(0.0);
+            let dy = p.number("deltaY").unwrap_or(-40.0);
+            let count = steps_of("count", 20, 1, 120);
+            let interval = steps_of("intervalMs", 20, 4, 100);
+            let mut screen = [0.0; 4];
+            for i in 0..count {
+                if i > 0 {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(u64::from(interval)))
+                        .await;
+                }
+                // NSEvent scroll phases: 1 began, 2 changed, 4 ended.
+                let phase = if i == 0 {
+                    1
+                } else if i + 1 == count {
+                    4
+                } else {
+                    2
+                };
+                screen = send(
+                    cx,
+                    Ev::Scroll {
+                        x,
+                        y,
+                        dx,
+                        dy,
+                        phase,
+                    },
+                )?;
+            }
+            Ok(json!({ "op": "scroll", "posted": count, "screenRect": screen }))
+        }
+        "click" => {
+            let control = p.string("control").unwrap_or_default();
+            send(cx, Ev::Click(control.clone()))?;
+            Ok(json!({ "op": "click", "control": control }))
+        }
+        other => Err(ControlError::invalid(format!(
+            "op is tap, drag, scroll or click, not {other}"
+        ))),
+    }
 }

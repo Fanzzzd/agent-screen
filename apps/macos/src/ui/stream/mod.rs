@@ -11,10 +11,11 @@ mod wake_gate;
 use crate::mac::capture::Latest;
 use crate::model::DisplayId;
 use capture::Wake;
-use core_video::pixel_buffer::CVPixelBuffer;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{App, AppContext, AsyncApp, Context, Entity, EventEmitter};
+use objc2_core_foundation::CFRetained;
+use objc2_core_video::CVPixelBuffer;
 use plan::{Stream, WantPlan, backoff, grows, is_ui_subscriber};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
@@ -138,7 +139,7 @@ impl Streams {
     }
 
     /// The newest frame of a display.
-    pub(crate) fn frame(&self, id: DisplayId) -> Option<CVPixelBuffer> {
+    pub(crate) fn frame(&self, id: DisplayId) -> Option<CFRetained<CVPixelBuffer>> {
         self.active
             .get(&id)?
             .latest

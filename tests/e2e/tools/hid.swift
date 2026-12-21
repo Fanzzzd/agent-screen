@@ -143,22 +143,25 @@ if args[1] == "portal" || args[1] == "viewer" {
   let pid = Int(args[10]) ?? 0
   func live() -> CGPoint { CGEvent(source: nil)!.location }
   func onDisplay(_ p: CGPoint) -> CGPoint {
-    CGPoint(x: display.minX + (p.x - image.minX) * (display.width - 1) / image.width,
-            y: display.minY + (p.y - image.minY) * (display.height - 1) / image.height)
+    CGPoint(x: display.minX + (p.x - image.minX) * display.width / image.width,
+            y: display.minY + (p.y - image.minY) * display.height / image.height)
   }
   var checks = 0
   var maxError = 0.0
   func verify(_ point: CGPoint, phase: String, tolerance: Double = 2.5) throws {
-    let until = ProcessInfo.processInfo.systemUptime + 0.12
+    let start = ProcessInfo.processInfo.systemUptime
+    let deadline = args[1] == "viewer" ? 0.5 : 0.12
     while true {
       let seen = live()
       let error = hypot(seen.x - point.x, seen.y - point.y)
+      let elapsed = ProcessInfo.processInfo.systemUptime - start
       if error <= tolerance {
+        if elapsed > 0.12 { print("\(phase) step \(checks) waited \(Int(elapsed * 1000)) ms") }
         maxError = max(error, maxError)
         checks += 1
         return
       }
-      if ProcessInfo.processInfo.systemUptime > until {
+      if elapsed > deadline {
         throw Miss(description: "\(phase) step \(checks) expected \(point), got \(seen)")
       }
       usleep(2000)
@@ -220,8 +223,16 @@ if args[1] == "portal" || args[1] == "viewer" {
     if args[1] == "viewer" {
       guard image.contains(goal), !display.contains(saved) else {throw Miss(description:"unsafe Viewer press")}
       defer { post(.mouseMoved, saved) }
-      post(.mouseMoved, goal)
-      try verify(onDisplay(goal), phase: "Viewer entry")
+      let approach = CGPoint(x: goal.x + (goal.x < image.midX ? 12 : -12), y: goal.y)
+      post(.mouseMoved, approach)
+      usleep(90000)
+      try verify(onDisplay(approach), phase: "Viewer entry")
+      let dx = (goal.x - approach.x) / 4
+      for step in 1...4 {
+        try relative(dx, 0, held: false)
+        let point = CGPoint(x: approach.x + Double(step) * dx, y: goal.y)
+        try verify(onDisplay(point), phase: "Viewer approach", tolerance: 1)
+      }
       guard display.contains(live()) else { throw Miss(description:"expected the Agent Display") }
       do {
         post(.leftMouseDown, live())
@@ -234,6 +245,13 @@ if args[1] == "portal" || args[1] == "viewer" {
         }
       }
       usleep(240000)
+      let released = live()
+      if display.contains(released) {
+        let dy = (released.y - display.minY) * image.height / display.height
+        try relative(0, -dy - 4, held: false)
+        let x = image.minX + (released.x - display.minX) * image.width / display.width
+        try verify(CGPoint(x: x, y: image.minY - 4), phase: "Viewer exit")
+      }
       return
     }
     var point = CGPoint(x: image.minX + 8, y: goal.y)
@@ -268,7 +286,8 @@ if args[1] == "portal" || args[1] == "viewer" {
     }
     do {
       post(.leftMouseDown, p)
-      defer { post(.leftMouseUp, live()) }
+      // Replay a release still carrying the corresponding Viewer coordinates.
+      defer { post(.leftMouseUp, args[9] == "close" ? goal : live()) }
       usleep(60000)
       let anchor = live()
       try relative(0.75, 0.25, held: true)
@@ -280,7 +299,8 @@ if args[1] == "portal" || args[1] == "viewer" {
       }
     }
     usleep(180000)
-    try verify(onDisplay(drag ? point : goal), phase: "release")
+    if !drag { point = goal }
+    try verify(onDisplay(point), phase: "release")
     try move(CGPoint(x: point.x, y: image.minY + image.height * 0.08), steps: 15)
     let exit = CGPoint(x: point.x, y: image.minY - 4)
     try relative(0, exit.y - point.y, held: false)

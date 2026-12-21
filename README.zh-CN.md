@@ -63,13 +63,13 @@ brew install --cask agent-screen
 
 - **接手与求助。** 在 Viewer 里点击画面，agent 就会暂停等待。当你点击 **让 … 继续（Let … Continue）**、在对话里明确告知，或 agent 确认你已完成这一步后，它会自动恢复。当 agent 遇到卡点或需要确认时，会在菜单栏下方弹出求助卡片。
 
-- **Viewer 中的点击与拖拽。** 光标移入 Viewer 画面后，系统指针只切入 Agent 显示器一次，同时在 Viewer 内同步绘制当前系统光标样式，让点击、拖拽、滑块、弹出菜单和悬停状态都能按原生方式响应。在后台文本框或链接上停留时，Viewer 可根据控件的辅助功能角色显示对应光标，无需激活应用。在同一个输入框或链接内微移时，光标保持原有形状。按住左键移动不足 3 点时，光标停在原来的点击位置。左键点击画面中的空白壁纸不会触发系统的显示桌面功能。移出画面、遇到遮挡窗口，或按下 `Cmd+Tab` / `⌃⌥⌘.` 时，指针会自动回到你屏幕上的对应位置。
+- **Viewer 中的点击与拖拽。** 光标移入 Viewer 画面后，系统指针只切入 Agent 显示器一次，同时在 Viewer 内同步绘制当前系统光标样式，让点击、拖拽、滑块、弹出菜单和悬停状态都能按原生方式响应。在后台文本框或链接上停留时，Viewer 可根据控件的辅助功能角色显示对应光标，无需激活应用。在同一个输入框或链接内微移时，光标保持原有形状。按住左键移动不足 3 点时，按钮会在按下的位置收到松手事件。左键点击画面中的空白壁纸不会触发系统的显示桌面功能。移出画面、遇到遮挡窗口，或按下 `Cmd+Tab` / `⌃⌥⌘.` 时，指针会自动回到你屏幕上的对应位置。
 
 - **辅助功能控件直控。** agent 可以直接按按钮、选菜单、调节滑块，还能按名称选择受支持的折叠下拉菜单或网页选择框。遇到不支持的控件或跨窗口拖拽，会自动回退到后台点击或经用户批准的输入队列。
 
 - **窗口移交与轮用。** 你可以直接把窗口拖进 Agent 显示器，或给会话授予可随时撤销的窗口授权。你移交出去的窗口会在显示器结束时自动还回原处。如果原显示器已断开，窗口会回到你其他可用的屏幕上。你在 Peek 中自行创建的 Agent 显示器上的窗口仍算作你的窗口。Agent 会通过卡片请求或按你的自主模式取用。只有原显示器仍开着且没有会话占用，窗口才会回到那里。多个会话共享同一 app 或窗口时，会通过轮用（Window Turn）和轮流输入（App Turn）自动排队协调。如果 agent 等待松开鼠标键超时，可以重试 `left_mouse_up`。接手或新的按下操作也会在 app 最后收到的位置重试松开。
 
-- **连接手机屏幕。** agent 可通过 `use_display` 操控 Android 真机与模拟器（ADB）、USB 连接的 iPhone（WebDriverAgent）、iPhone 镜像以及已启动的 iOS 模拟器。如果连接期间 WebDriverAgent 停止响应，`use_display` 会报告该 USB 手机不可用。Android 端通过内置的 `scrcpy-server` 借助 Mac GPU 以最高 60 fps 串流（支持自动回退截屏），Peek 与 Viewer 均支持直接触控与实体按键。
+- **连接手机屏幕。** agent 可通过 `use_display` 操控 Android 真机与模拟器、USB 连接的 iPhone、iPhone 镜像以及已启动的 iOS 模拟器。USB 控制需要 iOS 27 或更高版本，使用 CoreDevice，无需安装 Xcode。较早版本的 iPhone 可在支持时使用“iPhone 镜像”。agent 通过截图和坐标操作 iOS，Android 还提供带编号的元素树。CoreDevice 会话期间 USB 断开后，三分钟内重新接入同一台 iPhone 即可恢复。断开期间无法输入或截图。应用内置 ADB 和 scrcpy。Android 和 CoreDevice 串流最高可达 60 fps，Peek 与 Viewer 均支持直接触控与实体按键。
 
 - **应用笔记。** agent 会按 bundle id 为每个 app 记录简短的操作笔记：哪些控件支持后台点击、常用快捷键和避坑做法。下一次会话首次查看该 app 窗口时会直接拿到笔记，省去盲点试错。内置笔记已覆盖微信与企业微信。你可以在“设置 > 应用笔记”中随时查看、删除或重置，笔记绝不保存聊天内容、个人数据或凭证。
 
@@ -152,13 +152,13 @@ brew install --cask agent-screen
 
 - **macOS（现已可用）。** 目前支持 macOS 15 及以上版本。
 
-- **Linux（下一阶段）。** 为每个 agent 运行独立的无头合成器，在 GNOME、KDE、Sway 或 Hyprland 上实现输入隔离。可行性笔记与技术验证见 [docs/feasibility/linux.md](docs/feasibility/linux.md)。
+- **Linux（Beta）。** 为每个 agent 运行独立的无头 Wayland 合成器（`sway`）以及隔离的 D-Bus/AT-SPI2 总线、Web Preview 和 GPUI 桌面查看器，支持 GNOME、KDE、Sway、Hyprland 与 X11。安装步骤、架构说明与 Beta 限制见 [docs/linux.md](docs/linux.md)。
 
 - **Windows（探索中）。** 通过 IddCx 虚拟显示器与 UI Automation 实现。当前后台输入的限制记录在 [docs/feasibility/windows.md](docs/feasibility/windows.md)。
 
 ## 文档与开发
 
-[CONTEXT.md](CONTEXT.md)（领域概念） · [ARCHITECTURE.md](ARCHITECTURE.md)（架构与取舍） · [docs/clients.md](docs/clients.md)（MCP 客户端） · [docs/aerospace.md](docs/aerospace.md)（AeroSpace） · [docs/REPORTING_BUGS.md](docs/REPORTING_BUGS.md)（问题排查） · [CHANGELOG.md](CHANGELOG.md)（更新日志）
+[CONTEXT.md](CONTEXT.md)（领域概念） · [ARCHITECTURE.md](ARCHITECTURE.md)（架构与取舍） · [docs/clients.md](docs/clients.md)（MCP 客户端） · [docs/linux.md](docs/linux.md)（Linux Beta） · [docs/aerospace.md](docs/aerospace.md)（AeroSpace） · [docs/REPORTING_BUGS.md](docs/REPORTING_BUGS.md)（问题排查） · [CHANGELOG.md](CHANGELOG.md)（更新日志）
 
 如需从源码构建，请先安装 Rust，然后运行 `apps/macos/scripts/install.sh`。详见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) 与 [CONTRIBUTING.md](CONTRIBUTING.md)。
 

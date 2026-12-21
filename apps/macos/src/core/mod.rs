@@ -5,12 +5,6 @@ mod autonomy;
 mod handover;
 pub(crate) mod hooks;
 mod lifecycle;
-#[expect(
-    clippy::let_underscore_must_use,
-    clippy::needless_pass_by_value,
-    unreachable_pub,
-    reason = "core/phones.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
-)]
 mod phones;
 mod repark;
 mod spares;
@@ -35,7 +29,7 @@ use agent_screen_model::budget::{ColorState, Holds, Keeper, Keeps, MadeLimit, Ma
 use agent_screen_model::phone::{PhoneId, PhoneInfo, Phones};
 use agent_screen_model::phone_tree::PhoneTree;
 use agent_screen_model::retry::Backoff;
-use gpui::{App, AsyncApp, Context, Entity};
+use gpui::{App, AppContext, AsyncApp, Context, Entity};
 use phones::{load_dismissed_phones_into, save_dismissed_phones};
 use rustc_hash::{FxHashMap, FxHashSet};
 use spares::{MADE, MADE_WINDOW, evacuate_spare_windows};
@@ -77,9 +71,10 @@ pub(crate) enum DisplayHandle {
 
 pub(crate) struct Core {
     pub displays: Displays<DisplayHandle>,
-    /// Connected physical and simulated phones (Android ADB, iPhone USB/WDA,
+    /// Connected physical and simulated phones (Android ADB, iPhone USB,
     /// iPhone Mirroring, iOS Simulator).
     pub phones: Phones,
+    pub phone_streams: Entity<crate::phone::stream::PhoneStreams>,
     /// Last UI accessibility tree read per phone, used by `elementAction` on a phone handle.
     pub phone_trees: HashMap<PhoneId, PhoneTree>,
     /// Pending user approval cards for `useDisplay` with `phone`, keyed by request id.
@@ -222,7 +217,7 @@ const RECLAIM_DELAY: Duration = Duration::from_secs(3);
 const RECLAIM_EVERY: Duration = Duration::from_mins(30);
 
 impl Core {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(cx: &mut Context<Self>) -> Self {
         let park = crate::park_side::load();
         display::set_side(park.side);
         let mut displays = Displays::default();
@@ -233,9 +228,11 @@ impl Core {
         displays.transit = agent_screen_model::transit::Transit::new(crate::transit::load());
         let mut phones = Phones::default();
         load_dismissed_phones_into(&mut phones);
+        crate::phone::remote::load_from_store();
         Self {
             displays,
             phones,
+            phone_streams: cx.new(|_| crate::phone::stream::PhoneStreams::new()),
             phone_trees: HashMap::new(),
             phone_access_waiters: FxHashMap::default(),
             phone_control_waiters: HashMap::new(),
@@ -498,9 +495,20 @@ impl Core {
         discovered: Vec<PhoneInfo>,
         cx: &mut Context<Self>,
     ) -> Vec<PhoneId> {
+        self.sync_phones_with_grace(discovered, 1, cx)
+    }
+
+    pub(crate) fn sync_phones_with_grace(
+        &mut self,
+        discovered: Vec<PhoneInfo>,
+        max_misses: u8,
+        cx: &mut Context<Self>,
+    ) -> Vec<PhoneId> {
         let dismissed_before = self.phones.dismissed.clone();
         let persisted_before = self.phones.dismissed_to_json();
-        let gone = self.phones.sync(discovered);
+        let gone = self
+            .phones
+            .sync_with_grace(discovered, max_misses, self.elapsed_ms());
         let newly_dismissed: Vec<PhoneId> = self
             .phones
             .dismissed
@@ -511,9 +519,9 @@ impl Core {
             save_dismissed_phones(&self.phones);
         }
         for id in gone.iter().chain(newly_dismissed.iter()) {
-            crate::phone::released(id);
+            crate::phone::disconnected(id);
             self.phone_trees.remove(id);
-            self.wake_phone_control(id, serde_json::json!({ "event": "disconnected" }));
+            self.wake_phone_control(id, &serde_json::json!({ "event": "disconnected" }));
         }
         // Fail any access waiters whose requests were removed when the phone disappeared.
         let active_reqs: FxHashSet<u64> = self.phones.requests.iter().map(|r| r.id).collect();

@@ -7,11 +7,12 @@ use crate::i18n::t;
 use crate::model::DisplayId;
 use crate::num::to_f32;
 use crate::ui::theme::Theme;
-use core_video::pixel_buffer::CVPixelBuffer;
 use gpui::{
     Bounds, InteractiveElement, IntoElement, ObjectFit, ParentElement, Pixels, Role, SharedString,
     StatefulInteractiveElement, Styled, canvas, div, prelude::FluentBuilder, px, surface, svg,
 };
+use objc2_core_foundation::CFRetained;
+use objc2_core_video::CVPixelBuffer;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -101,10 +102,11 @@ pub(crate) fn button_row() -> gpui::Div {
 /// The mask covers the picture and its overlays. Add strokes afterwards.
 pub(crate) fn display_thumb(
     id: DisplayId,
-    frame: Option<CVPixelBuffer>,
+    frame: Option<CFRetained<CVPixelBuffer>>,
     fit: (f32, f32),
     theme: &Theme,
     surround: gpui::Hsla,
+    radius: f32,
     overlays: impl FnOnce(gpui::Div) -> gpui::Div,
 ) -> gpui::Div {
     let picture = match frame.filter(|_| crate::mac::permissions::last().screen) {
@@ -118,12 +120,12 @@ pub(crate) fn display_thumb(
         .relative()
         .w(px(fit.0))
         .h(px(fit.1))
-        .rounded(px(super::THUMB_RADIUS))
+        .rounded(px(radius))
         .overflow_hidden()
         .bg(theme.screen_empty)
         .child(picture)
         .map(overlays)
-        .child(super::corner_mask(super::THUMB_RADIUS, surround))
+        .child(super::corner_mask(radius, surround))
 }
 
 /// The family's reason: up to two lines, the rest in its tooltip.

@@ -3,9 +3,9 @@
 use agent_screen_model::recording_playback::{
     MAX_BYTES, Support, Timeline, recording_name, seek_time, sidecar_name,
 };
-use core_foundation::base::TCFType;
-use core_video::pixel_buffer::{CVPixelBuffer, CVPixelBufferRef};
 use fs_err::os::unix::fs::OpenOptionsExt;
+use objc2_core_foundation::CFRetained;
+use objc2_core_video::CVPixelBuffer;
 use std::ffi::{CString, c_void};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -23,7 +23,7 @@ unsafe extern "C" {
         status: *mut i32,
         playing: *mut bool,
         seeking: *mut bool,
-    ) -> CVPixelBufferRef;
+    ) -> *mut CVPixelBuffer;
 }
 
 pub(crate) struct Player(NonNull<c_void>);
@@ -41,7 +41,7 @@ pub(crate) struct Snapshot {
     pub status: Status,
     pub playing: bool,
     pub seeking: bool,
-    pub frame: Option<CVPixelBuffer>,
+    pub frame: Option<CFRetained<CVPixelBuffer>>,
 }
 
 impl Player {
@@ -86,8 +86,8 @@ impl Player {
                 &raw mut seeking,
             )
         };
-        // SAFETY: a non-null buffer from `ASPlaybackSnapshot` is +1 owned by the caller, as the create rule takes it.
-        let frame = (!raw.is_null()).then(|| unsafe { CVPixelBuffer::wrap_under_create_rule(raw) });
+        // SAFETY: a non-null buffer from `ASPlaybackSnapshot` is +1 owned by the caller, as `CFRetained::from_raw` takes it.
+        let frame = NonNull::new(raw).map(|ptr| unsafe { CFRetained::from_raw(ptr) });
         Snapshot {
             seconds,
             duration,

@@ -2,9 +2,15 @@
 
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreVideo/CoreVideo.h>
 #import <ApplicationServices/ApplicationServices.h>
+#include <stddef.h>
+#include <stdint.h>
 
 NS_ASSUME_NONNULL_BEGIN
+
+// Requests trust for the USB device with this identifier. Returns a MobileDevice status.
+uint32_t ASPairUSBDevice(const char *udid);
 
 // MARK: - CGVirtualDisplay (private CoreGraphics classes)
 //
@@ -105,7 +111,32 @@ int SSWindowSpaceIDs(CGWindowID windowID, uint64_t *out, int capacity);
 /// switching a Space. False when this macOS lacks the operation.
 bool SSMoveWindowToSpace(CGWindowID windowID, uint64_t spaceID);
 
-/// Whether process `pid` owns a TCP socket in `LISTEN` state on `port`.
-bool SSPidListensOnTcpPort(int32_t pid, uint16_t port);
+// MARK: - VideoToolbox hardware decoders (H.264 + HEVC + JPEG)
+
+void *ASVideoDecoderCreate(void);
+void ASVideoDecoderDestroy(void * _Nullable raw);
+int32_t ASVideoDecoderConfigureH264(void * _Nullable raw, const uint8_t *sps, size_t sps_len,
+                                    const uint8_t *pps, size_t pps_len);
+int32_t ASVideoDecoderConfigureHEVC(void * _Nullable raw, const uint8_t *vps, size_t vps_len,
+                                    const uint8_t *sps, size_t sps_len,
+                                    const uint8_t *pps, size_t pps_len);
+CVPixelBufferRef _Nullable ASVideoDecoderDecodeAvcc(void * _Nullable raw, const uint8_t *data, size_t len,
+                                                    int32_t * _Nullable status_out);
+
+void * _Nullable ASJpegDecoderCreate(uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h,
+                                     int32_t * _Nullable status_out);
+void ASJpegDecoderDestroy(void * _Nullable raw);
+CVPixelBufferRef _Nullable ASJpegDecoderDecode(void * _Nullable raw, const uint8_t *data, size_t len,
+                                               int32_t * _Nullable status_out);
+
+/// Accelerate/vImage full-range BT.601 8-bit 4-channel -> 420f conversion.
+/// `permute` maps destination `[A, R, G, B]` to source byte indices
+/// (`{3, 2, 1, 0}` for BGRA, `{3, 0, 1, 2}` for RGBA). Returns 0 on success.
+int32_t ASConvertPixelsTo420f(const uint8_t *src, size_t width, size_t height, size_t src_bpr,
+                              const uint8_t *permute, CVPixelBufferRef dst_pb);
+
+/// Accelerate/vImage 8-bit 4-channel resize. Returns 0 on success.
+int32_t ASScalePixelsARGB8888(const uint8_t *src, size_t src_w, size_t src_h, size_t src_bpr,
+                              uint8_t *dst, size_t dst_w, size_t dst_h, size_t dst_bpr);
 
 NS_ASSUME_NONNULL_END

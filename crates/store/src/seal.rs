@@ -107,11 +107,8 @@ impl KeyState {
     /// A new key from the system's random source; None when it can't be
     /// read.
     pub fn fresh() -> Option<Self> {
-        use std::io::Read;
         let mut key = [0u8; 32];
-        fs_err::File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(&mut key))
-            .ok()?;
+        getrandom::fill(&mut key).ok()?;
         if key == [0u8; 32] {
             return None;
         }
@@ -382,7 +379,6 @@ impl FileSealer {
     /// A new temp file beside the key, made here with mode 0600: never one
     /// that was already there, whose mode another process chose.
     fn temp(&self) -> Option<(PathBuf, fs_err::File)> {
-        use fs_err::os::unix::fs::OpenOptionsExt;
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         for _ in 0..8 {
@@ -393,12 +389,14 @@ impl FileSealer {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             let temp = PathBuf::from(temp);
-            match fs_err::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temp)
+            let mut opts = fs_err::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
             {
+                use fs_err::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&temp) {
                 Ok(file) => return Some((temp, file)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => {
@@ -419,9 +417,13 @@ impl FileSealer {
         let written = file
             .write_all(state.to_json().as_bytes())
             .and_then(|()| file.sync_all())
-            .and_then(|()| fs_err::rename(&temp, &self.path))
             .and_then(|()| {
-                fs_err::File::open(self.path.parent().unwrap_or_else(|| Path::new(".")))?.sync_all()
+                // Close the handle before replacing the target so Windows does not reject the rename.
+                drop(file);
+                fs_err::rename(&temp, &self.path)
+            })
+            .and_then(|()| {
+                crate::part::sync_dir(self.path.parent().unwrap_or_else(|| Path::new(".")))
             });
         if let Err(e) = written {
             tracing::warn!("seal: write {}: {e}", self.path.display());

@@ -423,7 +423,7 @@ mod tests {
    8: core::panicking::panic_fmt
    9: AgentScreen::control::debug::handle::{closure#0}::h0123456789abcdef
              at ./apps/macos/src/control/debug.rs:409:17
-  10: gpui_apple::dispatcher::trampoline
+  10: gpui_platform_apple::dispatcher::trampoline
   11: <unknown>
   12: AgentScreen::main
   13: std::sys::backtrace::__rust_begin_short_backtrace::<fn(), ()>
@@ -450,7 +450,7 @@ mod tests {
             trim_backtrace(BACKTRACE),
             [
                 "AgentScreen::control::debug::handle::{closure#0}",
-                "gpui_apple::dispatcher::trampoline",
+                "gpui_platform_apple::dispatcher::trampoline",
                 "AgentScreen::main",
             ]
         );
@@ -475,8 +475,10 @@ mod tests {
             "tokio-1.40.0/src/runtime/park.rs"
         );
         assert_eq!(
-            source_path("/Users/alice/.cargo/git/checkouts/zed-a1b2/c3d4e5/crates/gpui/src/app.rs"),
-            "zed-a1b2/crates/gpui/src/app.rs"
+            source_path(
+                "/Users/alice/.cargo/git/checkouts/gpui-a1b2/c3d4e5/crates/gpui/src/app.rs"
+            ),
+            "gpui-a1b2/crates/gpui/src/app.rs"
         );
         assert_eq!(
             source_path(

@@ -89,7 +89,14 @@ pub(super) async fn request_control(
     control: &Control,
 ) -> Result<Output, ControlError> {
     let display = p.display_id.0;
+    let has_resume =
+        p.resume.as_deref().is_some_and(|r| !r.trim().is_empty()) || p.signal_id.is_some();
     if let Some(words) = parse_user_instruction(p.user_instruction)? {
+        if has_resume {
+            return Err(ControlError::invalid(
+                "user_instruction cannot be combined with resume or signal_id",
+            ));
+        }
         let to = p.control.unwrap_or(ControlOwnerParam::Agent);
         let reply = control
             .call(

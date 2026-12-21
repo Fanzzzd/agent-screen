@@ -2,6 +2,7 @@ use super::input_queue::{MIN_QUEUE_HEIGHT, queue_max_height};
 use super::{By, Shell, offset, rect, thumbnail_pixels};
 use crate::mac::native;
 use crate::model::DisplayId;
+use crate::phone::stream::PhoneSurface;
 use crate::ui::cards::help::{self, HelpCard};
 use crate::ui::cards::resumed;
 use crate::ui::device_card;
@@ -149,10 +150,11 @@ impl Shell {
     }
 
     /// Open the Add Device card under the menu bar icon and scan for connected
-    /// phones/simulators immediately.
+    /// phones/simulators and EraMesh/Tailscale peers immediately.
     pub(crate) fn open_device_card(&mut self, cx: &mut Context<Self>) {
         self.hide_peek(cx);
         self.device_card_wanted = true;
+        Self::refresh_mesh(cx);
         self.refresh_phones(cx);
         self.sync_card(cx);
     }
@@ -163,11 +165,22 @@ impl Shell {
             return;
         }
         self.device_card_wanted = false;
+        if let Some((_, window)) = &self.device_card {
+            native::card_keys_for(window, false);
+        }
         self.sync_card(cx);
     }
 
+    /// Recompute Add Device card frame height (for example after inline error
+    /// or mesh peer list changes).
+    pub(crate) fn sync_device_card_size(&mut self, cx: &mut Context<Self>) {
+        if self.device_card_shown {
+            self.sync_device_card(cx);
+        }
+    }
+
     pub(super) fn sync_device_card(&mut self, cx: &mut Context<Self>) {
-        let Some((_, window)) = self.device_card.clone() else {
+        let Some((card, window)) = self.device_card.clone() else {
             return;
         };
         let want = self.device_card_wanted
@@ -180,12 +193,19 @@ impl Shell {
         if !want {
             if self.device_card_shown {
                 self.device_card_shown = false;
-                native::order_out(&window);
+                native::hide_giving_back(&window);
+            } else {
+                native::card_keys_for(&window, false);
             }
             return;
         }
-        let Some((screen, _)) = self.host_screen() else {
-            self.device_card_shown = false;
+        let Some((screen, visible)) = self.host_screen() else {
+            if self.device_card_shown {
+                self.device_card_shown = false;
+                native::hide_giving_back(&window);
+            } else {
+                native::card_keys_for(&window, false);
+            }
             return;
         };
         let (removed, active, has_offline) = {
@@ -196,9 +216,25 @@ impl Shell {
                 core.phones.dismissed_offline_count() > 0,
             )
         };
+        let remote_suggestions = device_card::mesh_suggestion_count();
+        let has_remote_error = card
+            .read(cx)
+            .is_ok_and(device_card::DeviceCard::has_remote_error);
+        let raw_h = device_card::height(
+            removed,
+            active,
+            remote_suggestions,
+            has_offline,
+            has_remote_error,
+        );
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a screen's height in points fits f32"
+        )]
+        let max_h = (visible.size.height - 16.0).max(f64::from(device_card::MIN_HEIGHT)) as f32;
         let (w, h) = (
             f64::from(device_card::WIDTH),
-            f64::from(device_card::height(removed, active, has_offline)),
+            f64::from(device_card::clamped_height(raw_h, max_h)),
         );
         let anchor = self.anchor();
         let (mid, top) = (
@@ -208,9 +244,14 @@ impl Shell {
         let x = (mid - w / 2.0)
             .min(screen.origin.x + screen.size.width - w - 8.0)
             .max(screen.origin.x + 8.0);
-        let frame = rect(x.round(), (top - h).round(), w, h);
+        let y = (top - h).max(visible.origin.y + 8.0);
+        let frame = rect(x.round(), y.round(), w, h);
         if self.device_card_shown {
-            if (native::frame(&window).size.height - h).abs() > 0.5 {
+            let cur = native::frame(&window);
+            if (cur.origin.x - frame.origin.x).abs() > 0.5
+                || (cur.origin.y - frame.origin.y).abs() > 0.5
+                || (cur.size.height - frame.size.height).abs() > 0.5
+            {
                 native::set_frame_later(&window, frame);
             }
             return;
@@ -271,33 +312,13 @@ impl Shell {
             self.open_reply_draft(cx);
             return;
         }
-        if let Some((old, _, _)) = self.card_shown.take() {
-            self.streams
-                .update(cx, |s, cx| s.want(old, "card", 0, (0, 0), cx));
-        }
-        if matches!(self.card_phone, Some(PhoneCard::Help(_))) {
-            self.stop_phone_subscriber("card", cx);
-        }
-        self.card_phone = None;
-        // The card hides or shows something else: a reply being typed goes,
-        // and the keyboard goes back to the user's app, before the window
-        // leaves the screen.
-        card.update(cx, HelpCard::close_reply).ok();
-        if want.is_none() {
+        self.clear_help_card(&card, cx);
+        let Some((id, request, answers, size)) = want else {
             if let Some(phone) = want_phone {
                 self.show_phone_card(&card, window, phone, phone_help, cx);
             } else {
-                card.update(cx, |card, _, cx| {
-                    card.phone = None;
-                    cx.notify();
-                })
-                .ok();
                 native::order_out(&window);
             }
-            return;
-        }
-        let Some((id, request, answers, size)) = want else {
-            native::order_out(&window);
             return;
         };
         let Some((screen, visible)) = self.host_screen() else {
@@ -306,7 +327,6 @@ impl Shell {
         let max_height = queue_max_height(visible);
         card.update(cx, |card, _, cx| {
             card.display = Some(id);
-            card.phone = None;
             card.input_queue = input;
             cx.notify();
         })
@@ -370,8 +390,6 @@ impl Shell {
         };
         let shown_phone = phone.clone();
         card.update(cx, |card, _, cx| {
-            card.display = None;
-            card.input_queue = false;
             card.phone = Some(shown_phone);
             cx.notify();
         })
@@ -381,14 +399,13 @@ impl Shell {
             Some(info) => {
                 let size = info.logical_size();
                 self.phone_streams
-                    .update(cx, |s, cx| s.want(info, "card", 250, cx));
+                    .update(cx, |s, cx| s.subscribe(info, PhoneSurface::Card, cx));
                 help::height(size, false)
             }
             None => help::REQUEST_HEIGHT,
         };
         let frame = self.drop_card(window, screen, f64::from(help::WIDTH), f64::from(h));
         self.card_phone = Some(phone);
-        self.card_input = false;
         self.card_frame = Some(frame);
     }
 
@@ -487,16 +504,20 @@ impl Shell {
         let Some((card, window)) = self.card.clone() else {
             return;
         };
+        self.clear_help_card(&card, cx);
+        native::order_out(&window);
+    }
+
+    fn clear_help_card(&mut self, card: &WindowHandle<HelpCard>, cx: &mut Context<Self>) {
         if let Some((old, _, _)) = self.card_shown.take() {
             self.streams
                 .update(cx, |s, cx| s.want(old, "card", 0, (0, 0), cx));
         }
-        if matches!(self.card_phone, Some(PhoneCard::Help(_))) {
-            self.stop_phone_subscriber("card", cx);
+        if matches!(self.card_phone.take(), Some(PhoneCard::Help(_))) {
+            self.stop_phone_subscriber(PhoneSurface::Card, cx);
         }
-        self.card_phone = None;
         self.card_input = false;
-        card.update(cx, HelpCard::close_reply).ok();
-        native::order_out(&window);
+        self.card_frame = None;
+        card.update(cx, HelpCard::clear).ok();
     }
 }

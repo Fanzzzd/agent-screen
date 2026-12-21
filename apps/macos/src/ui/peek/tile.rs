@@ -41,7 +41,7 @@ pub(crate) struct Slide {
 pub(super) struct Look {
     pub(super) label: String,
     pub(super) status: Status,
-    pub(super) frame: Option<core_video::pixel_buffer::CVPixelBuffer>,
+    pub(super) frame: Option<objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>>,
     pub(super) size: (f64, f64),
 }
 
@@ -90,7 +90,7 @@ pub(super) fn tile(
     access: Option<AccessLine>,
     status: &Status,
     wait: Wait,
-    frame: Option<core_video::pixel_buffer::CVPixelBuffer>,
+    frame: Option<objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>>,
     pointer: Option<crate::model::AgentPointer>,
     size: (f64, f64),
     active: bool,
@@ -161,7 +161,7 @@ pub(super) fn tile(
                 .items_center()
                 .justify_center()
                 .child(
-                    kit::display_thumb(id, frame, fit, theme, theme.card, |d| {
+                    kit::display_thumb(id, frame, fit, theme, theme.card, super::TILE_RADIUS, |d| {
                         d.child(pointer::layer(id, pointer, size, theme.accent))
                         .when_some(remind, |d, remind| {
                             d.child(reminder(remind, size, fit, theme, shell))
@@ -181,7 +181,7 @@ pub(super) fn tile(
                             div()
                                 .absolute()
                                 .inset_0()
-                                .rounded(px(kit::THUMB_RADIUS))
+                                .rounded(px(super::TILE_RADIUS))
                                 .border(px(if ringed { 2. } else { 0. }))
                                 .border_color(ring)
                                 .when(!ringed, |ring| {

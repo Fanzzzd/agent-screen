@@ -10,6 +10,7 @@ use crate::mac::native::{MenuAction, Native};
 use crate::mac::permissions::{self, Permission};
 use crate::mac::{assist, update};
 use crate::model::DisplayId;
+use crate::phone;
 use crate::ui::cards;
 use crate::ui::cards::help::HelpCard;
 use crate::ui::input_bar;
@@ -153,6 +154,7 @@ impl Shell {
             }
             "recordings" => self.open_recordings(cx),
             "recordings-close" => {
+                self.dock_opens.recordings.cancel();
                 if let Some(handle) = self.recordings.take() {
                     cx.defer(move |cx| {
                         handle
@@ -174,6 +176,8 @@ impl Shell {
                 self.open_displays(preview, false, cx);
             }
             "displays-close" => {
+                self.dock_opens.displays.cancel();
+                self.dock_opens.displays_pending = None;
                 if let Some(handle) = self.displays.take() {
                     cx.defer(move |cx| {
                         handle
@@ -208,6 +212,10 @@ impl Shell {
                             .update(cx, |_, window, _| window.remove_window())
                             .ok();
                     });
+                } else if self.dock_opens.setup.is_opening() {
+                    self.dock_opens.setup.cancel();
+                    self.dock_opens.setup_action = None;
+                    self.forget_setup(cx);
                 }
             }
             // A pane, as a click in the sidebar selects it, even while
@@ -219,17 +227,14 @@ impl Shell {
             {
                 let pane = agent_screen_model::settings::Pane::parse(&surface[11..])
                     .expect("checked above");
-                self.open_setup(cx);
-                self.push_setup(cx);
-                if let Some(handle) = self.setup {
-                    handle
-                        .update(cx, |setup, _, cx| {
-                            setup.panes_forced = true;
-                            setup.wizard = None;
-                            setup.go(pane, cx);
-                        })
-                        .ok();
-                }
+                self.open_setup_then(
+                    cx,
+                    Some(Box::new(move |setup, cx| {
+                        setup.panes_forced = true;
+                        setup.wizard = None;
+                        setup.go(pane, cx);
+                    })),
+                );
             }
             // The first-launch wizard at a step: 1 as with both permissions
             // missing, 2 with made-up clients, 3 with the test prompt.
@@ -242,13 +247,10 @@ impl Shell {
                     2 => Some("setup-agents-mixed"),
                     _ => Some("setup-agents-prompt"),
                 };
-                self.open_setup(cx);
-                self.push_setup(cx);
-                if let Some(handle) = self.setup {
-                    handle
-                        .update(cx, |setup, _, cx| setup.show_wizard(step, cx))
-                        .ok();
-                }
+                self.open_setup_then(
+                    cx,
+                    Some(Box::new(move |setup, cx| setup.show_wizard(step, cx))),
+                );
             }
             // A confirmation in place, as its switch or button asks; Turn On
             // or Cancel go through the autonomy-* surfaces. Restart's comes
@@ -303,16 +305,14 @@ impl Shell {
                     r if r.starts_with("client-") => agent_screen_model::settings::Pane::Agents,
                     _ => agent_screen_model::settings::Pane::Displays,
                 };
-                self.open_setup(cx);
-                if let Some(handle) = self.setup {
-                    handle
-                        .update(cx, |setup, _, cx| {
-                            setup.panes_forced = true;
-                            setup.wizard = None;
-                            setup.jump(pane, row, cx);
-                        })
-                        .ok();
-                }
+                self.open_setup_then(
+                    cx,
+                    Some(Box::new(move |setup, cx| {
+                        setup.panes_forced = true;
+                        setup.wizard = None;
+                        setup.jump(pane, row, cx);
+                    })),
+                );
             }
             // Escape in Settings: closes an open question first.
             "setup-escape" => self.setup_escape(cx),
@@ -639,7 +639,16 @@ impl Shell {
                 self.apply_peek_effect(effect, cx);
                 self.refresh_phones(cx);
             }
-            "phone-viewer" => {
+            surface if surface == "phone-viewer" || surface.starts_with("phone-setup-") => {
+                // `phone-setup-<code>` shows that Setup screen in place of
+                // the picture, even on a connected phone.
+                let setup_preview = match surface.strip_prefix("phone-setup-") {
+                    Some(code) => Some(
+                        phone::setup::preview_plan(code)
+                            .ok_or_else(|| format!("no phone setup screen {code}"))?,
+                    ),
+                    None => None,
+                };
                 let phone_id = match self.debug_phone.take() {
                     Some(id) if self.core.read(cx).phones.get(&id).is_some() => id,
                     Some(id) => return Err(format!("no connected phone {id}")),
@@ -653,6 +662,13 @@ impl Shell {
                         .ok_or("no connected phone")?,
                 };
                 self.open_phone_viewer(phone_id, None, cx);
+                if let Some((viewer, _)) = self.viewer.clone() {
+                    viewer
+                        .update(cx, |v, _, cx| {
+                            v.set_phone_setup_preview(setup_preview, cx);
+                        })
+                        .ok();
+                }
             }
             "phone-request" | "phone-card" => {
                 self.hide_peek(cx);
@@ -671,11 +687,11 @@ impl Shell {
                     .filter(|id| self.core.read(cx).phones.get(id).is_some())
                     .ok_or("phoneId names no connected phone")?;
                 match surface {
-                    "phone-help-take-over" => self.phone_open_for_help(phone_id, cx),
-                    "phone-help-continue" => self.phone_continue(phone_id, cx),
-                    "phone-help-later" => self.phone_help_later(phone_id, cx),
-                    "phone-control-continue" => self.phone_hand_back(phone_id, cx),
-                    _ => self.phone_keep_control(phone_id, cx),
+                    "phone-help-take-over" => self.phone_open_for_help(&phone_id, cx),
+                    "phone-help-continue" => self.phone_continue(&phone_id, cx),
+                    "phone-help-later" => self.phone_help_later(&phone_id, cx),
+                    "phone-control-continue" => self.phone_hand_back(&phone_id, cx),
+                    _ => self.phone_keep_control(&phone_id, cx),
                 }
             }
             // The input method's marked text over the display image, as

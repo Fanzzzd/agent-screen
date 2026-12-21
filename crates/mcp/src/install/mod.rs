@@ -130,6 +130,33 @@ fn opencode_config(env: &Env) -> PathBuf {
     }
 }
 
+fn zed_dir(env: &Env) -> PathBuf {
+    #[cfg(windows)]
+    {
+        env.app_support().join("Zed")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        env.config_home().join("zed")
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        env.home.join(".config/zed")
+    }
+}
+
+fn claude_desktop_marks(env: &Env) -> Vec<PathBuf> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        vec![env.app_support().join("Claude")]
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = env;
+        Vec::new()
+    }
+}
+
 /// The clients, in the order the setup window and `mcp status` list them.
 pub static CLIENTS: &[Client] = &[
     Client {
@@ -177,7 +204,7 @@ pub static CLIENTS: &[Client] = &[
         config: |env| env.app_support().join("Claude/claude_desktop_config.json"),
         apps: &["Claude.app"],
         clis: &[],
-        marks: |_| Vec::new(),
+        marks: claude_desktop_marks,
     },
     Client {
         id: "antigravity",
@@ -264,10 +291,10 @@ pub static CLIENTS: &[Client] = &[
         name: "Zed",
         restart: false,
         format: Format::Json(&json::ZED),
-        config: |env| env.home.join(".config/zed/settings.json"),
+        config: |env| zed_dir(env).join("settings.json"),
         apps: &["Zed.app", "Zed Preview.app"],
         clis: &[],
-        marks: |env| vec![env.home.join(".config/zed")],
+        marks: |env| vec![zed_dir(env)],
     },
     Client {
         id: "cline",
@@ -414,8 +441,16 @@ pub fn snippet(kind: Snippet, exe: &Path) -> String {
         Snippet::OpenCode => from("opencode"),
         Snippet::Toml => from("codex"),
         Snippet::Command => {
-            let quoted = format!("'{}'", exe_text.replace('\'', r"'\''"));
-            format!("{quoted} mcp\n")
+            #[cfg(windows)]
+            {
+                let quoted = format!("\"{}\"", exe_text.replace('"', "\\\""));
+                format!("{quoted} mcp\n")
+            }
+            #[cfg(not(windows))]
+            {
+                let quoted = format!("'{}'", exe_text.replace('\'', r"'\''"));
+                format!("{quoted} mcp\n")
+            }
         }
     }
 }
@@ -625,6 +660,28 @@ pub fn refresh_skills(exe: &Path) -> Vec<PathBuf> {
 fn refresh_skills_in(exe: &Path, env: &Env) -> Vec<PathBuf> {
     // Only the installed app: tests launch builds of a branch, some under
     // other names, and their skill may not be released.
+    #[cfg(windows)]
+    let installed = {
+        let local_programs = env
+            .var("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| env.home.join("AppData/Local"))
+            .join("Programs");
+        let program_files = env
+            .var("PROGRAMFILES")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+        exe.starts_with(&local_programs)
+            || exe.starts_with(&program_files)
+            || exe.starts_with(env.home.join("Applications"))
+    };
+    #[cfg(target_os = "linux")]
+    let installed = exe.starts_with("/usr/bin")
+        || exe.starts_with("/usr/local/bin")
+        || exe.starts_with("/opt")
+        || exe.starts_with(env.home.join(".local/bin"))
+        || exe.starts_with(env.home.join("Applications"));
+    #[cfg(not(any(windows, target_os = "linux")))]
     let installed =
         exe.starts_with("/Applications") || exe.starts_with(env.home.join("Applications"));
     if !installed || crate::endpoint::is_dev_exe(exe) || env.var("AGENTSCREEN_INSTANCE").is_some() {

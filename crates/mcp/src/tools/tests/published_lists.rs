@@ -22,7 +22,9 @@ fn repo() -> PathBuf {
 }
 
 fn read(file: &str) -> String {
-    fs_err::read_to_string(repo().join(file)).unwrap_or_else(|e| panic!("read {file}: {e}"))
+    fs_err::read_to_string(repo().join(file))
+        .unwrap_or_else(|e| panic!("read {file}: {e}"))
+        .replace("\r\n", "\n")
 }
 
 fn tool_names() -> BTreeSet<String> {
@@ -235,7 +237,7 @@ fn published_files() -> Vec<String> {
                 Some("html" | "txt")
             ) {
                 let relative = path.strip_prefix(root).unwrap();
-                out.push(relative.to_string_lossy().into_owned());
+                out.push(relative.to_string_lossy().replace('\\', "/"));
             }
         }
     }

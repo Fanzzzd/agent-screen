@@ -1,27 +1,6 @@
-// The sign every test script shows on your screens, driven by lines on
-// stdin:
-//
-//   count N TEXT   a big count from N in the middle, one a second, with
-//                  TEXT below, in orange: hands off the mouse and keyboard
-//   badge NAME     a small badge in the bottom-right corner showing NAME
-//   step TEXT      what the script does now, on the badge
-//   hide           take the sign off the screen, then print "hidden" once
-//                  the window list no longer shows it
-//   show           put it back
-//   done KIND HEAD<TAB>DETAIL
-//                  the result: KIND pass (green), fail (red) or skip
-//                  (grey), with "可以操作了 / you can use the Mac" below;
-//                  quits 3 s later, 6 s after a failure
-//
-// The count shows on every real screen, so you see it on the one you work
-// on, the built-in one or not. The badge and the result show only on your
-// screen: the one with the front app's window when the sign starts, or
-// else the one with the pointer. Agent Screen's virtual displays and
-// AeroSpace's closet don't count.
-//
-// It prints "ready" once it shows. It never becomes active or takes a
-// click. It quits when stdin closes, except after `done`, which keeps it on
-// screen for its few seconds.
+// The Rust runner sends one localized line per transition. A phone
+// instruction stays visible until the next phone instruction or result.
+// hide/show bracket captures. The helper never takes a click or focus.
 import AppKit
 
 let app = NSApplication.shared
@@ -45,69 +24,145 @@ final class Copy {
     contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
     defer: false)
   let box = NSView()
-  let big = NSTextField(labelWithString: "")
-  let line = NSTextField(wrappingLabelWithString: "")
-  let foot = NSTextField(labelWithString: "")
+  let icon = NSImageView()
+  let title = NSTextField(labelWithString: "")
+  let detail = NSTextField(wrappingLabelWithString: "")
+  let label = NSTextField(labelWithString: "")
+  let clock = NSTextField(labelWithString: "")
+  let rail = NSView()
+  let leading: Bool
 
   init(_ screen: NSScreen) {
     self.screen = screen
+    leading = NSEvent.mouseLocation.x > screen.visibleFrame.midX
     panel.level = .screenSaver
     panel.isOpaque = false
     panel.backgroundColor = .clear
+    panel.hasShadow = true
     panel.ignoresMouseEvents = true
     panel.hidesOnDeactivate = false
     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
     box.wantsLayer = true
     box.layer?.cornerCurve = .continuous
-    box.layer?.backgroundColor = NSColor(white: 0, alpha: 0.78).cgColor
-    big.alignment = .center
-    line.textColor = .white
-    line.alignment = .center
-    foot.font = .systemFont(ofSize: 13, weight: .semibold)
-    foot.textColor = .systemGreen
-    box.addSubview(big)
-    box.addSubview(line)
-    box.addSubview(foot)
+    box.layer?.borderWidth = 1 / screen.backingScaleFactor
     panel.contentView = box
+    icon.wantsLayer = true
+    icon.layer?.cornerCurve = .continuous
+    icon.layer?.cornerRadius = 12
+    icon.imageAlignment = .alignCenter
+    title.textColor = .labelColor
+    detail.textColor = .secondaryLabelColor
+    label.textColor = .secondaryLabelColor
+    label.font = .systemFont(ofSize: 13, weight: .medium)
+    clock.alignment = .right
+    clock.font = .monospacedDigitSystemFont(ofSize: 14, weight: .semibold)
+    for view: NSView in [icon, title, detail, label, clock, rail] {
+      box.addSubview(view)
+    }
   }
 
-  /// The big sign in the middle of the screen.
-  func large() {
-    let size = NSSize(width: 560, height: 300)
-    let f = screen.frame
-    panel.setFrame(
-      NSRect(x: f.midX - size.width / 2, y: f.midY - size.height / 2,
-             width: size.width, height: size.height), display: true)
-    box.layer?.cornerRadius = 28
-    big.frame = NSRect(x: 0, y: 100, width: size.width, height: 170)
-    line.frame = NSRect(x: 20, y: 20, width: size.width - 40, height: 80)
-    line.font = .systemFont(ofSize: 22, weight: .medium)
-    line.alignment = .center
-    line.maximumNumberOfLines = 3
-    line.lineBreakMode = .byWordWrapping
+  func surface(_ rect: NSRect, radius: CGFloat) {
+    panel.setFrame(rect, display: false)
+    box.layer?.cornerRadius = radius
+    box.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+    box.layer?.borderColor = NSColor.separatorColor.cgColor
+    panel.invalidateShadow()
+    for view in box.subviews { view.isHidden = false }
   }
 
-  /// The badge in the bottom-right corner, clear of the menu bar, Peek, the
-  /// cards under the menu bar icon and the middle of the screen, where
-  /// alerts and windows open.
-  func small(tall: Bool) {
-    let size = NSSize(width: 360, height: tall ? 88 : 64)
+  func mark(_ symbol: String, color: NSColor, y: CGFloat) {
+    icon.frame = NSRect(x: 18, y: y, width: 40, height: 40)
+    icon.layer?.backgroundColor = color.withAlphaComponent(0.12).cgColor
+    let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+      ?? NSImage(systemSymbolName: "iphone", accessibilityDescription: nil)
+    icon.image = image?.withSymbolConfiguration(.init(pointSize: 19, weight: .medium))
+    icon.contentTintColor = color
+  }
+
+  func guide(_ stage: PhoneStage, title text: String, detail note: String,
+             symbol: String, color: NSColor) {
     let f = screen.visibleFrame
-    panel.setFrame(
-      NSRect(x: f.maxX - size.width - 16, y: f.minY + 16, width: size.width, height: size.height),
-      display: true)
-    box.layer?.cornerRadius = 14
-    let lift: CGFloat = tall ? 24 : 0
-    foot.isHidden = !tall
-    foot.frame = NSRect(x: 14, y: 8, width: size.width - 28, height: 20)
-    big.frame = NSRect(x: 14, y: 34 + lift, width: size.width - 28, height: 22)
-    big.font = .systemFont(ofSize: 15, weight: .bold)
-    big.alignment = .left
-    line.frame = NSRect(x: 14, y: 8 + lift, width: size.width - 28, height: 24)
-    line.font = .systemFont(ofSize: 12, weight: .regular)
-    line.alignment = .left
-    line.maximumNumberOfLines = 1
-    line.lineBreakMode = .byTruncatingTail
+    let w = min(374, f.width - 32)
+    let x = leading ? f.minX + 16 : f.maxX - w - 16
+    let height: CGFloat = 152
+    surface(NSRect(x: x, y: f.maxY - 24 - height, width: w, height: height), radius: 20)
+    mark(symbol, color: color, y: height - 60)
+    label.alignment = .left
+    label.frame = NSRect(x: 70, y: height - 40, width: w - 162, height: 21)
+    label.stringValue = "\(stage.name)   \(stage.step) / \(stage.total)"
+    clock.frame = NSRect(x: w - 88, y: height - 40, width: 68, height: 21)
+    clock.textColor = .labelColor
+    clock.stringValue = ""
+    title.frame = NSRect(x: 69, y: height - 70, width: w - 84, height: 30)
+    title.font = .systemFont(ofSize: 20, weight: .semibold)
+    title.alignment = .left
+    title.stringValue = text
+    detail.frame = NSRect(x: 19, y: 30, width: w - 38, height: height - 106)
+    detail.font = .systemFont(ofSize: 15, weight: .regular)
+    detail.alignment = .left
+    detail.maximumNumberOfLines = 2
+    detail.lineBreakMode = .byWordWrapping
+    detail.stringValue = note
+    rail.frame = NSRect(x: 20, y: 18, width: w - 40, height: 4)
+    rail.subviews.forEach { $0.removeFromSuperview() }
+    let pitch = (rail.bounds.width + 5) / CGFloat(stage.total)
+    for i in 0..<stage.total {
+      let segment = NSView(frame: NSRect(x: CGFloat(i) * pitch, y: 0, width: pitch - 5, height: 4))
+      segment.wantsLayer = true
+      segment.layer?.cornerRadius = 2
+      let tint = i < stage.step - 1 ? NSColor.systemGreen : i == stage.step - 1 ? color : .quaternaryLabelColor
+      segment.layer?.backgroundColor = tint.cgColor
+      rail.addSubview(segment)
+    }
+  }
+
+  func count(_ number: Int, _ name: String, _ instruction: String) {
+    let f = screen.visibleFrame
+    let w = min(436, f.width - 32)
+    surface(NSRect(x: f.midX - w / 2, y: f.midY - 102, width: w, height: 204), radius: 26)
+    for view in [icon, clock, rail] { view.isHidden = true }
+    label.alignment = .center
+    label.frame = NSRect(x: 16, y: 162, width: w - 32, height: 22)
+    label.stringValue = name
+    title.frame = NSRect(x: 0, y: 61, width: w, height: 100)
+    title.font = .monospacedDigitSystemFont(ofSize: 78, weight: .semibold)
+    title.alignment = .center
+    title.stringValue = String(number)
+    detail.frame = NSRect(x: 20, y: 8, width: w - 40, height: 50)
+    detail.font = .systemFont(ofSize: 17, weight: .medium)
+    detail.alignment = .center
+    detail.maximumNumberOfLines = 2
+    detail.lineBreakMode = .byWordWrapping
+    detail.stringValue = instruction
+  }
+
+  func badge(_ heading: String, _ text: String, symbol: String = "play.fill",
+             color: NSColor = .systemBlue, foot: String? = nil) {
+    let f = screen.visibleFrame
+    let w = min(360, f.width - 32)
+    let h: CGFloat = foot == nil ? 82 : 106
+    surface(NSRect(x: f.maxX - w - 16, y: f.minY + 16, width: w, height: h), radius: 18)
+    mark(symbol, color: color, y: h - 61)
+    clock.isHidden = foot != nil
+    clock.frame = NSRect(x: w - 121, y: h - 36, width: 103, height: 20)
+    clock.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+    clock.stringValue = checks
+    clock.textColor = .secondaryLabelColor
+    rail.isHidden = true
+    title.frame = NSRect(x: 70, y: h - 36, width: w - (foot == nil ? 194 : 88), height: 22)
+    title.font = .systemFont(ofSize: 16, weight: .semibold)
+    title.alignment = .left
+    title.stringValue = heading
+    detail.frame = NSRect(x: 70, y: h - 77, width: w - 88, height: 38)
+    detail.font = .systemFont(ofSize: 13, weight: .regular)
+    detail.alignment = .left
+    detail.maximumNumberOfLines = 2
+    detail.lineBreakMode = .byTruncatingTail
+    detail.stringValue = text
+    label.isHidden = foot == nil
+    label.alignment = .left
+    label.frame = NSRect(x: 70, y: 10, width: w - 88, height: 20)
+    label.stringValue = foot ?? ""
   }
 }
 
@@ -145,52 +200,60 @@ var home = yours()
 var wide = true
 
 var name = ""
+var checks = ""
 var hidden = false
 var finished = false
-
-func large() {
-  wide = true
-  copies.forEach { $0.large() }
-  if !hidden { show() }
-}
-func small(tall: Bool = false) {
-  wide = false
-  copies.forEach { $0.small(tall: tall) }
-  if !hidden { show() }
+struct PhoneStage {
+  let step: Int
+  let total: Int
+  let name: String
 }
 
-/// The big line, the line below it and the foot, on every copy.
-func say(big: String, _ color: NSColor, line: String, foot: String? = nil) {
-  for c in copies {
-    c.big.textColor = color
-    c.big.stringValue = big
-    c.line.stringValue = line
-    if let foot { c.foot.stringValue = foot }
-  }
-}
-
+var phoneStage: PhoneStage?
 var counting = 0
-func count(_ n: Int, _ color: NSColor, _ text: String) {
+
+func phoneGuide(_ raw: Substring) {
+  let fields = raw.split(separator: "\t").map(String.init)
+  guard fields.count == 4 else { return }
+  let args = fields[0].split(separator: " ")
+  guard args.count == 5, let step = Int(args[1]), let total = Int(args[2]),
+        let seconds = Int(args[3]), step > 0, step <= total, total <= 12 else { return }
   counting += 1
   let mine = counting
-  large()
-  for c in copies { c.foot.isHidden = true }
+  wide = false
+  let stage = PhoneStage(step: step, total: total, name: fields[1])
+  phoneStage = stage
+  home.guide(stage, title: fields[2], detail: fields[3], symbol: String(args[4]),
+             color: seconds > 0 ? .systemOrange : .systemBlue)
+  let deadline = ProcessInfo.processInfo.systemUptime + Double(seconds)
+  func tick() {
+    guard mine == counting else { return }
+    let left = max(0, Int(ceil(deadline - ProcessInfo.processInfo.systemUptime)))
+    home.clock.stringValue = String(format: "%d:%02d", left / 60, left % 60)
+    if left > 0 { DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: tick) }
+  }
+  if seconds > 0 { tick() }
+  if !hidden { show() }
+}
+
+func count(_ n: Int, _ instruction: String) {
+  counting += 1
+  let mine = counting
+  wide = true
   func tick(_ left: Int) {
     guard mine == counting, left > 0 else { return }
-    for c in copies {
-      c.big.font = .monospacedDigitSystemFont(ofSize: 140, weight: .bold)
-      c.big.alignment = .center
-    }
-    say(big: "\(left)", color, line: text)
+    copies.forEach { $0.count(left, name, instruction) }
+    if !hidden { show() }
     DispatchQueue.main.asyncAfter(deadline: .now() + 1) { tick(left - 1) }
   }
   tick(n)
 }
 
-func badge(_ head: String, _ color: NSColor, _ text: String) {
+func badge(_ text: String) {
   counting += 1
-  small()
-  say(big: head, color, line: text)
+  wide = false
+  home.badge(name, text)
+  if !hidden { show() }
 }
 
 /// Off the screen, then "hidden" on stdout once WindowServer stops listing
@@ -227,55 +290,65 @@ func perform(_ raw: Substring) {
   let parts = raw.split(separator: " ", maxSplits: 2).map(String.init)
   let rest = { (from: Int) in parts.count > from ? parts[from] : "" }
   switch parts.first {
-  case "count": count(Int(rest(1)) ?? 3, .systemOrange, rest(2))
+  case "count":
+    let fields = rest(2).components(separatedBy: "\t")
+    count(Int(rest(1)) ?? 3, fields.last ?? "")
   case "badge":
-    name = String(raw.dropFirst(6))
-    badge("测试中 " + name, .systemOrange, "preparing, you can keep working / 准备中，可以继续操作")
-  case "step": badge("测试中 " + name, .systemOrange, String(raw.dropFirst(5)))
+    let fields = raw.dropFirst(6).split(separator: "\t", maxSplits: 1).map(String.init)
+    name = fields.first ?? ""
+    badge(fields.count == 2 ? fields[1] : "")
+  case "phone": phoneGuide(raw)
+  case "checks":
+    checks = "✓ \(rest(1))" + (rest(2) == "0" ? "" : "   ✕ \(rest(2))")
+    if phoneStage == nil && !wide {
+      home.clock.stringValue = checks
+      home.clock.textColor = rest(2) == "0" ? .secondaryLabelColor : .systemRed
+    }
+  case "step":
+    if phoneStage == nil { badge(String(raw.dropFirst(5))) }
   case "hide": hide()
   case "show": show()
   case "done":
+    let words = rest(2).components(separatedBy: "\t")
+    guard words.count == 4 else { return }
     finished = true
     let kind = rest(1)
-    let words = rest(2).split(separator: "\t", maxSplits: 1).map(String.init)
-    let color: NSColor =
-      kind == "pass" ? .systemGreen : kind == "fail" ? .systemRed : .systemGray
+    let color: NSColor = kind == "pass" ? .systemGreen : kind == "fail" ? .systemRed : .systemGray
+    let symbol = kind == "pass" ? "checkmark" : kind == "fail" ? "exclamationmark.triangle" : "forward.end"
     counting += 1
-    home = yours()
-    small(tall: true)
-    say(
-      big: words.first ?? "", color, line: words.count > 1 ? words[1] : "",
-      foot: "可以操作了 / you can use the Mac")
-    show()
+    wide = false
+    if let stage = phoneStage {
+      home.guide(stage, title: words[0], detail: words[3], symbol: symbol, color: color)
+    } else {
+      home = yours()
+      home.badge(words[0], words[1], symbol: symbol, color: color, foot: words[2])
+    }
+    if !hidden { show() }
     DispatchQueue.main.asyncAfter(deadline: .now() + (kind == "fail" ? 6 : 3)) { exit(0) }
   default: break
   }
 }
 
 // Lines can arrive split across reads: only whole ones run.
-var pending = ""
+var pending = Data()
 FileHandle.standardInput.readabilityHandler = { input in
   let data = input.availableData
   if data.isEmpty { input.readabilityHandler = nil }
-  let text = String(decoding: data, as: UTF8.self)
   DispatchQueue.main.async {
     if data.isEmpty {
       if !finished { exit(0) }
       return
     }
-    pending += text
-    while let end = pending.firstIndex(of: "\n") {
-      let raw = pending[..<end]
-      pending = String(pending[pending.index(after: end)...])
-      perform(raw)
+    pending.append(data)
+    while let end = pending.firstIndex(of: 10) {
+      let raw = String(decoding: pending[..<end], as: UTF8.self)
+      pending.removeSubrange(...end)
+      perform(raw[...])
     }
   }
 }
-// The badge first: nothing in the middle until a count.
-small()
-// "ready" once the run loop turns, so the count starts on screen.
 DispatchQueue.main.async {
-  print("ready")
+  print("ready " + (Locale.preferredLanguages.first ?? ""))
   fflush(stdout)
 }
 app.run()

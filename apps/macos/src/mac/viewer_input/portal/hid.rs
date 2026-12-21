@@ -1,7 +1,7 @@
 //! HID event routing, entry activation, and occlusion refresh for the Viewer Pointer Portal.
 
 use super::events::{
-    apply_route_event, menubar_from_geom, notify_main_input, portal_event_kind,
+    MotionDeltas, menubar_from_geom, notify_main_input, portal_event_kind,
     rebase_geometry_to_window, record_hid_user_event,
 };
 use super::{
@@ -56,7 +56,7 @@ pub(in crate::mac::viewer_input) fn on_hid_key_down(cg: &CGEvent) {
 mod replay;
 
 fn read_motion(event_kind: PortalEventKind, cg: &CGEvent, active: bool) -> PortalMotion {
-    if !active || !matches!(event_kind, PortalEventKind::Move | PortalEventKind::Drag(_)) {
+    if !active || !event_kind.moves_pointer() {
         return PortalMotion::Quartz((0., 0.));
     }
     super::motion::accelerated_delta(cg).map_or_else(
@@ -114,7 +114,7 @@ fn step_pointer(
 
 /// Handle one mouse/scroll event on the HID tap thread.
 /// - `None`: No Portal route. Only queued events from a recent exit may need remapping.
-/// - `Some(true)`: Swallow event (e.g. `< 3pt` left-click micro-tremor drag).
+/// - `Some(true)`: Swallow event.
 /// - `Some(false)`: Pass event natively to WindowServer (with location rewritten).
 pub(in crate::mac::viewer_input) fn handle_hid_event(
     kind: CGEventType,
@@ -187,10 +187,6 @@ fn route_event(
         }
         return Some(swallow);
     }
-    let previous = match event_kind {
-        PortalEventKind::Move | PortalEventKind::Drag(_) => rt.model.target(),
-        _ => None,
-    };
     let step = step_pointer(&mut rt, event_kind, raw, motion, timestamp, discarded);
     if rt.press.is_some() {
         rt.track_window(event_kind, &step);
@@ -204,7 +200,6 @@ fn route_event(
         PortalStep::Route {
             target,
             surrogate,
-            takes_over,
             held,
         } => {
             if discarded {
@@ -217,19 +212,25 @@ fn route_event(
                 motion,
                 target,
                 surrogate,
-                takes_over,
                 held,
             };
-            let meta = prepare_route_locked(&mut rt, cg, event_kind, raw, previous, &route);
+            let meta = prepare_route_locked(&mut rt, cg, event_kind, raw, &route);
             drop(rt);
             Some(finish_route_unlocked(
                 cg, kind, event_kind, capture, &route, &meta,
             ))
         }
-        PortalStep::Swallow { surrogate } => {
-            publish_panic_home(true, surrogate);
-            portal_cursor::show_at_visit(rt.visit, surrogate, None);
-            Some(true)
+        PortalStep::Hold { target } => {
+            if discarded {
+                return Some(true);
+            }
+            // Dropping a drag packet leaves WindowServer's live pointer at
+            // the raw position, even while AppKit tracks a stationary click.
+            CGEvent::set_type(Some(cg), CGEventType::MouseMoved);
+            rt.deltas.write(cg, PortalEventKind::Move, target);
+            let visit = rt.visit;
+            drop(rt);
+            Some(swallow_if_preempted(visit, cg, PortalEventKind::Move))
         }
         PortalStep::Exit { to, rewrite } => {
             let mut turn = real_input::lock_turn_for_portal();
@@ -342,7 +343,6 @@ struct Route {
     motion: PortalMotion,
     target: Point,
     surrogate: Point,
-    takes_over: bool,
     held: bool,
 }
 
@@ -365,9 +365,10 @@ fn needs_warp(
             PortalMotion::Relative(_) => !aligned(raw),
             PortalMotion::Quartz(_) => !g.display_bounds.contains(raw),
         },
-        PortalEventKind::Down(_) | PortalEventKind::Up(_) | PortalEventKind::Scroll => {
-            !aligned(raw) && !live().is_some_and(aligned)
-        }
+        // CGEventCreate reports the last delivered point even when the HID
+        // device still measures the next drag from the unscaled position.
+        PortalEventKind::Down(_) | PortalEventKind::Up(_) => !aligned(raw),
+        PortalEventKind::Scroll => !aligned(raw) && !live().is_some_and(aligned),
     }
 }
 
@@ -376,7 +377,6 @@ fn prepare_route_locked(
     cg: &CGEvent,
     kind: PortalEventKind,
     raw: Point,
-    previous: Option<Point>,
     route: &Route,
 ) -> RouteMeta {
     let visit = rt.visit;
@@ -391,13 +391,11 @@ fn prepare_route_locked(
     } else {
         None
     };
-    let report_display = if route.takes_over
-        || matches!(kind, PortalEventKind::Up(_))
+    let report_display = if !kind.moves_pointer()
         || rt
             .last_motion_report
             .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(200))
     {
-        rt.last_motion_report = Some(now);
         rt.model.active_display()
     } else {
         None
@@ -417,12 +415,16 @@ fn prepare_route_locked(
             )
     }) {
         let _turn = real_input::lock_turn_for_portal();
-        if real_input::warp_cursor_raw(route.target) && kind != PortalEventKind::Move {
-            rt.model.note_pointer_warp(raw);
+        // CGWarpMouseCursorPosition truncates global coordinates, including
+        // negative ones. Round only the hardware correction, never the event.
+        let at = (route.target.0.round(), route.target.1.round());
+        if real_input::warp_cursor_raw(at) && kind != PortalEventKind::Move {
+            rt.model
+                .note_pointer_warp(raw, at, crate::mac::clock::now());
         }
     }
     publish_panic_home(true, route.surrogate);
-    apply_route_event(cg, route.target, previous);
+    rt.deltas.write(cg, kind, route.target);
     let hover = (kind == PortalEventKind::Move && !route.held).then_some(route.target);
     portal_cursor::show_at_visit(visit, route.surrogate, hover);
     RouteMeta {
@@ -439,7 +441,7 @@ fn report_route(
     target: Point,
     held: bool,
 ) -> bool {
-    let takes_over = matches!(kind, PortalEventKind::Down(_) | PortalEventKind::Scroll);
+    let takes_over = kind.takes_over();
     let recipient = if takes_over {
         let Ok(pid) = super::desktop::recipient(visit, display, kind, target) else {
             return false;
@@ -451,6 +453,9 @@ fn report_route(
     let mut rt = PORTAL.lock();
     if rt.visit != visit {
         return false;
+    }
+    if held != rt.held_display.is_some() {
+        rt.deltas = MotionDeltas::new(target);
     }
     if let Some((pid, frame)) = recipient {
         if let Some(window) = frame {
@@ -487,14 +492,15 @@ fn finish_route_unlocked(
     if let Some(window) = meta.scan_window {
         spawn_occluder_refresh(meta.visit, window, out.surrogate, None);
     }
-    if ACTIVE_VISIT.load(Ordering::Acquire) != meta.visit {
-        return reconcile_preempted_event(cg, event_kind);
-    }
-    false
+    swallow_if_preempted(meta.visit, cg, event_kind)
+}
+
+fn swallow_if_preempted(visit: u64, cg: &CGEvent, kind: PortalEventKind) -> bool {
+    ACTIVE_VISIT.load(Ordering::Acquire) != visit && reconcile_preempted_event(cg, kind)
 }
 
 fn reconcile_preempted_event(cg: &CGEvent, event_kind: PortalEventKind) -> bool {
-    if matches!(event_kind, PortalEventKind::Move | PortalEventKind::Drag(_)) {
+    if event_kind.moves_pointer() {
         return true;
     }
     let to = last_exit_point();
@@ -572,11 +578,7 @@ fn try_enter_and_route(
     ) {
         return Some(true);
     }
-    Some(if ACTIVE_VISIT.load(Ordering::Acquire) != visit {
-        reconcile_preempted_event(cg, event_kind)
-    } else {
-        false
-    })
+    Some(swallow_if_preempted(visit, cg, event_kind))
 }
 
 #[derive(Clone, Copy)]
@@ -645,6 +647,7 @@ fn activate_portal_locked(p: &EntryParams, cg: &CGEvent) -> Option<(u64, Point)>
         return None;
     }
     rt.model.note_entry_warp(crate::mac::clock::now());
+    rt.deltas = MotionDeltas::new(target);
     rt.visit = visit;
     rt.serial = Some(serial);
     rt.last_occluder_refresh = None;
@@ -654,7 +657,7 @@ fn activate_portal_locked(p: &EntryParams, cg: &CGEvent) -> Option<(u64, Point)>
     publish_panic_home(true, p.at);
     native::set_portal_mouse_window(Some(p.live_geom.window));
     turn.sync_busy();
-    CGEvent::set_location(Some(cg), CGPoint::new(target.0, target.1));
+    rt.deltas.write(cg, p.event_kind, target);
     tracing::debug!(
         "viewer portal: enter display={} at=({:.1},{:.1}) -> target=({:.1},{:.1})",
         p.live_geom.display,

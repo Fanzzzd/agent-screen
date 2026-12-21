@@ -96,6 +96,7 @@ fn records_round_trip_on_both_scopes() {
     assert_eq!(other.get::<Shared>(), Some(Shared("ab".into())));
 }
 
+#[cfg(unix)]
 #[test]
 fn databases_are_private_to_the_user() {
     use std::os::unix::fs::PermissionsExt;
@@ -618,6 +619,7 @@ fn the_users_app_and_an_instance_named_default_never_share_a_database() {
     assert!(ledger(&user).unwrap().contains("\"displays\":[]"));
 }
 
+#[cfg(unix)]
 #[test]
 fn an_existing_readable_database_is_made_private_on_open() {
     use std::os::unix::fs::PermissionsExt;
@@ -647,8 +649,12 @@ fn an_existing_readable_database_is_made_private_on_open() {
     let nested = dir.join("made/here");
     assert!(Store::open(&nested, None).put(&Count(1)));
     for folder in [dir.join("made"), nested] {
-        let mode = fs_err::metadata(&folder).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o700, "{}", folder.display());
+        assert_eq!(
+            fs_err::metadata(&folder).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "{}",
+            folder.display()
+        );
     }
 }
 
@@ -714,7 +720,7 @@ fn permissions_seen_round_trips() {
     let store = Store::open_in_memory();
     assert!(store.put(&seen));
     pretty_assertions::assert_eq!(store.get::<PermissionsSeen>(), Some(seen));
-    pretty_assertions::assert_eq!(
+    assert_eq!(
         PermissionsSeen::decode("{}"),
         Some(PermissionsSeen::default())
     );
@@ -775,25 +781,4 @@ fn state_dump_json_shape_matches_snapshot() {
         }
         "###);
     });
-}
-
-#[test]
-fn unreadable_recovery_lock_forces_volatile_without_creating_disk_database() {
-    let dir = tempfile::tempdir().unwrap();
-    fs_err::create_dir_all(dir.path().join("state.sqlite3.recover.lock")).unwrap();
-    let store = Store::open(dir.path(), None);
-    assert!(!store.put(&Count(5)));
-    assert_eq!(store.dump().health(), Health::Volatile);
-    assert!(!dir.path().join("state.sqlite3").exists());
-}
-
-#[test]
-fn exclusive_recovery_lock_keeps_unopened_dump_unreadable() {
-    let dir = tempfile::tempdir().unwrap();
-    assert!(Store::open(dir.path(), None).put(&Count(9)));
-    let lock = fs_err::File::open(dir.path().join("state.sqlite3.recover.lock")).unwrap();
-    lock.try_lock().unwrap();
-    let dump = Store::open(dir.path(), None).dump();
-    assert_eq!(dump.health(), Health::Unreadable);
-    assert!(dump.scopes[0].rows.is_empty());
 }

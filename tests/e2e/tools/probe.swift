@@ -51,6 +51,24 @@ let args = CommandLine.arguments
 let tapStart = Date()
 var tapOut: FileHandle?
 switch args[1] {
+case "popup":
+  let display = CGDisplayBounds(CGDirectDisplayID(args[2])!)
+  let anchor = CGPoint(x: display.minX + Double(args[3])!, y: display.minY + Double(args[4])!)
+  // AppKit sends menuWillOpen before WindowServer maps the popup over its button.
+  for _ in 0..<15 {
+    guard let list = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] else {
+      fputs("Could not read the window list while looking for the popup.\n", stderr)
+      exit(1)
+    }
+    for row in list where row[kCGWindowLayer as String] as? Int == 101 {
+      guard let bounds = row[kCGWindowBounds as String] as? NSDictionary,
+            let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+            frame.contains(anchor) else { continue }
+      print([frame.minX - display.minX, frame.minY - display.minY, frame.width, frame.height])
+      exit(0)
+    }
+    usleep(50000)
+  }
 case "windows":
   let pid = Int32(args[2])!
   let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as! [[String: Any]]
@@ -179,10 +197,6 @@ case "video":
   let duration = CMTimeGetSeconds(asset.duration)
   let size = asset.tracks(withMediaType: .video).first?.naturalSize ?? .zero
   print(String(format: "%.2f %d %d", duration, Int(size.width), Int(size.height)))
-case "bounds":
-  // A display's frame in global points: x y width height.
-  let b = CGDisplayBounds(CGDirectDisplayID(args[2])!)
-  print("\(b.origin.x) \(b.origin.y) \(b.size.width) \(b.size.height)")
 case "differ":
   // Mean RGB difference, 0 to 255, of two images scaled to 64 × 40,
   // leaving out the top 6%: a menu bar there differs between captures.

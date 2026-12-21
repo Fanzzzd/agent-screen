@@ -3,7 +3,6 @@ mod common;
 use agent_screen_store::{Check, FileSealer, Record, Scope, Sealed, Sealer, Store};
 use common::folder;
 use rusqlite::Connection;
-use std::os::unix::fs::PermissionsExt;
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 struct Grant(String);
@@ -69,11 +68,15 @@ fn a_sealed_record_round_trips_and_a_new_handle_reads_it() {
         Sealed::Good(Grant("auto".into()))
     );
     assert!(again.dump().scopes[0].rows.iter().any(|r| r.sealed));
-    let mode = fs_err::metadata(sealer.path())
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o600);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs_err::metadata(sealer.path())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
 }
 
 #[test]

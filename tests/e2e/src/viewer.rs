@@ -232,7 +232,7 @@ pub fn viewer_pointer(
     let (dx, dy) = to.map_or((0., 0.), |end| {
         ((end.0 - from.0) * width, (end.1 - from.1) * height)
     });
-    crate::hid(&[
+    let timing = crate::hid(&[
         "viewer",
         &display.to_string(),
         &x.to_string(),
@@ -244,5 +244,8 @@ pub fn viewer_pointer(
         &dx.to_string(),
         &dy.to_string(),
     ])?;
+    if !timing.is_empty() {
+        crate::e2e_eprintln!("{timing}");
+    }
     Ok(())
 }

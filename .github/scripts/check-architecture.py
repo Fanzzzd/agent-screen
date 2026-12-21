@@ -66,6 +66,16 @@ CRATE_DEPS: Dict[str, Set[str]] = {
         "agent-screen-model",
         "agent-screen-store",
     },
+    "agent-screen-linux": {
+        "agent-screen-mcp",
+        "agent-screen-model",
+        "agent-screen-store",
+    },
+    "agent-screen-windows": {
+        "agent-screen-mcp",
+        "agent-screen-model",
+        "agent-screen-store",
+    },
 }
 
 # crates/model holds OS-free domain rules: pure crates (serde, thiserror,
@@ -95,7 +105,7 @@ PORTABLE_CRATES = {"agent-screen-model", "agent-screen-store", "agent-screen-mcp
 MACOS_CRATES = re.compile(
     r"^(objc.*|block2?|cocoa.*|core-foundation.*|core-graphics.*|core-text.*|"
     r"core-video.*|core-media.*|dispatch2?|screencapturekit.*|gpui|"
-    r"gpui_(apple|linux|macos|macros|platform|util|web|wgpu|windows)|metal.*|"
+    r"gpui_(apple|linux|macos|macros|platform.*|renderer_.*|util|web|wgpu|windows)|metal.*|"
     r"io-surface|mach2|accesskit_macos|apple-.*|cgl|raw-window-metal|"
     r"zed-.*|wgpu-core-deps-apple)$"
 )
@@ -120,10 +130,27 @@ ALLOWED_HOST_STD_ITEMS = frozenset({
 })
 
 APP_SRC = "apps/macos/src"
+WINDOWS_APP_SRC = "apps/windows/src"
+LINUX_APP_SRC = "apps/linux/src"
+
+WINDOWS_FORBIDDEN: Dict[str, Set[str]] = {
+    "win": {"i18n", "core", "control", "ui", "cli"},
+    "i18n": {"win", "core", "control", "ui", "cli"},
+    "core": {"control", "ui", "cli"},
+    "control": {"ui", "cli"},
+    "ui": {"cli"},
+}
 
 # Module -> modules it must not name. A module is a top-level folder or a
 # root file (by stem) of apps/macos/src. Lower layers first.
 RUNTIME = {"control", "core", "ui"}
+LINUX_FORBIDDEN: Dict[str, Set[str]] = {
+    "state": {"linux", "web", "core", "control", "ui"},
+    "linux": {"web", "core", "control", "ui"},
+    "web": {"linux", "core", "control", "ui"},
+    "core": {"control", "ui"},
+    "control": {"ui"},
+}
 FORBIDDEN: Dict[str, Set[str]] = {
     # OS bridges: macOS calls only, no runtime, UI or other bridges.
     "mac": RUNTIME | {"web", "phone", "loan", "transit"},
@@ -190,21 +217,28 @@ def grouped_heads(text: str, start: int) -> List[str]:
     return names
 
 
-def module_of(rel: str) -> str:
-    inner = rel[len(APP_SRC) + 1 :]
-    if inner.startswith("control/debug/") or inner == "control/debug_visual.rs":
-        return "control/debug"
-    head = inner.split("/", 1)[0]
-    return head[:-3] if head.endswith(".rs") else head
-
-
-def scan_modules(root: Path) -> Set[Site]:
+def scan_app_modules(
+    root: Path,
+    app_src: str,
+    forbidden_map: Dict[str, Set[str]],
+    *,
+    allow_debug_ui: bool,
+) -> Set[Site]:
     sites: Set[Site] = set()
-    src = root / APP_SRC
+    src = root / app_src
+    if not src.is_dir():
+        return sites
     for path in sorted(src.rglob("*.rs")):
         rel = path.relative_to(root).as_posix()
-        source = module_of(rel)
-        forbidden = FORBIDDEN.get(source)
+        inner = rel[len(app_src) + 1 :]
+        if allow_debug_ui and (
+            inner.startswith("control/debug/") or inner == "control/debug_visual.rs"
+        ):
+            source = "control/debug"
+        else:
+            head = inner.split("/", 1)[0]
+            source = head[:-3] if head.endswith(".rs") else head
+        forbidden = forbidden_map.get(source)
         if not forbidden:
             continue
         lines = [strip_comment(l) for l in path.read_text().splitlines()]
@@ -228,6 +262,14 @@ def scan_modules(root: Path) -> Set[Site]:
                         )
                     )
     return sites
+
+
+def scan_modules(root: Path) -> Set[Site]:
+    return (
+        scan_app_modules(root, APP_SRC, FORBIDDEN, allow_debug_ui=True)
+        | scan_app_modules(root, WINDOWS_APP_SRC, WINDOWS_FORBIDDEN, allow_debug_ui=False)
+        | scan_app_modules(root, LINUX_APP_SRC, LINUX_FORBIDDEN, allow_debug_ui=False)
+    )
 
 
 def check_model_transitive(meta: Dict[str, Any]) -> List[str]:
@@ -367,6 +409,11 @@ def check_crates(root: Path, metadata: Optional[Path]) -> List[str]:
         packages = all_packages
     names = {p["name"] for p in packages}
     errors: List[str] = []
+    device_ids = {p["id"] for p in all_packages if p["name"] == "idevice" and "id" in p}
+    for node in (meta.get("resolve") or {}).get("nodes", []):
+        if node["id"] in device_ids:
+            for feature in sorted({"xctest", "wda"}.intersection(node.get("features", []))):
+                errors.append(f"USB iPhone control must not enable idevice/{feature}")
     for pkg in packages:
         name = pkg["name"]
         if name not in CRATE_DEPS:

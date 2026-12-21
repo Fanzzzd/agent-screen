@@ -471,12 +471,24 @@ pub(crate) fn window(target: WindowTarget, size: (f64, f64)) -> Result<Shot, Str
 
 /// A cropped region of one window (in window-local points) without what lies
 /// above or below it. Blocking.
-pub(crate) fn window_region(
+pub(crate) fn window_region_png(
     target: WindowTarget,
     source: Rect,
     size: (f64, f64),
 ) -> Result<Shot, String> {
     window_impl(target, Some(source), size)
+}
+
+fn scaled_capture_dimensions(size: (f64, f64), scale: f64) -> (u32, u32) {
+    let scale = if scale.is_finite() {
+        scale.clamp(1., 4.)
+    } else {
+        1.
+    };
+    (
+        crate::num::round_u32(size.0.max(1.) * scale),
+        crate::num::round_u32(size.1.max(1.) * scale),
+    )
 }
 
 fn window_impl(
@@ -503,9 +515,14 @@ fn window_impl(
         .with_window(&window)
         .build()
         .map_err(|e| e.to_string())?;
+    let (format, scale) = match source {
+        Some(_) => (Format::Png, f64::from(filter.point_pixel_scale())),
+        None => (Format::Jpeg, 1.),
+    };
+    let (width, height) = scaled_capture_dimensions(size, scale);
     let mut config = SCStreamConfiguration::new()
-        .with_width(whole(size.0.max(1.0)))
-        .with_height(whole(size.1.max(1.0)))
+        .with_width(width)
+        .with_height(height)
         .with_shows_cursor(false);
     ignore_shadows(&mut config);
     if let Some(r) = source {
@@ -519,7 +536,7 @@ fn window_impl(
         listed.as_millis(),
         started.elapsed().as_millis()
     );
-    encode(&image, Format::Jpeg)
+    encode(&image, format)
 }
 
 fn ignore_shadows(config: &mut SCStreamConfiguration) {

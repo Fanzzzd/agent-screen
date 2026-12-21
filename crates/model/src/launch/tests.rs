@@ -53,13 +53,10 @@ impl AppLookup for Mac {
             .map(|(_, p)| PathBuf::from(p))
     }
     fn bundle_at(&self, path: &Path) -> Option<PathBuf> {
+        let normalized = path.to_string_lossy().replace('\\', "/");
         self.bundles
             .iter()
-            .find(|b| {
-                Path::new(b)
-                    .as_os_str()
-                    .eq_ignore_ascii_case(path.as_os_str())
-            })
+            .find(|b| b.eq_ignore_ascii_case(&normalized))
             .map(PathBuf::from)
     }
     fn by_name(&self, name: &str) -> Option<PathBuf> {

@@ -329,23 +329,23 @@ final class DragDelegate: NSObject, NSApplicationDelegate {
     )
     sheetHostWin.orderFrontRegardless()
 
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+    // launchApp places the new windows after applicationDidFinishLaunching.
+    // Arrange the fixtures only when the driver has observed all three.
+    let paneFrame = NSRect(x: screen.frame.minX + 610, y: screen.frame.maxY - 180, width: 240, height: 120)
+    guard let path = ProcessInfo.processInfo.environment["MENU_CUSTOM_STATE"] else { exit(4) }
+    Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { timer in
+      guard FileManager.default.fileExists(atPath: path) else { return }
+      timer.invalidate()
       self.tallWin.setFrame(tallFrame, display: true)
       self.customWin.setFrame(customFrame, display: true)
       self.sheetHostWin.setFrame(sheetHostFrame, display: true)
-      if self.attachedSheet.sheetParent == nil {
-        self.sheetHostWin.beginSheet(self.attachedSheet, completionHandler: nil)
-      }
+      self.paneHost?.setFrame(paneFrame, display: true)
+      self.sheetHostWin.beginSheet(self.attachedSheet, completionHandler: nil)
       self.customWin.orderFrontRegardless()
+      try? "ready".write(toFile: path, atomically: true, encoding: .utf8)
     }
 
     if let statePath = ProcessInfo.processInfo.environment["MENU_PANE_STATE"] {
-      let paneFrame = NSRect(
-        x: screen.frame.minX + 610,
-        y: screen.frame.maxY - 60 - 120,
-        width: 240,
-        height: 120
-      )
       if let (host, proc) = spawnAppexPane(screen: screen, frame: paneFrame, statePath: statePath) {
         paneHost = host
         paneProc = proc

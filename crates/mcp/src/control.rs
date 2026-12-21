@@ -13,6 +13,8 @@
 //! The MCP server runs in the app and reaches it through an in-process
 //! stream; a v1 process (ADR 0021) reaches it through the control socket.
 
+mod launch;
+
 use crate::endpoint::{self, Reader, Writer};
 use crate::ledger::Ledger;
 use crate::protocol::ControlMethod;
@@ -168,8 +170,22 @@ impl AppLink {
                 // The app isn't running: start it, as the user would, and
                 // wait for its socket.
                 #[cfg(target_os = "macos")]
-                Err(first) if start => start_app(first).await,
-                #[cfg(not(target_os = "macos"))]
+                Err(first) if start => launch::start_app(first).await,
+                #[cfg(target_os = "linux")]
+                Err(first) if start => {
+                    if !launch::should_launch_linux_app(&first) {
+                        return Err(closed(&first.to_string()));
+                    }
+                    launch::start_app(first).await
+                }
+                #[cfg(windows)]
+                Err(first) if start => {
+                    if !launch::should_launch_windows_app(&first) {
+                        return Err(closed(&first.to_string()));
+                    }
+                    launch::start_app(first).await
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
                 Err(error) if start => Err(ControlError::new(
                     "unavailable",
                     format!(
@@ -576,45 +592,6 @@ fn attach(reader: Reader, writer: Writer) -> Arc<Connection> {
         open,
         _receive_task: Some(AbortOnDrop(receive_task.abort_handle())),
     })
-}
-
-#[cfg(target_os = "macos")]
-/// Start the Agent Screen app in the background and connect once it listens.
-/// The server is the app's own binary, so it opens the bundle around
-/// itself; a bare build opens the installed app by bundle id.
-async fn start_app(first: std::io::Error) -> Result<(Reader, Writer), ControlError> {
-    let unavailable = |detail: String| {
-        ControlError::new(
-            "unavailable",
-            format!(
-                "The Agent Screen app is not running and could not be started ({detail}). Ask the user to open Agent Screen."
-            ),
-        )
-    };
-    let bundle = std::env::current_exe().ok().and_then(|exe| {
-        exe.ancestors()
-            .find(|p| p.extension().is_some_and(|e| e == "app"))
-            .map(std::path::Path::to_path_buf)
-    });
-    let mut open = std::process::Command::new("/usr/bin/open");
-    open.arg("-g");
-    match &bundle {
-        Some(app) => open.arg(app),
-        None => open.args(["-b", "app.agentscreen.AgentScreen"]),
-    };
-    let status = open.status().map_err(|e| unavailable(e.to_string()))?;
-    if !status.success() {
-        return Err(unavailable(format!(
-            "open exited with {status}; first error: {first}"
-        )));
-    }
-    for _ in 0..75 {
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        if let Ok(ends) = endpoint::connect().await {
-            return Ok(ends);
-        }
-    }
-    Err(unavailable("it did not answer within 15 s".into()))
 }
 
 async fn receive(

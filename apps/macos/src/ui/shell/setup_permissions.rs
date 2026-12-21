@@ -349,8 +349,17 @@ impl Shell {
     /// `AgentScreen permissions reset` from Terminal: Settings in front,
     /// asking, as its own Reset Permissions… does.
     pub(crate) fn ask_reset_in_settings(&mut self, cx: &mut Context<Self>) {
-        self.open_setup(cx);
-        self.ask_reset(cx);
+        self.reset = setup::ResetStep::Confirm;
+        self.confirm = None;
+        self.open_setup_then(
+            cx,
+            Some(Box::new(|setup, cx| {
+                if !setup.on_wizard_step_one() {
+                    setup.show_pane(agent_screen_model::settings::Pane::Permissions, cx);
+                }
+            })),
+        );
+        self.push_setup(cx);
     }
 
     pub(crate) fn cancel_reset(&mut self, cx: &mut Context<Self>) {

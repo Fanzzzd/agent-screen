@@ -1,11 +1,11 @@
 //! Pointer, keyboard, and app-launch handlers for Connected Phone Screens.
 
-use super::{SCREEN_WINDOW, noted, perform, request};
+use super::{SCREEN_WINDOW, noted, perform};
 use crate::control::agent::{Args, wire};
 use crate::control::server::ControlError;
 use crate::core::Core;
 use crate::mac::input::Button;
-use crate::phone::ActionKind;
+use crate::phone::{PhoneAction, Scroll};
 use agent_screen_model::phone::{PhoneInfo, PhoneKey, ScrollDirection};
 use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
@@ -17,10 +17,14 @@ pub(super) async fn click(
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let click = wire::phone_click_params(p)?;
-    let kind = match (click.button, click.count) {
-        (Button::Left, 1) => ActionKind::Tap,
-        (Button::Left, 2) => ActionKind::DoubleTap,
-        (Button::Right, 1) => ActionKind::LongPress,
+    let at = wire::point_xy(p)?;
+    let req = match (click.button, click.count) {
+        (Button::Left, 1) => PhoneAction::Tap(at),
+        (Button::Left, 2) => PhoneAction::DoubleTap(at),
+        (Button::Right, 1) => PhoneAction::LongPress {
+            at,
+            duration_ms: None,
+        },
         (Button::Middle, _) => {
             return Err(ControlError::invalid("a phone has no middle click"));
         }
@@ -30,8 +34,6 @@ pub(super) async fn click(
             ));
         }
     };
-    let mut req = request(kind);
-    req.coordinate = Some(wire::point_xy(p)?);
     Ok(noted(perform(core, info, req, cx).await?))
 }
 
@@ -47,9 +49,11 @@ pub(super) async fn drag(
             "real_input doesn't apply to a phone: input already goes straight to it",
         ));
     }
-    let mut req = request(ActionKind::Swipe);
-    req.start_coordinate = Some(drag.from);
-    req.coordinate = Some(drag.to);
+    let req = PhoneAction::Swipe {
+        from: drag.from,
+        to: drag.to,
+        duration_ms: None,
+    };
     Ok(noted(perform(core, info, req, cx).await?))
 }
 
@@ -77,10 +81,11 @@ pub(super) async fn scroll(
         };
         (d, dx.abs())
     };
-    let mut req = request(ActionKind::Scroll);
-    req.coordinate = Some(wire::point_xy(p)?);
-    req.scroll_direction = Some(direction);
-    req.scroll_amount = Some(crate::num::round_u32(amount).clamp(1, 20));
+    let req = PhoneAction::Scroll(Scroll {
+        at: Some(wire::point_xy(p)?),
+        direction,
+        amount: Some(crate::num::round_u32(amount).clamp(1, 20)),
+    });
     Ok(noted(perform(core, info, req, cx).await?))
 }
 
@@ -96,8 +101,7 @@ pub(super) async fn type_text(
             "via_input_method and input_source don't apply to a phone",
         ));
     }
-    let mut req = request(ActionKind::Type);
-    req.text = Some(typed.text);
+    let req = PhoneAction::Type(typed.text);
     Ok(noted(perform(core, info, req, cx).await?))
 }
 
@@ -118,15 +122,14 @@ pub(super) async fn key(
             "{keys} is not a phone key; use home, back, recents, power, lock, unlock, volume_up, volume_down, mute, enter, backspace, tab, escape or an arrow"
         ))
     })?;
-    if !key.supported_on(info.platform) {
+    if !crate::phone::caps(info).keys.contains(key) {
         return Err(ControlError::invalid(format!(
             "{} has no {} key over this connection",
             info.name,
             key.as_str()
         )));
     }
-    let mut req = request(ActionKind::Key);
-    req.key = Some(key.as_str().into());
+    let req = PhoneAction::Key(key);
     Ok(noted(perform(core, info, req, cx).await?))
 }
 
@@ -139,25 +142,15 @@ pub(super) async fn launch_app(
     let fields = wire::launch_fields(p);
     let app = fields.app;
     let url = fields.open.filter(|s| !s.is_empty());
-    let mut req = match (&app, &url) {
-        (_, Some(url)) => {
-            let mut req = request(ActionKind::OpenUrl);
-            req.url = Some(url.clone());
-            req.app.clone_from(&app);
-            req
-        }
-        (Some(app), None) => {
-            let mut req = request(ActionKind::LaunchApp);
-            req.app = Some(app.clone());
-            req
-        }
+    let req = match (&app, url) {
+        (_, Some(url)) => PhoneAction::OpenUrl(url),
+        (Some(app), None) => PhoneAction::LaunchApp(app.clone()),
         (None, None) => {
             return Err(ControlError::invalid(
                 "app (a package or bundle id) or open (a URL) is required",
             ));
         }
     };
-    req.screenshot = false;
     let output = perform(core, info, req, cx).await?;
     let mut out = json!({
         "window": { "windowId": SCREEN_WINDOW, "app": app, "title": info.name },
@@ -174,9 +167,7 @@ pub(super) async fn list_windows(
     info: &PhoneInfo,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    let output = perform(core, info, request(ActionKind::ListApps), cx)
-        .await
-        .ok();
+    let output = perform(core, info, PhoneAction::ListApps, cx).await.ok();
     Ok(json!({
         "windows": [{
             "windowId": SCREEN_WINDOW,
@@ -184,6 +175,6 @@ pub(super) async fn list_windows(
             "title": info.name,
         }],
         "apps": output.and_then(|o| o.apps).unwrap_or_default(),
-        "note": "A phone's screen is its one window, window_id 1. apps lists the package or bundle ids launch_app takes.",
+        "note": "A phone's screen is its one window, window_id 1. On Android and iOS Simulator, apps lists the package or bundle ids launch_app takes.",
     }))
 }

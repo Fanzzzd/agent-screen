@@ -18,7 +18,7 @@
 - [Claude Code on macOS in the background](https://agentscreen.app/claude-code/): Let Claude Code drive Mac apps without taking your mouse or keyboard: Connect All Detected or mcp install, the skill or plugin, Peek, Help Cards, parallel sessions, Autonomy Modes, and phones.
 - [Codex on macOS in the background](https://agentscreen.app/codex/): Connect the Codex CLI, IDE extension, and app; ~/.codex/config.toml with tool_timeout_sec = 700 and startup_timeout_sec = 30; one display per Codex conversation through x-codex-turn-metadata; Window Turn between parallel threads.
 - [MCP clients setup](https://agentscreen.app/mcp-clients/): Config files and entries for 16 MCP clients, mcp status / install / uninstall, session isolation, protocol versions, and all 20 MCP tools.
-- [Phone screens](https://agentscreen.app/phone-screens/): Agents operate Android devices and emulators (ADB), USB iPhones (WebDriverAgent), iPhone Mirroring, and booted Xcode iOS Simulators through use_display, with Peek, the Viewer, and Takeover.
+- [Phone screens](https://agentscreen.app/phone-screens/): Agents operate Android devices and emulators (ADB), USB iPhones (iOS 27 or later), iPhone Mirroring, and booted Xcode iOS Simulators through use_display, with Peek, the Viewer, and Takeover.
 - [Autonomy Modes](https://agentscreen.app/autonomy/): Ask, Auto, and YOLO; what stays with the user in every mode; the red glow and the Control-Option-Command-Period Stop chord; Allow agents on your screens and No restrictions; the keychain-sealed setting.
 - [AI agent virtual display architecture](https://agentscreen.app/virtual-display/): CGVirtualDisplay, SkyLight background input, window ownership, window recovery, Window Turn and App Turn, display parking, the SQLite store, the Autonomy seal, and ColorSync cleanup.
 
@@ -54,7 +54,7 @@ Supported clients (16): Claude Code, Codex, Cursor, Claude Desktop, Antigravity,
 - Window recovery: closed, minimized, hidden, and other-Space windows come to the agent's display by themselves in every Autonomy Mode; Protected Apps (while No restrictions is off), Kept Windows, and windows the user took back still ask. The front app's minimized window and a hidden app with other visible windows stay where they are.
 - Window Turn and App Turn: several agent sessions share one Mac app without a card. A Protected App's window still asks while No restrictions is off, and a Review Display's window asks in Ask and Auto and moves at once in YOLO.
 - Google Chrome launched by an agent runs as a separate instance on its own profile.
-- Connected phone screens through use_display: Android (ADB), USB iPhone (WebDriverAgent), iPhone Mirroring, iOS Simulator.
+- Connected phone screens through use_display: Android (ADB), USB iPhone (iOS 27 or later), iPhone Mirroring, iOS Simulator.
 - Autonomy Modes: Ask (default), Auto, and YOLO; the setting is sealed with a key in the login keychain.
 - Accessibility actions: press buttons, choose menu items, set fields, and wait_for_change without polling screenshots.
 - Input Queue: user-approved pointer handoff for drags or clicks that macOS does not allow in the background.

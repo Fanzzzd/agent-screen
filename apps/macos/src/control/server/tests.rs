@@ -382,22 +382,26 @@ fn another_users_connection_is_refused() {
 fn non_object_and_malformed_requests_are_ignored_before_valid_requests() {
     runtime().block_on(async {
         let fake = Arc::new(Fake::default());
-        let (shared, _events) = shared(&fake, Ledger::default());
+        let (shared, mut events) = shared(&fake, Ledger::default());
         let (mut lines, mut writer) = connect(&shared);
         for line in [
-            r#"[1,"getDiagnostics",{}]"#,
+            r#"[1,"createDisplay",{}]"#,
             r#""hello""#,
             r#"{"id":2}"#,
-            r#"{"id":3,"method":"getDiagnostics","params":{}}"#,
+            r#"{"id":3,"method":"createDisplay","params":{"title":"valid"}}"#,
         ] {
             writer
                 .write_all(format!("{line}\n").as_bytes())
                 .await
                 .unwrap();
         }
+        let (method, params, respond) = request(&mut events).await;
+        assert_eq!(method, "createDisplay");
+        assert_eq!(params["title"], "valid");
+        respond.send(Ok(made())).unwrap();
         let reply = next(&mut lines).await.expect("valid request gets a reply");
         assert_eq!(reply["id"], 3);
-        assert!(reply["result"].is_object(), "{reply}");
+        assert_eq!(reply["result"]["displayId"], 7);
     });
 }
 

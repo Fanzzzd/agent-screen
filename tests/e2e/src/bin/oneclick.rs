@@ -112,7 +112,7 @@ fn click_password_field(
     at: (f64, f64),
     (dw, dh): (f64, f64),
 ) -> Result<()> {
-    sign_step("3/3 one click on the password field / 点密码框");
+    sign_step("3/3 one click on the password field", "点密码框");
     agent_screen_tests::viewer_pointer(control, id, (at.0 / dw, at.1 / dh), None)?;
     sleep_ms(600);
     check(
@@ -159,7 +159,7 @@ fn test(electron: &Path, field: &Path) -> Result<()> {
     // A real run: aTrust makes itself the active app as it shows its
     // window, and a click makes the test app active, so keys typed
     // meanwhile would go to them: the sign `run` counted down first.
-    sign_step("1/3 the login app opens and comes to the front / 登录窗口打开");
+    sign_step("1/3 Opening the login window", "1/3 打开登录窗口");
     control.call(
         "launchApp",
         json!({
@@ -190,7 +190,7 @@ fn test(electron: &Path, field: &Path) -> Result<()> {
     );
 
     // The user's last click goes to another app on the display.
-    sign_step("2/3 a click on another app on the display / 点另一个应用");
+    sign_step("2/3 a click on another app on the display", "点另一个应用");
     let other = control.call(
         "launchApp",
         json!({ "sessionKey": key, "displayId": id, "app": field.to_str() }),

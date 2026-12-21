@@ -1,0 +1,184 @@
+//! Pure AT-SPI2 role mapping and accessibility tree line formatting.
+//!
+//! Output lines match `agent_screen_model::tree` and `agent_screen_model::watch::Element::parse`:
+//! `  [n] role "label" value="val" disabled focused at (cx,cy) W×H`
+
+use agent_screen_model::tree::preview;
+use std::fmt::Write as _;
+
+/// AT-SPI2 numeric role IDs (`AtspiRole` from `at-spi2-core`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RoleKind {
+    Named(&'static str),
+    /// Layout wrapper whose children are promoted to the same depth unless named.
+    Container(&'static str),
+}
+
+/// Authoritative AT-SPI2 `AtspiRole` numeric values from `atspi-constants.h`.
+pub(crate) const ROLE_PASSWORD_TEXT: u32 = 40;
+
+/// Map an AT-SPI2 `u32` role id to the canonical Agent Screen role name.
+pub(crate) const fn map_atspi_role(role_id: u32) -> RoleKind {
+    match role_id {
+        2 | 16 => RoleKind::Named("dialog"),        // ALERT / DIALOG
+        7 | 130 => RoleKind::Named("checkbox"),     // CHECK_BOX / SWITCH
+        8 | 35 | 45 => RoleKind::Named("menuitem"), // CHECK_MENU_ITEM / MENU_ITEM / RADIO_MENU_ITEM
+        11 => RoleKind::Named("combobox"),          // COMBO_BOX
+        23 | 69 => RoleKind::Named("window"),       // FRAME / WINDOW
+        29 | 54 | 64 | 116 => RoleKind::Named("statictext"), // LABEL / STATUS_BAR / TOOL_TIP / STATIC
+        31 | 98 => RoleKind::Named("list"),                  // LIST / LIST_BOX
+        32 | 90 | 91 => RoleKind::Named("row"),              // LIST_ITEM / TABLE_ROW / TREE_ITEM
+        33 | 41 => RoleKind::Named("menu"),                  // MENU / POPUP_MENU
+        34 => RoleKind::Named("menubar"),                    // MENU_BAR
+        37 => RoleKind::Named("tab"),                        // PAGE_TAB
+        38 => RoleKind::Named("tabgroup"),                   // PAGE_TAB_LIST
+        40 | 52 | 60 | 61 | 79 => RoleKind::Named("textfield"), // PASSWORD_TEXT / SPIN_BUTTON / TERMINAL / TEXT / ENTRY
+        42 => RoleKind::Named("progressindicator"),             // PROGRESS_BAR
+        43 | 62 | 129 => RoleKind::Named("button"), // PUSH_BUTTON / TOGGLE_BUTTON / PUSH_BUTTON_MENU
+        44 => RoleKind::Named("radiobutton"),       // RADIO_BUTTON
+        48 => RoleKind::Named("scrollbar"),         // SCROLL_BAR
+        49 => RoleKind::Container("scrollarea"),    // SCROLL_PANE
+        50 => RoleKind::Named("splitter"),          // SEPARATOR
+        51 => RoleKind::Named("slider"),            // SLIDER
+        53 => RoleKind::Container("splitgroup"),    // SPLIT_PANE
+        55 | 66 => RoleKind::Named("table"),        // TABLE / TREE_TABLE
+        56 => RoleKind::Named("cell"),              // TABLE_CELL
+        57 => RoleKind::Named("column"),            // TABLE_COLUMN_HEADER
+        58 => RoleKind::Named("row"),               // TABLE_ROW_HEADER
+        63 => RoleKind::Named("toolbar"),           // TOOL_BAR
+        65 => RoleKind::Named("outline"),           // TREE
+        73 | 94 => RoleKind::Named("text"),         // PARAGRAPH / DOCUMENT_TEXT
+        82 | 95 => RoleKind::Container("group"),    // DOCUMENT_FRAME / DOCUMENT_WEB
+        83 => RoleKind::Named("heading"),           // HEADING
+        88 => RoleKind::Named("link"),              // LINK
+        _ => RoleKind::Container("group"),
+    }
+}
+
+/// True when the AT-SPI2 role is a password field (`ATSPI_ROLE_PASSWORD_TEXT`).
+pub(crate) const fn is_password_role(role_id: u32) -> bool {
+    role_id == ROLE_PASSWORD_TEXT
+}
+
+/// Attributes of one accessible element ready for line formatting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FormattedNode {
+    pub depth: usize,
+    pub role: &'static str,
+    pub label: Option<String>,
+    pub value: Option<String>,
+    pub disabled: bool,
+    pub focused: bool,
+    /// Center `(cx, cy)` and `(width, height)` in Agent Display pixels.
+    pub bounds: Option<(i32, i32, i32, i32)>,
+}
+
+/// Render one node into the walk-ordered tree text line (`[walk_index] ...`).
+pub(crate) fn format_node_line(walk_index: usize, node: &FormattedNode) -> String {
+    let mut line = String::new();
+    for _ in 0..node.depth {
+        line.push_str("  ");
+    }
+    write!(line, "[{walk_index}] {}", node.role).ok();
+    if let Some(label) = node.label.as_deref().and_then(preview) {
+        let escaped = label.replace('"', "'");
+        write!(line, " \"{escaped}\"").ok();
+    }
+    if let Some(value) = node.value.as_deref().and_then(preview) {
+        let escaped = value.replace('"', "'");
+        write!(line, " value=\"{escaped}\"").ok();
+    }
+    if node.disabled {
+        line.push_str(" disabled");
+    }
+    if node.focused {
+        line.push_str(" focused");
+    }
+    if let Some((cx, cy, w, h)) = node.bounds
+        && w > 0
+        && h > 0
+    {
+        write!(line, " at ({cx},{cy}) {w}×{h}").ok();
+    }
+    line
+}
+
+/// Convert AT-SPI `WINDOW_COORDS` extents `(x, y, w, h)` + Sway window content
+/// origin `(ox, oy)` into screenshot-pixel center & size `(cx, cy, w, h)` using `scale`.
+pub(crate) fn window_coords_to_display_center(
+    origin: (i32, i32),
+    extents: (i32, i32, i32, i32),
+    scale: f64,
+) -> Option<(i32, i32, i32, i32)> {
+    let (x, y, width, height) = extents;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let factor = if scale > 0.0 { scale } else { 1.0 };
+    let cx = f64::from(origin.0) + f64::from(x) + f64::from(width) / 2.0;
+    let cy = f64::from(origin.1) + f64::from(y) + f64::from(height) / 2.0;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "display coordinates fit well within i32"
+    )]
+    let out = (
+        (cx * factor).round() as i32,
+        (cy * factor).round() as i32,
+        (f64::from(width) * factor).round().max(1.0) as i32,
+        (f64::from(height) * factor).round().max(1.0) as i32,
+    );
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_screen_model::watch::{Conditions, check};
+    use serde_json::json;
+
+    #[test]
+    fn formatted_line_is_parsed_by_model_watch() {
+        let node = FormattedNode {
+            depth: 1,
+            role: "button",
+            label: Some("Save".into()),
+            value: None,
+            disabled: false,
+            focused: true,
+            bounds: Some((120, 48, 80, 28)),
+        };
+        let line = format_node_line(3, &node);
+        assert_eq!(line, "  [3] button \"Save\" focused at (120,48) 80×28");
+
+        let cond = Conditions::from_json(&json!({
+            "appears": { "role": "button", "text": "save" }
+        }))
+        .expect("conditions");
+        let fired = check(&cond, "", &line, false);
+        assert_eq!(fired.len(), 1);
+    }
+
+    #[test]
+    fn converts_window_coords_with_sway_origin() {
+        let center = window_coords_to_display_center((100, 50), (20, 10, 80, 30), 1.0);
+        assert_eq!(center, Some((160, 75, 80, 30)));
+        let scaled = window_coords_to_display_center((100, 50), (20, 10, 80, 30), 0.5);
+        assert_eq!(scaled, Some((80, 38, 40, 15)));
+        assert_eq!(
+            window_coords_to_display_center((0, 0), (0, 0, 0, 10), 1.0),
+            None
+        );
+    }
+
+    #[test]
+    fn maps_roles_and_identifies_password_fields() {
+        assert_eq!(map_atspi_role(43), RoleKind::Named("button"));
+        assert_eq!(map_atspi_role(79), RoleKind::Named("textfield")); // ENTRY
+        assert_eq!(map_atspi_role(88), RoleKind::Named("link")); // LINK
+        assert_eq!(map_atspi_role(91), RoleKind::Named("row")); // TREE_ITEM
+        assert_eq!(map_atspi_role(130), RoleKind::Named("checkbox")); // SWITCH
+        assert_eq!(map_atspi_role(39), RoleKind::Container("group")); // PANEL
+        assert!(is_password_role(40)); // PASSWORD_TEXT
+        assert!(!is_password_role(43));
+    }
+}

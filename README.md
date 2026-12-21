@@ -17,6 +17,7 @@ Agents run your real apps on separate virtual displays while you keep using your
 <a href="#install">Install</a> ·
 <a href="https://agentscreen.app/download">Download</a> ·
 <a href="docs/clients.md">MCP Clients</a> ·
+<a href="docs/windows-beta.md">Windows Beta</a> ·
 <a href="https://glama.ai/mcp/servers/Fanzzzd/agent-screen">Glama MCP</a> ·
 <a href="docs/DEVELOPMENT.md">Develop</a>
 </p>
@@ -63,13 +64,13 @@ With foreground computer use, your real mouse and keyboard are driven while an a
 
 - **Takeover and Help Requests.** Click into the Viewer and the agent waits. It resumes when you click **Let … Continue**, when you tell it in chat, or when it sees you finished its step. When an agent runs into trouble or needs confirmation, it drops a Help Request card under the menu bar.
 
-- **Viewer clicks and drags.** Moving the pointer into the Viewer picture transfers the real cursor onto the Agent Display once while drawing a matching live cursor in the Viewer, so clicks, drags, sliders, pop-up menus and hover states work natively. When you pause over a background control that exposes its text field or link role to Accessibility, the Viewer can show the corresponding cursor without activating the app. Small movements within the same field or link keep the cursor shape steady. Dragging a window by its title bar keeps the window inside the Agent Display. Oversized windows can slide far enough to reach their edges. Moving less than three Viewer points while pressing keeps the cursor at the click point. Left-clicking empty wallpaper in the picture leaves your desktop alone. Moving back out of the picture, crossing onto a covering window, or pressing `Cmd+Tab` or `⌃⌥⌘.` returns your cursor to the matching point on your screen.
+- **Viewer clicks and drags.** Moving the pointer into the Viewer picture transfers the real cursor onto the Agent Display once while drawing a matching live cursor in the Viewer, so clicks, drags, sliders, pop-up menus and hover states work natively. When you pause over a background control that exposes its text field or link role to Accessibility, the Viewer can show the corresponding cursor without activating the app. Small movements within the same field or link keep the cursor shape steady. Dragging a window by its title bar keeps the window inside the Agent Display. Oversized windows can slide far enough to reach their edges. If you move less than three Viewer points while pressing, the button receives the release at the original click point. Left-clicking empty wallpaper in the picture leaves your desktop alone. Moving back out of the picture, crossing onto a covering window, or pressing `Cmd+Tab` or `⌃⌥⌘.` returns your cursor to the matching point on your screen.
 
 - **Accessibility controls.** Agents can press buttons, choose menus and step sliders, and they can set supported closed pop-ups or web selects by name. Controls that are not supported, and drags between windows, fall back to background clicks or to the user-approved Input Queue.
 
 - **Handover and turns.** You can drag windows onto a display, or grant a session authorization that you can revoke later. Windows you hand over come back when the display ends. If you unplug the original monitor, the window returns to an available screen of yours. A window on an Agent Display you made in Peek counts as yours. An agent asks for it on a card or takes it as your Autonomy Mode allows. It goes back there only while that same display is open and no session holds it. When sessions share an app or window, they queue through Window Turn and App Turn. If an agent times out waiting to release a mouse button, it can retry `left_mouse_up`. Takeover or a new press also retries the release at the last point the app received.
 
-- **Connected phones.** Agents can drive Android devices and emulators (ADB), USB iPhones (WebDriverAgent), iPhone Mirroring, and booted iOS Simulators through `use_display`. If WebDriverAgent stops responding during attachment, `use_display` reports the USB phone as unavailable. Android streams at up to 60 fps through the bundled `scrcpy-server` on your Mac's GPU, and falls back to screenshots, and Peek and the Viewer support direct touch and hardware keys.
+- **Connected phones.** Attach with `use_display` to an Android device or emulator, a USB iPhone, iPhone Mirroring or a booted iOS Simulator. The app bundles ADB and scrcpy. USB iPhones on iOS 27 or later use CoreDevice without Xcode. On earlier versions, use iPhone Mirroring if available. For iOS, agents use screenshots and coordinates. Android also provides a numbered element tree. If the USB connection drops during attachment, the call reports the phone as unavailable. During an active CoreDevice session, plug the same iPhone back in within three minutes to resume. Input and screenshots are unavailable while disconnected. Android and CoreDevice can stream at up to 60 fps. Peek and the Viewer support direct touch and hardware keys.
 
 - **App Notes.** Agents keep short notes on how to operate each app, by bundle id: which controls work in the background, shortcuts and workarounds. The next session gets the note with its first look at the app's window, so it skips the blind clicks. Built-in notes cover WeChat and WeCom. You can read, delete or reset every note in Settings > App Notes, and notes never hold messages, personal data or credentials.
 
@@ -152,13 +153,13 @@ If the focused window leaves an Agent Display, keyboard input stops until the ag
 
 - **macOS (available now).** Ships today for macOS 15 or later.
 
-- **Linux (next).** Runs each agent in a headless compositor of its own so input does not share your seat on GNOME, KDE, Sway, or Hyprland. You can read the feasibility notes and spike in [docs/feasibility/linux.md](docs/feasibility/linux.md).
+- **Linux (Beta).** Runs each agent in a headless Wayland compositor (`sway`) with private D-Bus/AT-SPI2 buses, Web Preview, and a GPUI Desktop Viewer on GNOME, KDE, Sway, Hyprland, and X11. See [docs/linux.md](docs/linux.md) for setup, architecture, and Beta limits.
 
 - **Windows (exploring).** Virtual displays through IddCx and UI Automation. The current limits on background input are written up in [docs/feasibility/windows.md](docs/feasibility/windows.md).
 
 ## Docs and development
 
-[CONTEXT.md](CONTEXT.md) (domain concepts) · [ARCHITECTURE.md](ARCHITECTURE.md) (architecture and trade-offs) · [docs/clients.md](docs/clients.md) (MCP clients) · [docs/aerospace.md](docs/aerospace.md) (AeroSpace) · [docs/REPORTING_BUGS.md](docs/REPORTING_BUGS.md) (troubleshooting) · [CHANGELOG.md](CHANGELOG.md) (releases)
+[CONTEXT.md](CONTEXT.md) (domain concepts) · [ARCHITECTURE.md](ARCHITECTURE.md) (architecture and trade-offs) · [docs/clients.md](docs/clients.md) (MCP clients) · [docs/linux.md](docs/linux.md) (Linux Beta) · [docs/aerospace.md](docs/aerospace.md) (AeroSpace) · [docs/REPORTING_BUGS.md](docs/REPORTING_BUGS.md) (troubleshooting) · [CHANGELOG.md](CHANGELOG.md) (releases)
 
 If you build from source, you need Rust, and the script to run is `apps/macos/scripts/install.sh`. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
 

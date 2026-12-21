@@ -573,13 +573,20 @@ async fn forward(
     fail_leftover(&inflight, &to_client);
 }
 
+#[cfg(windows)]
+mod windows;
+
 /// The pid of this process's parent.
 pub fn parent_pid() -> u32 {
     #[cfg(unix)]
     {
         std::os::unix::process::parent_id()
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows::parent_pid()
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         0
     }
@@ -588,7 +595,7 @@ pub fn parent_pid() -> u32 {
 /// End this process when the parent it started under exits, even if stdin
 /// stays open in another process (ADR 0021).
 #[cfg_attr(
-    unix,
+    any(unix, windows),
     expect(
         clippy::exit,
         reason = "the watcher thread has no caller to return to: the process must end when the client's parent does"
@@ -596,11 +603,16 @@ pub fn parent_pid() -> u32 {
 )]
 pub fn exit_with_parent() {
     let parent = parent_pid();
-    // Already adopted by launchd or init: no client to wait for.
+    // Unix: already adopted by launchd or init. Windows: PID 0 is System Idle Process.
+    #[cfg(unix)]
     if parent <= 1 {
         return;
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(not(unix))]
+    if parent == 0 {
+        return;
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     spawn_parent_watch(move || {
         let watched = i32::try_from(parent).is_ok_and(|pid| watch_exit(pid).is_ok());
         if !watched {
@@ -608,14 +620,26 @@ pub fn exit_with_parent() {
         }
         std::process::exit(0);
     });
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
     spawn_parent_watch(move || {
         poll_parent(parent);
         std::process::exit(0);
     });
+    #[cfg(windows)]
+    spawn_parent_watch(move || {
+        if let Err(error) = windows::watch_exit(parent) {
+            writeln!(
+                std::io::stderr(),
+                "agent-screen-mcp: cannot watch parent process {parent}: {error}"
+            )
+            .ok();
+            return;
+        }
+        std::process::exit(0);
+    });
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn spawn_parent_watch(watch: impl FnOnce() + Send + 'static) {
     if let Err(error) = std::thread::Builder::new()
         .name("parent-watch".into())
@@ -686,6 +710,59 @@ fn watch_exit(pid: i32) -> std::io::Result<()> {
         libc::close(queue);
     }
     Ok(())
+}
+
+/// Block until `pid` exits, through `pidfd_open(2)` + `poll(2)`.
+#[cfg(target_os = "linux")]
+fn watch_exit(pid: i32) -> std::io::Result<()> {
+    struct PidFd(libc::c_int);
+    impl Drop for PidFd {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is an open file descriptor owned by `PidFd`.
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+
+    // SAFETY: `SYS_pidfd_open` takes `(pid_t, unsigned int)` and returns a new fd or -1.
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+    if raw < 0 {
+        let error = std::io::Error::last_os_error();
+        // ESRCH: parent exited before the watch began.
+        return if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else {
+            Err(error)
+        };
+    }
+    let fd =
+        i32::try_from(raw).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+    let _guard = PidFd(fd);
+
+    // Re-check ppid after opening the pidfd to close any PID-reuse race.
+    if i32::try_from(parent_pid()).ok() != Some(pid) {
+        return Ok(());
+    }
+
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: `pfd` points to one valid `pollfd` entry for the duration of the call.
+        let n = unsafe { libc::poll(&raw mut pfd, 1, -1) };
+        if n > 0 {
+            return Ok(());
+        }
+        if n < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
 }
 
 /// Wait until this process is no longer `parent`'s child.

@@ -18,6 +18,9 @@ _Avoid_: host screen, real monitor, primary display
 A phone connected to this Mac (Android, iPhone over USB, iPhone Mirroring or an iOS Simulator), attached with `use_display` and `phone`. Input to it never moves the Mac's pointer or focus.
 _Avoid_: mobile display, mirrored window, device bay
 
+**Phone Route** (连接方式):
+The driver used for a Phone Screen. USB control requires iOS 27 or later and uses CoreDevice. Earlier versions can use iPhone Mirroring on compatible devices. The route stays fixed until the device disconnects.
+
 **Spare**:
 An Agent Display that closed while empty and stays connected, out of sight, for the next display of its size to reuse.
 _Avoid_: pooled display, idle display
