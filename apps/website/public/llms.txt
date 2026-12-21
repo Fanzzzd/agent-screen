@@ -10,7 +10,7 @@
 - Repository: https://github.com/Fanzzzd/agent-screen
 - Latest release: https://github.com/Fanzzzd/agent-screen/releases/latest
 - License: MIT
-- Platform: macOS 15+ today; Linux (private headless compositor) next; Windows (IddCx + UI Automation) exploring
+- Platform: macOS 15+ today; Linux (Beta, private headless compositor) available; Windows (IddCx + UI Automation) exploring
 
 ## Pages
 

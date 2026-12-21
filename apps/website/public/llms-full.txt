@@ -4,7 +4,7 @@
 
 ## Facts
 
-- Platform: macOS 15 (Sequoia) or later today (Developer ID signed and notarized by Apple). Linux (private headless compositor per agent: https://github.com/Fanzzzd/agent-screen/blob/main/docs/feasibility/linux.md) is next on the roadmap; Windows (IddCx + UI Automation: https://github.com/Fanzzzd/agent-screen/blob/main/docs/feasibility/windows.md) is being explored.
+- Platform: macOS 15 (Sequoia) or later today (Developer ID signed and notarized by Apple). Linux (Beta, private headless compositor per agent: https://github.com/Fanzzzd/agent-screen/blob/main/docs/linux.md) is available; Windows (IddCx + UI Automation: https://github.com/Fanzzzd/agent-screen/blob/main/docs/feasibility/windows.md) is being explored.
 - Cost: Free ($0, MIT open source, no paid tier).
 - License: MIT. Source: https://github.com/Fanzzzd/agent-screen
 - Agent Skill file: https://agentscreen.app/SKILL.md
