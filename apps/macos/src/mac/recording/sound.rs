@@ -3,7 +3,7 @@ use super::completion::{
     CallbackHandle, FINISH_WAIT, MUX_TIMEOUT, cleanup_partial_output, defer_unlink_after_terminal,
     stop_stream, wait_for_terminal_with, writer_shutdown_deadline,
 };
-use super::privacy::{self, apply_redacted_filter};
+use super::privacy_runtime::{self, apply_redacted_filter};
 use agent_screen_model::model::DisplayId;
 use parking_lot::Mutex;
 use screencapturekit::prelude::*;
@@ -44,6 +44,8 @@ pub(super) struct Sound {
 pub(super) struct SoundControl {
     id: DisplayId,
     stream: SCStream,
+    file: PathBuf,
+    cb_handle: CallbackHandle,
     redacted: SCContentFilter,
     heard: Arc<Mutex<BTreeSet<String>>>,
     left_out: Arc<Mutex<BTreeSet<String>>>,
@@ -56,6 +58,8 @@ impl Sound {
         SoundControl {
             id: self.id,
             stream: self.stream.clone(),
+            file: self.file.clone(),
+            cb_handle: self.cb_handle.clone(),
             redacted: self.redacted.clone(),
             heard: self.heard.clone(),
             left_out: self.left_out.clone(),
@@ -66,9 +70,10 @@ impl Sound {
 }
 
 impl SoundControl {
-    pub(super) fn halt(&self) {
+    pub(super) fn halt_and_discard(&self) {
         self.running.store(false, Ordering::Release);
         stop_stream(&self.stream);
+        privacy_runtime::discard_compromised_file(&self.file, &self.cb_handle);
     }
 
     pub(super) fn mute(&self) -> Result<(), String> {
@@ -79,7 +84,7 @@ impl SoundControl {
         if !self.running.load(Ordering::Acquire) {
             return Err("sound stream stopped before mute applied".into());
         }
-        if !privacy::is_active(self.id) {
+        if !privacy_runtime::is_active(self.id) {
             return Err("Takeover ended before sound mute applied".into());
         }
         if matches!(*applied, AppliedSoundFilter::Muted) {
@@ -113,7 +118,7 @@ impl SoundControl {
         if !self.running.load(Ordering::Acquire) {
             return Err("sound stream stopped before restore applied".into());
         }
-        if privacy::is_active(self.id) {
+        if privacy_runtime::is_active(self.id) {
             return Err("sound restore superseded by active Takeover".into());
         }
         if matches!(&*applied, AppliedSoundFilter::Apps(pids) if *pids == now) {
@@ -258,7 +263,7 @@ pub(super) fn start_sound(
     stream
         .add_recording_output(&output)
         .map_err(|e| e.to_string())?;
-    if !initially_muted && privacy::is_active(id) {
+    if !initially_muted && privacy_runtime::is_active(id) {
         stream
             .update_content_filter(&redacted)
             .map_err(|e| format!("Takeover sound mute before start failed: {e}"))?;
@@ -314,7 +319,7 @@ fn spawn_sound_follower(
     std::thread::spawn(move || {
         while running.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(500));
-            if !running.load(Ordering::Acquire) || !privacy::allows_sound_polling(id) {
+            if !running.load(Ordering::Acquire) || !privacy_runtime::allows_sound_polling(id) {
                 continue;
             }
             let Ok(content) = SCShareableContent::get() else {
@@ -333,7 +338,7 @@ fn spawn_sound_follower(
                 continue;
             };
             let mut applied = filter_gate.lock();
-            if !running.load(Ordering::Acquire) || !privacy::allows_sound_polling(id) {
+            if !running.load(Ordering::Acquire) || !privacy_runtime::allows_sound_polling(id) {
                 continue;
             }
             if matches!(&*applied, AppliedSoundFilter::Apps(pids) if *pids == now) {

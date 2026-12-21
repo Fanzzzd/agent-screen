@@ -252,63 +252,149 @@ struct ControlWaitKey {
 }
 
 thread_local! {
-    static CONTROL_WAITS: std::cell::RefCell<
-        std::collections::HashMap<ControlWaitKey, ControlWaitSlot>,
-    > = std::cell::RefCell::new(std::collections::HashMap::new());
+    static CONTROL_WAITS: std::cell::RefCell<ControlWaitTable> =
+        std::cell::RefCell::new(ControlWaitTable::new());
 }
 
 enum ControlWaitSlot {
-    Running(futures::channel::oneshot::Sender<()>),
-    Cancelled(std::time::Instant),
+    Running {
+        generation: u64,
+        cancel: futures::channel::oneshot::Sender<()>,
+    },
+    Cancelled {
+        at: std::time::Instant,
+        seq: u64,
+    },
 }
 
 enum WaitRegistration {
-    Active(futures::channel::oneshot::Receiver<()>),
+    Active {
+        generation: u64,
+        cancel: futures::channel::oneshot::Receiver<()>,
+    },
     AlreadyCancelled,
 }
 
 const EARLY_CANCEL_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_EARLY_CANCELS: usize = 256;
 
-fn register_control_wait(key: ControlWaitKey) -> WaitRegistration {
-    CONTROL_WAITS.with(|w| {
-        let mut waits = w.borrow_mut();
-        waits.retain(|_, slot| {
-            !matches!(slot, ControlWaitSlot::Cancelled(at) if at.elapsed() > EARLY_CANCEL_TTL)
+struct ControlWaitTable {
+    next_seq: u64,
+    slots: std::collections::HashMap<ControlWaitKey, ControlWaitSlot>,
+}
+
+impl ControlWaitTable {
+    fn new() -> Self {
+        Self {
+            next_seq: 1,
+            slots: std::collections::HashMap::new(),
+        }
+    }
+
+    fn alloc_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        seq
+    }
+
+    fn prune_expired(&mut self) {
+        self.slots.retain(|_, slot| {
+            !matches!(slot, ControlWaitSlot::Cancelled { at, .. } if at.elapsed() > EARLY_CANCEL_TTL)
         });
-        if matches!(waits.remove(&key), Some(ControlWaitSlot::Cancelled(_))) {
+    }
+
+    fn evict_excess_early_cancels(&mut self) {
+        loop {
+            let mut count = 0usize;
+            let mut oldest: Option<(ControlWaitKey, std::time::Instant, u64)> = None;
+            for (&key, slot) in &self.slots {
+                if let ControlWaitSlot::Cancelled { at, seq } = *slot {
+                    count += 1;
+                    if oldest.is_none_or(|(_, old_at, old_seq)| (at, seq) < (old_at, old_seq)) {
+                        oldest = Some((key, at, seq));
+                    }
+                }
+            }
+            if count < MAX_EARLY_CANCELS {
+                break;
+            }
+            let Some((key, _, _)) = oldest else {
+                break;
+            };
+            self.slots.remove(&key);
+        }
+    }
+
+    fn register(&mut self, key: ControlWaitKey) -> WaitRegistration {
+        self.prune_expired();
+        if matches!(
+            self.slots.get(&key),
+            Some(ControlWaitSlot::Cancelled { .. })
+        ) {
+            self.slots.remove(&key);
             return WaitRegistration::AlreadyCancelled;
         }
+        let generation = self.alloc_seq();
         let (tx, rx) = futures::channel::oneshot::channel();
-        waits.insert(key, ControlWaitSlot::Running(tx));
-        WaitRegistration::Active(rx)
-    })
+        if let Some(ControlWaitSlot::Running { cancel: prev, .. }) = self.slots.insert(
+            key,
+            ControlWaitSlot::Running {
+                generation,
+                cancel: tx,
+            },
+        ) {
+            prev.send(()).ok();
+        }
+        WaitRegistration::Active {
+            generation,
+            cancel: rx,
+        }
+    }
+
+    fn cancel(&mut self, key: ControlWaitKey) {
+        self.prune_expired();
+        match self.slots.remove(&key) {
+            Some(ControlWaitSlot::Running { cancel: stop, .. }) => {
+                stop.send(()).ok();
+            }
+            Some(ControlWaitSlot::Cancelled { .. }) | None => {
+                self.evict_excess_early_cancels();
+                let seq = self.alloc_seq();
+                self.slots.insert(
+                    key,
+                    ControlWaitSlot::Cancelled {
+                        at: std::time::Instant::now(),
+                        seq,
+                    },
+                );
+            }
+        }
+    }
+
+    fn finish(&mut self, key: ControlWaitKey, generation: u64) {
+        if matches!(
+            self.slots.get(&key),
+            Some(ControlWaitSlot::Running { generation: current, .. }) if *current == generation
+        ) {
+            self.slots.remove(&key);
+        }
+    }
+}
+
+fn register_control_wait(key: ControlWaitKey) -> WaitRegistration {
+    CONTROL_WAITS.with(|w| w.borrow_mut().register(key))
 }
 
 fn cancel_control_wait(key: ControlWaitKey) {
-    CONTROL_WAITS.with(|w| {
-        let mut waits = w.borrow_mut();
-        match waits.remove(&key) {
-            Some(ControlWaitSlot::Running(stop)) => {
-                stop.send(()).ok();
-            }
-            _ => {
-                waits.insert(key, ControlWaitSlot::Cancelled(std::time::Instant::now()));
-            }
-        }
-    });
+    CONTROL_WAITS.with(|w| w.borrow_mut().cancel(key));
 }
 
-struct ControlWaiting(Option<ControlWaitKey>);
+struct ControlWaiting(Option<(ControlWaitKey, u64)>);
 
 impl Drop for ControlWaiting {
     fn drop(&mut self) {
-        if let Some(key) = self.0 {
-            CONTROL_WAITS.with(|w| {
-                let mut waits = w.borrow_mut();
-                if matches!(waits.get(&key), Some(ControlWaitSlot::Running(_))) {
-                    waits.remove(&key);
-                }
-            });
+        if let Some((key, generation)) = self.0 {
+            CONTROL_WAITS.with(|w| w.borrow_mut().finish(key, generation));
         }
     }
 }
@@ -337,10 +423,10 @@ fn begin_control_wait(
     };
     match register_control_wait(key) {
         WaitRegistration::AlreadyCancelled => Err(ControlError::failed("the wait was cancelled")),
-        WaitRegistration::Active(rx) => Ok(RegisteredControlWait {
-            cancel: rx.fuse(),
+        WaitRegistration::Active { generation, cancel } => Ok(RegisteredControlWait {
+            cancel: cancel.fuse(),
             _idle_sender: None,
-            _guard: ControlWaiting(Some(key)),
+            _guard: ControlWaiting(Some((key, generation))),
         }),
     }
 }
@@ -525,10 +611,14 @@ mod tests {
             connection: 10,
             wait_id: 1,
         };
-        let WaitRegistration::Active(mut rx) = register_control_wait(key1) else {
+        let WaitRegistration::Active {
+            generation: gen1,
+            cancel: mut rx,
+        } = register_control_wait(key1)
+        else {
             panic!("fresh wait must register");
         };
-        let _guard = ControlWaiting(Some(key1));
+        let _guard = ControlWaiting(Some((key1, gen1)));
         cancel_control_wait(ControlWaitKey {
             connection: 20,
             wait_id: 1,
@@ -551,11 +641,73 @@ mod tests {
             connection: 10,
             wait_id: 3,
         };
-        let WaitRegistration::Active(_rx3) = register_control_wait(key3) else {
+        let WaitRegistration::Active {
+            generation: gen3,
+            cancel: _rx3,
+        } = register_control_wait(key3)
+        else {
             panic!("wait 3 must register");
         };
-        let guard3 = ControlWaiting(Some(key3));
+        let guard3 = ControlWaiting(Some((key3, gen3)));
         drop(guard3);
-        CONTROL_WAITS.with(|w| assert!(!w.borrow().contains_key(&key3)));
+        CONTROL_WAITS.with(|w| assert!(!w.borrow().slots.contains_key(&key3)));
+    }
+
+    #[test]
+    fn early_cancel_slots_stay_bounded_and_evict_oldest_on_cancel_traffic() {
+        let mut table = ControlWaitTable::new();
+        for id in 0..u64::try_from(MAX_EARLY_CANCELS + 20).unwrap() {
+            table.cancel(ControlWaitKey {
+                connection: 99,
+                wait_id: id,
+            });
+        }
+        let cancelled = table
+            .slots
+            .values()
+            .filter(|slot| matches!(slot, ControlWaitSlot::Cancelled { .. }))
+            .count();
+        assert_eq!(cancelled, MAX_EARLY_CANCELS);
+        assert!(!table.slots.contains_key(&ControlWaitKey {
+            connection: 99,
+            wait_id: 0,
+        }));
+        assert!(table.slots.contains_key(&ControlWaitKey {
+            connection: 99,
+            wait_id: u64::try_from(MAX_EARLY_CANCELS + 19).unwrap(),
+        }));
+    }
+
+    #[test]
+    fn superseded_wait_drop_guard_does_not_remove_replacement_wait() {
+        let key = ControlWaitKey {
+            connection: 77,
+            wait_id: 5,
+        };
+        let WaitRegistration::Active {
+            generation: gen1,
+            cancel: mut rx1,
+        } = register_control_wait(key)
+        else {
+            panic!("first wait must register");
+        };
+        let guard1 = ControlWaiting(Some((key, gen1)));
+        let WaitRegistration::Active {
+            generation: gen2,
+            cancel: mut rx2,
+        } = register_control_wait(key)
+        else {
+            panic!("replacement wait must register");
+        };
+        let guard2 = ControlWaiting(Some((key, gen2)));
+
+        assert_eq!(rx1.try_recv().unwrap(), Some(()));
+        drop(guard1);
+
+        assert!(rx2.try_recv().unwrap().is_none());
+        cancel_control_wait(key);
+        assert_eq!(rx2.try_recv().unwrap(), Some(()));
+        drop(guard2);
+        CONTROL_WAITS.with(|w| assert!(!w.borrow().slots.contains_key(&key)));
     }
 }

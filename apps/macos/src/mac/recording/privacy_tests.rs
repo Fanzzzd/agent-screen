@@ -155,8 +155,8 @@ fn privacy_tracker_handles_mid_apply_startup_race_spawn_failure_and_clear() {
         Ok(WorkerDispatch::None)
     );
     assert_eq!(tracker.set_takeover(11, true), WorkerDispatch::Spawn);
-    let abort_reason = tracker.abort_worker(11);
-    assert!(matches!(abort_reason, Some((1, _))));
+    let abort_reasons = tracker.abort_worker(11);
+    assert!(matches!(abort_reasons.as_slice(), [(1, _)]));
     assert!(tracker.detach_recording(11, 1).is_some());
     tracker.clear_display(11);
     assert_eq!(tracker.entry_count(), 0);

@@ -399,10 +399,17 @@ impl Core {
         takeover: agent_screen_model::takeover_end::Takeover,
     ) {
         let stop = takeover.on;
+        // On Takeover entry, blackout (or fail closed) any active or stopping
+        // recording synchronously before viewer input or forwarding activates.
+        if stop {
+            crate::mac::recording::set_takeover(id, true);
+        }
         // Before anything renders or a card takes the keyboard: the
         // Viewer's composition ends with the Takeover.
         crate::mac::viewer_input::takeover_changed(id, stop);
-        crate::mac::recording::set_takeover(id, stop);
+        if !stop {
+            crate::mac::recording::set_takeover(id, false);
+        }
         crate::mac::recording::note(
             id,
             serde_json::json!({ "action": if stop { "takeoverStart" } else { "takeoverEnd" } }),

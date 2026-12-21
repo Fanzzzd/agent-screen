@@ -80,6 +80,7 @@ impl CallbackSink {
 /// after an unstarted delegate deallocates, yet can still drop `tx` on timeout
 /// even if ScreenCaptureKit 11's `ActiveRecordingDelegates` retains the
 /// delegate.
+#[derive(Clone)]
 pub(super) struct CallbackHandle {
     tx: WeakCallbackTx,
     delete: Arc<Mutex<DeleteState>>,
@@ -433,6 +434,27 @@ pub(super) enum SoundHandoff {
 
 pub(super) type SoundHandoffSlot = Arc<(Mutex<SoundHandoff>, Condvar)>;
 
+/// Wait up to `limit` for the background sound-stop worker to finish stopping
+/// sound capture (`SoundHandoff::Ready`). Returns `false` if sound capture is
+/// still running (including `Inline` fallback), so privacy tracking stays
+/// attached until `claim_sound_handoff` stops it.
+pub(super) fn wait_sound_capture_stopped(slot: &SoundHandoffSlot, limit: Duration) -> bool {
+    let (lock, cv) = &**slot;
+    let deadline = Instant::now() + limit;
+    let mut state = lock.lock();
+    loop {
+        match *state {
+            SoundHandoff::Ready(_) | SoundHandoff::Abandoned => return true,
+            SoundHandoff::Inline(_) => return false,
+            SoundHandoff::Pending => {
+                if cv.wait_until(&mut state, deadline).timed_out() {
+                    return matches!(*state, SoundHandoff::Ready(_) | SoundHandoff::Abandoned);
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn write_timeline_footer(
     writer: &mut BufWriter<std::fs::File>,
     video: &Path,
@@ -632,4 +654,52 @@ pub(super) fn cleanup_partial_output(
         return;
     }
     defer_unlink_after_terminal(finished, file, cb_handle);
+}
+
+pub(super) fn finish_sound_handoff(
+    handoff: Option<SoundHandoffSlot>,
+    video: &Path,
+    video_began: Option<Instant>,
+    video_ok: bool,
+) -> (Vec<String>, Vec<String>, Option<String>) {
+    match handoff {
+        Some(slot) => match claim_sound_handoff(&slot, video_ok) {
+            Some(sound) => finish_sound(sound, video, video_began, video_ok),
+            None => (
+                Vec::new(),
+                Vec::new(),
+                Some("the sound stream took too long to stop".into()),
+            ),
+        },
+        None => (
+            Vec::new(),
+            Vec::new(),
+            Some("the sound stream didn't start".into()),
+        ),
+    }
+}
+
+pub(super) fn discard_for_privacy(
+    mut done: super::Done,
+    reason: String,
+    timed_out: bool,
+    (finished, cb_handle, mut writer): (
+        mpsc::Receiver<Result<(), String>>,
+        CallbackHandle,
+        BufWriter<std::fs::File>,
+    ),
+    (sound_handoff, video_began): (Option<SoundHandoffSlot>, Option<Instant>),
+) -> super::Done {
+    if timed_out {
+        defer_unlink_after_terminal(finished, done.video.clone(), cb_handle);
+    } else {
+        cb_handle.release_sender();
+        super::discard(&done.video);
+    }
+    write_timeline_footer(&mut writer, &done.video, done.seconds, false);
+    let (_, _, sound_problem) =
+        finish_sound_handoff(sound_handoff, &done.video, video_began, false);
+    done.problem = Some(reason);
+    done.sound_problem = sound_problem;
+    done
 }

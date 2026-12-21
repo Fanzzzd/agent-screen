@@ -1,9 +1,10 @@
 use super::completion::{
     CallbackHandle, FINISH_WAIT, SoundHandoff, SoundHandoffSlot, claim_sound_handoff,
     cleanup_partial_output, defer_unlink_after_terminal, defer_wait_after_terminal, detach_output,
-    stop_stream, wait_for_terminal_with, write_timeline_footer,
+    discard_for_privacy, stop_stream, wait_for_terminal_with, wait_sound_capture_stopped,
+    write_timeline_footer,
 };
-use super::privacy::{self, redacted_filter};
+use super::privacy_runtime::{self, PrivacyDetachGuard, redacted_filter};
 use super::sound::{Sound, SoundControl, finish_sound, start_sound, stop_sound_stream};
 use super::state::{Finishing, PromoteError};
 use super::{Done, LONGEST, PartialFiles, RECORDINGS, StartTicket, folder};
@@ -27,6 +28,8 @@ use std::time::{Duration, Instant};
 pub(super) struct VideoControl {
     pub(super) id: DisplayId,
     pub(super) stream: SCStream,
+    pub(super) video: PathBuf,
+    pub(super) cb_handle: CallbackHandle,
     pub(super) redacted: SCContentFilter,
     pub(super) running: Arc<AtomicBool>,
     pub(super) privacy_failure: Arc<Mutex<Option<String>>>,
@@ -59,6 +62,8 @@ impl Recording {
             VideoControl {
                 id: self.id,
                 stream: self.stream.clone(),
+                video: self.video.clone(),
+                cb_handle: self.cb_handle.clone(),
                 redacted: self.redacted.clone(),
                 running: self.running.clone(),
                 privacy_failure: self.privacy_failure.clone(),
@@ -97,7 +102,7 @@ fn apply_pre_start_privacy(
     redacted: &SCContentFilter,
     started_redacted: &mut bool,
 ) -> Result<u64, String> {
-    let snap = privacy::snapshot(id);
+    let snap = privacy_runtime::snapshot(id);
     if !*started_redacted && snap.active {
         stream
             .update_content_filter(redacted)
@@ -112,7 +117,7 @@ fn recording_startup_compromised(
     started_redacted: bool,
     capture_epoch: u64,
 ) -> bool {
-    !started_redacted && privacy::snapshot(id).epoch != capture_epoch
+    !started_redacted && privacy_runtime::snapshot(id).epoch != capture_epoch
 }
 
 fn recording_callbacks(
@@ -152,7 +157,7 @@ pub(crate) fn start_reserved(
     let bounds = crate::mac::cg::display_bounds(id);
     let pixels = capture_pixels(id, bounds.width, bounds.height);
     let redacted = redacted_filter(id)?;
-    let mut started_redacted = privacy::snapshot(id).active;
+    let mut started_redacted = privacy_runtime::snapshot(id).active;
     let stream = initial_video_stream(id, pixels, &redacted, started_redacted)?;
     let (output_configuration, codec) = output_configuration(&video)?;
     let began = Arc::new(Mutex::new(None));
@@ -233,8 +238,14 @@ pub(crate) fn start_reserved(
         actions: 0,
     };
     let token = ticket.0.token;
-    let pending_drain = match ticket.0.promote_under_lock(recording, |_| {
-        privacy::try_attach_for_promote(id, token, started_redacted, capture_epoch)
+    let pending_drain = match ticket.0.promote_under_lock(recording, |rec| {
+        privacy_runtime::try_attach_for_promote(
+            id,
+            token,
+            rec.privacy_targets(),
+            started_redacted,
+            capture_epoch,
+        )
     }) {
         Ok(drain) => drain,
         Err(err) => {
@@ -372,9 +383,7 @@ fn open_timeline(
 fn stop_when_forgotten(id: DisplayId, token: u64) {
     std::thread::spawn(move || {
         std::thread::sleep(LONGEST);
-        if let Some(active) =
-            RECORDINGS.take_token_under_lock(id, token, |tok| privacy::detach_recording(id, tok))
-        {
+        if let Some(active) = RECORDINGS.take_token(id, token) {
             tracing::info!(
                 "recording of display {id} reached {} min; stopping it",
                 LONGEST.as_secs() / 60
@@ -538,57 +547,60 @@ fn recorded_seconds(began: &Mutex<Option<Instant>>, output: &SCRecordingOutput) 
         .filter(|t| t.is_finite() && *t >= 0.0)
 }
 
-fn finish_sound_handoff(
-    handoff: Option<SoundHandoffSlot>,
-    video: &Path,
-    video_began: Option<Instant>,
-    video_ok: bool,
-) -> (Vec<String>, Vec<String>, Option<String>) {
-    match handoff {
-        Some(slot) => match claim_sound_handoff(&slot, video_ok) {
-            Some(sound) => finish_sound(sound, video, video_began, video_ok),
-            None => (
-                Vec::new(),
-                Vec::new(),
-                Some("the sound stream took too long to stop".into()),
-            ),
-        },
+fn finalize_sound_and_timeline(
+    done: &mut Done,
+    sound_handoff: Option<SoundHandoffSlot>,
+    detach: &mut PrivacyDetachGuard,
+    privacy_failure: &Mutex<Option<String>>,
+    writer: &mut BufWriter<std::fs::File>,
+    (video_began, timeline_failed, problem): (Option<Instant>, bool, Option<String>),
+) {
+    let Some(slot) = sound_handoff else {
+        write_timeline_footer(
+            writer,
+            &done.video,
+            done.seconds,
+            !timeline_failed && problem.is_none(),
+        );
+        done.problem = problem;
+        done.sound_problem = Some("the sound stream didn't start".into());
+        return;
+    };
+    let claimed = claim_sound_handoff(&slot, problem.is_none());
+    let late_tracker = detach.detach_now();
+    if let Some(reason) = privacy_failure.lock().clone().or(late_tracker) {
+        super::discard(&done.video);
+        write_timeline_footer(writer, &done.video, done.seconds, false);
+        done.sound_problem = claimed.map_or_else(
+            || Some("the sound stream took too long to stop".into()),
+            |sound| finish_sound(sound, &done.video, video_began, false).2,
+        );
+        done.problem = Some(reason);
+        return;
+    }
+    write_timeline_footer(
+        writer,
+        &done.video,
+        done.seconds,
+        !timeline_failed && problem.is_none(),
+    );
+    let (heard, left_out, sound_problem) = match claimed {
+        Some(sound) => finish_sound(sound, &done.video, video_began, problem.is_none()),
         None => (
             Vec::new(),
             Vec::new(),
-            Some("the sound stream didn't start".into()),
+            Some("the sound stream took too long to stop".into()),
         ),
-    }
-}
-
-fn discard_for_privacy(
-    mut done: Done,
-    reason: String,
-    timed_out: bool,
-    (finished, cb_handle, mut writer): (
-        mpsc::Receiver<Result<(), String>>,
-        CallbackHandle,
-        BufWriter<std::fs::File>,
-    ),
-    (sound_handoff, video_began): (Option<SoundHandoffSlot>, Option<Instant>),
-) -> Done {
-    if timed_out {
-        defer_unlink_after_terminal(finished, done.video.clone(), cb_handle);
-    } else {
-        cb_handle.release_sender();
-        super::discard(&done.video);
-    }
-    write_timeline_footer(&mut writer, &done.video, done.seconds, false);
-    let (_, _, sound_problem) =
-        finish_sound_handoff(sound_handoff, &done.video, video_began, false);
-    done.problem = Some(reason);
+    };
+    done.problem = problem;
+    done.heard = heard;
+    done.left_out = left_out;
     done.sound_problem = sound_problem;
-    done
 }
 
 pub(super) fn finish(mut active: Finishing<'_, Recording>) -> Done {
     let id = active.id;
-    let tracker_failure = active.take_privacy_failure();
+    let mut detach = PrivacyDetachGuard::new(id, active.token);
     let Recording {
         sound,
         stream,
@@ -606,12 +618,19 @@ pub(super) fn finish(mut active: Finishing<'_, Recording>) -> Done {
         actions,
         ..
     } = active.take_recording();
-    let privacy_problem = privacy_failure.lock().clone().or(tracker_failure);
     running.store(false, Ordering::Release);
     let last_clock = recorded_seconds(&began, &output).unwrap_or(0.0);
     let sound_handoff = sound.map(begin_sound_stop);
     detach_output(&stream, &output);
     stop_stream(&stream);
+    let tracker_failure = if sound_handoff
+        .as_ref()
+        .is_none_or(|slot| wait_sound_capture_stopped(slot, Duration::from_millis(100)))
+    {
+        detach.detach_now()
+    } else {
+        None
+    };
     let (video_wait, seconds) = wait_for_video(&finished, stream, output, &began, last_clock);
     if let Err(error) = writer.flush() {
         timeline_failed = true;
@@ -629,7 +648,7 @@ pub(super) fn finish(mut active: Finishing<'_, Recording>) -> Done {
         left_out: Vec::new(),
         sound_problem: None,
     };
-    if let Some(reason) = privacy_problem {
+    if let Some(reason) = privacy_failure.lock().clone().or(tracker_failure) {
         return discard_for_privacy(
             done,
             reason,
@@ -684,20 +703,21 @@ pub(super) fn finish(mut active: Finishing<'_, Recording>) -> Done {
             Some("the video took more than 5 s to finish writing".into())
         }
     };
-    let complete = !timeline_failed && problem.is_none();
-    write_timeline_footer(&mut writer, &done.video, seconds, complete);
-    let (heard, left_out, sound_problem) =
-        finish_sound_handoff(sound_handoff, &done.video, video_began, problem.is_none());
+    finalize_sound_and_timeline(
+        &mut done,
+        sound_handoff,
+        &mut detach,
+        &privacy_failure,
+        &mut writer,
+        (video_began, timeline_failed, problem),
+    );
     tracing::info!(
-        "recorded display {id}: {:.1} s, {} actions, sound of {heard:?}, {}",
+        "recorded display {id}: {:.1} s, {} actions, sound of {:?}, {}",
         seconds,
         actions,
+        done.heard,
         done.video.display()
     );
-    done.problem = problem;
-    done.heard = heard;
-    done.left_out = left_out;
-    done.sound_problem = sound_problem;
     done
 }
 

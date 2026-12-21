@@ -18,10 +18,39 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 const EARLY_CANCEL_TTL: Duration = Duration::from_secs(30);
+const MAX_EARLY_CANCELS: usize = 256;
 
 enum WaitSlot {
     Running(u64, CancellationToken),
-    Cancelled(Instant),
+    Cancelled(Instant, u64),
+}
+
+fn prune_early_cancels(waits: &mut HashMap<(u64, u64), WaitSlot>) {
+    waits.retain(
+        |_, slot| !matches!(slot, WaitSlot::Cancelled(at, _) if at.elapsed() > EARLY_CANCEL_TTL),
+    );
+}
+
+fn evict_excess_early_cancels(waits: &mut HashMap<(u64, u64), WaitSlot>) {
+    loop {
+        let mut count = 0usize;
+        let mut oldest: Option<((u64, u64), Instant, u64)> = None;
+        for (&key, slot) in &*waits {
+            if let WaitSlot::Cancelled(at, seq) = *slot {
+                count += 1;
+                if oldest.is_none_or(|(_, old_at, old_seq)| (at, seq) < (old_at, old_seq)) {
+                    oldest = Some((key, at, seq));
+                }
+            }
+        }
+        if count < MAX_EARLY_CANCELS {
+            break;
+        }
+        let Some((key, _, _)) = oldest else {
+            break;
+        };
+        waits.remove(&key);
+    }
 }
 
 /// Metadata recorded when a display ends so stale follow-up calls get an `ended` error.
@@ -161,9 +190,11 @@ impl Core {
         let (wait_tokens, displays_to_release): (Vec<CancellationToken>, Vec<Arc<LinuxDisplay>>) = {
             let mut inner = self.inner.lock();
             let mut tokens = Vec::new();
-            inner.waits.retain(|&(conn, _), (_, tok)| {
+            inner.waits.retain(|&(conn, _), slot| {
                 if conn == connection {
-                    tokens.push(tok.clone());
+                    if let WaitSlot::Running(_, tok) = slot {
+                        tokens.push(tok.clone());
+                    }
                     false
                 } else {
                     true
@@ -384,19 +415,17 @@ impl Core {
     pub(crate) fn register_wait(&self, connection: u64, wait_id: u64) -> (u64, CancellationToken) {
         let token = CancellationToken::new();
         let mut inner = self.inner.lock();
-        inner.waits.retain(
-            |_, slot| !matches!(slot, WaitSlot::Cancelled(at) if at.elapsed() > EARLY_CANCEL_TTL),
-        );
+        prune_early_cancels(&mut inner.waits);
         if matches!(
             inner.waits.get(&(connection, wait_id)),
-            Some(WaitSlot::Cancelled(_))
+            Some(WaitSlot::Cancelled(_, _))
         ) {
             inner.waits.remove(&(connection, wait_id));
             token.cancel();
             return (0, token);
         }
         let seq = inner.next_wait_seq;
-        inner.next_wait_seq = inner.next_wait_seq.saturating_add(1);
+        inner.next_wait_seq = inner.next_wait_seq.wrapping_add(1).max(1);
         if let Some(WaitSlot::Running(_, prev)) = inner
             .waits
             .insert((connection, wait_id), WaitSlot::Running(seq, token.clone()))
@@ -408,18 +437,20 @@ impl Core {
 
     pub(crate) fn cancel_wait(&self, connection: u64, wait_id: u64) -> bool {
         let mut inner = self.inner.lock();
-        inner.waits.retain(
-            |_, slot| !matches!(slot, WaitSlot::Cancelled(at) if at.elapsed() > EARLY_CANCEL_TTL),
-        );
+        prune_early_cancels(&mut inner.waits);
         match inner.waits.remove(&(connection, wait_id)) {
             Some(WaitSlot::Running(_, token)) => {
                 token.cancel();
                 true
             }
-            _ => {
-                inner
-                    .waits
-                    .insert((connection, wait_id), WaitSlot::Cancelled(Instant::now()));
+            Some(WaitSlot::Cancelled(_, _)) | None => {
+                evict_excess_early_cancels(&mut inner.waits);
+                let seq = inner.next_wait_seq;
+                inner.next_wait_seq = inner.next_wait_seq.wrapping_add(1).max(1);
+                inner.waits.insert(
+                    (connection, wait_id),
+                    WaitSlot::Cancelled(Instant::now(), seq),
+                );
                 false
             }
         }
@@ -498,7 +529,7 @@ impl Core {
 
 #[cfg(test)]
 mod wait_cancel_tests {
-    use super::Core;
+    use super::{Core, MAX_EARLY_CANCELS, WaitSlot};
 
     #[test]
     fn early_cancel_before_register_immediately_cancels_wait() {
@@ -520,6 +551,58 @@ mod wait_cancel_tests {
         assert!(core.cancel_wait(7, 43));
         assert!(token.is_cancelled());
         core.finish_wait(7, 43, seq);
+        assert!(core.inner.lock().waits.is_empty());
+    }
+
+    #[test]
+    fn connection_closed_cancels_running_and_clears_early_cancels() {
+        let core = Core::new();
+        let (_s1, tok1) = core.register_wait(7, 1);
+        let (_s2, tok2) = core.register_wait(8, 1);
+        assert!(!core.cancel_wait(7, 2));
+        assert!(!core.cancel_wait(8, 2));
+        core.connection_closed(7);
+        assert!(tok1.is_cancelled());
+        assert!(!tok2.is_cancelled());
+        let inner = core.inner.lock();
+        assert!(!inner.waits.contains_key(&(7, 1)));
+        assert!(!inner.waits.contains_key(&(7, 2)));
+        assert!(inner.waits.contains_key(&(8, 1)));
+        assert!(inner.waits.contains_key(&(8, 2)));
+    }
+
+    #[test]
+    fn early_cancel_slots_stay_bounded_and_evict_oldest() {
+        let core = Core::new();
+        for id in 0..u64::try_from(MAX_EARLY_CANCELS + 16).unwrap() {
+            assert!(!core.cancel_wait(9, id));
+        }
+        let inner = core.inner.lock();
+        let cancelled = inner
+            .waits
+            .values()
+            .filter(|slot| matches!(slot, WaitSlot::Cancelled(_, _)))
+            .count();
+        assert_eq!(cancelled, MAX_EARLY_CANCELS);
+        assert!(!inner.waits.contains_key(&(9, 0)));
+        assert!(
+            inner
+                .waits
+                .contains_key(&(9, u64::try_from(MAX_EARLY_CANCELS + 15).unwrap()))
+        );
+    }
+
+    #[test]
+    fn superseded_wait_finish_does_not_remove_replacement() {
+        let core = Core::new();
+        let (seq1, tok1) = core.register_wait(7, 99);
+        let (seq2, tok2) = core.register_wait(7, 99);
+        assert!(tok1.is_cancelled());
+        assert!(!tok2.is_cancelled());
+        core.finish_wait(7, 99, seq1);
+        assert!(core.cancel_wait(7, 99));
+        assert!(tok2.is_cancelled());
+        core.finish_wait(7, 99, seq2);
         assert!(core.inner.lock().waits.is_empty());
     }
 }
