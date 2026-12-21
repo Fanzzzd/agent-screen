@@ -37,7 +37,7 @@ pub(crate) use portal_tap::{
 };
 #[cfg(debug_assertions)]
 pub(crate) use release::shown_display;
-pub(crate) use resize::begin_resize;
+pub(crate) use resize::{begin_resize, finish_resize};
 
 #[cfg(test)]
 mod tests;

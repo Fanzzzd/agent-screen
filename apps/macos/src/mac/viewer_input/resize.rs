@@ -55,12 +55,20 @@ pub(super) fn cancel() {
     }
 }
 
+/// End a resize on release or when AppKit interrupts the mouse sequence.
+pub(crate) fn finish_resize() {
+    if active() {
+        cancel();
+        native::send(Native::ViewerResized);
+    }
+}
+
 // GPUI replays the last window-local drag position while the button is
 // held. Only AppKit events give a fresh position as the window moves.
 pub(super) fn track(window: &NSWindow, event: &NSEvent) -> bool {
     let Some(drag) = DRAG.get() else { return false };
     if event.r#type() == NSEventType::LeftMouseDown {
-        cancel();
+        finish_resize();
         return false;
     }
     if window.windowNumber() != drag.window {
@@ -83,9 +91,10 @@ pub(super) fn track(window: &NSWindow, event: &NSEvent) -> bool {
             true
         }
         NSEventType::LeftMouseUp => {
-            cancel();
-            if drag.card != bounds(native::frame(window)) {
-                native::send(Native::ViewerResized);
+            if drag.card == bounds(native::frame(window)) {
+                cancel();
+            } else {
+                finish_resize();
             }
             false
         }

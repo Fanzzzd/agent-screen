@@ -74,7 +74,10 @@ impl Shell {
             }
             Native::Menu(action) => self.menu(&action, cx),
             Native::UserTookInput => self.user_took_input(cx),
-            Native::SessionPaused(why) => self.session_paused(why, cx),
+            Native::SessionPaused(why) => {
+                crate::mac::viewer_input::finish_resize();
+                self.session_paused(why, cx);
+            }
             Native::StopChord => self.stop_autonomy(crate::autonomy::Source::Chord, cx),
             Native::LockTimedOut => self.lock_timed_out(cx),
             Native::LockModsChanged => self.repaint_bar(cx),
@@ -164,6 +167,7 @@ impl Shell {
     }
 
     fn screens_changed(&mut self, cx: &mut Context<Self>) {
+        crate::mac::viewer_input::finish_resize();
         self.refit_viewer(cx);
         self.space_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

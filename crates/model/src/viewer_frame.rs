@@ -56,10 +56,15 @@ impl ResizeEdge {
                 before + after
             }
         };
-        let max_w = room(x, card.x - visible.x, visible.max_x() - card.max_x()).max(0.);
-        let max_h = room(y, card.y - visible.y, visible.max_y() - card.max_y()).max(0.);
-        let min_w = (limits.minimum.0 - card.width).min(0.);
-        let min_h = (limits.minimum.1 - card.height).min(0.);
+        let bounds = visible.union(&card);
+        let max_w = room(x, card.x - bounds.x, bounds.max_x() - card.max_x())
+            .floor()
+            .max(0.);
+        let max_h = room(y, card.y - bounds.y, bounds.max_y() - card.max_y())
+            .floor()
+            .max(0.);
+        let min_w = (limits.minimum.0 - card.width).ceil().min(0.);
+        let min_h = (limits.minimum.1 - card.height).ceil().min(0.);
         let dh = growth.clamp(min_h.max(min_w / ratio), max_h.min(max_w / ratio));
         let (dw, dh) = if ratio >= 1. {
             let dw = (dh * ratio).round();
@@ -76,19 +81,13 @@ impl ResizeEdge {
                 dh,
             )
         };
-        let mut next = Rect::new(
+        Rect::new(
             card.x + ((x - 1.) * dw / 2.).round(),
             card.y + ((y - 1.) * dh / 2.).round(),
             card.width + dw,
             card.height + dh,
-        );
-        if x == 0. {
-            next.x = next.kept_inside(&visible).x;
-        }
-        if y == 0. {
-            next.y = next.kept_inside(&visible).y;
-        }
-        next
+        )
+        .kept_inside(&bounds)
     }
 }
 
@@ -159,6 +158,32 @@ mod tests {
             ResizeEdge::Right.drag(Rect::new(100., 60., 320., 600.), MAIN, phone, (1000., 0.)),
             Rect::new(100., 54., 338., 636.)
         );
+    }
+
+    #[test]
+    fn resizing_a_viewer_across_screens_preserves_its_position() {
+        let across = Rect::new(-350., 100., 816., 560.);
+        let top = |delta| ResizeEdge::Top.drag(across, MAIN, LIMITS, delta);
+        assert_eq!(top((1., 0.)), across);
+        assert_eq!(top((0., -1.)), Rect::new(-349., 100., 814., 559.));
+        assert_eq!(top((0., 10.)), Rect::new(-350., 100., 832., 570.));
+
+        let below = Rect::new(100., -100., 816., 560.);
+        let right = |delta| ResizeEdge::Right.drag(below, MAIN, LIMITS, delta);
+        assert_eq!(right((0., 1.)), below);
+        assert_eq!(right((-16., 0.)), Rect::new(100., -95., 800., 550.));
+    }
+
+    #[test]
+    fn a_fractional_point_of_room_cannot_move_the_opposite_edge() {
+        let card = Rect::new(463.5, 100., 816., 560.);
+        assert_eq!(ResizeEdge::Right.drag(card, MAIN, LIMITS, (12., 0.)), card);
+        let phone = Rect::new(200., 89.5, 320., 600.);
+        let limits = ResizeLimits {
+            minimum: (310., 500.),
+            aspect: 0.5,
+        };
+        assert_eq!(ResizeEdge::Top.drag(phone, MAIN, limits, (0., 12.)), phone);
     }
 
     #[test]
