@@ -527,6 +527,118 @@ fn end_reply_output_separates_user_display_from_virtual_review() {
 }
 
 #[test]
+fn end_reply_output_reports_explicit_transaction_states_without_premature_returned() {
+    let returning = end_reply_output(&args(json!({
+        "ended": true,
+        "displayKind": "virtual",
+        "state": "returning",
+        "review": [],
+        "returning": [30],
+        "returned": [],
+        "transit": [],
+        "failed": [],
+        "windows": [],
+    })));
+    assert_eq!(returning["state"], "returning");
+    assert_eq!(returning["returning"], json!([30]));
+    assert_eq!(returning["returned"], json!([]));
+    assert!(
+        returning["note"]
+            .as_str()
+            .unwrap()
+            .contains("still returning")
+    );
+
+    let transit = end_reply_output(&args(json!({
+        "ended": true,
+        "displayKind": "virtual",
+        "state": "transit",
+        "review": [],
+        "returning": [],
+        "returned": [],
+        "transit": [30],
+        "transitDisplayId": 7,
+        "failed": [],
+        "windows": [],
+    })));
+    assert_eq!(transit["state"], "transit");
+    assert_eq!(transit["transit"], json!([30]));
+    assert_eq!(transit["transit_display_id"], json!(7));
+    assert_eq!(transit["returned"], json!([]));
+    assert!(
+        transit["note"]
+            .as_str()
+            .unwrap()
+            .contains("Transit Display")
+    );
+
+    let failed = end_reply_output(&args(json!({
+        "ended": true,
+        "displayKind": "virtual",
+        "state": "failed",
+        "review": [{ "windowId": 1, "app": "Safari", "origin": "launched", "disposition": "keep" }],
+        "returning": [],
+        "returned": [20],
+        "transit": [],
+        "failed": [{ "windowId": 30, "app": "Notes", "reason": "window stayed on display" }],
+        "windows": [],
+    })));
+    assert_eq!(failed["state"], "failed");
+    assert_eq!(failed["returned"], json!([20]));
+    assert_eq!(
+        failed["failed"],
+        json!([{ "window_id": 30, "app": "Notes", "reason": "window stayed on display" }])
+    );
+    assert_eq!(failed["review"][0]["window_id"], 1);
+    assert!(
+        failed["note"]
+            .as_str()
+            .unwrap()
+            .contains("failed to return")
+    );
+
+    let review = end_reply_output(&args(json!({
+        "ended": true,
+        "displayKind": "virtual",
+        "state": "review",
+        "review": [{ "windowId": 1, "app": "Safari", "origin": "launched", "disposition": null }],
+        "returning": [],
+        "returned": [20],
+        "transit": [21],
+        "transitDisplayId": 9,
+        "failed": [],
+        "windows": [],
+    })));
+    assert_eq!(review["state"], "review");
+    assert_eq!(review["returned"], json!([20]));
+    assert_eq!(review["transit"], json!([21]));
+    assert_eq!(review["transit_display_id"], json!(9));
+    let review_note = review["note"].as_str().unwrap();
+    assert!(review_note.contains("review its 1 window"), "{review_note}");
+    assert!(review_note.contains("Transit Display"), "{review_note}");
+
+    let returned = end_reply_output(&args(json!({
+        "ended": true,
+        "displayKind": "virtual",
+        "state": "returned",
+        "review": [],
+        "returning": [],
+        "returned": [20],
+        "transit": [],
+        "failed": [],
+        "windows": [],
+    })));
+    assert_eq!(returned["state"], "returned");
+    assert_eq!(returned["returned"], json!([20]));
+    assert!(
+        returned["note"]
+            .as_str()
+            .unwrap()
+            .contains("returned to them")
+    );
+}
+
+#[test]
 fn a_refused_turn_leaves_the_disposition_and_says_why() {
     let reply = serde_json::from_value(json!({
         "handedOver": false,

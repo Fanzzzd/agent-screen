@@ -589,6 +589,15 @@ pub(super) fn usable(
             return Err(ended_error(id, d.kind, reason, own));
         }
         if !own {
+            if method == Some(ControlMethod::EndDisplay)
+                && c.displays.transit.display == Some(id)
+                && d.owner.is_none()
+                && c.end_transactions
+                    .idempotent_for_display(id, mine.map(String::as_str), true)
+                    .is_some()
+            {
+                return Ok(());
+            }
             return Err(ControlError::not_found(if d.is_user_display() {
                 format!(
                     "screen {id} is attached to another session; call use_display once it is free"

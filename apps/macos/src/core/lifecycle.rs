@@ -1,5 +1,5 @@
 use super::spares::{SPARE_LIFE, SPARES};
-use super::{Core, DisplayHandle, Spare, SpareSnapshot, label_soon};
+use super::{Core, DisplayHandle, EndSeed, Spare, SpareSnapshot, label_soon};
 use crate::mac::colorsync;
 use crate::mac::display::{self, VirtualDisplay};
 use crate::mac::input::Forwarder;
@@ -105,6 +105,7 @@ impl Core {
         if let Some(owner) = &owner {
             self.input_queue.register(id, owner);
         }
+        self.end_transactions.clear_latest_for_display(id);
         self.displays
             .add(id, name, size, owner, DisplayHandle::Virtual(handle));
         if let Some(display) = self.displays.get(id) {
@@ -186,6 +187,7 @@ impl Core {
             ));
         }
         self.input_queue.register(id, &owner);
+        self.end_transactions.clear_latest_for_display(id);
         self.displays
             .add_user(id, name.clone(), size, owner, DisplayHandle::User);
         if let Some(d) = self.displays.get_mut(id) {
@@ -308,13 +310,28 @@ impl Core {
     /// The Agent Session stops using display `id`: by `end_display`, or the
     /// user closing it. Its other displays go on.
     pub(crate) fn end(&mut self, id: DisplayId, reason: EndReason, cx: &mut Context<Self>) {
+        let _ = self.end_with_seed(id, reason, None, cx);
+    }
+
+    /// End display `id` with optional pre-probed window metadata captured by
+    /// `end_display` before `Displays::end` transfers `d.started`.
+    pub(crate) fn end_with_seed(
+        &mut self,
+        id: DisplayId,
+        reason: EndReason,
+        seed: Option<EndSeed>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if reason == EndReason::ClosedByUser
             && matches!(self.transit_opening, Some(crate::transit::Opening::Checking(d, _)) if d == id)
         {
             self.transit_opening = None;
         }
         if self.displays.end(id, reason) {
-            self.finished(&[id], cx);
+            self.finished_with_seed(vec![(id, seed)], cx);
+            true
+        } else {
+            false
         }
     }
 
@@ -326,7 +343,19 @@ impl Core {
         if ended.is_empty() {
             return;
         }
-        for &id in ended {
+        let entries = ended.iter().map(|&id| (id, None)).collect();
+        self.finished_with_seed(entries, cx);
+    }
+
+    fn finished_with_seed(
+        &mut self,
+        ended: Vec<(DisplayId, Option<EndSeed>)>,
+        cx: &mut Context<Self>,
+    ) {
+        if ended.is_empty() {
+            return;
+        }
+        for (id, seed) in ended {
             let enters_review = self
                 .displays
                 .get(id)
@@ -379,6 +408,7 @@ impl Core {
             // A window it took on a visit goes back, and one a session
             // waits for goes on, instead of home (ADR 0030).
             let moving = super::hooks::display_ended_turn(self, id);
+            self.start_end_transaction(id, &moving, seed);
             if !moving.is_empty() {
                 let core = cx.entity();
                 cx.spawn(async move |_, cx| super::hooks::kick_turn(&core, cx))
@@ -508,6 +538,11 @@ impl Core {
         let old = self.old_side();
         self.stop_live_flags(id);
         if let Some(display) = self.displays.remove(id) {
+            self.fail_all_returning_end_handovers(
+                id,
+                display.lifetime,
+                "display was removed before handover return completed",
+            );
             let handle = match display.handle {
                 DisplayHandle::Virtual(handle) => handle,
                 DisplayHandle::User => {
@@ -616,24 +651,22 @@ impl Core {
         // back or gave away, as end_display lists them: one minimized, of a
         // hidden app or on another Space shows nowhere and still holds it
         // (#453).
-        let held: Vec<(DisplayId, Vec<WindowTarget>, HashSet<u32>)> = self
-            .displays
-            .virtual_displays()
-            .filter(|d| d.is_ended())
-            .map(|d| {
-                let recorded = d.records.values().map(|r| r.target).collect();
-                let not_its = d.returned.iter().chain(d.given.iter()).copied().collect();
-                (d.id, recorded, not_its)
-            })
+        let probes = super::handover::transaction::collect_ended_sweep_probes(
+            &self.displays,
+            &self.end_transactions,
+            &self.returning_handovers,
+        );
+        let held: Vec<(DisplayId, Vec<WindowTarget>, HashSet<u32>)> = probes
+            .iter()
+            .map(|p| (p.id, p.recorded.clone(), p.not_its.clone()))
             .collect();
-        let ended: Vec<DisplayId> = held.iter().map(|(id, _, _)| *id).collect();
         let transit = self.displays.transit.display;
         let waiting: Vec<WindowTarget> =
             self.displays.transit.windows().map(|w| w.target).collect();
-        if ended.is_empty() && transit.is_none() {
+        if probes.is_empty() && transit.is_none() {
             return;
         }
-        let mut probe_ids = ended.clone();
+        let mut probe_ids: Vec<DisplayId> = probes.iter().map(|p| p.id).collect();
         for id in self.spare_ids().into_iter().chain(transit) {
             if !probe_ids.contains(&id) {
                 probe_ids.push(id);
@@ -667,7 +700,8 @@ impl Core {
                 })
                 .await;
             this.update(cx, |core, cx| {
-                for id in ended {
+                for probe in &probes {
+                    let id = probe.id;
                     let held_away = away.get(&id).copied().unwrap_or(0);
                     // Asked on every tick while it waits: debug only.
                     if held_away > 0 {
@@ -675,11 +709,17 @@ impl Core {
                             "display {id}: ended, still holding {held_away} window(s) off screen; it stays for review"
                         );
                     }
-                    // Still ended: the user may have taken it back meanwhile.
-                    if agent_screen_model::ended::sweepable(snap.counts.get(&id).copied(), held_away)
-                        && core.displays.get(id).is_some_and(agent_screen_model::model::Display::is_ended)
-                        && !core.displays.turn_waits_on(id)
-                    {
+                    // Revalidate the captured ownership snapshot so a stale probe
+                    // from before a failed Take Back or record restoration never
+                    // sweeps the display.
+                    if super::handover::transaction::can_sweep_ended_probe(
+                        &core.displays,
+                        &core.end_transactions,
+                        &core.returning_handovers,
+                        probe,
+                        snap.counts.get(&id).copied(),
+                        held_away,
+                    ) {
                         core.remove_with(id, &snap, cx);
                     }
                 }

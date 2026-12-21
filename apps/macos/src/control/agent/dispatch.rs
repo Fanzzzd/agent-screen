@@ -359,7 +359,7 @@ async fn route_plain(
         m if m.is_app_notes() => app_notes(core, m, p, cx),
         ControlMethod::UseDisplay => use_display(core, connection, p, cx).await,
         ControlMethod::CreateDisplay => create(core, connection, p, cx).await,
-        ControlMethod::EndDisplay => end_display(core, p, cx).await,
+        ControlMethod::EndDisplay => end_display(core, connection, p, cx).await,
         ControlMethod::RecordStart => record_start(core, p, cx).await,
         ControlMethod::RecordStop => record_stop(core, p, cx).await,
         ControlMethod::Settle => settle_screenshot(core, p, cx).await,

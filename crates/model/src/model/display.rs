@@ -197,6 +197,13 @@ impl<H> Display<H> {
         self.record_serial.get(&window).copied()
     }
 
+    /// Monotonic stamp over record and give-back mutations on this display,
+    /// used to reject stale off-thread sweep probes when ownership changes
+    /// mid-probe.
+    pub fn record_serial_stamp(&self) -> (u64, u64) {
+        (self.next_record_serial, self.give_back_serial)
+    }
+
     pub fn is_handing_over(&self, window: WindowId) -> bool {
         self.handing_over.contains_key(&window)
     }
