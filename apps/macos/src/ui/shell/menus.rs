@@ -45,7 +45,7 @@ impl Shell {
                 MenuAction::OpenSettings,
             );
             menu.separator();
-        } else if self.restart {
+        } else if self.permissions.reopen {
             menu.action(
                 t(
                     "Finish Setup: Reopen Agent Screen…",

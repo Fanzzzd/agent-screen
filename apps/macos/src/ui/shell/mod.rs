@@ -350,8 +350,6 @@ pub(crate) struct Shell {
     previews: Previews,
     /// Permissions previously observed granted on this instance (`crates/store`).
     permissions_seen: agent_screen_store::records::PermissionsSeen,
-    /// Screen Recording came on while running and capture still fails.
-    restart: bool,
     /// Every agent client found on this Mac, or with Agent Screen in its
     /// config, and its state; None until the first probe.
     agents: Option<
@@ -377,11 +375,7 @@ pub(crate) struct Shell {
     prompt_shown: bool,
     /// No agent had loaded the tools before this run.
     tools_never: bool,
-    /// A late check of Screen Recording is pending.
-    rechecking: bool,
-    /// The missing permissions and reopen state an agent's call last
-    /// opened the setup window for.
-    setup_shown_for: Option<(Vec<Permission>, bool)>,
+    setup_shown_for: Option<permissions::Status>,
     /// Clients whose config runs this copy of Agent Screen, read when the
     /// setup window opens and after a Connect: not on every tick.
     registered: Vec<&'static str>,

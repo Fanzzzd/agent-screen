@@ -46,7 +46,7 @@ apps/macos/scripts/release.sh            # the DMG and Homebrew cask for a relea
 
 A debug bundle is a separate app, "Agent Screen Dev" (`app.agentscreen.AgentScreen.dev`), so it runs beside an installed Agent Screen without touching it: its own privacy grants, its own control socket (instance `dev` unless `AGENTSCREEN_INSTANCE` says otherwise), and its own agent registration (`agent-screen-dev`). Its menu bar icon is purple.
 
-The Rust toolchain is pinned in `rust-toolchain.toml`. The bundle script signs with your first Apple Development identity. macOS ties the Screen Recording and Accessibility grants to that signature, so the grants survive rebuilds. An ad-hoc signature would lose them every build.
+The Rust toolchain is pinned in `rust-toolchain.toml`. Debug builds look for the signing identity of `/Applications/Agent Screen Dev.app` before choosing a default. See [Install a local build](#install-a-local-build).
 
 Development switches for the Rust app:
 
@@ -360,7 +360,7 @@ AGENTSCREEN_INSTANCE=e2e cargo e2e panelshadow # every floating card draws one o
 AGENTSCREEN_INSTANCE=e2e cargo e2e appwhere   # an app brought to the front with its windows only on an Agent Display brings Peek down at that display's tile with its window outlined, once a minute for automatic activation; every explicit Dock click reminds again, including while it is already frontmost, and Peek goes by itself; one with a window on your screen, or one the agent started that brings itself forward, gets none (needs Field.app from `ime`)
 AGENTSCREEN_INSTANCE=e2e cargo e2e peekhover   # hover opens a preview; the first icon click pins it, a later click closes it; pointer departure closes only an unpinned preview
 AGENTSCREEN_INSTANCE=e2e cargo e2e peekanim       # "+" shows a waiting tile at once and grows it in at the display's rate, the new display made once it has grown; a closed display's tile shrinks out the same way; neither tile's animation starts over when the card stops sliding, and the stage clip of Peek is kept; 2 displays
-AGENTSCREEN_INSTANCE=e2e cargo e2e peekmisroute  # a stream that shows another screen after a display change (AGENTSCREEN_TEST_MISROUTE, after a real mode switch) starts again by itself and shows the display within 5 s, no Viewer opened, and the display log notes the misroute (debugStreams); 1 display
+AGENTSCREEN_INSTANCE=e2e cargo e2e peekmisroute  # creating a display starts no capture. Peek starts the stream, drops its picture on simulated revocation and resumes on restore. A real mode switch with AGENTSCREEN_TEST_MISROUTE triggers repair within 5 s and a display log entry (debugStreams). Shows Peek. 1 display
 AGENTSCREEN_INSTANCE=e2e cargo e2e peekrapid      # three + in a row with Peek opened by a click: Peek ends as one card filling its window; GAP_MS (1500) between them; 4 displays
 AGENTSCREEN_INSTANCE=e2e cargo e2e statusicon     # the menu bar icon's front screen fills while a display is in use and empties once it ends (debugIcon); the pictures come from `apps/macos/assets/status/make.py`; 1 display
 AGENTSCREEN_INSTANCE=e2e cargo e2e displaychange  # a display comes and goes while Peek is open: Peek draws at its new size at once, with no draw GPUI skipped (AGENTSCREEN_LOG_ALL=1 logs GPUI's own errors), keeps drawing, and the new display gets its wallpaper; 2 displays
@@ -853,7 +853,15 @@ The preview generator parses the production Rust control points and stroke const
 
 ## Install a local build
 
-`install.sh` looks for a valid signing identity with the installed app's exact leaf certificate. If there's no installed app or no match, it warns and tries Apple Development, then Developer ID Application, then ad-hoc signing. Set `AGENTSCREEN_SIGN_IDENTITY` to override this choice (`-` for ad-hoc).
+`install.sh` and `bundle.sh debug` look for the installed copy's exact leaf certificate. Without a match, release builds prefer Developer ID Application and debug builds prefer Apple Development. Each tries the other identity type next. Set `AGENTSCREEN_SIGN_IDENTITY` to override the choice. Local installs require a real signature unless you explicitly set `AGENTSCREEN_ALLOW_ADHOC=1`.
+
+Before replacing Dev, check that the candidate satisfies the installed copy's designated requirement. A successful check covers signing continuity. macOS can still show a direct capture reminder for a different path. Named instances share the bundle identity.
+
+```sh
+installed="/Applications/Agent Screen Dev.app"
+req=$(codesign -dr- "$installed" 2>&1 | sed -n 's/^designated => //p')
+test -n "$req" && codesign --verify --deep --strict "-R=$req" "target/Agent Screen Dev.app"
+```
 
 Switching signing identities can make macOS ask for Accessibility and Screen Recording access again and reset Autonomy Mode to Ask. The keychain item that seals Autonomy Mode trusts only the signed app that created it. If the replacement can't read that key, Agent Screen creates a new one and rejects the previous seal.
 

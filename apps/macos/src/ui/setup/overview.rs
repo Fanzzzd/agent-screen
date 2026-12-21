@@ -186,7 +186,7 @@ impl Setup {
     }
 
     fn permissions_summary(&self, theme: &Theme) -> AnyElement {
-        let (detail, action) = if !self.status.complete() || self.restart {
+        let (detail, action) = if !self.ready() {
             (
                 t(
                     "Screen Recording or Accessibility needs you",

@@ -3,7 +3,7 @@
 
 use crate::control::server::ControlError;
 use crate::mac::capture::Latest;
-use crate::mac::permissions::Permission;
+use crate::mac::permissions::Status;
 use crate::model::{DisplayId, GivenBack, WindowTarget};
 use agent_screen_model::report::{Filed, Filing, Via};
 use gpui::{AsyncApp, Task};
@@ -34,8 +34,7 @@ pub(crate) struct UiBridge {
     pub(crate) send_home: SendHomeBridge,
     pub(crate) ui_available: fn() -> bool,
     pub(crate) sync_glow: fn(&mut AsyncApp) -> bool,
-    pub(crate) capture_works: fn(&mut AsyncApp),
-    pub(crate) setup_for_agent: fn((Vec<Permission>, bool), &mut AsyncApp),
+    pub(crate) setup_for_agent: fn(Status, &mut AsyncApp),
     pub(crate) report_context: fn(&mut AsyncApp) -> Result<ReportContextSnapshot, ControlError>,
     pub(crate) file_report: fn(Filing, Via, &mut AsyncApp) -> Result<Filed, ControlError>,
     pub(crate) ask_reset_in_settings: fn(&mut AsyncApp),
@@ -75,13 +74,7 @@ pub(crate) fn sync_glow(cx: &mut AsyncApp) -> bool {
     BRIDGE.get().is_some_and(|b| (b.sync_glow)(cx))
 }
 
-pub(crate) fn capture_works(cx: &mut AsyncApp) {
-    if let Some(b) = BRIDGE.get() {
-        (b.capture_works)(cx);
-    }
-}
-
-pub(crate) fn setup_for_agent(state: (Vec<Permission>, bool), cx: &mut AsyncApp) {
+pub(crate) fn setup_for_agent(state: Status, cx: &mut AsyncApp) {
     if let Some(b) = BRIDGE.get() {
         (b.setup_for_agent)(state, cx);
     }

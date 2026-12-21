@@ -13,9 +13,11 @@ use super::cg;
 use crate::i18n::t;
 pub(crate) use agent_screen_model::tcc_reset::{Script, Tools, reset_commands};
 use objc2_core_graphics::CGPreflightScreenCaptureAccess;
+use parking_lot::Mutex;
 use std::ffi::{CString, c_void};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Permission {
@@ -64,6 +66,7 @@ impl Permission {
 pub(crate) struct Status {
     pub screen: bool,
     pub accessibility: bool,
+    pub reopen: bool,
 }
 
 impl Status {
@@ -84,23 +87,65 @@ impl Status {
     pub(crate) fn complete(self) -> bool {
         self.screen && self.accessibility
     }
+
+    pub(crate) fn ready(self) -> bool {
+        self.complete() && !self.reopen
+    }
+
+    pub(crate) fn can_stream(self) -> bool {
+        self.screen && !self.reopen
+    }
 }
 
-/// Check both now, and remember the answer for `last`.
-pub(crate) fn status() -> Status {
+enum CaptureCheck {
+    Unknown,
+    RetryAt(Instant),
+    Ready,
+}
+
+impl CaptureCheck {
+    fn ready(&mut self, now: Instant, probe: impl FnOnce() -> bool) -> bool {
+        match self {
+            Self::Ready => return true,
+            Self::RetryAt(at) if now < *at => return false,
+            _ => {}
+        }
+        *self = if probe() {
+            Self::Ready
+        } else {
+            Self::RetryAt(now + Duration::from_secs(2))
+        };
+        matches!(self, Self::Ready)
+    }
+}
+
+static LAST: Mutex<Option<Status>> = Mutex::new(None);
+
+fn grants() -> Status {
     let pretend = PRETEND_OFF.load(Ordering::Relaxed);
-    let status = Status {
-        screen: screen_recording() && pretend & 1 == 0,
-        accessibility: super::ax::is_trusted() && pretend & 2 == 0,
-    };
-    LAST.store(
-        u8::from(status.screen) | u8::from(status.accessibility) << 1 | 4,
-        Ordering::Relaxed,
-    );
+    Status {
+        screen: pretend & 1 == 0 && screen_recording(),
+        accessibility: pretend & 2 == 0 && super::ax::is_trusted(),
+        reopen: false,
+    }
+}
+
+/// Refresh both grants off the UI thread. After a mid-session grant,
+/// macOS may take time to allow capture or require a new process.
+pub(crate) fn status() -> Status {
+    static CAPTURE: Mutex<CaptureCheck> = Mutex::new(CaptureCheck::Unknown);
+    let mut status = grants();
+    if !screen_recording_at_launch() {
+        let mut check = CAPTURE.lock();
+        if status.screen {
+            status.reopen = !check.ready(Instant::now(), super::screenshot::can_capture);
+        } else {
+            *check = CaptureCheck::Unknown;
+        }
+    }
+    *LAST.lock() = Some(status);
     status
 }
-
-static LAST: AtomicU8 = AtomicU8::new(0);
 
 /// `debugShow pretend-screen-off` and `pretend-ax-off`: the UI acts as if
 /// that permission were off (1 Screen Recording, 2 Accessibility), so
@@ -109,14 +154,7 @@ pub(crate) static PRETEND_OFF: AtomicU8 = AtomicU8::new(0);
 
 /// The last check's answer, for drawing: checking costs a window list.
 pub(crate) fn last() -> Status {
-    let bits = LAST.load(Ordering::Relaxed);
-    if bits == 0 {
-        return status();
-    }
-    Status {
-        screen: bits & 1 != 0,
-        accessibility: bits & 2 != 0,
-    }
+    *LAST.lock().get_or_insert_with(grants)
 }
 
 /// Whether Screen Recording is on now.
@@ -134,11 +172,6 @@ pub(crate) fn screen_recording() -> bool {
         .iter()
         .any(|w| w.target.pid != me && w.layer == 0 && !w.title.is_empty())
 }
-
-/// Set while Screen Recording is on but capture fails until Agent Screen
-/// reopens.
-pub(crate) static NEEDS_REOPEN: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
 
 /// Whether Screen Recording was on when Agent Screen started. Off then,
 /// capture may need a fresh process even after the user turns it on.
@@ -323,4 +356,21 @@ pub(crate) fn spawn_reset_and_clear(script: &Script) -> Result<(), String> {
 /// ends every Agent Display.
 pub(crate) fn reset_and_relaunch() -> Result<(), String> {
     spawn_reset_and_clear(&reset_script()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_late_grant_recovers_without_probing_on_every_request() {
+        let mut check = CaptureCheck::Unknown;
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        assert!(!check.ready(at(0), || false));
+        assert!(!check.ready(at(1), || panic!("too soon")));
+        assert!(!check.ready(at(2), || false));
+        assert!(check.ready(at(4), || true));
+        assert!(check.ready(at(60), || panic!("already ready")));
+    }
 }
