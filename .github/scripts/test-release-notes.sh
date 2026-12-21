@@ -15,6 +15,14 @@ fail() { echo "FAIL $1: $2"; failed=1; }
 cat > "$tmp/CHANGELOG.md" << 'EOF'
 # Changelog
 
+## 0.1.61 (2026-12-22)
+
+### Notes
+
+```markdown
+## 0.1.60 (example inside a fenced block)
+```
+
 ## 0.1.60 (2026-12-21)
 
 ### Features
@@ -26,8 +34,14 @@ cat > "$tmp/CHANGELOG.md" << 'EOF'
 - Kept fenced headings intact:
 
 ```markdown
+## Not a release boundary
 ### Not a release heading
 ```
+
+~~~markdown
+## Also not a release boundary
+### Also not promoted
+~~~
 
 #### Nested detail
 
@@ -60,8 +74,14 @@ want="$(cat << 'EOF'
 - Kept fenced headings intact:
 
 ```markdown
+## Not a release boundary
 ### Not a release heading
 ```
+
+~~~markdown
+## Also not a release boundary
+### Also not promoted
+~~~
 
 ### Nested detail
 

@@ -17,8 +17,38 @@ footer="${3:-.github/release-footer.md}"
 [[ -f "$changelog" ]] || { echo "::error::changelog not found: $changelog" >&2; exit 1; }
 
 notes="$(awk -v ver="$version" '
-  BEGIN { in_section = 0; found = 0; in_fence = 0 }
+  BEGIN { in_section = 0; found = 0; fence_char = ""; fence_len = 0 }
   { sub(/\r$/, "") }
+  {
+    if (fence_char == "") {
+      if ($0 ~ /^ {0,3}(`{3,}|~{3,})/) {
+        s = $0
+        sub(/^ {0,3}/, "", s)
+        ch = substr(s, 1, 1)
+        len = 0
+        while (substr(s, len + 1, 1) == ch) { len++ }
+        rest = substr(s, len + 1)
+        if (ch == "~" || index(rest, "`") == 0) {
+          fence_char = ch
+          fence_len = len
+        }
+        if (in_section) { lines[++n] = $0 }
+        next
+      }
+    } else {
+      if ($0 ~ /^ {0,3}(`{3,}|~{3,})[[:space:]]*$/) {
+        s = $0
+        sub(/^ {0,3}/, "", s)
+        sub(/[[:space:]]*$/, "", s)
+        if (substr(s, 1, 1) == fence_char && length(s) >= fence_len) {
+          fence_char = ""
+          fence_len = 0
+        }
+      }
+      if (in_section) { lines[++n] = $0 }
+      next
+    }
+  }
   /^##[[:space:]]+/ {
     if (in_section) { exit }
     heading = $0
@@ -30,9 +60,8 @@ notes="$(awk -v ver="$version" '
     next
   }
   in_section {
-    if ($0 ~ /^```/) { in_fence = !in_fence }
     line = $0
-    if (!in_fence && line ~ /^###+[[:space:]]/) {
+    if (line ~ /^###+[[:space:]]/) {
       sub(/^#/, "", line)
     }
     lines[++n] = line

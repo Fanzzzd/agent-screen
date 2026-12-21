@@ -14,7 +14,7 @@
 # (ADR 0012, Promotion). The release pull request is a nightly's commit plus
 # knope's release commit; the decide job finds that head
 # (release-commit.sh), checks it with check-promoted.sh, and the build and
-# publish jobs check it out, so knope tags it. "skip_soak", for a security
+# publish jobs check it out, so the publish job tags it. "skip_soak", for a security
 # fix, drops the 2 hours but still needs the nightly.
 #
 # Secrets, in the `release` environment, which the owner limits to main:
@@ -331,12 +331,13 @@ jobs:
               --title "Agent Screen $VERSION" \
               --notes-file "$RUNNER_TEMP/notes.md" \
               --discussion-category "Announcements"
-            discussion_url="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$VERSION" --jq '.discussion_url // ""')"
-            [[ -n "$discussion_url" ]] || { echo "::error::v$VERSION published without a linked Announcements discussion"; exit 1; }
-            echo "Linked release discussion: $discussion_url"
-            # The feed installed apps check, signed for this DMG.
+            # Upload the Sparkle feed first so a failed verification never
+            # leaves a published release without appcast.xml (#284).
             upload_appcast
           fi
+          discussion_url="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$VERSION" --jq '.discussion_url // ""')"
+          [[ -n "$discussion_url" ]] || { echo "::error::v$VERSION published without a linked Announcements discussion"; exit 1; }
+          echo "Linked release discussion: $discussion_url"
           # What users download must be what the cask names.
           rm -rf "$RUNNER_TEMP/check"
           gh release download "v$VERSION" --pattern '*.dmg' --dir "$RUNNER_TEMP/check"
