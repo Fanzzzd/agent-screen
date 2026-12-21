@@ -128,10 +128,11 @@ def pid_alive(pid: int) -> bool:
         return True
 
 
-def run_swaymsg(sock: Path, *args: str) -> dict:
+def run_swaymsg(sock: Path, *args: str, timeout: float = 5.0) -> dict:
     out = subprocess.check_output(
         ["swaymsg", "-s", str(sock), *args],
         stderr=subprocess.STDOUT,
+        timeout=timeout,
     )
     return json.loads(out.decode("utf-8"))
 
@@ -208,9 +209,12 @@ class UserDesktopSim:
         deadline = time.monotonic() + 10.0
         last_sway_err: str | None = None
         sway_ready = False
-        while time.monotonic() < deadline:
+        while True:
             if sway.poll() is not None:
                 fail(f"simulated user sway exited early (rc={sway.returncode})")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             if self.swaysock.exists() and not self.wayland_display:
                 for p in self.rt.iterdir():
                     if p.name.startswith("wayland-") and not p.name.endswith(".lock"):
@@ -218,10 +222,14 @@ class UserDesktopSim:
                         break
             if self.wayland_display:
                 try:
-                    run_swaymsg(self.swaysock, "-t", "get_tree")
+                    run_swaymsg(self.swaysock, "-t", "get_tree", timeout=min(5.0, remaining))
                     sway_ready = True
                     break
-                except (subprocess.CalledProcessError, json.JSONDecodeError) as err:
+                except (
+                    subprocess.CalledProcessError,
+                    subprocess.TimeoutExpired,
+                    json.JSONDecodeError,
+                ) as err:
                     last_sway_err = str(err)
             time.sleep(0.1)
         if not self.wayland_display or not sway_ready:
@@ -240,14 +248,21 @@ class UserDesktopSim:
 
         deadline = time.monotonic() + 15.0
         last_focus_err: str | None = None
-        while time.monotonic() < deadline:
+        while True:
             if sway.poll() is not None:
                 fail(f"simulated user sway exited while waiting for host window (rc={sway.returncode})")
             if host_app.poll() is not None:
                 fail(f"simulated user host window ({host_cmd[0]}) exited early (rc={host_app.returncode})")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
-                fid = self.get_focused_window_id()
-            except (subprocess.CalledProcessError, json.JSONDecodeError) as err:
+                fid = self.get_focused_window_id(timeout=min(5.0, remaining))
+            except (
+                subprocess.CalledProcessError,
+                subprocess.TimeoutExpired,
+                json.JSONDecodeError,
+            ) as err:
                 last_focus_err = str(err)
                 time.sleep(0.15)
                 continue
@@ -307,6 +322,8 @@ class UserDesktopSim:
                 last_clip_err = f"rc={err.returncode} stderr={stderr_txt!r}"
                 if err.returncode != 1:
                     raise
+            except subprocess.TimeoutExpired as err:
+                last_clip_err = f"timeout after {err.timeout:.2f}s"
             time.sleep(0.05)
         log(
             f"Simulated user desktop ready: display={self.wayland_display} "
@@ -322,8 +339,8 @@ class UserDesktopSim:
             env["DBUS_SESSION_BUS_ADDRESS"] = self.dbus_address
         return env
 
-    def get_focused_window_id(self) -> int | None:
-        tree = run_swaymsg(self.swaysock, "-t", "get_tree")
+    def get_focused_window_id(self, timeout: float = 5.0) -> int | None:
+        tree = run_swaymsg(self.swaysock, "-t", "get_tree", timeout=timeout)
 
         def walk(node: dict) -> int | None:
             if node.get("focused") and node.get("pid"):
@@ -358,10 +375,21 @@ class UserDesktopSim:
         for p in reversed(self.procs):
             if p.poll() is None:
                 p.terminate()
-        time.sleep(0.3)
+        deadline = time.monotonic() + 0.3
+        for p in reversed(self.procs):
+            if p.poll() is None:
+                rem = max(0.0, deadline - time.monotonic())
+                try:
+                    p.wait(timeout=rem)
+                except subprocess.TimeoutExpired:
+                    pass
         for p in reversed(self.procs):
             if p.poll() is None:
                 p.kill()
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
         for fh in self._temp_logs:
             try:
                 fh.close()

@@ -79,7 +79,6 @@ struct ShellState {
     rt: tokio::runtime::Handle,
     viewer: Option<WindowHandle<Viewer>>,
     overlay: Option<WindowHandle<PeekOverlay>>,
-    last_displays: Option<Vec<UiDisplaySnapshot>>,
     layer_shell_supported: bool,
     open_viewer_tx: mpsc::UnboundedSender<Option<DisplayId>>,
 }
@@ -137,12 +136,6 @@ impl ShellState {
 
     async fn sync_displays(&mut self, cx: &mut AsyncApp) {
         let displays = self.core.ui_snapshots();
-        let overlay_in_sync =
-            displays.is_empty() || self.overlay.is_some() || !self.layer_shell_supported;
-        if self.last_displays.as_ref() == Some(&displays) && overlay_in_sync {
-            return;
-        }
-        self.last_displays = Some(displays.clone());
 
         let should_open_overlay = cx.update(|cx| {
             if let Some(handle) = self.viewer {
@@ -276,7 +269,6 @@ pub(crate) fn run_desktop(
             rt: rt_handle,
             viewer: None,
             overlay: None,
-            last_displays: None,
             layer_shell_supported,
             open_viewer_tx,
         };
@@ -317,10 +309,11 @@ fn spawn_bridge(
     ui_tx: mpsc::UnboundedSender<UiEvent>,
     mut open_viewer_rx: mpsc::UnboundedReceiver<Option<DisplayId>>,
 ) {
+    // Subscribe synchronously before GPUI starts its initial sync and before
+    // awaiting tray registration so no display revision in the startup gap
+    // can be missed.
+    let mut rev_rx = core.subscribe_ui();
     rt.spawn(async move {
-        // Subscribe before awaiting tray registration so startup display updates
-        // are never missed while D-Bus is initializing.
-        let mut rev_rx = core.subscribe_ui();
         let (tray_tx, mut tray_rx) = mpsc::unbounded_channel::<TrayAction>();
         let initial_snaps = core.ui_snapshots();
         let tray = tokio::select! {
@@ -492,25 +485,35 @@ fn notify_new_help_requests(
 
 #[cfg(any(target_os = "linux", test))]
 fn is_gpu_teardown_thread(comm: &str) -> bool {
-    let name = comm.trim();
-    name == "wgpu-atlas-recl" || name.starts_with("llvmpipe-") || name.contains(":disk$")
+    comm.trim() == "wgpu-atlas-recl"
 }
 
-/// Wait briefly after GPUI exits for detached GPU teardown threads to finish.
+/// Wait briefly after GPUI exits for its detached atlas reclaim thread to finish.
 ///
 /// GPUI's `WgpuAtlas` spawns a detached `wgpu-atlas-reclaim` thread holding an
 /// `Arc<wgpu::Device>` that sleeps up to 250 ms between polls and is not joined
 /// on drop. Letting `main()` return into `libc::exit` while that thread still
 /// holds or destroys a Mesa `lavapipe` device races with `libLLVM` / Mesa
-/// process-exit destructors and can `SIGSEGV`.
+/// process-exit destructors and can `SIGSEGV`. Waiting only on `wgpu-atlas-recl`
+/// covers device teardown (including Mesa's synchronous `vkDestroyDevice` join
+/// of `llvmpipe-*` workers) without stalling on drivers whose global `:disk$`
+/// cache threads stay alive until process exit.
 #[cfg(target_os = "linux")]
 fn wait_for_gpu_teardown_threads() {
-    let deadline = std::time::Instant::now() + GPU_TEARDOWN_WAIT_MAX;
+    let start = std::time::Instant::now();
+    let deadline = start + GPU_TEARDOWN_WAIT_MAX;
+    let mut waited = false;
     loop {
         let active = active_gpu_teardown_threads();
         if active.is_empty() {
+            tracing::debug!(
+                elapsed_ms = start.elapsed().as_millis(),
+                waited,
+                "GPUI atlas reclaim teardown check complete"
+            );
             return;
         }
+        waited = true;
         if std::time::Instant::now() >= deadline {
             tracing::warn!(
                 threads = ?active,
@@ -547,8 +550,8 @@ mod tests {
     #[test]
     fn recognizes_gpu_teardown_thread_names() {
         assert!(is_gpu_teardown_thread("wgpu-atlas-recl\n"));
-        assert!(is_gpu_teardown_thread("llvmpipe-0\n"));
-        assert!(is_gpu_teardown_thread("agent-s:disk$0\n"));
+        assert!(!is_gpu_teardown_thread("llvmpipe-0\n"));
+        assert!(!is_gpu_teardown_thread("agent-s:disk$0\n"));
         assert!(!is_gpu_teardown_thread("tokio-rt-worker\n"));
         assert!(!is_gpu_teardown_thread("Worker-0\n"));
     }

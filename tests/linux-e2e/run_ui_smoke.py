@@ -79,19 +79,28 @@ def run_ui_smoke(binary: Path) -> None:
         }
         Path(sway_env["HOME"]).mkdir(parents=True, exist_ok=True)
         with host_sway_log.open("wb") as sway_log_fh:
-            procs.append(
-                subprocess.Popen(
-                    ["sway", "-d", "-c", str(sway_cfg)],
-                    env=sway_env,
-                    stdout=sway_log_fh,
-                    stderr=subprocess.STDOUT,
-                )
+            host_sway = subprocess.Popen(
+                ["sway", "-d", "-c", str(sway_cfg)],
+                env=sway_env,
+                stdout=sway_log_fh,
+                stderr=subprocess.STDOUT,
             )
-        deadline = time.time() + 10
-        while time.time() < deadline and not host_sway_sock.exists():
+            procs.append(host_sway)
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not host_sway_sock.exists():
+            if host_sway.poll() is not None:
+                fail(
+                    f"simulated host Sway exited early (rc={host_sway.returncode}):\n"
+                    + host_sway_log.read_text(errors="replace")[-4000:]
+                )
             time.sleep(0.05)
         host_wl = None
         for _ in range(50):
+            if host_sway.poll() is not None:
+                fail(
+                    f"simulated host Sway exited early (rc={host_sway.returncode}):\n"
+                    + host_sway_log.read_text(errors="replace")[-4000:]
+                )
             wl_files = [p.name for p in host_dir.glob("wayland-*") if not p.name.endswith(".lock")]
             if wl_files:
                 host_wl = wl_files[0]
@@ -109,21 +118,38 @@ def run_ui_smoke(binary: Path) -> None:
             "DBUS_SESSION_BUS_ADDRESS": host_dbus,
             "GSK_RENDERER": "cairo",
         }
-        procs.append(
-            subprocess.Popen(
-                ["gnome-text-editor", "--new-window"],
-                env=host_app_env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+        host_app = subprocess.Popen(
+            ["gnome-text-editor", "--new-window"],
+            env=host_app_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
+        procs.append(host_app)
 
         focused = None
         last_sway_err: str | None = None
-        for _ in range(100):
+        deadline = time.monotonic() + 10.0
+        while True:
+            if host_sway.poll() is not None:
+                fail(
+                    f"simulated host Sway exited while waiting for host app focus "
+                    f"(rc={host_sway.returncode}):\n"
+                    + host_sway_log.read_text(errors="replace")[-4000:]
+                )
+            if host_app.poll() is not None:
+                fail(f"host user app (gnome-text-editor) exited early (rc={host_app.returncode})")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
-                focused = find_focused_app(run_swaymsg(host_sway_sock, "-t", "get_tree"))
-            except (subprocess.CalledProcessError, json.JSONDecodeError) as err:
+                focused = find_focused_app(
+                    run_swaymsg(host_sway_sock, "-t", "get_tree", timeout=min(5.0, remaining))
+                )
+            except (
+                subprocess.CalledProcessError,
+                subprocess.TimeoutExpired,
+                json.JSONDecodeError,
+            ) as err:
                 last_sway_err = str(err)
                 time.sleep(0.1)
                 continue
@@ -246,17 +272,44 @@ def run_ui_smoke(binary: Path) -> None:
             fail(f"createDisplay #2 failed: {resp2}")
 
         viewer_win = None
-        for _ in range(60):
-            wins = find_windows_by_app_id(
-                run_swaymsg(host_sway_sock, "-t", "get_tree"), "agent-screen"
-            )
+        last_viewer_sway_err: str | None = None
+        deadline = time.monotonic() + 6.0
+        while True:
+            if host_sway.poll() is not None:
+                fail(
+                    f"simulated host Sway exited while waiting for viewer "
+                    f"(rc={host_sway.returncode}):\n"
+                    + host_sway_log.read_text(errors="replace")[-4000:]
+                )
+            if viewer_proc.poll() is not None:
+                fail(
+                    f"viewer daemon exited early (rc={viewer_proc.returncode}) before mapping:\n"
+                    + viewer_log.read_text(errors="replace")
+                )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                wins = find_windows_by_app_id(
+                    run_swaymsg(host_sway_sock, "-t", "get_tree", timeout=min(5.0, remaining)),
+                    "agent-screen",
+                )
+            except (
+                subprocess.CalledProcessError,
+                subprocess.TimeoutExpired,
+                json.JSONDecodeError,
+            ) as err:
+                last_viewer_sway_err = str(err)
+                time.sleep(0.1)
+                continue
             if wins:
                 viewer_win = wins[0]
                 break
             time.sleep(0.1)
         if viewer_win is None:
             fail(
-                "GPUI Desktop Viewer window (app_id=agent-screen) did not appear!\n"
+                "GPUI Desktop Viewer window (app_id=agent-screen) did not appear "
+                f"(last swaymsg error: {last_viewer_sway_err})!\n"
                 + viewer_log.read_text(errors="replace")
             )
         rect = viewer_win.get("rect", {})
@@ -284,6 +337,10 @@ def run_ui_smoke(binary: Path) -> None:
                     p.wait(timeout=3)
                 except Exception:
                     p.kill()
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
         shutil.rmtree(tmp, ignore_errors=True)
 
 
