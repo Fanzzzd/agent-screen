@@ -1,26 +1,35 @@
 #!/usr/bin/env bash
-# Build a release Agent Screen.app and install it in /Applications, then run
-# and verify it.
+# Build, install, open and verify Agent Screen (release) or Agent Screen Dev (debug).
 #
-# Usage: scripts/install.sh
+# Usage: scripts/install.sh [release|debug]
 #
-# The installed copy is the one to use day to day: debug builds in
-# target/ don't overwrite it. It keeps the Screen Recording and
-# Accessibility grants, which follow the bundle id and signature. A running
-# Agent Screen quits first: they share the control socket.
+# The installed copy keeps Screen Recording and Accessibility grants (and
+# for team-signed release builds, the Autonomy Mode keychain seal), which
+# follow the bundle id and signature. The installer builds into a temporary
+# staging bundle and verifies it against the installed copy's designated
+# requirement before quitting the app or replacing the bundle.
 #
 # Environment flags:
-# - AGENTSCREEN_LOCAL_INSTALL=1 (default): disables Sparkle automatic checks
-#   and updates in the installed bundle's Info.plist and omits Sparkle.framework
-#   so a local build is never silently overwritten by a published release.
-#   Set AGENTSCREEN_LOCAL_INSTALL=0 to keep Sparkle enabled.
+# - AGENTSCREEN_LOCAL_INSTALL=1 (default): for release installs, disables
+#   Sparkle automatic checks and updates in the installed bundle's Info.plist
+#   and omits Sparkle.framework so a local build is never silently overwritten
+#   by a published release. Set AGENTSCREEN_LOCAL_INSTALL=0 to keep Sparkle
+#   enabled.
 # - AGENTSCREEN_SIGN_IDENTITY: explicit code-signing identity. Refuses ad-hoc
-#   signing unless AGENTSCREEN_ALLOW_ADHOC=1 is explicitly set.
+#   signing unless AGENTSCREEN_ALLOW_ADHOC=1 is explicitly set. Never skips
+#   the designated-requirement compatibility check.
+# - AGENTSCREEN_ALLOW_ADHOC=1: explicitly permit ad-hoc ("-") signing.
 # - AGENTSCREEN_FORCE_INSTALL=1: proceed even while Agent Displays are open.
+# - AGENTSCREEN_INSTALL_DIR: override `/Applications` (useful for testing).
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-ROOT="$(cd ../.. && pwd)"
+# shellcheck source=apps/macos/scripts/signing.sh
+source scripts/signing.sh
+ROOT="$(cd ../.. && pwd -P)"
+config="${1:-release}"
+installed="$(installed_app "$config")"
+built="$ROOT/target/${installed##*/}"
 
 local_install="${AGENTSCREEN_LOCAL_INSTALL:-1}"
 case "$local_install" in
@@ -30,6 +39,39 @@ case "$local_install" in
     exit 1
     ;;
 esac
+
+if [[ "$config" == release ]]; then
+  if [[ "$local_install" == 1 ]]; then
+    echo "install.sh: local install mode (AGENTSCREEN_LOCAL_INSTALL=1): Sparkle auto-update disabled in installed bundle (set AGENTSCREEN_LOCAL_INSTALL=0 to keep Sparkle enabled)"
+  else
+    echo "install.sh: Sparkle auto-update enabled (AGENTSCREEN_LOCAL_INSTALL=0)"
+  fi
+fi
+
+stage="$(mktemp -d "${installed%/*}/.agent-screen.XXXXXXXX")"
+trap 'rm -rf "$stage"' EXIT
+candidate="$stage/${installed##*/}"
+
+AGENTSCREEN_LOCAL_INSTALL="$local_install" \
+AGENTSCREEN_REQUIRE_SIGNING=1 \
+AGENTSCREEN_BUNDLE_OUT="$candidate" \
+scripts/bundle.sh "$config"
+
+if [[ ! -d "$candidate" ]]; then
+  echo "error: bundle.sh did not produce $candidate" >&2
+  exit 1
+fi
+codesign --verify --deep --strict "$candidate"
+mode=install
+if [[ -e "$installed" || -L "$installed" ]]; then
+  codesign --verify --strict "$installed"
+  requirement="$(codesign -d -r- "$installed" 2>/dev/null | sed -n 's/^designated => //p')"
+  if [[ -z "$requirement" ]] || ! codesign --verify --strict -R="$requirement" "$candidate"; then
+    echo "error: the new signature does not meet the designated requirement of $installed. Leaving it in place to preserve privacy grants (and Autonomy Mode on team-signed release builds)." >&2
+    exit 1
+  fi
+  mode=replace
+fi
 
 # Quitting ends every Agent Display, and with it whatever an agent is doing
 # there. Refuse while any is open, unless told otherwise.
@@ -51,86 +93,53 @@ if [[ "$open_displays" != 0 ]]; then
   echo "install.sh: ending $open_displays Agent Display(s)"
 fi
 
-installed="/Applications/Agent Screen.app"
-
-if [[ -z "${AGENTSCREEN_SIGN_IDENTITY:-}" ]]; then
-  if [[ -d "$installed" ]] && identity="$(bash scripts/installed-identity.sh "$installed")"; then
-    export AGENTSCREEN_SIGN_IDENTITY="$identity"
-  else
-    echo "warning: no installed app or matching signing identity. Using default signing." >&2
-    echo "macOS will ask for Accessibility and Screen Recording access. Switching signing identities resets Autonomy Mode to Ask." >&2
-  fi
-fi
-
-if [[ "$local_install" == 1 ]]; then
-  echo "install.sh: local install mode (AGENTSCREEN_LOCAL_INSTALL=1): Sparkle auto-update disabled in installed bundle (set AGENTSCREEN_LOCAL_INSTALL=0 to keep Sparkle enabled)"
-else
-  echo "install.sh: Sparkle auto-update enabled (AGENTSCREEN_LOCAL_INSTALL=0)"
-fi
-
-AGENTSCREEN_LOCAL_INSTALL="$local_install" \
-AGENTSCREEN_REQUIRE_SIGNING=1 \
-scripts/bundle.sh release
-
-built="$ROOT/target/Agent Screen.app"
-
-# Exact PIDs of the GUI app process for a bundle path (never matches
-# `AgentScreen mcp`, etc.).
-app_pids() {
-  local bin="$1/Contents/MacOS/AgentScreen"
-  ps -ax -o pid=,command= | awk -v bin="$bin" '
-    {
-      pid = $1
-      sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "")
-      if ($0 == bin || index($0, bin " -psn_") == 1) {
-        print pid
-      }
-    }
-  '
-}
-
 # A normal quit hands each display's windows back; a kill leaves them to
-# macOS, which moves them onto the user's screen.
-for app in "$installed" "$built"; do
-  pids="$(app_pids "$app")"
-  if [[ -n "$pids" ]]; then
-    pid_list="${pids//$'\n'/ }"
-    echo "install.sh: requesting clean quit for $app (pid: $pid_list)"
-    if ! quit_out="$(osascript -e 'on run {appPath}' -e 'tell application appPath to quit' -e 'end run' -- "$app" 2>&1)"; then
-      if [[ -n "$(app_pids "$app")" ]]; then
-        echo "error: failed to quit $app cleanly via osascript:" >&2
-        echo "$quit_out" >&2
-        exit 1
-      fi
-    fi
-  fi
-done
-for _ in $(seq 1 40); do
-  if [[ -z "$(app_pids "$installed")" && -z "$(app_pids "$built")" ]]; then
-    break
-  fi
-  sleep 0.25
-done
-# Never replace the bundle under a copy that is still running.
-for app in "$installed" "$built"; do
-  still="$(app_pids "$app")"
-  if [[ -n "$still" ]]; then
-    pid_list="${still//$'\n'/ }"
-    echo "error: $app is still running 10 s after it was asked to quit (pid: $pid_list); quit it from the menu bar and retry." >&2
-    exit 1
-  fi
-done
+# macOS, which moves them onto the user's screen. Never replace the bundle
+# under a copy that is still running, and swap atomically so a failed copy
+# never removes the installed app.
+# shellcheck disable=SC2016
+swift -e '
+import AppKit
+let args = CommandLine.arguments
+let (installed, built, candidate) = (args[1], args[2], args[3])
+func canonical(_ url: URL) -> String {
+    url.standardizedFileURL.resolvingSymlinksInPath().path
+}
+let targets = Set([installed, built].map { canonical(URL(fileURLWithPath: $0)) })
+func running() -> [NSRunningApplication] {
+    NSWorkspace.shared.runningApplications.filter {
+        $0.bundleURL.map { targets.contains(canonical($0)) } ?? false
+    }
+}
+for app in running() { app.terminate() }
+let deadline = Date().addingTimeInterval(10)
+while !running().isEmpty {
+    guard Date() < deadline else {
+        let still = running().compactMap { $0.bundleURL?.path }.joined(separator: ", ")
+        fputs("error: \(still) is still running 10 s after it was asked to quit; quit it from the menu bar and retry.\n", stderr)
+        exit(1)
+    }
+    RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+}
+let flags = args[4] == "replace" ? RENAME_SWAP : RENAME_EXCL
+if renamex_np(candidate, installed, UInt32(flags)) != 0 {
+    perror("install")
+    exit(1)
+}' "$installed" "$built" "$candidate" "$mode"
+rm -rf "$stage"
 
-# Record displays.log line count before launch so post-install verification
+# Record the displays log line count before launch so post-install verification
 # inspects only lines written by this launch.
-log_file="$HOME/Library/Logs/Agent Screen/displays.log"
+if [[ "$config" == debug ]]; then
+  log_file="$HOME/Library/Logs/Agent Screen/displays-dev.log"
+else
+  log_file="$HOME/Library/Logs/Agent Screen/displays.log"
+fi
 log_lines_before=0
 if [[ -f "$log_file" ]]; then
   log_lines_before="$(wc -l <"$log_file" | tr -d '[:space:]')"
 fi
 
-rm -rf "$installed"
-ditto "$built" "$installed"
 open "$installed"
 
 # --- Mandatory post-install verification ---
@@ -166,10 +175,11 @@ if [[ -z "$expected_scrcpy_sha" || "$actual_scrcpy_sha" != "$expected_scrcpy_sha
 fi
 echo "verify [ok]: bundled adb ($(head -n 1 <<<"$adb_version_out")) and scrcpy-server (sha256 ok)"
 
-# c. Sparkle automatic update is disabled for local install.
+# c. Info.plist is valid, and Sparkle automatic update is disabled for local
+#    release installs (debug builds never embed Sparkle.framework).
 installed_plist="$installed/Contents/Info.plist"
 plutil -lint "$installed_plist"
-if [[ "$local_install" == 1 ]]; then
+if [[ "$config" == release && "$local_install" == 1 ]]; then
   auto_checks="$(plutil -extract SUEnableAutomaticChecks raw "$installed_plist")"
   auto_update="$(plutil -extract SUAutomaticallyUpdate raw "$installed_plist")"
   allows_auto="$(plutil -extract SUAllowsAutomaticUpdates raw "$installed_plist")"
@@ -187,14 +197,19 @@ if [[ "$local_install" == 1 ]]; then
     exit 1
   fi
   echo "verify [ok]: Sparkle automatic checks/updates disabled for local install"
+elif [[ "$config" == debug ]]; then
+  if [[ -e "$installed/Contents/Frameworks/Sparkle.framework" ]]; then
+    echo "error: debug bundle must not embed Sparkle.framework" >&2
+    exit 1
+  fi
 fi
 
 # d. Wait up to 10s for diagnostics to report App: Available, and verify
-#    displays.log does not show 'seal forged' for this launch.
+#    the displays log does not show 'seal forged' for this launch.
 print_failure_context() {
   echo "--- diagnostics output ---" >&2
   printf '%s\n' "${diag_out:-<empty>}" >&2
-  echo "--- recent displays.log ($log_file) ---" >&2
+  echo "--- recent displays log ($log_file) ---" >&2
   if [[ -f "$log_file" ]]; then
     tail -n 40 "$log_file" >&2
   else
@@ -231,25 +246,52 @@ read_launch_log() {
   fi
 }
 
-# Give the async displays.log writer a brief window to flush startup lines
-# (including any seal-check result emitted during Core::new()).
+# Give the async displays log writer a brief window to flush startup lines
+# (including the new 'app started' line and any seal-check result emitted
+# during Core::new()).
 new_log=""
-for _ in $(seq 1 8); do
+started_line=""
+for _ in $(seq 1 12); do
   new_log="$(read_launch_log)"
-  if grep -q "app started" <<<"$new_log"; then
+  started_line="$(grep -E "app started pid=[0-9]+" <<<"$new_log" | tail -n 1 || true)"
+  if [[ -n "$started_line" ]]; then
     sleep 0.25
     new_log="$(read_launch_log)"
+    started_line="$(grep -E "app started pid=[0-9]+" <<<"$new_log" | tail -n 1 || true)"
     break
   fi
   sleep 0.25
 done
 
+if [[ -z "$started_line" ]]; then
+  echo "error: $installed did not emit a new 'app started' entry in $log_file within 3 s (another instance may have answered diagnostics)" >&2
+  print_failure_context
+  exit 1
+fi
+
+started_pid="$(sed -n 's/.*app started pid=\([0-9][0-9]*\).*/\1/p' <<<"$started_line")"
+started_exec="$(ps -p "$started_pid" -o comm= 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' || true)"
+if [[ -z "$started_exec" ]]; then
+  echo "error: launched process pid=$started_pid from $log_file is not running" >&2
+  print_failure_context
+  exit 1
+fi
+if [[ -e "$started_exec" ]]; then
+  started_exec="$(cd "$(dirname "$started_exec")" && pwd -P)/$(basename "$started_exec")"
+fi
+expected_exec="$installed/Contents/MacOS/AgentScreen"
+if [[ "$started_exec" != "$expected_exec" ]]; then
+  echo "error: launched process pid=$started_pid runs '$started_exec', expected '$expected_exec'" >&2
+  print_failure_context
+  exit 1
+fi
+
 if grep -q "seal forged" <<<"$new_log"; then
-  echo "error: $installed logged 'seal forged' in displays.log on launch (signing identity / keychain seal mismatch)" >&2
+  echo "error: $installed logged 'seal forged' in $log_file on launch (Autonomy Mode seal verification failed)" >&2
   print_failure_context
   exit 1
 fi
 
 app_diag_line="$(grep -m 1 "^App: Available" <<<"$diag_out")"
-echo "verify [ok]: $app_diag_line (zero 'seal forged' in displays.log)"
+echo "verify [ok]: $app_diag_line (pid $started_pid, zero 'seal forged' in $(basename "$log_file"))"
 echo "$installed"
