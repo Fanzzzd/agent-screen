@@ -197,6 +197,7 @@ pub(super) async fn launch_now(
             s.catcher.tabs.clone(),
             hide_guard.take(),
             cx,
+            super::first_window::PLACEMENT_ATTEMPTS,
         )
         .await;
         if placement == Placement::Incomplete {

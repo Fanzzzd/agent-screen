@@ -217,6 +217,7 @@ impl<H> Display<H> {
         {
             // Placed here again: no longer away on its own.
             handed.left = false;
+            handed.pending_recovery = false;
             self.bump_record_serial(target.window_id);
             return;
         }
@@ -231,6 +232,7 @@ impl<H> Display<H> {
                 disposition: None,
                 home,
                 left: false,
+                pending_recovery: false,
             },
         );
         self.bump_record_serial(target.window_id);
@@ -345,7 +347,22 @@ impl<H> Display<H> {
                 disposition: None,
                 home: None,
                 left: false,
+                pending_recovery: false,
             })
             .disposition = Some(disposition);
+    }
+
+    /// Mark a recorded window as waiting for an agent to recover its
+    /// placement. Bumps its record serial so older placements can't clear it.
+    pub fn set_pending_recovery(&mut self, window: WindowId, pending: bool) -> bool {
+        let Some(record) = self.records.get_mut(&window) else {
+            return false;
+        };
+        if record.pending_recovery == pending {
+            return true;
+        }
+        record.pending_recovery = pending;
+        self.bump_record_serial(window);
+        true
     }
 }

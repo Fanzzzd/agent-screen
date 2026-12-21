@@ -15,6 +15,11 @@ acknowledgement before the move. The claims are removed when the windows
 return to your screen and when an Agent Display ends. OmniWM keeps the
 window's normal management after a claim is released.
 
+OmniWM also holds a new window provisionally when its center is on an
+effectively claimed display, before the owner PID or window claim arrives.
+That hold is bounded; an exact window claim or owner reservation takes it
+over. Without either, the window returns to normal management after release.
+
 The integration uses the versioned `omniwm.external-claims` protocol. It does
 not use a display name rule or a vendor-ID exception, and OmniWM does not need
 an Agent Screen-specific allowlist. AeroSpace's existing support remains

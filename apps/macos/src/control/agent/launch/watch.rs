@@ -184,8 +184,13 @@ pub(in crate::control::agent) fn adopt_undescribed(
 /// before it took observers, or while too busy to answer Accessibility, as
 /// WeCom's main window, 3.4 s after its loading window, was. Without a kept
 /// catch yet, it tries for one again. A window the app can't describe yet
-/// waits, up to 60 s from the launch. `shown`: `launch_app` answered with a
-/// window of the app. `launched_at`: when the cold start began.
+/// waits, up to 60 s from the launch. At either deadline a hidden app with
+/// no confirmed placement, or a window it still can't describe, makes one
+/// recovery attempt: place its hidden windows on this display, then show it
+/// only after the frames are confirmed. A failed attempt leaves its windows
+/// marked for `list_windows` and `place_window`. `shown`: `launch_app`
+/// answered with a window of the app. `launched_at`: when the cold start
+/// began.
 #[expect(
     clippy::too_many_arguments,
     reason = "cold-start watcher threads core, display, app metadata, and launch timing"
@@ -217,13 +222,15 @@ pub(in crate::control::agent) fn watch_cold_start(
                     c.displays.get(id).is_some_and(|d| d.started.contains(&pid))
                 });
             let hidden = off(cx, move || app::is_hidden(pid)).await;
-            // Only asked when it would move the hidden app's windows.
-            let theirs = hidden && !shown && {
+            // Only asked when it would move the hidden app's windows. A real
+            // user action since the launch also makes its hidden state theirs.
+            let theirs = hidden && {
                 let users = core.update(cx, |c, _| users_windows(c, id));
                 off(cx, move || {
-                    ax::elements_attribute(&ax::application(pid), "AXWindows")
-                        .iter()
-                        .any(|w| ax::window_id(w).is_some_and(|w| users.contains(&w)))
+                    crate::mac::catch::user_acted_since(pid, launched_at)
+                        || ax::elements_attribute(&ax::application(pid), "AXWindows")
+                            .iter()
+                            .any(|w| ax::window_id(w).is_some_and(|w| users.contains(&w)))
                 })
                 .await
             };
@@ -236,7 +243,18 @@ pub(in crate::control::agent) fn watch_cold_start(
                 waiting: !first_seen.is_empty(),
             });
             match now {
-                Step::Stop => return,
+                Step::Stop => {
+                    tracing::debug!(
+                        "launch: cold-start watch stopped for pid {pid} at {} ms: started {started}, hidden {hidden}, shown {shown}, theirs {theirs}, waiting {}",
+                        launched_at.elapsed().as_millis(),
+                        !first_seen.is_empty()
+                    );
+                    return;
+                }
+                Step::Recover => {
+                    recover_hidden_app(&core, id, pid, launched_at, seen.clone(), cx).await;
+                    return;
+                }
                 Step::GiveUp => {
                     for window in first_seen.keys() {
                         tracing::info!(
@@ -302,6 +320,116 @@ pub(in crate::control::agent) fn watch_cold_start(
         }
     })
     .detach();
+}
+
+fn hidden_recovery_windows(pid: i32) -> Vec<u32> {
+    let on_screen = cg::on_screen_ids();
+    let mut hidden: Vec<u32> = cg::windows_of(pid)
+        .into_iter()
+        .filter(|w| w.layer == 0 && w.bounds.width > 40.0 && w.bounds.height > 40.0)
+        .map(|w| w.target.window_id)
+        .filter(|id| !on_screen.contains(id))
+        .collect();
+    if let Some(listed) = ax::windows_quick(pid) {
+        let described: std::collections::HashSet<u32> = listed
+            .into_iter()
+            .filter(|w| w.described)
+            .map(|w| w.id)
+            .collect();
+        hidden.retain(|id| described.contains(id));
+    }
+    hidden.sort_unstable();
+    hidden
+}
+
+async fn recover_hidden_app(
+    core: &Entity<Core>,
+    id: DisplayId,
+    pid: i32,
+    launched_at: Instant,
+    seen: std::collections::HashSet<u32>,
+    cx: &mut AsyncApp,
+) {
+    let ids = off(cx, move || hidden_recovery_windows(pid)).await;
+    if ids.is_empty() {
+        tracing::info!("launch: pid {pid} is hidden with no recoverable window");
+        return;
+    }
+    let targets: Vec<WindowTarget> = ids
+        .into_iter()
+        .map(|window_id| WindowTarget { pid, window_id })
+        .collect();
+    let all_targets: Vec<WindowTarget> = off(cx, move || {
+        cg::windows_of(pid)
+            .into_iter()
+            .filter(|w| w.layer == 0 && w.bounds.width > 40.0 && w.bounds.height > 40.0)
+            .map(|w| WindowTarget {
+                pid,
+                window_id: w.target.window_id,
+            })
+            .collect()
+    })
+    .await;
+    for target in &all_targets {
+        if windows::is_users(target.window_id) || !still_agents(core, id, *target, cx) {
+            tracing::info!(
+                "launch: pid {pid} is hidden, but at least one window is the user's; left alone"
+            );
+            return;
+        }
+    }
+    let started = takes_windows(core, id, cx)
+        && core.read_with(cx, |c, _| {
+            c.displays.get(id).is_some_and(|d| d.started.contains(&pid))
+        });
+    if !started || !off(cx, move || app::is_hidden(pid)).await {
+        return;
+    }
+    if off(cx, move || {
+        crate::mac::catch::user_acted_since(pid, launched_at)
+    })
+    .await
+    {
+        return;
+    }
+    core.update(cx, |c, _| {
+        let origin = c.displays.adopted_origin(id, pid);
+        for target in &targets {
+            let recorded = c
+                .displays
+                .get(id)
+                .is_some_and(|d| d.records.contains_key(&target.window_id));
+            if !recorded {
+                _ = c.displays.claim_on(id, *target, origin, None);
+            }
+            if let Some(d) = c.displays.get_mut(id) {
+                _ = d.set_pending_recovery(target.window_id, true);
+            }
+        }
+    });
+    tracing::info!(
+        "launch: pid {pid} is hidden at its placement deadline; placing windows {targets:?}"
+    );
+    let placed = super::first_window::show_on_display(
+        pid,
+        cg::display_bounds(id),
+        id,
+        seen,
+        crate::mac::catch::TabGuard::default(),
+        None,
+        cx,
+        super::first_window::RECOVERY_PLACEMENT_ATTEMPTS,
+    )
+    .await;
+    if placed == super::first_window::Placement::Complete {
+        core.update(cx, |c, _| {
+            if let Some(d) = c.displays.get_mut(id) {
+                for target in &targets {
+                    _ = d.set_pending_recovery(target.window_id, false);
+                }
+            }
+        });
+    }
 }
 
 /// Check whether `document` is already shown in a pre-existing window; if not,

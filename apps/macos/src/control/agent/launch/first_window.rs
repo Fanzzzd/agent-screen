@@ -93,6 +93,13 @@ pub(super) enum Placement {
     Incomplete,
 }
 
+pub(super) const PLACEMENT_ATTEMPTS: u32 = 150;
+pub(super) const RECOVERY_PLACEMENT_ATTEMPTS: u32 = 5;
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "placement threads the target, display, launch state, and its wait"
+)]
 pub(super) async fn show_on_display(
     pid: i32,
     bounds: crate::model::Rect,
@@ -101,9 +108,10 @@ pub(super) async fn show_on_display(
     tabs: TabGuard,
     hide_guard: Option<HideGuard>,
     cx: &mut AsyncApp,
+    attempts: u32,
 ) -> Placement {
     let mut placed = false;
-    for _ in 0..150 {
+    for _ in 0..attempts {
         // Browsers show themselves as they start, which draws their
         // first window on the user's screen: hide them again until it
         // sits on the display.
