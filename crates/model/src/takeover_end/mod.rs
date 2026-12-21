@@ -61,6 +61,10 @@ pub const RESUMED_NOTICE: Duration = Duration::from_secs(15);
 /// How often a wait for control looks for a Done Signal.
 pub const HEAR_EVERY: Duration = Duration::from_millis(250);
 
+/// How long a wait for control's look at the display may take before it
+/// tells the agent without a screenshot (ADR 0027).
+pub const LOOK_LIMIT: Duration = Duration::from_secs(3);
+
 /// How long a wait for control lasts when the agent names no time, and
 /// the least and the most it may ask for, in seconds.
 pub const WAIT_SECONDS: f64 = 100.0;
@@ -414,12 +418,18 @@ impl Hearing {
     /// `WAIT_SECONDS_MIN` and `WAIT_SECONDS_MAX`.
     pub fn new(now: Instant, asked: Option<f64>, signals: bool) -> Self {
         let seconds = asked
+            .filter(|s| s.is_finite())
             .unwrap_or(WAIT_SECONDS)
             .clamp(WAIT_SECONDS_MIN, WAIT_SECONDS_MAX);
         Self {
             deadline: now + Duration::from_secs_f64(seconds),
             signals,
         }
+    }
+
+    /// How much of the wait's original timeout budget remains at `now`.
+    pub fn remaining(&self, now: Instant) -> Duration {
+        self.deadline.saturating_duration_since(now)
     }
 }
 
@@ -430,8 +440,9 @@ pub enum Step {
     /// never runs past the deadline.
     Sleep(Duration),
     /// A Done Signal stands that no wait has told its agent: look at the
-    /// display with the waiter still in place, then `hear_done_signal`.
-    Look(Current),
+    /// display with the waiter still in place for at most `budget` (capped at
+    /// `LOOK_LIMIT` and the wait's remaining deadline), then `hear_done_signal`.
+    Look { signal: Current, budget: Duration },
     /// The deadline has passed.
     TimedOut,
 }
@@ -527,7 +538,7 @@ impl<H> Displays<H> {
     /// What display `id`'s wait `hearing` does next, while no answer has
     /// come.
     pub fn wait_step(&self, id: DisplayId, hearing: &Hearing, now: Instant) -> Step {
-        let left = hearing.deadline.saturating_duration_since(now);
+        let left = hearing.remaining(now);
         if left.is_zero() {
             return Step::TimedOut;
         }
@@ -535,7 +546,10 @@ impl<H> Displays<H> {
             return Step::Sleep(left);
         }
         match self.watch(id).and_then(|w| w.to_hear(now)) {
-            Some(signal) => Step::Look(signal),
+            Some(signal) => Step::Look {
+                signal,
+                budget: left.min(LOOK_LIMIT),
+            },
             None => Step::Sleep(left.min(HEAR_EVERY)),
         }
     }

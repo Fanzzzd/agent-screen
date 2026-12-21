@@ -1,7 +1,7 @@
 //! Coordinates Help Requests, Takeovers, and agent reports.
 
 use super::Args;
-use super::access::{LOOK_LIMIT, chat_control, look_at, resume_control};
+use super::access::{chat_control, look_at, resume_control};
 use super::displays::lifetime::display;
 use crate::control::server::ControlError;
 use crate::core::Core;
@@ -496,17 +496,23 @@ pub(super) async fn wait_for_control(
                             () = sleep => {}
                         }
                     }
-                    Step::Look(found) => {
-                        let look = FutureExt::fuse(look_at(core, id, cx));
-                        let limit = FutureExt::fuse(cx.background_executor().timer(LOOK_LIMIT));
-                        futures::pin_mut!(look, limit);
-                        // A look that fails or takes too long
-                        // still leaves the news.
-                        let shot = futures::select_biased! {
-                            _ = cancel => return Err(cancelled()),
-                            woken = rx => break answered(woken),
-                            shot = look => shot,
-                            () = limit => None,
+                    Step::Look {
+                        signal: found,
+                        budget,
+                    } => {
+                        let bg = cx.background_executor().clone();
+                        let shot = match bounded_look(
+                            budget,
+                            &mut *cancel,
+                            &mut rx,
+                            || look_at(core, id, cx),
+                            |span| bg.timer(span),
+                        )
+                        .await
+                        {
+                            LookOutcome::Cancelled => return Err(cancelled()),
+                            LookOutcome::Woken(woken) => break answered(woken),
+                            LookOutcome::Shot(shot) => shot,
                         };
                         // Told only if it still stands: the user
                         // may have come back meanwhile.
@@ -534,6 +540,44 @@ pub(super) async fn wait_for_control(
         }
     };
     Ok(format_wait_reply(core, id, &woken, done, cx))
+}
+
+enum LookOutcome<W> {
+    Cancelled,
+    Woken(W),
+    Shot(Option<Value>),
+}
+
+async fn bounded_look<C, R, L, T, W>(
+    budget: std::time::Duration,
+    mut cancel: &mut C,
+    mut rx: &mut R,
+    make_look: impl FnOnce() -> L,
+    make_timer: impl FnOnce(std::time::Duration) -> T,
+) -> LookOutcome<W>
+where
+    C: futures::future::FusedFuture + Unpin,
+    R: futures::future::FusedFuture<Output = W> + Unpin,
+    L: Future<Output = Option<Value>>,
+    T: Future<Output = ()>,
+{
+    if budget.is_zero() {
+        return futures::select_biased! {
+            _ = cancel => LookOutcome::Cancelled,
+            woken = rx => LookOutcome::Woken(woken),
+            default => LookOutcome::Shot(None),
+        };
+    }
+    let look = FutureExt::fuse(make_look());
+    let limit = FutureExt::fuse(make_timer(budget));
+    futures::pin_mut!(look, limit);
+    // A look that fails or takes too long still leaves the news.
+    futures::select_biased! {
+        _ = cancel => LookOutcome::Cancelled,
+        woken = rx => LookOutcome::Woken(woken),
+        shot = look => LookOutcome::Shot(shot),
+        () = limit => LookOutcome::Shot(None),
+    }
 }
 
 fn format_wait_reply(
@@ -598,6 +642,20 @@ fn format_wait_reply(
 mod tests {
     use super::*;
 
+    fn wait_key(connection: u64, wait_id: u64) -> ControlWaitKey {
+        ControlWaitKey {
+            connection,
+            wait_id,
+        }
+    }
+
+    fn register_active(key: ControlWaitKey) -> (u64, futures::channel::oneshot::Receiver<()>) {
+        match register_control_wait(key) {
+            WaitRegistration::Active { generation, cancel } => (generation, cancel),
+            WaitRegistration::AlreadyCancelled => panic!("wait must register"),
+        }
+    }
+
     #[test]
     fn answer_help_timeline_note_omits_user_instruction() {
         let note = answer_help_note();
@@ -607,49 +665,24 @@ mod tests {
 
     #[test]
     fn control_wait_cancel_wakes_running_wait_and_handles_early_cancel() {
-        let key1 = ControlWaitKey {
-            connection: 10,
-            wait_id: 1,
-        };
-        let WaitRegistration::Active {
-            generation: gen1,
-            cancel: mut rx,
-        } = register_control_wait(key1)
-        else {
-            panic!("fresh wait must register");
-        };
+        let key1 = wait_key(10, 1);
+        let (gen1, mut rx) = register_active(key1);
         let _guard = ControlWaiting(Some((key1, gen1)));
-        cancel_control_wait(ControlWaitKey {
-            connection: 20,
-            wait_id: 1,
-        });
+        cancel_control_wait(wait_key(20, 1));
         assert!(rx.try_recv().unwrap().is_none());
         cancel_control_wait(key1);
         assert_eq!(rx.try_recv().unwrap(), Some(()));
 
-        let key2 = ControlWaitKey {
-            connection: 10,
-            wait_id: 2,
-        };
+        let key2 = wait_key(10, 2);
         cancel_control_wait(key2);
         assert!(matches!(
             register_control_wait(key2),
             WaitRegistration::AlreadyCancelled
         ));
 
-        let key3 = ControlWaitKey {
-            connection: 10,
-            wait_id: 3,
-        };
-        let WaitRegistration::Active {
-            generation: gen3,
-            cancel: _rx3,
-        } = register_control_wait(key3)
-        else {
-            panic!("wait 3 must register");
-        };
-        let guard3 = ControlWaiting(Some((key3, gen3)));
-        drop(guard3);
+        let key3 = wait_key(10, 3);
+        let (gen3, _rx3) = register_active(key3);
+        drop(ControlWaiting(Some((key3, gen3))));
         CONTROL_WAITS.with(|w| assert!(!w.borrow().slots.contains_key(&key3)));
     }
 
@@ -657,10 +690,7 @@ mod tests {
     fn early_cancel_slots_stay_bounded_and_evict_oldest_on_cancel_traffic() {
         let mut table = ControlWaitTable::new();
         for id in 0..u64::try_from(MAX_EARLY_CANCELS + 20).unwrap() {
-            table.cancel(ControlWaitKey {
-                connection: 99,
-                wait_id: id,
-            });
+            table.cancel(wait_key(99, id));
         }
         let cancelled = table
             .slots
@@ -668,46 +698,97 @@ mod tests {
             .filter(|slot| matches!(slot, ControlWaitSlot::Cancelled { .. }))
             .count();
         assert_eq!(cancelled, MAX_EARLY_CANCELS);
-        assert!(!table.slots.contains_key(&ControlWaitKey {
-            connection: 99,
-            wait_id: 0,
-        }));
-        assert!(table.slots.contains_key(&ControlWaitKey {
-            connection: 99,
-            wait_id: u64::try_from(MAX_EARLY_CANCELS + 19).unwrap(),
-        }));
+        assert!(!table.slots.contains_key(&wait_key(99, 0)));
+        assert!(table.slots.contains_key(&wait_key(
+            99,
+            u64::try_from(MAX_EARLY_CANCELS + 19).unwrap()
+        )));
     }
 
     #[test]
     fn superseded_wait_drop_guard_does_not_remove_replacement_wait() {
-        let key = ControlWaitKey {
-            connection: 77,
-            wait_id: 5,
-        };
-        let WaitRegistration::Active {
-            generation: gen1,
-            cancel: mut rx1,
-        } = register_control_wait(key)
-        else {
-            panic!("first wait must register");
-        };
+        let key = wait_key(77, 5);
+        let (gen1, mut rx1) = register_active(key);
         let guard1 = ControlWaiting(Some((key, gen1)));
-        let WaitRegistration::Active {
-            generation: gen2,
-            cancel: mut rx2,
-        } = register_control_wait(key)
-        else {
-            panic!("replacement wait must register");
-        };
+        let (gen2, mut rx2) = register_active(key);
         let guard2 = ControlWaiting(Some((key, gen2)));
 
         assert_eq!(rx1.try_recv().unwrap(), Some(()));
         drop(guard1);
-
         assert!(rx2.try_recv().unwrap().is_none());
         cancel_control_wait(key);
         assert_eq!(rx2.try_recv().unwrap(), Some(()));
         drop(guard2);
         CONTROL_WAITS.with(|w| assert!(!w.borrow().slots.contains_key(&key)));
+    }
+
+    #[test]
+    fn bounded_look_uses_exact_remaining_budget_and_skips_zero_budget() {
+        use futures::channel::oneshot;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let pend_look = || futures::future::pending::<Option<Value>>();
+        let pend_timer = |_| futures::future::pending::<()>();
+        let (look_ran, timer_ran) = (AtomicBool::new(false), AtomicBool::new(false));
+        let (_c_tx, c_rx) = oneshot::channel::<()>();
+        let (_w_tx, w_rx) = oneshot::channel::<()>();
+        let (mut c_rx, mut w_rx) = (c_rx.fuse(), w_rx.fuse());
+        let out = futures::executor::block_on(bounded_look(
+            Duration::ZERO,
+            &mut c_rx,
+            &mut w_rx,
+            || {
+                look_ran.store(true, Ordering::SeqCst);
+                async { Some(json!({ "data": "img" })) }
+            },
+            |_| {
+                timer_ran.store(true, Ordering::SeqCst);
+                async {}
+            },
+        ));
+        assert!(
+            matches!(out, LookOutcome::Shot(None))
+                && !look_ran.load(Ordering::SeqCst)
+                && !timer_ran.load(Ordering::SeqCst)
+        );
+
+        let seen = std::cell::Cell::new(None);
+        let out = futures::executor::block_on(bounded_look(
+            Duration::from_millis(125),
+            &mut c_rx,
+            &mut w_rx,
+            pend_look,
+            |span| {
+                seen.set(Some(span));
+                async {}
+            },
+        ));
+        assert!(matches!(out, LookOutcome::Shot(None)));
+        assert_eq!(seen.get(), Some(Duration::from_millis(125)));
+
+        let (c_tx, c_rx) = oneshot::channel::<()>();
+        let (w_tx, w_rx) = oneshot::channel::<u32>();
+        let (mut c_rx, mut w_rx) = (c_rx.fuse(), w_rx.fuse());
+        w_tx.send(7).unwrap();
+        let woken = futures::executor::block_on(bounded_look(
+            Duration::from_secs(1),
+            &mut c_rx,
+            &mut w_rx,
+            pend_look,
+            pend_timer,
+        ));
+        assert!(matches!(woken, LookOutcome::Woken(Ok(7))));
+        c_tx.send(()).unwrap();
+        let (_w2_tx, w2_rx) = oneshot::channel::<u32>();
+        let mut w2_rx = w2_rx.fuse();
+        let cancelled = futures::executor::block_on(bounded_look(
+            Duration::ZERO,
+            &mut c_rx,
+            &mut w2_rx,
+            pend_look,
+            pend_timer,
+        ));
+        assert!(matches!(cancelled, LookOutcome::Cancelled));
     }
 }

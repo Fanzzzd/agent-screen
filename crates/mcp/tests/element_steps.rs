@@ -230,7 +230,6 @@ async fn step_actions_are_advertised_and_forwarded_without_click_fallbacks() {
         [
             "elementAction:increment",
             "settle",
-            "windowState",
             "elementAction:decrement",
         ]
     );
@@ -289,6 +288,7 @@ async fn subtree_reads_forward_scope_and_keep_change_baselines_separate() {
                 &json!({"display_id":7,"window_id":8,"element":10,"action":"press","root":2,"max_depth":1,"result":"changes"}),
             );
             let text = assert_ok(&changed);
+            assert_eq!(content_kinds(&changed), ["text"], "{changed}");
             assert!(text.contains("~ [10] row Card opened"), "{text}");
             assert!(!text.contains("Sidebar") && !text.contains("+ [2]"), "{text}");
             let none = mcp.call(
@@ -317,10 +317,9 @@ async fn subtree_reads_forward_scope_and_keep_change_baselines_separate() {
         },
     )
     .await;
-    // result "none" reads the scoped state too, for its strayed-window
-    // note and its change baseline; rooted actions no longer run a
-    // redundant preflight windowState before acting.
-    assert_eq!(reads, 6);
+    // result "none" skips reading windowState (strayed news comes from settle),
+    // and rooted actions no longer run a redundant preflight windowState.
+    assert_eq!(reads, 5);
 }
 
 #[tokio::test]

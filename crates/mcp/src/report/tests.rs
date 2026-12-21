@@ -204,12 +204,14 @@ async fn search_and_latest_release_read_the_mock() {
     ))
     .await;
     let github = GitHub::at(api);
-    let found = github.search("agentscreen-0123456789ab").await.unwrap();
+    let SearchOutcome::Found(found) = github.search("agentscreen-0123456789ab").await else {
+        panic!("expected SearchOutcome::Found");
+    };
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].number, 41);
     assert_eq!(
-        github.latest_release().await.unwrap().as_deref(),
-        Some("0.1.50")
+        github.latest_release().await,
+        ReleaseOutcome::Latest("0.1.50".into())
     );
     let requests = seen.lock().join("\n");
     assert!(
@@ -235,9 +237,176 @@ async fn no_release_and_a_rate_limit_are_told_apart() {
     )])
     .await;
     let github = GitHub::at(api);
-    assert_eq!(github.latest_release().await.unwrap(), None);
-    assert!(github.search("x").await.unwrap_err().contains("rate limit"));
-    assert!(GitHub::at("http://127.0.0.1:9").search("x").await.is_err());
+    assert_eq!(github.latest_release().await, ReleaseOutcome::NonePublished);
+    assert_eq!(github.search("x").await, SearchOutcome::RateLimited);
+    assert!(matches!(
+        GitHub::at("http://127.0.0.1:9").search("x").await,
+        SearchOutcome::Unavailable(_)
+    ));
+    // HTTP 404 on /search/issues is an endpoint error, never an empty issue list.
+    let (not_found_api, _) = mock(vec![]).await;
+    let not_found_gh = GitHub::at(not_found_api);
+    assert_eq!(
+        not_found_gh.latest_release().await,
+        ReleaseOutcome::NonePublished
+    );
+    assert_eq!(
+        not_found_gh.search("x").await,
+        SearchOutcome::Unavailable("GitHub answered 404".into())
+    );
+}
+
+#[tokio::test]
+async fn malformed_http_200_release_is_unavailable_not_none_published() {
+    for body in [
+        json!({}),
+        json!({ "tag_name": 42 }),
+        json!({ "tag_name": "" }),
+        json!({ "tag_name": "v" }),
+    ] {
+        let (api, _) = mock(vec![(
+            "/repos/Fanzzzd/agent-screen/releases/latest",
+            200,
+            body.clone(),
+        )])
+        .await;
+        let outcome = GitHub::at(api).latest_release().await;
+        assert!(
+            matches!(outcome, ReleaseOutcome::Unavailable(_)),
+            "body {body} must be Unavailable, got {outcome:?}"
+        );
+    }
+
+    // End-to-end: a closed fixed issue with a malformed HTTP 200 release payload
+    // must report release unavailability instead of claiming a confirmed regression.
+    let closed_fixed = json!({
+        "number": 77,
+        "state": "closed",
+        "state_reason": "completed",
+        "title": "click ignored",
+        "html_url": "https://github.com/Fanzzzd/agent-screen/issues/77"
+    });
+    let (result, _, _) = run_mocked(
+        true,
+        true,
+        json!({}),
+        vec![
+            ("/search/issues", 200, json!({ "items": [closed_fixed] })),
+            (
+                "/repos/Fanzzzd/agent-screen/releases/latest",
+                200,
+                json!({}),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(result["status"], "waiting_for_user");
+    let dup_check = result["duplicate_check"].as_str().unwrap();
+    assert!(
+        dup_check.starts_with("unavailable: release check failed:"),
+        "{dup_check}"
+    );
+    let more = result["report"]["fields"]["more"].as_str().unwrap();
+    assert!(
+        more.contains("closed as fixed (latest release could not be checked)"),
+        "{more}"
+    );
+    assert!(!more.contains("this may be a regression"), "{more}");
+}
+
+#[tokio::test]
+async fn search_and_release_outcomes_stay_distinct_under_partial_failures() {
+    // 1. Open duplicate found even when release lookup returns 500: duplicate_check is "checked".
+    let (dup, _, requests) = run_mocked(
+        true,
+        true,
+        json!({}),
+        vec![
+            (
+                "/search/issues",
+                200,
+                json!({ "items": [issue(88, "open", None)] }),
+            ),
+            (
+                "/repos/Fanzzzd/agent-screen/releases/latest",
+                500,
+                json!({ "message": "boom" }),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(dup["status"], "duplicate");
+    assert_eq!(dup["duplicate_check"], "checked");
+    assert_eq!(dup["issue"]["number"], 88);
+    assert!(filed(&requests).is_none());
+
+    // 2. Closed-as-fixed issue found while release lookup is rate-limited:
+    // does not falsely claim regression and names release check failure.
+    let (unverified, _, requests) = run_mocked(
+        true,
+        true,
+        json!({}),
+        vec![
+            (
+                "/search/issues",
+                200,
+                json!({ "items": [issue(41, "closed", Some("completed"))] }),
+            ),
+            (
+                "/repos/Fanzzzd/agent-screen/releases/latest",
+                429,
+                json!({ "message": "slow down" }),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(unverified["status"], "waiting_for_user");
+    let check = unverified["duplicate_check"].as_str().unwrap();
+    assert!(
+        check.contains("release check failed") && check.contains("rate limit"),
+        "{check}"
+    );
+    let more = unverified["report"]["fields"]["more"].as_str().unwrap();
+    assert!(
+        more.contains("latest release could not be checked") && !more.contains("regression"),
+        "{more}"
+    );
+    assert!(filed(&requests).is_some());
+
+    // 3. Search fails with 503 while release lookup succeeds: still files with search error.
+    let (search_err, _, requests) = run_mocked(
+        true,
+        true,
+        json!({}),
+        vec![
+            ("/search/issues", 503, json!({})),
+            (
+                "/repos/Fanzzzd/agent-screen/releases/latest",
+                200,
+                json!({ "tag_name": "v0.1.99" }),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(search_err["status"], "waiting_for_user");
+    assert_eq!(
+        search_err["duplicate_check"],
+        "unavailable: GitHub answered 503"
+    );
+    assert!(filed(&requests).is_some());
+
+    // 4. Both fail with different reasons: LookupOutcome reports both without dropping either.
+    let both = LookupOutcome {
+        search: SearchOutcome::RateLimited,
+        release: ReleaseOutcome::Unavailable("GitHub answered 502".into()),
+    };
+    let summary = both.duplicate_check_status();
+    assert!(
+        summary.contains("search:")
+            && summary.contains("rate limit")
+            && summary.contains("release: GitHub answered 502"),
+        "{summary}"
+    );
 }
 
 #[tokio::test]

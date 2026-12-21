@@ -23,7 +23,6 @@ use agent_screen_model::access;
 use agent_screen_model::access::{ChatAction, Instruction};
 use gpui::{AsyncApp, Entity};
 use serde_json::{Map, Value, json};
-use std::time::Duration;
 
 /// Error answered when a newer `place_window` request supersedes an in-flight one.
 pub(in crate::control) fn withdrawn_error(app: &str) -> ControlError {
@@ -31,10 +30,6 @@ pub(in crate::control) fn withdrawn_error(app: &str) -> ControlError {
         "your request for the {app} window was withdrawn: you asked for another window"
     ))
 }
-
-/// How long a wait for control's look at the display may take before it
-/// tells the agent without a screenshot (ADR 0027).
-pub(super) const LOOK_LIMIT: Duration = Duration::from_secs(3);
 
 /// A wait for control's look at display `id` after a Done Signal: the
 /// whole display, as a screenshot call gives it. None when it can't be

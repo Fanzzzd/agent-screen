@@ -49,8 +49,8 @@ impl WindowState {
         content
     }
 
-    /// What changed since the window's last tree, then the window image.
-    /// With no tree before, the whole state.
+    /// What changed since the window's last tree, plus the window image when
+    /// captured. With no tree before, the whole state.
     pub(in crate::tools) fn changes(&self, depth: Option<usize>) -> Vec<Value> {
         let Some(before) = &self.before else {
             return self.content(depth);

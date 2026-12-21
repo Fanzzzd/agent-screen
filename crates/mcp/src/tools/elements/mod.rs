@@ -15,7 +15,8 @@ use super::{Output, reply_image, text};
 use crate::control::{Control, ControlError, ErrorCode, Object};
 use crate::protocol::{
     CancelWaitForChangeRequest, ControlMethod, DisplayOnlyRequest, ElementActionRequest,
-    WaitConditionsRequest, WaitElementMatchRequest, WaitForChangeRequest, WindowStateRequest,
+    FollowUpRequest, WaitConditionsRequest, WaitElementMatchRequest, WaitForChangeRequest,
+    WindowStateRequest,
 };
 use crate::session::Session;
 use agent_screen_model::tree::{Completeness, Scope, TreeSnapshot};
@@ -234,42 +235,132 @@ pub(super) async fn act_on_element(
     // used for the next click matches the image the agent saw (ADR 0028).
     if p.action == ElementActionParam::RightClick
         && p.real_input == Some(true)
-        && result != ElementResultParam::None
+        && let Some(read_result) = ReadResult::from_param(result)
     {
-        let mut output =
-            noted(read_after_action(control, display, window, scope, result, false, cancel).await)?;
-        if cancel.is_cancelled() {
-            return Err(ControlError::cancelled());
-        }
-        let shot = control
-            .call_cancellable(
-                ControlMethod::Screenshot,
-                &crate::protocol::FollowUpRequest {
-                    display_id: display,
-                    settle: true,
-                    news: true,
-                },
-                cancel,
-            )
-            .await;
-        if cancel.is_cancelled() {
-            return Err(ControlError::cancelled());
-        }
-        if let Output::Content(content) = &mut output {
-            if let Some(image) = shot.ok().as_ref().and_then(reply_image) {
-                content.push(text(format!("Screenshot of display {display}.")));
-                content.push(image);
-            } else {
+        return noted(
+            right_click_follow_up(control, display, window, scope, read_result, cancel).await,
+        );
+    }
+    let Some(read_result) = ReadResult::from_param(result) else {
+        // `result: "none"` settles the display and collects any strayed-window
+        // news without reading the accessibility tree or mutating `TreeBaselines`.
+        return noted(settle_only_follow_up(control, display, cancel).await);
+    };
+    // The window state shows the action's result once the display
+    // stops changing. Only `result: "state"` requests the window picture;
+    // `result: "changes"` reads the accessibility tree without a screenshot.
+    if let Some(output) = settle_before_read(control, display, cancel).await {
+        return noted(output);
+    }
+    let need_image = read_result == ReadResult::State;
+    noted(
+        read_after_action(
+            control,
+            display,
+            window,
+            scope,
+            read_result,
+            need_image,
+            cancel,
+        )
+        .await,
+    )
+}
+
+async fn right_click_follow_up(
+    control: &Control,
+    display: i64,
+    window: i64,
+    scope: Scope,
+    read_result: ReadResult,
+    cancel: &CancellationToken,
+) -> Result<Output, ControlError> {
+    let mut output =
+        read_after_action(control, display, window, scope, read_result, false, cancel).await?;
+    if cancel.is_cancelled() {
+        return Err(ControlError::cancelled());
+    }
+    let shot = control
+        .call_cancellable(
+            ControlMethod::Screenshot,
+            &FollowUpRequest {
+                display_id: display,
+                settle: true,
+                news: true,
+            },
+            cancel,
+        )
+        .await;
+    if cancel.is_cancelled() {
+        return Err(ControlError::cancelled());
+    }
+    if let Output::Content(content) = &mut output {
+        match shot {
+            Ok(shot) => {
+                let mut notice = strayed_note(&shot);
+                append_popup_note(&mut notice, &shot);
+                if let Some(image) = reply_image(&shot) {
+                    content.push(text(format!("Screenshot of display {display}.{notice}")));
+                    content.push(image);
+                } else {
+                    content.push(text(format!(
+                        "The right click ran. Take a display screenshot before choosing a menu item.{notice}"
+                    )));
+                }
+            }
+            Err(_) => {
                 content.push(text(
                     "The right click ran. Take a display screenshot before choosing a menu item.",
                 ));
             }
         }
-        return Ok(output);
     }
-    // The window state shows the action's result once the display
-    // stops changing. Skip the window picture when result is "none".
-    if let Err(error) = control
+    Ok(output)
+}
+
+async fn settle_only_follow_up(
+    control: &Control,
+    display: i64,
+    cancel: &CancellationToken,
+) -> Result<Output, ControlError> {
+    match control
+        .call_cancellable(
+            ControlMethod::Settle,
+            &FollowUpRequest {
+                display_id: display,
+                settle: true,
+                news: true,
+            },
+            cancel,
+        )
+        .await
+    {
+        Ok(settled) => {
+            let mut reply = format!("Done.{}", strayed_note(&settled));
+            append_popup_note(&mut reply, &settled);
+            Ok(Output::Content(vec![text(reply)]))
+        }
+        Err(error) => settle_failure_output(control, display, error, cancel),
+    }
+}
+
+fn append_popup_note(reply: &mut String, payload: &Object) {
+    if let Some(popup) = payload
+        .get("popupNote")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        reply.push(' ');
+        reply.push_str(popup);
+    }
+}
+
+async fn settle_before_read(
+    control: &Control,
+    display: i64,
+    cancel: &CancellationToken,
+) -> Option<Result<Output, ControlError>> {
+    match control
         .call_cancellable(
             ControlMethod::Settle,
             &DisplayOnlyRequest {
@@ -279,19 +370,43 @@ pub(super) async fn act_on_element(
         )
         .await
     {
-        if error.code_kind() == ErrorCode::Ended {
-            control.invalidate_display_trees(display);
-        }
-        if cancel.is_cancelled() {
-            return Err(error);
-        }
-        return noted(Ok(Output::Content(vec![text(format!(
-            "Done. The action ran, but waiting for the display to settle failed: {}. Do not repeat the action; check with get_window_state.",
-            error.message
-        ))])));
+        Ok(_) => None,
+        Err(error) => Some(settle_failure_output(control, display, error, cancel)),
     }
-    let need_image = result != ElementResultParam::None;
-    noted(read_after_action(control, display, window, scope, result, need_image, cancel).await)
+}
+
+fn settle_failure_output(
+    control: &Control,
+    display: i64,
+    error: ControlError,
+    cancel: &CancellationToken,
+) -> Result<Output, ControlError> {
+    if error.code_kind() == ErrorCode::Ended {
+        control.invalidate_display_trees(display);
+    }
+    if cancel.is_cancelled() {
+        return Err(error);
+    }
+    Ok(Output::Content(vec![text(format!(
+        "Done. The action ran, but waiting for the display to settle failed: {}. Do not repeat the action; check with get_window_state.",
+        error.message
+    ))]))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadResult {
+    State,
+    Changes,
+}
+
+impl ReadResult {
+    fn from_param(param: ElementResultParam) -> Option<Self> {
+        match param {
+            ElementResultParam::State => Some(Self::State),
+            ElementResultParam::Changes => Some(Self::Changes),
+            ElementResultParam::None => None,
+        }
+    }
 }
 
 fn format_read_text_reply(reply: &Object) -> Output {
@@ -323,7 +438,7 @@ async fn read_after_action(
     display: i64,
     window: i64,
     scope: Scope,
-    result: ElementResultParam,
+    result: ReadResult,
     need_image: bool,
     cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
@@ -332,13 +447,6 @@ async fn read_after_action(
         Err(error) if cancel.is_cancelled() => Err(error),
         // The action ran: a stale or busy root afterward must not
         // read as a failure the agent would retry.
-        Err(error)
-            if scope.root.is_some()
-                && error.code_kind() != ErrorCode::NotFound
-                && result == ElementResultParam::None =>
-        {
-            Ok(Output::Content(vec![text("Done.")]))
-        }
         Err(error) if scope.root.is_some() && error.code_kind() != ErrorCode::NotFound => {
             Ok(Output::Content(vec![text(format!(
                 "Done. The action ran, but its requested subtree could not be read afterward: {}. Call get_window_state without root to find the current tree.",
@@ -367,6 +475,11 @@ async fn read_after_action(
                 )
                 .await
             {
+                Ok(list) if !need_image => Ok(Output::Content(vec![text(closed_window_text(
+                    window,
+                    &list,
+                    &Object::new(),
+                ))])),
                 Ok(list) => match control
                     .call_cancellable(
                         ControlMethod::Screenshot,
@@ -406,9 +519,8 @@ async fn read_after_action(
             error.message
         ))])),
         Ok(state) => Ok(Output::Content(match result {
-            ElementResultParam::None => vec![text(format!("Done.{}", state.strayed))],
-            ElementResultParam::Changes => state.changes(depth),
-            ElementResultParam::State => state.content(depth),
+            ReadResult::Changes => state.changes(depth),
+            ReadResult::State => state.content(depth),
         })),
     }
 }
@@ -500,12 +612,13 @@ async fn window_state(
     } else {
         format!(" (truncated: {})", completeness.reasons().describe())
     };
-    let tree = state
-        .get("tree")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let snapshot = TreeSnapshot::new(tree, completeness);
+    let Some(tree) = state.get("tree").and_then(Value::as_str) else {
+        return Err(ControlError::new(
+            "failed",
+            "windowState reply is missing a string tree",
+        ));
+    };
+    let snapshot = TreeSnapshot::new(tree.to_string(), completeness);
     let root_note = scope
         .root
         .map(|root| format!(" Subtree root [{root}]."))
@@ -523,7 +636,7 @@ async fn window_state(
         strayed: strayed_note(&state),
         before,
         snapshot,
-        image: reply_image(&state),
+        image: want_image.then(|| reply_image(&state)).flatten(),
         app_note: state.get("appNote").cloned(),
     })
 }

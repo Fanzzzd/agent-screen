@@ -141,7 +141,7 @@ fn test() -> Result<()> {
             && pressed.first_text().contains('7'),
         pressed.first_text(),
     );
-    check("and still shows the window", has_image(&pressed), "");
+    check("and leaves out the window image", !has_image(&pressed), "");
 
     let eight = button(&state, "8").context("no button 8")?;
     let quiet = client.tool(
