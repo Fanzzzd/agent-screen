@@ -14,10 +14,9 @@ pub enum DisplayRole {
 
 impl DisplayRole {
     pub fn from_hardware(vendor: u32, model: u32, simulated_user: bool) -> Self {
-        match (vendor, model) {
-            (0x4145, 1) => Self::Closet,
-            (0x5353, _) if !simulated_user => Self::Agent,
-            _ => Self::User,
+        match crate::inventory::hardware_role(vendor, || model) {
+            Self::Agent if simulated_user => Self::User,
+            role => role,
         }
     }
 

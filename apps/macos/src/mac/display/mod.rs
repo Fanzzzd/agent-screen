@@ -4,6 +4,7 @@
 use super::cg;
 use agent_screen_model::arrangement;
 use agent_screen_model::input_queue::DisplayGeometry;
+use agent_screen_model::inventory::{AGENT_PRODUCT, AGENT_VENDOR};
 use agent_screen_model::landing::Outcome;
 use agent_screen_model::model::{SerialBook, SerialSizes};
 use objc2::msg_send;
@@ -316,8 +317,8 @@ impl VirtualDisplay {
             let mm = 25.4 / 110.0;
             let physical = CGSize::new(f64::from(width) * mm, f64::from(height) * mm);
             let _: () = msg_send![&descriptor, setSizeInMillimeters: physical];
-            let _: () = msg_send![&descriptor, setVendorID: 0x5353u32];
-            let _: () = msg_send![&descriptor, setProductID: 0x0001u32];
+            let _: () = msg_send![&descriptor, setVendorID: AGENT_VENDOR];
+            let _: () = msg_send![&descriptor, setProductID: AGENT_PRODUCT];
             let _: () = msg_send![&descriptor, setSerialNum: serial];
 
             let handle: Option<Retained<AnyObject>> = msg_send![msg_send![class("CGVirtualDisplay")?, alloc], initWithDescriptor: &*descriptor];
