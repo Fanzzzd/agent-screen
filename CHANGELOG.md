@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.1.60 (2026-12-21)
+
+### Features
+
+- USB control now requires iOS or iPadOS 27 or later. For older iPhones, the Viewer explains the version requirement and offers iPhone Mirroring when the Mac has it. Agent Screen no longer installs or starts a test runner on the device. Remote iPhone sharing and iOS element trees are no longer available. Agents use screenshots and coordinates on iOS. Android still supports remote connections and element trees.
+
+#### USB iPhones on iOS 27 and later now work with no Xcode or Camera permission. Agent Screen streams the phone's screen as 60 fps video and sends real touches and keys through the phone's own developer services. Connect the phone, trust the Mac, turn on Developer Mode, and open it in the Viewer. If the trust prompt does not appear, select the phone in Finder and click Trust.
+
+- The first time, Agent Screen downloads a Developer Disk Image (about 20 MB, checked against a pinned hash) from GitHub or jsDelivr, or reuses one from Xcode 27 or later, and asks Apple's signing service to personalize it for your phone. The phone's chip identifiers and a nonce go to Apple. A failed download, hash check or signing step shows its own message with a **Reconnect** button.
+- Typing sends letters, digits and symbols as key presses. Other text, such as Chinese, goes through the phone's pasteboard and stays there. With the phone and the Mac on one Apple ID, Universal Clipboard may show that text on the Mac.
+- When the Viewer closes, the phone's display is released within seconds.
+- A phone that is both on USB and in iPhone Mirroring shows once, over USB while it is available.
+- Android phones use the `adb` bundled with the app when the Mac has none.
+- When a USB iPhone's connection drops, `use_display` refuses it and lists it as unavailable with the reason, instead of attaching a phone whose taps and screenshots all fail.
+
+#### Agent Screen now includes Linux Beta (`agent-screen-linux`). Each Agent Display runs inside an isolated headless Wayland compositor (`sway`) with private D-Bus and AT-SPI2 buses, keeping your pointer, keyboard focus, and clipboard untouched on GNOME, KDE Plasma, Sway, Hyprland, and X11.
+
+- **Daemon, MCP, and Web Preview:** Run `agent-screen-linux` (or `--headless`) alongside `agent-screen-linux mcp` to create displays, launch native Wayland/XWayland apps in isolated profiles, capture screenshots, send virtual input, inspect and act on AT-SPI2 elements, wait for UI changes, and view displays read-only in a browser.
+- **Desktop shell:** The GPUI Desktop Viewer streams live frames and supports Takeover with serialized pointer/keyboard forwarding and bidirectional clipboard sync. On Wayland compositors with `zwlr_layer_shell_v1`, a non-focusing Peek overlay surfaces active displays and Help Requests; tray icons integrate via `StatusNotifierItem` with graceful fallback when unavailable.
+- **Automated Linux E2E and documentation:** Added `tests/linux-e2e/` (also run headlessly with Mesa `lavapipe` in Linux CI) and setup/limits documentation in `docs/linux.md`.
+
+#### The Viewer batches keystrokes and combines trackpad gestures for connected phones. It skips extra screenshots during live video. You can reconnect a phone or open iPhone Mirroring from the Viewer.
+
+- **Zero-setup Android, higher-quality `scrcpy`, and Unicode/Chinese typing:** `Agent Screen.app` bundles official `adb` (sharing any existing port-5037 daemon), upgrades `scrcpy` to 8 Mbps low-latency H.264 with zero-copy VideoToolbox decode, types Unicode and Chinese text directly over `scrcpy-server` clipboard paste with `ACK_CLIPBOARD` synchronization without `ADBKeyboard`, and adds one-click **Restart ADB** recovery.
+- **Remote Android control over Tailscale and EraMesh.** Add Device detects Android peers and ADB forwards, shows whether they are online and saves remote ADB addresses. EraMesh System Proxy mode uses its local SOCKS5 proxy.
+
+### Fixes
+
+- While a USB iPhone is on a call, or another app is using its microphone or camera, the Viewer now says so. iOS does not stream the screen during that time. Before, the Viewer kept showing "Connecting to phone…" and reconnected over and over. Now it waits and shows the picture again when the call ends.
+- The Viewer now shows a USB iPhone's passcode keypad on the Lock Screen. Before, iOS left the keypad out of the screen's stream, so the keys could be tapped but not seen. Now Agent Screen takes a screenshot while the phone is locked and paints the keys over the live picture. The first time the passcode page opens, the keys appear after one to two seconds. After that they appear at once.
+- Unplugging a USB iPhone during a session could end the session before you plugged it back in. On iOS 27 and later, reconnect the same iPhone within three minutes to resume the session. Input and screenshots stay unavailable while the phone is disconnected.
+- USB setup could wait indefinitely when an iPhone stopped responding during a developer image update. Agent Screen now checks that the phone is unlocked before removing the existing image and lets you retry if the phone stops responding.
+- On Mac, small buttons looked almost as round as large actions, and the text on orange buttons was hard to read. Small and regular buttons now have tighter corners, large actions use capsule ends, and orange buttons use dark text and icons. Peek thumbnails and the window picker now follow the corners of their panels.
+- The iPhone Mirroring connection screen could flicker in Peek and the Viewer while waiting for you to unlock your phone. Agent Screen now keeps its background steady when the phone picture fits on one display.
+- If iPhone Mirroring closes while you use the Viewer, the prompt now explains how to reconnect in your selected language.
+- Phone pictures in the Viewer and Peek now have the rounded corners of a real phone screen. Before, their corners were quarter circles. Now they follow Apple's continuous curve, the shape of an iPhone's display. A Viewer opened before the phone reports its screen size now opens in a phone's shape. Before, it opened as a wide square window and stayed that way.
+- USB iPhone control no longer repeats a tap, gesture or text entry after a lost response. Check the next screenshot before trying again. Agent screenshots also leave the live picture in Peek, the Viewer and Help Cards alone.
+- Phone pictures in the Viewer now show true colors. Before, a USB iPhone's picture looked oversaturated: its greens and reds came out too strong, because the stream was decoded with the wrong color matrix. Now each frame is decoded with the matrix it is tagged with.
+- Upgraded GPUI to the standalone `zed-industries/gpui` renderer and macOS backend. Image and animation atlas memory leaks are fixed, display-link recovery after hiding or reconnecting windows is improved, Metal drawable acquisition now runs off the main thread upstream without an extra frame copy, and rounded card edges composite cleanly against transparent windows while keeping continuous corners.
+- Agent Screen now skips video decoding while an agent uses screenshots to operate a USB iPhone with Peek and the Viewer closed. Opening either view resumes live video at a fresh keyframe.
+
+#### Creating an Agent Display could trigger a macOS screen and audio reminder before anyone viewed it. Agent Screen now waits until a preview or an agent needs the picture. macOS can still ask about direct access when capture starts.
+
+Turning off Screen Recording clears live previews. Restoring permission lets open views resume. If you turn a permission off again, Settings can guide you through the new request.
+
+#### A click on a window button in the Viewer could miss or return the pointer to your desktop when macOS reported an old position on release. The Viewer now keeps the release at the press point until you start dragging.
+
+Small movements in a scaled Viewer could be lost in apps that track relative mouse motion. The Viewer now carries fractional movement across events, including when you reverse a drag.
+
 ## 0.1.59 (2026-12-19)
 
 ### Fixes
