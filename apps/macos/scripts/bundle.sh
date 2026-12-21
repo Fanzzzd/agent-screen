@@ -115,17 +115,17 @@ installed_phys=""
 if [[ -d "$installed" ]]; then
   installed_phys="$(cd "$installed" && pwd -P)"
 fi
+if [[ "$app_parent_phys" == *.app || "$app_parent_phys" == *.app/* ]] \
+  || [[ -n "$installed_phys" && "$app_phys" == "$installed_phys"/* ]]; then
+  echo "error: the bundle output path must not be inside an existing .app bundle" >&2
+  exit 1
+fi
 if [[ "$app" -ef "$installed" ]] \
   || [[ "$app_parent_phys" == "$install_dir_phys" ]] \
   || [[ "$app_parent_phys" == "$install_dir_phys"/* \
     && ( "$app_parent_phys" != "$install_dir_phys"/.agent-screen.* \
       || "$app_parent_phys" == "$install_dir_phys"/.agent-screen.*/* ) ]]; then
   echo "error: the bundle output directory must be separate from the install directory" >&2
-  exit 1
-fi
-if [[ "$app_parent_phys" == *.app || "$app_parent_phys" == *.app/* ]] \
-  || [[ -n "$installed_phys" && ( "$app_phys" == "$installed_phys" || "$app_phys" == "$installed_phys"/* ) ]]; then
-  echo "error: the bundle output path must not be inside an existing .app bundle" >&2
   exit 1
 fi
 
