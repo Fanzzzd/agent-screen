@@ -2,8 +2,8 @@
 # request from prepare-release.yml merges: checks the Apple credentials
 # first, then checks, signs and builds the
 # DMG, creates the v<version> GitHub release with the CHANGELOG.md section,
-# the DMG and a linked Announcements discussion, then points the Homebrew
-# tap at it.
+# the DMG and a linked Announcements discussion when the token permits,
+# then points the Homebrew tap at it.
 #
 # Run it from the Actions tab for a dry run: check, sign and build only,
 # with the DMG kept as an artifact. With "publish" ticked it publishes the
@@ -259,8 +259,10 @@ jobs:
         if: always()
         run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2> /dev/null || true
 
-  # Creates the stable GitHub release on Linux from the built DMG artifact
-  # with a linked Announcements discussion (knope has no discussion_category_name).
+  # Creates the stable GitHub release on Linux from the built DMG artifact,
+  # trying a linked Announcements discussion (knope has no
+  # discussion_category_name) and falling back cleanly when GITHUB_TOKEN
+  # lacks integration permission to link discussions.
   publish:
     permissions:
       contents: write
@@ -282,8 +284,8 @@ jobs:
         env:
           COMMIT: ${{ needs.decide.outputs.commit }}
         run: test "$(git rev-parse HEAD)" = "$COMMIT"
-      # Load the release-notes renderer and footer from the workflow revision so
-      # promoting a nightly older than this script still renders notes cleanly.
+      # Load the release scripts and footer from the workflow revision so
+      # promoting a nightly older than this change still publishes cleanly.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -292,6 +294,7 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             .github/scripts/release-notes.sh
+            .github/scripts/release-create.sh
             .github/release-footer.md
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -335,24 +338,37 @@ jobs:
           else
             # Build notes from the promoted checkout's CHANGELOG.md using the
             # workflow revision's renderer and footer, then create the release
-            # with --discussion-category "Announcements" so GitHub creates and
-            # links the discussion on publish.
+            # (trying --discussion-category "Announcements" first, falling back
+            # cleanly if GITHUB_TOKEN hits HTTP 403).
             .release-tools/.github/scripts/release-notes.sh \
               "$VERSION" CHANGELOG.md .release-tools/.github/release-footer.md \
               > "$RUNNER_TEMP/notes.md"
-            gh release create "v$VERSION" "target/AgentScreen-$VERSION.dmg" \
-              --target "$(git rev-parse HEAD)" \
-              --title "Agent Screen $VERSION" \
-              --notes-file "$RUNNER_TEMP/notes.md" \
-              --discussion-category "Announcements"
+            .release-tools/.github/scripts/release-create.sh \
+              "$VERSION" "target/AgentScreen-$VERSION.dmg" \
+              "$(git rev-parse HEAD)" "$RUNNER_TEMP/notes.md"
             # Upload the Sparkle feed first so a failed verification never
             # leaves a published release without appcast.xml (#284).
             upload_appcast
           fi
           rm -rf .release-tools
-          discussion_url="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$VERSION" --jq '.discussion_url // ""')"
-          [[ -n "$discussion_url" ]] || { echo "::error::v$VERSION published without a linked Announcements discussion. Attach one with: gh release edit \"v$VERSION\" --discussion-category Announcements"; exit 1; }
-          echo "Linked release discussion: $discussion_url"
+          edit_url="https://github.com/$GITHUB_REPOSITORY/releases/edit/v$VERSION"
+          if discussion_url="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$VERSION" --jq '.discussion_url // ""')"; then
+            if [[ -n "$discussion_url" ]]; then
+              echo "Linked release discussion: $discussion_url"
+            else
+              msg="v$VERSION published without a linked Announcements discussion. Attach one at $edit_url (enable \"Create a discussion for this release\" in Announcements)."
+              echo "::warning::$msg"
+              if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+                echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+              fi
+            fi
+          else
+            msg="Could not verify whether v$VERSION has a linked Announcements discussion (GitHub API lookup failed). Check or attach one at $edit_url."
+            echo "::warning::$msg"
+            if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+              echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
           # What users download must be what the cask names.
           rm -rf "$RUNNER_TEMP/check"
           gh release download "v$VERSION" --pattern '*.dmg' --dir "$RUNNER_TEMP/check"

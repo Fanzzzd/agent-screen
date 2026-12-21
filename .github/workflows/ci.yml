@@ -141,6 +141,10 @@ jobs:
       - name: Do the release notes rules hold?
         run: .github/scripts/test-release-notes.sh
 
+      # release.yml falls back cleanly when GITHUB_TOKEN cannot link Announcements.
+      - name: Do the release creation fallback rules hold?
+        run: .github/scripts/test-release-create.sh
+
       # nightly.yml's version and feed (ADR 0012).
       - name: Do the nightly version and feed hold?
         run: .github/scripts/test-nightly.sh
