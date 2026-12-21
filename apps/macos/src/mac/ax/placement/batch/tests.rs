@@ -1,5 +1,6 @@
 use super::*;
-use std::cell::Cell;
+use agent_screen_model::claims::Claims;
+use std::cell::{Cell, RefCell};
 use std::time::Instant;
 
 const PID: i32 = 42;
@@ -26,10 +27,13 @@ fn single_window_never_submits_or_verifies() {
     };
     let mut attempts = 0;
     let outcome = place(
-        PID,
-        &[origin],
+        Batch {
+            pid: PID,
+            origins: &[origin],
+        },
         &|| true,
-        |_| unreachable!(),
+        |_| true,
+        |_, _| unreachable!(),
         |_| unreachable!(),
         |_, _| unreachable!(),
         |_| {
@@ -138,10 +142,14 @@ fn one_submission_for_three_origins_retries_only_unconfirmed_windows() {
     let mut writes = Vec::new();
     let mut run = |batch: bool, frames: [Option<(Listed, Rect)>; 3]| {
         let outcome = place(
-            PID,
-            &origins,
+            Batch {
+                pid: PID,
+                origins: &origins,
+            },
             &|| true,
-            |moves| {
+            |_| true,
+            |moves, can_commit| {
+                assert!(can_commit());
                 if batch {
                     submissions.push(moves.len());
                 }
@@ -232,10 +240,13 @@ fn cancellation_stops_immediately_while_internal_guard_failure_retries() {
 
     // Caller already invalid before submission: never submits or touches windows.
     let before = place(
-        PID,
-        &origins,
+        Batch {
+            pid: PID,
+            origins: &origins,
+        },
         &|| false,
-        |_| unreachable!(),
+        |_| true,
+        |_, _| unreachable!(),
         |_| unreachable!(),
         |_, _| unreachable!(),
         |_| unreachable!(),
@@ -247,10 +258,13 @@ fn cancellation_stops_immediately_while_internal_guard_failure_retries() {
     // true counts as a per-window failure rather than aborting placement.
     let mut writes = Vec::new();
     let drift = place(
-        PID,
-        &origins,
+        Batch {
+            pid: PID,
+            origins: &origins,
+        },
         &|| true,
-        |_| false,
+        |_| true,
+        |_, _| false,
         |_| unreachable!(),
         |_, _| unreachable!(),
         |i| {
@@ -277,10 +291,13 @@ fn cancellation_stops_immediately_while_internal_guard_failure_retries() {
     let valid = Cell::new(true);
     let mut seen = Vec::new();
     let mid = place(
-        PID,
-        &origins,
+        Batch {
+            pid: PID,
+            origins: &origins,
+        },
         &|| valid.get(),
-        |_| false,
+        |_| true,
+        |_, _| false,
         |_| unreachable!(),
         |_, _| unreachable!(),
         |i| {
@@ -305,6 +322,199 @@ fn cancellation_stops_immediately_while_internal_guard_failure_retries() {
 }
 
 #[test]
+fn cancellation_between_ownership_checks_and_commit_discards_transaction() {
+    let origins = [1, 2].map(|window| Origin {
+        window,
+        point: CGPoint::new(-800.0, -500.0),
+    });
+    let valid = Cell::new(true);
+    let mut ownership_checked = false;
+    let mut committed = false;
+    let mut discarded = false;
+    let outcome = place(
+        Batch {
+            pid: PID,
+            origins: &origins,
+        },
+        &|| valid.get(),
+        |_| true,
+        |_moves, can_commit| {
+            ownership_checked = true;
+            // Takeover or display termination fires after ownership checks and
+            // before SLSTransactionCommit.
+            valid.set(false);
+            if !can_commit() {
+                discarded = true;
+                return false;
+            }
+            committed = true;
+            true
+        },
+        |_| unreachable!(),
+        |_, _| unreachable!(),
+        |_| unreachable!(),
+    );
+    assert!(ownership_checked);
+    assert!(discarded);
+    assert!(!committed);
+    assert_eq!(
+        outcome,
+        MoveAllOutcome {
+            moved: vec![],
+            failed: 0,
+            undescribed: 0,
+            cancelled: true,
+        }
+    );
+}
+
+#[test]
+fn released_claim_until_move_ends_blocks_batch_submission_and_resize() {
+    let origins = [1, 2].map(|window| Origin {
+        window,
+        point: CGPoint::new(-800.0, -500.0),
+    });
+    let setup = || {
+        let mut claims = Claims::new();
+        claims.add_display(3);
+        for o in &origins {
+            claims.begin_move(o.window);
+            claims.claim(o.window, 3);
+        }
+        let expected: Vec<(u32, u64)> = origins
+            .iter()
+            .map(|o| claims.live_claim(o.window).expect("live claim"))
+            .collect();
+        (RefCell::new(claims), expected)
+    };
+
+    // 1. Concurrent release before submission transitions window 1 to
+    // UntilMoveEnds: display_of still returns Some(3), yet live_claim blocks
+    // both batch submission and fallback movement for window 1.
+    let (claims, expected) = setup();
+    assert!(claims.borrow_mut().release(1));
+    assert_eq!(claims.borrow().display_of(1), Some(3));
+    assert_eq!(claims.borrow().live_claim(1), None);
+    let mut ax_called = Vec::new();
+    let outcome = place(
+        Batch {
+            pid: PID,
+            origins: &origins,
+        },
+        &|| true,
+        |i| claims.borrow().live_claim(origins[i].window) == Some(expected[i]),
+        |_, _| unreachable!("batch must not submit when a claim is UntilMoveEnds"),
+        |_| unreachable!(),
+        |_, _| unreachable!(),
+        |i| {
+            ax_called.push(origins[i].window);
+            Ok(())
+        },
+    );
+    assert_eq!(ax_called, vec![2]);
+    assert_eq!(
+        outcome,
+        MoveAllOutcome {
+            moved: vec![2],
+            failed: 1,
+            undescribed: 0,
+            cancelled: false,
+        }
+    );
+
+    // 2. Concurrent release during native ownership checks fails the pre-commit
+    // callback so the transaction is discarded instead of committed.
+    let (claims, expected) = setup();
+    let mut committed = false;
+    let mut ax_called = Vec::new();
+    let outcome = place(
+        Batch {
+            pid: PID,
+            origins: &origins,
+        },
+        &|| true,
+        |i| claims.borrow().live_claim(origins[i].window) == Some(expected[i]),
+        |_moves, can_commit| {
+            assert!(claims.borrow_mut().release(1));
+            assert_eq!(claims.borrow().display_of(1), Some(3));
+            if !can_commit() {
+                return false;
+            }
+            committed = true;
+            true
+        },
+        |_| unreachable!(),
+        |_, _| unreachable!(),
+        |i| {
+            ax_called.push(origins[i].window);
+            Ok(())
+        },
+    );
+    assert!(!committed);
+    assert_eq!(ax_called, vec![2]);
+    assert_eq!(
+        outcome,
+        MoveAllOutcome {
+            moved: vec![2],
+            failed: 1,
+            undescribed: 0,
+            cancelled: false,
+        }
+    );
+
+    // 3. Concurrent release after commit and before post-move resize blocks
+    // resize for the released window without failing the still-claimed sibling.
+    let (claims, expected) = setup();
+    let resized = RefCell::new(Vec::new());
+    let outcome = place(
+        Batch {
+            pid: PID,
+            origins: &origins,
+        },
+        &|| true,
+        |i| claims.borrow().live_claim(origins[i].window) == Some(expected[i]),
+        |_, can_commit| can_commit(),
+        |i| {
+            if i == 0 {
+                assert!(claims.borrow_mut().release(1));
+                assert_eq!(claims.borrow().display_of(1), Some(3));
+                assert_eq!(claims.borrow().live_claim(1), None);
+            }
+            Some(observed(origins[i].window))
+        },
+        |i, _| {
+            resized.borrow_mut().push(origins[i].window);
+            Ok(())
+        },
+        |_| unreachable!(),
+    );
+    assert_eq!(*resized.borrow(), vec![2]);
+    assert_eq!(
+        outcome,
+        MoveAllOutcome {
+            moved: vec![2],
+            failed: 1,
+            undescribed: 0,
+            cancelled: false,
+        }
+    );
+}
+
+#[test]
+fn c_commit_check_trampoline_handles_null_bool_and_panic() {
+    fn call_check<F: Fn() -> bool>(f: &F) -> bool {
+        check_commit::<F>(std::ptr::from_ref(f).cast_mut().cast())
+    }
+    let allow = || true;
+    let deny = || false;
+    let boom = || -> bool { panic!("simulated callback panic") };
+    assert!(!check_commit::<fn() -> bool>(std::ptr::null_mut()));
+    assert!(call_check(&allow));
+    assert!(!call_check(&deny));
+    assert!(!call_check(&boom));
+}
+
+#[test]
 fn claim_not_applied_stops_when_confirm_deadline_elapsed() {
     let origins = [1, 2, 3].map(|window| Origin {
         window,
@@ -313,10 +523,13 @@ fn claim_not_applied_stops_when_confirm_deadline_elapsed() {
     let _budget = claims::confirm_before(Instant::now());
     let mut seen = Vec::new();
     let outcome = place(
-        PID,
-        &origins,
+        Batch {
+            pid: PID,
+            origins: &origins,
+        },
         &|| true,
-        |_| false,
+        |_| true,
+        |_, _| false,
         |_| unreachable!(),
         |_, _| unreachable!(),
         |i| {

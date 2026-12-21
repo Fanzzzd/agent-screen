@@ -236,7 +236,8 @@ static bool SSIsolatedWindow(uint32_t connection, CGWindowID window, pid_t pid) 
         (associated.count == 1 && [@(window) isEqual:associated.firstObject]);
 }
 
-bool SSSubmitWindowOrigins(pid_t pid, const SSWindowOrigin *origins, size_t count) {
+bool SSSubmitWindowOrigins(pid_t pid, const SSWindowOrigin *origins, size_t count,
+                           SSCommitCheckFn canCommit, void *ctx) {
     if (pid <= 0 || count < 2) return false;
     SSResolve();
     if (!SS.mainConnectionID || !SS.getWindowOwner || !SS.getConnectionPSN ||
@@ -254,6 +255,7 @@ bool SSSubmitWindowOrigins(pid_t pid, const SSWindowOrigin *origins, size_t coun
         for (size_t i = 0; i < count; i++) {
             SS.moveWithGroup(transaction, origins[i].window, origins[i].point);
         }
+        if (canCommit != NULL && !canCommit(ctx)) return false;
         SS.commitTransaction(transaction, 0);
         return true;
     } @catch (NSException *exception) {

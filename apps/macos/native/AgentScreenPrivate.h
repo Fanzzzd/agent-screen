@@ -90,8 +90,13 @@ typedef struct {
     CGPoint point;
 } SSWindowOrigin;
 
+typedef bool (*SSCommitCheckFn)(void *ctx);
+
 /// True means a transaction was submitted. Verify each window separately.
-bool SSSubmitWindowOrigins(pid_t pid, const SSWindowOrigin *origins, size_t count);
+/// `canCommit` (when non-NULL) runs immediately before `SLSTransactionCommit`;
+/// returning false discards the transaction without committing.
+bool SSSubmitWindowOrigins(pid_t pid, const SSWindowOrigin *origins, size_t count,
+                           SSCommitCheckFn canCommit, void *ctx);
 
 /// SLSCopySpacesForWindows: how many Spaces hold a window, -1 if unknown.
 int SSWindowSpaceCount(CGWindowID windowID);

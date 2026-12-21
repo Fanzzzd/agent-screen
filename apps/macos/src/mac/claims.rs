@@ -244,6 +244,13 @@ pub(crate) fn display_of(window: u32) -> Option<u32> {
     claims.desired().display_of(window)
 }
 
+/// The display with a live (non-released) claim on `window`, and its claim
+/// generation. None when unclaimed or held only `UntilMoveEnds`.
+pub(crate) fn live_claim(window: u32) -> Option<(u32, u64)> {
+    let claims = CLAIMS.lock();
+    claims.desired().live_claim(window)
+}
+
 /// Keep a main-thread ownership commit atomic with respect to moves and
 /// claim changes. A pending file write or an unpublished change refuses it.
 pub(crate) fn with_settled<R>(

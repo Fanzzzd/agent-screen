@@ -10,6 +10,7 @@ use agent_screen_model::open_menu::Listed;
 use agent_screen_model::stranding::usable_frame;
 use objc2_application_services::AXUIElement;
 use objc2_core_foundation::{CFBoolean, CGPoint, CGSize};
+use std::ffi::c_void;
 
 #[repr(C)]
 struct Origin {
@@ -17,8 +18,40 @@ struct Origin {
     point: CGPoint,
 }
 
+type CommitCheck = extern "C" fn(*mut c_void) -> bool;
+
 unsafe extern "C" {
-    fn SSSubmitWindowOrigins(pid: i32, origins: *const Origin, count: usize) -> bool;
+    fn SSSubmitWindowOrigins(
+        pid: i32,
+        origins: *const Origin,
+        count: usize,
+        can_commit: Option<CommitCheck>,
+        ctx: *mut c_void,
+    ) -> bool;
+}
+
+extern "C" fn check_commit<F: Fn() -> bool>(ctx: *mut c_void) -> bool {
+    if ctx.is_null() {
+        return false;
+    }
+    // SAFETY: `submit_origins` passes a live reference to `F` for the synchronous FFI call.
+    let check = unsafe { &*ctx.cast::<F>() };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)).unwrap_or(false)
+}
+
+fn submit_origins<F: Fn() -> bool>(pid: i32, moves: &[Origin], can_commit: &F) -> bool {
+    let ctx = std::ptr::from_ref(can_commit).cast_mut().cast();
+    // SAFETY: Origin matches SSWindowOrigin, the synchronous call borrows `moves`
+    // and `can_commit` for its duration, and `check_commit` catches panics.
+    unsafe {
+        SSSubmitWindowOrigins(
+            pid,
+            moves.as_ptr(),
+            moves.len(),
+            Some(check_commit::<F>),
+            ctx,
+        )
+    }
 }
 
 fn movable_standard_window(window: &AXUIElement) -> bool {
@@ -83,15 +116,84 @@ fn cancelled() -> MoveAllOutcome {
     }
 }
 
-pub(super) fn move_hidden(
+fn snapshot_live_claims(origins: &[Origin]) -> Option<(u32, Vec<u64>)> {
+    let mut display = None;
+    let mut generations = Vec::with_capacity(origins.len());
+    for origin in origins {
+        let (d, generation) = claims::live_claim(origin.window)?;
+        if display.is_some_and(|first| first != d) {
+            return None;
+        }
+        display = Some(d);
+        generations.push(generation);
+    }
+    Some((display?, generations))
+}
+
+enum ClaimedBatch {
+    Ready { display: u32, expected: Vec<u64> },
+    Fallback,
+    Done(MoveAllOutcome),
+}
+
+fn claim_batch(origins: &[Origin], bounds: Rect, still_valid: &dyn Fn() -> bool) -> ClaimedBatch {
+    for origin in origins {
+        if !still_valid() {
+            return ClaimedBatch::Done(cancelled());
+        }
+        match claims::moving_into(origin.window, bounds) {
+            Ok(MoveClaim::Claim) => {}
+            Ok(MoveClaim::Leave | MoveClaim::Refuse) => return ClaimedBatch::Fallback,
+            Err(_) => {
+                if claims::confirm_deadline()
+                    .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                {
+                    return ClaimedBatch::Done(MoveAllOutcome {
+                        failed: 1,
+                        ..MoveAllOutcome::default()
+                    });
+                }
+                return ClaimedBatch::Fallback;
+            }
+        }
+    }
+    if !still_valid() {
+        return ClaimedBatch::Done(cancelled());
+    }
+    match snapshot_live_claims(origins) {
+        Some((display, expected)) => ClaimedBatch::Ready { display, expected },
+        None if still_valid() => ClaimedBatch::Done(MoveAllOutcome {
+            failed: origins.len(),
+            ..MoveAllOutcome::default()
+        }),
+        None => ClaimedBatch::Done(cancelled()),
+    }
+}
+
+fn resize_fitted(
+    window: &AXUIElement,
+    bounds: Rect,
+    frame: Rect,
+    allowed: &dyn Fn() -> bool,
+) -> Result<(), MoveError> {
+    if !allowed() {
+        return Err(MoveError::Cancelled);
+    }
+    let size = CGSize::new(frame.width, frame.height);
+    let fitted = fitted_frame(bounds, size);
+    if (size.width, size.height) == (fitted.width, fitted.height) {
+        return Ok(());
+    }
+    with_moves_direct_if(window, None, allowed, || {
+        finish_size(window, size, fitted, allowed)
+    })
+}
+
+fn can_batch_hidden(
     pid: i32,
     bounds: Rect,
     windows: &[ax::Element],
-    still_valid: &dyn Fn() -> bool,
-) -> Option<MoveAllOutcome> {
-    if !still_valid() {
-        return Some(cancelled());
-    }
+) -> Option<cg::DisplayChangeState> {
     if windows.len() < 2
         || bounds.width <= 80.0
         || bounds.height <= 80.0
@@ -108,43 +210,59 @@ pub(super) fn move_hidden(
     {
         return None;
     }
+    Some(layout)
+}
+
+pub(super) fn move_hidden(
+    pid: i32,
+    bounds: Rect,
+    windows: &[ax::Element],
+    still_valid: &dyn Fn() -> bool,
+) -> Option<MoveAllOutcome> {
+    if !still_valid() {
+        return Some(cancelled());
+    }
+    let layout = can_batch_hidden(pid, bounds, windows)?;
     if !still_valid() {
         return Some(cancelled());
     }
     let origins = plan(pid, bounds, windows)?;
     let _moving: Vec<_> = origins.iter().map(|o| claims::moving(o.window)).collect();
-    for origin in &origins {
-        if !still_valid() {
-            return Some(cancelled());
-        }
-        match claims::moving_into(origin.window, bounds) {
-            Ok(MoveClaim::Claim) => {}
-            Ok(MoveClaim::Leave | MoveClaim::Refuse) => return None,
-            Err(_) => {
-                if claims::confirm_deadline()
-                    .is_some_and(|deadline| std::time::Instant::now() >= deadline)
-                {
-                    return Some(MoveAllOutcome {
-                        failed: 1,
-                        ..MoveAllOutcome::default()
-                    });
-                }
-                return None;
-            }
-        }
-    }
-    let display = claims::display_of(origins[0].window)?;
+    let (display, expected) = match claim_batch(&origins, bounds, still_valid) {
+        ClaimedBatch::Ready { display, expected } => (display, expected),
+        ClaimedBatch::Fallback => return None,
+        ClaimedBatch::Done(outcome) => return Some(outcome),
+    };
+    let claim_live =
+        |i: usize| claims::live_claim(origins[i].window) == Some((display, expected[i]));
     let current = |i: usize| {
         let id = origins[i].window;
         still_valid()
             && owns(pid, id, &windows[i])
-            && claims::display_of(id) == Some(display)
+            && claim_live(i)
             && cg::display_change_state() == layout
             && cg::display_bounds(display) == bounds
     };
-    let submit = |moves: &[Origin]| {
+    let valid = |i: usize| {
+        current(i)
+            && cg::listed(origins[i].window).is_none_or(|w| w.pid == pid)
+            && ax::is_trusted()
+            && !cg::screen_locked()
+    };
+    let serial_valid = |i: usize| {
+        let id = origins[i].window;
+        still_valid()
+            && owns(pid, id, &windows[i])
+            && claims::live_claim(id).is_some_and(|(d, _)| d == display)
+            && cg::display_change_state() == layout
+            && cg::display_bounds(display) == bounds
+            && cg::listed(id).is_none_or(|w| w.pid == pid)
+            && ax::is_trusted()
+            && !cg::screen_locked()
+    };
+    let submit = |moves: &[Origin], batch_valid: &dyn Fn() -> bool| {
         let listed = cg::listed_for_pid(pid);
-        if !still_valid()
+        if !batch_valid()
             || !app_turn::take(pid, What::Pointer)
             || !moves.iter().enumerate().all(|(i, origin)| {
                 current(i)
@@ -155,12 +273,19 @@ pub(super) fn move_hidden(
             || !app::is_hidden(pid)
             || !ax::is_trusted()
             || super::lock_shield_move_error().is_some()
-            || !still_valid()
+            || !batch_valid()
         {
             return false;
         }
-        // SAFETY: Origin matches SSWindowOrigin and the synchronous call borrows the slice.
-        unsafe { SSSubmitWindowOrigins(pid, moves.as_ptr(), moves.len()) }
+        let can_commit = || {
+            batch_valid()
+                && cg::display_change_state() == layout
+                && cg::display_bounds(display) == bounds
+                && app::is_hidden(pid)
+                && ax::is_trusted()
+                && !cg::screen_locked()
+        };
+        submit_origins(pid, moves, &can_commit)
     };
     let after = std::cell::OnceCell::new();
     let read = |i: usize| {
@@ -172,29 +297,25 @@ pub(super) fn move_hidden(
         let listed = after.get_or_init(|| cg::listed_for_pid(pid));
         Some((*listed.iter().find(|w| w.window == id)?, ax::frame(window)?))
     };
-    let valid = |i: usize| {
-        current(i)
-            && cg::listed(origins[i].window).is_none_or(|w| w.pid == pid)
-            && ax::is_trusted()
-            && !cg::screen_locked()
-    };
     let resize = |i: usize, frame: Rect| {
-        let size = CGSize::new(frame.width, frame.height);
-        let fitted = fitted_frame(bounds, size);
-        if (size.width, size.height) == (fitted.width, fitted.height) {
-            return Ok(());
+        if !current(i) {
+            return Err(MoveError::Cancelled);
         }
-        let window = &windows[i];
-        let allowed = || valid(i);
-        with_moves_direct_if(window, None, &allowed, || {
-            finish_size(window, size, fitted, &allowed)
-        })
+        resize_fitted(&windows[i], bounds, frame, &|| valid(i))
     };
-    let serial = |i: usize| move_element_into_if(&windows[i], bounds, &|| valid(i));
+    let serial = |i: usize| {
+        if !current(i) {
+            return Err(MoveError::Cancelled);
+        }
+        move_element_into_if(&windows[i], bounds, &|| serial_valid(i))
+    };
     Some(place(
-        pid,
-        &origins,
+        Batch {
+            pid,
+            origins: &origins,
+        },
         still_valid,
+        claim_live,
         submit,
         read,
         resize,
@@ -202,19 +323,27 @@ pub(super) fn move_hidden(
     ))
 }
 
-fn place(
+#[derive(Clone, Copy)]
+struct Batch<'a> {
     pid: i32,
-    origins: &[Origin],
+    origins: &'a [Origin],
+}
+
+fn place(
+    batch: Batch<'_>,
     still_valid: &dyn Fn() -> bool,
-    submit: impl FnOnce(&[Origin]) -> bool,
+    claim_live: impl Fn(usize) -> bool,
+    submit: impl FnOnce(&[Origin], &dyn Fn() -> bool) -> bool,
     read: impl Fn(usize) -> Option<(Listed, Rect)>,
     resize: impl Fn(usize, Rect) -> Result<(), MoveError>,
     mut ax: impl FnMut(usize) -> Result<(), MoveError>,
 ) -> MoveAllOutcome {
+    let Batch { pid, origins } = batch;
     if !still_valid() {
         return cancelled();
     }
-    let submitted = origins.len() >= 2 && submit(origins);
+    let all_claimed = || still_valid() && (0..origins.len()).all(&claim_live);
+    let submitted = origins.len() >= 2 && all_claimed() && submit(origins, &all_claimed);
     let mut verified = 0;
     let mut outcome = MoveAllOutcome::default();
     for (i, origin) in origins.iter().enumerate() {
@@ -222,12 +351,20 @@ fn place(
             outcome.cancelled = true;
             break;
         }
+        if !claim_live(i) {
+            outcome.failed += 1;
+            continue;
+        }
         let result = if submitted
             && let Some((listed, frame)) = read(i)
             && confirmed(pid, origin, listed, frame)
         {
             verified += 1;
-            resize(i, frame)
+            if !still_valid() || !claim_live(i) {
+                Err(MoveError::Cancelled)
+            } else {
+                resize(i, frame)
+            }
         } else {
             ax(i)
         };

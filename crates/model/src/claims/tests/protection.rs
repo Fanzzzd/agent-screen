@@ -22,6 +22,74 @@ fn transit_needs_the_same_exclusive_claims_across_the_probe() {
 }
 
 #[test]
+fn live_claim_rejects_until_move_ends_while_display_of_keeps_protection() {
+    let mut claims = Claims::new();
+    claims.add_display(3);
+    assert_eq!(claims.live_claim(7), None);
+    claims.begin_move(7);
+    claims.claim(7, 3);
+    let (display, before) = claims.live_claim(7).expect("active claim");
+    assert_eq!(display, 3);
+    assert_eq!(claims.display_of(7), Some(3));
+    assert_eq!(claims.generation_of(7), Some(before));
+
+    // Releasing while a move is active transitions to UntilMoveEnds:
+    // protection stays in display_of until end_move, but live_claim rejects it.
+    assert!(claims.release(7));
+    assert_eq!(claims.display_of(7), Some(3));
+    assert_eq!(claims.live_claim(7), None);
+    assert_eq!(claims.generation_of(7), None);
+
+    assert!(claims.end_move(7));
+    assert_eq!(claims.display_of(7), None);
+    assert_eq!(claims.live_claim(7), None);
+
+    // Removing the display while a move is active also clears live_claim.
+    claims.add_display(4);
+    claims.begin_move(8);
+    claims.claim(8, 4);
+    assert!(claims.live_claim(8).is_some());
+    assert!(claims.remove_display(4));
+    assert_eq!(claims.live_claim(8), None);
+    assert_eq!(claims.display_of(8), None);
+}
+
+#[test]
+fn a_display_going_takes_its_windows_claims_with_it() {
+    let mut claims = Claims::default();
+    claims.add_display(3);
+    claims.add_display(4);
+    claims.claim(7, 3);
+    claims.claim(8, 4);
+    assert!(claims.remove_display(3));
+    assert_eq!(
+        claims.to_json(),
+        r#"{"version":1,"displays":[4],"windows":[8]}"#
+    );
+    claims.release(8);
+    claims.remove_display(4);
+    assert!(claims.is_empty());
+}
+
+#[test]
+fn a_window_claimed_for_another_display_is_published_there() {
+    let mut state = Publication::new();
+    let writes = std::cell::Cell::new(0);
+    let write = |_: &Claims| -> Result<(), ()> {
+        writes.set(writes.get() + 1);
+        Ok(())
+    };
+    state.publish(false, |c| c.add_display(3), write).unwrap();
+    state.publish(false, |c| c.add_display(4), write).unwrap();
+    state.publish(false, |c| c.claim(7, 4), write).unwrap();
+    assert_eq!(writes.get(), 3);
+    // Home to display 3: the file reads the same, and isn't written.
+    state.publish(false, |c| c.claim(7, 3), write).unwrap();
+    assert_eq!(writes.get(), 3);
+    assert_eq!(state.published().display_of(7), Some(3));
+}
+
+#[test]
 fn unlocking_after_wake_keeps_the_wake_checks_on_the_same_layout() {
     let mut state = Publication::new();
     let write = |_: &Claims| Ok::<_, ()>(());

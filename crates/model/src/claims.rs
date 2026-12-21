@@ -148,12 +148,21 @@ impl Claims {
         }
     }
 
-    /// The generation of a window's claim, None when it isn't claimed.
-    pub fn generation_of(&self, window: u32) -> Option<u64> {
+    /// The display with an active (non-released) claim on `window`, and its
+    /// generation. None when unclaimed or held only `UntilMoveEnds`.
+    pub fn live_claim(&self, window: u32) -> Option<(u32, u64)> {
         match self.windows.get(&window)?.protection {
-            Protection::Claimed { generation, .. } => Some(generation),
+            Protection::Claimed {
+                display,
+                generation,
+            } => Some((display, generation)),
             Protection::Unclaimed | Protection::UntilMoveEnds { .. } => None,
         }
+    }
+
+    /// The generation of a window's claim, None when it isn't claimed.
+    pub fn generation_of(&self, window: u32) -> Option<u64> {
+        self.live_claim(window).map(|(_, generation)| generation)
     }
 
     /// Claim generations in window-id order, only if the display protects
@@ -760,40 +769,5 @@ mod tests {
             after_leaving(false, Some(still), &claimed, true),
             AfterLeaving::Keep
         );
-    }
-
-    #[test]
-    fn a_display_going_takes_its_windows_claims_with_it() {
-        let mut claims = Claims::default();
-        claims.add_display(3);
-        claims.add_display(4);
-        claims.claim(7, 3);
-        claims.claim(8, 4);
-        assert!(claims.remove_display(3));
-        assert_eq!(
-            claims.to_json(),
-            r#"{"version":1,"displays":[4],"windows":[8]}"#
-        );
-        claims.release(8);
-        claims.remove_display(4);
-        assert!(claims.is_empty());
-    }
-
-    #[test]
-    fn a_window_claimed_for_another_display_is_published_there() {
-        let mut state = Publication::new();
-        let writes = std::cell::Cell::new(0);
-        let write = |_: &Claims| -> Result<(), ()> {
-            writes.set(writes.get() + 1);
-            Ok(())
-        };
-        state.publish(false, |c| c.add_display(3), write).unwrap();
-        state.publish(false, |c| c.add_display(4), write).unwrap();
-        state.publish(false, |c| c.claim(7, 4), write).unwrap();
-        assert_eq!(writes.get(), 3);
-        // Home to display 3: the file reads the same, and isn't written.
-        state.publish(false, |c| c.claim(7, 3), write).unwrap();
-        assert_eq!(writes.get(), 3);
-        assert_eq!(state.published().display_of(7), Some(3));
     }
 }
