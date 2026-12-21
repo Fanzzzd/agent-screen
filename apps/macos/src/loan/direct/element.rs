@@ -217,17 +217,23 @@ impl Guard<'_> {
         ) {
             return Outcome::Refused(why);
         }
-        real_input::direct_click(at, click, objc2_core_graphics::CGEventFlags(0), || {
-            pointer_step_ok(
-                display,
-                area,
-                expected_area,
-                at,
-                Some(EndpointPids::host_only(window.pid)),
-                Some(window.window_id),
-                user_allowed,
-                auth,
-            )
-        })
+        real_input::direct_click(
+            at,
+            click,
+            objc2_core_graphics::CGEventFlags(0),
+            auth,
+            || {
+                pointer_step_ok(
+                    display,
+                    area,
+                    expected_area,
+                    at,
+                    Some(EndpointPids::host_only(window.pid)),
+                    Some(window.window_id),
+                    user_allowed,
+                    auth,
+                )
+            },
+        )
     }
 }

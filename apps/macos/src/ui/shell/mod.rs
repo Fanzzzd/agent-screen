@@ -166,6 +166,10 @@ pub(crate) struct Shell {
     real_saved: Option<crate::mac::real_input::Saved>,
     loan_running: bool,
     loan_lock_id: Option<crate::mac::armed_hold::LockId>,
+    /// `armed_hold::emergency_seq()` captured when the current grant opened;
+    /// any advance blocks fresh lock acquisition or queued loan dispatch before
+    /// the async `StopChord` / `LockTimedOut` notification reaches the main thread.
+    grant_emergency_seq: Option<u64>,
     restoring: bool,
     /// The first loan of a grant waits for the user's hand to rest; a
     /// check is set for the moment it will have.

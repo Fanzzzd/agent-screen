@@ -482,6 +482,7 @@ impl Run<'_> {
             to,
             button,
             objc2_core_graphics::CGEventFlags(flags),
+            self.auth,
             source_pid,
             |pt, phase| self.drag_step_ok(from, to, pt, phase),
             || self.source_allowed(source_pid, source_pids),
@@ -561,10 +562,16 @@ pub(super) fn execute_direct(
     };
     match direct.action {
         DirectAction::Click { at, click, flags } => run.pointer(at, |step| {
-            real_input::direct_click(at, click, objc2_core_graphics::CGEventFlags(flags), step)
+            real_input::direct_click(
+                at,
+                click,
+                objc2_core_graphics::CGEventFlags(flags),
+                auth,
+                step,
+            )
         }),
         DirectAction::Move { at, flags } => run.pointer(at, |step| {
-            real_input::direct_move(at, objc2_core_graphics::CGEventFlags(flags), step)
+            real_input::direct_move(at, objc2_core_graphics::CGEventFlags(flags), auth, step)
         }),
         DirectAction::Drag {
             from,
@@ -573,15 +580,23 @@ pub(super) fn execute_direct(
             flags,
         } => run.drag(from, to, button, flags),
         DirectAction::Scroll { at, delta, flags } => run.pointer(at, |step| {
-            real_input::direct_scroll(at, delta, objc2_core_graphics::CGEventFlags(flags), step)
+            real_input::direct_scroll(
+                at,
+                delta,
+                objc2_core_graphics::CGEventFlags(flags),
+                auth,
+                step,
+            )
         }),
-        DirectAction::Type { text } => run.keyboard(|step| real_input::direct_type(&text, step)),
+        DirectAction::Type { text } => {
+            run.keyboard(|step| real_input::direct_type(&text, auth, step))
+        }
         DirectAction::Key { chords, .. } => {
-            run.keyboard(|step| real_input::direct_key(&chords, step))
+            run.keyboard(|step| real_input::direct_key(&chords, auth, step))
         }
         DirectAction::HoldKey {
             chord, duration_ms, ..
-        } => run.keyboard(|step| real_input::direct_hold_key(chord, duration_ms, step)),
+        } => run.keyboard(|step| real_input::direct_hold_key(chord, duration_ms, auth, step)),
         DirectAction::Element {
             token,
             window,

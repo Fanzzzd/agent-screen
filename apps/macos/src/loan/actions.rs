@@ -164,6 +164,7 @@ pub(super) fn execute_click(
         click.at,
         click.click,
         objc2_core_graphics::CGEventFlags(click.flags),
+        auth,
         &real_input::Checks {
             loan: || check_containment(display, area, auth, || None),
             veto: |before_right_down: Option<&[Listed]>| {
@@ -207,6 +208,7 @@ pub(super) fn execute_menu_item(
         item.target,
         area,
         &item.path,
+        auth,
         &real_input::Checks {
             loan: || check_containment(display, area, auth, || None),
             veto: |at| {
@@ -315,6 +317,7 @@ pub(super) fn execute_drag(
         plan.from,
         plan.to,
         objc2_core_graphics::CGEventFlags(plan.flags),
+        auth,
         &real_input::Checks {
             loan: || check_containment(display, area, auth, || None),
             veto: |at| {

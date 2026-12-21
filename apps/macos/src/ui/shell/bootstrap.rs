@@ -491,6 +491,7 @@ impl Shell {
             real_saved: None,
             loan_running: false,
             loan_lock_id: None,
+            grant_emergency_seq: None,
             quiet_check: false,
             mode_opening: false,
             mode_opened: false,

@@ -168,11 +168,18 @@ fn recover_mouse<G: std::ops::DerefMut<Target = PointerTurn>>(
     }
 }
 
-pub(crate) fn detach_mouse() -> Result<Detached, &'static str> {
-    lock_turn().try_detach(|connected| {
-        CGAssociateMouseAndMouseCursorPosition(connected) == CGError::Success
-    })?;
-    Ok(Detached)
+/// Detach the hardware mouse from the cursor only while `valid()` holds,
+/// serialized against emergency mouse reassociation under `armed_hold::MOUSE_GATE`.
+pub(crate) fn detach_mouse_if(valid: impl FnOnce() -> bool) -> Result<Detached, &'static str> {
+    crate::mac::armed_hold::with_mouse_gate(|| {
+        if !valid() {
+            return Err("the loan was cancelled");
+        }
+        lock_turn().try_detach(|connected| {
+            CGAssociateMouseAndMouseCursorPosition(connected) == CGError::Success
+        })?;
+        Ok(Detached)
+    })
 }
 
 pub(crate) fn try_cursor_guard_turn<R>(f: impl FnOnce() -> R) -> Option<R> {

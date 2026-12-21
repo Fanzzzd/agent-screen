@@ -167,8 +167,13 @@ impl Shell {
                             cx.notify();
                             granted
                         });
-                        if granted && let Some(saved) = saved {
-                            shell.real_saved.get_or_insert(saved);
+                        if granted {
+                            shell
+                                .grant_emergency_seq
+                                .get_or_insert_with(crate::mac::armed_hold::emergency_seq);
+                            if let Some(saved) = saved {
+                                shell.real_saved.get_or_insert(saved);
+                            }
                         }
                         shell.drive_queue(cx);
                         shell.sync_card(cx);
@@ -243,6 +248,7 @@ impl Shell {
             return;
         }
         if !granted {
+            self.grant_emergency_seq = None;
             self.sync_glow(cx);
             self.sync_bar(false, cx);
             // A disabled observer revoked the previous grant. Restore the
@@ -253,6 +259,9 @@ impl Shell {
                 real_input::recover_observer();
                 self.open_by_mode(cx);
             }
+            return;
+        }
+        if self.abort_if_emergency_stopped(cx) {
             return;
         }
         self.mode_waiting = None;
@@ -315,8 +324,38 @@ impl Shell {
         self.start_next_loan(cx);
     }
 
+    fn grant_emergency_stopped(&self) -> bool {
+        self.grant_emergency_seq
+            .is_some_and(|seq| crate::mac::armed_hold::emergency_seq() != seq)
+    }
+
+    fn abort_if_emergency_stopped(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.grant_emergency_stopped() {
+            return false;
+        }
+        tracing::warn!(
+            "input queue: emergency unlock fired before main-thread notification; stopping grant"
+        );
+        if let Some(id) = self.loan_lock_id.take() {
+            crate::mac::armed_hold::unlock_id(id);
+        }
+        self.core.update(cx, |core, cx| {
+            core.input_queue.stop();
+            cx.notify();
+        });
+        self.drive_queue(cx);
+        true
+    }
+
     fn start_next_loan(&mut self, cx: &mut Context<Self>) {
         use crate::mac::real_input;
+        if self.abort_if_emergency_stopped(cx) {
+            return;
+        }
+        let grant_emg_seq = self
+            .grant_emergency_seq
+            .get_or_insert_with(crate::mac::armed_hold::emergency_seq);
+        let grant_emg_seq = *grant_emg_seq;
         let loan = self.core.update(cx, |core, cx| {
             let loan = core.input_queue.start_loan();
             let display = loan
@@ -342,7 +381,9 @@ impl Shell {
             .real_saved
             .as_ref()
             .and_then(real_input::Saved::pointer);
-        let lock_id = match acquire_loan_lock(
+        let lock_id = match super::input_grants::acquire_loan_lock(
+            grant_emg_seq,
+            crate::mac::armed_hold::emergency_seq(),
             self.loan_lock_id,
             crate::mac::armed_hold::is_lock_active,
             || match mode_grant {
@@ -359,16 +400,24 @@ impl Shell {
             Err(why) => {
                 self.loan_lock_id = None;
                 tracing::warn!(
-                    "input queue: input lock could not start for request {id}; failing closed"
+                    "input queue: input lock refused for request {id} ({why}); failing closed"
                 );
                 self.core.update(cx, |core, cx| {
                     core.input_queue.finish_loan(id, Some(why.into()), false);
                     cx.notify();
                 });
-                if mode_grant.is_some() {
-                    self.mode_blocked(agent_screen_model::autonomy::Blocker::ArmedHold, cx);
+                if self.grant_emergency_stopped() {
+                    self.core.update(cx, |core, cx| {
+                        core.input_queue.stop();
+                        cx.notify();
+                    });
+                    self.drive_queue(cx);
+                } else {
+                    if mode_grant.is_some() {
+                        self.mode_blocked(agent_screen_model::autonomy::Blocker::ArmedHold, cx);
+                    }
+                    self.revoke_input(cx);
                 }
-                self.revoke_input(cx);
                 return;
             }
         };
@@ -403,6 +452,7 @@ impl Shell {
     ) {
         use crate::mac::real_input;
         let loan_lock_id = self.loan_lock_id.take();
+        self.grant_emergency_seq = None;
         // Keep observing through restoration: a user touch during
         // cleanup must prevent restoring over their new action.
         // When an Ask grant ran only direct User Display input and the
@@ -565,8 +615,13 @@ impl Shell {
                             });
                         (outcome, popup)
                     };
-                    crate::loan::run_gated(auth, detach, real_input::detach_mouse, run)
-                        .unwrap_or_else(|why| (Outcome::Refused(why), None))
+                    crate::loan::run_gated(
+                        auth,
+                        detach,
+                        || real_input::detach_mouse_if(|| auth.valid()),
+                        run,
+                    )
+                    .unwrap_or_else(|why| (Outcome::Refused(why), None))
                 })
                 .await;
             this.update(cx, |shell, cx| {
@@ -583,13 +638,19 @@ impl Shell {
                 } else {
                     tracing::info!("input queue: request {id} completed");
                 }
+                let emergency_stopped = shell.grant_emergency_stopped();
                 let held = shell.core.update(cx, |core, cx| {
-                    if real_input::touched() && core.input_queue.queue.grant().is_some() {
+                    if emergency_stopped && core.input_queue.queue.grant().is_some() {
+                        core.input_queue.stop();
+                    } else if real_input::touched() && core.input_queue.queue.grant().is_some() {
                         core.input_queue.revoke();
                     }
-                    let held = popup.filter(|(pid, popup, _)| {
-                        core.input_queue.popup_opened(id, *pid, *popup)
-                    });
+                    let held = (!emergency_stopped)
+                        .then_some(popup)
+                        .flatten()
+                        .filter(|(pid, popup, _)| {
+                            core.input_queue.popup_opened(id, *pid, *popup)
+                        });
                     core.input_queue.finish_loan(id, failure, sent);
                     cx.notify();
                     held
@@ -670,41 +731,5 @@ impl Shell {
             }
         })
         .detach();
-    }
-}
-
-fn acquire_loan_lock(
-    existing: Option<crate::mac::armed_hold::LockId>,
-    is_active: impl FnOnce(crate::mac::armed_hold::LockId) -> bool,
-    start: impl FnOnce() -> Option<crate::mac::armed_hold::LockId>,
-) -> Result<crate::mac::armed_hold::LockId, &'static str> {
-    if let Some(id) = existing.filter(|&id| is_active(id)) {
-        return Ok(id);
-    }
-    start().ok_or("the input lock could not start, so nothing was sent")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::acquire_loan_lock;
-    use crate::mac::armed_hold::LockId;
-
-    #[test]
-    fn loan_lock_fails_closed_when_acquisition_fails() {
-        let err = acquire_loan_lock(None, |_| false, || None).unwrap_err();
-        assert!(err.contains("input lock could not start"), "{err}");
-
-        let stale = LockId::for_test(1);
-        assert!(acquire_loan_lock(Some(stale), |_| false, || None).is_err());
-
-        let fresh = LockId::for_test(2);
-        assert_eq!(
-            acquire_loan_lock(Some(stale), |_| false, || Some(fresh)),
-            Ok(fresh)
-        );
-        assert_eq!(
-            acquire_loan_lock(Some(fresh), |_| true, || panic!("must reuse active lock")),
-            Ok(fresh)
-        );
     }
 }

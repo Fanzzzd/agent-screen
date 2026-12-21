@@ -7,7 +7,7 @@
 mod actions;
 mod direct;
 
-use crate::mac::armed_hold::LockId;
+use crate::mac::armed_hold::LoanGate;
 use crate::mac::real_input::{self, Outcome};
 use crate::mac::{app_turn, ax, cg, input};
 use crate::model::{DisplayId, Rect, WindowTarget};
@@ -18,7 +18,7 @@ use agent_screen_model::input_queue::Plan;
 use direct::execute_direct;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 static DIRECT_ELEMENTS: Mutex<BTreeMap<u64, ax::Sendable>> = Mutex::new(BTreeMap::new());
 static NEXT_DIRECT_ELEMENT: AtomicU64 = AtomicU64::new(1);
@@ -58,17 +58,7 @@ pub(crate) fn resolve_user_display_target(
 
 /// Authorization tying a running Input Loan to both the queue's cancellation
 /// flag and the exact hard input lock generation (`LockId`).
-#[derive(Clone, Copy)]
-pub(crate) struct LoanAuth<'a> {
-    pub(crate) ok: &'a AtomicBool,
-    pub(crate) lock_id: LockId,
-}
-
-impl LoanAuth<'_> {
-    pub(crate) fn valid(self) -> bool {
-        self.ok.load(Ordering::SeqCst) && crate::mac::armed_hold::is_lock_active(self.lock_id)
-    }
-}
+pub(crate) type LoanAuth<'a> = LoanGate<'a>;
 
 /// Gate mouse detach and loan execution on `auth`: refuses to detach if already
 /// cancelled/unlocked, and re-checks immediately after detaching so an
@@ -202,6 +192,7 @@ pub(crate) fn execute(
 mod tests {
     use super::*;
     use std::cell::Cell;
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn run_gated_blocks_detach_and_work_after_cancellation() {

@@ -52,8 +52,16 @@ enum State {
 static STATE: Mutex<State> = Mutex::new(State::Idle);
 /// Serializes `CGEvent::tap_enable` / `tap_is_enabled` IPC outside `STATE` so
 /// concurrent unlock and relock calls can never leave the tap out of sync with
-/// `LOCKED`.
+/// `LOCKED`. Leaf lock: never nests with `STATE`, `POST_GATE`, `MOUSE_GATE`,
+/// or `real_input::TURN`.
 static TAP_CTRL: Mutex<()> = Mutex::new(());
+static TAP_SYNC_PENDING: AtomicBool = AtomicBool::new(false);
+/// Serializes final authorization verification + `CGEvent::post` for real
+/// mouse/gesture/direct posts against emergency unlock teardown. Leaf lock.
+static POST_GATE: Mutex<()> = Mutex::new(());
+/// Serializes `detach_mouse_if` (`MOUSE_GATE` -> `TURN`) against emergency
+/// `force_associate_mouse` (no `TURN`), independent of `STATE` and `TAP_CTRL`.
+static MOUSE_GATE: Mutex<()> = Mutex::new(());
 static NEXT: AtomicU64 = AtomicU64::new(1);
 static LOCKED: AtomicBool = AtomicBool::new(false);
 static ACTIVE_LOCK_ID: AtomicU64 = AtomicU64::new(0);
@@ -122,6 +130,39 @@ fn state() -> parking_lot::MutexGuard<'static, State> {
 
 pub(crate) fn locked() -> bool {
     LOCKED.load(Ordering::Acquire)
+}
+
+/// Lock-free authorization handle tying a running Input Loan to both its
+/// queue cancellation flag and its exact hard input lock generation (`LockId`).
+#[derive(Clone, Copy)]
+pub(crate) struct LoanGate<'a> {
+    pub(crate) ok: &'a AtomicBool,
+    pub(crate) lock_id: LockId,
+}
+
+impl LoanGate<'_> {
+    pub(crate) fn valid(self) -> bool {
+        self.ok.load(Ordering::SeqCst) && is_lock_active(self.lock_id)
+    }
+
+    /// Atomically verify authorization and post under `POST_GATE` so emergency
+    /// unlock (`StopChord` / dead-man timeout) can never race between the
+    /// final check and `CGEvent::post`.
+    pub(crate) fn post(self, send: impl FnOnce()) -> bool {
+        let _gate = POST_GATE.lock();
+        if !self.valid() {
+            return false;
+        }
+        send();
+        true
+    }
+}
+
+/// Serialize mouse detach and emergency mouse reassociation without touching
+/// `STATE` or `TAP_CTRL`.
+pub(in crate::mac) fn with_mouse_gate<R>(f: impl FnOnce() -> R) -> R {
+    let _gate = MOUSE_GATE.lock();
+    f()
 }
 
 /// Lock-free check that `id` is still the active hard input lock generation.
@@ -221,6 +262,33 @@ pub(super) fn sync_tap_enabled(tap: &CFMachPort) -> bool {
         CGEvent::tap_is_enabled(tap)
     } else {
         false
+    }
+}
+
+/// Best-effort non-blocking tap disable for emergency unlock: if another thread
+/// is stalled inside `TAP_CTRL` (e.g., `enable_tap` WindowServer IPC), never
+/// block emergency recovery; schedule at most one background sync instead.
+fn disable_tap_nonblocking(tap: &CFMachPort) {
+    if let Some(_ctrl) = TAP_CTRL.try_lock() {
+        let want = LOCKED.load(Ordering::Acquire);
+        CGEvent::tap_enable(tap, want);
+        return;
+    }
+    if TAP_SYNC_PENDING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        let spawned = std::thread::Builder::new()
+            .name("armed-hold-tap-sync".into())
+            .spawn(|| {
+                TAP_SYNC_PENDING.store(false, Ordering::Release);
+                if let Some(tap) = TAP.get() {
+                    let _ = sync_tap_enabled(&tap.0);
+                }
+            });
+        if spawned.is_err() {
+            TAP_SYNC_PENDING.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -361,6 +429,7 @@ fn start_lock_inner(
         || true,
         |id| super::real_input::start_hold(id.raw(), borrow),
         || sync_tap_enabled(&tap.0),
+        snapshot_prelock,
         || {
             let _ = sync_tap_enabled(&tap.0);
         },
@@ -369,7 +438,7 @@ fn start_lock_inner(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal seam separates watchdog check, PointerTurn registration, and tap IPC for deterministic tests"
+    reason = "internal seam separates watchdog check, PointerTurn registration, pre-tap refresh, and tap IPC for deterministic tests"
 )]
 fn start_lock_with(
     mode: Mode,
@@ -380,6 +449,7 @@ fn start_lock_with(
     watchdog_ready: impl FnOnce() -> bool,
     register_turn: impl FnOnce(LockId) -> bool,
     enable_tap: impl FnOnce() -> bool,
+    post_enable_snapshot: impl FnOnce() -> (u32, Modifiers),
     sync_tap_after_rollback: impl FnOnce(),
 ) -> Option<LockId> {
     if !watchdog_ready() {
@@ -452,11 +522,54 @@ fn start_lock_with(
         tracing::warn!("input lock: the tap didn't turn on or lock expired during setup; no grant");
         return None;
     }
+    // Union hardware buttons/modifiers held right after tap activation so any
+    // press landing between the initial snapshot and tap enable still releases.
+    let (live_buttons, live_mods) = post_enable_snapshot();
+    {
+        let mut s = state();
+        let State::Locked {
+            id: current, lock, ..
+        } = &mut *s
+        else {
+            drop(s);
+            sync_tap_after_rollback();
+            return None;
+        };
+        if *current != id {
+            drop(s);
+            sync_tap_after_rollback();
+            return None;
+        }
+        lock.union_post_enable(live_buttons, live_mods);
+        update_held_stop_mods(lock.held_mods());
+    }
     tracing::info!("input lock: on ({}, max {cap_ms} ms)", mode.as_str());
     Some(id)
 }
 
 pub(super) fn unlock_matching(only_id: Option<LockId>, emergency: bool) -> bool {
+    unlock_matching_with(
+        only_id,
+        emergency,
+        super::real_input::force_associate_mouse,
+        |emerg| {
+            if let Some(tap) = TAP.get() {
+                if emerg {
+                    disable_tap_nonblocking(&tap.0);
+                } else {
+                    let _ = sync_tap_enabled(&tap.0);
+                }
+            }
+        },
+    )
+}
+
+fn unlock_matching_with(
+    only_id: Option<LockId>,
+    emergency: bool,
+    reassociate_mouse: impl FnOnce(),
+    sync_tap: impl FnOnce(bool),
+) -> bool {
     let taken = {
         let mut s = state();
         match &*s {
@@ -486,22 +599,25 @@ pub(super) fn unlock_matching(only_id: Option<LockId>, emergency: bool) -> bool 
         id, lock, started, ..
     }) = taken
     else {
-        if only_id.is_none()
-            && let Some(tap) = TAP.get()
-        {
-            let _ = sync_tap_enabled(&tap.0);
+        if only_id.is_none() {
+            sync_tap(emergency);
         }
         return false;
     };
-    if let Some(tap) = TAP.get() {
-        let _ = sync_tap_enabled(&tap.0);
+    if emergency {
+        // Barrier against in-flight real_input event posts: once this returns,
+        // no worker can observe valid auth and post a new mouse/gesture event.
+        {
+            let _post = POST_GATE.lock();
+        }
+        // Reassociate hardware mouse BEFORE touching TAP_CTRL so a stalled
+        // enable_tap IPC can never delay pointer recovery.
+        with_mouse_gate(reassociate_mouse);
     }
     wake_watchdog();
-    if emergency {
-        super::real_input::force_associate_mouse();
-    }
     super::real_input::drained(id.raw());
     super::real_input::clear_held_user_buttons();
+    sync_tap(emergency);
     let events = lock.swallowed_events();
     let stats = Stats {
         events,
@@ -535,6 +651,7 @@ pub(crate) fn test_start_lock(mode: Mode) -> LockId {
         || true,
         |_| true,
         || true,
+        || (0, Modifiers::empty()),
         || {},
     )
     .expect("test lock starts")

@@ -1,9 +1,9 @@
 use super::tap::handle_seen;
 use super::{
-    ACTIVE_LOCK_ID, HoldBudget, LOCKED, State, TEST_LOCK, WATCHDOG_EPOCH, bind_loan, emergency_seq,
-    ensure_watchdog_with, held, held_stop_mods, hold_active_with, hold_budget, is_lock_active,
-    locked, post_while_armed_with, start_lock_with, state, unlock, unlock_id, unlock_matching,
-    within_hold_budget,
+    ACTIVE_LOCK_ID, HoldBudget, LOCKED, LoanGate, State, TAP_CTRL, TEST_LOCK, WATCHDOG_EPOCH,
+    bind_loan, emergency_seq, ensure_watchdog_with, held, held_stop_mods, hold_active_with,
+    hold_budget, is_lock_active, locked, post_while_armed_with, start_lock_with, state, unlock,
+    unlock_id, unlock_matching, unlock_matching_with, with_mouse_gate, within_hold_budget,
 };
 use crate::mac::real_input::{self, TAG as REAL_INPUT_TAG};
 use agent_screen_model::autonomy::Mode;
@@ -14,6 +14,10 @@ use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+fn no_held() -> (u32, Modifiers) {
+    (0, Modifiers::empty())
+}
 
 fn reset() {
     let _ = unlock_matching(None, false);
@@ -38,6 +42,7 @@ fn swallows_in_lock_events_without_dirtying_user_buttons_or_seq() {
         || true,
         |_| true,
         || true,
+        no_held,
         || {},
     )
     .expect("lock starts");
@@ -100,6 +105,7 @@ fn passes_prelock_releases_and_preserves_non_modifier_flags() {
         || true,
         |_| true,
         || true,
+        no_held,
         || {},
     )
     .expect("lock starts");
@@ -168,6 +174,7 @@ fn stop_chord_unlocks_immediately_and_swallows_the_chord_event() {
         || true,
         |_| true,
         || true,
+        no_held,
         || {},
     )
     .expect("lock starts");
@@ -197,6 +204,7 @@ fn dead_man_expiry_unlocks_and_swallows_boundary_event() {
         || true,
         |_| true,
         || true,
+        no_held,
         || {},
     )
     .expect("lock starts");
@@ -222,6 +230,7 @@ fn rollback_and_turn_refusal_never_leave_lock_active() {
             || true,
             |_| false,
             || true,
+            no_held,
             || {},
         )
         .is_none()
@@ -239,6 +248,7 @@ fn rollback_and_turn_refusal_never_leave_lock_active() {
             || true,
             |_| true,
             || false,
+            no_held,
             || synced = true,
         )
         .is_none()
@@ -255,6 +265,7 @@ fn rollback_and_turn_refusal_never_leave_lock_active() {
         || true,
         |_| true,
         || true,
+        no_held,
         || {},
     )
     .expect("lock starts");
@@ -287,6 +298,7 @@ fn emergency_unlock_synchronously_cancels_loan_and_blocks_detach_or_post() {
         || true,
         |_| true,
         || true,
+        no_held,
         || {},
     )
     .expect("lock starts");
@@ -326,6 +338,7 @@ fn emergency_unlock_synchronously_cancels_loan_and_blocks_detach_or_post() {
         || true,
         |_| true,
         || true,
+        no_held,
         || {},
     )
     .expect("new lock starts");
@@ -363,6 +376,7 @@ fn watchdog_is_mandatory_retryable_and_woken_before_tap_ipc() {
             || false,
             |_| panic!("must not register turn without watchdog"),
             || panic!("must not enable tap without watchdog"),
+            no_held,
             || {},
         )
         .is_none()
@@ -384,6 +398,7 @@ fn watchdog_is_mandatory_retryable_and_woken_before_tap_ipc() {
             woken_before_ipc = WATCHDOG_EPOCH.load(Ordering::Acquire) > epoch_before;
             true
         },
+        no_held,
         || {},
     )
     .expect("lock starts");
@@ -405,6 +420,7 @@ fn watchdog_is_mandatory_retryable_and_woken_before_tap_ipc() {
             assert!(unlock_matching(None, true));
             true
         },
+        no_held,
         || rolled_back_tap = true,
     );
     assert!(expired_mid_ipc.is_none());
@@ -426,6 +442,7 @@ fn prelock_autorepeat_and_expiry_boundary_never_drop_key_release() {
         || true,
         |_| true,
         || true,
+        no_held,
         || {},
     )
     .expect("lock starts");
@@ -449,9 +466,196 @@ fn prelock_autorepeat_and_expiry_boundary_never_drop_key_release() {
         || true,
         |_| true,
         || true,
+        no_held,
         || {},
     )
     .expect("expired lock starts");
     assert!(!handle_seen(CGEventType::KeyUp, &pre_up));
     assert!(!locked());
+}
+
+#[test]
+fn emergency_unlock_reassociates_without_waiting_on_stalled_tap_ctrl() {
+    let _g = TEST_LOCK.lock();
+    reset();
+
+    let id = start_lock_with(
+        Mode::Yolo,
+        MAX_LOCK_MS,
+        None,
+        0,
+        Modifiers::empty(),
+        || true,
+        |_| true,
+        || true,
+        no_held,
+        || {},
+    )
+    .expect("lock starts");
+    let loan_ok = Arc::new(AtomicBool::new(true));
+    assert!(bind_loan(id, &loan_ok));
+
+    // Hold TAP_CTRL on this thread to simulate a stalled enable_tap IPC.
+    let _stalled_ipc = TAP_CTRL.lock();
+    let reassociated = Arc::new(AtomicBool::new(false));
+    let reassociated_flag = Arc::clone(&reassociated);
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+    std::thread::spawn(move || {
+        let unlocked = unlock_matching_with(
+            Some(id),
+            true,
+            || {
+                reassociated_flag.store(true, Ordering::SeqCst);
+            },
+            |emerg| {
+                assert!(emerg);
+                assert!(TAP_CTRL.try_lock().is_none());
+            },
+        );
+        done_tx.send(unlocked).ok();
+    });
+    assert!(
+        done_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("emergency unlock must not block on stalled TAP_CTRL")
+    );
+    assert!(reassociated.load(Ordering::SeqCst));
+    assert!(!loan_ok.load(Ordering::SeqCst));
+    assert!(!is_lock_active(id));
+}
+
+#[test]
+fn mouse_gate_and_post_gate_serialize_worker_against_emergency_unlock() {
+    let _g = TEST_LOCK.lock();
+    reset();
+
+    // 1. Worker enters MOUSE_GATE first -> Stop reassociates strictly AFTER detach.
+    let id = start_lock_with(
+        Mode::Yolo,
+        MAX_LOCK_MS,
+        None,
+        0,
+        Modifiers::empty(),
+        || true,
+        |_| true,
+        || true,
+        no_held,
+        || {},
+    )
+    .expect("lock starts");
+    let loan_ok = Arc::new(AtomicBool::new(true));
+    assert!(bind_loan(id, &loan_ok));
+
+    let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let (in_detach_tx, in_detach_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let order_w = Arc::clone(&order);
+    let ok_w = Arc::clone(&loan_ok);
+    let worker = std::thread::spawn(move || {
+        with_mouse_gate(|| {
+            let gate = LoanGate {
+                ok: &ok_w,
+                lock_id: id,
+            };
+            assert!(gate.valid());
+            in_detach_tx.send(()).ok();
+            std::thread::sleep(Duration::from_millis(25));
+            order_w.lock().push("detach");
+        });
+    });
+    in_detach_rx.recv().unwrap();
+    let order_s = Arc::clone(&order);
+    assert!(unlock_matching_with(
+        Some(id),
+        true,
+        || order_s.lock().push("reassociate"),
+        |_| {},
+    ));
+    worker.join().unwrap();
+    assert_eq!(*order.lock(), vec!["detach", "reassociate"]);
+
+    // 2. Worker inside POST_GATE finishes before Stop returns; later post is blocked.
+    let id2 = start_lock_with(
+        Mode::Yolo,
+        MAX_LOCK_MS,
+        None,
+        0,
+        Modifiers::empty(),
+        || true,
+        |_| true,
+        || true,
+        no_held,
+        || {},
+    )
+    .expect("lock 2 starts");
+    let loan_ok2 = Arc::new(AtomicBool::new(true));
+    assert!(bind_loan(id2, &loan_ok2));
+
+    let post_order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let (in_post_tx, in_post_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let post_order_w = Arc::clone(&post_order);
+    let ok_w2 = Arc::clone(&loan_ok2);
+    let poster = std::thread::spawn(move || {
+        let gate = LoanGate {
+            ok: &ok_w2,
+            lock_id: id2,
+        };
+        assert!(gate.post(|| {
+            in_post_tx.send(()).ok();
+            std::thread::sleep(Duration::from_millis(25));
+            post_order_w.lock().push("in_flight_post");
+        }));
+    });
+    in_post_rx.recv().unwrap();
+    assert!(unlock_matching_with(Some(id2), true, || {}, |_| {}));
+    post_order.lock().push("stop_returned");
+    poster.join().unwrap();
+    assert_eq!(*post_order.lock(), vec!["in_flight_post", "stop_returned"]);
+
+    // Any post attempt after Stop returns is synchronously rejected.
+    let gate = LoanGate {
+        ok: &loan_ok2,
+        lock_id: id2,
+    };
+    let mut posted_after = false;
+    assert!(!gate.post(|| posted_after = true));
+    assert!(!posted_after);
+}
+
+#[test]
+fn pre_tap_press_union_passes_release_without_sticking() {
+    let _g = TEST_LOCK.lock();
+    reset();
+
+    let saved = (222.0, 333.0);
+    // Initial snapshot saw nothing held; button 0 and Shift were pressed
+    // between snapshot and enable_tap() activation.
+    let id = start_lock_with(
+        Mode::Auto,
+        MAX_LOCK_MS,
+        Some(saved),
+        0,
+        Modifiers::empty(),
+        || true,
+        |_| true,
+        || true,
+        || (1_u32 << 0, Modifiers::SHIFT),
+        || {},
+    )
+    .expect("lock starts");
+
+    let up = CGEvent::new_mouse_event(
+        None,
+        CGEventType::LeftMouseUp,
+        CGPoint::new(900.0, 900.0),
+        CGMouseButton::Left,
+    )
+    .unwrap();
+    assert!(!handle_seen(CGEventType::LeftMouseUp, &up));
+    let loc = CGEvent::location(Some(&up));
+    assert!((loc.x - saved.0).abs() < 0.01 && (loc.y - saved.1).abs() < 0.01);
+
+    let shift_up = CGEvent::new_keyboard_event(None, 56, false).unwrap();
+    CGEvent::set_flags(Some(&shift_up), CGEventFlags::empty());
+    assert!(!handle_seen(CGEventType::FlagsChanged, &shift_up));
+    unlock_id(id);
 }

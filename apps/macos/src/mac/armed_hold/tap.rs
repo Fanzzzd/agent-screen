@@ -91,6 +91,16 @@ pub(super) fn install() -> Option<Tap> {
     tap
 }
 
+fn modifier_from_keycode(keycode: u16) -> Modifiers {
+    match keycode {
+        54 | 55 => Modifiers::COMMAND,
+        56 | 60 => Modifiers::SHIFT,
+        58 | 61 => Modifiers::OPTION,
+        59 | 62 => Modifiers::CONTROL,
+        _ => Modifiers::empty(),
+    }
+}
+
 fn button_slot(kind: CGEventType, cg: &CGEvent) -> u8 {
     match kind {
         CGEventType::LeftMouseDown | CGEventType::LeftMouseUp => 0,
@@ -132,7 +142,15 @@ fn classify(kind: CGEventType, cg: &CGEvent) -> LockEvent {
             LockEvent::KeyUp { keycode }
         }
         CGEventType::FlagsChanged => {
-            LockEvent::Modifiers(Modifiers::from_bits_truncate(CGEvent::flags(Some(cg)).0))
+            let keycode = u16::try_from(CGEvent::integer_value_field(
+                Some(cg),
+                CGEventField::KeyboardEventKeycode,
+            ))
+            .unwrap_or(u16::MAX);
+            LockEvent::Modifiers {
+                mods: Modifiers::from_bits_truncate(CGEvent::flags(Some(cg)).0),
+                changed: modifier_from_keycode(keycode),
+            }
         }
         CGEventType::LeftMouseDown | CGEventType::RightMouseDown | CGEventType::OtherMouseDown => {
             LockEvent::MouseDown {
@@ -225,7 +243,7 @@ pub(super) fn handle_seen(kind: CGEventType, cg: &CGEvent) -> bool {
             false
         }
         LockAction::Swallow => {
-            if matches!(ev, LockEvent::Modifiers(_)) {
+            if matches!(ev, LockEvent::Modifiers { .. }) {
                 update_held_stop_mods(held_mods);
             }
             crate::mac::real_input::note_user_activity();

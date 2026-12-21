@@ -107,23 +107,62 @@ fn begin_session(loan: Option<i32>) -> Result<(SessionTurn, CFRetained<CGEventSo
     Ok((session, source))
 }
 
-fn begin_poster(loan: Option<i32>, flags: CGEventFlags) -> Result<(SessionTurn, Poster), Outcome> {
+fn begin_poster(
+    loan: Option<i32>,
+    flags: CGEventFlags,
+    gate: super::armed_hold::LoanGate<'_>,
+) -> Result<(SessionTurn, Poster<'_>), Outcome> {
     let (session, source) = begin_session(loan)?;
     Ok((
         session,
         Poster {
             source: Some(source),
             flags,
+            gate,
         },
     ))
 }
 
-struct Poster {
-    source: Option<CFRetained<CGEventSource>>,
-    flags: CGEventFlags,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PostError {
+    Create,
+    Cancelled,
 }
 
-impl Poster {
+impl PostError {
+    fn reason(self, create_err: &'static str) -> &'static str {
+        match self {
+            Self::Create => create_err,
+            Self::Cancelled => "the loan was cancelled",
+        }
+    }
+
+    fn outcome(self, started: bool, create_err: &'static str) -> Outcome {
+        Outcome::fail(started, self.reason(create_err))
+    }
+}
+
+/// Prepare pre-post idle BEFORE acquiring `armed_hold::POST_GATE`, then
+/// atomically verify `gate` and post `event` so Stop/timeout can never race
+/// between authorization and `CGEvent::post`.
+fn post_gated_event(gate: super::armed_hold::LoanGate<'_>, event: &CGEvent) -> bool {
+    let idle = super::ime::prepare_post_idle();
+    let posted = gate.post(|| {
+        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(event));
+    });
+    if posted {
+        super::ime::commit_posted(idle);
+    }
+    posted
+}
+
+struct Poster<'a> {
+    source: Option<CFRetained<CGEventSource>>,
+    flags: CGEventFlags,
+    gate: super::armed_hold::LoanGate<'a>,
+}
+
+impl Poster<'_> {
     fn event(&self, kind: CGEventType, at: (f64, f64)) -> Option<CFRetained<CGEvent>> {
         self.mouse(kind, at, CGMouseButton::Left, 1)
     }
@@ -163,11 +202,27 @@ impl Poster {
         Some(event)
     }
 
-    fn post(&self, kind: CGEventType, at: (f64, f64)) -> bool {
-        Self::send(self.event(kind, at))
+    fn post_gated(&self, kind: CGEventType, at: (f64, f64)) -> Result<(), PostError> {
+        self.send_gated(self.event(kind, at))
     }
 
-    fn send(event: Option<CFRetained<CGEvent>>) -> bool {
+    fn send_gated(&self, event: Option<CFRetained<CGEvent>>) -> Result<(), PostError> {
+        let Some(event) = event else {
+            return Err(PostError::Create);
+        };
+        if !post_gated_event(self.gate, &event) {
+            return Err(PostError::Cancelled);
+        }
+        Ok(())
+    }
+
+    /// Unconditional post reserved strictly for abort-cleanup drags of an
+    /// already-pressed synthetic button before `Release::drop`.
+    fn post_abort(&self, kind: CGEventType, at: (f64, f64)) -> bool {
+        Self::send_abort(self.event(kind, at))
+    }
+
+    fn send_abort(event: Option<CFRetained<CGEvent>>) -> bool {
         let Some(event) = event else {
             return false;
         };
@@ -288,7 +343,7 @@ pub(crate) enum DragPhase {
     Release,
 }
 
-fn press_escape(poster: &Poster, src_pid: i32, can_escape: &impl Fn() -> bool) {
+fn press_escape(poster: &Poster<'_>, src_pid: i32, can_escape: &impl Fn() -> bool) {
     let may_press = || {
         !touched()
             && !secure_blocked()
