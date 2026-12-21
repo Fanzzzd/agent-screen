@@ -249,6 +249,7 @@ dependencies = [
 name = "agent-screen-model"
 version = "0.1.60"
 dependencies = [
+ "bitflags",
  "divan",
  "futures-channel",
  "hex",

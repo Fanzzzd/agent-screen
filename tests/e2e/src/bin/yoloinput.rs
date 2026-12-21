@@ -3,9 +3,9 @@
 //!
 //! - With `idleMs` 0, a `real_input` click runs at once, opened by the mode.
 //! - The second hold starts 1 s after the first at the soonest.
-//! - Keys posted during a loan (a long drag) arrive after it, in order, in
-//!   the stand-in front app's field (keyholder); moves posted during it do
-//!   not take the pointer (the gate of 7.1).
+//! - Keys posted during a loan (a long drag) are discarded by the hard input
+//!   lock rather than replayed into the stand-in front app's field (keyholder);
+//!   moves posted during it do not take the pointer (the gate of 7.1).
 //! - The Stop chord, ⌃⌥⌘., posted during a loan ends it and gives Ask.
 //! - With Secure Input on, a request waits.
 //!
@@ -234,8 +234,10 @@ impl Rig<'_> {
             format!("target {target:?} during {during:?} saved {saved:?} back {back:?}"),
         );
         check(
-            "the keys arrive after the loan, in order, in the stand-in's field",
-            holder.text() == format!("{typed_before}ab")
+            "the input lock discards keys during the loan and returns the stand-in to front",
+            state["armedHold"]["last"]["discarded"].as_u64() >= Some(4)
+                && state["armedHold"]["last"]["sent"] == false
+                && holder.text() == typed_before
                 && probe(&["frontpid"])?.trim() == holder.pid().to_string()
                 && queue["grantActive"] == false,
             format!(

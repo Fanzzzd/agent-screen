@@ -77,7 +77,7 @@ With foreground computer use, your real mouse and keyboard are driven while an a
 
 - **App Notes.** Agents keep short notes on how to operate each app, by bundle id: which controls work in the background, shortcuts and workarounds. The next session gets the note with its first look at the app's window, so it skips the blind clicks. Built-in notes cover WeChat and WeCom. You can read, delete or reset every note in Settings > App Notes, and notes never hold messages, personal data or credentials.
 
-- **Autonomy modes.** Settings has three modes: **Ask** is the default, **Auto** waits until a window has been idle for 2 min and your input for 5 s and stops if you move or type, and **YOLO** acts right away with a red glow on the screen edge where `⌃⌥⌘.` stops it back to Ask. If macOS refuses to detach your mouse from the cursor, Agent Screen skips the YOLO action and tells the agent why.
+- **Autonomy modes.** Settings has three modes: **Ask** is the default, **Auto** waits until a window has been idle for 2 min and your input for 5 s (showing a 400 ms armed warning where moving or typing cancels before input locks), and **YOLO** acts right away with a red glow on the screen edge. While input is locked during an active loan, pop-up hold, or keyboard borrow, stray mouse and keyboard input is discarded and `⌃⌥⌘.` unlocks immediately and stops back to Ask (with an 8 s automatic timeout). If macOS refuses to lock input or detach your mouse from the cursor, Agent Screen skips the action and tells the agent why.
 
 - **Pointer return.** If you unplug a monitor while an agent uses your mouse, Agent Screen returns the pointer and any held clicks to the nearest point on a remaining screen.
 
@@ -136,7 +136,7 @@ If the focused window leaves an Agent Display, keyboard input stops until the ag
 
 - **Focus changes.** If an agent's app comes to the front, Agent Screen blocks stray clicks on its new windows and sends held keys only after it can confirm your window has focus again.
 
-- **Context menus.** If a background right click fails on an Agent Display, Auto or YOLO can retry with your pointer and keep the app in front for up to 20 seconds while the agent chooses an item. Manual Allow does not keep the menu open, so Agent Screen refuses this retry in Ask.
+- **Context menus.** If a background right click fails on an Agent Display, Auto or YOLO can retry with your pointer and keep the app in front for 5 seconds idle (up to 8 seconds while typing) while the agent chooses an item. While the Red Glow is live, your keyboard and mouse input is locked and discarded (up to an 8-second dead-man timeout) so stray clicks cannot close the menu; press `⌃⌥⌘.` at any time to unlock immediately and stop. Manual Allow does not keep the menu open, so Agent Screen refuses this retry in Ask.
 
 - **Stopped pointer actions.** When Agent Screen stops a click, drag or menu selection, it tells the agent which check failed. If a pop-up closes before the screenshot, Agent Screen still refuses a real click aimed at the reported pop-up so it cannot hit the window underneath. If another window of the same app covers a click, the agent gets a reminder to dismiss any pop-up and check a fresh screenshot before retrying.
 - **Drags and shared browsers.** Cross-window drags and unsupported web drags wait in the Input Queue. Non-Chrome browsers that you are typing in defer conflicting clicks and keys until you switch away.

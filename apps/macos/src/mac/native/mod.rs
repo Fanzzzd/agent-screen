@@ -94,9 +94,8 @@ pub(crate) enum Native {
     SessionPaused(&'static str),
     /// The Stop chord, ⌃⌥⌘.: Stop, and the mode goes to Ask.
     StopChord,
-    /// In YOLO, `HELD_GRACE_MS` passed since the user's first held key or
-    /// press: the operation the mode opened ends.
-    GraceOver,
+    LockTimedOut,
+    LockModsChanged,
     /// The user typed in a launcher such as Raycast.
     LauncherTyped,
     /// A left click of the user's at a global point (top-left origin),
@@ -432,9 +431,10 @@ pub(crate) struct OwnWindow {
 
 #[cfg(debug_assertions)]
 /// This process's windows that show over `area`, in global top-left
-/// points: ordered in, not faded out, below the Red Glow's level, and more
-/// than a few points across. The status item macOS draws in `area`'s menu
-/// bar is left out, as captures leave out that bar. Main thread.
+/// points: ordered in, not faded out, excluding the full-screen Red Glow
+/// (level 1000) while keeping the Input Bar (level 1001), and more than a
+/// few points across. The status item macOS draws in `area`'s menu bar is
+/// left out, as captures leave out that bar. Main thread.
 pub(crate) fn own_windows_over(area: crate::model::Rect) -> Vec<OwnWindow> {
     let Some(mtm) = MainThreadMarker::new() else {
         return Vec::new();
@@ -443,7 +443,7 @@ pub(crate) fn own_windows_over(area: crate::model::Rect) -> Vec<OwnWindow> {
     NSApplication::sharedApplication(mtm)
         .windows()
         .iter()
-        .filter(|w| w.isVisible() && w.alphaValue() > 0.01 && w.level() < 1000)
+        .filter(|w| w.isVisible() && w.alphaValue() > 0.01 && w.level() != 1000)
         .filter_map(|w| {
             let f = w.frame();
             let frame = crate::model::Rect::new(

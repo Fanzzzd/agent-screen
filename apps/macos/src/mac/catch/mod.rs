@@ -348,8 +348,7 @@ pub(crate) fn ours_lately(pid: i32) -> bool {
 pub(crate) fn activation_front(pid: i32) -> agent_screen_model::transit::Front {
     use agent_screen_model::transit::{GESTURE_MS, Press, front};
     let ms = |at: std::time::Instant| crate::num::millis(at.elapsed());
-    let holding =
-        super::ime::holding(pid) || super::armed_hold::holding() || super::real_input::holding(pid);
+    let holding = super::ime::holding(pid) || super::real_input::holding(pid);
     let now = std::time::Instant::now();
     let ours = OURS
         .lock()

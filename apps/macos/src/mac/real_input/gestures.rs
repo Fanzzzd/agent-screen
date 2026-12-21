@@ -34,7 +34,7 @@ struct Travel {
 }
 
 struct Glide<'a, F> {
-    poster: &'a Poster,
+    poster: &'a Poster<'a>,
     target_pid: i32,
     points: &'a [(f64, f64)],
     drop_frame: Rect,
@@ -62,8 +62,8 @@ impl<F: Fn((f64, f64)) -> Result<(), &'static str>> Glide<'_, F> {
                 stopped = Some(why);
                 break;
             }
-            if !self.poster.post(CGEventType::LeftMouseDragged, next) {
-                stopped = Some("a drag event could not be created");
+            if let Err(err) = self.poster.post_gated(CGEventType::LeftMouseDragged, next) {
+                stopped = Some(err.reason("a drag event could not be created"));
                 break;
             }
             at = next;
@@ -108,7 +108,7 @@ impl<F: Fn((f64, f64)) -> Result<(), &'static str>> Glide<'_, F> {
 }
 
 fn abort_release(
-    poster: &Poster,
+    poster: &Poster<'_>,
     target_pid: i32,
     release: &mut Release,
     from: (f64, f64),
@@ -123,7 +123,7 @@ fn abort_release(
     };
     if let Some(safe_at) = find_safe_release(live_at) {
         if !touched() && safe_at != release.at {
-            let _ = poster.post(CGEventType::LeftMouseDragged, safe_at);
+            let _ = poster.post_abort(CGEventType::LeftMouseDragged, safe_at);
         }
         release.at = safe_at;
         return;
@@ -204,6 +204,7 @@ pub(crate) fn drag(
     from: (f64, f64),
     to: (f64, f64),
     flags: CGEventFlags,
+    gate: crate::mac::armed_hold::LoanGate<'_>,
     guards: &Checks<
         impl Fn() -> Result<(), &'static str>,
         impl Fn((f64, f64)) -> Option<&'static str>,
@@ -211,7 +212,7 @@ pub(crate) fn drag(
     can_escape: impl Fn() -> bool,
     find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
 ) -> Outcome {
-    let (_session, poster) = match begin_poster(Some(target.pid), flags) {
+    let (_session, poster) = match begin_poster(Some(target.pid), flags, gate) {
         Ok(v) => v,
         Err(out) => return out,
     };
@@ -234,8 +235,8 @@ pub(crate) fn drag(
         return Outcome::Refused(why);
     }
     let forward = began.elapsed();
-    if !poster.post(CGEventType::MouseMoved, from) {
-        return Outcome::Refused("the mouse event could not be created");
+    if let Err(err) = poster.post_gated(CGEventType::MouseMoved, from) {
+        return err.outcome(false, "the mouse event could not be created");
     }
     thread::sleep(HOVER);
     let Some(up) = poster.event(CGEventType::LeftMouseUp, from) else {
@@ -253,8 +254,8 @@ pub(crate) fn drag(
     if let Err(why) = allowed(from).and_then(|()| check_front(target.pid)) {
         return Outcome::Refused(why);
     }
-    if !poster.post(CGEventType::LeftMouseDown, from) {
-        return Outcome::Refused("the press could not be created");
+    if let Err(err) = poster.post_gated(CGEventType::LeftMouseDown, from) {
+        return err.outcome(false, "the press could not be created");
     }
     release.pressed = true;
     let pressed = began.elapsed();
@@ -336,7 +337,7 @@ pub(crate) fn drag(
 }
 
 fn abort_click(
-    poster: &Poster,
+    poster: &Poster<'_>,
     pid: i32,
     held: &mut Release,
     (dragged, button): (CGEventType, CGMouseButton),
@@ -350,7 +351,7 @@ fn abort_click(
     };
     if let Some(safe_at) = find_safe_release(live_at) {
         if !touched() && safe_at != held.at {
-            let _ = Poster::send(poster.mouse(dragged, safe_at, button, 1));
+            let _ = Poster::send_abort(poster.mouse(dragged, safe_at, button, 1));
         }
         held.at = safe_at;
         return;
@@ -384,6 +385,7 @@ pub(crate) fn click_at(
     at: (f64, f64),
     click: real_click::Click,
     flags: CGEventFlags,
+    gate: crate::mac::armed_hold::LoanGate<'_>,
     guards: &Checks<
         impl Fn() -> Result<(), &'static str>,
         impl Fn(Option<&[Listed]>) -> Option<&'static str>,
@@ -392,7 +394,7 @@ pub(crate) fn click_at(
     find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
     can_post_to_target: impl Fn() -> bool,
 ) -> Outcome {
-    let (_session, poster) = match begin_poster(Some(target.pid), flags) {
+    let (_session, poster) = match begin_poster(Some(target.pid), flags, gate) {
         Ok(v) => v,
         Err(out) => return out,
     };
@@ -443,8 +445,8 @@ pub(crate) fn click_at(
         }
         match event {
             Event::Move => {
-                if !poster.post(CGEventType::MouseMoved, at) {
-                    return Outcome::Refused("the mouse event could not be created");
+                if let Err(err) = poster.post_gated(CGEventType::MouseMoved, at) {
+                    return err.outcome(pressed, "the mouse event could not be created");
                 }
                 thread::sleep(Duration::from_millis(60));
             }
@@ -459,8 +461,8 @@ pub(crate) fn click_at(
                     pressed: false,
                     button: bit,
                 });
-                if !Poster::send(poster.mouse(down, at, button, state)) {
-                    return Outcome::fail(pressed, "the press could not be created");
+                if let Err(err) = poster.send_gated(poster.mouse(down, at, button, state)) {
+                    return err.outcome(pressed, "the press could not be created");
                 }
                 held.pressed = true;
                 pressed = true;
@@ -487,7 +489,7 @@ pub(super) struct Abort<'a> {
 /// One click at `at`. The button goes up however this ends: at `at` when
 /// the point is still allowed after the hold, else as `abort` says.
 pub(super) fn click(
-    poster: &Poster,
+    poster: &Poster<'_>,
     at: (f64, f64),
     allowed: &dyn Fn((f64, f64)) -> Result<(), &'static str>,
     abort: &Abort,
@@ -502,8 +504,8 @@ pub(super) fn click(
         pressed: false,
         button: LEFT,
     };
-    if !poster.post(CGEventType::LeftMouseDown, at) {
-        return Err("the press could not be created");
+    if let Err(err) = poster.post_gated(CGEventType::LeftMouseDown, at) {
+        return Err(err.reason("the press could not be created"));
     }
     release.pressed = true;
     thread::sleep(Duration::from_millis(50));
@@ -518,7 +520,7 @@ pub(super) fn click(
         };
         if let Some(safe_at) = (abort.find_safe_release)(live_at) {
             if !touched() && safe_at != at {
-                let _ = poster.post(CGEventType::LeftMouseDragged, safe_at);
+                let _ = poster.post_abort(CGEventType::LeftMouseDragged, safe_at);
             }
             release.at = safe_at;
         } else {

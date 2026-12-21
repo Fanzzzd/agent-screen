@@ -143,6 +143,7 @@ pub(crate) fn pick_menu_item(
     target: WindowTarget,
     area: Rect,
     path: &[(usize, String)],
+    gate: crate::mac::armed_hold::LoanGate<'_>,
     guards: &Checks<
         impl Fn() -> Result<(), &'static str>,
         impl Fn((f64, f64)) -> Option<&'static str>,
@@ -150,7 +151,7 @@ pub(crate) fn pick_menu_item(
     find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
     can_post_to_target: impl Fn() -> bool,
 ) -> Outcome {
-    let (_session, poster) = match begin_poster(Some(target.pid), CGEventFlags(0)) {
+    let (_session, poster) = match begin_poster(Some(target.pid), CGEventFlags(0), gate) {
         Ok(v) => v,
         Err(out) => return out,
     };
@@ -178,8 +179,8 @@ pub(crate) fn pick_menu_item(
     if let Err(why) = allowed(at) {
         return Outcome::Refused(why);
     }
-    if !poster.post(CGEventType::MouseMoved, at) {
-        return Outcome::Refused("the mouse event could not be created");
+    if let Err(err) = poster.post_gated(CGEventType::MouseMoved, at) {
+        return err.outcome(false, "the mouse event could not be created");
     }
     if let Err(why) = wait_for_title(pid, &path[0].1, at, &allowed) {
         return Outcome::Refused(why);
@@ -256,7 +257,7 @@ pub(crate) fn pick_menu_item(
 /// Move the pointer from `from` to `to` in small steps, checking `ok`
 /// before each.
 fn glide(
-    poster: &Poster,
+    poster: &Poster<'_>,
     from: (f64, f64),
     to: (f64, f64),
     ok: impl Fn((f64, f64)) -> Result<(), &'static str>,
@@ -267,8 +268,8 @@ fn glide(
         let t = f64::from(i) / f64::from(steps);
         let at = (from.0 + dx * t, from.1 + dy * t);
         ok(at)?;
-        if !poster.post(CGEventType::MouseMoved, at) {
-            return Err("a mouse event could not be created");
+        if let Err(err) = poster.post_gated(CGEventType::MouseMoved, at) {
+            return Err(err.reason("a mouse event could not be created"));
         }
         thread::sleep(Duration::from_millis(8));
     }

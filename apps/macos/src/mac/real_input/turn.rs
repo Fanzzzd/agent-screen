@@ -1,7 +1,10 @@
-use super::{CGAssociateMouseAndMouseCursorPosition, CGWarpMouseCursorPosition, watching};
+use super::watching;
 use agent_screen_model::pointer_turn::{PointerTurn, Session};
 use objc2_core_foundation::CGPoint;
-use objc2_core_graphics::{CGEventSource, CGEventSourceStateID};
+use objc2_core_graphics::{
+    CGAssociateMouseAndMouseCursorPosition, CGError, CGEventSource, CGEventSourceStateID,
+    CGWarpMouseCursorPosition,
+};
 use parking_lot::Mutex;
 use std::sync::LazyLock;
 
@@ -60,8 +63,7 @@ pub(in crate::mac) fn warp_cursor_raw(to: (f64, f64)) -> bool {
 }
 
 pub(super) fn warp(home: (f64, f64)) -> bool {
-    // SAFETY: the displaced holder supplied a global point. TURN excludes a new Portal visit.
-    unsafe { CGWarpMouseCursorPosition(CGPoint::new(home.0, home.1)) == 0 }
+    CGWarpMouseCursorPosition(CGPoint::new(home.0, home.1)) == CGError::Success
 }
 
 pub(crate) fn armed() -> bool {
@@ -138,8 +140,15 @@ impl Drop for Detached {
 }
 
 pub(super) fn associate() -> bool {
-    // SAFETY: reconnect the session mouse under TURN, excluding other holders.
-    unsafe { CGAssociateMouseAndMouseCursorPosition(true) == 0 }
+    CGAssociateMouseAndMouseCursorPosition(true) == CGError::Success
+}
+
+/// Immediately re-associate the hardware mouse with the cursor without
+/// waiting on `TURN`. Used by `armed_hold`'s emergency escape paths
+/// (`StopChord` and dead-man timeout) so the user's pointer recovers in
+/// under 1 ms even if another thread is mid-loan.
+pub(crate) fn force_associate_mouse() {
+    let _ = CGAssociateMouseAndMouseCursorPosition(true);
 }
 
 // The cursor guard sleeps indefinitely on physical-only configurations.
@@ -159,12 +168,18 @@ fn recover_mouse<G: std::ops::DerefMut<Target = PointerTurn>>(
     }
 }
 
-pub(crate) fn detach_mouse() -> Result<Detached, &'static str> {
-    lock_turn().try_detach(|connected| {
-        // SAFETY: detach only inside an armed grant, paired with Detached::drop.
-        unsafe { CGAssociateMouseAndMouseCursorPosition(connected) == 0 }
-    })?;
-    Ok(Detached)
+/// Detach the hardware mouse from the cursor only while `valid()` holds,
+/// serialized against emergency mouse reassociation under `armed_hold::MOUSE_GATE`.
+pub(crate) fn detach_mouse_if(valid: impl FnOnce() -> bool) -> Result<Detached, &'static str> {
+    crate::mac::armed_hold::with_mouse_gate(|| {
+        if !valid() {
+            return Err("the loan was cancelled");
+        }
+        lock_turn().try_detach(|connected| {
+            CGAssociateMouseAndMouseCursorPosition(connected) == CGError::Success
+        })?;
+        Ok(Detached)
+    })
 }
 
 pub(crate) fn try_cursor_guard_turn<R>(f: impl FnOnce() -> R) -> Option<R> {

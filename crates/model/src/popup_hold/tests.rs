@@ -258,7 +258,10 @@ fn clicks_scrolls_drags_and_element_actions_are_not_typing() {
 
 #[test]
 fn typing_renews_the_cap_up_to_an_absolute_bound() {
-    assert_eq!(renewed(1_000, 5_000), 5_000 + POPUP_HOLD_CAP_MS);
+    assert_eq!(
+        renewed(1_000, 5_000),
+        (5_000 + POPUP_HOLD_CAP_MS).min(1_000 + POPUP_HOLD_MAX_MS)
+    );
     // Never later than the bound after the click, however long the
     // session types.
     assert_eq!(renewed(1_000, 50_000), 1_000 + POPUP_HOLD_MAX_MS);

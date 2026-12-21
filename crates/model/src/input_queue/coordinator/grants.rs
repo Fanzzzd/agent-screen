@@ -257,6 +257,13 @@ impl InputQueue {
         self.tick();
     }
 
+    /// Stop the open grant and restore the user's pointer and front app.
+    pub fn stop(&mut self) {
+        self.queue.stop();
+        self.approved.clear();
+        self.tick();
+    }
+
     /// The session is done with real input, on every display it has.
     pub fn done(&mut self, owner: &Owner) {
         let pending: Vec<_> = self

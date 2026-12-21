@@ -573,8 +573,16 @@ pub(in crate::control::agent) async fn queued_menu_press(
 
 #[test]
 fn popup_hold_copy_names_both_deadlines_and_a_new_hold() {
+    let cap_s = agent_screen_model::popup_hold::POPUP_HOLD_CAP_MS / 1_000;
+    let max_s = agent_screen_model::popup_hold::POPUP_HOLD_MAX_MS / 1_000;
     let note = held_popup_note("The click opened a pop-up.");
-    assert!(note.contains("restart the 20 s timer"), "{note}");
-    assert!(note.contains("60 s after the click"), "{note}");
+    assert!(
+        note.contains(&format!("restart the {cap_s} s timer")),
+        "{note}"
+    );
+    assert!(
+        note.contains(&format!("{max_s} s after the click")),
+        "{note}"
+    );
     assert!(note.contains("starts a new hold"), "{note}");
 }

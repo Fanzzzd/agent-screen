@@ -62,6 +62,10 @@ pub struct Theme {
     /// The dimmed layer under a sheet.
     pub scrim: Hsla,
     pub sheet: Hsla,
+    /// Tactile keycap (`<kbd>`) fill, border and 1 px bottom edge.
+    pub kbd_bg: Hsla,
+    pub kbd_border: Hsla,
+    pub kbd_shadow: Hsla,
 }
 
 impl Theme {
@@ -124,6 +128,9 @@ pub fn palette(dark: bool) -> Theme {
             segment: rgba(0xffff_ff38).into(),
             scrim: rgba(0x0000_0073).into(),
             sheet: rgba(0x2c2c_2ef8).into(),
+            kbd_bg: rgb(0x002b_2b2f).into(),
+            kbd_border: rgba(0xffff_ff22).into(),
+            kbd_shadow: rgba(0x0000_0099).into(),
         }
     } else {
         Theme {
@@ -151,6 +158,9 @@ pub fn palette(dark: bool) -> Theme {
             segment: rgb(0x00ff_ffff).into(),
             scrim: rgba(0x0000_0059).into(),
             sheet: rgba(0xfbfb_fdf8).into(),
+            kbd_bg: rgb(0x00ff_ffff).into(),
+            kbd_border: rgba(0x0000_001e).into(),
+            kbd_shadow: rgba(0x0000_0016).into(),
         }
     }
 }

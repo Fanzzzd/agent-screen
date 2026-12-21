@@ -227,10 +227,14 @@ pub(super) fn now_us() -> u64 {
     .max(1)
 }
 
-/// Note one event of the user's: when it came, and that it came. The
-/// observer calls it for every event it sees and the armed hold for every
-/// one it swallows, which the observer never sees. Lock-free, so the armed
-/// hold calls it inside its `STATE` critical section.
+/// Update idle timestamp without advancing `USER_INPUT_SEQ`, used while
+/// `armed_hold` is locked so Auto's idle clock sees attempted user input
+/// without aborting an active Keyboard Borrow or pointer return.
+pub(crate) fn note_user_activity() {
+    OBSERVER.record_input(now_us());
+}
+
+/// Record a user input event and advance `USER_INPUT_SEQ`.
 pub(crate) fn note_user_input() {
     OBSERVER.record_input(now_us());
     USER_INPUT_SEQ.fetch_add(1, Ordering::SeqCst);
@@ -497,15 +501,21 @@ pub(crate) fn user_event(kind: CGEventType) {
 /// per physical `button_number` and ordered by HID `timestamp`, `None` applying
 /// unconditionally), and that they took input while a grant is armed.
 pub(crate) fn user_event_at(kind: CGEventType, button_number: i64, timestamp: Option<Stamp>) {
+    if crate::mac::armed_hold::locked() {
+        note_user_activity();
+        user_buttons_at(kind, button_number, timestamp);
+        return;
+    }
     note_user_input();
     user_buttons_at(kind, button_number, timestamp);
     note_user_touch(kind);
 }
 
 /// Note that the user touched input while a grant is armed, ending the grant.
-/// Called outside `armed_hold`'s state lock after `held_user_buttons` already
-/// ran inside it.
 pub(crate) fn note_user_touch(kind: CGEventType) {
+    if crate::mac::armed_hold::locked() {
+        return;
+    }
     if super::turn::touch() {
         // Which input it was: a grant that ends "at the user's touch" says
         // what touched it.

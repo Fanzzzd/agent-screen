@@ -1,3 +1,4 @@
+use super::super::LoanAuth;
 use super::{direct_containment_ok, lift, observe_direct, pointer_step_ok};
 use crate::mac::real_input::{self, Outcome};
 use crate::mac::{ax, cg};
@@ -6,7 +7,6 @@ use agent_screen_model::direct_input::{
     ElementOpKind, EndpointPids, TargetExpectation, classify_element_action, verify_execution,
 };
 use agent_screen_model::real_click;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 const NO_FRAME: &str = "the element has no clickable frame on this screen";
 const AX_NO_FRAME: &str =
@@ -26,11 +26,11 @@ pub(super) fn execute_direct_element(
     value: Option<&str>,
     secure_field: bool,
     user_allowed: bool,
-    ok: &AtomicBool,
+    auth: LoanAuth<'_>,
 ) -> Outcome {
     let reverify_ax = || {
         !real_input::touched()
-            && direct_containment_ok(display, area, user_allowed, ok, || {
+            && direct_containment_ok(display, area, user_allowed, auth, || {
                 let live = observe_direct(display, area, None, None, Some(window), false);
                 verify_execution(
                     expected_area,
@@ -44,7 +44,7 @@ pub(super) fn execute_direct_element(
                 .err()
             })
             && !real_input::touched()
-            && ok.load(Ordering::SeqCst)
+            && auth.valid()
             && crate::autonomy::user_displays()
     };
     let guard = Guard {
@@ -53,7 +53,7 @@ pub(super) fn execute_direct_element(
         expected_area,
         window,
         user_allowed,
-        ok,
+        auth,
     };
     if let Some(ElementOpKind::Click(click)) = classify_element_action(action) {
         return guard.click_element(element, click, NO_FRAME);
@@ -165,7 +165,7 @@ struct Guard<'a> {
     expected_area: Rect,
     window: WindowTarget,
     user_allowed: bool,
-    ok: &'a AtomicBool,
+    auth: LoanAuth<'a>,
 }
 
 impl Guard<'_> {
@@ -181,7 +181,7 @@ impl Guard<'_> {
             expected_area,
             window,
             user_allowed,
-            ok,
+            auth,
         } = *self;
         // Recompute the element's live frame at execution time rather than
         // clicking a stale enqueue-time coordinate, and verify the exact
@@ -217,17 +217,23 @@ impl Guard<'_> {
         ) {
             return Outcome::Refused(why);
         }
-        real_input::direct_click(at, click, objc2_core_graphics::CGEventFlags(0), || {
-            pointer_step_ok(
-                display,
-                area,
-                expected_area,
-                at,
-                Some(EndpointPids::host_only(window.pid)),
-                Some(window.window_id),
-                user_allowed,
-                ok,
-            )
-        })
+        real_input::direct_click(
+            at,
+            click,
+            objc2_core_graphics::CGEventFlags(0),
+            auth,
+            || {
+                pointer_step_ok(
+                    display,
+                    area,
+                    expected_area,
+                    at,
+                    Some(EndpointPids::host_only(window.pid)),
+                    Some(window.window_id),
+                    user_allowed,
+                    auth,
+                )
+            },
+        )
     }
 }

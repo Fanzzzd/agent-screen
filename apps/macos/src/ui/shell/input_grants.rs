@@ -9,10 +9,8 @@ impl Shell {
     /// card and no Allow; an armed hold keeps the user's keys meanwhile
     /// (ADR 0025).
     pub(super) fn open_by_mode(&mut self, cx: &mut Context<Self>) {
-        use crate::mac::{activity, armed_hold, real_input};
-        use agent_screen_model::autonomy::{
-            self, Blocker, Blockers, Busy, Crossing, Decision, ModeWait, OpenStep, Subject,
-        };
+        use crate::mac::{activity, real_input};
+        use agent_screen_model::autonomy::{self, Blockers, Crossing, Decision, OpenStep, Subject};
         // A script checks that the mode's own re-look opens the grant,
         // with the tick out of the way (e2e instance only).
         if self.tick_driving && DEBUG_TICK_OFF.load(std::sync::atomic::Ordering::Relaxed) {
@@ -68,79 +66,95 @@ impl Shell {
                 _ => None,
             };
             this.update(cx, |shell, cx| {
-                shell.mode_opening = false;
-                let sample_ms = agent_screen_model::user_activity::WAITING_SAMPLE_MS;
-                let Some(saved) = saved else {
-                    let wait = match decision {
-                        Decision::WaitHands(busy) => Some(ModeWait::Hands(busy)),
-                        _ => None,
-                    };
-                    shell.set_mode_wait(wait, cx);
-                    // Look again soon: the monitor samples faster meanwhile.
-                    shell.relook_mode(sample_ms, cx);
-                    return;
-                };
-                // The mode or the queue may have changed meanwhile.
-                let still = crate::autonomy::mode() == mode && {
-                    let input = &shell.core.read(cx).input_queue;
-                    input.queue.grant().is_none()
-                        && input.queue.pending_end().is_none()
-                        && input.queue.active().is_none()
-                        && input.mode_wanted()
-                };
-                // A Keyboard Borrow that started during those reads owns
-                // the armed hold.
-                if !still || shell.loan_running || shell.restoring || crate::mac::ime::borrowing() {
-                    shell.drive_queue(cx);
-                    return;
-                }
-                // In Auto the decision read the monitor's last sample: a
-                // touch since, read now, with nothing awaited before the
-                // observer arms, keeps the grant shut.
-                if mode == autonomy::Mode::Auto && activity::idle_ms_now() < hands.rest_ms() {
-                    tracing::info!("autonomy: the user touched after the sample; no grant yet");
-                    shell.set_mode_wait(Some(ModeWait::Hands(Busy::Active)), cx);
-                    shell.relook_mode(sample_ms, cx);
-                    return;
-                }
-                // The observer may have gone during those reads: no glow,
-                // no real input.
-                if !real_input::watching() {
-                    shell.mode_blocked(Blocker::Observer, cx);
-                    return;
-                }
-                // Armed hold first: without it no grant opens.
-                if !armed_hold::start(mode) {
-                    shell.mode_blocked(Blocker::ArmedHold, cx);
-                    return;
-                }
-                saved.arm();
-                let opened = shell.core.update(cx, |core, cx| {
-                    let opened = core.input_queue.open_by_mode(mode);
-                    cx.notify();
-                    opened
-                });
-                if !opened {
-                    armed_hold::finish(None, true);
-                    shell.relook_mode(sample_ms, cx);
-                    return;
-                }
-                tracing::info!(
-                    "autonomy: {} opened a grant (idle {} ms)",
-                    mode.as_str(),
-                    hands.idle_ms
-                );
-                shell.mode_waiting = None;
-                shell.mode_retry.clear();
-                shell.real_saved = Some(saved);
-                shell.mode_opened = true;
-                shell.glow.reset_lead();
-                shell.drive_queue(cx);
-                shell.sync_card(cx);
+                shell.finish_open_by_mode(mode, decision, hands, saved, cx);
             })
             .ok();
         })
         .detach();
+    }
+
+    fn finish_open_by_mode(
+        &mut self,
+        mode: agent_screen_model::autonomy::Mode,
+        decision: agent_screen_model::autonomy::Decision,
+        hands: agent_screen_model::user_activity::Hands,
+        saved: Option<crate::mac::real_input::Saved>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::mac::{activity, armed_hold, real_input};
+        use agent_screen_model::autonomy::{self, Blocker, Busy, Decision, ModeWait};
+        self.mode_opening = false;
+        let sample_ms = agent_screen_model::user_activity::WAITING_SAMPLE_MS;
+        let Some(saved) = saved else {
+            let wait = match decision {
+                Decision::WaitHands(busy) => Some(ModeWait::Hands(busy)),
+                _ => None,
+            };
+            self.set_mode_wait(wait, cx);
+            // Look again soon: the monitor samples faster meanwhile.
+            self.relook_mode(sample_ms, cx);
+            return;
+        };
+        // The mode or the queue may have changed meanwhile.
+        let still = crate::autonomy::mode() == mode && {
+            let input = &self.core.read(cx).input_queue;
+            input.queue.grant().is_none()
+                && input.queue.pending_end().is_none()
+                && input.queue.active().is_none()
+                && input.mode_wanted()
+        };
+        // A Keyboard Borrow that started during those reads owns
+        // the armed hold.
+        if !still || self.loan_running || self.restoring || crate::mac::ime::borrowing() {
+            self.drive_queue(cx);
+            return;
+        }
+        // In Auto the decision read the monitor's last sample: a
+        // touch since, read now, with nothing awaited before the
+        // observer arms, keeps the grant shut.
+        if mode == autonomy::Mode::Auto && activity::idle_ms_now() < hands.rest_ms() {
+            tracing::info!("autonomy: the user touched after the sample; no grant yet");
+            self.set_mode_wait(Some(ModeWait::Hands(Busy::Active)), cx);
+            self.relook_mode(sample_ms, cx);
+            return;
+        }
+        // The observer may have gone during those reads: no glow,
+        // no real input.
+        if !real_input::watching() {
+            self.mode_blocked(Blocker::Observer, cx);
+            return;
+        }
+        let Ok((lock_id, grant_emg_seq)) = prepare_mode_grant_lock(mode, saved.pointer()) else {
+            self.mode_blocked(Blocker::ArmedHold, cx);
+            return;
+        };
+        saved.arm();
+        let opened = self.core.update(cx, |core, cx| {
+            let opened = core.input_queue.open_by_mode(mode);
+            cx.notify();
+            opened
+        });
+        if !opened {
+            if let Some(id) = lock_id {
+                armed_hold::unlock_id(id);
+            }
+            self.relook_mode(sample_ms, cx);
+            return;
+        }
+        tracing::info!(
+            "autonomy: {} opened a grant (idle {} ms)",
+            mode.as_str(),
+            hands.idle_ms
+        );
+        self.mode_waiting = None;
+        self.mode_retry.clear();
+        self.real_saved = Some(saved);
+        self.loan_lock_id = lock_id;
+        self.grant_emergency_seq = Some(grant_emg_seq);
+        self.mode_opened = true;
+        self.glow.reset_lead();
+        self.drive_queue(cx);
+        self.sync_card(cx);
     }
 
     /// A blocker stopped the mode's attempt: report it, and try again once
@@ -264,9 +278,8 @@ impl Shell {
         .detach();
     }
 
-    /// A grant the mode opened ended: put the pointer, front app and
-    /// focused window back, touched or not, then send what the armed hold
-    /// kept, and let the next grant wait `HOLD_GAP_MS`.
+    /// Put the pointer, front app and focused window back after a mode-opened
+    /// grant ends, release its input lock, and enforce `HOLD_GAP_MS`.
     pub(super) fn end_mode_grant(
         &mut self,
         end: agent_screen_model::input_queue::GrantEnd,
@@ -284,25 +297,22 @@ impl Shell {
                 core.input_queue.take_ended_only_direct(),
             )
         });
-        // Kept even when nothing is put back: the held keys go out only to
-        // the saved front (#342).
         let saved = self.real_saved.take();
-        // When a mode-opened grant ran only direct User Display input and the
-        // user did not interrupt, atomically disarm the armed hold if zero
-        // events were captured so no key can slip into `held` after we decide
-        // to skip restoring focus. If any key is already held, keep the tap
-        // armed and restore the saved front so held keys replay cleanly.
-        let has_held_keys = if only_direct && !touched {
-            !armed_hold::disarm_if_empty()
-        } else {
-            armed_hold::held() > 0
-        };
+        let lock_id = self.loan_lock_id.take();
+        self.grant_emergency_seq = None;
+        if only_direct && !touched {
+            if let Some(id) = lock_id {
+                armed_hold::unlock_id(id);
+            } else {
+                armed_hold::unlock();
+            }
+        }
         let close = agent_screen_model::autonomy::grant_close_for_grant(
             saved.as_ref().and_then(|s| s.front),
             end.restore,
             only_direct,
             touched,
-            has_held_keys,
+            false,
         );
         self.mode_opened = false;
         self.glow.reset_lead();
@@ -314,7 +324,6 @@ impl Shell {
             cx.background_executor()
                 .spawn(async move {
                     use agent_screen_model::autonomy::GrantClose;
-                    // Read before anything is put back.
                     let popup = popup.map(|held| {
                         crate::mac::popups::Held::at_end(held.pid, held.window, held.acted)
                     });
@@ -323,10 +332,6 @@ impl Shell {
                         (GrantClose::Verify, Some(saved)) => real_input::still_front(saved),
                         _ => false,
                     };
-                    // Only a confirmed restore to a known app teaches: a
-                    // grant whose end only checked the front, or could not
-                    // put it back, closed no pop-up that way
-                    // (`popup_hold::learned_from_hold`).
                     if let Some(popup) = popup {
                         let restored_to = saved
                             .as_ref()
@@ -334,12 +339,11 @@ impl Shell {
                             .and_then(|saved| saved.front);
                         popup.learn_after(restored_to);
                     }
-                    if !confirmed && armed_hold::held() > 0 {
-                        tracing::info!(
-                            "autonomy: restoration unconfirmed; dropping held key downs"
-                        );
+                    if let Some(id) = lock_id {
+                        armed_hold::unlock_id(id);
+                    } else {
+                        armed_hold::unlock();
                     }
-                    armed_hold::finish(saved.as_ref(), confirmed);
                     activity::hold_ended();
                     if !touched {
                         activity::completed_untouched();
@@ -371,5 +375,101 @@ impl Shell {
     /// for `debugAutonomy`.
     pub(crate) fn saved_front(&self) -> Option<i32> {
         self.real_saved.as_ref().and_then(|s| s.front)
+    }
+}
+
+fn prepare_mode_grant_lock(
+    mode: agent_screen_model::autonomy::Mode,
+    saved_pointer: Option<(f64, f64)>,
+) -> Result<(Option<crate::mac::armed_hold::LockId>, u64), ()> {
+    let grant_emg_seq = crate::mac::armed_hold::emergency_seq();
+    let lock_id = if agent_screen_model::input_lock::lock_at_grant_open(mode) {
+        crate::mac::armed_hold::start_grant_for_seq(mode, saved_pointer, grant_emg_seq)
+            .map(Some)
+            .map_err(|_| ())?
+    } else if crate::mac::armed_hold::prepare() {
+        None
+    } else {
+        return Err(());
+    };
+    if crate::mac::armed_hold::emergency_seq() != grant_emg_seq {
+        if let Some(id) = lock_id {
+            crate::mac::armed_hold::unlock_id(id);
+        }
+        return Err(());
+    }
+    Ok((lock_id, grant_emg_seq))
+}
+
+pub(super) fn acquire_loan_lock(
+    grant_emergency_seq: u64,
+    existing: Option<crate::mac::armed_hold::LockId>,
+    ensure_lock: impl FnOnce(
+        Option<crate::mac::armed_hold::LockId>,
+        u64,
+    ) -> Result<
+        crate::mac::armed_hold::LockId,
+        crate::mac::armed_hold::AcquireError,
+    >,
+) -> Result<crate::mac::armed_hold::LockId, crate::mac::armed_hold::AcquireError> {
+    ensure_lock(existing, grant_emergency_seq)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::acquire_loan_lock;
+    use crate::mac::armed_hold::{self, AcquireError, LockId};
+    use agent_screen_model::autonomy::Mode;
+
+    #[test]
+    fn loan_lock_fails_closed_when_acquisition_fails() {
+        let err = acquire_loan_lock(5, None, |_, _| Err(AcquireError::Unavailable)).unwrap_err();
+        assert_eq!(err, AcquireError::Unavailable);
+        assert!(err.reason().contains("input lock could not start"));
+
+        let stale = LockId::for_test(1);
+        assert_eq!(
+            acquire_loan_lock(5, Some(stale), |_, _| Err(AcquireError::Unavailable)),
+            Err(AcquireError::Unavailable)
+        );
+
+        let fresh = LockId::for_test(2);
+        assert_eq!(
+            acquire_loan_lock(5, Some(stale), |_, seq| {
+                assert_eq!(seq, 5);
+                Ok(fresh)
+            }),
+            Ok(fresh)
+        );
+    }
+
+    #[test]
+    fn stale_grant_never_reacquires_when_emergency_seq_advances_before_state_acquire() {
+        let _g = armed_hold::TEST_LOCK.lock();
+        let grant_seq = armed_hold::emergency_seq();
+        let initial = armed_hold::test_start_lock(Mode::Auto);
+        assert_eq!(
+            acquire_loan_lock(grant_seq, Some(initial), |existing, seq| {
+                armed_hold::test_ensure_lock_with(existing, seq, || {
+                    panic!("active lock must be reused under STATE")
+                })
+            }),
+            Ok(initial)
+        );
+
+        // Release normally so the next call has to acquire a fresh lock, then
+        // simulate Stop advancing EMERGENCY_SEQ right before STATE acquisition!
+        armed_hold::unlock_id(initial);
+        assert!(!armed_hold::locked());
+        let race_lock = armed_hold::test_start_lock(Mode::Yolo);
+        let err = acquire_loan_lock(grant_seq, None, |existing, seq| {
+            armed_hold::test_ensure_lock_with(existing, seq, || {
+                assert!(armed_hold::test_emergency_unlock(race_lock));
+            })
+        })
+        .unwrap_err();
+        assert_eq!(err, AcquireError::EmergencyStopped);
+        assert!(err.reason().contains("emergency unlock"));
+        assert!(!armed_hold::locked());
     }
 }

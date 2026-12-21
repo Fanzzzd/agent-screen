@@ -70,17 +70,18 @@ fn may_borrow_refuses_without_observer_in_every_mode() {
 }
 
 #[test]
-fn auto_and_yolo_refuse_borrow_when_armed_hold_fails() {
-    assert_eq!(
-        start_hold_for_borrow(Mode::Yolo, |_| None),
-        Err(HOLD_UNAVAILABLE.into())
-    );
-    assert_eq!(
-        start_hold_for_borrow(Mode::Auto, |_| None),
-        Err(HOLD_UNAVAILABLE.into())
-    );
-    assert_eq!(start_hold_for_borrow(Mode::Yolo, |_| Some(7)), Ok(Some(7)));
-    assert_eq!(start_hold_for_borrow(Mode::Ask, |_| None), Ok(None));
+fn every_mode_refuses_borrow_when_input_lock_fails() {
+    for mode in [Mode::Ask, Mode::Auto, Mode::Yolo] {
+        assert_eq!(
+            start_hold_for_borrow(mode, |_| None),
+            Err(HOLD_UNAVAILABLE.into()),
+            "mode {mode:?} must fail closed when input lock cannot start"
+        );
+    }
+    let id = crate::mac::armed_hold::LockId::for_test(7);
+    for mode in [Mode::Ask, Mode::Auto, Mode::Yolo] {
+        assert_eq!(start_hold_for_borrow(mode, |_| Some(id)), Ok(id));
+    }
 }
 
 #[test]
