@@ -137,7 +137,7 @@ brew install --cask agent-screen
 
 - **拖拽与共享浏览器。** 跨窗口拖拽以及不受支持的网页拖拽会进入输入队列等待批准。如果你正在非 Chrome 浏览器里打字，冲突的后台点击和按键会延后到你切走后再发。
 
-- **调度中心、窗口管理器与异常修复。** 关闭“显示器具有单独的空间”后，切换桌面会把 agent 窗口带到当前空间。如果使用平铺窗口管理器，推荐搭配 [OmniWM](docs/omniwm.md) 或 [AeroSpace](docs/aerospace.md)（yabai 尚未测试）。OmniWM 可通过 **Settings > Advanced > External Claims** 直接与 Agent Screen 协同，无需额外配置即可让 Agent 显示器和 agent 窗口脱离你的工作区。在上游 [OmniNull/OmniWM#1603](https://github.com/OmniNull/OmniWM/pull/1603) 合并前，可从 [Fanzzzd/OmniWM v0.9.6-agent-screen-preview.1](https://github.com/Fanzzzd/OmniWM/releases/tag/v0.9.6-agent-screen-preview.1) 安装临时预览版（详见 [docs/omniwm.md](docs/omniwm.md)）。显示器变动后若出现卡顿，可运行 `AgentScreen colorsync setup` 修复。更新后若遇权限报错，可运行 `AgentScreen permissions reset` 重置权限。
+- **调度中心、窗口管理器与异常修复。** 关闭“显示器具有单独的空间”后，切换桌面会把 agent 窗口带到当前空间。如果使用平铺窗口管理器，推荐搭配 [OmniWM](docs/omniwm.md) 或 [AeroSpace](docs/aerospace.md)（yabai 尚未测试）。OmniWM 官方版尚不支持 External Claims。在上游合并并发布 [OmniNull/OmniWM#1603](https://github.com/OmniNull/OmniWM/pull/1603) 前，请使用临时 fork 版 [Fanzzzd/OmniWM `v0.9.6-agent-screen-preview.1`](https://github.com/Fanzzzd/OmniWM/releases/tag/v0.9.6-agent-screen-preview.1)。详见 [OmniWM 设置指南](docs/omniwm.md)。显示器变动后若出现卡顿，可运行 `AgentScreen colorsync setup` 修复。更新后若遇权限报错，可运行 `AgentScreen permissions reset` 重置权限。
 
 ## 隐私
 
