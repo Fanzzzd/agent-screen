@@ -8,7 +8,7 @@
 //! released while still on an Agent Display can stay there, out of sight.
 
 use crate::host::Instant;
-use crate::model::Rect;
+use crate::model::{Rect, WindowTarget};
 #[cfg(not(test))]
 use crate::prelude::*;
 use crate::stranding::{Sighting, Strandings, usable_frame};
@@ -154,6 +154,21 @@ impl Claims {
             Protection::Claimed { generation, .. } => Some(generation),
             Protection::Unclaimed | Protection::UntilMoveEnds { .. } => None,
         }
+    }
+
+    /// Claim generations in window-id order, only if the display protects
+    /// exactly these windows and none is moving.
+    pub fn settled_on(&self, display: u32, targets: &[WindowTarget]) -> Option<Vec<u64>> {
+        let mut held = self.windows().filter(|&(_, id)| id == display);
+        let mut generations = Vec::with_capacity(targets.len());
+        for target in targets {
+            let (w, _) = held.next()?;
+            if w != target.window_id || self.is_moving(w) {
+                return None;
+            }
+            generations.push(self.generation_of(w)?);
+        }
+        held.next().is_none().then_some(generations)
     }
 
     /// The protected windows in file order, with their display.

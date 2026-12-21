@@ -24,6 +24,10 @@ typedef void (*SetWindowLocationFn)(CGEventRef, CGPoint);
 typedef void (*SetIntegerFieldFn)(CGEventRef, uint32_t, int64_t);
 typedef uint32_t (*MainConnectionIDFn)(void);
 typedef int32_t (*GetWindowOwnerFn)(uint32_t, uint32_t, uint32_t *);
+typedef CFArrayRef (*CopyAssociatedWindowsFn)(uint32_t, CGWindowID);
+typedef CFTypeRef (*TransactionCreateFn)(uint32_t);
+typedef void (*TransactionMoveFn)(CFTypeRef, CGWindowID, CGPoint);
+typedef void (*TransactionCommitFn)(CFTypeRef, int32_t);
 typedef int32_t (*GetConnectionPSNFn)(uint32_t, SSProcessSerialNumber *);
 typedef int32_t (*PostEventRecordToFn)(const SSProcessSerialNumber *, const uint8_t *);
 typedef int32_t (*GetFrontProcessFn)(SSProcessSerialNumber *);
@@ -47,6 +51,10 @@ static struct {
     SetIntegerFieldFn setIntegerField;
     MainConnectionIDFn mainConnectionID;
     GetWindowOwnerFn getWindowOwner;
+    CopyAssociatedWindowsFn associatedWindows;
+    TransactionCreateFn createTransaction;
+    TransactionMoveFn moveWithGroup;
+    TransactionCommitFn commitTransaction;
     GetConnectionPSNFn getConnectionPSN;
     PostEventRecordToFn postEventRecordTo;
     GetFrontProcessFn getFrontProcess;
@@ -75,6 +83,12 @@ static void SSResolve(void) {
         SS.setIntegerField = (SetIntegerFieldFn)dlsym(RTLD_DEFAULT, "SLEventSetIntegerValueField");
         SS.mainConnectionID = (MainConnectionIDFn)dlsym(RTLD_DEFAULT, "CGSMainConnectionID");
         SS.getWindowOwner = (GetWindowOwnerFn)dlsym(RTLD_DEFAULT, "SLSGetWindowOwner");
+        if (skylight != NULL) {
+            SS.associatedWindows = (CopyAssociatedWindowsFn)dlsym(skylight, "SLSCopyAssociatedWindows");
+            SS.createTransaction = (TransactionCreateFn)dlsym(skylight, "SLSTransactionCreate");
+            SS.moveWithGroup = (TransactionMoveFn)dlsym(skylight, "SLSTransactionMoveWindowWithGroup");
+            SS.commitTransaction = (TransactionCommitFn)dlsym(skylight, "SLSTransactionCommit");
+        }
         SS.getConnectionPSN = (GetConnectionPSNFn)dlsym(RTLD_DEFAULT, "SLSGetConnectionPSN");
         SS.postEventRecordTo = (PostEventRecordToFn)dlsym(RTLD_DEFAULT, "SLPSPostEventRecordTo");
         SS.getFrontProcess = (GetFrontProcessFn)dlsym(RTLD_DEFAULT, "_SLPSGetFrontProcess");
@@ -205,6 +219,48 @@ bool SSAXWindowID(AXUIElementRef element, CGWindowID *outWindowID) {
     SSResolve();
     if (SS.axGetWindow == NULL) return false;
     return SS.axGetWindow(element, outWindowID) == kAXErrorSuccess;
+}
+
+// SkyLight moves the group with the window, including associated panels
+// which may be absent from AXWindows. Only move an isolated window.
+static bool SSIsolatedWindow(uint32_t connection, CGWindowID window, pid_t pid) {
+    uint32_t owner = 0;
+    SSProcessSerialNumber psn = {0, 0};
+    pid_t actual = 0;
+    if (SS.getWindowOwner(connection, window, &owner) != 0 || owner == 0 ||
+        SS.getConnectionPSN(owner, &psn) != 0 || SS.getProcessPID(&psn, &actual) != 0 ||
+        actual != pid) return false;
+    NSArray *associated = CFBridgingRelease(SS.associatedWindows(connection, window));
+    if (![associated isKindOfClass:NSArray.class]) return false;
+    return associated.count == 0 ||
+        (associated.count == 1 && [@(window) isEqual:associated.firstObject]);
+}
+
+bool SSSubmitWindowOrigins(pid_t pid, const SSWindowOrigin *origins, size_t count) {
+    if (pid <= 0 || count < 2) return false;
+    SSResolve();
+    if (!SS.mainConnectionID || !SS.getWindowOwner || !SS.getConnectionPSN ||
+        !SS.getProcessPID || !SS.associatedWindows || !SS.createTransaction ||
+        !SS.moveWithGroup || !SS.commitTransaction) return false;
+    CFTypeRef transaction = NULL;
+    @try {
+        uint32_t connection = SS.mainConnectionID();
+        if (!connection) return false;
+        for (size_t i = 0; i < count; i++) {
+            if (!SSIsolatedWindow(connection, origins[i].window, pid)) return false;
+        }
+        transaction = SS.createTransaction(connection);
+        if (transaction == NULL) return false;
+        for (size_t i = 0; i < count; i++) {
+            SS.moveWithGroup(transaction, origins[i].window, origins[i].point);
+        }
+        SS.commitTransaction(transaction, 0);
+        return true;
+    } @catch (NSException *exception) {
+        return false;
+    } @finally {
+        if (transaction != NULL) CFRelease(transaction);
+    }
 }
 
 // The pid of WindowServer's front process, -1 if it can't say.

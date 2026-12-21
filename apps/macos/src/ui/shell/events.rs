@@ -13,7 +13,18 @@ use agent_screen_model::request::{Ask, Kind};
 use agent_screen_model::{card, peek as peek_intent};
 use gpui::{App, AppContext, Bounds, Context, size};
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+fn review_lifetime<H>(
+    display: &crate::model::Display<H>,
+    opening: Option<crate::transit::Opening>,
+) -> Option<u64> {
+    let checking = crate::transit::Opening::Checking(display.id, display.lifetime);
+    (display.owner.is_some()
+        && display.ended.is_some_and(EndReason::returns_handovers)
+        && opening != Some(checking))
+    .then_some(display.lifetime)
+}
 
 impl Shell {
     pub(super) fn native(&mut self, event: Native, cx: &mut Context<Self>) {
@@ -245,7 +256,7 @@ impl Shell {
             && (self.autonomy_seen != Some(seen)
                 || self.settings_displays != self.settings_displays_of(core));
         self.autonomy_seen = Some(seen);
-        self.notify_displays(core, cx);
+        self.review_lifetimes = self.notify_displays(core, cx);
         let gone_all: Vec<DisplayId> = self.known_all.difference(&all_ids).copied().collect();
         for id in &gone_all {
             notify::update(*id, "", "", None);
@@ -351,7 +362,8 @@ impl Shell {
         update::set_agents_using(agent_screen_model::update::agents_using(&uses));
     }
 
-    fn notify_displays(&self, core: &Core, cx: &Context<Self>) {
+    fn notify_displays(&self, core: &Core, cx: &Context<Self>) -> HashMap<DisplayId, u64> {
+        let mut reviews = HashMap::new();
         for display in &core.displays.list {
             let task = display.owner.as_ref().map_or("", |o| o.title.as_str());
             let input = core.input_queue.queue.waiting().find(|r| {
@@ -425,21 +437,35 @@ impl Shell {
                 ),
                 _ => notify::withdraw_control(display.id),
             }
-            // An agent left windows on its display: tell the user once.
-            if display.owner.is_some()
-                && display.is_ended()
-                && !self.ended.contains(&display.id)
-                && display.ended != Some(EndReason::ClosedByUser)
-            {
-                let id = display.id;
+            let id = display.id;
+            let review = review_lifetime(display, core.transit_opening);
+            let previous = self.review_lifetimes.get(&id).copied();
+            if previous.is_some() && previous != review {
+                notify::withdraw_review(id);
+            }
+            if let Some(lifetime) = review {
+                reviews.insert(id, lifetime);
+                if previous == review {
+                    continue;
+                }
                 let agent = display.agent_name().to_string();
                 let task = task.to_string();
                 let disconnected = display.ended == Some(EndReason::Disconnected);
-                cx.spawn(async move |_, cx| {
+                cx.spawn(async move |this, cx| {
                     let windows = cx
                         .background_spawn(async move { windows::on_display(id).len() })
                         .await;
-                    if windows > 0 {
+                    if windows > 0
+                        && this
+                            .read_with(cx, |shell, cx| {
+                                let core = shell.core.read(cx);
+                                core.displays
+                                    .get(id)
+                                    .and_then(|d| review_lifetime(d, core.transit_opening))
+                                    == Some(lifetime)
+                            })
+                            .unwrap_or(false)
+                    {
                         let note = if disconnected {
                             Note::Disconnected { windows }
                         } else {
@@ -451,6 +477,7 @@ impl Shell {
                 .detach();
             }
         }
+        reviews
     }
 
     /// Record whether every display shares one Space ("Displays have
@@ -565,4 +592,34 @@ impl Shell {
             }
         }
     }
+}
+
+#[test]
+fn review_waits_for_the_probe_and_expires_on_display_reuse() {
+    use crate::model::{DEFAULT_SIZE, Displays, Owner};
+    use crate::transit::Opening;
+
+    let mut displays = Displays::default();
+    let owner = Owner {
+        session_key: "session".into(),
+        client: "Codex".into(),
+        title: "Task".into(),
+        connection: 1,
+    };
+    displays.add(7, "Source".into(), DEFAULT_SIZE, Some(owner.clone()), ());
+    assert!(displays.end(7, EndReason::Disconnected));
+    let display = displays.get(7).unwrap();
+    let lifetime = display.lifetime;
+    let pending = Some(Opening::Checking(7, lifetime));
+    assert_eq!(review_lifetime(display, pending), None);
+    assert_eq!(review_lifetime(display, None), Some(lifetime));
+    displays.remove(7);
+    displays.add(7, "Transit".into(), DEFAULT_SIZE, None, ());
+    assert_eq!(review_lifetime(displays.get(7).unwrap(), None), None);
+    displays.remove(7);
+    displays.add(7, "Next".into(), DEFAULT_SIZE, Some(owner), ());
+    assert!(displays.end(7, EndReason::Finished));
+    let next = displays.get(7).unwrap();
+    assert_ne!(next.lifetime, lifetime);
+    assert_eq!(review_lifetime(next, pending), Some(next.lifetime));
 }

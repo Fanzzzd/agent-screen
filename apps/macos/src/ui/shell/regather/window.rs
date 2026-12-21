@@ -7,10 +7,12 @@ use crate::control::agent::{
     forget_reopened_for_pid, keep_reopened_with_user, reopened_can_return,
 };
 use crate::dismissal;
-use crate::mac::{cg, windows};
+use crate::mac::{cg, edge_mask, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
 use agent_screen_model::regather::{self, Place, Regather};
+use futures::future::{Either, select};
 use gpui::{App, AsyncApp, Context, WeakEntity};
+use std::time::Duration;
 
 /// Whether the pass goes on with the next window or ends.
 pub(super) enum Flow {
@@ -31,6 +33,7 @@ pub(super) struct Look {
     pub(super) own: Rect,
     pub(super) users: Vec<Rect>,
     pub(super) frame: Option<Rect>,
+    exposed: Option<Rect>,
     /// Absent from the frame lookup while alive on a Space its display
     /// doesn't show.
     pub(super) on_hidden_space: bool,
@@ -89,6 +92,13 @@ impl Subject<'_> {
                 let own = cg::display_bounds(id);
                 let users = user_screens();
                 let frame = cg::routing_window_bounds(target);
+                let exposed = frame
+                    .filter(|f| !own.contains(f.mid()) && users.iter().any(|s| s.intersects(f)))
+                    .and_then(|f| {
+                        let strip = edge_mask::exposed_strip(f)?;
+                        (cg::on_screen_window_frame(target.window_id) == Some((target.pid, 0, f)))
+                            .then_some(strip)
+                    });
                 // A window on a hidden Space can be absent from the frame
                 // lookup while still alive in SkyLight; never let regather
                 // count it as vanished.
@@ -100,6 +110,7 @@ impl Subject<'_> {
                     own,
                     users,
                     frame,
+                    exposed,
                     on_hidden_space,
                 }
             })
@@ -210,7 +221,24 @@ impl Subject<'_> {
         let Some(seen) = seen else {
             return Flow::Next;
         };
-        let (moved, after) = self.move_back(cx, look, seen, reopen).await;
+        let mask = if place == Place::Off && !windows::is_users(window) {
+            look.exposed.and_then(edge_mask::cover)
+        } else {
+            None
+        };
+        let movement = self.move_back(cx, look, seen, reopen);
+        let (moved, after) = if let Some(mask) = mask {
+            let limit = cx.background_executor().timer(Duration::from_millis(250));
+            let movement = std::pin::pin!(movement);
+            let first = select(movement, limit).await;
+            drop(mask);
+            match first {
+                Either::Left((result, _)) => result,
+                Either::Right(((), pending)) => pending.await,
+            }
+        } else {
+            movement.await
+        };
         if moved.is_err() && self.keep_if_user_took(cx, reopen).await {
             return Flow::Next;
         }

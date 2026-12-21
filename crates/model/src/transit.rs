@@ -17,8 +17,8 @@
 //!    the Viewer.
 //! 7. Activating the app brings its windows home only on the user's gesture
 //!    within 1.5 s.
-//! 8. One display: a second return reuses it, a free Spare comes first, and
-//!    a refused new display sends the window home.
+//! 8. Reuse the Transit Display, else keep an exclusive returning display
+//!    in place, else try a Spare or a new display. Refusal sends it home.
 //! 9. The display closes once its last window has left.
 //! 10. Turning the setting off sends every window home first.
 //! 11. A Transit Display with windows is busy.
@@ -209,6 +209,10 @@ pub struct Transit {
 }
 
 impl Transit {
+    pub(crate) fn vacant(&self) -> bool {
+        self.display.is_none() && self.windows.is_empty() && self.arriving == 0
+    }
+
     pub fn new(enabled: bool) -> Self {
         Self {
             enabled,

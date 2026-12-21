@@ -103,14 +103,14 @@ impl Drop for ConfirmDeadline {
     }
 }
 
-/// While the guard lives, the moves this thread makes return windows to
-/// the user: none claims, and one onto a claimed display is refused
-/// (`move_claim`).
 /// Whether the moves on this thread return windows to the user.
 pub(crate) fn is_returning() -> bool {
     RETURNING.get()
 }
 
+/// While the guard lives, the moves this thread makes return windows to
+/// the user: none claims, and one onto a claimed display is refused
+/// (`move_claim`).
 pub(crate) fn returning() -> Returning {
     Returning(RETURNING.replace(true))
 }
@@ -242,6 +242,21 @@ impl Observation {
 pub(crate) fn display_of(window: u32) -> Option<u32> {
     let claims = CLAIMS.lock();
     claims.desired().display_of(window)
+}
+
+/// Keep a main-thread ownership commit atomic with respect to moves and
+/// claim changes. A pending file write or an unpublished change refuses it.
+pub(crate) fn with_settled<R>(
+    display: u32,
+    targets: &[crate::model::WindowTarget],
+    commit: impl FnOnce(Vec<u64>) -> R,
+) -> Option<R> {
+    let claims = CLAIMS.try_lock()?;
+    if claims.is_dirty() {
+        return None;
+    }
+    let generations = claims.desired().settled_on(display, targets)?;
+    Some(commit(generations))
 }
 
 /// Whether a window that was to leave the claimed displays is off all of

@@ -85,6 +85,14 @@ int SSFrontPid(void);
 /// _AXUIElementGetWindow: the CGWindowID behind an AX window element.
 bool SSAXWindowID(AXUIElementRef element, CGWindowID *outWindowID);
 
+typedef struct {
+    CGWindowID window;
+    CGPoint point;
+} SSWindowOrigin;
+
+/// True means a transaction was submitted. Verify each window separately.
+bool SSSubmitWindowOrigins(pid_t pid, const SSWindowOrigin *origins, size_t count);
+
 /// SLSCopySpacesForWindows: how many Spaces hold a window, -1 if unknown.
 int SSWindowSpaceCount(CGWindowID windowID);
 /// As SSWindowSpaceCount, with how many of those Spaces no display shows

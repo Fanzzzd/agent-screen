@@ -1,6 +1,27 @@
 use super::*;
 
 #[test]
+fn transit_needs_the_same_exclusive_claims_across_the_probe() {
+    let mut claims = Claims::new();
+    claims.add_display(3);
+    claims.add_display(4);
+    let targets = [WindowTarget {
+        pid: 5,
+        window_id: 7,
+    }];
+    assert!(claims.settled_on(3, &targets).is_none());
+    claims.claim(7, 3);
+    claims.claim(8, 4);
+    let before = claims.settled_on(3, &targets).unwrap();
+    claims.begin_move(7);
+    assert!(claims.settled_on(3, &targets).is_none());
+    claims.end_move(7);
+    assert_ne!(claims.settled_on(3, &targets).unwrap(), before);
+    claims.claim(8, 3);
+    assert!(claims.settled_on(3, &targets).is_none());
+}
+
+#[test]
 fn unlocking_after_wake_keeps_the_wake_checks_on_the_same_layout() {
     let mut state = Publication::new();
     let write = |_: &Claims| Ok::<_, ()>(());

@@ -99,23 +99,34 @@ pub(crate) fn on_screen_ids_where(keep: impl Fn(i32, i64, Rect) -> bool) -> Vec<
 /// `agent_screen_model::open_menu` and `popup_hold` tell pop-ups from.
 pub(crate) fn on_screen_listed() -> Vec<agent_screen_model::open_menu::Listed> {
     let me = own_pid();
-    let mut out = Vec::new();
-    list_raw(
+    listed_where(
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
-        0,
-        |pid, window, layer, bounds, info| {
-            if pid != me {
-                let alpha = alpha_of(info);
-                out.push(agent_screen_model::open_menu::Listed {
-                    window,
-                    pid,
-                    layer,
-                    alpha,
-                    bounds,
-                });
-            }
-        },
-    );
+        |pid| pid != me,
+    )
+}
+
+/// A targeted CG lookup can omit hidden windows. Read the whole app in one pass.
+pub(crate) fn listed_for_pid(owner: i32) -> Vec<agent_screen_model::open_menu::Listed> {
+    listed_where(ALL_BUT_DESKTOP, |pid| pid == owner)
+}
+
+fn listed_where(
+    options: CGWindowListOption,
+    keep: impl Fn(i32) -> bool,
+) -> Vec<agent_screen_model::open_menu::Listed> {
+    let mut out = Vec::new();
+    list_raw(options, 0, |pid, window, layer, bounds, info| {
+        if keep(pid) {
+            let alpha = alpha_of(info);
+            out.push(agent_screen_model::open_menu::Listed {
+                window,
+                pid,
+                layer,
+                alpha,
+                bounds,
+            });
+        }
+    });
     out
 }
 

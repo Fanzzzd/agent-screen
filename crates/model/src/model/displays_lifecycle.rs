@@ -24,6 +24,19 @@ impl<H> Displays<H> {
         owner: Option<Owner>,
         handle: H,
     ) {
+        let display = self.new_virtual(id, name, size, owner, handle);
+        self.list.push(display);
+        self.publish_recorded_owners();
+    }
+
+    pub(super) fn new_virtual(
+        &mut self,
+        id: DisplayId,
+        name: String,
+        size: (f64, f64),
+        owner: Option<Owner>,
+        handle: H,
+    ) -> Display<H> {
         // A spare display comes back under its old id.
         self.endings.forget(id);
         let mut owner = owner;
@@ -36,7 +49,7 @@ impl<H> Displays<H> {
                 .note_connection(&owner.session_key, owner.connection);
         }
         self.next_lifetime += 1;
-        self.list.push(Display {
+        Display {
             id,
             lifetime: self.next_lifetime,
             kind: DisplayKind::Virtual,
@@ -68,8 +81,7 @@ impl<H> Displays<H> {
             handing_over: BTreeMap::new(),
             given: BTreeSet::new(),
             handle,
-        });
-        self.publish_recorded_owners();
+        }
     }
 
     /// Attach a physical User Display (`use_display`). User Displays do not

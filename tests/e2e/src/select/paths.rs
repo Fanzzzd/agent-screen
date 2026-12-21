@@ -83,6 +83,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ),
     ("apps/macos/src/mac/devtools/**", &[Browser]),
     ("apps/macos/src/mac/display/**", &[Displays]),
+    ("apps/macos/src/mac/edge_mask.rs", &[Displays, Windows]),
     ("apps/macos/src/park_side.rs", &[Displays, Settings]),
     ("apps/macos/src/transit.rs", &[WindowAccess, Windows]),
     ("apps/macos/src/mac/hang.rs", &[Performance]),
@@ -121,6 +122,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/mac/windows/**", &[Windows]),
     ("apps/macos/src/ui/mod.rs", &[]),
     ("apps/macos/src/ui/shell/**", &[]),
+    ("apps/macos/src/ui/shell/regather/**", &[Displays, Windows]),
     ("apps/macos/src/ui/theme.rs", &[]),
     ("apps/macos/src/ui/kit/**", &[]),
     (
