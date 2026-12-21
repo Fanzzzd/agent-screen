@@ -28,6 +28,26 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
         &[Autonomy, WindowAccess, InputQueue],
     ),
     ("apps/macos/src/core/**", &[Displays]),
+    (
+        "apps/macos/src/core/autonomy.rs",
+        &[Autonomy, Takeover, WindowAccess, InputQueue],
+    ),
+    (
+        "apps/macos/src/core/handover.rs",
+        &[WindowAccess, Windows, Takeover],
+    ),
+    ("apps/macos/src/core/handover/**", &[WindowAccess, Windows]),
+    (
+        "apps/macos/src/core/hooks.rs",
+        &[Windows, WindowAccess, Takeover],
+    ),
+    (
+        "apps/macos/src/core/lifecycle.rs",
+        &[Windows, WindowAccess, Takeover, Recording],
+    ),
+    ("apps/macos/src/core/phones.rs", &[Phones, Takeover]),
+    ("apps/macos/src/core/repark.rs", &[Windows, Settings]),
+    ("apps/macos/src/core/spares.rs", &[Windows]),
     ("apps/macos/src/crash.rs", &[Settings]),
     ("apps/macos/src/lifecycle.rs", &[Displays]),
     ("apps/macos/src/dismissal.rs", &[Displays, Windows]),
@@ -37,6 +57,75 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/reports.rs", &[Settings]),
     ("apps/macos/src/try_once.rs", &[]),
     ("apps/macos/src/control/agent/**", &[]),
+    (
+        "apps/macos/src/control/agent/access/**",
+        &[WindowAccess, Windows, Autonomy, Takeover],
+    ),
+    ("apps/macos/src/control/agent/displays.rs", &[Displays]),
+    (
+        "apps/macos/src/control/agent/displays/**",
+        &[Displays, Windows],
+    ),
+    (
+        "apps/macos/src/control/agent/elements/**",
+        &[Elements, AgentInput],
+    ),
+    (
+        "apps/macos/src/control/agent/input/**",
+        &[AgentInput, InputQueue],
+    ),
+    (
+        "apps/macos/src/control/agent/input/keyboard_borrow.rs",
+        &[InputMethod],
+    ),
+    ("apps/macos/src/control/agent/launch/**", &[Windows]),
+    ("apps/macos/src/control/agent/launch/execute.rs", &[Browser]),
+    ("apps/macos/src/control/agent/launch/plan.rs", &[Browser]),
+    ("apps/macos/src/control/agent/launch/running.rs", &[Browser]),
+    (
+        "apps/macos/src/control/agent/launch/shared_retry.rs",
+        &[Browser],
+    ),
+    (
+        "apps/macos/src/control/agent/queue/**",
+        &[InputQueue, AgentInput],
+    ),
+    (
+        "apps/macos/src/control/agent/screenshot.rs",
+        &[Screenshots, Recording],
+    ),
+    (
+        "apps/macos/src/control/agent/takeover.rs",
+        &[Takeover, WindowAccess, Settings],
+    ),
+    (
+        "apps/macos/src/control/agent/user_display.rs",
+        &[Displays, Autonomy, Settings],
+    ),
+    (
+        "apps/macos/src/control/agent/windows/**",
+        &[Windows, WindowAccess],
+    ),
+    (
+        "apps/macos/src/control/agent/wire/display.rs",
+        &[Displays, Screenshots, Recording],
+    ),
+    (
+        "apps/macos/src/control/agent/wire/input.rs",
+        &[AgentInput, InputQueue],
+    ),
+    (
+        "apps/macos/src/control/agent/wire/report.rs",
+        &[Settings, Elements],
+    ),
+    (
+        "apps/macos/src/control/agent/wire/takeover.rs",
+        &[Takeover, WindowAccess],
+    ),
+    (
+        "apps/macos/src/control/agent/wire/window.rs",
+        &[Windows, Elements, WindowAccess],
+    ),
     ("apps/macos/src/control/debug/**", &[]),
     ("apps/macos/src/control/debug_visual.rs", &[Settings]),
     (
@@ -48,6 +137,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
         &[InputQueue, AgentInput],
     ),
     ("apps/macos/src/control/phone/**", &[Phones]),
+    ("apps/macos/src/control/phone/takeover.rs", &[Takeover]),
     ("apps/macos/src/control/mod.rs", &[]),
     ("apps/macos/src/control/server/**", &[]),
     ("apps/macos/src/control/shared_app/**", &[AgentInput]),
@@ -67,6 +157,8 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/mac/armed_hold/**", &[Autonomy, InputQueue]),
     ("apps/macos/src/mac/assist.rs", &[Settings]),
     ("apps/macos/src/mac/ax/**", &[Elements]),
+    ("apps/macos/src/mac/ax/placement.rs", &[Windows]),
+    ("apps/macos/src/mac/ax/placement/**", &[Windows]),
     ("apps/macos/src/mac/capture.rs", &[Screenshots, Viewer]),
     ("apps/macos/src/mac/catch/**", &[Windows]),
     ("apps/macos/src/mac/launch_front.rs", &[Windows]),
@@ -122,7 +214,68 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/mac/windows/**", &[Windows]),
     ("apps/macos/src/ui/mod.rs", &[]),
     ("apps/macos/src/ui/shell/**", &[]),
+    ("apps/macos/src/ui/shell/aerospace.rs", &[Displays, Windows]),
+    (
+        "apps/macos/src/ui/shell/autonomy.rs",
+        &[Autonomy, Settings, InputQueue, WindowAccess],
+    ),
+    (
+        "apps/macos/src/ui/shell/cards.rs",
+        &[Takeover, WindowAccess, InputQueue, Settings],
+    ),
+    (
+        "apps/macos/src/ui/shell/cards_status.rs",
+        &[Takeover, WindowAccess, InputQueue, Displays],
+    ),
+    (
+        "apps/macos/src/ui/shell/dismissal.rs",
+        &[Displays, Windows, WindowAccess],
+    ),
+    (
+        "apps/macos/src/ui/shell/glow.rs",
+        &[InputQueue, InputMethod, Autonomy],
+    ),
+    (
+        "apps/macos/src/ui/shell/handover.rs",
+        &[WindowAccess, Windows, Peek],
+    ),
+    (
+        "apps/macos/src/ui/shell/input_grants.rs",
+        &[InputQueue, Autonomy],
+    ),
+    (
+        "apps/macos/src/ui/shell/input_queue.rs",
+        &[InputQueue, Autonomy],
+    ),
+    ("apps/macos/src/ui/shell/peek.rs", &[Peek, Displays]),
+    ("apps/macos/src/ui/shell/peek_state.rs", &[Peek]),
+    ("apps/macos/src/ui/shell/phone.rs", &[Phones, Peek, Viewer]),
+    ("apps/macos/src/ui/shell/phone/**", &[Phones, Peek, Viewer]),
+    ("apps/macos/src/ui/shell/regather.rs", &[Displays, Windows]),
     ("apps/macos/src/ui/shell/regather/**", &[Displays, Windows]),
+    (
+        "apps/macos/src/ui/shell/requests.rs",
+        &[Takeover, WindowAccess],
+    ),
+    ("apps/macos/src/ui/shell/setup.rs", &[Settings]),
+    ("apps/macos/src/ui/shell/setup_clients.rs", &[Settings]),
+    ("apps/macos/src/ui/shell/setup_permissions.rs", &[Settings]),
+    (
+        "apps/macos/src/ui/shell/spaces.rs",
+        &[Displays, Windows, Settings],
+    ),
+    (
+        "apps/macos/src/ui/shell/transit.rs",
+        &[WindowAccess, Windows, Displays],
+    ),
+    (
+        "apps/macos/src/ui/shell/viewer_ops.rs",
+        &[Viewer, ViewerInput, Windows, Takeover],
+    ),
+    (
+        "apps/macos/src/ui/shell/window_menus.rs",
+        &[Viewer, Windows, WindowAccess],
+    ),
     ("apps/macos/src/ui/theme.rs", &[]),
     ("apps/macos/src/ui/kit/**", &[]),
     (
@@ -133,6 +286,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
         "apps/macos/src/ui/cards/help/*.rs",
         &[Takeover, WindowAccess, InputQueue],
     ),
+    ("apps/macos/src/ui/cards/help/phone.rs", &[Phones]),
     ("apps/macos/src/ui/cards/help/queue/**", &[InputQueue]),
     ("apps/macos/src/ui/cards/crash.rs", &[Settings]),
     ("apps/macos/src/ui/cards/report.rs", &[Settings]),
@@ -174,6 +328,30 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/host.rs", &[]),
     ("crates/model/src/prelude.rs", &[]),
     ("crates/model/src/model/**", &[]),
+    (
+        "crates/model/src/model/displays_access.rs",
+        &[WindowAccess, Takeover],
+    ),
+    (
+        "crates/model/src/model/displays_handover.rs",
+        &[WindowAccess, Windows, Displays],
+    ),
+    (
+        "crates/model/src/model/displays_lifecycle.rs",
+        &[Displays, Windows, WindowAccess],
+    ),
+    (
+        "crates/model/src/model/displays_placement.rs",
+        &[Windows, Displays],
+    ),
+    (
+        "crates/model/src/model/displays_records.rs",
+        &[Displays, Windows, WindowAccess],
+    ),
+    (
+        "crates/model/src/model/displays_transit.rs",
+        &[WindowAccess, Windows, Displays],
+    ),
     ("crates/model/src/diagnostics.rs", &[]),
     ("crates/model/src/access.rs", &[WindowAccess]),
     ("crates/model/src/agent_browser.rs", &[Browser, AgentInput]),
