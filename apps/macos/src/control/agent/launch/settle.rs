@@ -2,7 +2,9 @@
 
 use super::{LaunchAttempt, PendingWindow, Start};
 
-use super::super::windows::follow::{settle_following, settle_for_lifetime};
+use super::super::windows::follow::{
+    settle_exact_for_lifetime, settle_following, settle_for_lifetime,
+};
 use super::super::windows::place_lifecycle::REOPEN_USER_TAKEN_MSG;
 use super::super::windows::reopen::{
     ReopenCascade, ReopenStep, promote_reopen_watch, reopen_watch_user_took,
@@ -11,14 +13,14 @@ use super::super::windows::reopen::{
 use super::super::windows::strays::keep_catch;
 use super::coordinator::{
     active_user_intervention, check_launch_gate, deadline_from_instant, deadline_from_now,
-    note_user_intervened_on_core,
+    launch_move_guard, note_user_intervened_on_core,
 };
 use super::find_ours::FindOurs;
 use super::late_document::document_catch;
 use super::reply::{classify_no_window_outcome, too_busy_to_describe, url_not_opened};
 use super::running::{
-    finish_key_hold, open_url_in_new_window, spawn_url_handback, start_key_hold,
-    unclaim_and_already_running, waited_long_enough,
+    finish_key_hold, open_url_in_new_window, raise_agents_window, spawn_url_handback,
+    start_key_hold, unclaim_and_already_running, waited_long_enough,
 };
 use super::watch::{
     LATE_WINDOW_WAIT, UNDESCRIBED_ADOPT, UNDESCRIBED_WAIT, adopt_undescribed, find_undescribed,
@@ -27,7 +29,7 @@ use super::watch::{
 use super::{Launched, held_turn, open_in_background, wait_for_page};
 use crate::control::off;
 use crate::control::server::ControlError;
-use crate::mac::{app, ax, cg, windows};
+use crate::mac::{app, ax, windows};
 use agent_screen_model::launch::{LaunchedKind, PendingReason, TimeoutStage, UserIntervention};
 use agent_screen_model::new_window::Follow;
 use gpui::AsyncApp;
@@ -152,7 +154,11 @@ pub(super) async fn settle_window(
         return Ok(tab_reply(a, &mut pending, tab, cx).await);
     }
     drop(pending.launch_turn.take());
-    keep_catch(a.core, a.id, pending.catch.take(), cx);
+    if a.document.is_none() {
+        keep_catch(a.core, a.id, pending.catch.take(), cx);
+    } else {
+        drop(pending.catch.take());
+    }
     no_window(attempt, pending, waiting, asked_at, cx).await
 }
 
@@ -380,7 +386,11 @@ async fn place_found(
     if a.is_url {
         wait_for_page(placed.target, cx).await;
     }
-    keep_catch(core, id, pending.catch.take(), cx);
+    if a.document.is_none() {
+        keep_catch(core, id, pending.catch.take(), cx);
+    } else {
+        drop(pending.catch.take());
+    }
     // A starting app's later windows, such as a main window after a
     // loading one, may come while it is too busy for the catch.
     let cold_watch = !a.was_running && !a.start.shared_instance;
@@ -464,7 +474,28 @@ async fn place_on_display(
         ));
     }
     let Some(watch) = pending.reopen_watch.take() else {
-        return settle_for_lifetime(core, target, id, a.display_lifetime, cx).await;
+        let user_since = (!a.was_running || a.document.is_some()).then_some((pid, a.requested_at));
+        let guard = launch_move_guard(
+            core,
+            a.launch_id,
+            id,
+            a.display_lifetime,
+            user_since,
+            true,
+            cx,
+        );
+        if a.document.is_some() {
+            return settle_exact_for_lifetime(
+                core,
+                target,
+                id,
+                a.display_lifetime,
+                Some(guard),
+                cx,
+            )
+            .await;
+        }
+        return settle_for_lifetime(core, target, id, a.display_lifetime, Some(guard), cx).await;
     };
     let watch_id = watch.id;
     let promoted = off(cx, move || promote_reopen_watch(watch_id, target)).await;
@@ -505,30 +536,6 @@ async fn place_on_display(
     }
     restore_reopen_front(pid, name, pending.reopen_cascade.as_ref(), user_took, cx).await;
     placed
-}
-
-async fn raise_agents_window(target: crate::model::WindowTarget, cx: &mut AsyncApp) {
-    let front = off(cx, move || {
-        // `placed.bounds` is relative to the display.
-        let mid = cg::window_bounds(target.window_id)?.mid();
-        let mut front = crate::mac::input::window_at(mid).map(|(w, _)| w);
-        let before = front;
-        for _ in 0..5 {
-            if front == Some(target) {
-                break;
-            }
-            if let Some(w) = ax::window_element(target) {
-                ax::perform(&w, "AXRaise");
-            }
-            std::thread::sleep(Duration::from_millis(100));
-            front = crate::mac::input::window_at(mid).map(|(w, _)| w);
-        }
-        Some((before, front))
-    })
-    .await;
-    tracing::debug!(
-        "launch: the agents' window {target:?}; in front of it before and after raising: {front:?}"
-    );
 }
 
 async fn next_reopen_step(

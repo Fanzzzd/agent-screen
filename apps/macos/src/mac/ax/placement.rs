@@ -140,18 +140,45 @@ pub(crate) fn move_all_into_if(
     bounds: Rect,
     still_valid: &dyn Fn() -> bool,
 ) -> MoveAllOutcome {
+    move_filtered_into_if(pid, bounds, None, still_valid)
+}
+
+/// Move only windows of `pid` whose window ID is listed in `allowed` into
+/// `bounds`, re-checking `still_valid()` before each window and before each AX
+/// write so newly appearing unapproved windows are never moved.
+pub(crate) fn move_selected_into_if(
+    pid: i32,
+    bounds: Rect,
+    allowed: &std::collections::HashSet<u32>,
+    still_valid: &dyn Fn() -> bool,
+) -> MoveAllOutcome {
+    move_filtered_into_if(pid, bounds, Some(allowed), still_valid)
+}
+
+fn move_filtered_into_if(
+    pid: i32,
+    bounds: Rect,
+    allowed: Option<&std::collections::HashSet<u32>>,
+    still_valid: &dyn Fn() -> bool,
+) -> MoveAllOutcome {
     if !still_valid() {
         return MoveAllOutcome {
             cancelled: true,
             ..MoveAllOutcome::default()
         };
     }
-    let windows = elements_attribute(&application(pid), "AXWindows");
+    let mut windows = elements_attribute(&application(pid), "AXWindows");
     if !still_valid() {
         return MoveAllOutcome {
             cancelled: true,
             ..MoveAllOutcome::default()
         };
+    }
+    if let Some(allowed) = allowed {
+        windows.retain(|w| window_id(w).is_some_and(|id| allowed.contains(&id)));
+        if windows.is_empty() {
+            return MoveAllOutcome::default();
+        }
     }
     match batch::move_hidden(pid, bounds, &windows, still_valid) {
         batch::BatchResult::Done(outcome) => return outcome,
@@ -199,11 +226,8 @@ pub(crate) fn move_all_into_if(
 /// onto a claimed display for an agent is claimed first; one going back to
 /// the user there isn't moved (`claims::returning`). A claimed window going anywhere
 /// else keeps its claim until it is off every claimed display, and keeps it
-/// when it doesn't get off. Blocking.
-pub(crate) fn move_element_into(window: &AXUIElement, bounds: Rect) -> Result<(), MoveError> {
-    move_element_into_if(window, bounds, &|| true)
-}
-
+/// when it doesn't get off. Re-checks `still_valid` before claiming, after
+/// acquiring the App Turn, and before every AX write. Blocking.
 pub(crate) fn move_element_into_if(
     window: &AXUIElement,
     bounds: Rect,
@@ -218,7 +242,7 @@ pub(crate) fn move_element_into_if(
 }
 
 /// Put a window going back to the user at exactly `frame`, the frame
-/// `cg::return_to` checked, with the claim rules of `move_element_into`.
+/// `cg::return_to` checked, with the claim rules of `move_element_into_if`.
 /// Position, size, then position again, as `set_frame_asked_if`. Blocking.
 pub(crate) fn set_element_frame_if(
     window: &AXUIElement,

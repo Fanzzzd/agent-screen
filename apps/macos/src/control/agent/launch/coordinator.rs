@@ -410,6 +410,7 @@ pub(super) fn settle_launch_ticket(
         );
         c.launches.release_execution_slot(launch_id);
         c.sync_launch_auth(launch_id);
+        c.prune_launch_auths();
         reconciled
     })
 }
@@ -712,6 +713,7 @@ pub(super) fn expire_pending_on_core(core: &Entity<Core>, launch_id: LaunchId, c
         let now_ms = c.elapsed_ms();
         c.launches.expire_pending_request(launch_id, now_ms);
         c.sync_launch_auth(launch_id);
+        c.prune_launch_auths();
     });
 }
 

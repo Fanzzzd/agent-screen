@@ -546,13 +546,19 @@ extern "C" fn created(
     if !target.kept.load(Ordering::Relaxed) && !target.tabs.allows(target.pid, window) {
         return;
     }
-    if !target.kept.load(Ordering::Relaxed) && !can_move_launch_target(target) {
+    let is_kept = target.kept.load(Ordering::Relaxed);
+    let still_valid = || still_authorized_for_move(target, is_kept);
+    if !still_valid() {
+        return;
+    }
+    let bounds = crate::mac::cg::display_bounds(target.display);
+    let move_result = ax::move_element_into_if(window, bounds, &still_valid);
+    let moved = move_result.is_ok();
+    tracing::debug!("catch: a new window, moved onto the display: {moved}");
+    if matches!(move_result, Err(ax::MoveError::Cancelled)) || !still_valid() {
         return;
     }
     *target.taken.lock() = ax::window_id(window);
-    let bounds = crate::mac::cg::display_bounds(target.display);
-    let moved = ax::move_element_into(window, bounds).is_ok();
-    tracing::debug!("catch: a new window, moved onto the display: {moved}");
     // AeroSpace registers the window a moment later, in the user's focused
     // workspace, and lays it out there. Move it to the display's workspace
     // as soon as AeroSpace knows it.
@@ -611,6 +617,16 @@ fn match_document_target(
 
 fn can_move_launch_target(target: &Target) -> bool {
     target.can_move.as_ref().is_none_or(|guard| guard())
+}
+
+fn still_authorized_for_move(target: &Target, is_kept: bool) -> bool {
+    !*target.stopped.0.lock()
+        && !target.paused.load(Ordering::Acquire)
+        && (is_kept
+            || (can_move_launch_target(target)
+                && (target.document.is_none()
+                    || (!user_acted_recently(target.pid)
+                        && !others_acted_recently(target.display, target.pid)))))
 }
 
 /// Once AeroSpace registers a new window, which it files in the user's

@@ -670,3 +670,27 @@ pub(super) fn claim_cold_start(
         }
     }
 }
+
+pub(super) async fn raise_agents_window(target: WindowTarget, cx: &mut AsyncApp) {
+    let front = off(cx, move || {
+        // `placed.bounds` is relative to the display.
+        let mid = cg::window_bounds(target.window_id)?.mid();
+        let mut front = crate::mac::input::window_at(mid).map(|(w, _)| w);
+        let before = front;
+        for _ in 0..5 {
+            if front == Some(target) {
+                break;
+            }
+            if let Some(w) = ax::window_element(target) {
+                ax::perform(&w, "AXRaise");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            front = crate::mac::input::window_at(mid).map(|(w, _)| w);
+        }
+        Some((before, front))
+    })
+    .await;
+    tracing::debug!(
+        "launch: the agents' window {target:?}; in front of it before and after raising: {front:?}"
+    );
+}

@@ -69,6 +69,9 @@ fn matching_document_still_rejects_concurrent_user_or_other_display_activity() {
         .bind_process(id, 600, None, true, LaunchMode::RunningApp)
         .unwrap();
     coord
+        .bind_process_identity(id, identity(600, 10_000_000, 1, "com.apple.TextEdit"))
+        .unwrap();
+    coord
         .bind_document(id, Some("/tmp/shared.txt".into()))
         .unwrap();
     coord
@@ -78,6 +81,7 @@ fn matching_document_still_rejects_concurrent_user_or_other_display_activity() {
 
     // Document matches, but the user acted in the app -> ADR 0007 rejects it.
     let mut user_opened = probe(5, 2, 600, 44, 5_000);
+    user_opened.live_process = Some(identity(600, 10_000_000, 1, "com.apple.TextEdit"));
     user_opened.document_matches = Some(true);
     user_opened.user_acted = true;
     assert_eq!(
@@ -87,6 +91,7 @@ fn matching_document_still_rejects_concurrent_user_or_other_display_activity() {
 
     // Document matches, but another Agent Display is active -> ADR 0007 rejects it.
     let mut other_display = probe(5, 2, 600, 44, 5_000);
+    other_display.live_process = Some(identity(600, 10_000_000, 1, "com.apple.TextEdit"));
     other_display.document_matches = Some(true);
     other_display.other_display_active = true;
     assert_eq!(
@@ -96,6 +101,7 @@ fn matching_document_still_rejects_concurrent_user_or_other_display_activity() {
 
     // Document matches with clean ADR 0007 ownership -> accepted.
     let mut clean = probe(5, 2, 600, 44, 5_000);
+    clean.live_process = Some(identity(600, 10_000_000, 1, "com.apple.TextEdit"));
     clean.document_matches = Some(true);
     assert!(matches!(
         coord.evaluate_late_window(id, &clean),
@@ -226,14 +232,19 @@ fn confirmed_hidden_recovery_cannot_be_overwritten_by_late_expiry() {
         .bind_process(id, 420, None, false, LaunchMode::ColdStart)
         .unwrap();
     coord
+        .bind_process_identity(id, identity(420, 20_000_000, 2, "com.tencent.WeWorkMac"))
+        .unwrap();
+    coord
         .finish_pending(id, PendingReason::StillStarting, Some(31_000), None)
         .unwrap();
     coord.release_execution_slot(id);
 
     // Hidden recovery extends deadline for its grace placement and confirms placed window.
     coord.extend_late_window_deadline(id, 33_500).unwrap();
+    let mut recovery_probe = probe(4, 1, 420, 701, 31_200);
+    recovery_probe.live_process = Some(identity(420, 20_000_000, 2, "com.tencent.WeWorkMac"));
     assert!(matches!(
-        coord.evaluate_late_window(id, &probe(4, 1, 420, 701, 31_200)),
+        coord.evaluate_late_window(id, &recovery_probe),
         LateWindowVerdict::Accept { launch_id, .. } if launch_id == id
     ));
     coord.confirm_late_window(id, 701, 31_250).unwrap();
@@ -299,6 +310,12 @@ fn settled_requests_with_live_late_watches_are_never_evicted_before_expiry() {
         .bind_process(cold_id, 555, None, false, LaunchMode::ColdStart)
         .unwrap();
     coord
+        .bind_process_identity(
+            cold_id,
+            identity(555, 30_000_000, 3, "com.tencent.WeWorkMac"),
+        )
+        .unwrap();
+    coord
         .finish_launched(
             cold_id,
             LaunchedKind::NewWindow,
@@ -326,8 +343,10 @@ fn settled_requests_with_live_late_watches_are_never_evicted_before_expiry() {
         coord.get(cold_id).is_some(),
         "settled cold-start request with live late watch must never be evicted"
     );
+    let mut late_probe = probe(1, 1, 555, 101, 5_000);
+    late_probe.live_process = Some(identity(555, 30_000_000, 3, "com.tencent.WeWorkMac"));
     assert!(matches!(
-        coord.evaluate_late_window(cold_id, &probe(1, 1, 555, 101, 5_000)),
+        coord.evaluate_late_window(cold_id, &late_probe),
         LateWindowVerdict::Accept { launch_id, .. } if launch_id == cold_id
     ));
 
@@ -348,4 +367,73 @@ fn settled_requests_with_live_late_watches_are_never_evicted_before_expiry() {
     coord.release_execution_slot(after_expiry);
     assert!(coord.get(cold_id).is_none());
     assert_eq!(coord.settled_len(), KEEP);
+}
+
+#[test]
+fn missing_original_process_identity_fails_closed_for_late_placement() {
+    let mut coord = LaunchCoordinator::new();
+    let id = coord
+        .try_begin(spec(6, 1, "WeCom", "/Applications/WeCom.app"), 1_000)
+        .unwrap();
+    // Simulate failed initial OS process identity capture: PID bound, but no ProcessIdentity.
+    coord
+        .bind_process(
+            id,
+            777,
+            Some("com.tencent.WeWorkMac".into()),
+            false,
+            LaunchMode::ColdStart,
+        )
+        .unwrap();
+    coord
+        .finish_pending(id, PendingReason::StillStarting, Some(31_000), None)
+        .unwrap();
+    coord.release_execution_slot(id);
+
+    // Even with a valid live_process matching PID and bundle, missing original
+    // ProcessIdentity must fail closed (never falling back to PID-only matching).
+    let mut with_live = probe(6, 1, 777, 510, 5_000);
+    with_live.live_process = Some(identity(777, 40_000_000, 9, "com.tencent.WeWorkMac"));
+    assert_eq!(
+        coord.evaluate_late_window(id, &with_live),
+        LateWindowVerdict::Reject(LateWindowRejection::ProcessIdentityUnavailable)
+    );
+
+    // Missing live_process also fails closed.
+    let without_live = probe(6, 1, 777, 510, 5_000);
+    assert_eq!(
+        coord.evaluate_late_window(id, &without_live),
+        LateWindowVerdict::Reject(LateWindowRejection::ProcessIdentityUnavailable)
+    );
+
+    // A bound identity lacking any kernel incarnation discriminator also fails closed.
+    let no_disc = coord
+        .try_begin(spec(6, 1, "Notes", "/System/Applications/Notes.app"), 2_000)
+        .unwrap();
+    coord
+        .bind_process(
+            no_disc,
+            778,
+            Some("com.apple.Notes".into()),
+            false,
+            LaunchMode::ColdStart,
+        )
+        .unwrap();
+    let weak = ProcessIdentity {
+        pid: 778,
+        start_time_us: None,
+        pid_version: None,
+        bundle_id: Some("com.apple.Notes".into()),
+    };
+    coord.bind_process_identity(no_disc, weak.clone()).unwrap();
+    coord
+        .finish_pending(no_disc, PendingReason::StillStarting, Some(32_000), None)
+        .unwrap();
+    coord.release_execution_slot(no_disc);
+    let mut weak_probe = probe(6, 1, 778, 511, 5_000);
+    weak_probe.live_process = Some(weak);
+    assert_eq!(
+        coord.evaluate_late_window(no_disc, &weak_probe),
+        LateWindowVerdict::Reject(LateWindowRejection::ProcessIdentityMismatch)
+    );
 }

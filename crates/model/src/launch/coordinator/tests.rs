@@ -18,6 +18,15 @@ fn spec(display_id: DisplayId, lifetime: u64, name: &str, path: Option<&str>) ->
     }
 }
 
+fn test_identity(pid: i32) -> ProcessIdentity {
+    ProcessIdentity {
+        pid,
+        start_time_us: Some(10_000_000 + u64::try_from(pid).unwrap_or(0)),
+        pid_version: Some(1),
+        bundle_id: None,
+    }
+}
+
 fn probe(
     display_id: DisplayId,
     lifetime: u64,
@@ -31,7 +40,7 @@ fn probe(
         display_live: true,
         display_takeover: false,
         pid,
-        live_process: None,
+        live_process: Some(test_identity(pid)),
         window_id,
         now_ms,
         user_acted: false,
@@ -427,6 +436,9 @@ fn late_window_correlation_accepts_pending_and_timed_out_within_adr_0007_and_rej
         .bind_process(cold, 900, None, false, LaunchMode::ColdStart)
         .unwrap();
     coord
+        .bind_process_identity(cold, test_identity(900))
+        .unwrap();
+    coord
         .finish_pending(cold, PendingReason::StillStarting, Some(31_000), None)
         .unwrap();
 
@@ -501,6 +513,9 @@ fn late_window_correlation_accepts_pending_and_timed_out_within_adr_0007_and_rej
         .unwrap();
     coord
         .bind_process(timed, 901, None, true, LaunchMode::RunningApp)
+        .unwrap();
+    coord
+        .bind_process_identity(timed, test_identity(901))
         .unwrap();
     coord
         .finish_timed_out(timed, TimeoutStage::SettleWindow, Some(5_000), 4_000)
@@ -633,6 +648,9 @@ fn document_and_reopen_only_windows_enforce_strict_matching_and_expiry() {
         .bind_process(doc_id, 600, None, true, LaunchMode::RunningApp)
         .unwrap();
     coord
+        .bind_process_identity(doc_id, test_identity(600))
+        .unwrap();
+    coord
         .bind_document(doc_id, Some("/tmp/report.txt".into()))
         .unwrap();
     coord
@@ -683,6 +701,9 @@ fn document_and_reopen_only_windows_enforce_strict_matching_and_expiry() {
                 only_window: Some(806),
             },
         )
+        .unwrap();
+    coord
+        .bind_process_identity(reopen_id, test_identity(601))
         .unwrap();
     coord
         .finish_timed_out(

@@ -283,7 +283,12 @@ fn launch_auth_revokes_on_display_end_revocation_deadline_and_pid_reuse() {
         pid_version: Some(4),
         bundle_id: Some("com.apple.Safari".into()),
     };
-    auth.set_process_identity(Some(bound.clone()));
+    // A PID bound without a captured ProcessIdentity fails closed.
+    auth.set_process_binding(true, None);
+    assert!(!auth.matches_live_process(Some(&bound)));
+    assert!(!auth.matches_live_process(None));
+
+    auth.set_process_binding(true, Some(bound.clone()));
     assert!(auth.matches_live_process(Some(&bound)));
     assert!(!auth.matches_live_process(None));
     assert!(!auth.matches_live_process(Some(&ProcessIdentity {

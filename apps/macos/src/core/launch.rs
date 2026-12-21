@@ -4,8 +4,11 @@
 
 use super::Core;
 use crate::model::{DisplayId, EndReason, WindowId};
-use agent_screen_model::launch::{FailureKind, LaunchId, ProcessIdentity, UserIntervention};
+use agent_screen_model::launch::{
+    FailureKind, LaunchCoordinator, LaunchId, ProcessIdentity, UserIntervention,
+};
 use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
@@ -25,6 +28,9 @@ pub(crate) struct LaunchAuth {
     revoked: AtomicBool,
     /// Monotonic deadline relative to `started_at` in ms (`0` = none yet).
     deadline_ms: AtomicU64,
+    /// True once a PID was bound to this launch; prevents failing open when
+    /// initial OS process identity capture failed (`expected_process == None`).
+    process_bound: AtomicBool,
     expected_process: Mutex<Option<ProcessIdentity>>,
 }
 
@@ -35,6 +41,7 @@ impl LaunchAuth {
             live_flag,
             revoked: AtomicBool::new(false),
             deadline_ms: AtomicU64::new(0),
+            process_bound: AtomicBool::new(false),
             expected_process: Mutex::new(None),
         }
     }
@@ -48,8 +55,9 @@ impl LaunchAuth {
             .store(deadline_ms.unwrap_or(0), Ordering::Release);
     }
 
-    pub(crate) fn set_process_identity(&self, identity: Option<ProcessIdentity>) {
+    pub(crate) fn set_process_binding(&self, bound: bool, identity: Option<ProcessIdentity>) {
         *self.expected_process.lock() = identity;
+        self.process_bound.store(bound, Ordering::Release);
     }
 
     /// True only while this launch has not been revoked, its original display
@@ -68,13 +76,14 @@ impl LaunchAuth {
         true
     }
 
-    /// Verify live process identity against the captured identity when bound.
+    /// Verify live process identity against the captured identity. Fails closed
+    /// once a PID has been bound without a captured `ProcessIdentity`.
     pub(crate) fn matches_live_process(&self, live: Option<&ProcessIdentity>) -> bool {
         let guard = self.expected_process.lock();
-        let Some(expected) = guard.as_ref() else {
-            return true;
-        };
-        live.is_some_and(|obs| expected.matches_live(obs))
+        match guard.as_ref() {
+            Some(expected) => live.is_some_and(|obs| expected.matches_live(obs)),
+            None => !self.process_bound.load(Ordering::Acquire),
+        }
     }
 
     /// Build a thread-safe [`crate::mac::catch::MoveGuard`] that checks launch
@@ -103,11 +112,42 @@ impl LaunchAuth {
                     if !auth.matches_live_process(live.as_ref()) {
                         return false;
                     }
+                } else if auth.process_bound.load(Ordering::Acquire) {
+                    return false;
                 }
             }
             true
         })
     }
+}
+
+/// Remove and revoke `launch_auths` entries that were evicted from `launches`
+/// or whose settled launch watch expired or was revoked.
+pub(crate) fn prune_launch_auth_map(
+    launches: &LaunchCoordinator,
+    auths: &mut FxHashMap<LaunchId, Arc<LaunchAuth>>,
+    now_ms: u64,
+    display_live: impl Fn(DisplayId, u64) -> bool,
+) -> usize {
+    let before = auths.len();
+    auths.retain(|&id, auth| {
+        let Some(req) = launches.get(id) else {
+            auth.revoke();
+            return false;
+        };
+        let live = display_live(req.display_id, req.display_lifetime);
+        let allow_late = req.is_in_flight()
+            || req.has_live_late_watch(now_ms)
+            || (req.is_awaiting_late_window()
+                && req.late_window_deadline_ms.is_none()
+                && !req.is_late_window_revoked());
+        if !live || req.is_late_window_revoked() || (req.is_settled() && !allow_late) {
+            auth.revoke();
+            return launches.is_executing(id) || !req.is_settled();
+        }
+        true
+    });
+    before.saturating_sub(auths.len())
 }
 
 impl Core {
@@ -119,6 +159,7 @@ impl Core {
         display: DisplayId,
         lifetime: u64,
     ) -> Option<Arc<LaunchAuth>> {
+        self.prune_launch_auths();
         let live_flag = self.live_flag(display, lifetime)?;
         let auth = Arc::new(LaunchAuth::new(self.started_at_instant(), live_flag));
         self.launch_auths.insert(launch_id, Arc::clone(&auth));
@@ -129,8 +170,23 @@ impl Core {
         self.launch_auths.get(&launch_id).cloned()
     }
 
+    /// Prune expired, revoked, and evicted [`LaunchAuth`] handles during normal
+    /// maintenance, registration, and watch expiry.
+    pub(crate) fn prune_launch_auths(&mut self) -> usize {
+        let now_ms = self.elapsed_ms();
+        let displays = &self.displays;
+        prune_launch_auth_map(&self.launches, &mut self.launch_auths, now_ms, |id, lt| {
+            displays.is_same_live_display(id, lt) && displays.get(id).is_some_and(|d| !d.takeover)
+        })
+    }
+
     /// Synchronize one [`LaunchAuth`] with the coordinator's current state.
     pub(crate) fn sync_launch_auth(&mut self, launch_id: LaunchId) {
+        let now_ms = self.elapsed_ms();
+        self.sync_launch_auth_at(launch_id, now_ms);
+    }
+
+    fn sync_launch_auth_at(&mut self, launch_id: LaunchId, now_ms: u64) {
         let Some(auth) = self.launch_auths.get(&launch_id).cloned() else {
             return;
         };
@@ -147,11 +203,13 @@ impl Core {
                 .get(req.display_id)
                 .is_some_and(|d| !d.takeover);
         auth.set_deadline_ms(req.late_window_deadline_ms);
-        auth.set_process_identity(req.process_identity.clone());
+        auth.set_process_binding(req.app.pid.is_some(), req.process_identity.clone());
         let allow_late = req.is_in_flight()
-            || req.is_awaiting_late_window()
-            || (req.late_window_deadline_ms.is_some() && !req.is_late_window_revoked());
-        if !still_live || req.is_late_window_revoked() || !allow_late {
+            || req.has_live_late_watch(now_ms)
+            || (req.is_awaiting_late_window()
+                && req.late_window_deadline_ms.is_none()
+                && !req.is_late_window_revoked());
+        if !still_live || req.is_late_window_revoked() || (req.is_settled() && !allow_late) {
             auth.revoke();
             if !self.launches.is_executing(launch_id) && req.is_settled() {
                 self.launch_auths.remove(&launch_id);
@@ -162,10 +220,12 @@ impl Core {
     /// Synchronize every tracked [`LaunchAuth`] after a display-wide or
     /// app-wide event (Takeover, display end, Take Back).
     pub(crate) fn sync_all_launch_auths(&mut self) {
+        let now_ms = self.elapsed_ms();
         let ids: Vec<LaunchId> = self.launch_auths.keys().copied().collect();
         for id in ids {
-            self.sync_launch_auth(id);
+            self.sync_launch_auth_at(id, now_ms);
         }
+        self.prune_launch_auths();
     }
 
     /// Pause or resume `kept_catches` for `pids` so a launch's own catch does
@@ -182,36 +242,41 @@ impl Core {
     }
 
     /// Reclaim any bundle serialization slots and resume catches for launch
-    /// futures dropped mid-await (client disconnect or task cancellation).
+    /// futures dropped mid-await (client disconnect or task cancellation), and
+    /// prune expired or evicted launch auth handles.
     pub(crate) fn drain_dropped_launches(&mut self) {
         let dropped: Vec<DroppedLaunch> = {
             let mut guard = self.dropped_launches.lock();
             if guard.is_empty() {
-                return;
+                Vec::new()
+            } else {
+                guard.drain(..).collect()
             }
-            guard.drain(..).collect()
         };
-        let now_ms = self.elapsed_ms();
-        for entry in dropped {
-            self.pause_kept_catches(&entry.paused_pids, false);
-            if self
-                .launches
-                .get(entry.id)
-                .is_some_and(agent_screen_model::launch::LaunchRequest::is_in_flight)
-            {
-                let _ = self
+        if !dropped.is_empty() {
+            let now_ms = self.elapsed_ms();
+            for entry in dropped {
+                self.pause_kept_catches(&entry.paused_pids, false);
+                if self
                     .launches
-                    .finish_failed(
-                        entry.id,
-                        FailureKind::Cancelled,
-                        "launch cancelled before completion",
-                        now_ms,
-                    )
-                    .ok();
+                    .get(entry.id)
+                    .is_some_and(agent_screen_model::launch::LaunchRequest::is_in_flight)
+                {
+                    let _ = self
+                        .launches
+                        .finish_failed(
+                            entry.id,
+                            FailureKind::Cancelled,
+                            "launch cancelled before completion",
+                            now_ms,
+                        )
+                        .ok();
+                }
+                self.launches.release_execution_slot(entry.id);
+                self.sync_launch_auth_at(entry.id, now_ms);
             }
-            self.launches.release_execution_slot(entry.id);
-            self.sync_launch_auth(entry.id);
         }
+        self.prune_launch_auths();
     }
 
     /// Notify the launch coordinator when the user enters Takeover on `display`.
@@ -285,7 +350,7 @@ impl Core {
 /// propagation into a [`LaunchCoordinator`].
 #[cfg(test)]
 fn apply_display_end(
-    launches: &mut agent_screen_model::launch::LaunchCoordinator,
+    launches: &mut LaunchCoordinator,
     display: DisplayId,
     lifetime: u64,
     reason: Option<EndReason>,
@@ -394,5 +459,102 @@ mod tests {
             launches.evaluate_late_window(id2, &probe(8, 1, 502, 600)),
             LateWindowVerdict::Reject(LateWindowRejection::DisplayEnded)
         );
+    }
+
+    #[test]
+    fn launch_auths_pruned_and_revoked_on_watch_expiry_and_history_eviction() {
+        use agent_screen_model::launch::{LAUNCH_HISTORY_KEEP, LaunchedKind};
+
+        let mut launches = LaunchCoordinator::new();
+        let mut auths: FxHashMap<LaunchId, Arc<LaunchAuth>> = FxHashMap::default();
+        let live_flag = Arc::new(AtomicBool::new(true));
+        let started_at = Instant::now();
+
+        // 1. Settled cold-start launch with a 30s watch stays while live, then prunes on expiry.
+        let cold_id = launches.try_begin(test_spec(7, 1), 1_000).unwrap();
+        let cold_auth = Arc::new(LaunchAuth::new(started_at, Arc::clone(&live_flag)));
+        auths.insert(cold_id, Arc::clone(&cold_auth));
+        launches
+            .finish_launched(
+                cold_id,
+                LaunchedKind::NewWindow,
+                Some(101),
+                Some(501),
+                Some(31_000),
+                1_200,
+            )
+            .unwrap();
+        launches.release_execution_slot(cold_id);
+        assert_eq!(
+            prune_launch_auth_map(&launches, &mut auths, 10_000, |_, _| true),
+            0
+        );
+        assert!(auths.contains_key(&cold_id));
+        assert!(cold_auth.is_valid());
+
+        // Past its watch deadline, normal maintenance prunes and revokes it.
+        assert_eq!(
+            prune_launch_auth_map(&launches, &mut auths, 31_001, |_, _| true),
+            1
+        );
+        assert!(!auths.contains_key(&cold_id));
+        assert!(!cold_auth.is_valid());
+
+        // 2. A pending watch that expires via expire_pending_request prunes immediately.
+        let pending_id = launches.try_begin(test_spec(8, 1), 2_000).unwrap();
+        let pending_auth = Arc::new(LaunchAuth::new(started_at, Arc::clone(&live_flag)));
+        auths.insert(pending_id, Arc::clone(&pending_auth));
+        launches
+            .finish_pending(pending_id, PendingReason::StillStarting, Some(32_000), None)
+            .unwrap();
+        launches.release_execution_slot(pending_id);
+        assert!(launches.expire_pending_request(pending_id, 32_001));
+        assert_eq!(
+            prune_launch_auth_map(&launches, &mut auths, 32_001, |_, _| true),
+            1
+        );
+        assert!(!auths.contains_key(&pending_id));
+        assert!(!pending_auth.is_valid());
+
+        // 3. An entry evicted from settled history is pruned and revoked without display events.
+        let evicted_id = launches.try_begin(test_spec(9, 1), 3_000).unwrap();
+        let evicted_auth = Arc::new(LaunchAuth::new(started_at, Arc::clone(&live_flag)));
+        auths.insert(evicted_id, Arc::clone(&evicted_auth));
+        launches
+            .finish_launched(
+                evicted_id,
+                LaunchedKind::NewWindow,
+                Some(201),
+                Some(601),
+                Some(10_000),
+                3_100,
+            )
+            .unwrap();
+        launches.release_execution_slot(evicted_id);
+
+        // Also keep one active in-flight launch to ensure active entries are never pruned.
+        let active_id = launches.try_begin(test_spec(10, 1), 4_000).unwrap();
+        let active_auth = Arc::new(LaunchAuth::new(started_at, Arc::clone(&live_flag)));
+        auths.insert(active_id, Arc::clone(&active_auth));
+
+        for i in 0..=(LAUNCH_HISTORY_KEEP + 4) {
+            let mut spec = test_spec(11, 1);
+            spec.app.path = Some(format!("/Applications/Churn{i}.app"));
+            let now = 20_000 + i as u64;
+            let id = launches.try_begin(spec, now).unwrap();
+            launches
+                .finish_launched(id, LaunchedKind::NewWindow, Some(1), Some(2), None, now + 1)
+                .unwrap();
+            launches.release_execution_slot(id);
+        }
+        assert!(launches.get(evicted_id).is_none());
+        assert_eq!(
+            prune_launch_auth_map(&launches, &mut auths, 30_000, |_, _| true),
+            1
+        );
+        assert!(!auths.contains_key(&evicted_id));
+        assert!(!evicted_auth.is_valid());
+        assert!(auths.contains_key(&active_id));
+        assert!(active_auth.is_valid());
     }
 }

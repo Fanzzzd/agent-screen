@@ -473,10 +473,14 @@ pub struct ProcessIdentity {
 }
 
 impl ProcessIdentity {
-    /// True only when `live` matches the same process incarnation and bundle
-    /// identity captured in `self`.
+    /// True only when `self` carries at least one kernel incarnation
+    /// discriminator (`start_time_us` or `pid_version`) and `live` matches the
+    /// same process incarnation and bundle identity.
     pub fn matches_live(&self, live: &Self) -> bool {
         if self.pid != live.pid {
+            return false;
+        }
+        if self.start_time_us.is_none() && self.pid_version.is_none() {
             return false;
         }
         if let Some(expected) = self.start_time_us
@@ -510,8 +514,9 @@ pub struct LateWindowProbe {
     pub display_live: bool,
     pub display_takeover: bool,
     pub pid: i32,
-    /// Live OS process identity queried for `pid` at probe time. Required when
-    /// the launch request bound a [`ProcessIdentity`].
+    /// Live OS process identity queried for `pid` at probe time. Late-window
+    /// evaluation fails closed unless both the bound and live identities are
+    /// present and match.
     pub live_process: Option<ProcessIdentity>,
     pub window_id: WindowId,
     pub now_ms: u64,
@@ -538,6 +543,7 @@ pub enum LateWindowRejection {
     DisplayEnded,
     LifetimeMismatch,
     PidMismatch,
+    ProcessIdentityUnavailable,
     ProcessIdentityMismatch,
     WindowMismatch,
     UserIntervened(UserIntervention),

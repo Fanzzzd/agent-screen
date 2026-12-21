@@ -271,7 +271,7 @@ pub(crate) fn agent_drove(pid: i32) -> bool {
 /// Whether another Agent Display was driven just now in a way that may
 /// have made the new window: it shows a window of `pid`, or it is
 /// launching `pid` (`new_window::another_may_have_made`).
-fn others_acted_recently(display: DisplayId, pid: i32) -> bool {
+pub(crate) fn others_acted_recently(display: DisplayId, pid: i32) -> bool {
     let now = std::time::Instant::now();
     let mut others: Vec<(DisplayId, bool)> = ACTED
         .lock()

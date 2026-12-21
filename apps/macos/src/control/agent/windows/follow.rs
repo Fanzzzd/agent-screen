@@ -4,7 +4,7 @@ use super::super::access::request::same_lifetime_in;
 use super::super::displays::lifetime::{ended_during, ended_during_lifetime, takes_windows};
 use super::opened::same_action;
 use super::place_lifecycle::{
-    REOPEN_USER_TAKEN_MSG, ReopenCheck, claim, guard_placed_with, held, place,
+    MoveAuth, REOPEN_USER_TAKEN_MSG, ReopenCheck, claim, guard_placed_with, held, place,
     place_once_for_lifetime, replacement,
 };
 use super::reopen::{
@@ -22,12 +22,13 @@ use gpui::{AsyncApp, Entity};
 use std::time::{Duration, Instant};
 
 /// Place a new window and wait until it is really on the display, restricted
-/// to the display's original `expected_lifetime`.
+/// to the display's original `expected_lifetime` and revocable `launch_guard`.
 pub(in crate::control::agent) async fn settle_for_lifetime(
     core: &Entity<Core>,
     target: WindowTarget,
     id: DisplayId,
     expected_lifetime: u64,
+    launch_guard: Option<crate::mac::catch::MoveGuard>,
     cx: &mut AsyncApp,
 ) -> Result<windows::Window, ControlError> {
     let mut run = Settling::begin_with_lifetime(
@@ -37,6 +38,7 @@ pub(in crate::control::agent) async fn settle_for_lifetime(
         Some(expected_lifetime),
         (Follow::App, None),
         None,
+        launch_guard,
         &[],
         cx,
     )
@@ -45,13 +47,15 @@ pub(in crate::control::agent) async fn settle_for_lifetime(
 }
 
 /// Place only this exact late-arriving `target` window on `(id, expected_lifetime)`:
-/// if `target` closes, never select a replacement window of the same PID, and if
-/// the display ended or was reused under another lifetime, reject without moving.
+/// if `target` closes, never select a replacement window of the same PID; if
+/// the display ended, was reused under another lifetime, or `launch_guard` is
+/// revoked/expired before or during retries, abort without moving.
 pub(in crate::control::agent) async fn settle_exact_for_lifetime(
     core: &Entity<Core>,
     target: WindowTarget,
     id: DisplayId,
     expected_lifetime: u64,
+    launch_guard: Option<crate::mac::catch::MoveGuard>,
     cx: &mut AsyncApp,
 ) -> Result<windows::Window, ControlError> {
     let mut run = Settling::begin_with_lifetime(
@@ -61,6 +65,7 @@ pub(in crate::control::agent) async fn settle_exact_for_lifetime(
         Some(expected_lifetime),
         (Follow::Exact, None),
         None,
+        launch_guard,
         &[],
         cx,
     )
@@ -114,6 +119,8 @@ fn superseded(id: DisplayId, window: u32) -> ControlError {
 }
 
 const OWNERSHIP_CHANGED: &str = "the window's ownership changed before reopen settled";
+const LAUNCH_AUTH_REVOKED: &str =
+    "launch authorization expired or was revoked before placement settled";
 
 struct Settling<'a> {
     core: &'a Entity<Core>,
@@ -124,6 +131,7 @@ struct Settling<'a> {
     follow: Follow,
     action: Option<Instant>,
     reopen_token: Option<u64>,
+    launch_guard: Option<crate::mac::catch::MoveGuard>,
     origin: Origin,
     claimed_serial: Option<u64>,
     /// The stale records the reopen's claim took over, to put back if the
@@ -148,6 +156,7 @@ impl<'a> Settling<'a> {
             None,
             (follow, action),
             reopen_token,
+            None,
             stale,
             cx,
         )
@@ -156,7 +165,7 @@ impl<'a> Settling<'a> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "placement setup threads display, expected lifetime, follow policy, and reopen state"
+        reason = "placement setup threads display, expected lifetime, follow policy, launch auth, and reopen state"
     )]
     async fn begin_with_lifetime(
         core: &'a Entity<Core>,
@@ -165,6 +174,7 @@ impl<'a> Settling<'a> {
         expected_lifetime: Option<u64>,
         (follow, action): (Follow, Option<Instant>),
         reopen_token: Option<u64>,
+        launch_guard: Option<crate::mac::catch::MoveGuard>,
         stale: &[(DisplayId, u32)],
         cx: &mut AsyncApp,
     ) -> Result<Self, ControlError> {
@@ -191,6 +201,11 @@ impl<'a> Settling<'a> {
         if !action.is_none_or(|at| same_action(id, at)) {
             return Err(superseded(id, target.window_id));
         }
+        if let Some(guard) = launch_guard.clone()
+            && !off(cx, move || guard()).await
+        {
+            return Err(ControlError::failed(LAUNCH_AUTH_REVOKED));
+        }
         if let Some(tok) = reopen_token
             && off(cx, move || {
                 !reopened_can_return(target, tok) || reopened_user_took_for(target, Some(tok))
@@ -199,6 +214,15 @@ impl<'a> Settling<'a> {
         {
             forget_reopened_if_token(target, tok);
             return Err(ControlError::failed(REOPEN_USER_TAKEN_MSG));
+        }
+        let still_live = core.read_with(cx, |c, _| {
+            same_lifetime_in(c, id, Some(initial))
+                && c.displays
+                    .get(id)
+                    .is_some_and(|d| d.is_live() && !d.takeover)
+        });
+        if !still_live {
+            return Err(ended_during_lifetime(core, id, Some(initial), cx));
         }
         let origin = core.read_with(cx, |c, _| c.displays.adopted_origin(id, target.pid));
         let (claimed_serial, moved_stale) = match reopen_token {
@@ -216,6 +240,7 @@ impl<'a> Settling<'a> {
             follow,
             action,
             reopen_token,
+            launch_guard,
             origin,
             claimed_serial,
             moved_stale,
@@ -226,13 +251,34 @@ impl<'a> Settling<'a> {
         self.action.is_none_or(|at| same_action(self.id, at))
     }
 
-    fn owned_check(&self) -> impl Fn() -> bool + Copy + Send + 'static {
+    fn still_same_live_display(&self, cx: &mut AsyncApp) -> bool {
+        if !self.enforce_lifetime {
+            return takes_windows(self.core, self.id, cx);
+        }
+        self.core.read_with(cx, |c, _| {
+            same_lifetime_in(c, self.id, Some(self.initial))
+                && c.displays
+                    .get(self.id)
+                    .is_some_and(|d| d.is_live() && !d.takeover)
+        })
+    }
+
+    async fn check_launch_auth(&self, cx: &mut AsyncApp) -> bool {
+        let Some(guard) = self.launch_guard.clone() else {
+            return true;
+        };
+        off(cx, move || guard()).await
+    }
+
+    fn owned_check(&self) -> impl Fn() -> bool + Clone + Send + Sync + 'static {
         let (id, target, serial) = (self.id, self.target, self.claimed_serial);
-        let (lifetime, token) = (self.initial.1, self.reopen_token);
+        let (lifetime, token, launch_guard) =
+            (self.initial.1, self.reopen_token, self.launch_guard.clone());
         move || {
             serial.is_none_or(|ser| {
                 windows::has_record_serial(id, lifetime, target.window_id, ser, None)
             }) && token.is_none_or(|tok| reopened_can_return(target, tok))
+                && launch_guard.as_ref().is_none_or(|guard| guard())
         }
     }
 
@@ -368,6 +414,7 @@ impl<'a> Settling<'a> {
     }
 
     async fn place_once(&self, cx: &mut AsyncApp) -> Result<(), String> {
+        let move_auth = self.launch_guard.clone().map(MoveAuth::Launch);
         match self.reopen_token {
             Some(tok) => {
                 place_once_for_lifetime(
@@ -375,7 +422,7 @@ impl<'a> Settling<'a> {
                     self.target,
                     self.id,
                     Some(self.initial),
-                    None,
+                    move_auth,
                     None,
                     None,
                     self.claimed_serial,
@@ -385,13 +432,13 @@ impl<'a> Settling<'a> {
                 )
                 .await
             }
-            None if self.enforce_lifetime => {
+            None if self.enforce_lifetime || move_auth.is_some() => {
                 place_once_for_lifetime(
                     self.core,
                     self.target,
                     self.id,
                     Some(self.initial),
-                    None,
+                    move_auth,
                     None,
                     None,
                     self.claimed_serial,
@@ -422,23 +469,24 @@ impl<'a> Settling<'a> {
             if self.reopen_token.is_some() {
                 return Err(ControlError::failed(OWNERSHIP_CHANGED));
             }
+            if self.launch_guard.is_some() {
+                return Err(ControlError::failed(LAUNCH_AUTH_REVOKED));
+            }
             return Ok(placed);
         }
-        if aerospace_takes {
-            guard_placed_with(self.core, target, id, None, None, self.reopen_token, cx);
-        }
         // The new app's window takes the keys, not the last one clicked,
-        // only while this display still owns the window (rechecked inside
-        // the input worker after App Turn acquisition) (#413).
+        // only while this display still owns the window and launch auth holds
+        // (rechecked inside the input worker after App Turn acquisition) (#413).
         if still_owned() {
             let forwarder = self.core.update(cx, |c, _| c.forwarder(id));
-            forwarder.focus_if(target, still_owned).await;
+            forwarder.focus_if(target, still_owned.clone()).await;
         }
         // A window bigger than the display gets pulled inside only while
-        // this display still owns it, gated inside the move lane (#413).
+        // this display still owns it and launch auth holds (#413).
         let moved = if still_owned() {
+            let keep_owned = still_owned.clone();
             cx.background_executor()
-                .spawn(async move { windows::keep_inside_window_if(id, target, still_owned) })
+                .spawn(async move { windows::keep_inside_window_if(id, target, keep_owned) })
                 .await
         } else {
             false
@@ -448,13 +496,45 @@ impl<'a> Settling<'a> {
         } else {
             placed
         };
-        // Ownership may change while focus or the resize awaited: the
-        // worker then cancels them, and a reopen must not report
-        // success for a window that is no longer this display's (#413).
-        if self.reopen_token.is_some() && !still_owned() {
-            return Err(ControlError::failed(OWNERSHIP_CHANGED));
+        // Ownership or launch auth may change while focus or the resize awaited:
+        // the worker then cancels them, and neither a reopen nor a guarded
+        // launch may report success once revoked (#413).
+        if !still_owned() {
+            if self.reopen_token.is_some() {
+                return Err(ControlError::failed(OWNERSHIP_CHANGED));
+            }
+            if self.launch_guard.is_some() {
+                return Err(ControlError::failed(LAUNCH_AUTH_REVOKED));
+            }
+        }
+        if aerospace_takes {
+            guard_placed_with(self.core, target, id, None, None, self.reopen_token, cx);
         }
         Ok(settled)
+    }
+
+    async fn check_display_live(&self, cx: &mut AsyncApp) -> Result<(), ControlError> {
+        if !self.still_same_live_display(cx) {
+            if !held(self.target, self.id, cx).await {
+                self.release_claim(cx);
+            }
+            return Err(if self.enforce_lifetime {
+                ended_during_lifetime(self.core, self.id, Some(self.initial), cx)
+            } else {
+                ended_during(self.core, self.id, cx)
+            });
+        }
+        Ok(())
+    }
+
+    async fn abort_if_revoked(&self, cx: &mut AsyncApp) -> Result<(), ControlError> {
+        if !self.check_launch_auth(cx).await {
+            if !held(self.target, self.id, cx).await {
+                self.release_claim(cx);
+            }
+            return Err(ControlError::failed(LAUNCH_AUTH_REVOKED));
+        }
+        Ok(())
     }
 
     async fn run(&mut self, cx: &mut AsyncApp) -> Result<windows::Window, ControlError> {
@@ -471,12 +551,8 @@ impl<'a> Settling<'a> {
         let look = if aerospace_takes { 200 } else { 30 };
         let mut last_error = None;
         for _ in 0..12 {
-            if !takes_windows(self.core, self.id, cx) {
-                if !self.moved_stale.is_empty() && !held(self.target, self.id, cx).await {
-                    self.release_stale(cx);
-                }
-                return Err(ended_during(self.core, self.id, cx));
-            }
+            self.check_display_live(cx).await?;
+            self.abort_if_revoked(cx).await?;
             self.follow_app(cx).await?;
             if !self.current() {
                 // Claimed but not on the display: not the agent's after all.
@@ -492,11 +568,13 @@ impl<'a> Settling<'a> {
                 if self.reopen_token.is_some() && e == REOPEN_USER_TAKEN_MSG {
                     return Err(ControlError::failed(e));
                 }
+                self.abort_if_revoked(cx).await?;
                 last_error = Some(e);
             }
             cx.background_executor()
                 .timer(Duration::from_millis(look))
                 .await;
+            self.abort_if_revoked(cx).await?;
             if !held(self.target, self.id, cx).await {
                 continue;
             }
@@ -511,6 +589,7 @@ impl<'a> Settling<'a> {
                 return self.adopt_placed(placed, aerospace_takes, cx).await;
             }
         }
+        self.abort_if_revoked(cx).await?;
         match self.reopen_token {
             Some(tok) => Err(self.unplaced_reopen(tok, last_error, cx).await),
             None => Err(self.unplaced(last_error, cx).await),
@@ -627,4 +706,95 @@ async fn claim_reopened(
         ));
     };
     Ok((serial, records))
+}
+
+/// Pure retry driver used by unit tests to verify that a revocable
+/// `MoveAuth::Launch` guard aborts exact-placement retries immediately upon
+/// revocation or deadline expiry without issuing further moves.
+#[cfg(test)]
+fn run_guarded_retries(
+    max_attempts: usize,
+    window: u32,
+    auth: &MoveAuth,
+    mut attempt_place: impl FnMut(usize) -> bool,
+) -> Result<usize, &'static str> {
+    for attempt in 0..max_attempts {
+        if !auth.allowed_now(window) {
+            return Err(LAUNCH_AUTH_REVOKED);
+        }
+        if attempt_place(attempt) {
+            if !auth.allowed_now(window) {
+                return Err(LAUNCH_AUTH_REVOKED);
+            }
+            return Ok(attempt + 1);
+        }
+    }
+    Err("exhausted")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::LaunchAuth;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn exact_placement_launch_guard_aborts_retry_on_revocation_and_expiry() {
+        let live_flag = Arc::new(AtomicBool::new(true));
+        let started_at = Instant::now()
+            .checked_sub(Duration::from_millis(200))
+            .unwrap();
+        let auth = Arc::new(LaunchAuth::new(started_at, Arc::clone(&live_flag)));
+        let move_auth = MoveAuth::Launch({
+            let a = Arc::clone(&auth);
+            Arc::new(move || a.is_valid())
+        });
+
+        // Attempt 0 runs while valid, then intervention revokes LaunchAuth before retry 1.
+        let mut attempts = 0usize;
+        let revoked = run_guarded_retries(12, 900, &move_auth, |idx| {
+            attempts += 1;
+            if idx == 0 {
+                auth.revoke();
+            }
+            false
+        });
+        assert_eq!(revoked, Err(LAUNCH_AUTH_REVOKED));
+        assert_eq!(
+            attempts, 1,
+            "revoked launch guard must stop before issuing any subsequent retry"
+        );
+
+        // Fresh LaunchAuth expiring between retry 0 and retry 1 also aborts immediately.
+        let expiring = Arc::new(LaunchAuth::new(started_at, Arc::clone(&live_flag)));
+        expiring.set_deadline_ms(Some(60_000));
+        let expiring_auth = MoveAuth::Launch({
+            let a = Arc::clone(&expiring);
+            Arc::new(move || a.is_valid())
+        });
+        let mut expiry_attempts = 0usize;
+        let expired = run_guarded_retries(12, 900, &expiring_auth, |idx| {
+            expiry_attempts += 1;
+            if idx == 0 {
+                // Deadline already passed (started 200 ms ago).
+                expiring.set_deadline_ms(Some(50));
+            }
+            false
+        });
+        assert_eq!(expired, Err(LAUNCH_AUTH_REVOKED));
+        assert_eq!(expiry_attempts, 1);
+
+        // Even if placement reports success, revocation before confirmation aborts.
+        let late_revoke = Arc::new(LaunchAuth::new(started_at, live_flag));
+        let late_auth = MoveAuth::Launch({
+            let a = Arc::clone(&late_revoke);
+            Arc::new(move || a.is_valid())
+        });
+        let result = run_guarded_retries(12, 900, &late_auth, |_| {
+            late_revoke.revoke();
+            true
+        });
+        assert_eq!(result, Err(LAUNCH_AUTH_REVOKED));
+    }
 }

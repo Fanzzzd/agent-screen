@@ -211,6 +211,7 @@ impl Core {
     /// `READY` are ready. Window and display
     /// queries run off the UI thread.
     fn tidy(&mut self, cx: &mut Context<Self>) {
+        self.drain_dropped_launches();
         if !self.tidy_may_change() {
             return;
         }

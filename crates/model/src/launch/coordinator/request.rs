@@ -418,15 +418,6 @@ impl LaunchRequest {
         if self.app.pid != Some(probe.pid) {
             return Some(LateWindowRejection::PidMismatch);
         }
-        if let Some(bound) = &self.process_identity {
-            match &probe.live_process {
-                None => return Some(LateWindowRejection::ProcessExited),
-                Some(live) if !bound.matches_live(live) => {
-                    return Some(LateWindowRejection::ProcessIdentityMismatch);
-                }
-                Some(_) => {}
-            }
-        }
         if probe.is_user_window {
             return Some(LateWindowRejection::UserOwnedWindow);
         }
@@ -449,6 +440,16 @@ impl LaunchRequest {
         }
         if let Some(rejection) = self.reject_by_phase(probe.now_ms) {
             return Some(rejection);
+        }
+        let Some(bound) = &self.process_identity else {
+            return Some(LateWindowRejection::ProcessIdentityUnavailable);
+        };
+        match &probe.live_process {
+            None => return Some(LateWindowRejection::ProcessExited),
+            Some(live) if !bound.matches_live(live) => {
+                return Some(LateWindowRejection::ProcessIdentityMismatch);
+            }
+            Some(_) => {}
         }
         if let Some(max) = self.max_windows
             && self.adopted_windows.len() >= max

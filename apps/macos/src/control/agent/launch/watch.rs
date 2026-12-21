@@ -5,7 +5,7 @@ use super::super::windows::strays::{keep_catch, still_agents, users_windows};
 use super::coordinator::{
     LateWindowActivity, LateWindowCheck, confirm_late_window_on_core, deadline_from_instant,
     evaluate_late_window_on_core, expire_pending_on_core, is_late_watch_cancelled,
-    note_user_intervened_on_core,
+    launch_move_guard, note_user_intervened_on_core,
 };
 use super::hidden_recovery::{HiddenRecoveryOutcome, recover_hidden_app, show_hidden_if_valid};
 pub(in crate::control::agent) use super::late_document::watch_late_document;
@@ -284,7 +284,24 @@ async fn finish_late_undescribed(
         );
         return;
     }
-    let placed = settle_exact_for_lifetime(core, target, u.id, u.display_lifetime, cx).await;
+    let launch_guard = launch_move_guard(
+        core,
+        u.launch_id,
+        u.id,
+        u.display_lifetime,
+        Some((u.pid, u.asked_at)),
+        true,
+        cx,
+    );
+    let placed = settle_exact_for_lifetime(
+        core,
+        target,
+        u.id,
+        u.display_lifetime,
+        Some(launch_guard),
+        cx,
+    )
+    .await;
     if placed.is_ok() {
         confirm_late_window_on_core(core, u.launch_id, u.found, cx);
         let forwarder = core.update(cx, |c, _| c.forwarder(u.id));
@@ -497,6 +514,7 @@ fn give_up_cold_start(
         let now_ms = c.elapsed_ms();
         c.launches.expire_pending_request(launch_id, now_ms);
         c.sync_launch_auth(launch_id);
+        c.prune_launch_auths();
     });
 }
 
@@ -505,9 +523,12 @@ pub(super) async fn place_logged(
     target: WindowTarget,
     id: DisplayId,
     display_lifetime: u64,
+    launch_guard: crate::mac::catch::MoveGuard,
     cx: &mut AsyncApp,
 ) -> bool {
-    match settle_exact_for_lifetime(core, target, id, display_lifetime, cx).await {
+    match settle_exact_for_lifetime(core, target, id, display_lifetime, Some(launch_guard), cx)
+        .await
+    {
         Ok(_) => true,
         Err(e) => {
             tracing::debug!(
@@ -648,7 +669,16 @@ impl ColdStart<'_> {
                         target.window_id
                     );
                 }
-                if place_logged(core, target, id, lifetime, cx).await {
+                let launch_guard = launch_move_guard(
+                    core,
+                    launch_id,
+                    id,
+                    lifetime,
+                    Some((pid, sighted)),
+                    true,
+                    cx,
+                );
+                if place_logged(core, target, id, lifetime, launch_guard, cx).await {
                     confirm_late_window_on_core(core, launch_id, target.window_id, cx);
                 }
             }

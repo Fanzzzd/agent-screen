@@ -73,19 +73,42 @@ pub(super) async fn show_hidden_if_valid(
     launched_at: Instant,
     cx: &mut AsyncApp,
 ) {
+    let ids = off(cx, move || hidden_recovery_windows(pid)).await;
+    if ids.is_empty() {
+        return;
+    }
+    let targets: Vec<WindowTarget> = ids
+        .into_iter()
+        .map(|window_id| WindowTarget { pid, window_id })
+        .collect();
+    if !verify_hidden_targets(
+        core,
+        launch_id,
+        id,
+        lifetime,
+        pid,
+        launched_at,
+        &targets,
+        cx,
+    )
+    .await
+    {
+        return;
+    }
     let Some(still_valid) = recovery_validity(core, launch_id, id, lifetime, pid, launched_at, cx)
     else {
         return;
     };
+    let allowed: std::collections::HashSet<u32> = targets.iter().map(|t| t.window_id).collect();
     let deadline = Instant::now() + super::first_window::RECOVERY_PLACEMENT_BUDGET;
     off(cx, move || {
         if !still_valid() {
             return;
         }
         let _budget = crate::mac::claims::confirm_before(deadline);
-        let outcome = ax::move_all_into_if(pid, bounds, &*still_valid);
+        let outcome = ax::move_selected_into_if(pid, bounds, &allowed, &*still_valid);
         // AX reports its write before WindowServer lists the new frame. Show
-        // the app only once every eligible window moved onto the display and
+        // the app only once every verified window moved onto the display and
         // ownership still holds.
         if outcome.is_complete() && cg::ax_windows_in(pid, bounds, &outcome.moved) && still_valid()
         {
@@ -218,8 +241,9 @@ pub(super) async fn recover_hidden_app(
     if !off(cx, move || app::is_hidden(pid)).await {
         return HiddenRecoveryOutcome::Cancelled;
     }
+    let allowed: std::collections::HashSet<u32> = targets.iter().map(|t| t.window_id).collect();
     tracing::info!(
-        "launch: pid {pid} is hidden at its placement deadline; placing windows {targets:?}"
+        "launch: pid {pid} is hidden at its placement deadline; placing verified windows {targets:?}"
     );
     let placed = super::first_window::show_on_display(
         super::first_window::ShowOnDisplay {
@@ -227,6 +251,7 @@ pub(super) async fn recover_hidden_app(
             bounds: cg::display_bounds(id),
             display: id,
             before: seen,
+            only_windows: Some(allowed),
             tabs: crate::mac::catch::TabGuard::default(),
             attempts: super::first_window::RECOVERY_PLACEMENT_ATTEMPTS,
             budget: super::first_window::RECOVERY_PLACEMENT_BUDGET,
@@ -306,6 +331,31 @@ async fn verify_hidden_targets(
     true
 }
 
+/// Restrict moved window IDs strictly to those that were both verified before
+/// recovery and actually placed on the display, sorted and deduplicated.
+fn confirmed_recovery_windows(verified: &[WindowTarget], moved: &[u32]) -> Vec<u32> {
+    let allowed: std::collections::HashSet<u32> = verified.iter().map(|t| t.window_id).collect();
+    let mut confirmed: Vec<u32> = moved
+        .iter()
+        .copied()
+        .filter(|id| allowed.contains(id))
+        .collect();
+    confirmed.sort_unstable();
+    confirmed.dedup();
+    confirmed
+}
+
+/// Filter live AX candidate window IDs strictly to the verified recovery set.
+#[cfg(test)]
+fn filter_verified_move_ids(candidates: &[u32], verified: &[WindowTarget]) -> Vec<u32> {
+    let allowed: std::collections::HashSet<u32> = verified.iter().map(|t| t.window_id).collect();
+    candidates
+        .iter()
+        .copied()
+        .filter(|id| allowed.contains(id))
+        .collect()
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "commits hidden-recovery claim and confirms coordinator outcome"
@@ -320,13 +370,28 @@ async fn finish_hidden_recovery(
     placed: super::first_window::Placement,
     cx: &mut AsyncApp,
 ) -> HiddenRecoveryOutcome {
-    if placed == super::first_window::Placement::Cancelled {
-        if let Ok(intervention) = classify_cancellation(core, launch_id, id, lifetime, cx) {
-            note_user_intervened_on_core(core, launch_id, intervention, cx);
+    let (pending, to_claim): (bool, Vec<WindowTarget>) = match placed {
+        super::first_window::Placement::Cancelled => {
+            if let Ok(intervention) = classify_cancellation(core, launch_id, id, lifetime, cx) {
+                note_user_intervened_on_core(core, launch_id, intervention, cx);
+            }
+            return HiddenRecoveryOutcome::Cancelled;
         }
-        return HiddenRecoveryOutcome::Cancelled;
-    }
-    let pending = matches!(placed, super::first_window::Placement::Incomplete { .. });
+        super::first_window::Placement::Incomplete { .. } => (true, targets.to_vec()),
+        super::first_window::Placement::Complete(moved) => {
+            let confirmed = confirmed_recovery_windows(targets, &moved);
+            if confirmed.is_empty() {
+                return HiddenRecoveryOutcome::NoWindows;
+            }
+            (
+                false,
+                confirmed
+                    .into_iter()
+                    .map(|window_id| WindowTarget { pid, window_id })
+                    .collect(),
+            )
+        }
+    };
     let live_process = off(cx, move || app::process_identity(pid)).await;
     let claimed = core.update(cx, |c, _| {
         if !c.displays.is_same_live_display(id, lifetime)
@@ -342,12 +407,12 @@ async fn finish_hidden_recovery(
         if req.is_late_window_revoked()
             || !c
                 .launch_auth(launch_id)
-                .is_some_and(|a| a.matches_live_process(live_process.as_ref()))
+                .is_some_and(|a| a.is_valid() && a.matches_live_process(live_process.as_ref()))
         {
             return false;
         }
         let origin = c.displays.adopted_origin(id, pid);
-        for target in targets {
+        for target in &to_claim {
             let recorded = c
                 .displays
                 .get(id)
@@ -367,7 +432,7 @@ async fn finish_hidden_recovery(
     if pending {
         return HiddenRecoveryOutcome::Pending;
     }
-    let confirmed: Vec<u32> = targets.iter().map(|t| t.window_id).collect();
+    let confirmed: Vec<u32> = to_claim.iter().map(|t| t.window_id).collect();
     for &wid in &confirmed {
         confirm_late_window_on_core(core, launch_id, wid, cx);
     }
@@ -423,5 +488,65 @@ mod tests {
             select_hidden_recovery_windows(vec![30, 20, 10], Some(&mixed)),
             vec![10]
         );
+    }
+
+    #[test]
+    fn hidden_recovery_restricts_moves_and_confirmation_to_verified_placed_ids() {
+        use agent_screen_model::launch::{
+            LaunchApp, LaunchCoordinator, LaunchMode, LaunchSpec, PendingReason,
+        };
+
+        let verified = vec![
+            WindowTarget {
+                pid: 420,
+                window_id: 101,
+            },
+            WindowTarget {
+                pid: 420,
+                window_id: 102,
+            },
+        ];
+
+        // Newly appearing sibling window 999 after snapshot verification is excluded from AX moves.
+        let current_ax_windows = vec![101, 999];
+        let allowed_moves = filter_verified_move_ids(&current_ax_windows, &verified);
+        assert_eq!(allowed_moves, vec![101]);
+
+        // Even if an unapproved ID (999) appeared in moved output or verified 102 disappeared
+        // before placement, confirmation includes ONLY verified + actually placed IDs.
+        let confirmed = confirmed_recovery_windows(&verified, &[999, 101, 101]);
+        assert_eq!(confirmed, vec![101]);
+
+        // Only confirmed verified IDs are recorded on LaunchCoordinator.
+        let mut coord = LaunchCoordinator::new();
+        let launch_id = coord
+            .try_begin(
+                LaunchSpec {
+                    display_id: 4,
+                    display_lifetime: 1,
+                    session_key: Some("s1".into()),
+                    app: LaunchApp {
+                        name: "WeCom".into(),
+                        path: Some("/Applications/WeCom.app".into()),
+                        bundle_id: Some("com.tencent.WeWorkMac".into()),
+                        pid: None,
+                    },
+                    target: None,
+                    mode: LaunchMode::ColdStart,
+                    requested_args_or_env: false,
+                },
+                1_000,
+            )
+            .unwrap();
+        coord
+            .bind_process(launch_id, 420, None, false, LaunchMode::ColdStart)
+            .unwrap();
+        coord
+            .finish_pending(launch_id, PendingReason::StillStarting, Some(31_000), None)
+            .unwrap();
+        for wid in &confirmed {
+            coord.confirm_late_window(launch_id, *wid, 31_200).unwrap();
+        }
+        assert_eq!(coord.get(launch_id).unwrap().adopted_windows, vec![101]);
     }
 }

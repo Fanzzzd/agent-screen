@@ -196,9 +196,9 @@ pub(super) fn launch_recovery(name: &str, detail: &str, hidden: bool) -> String 
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Placement {
-    Complete,
+    Complete(Vec<u32>),
     Incomplete { saw_window: bool },
     Cancelled,
 }
@@ -208,7 +208,7 @@ pub(super) enum Placement {
 /// provider is active, any attempt observed a window (moved, failed, or
 /// undescribed), or WindowServer already lists a normal window for the app.
 pub(super) fn should_unhide_after_incomplete(
-    placement: Placement,
+    placement: &Placement,
     provider_confirmation: bool,
     has_normal_window: bool,
 ) -> bool {
@@ -227,14 +227,18 @@ pub(super) struct ShowOnDisplay {
     pub(super) bounds: Rect,
     pub(super) display: DisplayId,
     pub(super) before: HashSet<u32>,
+    /// When set (e.g. hidden recovery), restrict both pre-claims and AX moves
+    /// strictly to these verified window IDs so newly appearing windows cannot
+    /// bypass coordinator approval.
+    pub(super) only_windows: Option<HashSet<u32>>,
     pub(super) tabs: TabGuard,
     pub(super) attempts: u32,
     pub(super) budget: Duration,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum AttemptOutcome {
-    Placed,
+    Placed(Vec<u32>),
     Retry { saw_window: bool },
     Cancelled,
 }
@@ -253,7 +257,7 @@ fn evaluate_move_outcome(
         };
     }
     if cg::all_windows_in_frames(&outcome.moved, &frames(), bounds) {
-        AttemptOutcome::Placed
+        AttemptOutcome::Placed(outcome.moved.clone())
     } else {
         AttemptOutcome::Retry { saw_window: true }
     }
@@ -294,7 +298,7 @@ where
     FSleep: FnMut(Duration) -> FutSleep,
     FutSleep: Future<Output = ()>,
 {
-    let mut placed = false;
+    let mut placed: Option<Vec<u32>> = None;
     let mut cancelled = false;
     let mut saw_window = false;
     for attempt in 0..run.attempts {
@@ -306,8 +310,8 @@ where
             break;
         }
         match (run.attempt_place)(run.deadline).await {
-            AttemptOutcome::Placed => {
-                placed = true;
+            AttemptOutcome::Placed(moved) => {
+                placed = Some(moved);
                 break;
             }
             AttemptOutcome::Cancelled => {
@@ -333,11 +337,11 @@ where
     if cancelled || !(run.still_valid)() {
         return Placement::Cancelled;
     }
-    if !placed {
+    let Some(moved) = placed else {
         return Placement::Incomplete { saw_window };
-    }
+    };
     if (run.unhide)().await {
-        Placement::Complete
+        Placement::Complete(moved)
     } else {
         Placement::Cancelled
     }
@@ -354,6 +358,7 @@ pub(super) async fn show_on_display(
         bounds,
         display,
         before,
+        only_windows,
         tabs,
         attempts,
         budget,
@@ -371,6 +376,7 @@ pub(super) async fn show_on_display(
         still_valid: &*still_valid,
         attempt_place: move |overall_deadline| {
             let before = before.clone();
+            let only_windows = only_windows.clone();
             let tabs = tabs.clone();
             let check = Arc::clone(&check_attempt);
             let cx = attempt_cx.clone();
@@ -398,7 +404,10 @@ pub(super) async fn show_on_display(
                         if Instant::now() >= overall_deadline {
                             break;
                         }
-                        if !before.contains(&window_id)
+                        if only_windows
+                            .as_ref()
+                            .is_none_or(|allowed| allowed.contains(&window_id))
+                            && !before.contains(&window_id)
                             && !tabs.blocks(WindowTarget { pid, window_id })
                         {
                             crate::mac::claims::claim(window_id, display);
@@ -407,7 +416,10 @@ pub(super) async fn show_on_display(
                     if !check() {
                         return AttemptOutcome::Cancelled;
                     }
-                    let outcome = ax::move_all_into_if(pid, bounds, &*check);
+                    let outcome = match only_windows.as_ref() {
+                        Some(allowed) => ax::move_selected_into_if(pid, bounds, allowed, &*check),
+                        None => ax::move_all_into_if(pid, bounds, &*check),
+                    };
                     if !check() {
                         return AttemptOutcome::Cancelled;
                     }
@@ -474,7 +486,7 @@ pub(super) async fn place_hidden_cold_start(
         let check = h.still_valid;
         off(cx, move || {
             let confirm = crate::mac::claims::requires_confirmation();
-            if should_unhide_after_incomplete(placement, confirm, cg::has_normal_window(pid))
+            if should_unhide_after_incomplete(&placement, confirm, cg::has_normal_window(pid))
                 && check()
             {
                 app::unhide(pid);
@@ -534,29 +546,29 @@ mod tests {
         // Without OmniWM and with no windows seen (slow >3s or window-less app),
         // incomplete placement restores main's non-OmniWM unhide behavior.
         assert!(should_unhide_after_incomplete(
-            Placement::Incomplete { saw_window: false },
+            &Placement::Incomplete { saw_window: false },
             false,
             false,
         ));
         // With OmniWM still active, incomplete placement stays hidden for recovery.
         assert!(!should_unhide_after_incomplete(
-            Placement::Incomplete { saw_window: false },
+            &Placement::Incomplete { saw_window: false },
             true,
             false,
         ));
         // Any observed/failed/undescribed window or WindowServer window stays hidden.
         assert!(!should_unhide_after_incomplete(
-            Placement::Incomplete { saw_window: true },
+            &Placement::Incomplete { saw_window: true },
             false,
             false,
         ));
         assert!(!should_unhide_after_incomplete(
-            Placement::Incomplete { saw_window: false },
+            &Placement::Incomplete { saw_window: false },
             false,
             true,
         ));
         assert!(!should_unhide_after_incomplete(
-            Placement::Cancelled,
+            &Placement::Cancelled,
             false,
             false
         ));
@@ -614,7 +626,7 @@ mod tests {
             evaluate_move_outcome(&unconfirmed, bounds, || {
                 vec![(1, 0, on_display()), (2, 0, on_display())]
             }),
-            AttemptOutcome::Placed
+            AttemptOutcome::Placed(vec![1, 2])
         );
 
         for outcome in [&mixed, &with_undescribed] {
@@ -638,7 +650,7 @@ mod tests {
             }));
             assert_eq!(placement, Placement::Incomplete { saw_window: true });
             assert!(!unhid.get(), "incomplete AX placement must never unhide");
-            assert!(!should_unhide_after_incomplete(placement, false, false));
+            assert!(!should_unhide_after_incomplete(&placement, false, false));
         }
     }
 
@@ -703,7 +715,7 @@ mod tests {
             still_valid: &*guard,
             attempt_place: |_| {
                 moved.set(true);
-                async { AttemptOutcome::Placed }
+                async { AttemptOutcome::Placed(vec![1]) }
             },
             stop_hide: || async {},
             unhide: || {
@@ -725,7 +737,7 @@ mod tests {
             attempts: 5,
             deadline: start + Duration::from_secs(5),
             still_valid: &*guard,
-            attempt_place: |_| async { AttemptOutcome::Placed },
+            attempt_place: |_| async { AttemptOutcome::Placed(vec![1]) },
             stop_hide: || {
                 stopped.store(true, Ordering::Release);
                 async {}
