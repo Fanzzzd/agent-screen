@@ -70,6 +70,8 @@ brew install --cask agent-screen
 
 - **连接手机屏幕。** agent 可通过 `use_display` 操控 Android 真机与模拟器、USB 连接的 iPhone、iPhone 镜像以及已启动的 iOS 模拟器。USB 控制需要 iOS 27 或更高版本，使用 CoreDevice，无需安装 Xcode。较早版本的 iPhone 可在支持时使用“iPhone 镜像”。agent 通过截图和坐标操作 iOS，Android 还提供带编号的元素树。CoreDevice 会话期间 USB 断开后，三分钟内重新接入同一台 iPhone 即可恢复。断开期间无法输入或截图。应用内置 ADB 和 scrcpy。Android 和 CoreDevice 串流最高可达 60 fps，Peek 与 Viewer 均支持直接触控与实体按键。
 
+- **手机连接设置。** 在菜单栏点开手机卡片，按 Viewer 提示操作。点“复制给 agent”可复制一段英文排查说明，包含应用构建版本、连接方式、可识别的系统版本和当前阶段，不含设备名称、序列号、网络地址或原始报错。需要原始报错时，点“查看详情”再点“复制详情”。其中可能包含网络地址，分享前请检查内容。
+
 - **应用笔记。** agent 会按 bundle id 为每个 app 记录简短的操作笔记：哪些控件支持后台点击、常用快捷键和避坑做法。下一次会话首次查看该 app 窗口时会直接拿到笔记，省去盲点试错。内置笔记已覆盖微信与企业微信。你可以在“设置 > 应用笔记”中随时查看、删除或重置，笔记绝不保存聊天内容、个人数据或凭证。
 
 - **自主模式。** 设置提供三档模式：**询问（Ask）** 为默认模式。**自动（Auto）** 模式下，agent 取用窗口前要等窗口闲置满 2 分钟，借用键鼠前要等键鼠空闲满 5 秒。你一动鼠标或打字，agent 就会停下。**YOLO** 会立即执行并在屏幕边缘亮起红光，按 `⌃⌥⌘.` 可立刻紧急停止并切回询问模式。若 macOS 拒绝分离物理鼠标与光标，Agent Screen 会跳过该次 YOLO 操作并告知 agent 原因。
@@ -139,7 +141,7 @@ brew install --cask agent-screen
 
 ## 隐私
 
-- 无遥测。应用运行在你的 Mac 本机，Sparkle 会在启动时及每 4 小时检查一次 GitHub 更新。为通过 USB 连接的 iPhone 或 iPad（iOS/iPadOS 27 及以上）挂载 Developer Disk Image 时，若本机未缓存且不存在兼容的本地 Xcode 映像（构建号 `27B52` 及以上），Agent Screen 会从 GitHub（`raw.githubusercontent.com`）或 jsDelivr（`cdn.jsdelivr.net`）下载经固定 SHA-384 哈希校验的映像（约 18 MB）。无论映像来自下载、本地缓存还是 Xcode，每次挂载都会将设备的芯片标识（含唯一 ECID）和一次性随机数发送给 Apple 签名服务（`gs.apple.com`），为该设备个性化映像。
+- 无遥测。应用运行在你的 Mac 本机，Sparkle 会在启动时及每 4 小时检查一次 GitHub 更新。通过 USB 连接 iOS 或 iPadOS 27 及以上设备时，Agent Screen 优先复用设备已挂载的兼容开发者磁盘映像。需要挂载时，应用会先检查本机的 Xcode 映像（构建号 `27B52` 及以上）和缓存。应用仅从 GitHub（`raw.githubusercontent.com`）或 jsDelivr（`cdn.jsdelivr.net`）自动下载缺失或损坏的文件。完整映像约 18 MB，已通过 SHA-384 校验的文件可在重试时复用。每次挂载都会将设备的芯片标识（含唯一 ECID）和一次性随机数发送给 Apple 签名服务（`gs.apple.com`），为该设备个性化映像。
 
 - Agent Screen 将录屏和系统录音保存在你的 Mac 上。MCP 客户端与 Agent Screen 通信使用的本地 socket 仅限你当前的用户账号打开。
 

@@ -78,7 +78,10 @@ fn phone_status(phone: &PhoneSession, agent: &str, theme: &Theme) -> PhoneStatus
         )
     } else {
         (
-            t("Setup needed", "需要配置").to_string(),
+            tf!(
+                "{platform_label} · Setup needed",
+                "{platform_label} · 需要配置"
+            ),
             theme.orange,
             theme.orange,
         )

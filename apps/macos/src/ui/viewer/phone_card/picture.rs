@@ -2,17 +2,16 @@
 //! view, with the agent's last touch over it.
 
 use super::super::layout::content_rect;
-use super::super::setup_view::{setup_button, setup_view};
+use super::super::setup_view::{Controls, setup_view};
 use super::super::{Viewer, measure};
 use crate::i18n::t;
-use crate::phone::setup::SetupPlan;
+use crate::phone::setup::{SetupPlan, retry_button};
 use crate::ui::kit::paint_corner_mask;
 use crate::ui::theme::{self, Theme};
 use agent_screen_model::phone::PhoneSession;
 use gpui::{
     Bounds, Context, InteractiveElement, IntoElement, ParentElement, Role,
     StatefulInteractiveElement, Styled, Window, canvas, div, point, prelude::FluentBuilder, px,
-    svg,
 };
 use objc2_core_foundation::CFRetained;
 use objc2_core_video::CVPixelBuffer;
@@ -22,7 +21,7 @@ impl Viewer {
     /// side, with no well or border of its own: its rounded glass is the
     /// only edge between the picture and the card.
     pub(super) fn phone_screen(
-        &self,
+        &mut self,
         phone: &PhoneSession,
         frame: Option<CFRetained<CVPixelBuffer>>,
         size: (f64, f64),
@@ -31,11 +30,19 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let ratio = theme::phone_screen_ratio(phone.info.platform);
-        // `setup_view` sets the code again when a Setup screen renders.
-        self.active_setup_code.set(None);
-        let setup_preview = self.phone_setup_preview.clone();
-        let has_frame = phone.info.available && frame.is_some() && setup_preview.is_none();
-        let picture = self.phone_picture(phone, frame, setup_preview, theme);
+        let has_frame =
+            phone.info.available && frame.is_some() && self.phone_setup_preview.is_none();
+        let picture = if let Some(frame) = frame.filter(|_| has_frame) {
+            self.setup_controls = Controls::default();
+            Self::phone_picture(phone, frame)
+        } else {
+            let plan = self
+                .phone_setup_preview
+                .clone()
+                .or_else(|| crate::phone::setup(&phone.info, self.phone_retrying))
+                .unwrap_or_else(|| self.connecting_plan(phone));
+            setup_view(self, &phone.info, plan, theme, cx).into_any_element()
+        };
         let is_live = phone.owner.is_some();
         let in_takeover = phone.takeover;
 
@@ -102,7 +109,7 @@ impl Viewer {
         let screen = div()
             .id("phone-screen")
             .track_focus(&self.phone_focus)
-            .role(Role::Image)
+            .role(if has_frame { Role::Image } else { Role::Group })
             .aria_label(t("Phone screen", "手机画面"))
             .relative()
             .size_full()
@@ -111,125 +118,63 @@ impl Viewer {
             .child(picture)
             .when(has_frame, |d| d.child(overlay))
             .child(measure("phone-screen"));
-        Self::with_phone_input(screen, phone, screen_size, cx)
-    }
-
-    /// The live picture, the connecting view, or a Setup view.
-    fn phone_picture(
-        &self,
-        phone: &PhoneSession,
-        frame: Option<CFRetained<CVPixelBuffer>>,
-        setup_preview: Option<SetupPlan>,
-        theme: &Theme,
-    ) -> gpui::AnyElement {
-        match frame {
-            _ if setup_preview.is_some() => setup_view(
-                &phone.info,
-                self.phone_retrying,
-                setup_preview,
-                &self.active_setup_code,
-                theme,
-                &self.shell,
-            )
-            .into_any_element(),
-            Some(frame) if phone.info.available => {
-                let screen = phone.info.screen_size;
-                // What iOS leaves out of the stream on a locked phone (the
-                // passcode keypad), from a screenshot, over the picture.
-                let hidden = crate::phone::secure_overlay(&phone.info);
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, (), window: &mut Window, _| {
-                        if let Some(visible) = theme::phone_frame_size(&frame, screen) {
-                            let c =
-                                content_rect(bounds, (f64::from(visible.0), f64::from(visible.1)));
-                            theme::paint_phone_frame(window, c, &frame, visible);
-                            if let Some(hidden) = &hidden {
-                                theme::paint_phone_overlay(
-                                    window,
-                                    c,
-                                    &hidden.shot.0,
-                                    &hidden.rects,
-                                );
-                            }
-                        }
-                    },
-                )
-                .size_full()
-                .into_any_element()
-            }
-            None if phone.info.available => self.connecting_view(phone, theme).into_any_element(),
-            // Whenever `!phone.info.available`, always show `setup_view` even if
-            // a stale frame was cached before the disconnect, so Reconnect and
-            // setup actions stay immediately reachable (#378).
-            _ => setup_view(
-                &phone.info,
-                self.phone_retrying,
-                None,
-                &self.active_setup_code,
-                theme,
-                &self.shell,
-            )
-            .into_any_element(),
+        if has_frame {
+            Self::with_phone_input(screen, phone, screen_size, cx)
+        } else {
+            screen
         }
     }
 
-    /// A live phone with no frame yet: connecting, or busy with a call.
-    fn connecting_view(&self, phone: &PhoneSession, theme: &Theme) -> gpui::Div {
-        let reconnect_id = phone.info.id.clone();
-        // During a call the iPhone refuses its screen's stream.
-        let media_busy = crate::phone::media_busy(&phone.info);
-        let show_unlock_hint = crate::phone::caps(&phone.info).unlock_hint && !media_busy;
-        div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(10.))
-                .px(px(24.))
-                .child(
-                    svg()
-                        .path("icons/phone.svg")
-                        .size(px(26.))
-                        .text_color(theme.secondary),
+    fn phone_picture(phone: &PhoneSession, frame: CFRetained<CVPixelBuffer>) -> gpui::AnyElement {
+        let screen = phone.info.screen_size;
+        // What iOS leaves out of the stream on a locked phone (the
+        // passcode keypad), from a screenshot, over the picture.
+        let hidden = crate::phone::secure_overlay(&phone.info);
+        canvas(
+            |_, _, _| {},
+            move |bounds, (), window: &mut Window, _| {
+                if let Some(visible) = theme::phone_frame_size(&frame, screen) {
+                    let c = content_rect(bounds, (f64::from(visible.0), f64::from(visible.1)));
+                    theme::paint_phone_frame(window, c, &frame, visible);
+                    if let Some(hidden) = &hidden {
+                        theme::paint_phone_overlay(window, c, &hidden.shot.0, &hidden.rects);
+                    }
+                }
+            },
+        )
+        .size_full()
+        .into_any_element()
+    }
+
+    fn connecting_plan(&self, phone: &PhoneSession) -> SetupPlan {
+        let busy = crate::phone::media_busy(&phone.info);
+        let mut plan = if busy {
+            SetupPlan::new(
+                "ios-media-busy",
+                t("iPhone screen paused", "iPhone 画面已暂停"),
+            )
+        } else {
+            SetupPlan::new("connecting", t("Connecting to phone…", "正在连接手机画面…"))
+        };
+        if busy {
+            plan.note = Some(
+                t(
+                    "The screen resumes when the microphone and camera are free.",
+                    "麦克风和摄像头停止使用后，画面会自动恢复。",
                 )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(theme.secondary)
-                        .text_center()
-                        .child(if media_busy {
-                            t(
-                                "The iPhone’s microphone or camera is in use, as during a call. Its screen shows again once they are free.",
-                                "iPhone 的麦克风或摄像头正在使用中（例如通话），空闲后画面自动恢复。",
-                            )
-                        } else {
-                            t("Connecting to phone…", "正在连接手机画面…")
-                        }),
-                )
-                .when(show_unlock_hint, |d| {
-                    d.child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(theme.secondary)
-                            .text_center()
-                            .child(t(
-                                "If the iPhone is locked, press Power / Lock on the right or unlock on the phone.",
-                                "如果 iPhone 已锁屏，可点击右侧“电源 / 锁屏”键唤醒或在手机上解锁。",
-                            )),
-                    )
-                })
-                .child(
-                    div().w(px(140.)).pt(px(4.)).child(setup_button(
-                        "connecting-reconnect",
-                        t("Reconnect", "重新连接"),
-                        false,
-                        false,
-                        theme,
-                        move |shell, cx| shell.reconnect_phone(&reconnect_id, cx),
-                        self.shell.clone(),
-                    )),
-                )
+                .into(),
+            );
+        } else if crate::phone::caps(&phone.info).unlock_hint {
+            plan.note = Some(t(
+                "If the iPhone is locked, wake it with the side button or unlock it on the phone.",
+                "如果 iPhone 已锁屏，请按侧键唤醒或在手机上解锁。",
+            ).into());
+        }
+        plan.actions.push(retry_button(
+            "connecting-reconnect",
+            self.phone_retrying,
+            false,
+        ));
+        plan
     }
 }

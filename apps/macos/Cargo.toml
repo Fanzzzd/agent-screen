@@ -28,6 +28,8 @@ parking_lot.workspace = true
 plist.workspace = true
 rustc-hash.workspace = true
 scopeguard = "1"
+sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "sync", "time", "fs"] }
 tokio-util.workspace = true
@@ -59,7 +61,6 @@ idevice = { version = "0.1.68", default-features = false, features = [
 
 [dev-dependencies]
 insta.workspace = true
-tempfile.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation.workspace = true
