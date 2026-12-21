@@ -217,6 +217,19 @@ fn mirroring_viewer_and_dock(control: &Control) -> Result<()> {
     let file = capture_viewer("phoneviewer-mirroring", frame)?;
     e2e_println!("     {}", file.display());
 
+    let before = record(control, MIRRORING)?;
+    control.call("debugViewerResize", json!({"dx": 0, "dy": 50}))?;
+    sleep_ms(350);
+    let resized = control.call("debugPhones", json!({}))?;
+    let after = layout_checks("resized iPhone Mirroring", &resized, 0.)?;
+    check(
+        "dragging the Viewer corner scales both axes without pressing the phone",
+        after[3] > frame[3]
+            && ((after[2] - frame[2]) - (after[3] - frame[3]) * 428. / 930.).abs() < 1.
+            && grew(&before, &record(control, MIRRORING)?, "direct").is_empty(),
+        format!("before {frame:?}, after {after:?}"),
+    );
+
     // Each dock key reaches the phone.
     for (target, key) in [
         ("phone-home", "home"),

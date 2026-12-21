@@ -117,6 +117,7 @@ pub(crate) enum Native {
     /// The Viewer forwarded the user's input, which waits for Core in
     /// `viewer_input::take_input`.
     UserInput,
+    ViewerResized,
     /// A left click on the menu bar strip of the display image, `x` in
     /// Viewer window points from its left edge.
     MenuBarClick {

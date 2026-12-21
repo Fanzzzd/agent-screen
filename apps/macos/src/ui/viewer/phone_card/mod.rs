@@ -85,6 +85,6 @@ impl Viewer {
                     .child(screen),
             )
             .child(dock);
-        self.with_side_keys(card, &phone, screen_size, theme)
+        self.with_side_keys(card, &phone, size, theme)
     }
 }

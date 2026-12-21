@@ -141,7 +141,7 @@ impl Viewer {
         &self,
         card: gpui::Stateful<gpui::Div>,
         phone: &PhoneSession,
-        screen_size: (u32, u32),
+        screen_size: (f64, f64),
         theme: &Theme,
     ) -> gpui::AnyElement {
         let caps = crate::phone::caps(&phone.info);
@@ -180,6 +180,19 @@ impl Viewer {
         }
         let [left, right] = rails;
         let (has_left, has_right) = (keys.iter().any(|(_, r)| !r), keys.iter().any(|(_, r)| *r));
+        let card = card.when(!self.morphing && !self.collapsing, |d| {
+            let gutter = if keys.is_empty() {
+                0.
+            } else {
+                2. * f64::from(PHONE_KEY_GUTTER)
+            };
+            d.child(super::super::resize::handles(
+                agent_screen_model::viewer_frame::ResizeLimits {
+                    minimum: (super::super::PHONE_MIN_WIDTH + gutter, 500.),
+                    aspect: screen_size.0 / screen_size.1,
+                },
+            ))
+        });
 
         theme::in_margin(
             div()

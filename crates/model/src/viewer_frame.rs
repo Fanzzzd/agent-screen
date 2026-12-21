@@ -1,6 +1,95 @@
-//! Placement of an open Viewer when macOS rearranges the displays.
+//! Placement and resizing of the Viewer card, excluding its shadow.
 
 use crate::model::Rect;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResizeEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+#[derive(Clone, Copy)]
+pub struct ResizeLimits {
+    pub minimum: (f64, f64),
+    pub aspect: f64,
+}
+
+impl ResizeEdge {
+    /// Project the pointer delta onto the picture's diagonal, keeping
+    /// the header, dock and existing letterbox margins fixed. Coordinates
+    /// are screen points relative to the press, with y increasing up.
+    pub fn drag(self, card: Rect, visible: Rect, limits: ResizeLimits, delta: (f64, f64)) -> Rect {
+        use ResizeEdge::{Bottom, BottomLeft, BottomRight, Left, Right, Top, TopLeft, TopRight};
+        let (x, y) = match self {
+            TopLeft => (-1., 1.),
+            TopRight => (1., 1.),
+            BottomLeft => (-1., -1.),
+            BottomRight => (1., -1.),
+            Left => (-1., 0.),
+            Right => (1., 0.),
+            Top => (0., 1.),
+            Bottom => (0., -1.),
+        };
+        let ratio = limits.aspect;
+        if !ratio.is_finite() || ratio <= 0. {
+            return card;
+        }
+        let growth = if x == 0. {
+            y * delta.1
+        } else if y == 0. {
+            x * delta.0 / ratio
+        } else {
+            (x * delta.0 * ratio + y * delta.1) / (ratio * ratio + 1.)
+        };
+        let room = |direction: f64, before: f64, after: f64| {
+            if direction < 0. {
+                before
+            } else if direction > 0. {
+                after
+            } else {
+                before + after
+            }
+        };
+        let bounds = visible.union(&card);
+        let max_w = room(x, card.x - bounds.x, bounds.max_x() - card.max_x())
+            .floor()
+            .max(0.);
+        let max_h = room(y, card.y - bounds.y, bounds.max_y() - card.max_y())
+            .floor()
+            .max(0.);
+        let min_w = (limits.minimum.0 - card.width).ceil().min(0.);
+        let min_h = (limits.minimum.1 - card.height).ceil().min(0.);
+        let dh = growth.clamp(min_h.max(min_w / ratio), max_h.min(max_w / ratio));
+        let (dw, dh) = if ratio >= 1. {
+            let dw = (dh * ratio).round();
+            let height = |width: f64| (width / ratio).round();
+            (
+                dw,
+                (height(card.width + dw) - height(card.width)).clamp(min_h, max_h),
+            )
+        } else {
+            let dh = dh.round();
+            let width = |height: f64| (height * ratio).round();
+            (
+                (width(card.height + dh) - width(card.height)).clamp(min_w, max_w),
+                dh,
+            )
+        };
+        Rect::new(
+            card.x + ((x - 1.) * dw / 2.).round(),
+            card.y + ((y - 1.) * dh / 2.).round(),
+            card.width + dw,
+            card.height + dh,
+        )
+        .kept_inside(&bounds)
+    }
+}
 
 /// The smallest correction to the card (without its shadow) that fits
 /// it on one of the user's visible screens. Leave an on-screen card
@@ -26,6 +115,88 @@ mod tests {
 
     const MAIN: Rect = Rect::new(0.0, 54.0, 1280.0, 636.0);
     const CARD: Rect = Rect::new(854.0, 99.0, 794.0, 546.0);
+
+    const LIMITS: ResizeLimits = ResizeLimits {
+        minimum: (640., 360.),
+        aspect: 1.6,
+    };
+
+    #[test]
+    fn all_edges_scale_the_picture_with_fixed_chrome_on_a_second_screen() {
+        use ResizeEdge::{Bottom, BottomLeft, BottomRight, Left, Right, Top, TopLeft, TopRight};
+        let card = Rect::new(-1000., 100., 816., 560.);
+        let area = MAIN.offset(-1280., 0.);
+        for (edge, dx, dy, x, y) in [
+            (Left, -32., 0., -1032., 90.),
+            (Right, 32., 0., -1000., 90.),
+            (Top, 0., 20., -1016., 100.),
+            (Bottom, 0., -20., -1016., 80.),
+            (TopLeft, -32., 20., -1032., 100.),
+            (TopRight, 32., 20., -1000., 100.),
+            (BottomLeft, -32., -20., -1032., 80.),
+            (BottomRight, 32., -20., -1000., 80.),
+        ] {
+            assert_eq!(
+                edge.drag(card, area, LIMITS, (dx, dy)),
+                Rect::new(x, y, 848., 580.)
+            );
+        }
+    }
+
+    #[test]
+    fn a_corner_projects_off_axis_motion_and_limits_both_dimensions_together() {
+        let card = Rect::new(200., 100., 816., 560.);
+        let drag = |delta| ResizeEdge::TopRight.drag(card, MAIN, LIMITS, delta);
+        assert_eq!(drag((1000., 0.)), Rect::new(200., 100., 864., 590.));
+        assert_eq!(drag((-2000., -2000.)), Rect::new(200., 100., 640., 450.));
+        assert_eq!(drag((50., -80.)), card);
+        let phone = ResizeLimits {
+            minimum: (310., 500.),
+            aspect: 0.5,
+        };
+        assert_eq!(
+            ResizeEdge::Right.drag(Rect::new(100., 60., 320., 600.), MAIN, phone, (1000., 0.)),
+            Rect::new(100., 54., 338., 636.)
+        );
+    }
+
+    #[test]
+    fn resizing_a_viewer_across_screens_preserves_its_position() {
+        let across = Rect::new(-350., 100., 816., 560.);
+        let top = |delta| ResizeEdge::Top.drag(across, MAIN, LIMITS, delta);
+        assert_eq!(top((1., 0.)), across);
+        assert_eq!(top((0., -1.)), Rect::new(-349., 100., 814., 559.));
+        assert_eq!(top((0., 10.)), Rect::new(-350., 100., 832., 570.));
+
+        let below = Rect::new(100., -100., 816., 560.);
+        let right = |delta| ResizeEdge::Right.drag(below, MAIN, LIMITS, delta);
+        assert_eq!(right((0., 1.)), below);
+        assert_eq!(right((-16., 0.)), Rect::new(100., -95., 800., 550.));
+    }
+
+    #[test]
+    fn a_fractional_point_of_room_cannot_move_the_opposite_edge() {
+        let card = Rect::new(463.5, 100., 816., 560.);
+        assert_eq!(ResizeEdge::Right.drag(card, MAIN, LIMITS, (12., 0.)), card);
+        let phone = Rect::new(200., 89.5, 320., 600.);
+        let limits = ResizeLimits {
+            minimum: (310., 500.),
+            aspect: 0.5,
+        };
+        assert_eq!(ResizeEdge::Top.drag(phone, MAIN, limits, (0., 12.)), phone);
+    }
+
+    #[test]
+    fn single_point_drags_do_not_accumulate_aspect_error() {
+        let start = Rect::new(100., 100., 816., 560.);
+        let area = Rect::new(0., 0., 2000., 1600.);
+        let mut card = start;
+        for _ in 0..160 {
+            card = ResizeEdge::Right.drag(card, area, LIMITS, (1., 0.));
+        }
+        assert_eq!(card.width, start.width + 160.);
+        assert_eq!(card.height, start.height + 100.);
+    }
 
     #[test]
     fn adding_a_display_pushed_the_right_controls_off_screen() {

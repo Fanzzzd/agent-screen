@@ -196,6 +196,7 @@ pub(super) async fn handle(
             Ok(json!({ "moved": moved }))
         }
         "debugViewer" => debug_viewer(core, cx),
+        "debugViewerResize" => inspection::debug_viewer_resize(p, cx),
         "debugStreams" => {
             // Each display's capture stream: running, showing another
             // screen, frames delivered, restarts.
