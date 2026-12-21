@@ -1,5 +1,6 @@
 //! A browser that refused the agents' instance opens in the user's.
 
+use super::coordinator::check_launch_gate;
 use super::execute::launch_now;
 use super::plan::{agents_run, record_refusal, users_run};
 use super::{Launched, Start, no_shared_fallback_for_tests};
@@ -8,11 +9,14 @@ use crate::control::server::ControlError;
 use crate::core::Core;
 use crate::model::DisplayId;
 use agent_screen_model::agent_browser::was_refused;
+use agent_screen_model::launch::LaunchId;
 use gpui::{AsyncApp, Entity};
 
 /// A browser that refused the agents' instance opens in the user's.
 pub(super) struct SharedRetry<'a> {
     pub(super) core: &'a Entity<Core>,
+    pub(super) launch_id: LaunchId,
+    pub(super) display_lifetime: u64,
     pub(super) id: DisplayId,
     pub(super) name: &'a str,
     pub(super) path: &'a std::path::Path,
@@ -33,6 +37,8 @@ impl SharedRetry<'_> {
     ) -> (Result<Launched, ControlError>, bool) {
         let Self {
             core,
+            launch_id,
+            display_lifetime,
             id,
             name,
             path,
@@ -67,6 +73,11 @@ impl SharedRetry<'_> {
                 )
             }
             Some(profile) if refused && !agents_run(path, profile, cx).await => {
+                match check_launch_gate(core, launch_id, id, display_lifetime, false, cx) {
+                    Ok(Some(intervened)) => return (Ok(intervened), shared),
+                    Err(err) => return (Err(err), shared),
+                    Ok(None) => {}
+                }
                 tracing::info!(
                     "launch: {name} refuses a second instance; opening the window in the user's"
                 );
@@ -75,8 +86,37 @@ impl SharedRetry<'_> {
                     move || record_refusal(&path, &profile, made_profile)
                 })
                 .await;
+                let reset_ok = core.update(cx, |c, _| {
+                    let ok = c.launches.reset_for_shared_retry(launch_id).is_ok();
+                    c.sync_launch_auth(launch_id);
+                    ok
+                });
+                if !reset_ok {
+                    return match check_launch_gate(core, launch_id, id, display_lifetime, false, cx)
+                    {
+                        Ok(Some(intervened)) => (Ok(intervened), shared),
+                        Err(err) => (Err(err), shared),
+                        Ok(None) => (
+                            Err(ControlError::failed(
+                                "launch was cancelled before shared retry",
+                            )),
+                            shared,
+                        ),
+                    };
+                }
                 (
-                    launch_now(core, id, name, path, target, asked, cx).await,
+                    launch_now(
+                        core,
+                        launch_id,
+                        display_lifetime,
+                        id,
+                        name,
+                        path,
+                        target,
+                        asked,
+                        cx,
+                    )
+                    .await,
                     true,
                 )
             }

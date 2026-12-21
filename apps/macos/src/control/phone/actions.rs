@@ -155,6 +155,7 @@ pub(super) async fn launch_app(
     let mut out = json!({
         "window": { "windowId": SCREEN_WINDOW, "app": app, "title": info.name },
         "wasRunning": false,
+        "outcome": agent_screen_model::launch::LaunchOutcomeKind::Launched.as_str(),
     });
     if let Some(note) = output.note {
         out["note"] = json!(note);

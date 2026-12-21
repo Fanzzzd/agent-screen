@@ -1,6 +1,6 @@
 //! Opens a window in a running app, including background reopen.
 
-use super::{LaunchAttempt, PendingWindow, execute::OpenOutcome};
+use super::{LaunchAttempt, PendingWindow, running::OpenOutcome};
 
 use super::super::input::keyboard::app_turn;
 use super::super::windows::recovery::{Recovery, probe_windowless, recover_onto};
@@ -333,16 +333,7 @@ async fn open_url_in_window(
         "launch: {name} has no new window; opened the URL in its window {} on this display",
         window.target.window_id
     );
-    Ok(Launched {
-        window: Some(window),
-        was_running: true,
-        reason: Some("display_window"),
-        pid: None,
-        shared: false,
-        turns: None,
-        tab: None,
-        windows_on: Vec::new(),
-    })
+    Ok(Launched::placed(window, true, Some("display_window"), None))
 }
 
 async fn no_window_reply(
@@ -421,15 +412,11 @@ async fn no_window_reply(
                     "launch: {name} opened no window ({reason}); its windows are on {windows_on:?}, none on the user's screen"
                 );
             }
+            let final_reason = refusal.unwrap_or(reason);
             Ok(Launched {
-                window: None,
-                was_running,
-                reason: Some(refusal.unwrap_or(reason)),
-                pid: None,
-                shared: false,
                 turns,
-                tab: None,
                 windows_on,
+                ..Launched::without_window(was_running, final_reason)
             })
         }
     }
@@ -475,16 +462,12 @@ async fn recover_put_away(
                     "launch: {name}'s window {} was off the user's screen; brought it onto display {id}",
                     target.window_id
                 );
-                return Ok(Recovered::Launched(Box::new(Launched {
-                    window: Some(window),
-                    was_running: true,
-                    reason: Some("recovered"),
-                    pid: None,
-                    shared: false,
-                    turns: None,
-                    tab: None,
-                    windows_on: Vec::new(),
-                })));
+                return Ok(Recovered::Launched(Box::new(Launched::placed(
+                    window,
+                    true,
+                    Some("recovered"),
+                    None,
+                ))));
             }
         }
         Recovery::NeedsConsent(..) => {

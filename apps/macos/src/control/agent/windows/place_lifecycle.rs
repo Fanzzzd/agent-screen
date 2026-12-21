@@ -33,6 +33,10 @@ pub(in crate::control::agent) enum MoveAuth {
     },
     /// Mover-driven Window Turn transfer to a waiting session (#414).
     TurnWaiter(Option<String>),
+    /// Revocable launch authorization bound to a `LaunchCoordinator` ticket
+    /// (checks revocation, original display lifetime, deadline, forwarder stop,
+    /// live process identity, and optional user activity).
+    Launch(crate::mac::catch::MoveGuard),
 }
 
 impl MoveAuth {
@@ -58,6 +62,7 @@ impl MoveAuth {
             Self::TurnWaiter(b) => {
                 crate::autonomy::unrestricted() || !crate::autonomy::is_protected_raw(b.as_deref())
             }
+            Self::Launch(guard) => guard(),
         }
     }
 }

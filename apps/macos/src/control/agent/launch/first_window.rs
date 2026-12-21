@@ -1,12 +1,16 @@
 //! Claims and hiding for the first window of a cold launch.
 
+use super::Launched;
+use super::coordinator::{classify_cancellation, note_user_intervened_on_core};
 use crate::control::off;
+use crate::control::server::ControlError;
 use crate::core::Core;
 use crate::mac::catch::TabGuard;
 use crate::mac::cg;
 use crate::mac::claims::{OwnerReservationError, WindowOwnerClaims};
 use crate::mac::{app, ax};
 use crate::model::{DisplayId, Rect, WindowTarget};
+use agent_screen_model::launch::LaunchId;
 use gpui::{AsyncApp, Entity};
 use std::collections::HashSet;
 use std::future::Future;
@@ -19,6 +23,7 @@ use std::time::{Duration, Instant};
 /// never lets launch placement mutate state.
 pub(super) type ValidityCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
+#[cfg(test)]
 pub(super) fn build_validity_guard(
     live_flag: Arc<AtomicBool>,
     stopped: impl Fn() -> bool + Send + Sync + 'static,
@@ -29,25 +34,30 @@ pub(super) fn build_validity_guard(
 
 pub(super) fn launch_validity_guard(
     core: &Entity<Core>,
+    launch_id: LaunchId,
     id: DisplayId,
+    expected_lifetime: u64,
     pid: i32,
     since: Instant,
     cx: &mut AsyncApp,
 ) -> ValidityCheck {
     let guards = core.update(cx, |c, _| {
         let d = c.displays.get(id)?;
-        let lifetime = d.lifetime;
-        if d.takeover || !c.displays.is_same_live_display(id, lifetime) {
+        if d.takeover || !c.displays.is_same_live_display(id, expected_lifetime) {
             return None;
         }
-        Some((c.live_flag(id, lifetime)?, c.forwarder(id)))
+        let req = c.launches.get(launch_id)?;
+        if req.display_id != id
+            || req.display_lifetime != expected_lifetime
+            || req.app.pid != Some(pid)
+            || req.is_late_window_revoked()
+        {
+            return None;
+        }
+        Some((c.launch_auth(launch_id)?, c.forwarder(id)))
     });
     match guards {
-        Some((live_flag, forwarder)) => build_validity_guard(
-            live_flag,
-            move || forwarder.agent_stopped(),
-            move || crate::mac::catch::user_acted_since(pid, since),
-        ),
+        Some((auth, forwarder)) => auth.move_guard(forwarder, Some((pid, since)), true),
         None => Arc::new(|| false),
     }
 }
@@ -180,9 +190,9 @@ pub(super) fn launch_recovery(name: &str, detail: &str, hidden: bool) -> String 
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Placement {
-    Complete,
+    Complete(Vec<u32>),
     Incomplete { saw_window: bool },
     Cancelled,
 }
@@ -192,7 +202,7 @@ pub(super) enum Placement {
 /// provider is active, any attempt observed a window (moved, failed, or
 /// undescribed), or WindowServer already lists a normal window for the app.
 pub(super) fn should_unhide_after_incomplete(
-    placement: Placement,
+    placement: &Placement,
     provider_confirmation: bool,
     has_normal_window: bool,
 ) -> bool {
@@ -211,14 +221,18 @@ pub(super) struct ShowOnDisplay {
     pub(super) bounds: Rect,
     pub(super) display: DisplayId,
     pub(super) before: HashSet<u32>,
+    /// When set (e.g. hidden recovery), restrict both pre-claims and AX moves
+    /// strictly to these verified window IDs so newly appearing windows cannot
+    /// bypass coordinator approval.
+    pub(super) only_windows: Option<HashSet<u32>>,
     pub(super) tabs: TabGuard,
     pub(super) attempts: u32,
     pub(super) budget: Duration,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum AttemptOutcome {
-    Placed,
+    Placed(Vec<u32>),
     Retry { saw_window: bool },
     Cancelled,
 }
@@ -226,7 +240,9 @@ enum AttemptOutcome {
 fn evaluate_move_outcome(
     outcome: &ax::MoveAllOutcome,
     bounds: Rect,
+    only_windows: Option<&HashSet<u32>>,
     frames: impl FnOnce() -> Vec<(u32, i64, Rect)>,
+    ax_status: impl FnOnce() -> Option<ax::QuickWindows>,
 ) -> AttemptOutcome {
     if outcome.cancelled {
         return AttemptOutcome::Cancelled;
@@ -236,8 +252,23 @@ fn evaluate_move_outcome(
             saw_window: outcome.saw_window(),
         };
     }
-    if cg::all_windows_in_frames(&outcome.moved, &frames(), bounds) {
-        AttemptOutcome::Placed
+    let covered = match only_windows {
+        Some(allowed) => {
+            // Query AX first, then refresh WindowServer frames immediately after.
+            let status = ax_status();
+            let frames = frames();
+            super::hidden_recovery::recovery_unhide_allowed(
+                outcome,
+                allowed,
+                &frames,
+                bounds,
+                status.as_ref(),
+            )
+        }
+        None => cg::all_windows_in_frames(&outcome.moved, &frames(), bounds),
+    };
+    if covered {
+        AttemptOutcome::Placed(outcome.moved.clone())
     } else {
         AttemptOutcome::Retry { saw_window: true }
     }
@@ -272,13 +303,13 @@ where
     FutAttempt: Future<Output = AttemptOutcome>,
     FStop: FnOnce() -> FutStop,
     FutStop: Future<Output = ()>,
-    FUnhide: FnOnce() -> FutUnhide,
+    FUnhide: FnOnce(Vec<u32>) -> FutUnhide,
     FutUnhide: Future<Output = bool>,
     FNow: FnMut() -> Instant,
     FSleep: FnMut(Duration) -> FutSleep,
     FutSleep: Future<Output = ()>,
 {
-    let mut placed = false;
+    let mut placed: Option<Vec<u32>> = None;
     let mut cancelled = false;
     let mut saw_window = false;
     for attempt in 0..run.attempts {
@@ -290,8 +321,8 @@ where
             break;
         }
         match (run.attempt_place)(run.deadline).await {
-            AttemptOutcome::Placed => {
-                placed = true;
+            AttemptOutcome::Placed(moved) => {
+                placed = Some(moved);
                 break;
             }
             AttemptOutcome::Cancelled => {
@@ -317,13 +348,15 @@ where
     if cancelled || !(run.still_valid)() {
         return Placement::Cancelled;
     }
-    if !placed {
+    let Some(moved) = placed else {
         return Placement::Incomplete { saw_window };
-    }
-    if (run.unhide)().await {
-        Placement::Complete
-    } else {
+    };
+    if (run.unhide)(moved.clone()).await {
+        Placement::Complete(moved)
+    } else if !(run.still_valid)() {
         Placement::Cancelled
+    } else {
+        Placement::Incomplete { saw_window: true }
     }
 }
 
@@ -338,6 +371,7 @@ pub(super) async fn show_on_display(
         bounds,
         display,
         before,
+        only_windows,
         tabs,
         attempts,
         budget,
@@ -348,6 +382,7 @@ pub(super) async fn show_on_display(
     let sleep_executor = cx.background_executor().clone();
     let check_attempt = Arc::clone(&still_valid);
     let check_unhide = Arc::clone(&still_valid);
+    let unhide_allowed = only_windows.clone();
 
     run_show_on_display(PlacementRun {
         attempts,
@@ -355,6 +390,7 @@ pub(super) async fn show_on_display(
         still_valid: &*still_valid,
         attempt_place: move |overall_deadline| {
             let before = before.clone();
+            let only_windows = only_windows.clone();
             let tabs = tabs.clone();
             let check = Arc::clone(&check_attempt);
             let cx = attempt_cx.clone();
@@ -382,7 +418,10 @@ pub(super) async fn show_on_display(
                         if Instant::now() >= overall_deadline {
                             break;
                         }
-                        if !before.contains(&window_id)
+                        if only_windows
+                            .as_ref()
+                            .is_none_or(|allowed| allowed.contains(&window_id))
+                            && !before.contains(&window_id)
                             && !tabs.blocks(WindowTarget { pid, window_id })
                         {
                             crate::mac::claims::claim(window_id, display);
@@ -391,18 +430,27 @@ pub(super) async fn show_on_display(
                     if !check() {
                         return AttemptOutcome::Cancelled;
                     }
-                    let outcome = ax::move_all_into_if(pid, bounds, &*check);
+                    let outcome = match only_windows.as_ref() {
+                        Some(allowed) => ax::move_selected_into_if(pid, bounds, allowed, &*check),
+                        None => ax::move_all_into_if(pid, bounds, &*check),
+                    };
                     if !check() {
                         return AttemptOutcome::Cancelled;
                     }
                     // AX reports its write before WindowServer lists the new frame.
                     // Keep the app hidden until every eligible window is on the display.
-                    evaluate_move_outcome(&outcome, bounds, || {
-                        cg::windows_of(pid)
-                            .into_iter()
-                            .map(|w| (w.target.window_id, w.layer, w.bounds))
-                            .collect()
-                    })
+                    evaluate_move_outcome(
+                        &outcome,
+                        bounds,
+                        only_windows.as_ref(),
+                        || {
+                            cg::windows_of(pid)
+                                .into_iter()
+                                .map(|w| (w.target.window_id, w.layer, w.bounds))
+                                .collect()
+                        },
+                        || ax::windows_quick_status(pid),
+                    )
                 })
                 .await
             }
@@ -412,8 +460,16 @@ pub(super) async fn show_on_display(
                 guard.stop().await;
             }
         },
-        unhide: move || async move {
+        unhide: move |moved: Vec<u32>| async move {
             off(&unhide_cx, move || {
+                if !check_unhide() {
+                    return false;
+                }
+                if let Some(allowed) = unhide_allowed.as_ref()
+                    && !super::hidden_recovery::verify_recovery_unhide(pid, bounds, allowed, &moved)
+                {
+                    return false;
+                }
                 if !check_unhide() {
                     return false;
                 }
@@ -429,6 +485,48 @@ pub(super) async fn show_on_display(
         },
     })
     .await
+}
+
+pub(super) struct HiddenColdStart<'a> {
+    pub(super) core: &'a Entity<Core>,
+    pub(super) launch_id: LaunchId,
+    pub(super) display_lifetime: u64,
+    pub(super) id: DisplayId,
+    pub(super) name: &'a str,
+    pub(super) show: ShowOnDisplay,
+    pub(super) hide_guard: Option<HideGuard>,
+    pub(super) still_valid: ValidityCheck,
+}
+
+pub(super) async fn place_hidden_cold_start(
+    h: HiddenColdStart<'_>,
+    cx: &mut AsyncApp,
+) -> Result<Option<Launched>, ControlError> {
+    let pid = h.show.pid;
+    let placement = show_on_display(h.show, h.hide_guard, Arc::clone(&h.still_valid), cx).await;
+    if placement == Placement::Cancelled {
+        let intervention =
+            classify_cancellation(h.core, h.launch_id, h.id, h.display_lifetime, cx)?;
+        note_user_intervened_on_core(h.core, h.launch_id, intervention, cx);
+        return Ok(Some(Launched::user_intervened(false, intervention)));
+    }
+    if matches!(placement, Placement::Incomplete { .. }) {
+        let check = h.still_valid;
+        off(cx, move || {
+            let confirm = crate::mac::claims::requires_confirmation();
+            if should_unhide_after_incomplete(&placement, confirm, cg::has_normal_window(pid))
+                && check()
+            {
+                app::unhide(pid);
+            }
+        })
+        .await;
+        tracing::debug!(
+            "launch: {} (pid {pid}) had no confirmed window after initial placement; continuing to open_window",
+            h.name
+        );
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -476,29 +574,29 @@ mod tests {
         // Without OmniWM and with no windows seen (slow >3s or window-less app),
         // incomplete placement restores main's non-OmniWM unhide behavior.
         assert!(should_unhide_after_incomplete(
-            Placement::Incomplete { saw_window: false },
+            &Placement::Incomplete { saw_window: false },
             false,
             false,
         ));
         // With OmniWM still active, incomplete placement stays hidden for recovery.
         assert!(!should_unhide_after_incomplete(
-            Placement::Incomplete { saw_window: false },
+            &Placement::Incomplete { saw_window: false },
             true,
             false,
         ));
         // Any observed/failed/undescribed window or WindowServer window stays hidden.
         assert!(!should_unhide_after_incomplete(
-            Placement::Incomplete { saw_window: true },
+            &Placement::Incomplete { saw_window: true },
             false,
             false,
         ));
         assert!(!should_unhide_after_incomplete(
-            Placement::Incomplete { saw_window: false },
+            &Placement::Incomplete { saw_window: false },
             false,
             true,
         ));
         assert!(!should_unhide_after_incomplete(
-            Placement::Cancelled,
+            &Placement::Cancelled,
             false,
             false
         ));
@@ -509,27 +607,29 @@ mod tests {
         let bounds = display_bounds();
         let frames = vec![(1, 0, on_display()), (2, 0, on_user_screen())];
 
-        // Window 1 moved onto the display, window 2 failed to move.
         let mixed = ax::MoveAllOutcome {
             moved: vec![1],
             failed: 1,
-            undescribed: 0,
-            cancelled: false,
+            ..ax::MoveAllOutcome::default()
         };
         assert_eq!(
-            evaluate_move_outcome(&mixed, bounds, || frames.clone()),
+            evaluate_move_outcome(&mixed, bounds, None, || frames.clone(), || None),
             AttemptOutcome::Retry { saw_window: true }
         );
 
-        // Window 1 confirmed on display, window 2 failed AXRole lookup (undescribed).
         let with_undescribed = ax::MoveAllOutcome {
             moved: vec![1],
-            failed: 0,
             undescribed: 1,
-            cancelled: false,
+            ..ax::MoveAllOutcome::default()
         };
         assert_eq!(
-            evaluate_move_outcome(&with_undescribed, bounds, || vec![(1, 0, on_display())]),
+            evaluate_move_outcome(
+                &with_undescribed,
+                bounds,
+                None,
+                || vec![(1, 0, on_display())],
+                || None,
+            ),
             AttemptOutcome::Retry { saw_window: true }
         );
 
@@ -538,25 +638,36 @@ mod tests {
             moved: vec![1, 2],
             failed: 0,
             undescribed: 0,
+            unapproved: 0,
             cancelled: false,
         };
         assert_eq!(
-            evaluate_move_outcome(&unconfirmed, bounds, || frames.clone()),
+            evaluate_move_outcome(&unconfirmed, bounds, None, || frames.clone(), || None),
             AttemptOutcome::Retry { saw_window: true }
         );
 
         // Window 2 missing from WindowServer frames also stays unconfirmed.
         assert_eq!(
-            evaluate_move_outcome(&unconfirmed, bounds, || vec![(1, 0, on_display())]),
+            evaluate_move_outcome(
+                &unconfirmed,
+                bounds,
+                None,
+                || vec![(1, 0, on_display())],
+                || None,
+            ),
             AttemptOutcome::Retry { saw_window: true }
         );
 
         // Only once every eligible window moved, none is undescribed, AND all sit in bounds.
         assert_eq!(
-            evaluate_move_outcome(&unconfirmed, bounds, || {
-                vec![(1, 0, on_display()), (2, 0, on_display())]
-            }),
-            AttemptOutcome::Placed
+            evaluate_move_outcome(
+                &unconfirmed,
+                bounds,
+                None,
+                || vec![(1, 0, on_display()), (2, 0, on_display())],
+                || None,
+            ),
+            AttemptOutcome::Placed(vec![1, 2])
         );
 
         for outcome in [&mixed, &with_undescribed] {
@@ -567,11 +678,12 @@ mod tests {
                 deadline: start + Duration::from_secs(5),
                 still_valid: &|| true,
                 attempt_place: |_| {
-                    let step = evaluate_move_outcome(outcome, bounds, || frames.clone());
+                    let step =
+                        evaluate_move_outcome(outcome, bounds, None, || frames.clone(), || None);
                     async move { step }
                 },
                 stop_hide: || async {},
-                unhide: || {
+                unhide: |_| {
                     unhid.set(true);
                     async { true }
                 },
@@ -580,7 +692,7 @@ mod tests {
             }));
             assert_eq!(placement, Placement::Incomplete { saw_window: true });
             assert!(!unhid.get(), "incomplete AX placement must never unhide");
-            assert!(!should_unhide_after_incomplete(placement, false, false));
+            assert!(!should_unhide_after_incomplete(&placement, false, false));
         }
     }
 
@@ -600,7 +712,7 @@ mod tests {
                 async { AttemptOutcome::Retry { saw_window: false } }
             },
             stop_hide: || async {},
-            unhide: || {
+            unhide: |_| {
                 unhid.set(true);
                 async { true }
             },
@@ -645,10 +757,10 @@ mod tests {
             still_valid: &*guard,
             attempt_place: |_| {
                 moved.set(true);
-                async { AttemptOutcome::Placed }
+                async { AttemptOutcome::Placed(vec![1]) }
             },
             stop_hide: || async {},
-            unhide: || {
+            unhide: |_| {
                 unhid.set(true);
                 async { true }
             },
@@ -667,12 +779,12 @@ mod tests {
             attempts: 5,
             deadline: start + Duration::from_secs(5),
             still_valid: &*guard,
-            attempt_place: |_| async { AttemptOutcome::Placed },
+            attempt_place: |_| async { AttemptOutcome::Placed(vec![1]) },
             stop_hide: || {
                 stopped.store(true, Ordering::Release);
                 async {}
             },
-            unhide: || {
+            unhide: |_| {
                 unhid.set(true);
                 async { true }
             },

@@ -242,16 +242,40 @@ pub(crate) fn process_path(pid: i32) -> Option<PathBuf> {
 
 /// The pid of a process's parent.
 pub(crate) fn parent_pid(pid: i32) -> Option<i32> {
+    let info = bsd_info(pid)?;
+    i32::try_from(info.pbi_ppid).ok()
+}
+
+/// Monotonic kernel process start timestamp in microseconds for `pid`.
+pub(crate) fn process_start_us(pid: i32) -> Option<u64> {
+    let info = bsd_info(pid)?;
+    Some(
+        info.pbi_start_tvsec
+            .saturating_mul(1_000_000)
+            .saturating_add(info.pbi_start_tvusec),
+    )
+}
+
+/// Live OS process identity for `pid` (start timestamp, Mach pid version, and
+/// live bundle id) used to detect PID reuse before authorizing late windows.
+pub(crate) fn process_identity(pid: i32) -> Option<agent_screen_model::launch::ProcessIdentity> {
+    let start_time_us = process_start_us(pid)?;
+    Some(agent_screen_model::launch::ProcessIdentity {
+        pid,
+        start_time_us: Some(start_time_us),
+        pid_version: pid_version(pid),
+        bundle_id: super::bundle_id(pid),
+    })
+}
+
+fn bsd_info(pid: i32) -> Option<libc::proc_bsdinfo> {
     // SAFETY: `proc_bsdinfo` is a plain C struct of integers and byte arrays, for which all-zero bytes is a valid value.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = crate::num::buffer_len_i32(size_of::<libc::proc_bsdinfo>());
     // SAFETY: `info` is writable for the `size` bytes passed, and the call fills it with a `proc_bsdinfo` or returns a different size on failure.
     let read =
         unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
-    if read != size {
-        return None;
-    }
-    i32::try_from(info.pbi_ppid).ok()
+    (read == size).then_some(info)
 }
 
 /// An audit token's eight words; word 7 is the pid version, which macOS

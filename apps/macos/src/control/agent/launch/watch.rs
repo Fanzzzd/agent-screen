@@ -1,13 +1,22 @@
 //! Watches for late windows from an app that is still opening.
 
-use super::super::displays::lifetime::takes_windows;
-use super::super::windows::follow::settle;
+use super::super::windows::follow::settle_exact_for_lifetime;
 use super::super::windows::strays::{keep_catch, still_agents, users_windows};
+use super::coordinator::{
+    LateWindowActivity, LateWindowCheck, confirm_late_window_on_core, deadline_from_instant,
+    evaluate_late_window_on_core, expire_pending_on_core, is_late_watch_cancelled,
+    launch_move_guard, note_user_intervened_on_core,
+};
+use super::hidden_recovery::{HiddenRecoveryOutcome, recover_hidden_app, show_hidden_if_valid};
+pub(in crate::control::agent) use super::late_document::watch_late_document;
 use super::running::shows_document;
 use crate::control::off;
 use crate::core::Core;
 use crate::mac::{app, ax, cg, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
+use agent_screen_model::launch::{
+    FailureKind, LateWindowVerdict, LaunchId, UnsupportedReason, UserIntervention,
+};
 use agent_screen_model::new_window::{On, Role, Seen, Watch, watch};
 use gpui::{AsyncApp, Entity};
 use std::time::{Duration, Instant};
@@ -27,7 +36,7 @@ pub(in crate::control::agent) const UNDESCRIBED_WAIT: Duration = Duration::from_
 
 /// How long after a launch gave up a busy app's window is still moved to
 /// the display once the app describes it, as ADR 0007's watch waits.
-const UNDESCRIBED_ADOPT: Duration = Duration::from_secs(60);
+pub(in crate::control::agent) const UNDESCRIBED_ADOPT: Duration = Duration::from_secs(60);
 
 /// What accessibility says, now, of the window busy app `pid` made for a
 /// launch but couldn't describe then (#270): `known` by the number the app
@@ -90,13 +99,16 @@ pub(in crate::control::agent) fn user_acted_in(pid: i32, asked_at: Instant) -> b
 /// focus back.
 #[expect(
     clippy::too_many_arguments,
-    reason = "background window adoption threads core, display, app metadata, and pre-launch snapshot"
+    reason = "background window adoption threads core, launch ticket, display, app metadata, and pre-launch snapshot"
 )]
 pub(in crate::control::agent) fn adopt_undescribed(
     core: Entity<Core>,
+    launch_id: LaunchId,
+    display_lifetime: u64,
     id: DisplayId,
     pid: i32,
-    path: std::path::PathBuf,
+    path: &std::path::Path,
+    document: Option<std::path::PathBuf>,
     window: Option<u32>,
     before: std::collections::HashSet<u32>,
     tabs: crate::mac::catch::TabGuard,
@@ -104,6 +116,7 @@ pub(in crate::control::agent) fn adopt_undescribed(
     user_window: Option<WindowTarget>,
     cx: &mut AsyncApp,
 ) {
+    let path_key = path.to_string_lossy().into_owned();
     cx.spawn(async move |cx: &mut AsyncApp| {
         let started = Instant::now();
         let mut window = window;
@@ -111,21 +124,42 @@ pub(in crate::control::agent) fn adopt_undescribed(
             cx.background_executor()
                 .timer(Duration::from_millis(250))
                 .await;
+            if is_late_watch_cancelled(&core, launch_id, id, display_lifetime, cx) {
+                return;
+            }
             if user_acted_in(pid, asked_at) {
+                note_user_intervened_on_core(&core, launch_id, UserIntervention::UserActedInApp, cx);
                 tracing::info!(
                     "launch: the user acted in pid {pid} before its window {window:?} could be described; left where it is"
                 );
                 return;
             }
             // Another launch's window could pass for the new one.
-            if window.is_none() && core.update(cx, |c, _| c.launching.contains(&path)) {
+            if window.is_none()
+                && core.update(cx, |c, _| {
+                    c.drain_dropped_launches();
+                    c.launches.has_in_flight_for_path(&path_key)
+                })
+            {
                 continue;
             }
-            let before = before.clone();
-            let known = window;
-            match off(cx, move || find_undescribed(pid, known, &before)).await {
+            let (before_scan, known) = (before.clone(), window);
+            match off(cx, move || find_undescribed(pid, known, &before_scan)).await {
                 Undescribed::Busy => {}
                 Undescribed::Unsure => {
+                    core.update(cx, |c, _| {
+                        let now_ms = c.elapsed_ms();
+                        let _ = c
+                            .launches
+                            .finish_failed(
+                                launch_id,
+                                FailureKind::Other,
+                                "undescribed window could not be matched uniquely",
+                                now_ms,
+                            )
+                            .ok();
+                        c.sync_launch_auth(launch_id);
+                    });
                     tracing::info!(
                         "launch: no window of pid {pid} is surely the one it made, {window:?}; left where it is"
                     );
@@ -136,47 +170,155 @@ pub(in crate::control::agent) fn adopt_undescribed(
                     if !described {
                         continue;
                     }
-                    // The look may have waited on the app.
-                    if user_acted_in(pid, asked_at) {
-                        tracing::info!(
-                            "launch: the user acted in pid {pid} as its window {found} was described; left where it is"
-                        );
-                        return;
-                    }
-                    let target = WindowTarget {
-                        pid,
-                        window_id: found,
-                    };
-                    let guard = tabs.clone();
-                    if off(cx, move || guard.blocks(target)).await {
-                        return;
-                    }
-                    let placed = settle(&core, target, id, cx).await;
-                    if placed.is_ok() {
-                        // Placing it made it key; the user's window gets
-                        // its key focus back.
-                        // The agent's keys since the launch used up the
-                        // note of it.
-                        let forwarder = core.update(cx, |c, _| c.forwarder(id));
-                        if let Some(user) = user_window {
-                            forwarder.remember_window(user).await;
-                        }
-                        forwarder.keys_done().await;
-                    }
-                    tracing::info!(
-                        "launch: window {found} of pid {pid}, described late, moved onto display {id}: {}",
-                        placed.is_ok()
-                    );
+                    finish_late_undescribed(
+                        &core,
+                        LateUndescribed {
+                            launch_id,
+                            display_lifetime,
+                            id,
+                            pid,
+                            found,
+                            document,
+                            asked_at,
+                            user_window,
+                        },
+                        &tabs,
+                        cx,
+                    )
+                    .await;
                     return;
                 }
             }
         }
+        expire_pending_on_core(&core, launch_id, cx);
         tracing::info!(
             "launch: window {window:?} of pid {pid} still undescribed after {} s; left where it is",
             UNDESCRIBED_ADOPT.as_secs()
         );
     })
     .detach();
+}
+
+struct LateUndescribed {
+    launch_id: LaunchId,
+    display_lifetime: u64,
+    id: DisplayId,
+    pid: i32,
+    found: u32,
+    document: Option<std::path::PathBuf>,
+    asked_at: Instant,
+    user_window: Option<WindowTarget>,
+}
+
+async fn finish_late_undescribed(
+    core: &Entity<Core>,
+    u: LateUndescribed,
+    tabs: &crate::mac::catch::TabGuard,
+    cx: &mut AsyncApp,
+) {
+    if user_acted_in(u.pid, u.asked_at) {
+        note_user_intervened_on_core(core, u.launch_id, UserIntervention::UserActedInApp, cx);
+        tracing::info!(
+            "launch: the user acted in pid {} as its window {} was described; left where it is",
+            u.pid,
+            u.found
+        );
+        return;
+    }
+    let target = WindowTarget {
+        pid: u.pid,
+        window_id: u.found,
+    };
+    let guard = tabs.clone();
+    if off(cx, move || guard.blocks(target)).await {
+        core.update(cx, |c, _| {
+            let now_ms = c.elapsed_ms();
+            let _ = c
+                .launches
+                .finish_unsupported(u.launch_id, UnsupportedReason::OpenedAsTab, now_ms)
+                .ok();
+            c.sync_launch_auth(u.launch_id);
+        });
+        return;
+    }
+    let (bounds, pid, id, found, asked_at, document) = (
+        cg::display_bounds(u.id),
+        u.pid,
+        u.id,
+        u.found,
+        u.asked_at,
+        u.document,
+    );
+    let (live_process, activity, document_matches) = off(cx, move || {
+        (
+            app::process_identity(pid),
+            crate::mac::catch::probe_activity(id, pid, bounds, Some(found), asked_at),
+            document.map(|doc| shows_document(target, &doc)),
+        )
+    })
+    .await;
+    if activity.0 {
+        note_user_intervened_on_core(core, u.launch_id, UserIntervention::UserActedInApp, cx);
+        return;
+    }
+    let verdict = evaluate_late_window_on_core(
+        core,
+        u.launch_id,
+        LateWindowCheck {
+            display_id: u.id,
+            display_lifetime: u.display_lifetime,
+            pid: u.pid,
+            live_process,
+            window_id: u.found,
+            activity: LateWindowActivity::from_tuple(activity),
+            document_matches,
+        },
+        cx,
+    );
+    if let LateWindowVerdict::Reject(why) = verdict {
+        tracing::info!(
+            "launch {}: rejecting late undescribed window {} of pid {}: {why:?}",
+            u.launch_id,
+            u.found,
+            u.pid
+        );
+        return;
+    }
+    let launch_guard = launch_move_guard(
+        core,
+        u.launch_id,
+        u.id,
+        u.display_lifetime,
+        Some((u.pid, u.asked_at)),
+        true,
+        cx,
+    );
+    let placed = settle_exact_for_lifetime(
+        core,
+        target,
+        u.id,
+        u.display_lifetime,
+        Some(launch_guard),
+        cx,
+    )
+    .await;
+    if placed.is_ok() {
+        confirm_late_window_on_core(core, u.launch_id, u.found, cx);
+        let forwarder = core.update(cx, |c, _| c.forwarder(u.id));
+        if let Some(user) = u.user_window {
+            forwarder.remember_window(user).await;
+        }
+        forwarder.keys_done().await;
+    } else {
+        expire_pending_on_core(core, u.launch_id, cx);
+    }
+    tracing::info!(
+        "launch: window {} of pid {}, described late, moved onto display {}: {}",
+        u.found,
+        u.pid,
+        u.id,
+        placed.is_ok()
+    );
 }
 
 /// For 30 s after a cold start, decide each new window of the app that the
@@ -193,10 +335,11 @@ pub(in crate::control::agent) fn adopt_undescribed(
 /// began.
 #[expect(
     clippy::too_many_arguments,
-    reason = "cold-start watcher threads core, display, app metadata, and launch timing"
+    reason = "cold-start watcher threads core, launch ticket, display, app metadata, and launch timing"
 )]
 pub(in crate::control::agent) fn watch_cold_start(
     core: &Entity<Core>,
+    launch_id: LaunchId,
     id: DisplayId,
     pid: i32,
     mut seen: std::collections::HashSet<u32>,
@@ -205,38 +348,48 @@ pub(in crate::control::agent) fn watch_cold_start(
     screen: Option<String>,
     cx: &mut AsyncApp,
 ) {
-    use agent_screen_model::new_window::{Step, Tick, retries_catch, step};
+    use agent_screen_model::new_window::{RESOLVE_BY, Step, Tick, retries_catch, step};
     let core = core.clone();
-    let Some(lifetime) = core.read_with(cx, |c, _| c.displays.live_generation(id)) else {
+    let Some(lifetime) = core.read_with(cx, |c, _| {
+        let lt = c.launches.get(launch_id)?.display_lifetime;
+        c.displays.is_same_live_display(id, lt).then_some(lt)
+    }) else {
         return;
     };
     let bounds = cg::display_bounds(id);
     cx.spawn(async move |cx: &mut AsyncApp| {
-        // Each window the app didn't describe yet: what was known as it
-        // first showed, and when, so the user's input since counts.
         let mut first_seen: std::collections::HashMap<u32, (Seen, Instant)> =
             std::collections::HashMap::default();
+        let cold = ColdStart {
+            core: &core,
+            launch_id,
+            lifetime,
+            id,
+            pid,
+            launched_at,
+            resolve_by: RESOLVE_BY,
+        };
         for tick in 0u32.. {
             cx.background_executor()
                 .timer(Duration::from_millis(150))
                 .await;
+            if is_late_watch_cancelled(&core, launch_id, id, lifetime, cx) {
+                return;
+            }
             let started = core.read_with(cx, |c, _| {
                 c.displays.is_same_live_display(id, lifetime)
                     && c.displays.get(id).is_some_and(|d| d.started.contains(&pid))
             });
             let hidden = off(cx, move || app::is_hidden(pid)).await;
-            // Only asked when it would move the hidden app's windows. A real
-            // user action since the launch also makes its hidden state theirs.
-            let theirs = hidden && {
-                let users = core.update(cx, |c, _| users_windows(c, id));
-                off(cx, move || {
-                    crate::mac::catch::user_acted_since(pid, launched_at)
-                        || ax::elements_attribute(&ax::application(pid), "AXWindows")
-                            .iter()
-                            .any(|w| ax::window_id(w).is_some_and(|w| users.contains(&w)))
-                })
-                .await
-            };
+            let theirs = hidden && hidden_is_users(&core, id, pid, launched_at, cx).await;
+            if theirs {
+                note_user_intervened_on_core(
+                    &core,
+                    launch_id,
+                    UserIntervention::UserActedInApp,
+                    cx,
+                );
+            }
             let now = step(Tick {
                 elapsed: launched_at.elapsed(),
                 started,
@@ -247,40 +400,35 @@ pub(in crate::control::agent) fn watch_cold_start(
             });
             match now {
                 Step::Stop => {
-                    tracing::debug!(
-                        "launch: cold-start watch stopped for pid {pid} at {} ms: started {started}, hidden {hidden}, shown {shown}, theirs {theirs}, waiting {}",
-                        launched_at.elapsed().as_millis(),
-                        !first_seen.is_empty()
-                    );
+                    expire_pending_on_core(&core, launch_id, cx);
                     return;
                 }
                 Step::Recover => {
-                    recover_hidden_app(&core, id, lifetime, pid, launched_at, seen.clone(), cx)
+                    run_cold_recovery(&core, launch_id, id, lifetime, pid, launched_at, seen, cx)
                         .await;
                     return;
                 }
                 Step::GiveUp => {
-                    for window in first_seen.keys() {
-                        tracing::info!(
-                            "launch: pid {pid} never said what window {window} is; left where it is"
-                        );
-                    }
-                    core.update(cx, |c, _| {
-                        c.left_alone
-                            .extend(first_seen.keys().map(|window| (id, *window)));
-                    });
+                    give_up_cold_start(&core, launch_id, id, pid, &first_seen, cx);
                     return;
                 }
-                // Its windows are listed nowhere: move them in, then show.
                 Step::ShowHidden => {
-                    show_hidden_if_valid(&core, id, lifetime, pid, bounds, launched_at, cx).await;
+                    show_hidden_if_valid(
+                        &core,
+                        launch_id,
+                        id,
+                        lifetime,
+                        pid,
+                        bounds,
+                        launched_at,
+                        cx,
+                    )
+                    .await;
                     continue;
                 }
                 Step::Skip => continue,
                 Step::Look | Step::Resolve => {}
             }
-            // No catch yet, as for an app that took no observers while it
-            // started: try for one again now and then.
             let caught = |c: &Core| c.kept_catches.iter().any(|(_, k)| k.pid() == pid);
             if now == Step::Look && retries_catch(tick) && !core.read_with(cx, |c, _| caught(c)) {
                 let catch = crate::mac::catch::Catch::start(pid, id, screen.clone(), None);
@@ -293,22 +441,13 @@ pub(in crate::control::agent) fn watch_cold_start(
                     .map(|d| cg::display_bounds(d.id))
                     .collect()
             });
-            let listed = seen.clone();
-            let known = first_seen.clone();
-            // Past the cold start, only the windows seen in it.
-            let only_waiting = now == Step::Resolve;
-            // Every window's facts first, then what each is: asking a busy
-            // app takes up to 1 s a window.
+            let (listed, known, only_waiting) =
+                (seen.clone(), first_seen.clone(), now == Step::Resolve);
             let late = off(cx, move || {
                 late_windows(pid, id, bounds, &others, &listed, &known, only_waiting)
             })
             .await;
             shown |= !late.is_empty();
-            let cold = ColdStart {
-                core: &core,
-                id,
-                pid,
-            };
             for window in late {
                 cold.judge(window, &mut seen, &mut first_seen, cx).await;
             }
@@ -317,95 +456,13 @@ pub(in crate::control::agent) fn watch_cold_start(
     .detach();
 }
 
-fn select_hidden_recovery_windows(
-    mut hidden: Vec<u32>,
-    ax_status: Option<&ax::QuickWindows>,
-) -> Vec<u32> {
-    if let Some(status) = ax_status
-        && !status.incomplete
-    {
-        let recoverable: std::collections::HashSet<u32> = status
-            .windows
-            .iter()
-            .filter(|w| w.role != ax::QuickRole::Other)
-            .map(|w| w.id)
-            .collect();
-        hidden.retain(|id| recoverable.contains(id));
-    }
-    hidden.sort_unstable();
-    hidden
-}
-
-fn hidden_recovery_windows(pid: i32) -> Vec<u32> {
-    let on_screen = cg::on_screen_ids();
-    let hidden: Vec<u32> = cg::windows_of(pid)
-        .into_iter()
-        .filter(|w| w.layer == 0 && w.bounds.width > 40.0 && w.bounds.height > 40.0)
-        .map(|w| w.target.window_id)
-        .filter(|id| !on_screen.contains(id))
-        .collect();
-    let ax_status = ax::windows_quick_status(pid);
-    select_hidden_recovery_windows(hidden, ax_status.as_ref())
-}
-
-async fn show_hidden_if_valid(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cold-start recovery threads launch ticket, display lifetime, pid, start time, and baseline windows"
+)]
+async fn run_cold_recovery(
     core: &Entity<Core>,
-    id: DisplayId,
-    lifetime: u64,
-    pid: i32,
-    bounds: Rect,
-    launched_at: Instant,
-    cx: &mut AsyncApp,
-) {
-    let Some(still_valid) = recovery_validity(core, id, lifetime, pid, launched_at, cx) else {
-        return;
-    };
-    let deadline = Instant::now() + super::first_window::RECOVERY_PLACEMENT_BUDGET;
-    off(cx, move || {
-        if !still_valid() {
-            return;
-        }
-        let _budget = crate::mac::claims::confirm_before(deadline);
-        let outcome = ax::move_all_into_if(pid, bounds, &*still_valid);
-        // AX reports its write before WindowServer lists the new frame. Show
-        // the app only once every eligible window moved onto the display and
-        // ownership still holds.
-        if outcome.is_complete() && cg::ax_windows_in(pid, bounds, &outcome.moved) && still_valid()
-        {
-            app::unhide(pid);
-        }
-    })
-    .await;
-}
-
-fn recovery_validity(
-    core: &Entity<Core>,
-    id: DisplayId,
-    lifetime: u64,
-    pid: i32,
-    launched_at: Instant,
-    cx: &mut AsyncApp,
-) -> Option<super::first_window::ValidityCheck> {
-    let (live_flag, forwarder) = core.update(cx, |c, _| {
-        let d = c.displays.get(id)?;
-        if !c.displays.is_same_live_display(id, lifetime) || d.takeover || !d.started.contains(&pid)
-        {
-            return None;
-        }
-        Some((c.live_flag(id, lifetime)?, c.forwarder(id)))
-    })?;
-    if forwarder.agent_stopped() {
-        return None;
-    }
-    Some(std::sync::Arc::new(move || {
-        live_flag.load(std::sync::atomic::Ordering::Acquire)
-            && !forwarder.agent_stopped()
-            && !crate::mac::catch::user_acted_since(pid, launched_at)
-    }))
-}
-
-async fn recover_hidden_app(
-    core: &Entity<Core>,
+    launch_id: LaunchId,
     id: DisplayId,
     lifetime: u64,
     pid: i32,
@@ -413,197 +470,74 @@ async fn recover_hidden_app(
     seen: std::collections::HashSet<u32>,
     cx: &mut AsyncApp,
 ) {
-    if recovery_validity(core, id, lifetime, pid, launched_at, cx).is_none() {
-        return;
+    let recovered =
+        recover_hidden_app(core, launch_id, id, lifetime, pid, launched_at, seen, cx).await;
+    if matches!(
+        recovered,
+        HiddenRecoveryOutcome::Pending | HiddenRecoveryOutcome::NoWindows
+    ) {
+        expire_pending_on_core(core, launch_id, cx);
     }
-    let ids = off(cx, move || hidden_recovery_windows(pid)).await;
-    if ids.is_empty() {
-        tracing::info!("launch: pid {pid} is hidden with no recoverable window");
-        return;
-    }
-    let targets: Vec<WindowTarget> = ids
-        .into_iter()
-        .map(|window_id| WindowTarget { pid, window_id })
-        .collect();
-    let all_targets: Vec<WindowTarget> = off(cx, move || {
-        cg::windows_of(pid)
-            .into_iter()
-            .filter(|w| w.layer == 0 && w.bounds.width > 40.0 && w.bounds.height > 40.0)
-            .map(|w| WindowTarget {
-                pid,
-                window_id: w.target.window_id,
-            })
-            .collect()
-    })
-    .await;
-    for target in &all_targets {
-        if windows::is_users(target.window_id) || !still_agents(core, id, *target, cx) {
-            tracing::info!(
-                "launch: pid {pid} is hidden, but at least one window is the user's; left alone"
-            );
-            return;
-        }
-    }
-    let Some(still_valid) = recovery_validity(core, id, lifetime, pid, launched_at, cx) else {
-        return;
-    };
-    if !off(cx, move || app::is_hidden(pid)).await
-        || off(cx, move || {
-            crate::mac::catch::user_acted_since(pid, launched_at)
-        })
-        .await
-    {
-        return;
-    }
-    tracing::info!(
-        "launch: pid {pid} is hidden at its placement deadline; placing windows {targets:?}"
-    );
-    let placed = super::first_window::show_on_display(
-        super::first_window::ShowOnDisplay {
-            pid,
-            bounds: cg::display_bounds(id),
-            display: id,
-            before: seen,
-            tabs: crate::mac::catch::TabGuard::default(),
-            attempts: super::first_window::RECOVERY_PLACEMENT_ATTEMPTS,
-            budget: super::first_window::RECOVERY_PLACEMENT_BUDGET,
-        },
-        None,
-        still_valid,
-        cx,
-    )
-    .await;
-    if placed == super::first_window::Placement::Cancelled {
-        return;
-    }
-    let pending = matches!(placed, super::first_window::Placement::Incomplete { .. });
-    core.update(cx, |c, _| {
-        if !c.displays.is_same_live_display(id, lifetime)
-            || c.displays
-                .get(id)
-                .is_none_or(|d| d.takeover || !d.started.contains(&pid))
-        {
-            return;
-        }
-        let origin = c.displays.adopted_origin(id, pid);
-        for target in &targets {
-            let recorded = c
-                .displays
-                .get(id)
-                .is_some_and(|d| d.records.contains_key(&target.window_id));
-            if !recorded {
-                _ = c.displays.claim_on(id, *target, origin, None);
-            }
-            if let Some(d) = c.displays.get_mut(id) {
-                _ = d.set_pending_recovery(target.window_id, pending);
-            }
-        }
-    });
 }
 
-/// Check whether `document` is already shown in a pre-existing window; if not,
-/// watch for a late window showing it so it does not stay on the user's screen.
-/// `launching`, the launch's mark (`note_launching`), lasts as long as the
-/// watch, up to 30 s from the watch's start.
-/// Returns `(shown_already, watching_started)`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "late-document watcher threads core, display, app metadata, and baseline window set"
-)]
-pub(in crate::control::agent) async fn watch_late_document(
+async fn hidden_is_users(
     core: &Entity<Core>,
     id: DisplayId,
     pid: i32,
-    before: &std::collections::HashSet<u32>,
-    tabs: crate::mac::catch::TabGuard,
-    document: Option<std::path::PathBuf>,
-    document_catch: Option<crate::mac::catch::Catch>,
-    launching: Option<crate::mac::catch::Launching>,
+    launched_at: Instant,
     cx: &mut AsyncApp,
-) -> (bool, bool) {
-    let shown_already = match document.clone() {
-        Some(d) => {
-            let before = before.clone();
-            cx.background_executor()
-                .spawn(async move {
-                    windows::all().iter().any(|w| {
-                        w.target.pid == pid
-                            && before.contains(&w.target.window_id)
-                            && shows_document(w.target, &d)
-                    })
-                })
-                .await
-        }
-        None => false,
-    };
-    let watching = document
-        .filter(|_| !shown_already)
-        .filter(|d| core.update(cx, |c, _| c.watching.insert((pid, d.clone()))));
-    let Some(document) = watching else {
-        return (shown_already, false);
-    };
-    // A catch for the file's window moves it as it appears; the poll
-    // covers an app that names the document only after.
-    let core = core.clone();
-    let before = before.clone();
-    cx.spawn(async move |cx: &mut AsyncApp| {
-        // The mark counts from here, past the launch call's own wait, and
-        // the watch ends with it.
-        let marked_until = launching
-            .as_ref()
-            .and_then(crate::mac::catch::Launching::renew);
-        for _ in 0..200 {
-            cx.background_executor()
-                .timer(Duration::from_millis(150))
-                .await;
-            if marked_until.is_some_and(|until| Instant::now() >= until) {
-                break;
-            }
-            if tabs.blocked().is_some() {
-                break;
-            }
-            let taken = document_catch
-                .as_ref()
-                .and_then(crate::mac::catch::Catch::taken);
-            let (seen, file) = (before.clone(), document.clone());
-            let late = cx
-                .background_executor()
-                .spawn(async move {
-                    windows::all().into_iter().find(|w| {
-                        w.target.pid == pid
-                            && w.layer == 0
-                            && !seen.contains(&w.target.window_id)
-                            && (taken == Some(w.target.window_id)
-                                || shows_document(w.target, &file))
-                    })
-                })
-                .await;
-            if let Some(late) = late {
-                let guard = tabs.clone();
-                if !off(cx, move || guard.blocks(late.target)).await {
-                    place_logged(&core, late.target, id, cx).await;
-                }
-                break;
-            }
-            if !takes_windows(&core, id, cx) {
-                break;
-            }
-        }
-        drop(document_catch);
-        drop(launching);
-        core.update(cx, |c, _| c.watching.remove(&(pid, document)));
+) -> bool {
+    let users = core.update(cx, |c, _| users_windows(c, id));
+    off(cx, move || {
+        crate::mac::catch::user_acted_since(pid, launched_at)
+            || ax::elements_attribute(&ax::application(pid), "AXWindows")
+                .iter()
+                .any(|w| ax::window_id(w).is_some_and(|w| users.contains(&w)))
     })
-    .detach();
-    (shown_already, true)
+    .await
 }
 
-async fn place_logged(core: &Entity<Core>, target: WindowTarget, id: DisplayId, cx: &mut AsyncApp) {
-    if let Err(e) = settle(core, target, id, cx).await {
-        tracing::debug!(
-            "launch: window {} was not placed: {}",
-            target.window_id,
-            e.message
-        );
+fn give_up_cold_start(
+    core: &Entity<Core>,
+    launch_id: LaunchId,
+    id: DisplayId,
+    pid: i32,
+    first_seen: &std::collections::HashMap<u32, (Seen, Instant)>,
+    cx: &mut AsyncApp,
+) {
+    for window in first_seen.keys() {
+        tracing::info!("launch: pid {pid} never said what window {window} is; left where it is");
+    }
+    core.update(cx, |c, _| {
+        c.left_alone
+            .extend(first_seen.keys().map(|window| (id, *window)));
+        let now_ms = c.elapsed_ms();
+        c.launches.expire_pending_request(launch_id, now_ms);
+        c.sync_launch_auth(launch_id);
+        c.prune_launch_auths();
+    });
+}
+
+pub(super) async fn place_logged(
+    core: &Entity<Core>,
+    target: WindowTarget,
+    id: DisplayId,
+    display_lifetime: u64,
+    launch_guard: crate::mac::catch::MoveGuard,
+    cx: &mut AsyncApp,
+) -> bool {
+    match settle_exact_for_lifetime(core, target, id, display_lifetime, Some(launch_guard), cx)
+        .await
+    {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::debug!(
+                "launch: window {} was not placed: {}",
+                target.window_id,
+                e.message
+            );
+            false
+        }
     }
 }
 
@@ -659,8 +593,12 @@ fn late_windows(
 
 struct ColdStart<'a> {
     core: &'a Entity<Core>,
+    launch_id: LaunchId,
+    lifetime: u64,
     id: DisplayId,
     pid: i32,
+    launched_at: Instant,
+    resolve_by: Duration,
 }
 
 impl ColdStart<'_> {
@@ -671,13 +609,10 @@ impl ColdStart<'_> {
         first_seen: &mut std::collections::HashMap<u32, (Seen, Instant)>,
         cx: &mut AsyncApp,
     ) {
-        let (core, id, pid) = (self.core, self.id, self.pid);
+        let (core, launch_id, lifetime, id, pid) =
+            (self.core, self.launch_id, self.lifetime, self.id, self.pid);
         let (window, on, facts, sighted, role) = late;
         let target = window.target;
-        // Read right before deciding, as reading roles and settling
-        // other windows take seconds: a window the user clicked
-        // into since it showed isn't the agent's, and a taken-back
-        // app is the user's.
         let user_since = off(cx, move || {
             crate::mac::catch::user_acted_since(pid, sighted)
         })
@@ -687,28 +622,68 @@ impl ColdStart<'_> {
         let verdict = watch(on, decided, role, facts);
         if verdict == Watch::Later {
             first_seen.insert(target.window_id, (facts, sighted));
+            core.update(cx, |c, _| {
+                let resolve_deadline = deadline_from_instant(c, self.launched_at, self.resolve_by);
+                let _ = c
+                    .launches
+                    .extend_late_window_deadline(launch_id, resolve_deadline)
+                    .ok();
+                c.sync_launch_auth(launch_id);
+            });
             return;
         }
         seen.insert(target.window_id);
         first_seen.remove(&target.window_id);
         if !decided && facts.ends_cold_start() {
             crate::mac::catch::end_cold_start(id, pid);
+            note_user_intervened_on_core(core, launch_id, UserIntervention::UserActedInApp, cx);
         }
         match verdict {
             Watch::Leave | Watch::Later => {}
-            // As the catch left it: placed and recorded the way
-            // launch_app places its window.
-            Watch::Record => {
-                place_logged(core, target, id, cx).await;
-            }
-            Watch::Place => {
-                tracing::info!(
-                    "launch: pid {pid} made window {} past its catch; the agent's ({facts:?})",
-                    target.window_id
+            Watch::Record | Watch::Place => {
+                let live_process = off(cx, move || app::process_identity(pid)).await;
+                let decision = evaluate_late_window_on_core(
+                    core,
+                    launch_id,
+                    LateWindowCheck {
+                        display_id: id,
+                        display_lifetime: lifetime,
+                        pid,
+                        live_process,
+                        window_id: target.window_id,
+                        activity: LateWindowActivity::from_seen(facts),
+                        document_matches: None,
+                    },
+                    cx,
                 );
-                place_logged(core, target, id, cx).await;
+                if let LateWindowVerdict::Reject(why) = decision {
+                    tracing::info!(
+                        "launch {launch_id}: rejecting cold-start late window {} of pid {pid}: {why:?}",
+                        target.window_id
+                    );
+                    return;
+                }
+                if verdict == Watch::Place {
+                    tracing::info!(
+                        "launch: pid {pid} made window {} past its catch; the agent's ({facts:?})",
+                        target.window_id
+                    );
+                }
+                let launch_guard = launch_move_guard(
+                    core,
+                    launch_id,
+                    id,
+                    lifetime,
+                    Some((pid, sighted)),
+                    true,
+                    cx,
+                );
+                if place_logged(core, target, id, lifetime, launch_guard, cx).await {
+                    confirm_late_window_on_core(core, launch_id, target.window_id, cx);
+                }
             }
             Watch::Theirs => {
+                note_user_intervened_on_core(core, launch_id, UserIntervention::UserActedInApp, cx);
                 tracing::info!(
                     "launch: pid {pid} made window {} past its catch while the user acted on it; theirs",
                     target.window_id
@@ -727,62 +702,5 @@ impl ColdStart<'_> {
                 core.update(cx, |c, _| c.left_alone.push((id, target.window_id)));
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn quick(id: u32, role: ax::QuickRole) -> ax::QuickWindow {
-        ax::QuickWindow {
-            id,
-            frame: None,
-            described: role == ax::QuickRole::Window,
-            role,
-        }
-    }
-
-    #[test]
-    fn hidden_recovery_keeps_undescribed_and_incomplete_ax_windows() {
-        // Responsive app whose hidden window failed AXRole lookup must stay recoverable
-        // so recover_hidden_app keeps pendingRecovery marked instead of returning silently.
-        let undescribed = ax::QuickWindows {
-            windows: vec![quick(11, ax::QuickRole::Undescribed)],
-            incomplete: false,
-        };
-        assert_eq!(
-            select_hidden_recovery_windows(vec![11, 99], Some(&undescribed)),
-            vec![11]
-        );
-
-        // Partial AX enumeration (element missing window_id) preserves all hidden CG windows.
-        let incomplete = ax::QuickWindows {
-            windows: Vec::new(),
-            incomplete: true,
-        };
-        assert_eq!(
-            select_hidden_recovery_windows(vec![22, 11], Some(&incomplete)),
-            vec![11, 22]
-        );
-
-        // Busy app (AXWindows timed out) preserves all hidden CG windows.
-        assert_eq!(
-            select_hidden_recovery_windows(vec![22, 11], None),
-            vec![11, 22]
-        );
-
-        // Explicitly non-window roles and non-AX helper windows are still excluded.
-        let mixed = ax::QuickWindows {
-            windows: vec![
-                quick(10, ax::QuickRole::Window),
-                quick(20, ax::QuickRole::Other),
-            ],
-            incomplete: false,
-        };
-        assert_eq!(
-            select_hidden_recovery_windows(vec![30, 20, 10], Some(&mixed)),
-            vec![10]
-        );
     }
 }

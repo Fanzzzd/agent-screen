@@ -41,6 +41,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
         "apps/macos/src/core/hooks.rs",
         &[Windows, WindowAccess, Takeover],
     ),
+    ("apps/macos/src/core/launch.rs", &[Windows]),
     (
         "apps/macos/src/core/lifecycle.rs",
         &[Windows, WindowAccess, Takeover, Recording],

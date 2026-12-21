@@ -14,6 +14,7 @@ use crate::linux::capture;
 use crate::linux::input::{InputCommand, MouseButton, PreClickCheck};
 use crate::linux::launcher;
 use crate::linux::sway_ipc::SwayWindow;
+use agent_screen_model::launch::{LaunchOutcomeKind, resolve_polled_launch};
 use agent_screen_model::numbers::relabel;
 use agent_screen_model::watch::{Conditions, Read, Watch, poll_gap};
 use anyhow::{Context, Result};
@@ -88,14 +89,26 @@ pub(crate) async fn launch_app(
             .into_iter()
             .map(|w| w.id)
             .collect();
+    let (pid, resolved) = spawn_linux_launch(&display, &app, open, arguments, environment).await?;
+    let launch_tokens = launch_identity_tokens(&app, &resolved);
+    let mapped = wait_for_launched_window(&display, &before_ids, pid, &launch_tokens).await;
+    Ok(build_linux_launch_reply(&display, pid, &resolved, mapped))
+}
+
+async fn spawn_linux_launch(
+    display: &Arc<LinuxDisplay>,
+    app: &str,
+    open: Option<String>,
+    arguments: Option<Vec<String>>,
+    environment: Option<BTreeMap<String, String>>,
+) -> Result<(u32, launcher::ResolvedLaunch)> {
     let env = display.compositor.lock().env.clone();
     let profiles = display.profile_dir.clone();
     let disp_for_spawn = display.clone();
-
-    let app_for_spawn = app.clone();
+    let app_for_spawn = app.to_string();
     // Register inside `spawn_blocking` so neither async task cancellation nor a
     // concurrent `end_display` / `shutdown` can leave a spawned process untracked.
-    let (pid, resolved) = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         if disp_for_spawn.is_closing() {
             anyhow::bail!("display {} is shutting down", disp_for_spawn.id);
         }
@@ -134,33 +147,55 @@ pub(crate) async fn launch_app(
         }
         Ok::<_, anyhow::Error>((pid, resolved))
     })
-    .await??;
+    .await?
+}
 
-    let launch_tokens = launch_identity_tokens(&app, &resolved);
+async fn wait_for_launched_window(
+    display: &Arc<LinuxDisplay>,
+    before_ids: &HashSet<i64>,
+    pid: u32,
+    launch_tokens: &[String],
+) -> Option<SwayWindow> {
     let deadline = Instant::now() + Duration::from_secs(5);
-    let mut mapped: Option<SwayWindow> = None;
     while Instant::now() < deadline {
-        if display.is_closing() {
-            break;
+        if display.is_closing() || display.is_in_takeover() {
+            return None;
         }
         let disp_poll = display.clone();
         if let Ok(Ok(windows)) = tokio::task::spawn_blocking(move || disp_poll.windows()).await
-            && let Some(win) = find_launched_window(&windows, &before_ids, pid, &launch_tokens)
+            && let Some(win) = find_launched_window(&windows, before_ids, pid, launch_tokens)
         {
-            mapped = Some(win);
-            break;
+            if display.is_closing() || display.is_in_takeover() {
+                return None;
+            }
+            return Some(win);
         }
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
+    None
+}
 
+fn build_linux_launch_reply(
+    display: &LinuxDisplay,
+    pid: u32,
+    resolved: &launcher::ResolvedLaunch,
+    mapped: Option<SwayWindow>,
+) -> Map<String, Value> {
+    let (outcome, reason, intervention) = resolve_polled_launch(
+        mapped.is_some(),
+        display.is_closing(),
+        display.is_in_takeover(),
+    );
+    let accepted = mapped.filter(|_| outcome == LaunchOutcomeKind::Launched);
     let bundle_id = resolved
         .desktop_id
         .clone()
-        .or_else(|| mapped.as_ref().map(|w| w.app_id.clone()));
+        .or_else(|| accepted.as_ref().map(|w| w.app_id.clone()));
 
     let mut out = Map::new();
     out.insert("pid".into(), json!(pid));
     out.insert("wasRunning".into(), json!(false));
+    out.insert("outcome".into(), json!(outcome.as_str()));
     if let Some(ref b) = bundle_id {
         out.insert("bundleId".into(), json!(b));
         if let Some(note) = crate::state::reply_app_note(Some(b)) {
@@ -168,13 +203,18 @@ pub(crate) async fn launch_app(
         }
     }
     let scale = display.shot_scale();
-    if let Some(win) = mapped {
+    if let Some(win) = accepted {
         out.insert("window".into(), window_to_json(&win, None, scale));
     } else {
         out.insert("window".into(), Value::Null);
-        out.insert("reason".into(), json!("still_starting"));
+        if let Some(reason) = reason {
+            out.insert("reason".into(), json!(reason));
+        }
+        if let Some(intervention) = intervention {
+            out.insert("intervention".into(), json!(intervention.as_str()));
+        }
     }
-    Ok(out)
+    out
 }
 
 /// Move, resize, and focus an existing window on `display`.

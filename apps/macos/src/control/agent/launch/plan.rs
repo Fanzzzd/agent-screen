@@ -6,9 +6,11 @@ use super::super::Args;
 use super::Launched;
 use crate::control::off;
 use crate::control::server::ControlError;
-use crate::mac::{app, cg, devtools, windows};
+use crate::core::Core;
+use crate::mac::{app, ax, cg, devtools, windows};
 use crate::model::DisplayId;
-use gpui::AsyncApp;
+use agent_screen_model::agent_browser::{Plan, without_debugging_port};
+use gpui::{AsyncApp, Entity};
 use std::time::Duration;
 
 impl Start {
@@ -83,11 +85,8 @@ impl Start {
 pub(in crate::control::agent) fn browser_plan(
     path: &std::path::Path,
     arguments: &[String],
-) -> (
-    agent_screen_model::agent_browser::Plan,
-    Option<std::path::PathBuf>,
-) {
-    use agent_screen_model::agent_browser::{Plan, plan};
+) -> (Plan, Option<std::path::PathBuf>) {
+    use agent_screen_model::agent_browser::plan;
     let profile = (devtools::is_chromium(path) && app::handles_web(path))
         .then(|| app::agent_browser_profile(path))
         .flatten();
@@ -285,6 +284,152 @@ pub(in crate::control::agent) async fn agents_run(
         })
     })
     .await
+}
+
+pub(super) async fn resolve_app(
+    name: &str,
+    cx: &mut AsyncApp,
+) -> Result<std::path::PathBuf, ControlError> {
+    use agent_screen_model::launch::AppLookupError;
+    let asked = name.to_string();
+    match off(cx, move || app::resolve_detailed(&asked)).await {
+        Ok(path) => Ok(path),
+        Err(AppLookupError::NotFound) => Err(ControlError::not_found(format!(
+            "no app named {name}; give its bundle id, or the absolute path of its .app bundle if Launch Services doesn't list it, as for a build under /tmp"
+        ))),
+        Err(AppLookupError::Ambiguous(candidates)) => {
+            let list = candidates
+                .iter()
+                .map(|c| match &c.bundle_id {
+                    Some(id) => format!("{} ({}, {})", c.name, id, c.path.display()),
+                    None => format!("{} ({})", c.name, c.path.display()),
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            Err(ControlError::invalid(format!(
+                "ambiguous app name {name}; matched multiple installed apps: {list}. Pass the exact app name, bundle id, or .app path"
+            )))
+        }
+    }
+}
+
+pub(super) async fn replace_pipeless(
+    plan: Plan,
+    profile: Option<&std::path::Path>,
+    name: &str,
+    cx: &mut AsyncApp,
+) -> Result<Plan, ControlError> {
+    let (Plan::Replace(old), Some(profile)) = (&plan, profile) else {
+        return Ok(plan);
+    };
+    let old = *old;
+    tracing::info!("launch: the agents' {name} {old} has no pipe; quitting it to start anew");
+    if !off(cx, move || quit_and_wait(old)).await {
+        return Err(ControlError::failed(format!(
+            "the agents' own {name} (pid {old}), left from an earlier run of Agent Screen, didn't quit within 5 s; ask the user to quit it, then call launch_app again"
+        )));
+    }
+    Ok(Plan::Start(agent_screen_model::agent_browser::switches(
+        profile,
+    )))
+}
+
+pub(super) fn start_for(plan: Plan, has_profile: bool, start: &Start, name: &str) -> Start {
+    match plan {
+        Plan::Start(switches) => {
+            tracing::info!("launch: starting the agents' instance of {name}");
+            let mut start = Start {
+                arguments: without_debugging_port(&start.arguments),
+                ..start.clone()
+            }
+            .with_switches(switches);
+            start.shared_instance = true;
+            start
+        }
+        Plan::Reuse(pid) if has_profile => Start {
+            agents: Some(AgentsInstance { pid }),
+            ..start.clone()
+        },
+        _ => start.clone(),
+    }
+}
+
+fn quit_and_wait(old: i32) -> bool {
+    app::terminate(old);
+    (0..50).any(|_| {
+        std::thread::sleep(Duration::from_millis(100));
+        // SAFETY: `kill` with signal 0 only checks that the pid exists; it sends no signal and touches no memory.
+        (unsafe { libc::kill(old, 0) }) != 0
+    })
+}
+
+/// The answer when the instance a launch started quit at once, as an app
+/// that allows one instance does, passing its arguments to the running one
+/// (#29): that instance's window on the display, or an error that says the
+/// app is already running.
+pub(super) async fn already_running(
+    core: &Entity<Core>,
+    id: DisplayId,
+    name: &str,
+    running: &[i32],
+    cx: &mut AsyncApp,
+) -> Result<Launched, ControlError> {
+    tracing::info!(
+        "launch: {name} quit at once; it allows one instance, already running as {running:?}"
+    );
+    let on_display: std::collections::HashSet<u32> = core.read_with(cx, |c, _| {
+        c.displays
+            .get(id)
+            .map(|d| d.records.keys().copied().collect())
+            .unwrap_or_default()
+    });
+    let running = running.to_vec();
+    let theirs = running.clone();
+    let window = off(cx, move || {
+        windows::on_display(id).into_iter().find(|w| {
+            theirs.contains(&w.target.pid)
+                && w.layer == 0
+                && on_display.contains(&w.target.window_id)
+        })
+    })
+    .await;
+    match window {
+        Some(window) => Ok(Launched::placed(
+            window,
+            true,
+            Some("already_running"),
+            None,
+        )),
+        None => Err(ControlError::failed(format!(
+            "{name} is already running (pid {}) and allows only one instance: the new instance quit at once and passed its arguments to the running one, which has no window on this display. Ask the user to quit {name}, then call launch_app again; or call launch_app without arguments and environment to ask the running app for a new window",
+            running.first().copied().unwrap_or_default()
+        ))),
+    }
+}
+
+/// What a launch opens in place of `target`, if anything: a file URL's file
+/// for an app that isn't a browser, and a file path's URL for a browser,
+/// which opens either as a page. A file URL's file must exist; `open_target`
+/// checked a path's.
+pub(in crate::control::agent) fn file_target(
+    target: Option<&str>,
+    browser: bool,
+) -> Result<Option<String>, ControlError> {
+    if let Some(path) = target.filter(|t| browser && t.starts_with('/')) {
+        return Ok(Some(agent_screen_model::launch::file_url(path)));
+    }
+    let Some(url) = target.filter(|t| t.starts_with("file://")) else {
+        return Ok(None);
+    };
+    let path = ax::file_url_path(url)
+        .ok_or_else(|| ControlError::invalid(format!("{url} isn't a file URL")))?;
+    if !path.exists() {
+        return Err(ControlError::not_found(format!(
+            "no file at {}",
+            path.display()
+        )));
+    }
+    Ok((!browser).then(|| path.to_string_lossy().into_owned()))
 }
 
 #[cfg(test)]

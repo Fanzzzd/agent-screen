@@ -211,6 +211,7 @@ impl Core {
     /// `READY` are ready. Window and display
     /// queries run off the UI thread.
     fn tidy(&mut self, cx: &mut Context<Self>) {
+        self.drain_dropped_launches();
         if !self.tidy_may_change() {
             return;
         }
@@ -335,7 +336,7 @@ impl Core {
         agent_screen_model::spares::tidy_may_change(
             crate::mac::ime::tidy_user_idle(),
             idle().as_secs_f64(),
-            !self.launching.is_empty(),
+            self.launches.has_in_flight(),
             self.input_queue.holds_geometry(),
             || crate::mac::cg::users_awake() && !crate::mac::cg::screen_locked(),
         )

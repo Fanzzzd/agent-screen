@@ -115,20 +115,53 @@ pub(crate) struct MoveAllOutcome {
     pub(crate) failed: usize,
     /// Elements in `AXWindows` whose `AXRole` could not be read yet.
     pub(crate) undescribed: usize,
+    /// Eligible or unidentified `AXWindow` elements outside the verified
+    /// `allowed` set. Non-zero blocks process-wide unhide so excluded windows
+    /// cannot be exposed on the user's screen.
+    pub(crate) unapproved: usize,
     /// True when `still_valid()` turned false and cancelled placement.
     pub(crate) cancelled: bool,
 }
 
 impl MoveAllOutcome {
     /// True only when at least one eligible window moved and no window failed,
-    /// stayed undescribed, or was cancelled.
+    /// stayed undescribed, sat outside the verified allowed set, or was
+    /// cancelled.
     pub(crate) fn is_complete(&self) -> bool {
-        !self.cancelled && self.failed == 0 && self.undescribed == 0 && !self.moved.is_empty()
+        !self.cancelled
+            && self.failed == 0
+            && self.undescribed == 0
+            && self.unapproved == 0
+            && !self.moved.is_empty()
     }
 
-    /// True when `AXWindows` exposed any moved, failed, or undescribed window.
+    /// True when `AXWindows` exposed any moved, failed, undescribed, or
+    /// unapproved window.
     pub(crate) fn saw_window(&self) -> bool {
-        self.failed > 0 || self.undescribed > 0 || !self.moved.is_empty()
+        self.failed > 0 || self.undescribed > 0 || self.unapproved > 0 || !self.moved.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AllowedWindowCheck {
+    Allow,
+    IgnoreNonWindow,
+    Undescribed,
+    Unapproved,
+}
+
+fn classify_allowed_window(
+    role: Option<&str>,
+    id: Option<u32>,
+    allowed: &std::collections::HashSet<u32>,
+) -> AllowedWindowCheck {
+    match role {
+        Some("AXWindow") => match id {
+            Some(wid) if allowed.contains(&wid) => AllowedWindowCheck::Allow,
+            _ => AllowedWindowCheck::Unapproved,
+        },
+        Some(_) => AllowedWindowCheck::IgnoreNonWindow,
+        None => AllowedWindowCheck::Undescribed,
     }
 }
 
@@ -140,18 +173,75 @@ pub(crate) fn move_all_into_if(
     bounds: Rect,
     still_valid: &dyn Fn() -> bool,
 ) -> MoveAllOutcome {
+    move_filtered_into_if(pid, bounds, None, still_valid)
+}
+
+/// Move only windows of `pid` whose window ID is listed in `allowed` into
+/// `bounds`, requiring complete coverage of all current eligible `AXWindow`
+/// elements. If any eligible `AXWindow` is outside `allowed`, lacks a window
+/// ID, or has an unreadable `AXRole`, fails closed without moving or marking
+/// complete so process-wide unhide cannot expose unapproved windows.
+pub(crate) fn move_selected_into_if(
+    pid: i32,
+    bounds: Rect,
+    allowed: &std::collections::HashSet<u32>,
+    still_valid: &dyn Fn() -> bool,
+) -> MoveAllOutcome {
+    move_filtered_into_if(pid, bounds, Some(allowed), still_valid)
+}
+
+fn move_filtered_into_if(
+    pid: i32,
+    bounds: Rect,
+    allowed: Option<&std::collections::HashSet<u32>>,
+    still_valid: &dyn Fn() -> bool,
+) -> MoveAllOutcome {
     if !still_valid() {
         return MoveAllOutcome {
             cancelled: true,
             ..MoveAllOutcome::default()
         };
     }
-    let windows = elements_attribute(&application(pid), "AXWindows");
+    let mut windows = elements_attribute(&application(pid), "AXWindows");
     if !still_valid() {
         return MoveAllOutcome {
             cancelled: true,
             ..MoveAllOutcome::default()
         };
+    }
+    if let Some(allowed) = allowed {
+        let mut selected = Vec::with_capacity(windows.len());
+        let mut undescribed = 0usize;
+        let mut unapproved = 0usize;
+        for w in windows {
+            if !still_valid() {
+                return MoveAllOutcome {
+                    cancelled: true,
+                    ..MoveAllOutcome::default()
+                };
+            }
+            match classify_allowed_window(
+                string_attribute(&w, "AXRole").as_deref(),
+                window_id(&w),
+                allowed,
+            ) {
+                AllowedWindowCheck::Allow => selected.push(w),
+                AllowedWindowCheck::IgnoreNonWindow => {}
+                AllowedWindowCheck::Undescribed => undescribed += 1,
+                AllowedWindowCheck::Unapproved => unapproved += 1,
+            }
+        }
+        if undescribed > 0 || unapproved > 0 {
+            return MoveAllOutcome {
+                undescribed,
+                unapproved,
+                ..MoveAllOutcome::default()
+            };
+        }
+        if selected.is_empty() {
+            return MoveAllOutcome::default();
+        }
+        windows = selected;
     }
     match batch::move_hidden(pid, bounds, &windows, still_valid) {
         batch::BatchResult::Done(outcome) => return outcome,
@@ -199,11 +289,8 @@ pub(crate) fn move_all_into_if(
 /// onto a claimed display for an agent is claimed first; one going back to
 /// the user there isn't moved (`claims::returning`). A claimed window going anywhere
 /// else keeps its claim until it is off every claimed display, and keeps it
-/// when it doesn't get off. Blocking.
-pub(crate) fn move_element_into(window: &AXUIElement, bounds: Rect) -> Result<(), MoveError> {
-    move_element_into_if(window, bounds, &|| true)
-}
-
+/// when it doesn't get off. Re-checks `still_valid` before claiming, after
+/// acquiring the App Turn, and before every AX write. Blocking.
 pub(crate) fn move_element_into_if(
     window: &AXUIElement,
     bounds: Rect,
@@ -218,7 +305,7 @@ pub(crate) fn move_element_into_if(
 }
 
 /// Put a window going back to the user at exactly `frame`, the frame
-/// `cg::return_to` checked, with the claim rules of `move_element_into`.
+/// `cg::return_to` checked, with the claim rules of `move_element_into_if`.
 /// Position, size, then position again, as `set_frame_asked_if`. Blocking.
 pub(crate) fn set_element_frame_if(
     window: &AXUIElement,
@@ -598,4 +685,45 @@ pub(crate) fn set_frame_repark_if(
         return Ok(());
     }
     Err(ReparkMoveError::Failed)
+}
+
+#[cfg(test)]
+mod allowed_filter_tests {
+    use super::{AllowedWindowCheck, MoveAllOutcome, classify_allowed_window};
+    use std::collections::HashSet;
+
+    #[test]
+    fn allowed_window_filter_flags_unapproved_unidentified_and_undescribed_windows() {
+        let allowed = HashSet::from([101, 102]);
+        assert_eq!(
+            classify_allowed_window(Some("AXWindow"), Some(101), &allowed),
+            AllowedWindowCheck::Allow
+        );
+        assert_eq!(
+            classify_allowed_window(Some("AXWindow"), Some(999), &allowed),
+            AllowedWindowCheck::Unapproved
+        );
+        assert_eq!(
+            classify_allowed_window(Some("AXWindow"), None, &allowed),
+            AllowedWindowCheck::Unapproved
+        );
+        assert_eq!(
+            classify_allowed_window(None, Some(101), &allowed),
+            AllowedWindowCheck::Undescribed
+        );
+        assert_eq!(
+            classify_allowed_window(Some("AXSheet"), Some(200), &allowed),
+            AllowedWindowCheck::IgnoreNonWindow
+        );
+
+        let partial = MoveAllOutcome {
+            moved: vec![101],
+            failed: 0,
+            undescribed: 0,
+            unapproved: 1,
+            cancelled: false,
+        };
+        assert!(!partial.is_complete());
+        assert!(partial.saw_window());
+    }
 }

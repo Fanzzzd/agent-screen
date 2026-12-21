@@ -294,6 +294,7 @@ impl Core {
             .returning_handovers
             .entry((display, lifetime, window))
             .or_insert(0) += 1;
+        self.note_launch_window_taken_back(display, lifetime, window);
     }
 
     pub(crate) fn end_returning_handover(
@@ -532,6 +533,9 @@ impl Core {
                     let on = takeover.on;
                     self.input_queue.takeover(display, on);
                     self.stop_agent_input(display, takeover);
+                    if on {
+                        self.note_launch_takeover(display);
+                    }
                     // A window that left the display meanwhile for no
                     // display at all goes back (#319). The Shell moves
                     // windows; it may be the caller, so after this update.

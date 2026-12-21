@@ -36,7 +36,7 @@ pub(crate) use menus::{
 };
 pub(crate) use placement::{
     MoveAllOutcome, MoveError, ReparkMoveError, element_return_size, lock_shield_error_message,
-    move_all_into_if, move_element_into, move_element_into_if, move_into, move_into_if,
+    move_all_into_if, move_element_into_if, move_into, move_into_if, move_selected_into_if,
     restore_frame, return_size, set_element_frame_if, set_frame, set_frame_asked_if,
     set_frame_holding_gate, set_frame_into_if, set_frame_repark_if, set_window_position,
 };
