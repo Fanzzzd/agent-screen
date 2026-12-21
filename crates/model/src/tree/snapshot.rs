@@ -352,7 +352,11 @@ impl TreeSnapshot {
                 lines.push(line);
             }
         }
-        Self::new(lines.join("\n"), self.completeness)
+        let completeness = match self.completeness {
+            Completeness::Complete => Completeness::Complete,
+            Completeness::Truncated(_) => self.completeness.merge(prior.completeness),
+        };
+        Self::new(lines.join("\n"), completeness)
     }
 }
 

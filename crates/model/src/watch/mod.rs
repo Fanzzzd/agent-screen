@@ -294,13 +294,26 @@ impl Watch {
             }
             Some(before) => {
                 let fired = check_snapshots(&self.conditions, before, &read);
-                if fired.is_empty() && before.is_truncated() && read.is_complete() {
-                    let report = self
-                        .report_baseline
-                        .as_ref()
-                        .map_or_else(|| read.clone(), |prior| read.overlay_prior(prior));
-                    self.baseline = Some(read.clone());
-                    self.report_baseline = Some(report);
+                if fired.is_empty() && before.is_truncated() {
+                    if read.is_complete() {
+                        let report = self
+                            .report_baseline
+                            .as_ref()
+                            .map_or_else(|| read.clone(), |prior| read.overlay_prior(prior));
+                        self.baseline = Some(read.clone());
+                        self.report_baseline = Some(report);
+                    } else {
+                        // Record first-seen lines for newly visited IDs across
+                        // intermediate partial reads while keeping existing
+                        // first-seen lines intact.
+                        let expanded = read.overlay_prior(before);
+                        let report = self
+                            .report_baseline
+                            .as_ref()
+                            .map_or_else(|| expanded.clone(), |prior| read.overlay_prior(prior));
+                        self.baseline = Some(expanded);
+                        self.report_baseline = Some(report);
+                    }
                 }
                 fired
             }

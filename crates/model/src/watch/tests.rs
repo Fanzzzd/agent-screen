@@ -363,6 +363,76 @@ fn promotion_preserves_observable_edits_on_unrelated_timeout_without_fake_additi
 }
 
 #[test]
+fn intermediate_partial_reads_preserve_first_seen_lines_across_promotion_and_reversion() {
+    // 1. Unrelated condition: partial [1] A -> partial [2] B -> complete [1] A, [2] C, [3] Unseen.
+    //    Observable B -> C edit must be reported with zero fake `+` additions, and reverting
+    //    C -> B produces no spurious diff.
+    let c_unrelated = conditions(&json!({ "appears": { "text": "NeverAppears" } }));
+    let mut watch = Watch::new(
+        c_unrelated,
+        Some(TreeSnapshot::truncated(
+            "[1] button \"A\"",
+            TruncationReasons::NODE_CAP,
+        )),
+    );
+    assert!(
+        watch
+            .read(TreeSnapshot::truncated(
+                "[2] statictext \"B\"",
+                TruncationReasons::PARTIAL_READ,
+            ))
+            .is_empty()
+    );
+    assert!(
+        watch
+            .read(TreeSnapshot::complete(
+                "[1] button \"A\"\n[2] statictext \"C\"\n[3] statictext \"Unseen\"",
+            ))
+            .is_empty()
+    );
+    assert_eq!(watch.changes().as_deref(), Some("~ [2] statictext \"C\""));
+
+    // Reverting [2] C -> B leaves no net change from first-seen lines.
+    assert!(
+        watch
+            .read(TreeSnapshot::complete(
+                "[1] button \"A\"\n[2] statictext \"B\"\n[3] statictext \"Unseen\"",
+            ))
+            .is_empty()
+    );
+    assert_eq!(watch.changes(), None);
+
+    // 2. `changed: true`: partial [1] A -> partial [2] B (unseen, no fire) -> complete [2] C
+    //    must fire `Changed` on the observable B -> C edit without fake `+` additions.
+    let c_changed = conditions(&Value::Null);
+    let mut watch_changed = Watch::new(
+        c_changed,
+        Some(TreeSnapshot::truncated(
+            "[1] button \"A\"",
+            TruncationReasons::NODE_CAP,
+        )),
+    );
+    assert!(
+        watch_changed
+            .read(TreeSnapshot::truncated(
+                "[2] statictext \"B\"",
+                TruncationReasons::TIME_BUDGET,
+            ))
+            .is_empty()
+    );
+    assert_eq!(
+        watch_changed.read(TreeSnapshot::complete(
+            "[1] button \"A\"\n[2] statictext \"C\"\n[3] statictext \"Unseen\"",
+        )),
+        vec![Fired::Changed]
+    );
+    assert_eq!(
+        watch_changed.changes().as_deref(),
+        Some("~ [2] statictext \"C\"")
+    );
+}
+
+#[test]
 fn text_matches_the_label_or_the_value_not_the_markup_between() {
     let m = |t: &str| {
         Match::from_json("appears", &json!({ "text": t }))
