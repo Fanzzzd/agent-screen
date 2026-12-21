@@ -652,6 +652,25 @@ target/e2e/edgefit "MacBook Pro 16.png" 402 303 target/e2e/edge16.txt 4 target/e
 
 The example's arguments are the screen's size, panel pixels per point, the panel's native size and the notch as NSScreen reports it; here the 16-inch panel at one point per pixel, whose bezel image has the screen opening at (402, 303).
 
+### macOS button and corner checks
+
+Use [Apple's control sizes and concentric shapes](https://developer.apple.com/videos/play/wwdc2025/356/?time=229) as the design reference. The measurements below come from AppKit on macOS 26.2. The tolerances belong to Agent Screen.
+
+| Check | Pass condition |
+| --- | --- |
+| Push buttons | Small, Regular and Large match AppKit's height (20, 24, 28 pt) and label size (11, 13, 13 pt). Each horizontal inset matches the native inset rounded to a point for a standalone text button. A row can distribute its remaining width among actions. |
+| Contour | The diagonal crosses the button edge within 0.25 pt of the native sample. The live check draws a push button at 4× in an offscreen window and finds the first pixel at half the bezel's opacity. |
+| Nested corners | For edges that align on both axes, subtract the total inset, including the border once, from the outer radius. Use the same radius for the thumbnail, mask, focus and hover outlines. |
+| Rendered controls | Inspect the changed rows in the snapshot report in both languages and appearances. Check label clipping, spacing around icons, focus rings and whether the primary action is legible. Check hover and keyboard focus separately when the snapshot shows only the resting state. |
+
+```sh
+cargo test -p agent-screen --bin AgentScreen ui::kit
+cargo test -p agent-screen-model continuous_corner
+cargo test -p agent-screen --bin AgentScreen live_appkit_button_metrics -- --ignored
+```
+
+The first two checks run offline in CI. The last one uses [the AppKit probe](../tests/e2e/tools/button-metrics.swift) on a Mac with a graphical session. Compare the same OS build and backing scale for screenshots, following [SnapshotTesting's reference environment guidance](https://github.com/pointfreeco/swift-snapshot-testing/blob/main/README.md). When a system update changes the measurements, review the native output and the screenshots before updating the pinned values.
+
 ### Visual snapshots
 
 `shots` puts each surface of `tests/e2e/src/visual/mod.rs`'s catalog on one stage display with `debugShow` and made-up data, and takes it with `debugSnapshot` in English and Chinese, light and dark. The app switches language and appearance in place, so it never restarts, and captures the stage itself, so the script needs no Screen Recording grant. `debugLocale`, `debugAppearance` and `debugSnapshot` exist only in debug builds on the e2e instance, and only while the stage is live: a virtual display session `stage` made (`open_stage`), named with `debugShow stage`. Only that display is left out of the update's install gate. The stage shows Agent Screen's default wallpaper, so the cards' glass blurs the same picture every run. It writes `<id>.<lang>.<appearance>.png` to `target/e2e/shots` or `--out`, and `manifest.json` (the commit, the macOS build, the scale, and each file's sha256 and size) only once every check passed. Before a run it removes only files with those names and the old manifest. It takes `/tmp/agent-screen-e2e.lock` itself; under `lockf` on that file already, set `AGENTSCREEN_E2E_LOCKED=1`. A new surface gets a `Shot` in the catalog; one that shows live state, such as Peek or Permissions, waits for made-up data of its own.

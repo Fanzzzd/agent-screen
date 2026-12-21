@@ -161,7 +161,7 @@ pub(super) fn tile(
                 .items_center()
                 .justify_center()
                 .child(
-                    kit::display_thumb(id, frame, fit, theme, theme.card, |d| {
+                    kit::display_thumb(id, frame, fit, theme, theme.card, super::TILE_RADIUS, |d| {
                         d.child(pointer::layer(id, pointer, size, theme.accent))
                         .when_some(remind, |d, remind| {
                             d.child(reminder(remind, size, fit, theme, shell))
@@ -181,7 +181,7 @@ pub(super) fn tile(
                             div()
                                 .absolute()
                                 .inset_0()
-                                .rounded(px(kit::THUMB_RADIUS))
+                                .rounded(px(super::TILE_RADIUS))
                                 .border(px(if ringed { 2. } else { 0. }))
                                 .border_color(ring)
                                 .when(!ringed, |ring| {

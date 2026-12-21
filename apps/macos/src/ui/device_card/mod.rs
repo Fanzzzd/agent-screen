@@ -12,7 +12,7 @@ mod tests;
 
 pub(crate) use mesh_suggest::mesh_suggestion_count;
 
-use super::kit::{BUTTONS, GAP, PADDING, RADIUS, TITLE, Tone, card_button, title_row};
+use super::kit::{BUTTONS, ButtonSize, GAP, PADDING, RADIUS, TITLE, Tone, card_button, title_row};
 use super::reply_field::{ReplyEvent, ReplyField};
 use super::shell::{Shell, tell};
 use super::theme::{self, Theme};
@@ -38,7 +38,7 @@ const SECTION_HEADER: f32 = 16.;
 const ROW_H: f32 = 30.;
 const ROW_GAP: f32 = 4.;
 const GUIDE_ROW: f32 = 52.;
-const REMOTE_INPUT_H: f32 = 28.;
+const REMOTE_INPUT_H: f32 = ButtonSize::Large.height();
 const REMOTE_ERROR_H: f32 = 16.;
 const MAX_ROWS: usize = 6;
 const MAX_MESH_SUGGESTIONS: usize = 3;
@@ -344,16 +344,12 @@ impl DeviceCard {
                             .role(Role::Button)
                             .aria_label(t("Connect", "连接"))
                             .flex_none()
-                            .h_full()
-                            .px(px(10.))
-                            .rounded(px(7.))
+                            .map(|d| ButtonSize::Large.style(d))
                             .bg(theme.accent)
                             .hover(|s| s.opacity(0.88))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(11.))
-                            .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(gpui::white())
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|card, _, window, cx| {
