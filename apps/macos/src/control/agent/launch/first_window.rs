@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 /// never lets launch placement mutate state.
 pub(super) type ValidityCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
+#[cfg(test)]
 pub(super) fn build_validity_guard(
     live_flag: Arc<AtomicBool>,
     stopped: impl Fn() -> bool + Send + Sync + 'static,
@@ -48,22 +49,15 @@ pub(super) fn launch_validity_guard(
         let req = c.launches.get(launch_id)?;
         if req.display_id != id
             || req.display_lifetime != expected_lifetime
+            || req.app.pid != Some(pid)
             || req.is_late_window_revoked()
         {
             return None;
         }
-        Some((
-            c.live_flag(id, expected_lifetime)?,
-            c.launch_auth(launch_id)?,
-            c.forwarder(id),
-        ))
+        Some((c.launch_auth(launch_id)?, c.forwarder(id)))
     });
     match guards {
-        Some((live_flag, auth, forwarder)) => build_validity_guard(
-            live_flag,
-            move || !auth.is_valid() || forwarder.agent_stopped(),
-            move || crate::mac::catch::user_acted_since(pid, since),
-        ),
+        Some((auth, forwarder)) => auth.move_guard(forwarder, Some((pid, since)), true),
         None => Arc::new(|| false),
     }
 }
@@ -246,7 +240,9 @@ enum AttemptOutcome {
 fn evaluate_move_outcome(
     outcome: &ax::MoveAllOutcome,
     bounds: Rect,
+    only_windows: Option<&HashSet<u32>>,
     frames: impl FnOnce() -> Vec<(u32, i64, Rect)>,
+    ax_status: impl FnOnce() -> Option<ax::QuickWindows>,
 ) -> AttemptOutcome {
     if outcome.cancelled {
         return AttemptOutcome::Cancelled;
@@ -256,7 +252,18 @@ fn evaluate_move_outcome(
             saw_window: outcome.saw_window(),
         };
     }
-    if cg::all_windows_in_frames(&outcome.moved, &frames(), bounds) {
+    let frames = frames();
+    let covered = match only_windows {
+        Some(allowed) => super::hidden_recovery::recovery_unhide_allowed(
+            outcome,
+            allowed,
+            &frames,
+            bounds,
+            ax_status().as_ref(),
+        ),
+        None => cg::all_windows_in_frames(&outcome.moved, &frames, bounds),
+    };
+    if covered {
         AttemptOutcome::Placed(outcome.moved.clone())
     } else {
         AttemptOutcome::Retry { saw_window: true }
@@ -425,12 +432,18 @@ pub(super) async fn show_on_display(
                     }
                     // AX reports its write before WindowServer lists the new frame.
                     // Keep the app hidden until every eligible window is on the display.
-                    evaluate_move_outcome(&outcome, bounds, || {
-                        cg::windows_of(pid)
-                            .into_iter()
-                            .map(|w| (w.target.window_id, w.layer, w.bounds))
-                            .collect()
-                    })
+                    evaluate_move_outcome(
+                        &outcome,
+                        bounds,
+                        only_windows.as_ref(),
+                        || {
+                            cg::windows_of(pid)
+                                .into_iter()
+                                .map(|w| (w.target.window_id, w.layer, w.bounds))
+                                .collect()
+                        },
+                        || ax::windows_quick_status(pid),
+                    )
                 })
                 .await
             }
@@ -584,10 +597,11 @@ mod tests {
             moved: vec![1],
             failed: 1,
             undescribed: 0,
+            unapproved: 0,
             cancelled: false,
         };
         assert_eq!(
-            evaluate_move_outcome(&mixed, bounds, || frames.clone()),
+            evaluate_move_outcome(&mixed, bounds, None, || frames.clone(), || None),
             AttemptOutcome::Retry { saw_window: true }
         );
 
@@ -596,10 +610,17 @@ mod tests {
             moved: vec![1],
             failed: 0,
             undescribed: 1,
+            unapproved: 0,
             cancelled: false,
         };
         assert_eq!(
-            evaluate_move_outcome(&with_undescribed, bounds, || vec![(1, 0, on_display())]),
+            evaluate_move_outcome(
+                &with_undescribed,
+                bounds,
+                None,
+                || vec![(1, 0, on_display())],
+                || None,
+            ),
             AttemptOutcome::Retry { saw_window: true }
         );
 
@@ -608,24 +629,35 @@ mod tests {
             moved: vec![1, 2],
             failed: 0,
             undescribed: 0,
+            unapproved: 0,
             cancelled: false,
         };
         assert_eq!(
-            evaluate_move_outcome(&unconfirmed, bounds, || frames.clone()),
+            evaluate_move_outcome(&unconfirmed, bounds, None, || frames.clone(), || None),
             AttemptOutcome::Retry { saw_window: true }
         );
 
         // Window 2 missing from WindowServer frames also stays unconfirmed.
         assert_eq!(
-            evaluate_move_outcome(&unconfirmed, bounds, || vec![(1, 0, on_display())]),
+            evaluate_move_outcome(
+                &unconfirmed,
+                bounds,
+                None,
+                || vec![(1, 0, on_display())],
+                || None,
+            ),
             AttemptOutcome::Retry { saw_window: true }
         );
 
         // Only once every eligible window moved, none is undescribed, AND all sit in bounds.
         assert_eq!(
-            evaluate_move_outcome(&unconfirmed, bounds, || {
-                vec![(1, 0, on_display()), (2, 0, on_display())]
-            }),
+            evaluate_move_outcome(
+                &unconfirmed,
+                bounds,
+                None,
+                || vec![(1, 0, on_display()), (2, 0, on_display())],
+                || None,
+            ),
             AttemptOutcome::Placed(vec![1, 2])
         );
 
@@ -637,7 +669,8 @@ mod tests {
                 deadline: start + Duration::from_secs(5),
                 still_valid: &|| true,
                 attempt_place: |_| {
-                    let step = evaluate_move_outcome(outcome, bounds, || frames.clone());
+                    let step =
+                        evaluate_move_outcome(outcome, bounds, None, || frames.clone(), || None);
                     async move { step }
                 },
                 stop_hide: || async {},

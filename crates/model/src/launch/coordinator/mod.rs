@@ -500,6 +500,13 @@ impl ProcessIdentity {
         }
         true
     }
+
+    /// True only when `self` and `other` describe the exact same process
+    /// incarnation (matching PID, kernel discriminators, and bundle ID in both
+    /// directions, with at least one kernel discriminator present).
+    pub fn same_incarnation(&self, other: &Self) -> bool {
+        self.matches_live(other) && other.matches_live(self)
+    }
 }
 
 /// Pure OS-free facts observed when a late-arriving window appears.
@@ -593,6 +600,9 @@ pub enum LaunchTransitionError {
         current: LaunchOutcomeKind,
     },
     Revoked {
+        id: LaunchId,
+    },
+    ProcessRebindMismatch {
         id: LaunchId,
     },
     EmptyFailureReason,

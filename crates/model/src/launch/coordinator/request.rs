@@ -167,7 +167,27 @@ impl LaunchRequest {
         bundle_id: Option<String>,
         was_running: bool,
         mode: LaunchMode,
-    ) {
+    ) -> Result<(), LaunchTransitionError> {
+        if let Some(existing_pid) = self.app.pid {
+            if existing_pid != pid {
+                return Err(LaunchTransitionError::ProcessRebindMismatch { id: self.id });
+            }
+            if let (Some(existing_bundle), Some(new_bundle)) =
+                (self.app.bundle_id.as_deref(), bundle_id.as_deref())
+                && existing_bundle != new_bundle
+            {
+                return Err(LaunchTransitionError::ProcessRebindMismatch { id: self.id });
+            }
+        }
+        if let Some(existing_id) = &self.process_identity
+            && (existing_id.pid != pid
+                || existing_id
+                    .bundle_id
+                    .as_deref()
+                    .is_some_and(|eb| bundle_id.as_deref().is_some_and(|nb| nb != eb)))
+        {
+            return Err(LaunchTransitionError::ProcessRebindMismatch { id: self.id });
+        }
         self.app.pid = Some(pid);
         if bundle_id.is_some() {
             self.app.bundle_id = bundle_id;
@@ -183,14 +203,90 @@ impl LaunchRequest {
                 | LaunchMode::AgentsBrowser => Some(1),
             };
         }
+        Ok(())
     }
 
-    pub fn bind_process_identity(&mut self, identity: ProcessIdentity) {
+    pub fn bind_process_identity(
+        &mut self,
+        identity: ProcessIdentity,
+    ) -> Result<(), LaunchTransitionError> {
+        if let Some(existing_pid) = self.app.pid
+            && existing_pid != identity.pid
+        {
+            return Err(LaunchTransitionError::ProcessRebindMismatch { id: self.id });
+        }
+        if self.app.pid.is_some()
+            && let (Some(existing_bundle), Some(new_bundle)) =
+                (self.app.bundle_id.as_deref(), identity.bundle_id.as_deref())
+            && existing_bundle != new_bundle
+        {
+            return Err(LaunchTransitionError::ProcessRebindMismatch { id: self.id });
+        }
+        if let Some(existing) = &self.process_identity {
+            if !existing.same_incarnation(&identity) {
+                return Err(LaunchTransitionError::ProcessRebindMismatch { id: self.id });
+            }
+            return Ok(());
+        }
         self.app.pid = Some(identity.pid);
         if identity.bundle_id.is_some() {
             self.app.bundle_id.clone_from(&identity.bundle_id);
         }
         self.process_identity = Some(identity);
+        Ok(())
+    }
+
+    /// Atomically bind (or verify an existing binding of) process metadata and
+    /// live OS process identity. Rejects any rebinding with a different PID,
+    /// bundle ID, missing identity, or different kernel incarnation without
+    /// overwriting the original bound identity.
+    pub fn bind_process_checked(
+        &mut self,
+        pid: i32,
+        bundle_id: Option<String>,
+        live_identity: Option<ProcessIdentity>,
+        was_running: bool,
+        mode: LaunchMode,
+    ) -> Result<(), LaunchTransitionError> {
+        if let Some(ref identity) = live_identity {
+            if identity.pid != pid {
+                return Err(LaunchTransitionError::ProcessRebindMismatch { id: self.id });
+            }
+            if let (Some(b), Some(ib)) = (bundle_id.as_deref(), identity.bundle_id.as_deref())
+                && b != ib
+            {
+                return Err(LaunchTransitionError::ProcessRebindMismatch { id: self.id });
+            }
+        }
+        if let Some(existing_pid) = self.app.pid {
+            let effective_bundle = bundle_id
+                .as_deref()
+                .or_else(|| live_identity.as_ref().and_then(|i| i.bundle_id.as_deref()));
+            let bundle_ok = match (self.app.bundle_id.as_deref(), effective_bundle) {
+                (Some(eb), Some(nb)) => eb == nb,
+                (Some(_), None) => self
+                    .process_identity
+                    .as_ref()
+                    .is_some_and(|existing| existing.bundle_id.is_none()),
+                (None, Some(_)) => false,
+                (None, None) => true,
+            };
+            let identity_ok = match (&self.process_identity, &live_identity) {
+                (Some(existing), Some(live)) => existing.same_incarnation(live),
+                _ => false,
+            };
+            if existing_pid != pid || !bundle_ok || !identity_ok {
+                return Err(LaunchTransitionError::ProcessRebindMismatch { id: self.id });
+            }
+            self.was_running = Some(was_running);
+            self.mode = mode;
+            return Ok(());
+        }
+        self.bind_process(pid, bundle_id, was_running, mode)?;
+        if let Some(identity) = live_identity {
+            self.bind_process_identity(identity)?;
+        }
+        Ok(())
     }
 
     pub fn bind_document(&mut self, document: Option<String>) {

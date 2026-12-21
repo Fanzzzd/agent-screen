@@ -283,12 +283,12 @@ fn launch_auth_revokes_on_display_end_revocation_deadline_and_pid_reuse() {
         pid_version: Some(4),
         bundle_id: Some("com.apple.Safari".into()),
     };
-    // A PID bound without a captured ProcessIdentity fails closed.
-    auth.set_process_binding(true, None);
+    // Missing original ProcessIdentity fails closed.
+    auth.set_process_identity(None);
     assert!(!auth.matches_live_process(Some(&bound)));
     assert!(!auth.matches_live_process(None));
 
-    auth.set_process_binding(true, Some(bound.clone()));
+    auth.set_process_identity(Some(bound.clone()));
     assert!(auth.matches_live_process(Some(&bound)));
     assert!(!auth.matches_live_process(None));
     assert!(!auth.matches_live_process(Some(&ProcessIdentity {
@@ -328,4 +328,47 @@ fn exact_follow_policy_never_switches_to_sibling_same_pid_window() {
         next(Follow::App, true, Some(sibling)),
         Next::Switch(sibling)
     );
+}
+
+#[test]
+fn fallback_and_initial_placement_guard_rejects_missing_or_recycled_process_identity() {
+    let live_flag = Arc::new(AtomicBool::new(true));
+    let started_at = Instant::now();
+    let auth = LaunchAuth::new(started_at, live_flag);
+    let bound = ProcessIdentity {
+        pid: 701,
+        start_time_us: Some(500_000),
+        pid_version: Some(11),
+        bundle_id: Some("com.apple.TextEdit".into()),
+    };
+
+    // Without a captured ProcessIdentity, live-process-checked move guards fail closed.
+    assert!(!auth.check_move_guard(false, false, true, |_| Some(bound.clone())));
+    assert!(!auth.check_move_guard(false, false, true, |_| None));
+
+    // Once bound, matching live incarnation passes while exited or recycled PIDs fail closed.
+    auth.set_process_identity(Some(bound.clone()));
+    assert!(auth.check_move_guard(false, false, true, |_| Some(bound.clone())));
+    assert!(!auth.check_move_guard(false, false, true, |_| None));
+    assert!(!auth.check_move_guard(false, false, true, |_| {
+        Some(ProcessIdentity {
+            start_time_us: Some(999_999),
+            ..bound.clone()
+        })
+    }));
+    assert!(!auth.check_move_guard(false, false, true, |_| {
+        Some(ProcessIdentity {
+            pid_version: Some(12),
+            ..bound.clone()
+        })
+    }));
+    assert!(!auth.check_move_guard(false, false, true, |_| {
+        Some(ProcessIdentity {
+            bundle_id: Some("com.apple.Terminal".into()),
+            ..bound.clone()
+        })
+    }));
+    // User activity or forwarder stop also blocks even when live identity matches.
+    assert!(!auth.check_move_guard(true, false, true, |_| Some(bound.clone())));
+    assert!(!auth.check_move_guard(false, true, true, |_| Some(bound)));
 }

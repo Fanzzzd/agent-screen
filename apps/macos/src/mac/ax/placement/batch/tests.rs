@@ -46,6 +46,7 @@ fn single_window_never_submits_or_verifies() {
             moved: vec![],
             failed: 1,
             undescribed: 0,
+            unapproved: 0,
             cancelled: false,
         }
     );
@@ -181,6 +182,7 @@ fn one_submission_for_three_origins_retries_only_unconfirmed_windows() {
                 moved: vec![],
                 failed: 3,
                 undescribed: 0,
+                unapproved: 0,
                 cancelled: false,
             },
             vec![],
@@ -194,6 +196,7 @@ fn one_submission_for_three_origins_retries_only_unconfirmed_windows() {
                 moved: vec![1, 2, 3],
                 failed: 0,
                 undescribed: 0,
+                unapproved: 0,
                 cancelled: false,
             },
             vec![3],
@@ -209,6 +212,7 @@ fn one_submission_for_three_origins_retries_only_unconfirmed_windows() {
                 moved: vec![1],
                 failed: 2,
                 undescribed: 0,
+                unapproved: 0,
                 cancelled: false,
             },
             vec![3],
@@ -222,6 +226,7 @@ fn one_submission_for_three_origins_retries_only_unconfirmed_windows() {
                 moved: vec![],
                 failed: 3,
                 undescribed: 0,
+                unapproved: 0,
                 cancelled: false,
             },
             vec![3],
@@ -281,6 +286,7 @@ fn cancellation_stops_immediately_while_internal_guard_failure_retries() {
             moved: vec![2, 3],
             failed: 1,
             undescribed: 0,
+            unapproved: 0,
             cancelled: false,
         }
     );
@@ -314,6 +320,7 @@ fn cancellation_stops_immediately_while_internal_guard_failure_retries() {
             moved: vec![1],
             failed: 0,
             undescribed: 0,
+            unapproved: 0,
             cancelled: true,
         }
     );
@@ -362,6 +369,7 @@ fn cancellation_between_ownership_checks_and_commit_discards_transaction() {
             moved: vec![],
             failed: 0,
             undescribed: 0,
+            unapproved: 0,
             cancelled: true,
         }
     );
@@ -410,6 +418,7 @@ fn claim_not_applied_stops_when_confirm_deadline_elapsed() {
             moved: vec![],
             failed: 1,
             undescribed: 0,
+            unapproved: 0,
             cancelled: false,
         }
     );

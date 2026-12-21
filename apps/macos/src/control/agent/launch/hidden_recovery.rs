@@ -59,6 +59,35 @@ fn hidden_recovery_windows(pid: i32) -> Vec<u32> {
     select_hidden_recovery_windows(hidden, ax_status.as_ref())
 }
 
+/// True only when `outcome` moved every verified window cleanly, every moved
+/// window sits inside `bounds` in WindowServer, and the post-move AX status is
+/// complete with zero eligible or undescribed windows outside `allowed ∩ moved`.
+/// Fails closed so process-wide `app::unhide(pid)` never exposes an unapproved
+/// or unidentified window on the user's screen.
+pub(super) fn recovery_unhide_allowed(
+    outcome: &ax::MoveAllOutcome,
+    allowed: &std::collections::HashSet<u32>,
+    frames: &[(u32, i64, Rect)],
+    bounds: Rect,
+    ax_status: Option<&ax::QuickWindows>,
+) -> bool {
+    if !outcome.is_complete() || !outcome.moved.iter().all(|id| allowed.contains(id)) {
+        return false;
+    }
+    if !cg::all_windows_in_frames(&outcome.moved, frames, bounds) {
+        return false;
+    }
+    let Some(status) = ax_status else {
+        return false;
+    };
+    if status.incomplete {
+        return false;
+    }
+    status.windows.iter().all(|w| {
+        w.role == ax::QuickRole::Other || (allowed.contains(&w.id) && outcome.moved.contains(&w.id))
+    })
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "hidden-app reveal threads launch ticket, display lifetime, pid, bounds, and launch start"
@@ -108,11 +137,19 @@ pub(super) async fn show_hidden_if_valid(
         let _budget = crate::mac::claims::confirm_before(deadline);
         let outcome = ax::move_selected_into_if(pid, bounds, &allowed, &*still_valid);
         // AX reports its write before WindowServer lists the new frame. Show
-        // the app only once every verified window moved onto the display and
-        // ownership still holds.
-        if outcome.is_complete() && cg::ax_windows_in(pid, bounds, &outcome.moved) && still_valid()
-        {
-            app::unhide(pid);
+        // the app only once every current eligible window is verified, moved
+        // onto the display, and ownership still holds.
+        if outcome.is_complete() {
+            let frames: Vec<(u32, i64, Rect)> = cg::windows_of(pid)
+                .into_iter()
+                .map(|w| (w.target.window_id, w.layer, w.bounds))
+                .collect();
+            let ax_status = ax::windows_quick_status(pid);
+            if recovery_unhide_allowed(&outcome, &allowed, &frames, bounds, ax_status.as_ref())
+                && still_valid()
+            {
+                app::unhide(pid);
+            }
         }
     })
     .await;
@@ -548,5 +585,103 @@ mod tests {
             coord.confirm_late_window(launch_id, *wid, 31_200).unwrap();
         }
         assert_eq!(coord.get(launch_id).unwrap().adopted_windows, vec![101]);
+    }
+
+    #[test]
+    fn hidden_recovery_skips_unhide_when_unverified_or_unidentified_window_present() {
+        use std::collections::HashSet;
+
+        let bounds = Rect::new(1728.0, 0.0, 1280.0, 800.0);
+        let on_display = Rect::new(1900.0, 100.0, 800.0, 600.0);
+        let allowed = HashSet::from([101]);
+        let frames = vec![(101, 0, on_display)];
+
+        // Any unapproved AXWindow recorded by move_selected_into_if blocks unhide.
+        let with_unapproved = ax::MoveAllOutcome {
+            moved: vec![101],
+            failed: 0,
+            undescribed: 0,
+            unapproved: 1,
+            cancelled: false,
+        };
+        let complete_ax = ax::QuickWindows {
+            windows: vec![quick(101, ax::QuickRole::Window)],
+            incomplete: false,
+        };
+        assert!(!recovery_unhide_allowed(
+            &with_unapproved,
+            &allowed,
+            &frames,
+            bounds,
+            Some(&complete_ax),
+        ));
+
+        // Clean move outcome still skips unhide if post-move AX exposes a newly
+        // appeared unverified window, an undescribed window, or incomplete status.
+        let clean = ax::MoveAllOutcome {
+            moved: vec![101],
+            failed: 0,
+            undescribed: 0,
+            unapproved: 0,
+            cancelled: false,
+        };
+        let extra_window = ax::QuickWindows {
+            windows: vec![
+                quick(101, ax::QuickRole::Window),
+                quick(999, ax::QuickRole::Window),
+            ],
+            incomplete: false,
+        };
+        assert!(!recovery_unhide_allowed(
+            &clean,
+            &allowed,
+            &frames,
+            bounds,
+            Some(&extra_window),
+        ));
+        let extra_undescribed = ax::QuickWindows {
+            windows: vec![
+                quick(101, ax::QuickRole::Window),
+                quick(998, ax::QuickRole::Undescribed),
+            ],
+            incomplete: false,
+        };
+        assert!(!recovery_unhide_allowed(
+            &clean,
+            &allowed,
+            &frames,
+            bounds,
+            Some(&extra_undescribed),
+        ));
+        let incomplete_ax = ax::QuickWindows {
+            windows: vec![quick(101, ax::QuickRole::Window)],
+            incomplete: true,
+        };
+        assert!(!recovery_unhide_allowed(
+            &clean,
+            &allowed,
+            &frames,
+            bounds,
+            Some(&incomplete_ax),
+        ));
+        assert!(!recovery_unhide_allowed(
+            &clean, &allowed, &frames, bounds, None,
+        ));
+
+        // Complete verified coverage (plus non-window QuickRole::Other) permits unhide.
+        let complete_with_other = ax::QuickWindows {
+            windows: vec![
+                quick(101, ax::QuickRole::Window),
+                quick(200, ax::QuickRole::Other),
+            ],
+            incomplete: false,
+        };
+        assert!(recovery_unhide_allowed(
+            &clean,
+            &allowed,
+            &frames,
+            bounds,
+            Some(&complete_with_other),
+        ));
     }
 }

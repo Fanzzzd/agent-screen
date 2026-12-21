@@ -12,8 +12,9 @@ use crate::mac::windows;
 use crate::model::{DisplayId, DisplayKind, WindowId};
 use agent_screen_model::launch::{
     BeginError, FailureKind, LateWindowProbe, LateWindowVerdict, LaunchApp, LaunchCoordinator,
-    LaunchId, LaunchMode, LaunchOutcome, LaunchOutcomeKind, LaunchSpec, LaunchedKind,
-    PendingReason, ProcessIdentity, TimeoutStage, UnsupportedReason, UserIntervention,
+    LaunchId, LaunchMode, LaunchOutcome, LaunchOutcomeKind, LaunchSpec, LaunchTransitionError,
+    LaunchedKind, PendingReason, ProcessIdentity, TimeoutStage, UnsupportedReason,
+    UserIntervention,
 };
 use gpui::{AsyncApp, Entity};
 use parking_lot::Mutex;
@@ -342,33 +343,43 @@ pub(super) struct BoundProcess<'a> {
 }
 
 /// Bind process metadata and live OS process identity to an active launch
-/// ticket once the target pid is known.
+/// ticket once the target pid is known, rejecting any mismatched rebinding.
 pub(super) fn bind_launch_process(
     core: &Entity<Core>,
     launch_id: LaunchId,
     process: BoundProcess<'_>,
     cx: &mut AsyncApp,
-) {
+) -> Result<(), ControlError> {
     let doc = process.document.map(|d| d.to_string_lossy().into_owned());
     core.update(cx, |c, _| {
-        let _ = c
-            .launches
-            .bind_process(
-                launch_id,
-                process.pid,
-                process.bundle_id,
-                process.was_running,
-                process.mode,
-            )
-            .ok();
-        if let Some(identity) = process.live_identity {
-            let _ = c.launches.bind_process_identity(launch_id, identity).ok();
+        let now_ms = c.elapsed_ms();
+        let res = c.launches.bind_process_checked(
+            launch_id,
+            process.pid,
+            process.bundle_id,
+            process.live_identity,
+            process.was_running,
+            process.mode,
+        );
+        if let Err(err) = res {
+            if matches!(err, LaunchTransitionError::ProcessRebindMismatch { .. }) {
+                let msg = "target app restarted or changed process identity during launch";
+                let _ = c
+                    .launches
+                    .finish_failed(launch_id, FailureKind::ProcessExited, msg, now_ms)
+                    .ok();
+            }
+            c.sync_launch_auth(launch_id);
+            return Err(ControlError::failed(
+                "target app restarted or changed process identity during launch",
+            ));
         }
         if doc.is_some() {
             let _ = c.launches.bind_document(launch_id, doc).ok();
         }
         c.sync_launch_auth(launch_id);
-    });
+        Ok(())
+    })
 }
 
 /// Record a coordinator outcome, reconcile the final reply against recorded

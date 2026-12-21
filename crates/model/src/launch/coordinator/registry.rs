@@ -153,8 +153,7 @@ impl LaunchCoordinator {
         mode: LaunchMode,
     ) -> Result<(), LaunchTransitionError> {
         let req = self.active_mut(id)?;
-        req.bind_process(pid, bundle_id, was_running, mode);
-        Ok(())
+        req.bind_process(pid, bundle_id, was_running, mode)
     }
 
     pub fn bind_process_identity(
@@ -163,8 +162,20 @@ impl LaunchCoordinator {
         identity: ProcessIdentity,
     ) -> Result<(), LaunchTransitionError> {
         let req = self.active_mut(id)?;
-        req.bind_process_identity(identity);
-        Ok(())
+        req.bind_process_identity(identity)
+    }
+
+    pub fn bind_process_checked(
+        &mut self,
+        id: LaunchId,
+        pid: i32,
+        bundle_id: Option<String>,
+        live_identity: Option<ProcessIdentity>,
+        was_running: bool,
+        mode: LaunchMode,
+    ) -> Result<(), LaunchTransitionError> {
+        let req = self.active_mut(id)?;
+        req.bind_process_checked(pid, bundle_id, live_identity, was_running, mode)
     }
 
     pub fn bind_document(

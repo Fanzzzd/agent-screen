@@ -415,41 +415,26 @@ impl<'a> Settling<'a> {
 
     async fn place_once(&self, cx: &mut AsyncApp) -> Result<(), String> {
         let move_auth = self.launch_guard.clone().map(MoveAuth::Launch);
-        match self.reopen_token {
-            Some(tok) => {
-                place_once_for_lifetime(
-                    self.core,
-                    self.target,
-                    self.id,
-                    Some(self.initial),
-                    move_auth,
-                    None,
-                    None,
-                    self.claimed_serial,
-                    None,
-                    ReopenCheck::Token(tok),
-                    cx,
-                )
-                .await
-            }
-            None if self.enforce_lifetime || move_auth.is_some() => {
-                place_once_for_lifetime(
-                    self.core,
-                    self.target,
-                    self.id,
-                    Some(self.initial),
-                    move_auth,
-                    None,
-                    None,
-                    self.claimed_serial,
-                    None,
-                    ReopenCheck::None,
-                    cx,
-                )
-                .await
-            }
-            None => place(self.target, self.id, cx).await,
+        if self.reopen_token.is_none() && !self.enforce_lifetime && move_auth.is_none() {
+            return place(self.target, self.id, cx).await;
         }
+        let reopen_check = self
+            .reopen_token
+            .map_or(ReopenCheck::None, ReopenCheck::Token);
+        place_once_for_lifetime(
+            self.core,
+            self.target,
+            self.id,
+            Some(self.initial),
+            move_auth,
+            None,
+            None,
+            self.claimed_serial,
+            None,
+            reopen_check,
+            cx,
+        )
+        .await
     }
 
     async fn adopt_placed(
@@ -508,7 +493,16 @@ impl<'a> Settling<'a> {
             }
         }
         if aerospace_takes {
-            guard_placed_with(self.core, target, id, None, None, self.reopen_token, cx);
+            let guard_auth = self.launch_guard.clone().map(MoveAuth::Launch);
+            guard_placed_with(
+                self.core,
+                target,
+                id,
+                guard_auth,
+                None,
+                self.reopen_token,
+                cx,
+            );
         }
         Ok(settled)
     }
@@ -751,7 +745,6 @@ mod tests {
             Arc::new(move || a.is_valid())
         });
 
-        // Attempt 0 runs while valid, then intervention revokes LaunchAuth before retry 1.
         let mut attempts = 0usize;
         let revoked = run_guarded_retries(12, 900, &move_auth, |idx| {
             attempts += 1;
@@ -761,10 +754,7 @@ mod tests {
             false
         });
         assert_eq!(revoked, Err(LAUNCH_AUTH_REVOKED));
-        assert_eq!(
-            attempts, 1,
-            "revoked launch guard must stop before issuing any subsequent retry"
-        );
+        assert_eq!(attempts, 1);
 
         // Fresh LaunchAuth expiring between retry 0 and retry 1 also aborts immediately.
         let expiring = Arc::new(LaunchAuth::new(started_at, Arc::clone(&live_flag)));
@@ -777,7 +767,6 @@ mod tests {
         let expired = run_guarded_retries(12, 900, &expiring_auth, |idx| {
             expiry_attempts += 1;
             if idx == 0 {
-                // Deadline already passed (started 200 ms ago).
                 expiring.set_deadline_ms(Some(50));
             }
             false
@@ -785,16 +774,19 @@ mod tests {
         assert_eq!(expired, Err(LAUNCH_AUTH_REVOKED));
         assert_eq!(expiry_attempts, 1);
 
-        // Even if placement reports success, revocation before confirmation aborts.
+        // Even if placement reports success, revocation before confirmation aborts,
+        // and MoveAuth::Launch passed to guard_placed_with also stops returning true.
         let late_revoke = Arc::new(LaunchAuth::new(started_at, live_flag));
         let late_auth = MoveAuth::Launch({
             let a = Arc::clone(&late_revoke);
             Arc::new(move || a.is_valid())
         });
+        assert!(late_auth.allowed_now(900));
         let result = run_guarded_retries(12, 900, &late_auth, |_| {
             late_revoke.revoke();
             true
         });
         assert_eq!(result, Err(LAUNCH_AUTH_REVOKED));
+        assert!(!late_auth.allowed_now(900));
     }
 }

@@ -373,18 +373,6 @@ pub(crate) fn all_windows_in_frames(
     saw_normal
 }
 
-/// Whether every normal Accessibility window that was moved is centered in
-/// `bounds`, read from WindowServer frames which include a hidden app's
-/// windows. AppKit can also list untitled helper windows that are not
-/// Accessibility windows and cannot be placed with the app's real windows.
-pub(crate) fn ax_windows_in(pid: i32, bounds: Rect, ids: &[u32]) -> bool {
-    let frames: Vec<(u32, i64, Rect)> = windows_of(pid)
-        .into_iter()
-        .map(|w| (w.target.window_id, w.layer, w.bounds))
-        .collect();
-    all_windows_in_frames(ids, &frames, bounds)
-}
-
 /// Every window, on screen or not, desktop elements left out. WindowServer
 /// keeps a "Display N Backstop" window at desktop level for every display
 /// connected since login, Agent Displays included, so on a Mac that made

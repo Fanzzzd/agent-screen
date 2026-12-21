@@ -28,9 +28,6 @@ pub(crate) struct LaunchAuth {
     revoked: AtomicBool,
     /// Monotonic deadline relative to `started_at` in ms (`0` = none yet).
     deadline_ms: AtomicU64,
-    /// True once a PID was bound to this launch; prevents failing open when
-    /// initial OS process identity capture failed (`expected_process == None`).
-    process_bound: AtomicBool,
     expected_process: Mutex<Option<ProcessIdentity>>,
 }
 
@@ -41,7 +38,6 @@ impl LaunchAuth {
             live_flag,
             revoked: AtomicBool::new(false),
             deadline_ms: AtomicU64::new(0),
-            process_bound: AtomicBool::new(false),
             expected_process: Mutex::new(None),
         }
     }
@@ -55,9 +51,8 @@ impl LaunchAuth {
             .store(deadline_ms.unwrap_or(0), Ordering::Release);
     }
 
-    pub(crate) fn set_process_binding(&self, bound: bool, identity: Option<ProcessIdentity>) {
+    pub(crate) fn set_process_identity(&self, identity: Option<ProcessIdentity>) {
         *self.expected_process.lock() = identity;
-        self.process_bound.store(bound, Ordering::Release);
     }
 
     /// True only while this launch has not been revoked, its original display
@@ -77,13 +72,38 @@ impl LaunchAuth {
     }
 
     /// Verify live process identity against the captured identity. Fails closed
-    /// once a PID has been bound without a captured `ProcessIdentity`.
+    /// when no original [`ProcessIdentity`] was captured.
     pub(crate) fn matches_live_process(&self, live: Option<&ProcessIdentity>) -> bool {
-        let guard = self.expected_process.lock();
-        match guard.as_ref() {
-            Some(expected) => live.is_some_and(|obs| expected.matches_live(obs)),
-            None => !self.process_bound.load(Ordering::Acquire),
+        self.expected_process
+            .lock()
+            .as_ref()
+            .is_some_and(|expected| live.is_some_and(|obs| expected.matches_live(obs)))
+    }
+
+    /// Evaluate all launch move-guard invariants (revocation, original display
+    /// lifetime, deadline, forwarder stop, user activity, and optional fail-closed
+    /// live process identity check).
+    pub(crate) fn check_move_guard(
+        &self,
+        agent_stopped: bool,
+        user_acted: bool,
+        check_live_process: bool,
+        read_live: impl FnOnce(i32) -> Option<ProcessIdentity>,
+    ) -> bool {
+        if !self.is_valid() || agent_stopped || user_acted {
+            return false;
         }
+        if check_live_process {
+            let expected = self.expected_process.lock().clone();
+            let Some(expected) = expected else {
+                return false;
+            };
+            let live = read_live(expected.pid);
+            if !live.as_ref().is_some_and(|obs| expected.matches_live(obs)) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Build a thread-safe [`crate::mac::catch::MoveGuard`] that checks launch
@@ -97,26 +117,14 @@ impl LaunchAuth {
     ) -> crate::mac::catch::MoveGuard {
         let auth = Arc::clone(self);
         Arc::new(move || {
-            if !auth.is_valid() || forwarder.agent_stopped() {
-                return false;
-            }
-            if let Some((pid, since)) = user_since
-                && crate::mac::catch::user_acted_since(pid, since)
-            {
-                return false;
-            }
-            if check_live_process {
-                let expected_pid = auth.expected_process.lock().as_ref().map(|p| p.pid);
-                if let Some(pid) = expected_pid {
-                    let live = crate::mac::app::process_identity(pid);
-                    if !auth.matches_live_process(live.as_ref()) {
-                        return false;
-                    }
-                } else if auth.process_bound.load(Ordering::Acquire) {
-                    return false;
-                }
-            }
-            true
+            let user_acted = user_since
+                .is_some_and(|(pid, since)| crate::mac::catch::user_acted_since(pid, since));
+            auth.check_move_guard(
+                forwarder.agent_stopped(),
+                user_acted,
+                check_live_process,
+                crate::mac::app::process_identity,
+            )
         })
     }
 }
@@ -203,7 +211,7 @@ impl Core {
                 .get(req.display_id)
                 .is_some_and(|d| !d.takeover);
         auth.set_deadline_ms(req.late_window_deadline_ms);
-        auth.set_process_binding(req.app.pid.is_some(), req.process_identity.clone());
+        auth.set_process_identity(req.process_identity.clone());
         let allow_late = req.is_in_flight()
             || req.has_live_late_watch(now_ms)
             || (req.is_awaiting_late_window()

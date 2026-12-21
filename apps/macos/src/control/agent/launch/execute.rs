@@ -54,10 +54,10 @@ pub(super) async fn launch_now(
         start,
         cx,
     )
-    .await
+    .await?
     {
-        Ok(before) => before,
-        Err(launched) => return Ok(*launched),
+        BeforeLaunch::Ready(before) => *before,
+        BeforeLaunch::Done(launched) => return Ok(*launched),
     };
     let started = s.started;
     if let Some(intervened) =
@@ -130,7 +130,7 @@ pub(super) async fn launch_now(
         (app::bundle_id(pid), app::process_identity(pid))
     })
     .await;
-    bind_launch_process(
+    if let Err(err) = bind_launch_process(
         core,
         launch_id,
         BoundProcess {
@@ -142,7 +142,10 @@ pub(super) async fn launch_now(
             document: document.as_deref(),
         },
         cx,
-    );
+    ) {
+        drop(catch);
+        return Err(err);
+    }
     if single_instance_risk && off(cx, process_origin.quit_check(pid)).await {
         return already_running(core, id, name, &s.instances_before, cx).await;
     }
@@ -317,6 +320,11 @@ impl Surroundings {
     }
 }
 
+enum BeforeLaunch {
+    Ready(Box<Surroundings>),
+    Done(Box<Launched>),
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "pre-launch scan threads launch ticket, original lifetime, display, app path, and start config"
@@ -330,7 +338,7 @@ async fn before_launch(
     target: Option<&str>,
     start: &Start,
     cx: &mut AsyncApp,
-) -> Result<Surroundings, Box<Launched>> {
+) -> Result<BeforeLaunch, ControlError> {
     let started = Instant::now();
     let agents = start.agents.clone();
     // A new instance is a starting app, whatever else runs from the bundle.
@@ -351,7 +359,10 @@ async fn before_launch(
             "launch: pid {:?} to reopen is gone; not starting it again",
             start.reopen_pid
         );
-        return Err(Box::new(Launched::without_window(false, "reopen_failed")));
+        return Ok(BeforeLaunch::Done(Box::new(Launched::without_window(
+            false,
+            "reopen_failed",
+        ))));
     }
     // New windows go straight onto the display, before the user sees them
     // or AeroSpace files them in the user's workspace.
@@ -415,7 +426,7 @@ async fn before_launch(
                 document: document.as_deref(),
             },
             cx,
-        );
+        )?;
     }
     let limit = was_running.then_some(1);
     let start_paused = asked_for_window && agents.is_none();
@@ -434,7 +445,7 @@ async fn before_launch(
         document: document.clone(),
         can_move,
     };
-    Ok(Surroundings {
+    Ok(BeforeLaunch::Ready(Box::new(Surroundings {
         started,
         before,
         all_before,
@@ -450,7 +461,7 @@ async fn before_launch(
         document,
         catcher,
         running,
-    })
+    })))
 }
 
 /// The windows already on screen or claimed by any display, which are not

@@ -437,3 +437,187 @@ fn missing_original_process_identity_fails_closed_for_late_placement() {
         LateWindowVerdict::Reject(LateWindowRejection::ProcessIdentityMismatch)
     );
 }
+
+#[test]
+fn mismatched_process_rebinding_is_rejected_without_overwriting_identity() {
+    let mut coord = LaunchCoordinator::new();
+    let id = coord
+        .try_begin(
+            spec(3, 1, "TextEdit", "/System/Applications/TextEdit.app"),
+            1_000,
+        )
+        .unwrap();
+    let orig = identity(500, 10_000_000, 4, "com.apple.TextEdit");
+    coord
+        .bind_process_checked(
+            id,
+            500,
+            Some("com.apple.TextEdit".into()),
+            Some(orig.clone()),
+            true,
+            LaunchMode::RunningApp,
+        )
+        .unwrap();
+
+    // Same incarnation rebinding succeeds and preserves the original identity.
+    coord
+        .bind_process_checked(
+            id,
+            500,
+            Some("com.apple.TextEdit".into()),
+            Some(orig.clone()),
+            true,
+            LaunchMode::RunningApp,
+        )
+        .unwrap();
+    assert_eq!(
+        coord.get(id).unwrap().process_identity.as_ref(),
+        Some(&orig)
+    );
+
+    // Different PID is rejected without overwriting.
+    let diff_pid = identity(501, 10_000_000, 4, "com.apple.TextEdit");
+    assert_eq!(
+        coord.bind_process_checked(
+            id,
+            501,
+            Some("com.apple.TextEdit".into()),
+            Some(diff_pid.clone()),
+            true,
+            LaunchMode::RunningApp,
+        ),
+        Err(LaunchTransitionError::ProcessRebindMismatch { id })
+    );
+    assert_eq!(
+        coord.bind_process_identity(id, diff_pid),
+        Err(LaunchTransitionError::ProcessRebindMismatch { id })
+    );
+
+    // Same PID with different kernel start_time_us or pid_version (restarted/recycled app) is rejected.
+    let restarted = identity(500, 99_999_999, 4, "com.apple.TextEdit");
+    assert_eq!(
+        coord.bind_process_checked(
+            id,
+            500,
+            Some("com.apple.TextEdit".into()),
+            Some(restarted.clone()),
+            true,
+            LaunchMode::RunningApp,
+        ),
+        Err(LaunchTransitionError::ProcessRebindMismatch { id })
+    );
+    assert_eq!(
+        coord.bind_process_identity(id, restarted),
+        Err(LaunchTransitionError::ProcessRebindMismatch { id })
+    );
+
+    let new_ver = identity(500, 10_000_000, 5, "com.apple.TextEdit");
+    assert_eq!(
+        coord.bind_process_identity(id, new_ver),
+        Err(LaunchTransitionError::ProcessRebindMismatch { id })
+    );
+
+    // Different bundle ID is rejected without overwriting.
+    let wrong_bundle = identity(500, 10_000_000, 4, "com.apple.Terminal");
+    assert_eq!(
+        coord.bind_process_checked(
+            id,
+            500,
+            Some("com.apple.Terminal".into()),
+            Some(wrong_bundle.clone()),
+            true,
+            LaunchMode::RunningApp,
+        ),
+        Err(LaunchTransitionError::ProcessRebindMismatch { id })
+    );
+    assert_eq!(
+        coord.bind_process_identity(id, wrong_bundle),
+        Err(LaunchTransitionError::ProcessRebindMismatch { id })
+    );
+
+    // Missing live identity on rebind is also rejected without clearing the original identity.
+    assert_eq!(
+        coord.bind_process_checked(
+            id,
+            500,
+            Some("com.apple.TextEdit".into()),
+            None,
+            true,
+            LaunchMode::RunningApp,
+        ),
+        Err(LaunchTransitionError::ProcessRebindMismatch { id })
+    );
+
+    // Original PID, bundle, and ProcessIdentity remain intact after all rejected attempts.
+    let req = coord.get(id).unwrap();
+    assert_eq!(req.app.pid, Some(500));
+    assert_eq!(req.app.bundle_id.as_deref(), Some("com.apple.TextEdit"));
+    assert_eq!(req.process_identity.as_ref(), Some(&orig));
+}
+
+#[test]
+fn failed_initial_identity_cannot_backfill_while_shared_retry_reset_allows_rebind() {
+    let mut coord = LaunchCoordinator::new();
+    let id = coord
+        .try_begin(
+            spec(3, 1, "TextEdit", "/System/Applications/TextEdit.app"),
+            1_000,
+        )
+        .unwrap();
+    let orig = identity(500, 10_000_000, 4, "com.apple.TextEdit");
+    coord
+        .bind_process_checked(
+            id,
+            500,
+            Some("com.apple.TextEdit".into()),
+            Some(orig),
+            true,
+            LaunchMode::RunningApp,
+        )
+        .unwrap();
+
+    // Initial failed identity capture cannot be backfilled by a later rebinding.
+    let missing = coord
+        .try_begin(spec(4, 1, "Notes", "/System/Applications/Notes.app"), 2_000)
+        .unwrap();
+    coord
+        .bind_process_checked(
+            missing,
+            600,
+            Some("com.apple.Notes".into()),
+            None,
+            true,
+            LaunchMode::RunningApp,
+        )
+        .unwrap();
+    assert_eq!(
+        coord.bind_process_checked(
+            missing,
+            600,
+            Some("com.apple.Notes".into()),
+            Some(identity(600, 20_000_000, 1, "com.apple.Notes")),
+            true,
+            LaunchMode::RunningApp,
+        ),
+        Err(LaunchTransitionError::ProcessRebindMismatch { id: missing })
+    );
+    assert!(coord.get(missing).unwrap().process_identity.is_none());
+
+    // After explicit reset_for_shared_retry, binding a new process incarnation is permitted.
+    coord.reset_for_shared_retry(id).unwrap();
+    let shared_proc = identity(800, 30_000_000, 2, "com.apple.TextEdit");
+    coord
+        .bind_process_checked(
+            id,
+            800,
+            Some("com.apple.TextEdit".into()),
+            Some(shared_proc.clone()),
+            true,
+            LaunchMode::RunningApp,
+        )
+        .unwrap();
+    assert_eq!(
+        coord.get(id).unwrap().process_identity.as_ref(),
+        Some(&shared_proc)
+    );
+}
