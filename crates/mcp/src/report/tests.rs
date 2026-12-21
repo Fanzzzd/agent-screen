@@ -257,6 +257,64 @@ async fn no_release_and_a_rate_limit_are_told_apart() {
 }
 
 #[tokio::test]
+async fn malformed_http_200_release_is_unavailable_not_none_published() {
+    for body in [
+        json!({}),
+        json!({ "tag_name": 42 }),
+        json!({ "tag_name": "" }),
+        json!({ "tag_name": "v" }),
+    ] {
+        let (api, _) = mock(vec![(
+            "/repos/Fanzzzd/agent-screen/releases/latest",
+            200,
+            body.clone(),
+        )])
+        .await;
+        let outcome = GitHub::at(api).latest_release().await;
+        assert!(
+            matches!(outcome, ReleaseOutcome::Unavailable(_)),
+            "body {body} must be Unavailable, got {outcome:?}"
+        );
+    }
+
+    // End-to-end: a closed fixed issue with a malformed HTTP 200 release payload
+    // must report release unavailability instead of claiming a confirmed regression.
+    let closed_fixed = json!({
+        "number": 77,
+        "state": "closed",
+        "state_reason": "completed",
+        "title": "click ignored",
+        "html_url": "https://github.com/Fanzzzd/agent-screen/issues/77"
+    });
+    let (result, _, _) = run_mocked(
+        true,
+        true,
+        json!({}),
+        vec![
+            ("/search/issues", 200, json!({ "items": [closed_fixed] })),
+            (
+                "/repos/Fanzzzd/agent-screen/releases/latest",
+                200,
+                json!({}),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(result["status"], "waiting_for_user");
+    let dup_check = result["duplicate_check"].as_str().unwrap();
+    assert!(
+        dup_check.starts_with("unavailable: release check failed:"),
+        "{dup_check}"
+    );
+    let more = result["report"]["fields"]["more"].as_str().unwrap();
+    assert!(
+        more.contains("closed as fixed (latest release could not be checked)"),
+        "{more}"
+    );
+    assert!(!more.contains("this may be a regression"), "{more}");
+}
+
+#[tokio::test]
 async fn search_and_release_outcomes_stay_distinct_under_partial_failures() {
     // 1. Open duplicate found even when release lookup returns 500: duplicate_check is "checked".
     let (dup, _, requests) = run_mocked(

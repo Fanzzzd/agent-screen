@@ -61,7 +61,7 @@ impl SearchOutcome {
 pub enum ReleaseOutcome {
     /// Latest published release tag with any leading `v` stripped.
     Latest(String),
-    /// The repository has no published release (`404` or missing `tag_name`).
+    /// The repository has no published release (`404`).
     NonePublished,
     /// Release lookup hit GitHub's unauthenticated rate limit (403/429).
     RateLimited,
@@ -168,12 +168,17 @@ impl GitHub {
             .await
         {
             Ok((200, body)) => match serde_json::from_str::<Value>(&body) {
-                Ok(reply) => reply
+                Ok(reply) => match reply
                     .get("tag_name")
                     .and_then(Value::as_str)
-                    .map(|tag| tag.trim_start_matches('v').to_string())
+                    .map(|tag| tag.trim_start_matches('v').trim())
                     .filter(|tag| !tag.is_empty())
-                    .map_or(ReleaseOutcome::NonePublished, ReleaseOutcome::Latest),
+                {
+                    Some(version) => ReleaseOutcome::Latest(version.to_string()),
+                    None => ReleaseOutcome::Unavailable(
+                        "GitHub release response had no usable tag_name".into(),
+                    ),
+                },
                 Err(e) => ReleaseOutcome::Unavailable(format!("GitHub sent unreadable JSON: {e}")),
             },
             Ok((404, _)) => ReleaseOutcome::NonePublished,

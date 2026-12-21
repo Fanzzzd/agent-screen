@@ -295,13 +295,24 @@ async fn right_click_follow_up(
         return Err(ControlError::cancelled());
     }
     if let Output::Content(content) = &mut output {
-        if let Some(image) = shot.ok().as_ref().and_then(reply_image) {
-            content.push(text(format!("Screenshot of display {display}.")));
-            content.push(image);
-        } else {
-            content.push(text(
-                "The right click ran. Take a display screenshot before choosing a menu item.",
-            ));
+        match shot {
+            Ok(shot) => {
+                let mut notice = strayed_note(&shot);
+                append_popup_note(&mut notice, &shot);
+                if let Some(image) = reply_image(&shot) {
+                    content.push(text(format!("Screenshot of display {display}.{notice}")));
+                    content.push(image);
+                } else {
+                    content.push(text(format!(
+                        "The right click ran. Take a display screenshot before choosing a menu item.{notice}"
+                    )));
+                }
+            }
+            Err(_) => {
+                content.push(text(
+                    "The right click ran. Take a display screenshot before choosing a menu item.",
+                ));
+            }
         }
     }
     Ok(output)
@@ -324,11 +335,23 @@ async fn settle_only_follow_up(
         )
         .await
     {
-        Ok(settled) => Ok(Output::Content(vec![text(format!(
-            "Done.{}",
-            strayed_note(&settled)
-        ))])),
+        Ok(settled) => {
+            let mut reply = format!("Done.{}", strayed_note(&settled));
+            append_popup_note(&mut reply, &settled);
+            Ok(Output::Content(vec![text(reply)]))
+        }
         Err(error) => settle_failure_output(control, display, error, cancel),
+    }
+}
+
+fn append_popup_note(reply: &mut String, payload: &Object) {
+    if let Some(popup) = payload
+        .get("popupNote")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        reply.push(' ');
+        reply.push_str(popup);
     }
 }
 
@@ -589,12 +612,13 @@ async fn window_state(
     } else {
         format!(" (truncated: {})", completeness.reasons().describe())
     };
-    let tree = state
-        .get("tree")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let snapshot = TreeSnapshot::new(tree, completeness);
+    let Some(tree) = state.get("tree").and_then(Value::as_str) else {
+        return Err(ControlError::new(
+            "failed",
+            "windowState reply is missing a string tree",
+        ));
+    };
+    let snapshot = TreeSnapshot::new(tree.to_string(), completeness);
     let root_note = scope
         .root
         .map(|root| format!(" Subtree root [{root}]."))

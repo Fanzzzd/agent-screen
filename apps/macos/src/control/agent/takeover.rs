@@ -730,7 +730,7 @@ mod tests {
 
         let pend_look = || futures::future::pending::<Option<Value>>();
         let pend_timer = |_| futures::future::pending::<()>();
-        let ran = AtomicBool::new(false);
+        let (look_ran, timer_ran) = (AtomicBool::new(false), AtomicBool::new(false));
         let (_c_tx, c_rx) = oneshot::channel::<()>();
         let (_w_tx, w_rx) = oneshot::channel::<()>();
         let (mut c_rx, mut w_rx) = (c_rx.fuse(), w_rx.fuse());
@@ -739,12 +739,19 @@ mod tests {
             &mut c_rx,
             &mut w_rx,
             || {
-                ran.store(true, Ordering::SeqCst);
+                look_ran.store(true, Ordering::SeqCst);
                 async { Some(json!({ "data": "img" })) }
             },
-            |_| async {},
+            |_| {
+                timer_ran.store(true, Ordering::SeqCst);
+                async {}
+            },
         ));
-        assert!(matches!(out, LookOutcome::Shot(None)) && !ran.load(Ordering::SeqCst));
+        assert!(
+            matches!(out, LookOutcome::Shot(None))
+                && !look_ran.load(Ordering::SeqCst)
+                && !timer_ran.load(Ordering::SeqCst)
+        );
 
         let seen = std::cell::Cell::new(None);
         let out = futures::executor::block_on(bounded_look(
