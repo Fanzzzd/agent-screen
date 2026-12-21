@@ -24,6 +24,10 @@ old='https://user-images.githubusercontent.com/12345/200000000-abcdef.png'
 priv='https://private-user-images.githubusercontent.com/12345/300000000-abcdef.png?jwt=eyJ0eXAi.x.y'
 ui='apps/macos/src/ui/settings.rs'
 macos_asset='apps/macos/assets/status/idle.svg'
+macos_icon_json='apps/macos/resources/AppIcon.icon/icon.json'
+macos_icon_png='apps/macos/resources/AppIcon.icon/Assets/pointer.png'
+macos_icns='apps/macos/resources/AppIcon.icns'
+macos_assets_car='apps/macos/resources/Assets.car'
 linux_ui='apps/linux/src/ui/viewer.rs'
 linux_asset='apps/linux/assets/icon.png'
 windows_ui='apps/windows/src/ui/app.rs'
@@ -31,6 +35,8 @@ windows_asset='apps/windows/assets/icon.ico'
 shared_ui='crates/ui/src/button.rs'
 asset='crates/ui/assets/icons/pointer.svg'
 other='apps/macos/src/control/debug.rs
+apps/macos/resources/Info.plist
+apps/macos/resources/scrcpy-LICENSE.txt
 apps/linux/src/control/mod.rs
 apps/linux/src/core/mod.rs
 apps/linux/src/web/http.rs
@@ -53,6 +59,8 @@ expect "no UI file changed" pass "" "$other"
 expect "no file changed" pass "" ""
 expect "a UI-looking path elsewhere" pass "" "apps/website/src/ui/page.tsx
 apps/macos/src/uikit.rs
+apps/macos/resources/AppIcon.icns.bak
+apps/macos/resources/Info.plist
 apps/linux/src/uikit.rs
 apps/windows/src/uikit.rs
 docs/apps/macos/src/ui/x.md
@@ -60,7 +68,8 @@ docs/apps/linux/src/ui/x.md
 docs/apps/windows/src/ui/x.md"
 
 # Each UI and asset root requires screenshots or Visual-exempt.
-for path in "$ui" "$macos_asset" "$linux_ui" "$linux_asset" \
+for path in "$ui" "$macos_asset" "$macos_icon_json" "$macos_icon_png" \
+  "$macos_icns" "$macos_assets_car" "$linux_ui" "$linux_asset" \
   "$windows_ui" "$windows_asset" "$shared_ui" "$asset"; do
   expect "$path without screenshots" fail "" "$path"
   expect "$path with screenshots" pass "$(table "![b]($a)" "![a]($b)")" "$path"

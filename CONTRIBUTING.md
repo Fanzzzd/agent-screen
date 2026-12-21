@@ -78,7 +78,7 @@ The pull request template asks what changed and why, how you checked it, and whe
 
 ### Before and after
 
-A pull request that changes `apps/{macos,linux,windows}/{src/ui,assets}` or `crates/ui/{src,assets}` shows the change. Fill in the template's table with a row per surface you changed:
+A pull request that changes `apps/{macos,linux,windows}/{src/ui,assets}`, `apps/macos/resources/{AppIcon.icon/**,AppIcon.icns,Assets.car}`, or `crates/ui/{src,assets}` shows the change. Fill in the template's table with a row per surface you changed:
 
 ```markdown
 | Surface | Before | After |

@@ -24,8 +24,10 @@ apps/{macos,linux,windows} or crates/{mcp,model,store,ui,colorsync}. -->
 
 ## Before and after
 
-<!-- A change under apps/{macos,linux,windows}/{src/ui,assets} or crates/ui/{src,assets} needs a row per
-surface you changed. Drag each PNG into its cell, or attach it with
+<!-- A change under apps/{macos,linux,windows}/{src/ui,assets},
+apps/macos/resources/{AppIcon.icon/**,AppIcon.icns,Assets.car}, or
+crates/ui/{src,assets} needs a row per surface you changed. Drag each PNG into
+its cell, or attach it with
 `gh pr edit <number> --body-file body.md --attach before.png --attach after.png`.
 Write new under Before for a surface that didn't exist. Delete this section
 when no UI file changed. -->
