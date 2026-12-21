@@ -285,6 +285,15 @@ fn same_display_release_and_reclaim_rejects_stale_resize() {
 #[test]
 fn partial_claim_failure_returns_terminal_done_instead_of_fallback() {
     let origins = two_origins();
+    let claim_on = |claims: &RefCell<Claims>, window: u32, display: u32| -> ClaimedMove {
+        let mut guard = claims.borrow_mut();
+        guard.claim(window, display);
+        let (d, generation) = guard.live_claim(window).expect("live claim");
+        ClaimedMove::Claim {
+            display: d,
+            generation,
+        }
+    };
 
     // 1. Partial provider failure (window 1 claimed, window 2 refused) returns
     // Done with failed count, never NotApplicable (so placement.rs will not
@@ -299,8 +308,7 @@ fn partial_claim_failure_returns_terminal_done_instead_of_fallback() {
         &|| true,
         |w| {
             if w == 1 {
-                claims.borrow_mut().claim(1, 3);
-                Ok(MoveClaim::Claim)
+                Ok(claim_on(&claims, 1, 3))
             } else {
                 Err("OmniWM refused window 2".into())
             }
@@ -317,16 +325,19 @@ fn partial_claim_failure_returns_terminal_done_instead_of_fallback() {
         })
     );
 
-    // 2. Partial MoveClaim::Leave after window 1 was claimed also terminates
+    // 2. Partial ClaimedMove::Leave after window 1 was claimed also terminates
     // with Done rather than falling back.
     let result = claim_batch_with(
         &origins,
         &|| true,
         |w| {
             if w == 1 {
-                Ok(MoveClaim::Claim)
+                Ok(ClaimedMove::Claim {
+                    display: 3,
+                    generation: 1,
+                })
             } else {
-                Ok(MoveClaim::Leave)
+                Ok(ClaimedMove::Leave)
             }
         },
         |w| claims.borrow().live_claim(w),
@@ -342,7 +353,7 @@ fn partial_claim_failure_returns_terminal_done_instead_of_fallback() {
     );
 
     // 3. Concurrent release of window 1 (UntilMoveEnds) during window 2's
-    // claim confirmation fails snapshot_live_claims and returns terminal Done.
+    // claim confirmation fails post-confirmation validation and returns Done.
     let mut claims = Claims::new();
     claims.add_display(3);
     claims.begin_move(1);
@@ -352,13 +363,13 @@ fn partial_claim_failure_returns_terminal_done_instead_of_fallback() {
         &origins,
         &|| true,
         |w| {
-            let mut guard = claims.borrow_mut();
-            guard.claim(w, 3);
+            let claimed = claim_on(&claims, w, 3);
             if w == 2 {
+                let mut guard = claims.borrow_mut();
                 assert!(guard.release(1));
                 assert_eq!(guard.display_of(1), Some(3));
             }
-            Ok(MoveClaim::Claim)
+            Ok(claimed)
         },
         |w| claims.borrow().live_claim(w),
     );
@@ -373,7 +384,7 @@ fn partial_claim_failure_returns_terminal_done_instead_of_fallback() {
     );
 
     // 4. First-window confirmation failure returns terminal Done; first-window
-    // MoveClaim::Leave (unclaimed target display, zero claims taken) is the
+    // ClaimedMove::Leave (unclaimed target display, zero claims taken) is the
     // only NotApplicable case.
     assert_eq!(
         claim_batch_with(
@@ -393,9 +404,84 @@ fn partial_claim_failure_returns_terminal_done_instead_of_fallback() {
         claim_batch_with(
             &origins,
             &|| true,
-            |_| Ok(MoveClaim::Leave),
+            |_| Ok(ClaimedMove::Leave),
             |_| unreachable!()
         ),
         ClaimedBatch::NotApplicable
+    );
+}
+
+#[test]
+fn same_display_reclaim_during_confirmation_returns_terminal_done_without_writes() {
+    let origins = two_origins();
+    let mut claims = Claims::new();
+    claims.add_display(3);
+    claims.begin_move(1);
+    claims.begin_move(2);
+    let claims = RefCell::new(claims);
+    let mut original_gen_1 = None;
+
+    // Window 1's claim_generation is captured atomically when window 1 is
+    // claimed. During window 2's confirmation wait, window 1 is released and
+    // reclaimed on the SAME display 3 (new generation). Post-confirmation
+    // validation detects the mismatch and terminates as BatchResult::Done with
+    // zero native or AX writes.
+    let claimed = claim_batch_with(
+        &origins,
+        &|| true,
+        |w| {
+            let claimed = {
+                let mut guard = claims.borrow_mut();
+                guard.claim(w, 3);
+                let (display, generation) = guard.live_claim(w).expect("live claim");
+                ClaimedMove::Claim {
+                    display,
+                    generation,
+                }
+            };
+            if w == 1 {
+                original_gen_1 = Some(claimed);
+            } else {
+                let mut guard = claims.borrow_mut();
+                assert!(guard.release(1));
+                guard.claim(1, 3);
+                let replaced = guard.live_claim(1).expect("reclaimed on same display");
+                assert_eq!(replaced.0, 3);
+                assert_ne!(
+                    Some(ClaimedMove::Claim {
+                        display: replaced.0,
+                        generation: replaced.1,
+                    }),
+                    original_gen_1
+                );
+            }
+            Ok(claimed)
+        },
+        |w| claims.borrow().live_claim(w),
+    );
+    let result = match claimed {
+        ClaimedBatch::Ready { display, expected } => BatchResult::Done(place(
+            Batch {
+                pid: PID,
+                origins: &origins,
+            },
+            &|| true,
+            |i| claims.borrow().live_claim(origins[i].window) == Some((display, expected[i])),
+            |_, _| unreachable!("native transaction must not run after reclaim during confirm"),
+            |_| unreachable!(),
+            |_, _| unreachable!("AX resize must not run after reclaim during confirm"),
+            |_| unreachable!("AX fallback must not run after reclaim during confirm"),
+        )),
+        ClaimedBatch::NotApplicable => BatchResult::NotApplicable,
+        ClaimedBatch::Done(outcome) => BatchResult::Done(outcome),
+    };
+    assert_eq!(
+        result,
+        BatchResult::Done(MoveAllOutcome {
+            moved: vec![],
+            failed: 2,
+            undescribed: 0,
+            cancelled: false,
+        })
     );
 }

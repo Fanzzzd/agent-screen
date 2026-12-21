@@ -1,16 +1,17 @@
 use super::{
     MoveAllOutcome, MoveError, finish_size, fit_into_if, fitted_frame, with_moves_direct_if,
 };
+use crate::mac::claims::ClaimedMove;
 use crate::mac::{app, app_turn, ax, cg, claims};
 use crate::model::Rect;
 use agent_screen_model::app_turn::What;
-use agent_screen_model::claims::MoveClaim;
 use agent_screen_model::open_menu::Listed;
 use agent_screen_model::stranding::usable_frame;
 use objc2_application_services::AXUIElement;
 use objc2_core_foundation::{CFBoolean, CGPoint, CGSize};
 use std::ffi::c_void;
 
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum BatchResult {
     /// Preconditions for hidden multi-window batching were not met before any
     /// claim was acquired; caller may run ordinary serial placement.
@@ -136,23 +137,6 @@ fn failed_batch(count: usize, still_valid: &dyn Fn() -> bool) -> MoveAllOutcome 
     }
 }
 
-fn snapshot_live_claims(
-    origins: &[Origin],
-    mut live_claim: impl FnMut(u32) -> Option<(u32, u64)>,
-) -> Option<(u32, Vec<u64>)> {
-    let mut display = None;
-    let mut generations = Vec::with_capacity(origins.len());
-    for origin in origins {
-        let (d, generation) = live_claim(origin.window)?;
-        if display.is_some_and(|first| first != d) {
-            return None;
-        }
-        display = Some(d);
-        generations.push(generation);
-    }
-    Some((display?, generations))
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum ClaimedBatch {
     Ready { display: u32, expected: Vec<u64> },
@@ -163,17 +147,28 @@ enum ClaimedBatch {
 fn claim_batch_with(
     origins: &[Origin],
     still_valid: &dyn Fn() -> bool,
-    mut claim_window: impl FnMut(u32) -> Result<MoveClaim, String>,
-    live_claim: impl FnMut(u32) -> Option<(u32, u64)>,
+    mut claim_window: impl FnMut(u32) -> Result<ClaimedMove, String>,
+    mut live_claim: impl FnMut(u32) -> Option<(u32, u64)>,
 ) -> ClaimedBatch {
+    let mut display = None;
+    let mut expected = Vec::with_capacity(origins.len());
     for (index, origin) in origins.iter().enumerate() {
         if !still_valid() {
             return ClaimedBatch::Done(cancelled());
         }
         match claim_window(origin.window) {
-            Ok(MoveClaim::Claim) => {}
-            Ok(MoveClaim::Leave) if index == 0 => return ClaimedBatch::NotApplicable,
-            Ok(MoveClaim::Leave | MoveClaim::Refuse) | Err(_) => {
+            Ok(ClaimedMove::Claim {
+                display: claimed_display,
+                generation,
+            }) => {
+                if display.is_some_and(|first| first != claimed_display) {
+                    return ClaimedBatch::Done(failed_batch(origins.len(), still_valid));
+                }
+                display = Some(claimed_display);
+                expected.push(generation);
+            }
+            Ok(ClaimedMove::Leave) if index == 0 => return ClaimedBatch::NotApplicable,
+            Ok(ClaimedMove::Leave | ClaimedMove::Refuse) | Err(_) => {
                 return ClaimedBatch::Done(failed_batch(origins.len(), still_valid));
             }
         }
@@ -181,9 +176,17 @@ fn claim_batch_with(
     if !still_valid() {
         return ClaimedBatch::Done(cancelled());
     }
-    match snapshot_live_claims(origins, live_claim) {
-        Some((display, expected)) => ClaimedBatch::Ready { display, expected },
-        None => ClaimedBatch::Done(failed_batch(origins.len(), still_valid)),
+    let Some(display) = display else {
+        return ClaimedBatch::Done(failed_batch(origins.len(), still_valid));
+    };
+    let all_intact = origins
+        .iter()
+        .zip(&expected)
+        .all(|(origin, &generation)| live_claim(origin.window) == Some((display, generation)));
+    if all_intact {
+        ClaimedBatch::Ready { display, expected }
+    } else {
+        ClaimedBatch::Done(failed_batch(origins.len(), still_valid))
     }
 }
 
@@ -191,7 +194,7 @@ fn claim_batch(origins: &[Origin], bounds: Rect, still_valid: &dyn Fn() -> bool)
     claim_batch_with(
         origins,
         still_valid,
-        |window| claims::moving_into(window, bounds),
+        |window| claims::moving_into_claimed(window, bounds),
         claims::live_claim,
     )
 }
