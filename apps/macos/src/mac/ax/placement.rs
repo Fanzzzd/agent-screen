@@ -105,14 +105,61 @@ pub(crate) fn move_into_if(
     move_element_into_if(&window, bounds, &still_valid)
 }
 
-/// Move every window of `pid` into `bounds`; the ids of those moved.
-pub(crate) fn move_all_into(pid: i32, bounds: Rect) -> Vec<u32> {
-    elements_attribute(&application(pid), "AXWindows")
+/// Outcome of moving every eligible `AXWindow` of a process into `bounds`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MoveAllOutcome {
+    /// Window IDs of eligible `AXWindow` elements that moved successfully.
+    pub(crate) moved: Vec<u32>,
+    /// Eligible `AXWindow` elements whose move failed or lacked a window ID.
+    pub(crate) failed: usize,
+    /// True when `still_valid()` turned false and cancelled placement.
+    pub(crate) cancelled: bool,
+}
+
+/// Move every window of `pid` into `bounds`, re-checking `still_valid()` before
+/// each window and before each AX write so an ended display or Takeover never
+/// moves a window.
+pub(crate) fn move_all_into_if(
+    pid: i32,
+    bounds: Rect,
+    still_valid: &dyn Fn() -> bool,
+) -> MoveAllOutcome {
+    if !still_valid() {
+        return MoveAllOutcome {
+            cancelled: true,
+            ..MoveAllOutcome::default()
+        };
+    }
+    let mut outcome = MoveAllOutcome::default();
+    for w in elements_attribute(&application(pid), "AXWindows")
         .iter()
         .filter(|w| string_attribute(w, "AXRole").as_deref() == Some("AXWindow"))
-        .filter(|w| move_element_into(w, bounds).is_ok())
-        .filter_map(|w| window_id(w))
-        .collect()
+    {
+        if !still_valid() {
+            outcome.cancelled = true;
+            break;
+        }
+        match move_element_into_if(w, bounds, still_valid) {
+            Ok(()) => match window_id(w) {
+                Some(id) => outcome.moved.push(id),
+                None => outcome.failed += 1,
+            },
+            Err(MoveError::Cancelled) => {
+                outcome.cancelled = true;
+                break;
+            }
+            Err(MoveError::ClaimNotApplied(_)) => {
+                outcome.failed += 1;
+                if crate::mac::claims::confirm_deadline()
+                    .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                {
+                    break;
+                }
+            }
+            Err(_) => outcome.failed += 1,
+        }
+    }
+    outcome
 }
 
 /// Center a window element inside `bounds`, shrunk to fit, unless a pop-up

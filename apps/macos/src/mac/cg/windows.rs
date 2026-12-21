@@ -328,19 +328,50 @@ pub(crate) fn windows_of(pid: i32) -> Vec<WindowInfo> {
     window_list_where(CGWindowListOption::OptionAll, 0, |p, _, _| p == pid)
 }
 
+/// Whether `pid` currently has any normal layer-0 window larger than 40×40 points
+/// in WindowServer (hidden or on screen).
+pub(crate) fn has_normal_window(pid: i32) -> bool {
+    windows_of(pid)
+        .into_iter()
+        .any(|w| w.layer == 0 && w.bounds.width > 40.0 && w.bounds.height > 40.0)
+}
+
+/// Pure check that every moved Accessibility window id appears in WindowServer
+/// with a non-empty frame centered inside `bounds`, and at least one is a normal
+/// layer-0 window larger than 40×40 points.
+pub(crate) fn all_windows_in_frames(
+    ids: &[u32],
+    windows: &[(u32, i64, Rect)],
+    bounds: Rect,
+) -> bool {
+    if ids.is_empty() {
+        return false;
+    }
+    let mut saw_normal = false;
+    for &id in ids {
+        let Some(&(_, layer, frame)) = windows.iter().find(|&&(wid, _, _)| wid == id) else {
+            return false;
+        };
+        if frame.width <= 0.0 || frame.height <= 0.0 || !bounds.contains(frame.mid()) {
+            return false;
+        }
+        if layer == 0 && frame.width > 40.0 && frame.height > 40.0 {
+            saw_normal = true;
+        }
+    }
+    saw_normal
+}
+
 /// Whether every normal Accessibility window that was moved is centered in
 /// `bounds`, read from WindowServer frames which include a hidden app's
 /// windows. AppKit can also list untitled helper windows that are not
 /// Accessibility windows and cannot be placed with the app's real windows.
 pub(crate) fn ax_windows_in(pid: i32, bounds: Rect, ids: &[u32]) -> bool {
-    let mut windows = windows_of(pid)
+    let frames: Vec<(u32, i64, Rect)> = windows_of(pid)
         .into_iter()
-        .filter(|w| w.layer == 0 && w.bounds.width > 40.0 && w.bounds.height > 40.0)
-        .filter(|w| ids.contains(&w.target.window_id));
-    let Some(first) = windows.next() else {
-        return false;
-    };
-    bounds.contains(first.bounds.mid()) && windows.all(|w| bounds.contains(w.bounds.mid()))
+        .map(|w| (w.target.window_id, w.layer, w.bounds))
+        .collect();
+    all_windows_in_frames(ids, &frames, bounds)
 }
 
 /// Every window, on screen or not, desktop elements left out. WindowServer

@@ -271,6 +271,7 @@ fn clean_up_after_last_launch() {
     mac::display::restore_connect_policy();
     // One killed, or crashed past the panic hook, left its claim file.
     mac::aerospace::claims::sweep_dead();
+    mac::omniwm::sweep_dead();
     // A crash, or a quit that wasn't clean, of the last launch: the crash
     // card offers to report it.
     crash::at_launch();

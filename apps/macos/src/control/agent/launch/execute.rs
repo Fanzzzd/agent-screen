@@ -1,7 +1,8 @@
 //! Starts or finds the target process and arms its window catch.
 
 use super::first_window::{
-    Placement, hide_while_starting, launch_recovery, reserve_launch_windows, show_on_display,
+    ColdLaunchAction, Placement, ShowOnDisplay, ValidityCheck, cold_launch_action,
+    hide_while_starting, launch_recovery, reserve_launch_windows, show_on_display,
 };
 use super::open_window::open_window;
 use super::running::{note_launching, spawn_piped_browser, unclaim_and_already_running};
@@ -143,10 +144,12 @@ pub(super) async fn launch_now(
     if !s.was_running {
         claim_cold_start(core, id, pid, start, cx);
     }
+    let still_valid = validity_guard(core, id, cx);
     // NSApp.activate can unhide a launching app while a provider wait or the
     // catch is still pending. Start hiding before waiting for admission.
     let hide = !s.was_running && !windowless;
-    let mut hide_guard = hide.then(|| hide_while_starting(pid, cx));
+    let mut hide_guard =
+        hide.then(|| hide_while_starting(pid, std::sync::Arc::clone(&still_valid), cx));
     // The process is known now; a window from `open` may already exist, but
     // hidden. The provider's owner reservation covers windows created from
     // here on, and the exact-window claim still gates moving any window. A
@@ -174,6 +177,7 @@ pub(super) async fn launch_now(
         asked_for_window: s.asked_for_window,
         bounds: s.bounds,
         pid,
+        still_valid: std::sync::Arc::clone(&still_valid),
     };
     let catch = catching.run(catch, cx).await;
     tracing::debug!(
@@ -190,19 +194,36 @@ pub(super) async fn launch_now(
     // Started hidden: once its windows sit on the display, show them there.
     if !s.was_running && !windowless {
         let placement = show_on_display(
-            pid,
-            s.bounds,
-            s.catcher.id,
-            s.before.clone(),
-            s.catcher.tabs.clone(),
+            ShowOnDisplay {
+                pid,
+                bounds: s.bounds,
+                display: s.catcher.id,
+                before: s.before.clone(),
+                tabs: s.catcher.tabs.clone(),
+                attempts: super::first_window::PLACEMENT_ATTEMPTS,
+                budget: super::first_window::PLACEMENT_BUDGET,
+            },
             hide_guard.take(),
+            std::sync::Arc::clone(&still_valid),
             cx,
-            super::first_window::PLACEMENT_ATTEMPTS,
         )
         .await;
-        if placement == Placement::Incomplete {
-            let detail = "Agent Screen could not place its windows on the display after retrying";
-            return Err(ControlError::failed(launch_recovery(name, detail, true)));
+        if matches!(placement, Placement::Incomplete { .. }) {
+            let check = std::sync::Arc::clone(&still_valid);
+            off(cx, move || {
+                let provider_confirmation = crate::mac::claims::requires_confirmation();
+                let has_unplaced = cg::has_normal_window(pid);
+                if let ColdLaunchAction::Continue { unhide: true } =
+                    cold_launch_action(false, placement, provider_confirmation, has_unplaced)
+                    && check()
+                {
+                    app::unhide(pid);
+                }
+            })
+            .await;
+            tracing::debug!(
+                "launch: {name} (pid {pid}) had no confirmed window after initial placement; continuing to open_window"
+            );
         }
     }
 
@@ -514,6 +535,23 @@ impl PidSearch<'_> {
     }
 }
 
+fn validity_guard(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncApp) -> ValidityCheck {
+    let guards = core.update(cx, |c, _| {
+        let d = c.displays.get(id)?;
+        let lifetime = d.lifetime;
+        if d.takeover || !c.displays.is_same_live_display(id, lifetime) {
+            return None;
+        }
+        Some((c.live_flag(id, lifetime)?, c.forwarder(id)))
+    });
+    match guards {
+        Some((live_flag, forwarder)) => std::sync::Arc::new(move || {
+            live_flag.load(std::sync::atomic::Ordering::Acquire) && !forwarder.agent_stopped()
+        }),
+        None => std::sync::Arc::new(|| false),
+    }
+}
+
 fn claim_cold_start(
     core: &Entity<Core>,
     id: DisplayId,
@@ -545,6 +583,7 @@ struct Catching<'a> {
     asked_for_window: bool,
     bounds: crate::model::Rect,
     pid: i32,
+    still_valid: ValidityCheck,
 }
 
 impl Catching<'_> {
@@ -556,8 +595,10 @@ impl Catching<'_> {
         let (pid, bounds, hide, asked_for_window) =
             (self.pid, self.bounds, self.hide, self.asked_for_window);
         let id = self.catcher.id;
+        let deadline = Instant::now() + super::first_window::PLACEMENT_BUDGET;
         for _ in 0..100 {
             if catch.is_some()
+                || !(self.still_valid)()
                 || self.single_instance_risk && off(cx, self.process_origin.quit_check(pid)).await
             {
                 break;
@@ -565,8 +606,13 @@ impl Catching<'_> {
             catch = self.catcher.start(pid).await;
             let seen = self.before.clone();
             let tabs = self.catcher.tabs.clone();
+            let check = std::sync::Arc::clone(&self.still_valid);
             cx.background_executor()
                 .spawn(async move {
+                    if !check() {
+                        return;
+                    }
+                    let _budget = crate::mac::claims::confirm_before(deadline);
                     if hide && !app::is_hidden(pid) {
                         app::hide(pid);
                     }
@@ -576,11 +622,17 @@ impl Catching<'_> {
                         for window_id in cg::on_screen_ids_where(|p, layer, bounds| {
                             p == pid && layer == 0 && bounds.width > 40.0 && bounds.height > 40.0
                         }) {
+                            if !check() || Instant::now() >= deadline {
+                                break;
+                            }
                             if !seen.contains(&window_id)
                                 && !tabs.blocks(WindowTarget { pid, window_id })
                                 && crate::mac::claims::claim(window_id, id)
-                                && let Err(e) =
-                                    ax::move_into(WindowTarget { pid, window_id }, bounds)
+                                && let Err(e) = ax::move_into_if(
+                                    WindowTarget { pid, window_id },
+                                    bounds,
+                                    &*check,
+                                )
                             {
                                 tracing::debug!("launch: couldn't move window {window_id} of pid {pid} into place: {e:?}");
                             }

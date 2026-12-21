@@ -70,6 +70,35 @@ fn online() -> Vec<(u32, crate::model::Rect)> {
 thread_local! {
     /// Set while this thread returns a window to the user (`returning`).
     static RETURNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Optional overall deadline capping provider confirmation waits on this thread.
+    static CONFIRM_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether any active claim provider requires window acknowledgement before a move.
+pub(crate) fn requires_confirmation() -> bool {
+    providers::requires_confirmation()
+}
+
+/// Active per-thread deadline cap for provider acknowledgement waits, if any.
+pub(crate) fn confirm_deadline() -> Option<Instant> {
+    CONFIRM_DEADLINE.get()
+}
+
+/// Cap provider acknowledgement waits on this thread at `deadline` (never extending
+/// an existing tighter deadline). Restored when the returned guard drops.
+pub(crate) fn confirm_before(deadline: Instant) -> ConfirmDeadline {
+    let previous = CONFIRM_DEADLINE.get();
+    let effective = previous.map_or(deadline, |existing| existing.min(deadline));
+    CONFIRM_DEADLINE.set(Some(effective));
+    ConfirmDeadline(previous)
+}
+
+pub(crate) struct ConfirmDeadline(Option<Instant>);
+
+impl Drop for ConfirmDeadline {
+    fn drop(&mut self) {
+        CONFIRM_DEADLINE.set(self.0);
+    }
 }
 
 /// While the guard lives, the moves this thread makes return windows to

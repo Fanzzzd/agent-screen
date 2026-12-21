@@ -1,17 +1,24 @@
+use super::fs::{ack_path, claim_path};
 use super::*;
+use agent_screen_model::inventory::{AGENT_PRODUCT, AGENT_VENDOR};
 use agent_screen_model::omniwm_claims::{
-    Acknowledgement, ClaimDocument, DisplayClaim, DisplayReservation, SkippedResource, WindowClaim,
-    WindowOwnerReservation,
+    Acknowledgement, ClaimDocument, DisplayClaim, DisplayReservation, PROTOCOL, SkippedResource,
+    VERSION, WindowClaim, WindowOwnerReservation,
 };
 use std::cell::Cell;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 fn root() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
-    fs_err::create_dir_all(root.path().join("v1/claims")).unwrap();
-    fs_err::create_dir_all(root.path().join("v1/acks")).unwrap();
+    fs_err::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    for rel in ["v1", "v1/claims", "v1/acks"] {
+        let dir = root.path().join(rel);
+        fs_err::create_dir_all(&dir).unwrap();
+        fs_err::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     fs_err::write(
         root.path().join("capability.json"),
         r#"{"protocol":"omniwm.external-claims","versions":[1],
@@ -44,9 +51,17 @@ fn write_ack(root: &Path, id: &str, document: &ClaimDocument, skipped: Vec<Skipp
 fn a_capability_without_a_running_provider_does_not_gate_actions() {
     let root = root();
     let capability = read_capability(root.path()).unwrap();
-    assert!(!provider_available(Some(&capability), false));
-    assert!(provider_available(Some(&capability), true));
-    assert!(!provider_available(None, true));
+    assert!(!provider_available_with(Some(&capability), || false));
+    assert!(provider_available_with(Some(&capability), || true));
+    let checked_running = Cell::new(false);
+    assert!(!provider_available_with(None, || {
+        checked_running.set(true);
+        true
+    }));
+    assert!(
+        !checked_running.get(),
+        "available() must check capability before running-app lookup"
+    );
     assert_eq!(provider_status(Some(capability), false), None);
     assert_eq!(provider_status(None, true), Some(Status::Off));
 }
@@ -349,8 +364,8 @@ fn a_reservation_waits_for_an_ack_then_confirms_with_id_and_uuid() {
         first.display_reservations,
         vec![DisplayReservation {
             token: reservation.token().into(),
-            vendor_id: 0x5353,
-            product_id: 1,
+            vendor_id: AGENT_VENDOR,
+            product_id: AGENT_PRODUCT,
             serial_number: 32,
             name: "Agent Screen 1 7C4BE19A".into(),
         }]
@@ -457,8 +472,8 @@ fn a_skipped_main_display_refuses_the_display_wait() {
         let mut client = publisher.state.lock();
         client.desired.reservations.push(DisplayReservation {
             token: "TOKEN".into(),
-            vendor_id: 0x5353,
-            product_id: 1,
+            vendor_id: AGENT_VENDOR,
+            product_id: AGENT_PRODUCT,
             serial_number: 32,
             name: "Agent Screen 1 TOKEN".into(),
         });

@@ -207,6 +207,9 @@ pub(in crate::control::agent) fn watch_cold_start(
 ) {
     use agent_screen_model::new_window::{Step, Tick, retries_catch, step};
     let core = core.clone();
+    let Some(lifetime) = core.read_with(cx, |c, _| c.displays.live_generation(id)) else {
+        return;
+    };
     let bounds = cg::display_bounds(id);
     cx.spawn(async move |cx: &mut AsyncApp| {
         // Each window the app didn't describe yet: what was known as it
@@ -217,10 +220,10 @@ pub(in crate::control::agent) fn watch_cold_start(
             cx.background_executor()
                 .timer(Duration::from_millis(150))
                 .await;
-            let started = takes_windows(&core, id, cx)
-                && core.read_with(cx, |c, _| {
-                    c.displays.get(id).is_some_and(|d| d.started.contains(&pid))
-                });
+            let started = core.read_with(cx, |c, _| {
+                c.displays.is_same_live_display(id, lifetime)
+                    && c.displays.get(id).is_some_and(|d| d.started.contains(&pid))
+            });
             let hidden = off(cx, move || app::is_hidden(pid)).await;
             // Only asked when it would move the hidden app's windows. A real
             // user action since the launch also makes its hidden state theirs.
@@ -252,7 +255,8 @@ pub(in crate::control::agent) fn watch_cold_start(
                     return;
                 }
                 Step::Recover => {
-                    recover_hidden_app(&core, id, pid, launched_at, seen.clone(), cx).await;
+                    recover_hidden_app(&core, id, lifetime, pid, launched_at, seen.clone(), cx)
+                        .await;
                     return;
                 }
                 Step::GiveUp => {
@@ -269,16 +273,7 @@ pub(in crate::control::agent) fn watch_cold_start(
                 }
                 // Its windows are listed nowhere: move them in, then show.
                 Step::ShowHidden => {
-                    off(cx, move || {
-                        let moved = ax::move_all_into(pid, bounds);
-                        // AX reports its write before WindowServer lists the
-                        // new frame. Show the app only once the windows it can
-                        // move are on the display.
-                        if !moved.is_empty() && cg::ax_windows_in(pid, bounds, &moved) {
-                            app::unhide(pid);
-                        }
-                    })
-                    .await;
+                    show_hidden_if_valid(&core, id, lifetime, pid, bounds, launched_at, cx).await;
                     continue;
                 }
                 Step::Skip => continue,
@@ -342,14 +337,78 @@ fn hidden_recovery_windows(pid: i32) -> Vec<u32> {
     hidden
 }
 
+async fn show_hidden_if_valid(
+    core: &Entity<Core>,
+    id: DisplayId,
+    lifetime: u64,
+    pid: i32,
+    bounds: Rect,
+    launched_at: Instant,
+    cx: &mut AsyncApp,
+) {
+    let Some(still_valid) = recovery_validity(core, id, lifetime, pid, launched_at, cx) else {
+        return;
+    };
+    let deadline = Instant::now() + super::first_window::RECOVERY_PLACEMENT_BUDGET;
+    off(cx, move || {
+        if !still_valid() {
+            return;
+        }
+        let _budget = crate::mac::claims::confirm_before(deadline);
+        let outcome = ax::move_all_into_if(pid, bounds, &*still_valid);
+        // AX reports its write before WindowServer lists the new frame. Show
+        // the app only once every eligible window moved onto the display and
+        // ownership still holds.
+        if !outcome.cancelled
+            && outcome.failed == 0
+            && !outcome.moved.is_empty()
+            && cg::ax_windows_in(pid, bounds, &outcome.moved)
+            && still_valid()
+        {
+            app::unhide(pid);
+        }
+    })
+    .await;
+}
+
+fn recovery_validity(
+    core: &Entity<Core>,
+    id: DisplayId,
+    lifetime: u64,
+    pid: i32,
+    launched_at: Instant,
+    cx: &mut AsyncApp,
+) -> Option<super::first_window::ValidityCheck> {
+    let (live_flag, forwarder) = core.update(cx, |c, _| {
+        let d = c.displays.get(id)?;
+        if !c.displays.is_same_live_display(id, lifetime) || d.takeover || !d.started.contains(&pid)
+        {
+            return None;
+        }
+        Some((c.live_flag(id, lifetime)?, c.forwarder(id)))
+    })?;
+    if forwarder.agent_stopped() {
+        return None;
+    }
+    Some(std::sync::Arc::new(move || {
+        live_flag.load(std::sync::atomic::Ordering::Acquire)
+            && !forwarder.agent_stopped()
+            && !crate::mac::catch::user_acted_since(pid, launched_at)
+    }))
+}
+
 async fn recover_hidden_app(
     core: &Entity<Core>,
     id: DisplayId,
+    lifetime: u64,
     pid: i32,
     launched_at: Instant,
     seen: std::collections::HashSet<u32>,
     cx: &mut AsyncApp,
 ) {
+    if recovery_validity(core, id, lifetime, pid, launched_at, cx).is_none() {
+        return;
+    }
     let ids = off(cx, move || hidden_recovery_windows(pid)).await;
     if ids.is_empty() {
         tracing::info!("launch: pid {pid} is hidden with no recoverable window");
@@ -378,21 +437,47 @@ async fn recover_hidden_app(
             return;
         }
     }
-    let started = takes_windows(core, id, cx)
-        && core.read_with(cx, |c, _| {
-            c.displays.get(id).is_some_and(|d| d.started.contains(&pid))
-        });
-    if !started || !off(cx, move || app::is_hidden(pid)).await {
+    let Some(still_valid) = recovery_validity(core, id, lifetime, pid, launched_at, cx) else {
         return;
-    }
-    if off(cx, move || {
-        crate::mac::catch::user_acted_since(pid, launched_at)
-    })
-    .await
+    };
+    if !off(cx, move || app::is_hidden(pid)).await
+        || off(cx, move || {
+            crate::mac::catch::user_acted_since(pid, launched_at)
+        })
+        .await
     {
         return;
     }
+    tracing::info!(
+        "launch: pid {pid} is hidden at its placement deadline; placing windows {targets:?}"
+    );
+    let placed = super::first_window::show_on_display(
+        super::first_window::ShowOnDisplay {
+            pid,
+            bounds: cg::display_bounds(id),
+            display: id,
+            before: seen,
+            tabs: crate::mac::catch::TabGuard::default(),
+            attempts: super::first_window::RECOVERY_PLACEMENT_ATTEMPTS,
+            budget: super::first_window::RECOVERY_PLACEMENT_BUDGET,
+        },
+        None,
+        still_valid,
+        cx,
+    )
+    .await;
+    if placed == super::first_window::Placement::Cancelled {
+        return;
+    }
+    let pending = matches!(placed, super::first_window::Placement::Incomplete { .. });
     core.update(cx, |c, _| {
+        if !c.displays.is_same_live_display(id, lifetime)
+            || c.displays
+                .get(id)
+                .is_none_or(|d| d.takeover || !d.started.contains(&pid))
+        {
+            return;
+        }
         let origin = c.displays.adopted_origin(id, pid);
         for target in &targets {
             let recorded = c
@@ -403,33 +488,10 @@ async fn recover_hidden_app(
                 _ = c.displays.claim_on(id, *target, origin, None);
             }
             if let Some(d) = c.displays.get_mut(id) {
-                _ = d.set_pending_recovery(target.window_id, true);
+                _ = d.set_pending_recovery(target.window_id, pending);
             }
         }
     });
-    tracing::info!(
-        "launch: pid {pid} is hidden at its placement deadline; placing windows {targets:?}"
-    );
-    let placed = super::first_window::show_on_display(
-        pid,
-        cg::display_bounds(id),
-        id,
-        seen,
-        crate::mac::catch::TabGuard::default(),
-        None,
-        cx,
-        super::first_window::RECOVERY_PLACEMENT_ATTEMPTS,
-    )
-    .await;
-    if placed == super::first_window::Placement::Complete {
-        core.update(cx, |c, _| {
-            if let Some(d) = c.displays.get_mut(id) {
-                for target in &targets {
-                    _ = d.set_pending_recovery(target.window_id, false);
-                }
-            }
-        });
-    }
 }
 
 /// Check whether `document` is already shown in a pre-existing window; if not,

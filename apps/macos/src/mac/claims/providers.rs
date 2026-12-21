@@ -104,6 +104,12 @@ pub(super) fn publish(claims: &Claims) -> Result<(), String> {
     first_error.map_or(Ok(()), Err)
 }
 
+pub(super) fn requires_confirmation() -> bool {
+    PROVIDERS
+        .iter()
+        .any(|provider| provider.requires_confirmation())
+}
+
 pub(super) fn confirm_window(window: u32) -> Result<(), String> {
     confirm_window_with(&PROVIDERS, window)
 }
