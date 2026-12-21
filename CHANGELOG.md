@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.61 (2026-12-21)
+
+### Features
+
+- Agent Screen now supports OmniWM through OmniWM's **External Claims** setting (**Advanced** settings), without a helper app or AeroSpace installation. Agent Screen reserves each Agent Display before creating it, claims windows before moving them, keeps cold-launched apps hidden until their windows are confirmed on the Agent Display (with deadline recovery and `list_windows` recovery instructions for unresponsive apps), and releases claims when windows return or a display ends. AeroSpace claims continue to work independently alongside OmniWM.
+
+### Fixes
+
+- Local rebuilds of Agent Screen Dev could switch signing identities and make macOS ask for permissions again. Debug builds now reuse the installed Dev identity. Run `apps/macos/scripts/install.sh debug` to upgrade Dev. The installer leaves the existing app in place if the new signature is incompatible.
+- Agent Screen could hide a third-party display that shared its vendor ID. Displays with a different nonzero product ID now appear alongside your other screens.
+
+#### When phone setup stalled, you had to retype the error to ask for help. The Viewer now shows the next step first. Choose **Copy for agent** to copy a troubleshooting request without device identifiers or raw errors. Open **Details** to inspect the running build and copy the original message.
+
+If USB setup stops partway through preparing an iPhone, retrying now reuses every verified support file. Only missing or damaged files download again.
+
 ## 0.1.60 (2026-12-21)
 
 ### Features
