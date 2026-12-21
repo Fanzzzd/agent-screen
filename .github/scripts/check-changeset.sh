@@ -9,7 +9,7 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
-app_re='^(apps/(macos|linux|windows)|crates/(mcp|model|store|ui))/(src|resources|assets)/'
+app_re='^(apps/(macos|linux|windows)|crates/(mcp|model|store|ui|colorsync))/(src|resources|assets|native)/'
 note_re='^\.changeset/[^/]+\.md$'
 
 # Read every line first: an early exit would cut off the writer.

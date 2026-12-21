@@ -16,6 +16,9 @@ Fixes #
 
 ## Changeset
 
+<!-- Required for changes under src/, resources/, assets/ or native/ of
+apps/{macos,linux,windows} or crates/{mcp,model,store,ui,colorsync}. -->
+
 - [ ] Added as `.changeset/<slug>.md` (`default: patch`, `minor` or `major`), written for users
 - [ ] Not needed: users won't notice this change
 
