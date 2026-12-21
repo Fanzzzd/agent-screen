@@ -10,6 +10,7 @@
 
 use std::process::ExitCode;
 
+use agent_screen_model::model::DisplayRole;
 use agent_screen_tests::{
     Control, check, create_display_default as create, json, run_e2e_en, same_pt, sh, sleep_ms,
     trunc_u64,
@@ -23,7 +24,7 @@ fn main() -> ExitCode {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Shown {
     id: u64,
-    vendor: u32,
+    role: DisplayRole,
     x: f64,
     y: f64,
     width: f64,
@@ -53,10 +54,14 @@ print(d, CGDisplayVendorNumber(d), CGDisplayModelNumber(d), b.origin.x, b.origin
             let [id, vendor, model, x, y, width, height] = v[..] else {
                 return None;
             };
-            let closet = trunc_u64(vendor) == 0x4145 && trunc_u64(model) == 1;
-            (!closet).then_some(Shown {
+            let role = DisplayRole::from_hardware(
+                u32::try_from(trunc_u64(vendor)).ok()?,
+                u32::try_from(trunc_u64(model)).ok()?,
+                false,
+            );
+            (role != DisplayRole::Closet).then_some(Shown {
                 id: trunc_u64(id),
-                vendor: u32::try_from(trunc_u64(vendor)).ok()?,
+                role,
                 x,
                 y,
                 width,
@@ -71,7 +76,7 @@ fn test() -> Result<()> {
     let users: Vec<Shown> = before
         .iter()
         .copied()
-        .filter(|d| d.vendor != 0x5353)
+        .filter(|d| d.role == DisplayRole::User)
         .collect();
     let left = users.iter().map(|d| d.x).fold(f64::MAX, f64::min);
     let right = users.iter().map(|d| d.x + d.width).fold(f64::MIN, f64::max);

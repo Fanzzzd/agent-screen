@@ -16,7 +16,7 @@ pub(crate) use windows::{
     window_bounds, window_frames, window_ids_of, windows_of,
 };
 
-use crate::model::{DisplayId, Rect};
+use crate::model::{DisplayId, DisplayRole, Rect};
 use crate::num::{buffer_len_i32, millis, nonneg};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -229,19 +229,25 @@ pub(crate) fn online() -> Vec<DisplayId> {
     ids[..count as usize].to_vec()
 }
 
-/// Whether a display is one of Agent Screen's, from this app or another.
+fn hardware_role(id: DisplayId) -> DisplayRole {
+    agent_screen_model::inventory::hardware_role(CGDisplayVendorNumber(id), || {
+        CGDisplayModelNumber(id)
+    })
+}
+
+/// Whether a display matches Agent Screen's descriptor, from this app or another.
 pub(crate) fn is_agent_screen(id: DisplayId) -> bool {
-    CGDisplayVendorNumber(id) == 0x5353
+    hardware_role(id) == DisplayRole::Agent
 }
 
 /// Ownership classification only. Layout, capture and the independent e2e
 /// watcher keep using the actual hardware identity.
-pub(crate) fn window_display_role(id: DisplayId) -> crate::model::DisplayRole {
+pub(crate) fn window_display_role(id: DisplayId) -> DisplayRole {
     #[cfg(debug_assertions)]
     let simulated_user = debug_user_stage_slot().is_some_and(|(stage, _)| stage == id);
     #[cfg(not(debug_assertions))]
     let simulated_user = false;
-    crate::model::DisplayRole::from_hardware(
+    DisplayRole::from_hardware(
         CGDisplayVendorNumber(id),
         CGDisplayModelNumber(id),
         simulated_user,
@@ -305,7 +311,7 @@ pub(crate) fn is_builtin(id: DisplayId) -> bool {
 }
 
 pub(crate) fn is_closet(id: DisplayId) -> bool {
-    CGDisplayVendorNumber(id) == 0x4145 && CGDisplayModelNumber(id) == 1
+    hardware_role(id) == DisplayRole::Closet
 }
 
 /// A display's size in pixels, None when it isn't online.
@@ -330,14 +336,11 @@ pub(crate) fn screens() -> Vec<agent_screen_model::stranding::Screen> {
     active_displays()
         .into_iter()
         .chain(closets)
-        .map(|id| {
-            let (vendor, model) = vendor_model(id);
-            agent_screen_model::stranding::Screen {
-                id,
-                serial: serial(id),
-                bounds: display_bounds(id),
-                role: crate::model::DisplayRole::from_hardware(vendor, model, false),
-            }
+        .map(|id| agent_screen_model::stranding::Screen {
+            id,
+            serial: serial(id),
+            bounds: display_bounds(id),
+            role: hardware_role(id),
         })
         .collect()
 }
