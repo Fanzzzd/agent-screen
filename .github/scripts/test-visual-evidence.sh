@@ -23,9 +23,20 @@ b='https://github.com/user-attachments/assets/7d2e4f6a-2222-4b6c-8d9e-bbbbbbbbbb
 old='https://user-images.githubusercontent.com/12345/200000000-abcdef.png'
 priv='https://private-user-images.githubusercontent.com/12345/300000000-abcdef.png?jwt=eyJ0eXAi.x.y'
 ui='apps/macos/src/ui/settings.rs'
+macos_asset='apps/macos/assets/status/idle.svg'
+linux_ui='apps/linux/src/ui/viewer.rs'
+linux_asset='apps/linux/assets/icon.png'
+windows_ui='apps/windows/src/ui/app.rs'
+windows_asset='apps/windows/assets/icon.ico'
 shared_ui='crates/ui/src/button.rs'
 asset='crates/ui/assets/icons/pointer.svg'
 other='apps/macos/src/control/debug.rs
+apps/linux/src/control/mod.rs
+apps/linux/src/core/mod.rs
+apps/linux/src/web/http.rs
+apps/windows/src/control/mod.rs
+apps/windows/src/win/mod.rs
+apps/windows/scripts/package-beta.ps1
 crates/model/src/placement.rs
 docs/DEVELOPMENT.md'
 
@@ -42,7 +53,19 @@ expect "no UI file changed" pass "" "$other"
 expect "no file changed" pass "" ""
 expect "a UI-looking path elsewhere" pass "" "apps/website/src/ui/page.tsx
 apps/macos/src/uikit.rs
-docs/apps/macos/src/ui/x.md"
+apps/linux/src/uikit.rs
+apps/windows/src/uikit.rs
+docs/apps/macos/src/ui/x.md
+docs/apps/linux/src/ui/x.md
+docs/apps/windows/src/ui/x.md"
+
+# Each UI and asset root requires screenshots or Visual-exempt.
+for path in "$ui" "$macos_asset" "$linux_ui" "$linux_asset" \
+  "$windows_ui" "$windows_asset" "$shared_ui" "$asset"; do
+  expect "$path without screenshots" fail "" "$path"
+  expect "$path with screenshots" pass "$(table "![b]($a)" "![a]($b)")" "$path"
+  expect "$path with Visual-exempt" pass "Visual-exempt: refactors layout helpers without changing rendered pixels" "$path"
+done
 
 # Before and After.
 expect "markdown images" pass "$(table "![before]($a)" "![after]($b)")" "$ui"
@@ -180,5 +203,9 @@ expect "a UI file moved out of ui/" fail "" "apps/macos/src/viewer.rs
 apps/macos/src/ui/viewer.rs"
 expect "a UI file moved out of ui/, with screenshots" pass "$(table "![b]($a)" "![a]($b)")" "apps/macos/src/viewer.rs
 apps/macos/src/ui/viewer.rs"
+expect "a Linux UI file moved out of ui/" fail "" "apps/linux/src/viewer.rs
+apps/linux/src/ui/viewer.rs"
+expect "a Windows UI file moved out of ui/" fail "" "apps/windows/src/app.rs
+apps/windows/src/ui/app.rs"
 
 exit "$failed"
