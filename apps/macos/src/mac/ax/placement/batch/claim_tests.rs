@@ -1,0 +1,401 @@
+use super::tests::{PID, observed};
+use super::*;
+use agent_screen_model::claims::Claims;
+use std::cell::RefCell;
+
+fn two_origins() -> [Origin; 2] {
+    [1, 2].map(|window| Origin {
+        window,
+        point: CGPoint::new(-800.0, -500.0),
+    })
+}
+
+fn claimed_pair(origins: &[Origin; 2]) -> (RefCell<Claims>, Vec<(u32, u64)>) {
+    let mut claims = Claims::new();
+    claims.add_display(3);
+    for o in origins {
+        claims.begin_move(o.window);
+        claims.claim(o.window, 3);
+    }
+    let expected = origins
+        .iter()
+        .map(|o| claims.live_claim(o.window).expect("live claim"))
+        .collect();
+    (RefCell::new(claims), expected)
+}
+
+#[test]
+fn released_claim_until_move_ends_blocks_batch_submission_and_resize() {
+    let origins = two_origins();
+
+    // 1. Concurrent release before submission transitions window 1 to
+    // UntilMoveEnds: display_of still returns Some(3), yet live_claim blocks
+    // both batch submission and fallback movement for window 1.
+    let (claims, expected) = claimed_pair(&origins);
+    assert!(claims.borrow_mut().release(1));
+    assert_eq!(claims.borrow().display_of(1), Some(3));
+    assert_eq!(claims.borrow().live_claim(1), None);
+    let mut ax_called = Vec::new();
+    let outcome = place(
+        Batch {
+            pid: PID,
+            origins: &origins,
+        },
+        &|| true,
+        |i| claims.borrow().live_claim(origins[i].window) == Some(expected[i]),
+        |_, _| unreachable!("batch must not submit when a claim is UntilMoveEnds"),
+        |_| unreachable!(),
+        |_, _| unreachable!(),
+        |i| {
+            ax_called.push(origins[i].window);
+            Ok(())
+        },
+    );
+    assert_eq!(ax_called, vec![2]);
+    assert_eq!(
+        outcome,
+        MoveAllOutcome {
+            moved: vec![2],
+            failed: 1,
+            undescribed: 0,
+            cancelled: false,
+        }
+    );
+
+    // 2. Concurrent release during native ownership checks fails the pre-commit
+    // callback so the transaction is discarded instead of committed.
+    let (claims, expected) = claimed_pair(&origins);
+    let mut committed = false;
+    let mut ax_called = Vec::new();
+    let outcome = place(
+        Batch {
+            pid: PID,
+            origins: &origins,
+        },
+        &|| true,
+        |i| claims.borrow().live_claim(origins[i].window) == Some(expected[i]),
+        |_moves, can_commit| {
+            assert!(claims.borrow_mut().release(1));
+            assert_eq!(claims.borrow().display_of(1), Some(3));
+            if !can_commit() {
+                return false;
+            }
+            committed = true;
+            true
+        },
+        |_| unreachable!(),
+        |_, _| unreachable!(),
+        |i| {
+            ax_called.push(origins[i].window);
+            Ok(())
+        },
+    );
+    assert!(!committed);
+    assert_eq!(ax_called, vec![2]);
+    assert_eq!(
+        outcome,
+        MoveAllOutcome {
+            moved: vec![2],
+            failed: 1,
+            undescribed: 0,
+            cancelled: false,
+        }
+    );
+
+    // 3. Concurrent release after commit and before post-move resize blocks
+    // resize for the released window without failing the still-claimed sibling.
+    let (claims, expected) = claimed_pair(&origins);
+    let resized = RefCell::new(Vec::new());
+    let outcome = place(
+        Batch {
+            pid: PID,
+            origins: &origins,
+        },
+        &|| true,
+        |i| claims.borrow().live_claim(origins[i].window) == Some(expected[i]),
+        |_, can_commit| can_commit(),
+        |i| {
+            if i == 0 {
+                assert!(claims.borrow_mut().release(1));
+                assert_eq!(claims.borrow().display_of(1), Some(3));
+                assert_eq!(claims.borrow().live_claim(1), None);
+            }
+            Some(observed(origins[i].window))
+        },
+        |i, _| {
+            resized.borrow_mut().push(origins[i].window);
+            Ok(())
+        },
+        |_| unreachable!(),
+    );
+    assert_eq!(*resized.borrow(), vec![2]);
+    assert_eq!(
+        outcome,
+        MoveAllOutcome {
+            moved: vec![2],
+            failed: 1,
+            undescribed: 0,
+            cancelled: false,
+        }
+    );
+}
+
+#[test]
+fn same_display_release_and_reclaim_rejects_stale_serial_fallback() {
+    let origins = two_origins();
+
+    // 1. Same-display release + reclaim between batch failure and serial
+    // fallback AX write changes the claim generation even though the display
+    // stays 3, rejecting the stale AX write while a nested move on window 2
+    // keeps its original claim generation valid.
+    let (claims, expected) = claimed_pair(&origins);
+    let mut ax_writes = Vec::new();
+    let outcome = place(
+        Batch {
+            pid: PID,
+            origins: &origins,
+        },
+        &|| true,
+        |i| claims.borrow().live_claim(origins[i].window) == Some(expected[i]),
+        |_, _| {
+            let mut guard = claims.borrow_mut();
+            assert!(guard.release(1));
+            guard.claim(1, 3);
+            let reclaimed = guard.live_claim(1).expect("reclaimed on same display");
+            assert_eq!(reclaimed.0, 3);
+            assert_ne!(reclaimed.1, expected[0].1);
+            false
+        },
+        |_| unreachable!(),
+        |_, _| unreachable!(),
+        |i| {
+            let id = origins[i].window;
+            claims.borrow_mut().begin_move(id);
+            let allowed = claims.borrow().live_claim(id) == Some(expected[i]);
+            if allowed {
+                ax_writes.push(id);
+            }
+            claims.borrow_mut().end_move(id);
+            if allowed {
+                Ok(())
+            } else {
+                Err(MoveError::Cancelled)
+            }
+        },
+    );
+    assert_eq!(ax_writes, vec![2]);
+    assert_eq!(
+        outcome,
+        MoveAllOutcome {
+            moved: vec![2],
+            failed: 1,
+            undescribed: 0,
+            cancelled: false,
+        }
+    );
+
+    // 2. Same-display release + reclaim mid-serial-fallback (after entering
+    // fallback, before AXPosition) aborts the stale write via exact generation
+    // check inside the write guard.
+    let (claims, expected) = claimed_pair(&origins);
+    let mut ax_writes = Vec::new();
+    let outcome = place(
+        Batch {
+            pid: PID,
+            origins: &origins,
+        },
+        &|| true,
+        |i| claims.borrow().live_claim(origins[i].window) == Some(expected[i]),
+        |_, _| false,
+        |_| unreachable!(),
+        |_, _| unreachable!(),
+        |i| {
+            let id = origins[i].window;
+            claims.borrow_mut().begin_move(id);
+            if i == 0 {
+                let mut guard = claims.borrow_mut();
+                assert!(guard.release(1));
+                guard.claim(1, 3);
+            }
+            let allowed = claims.borrow().live_claim(id) == Some(expected[i]);
+            if allowed {
+                ax_writes.push(id);
+            }
+            claims.borrow_mut().end_move(id);
+            if allowed {
+                Ok(())
+            } else {
+                Err(MoveError::Cancelled)
+            }
+        },
+    );
+    assert_eq!(ax_writes, vec![2]);
+    assert_eq!(
+        outcome,
+        MoveAllOutcome {
+            moved: vec![2],
+            failed: 1,
+            undescribed: 0,
+            cancelled: false,
+        }
+    );
+}
+
+#[test]
+fn same_display_release_and_reclaim_rejects_stale_resize() {
+    let origins = two_origins();
+    let (claims, expected) = claimed_pair(&origins);
+    let resized = RefCell::new(Vec::new());
+    let outcome = place(
+        Batch {
+            pid: PID,
+            origins: &origins,
+        },
+        &|| true,
+        |i| claims.borrow().live_claim(origins[i].window) == Some(expected[i]),
+        |_, can_commit| can_commit(),
+        |i| {
+            if i == 0 {
+                let mut guard = claims.borrow_mut();
+                assert!(guard.release(1));
+                guard.claim(1, 3);
+                assert_eq!(guard.live_claim(1).map(|(d, _)| d), Some(3));
+                assert_ne!(guard.live_claim(1), Some(expected[0]));
+            }
+            Some(observed(origins[i].window))
+        },
+        |i, _| {
+            resized.borrow_mut().push(origins[i].window);
+            Ok(())
+        },
+        |_| unreachable!(),
+    );
+    assert_eq!(*resized.borrow(), vec![2]);
+    assert_eq!(
+        outcome,
+        MoveAllOutcome {
+            moved: vec![2],
+            failed: 1,
+            undescribed: 0,
+            cancelled: false,
+        }
+    );
+}
+
+#[test]
+fn partial_claim_failure_returns_terminal_done_instead_of_fallback() {
+    let origins = two_origins();
+
+    // 1. Partial provider failure (window 1 claimed, window 2 refused) returns
+    // Done with failed count, never NotApplicable (so placement.rs will not
+    // run unguarded serial reclaim).
+    let mut claims = Claims::new();
+    claims.add_display(3);
+    claims.begin_move(1);
+    claims.begin_move(2);
+    let claims = RefCell::new(claims);
+    let result = claim_batch_with(
+        &origins,
+        &|| true,
+        |w| {
+            if w == 1 {
+                claims.borrow_mut().claim(1, 3);
+                Ok(MoveClaim::Claim)
+            } else {
+                Err("OmniWM refused window 2".into())
+            }
+        },
+        |w| claims.borrow().live_claim(w),
+    );
+    assert_eq!(
+        result,
+        ClaimedBatch::Done(MoveAllOutcome {
+            moved: vec![],
+            failed: 2,
+            undescribed: 0,
+            cancelled: false,
+        })
+    );
+
+    // 2. Partial MoveClaim::Leave after window 1 was claimed also terminates
+    // with Done rather than falling back.
+    let result = claim_batch_with(
+        &origins,
+        &|| true,
+        |w| {
+            if w == 1 {
+                Ok(MoveClaim::Claim)
+            } else {
+                Ok(MoveClaim::Leave)
+            }
+        },
+        |w| claims.borrow().live_claim(w),
+    );
+    assert_eq!(
+        result,
+        ClaimedBatch::Done(MoveAllOutcome {
+            moved: vec![],
+            failed: 2,
+            undescribed: 0,
+            cancelled: false,
+        })
+    );
+
+    // 3. Concurrent release of window 1 (UntilMoveEnds) during window 2's
+    // claim confirmation fails snapshot_live_claims and returns terminal Done.
+    let mut claims = Claims::new();
+    claims.add_display(3);
+    claims.begin_move(1);
+    claims.begin_move(2);
+    let claims = RefCell::new(claims);
+    let result = claim_batch_with(
+        &origins,
+        &|| true,
+        |w| {
+            let mut guard = claims.borrow_mut();
+            guard.claim(w, 3);
+            if w == 2 {
+                assert!(guard.release(1));
+                assert_eq!(guard.display_of(1), Some(3));
+            }
+            Ok(MoveClaim::Claim)
+        },
+        |w| claims.borrow().live_claim(w),
+    );
+    assert_eq!(
+        result,
+        ClaimedBatch::Done(MoveAllOutcome {
+            moved: vec![],
+            failed: 2,
+            undescribed: 0,
+            cancelled: false,
+        })
+    );
+
+    // 4. First-window confirmation failure returns terminal Done; first-window
+    // MoveClaim::Leave (unclaimed target display, zero claims taken) is the
+    // only NotApplicable case.
+    assert_eq!(
+        claim_batch_with(
+            &origins,
+            &|| true,
+            |_| Err("timed out".into()),
+            |_| unreachable!()
+        ),
+        ClaimedBatch::Done(MoveAllOutcome {
+            moved: vec![],
+            failed: 2,
+            undescribed: 0,
+            cancelled: false,
+        })
+    );
+    assert_eq!(
+        claim_batch_with(
+            &origins,
+            &|| true,
+            |_| Ok(MoveClaim::Leave),
+            |_| unreachable!()
+        ),
+        ClaimedBatch::NotApplicable
+    );
+}

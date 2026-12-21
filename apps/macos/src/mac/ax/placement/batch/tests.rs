@@ -1,11 +1,10 @@
 use super::*;
-use agent_screen_model::claims::Claims;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::time::Instant;
 
-const PID: i32 = 42;
+pub(super) const PID: i32 = 42;
 
-fn observed(id: u32) -> (Listed, Rect) {
+pub(super) fn observed(id: u32) -> (Listed, Rect) {
     let bounds = Rect::new(-800.0, -500.0, 600.0, 400.0);
     (
         Listed {
@@ -364,138 +363,6 @@ fn cancellation_between_ownership_checks_and_commit_discards_transaction() {
             failed: 0,
             undescribed: 0,
             cancelled: true,
-        }
-    );
-}
-
-#[test]
-fn released_claim_until_move_ends_blocks_batch_submission_and_resize() {
-    let origins = [1, 2].map(|window| Origin {
-        window,
-        point: CGPoint::new(-800.0, -500.0),
-    });
-    let setup = || {
-        let mut claims = Claims::new();
-        claims.add_display(3);
-        for o in &origins {
-            claims.begin_move(o.window);
-            claims.claim(o.window, 3);
-        }
-        let expected: Vec<(u32, u64)> = origins
-            .iter()
-            .map(|o| claims.live_claim(o.window).expect("live claim"))
-            .collect();
-        (RefCell::new(claims), expected)
-    };
-
-    // 1. Concurrent release before submission transitions window 1 to
-    // UntilMoveEnds: display_of still returns Some(3), yet live_claim blocks
-    // both batch submission and fallback movement for window 1.
-    let (claims, expected) = setup();
-    assert!(claims.borrow_mut().release(1));
-    assert_eq!(claims.borrow().display_of(1), Some(3));
-    assert_eq!(claims.borrow().live_claim(1), None);
-    let mut ax_called = Vec::new();
-    let outcome = place(
-        Batch {
-            pid: PID,
-            origins: &origins,
-        },
-        &|| true,
-        |i| claims.borrow().live_claim(origins[i].window) == Some(expected[i]),
-        |_, _| unreachable!("batch must not submit when a claim is UntilMoveEnds"),
-        |_| unreachable!(),
-        |_, _| unreachable!(),
-        |i| {
-            ax_called.push(origins[i].window);
-            Ok(())
-        },
-    );
-    assert_eq!(ax_called, vec![2]);
-    assert_eq!(
-        outcome,
-        MoveAllOutcome {
-            moved: vec![2],
-            failed: 1,
-            undescribed: 0,
-            cancelled: false,
-        }
-    );
-
-    // 2. Concurrent release during native ownership checks fails the pre-commit
-    // callback so the transaction is discarded instead of committed.
-    let (claims, expected) = setup();
-    let mut committed = false;
-    let mut ax_called = Vec::new();
-    let outcome = place(
-        Batch {
-            pid: PID,
-            origins: &origins,
-        },
-        &|| true,
-        |i| claims.borrow().live_claim(origins[i].window) == Some(expected[i]),
-        |_moves, can_commit| {
-            assert!(claims.borrow_mut().release(1));
-            assert_eq!(claims.borrow().display_of(1), Some(3));
-            if !can_commit() {
-                return false;
-            }
-            committed = true;
-            true
-        },
-        |_| unreachable!(),
-        |_, _| unreachable!(),
-        |i| {
-            ax_called.push(origins[i].window);
-            Ok(())
-        },
-    );
-    assert!(!committed);
-    assert_eq!(ax_called, vec![2]);
-    assert_eq!(
-        outcome,
-        MoveAllOutcome {
-            moved: vec![2],
-            failed: 1,
-            undescribed: 0,
-            cancelled: false,
-        }
-    );
-
-    // 3. Concurrent release after commit and before post-move resize blocks
-    // resize for the released window without failing the still-claimed sibling.
-    let (claims, expected) = setup();
-    let resized = RefCell::new(Vec::new());
-    let outcome = place(
-        Batch {
-            pid: PID,
-            origins: &origins,
-        },
-        &|| true,
-        |i| claims.borrow().live_claim(origins[i].window) == Some(expected[i]),
-        |_, can_commit| can_commit(),
-        |i| {
-            if i == 0 {
-                assert!(claims.borrow_mut().release(1));
-                assert_eq!(claims.borrow().display_of(1), Some(3));
-                assert_eq!(claims.borrow().live_claim(1), None);
-            }
-            Some(observed(origins[i].window))
-        },
-        |i, _| {
-            resized.borrow_mut().push(origins[i].window);
-            Ok(())
-        },
-        |_| unreachable!(),
-    );
-    assert_eq!(*resized.borrow(), vec![2]);
-    assert_eq!(
-        outcome,
-        MoveAllOutcome {
-            moved: vec![2],
-            failed: 1,
-            undescribed: 0,
-            cancelled: false,
         }
     );
 }

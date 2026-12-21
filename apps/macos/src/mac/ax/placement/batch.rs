@@ -1,6 +1,5 @@
 use super::{
-    MoveAllOutcome, MoveError, finish_size, fitted_frame, move_element_into_if,
-    with_moves_direct_if,
+    MoveAllOutcome, MoveError, finish_size, fit_into_if, fitted_frame, with_moves_direct_if,
 };
 use crate::mac::{app, app_turn, ax, cg, claims};
 use crate::model::Rect;
@@ -11,6 +10,16 @@ use agent_screen_model::stranding::usable_frame;
 use objc2_application_services::AXUIElement;
 use objc2_core_foundation::{CFBoolean, CGPoint, CGSize};
 use std::ffi::c_void;
+
+pub(super) enum BatchResult {
+    /// Preconditions for hidden multi-window batching were not met before any
+    /// claim was acquired; caller may run ordinary serial placement.
+    NotApplicable,
+    /// Batch placement ran or terminated on cancellation, partial claim
+    /// failure, or lost live claim; caller must return this outcome directly
+    /// without falling back to unguarded serial reclaim.
+    Done(MoveAllOutcome),
+}
 
 #[repr(C)]
 struct Origin {
@@ -116,11 +125,25 @@ fn cancelled() -> MoveAllOutcome {
     }
 }
 
-fn snapshot_live_claims(origins: &[Origin]) -> Option<(u32, Vec<u64>)> {
+fn failed_batch(count: usize, still_valid: &dyn Fn() -> bool) -> MoveAllOutcome {
+    if still_valid() {
+        MoveAllOutcome {
+            failed: count,
+            ..MoveAllOutcome::default()
+        }
+    } else {
+        cancelled()
+    }
+}
+
+fn snapshot_live_claims(
+    origins: &[Origin],
+    mut live_claim: impl FnMut(u32) -> Option<(u32, u64)>,
+) -> Option<(u32, Vec<u64>)> {
     let mut display = None;
     let mut generations = Vec::with_capacity(origins.len());
     for origin in origins {
-        let (d, generation) = claims::live_claim(origin.window)?;
+        let (d, generation) = live_claim(origin.window)?;
         if display.is_some_and(|first| first != d) {
             return None;
         }
@@ -130,44 +153,47 @@ fn snapshot_live_claims(origins: &[Origin]) -> Option<(u32, Vec<u64>)> {
     Some((display?, generations))
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum ClaimedBatch {
     Ready { display: u32, expected: Vec<u64> },
-    Fallback,
+    NotApplicable,
     Done(MoveAllOutcome),
 }
 
-fn claim_batch(origins: &[Origin], bounds: Rect, still_valid: &dyn Fn() -> bool) -> ClaimedBatch {
-    for origin in origins {
+fn claim_batch_with(
+    origins: &[Origin],
+    still_valid: &dyn Fn() -> bool,
+    mut claim_window: impl FnMut(u32) -> Result<MoveClaim, String>,
+    live_claim: impl FnMut(u32) -> Option<(u32, u64)>,
+) -> ClaimedBatch {
+    for (index, origin) in origins.iter().enumerate() {
         if !still_valid() {
             return ClaimedBatch::Done(cancelled());
         }
-        match claims::moving_into(origin.window, bounds) {
+        match claim_window(origin.window) {
             Ok(MoveClaim::Claim) => {}
-            Ok(MoveClaim::Leave | MoveClaim::Refuse) => return ClaimedBatch::Fallback,
-            Err(_) => {
-                if claims::confirm_deadline()
-                    .is_some_and(|deadline| std::time::Instant::now() >= deadline)
-                {
-                    return ClaimedBatch::Done(MoveAllOutcome {
-                        failed: 1,
-                        ..MoveAllOutcome::default()
-                    });
-                }
-                return ClaimedBatch::Fallback;
+            Ok(MoveClaim::Leave) if index == 0 => return ClaimedBatch::NotApplicable,
+            Ok(MoveClaim::Leave | MoveClaim::Refuse) | Err(_) => {
+                return ClaimedBatch::Done(failed_batch(origins.len(), still_valid));
             }
         }
     }
     if !still_valid() {
         return ClaimedBatch::Done(cancelled());
     }
-    match snapshot_live_claims(origins) {
+    match snapshot_live_claims(origins, live_claim) {
         Some((display, expected)) => ClaimedBatch::Ready { display, expected },
-        None if still_valid() => ClaimedBatch::Done(MoveAllOutcome {
-            failed: origins.len(),
-            ..MoveAllOutcome::default()
-        }),
-        None => ClaimedBatch::Done(cancelled()),
+        None => ClaimedBatch::Done(failed_batch(origins.len(), still_valid)),
     }
+}
+
+fn claim_batch(origins: &[Origin], bounds: Rect, still_valid: &dyn Fn() -> bool) -> ClaimedBatch {
+    claim_batch_with(
+        origins,
+        still_valid,
+        |window| claims::moving_into(window, bounds),
+        claims::live_claim,
+    )
 }
 
 fn resize_fitted(
@@ -218,20 +244,24 @@ pub(super) fn move_hidden(
     bounds: Rect,
     windows: &[ax::Element],
     still_valid: &dyn Fn() -> bool,
-) -> Option<MoveAllOutcome> {
+) -> BatchResult {
     if !still_valid() {
-        return Some(cancelled());
+        return BatchResult::Done(cancelled());
     }
-    let layout = can_batch_hidden(pid, bounds, windows)?;
+    let Some(layout) = can_batch_hidden(pid, bounds, windows) else {
+        return BatchResult::NotApplicable;
+    };
     if !still_valid() {
-        return Some(cancelled());
+        return BatchResult::Done(cancelled());
     }
-    let origins = plan(pid, bounds, windows)?;
+    let Some(origins) = plan(pid, bounds, windows) else {
+        return BatchResult::NotApplicable;
+    };
     let _moving: Vec<_> = origins.iter().map(|o| claims::moving(o.window)).collect();
     let (display, expected) = match claim_batch(&origins, bounds, still_valid) {
         ClaimedBatch::Ready { display, expected } => (display, expected),
-        ClaimedBatch::Fallback => return None,
-        ClaimedBatch::Done(outcome) => return Some(outcome),
+        ClaimedBatch::NotApplicable => return BatchResult::NotApplicable,
+        ClaimedBatch::Done(outcome) => return BatchResult::Done(outcome),
     };
     let claim_live =
         |i: usize| claims::live_claim(origins[i].window) == Some((display, expected[i]));
@@ -246,17 +276,6 @@ pub(super) fn move_hidden(
     let valid = |i: usize| {
         current(i)
             && cg::listed(origins[i].window).is_none_or(|w| w.pid == pid)
-            && ax::is_trusted()
-            && !cg::screen_locked()
-    };
-    let serial_valid = |i: usize| {
-        let id = origins[i].window;
-        still_valid()
-            && owns(pid, id, &windows[i])
-            && claims::live_claim(id).is_some_and(|(d, _)| d == display)
-            && cg::display_change_state() == layout
-            && cg::display_bounds(display) == bounds
-            && cg::listed(id).is_none_or(|w| w.pid == pid)
             && ax::is_trusted()
             && !cg::screen_locked()
     };
@@ -304,12 +323,15 @@ pub(super) fn move_hidden(
         resize_fitted(&windows[i], bounds, frame, &|| valid(i))
     };
     let serial = |i: usize| {
-        if !current(i) {
+        let allowed = || valid(i);
+        if !allowed() {
             return Err(MoveError::Cancelled);
         }
-        move_element_into_if(&windows[i], bounds, &|| serial_valid(i))
+        with_moves_direct_if(&windows[i], None, &allowed, || {
+            fit_into_if(&windows[i], bounds, &allowed)
+        })
     };
-    Some(place(
+    BatchResult::Done(place(
         Batch {
             pid,
             origins: &origins,
@@ -411,5 +433,7 @@ fn confirmed(pid: i32, origin: &Origin, listed: Listed, frame: Rect) -> bool {
         && landed(frame)
 }
 
+#[cfg(test)]
+mod claim_tests;
 #[cfg(test)]
 mod tests;

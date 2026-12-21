@@ -153,8 +153,9 @@ pub(crate) fn move_all_into_if(
             ..MoveAllOutcome::default()
         };
     }
-    if let Some(outcome) = batch::move_hidden(pid, bounds, &windows, still_valid) {
-        return outcome;
+    match batch::move_hidden(pid, bounds, &windows, still_valid) {
+        batch::BatchResult::Done(outcome) => return outcome,
+        batch::BatchResult::NotApplicable => {}
     }
     let mut outcome = MoveAllOutcome::default();
     for w in windows {

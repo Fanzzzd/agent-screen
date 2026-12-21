@@ -55,6 +55,33 @@ fn live_claim_rejects_until_move_ends_while_display_of_keeps_protection() {
 }
 
 #[test]
+fn live_claim_survives_nested_moves_and_changes_on_same_display_reclaim() {
+    let mut claims = Claims::new();
+    claims.add_display(3);
+    claims.begin_move(7);
+    claims.claim(7, 3);
+    let (display, claim_gen) = claims.live_claim(7).expect("active claim");
+    assert_eq!(display, 3);
+    let move_gen = claims.generation_of(7).expect("move generation");
+
+    // Nested move (e.g. with_moves_direct_if during AX resize/fallback) bumps
+    // generation_of for stranding checks without invalidating live_claim.
+    claims.begin_move(7);
+    assert_eq!(claims.live_claim(7), Some((3, claim_gen)));
+    assert_ne!(claims.generation_of(7), Some(move_gen));
+    assert!(!claims.end_move(7));
+    assert_eq!(claims.live_claim(7), Some((3, claim_gen)));
+
+    // Release + reclaim on the same display assigns a strictly new claim generation.
+    assert!(claims.release(7));
+    assert_eq!(claims.live_claim(7), None);
+    claims.claim(7, 3);
+    let (reclaimed_display, reclaimed_gen) = claims.live_claim(7).expect("reclaimed");
+    assert_eq!(reclaimed_display, 3);
+    assert_ne!(reclaimed_gen, claim_gen);
+}
+
+#[test]
 fn a_display_going_takes_its_windows_claims_with_it() {
     let mut claims = Claims::default();
     claims.add_display(3);

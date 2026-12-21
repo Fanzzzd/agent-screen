@@ -25,7 +25,12 @@ enum Protection {
     Unclaimed,
     Claimed {
         display: u32,
+        /// Increments on `claim`, `begin_move`, and `end_move` so frame
+        /// observations across a move are treated as stale.
         generation: u64,
+        /// Unique per `claim()` call; unchanged across nested moves and cleared
+        /// on release or display removal.
+        claim_generation: u64,
     },
     UntilMoveEnds {
         display: u32,
@@ -105,6 +110,7 @@ impl Claims {
         state.protection = Protection::Claimed {
             display,
             generation: self.next_generation,
+            claim_generation: self.next_generation,
         };
         changed
     }
@@ -149,20 +155,25 @@ impl Claims {
     }
 
     /// The display with an active (non-released) claim on `window`, and its
-    /// generation. None when unclaimed or held only `UntilMoveEnds`.
+    /// `claim_generation` (unique per `claim()`, unchanged across nested moves).
+    /// None when unclaimed or held only `UntilMoveEnds`.
     pub fn live_claim(&self, window: u32) -> Option<(u32, u64)> {
         match self.windows.get(&window)?.protection {
             Protection::Claimed {
                 display,
-                generation,
-            } => Some((display, generation)),
+                claim_generation,
+                ..
+            } => Some((display, claim_generation)),
             Protection::Unclaimed | Protection::UntilMoveEnds { .. } => None,
         }
     }
 
     /// The generation of a window's claim, None when it isn't claimed.
     pub fn generation_of(&self, window: u32) -> Option<u64> {
-        self.live_claim(window).map(|(_, generation)| generation)
+        match self.windows.get(&window)?.protection {
+            Protection::Claimed { generation, .. } => Some(generation),
+            Protection::Unclaimed | Protection::UntilMoveEnds { .. } => None,
+        }
     }
 
     /// Claim generations in window-id order, only if the display protects
