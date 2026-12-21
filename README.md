@@ -24,7 +24,6 @@ Agents run your real apps on separate virtual displays while you keep using your
 
 [![Latest release](https://img.shields.io/github/v/release/Fanzzzd/agent-screen?label=release)](https://github.com/Fanzzzd/agent-screen/releases/latest)
 [![CI](https://github.com/Fanzzzd/agent-screen/actions/workflows/ci.yml/badge.svg)](https://github.com/Fanzzzd/agent-screen/actions/workflows/ci.yml)
-[![macOS 15 or later](https://img.shields.io/badge/macOS-15%2B-lightgrey)](#install)
 [![MIT license](https://img.shields.io/github/license/Fanzzzd/agent-screen)](LICENSE)
 
 </div>
@@ -35,7 +34,7 @@ brew trust fanzzzd/agent-screen
 brew install --cask agent-screen
 ```
 
-macOS 15 (Sequoia) or later · Or [download the notarized DMG](https://agentscreen.app/download) · Open Agent Screen and press **Connect All Detected** in Settings (see [Install](#install)).
+Or [download the notarized DMG](https://agentscreen.app/download) · Open Agent Screen and press **Connect All Detected** in Settings (see [Install](#install)).
 
 ![You work in your editor and spreadsheet while agents grab your pointer. Agent Screen moves each agent onto a display of its own, and your pointer stays put. One agent asks for help with a sign-in; you take over, sign in and hand it back.](docs/media/demo.gif)
 
@@ -82,7 +81,7 @@ With foreground computer use, your real mouse and keyboard are driven while an a
 
 ## Install
 
-1. **Install.** You can use the Homebrew commands above (`brew trust` authorizes third-party taps), or you can [download the notarized DMG](https://agentscreen.app/download) into `/Applications`. Sparkle updates the app by itself when the app is idle. If you choose **Nightly** in Settings (Updates), the app gets each build of `main` a few hours after it changes, the builds releases are promoted from; choose **Stable** there to go back at the next release.
+1. **Install.** Requires macOS 15 or later. You can use the Homebrew commands above (`brew trust` authorizes third-party taps), or you can [download the notarized DMG](https://agentscreen.app/download) into `/Applications`. Sparkle updates the app by itself when the app is idle. If you choose **Nightly** in Settings (Updates), the app gets each build of `main` a few hours after it changes, the builds releases are promoted from; choose **Stable** there to go back at the next release.
 
 2. **Grant permissions.** Open Agent Screen and allow **Accessibility** and **Screen & System Audio Recording**. macOS may separately ask about direct screen and audio access when capture starts. Agent Screen selects the Agent Display automatically, without the system window picker. Review that prompt yourself. If both permissions are on, leave them on.
 
@@ -153,7 +152,7 @@ If the focused window leaves an Agent Display, keyboard input stops until the ag
 
 ## Platforms and roadmap
 
-- **macOS (available now).** Ships today for macOS 15 or later.
+- **macOS (available now).** Available via Homebrew or notarized DMG; see [Install](#install).
 
 - **Linux (Beta).** Runs each agent in a headless Wayland compositor (`sway`) with private D-Bus/AT-SPI2 buses, Web Preview, and a GPUI Desktop Viewer on GNOME, KDE, Sway, Hyprland, and X11. See [docs/linux.md](docs/linux.md) for setup, architecture, and Beta limits.
 
@@ -161,7 +160,7 @@ If the focused window leaves an Agent Display, keyboard input stops until the ag
 
 ## Docs and development
 
-[CONTEXT.md](CONTEXT.md) (domain concepts) · [ARCHITECTURE.md](ARCHITECTURE.md) (architecture and trade-offs) · [docs/clients.md](docs/clients.md) (MCP clients) · [docs/linux.md](docs/linux.md) (Linux Beta) · [docs/aerospace.md](docs/aerospace.md) (AeroSpace) · [docs/REPORTING_BUGS.md](docs/REPORTING_BUGS.md) (troubleshooting) · [CHANGELOG.md](CHANGELOG.md) (releases)
+[CONTEXT.md](CONTEXT.md) (domain concepts) · [ARCHITECTURE.md](ARCHITECTURE.md) (architecture and trade-offs) · [docs/clients.md](docs/clients.md) (MCP clients) · [docs/linux.md](docs/linux.md) (Linux Beta) · [docs/aerospace.md](docs/aerospace.md) (AeroSpace) · [docs/REPORTING_BUGS.md](docs/REPORTING_BUGS.md) (troubleshooting) · [CHANGELOG.md](CHANGELOG.md) (releases) · [llms.txt](https://agentscreen.app/llms.txt) / [llms-full.txt](https://agentscreen.app/llms-full.txt) (LLM reference)
 
 If you build from source, you need Rust, and the script to run is `apps/macos/scripts/install.sh`. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
 
