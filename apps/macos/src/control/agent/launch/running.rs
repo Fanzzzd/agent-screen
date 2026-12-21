@@ -12,6 +12,46 @@ use crate::model::{DisplayId, Rect, WindowTarget};
 use gpui::{AsyncApp, Entity};
 use std::time::{Duration, Instant};
 
+pub(super) struct OpenOutcome {
+    pub(super) opening: Option<std::sync::mpsc::Receiver<bool>>,
+    pub(super) finished: Option<(bool, Instant)>,
+}
+
+impl OpenOutcome {
+    pub(super) fn failed(&mut self) -> bool {
+        if self.finished.is_none()
+            && let Some(Ok(ok)) = self
+                .opening
+                .as_ref()
+                .map(std::sync::mpsc::Receiver::try_recv)
+        {
+            self.finished = Some((ok, Instant::now()));
+        }
+        matches!(self.finished, Some((false, _)))
+    }
+}
+
+pub(super) struct ProcessOrigin {
+    pub(super) path: std::path::PathBuf,
+    pub(super) spawned: Option<i32>,
+    pub(super) only: Option<i32>,
+}
+
+impl ProcessOrigin {
+    pub(super) fn quit_check(&self, pid: i32) -> impl FnOnce() -> bool + 'static {
+        let path = self.path.clone();
+        let Self { spawned, only, .. } = *self;
+        move || {
+            let here = spawned == Some(pid);
+            let alive =
+                !here && only.is_none_or(|o| o == pid) && app::is_bundle_pid_running(pid, &path);
+            // SAFETY: `kill` with signal 0 only checks that the pid exists; it sends no signal and touches no memory.
+            let alive_by_signal = here && unsafe { libc::kill(pid, 0) } == 0;
+            agent_screen_model::launch::has_quit(here, alive_by_signal, alive)
+        }
+    }
+}
+
 /// The same, counted from when `open` returns: it returns once the app has
 /// the file.
 const OPENED_WINDOW_WAIT: Duration = Duration::from_millis(2000);

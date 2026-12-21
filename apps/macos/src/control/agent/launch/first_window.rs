@@ -1,12 +1,16 @@
 //! Claims and hiding for the first window of a cold launch.
 
+use super::Launched;
+use super::coordinator::{classify_cancellation, note_user_intervened_on_core};
 use crate::control::off;
+use crate::control::server::ControlError;
 use crate::core::Core;
 use crate::mac::catch::TabGuard;
 use crate::mac::cg;
 use crate::mac::claims::{OwnerReservationError, WindowOwnerClaims};
 use crate::mac::{app, ax};
 use crate::model::{DisplayId, Rect, WindowTarget};
+use agent_screen_model::launch::LaunchId;
 use gpui::{AsyncApp, Entity};
 use std::collections::HashSet;
 use std::future::Future;
@@ -429,6 +433,48 @@ pub(super) async fn show_on_display(
         },
     })
     .await
+}
+
+pub(super) struct HiddenColdStart<'a> {
+    pub(super) core: &'a Entity<Core>,
+    pub(super) launch_id: LaunchId,
+    pub(super) display_lifetime: u64,
+    pub(super) id: DisplayId,
+    pub(super) name: &'a str,
+    pub(super) show: ShowOnDisplay,
+    pub(super) hide_guard: Option<HideGuard>,
+    pub(super) still_valid: ValidityCheck,
+}
+
+pub(super) async fn place_hidden_cold_start(
+    h: HiddenColdStart<'_>,
+    cx: &mut AsyncApp,
+) -> Result<Option<Launched>, ControlError> {
+    let pid = h.show.pid;
+    let placement = show_on_display(h.show, h.hide_guard, Arc::clone(&h.still_valid), cx).await;
+    if placement == Placement::Cancelled {
+        let intervention =
+            classify_cancellation(h.core, h.launch_id, h.id, h.display_lifetime, cx)?;
+        note_user_intervened_on_core(h.core, h.launch_id, intervention, cx);
+        return Ok(Some(Launched::user_intervened(false, intervention)));
+    }
+    if matches!(placement, Placement::Incomplete { .. }) {
+        let check = h.still_valid;
+        off(cx, move || {
+            let confirm = crate::mac::claims::requires_confirmation();
+            if should_unhide_after_incomplete(placement, confirm, cg::has_normal_window(pid))
+                && check()
+            {
+                app::unhide(pid);
+            }
+        })
+        .await;
+        tracing::debug!(
+            "launch: {} (pid {pid}) had no confirmed window after initial placement; continuing to open_window",
+            h.name
+        );
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

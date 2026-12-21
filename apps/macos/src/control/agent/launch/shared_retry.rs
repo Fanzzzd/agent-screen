@@ -8,11 +8,14 @@ use crate::control::server::ControlError;
 use crate::core::Core;
 use crate::model::DisplayId;
 use agent_screen_model::agent_browser::was_refused;
+use agent_screen_model::launch::LaunchId;
 use gpui::{AsyncApp, Entity};
 
 /// A browser that refused the agents' instance opens in the user's.
 pub(super) struct SharedRetry<'a> {
     pub(super) core: &'a Entity<Core>,
+    pub(super) launch_id: LaunchId,
+    pub(super) display_lifetime: u64,
     pub(super) id: DisplayId,
     pub(super) name: &'a str,
     pub(super) path: &'a std::path::Path,
@@ -33,6 +36,8 @@ impl SharedRetry<'_> {
     ) -> (Result<Launched, ControlError>, bool) {
         let Self {
             core,
+            launch_id,
+            display_lifetime,
             id,
             name,
             path,
@@ -75,8 +80,22 @@ impl SharedRetry<'_> {
                     move || record_refusal(&path, &profile, made_profile)
                 })
                 .await;
+                core.update(cx, |c, _| {
+                    let _ = c.launches.reset_for_shared_retry(launch_id).ok();
+                });
                 (
-                    launch_now(core, id, name, path, target, asked, cx).await,
+                    launch_now(
+                        core,
+                        launch_id,
+                        display_lifetime,
+                        id,
+                        name,
+                        path,
+                        target,
+                        asked,
+                        cx,
+                    )
+                    .await,
                     true,
                 )
             }

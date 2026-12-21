@@ -1,8 +1,10 @@
 //! Resolves app launches, browser profiles, and their control replies.
 
+pub(super) mod coordinator;
 mod execute;
 mod find_ours;
 mod first_window;
+mod hidden_recovery;
 mod open_window;
 pub(super) mod plan;
 pub(super) mod running;
@@ -10,12 +12,20 @@ mod settle;
 mod shared_retry;
 pub(super) mod watch;
 
-use self::execute::{OpenOutcome, ProcessOrigin, launch_now};
-use self::plan::{PageWindow, browser_plan, fit_agents_window};
+#[cfg(test)]
+mod coordinator_tests;
+
+use self::coordinator::{build_launch_reply, claim_launch_ticket, settle_launch_ticket};
+use self::execute::launch_now;
+pub(super) use self::plan::file_target;
+use self::plan::{
+    PageWindow, already_running, browser_plan, fit_agents_window, replace_pipeless, resolve_app,
+    start_for,
+};
+use self::running::{OpenOutcome, ProcessOrigin};
 use self::shared_retry::SharedRetry;
 use super::Args;
 use super::displays::lifetime::input_display;
-use super::screenshot::{display_scale, in_shot};
 use super::windows::reopen::{ReopenCascade, ReopenWatchGuard};
 use super::windows::strays::Holders;
 use crate::control::off;
@@ -23,11 +33,14 @@ use crate::control::server::ControlError;
 use crate::core::Core;
 use crate::mac::{app, ax, devtools, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
-use agent_screen_model::agent_browser::{Plan, without_debugging_port};
+use agent_screen_model::agent_browser::Plan;
+use agent_screen_model::launch::{
+    LaunchId, LaunchMode, LaunchOutcomeKind, UnsupportedReason, UserIntervention,
+};
 use agent_screen_model::placement::Holder;
 use agent_screen_model::window_turn;
 use gpui::{AsyncApp, Entity};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::time::{Duration, Instant};
 
 /// Arguments and environment for a new instance of an app.
@@ -73,6 +86,8 @@ struct AgentsInstance {
 )]
 struct LaunchAttempt<'a> {
     core: &'a Entity<Core>,
+    launch_id: LaunchId,
+    display_lifetime: u64,
     id: DisplayId,
     name: &'a str,
     path: std::path::PathBuf,
@@ -398,6 +413,14 @@ pub(super) struct Launched {
     /// can't be read or used. With `display_window`, a running app that
     /// couldn't open a new window opened the URL in a window this display holds.
     pub(super) reason: Option<&'static str>,
+    /// Typed Launch Coordinator outcome for this launch attempt.
+    pub(super) outcome: LaunchOutcomeKind,
+    /// Monotonic coordinator ticket identifier, when registered.
+    pub(super) launch_id: Option<LaunchId>,
+    /// True when background late-window correlation remains active under ADR 0007.
+    pub(super) pending_late_window: bool,
+    /// Specific user intervention when `outcome == LaunchOutcomeKind::UserIntervened`.
+    pub(super) intervention: Option<UserIntervention>,
     /// The process, when this launch started it.
     pid: Option<i32>,
     /// The window opened in the user's own process of a browser that
@@ -415,12 +438,61 @@ pub(super) struct Launched {
 }
 
 impl Launched {
-    fn without_window(was_running: bool, reason: &'static str) -> Self {
+    pub(super) fn without_window(was_running: bool, reason: &'static str) -> Self {
+        Self::with_outcome(
+            was_running,
+            LaunchOutcomeKind::from_legacy_reply(false, Some(reason)),
+            Some(reason),
+        )
+    }
+
+    pub(super) fn with_outcome(
+        was_running: bool,
+        outcome: LaunchOutcomeKind,
+        reason: Option<&'static str>,
+    ) -> Self {
         Self {
             window: None,
             was_running,
-            reason: Some(reason),
+            reason,
+            outcome,
+            launch_id: None,
+            pending_late_window: false,
+            intervention: None,
             pid: None,
+            shared: false,
+            turns: None,
+            tab: None,
+            windows_on: Vec::new(),
+        }
+    }
+
+    pub(super) fn user_intervened(was_running: bool, intervention: UserIntervention) -> Self {
+        Self {
+            intervention: Some(intervention),
+            ..Self::with_outcome(
+                was_running,
+                LaunchOutcomeKind::UserIntervened,
+                Some("user_intervened"),
+            )
+        }
+    }
+
+    pub(super) fn placed(
+        window: windows::Window,
+        was_running: bool,
+        reason: Option<&'static str>,
+        pid: Option<i32>,
+    ) -> Self {
+        Self {
+            window: Some(window),
+            was_running,
+            reason,
+            outcome: LaunchOutcomeKind::Launched,
+            launch_id: None,
+            pending_late_window: false,
+            intervention: None,
+            pid,
             shared: false,
             turns: None,
             tab: None,
@@ -458,7 +530,30 @@ pub(super) async fn launch(
         "launch: {name} found in {} ms",
         resolving.elapsed().as_millis()
     );
-    claim_launch_slot(core, &path, name, cx).await?;
+    let initial_mode = if start.reopen_only.is_some() || start.reopen_pid.is_some() {
+        LaunchMode::Reopen {
+            only_window: start.reopen_only,
+        }
+    } else {
+        LaunchMode::Pending
+    };
+    let bundle_id = off(cx, {
+        let path = path.clone();
+        move || app::bundle_id_at(&path)
+    })
+    .await;
+    let mut ticket = claim_launch_ticket(
+        core,
+        id,
+        name,
+        &path,
+        bundle_id,
+        target,
+        start.new_instance(),
+        initial_mode,
+        cx,
+    )
+    .await?;
     // A catch kept on this app would race the launch's own for its window:
     // on every process of it, since the user's browser and the agents'
     // instance run from one bundle.
@@ -467,7 +562,8 @@ pub(super) async fn launch(
         move || app::processes_of(&path)
     })
     .await;
-    core.update(cx, |c, _| pause_kept(c, &pids, true));
+    ticket.set_paused_pids(pids.clone());
+    core.update(cx, |c, _| c.pause_kept_catches(&pids, true));
     // The idle quit never closes the agents' instance while this launch
     // may open a window in it; a quit that started ends first, so the plan
     // below finds the instance gone.
@@ -493,234 +589,117 @@ pub(super) async fn launch(
     // starts.
     let plan = match replace_pipeless(plan, profile.as_deref(), name, cx).await {
         Ok(plan) => plan,
-        Err(err) => {
-            end_launch(core, &path, &pids, cx);
-            return Err(err);
+        Err(err) => return settle_launch_ticket(core, &mut ticket, Err(err), cx),
+    };
+    let result = run_planned_launch(
+        PlannedLaunch {
+            core,
+            launch_id: ticket.id,
+            display_lifetime: ticket.display_lifetime,
+            id,
+            name,
+            path: &path,
+            target,
+            asked: start,
+            plan,
+            profile: profile.as_deref(),
+        },
+        cx,
+    )
+    .await;
+    settle_launch_ticket(core, &mut ticket, result, cx)
+}
+
+struct PlannedLaunch<'a> {
+    core: &'a Entity<Core>,
+    launch_id: LaunchId,
+    display_lifetime: u64,
+    id: DisplayId,
+    name: &'a str,
+    path: &'a std::path::Path,
+    target: Option<&'a str>,
+    asked: &'a Start,
+    plan: Plan,
+    profile: Option<&'a std::path::Path>,
+}
+
+async fn run_planned_launch(
+    p: PlannedLaunch<'_>,
+    cx: &mut AsyncApp,
+) -> Result<Launched, ControlError> {
+    let shared = p.plan == Plan::Shared;
+    if shared && no_shared_fallback_for_tests() {
+        let msg = format!(
+            "{} would open in the user's own process, and the shared fallback is off for this test",
+            p.name
+        );
+        p.core.update(cx, |c, _| {
+            let now_ms = c.elapsed_ms();
+            let _ = c
+                .launches
+                .finish_unsupported(p.launch_id, UnsupportedReason::Other(msg.clone()), now_ms)
+                .ok();
+        });
+        return Err(ControlError::failed(msg));
+    }
+    let starting = matches!(p.plan, Plan::Start(_));
+    let made_profile =
+        p.profile.is_some_and(std::path::Path::exists).eq(&false) && p.profile.is_some();
+    let start = start_for(p.plan, p.profile.is_some(), p.asked, p.name);
+    let result = match &start.agents {
+        Some(agents) if start.new_instance() => {
+            p.core.update(cx, |c, _| {
+                let now_ms = c.elapsed_ms();
+                let _ = c
+                    .launches
+                    .finish_unsupported(
+                        p.launch_id,
+                        UnsupportedReason::AgentsInstanceWithArgs,
+                        now_ms,
+                    )
+                    .ok();
+            });
+            Err(ControlError::failed(format!(
+                "the agents' own {} already runs (pid {}), separate from the user's, and arguments and environment apply only when it starts. Call launch_app without them for a new window in it, or pass --user-data-dir with another folder for a separate instance",
+                p.name, agents.pid
+            )))
+        }
+        _ => {
+            launch_now(
+                p.core,
+                p.launch_id,
+                p.display_lifetime,
+                p.id,
+                p.name,
+                p.path,
+                p.target,
+                &start,
+                cx,
+            )
+            .await
         }
     };
-    let asked = start;
-    let shared = plan == Plan::Shared;
-    // Beside the user's own browser, a test never opens a window in it.
-    if shared && no_shared_fallback_for_tests() {
-        end_launch(core, &path, &pids, cx);
-        return Err(ControlError::failed(format!(
-            "{name} would open in the user's own process, and the shared fallback is off for this test"
-        )));
-    }
-    let starting = matches!(plan, Plan::Start(_));
-    let made_profile = profile.as_ref().is_some_and(|p| !p.exists());
-    let start = start_for(plan, profile.is_some(), start, name);
-    let result = match &start.agents {
-        Some(agents) if start.new_instance() => Err(ControlError::failed(format!(
-            "the agents' own {name} already runs (pid {}), separate from the user's, and arguments and environment apply only when it starts. Call launch_app without them for a new window in it, or pass --user-data-dir with another folder for a separate instance",
-            agents.pid
-        ))),
-        _ => launch_now(core, id, name, &path, target, &start, cx).await,
-    };
     let (result, shared) = SharedRetry {
-        core,
-        id,
-        name,
-        path: &path,
-        target,
-        asked,
-        profile: profile.as_deref(),
+        core: p.core,
+        launch_id: p.launch_id,
+        display_lifetime: p.display_lifetime,
+        id: p.id,
+        name: p.name,
+        path: p.path,
+        target: p.target,
+        asked: p.asked,
+        profile: p.profile,
         made_profile,
         starting,
     }
     .run(result, shared, cx)
     .await;
     let result = result.map(|l| Launched { shared, ..l });
-    // The agents' instance's window, too big for the display, as Dia's
-    // first one is: fit it through Chromium, which Dia follows.
     let agents_window = starting || start.agents.is_some();
-    let result = match result {
-        Ok(l) if agents_window && !shared => Ok(fit_agents_window(l, id, cx).await),
+    match result {
+        Ok(l) if agents_window && !shared => Ok(fit_agents_window(l, p.id, cx).await),
         other => other,
-    };
-    end_launch(core, &path, &pids, cx);
-    result
-}
-
-async fn resolve_app(name: &str, cx: &mut AsyncApp) -> Result<std::path::PathBuf, ControlError> {
-    use agent_screen_model::launch::AppLookupError;
-    let asked = name.to_string();
-    match off(cx, move || app::resolve_detailed(&asked)).await {
-        Ok(path) => Ok(path),
-        Err(AppLookupError::NotFound) => Err(ControlError::not_found(format!(
-            "no app named {name}; give its bundle id, or the absolute path of its .app bundle if Launch Services doesn't list it, as for a build under /tmp"
-        ))),
-        Err(AppLookupError::Ambiguous(candidates)) => {
-            let list = candidates
-                .iter()
-                .map(|c| match &c.bundle_id {
-                    Some(id) => format!("{} ({}, {})", c.name, id, c.path.display()),
-                    None => format!("{} ({})", c.name, c.path.display()),
-                })
-                .collect::<Vec<_>>()
-                .join("; ");
-            Err(ControlError::invalid(format!(
-                "ambiguous app name {name}; matched multiple installed apps: {list}. Pass the exact app name, bundle id, or .app path"
-            )))
-        }
     }
-}
-
-async fn replace_pipeless(
-    plan: Plan,
-    profile: Option<&std::path::Path>,
-    name: &str,
-    cx: &mut AsyncApp,
-) -> Result<Plan, ControlError> {
-    let (Plan::Replace(old), Some(profile)) = (&plan, profile) else {
-        return Ok(plan);
-    };
-    let old = *old;
-    tracing::info!("launch: the agents' {name} {old} has no pipe; quitting it to start anew");
-    if !off(cx, move || quit_and_wait(old)).await {
-        return Err(ControlError::failed(format!(
-            "the agents' own {name} (pid {old}), left from an earlier run of Agent Screen, didn't quit within 5 s; ask the user to quit it, then call launch_app again"
-        )));
-    }
-    Ok(Plan::Start(agent_screen_model::agent_browser::switches(
-        profile,
-    )))
-}
-
-fn start_for(plan: Plan, has_profile: bool, start: &Start, name: &str) -> Start {
-    match plan {
-        Plan::Start(switches) => {
-            tracing::info!("launch: starting the agents' instance of {name}");
-            let mut start = Start {
-                arguments: without_debugging_port(&start.arguments),
-                ..start.clone()
-            }
-            .with_switches(switches);
-            start.shared_instance = true;
-            start
-        }
-        Plan::Reuse(pid) if has_profile => Start {
-            agents: Some(AgentsInstance { pid }),
-            ..start.clone()
-        },
-        _ => start.clone(),
-    }
-}
-
-async fn claim_launch_slot(
-    core: &Entity<Core>,
-    path: &std::path::Path,
-    name: &str,
-    cx: &mut AsyncApp,
-) -> Result<(), ControlError> {
-    for _ in 0..450 {
-        if core.update(cx, |c, _| c.launching.insert(path.to_path_buf())) {
-            return Ok(());
-        }
-        cx.background_executor()
-            .timer(Duration::from_millis(100))
-            .await;
-    }
-    Err(ControlError::failed(format!(
-        "another session is still launching {name}; try again shortly"
-    )))
-}
-
-fn pause_kept(c: &mut Core, pids: &[i32], on: bool) {
-    for (_, kept) in &c.kept_catches {
-        if pids.contains(&kept.pid()) {
-            kept.pause(on);
-        }
-    }
-}
-
-fn end_launch(core: &Entity<Core>, path: &std::path::Path, pids: &[i32], cx: &mut AsyncApp) {
-    core.update(cx, |c, _| {
-        pause_kept(c, pids, false);
-        c.launching.remove(path);
-    });
-}
-
-fn quit_and_wait(old: i32) -> bool {
-    app::terminate(old);
-    (0..50).any(|_| {
-        std::thread::sleep(Duration::from_millis(100));
-        // SAFETY: `kill` with signal 0 only checks that the pid exists; it sends no signal and touches no memory.
-        (unsafe { libc::kill(old, 0) }) != 0
-    })
-}
-
-/// The answer when the instance a launch started quit at once, as an app
-/// that allows one instance does, passing its arguments to the running one
-/// (#29): that instance's window on the display, or an error that says the
-/// app is already running.
-pub(super) async fn already_running(
-    core: &Entity<Core>,
-    id: DisplayId,
-    name: &str,
-    running: &[i32],
-    cx: &mut AsyncApp,
-) -> Result<Launched, ControlError> {
-    tracing::info!(
-        "launch: {name} quit at once; it allows one instance, already running as {running:?}"
-    );
-    let on_display: std::collections::HashSet<u32> = core.read_with(cx, |c, _| {
-        c.displays
-            .get(id)
-            .map(|d| d.records.keys().copied().collect())
-            .unwrap_or_default()
-    });
-    let running = running.to_vec();
-    let theirs = running.clone();
-    let window = off(cx, move || {
-        windows::on_display(id).into_iter().find(|w| {
-            theirs.contains(&w.target.pid)
-                && w.layer == 0
-                && on_display.contains(&w.target.window_id)
-        })
-    })
-    .await;
-    match window {
-        Some(window) => Ok(Launched {
-            window: Some(window),
-            was_running: true,
-            reason: Some("already_running"),
-            pid: None,
-            shared: false,
-            turns: None,
-            tab: None,
-            windows_on: Vec::new(),
-        }),
-        None => Err(ControlError::failed(format!(
-            "{name} is already running (pid {}) and allows only one instance: the new instance quit at once and passed its arguments to the running one, which has no window on this display. Ask the user to quit {name}, then call launch_app again; or call launch_app without arguments and environment to ask the running app for a new window",
-            running.first().copied().unwrap_or_default()
-        ))),
-    }
-}
-
-/// What a launch opens in place of `target`, if anything: a file URL's file
-/// for an app that isn't a browser, and a file path's URL for a browser,
-/// which opens either as a page. A file URL's file must exist; `open_target`
-/// checked a path's.
-pub(super) fn file_target(
-    target: Option<&str>,
-    browser: bool,
-) -> Result<Option<String>, ControlError> {
-    if let Some(path) = target.filter(|t| browser && t.starts_with('/')) {
-        return Ok(Some(agent_screen_model::launch::file_url(path)));
-    }
-    let Some(url) = target.filter(|t| t.starts_with("file://")) else {
-        return Ok(None);
-    };
-    let path = ax::file_url_path(url)
-        .ok_or_else(|| ControlError::invalid(format!("{url} isn't a file URL")))?;
-    if !path.exists() {
-        return Err(ControlError::not_found(format!(
-            "no file at {}",
-            path.display()
-        )));
-    }
-    Ok((!browser).then(|| path.to_string_lossy().into_owned()))
 }
 
 pub(super) async fn launch_app(
@@ -741,45 +720,11 @@ pub(super) async fn launch_app(
         Some(pid) => off(cx, move || app::bundle_id(pid)).await,
         None => None,
     };
-    let mut reply = match launched.window {
-        Some(w) => json!({
-            "window": in_shot(w.json(), display_scale(core, id, cx)),
-            "wasRunning": launched.was_running,
-            "reason": launched.reason,
-        }),
-        None => json!({ "wasRunning": launched.was_running, "reason": launched.reason }),
-    };
-    if let Some(tab) = launched.tab {
-        reply["tabClosed"] = json!(tab.closed);
-        reply["tabOnAgentDisplay"] = json!(tab.display.is_some());
-    }
-    if launched.shared {
-        reply["shared"] = json!(true);
-    }
-    if !launched.windows_on.is_empty() {
-        reply["windowsOn"] = launched
-            .windows_on
-            .iter()
-            .map(|(label, holder)| json!({ "display": label, "holder": holder.tag() }))
-            .collect();
-    }
-    if let Some(bundle) = &bundle {
-        reply["bundleId"] = json!(bundle);
-    }
-    if let Some(note) = crate::app_notes::reply_value(bundle.as_deref()) {
-        reply["appNote"] = note;
-    }
-    if let Some(turn) = &launched.turns {
-        reply["turns"] = window_turn::value(std::slice::from_ref(turn));
-    }
-    // The app this display started, which the MCP server hands to
-    // the session's next display if this app quits.
-    if let Some(pid) = launched.pid.filter(|pid| {
-        core.read_with(cx, |c, _| {
-            c.displays.get(id).is_some_and(|d| d.started.contains(pid))
-        })
-    }) {
-        reply["pid"] = json!(pid);
-    }
-    Ok(reply)
+    Ok(build_launch_reply(
+        core,
+        id,
+        launched,
+        bundle.as_deref(),
+        cx,
+    ))
 }

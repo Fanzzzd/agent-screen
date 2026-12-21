@@ -365,6 +365,8 @@ impl Core {
             {
                 let key = d.owner.as_ref().map(|o| o.session_key.as_str());
                 crate::lifecycle::ended(id, d.kind, reason, key);
+                let lifetime = d.lifetime;
+                self.note_launch_display_ended(id, lifetime, Some(reason));
             }
             #[cfg(debug_assertions)]
             crate::mac::cg::clear_user_stage(id);
@@ -454,6 +456,7 @@ impl Core {
 
     pub(crate) fn connection_closed(&mut self, connection: u64, cx: &mut Context<Self>) {
         self.drain_dropped_calls();
+        self.drain_dropped_launches();
         #[cfg(debug_assertions)]
         crate::mac::cg::clear_user_stage_connection(connection);
         let grace = disconnect_grace();
@@ -538,6 +541,7 @@ impl Core {
         let old = self.old_side();
         self.stop_live_flags(id);
         if let Some(display) = self.displays.remove(id) {
+            self.note_launch_display_ended(id, display.lifetime, display.ended);
             self.fail_all_returning_end_handovers(
                 id,
                 display.lifetime,

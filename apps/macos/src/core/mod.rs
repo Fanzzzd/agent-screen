@@ -4,12 +4,14 @@
 mod autonomy;
 mod handover;
 pub(crate) mod hooks;
+mod launch;
 mod lifecycle;
 mod phones;
 mod repark;
 mod spares;
 
 pub(crate) use handover::{CompatWindowEntry, EndSeed};
+pub(crate) use launch::DroppedLaunch;
 pub(crate) use lifecycle::{WakeTx, wake_channel};
 pub(crate) use repark::{park_fillers, watch_uc};
 pub(crate) use spares::evacuate_window_to_user;
@@ -155,9 +157,11 @@ pub(crate) struct Core {
     remodes: Backoff<DisplayId>,
     /// A later `repark` or `hold_modes` is set for a retry that waits.
     retry_set: (bool, bool),
-    /// Apps an Agent Session is launching. Two launches of one app at once
-    /// can't tell their new windows apart, so they take turns.
-    pub launching: HashSet<std::path::PathBuf>,
+    /// Unified launch coordinator tracking active launch tickets, bundle
+    /// serialization slots, document watches, and bounded settled history.
+    pub(crate) launches: agent_screen_model::launch::LaunchCoordinator,
+    /// Launch tickets whose async future dropped mid-await before settlement.
+    pub(crate) dropped_launches: std::sync::Arc<parking_lot::Mutex<Vec<DroppedLaunch>>>,
     /// Catches on apps `launch_app` started, kept while their display lives:
     /// a window such an app opens later, as `TextEdit` does for a second
     /// `open`, goes to the agent's display instead of the user's screen.
@@ -169,8 +173,6 @@ pub(crate) struct Core {
     /// window is back. A Handover, a later Take Back or the display's
     /// removal meanwhile cancels it.
     pub pending_returns: agent_screen_model::returns::Returns,
-    /// Files a running app is still opening, by pid, each watched once.
-    pub watching: HashSet<(i32, std::path::PathBuf)>,
     /// Undecided windows of the kept catches already reported to an agent.
     pub told: FxHashSet<(DisplayId, u32)>,
     /// Windows `adopt_opened` left on the user's screen because the user
@@ -273,11 +275,11 @@ impl Core {
             reparks: Backoff::default(),
             remodes: Backoff::default(),
             retry_set: (false, false),
-            launching: HashSet::new(),
+            launches: agent_screen_model::launch::LaunchCoordinator::new(),
+            dropped_launches: std::sync::Arc::default(),
             kept_catches: Vec::new(),
             returning: Vec::new(),
             pending_returns: agent_screen_model::returns::Returns::default(),
-            watching: HashSet::new(),
             told: FxHashSet::default(),
             left_alone: Vec::new(),
             spares: Vec::new(),

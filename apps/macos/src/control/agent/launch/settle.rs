@@ -9,21 +9,25 @@ use super::super::windows::reopen::{
     reopened_user_took_for, restore_reopen_front,
 };
 use super::super::windows::strays::keep_catch;
+use super::coordinator::{
+    active_user_intervention, classify_no_window_outcome, deadline_from_instant, deadline_from_now,
+    note_user_intervened_on_core, too_busy_to_describe, url_not_opened,
+};
 use super::find_ours::FindOurs;
 use super::running::{
     finish_key_hold, open_url_in_new_window, spawn_url_handback, start_key_hold,
     unclaim_and_already_running, waited_long_enough,
 };
 use super::watch::{
-    UNDESCRIBED_WAIT, adopt_undescribed, find_undescribed, user_acted_in, watch_cold_start,
-    watch_late_document,
+    LATE_WINDOW_WAIT, UNDESCRIBED_ADOPT, UNDESCRIBED_WAIT, adopt_undescribed, find_undescribed,
+    user_acted_in, watch_cold_start, watch_late_document,
 };
 use super::{Launched, held_turn, open_in_background, wait_for_page};
 use crate::control::off;
 use crate::control::server::ControlError;
 use crate::mac::{app, ax, cg, windows};
+use agent_screen_model::launch::{LaunchedKind, PendingReason, TimeoutStage, UserIntervention};
 use agent_screen_model::new_window::Follow;
-use agent_screen_model::window_turn;
 use gpui::AsyncApp;
 use std::time::{Duration, Instant};
 
@@ -90,18 +94,8 @@ pub(super) async fn settle_window(
         if open_failed && taken.is_none() {
             return Err(ControlError::failed(format!("could not open {}", a.name)));
         }
-        // The user stepped into the app during a reopen: its window stays
-        // theirs, and no further reopen step goes to an app they use (#413).
-        if let Some(watch_id) = pending.reopen_watch.as_ref().map(|w| w.id)
-            && off(cx, move || reopen_watch_user_took(watch_id)).await
-        {
-            tracing::info!(
-                "launch: the user used {} during its reopen; no further reopen step",
-                a.name
-            );
-            return Err(ControlError::failed(
-                "the user used the app before its window reached the display; it stays with them",
-            ));
+        if let Some(intervened) = check_settle_intervention(a, &mut pending, cx).await {
+            return Ok(intervened);
         }
         // A running app had its chance: stop taking its windows, which may
         // now be the user's. A reopen gives up on its own time.
@@ -158,6 +152,42 @@ pub(super) async fn settle_window(
     drop(pending.launch_turn.take());
     keep_catch(a.core, a.id, pending.catch.take(), cx);
     no_window(attempt, pending, waiting, asked_at, cx).await
+}
+
+async fn check_settle_intervention(
+    a: &LaunchAttempt<'_>,
+    pending: &mut PendingWindow,
+    cx: &mut AsyncApp,
+) -> Option<Launched> {
+    if let Some(intervention) =
+        active_user_intervention(a.core, a.launch_id, a.id, a.display_lifetime, cx)
+    {
+        drop(pending.catch.take());
+        finish_key_hold(
+            &mut pending.hold,
+            agent_screen_model::key_hold::End::NoWindow,
+            cx,
+        )
+        .await;
+        restore_reopen_front(a.pid, a.name, pending.reopen_cascade.as_ref(), true, cx).await;
+        note_user_intervened_on_core(a.core, a.launch_id, intervention, cx);
+        return Some(Launched::user_intervened(a.was_running, intervention));
+    }
+    if let Some(watch_id) = pending.reopen_watch.as_ref().map(|w| w.id)
+        && off(cx, move || reopen_watch_user_took(watch_id)).await
+    {
+        tracing::info!(
+            "launch: the user used {} during its reopen; stopping",
+            a.name
+        );
+        drop(pending.catch.take());
+        note_user_intervened_on_core(a.core, a.launch_id, UserIntervention::UserActedInApp, cx);
+        return Some(Launched::user_intervened(
+            a.was_running,
+            UserIntervention::UserActedInApp,
+        ));
+    }
+    None
 }
 
 async fn document_catch(a: &LaunchAttempt<'_>) -> Option<crate::mac::catch::Catch> {
@@ -362,11 +392,29 @@ async fn place_found(
     keep_catch(core, id, pending.catch.take(), cx);
     // A starting app's later windows, such as a main window after a
     // loading one, may come while it is too busy for the catch.
-    if !a.was_running && !a.start.shared_instance {
+    let cold_watch = !a.was_running && !a.start.shared_instance;
+    core.update(cx, |c, _| {
+        let now_ms = c.elapsed_ms();
+        let cold_deadline =
+            cold_watch.then(|| deadline_from_instant(c, a.launched_at, LATE_WINDOW_WAIT));
+        let _ = c
+            .launches
+            .finish_launched(
+                a.launch_id,
+                LaunchedKind::NewWindow,
+                Some(placed.target.window_id),
+                Some(pid),
+                cold_deadline,
+                now_ms,
+            )
+            .ok();
+    });
+    if cold_watch {
         let mut seen = a.before.clone();
         seen.insert(placed.target.window_id);
         watch_cold_start(
             core,
+            a.launch_id,
             id,
             pid,
             seen,
@@ -380,16 +428,12 @@ async fn place_found(
         "launch: {name} answered at {} ms",
         a.started.elapsed().as_millis()
     );
-    Ok(Launched {
-        window: Some(placed),
-        was_running: a.was_running,
-        reason: None,
-        pid: (!a.was_running).then_some(pid),
-        shared: false,
-        turns: None,
-        tab: None,
-        windows_on: Vec::new(),
-    })
+    Ok(Launched::placed(
+        placed,
+        a.was_running,
+        None,
+        (!a.was_running).then_some(pid),
+    ))
 }
 
 async fn hold_keys_again(a: &LaunchAttempt<'_>, pending: &mut PendingWindow, cx: &mut AsyncApp) {
@@ -424,6 +468,7 @@ async fn place_on_display(
     let watch_id = watch.id;
     let promoted = off(cx, move || promote_reopen_watch(watch_id, target)).await;
     let Some(token) = promoted else {
+        note_user_intervened_on_core(core, a.launch_id, UserIntervention::UserActedInApp, cx);
         restore_reopen_front(pid, name, pending.reopen_cascade.as_ref(), true, cx).await;
         return Err(ControlError::failed(
             "the user used the app before its window reached the display; it stays with them",
@@ -454,6 +499,9 @@ async fn place_on_display(
     // as WeChat does, whether or not the window reached the
     // display: the user's front app comes back unless the user
     // has acted in this one since (ADR 0001).
+    if user_took {
+        note_user_intervened_on_core(core, a.launch_id, UserIntervention::UserActedInApp, cx);
+    }
     restore_reopen_front(pid, name, pending.reopen_cascade.as_ref(), user_took, cx).await;
     placed
 }
@@ -558,35 +606,6 @@ async fn next_reopen_step(
     }
 }
 
-fn url_not_opened(name: &str, turns: Option<window_turn::Entry>) -> ControlError {
-    let mut text = match &turns {
-        Some(turn) => format!(
-            "{name} opened no new window, so the URL was not opened. Another agent session has its window {}: call place_window with that window_id to ask for it, then call launch_app again with the same open. Don't ask the user to quit {name}.",
-            turn.w
-        ),
-        None => format!(
-            "{name} opened no new window, so the URL was not opened. Call place_window with app {name} to bring its window onto the display, then call launch_app again with the same open. Don't ask the user to quit {name}."
-        ),
-    };
-    if let Some(turn) = turns {
-        text.push('\n');
-        text.push_str(&window_turn::line(&[turn]));
-    }
-    ControlError::failed(text)
-}
-
-fn too_busy_to_describe(name: &str, url_waits: bool) -> ControlError {
-    ControlError::failed(format!(
-        "{name} made a new window but was too busy to say what it is within {} s{}. Agent Screen moves that window onto this display once {name} answers, unless the user acts in {name} first: call list_windows in a few seconds, then act in it",
-        UNDESCRIBED_WAIT.as_secs(),
-        if url_waits {
-            ", so the URL was not opened in it"
-        } else {
-            ""
-        }
-    ))
-}
-
 async fn no_window(
     attempt: LaunchAttempt<'_>,
     mut pending: PendingWindow,
@@ -594,61 +613,43 @@ async fn no_window(
     asked_at: Instant,
     cx: &mut AsyncApp,
 ) -> Result<Launched, ControlError> {
-    let LaunchAttempt {
-        core,
-        id,
-        name,
-        path,
-        target,
-        tabs,
-        before,
-        all_before,
-        was_running,
-        screen,
-        is_url,
-        asked_for_window,
-        document,
-        user_window,
-        pid,
-        launched_at,
-        ..
-    } = attempt;
     tracing::debug!(
-        "launch: {name} made no window of Agent Screen's (gave up early: {})",
+        "launch: {} made no window of Agent Screen's (gave up early: {})",
+        attempt.name,
         waiting.gave_up
     );
     // A locked screen or a stuck lock-screen shield makes Accessibility
     // hide every window, which reads as a busy or still-starting app
     // (#423): say so instead. The watches below still adopt a late window.
     let lock_why = off(cx, ax::lock_shield_error_message).await;
-    let lock_error = |why: &str| {
-        ControlError::failed(format!("{name} has no window Agent Screen can see: {why}"))
-    };
     if waiting.gave_up_on_undescribed {
-        let window = waiting.undescribed_window;
-        finish_key_hold(
-            &mut pending.hold,
-            agent_screen_model::key_hold::End::NoWindow,
+        return finish_undescribed(
+            &attempt,
+            &mut pending,
+            waiting.undescribed_window,
+            asked_at,
+            lock_why,
             cx,
         )
         .await;
-        adopt_undescribed(
-            core.clone(),
-            id,
-            pid,
-            path,
-            window,
-            all_before,
-            tabs,
-            asked_at,
-            user_window,
-            cx,
-        );
-        if let Some(why) = lock_why {
-            return Err(lock_error(why));
-        }
-        return Err(too_busy_to_describe(name, target.is_some() && is_url));
     }
+    let LaunchAttempt {
+        core,
+        launch_id,
+        display_lifetime,
+        id,
+        name,
+        tabs,
+        before,
+        was_running,
+        screen,
+        is_url,
+        asked_for_window,
+        document,
+        pid,
+        launched_at,
+        ..
+    } = attempt;
     finish_key_hold(
         &mut pending.hold,
         agent_screen_model::key_hold::End::NoWindow,
@@ -660,6 +661,8 @@ async fn no_window(
     // started, any new window; for a running app, the one showing the file.
     let (shown_already, watching) = watch_late_document(
         core,
+        launch_id,
+        display_lifetime,
         id,
         pid,
         &before,
@@ -670,47 +673,114 @@ async fn no_window(
         cx,
     )
     .await;
-    if !watching && !was_running {
-        // The kept catch takes the first window the moment it opens, unless
-        // the user is clicking or typing then; the watch is for an app that
-        // won't take observers yet. The cold start counts from the launch.
-        watch_cold_start(core, id, pid, before, false, launched_at, screen, cx);
+    let cold_watching = !watching && !was_running;
+    if cold_watching {
+        core.update(cx, |c, _| {
+            let deadline = deadline_from_instant(c, launched_at, LATE_WINDOW_WAIT);
+            let _ = c
+                .launches
+                .finish_pending(
+                    launch_id,
+                    PendingReason::StillStarting,
+                    Some(deadline),
+                    None,
+                )
+                .ok();
+        });
+        watch_cold_start(
+            core,
+            launch_id,
+            id,
+            pid,
+            before,
+            false,
+            launched_at,
+            screen,
+            cx,
+        );
     }
     if let Some(why) = lock_why {
-        return Err(lock_error(why));
+        return Err(ControlError::failed(format!(
+            "{name} has no window Agent Screen can see: {why}"
+        )));
     }
-    // Another session may have the app's window: name it, as the early
-    // stop does, instead of advising the user to quit the app.
     let turns = if was_running {
         held_turn(core, id, pid, cx).await
     } else {
         None
     };
-    // The URL waits for the new window, which never came: opening it now
-    // would add a tab to whatever window the user has in front.
     if was_running && is_url {
+        core.update(cx, |c, _| {
+            let now_ms = c.elapsed_ms();
+            let _ = c
+                .launches
+                .finish_timed_out(launch_id, TimeoutStage::SettleWindow, None, now_ms)
+                .ok();
+        });
         return Err(url_not_opened(name, turns));
     }
-    Ok(Launched {
-        window: None,
+    let (outcome, reason, pending_late_window) = classify_no_window_outcome(
         was_running,
+        cold_watching,
+        pending.reopen_cascade.is_some(),
+        pending.reopen_refusal,
+        asked_for_window,
+        shown_already,
+        watching,
+    );
+    Ok(Launched {
         pid: (!was_running).then_some(pid),
-        shared: false,
         turns,
-        tab: None,
-        windows_on: Vec::new(),
-        reason: Some(if !was_running {
-            "still_starting"
-        } else if pending.reopen_cascade.is_some() {
-            // Running with no open window, and the reopen showed none, or
-            // stopped as its window came to need the user's word.
-            pending.reopen_refusal.unwrap_or("reopen_failed")
-        } else if asked_for_window {
-            "no_new_window"
-        } else if shown_already {
-            "existing_window"
-        } else {
-            "still_opening"
-        }),
+        pending_late_window,
+        ..Launched::with_outcome(was_running, outcome, Some(reason))
     })
+}
+
+async fn finish_undescribed(
+    a: &LaunchAttempt<'_>,
+    pending: &mut PendingWindow,
+    window: Option<u32>,
+    asked_at: Instant,
+    lock_why: Option<&'static str>,
+    cx: &mut AsyncApp,
+) -> Result<Launched, ControlError> {
+    finish_key_hold(
+        &mut pending.hold,
+        agent_screen_model::key_hold::End::NoWindow,
+        cx,
+    )
+    .await;
+    a.core.update(cx, |c, _| {
+        let deadline = deadline_from_now(c, UNDESCRIBED_ADOPT);
+        let _ = c
+            .launches
+            .finish_pending(
+                a.launch_id,
+                PendingReason::UndescribedWindow,
+                Some(deadline),
+                Some(1),
+            )
+            .ok();
+    });
+    adopt_undescribed(
+        a.core.clone(),
+        a.launch_id,
+        a.display_lifetime,
+        a.id,
+        a.pid,
+        &a.path,
+        window,
+        a.all_before.clone(),
+        a.tabs.clone(),
+        asked_at,
+        a.user_window,
+        cx,
+    );
+    if let Some(why) = lock_why {
+        return Err(ControlError::failed(format!(
+            "{} has no window Agent Screen can see: {why}",
+            a.name
+        )));
+    }
+    Err(too_busy_to_describe(a.name, a.target.is_some() && a.is_url))
 }

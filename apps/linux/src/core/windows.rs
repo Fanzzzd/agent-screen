@@ -14,6 +14,7 @@ use crate::linux::capture;
 use crate::linux::input::{InputCommand, MouseButton, PreClickCheck};
 use crate::linux::launcher;
 use crate::linux::sway_ipc::SwayWindow;
+use agent_screen_model::launch::{LaunchOutcomeKind, UserIntervention};
 use agent_screen_model::numbers::relabel;
 use agent_screen_model::watch::{Conditions, Read, Watch, poll_gap};
 use anyhow::{Context, Result};
@@ -139,8 +140,15 @@ pub(crate) async fn launch_app(
     let launch_tokens = launch_identity_tokens(&app, &resolved);
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut mapped: Option<SwayWindow> = None;
+    let mut user_intervened = false;
+    let mut display_closing = false;
     while Instant::now() < deadline {
         if display.is_closing() {
+            display_closing = true;
+            break;
+        }
+        if display.is_in_takeover() {
+            user_intervened = true;
             break;
         }
         let disp_poll = display.clone();
@@ -170,9 +178,32 @@ pub(crate) async fn launch_app(
     let scale = display.shot_scale();
     if let Some(win) = mapped {
         out.insert("window".into(), window_to_json(&win, None, scale));
+        out.insert(
+            "outcome".into(),
+            json!(LaunchOutcomeKind::Launched.as_str()),
+        );
+    } else if user_intervened {
+        out.insert("window".into(), Value::Null);
+        out.insert("reason".into(), json!("user_intervened"));
+        out.insert(
+            "outcome".into(),
+            json!(LaunchOutcomeKind::UserIntervened.as_str()),
+        );
+        out.insert(
+            "intervention".into(),
+            json!(UserIntervention::DisplayTakeover.as_str()),
+        );
+    } else if display_closing {
+        out.insert("window".into(), Value::Null);
+        out.insert("reason".into(), json!("failed"));
+        out.insert("outcome".into(), json!(LaunchOutcomeKind::Failed.as_str()));
     } else {
         out.insert("window".into(), Value::Null);
         out.insert("reason".into(), json!("still_starting"));
+        out.insert(
+            "outcome".into(),
+            json!(LaunchOutcomeKind::RequestedPending.as_str()),
+        );
     }
     Ok(out)
 }

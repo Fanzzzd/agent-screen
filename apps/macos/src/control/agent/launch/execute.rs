@@ -1,12 +1,16 @@
 //! Starts or finds the target process and arms its window catch.
 
+use super::coordinator::{
+    BoundProcess, bind_launch_process, record_pid_start_failure, record_reservation_refused,
+};
 use super::first_window::{
-    Placement, ReservationOutcome, ShowOnDisplay, ValidityCheck, hide_while_starting,
-    launch_validity_guard, reservation_decision, reserve_launch_windows,
-    should_unhide_after_incomplete, show_on_display,
+    HiddenColdStart, ReservationOutcome, ShowOnDisplay, ValidityCheck, hide_while_starting,
+    launch_validity_guard, place_hidden_cold_start, reservation_decision, reserve_launch_windows,
 };
 use super::open_window::open_window;
-use super::running::{note_launching, spawn_piped_browser, unclaim_and_already_running};
+use super::running::{
+    OpenOutcome, ProcessOrigin, note_launching, spawn_piped_browser, unclaim_and_already_running,
+};
 use super::watch::LATE_WINDOW_WAIT;
 use super::{LaunchAttempt, Start};
 use super::{Launched, already_running, open_in_background, user_key_window};
@@ -15,56 +19,20 @@ use crate::control::server::ControlError;
 use crate::core::Core;
 use crate::mac::{app, ax, catch::TabGuard, cg, devtools};
 use crate::model::{DisplayId, WindowTarget};
+use agent_screen_model::launch::{LaunchId, LaunchMode};
 use gpui::{AsyncApp, Entity};
 use objc2::MainThreadMarker;
 use std::time::{Duration, Instant};
 
-pub(super) struct OpenOutcome {
-    opening: Option<std::sync::mpsc::Receiver<bool>>,
-    pub(super) finished: Option<(bool, Instant)>,
-}
-
-impl OpenOutcome {
-    pub(super) fn failed(&mut self) -> bool {
-        if self.finished.is_none()
-            && let Some(Ok(ok)) = self
-                .opening
-                .as_ref()
-                .map(std::sync::mpsc::Receiver::try_recv)
-        {
-            self.finished = Some((ok, Instant::now()));
-        }
-        matches!(self.finished, Some((false, _)))
-    }
-}
-
-pub(super) struct ProcessOrigin {
-    path: std::path::PathBuf,
-    spawned: Option<i32>,
-    only: Option<i32>,
-}
-
-impl ProcessOrigin {
-    pub(super) fn quit_check(&self, pid: i32) -> impl FnOnce() -> bool + 'static {
-        let path = self.path.clone();
-        let Self { spawned, only, .. } = *self;
-        move || {
-            let here = spawned == Some(pid);
-            let alive =
-                !here && only.is_none_or(|o| o == pid) && app::is_bundle_pid_running(pid, &path);
-            // SAFETY: `kill` with signal 0 only checks that the pid exists; it sends no signal and touches no memory.
-            let alive_by_signal = here && unsafe { libc::kill(pid, 0) } == 0;
-            agent_screen_model::launch::has_quit(here, alive_by_signal, alive)
-        }
-    }
-}
-
 #[expect(
     clippy::too_many_lines,
+    clippy::too_many_arguments,
     reason = "one launch handshake orders reservation, cold start, catching, and window opening"
 )]
 pub(super) async fn launch_now(
     core: &Entity<Core>,
+    launch_id: LaunchId,
+    display_lifetime: u64,
     id: DisplayId,
     name: &str,
     path: &std::path::Path,
@@ -119,6 +87,7 @@ pub(super) async fn launch_now(
     };
     let search = PidSearch {
         core,
+        launch_id,
         id,
         name,
         spawned,
@@ -136,6 +105,30 @@ pub(super) async fn launch_now(
         Found::Pid(pid) => pid,
         Found::Done(launched) => return Ok(*launched),
     };
+    let mode = if start.reopen_only.is_some() || start.reopen_pid.is_some() {
+        LaunchMode::Reopen {
+            only_window: start.reopen_only,
+        }
+    } else if agents.is_some() || start.shared_instance {
+        LaunchMode::AgentsBrowser
+    } else if s.was_running {
+        LaunchMode::RunningApp
+    } else {
+        LaunchMode::ColdStart
+    };
+    let pid_bundle = off(cx, move || app::bundle_id(pid)).await;
+    bind_launch_process(
+        core,
+        launch_id,
+        BoundProcess {
+            pid,
+            bundle_id: pid_bundle,
+            was_running: s.was_running,
+            mode,
+            document: document.as_deref(),
+        },
+        cx,
+    );
     if single_instance_risk && off(cx, process_origin.quit_check(pid)).await {
         return already_running(core, id, name, &s.instances_before, cx).await;
     }
@@ -166,6 +159,7 @@ pub(super) async fn launch_now(
             if let Some(guard) = hide_guard.take() {
                 guard.stop().await;
             }
+            record_reservation_refused(core, launch_id, &message, cx);
             return Err(ControlError::failed(message));
         }
     };
@@ -197,46 +191,40 @@ pub(super) async fn launch_now(
         return unclaim_and_already_running(core, id, pid, name, &s.instances_before, cx).await;
     }
     // Started hidden: once its windows sit on the display, show them there.
-    if !s.was_running && !windowless {
-        let placement = show_on_display(
-            ShowOnDisplay {
-                pid,
-                bounds: s.bounds,
-                display: s.catcher.id,
-                before: s.before.clone(),
-                tabs: s.catcher.tabs.clone(),
-                attempts: super::first_window::PLACEMENT_ATTEMPTS,
-                budget: super::first_window::PLACEMENT_BUDGET,
+    if !s.was_running
+        && !windowless
+        && let Some(intervened) = place_hidden_cold_start(
+            HiddenColdStart {
+                core,
+                launch_id,
+                display_lifetime,
+                id,
+                name,
+                show: ShowOnDisplay {
+                    pid,
+                    bounds: s.bounds,
+                    display: s.catcher.id,
+                    before: s.before.clone(),
+                    tabs: s.catcher.tabs.clone(),
+                    attempts: super::first_window::PLACEMENT_ATTEMPTS,
+                    budget: super::first_window::PLACEMENT_BUDGET,
+                },
+                hide_guard: hide_guard.take(),
+                still_valid: std::sync::Arc::clone(&still_valid),
             },
-            hide_guard.take(),
-            std::sync::Arc::clone(&still_valid),
             cx,
         )
-        .await;
-        if matches!(placement, Placement::Incomplete { .. }) {
-            let check = std::sync::Arc::clone(&still_valid);
-            off(cx, move || {
-                let provider_confirmation = crate::mac::claims::requires_confirmation();
-                let has_normal_window = cg::has_normal_window(pid);
-                if should_unhide_after_incomplete(
-                    placement,
-                    provider_confirmation,
-                    has_normal_window,
-                ) && check()
-                {
-                    app::unhide(pid);
-                }
-            })
-            .await;
-            tracing::debug!(
-                "launch: {name} (pid {pid}) had no confirmed window after initial placement; continuing to open_window"
-            );
-        }
+        .await?
+    {
+        drop(catch);
+        return Ok(intervened);
     }
 
     open_window(
         LaunchAttempt {
             core,
+            launch_id,
+            display_lifetime,
             id,
             name,
             path,
@@ -456,6 +444,7 @@ enum Found {
 
 struct PidSearch<'a> {
     core: &'a Entity<Core>,
+    launch_id: LaunchId,
     id: DisplayId,
     name: &'a str,
     spawned: Option<i32>,
@@ -529,14 +518,13 @@ impl PidSearch<'_> {
             );
         }
         let Some(pid) = pid.or(other) else {
-            // Name a locked screen or a stuck lock-screen shield, which can
-            // keep the launch from finishing (#423).
-            return Err(ControlError::failed(
-                match off(cx, ax::lock_shield_error_message).await {
-                    Some(why) => format!("{name} did not start: {why}"),
-                    None => format!("{name} did not start"),
-                },
-            ));
+            let lock_msg = off(cx, ax::lock_shield_error_message).await;
+            let message = match lock_msg {
+                Some(why) => format!("{name} did not start: {why}"),
+                None => format!("{name} did not start"),
+            };
+            record_pid_start_failure(core, self.launch_id, lock_msg.is_some(), &message, cx);
+            return Err(ControlError::failed(message));
         };
         Ok(Found::Pid(pid))
     }

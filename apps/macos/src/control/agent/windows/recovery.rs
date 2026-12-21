@@ -305,6 +305,10 @@ pub(in crate::control::agent) async fn reopen_for_place(
                 return Err(err);
             }
             return Err(ControlError::failed(match launched.reason {
+                Some("user_intervened") => {
+                    "the user used the app before its window reached the display; it stays with them"
+                        .to_string()
+                }
                 Some("reopen_needs_consent") => format!(
                     "{name} is running with no window open, and its window is a Protected App's or one the user keeps or took back, so Agent Screen didn't reopen it. Ask the user to open it, then call place_window again: it then asks them for it"
                 ),
