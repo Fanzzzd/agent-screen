@@ -61,9 +61,10 @@ fn hidden_recovery_windows(pid: i32) -> Vec<u32> {
 
 /// True only when `outcome` moved every verified window cleanly, every moved
 /// window sits inside `bounds` in WindowServer, and the post-move AX status is
-/// complete with zero eligible or undescribed windows outside `allowed ∩ moved`.
-/// Fails closed so process-wide `app::unhide(pid)` never exposes an unapproved
-/// or unidentified window on the user's screen.
+/// complete with zero `QuickRole::Undescribed` windows and zero
+/// `QuickRole::Window` elements outside `allowed ∩ moved`.
+/// Fails closed so process-wide `app::unhide(pid)` never exposes an unapproved,
+/// unidentified, or undescribed window on the user's screen.
 pub(super) fn recovery_unhide_allowed(
     outcome: &ax::MoveAllOutcome,
     allowed: &std::collections::HashSet<u32>,
@@ -83,9 +84,32 @@ pub(super) fn recovery_unhide_allowed(
     if status.incomplete {
         return false;
     }
-    status.windows.iter().all(|w| {
-        w.role == ax::QuickRole::Other || (allowed.contains(&w.id) && outcome.moved.contains(&w.id))
+    status.windows.iter().all(|w| match w.role {
+        ax::QuickRole::Other => true,
+        ax::QuickRole::Window => allowed.contains(&w.id) && outcome.moved.contains(&w.id),
+        ax::QuickRole::Undescribed => false,
     })
+}
+
+/// Re-query WindowServer frames and live AX window status inside the unhide
+/// worker immediately before calling `app::unhide(pid)`, failing closed if any
+/// unapproved, unidentified, or undescribed window appeared since placement.
+pub(super) fn verify_recovery_unhide(
+    pid: i32,
+    bounds: Rect,
+    allowed: &std::collections::HashSet<u32>,
+    moved: &[u32],
+) -> bool {
+    let outcome = ax::MoveAllOutcome {
+        moved: moved.to_vec(),
+        ..ax::MoveAllOutcome::default()
+    };
+    let frames: Vec<(u32, i64, Rect)> = cg::windows_of(pid)
+        .into_iter()
+        .map(|w| (w.target.window_id, w.layer, w.bounds))
+        .collect();
+    let ax_status = ax::windows_quick_status(pid);
+    recovery_unhide_allowed(&outcome, allowed, &frames, bounds, ax_status.as_ref())
 }
 
 #[expect(
@@ -139,17 +163,11 @@ pub(super) async fn show_hidden_if_valid(
         // AX reports its write before WindowServer lists the new frame. Show
         // the app only once every current eligible window is verified, moved
         // onto the display, and ownership still holds.
-        if outcome.is_complete() {
-            let frames: Vec<(u32, i64, Rect)> = cg::windows_of(pid)
-                .into_iter()
-                .map(|w| (w.target.window_id, w.layer, w.bounds))
-                .collect();
-            let ax_status = ax::windows_quick_status(pid);
-            if recovery_unhide_allowed(&outcome, &allowed, &frames, bounds, ax_status.as_ref())
-                && still_valid()
-            {
-                app::unhide(pid);
-            }
+        if outcome.is_complete()
+            && verify_recovery_unhide(pid, bounds, &allowed, &outcome.moved)
+            && still_valid()
+        {
+            app::unhide(pid);
         }
     })
     .await;
@@ -652,6 +670,17 @@ mod tests {
             &frames,
             bounds,
             Some(&extra_undescribed),
+        ));
+        let moved_became_undescribed = ax::QuickWindows {
+            windows: vec![quick(101, ax::QuickRole::Undescribed)],
+            incomplete: false,
+        };
+        assert!(!recovery_unhide_allowed(
+            &clean,
+            &allowed,
+            &frames,
+            bounds,
+            Some(&moved_became_undescribed),
         ));
         let incomplete_ax = ax::QuickWindows {
             windows: vec![quick(101, ax::QuickRole::Window)],

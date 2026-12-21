@@ -299,7 +299,7 @@ where
     FutAttempt: Future<Output = AttemptOutcome>,
     FStop: FnOnce() -> FutStop,
     FutStop: Future<Output = ()>,
-    FUnhide: FnOnce() -> FutUnhide,
+    FUnhide: FnOnce(Vec<u32>) -> FutUnhide,
     FutUnhide: Future<Output = bool>,
     FNow: FnMut() -> Instant,
     FSleep: FnMut(Duration) -> FutSleep,
@@ -347,10 +347,12 @@ where
     let Some(moved) = placed else {
         return Placement::Incomplete { saw_window };
     };
-    if (run.unhide)().await {
+    if (run.unhide)(moved.clone()).await {
         Placement::Complete(moved)
-    } else {
+    } else if !(run.still_valid)() {
         Placement::Cancelled
+    } else {
+        Placement::Incomplete { saw_window: true }
     }
 }
 
@@ -376,6 +378,7 @@ pub(super) async fn show_on_display(
     let sleep_executor = cx.background_executor().clone();
     let check_attempt = Arc::clone(&still_valid);
     let check_unhide = Arc::clone(&still_valid);
+    let unhide_allowed = only_windows.clone();
 
     run_show_on_display(PlacementRun {
         attempts,
@@ -453,8 +456,16 @@ pub(super) async fn show_on_display(
                 guard.stop().await;
             }
         },
-        unhide: move || async move {
+        unhide: move |moved: Vec<u32>| async move {
             off(&unhide_cx, move || {
+                if !check_unhide() {
+                    return false;
+                }
+                if let Some(allowed) = unhide_allowed.as_ref()
+                    && !super::hidden_recovery::verify_recovery_unhide(pid, bounds, allowed, &moved)
+                {
+                    return false;
+                }
                 if !check_unhide() {
                     return false;
                 }
@@ -674,7 +685,7 @@ mod tests {
                     async move { step }
                 },
                 stop_hide: || async {},
-                unhide: || {
+                unhide: |_| {
                     unhid.set(true);
                     async { true }
                 },
@@ -703,7 +714,7 @@ mod tests {
                 async { AttemptOutcome::Retry { saw_window: false } }
             },
             stop_hide: || async {},
-            unhide: || {
+            unhide: |_| {
                 unhid.set(true);
                 async { true }
             },
@@ -751,7 +762,7 @@ mod tests {
                 async { AttemptOutcome::Placed(vec![1]) }
             },
             stop_hide: || async {},
-            unhide: || {
+            unhide: |_| {
                 unhid.set(true);
                 async { true }
             },
@@ -775,7 +786,7 @@ mod tests {
                 stopped.store(true, Ordering::Release);
                 async {}
             },
-            unhide: || {
+            unhide: |_| {
                 unhid.set(true);
                 async { true }
             },

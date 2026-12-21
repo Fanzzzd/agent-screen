@@ -5,7 +5,8 @@
 use super::Core;
 use crate::model::{DisplayId, EndReason, WindowId};
 use agent_screen_model::launch::{
-    FailureKind, LaunchCoordinator, LaunchId, ProcessIdentity, UserIntervention,
+    FailureKind, LaunchCoordinator, LaunchId, LaunchOutcome, LaunchRequest, ProcessIdentity,
+    UserIntervention,
 };
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
@@ -129,8 +130,49 @@ impl LaunchAuth {
     }
 }
 
+/// Bounded post-placement AeroSpace watcher window (`guard.rs`: up to 40 x 250 ms).
+pub(crate) const POST_PLACEMENT_GUARD_MS: u64 = 10_000;
+
+fn post_placement_guard_deadline(req: &LaunchRequest) -> Option<u64> {
+    if req.is_late_window_revoked() {
+        return None;
+    }
+    matches!(
+        req.outcome(),
+        Some(LaunchOutcome::Launched {
+            window_id: Some(_),
+            ..
+        })
+    )
+    .then(|| {
+        req.settled_at_ms
+            .map(|settled| settled.saturating_add(POST_PLACEMENT_GUARD_MS))
+    })
+    .flatten()
+}
+
+fn effective_auth_deadline(req: &LaunchRequest) -> Option<u64> {
+    match (
+        req.late_window_deadline_ms,
+        post_placement_guard_deadline(req),
+    ) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn auth_allowed_at(req: &LaunchRequest, now_ms: u64) -> bool {
+    if req.is_late_window_revoked() {
+        return false;
+    }
+    req.is_in_flight()
+        || req.has_live_late_watch(now_ms)
+        || (req.is_awaiting_late_window() && req.late_window_deadline_ms.is_none())
+        || post_placement_guard_deadline(req).is_some_and(|deadline| now_ms <= deadline)
+}
+
 /// Remove and revoke `launch_auths` entries that were evicted from `launches`
-/// or whose settled launch watch expired or was revoked.
+/// or whose settled launch/post-placement watch expired or was revoked.
 pub(crate) fn prune_launch_auth_map(
     launches: &LaunchCoordinator,
     auths: &mut FxHashMap<LaunchId, Arc<LaunchAuth>>,
@@ -144,12 +186,8 @@ pub(crate) fn prune_launch_auth_map(
             return false;
         };
         let live = display_live(req.display_id, req.display_lifetime);
-        let allow_late = req.is_in_flight()
-            || req.has_live_late_watch(now_ms)
-            || (req.is_awaiting_late_window()
-                && req.late_window_deadline_ms.is_none()
-                && !req.is_late_window_revoked());
-        if !live || req.is_late_window_revoked() || (req.is_settled() && !allow_late) {
+        let allow_auth = auth_allowed_at(req, now_ms);
+        if !live || req.is_late_window_revoked() || (req.is_settled() && !allow_auth) {
             auth.revoke();
             return launches.is_executing(id) || !req.is_settled();
         }
@@ -210,14 +248,10 @@ impl Core {
                 .displays
                 .get(req.display_id)
                 .is_some_and(|d| !d.takeover);
-        auth.set_deadline_ms(req.late_window_deadline_ms);
+        auth.set_deadline_ms(effective_auth_deadline(req));
         auth.set_process_identity(req.process_identity.clone());
-        let allow_late = req.is_in_flight()
-            || req.has_live_late_watch(now_ms)
-            || (req.is_awaiting_late_window()
-                && req.late_window_deadline_ms.is_none()
-                && !req.is_late_window_revoked());
-        if !still_live || req.is_late_window_revoked() || (req.is_settled() && !allow_late) {
+        let allow_auth = auth_allowed_at(req, now_ms);
+        if !still_live || req.is_late_window_revoked() || (req.is_settled() && !allow_auth) {
             auth.revoke();
             if !self.launches.is_executing(launch_id) && req.is_settled() {
                 self.launch_auths.remove(&launch_id);
@@ -268,7 +302,7 @@ impl Core {
                 if self
                     .launches
                     .get(entry.id)
-                    .is_some_and(agent_screen_model::launch::LaunchRequest::is_in_flight)
+                    .is_some_and(LaunchRequest::is_in_flight)
                 {
                     let _ = self
                         .launches
@@ -564,5 +598,90 @@ mod tests {
         assert!(!evicted_auth.is_valid());
         assert!(auths.contains_key(&active_id));
         assert!(active_auth.is_valid());
+    }
+
+    #[test]
+    fn running_app_post_placement_guard_stays_valid_until_deadline_or_revocation() {
+        use agent_screen_model::launch::LaunchedKind;
+
+        let mut launches = LaunchCoordinator::new();
+        let mut auths: FxHashMap<LaunchId, Arc<LaunchAuth>> = FxHashMap::default();
+        let live_flag = Arc::new(AtomicBool::new(true));
+        let started_at = Instant::now();
+
+        // Running-app launch places window 501 with no late-window deadline.
+        let id = launches.try_begin(test_spec(7, 1), 4_000).unwrap();
+        let auth = Arc::new(LaunchAuth::new(started_at, Arc::clone(&live_flag)));
+        auths.insert(id, Arc::clone(&auth));
+        launches
+            .bind_process(id, 701, None, true, LaunchMode::RunningApp)
+            .unwrap();
+        launches
+            .finish_launched(
+                id,
+                LaunchedKind::NewWindow,
+                Some(501),
+                Some(701),
+                None,
+                5_000,
+            )
+            .unwrap();
+        launches.release_execution_slot(id);
+
+        // Post-placement guard deadline preserves authorization for the AeroSpace watcher window.
+        let req = launches.get(id).unwrap();
+        assert_eq!(
+            effective_auth_deadline(req),
+            Some(5_000 + POST_PLACEMENT_GUARD_MS)
+        );
+        auth.set_deadline_ms(effective_auth_deadline(req));
+        assert_eq!(
+            prune_launch_auth_map(&launches, &mut auths, 8_000, |_, _| true),
+            0
+        );
+        assert!(auths.contains_key(&id));
+        assert!(auth.is_valid());
+
+        // Past the bounded post-placement watcher window, auth is revoked and pruned.
+        assert_eq!(
+            prune_launch_auth_map(
+                &launches,
+                &mut auths,
+                5_000 + POST_PLACEMENT_GUARD_MS + 1,
+                |_, _| true,
+            ),
+            1
+        );
+        assert!(!auths.contains_key(&id));
+        assert!(!auth.is_valid());
+
+        // Takeover or Take Back revokes the post-placement guard immediately even inside the window.
+        let id2 = launches.try_begin(test_spec(8, 1), 6_000).unwrap();
+        let auth2 = Arc::new(LaunchAuth::new(started_at, Arc::clone(&live_flag)));
+        auths.insert(id2, Arc::clone(&auth2));
+        launches
+            .bind_process(id2, 702, None, true, LaunchMode::RunningApp)
+            .unwrap();
+        launches
+            .finish_launched(
+                id2,
+                LaunchedKind::NewWindow,
+                Some(502),
+                Some(702),
+                None,
+                6_500,
+            )
+            .unwrap();
+        launches.release_execution_slot(id2);
+        assert_eq!(
+            launches.note_user_intervened_app(8, 1, 702, UserIntervention::WindowTakenBack, 7_000),
+            1
+        );
+        assert_eq!(
+            prune_launch_auth_map(&launches, &mut auths, 7_000, |_, _| true),
+            1
+        );
+        assert!(!auths.contains_key(&id2));
+        assert!(!auth2.is_valid());
     }
 }
