@@ -501,6 +501,91 @@ fn in_lock_press_and_repeat_still_swallow_matching_release_even_at_expiry() {
 }
 
 #[test]
+fn ambiguous_pressed_none_left_shift_release_before_snapshot_passes_final_clear() {
+    // Astra Round 4 scenario:
+    // Left Shift (56) down pre-tap -> Right Shift (60) down post-tap ->
+    // Left Shift (56) releases BEFORE union_post_enable with `pressed: None`
+    // (missing device-side flags) -> union_post_enable sees only Right Shift
+    // (60) still down -> final Right Shift (60) release MUST pass through!
+    for r_down_pressed in [None, Some(true)] {
+        let mut lock = InputLock::new(100, MAX_LOCK_MS, 0, Modifiers::empty());
+        assert_eq!(
+            lock.see(mod_ev(Modifiers::SHIFT, Some(R_SHIFT), r_down_pressed), 110),
+            LockAction::Swallow
+        );
+        // Left Shift releases while Right Shift keeps SHIFT high, with no side flags.
+        assert_eq!(
+            lock.see(mod_ev(Modifiers::SHIFT, Some(L_SHIFT), None), 120),
+            LockAction::Swallow
+        );
+        // Post-enable snapshot now sees ONLY Right Shift (60) still down.
+        lock.union_post_enable(0, Modifiers::SHIFT, &[R_SHIFT]);
+        // Final Right Shift release (SHIFT 1 -> 0) must pass through so Shift never sticks.
+        assert_eq!(
+            lock.see(mod_ev(Modifiers::empty(), Some(R_SHIFT), Some(false)), 130),
+            LockAction::PassModifiers(Modifiers::empty())
+        );
+    }
+
+    // Same sequence without union_post_enable, plus expiry boundary check.
+    let mut lock_exp = InputLock::new(100, 500, 0, Modifiers::empty());
+    assert_eq!(
+        lock_exp.see(mod_ev(Modifiers::SHIFT, Some(R_SHIFT), None), 110),
+        LockAction::Swallow
+    );
+    assert_eq!(
+        lock_exp.see(mod_ev(Modifiers::SHIFT, Some(L_SHIFT), None), 120),
+        LockAction::Swallow
+    );
+    assert_eq!(
+        lock_exp.see(mod_ev(Modifiers::empty(), Some(R_SHIFT), None), 600),
+        LockAction::UnlockExpired(ExpiryEvent::PassModifiers(Modifiers::empty()))
+    );
+
+    // Reverse release order with `pressed: None` (Right Shift up, then Left Shift up).
+    let mut lock_rev = InputLock::new(100, MAX_LOCK_MS, 0, Modifiers::empty());
+    assert_eq!(
+        lock_rev.see(mod_ev(Modifiers::SHIFT, Some(R_SHIFT), None), 110),
+        LockAction::Swallow
+    );
+    assert_eq!(
+        lock_rev.see(mod_ev(Modifiers::SHIFT, Some(R_SHIFT), None), 120),
+        LockAction::Swallow
+    );
+    assert_eq!(
+        lock_rev.see(mod_ev(Modifiers::empty(), Some(L_SHIFT), None), 130),
+        LockAction::PassModifiers(Modifiers::empty())
+    );
+
+    // Ambiguous Shift must NOT leak `SHIFT = 1` when an unrelated pre-lock
+    // modifier (COMMAND) releases before Shift clears, yet Shift's final
+    // 1 -> 0 release still passes through cleanly.
+    let mut lock_cmd = InputLock::new(100, MAX_LOCK_MS, 0, Modifiers::COMMAND);
+    assert_eq!(
+        lock_cmd.see(
+            mod_ev(Modifiers::COMMAND | Modifiers::SHIFT, Some(R_SHIFT), None),
+            110
+        ),
+        LockAction::Swallow
+    );
+    assert_eq!(
+        lock_cmd.see(
+            mod_ev(Modifiers::COMMAND | Modifiers::SHIFT, Some(L_SHIFT), None),
+            120
+        ),
+        LockAction::Swallow
+    );
+    assert_eq!(
+        lock_cmd.see(mod_ev(Modifiers::SHIFT, Some(L_CMD), Some(false)), 130),
+        LockAction::PassModifiers(Modifiers::empty())
+    );
+    assert_eq!(
+        lock_cmd.see(mod_ev(Modifiers::empty(), Some(R_SHIFT), Some(false)), 140),
+        LockAction::PassModifiers(Modifiers::empty())
+    );
+}
+
+#[test]
 fn only_yolo_locks_at_grant_open_preserving_auto_lead() {
     assert!(lock_at_grant_open(Mode::Yolo));
     assert!(!lock_at_grant_open(Mode::Auto));

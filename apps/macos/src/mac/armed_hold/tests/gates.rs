@@ -348,3 +348,46 @@ fn left_shift_pre_tap_and_right_shift_post_tap_release_cleanly_through_tap() {
         unlock_id(id);
     }
 }
+
+#[test]
+fn tap_without_device_side_flags_still_passes_final_shift_release() {
+    let _g = TEST_LOCK.lock();
+    reset();
+
+    // Synthetic/virtual FlagsChanged with only device-independent MaskShift
+    // (no NX_DEVICE* bits -> tap.rs decodes `pressed: None`): Left Shift (56)
+    // pre-tap -> Right Shift (60) post-tap -> Left Shift (56) releases BEFORE
+    // post_enable_snapshot -> snapshot sees only Right Shift (60) -> final
+    // Right Shift (60) release MUST pass through.
+    let id = start_lock_with(
+        Mode::Auto,
+        MAX_LOCK_MS,
+        None,
+        0,
+        Modifiers::empty(),
+        None,
+        || true,
+        |_| true,
+        || {
+            let r_down = CGEvent::new_keyboard_event(None, 60, true).unwrap();
+            CGEvent::set_flags(Some(&r_down), CGEventFlags::MaskShift);
+            assert!(handle_seen(CGEventType::FlagsChanged, &r_down));
+
+            let l_up = CGEvent::new_keyboard_event(None, 56, false).unwrap();
+            CGEvent::set_flags(Some(&l_up), CGEventFlags::MaskShift);
+            assert!(handle_seen(CGEventType::FlagsChanged, &l_up));
+            true
+        },
+        || (0, Modifiers::SHIFT, vec![60]),
+        || {},
+    )
+    .expect("lock starts");
+
+    let r_up = CGEvent::new_keyboard_event(None, 60, false).unwrap();
+    CGEvent::set_flags(Some(&r_up), CGEventFlags::empty());
+    assert!(
+        !handle_seen(CGEventType::FlagsChanged, &r_up),
+        "final Shift release must pass even when earlier sibling event omitted device-side flags"
+    );
+    unlock_id(id);
+}

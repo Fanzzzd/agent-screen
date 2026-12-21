@@ -159,6 +159,7 @@ pub struct InputLock {
     swallowed_buttons: u32,
     released_prelock_buttons: u32,
     swallowed_mod_keycodes: u16,
+    ambiguous_mods: Modifiers,
     released_prelock_mods: Modifiers,
     held_mods: Modifiers,
     swallowed_events: usize,
@@ -184,6 +185,7 @@ impl InputLock {
             swallowed_buttons: 0,
             released_prelock_buttons: 0,
             swallowed_mod_keycodes: 0,
+            ambiguous_mods: Modifiers::empty(),
             released_prelock_mods: Modifiers::empty(),
             held_mods: prelock_mods,
             swallowed_events: 0,
@@ -366,63 +368,59 @@ impl InputLock {
     }
 
     fn drop_cleared_prelock_mods(&mut self, mods: Modifiers) -> Option<Modifiers> {
-        if !self.prelock_mods.is_empty() && !mods.contains(self.prelock_mods) {
-            let dropped = self.prelock_mods - mods;
-            let remaining = mods.intersection(self.prelock_mods);
-            self.prelock_mods = remaining;
+        let tracked = self.prelock_mods | self.ambiguous_mods;
+        if !tracked.is_empty() && !mods.contains(tracked) {
+            let dropped = tracked - mods;
+            self.prelock_mods &= mods;
+            self.ambiguous_mods &= mods;
             self.released_prelock_mods |= dropped;
-            return Some(remaining);
+            return Some(self.prelock_mods.intersection(mods));
         }
         None
     }
 
-    fn handle_modifiers(
-        &mut self,
-        mods: Modifiers,
-        keycode: Option<u16>,
-        pressed: Option<bool>,
-    ) -> Option<Modifiers> {
-        self.held_mods = mods;
-        let Some(kc) = keycode else {
-            return self.drop_cleared_prelock_mods(mods);
-        };
-        let changed = modifier_for_keycode(kc);
-        if changed.is_empty() {
-            return self.drop_cleared_prelock_mods(mods);
-        }
-        let is_down = match pressed {
-            Some(down) => down,
-            None => mods.contains(changed) && !self.is_swallowed_mod_keycode(kc),
-        };
-        if is_down && mods.contains(changed) {
-            for bit in ALL_MODIFIER_BITS {
-                if bit != changed
-                    && mods.contains(bit)
-                    && !self.has_swallowed_mod_for(bit)
-                    && !self.released_prelock_mods.contains(bit)
-                {
-                    self.prelock_mods |= bit;
-                }
-            }
-            self.insert_swallowed_mod_keycode(kc);
-            return None;
-        }
-        if mods.contains(changed) {
-            if changed == Modifiers::ALPHA_SHIFT {
-                return None;
-            }
-            let was_swallowed = self.remove_swallowed_mod_keycode(kc);
-            if (!was_swallowed || !self.has_swallowed_mod_for(changed))
-                && !self.released_prelock_mods.contains(changed)
+    fn discover_other_prelock_mods(&mut self, mods: Modifiers, changed: Modifiers) {
+        for bit in ALL_MODIFIER_BITS {
+            if bit != changed
+                && mods.contains(bit)
+                && !self.has_swallowed_mod_for(bit)
+                && !self.released_prelock_mods.contains(bit)
             {
-                self.prelock_mods |= changed;
+                self.prelock_mods |= bit;
             }
-            return None;
+        }
+    }
+
+    fn record_swallowed_mod_down(&mut self, mods: Modifiers, kc: u16, changed: Modifiers) {
+        self.discover_other_prelock_mods(mods, changed);
+        self.insert_swallowed_mod_keycode(kc);
+    }
+
+    fn handle_sibling_still_held_up(&mut self, kc: u16, changed: Modifiers) {
+        if changed == Modifiers::ALPHA_SHIFT {
+            return;
         }
         let was_swallowed = self.remove_swallowed_mod_keycode(kc);
+        if (!was_swallowed || !self.has_swallowed_mod_for(changed))
+            && !self.released_prelock_mods.contains(changed)
+        {
+            self.prelock_mods |= changed;
+        }
+    }
+
+    fn clear_modifier_bit(
+        &mut self,
+        mods: Modifiers,
+        kc: u16,
+        changed: Modifiers,
+    ) -> Option<Modifiers> {
+        let was_swallowed = self.remove_swallowed_mod_keycode(kc);
         self.clear_swallowed_mods_for(changed);
-        if self.prelock_mods.contains(changed) {
-            self.prelock_mods.remove(changed);
+        let was_prelock = self.prelock_mods.contains(changed);
+        let was_ambiguous = self.ambiguous_mods.contains(changed);
+        self.prelock_mods.remove(changed);
+        self.ambiguous_mods.remove(changed);
+        if was_prelock || was_ambiguous {
             self.released_prelock_mods |= changed;
             return Some(self.prelock_mods.intersection(mods));
         }
@@ -432,6 +430,53 @@ impl InputLock {
         }
         self.released_prelock_mods |= changed;
         None
+    }
+
+    fn handle_modifiers(
+        &mut self,
+        mods: Modifiers,
+        keycode: Option<u16>,
+        pressed: Option<bool>,
+    ) -> Option<Modifiers> {
+        let prev_held = self.held_mods;
+        self.held_mods = mods;
+        let Some(kc) = keycode else {
+            return self.drop_cleared_prelock_mods(mods);
+        };
+        let changed = modifier_for_keycode(kc);
+        if changed.is_empty() {
+            return self.drop_cleared_prelock_mods(mods);
+        }
+        if !mods.contains(changed) {
+            return self.clear_modifier_bit(mods, kc, changed);
+        }
+        match pressed {
+            Some(true) => {
+                self.record_swallowed_mod_down(mods, kc, changed);
+                None
+            }
+            Some(false) => {
+                self.handle_sibling_still_held_up(kc, changed);
+                None
+            }
+            None => {
+                if self.is_swallowed_mod_keycode(kc) {
+                    self.handle_sibling_still_held_up(kc, changed);
+                } else if self.has_swallowed_mod_for(changed) || prev_held.contains(changed) {
+                    // Ambiguous side-flags while `changed` is already high:
+                    // `kc` may be a pre-lock sibling releasing while another
+                    // keycode keeps the bit set. Do not mark `kc` swallowed,
+                    // and fail safe so the final 1 -> 0 transition passes.
+                    self.discover_other_prelock_mods(mods, changed);
+                    if !self.released_prelock_mods.contains(changed) {
+                        self.ambiguous_mods |= changed;
+                    }
+                } else {
+                    self.record_swallowed_mod_down(mods, kc, changed);
+                }
+                None
+            }
+        }
     }
 
     fn boundary_on_expiry(&mut self, event: LockEvent) -> ExpiryEvent {
