@@ -16,13 +16,18 @@ Fixes #
 
 ## Changeset
 
+<!-- Required for changes under src/, resources/, assets/ or native/ of
+apps/{macos,linux,windows} or crates/{mcp,model,store,ui,colorsync}. -->
+
 - [ ] Added as `.changeset/<slug>.md` (`default: patch`, `minor` or `major`), written for users
 - [ ] Not needed: users won't notice this change
 
 ## Before and after
 
-<!-- A change under apps/macos/src/ui or apps/macos/assets needs a row per
-surface you changed. Drag each PNG into its cell, or attach it with
+<!-- A change under apps/{macos,linux,windows}/{src/ui,assets},
+apps/macos/resources/{AppIcon.icon/**,AppIcon.icns,Assets.car}, or
+crates/ui/{src,assets} needs a row per surface you changed. Drag each PNG into
+its cell, or attach it with
 `gh pr edit <number> --body-file body.md --attach before.png --attach after.png`.
 Write new under Before for a surface that didn't exist. Delete this section
 when no UI file changed. -->

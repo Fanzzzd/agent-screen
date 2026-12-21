@@ -78,7 +78,7 @@ The pull request template asks what changed and why, how you checked it, and whe
 
 ### Before and after
 
-A pull request that changes `apps/macos/src/ui` or `apps/macos/assets` shows the change. Fill in the template's table with a row per surface you changed:
+A pull request that changes `apps/{macos,linux,windows}/{src/ui,assets}`, `apps/macos/resources/{AppIcon.icon/**,AppIcon.icns,Assets.car}`, or `crates/ui/{src,assets}` shows the change. Fill in the template's table with a row per surface you changed:
 
 ```markdown
 | Surface | Before | After |
@@ -107,7 +107,7 @@ place_window now waits until the window has stayed on the display, so the next s
 
 `default` is knope's package name and takes `patch`, `minor` or `major`. Write the file by hand, or run `knope document-change`, which asks for the same. [knope](https://knope.tech) builds the version and `CHANGELOG.md` from changesets only and reads no commit messages.
 
-Tests, refactors and docs need none. When a pull request changes the shipped sources (`src/` or `resources/` of `apps/macos`, `crates/mcp`, `crates/model` or `crates/store`) and users won't notice, check `- [x] Not needed` in the description. CI fails a pull request that has neither, and checks every changeset's front matter. Release steps are in docs/DEVELOPMENT.md, Release.
+Tests, refactors and docs need none. When a pull request changes the shipped sources (`src/`, `resources/`, `assets/` or `native/` of `apps/{macos,linux,windows}` or `crates/{mcp,model,store,ui,colorsync}`) and users won't notice, check `- [x] Not needed` in the description. CI fails a pull request that has neither, and checks every changeset's front matter. Release steps are in docs/DEVELOPMENT.md, Release.
 
 ## Review and merge
 

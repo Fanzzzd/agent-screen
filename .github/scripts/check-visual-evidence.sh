@@ -11,9 +11,9 @@ here="$(cd "$(dirname "$0")" && pwd)"
 
 # Read every path first: an early exit would cut off the writer.
 files="$(cat)"
-ui="$(grep -E '^(apps/macos/(src/ui|assets)|crates/ui/(src|assets))/' <<<"$files" || true)"
+ui="$(grep -E '^(apps/(macos|linux|windows)/(src/ui|assets)/|apps/macos/resources/(AppIcon\.icon/.+|AppIcon\.icns|Assets\.car)$|crates/ui/(src|assets)/)' <<<"$files" || true)"
 if [[ -z "$ui" ]]; then
-  echo "No file under apps/macos/src/ui, apps/macos/assets, or crates/ui changed: no screenshots needed."
+  echo "No file under apps/{macos,linux,windows}/{src/ui,assets}, apps/macos/resources/{AppIcon.icon,AppIcon.icns,Assets.car}, or crates/ui/{src,assets} changed: no screenshots needed."
   exit 0
 fi
 

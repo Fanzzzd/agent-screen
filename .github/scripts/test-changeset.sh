@@ -26,18 +26,36 @@ app='apps/macos/src/control/debug.rs'
 expect "no file changed" pass "" ""
 expect "docs, tests and CI" pass "" "docs/DEVELOPMENT.md
 tests/e2e/src/bin/robust.rs
+tests/linux-e2e/run_e2e.py
+fuzz/fuzz_targets/control.rs
 .github/workflows/ci.yml
 apps/macos/scripts/bundle.sh
 apps/macos/tests/smoke.rs
+apps/linux/tests/smoke.rs
+apps/windows/scripts/package-beta.ps1
+apps/windows/tests/smoke.rs
 crates/model/tests/placement.rs
+crates/ui/tests/smoke.rs
 apps/website/src/index.ts"
-expect "a crate that doesn't ship" pass "" "crates/colorsync/src/main.rs"
+expect "a crate that doesn't ship" pass "" "crates/tools/src/main.rs"
 
 # Each shipped source root needs one.
-for path in apps/macos/src/core.rs apps/macos/resources/Info.plist \
-  crates/mcp/src/tools.rs crates/model/src/placement.rs \
-  crates/store/src/lib.rs crates/mcp/resources/tools.json; do
+for path in \
+  apps/macos/src/core.rs apps/macos/resources/Info.plist apps/macos/assets/app-icon.png apps/macos/native/Playback.m \
+  apps/linux/src/main.rs apps/linux/src/ui/viewer.rs apps/linux/resources/agent-screen.desktop apps/linux/assets/icon.png \
+  apps/windows/src/main.rs apps/windows/src/ui/app.rs apps/windows/resources/app.manifest apps/windows/assets/icon.ico \
+  crates/mcp/src/tools.rs crates/mcp/resources/tools.json \
+  crates/model/src/placement.rs \
+  crates/store/src/lib.rs \
+  crates/ui/src/button.rs crates/ui/assets/icons/pointer.svg \
+  crates/colorsync/src/main.rs; do
   expect "$path without a changeset" fail "" "$path"
+done
+
+for path in apps/macos/native/Playback.m apps/linux/src/main.rs apps/windows/src/main.rs crates/ui/src/button.rs crates/colorsync/src/main.rs; do
+  expect "$path with a changeset" pass "" "$path
+.changeset/cross-platform.md"
+  expect "$path with Not needed checked" pass "$checked" "$path"
 done
 
 # A changeset.

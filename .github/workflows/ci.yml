@@ -177,7 +177,7 @@ jobs:
           set -euo pipefail
           git cat-file -e "$BEFORE" 2>/dev/null || exit 0
           changed="$(git diff --name-only "$BEFORE" "$AFTER")"
-          app="$(grep -E '^(apps/macos|crates/(mcp|model|store))/(src|resources)/' <<<"$changed" || true)"
+          app="$(grep -E '^(apps/(macos|linux|windows)|crates/(mcp|model|store|ui|colorsync))/(src|resources|assets|native)/' <<<"$changed" || true)"
           notes="$(grep -E '^\.changeset/.+\.md$' <<<"$changed" || true)"
           if [[ -n "$app" && -z "$notes" ]]; then
             echo "::warning::The app changed without a changeset. If users will notice, run \`knope document-change\`."
