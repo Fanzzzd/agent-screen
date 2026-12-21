@@ -381,24 +381,29 @@ impl Shell {
             .real_saved
             .as_ref()
             .and_then(real_input::Saved::pointer);
+        let lock_mode = match mode_grant {
+            Some(mode) if self.mode_opened => mode,
+            _ => agent_screen_model::autonomy::Mode::Ask,
+        };
         let lock_id = match super::input_grants::acquire_loan_lock(
             grant_emg_seq,
-            crate::mac::armed_hold::emergency_seq(),
             self.loan_lock_id,
-            crate::mac::armed_hold::is_lock_active,
-            || match mode_grant {
-                Some(mode) if self.mode_opened => {
-                    crate::mac::armed_hold::start_grant(mode, saved_ptr)
-                }
-                _ => crate::mac::armed_hold::start_loan_lock(saved_ptr),
+            |existing, expected_seq| {
+                crate::mac::armed_hold::ensure_grant_lock(
+                    existing,
+                    lock_mode,
+                    saved_ptr,
+                    expected_seq,
+                )
             },
         ) {
             Ok(lock_id) => {
                 self.loan_lock_id = Some(lock_id);
                 lock_id
             }
-            Err(why) => {
+            Err(err) => {
                 self.loan_lock_id = None;
+                let why = err.reason();
                 tracing::warn!(
                     "input queue: input lock refused for request {id} ({why}); failing closed"
                 );
@@ -406,7 +411,9 @@ impl Shell {
                     core.input_queue.finish_loan(id, Some(why.into()), false);
                     cx.notify();
                 });
-                if self.grant_emergency_stopped() {
+                if err == crate::mac::armed_hold::AcquireError::EmergencyStopped
+                    || self.grant_emergency_stopped()
+                {
                     self.core.update(cx, |core, cx| {
                         core.input_queue.stop();
                         cx.notify();
@@ -545,9 +552,13 @@ impl Shell {
         let ok = self.core.read(cx).input_queue.loan_ok.clone();
         if !crate::mac::armed_hold::bind_loan(lock_id, &ok) {
             self.loan_running = false;
+            let emergency_stopped = self.grant_emergency_stopped();
             self.core.update(cx, |core, cx| {
                 core.input_queue
                     .finish_loan(id, Some("the loan was cancelled".into()), false);
+                if emergency_stopped {
+                    core.input_queue.stop();
+                }
                 cx.notify();
             });
             self.drive_queue(cx);

@@ -2,7 +2,9 @@ use super::{
     LOCKED, State, dispatch_stop_chord, dispatch_timeout, state, sync_tap_enabled, unlock_matching,
     update_held_stop_mods,
 };
-use agent_screen_model::input_lock::{ExpiryEvent, LockAction, LockEvent, Modifiers};
+use agent_screen_model::input_lock::{
+    ExpiryEvent, LockAction, LockEvent, Modifiers, modifier_for_keycode,
+};
 use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, CGPoint, kCFRunLoopCommonModes};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventTapLocation, CGEventTapOptions,
@@ -11,6 +13,17 @@ use objc2_core_graphics::{
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+// IOKit `IOLLEvent.h` device-dependent left/right modifier masks carried in
+// the low 16 bits of `CGEvent::flags`.
+const NX_DEVICELCTLKEYMASK: u64 = 0x0000_0001;
+const NX_DEVICELSHIFTKEYMASK: u64 = 0x0000_0002;
+const NX_DEVICERSHIFTKEYMASK: u64 = 0x0000_0004;
+const NX_DEVICELCMDKEYMASK: u64 = 0x0000_0008;
+const NX_DEVICERCMDKEYMASK: u64 = 0x0000_0010;
+const NX_DEVICELALTKEYMASK: u64 = 0x0000_0020;
+const NX_DEVICERALTKEYMASK: u64 = 0x0000_0040;
+const NX_DEVICERCTLKEYMASK: u64 = 0x0000_2000;
 
 pub(super) struct Tap(pub(super) CFRetained<CFMachPort>);
 
@@ -91,14 +104,81 @@ pub(super) fn install() -> Option<Tap> {
     tap
 }
 
-fn modifier_from_keycode(keycode: u16) -> Modifiers {
-    match keycode {
-        54 | 55 => Modifiers::COMMAND,
-        56 | 60 => Modifiers::SHIFT,
-        58 | 61 => Modifiers::OPTION,
-        59 | 62 => Modifiers::CONTROL,
-        _ => Modifiers::empty(),
+fn modifier_pressed(keycode: u16, raw_flags: u64, mods: Modifiers) -> Option<bool> {
+    let (side_bit, pair_mask) = match keycode {
+        59 => (
+            NX_DEVICELCTLKEYMASK,
+            NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK,
+        ),
+        62 => (
+            NX_DEVICERCTLKEYMASK,
+            NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK,
+        ),
+        56 => (
+            NX_DEVICELSHIFTKEYMASK,
+            NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK,
+        ),
+        60 => (
+            NX_DEVICERSHIFTKEYMASK,
+            NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK,
+        ),
+        55 => (
+            NX_DEVICELCMDKEYMASK,
+            NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK,
+        ),
+        54 => (
+            NX_DEVICERCMDKEYMASK,
+            NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK,
+        ),
+        58 => (
+            NX_DEVICELALTKEYMASK,
+            NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK,
+        ),
+        61 => (
+            NX_DEVICERALTKEYMASK,
+            NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK,
+        ),
+        57 => return Some(mods.contains(Modifiers::ALPHA_SHIFT)),
+        63 => return Some(mods.contains(Modifiers::SECONDARY_FN)),
+        _ => return None,
+    };
+    let flag = modifier_for_keycode(keycode);
+    if !mods.contains(flag) {
+        return Some(false);
     }
+    if raw_flags & pair_mask != 0 {
+        Some(raw_flags & side_bit != 0)
+    } else {
+        None
+    }
+}
+
+fn apply_pass_modifiers(cg: &CGEvent, remaining: Modifiers) {
+    let mut clear = Modifiers::all().bits();
+    for (flag, device_bits) in [
+        (
+            Modifiers::SHIFT,
+            NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK,
+        ),
+        (
+            Modifiers::CONTROL,
+            NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK,
+        ),
+        (
+            Modifiers::OPTION,
+            NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK,
+        ),
+        (
+            Modifiers::COMMAND,
+            NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK,
+        ),
+    ] {
+        if !remaining.contains(flag) {
+            clear |= device_bits;
+        }
+    }
+    let raw = (CGEvent::flags(Some(cg)).0 & !clear) | remaining.bits();
+    CGEvent::set_flags(Some(cg), CGEventFlags::from_bits_retain(raw));
 }
 
 fn button_slot(kind: CGEventType, cg: &CGEvent) -> u8 {
@@ -146,10 +226,14 @@ fn classify(kind: CGEventType, cg: &CGEvent) -> LockEvent {
                 Some(cg),
                 CGEventField::KeyboardEventKeycode,
             ))
-            .unwrap_or(u16::MAX);
+            .ok();
+            let raw_flags = CGEvent::flags(Some(cg)).0;
+            let mods = Modifiers::from_bits_truncate(raw_flags);
+            let pressed = keycode.and_then(|kc| modifier_pressed(kc, raw_flags, mods));
             LockEvent::Modifiers {
-                mods: Modifiers::from_bits_truncate(CGEvent::flags(Some(cg)).0),
-                changed: modifier_from_keycode(keycode),
+                mods,
+                keycode,
+                pressed,
             }
         }
         CGEventType::LeftMouseDown | CGEventType::RightMouseDown | CGEventType::OtherMouseDown => {
@@ -235,10 +319,7 @@ pub(super) fn handle_seen(kind: CGEventType, cg: &CGEvent) -> bool {
             false
         }
         LockAction::PassModifiers(remaining) => {
-            let mod_mask = CGEventFlags::from_bits_retain(Modifiers::all().bits());
-            let preserved = (CGEvent::flags(Some(cg)) - mod_mask)
-                | CGEventFlags::from_bits_retain(remaining.bits());
-            CGEvent::set_flags(Some(cg), preserved);
+            apply_pass_modifiers(cg, remaining);
             update_held_stop_mods(held_mods);
             false
         }
@@ -275,10 +356,7 @@ pub(super) fn handle_seen(kind: CGEventType, cg: &CGEvent) -> bool {
                     false
                 }
                 ExpiryEvent::PassModifiers(remaining) => {
-                    let mod_mask = CGEventFlags::from_bits_retain(Modifiers::all().bits());
-                    let preserved = (CGEvent::flags(Some(cg)) - mod_mask)
-                        | CGEventFlags::from_bits_retain(remaining.bits());
-                    CGEvent::set_flags(Some(cg), preserved);
+                    apply_pass_modifiers(cg, remaining);
                     false
                 }
             }

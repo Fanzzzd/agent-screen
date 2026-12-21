@@ -220,7 +220,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/ime.rs", &[InputMethod]),
     ("crates/model/src/inventory.rs", &[Settings]),
     ("crates/model/src/input_front.rs", &[Windows, AgentInput]),
-    ("crates/model/src/input_lock.rs", &[Autonomy, InputQueue]),
+    ("crates/model/src/input_lock/**", &[Autonomy, InputQueue]),
     ("crates/model/src/input_queue/**", &[InputQueue]),
     ("crates/model/src/hold_takeover.rs", &[AgentInput, Windows]),
     (

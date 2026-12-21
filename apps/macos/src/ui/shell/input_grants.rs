@@ -384,9 +384,9 @@ fn prepare_mode_grant_lock(
 ) -> Result<(Option<crate::mac::armed_hold::LockId>, u64), ()> {
     let grant_emg_seq = crate::mac::armed_hold::emergency_seq();
     let lock_id = if agent_screen_model::input_lock::lock_at_grant_open(mode) {
-        crate::mac::armed_hold::start_grant(mode, saved_pointer)
+        crate::mac::armed_hold::start_grant_for_seq(mode, saved_pointer, grant_emg_seq)
             .map(Some)
-            .ok_or(())?
+            .map_err(|_| ())?
     } else if crate::mac::armed_hold::prepare() {
         None
     } else {
@@ -403,66 +403,73 @@ fn prepare_mode_grant_lock(
 
 pub(super) fn acquire_loan_lock(
     grant_emergency_seq: u64,
-    current_emergency_seq: u64,
     existing: Option<crate::mac::armed_hold::LockId>,
-    is_active: impl FnOnce(crate::mac::armed_hold::LockId) -> bool,
-    start: impl FnOnce() -> Option<crate::mac::armed_hold::LockId>,
-) -> Result<crate::mac::armed_hold::LockId, &'static str> {
-    if current_emergency_seq != grant_emergency_seq {
-        return Err("the grant was stopped by emergency unlock");
-    }
-    if let Some(id) = existing.filter(|&id| is_active(id)) {
-        return Ok(id);
-    }
-    start().ok_or("the input lock could not start, so nothing was sent")
+    ensure_lock: impl FnOnce(
+        Option<crate::mac::armed_hold::LockId>,
+        u64,
+    ) -> Result<
+        crate::mac::armed_hold::LockId,
+        crate::mac::armed_hold::AcquireError,
+    >,
+) -> Result<crate::mac::armed_hold::LockId, crate::mac::armed_hold::AcquireError> {
+    ensure_lock(existing, grant_emergency_seq)
 }
 
 #[cfg(test)]
 mod tests {
     use super::acquire_loan_lock;
-    use crate::mac::armed_hold::LockId;
+    use crate::mac::armed_hold::{self, AcquireError, LockId};
+    use agent_screen_model::autonomy::Mode;
 
     #[test]
     fn loan_lock_fails_closed_when_acquisition_fails() {
-        let err = acquire_loan_lock(5, 5, None, |_| false, || None).unwrap_err();
-        assert!(err.contains("input lock could not start"), "{err}");
+        let err = acquire_loan_lock(5, None, |_, _| Err(AcquireError::Unavailable)).unwrap_err();
+        assert_eq!(err, AcquireError::Unavailable);
+        assert!(err.reason().contains("input lock could not start"));
 
         let stale = LockId::for_test(1);
-        assert!(acquire_loan_lock(5, 5, Some(stale), |_| false, || None).is_err());
+        assert_eq!(
+            acquire_loan_lock(5, Some(stale), |_, _| Err(AcquireError::Unavailable)),
+            Err(AcquireError::Unavailable)
+        );
 
         let fresh = LockId::for_test(2);
         assert_eq!(
-            acquire_loan_lock(5, 5, Some(stale), |_| false, || Some(fresh)),
-            Ok(fresh)
-        );
-        assert_eq!(
-            acquire_loan_lock(
-                5,
-                5,
-                Some(fresh),
-                |_| true,
-                || panic!("must reuse active lock")
-            ),
+            acquire_loan_lock(5, Some(stale), |_, seq| {
+                assert_eq!(seq, 5);
+                Ok(fresh)
+            }),
             Ok(fresh)
         );
     }
 
     #[test]
-    fn stale_grant_never_reacquires_lock_before_async_stop_notification_lands() {
-        // Grant opened at emergency_seq = 10 with LockId(1). Tap/watchdog
-        // synchronously triggered emergency unlock (emergency_seq = 11,
-        // LockId(1) inactive) before Native::StopChord/LockTimedOut arrived on
-        // the main thread. A queued next loan must be refused without starting
-        // a fresh lock.
-        let cancelled = LockId::for_test(1);
-        let err = acquire_loan_lock(
-            10,
-            11,
-            Some(cancelled),
-            |_| false,
-            || panic!("must never acquire a fresh lock under an emergency-stopped grant"),
-        )
+    fn stale_grant_never_reacquires_when_emergency_seq_advances_before_state_acquire() {
+        let _g = armed_hold::TEST_LOCK.lock();
+        let grant_seq = armed_hold::emergency_seq();
+        let initial = armed_hold::test_start_lock(Mode::Auto);
+        assert_eq!(
+            acquire_loan_lock(grant_seq, Some(initial), |existing, seq| {
+                armed_hold::test_ensure_lock_with(existing, seq, || {
+                    panic!("active lock must be reused under STATE")
+                })
+            }),
+            Ok(initial)
+        );
+
+        // Release normally so the next call has to acquire a fresh lock, then
+        // simulate Stop advancing EMERGENCY_SEQ right before STATE acquisition!
+        armed_hold::unlock_id(initial);
+        assert!(!armed_hold::locked());
+        let race_lock = armed_hold::test_start_lock(Mode::Yolo);
+        let err = acquire_loan_lock(grant_seq, None, |existing, seq| {
+            armed_hold::test_ensure_lock_with(existing, seq, || {
+                assert!(armed_hold::test_emergency_unlock(race_lock));
+            })
+        })
         .unwrap_err();
-        assert!(err.contains("emergency unlock"), "{err}");
+        assert_eq!(err, AcquireError::EmergencyStopped);
+        assert!(err.reason().contains("emergency unlock"));
+        assert!(!armed_hold::locked());
     }
 }

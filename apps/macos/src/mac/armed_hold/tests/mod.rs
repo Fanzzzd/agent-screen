@@ -1,9 +1,12 @@
+mod gates;
+
+use super::gate::{ACTIVE_LOCK_ID, LOCKED, TAP_CTRL};
 use super::tap::handle_seen;
 use super::{
-    ACTIVE_LOCK_ID, HoldBudget, LOCKED, LoanGate, State, TAP_CTRL, TEST_LOCK, WATCHDOG_EPOCH,
-    bind_loan, emergency_seq, ensure_watchdog_with, held, held_stop_mods, hold_active_with,
-    hold_budget, is_lock_active, locked, post_while_armed_with, start_lock_with, state, unlock,
-    unlock_id, unlock_matching, unlock_matching_with, with_mouse_gate, within_hold_budget,
+    AcquireError, HoldBudget, LoanGate, State, TEST_LOCK, WATCHDOG_EPOCH, bind_loan, emergency_seq,
+    ensure_watchdog_with, held, held_stop_mods, hold_active_with, hold_budget, is_lock_active,
+    locked, post_while_armed_with, start_lock_with, state, unlock, unlock_id, unlock_matching,
+    unlock_matching_with, with_mouse_gate, within_hold_budget,
 };
 use crate::mac::real_input::{self, TAG as REAL_INPUT_TAG};
 use agent_screen_model::autonomy::Mode;
@@ -15,8 +18,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-fn no_held() -> (u32, Modifiers) {
-    (0, Modifiers::empty())
+fn no_held() -> (u32, Modifiers, Vec<u16>) {
+    (0, Modifiers::empty(), Vec::new())
 }
 
 fn reset() {
@@ -39,6 +42,7 @@ fn swallows_in_lock_events_without_dirtying_user_buttons_or_seq() {
         Some((120.0, 240.0)),
         0,
         Modifiers::empty(),
+        None,
         || true,
         |_| true,
         || true,
@@ -102,6 +106,7 @@ fn passes_prelock_releases_and_preserves_non_modifier_flags() {
         Some(saved),
         1_u32 << 0,
         Modifiers::SHIFT,
+        None,
         || true,
         |_| true,
         || true,
@@ -171,6 +176,7 @@ fn stop_chord_unlocks_immediately_and_swallows_the_chord_event() {
         None,
         0,
         Modifiers::empty(),
+        None,
         || true,
         |_| true,
         || true,
@@ -201,6 +207,7 @@ fn dead_man_expiry_unlocks_and_swallows_boundary_event() {
         None,
         0,
         Modifiers::empty(),
+        None,
         || true,
         |_| true,
         || true,
@@ -227,13 +234,14 @@ fn rollback_and_turn_refusal_never_leave_lock_active() {
             None,
             0,
             Modifiers::empty(),
+            None,
             || true,
             |_| false,
             || true,
             no_held,
             || {},
         )
-        .is_none()
+        .is_err()
     );
     assert!(!locked());
 
@@ -245,13 +253,14 @@ fn rollback_and_turn_refusal_never_leave_lock_active() {
             None,
             0,
             Modifiers::empty(),
+            None,
             || true,
             |_| true,
             || false,
             no_held,
             || synced = true,
         )
-        .is_none()
+        .is_err()
     );
     assert!(synced);
     assert!(!locked());
@@ -262,6 +271,7 @@ fn rollback_and_turn_refusal_never_leave_lock_active() {
         None,
         0,
         Modifiers::empty(),
+        None,
         || true,
         |_| true,
         || true,
@@ -295,6 +305,7 @@ fn emergency_unlock_synchronously_cancels_loan_and_blocks_detach_or_post() {
         None,
         0,
         Modifiers::empty(),
+        None,
         || true,
         |_| true,
         || true,
@@ -335,6 +346,7 @@ fn emergency_unlock_synchronously_cancels_loan_and_blocks_detach_or_post() {
         None,
         0,
         Modifiers::empty(),
+        None,
         || true,
         |_| true,
         || true,
@@ -373,13 +385,14 @@ fn watchdog_is_mandatory_retryable_and_woken_before_tap_ipc() {
             None,
             0,
             Modifiers::empty(),
+            None,
             || false,
             |_| panic!("must not register turn without watchdog"),
             || panic!("must not enable tap without watchdog"),
             no_held,
             || {},
         )
-        .is_none()
+        .is_err()
     );
     assert!(!locked());
 
@@ -392,6 +405,7 @@ fn watchdog_is_mandatory_retryable_and_woken_before_tap_ipc() {
         None,
         0,
         Modifiers::empty(),
+        None,
         || true,
         |_| true,
         || {
@@ -414,6 +428,7 @@ fn watchdog_is_mandatory_retryable_and_woken_before_tap_ipc() {
         None,
         0,
         Modifiers::empty(),
+        None,
         || true,
         |_| true,
         || {
@@ -423,7 +438,7 @@ fn watchdog_is_mandatory_retryable_and_woken_before_tap_ipc() {
         no_held,
         || rolled_back_tap = true,
     );
-    assert!(expired_mid_ipc.is_none());
+    assert_eq!(expired_mid_ipc, Err(AcquireError::Unavailable));
     assert!(rolled_back_tap);
     assert!(!locked());
 }
@@ -439,6 +454,7 @@ fn prelock_autorepeat_and_expiry_boundary_never_drop_key_release() {
         None,
         0,
         Modifiers::empty(),
+        None,
         || true,
         |_| true,
         || true,
@@ -463,6 +479,7 @@ fn prelock_autorepeat_and_expiry_boundary_never_drop_key_release() {
         None,
         0,
         Modifiers::empty(),
+        None,
         || true,
         |_| true,
         || true,
@@ -485,6 +502,7 @@ fn emergency_unlock_reassociates_without_waiting_on_stalled_tap_ctrl() {
         None,
         0,
         Modifiers::empty(),
+        None,
         || true,
         |_| true,
         || true,
@@ -536,6 +554,7 @@ fn mouse_gate_and_post_gate_serialize_worker_against_emergency_unlock() {
         None,
         0,
         Modifiers::empty(),
+        None,
         || true,
         |_| true,
         || true,
@@ -580,6 +599,7 @@ fn mouse_gate_and_post_gate_serialize_worker_against_emergency_unlock() {
         None,
         0,
         Modifiers::empty(),
+        None,
         || true,
         |_| true,
         || true,
@@ -635,10 +655,11 @@ fn pre_tap_press_union_passes_release_without_sticking() {
         Some(saved),
         0,
         Modifiers::empty(),
+        None,
         || true,
         |_| true,
         || true,
-        || (1_u32 << 0, Modifiers::SHIFT),
+        || (1_u32 << 0, Modifiers::SHIFT, vec![56]),
         || {},
     )
     .expect("lock starts");
