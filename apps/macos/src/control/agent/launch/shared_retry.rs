@@ -1,5 +1,6 @@
 //! A browser that refused the agents' instance opens in the user's.
 
+use super::coordinator::check_launch_gate;
 use super::execute::launch_now;
 use super::plan::{agents_run, record_refusal, users_run};
 use super::{Launched, Start, no_shared_fallback_for_tests};
@@ -72,6 +73,11 @@ impl SharedRetry<'_> {
                 )
             }
             Some(profile) if refused && !agents_run(path, profile, cx).await => {
+                match check_launch_gate(core, launch_id, id, display_lifetime, false, cx) {
+                    Ok(Some(intervened)) => return (Ok(intervened), shared),
+                    Err(err) => return (Err(err), shared),
+                    Ok(None) => {}
+                }
                 tracing::info!(
                     "launch: {name} refuses a second instance; opening the window in the user's"
                 );
@@ -80,9 +86,24 @@ impl SharedRetry<'_> {
                     move || record_refusal(&path, &profile, made_profile)
                 })
                 .await;
-                core.update(cx, |c, _| {
-                    let _ = c.launches.reset_for_shared_retry(launch_id).ok();
+                let reset_ok = core.update(cx, |c, _| {
+                    let ok = c.launches.reset_for_shared_retry(launch_id).is_ok();
+                    c.sync_launch_auth(launch_id);
+                    ok
                 });
+                if !reset_ok {
+                    return match check_launch_gate(core, launch_id, id, display_lifetime, false, cx)
+                    {
+                        Ok(Some(intervened)) => (Ok(intervened), shared),
+                        Err(err) => (Err(err), shared),
+                        Ok(None) => (
+                            Err(ControlError::failed(
+                                "launch was cancelled before shared retry",
+                            )),
+                            shared,
+                        ),
+                    };
+                }
                 (
                     launch_now(
                         core,

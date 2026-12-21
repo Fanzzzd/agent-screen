@@ -1,7 +1,7 @@
 //! Settles a Placement while following the requested window or its replacement.
 
 use super::super::access::request::same_lifetime_in;
-use super::super::displays::lifetime::{ended_during, takes_windows};
+use super::super::displays::lifetime::{ended_during, ended_during_lifetime, takes_windows};
 use super::opened::same_action;
 use super::place_lifecycle::{
     REOPEN_USER_TAKEN_MSG, ReopenCheck, claim, guard_placed_with, held, place,
@@ -21,15 +21,51 @@ use agent_screen_model::new_window::{Follow, Next};
 use gpui::{AsyncApp, Entity};
 use std::time::{Duration, Instant};
 
-/// Place a new window and wait until it is really on the display. A window
-/// manager may not know about a window for a moment after it appears.
-pub(in crate::control::agent) async fn settle(
+/// Place a new window and wait until it is really on the display, restricted
+/// to the display's original `expected_lifetime`.
+pub(in crate::control::agent) async fn settle_for_lifetime(
     core: &Entity<Core>,
     target: WindowTarget,
     id: DisplayId,
+    expected_lifetime: u64,
     cx: &mut AsyncApp,
 ) -> Result<windows::Window, ControlError> {
-    settle_following(core, target, id, Follow::App, None, None, &[], cx).await
+    let mut run = Settling::begin_with_lifetime(
+        core,
+        target,
+        id,
+        Some(expected_lifetime),
+        (Follow::App, None),
+        None,
+        &[],
+        cx,
+    )
+    .await?;
+    run.run(cx).await
+}
+
+/// Place only this exact late-arriving `target` window on `(id, expected_lifetime)`:
+/// if `target` closes, never select a replacement window of the same PID, and if
+/// the display ended or was reused under another lifetime, reject without moving.
+pub(in crate::control::agent) async fn settle_exact_for_lifetime(
+    core: &Entity<Core>,
+    target: WindowTarget,
+    id: DisplayId,
+    expected_lifetime: u64,
+    cx: &mut AsyncApp,
+) -> Result<windows::Window, ControlError> {
+    let mut run = Settling::begin_with_lifetime(
+        core,
+        target,
+        id,
+        Some(expected_lifetime),
+        (Follow::Exact, None),
+        None,
+        &[],
+        cx,
+    )
+    .await?;
+    run.run(cx).await
 }
 
 /// `settle` for this window only, adopted after the action that started
@@ -84,6 +120,7 @@ struct Settling<'a> {
     target: WindowTarget,
     id: DisplayId,
     initial: (crate::model::DisplayKind, u64),
+    enforce_lifetime: bool,
     follow: Follow,
     action: Option<Instant>,
     reopen_token: Option<u64>,
@@ -104,13 +141,52 @@ impl<'a> Settling<'a> {
         stale: &[(DisplayId, u32)],
         cx: &mut AsyncApp,
     ) -> Result<Self, ControlError> {
+        Self::begin_with_lifetime(
+            core,
+            target,
+            id,
+            None,
+            (follow, action),
+            reopen_token,
+            stale,
+            cx,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "placement setup threads display, expected lifetime, follow policy, and reopen state"
+    )]
+    async fn begin_with_lifetime(
+        core: &'a Entity<Core>,
+        target: WindowTarget,
+        id: DisplayId,
+        expected_lifetime: Option<u64>,
+        (follow, action): (Follow, Option<Instant>),
+        reopen_token: Option<u64>,
+        stale: &[(DisplayId, u32)],
+        cx: &mut AsyncApp,
+    ) -> Result<Self, ControlError> {
         let Some(initial) = core.read_with(cx, |c, _| {
             c.displays
                 .get(id)
-                .filter(|d| d.is_live() && !d.takeover)
+                .filter(|d| {
+                    d.is_live()
+                        && !d.takeover
+                        && expected_lifetime.is_none_or(|exp| d.lifetime == exp)
+                })
                 .map(|d| (d.kind, d.lifetime))
         }) else {
-            return Err(ended_during(core, id, cx));
+            return Err(match expected_lifetime {
+                Some(lifetime) => ended_during_lifetime(
+                    core,
+                    id,
+                    Some((crate::model::DisplayKind::Virtual, lifetime)),
+                    cx,
+                ),
+                None => ended_during(core, id, cx),
+            });
         };
         if !action.is_none_or(|at| same_action(id, at)) {
             return Err(superseded(id, target.window_id));
@@ -136,6 +212,7 @@ impl<'a> Settling<'a> {
             target,
             id,
             initial,
+            enforce_lifetime: expected_lifetime.is_some(),
             follow,
             action,
             reopen_token,
@@ -304,6 +381,22 @@ impl<'a> Settling<'a> {
                     self.claimed_serial,
                     None,
                     ReopenCheck::Token(tok),
+                    cx,
+                )
+                .await
+            }
+            None if self.enforce_lifetime => {
+                place_once_for_lifetime(
+                    self.core,
+                    self.target,
+                    self.id,
+                    Some(self.initial),
+                    None,
+                    None,
+                    None,
+                    self.claimed_serial,
+                    None,
+                    ReopenCheck::None,
                     cx,
                 )
                 .await

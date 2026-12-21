@@ -11,7 +11,7 @@ mod repark;
 mod spares;
 
 pub(crate) use handover::{CompatWindowEntry, EndSeed};
-pub(crate) use launch::DroppedLaunch;
+pub(crate) use launch::{DroppedLaunch, LaunchAuth};
 pub(crate) use lifecycle::{WakeTx, wake_channel};
 pub(crate) use repark::{park_fillers, watch_uc};
 pub(crate) use spares::evacuate_window_to_user;
@@ -160,6 +160,11 @@ pub(crate) struct Core {
     /// Unified launch coordinator tracking active launch tickets, bundle
     /// serialization slots, document watches, and bounded settled history.
     pub(crate) launches: agent_screen_model::launch::LaunchCoordinator,
+    /// Thread-safe revocable authorization handles synced with `launches` so
+    /// off-thread catches, hidden recovery, and placement guards observe
+    /// Takeover, expiry, display end, and process identity synchronously.
+    pub(crate) launch_auths:
+        FxHashMap<agent_screen_model::launch::LaunchId, std::sync::Arc<LaunchAuth>>,
     /// Launch tickets whose async future dropped mid-await before settlement.
     pub(crate) dropped_launches: std::sync::Arc<parking_lot::Mutex<Vec<DroppedLaunch>>>,
     /// Catches on apps `launch_app` started, kept while their display lives:
@@ -276,6 +281,7 @@ impl Core {
             remodes: Backoff::default(),
             retry_set: (false, false),
             launches: agent_screen_model::launch::LaunchCoordinator::new(),
+            launch_auths: FxHashMap::default(),
             dropped_launches: std::sync::Arc::default(),
             kept_catches: Vec::new(),
             returning: Vec::new(),

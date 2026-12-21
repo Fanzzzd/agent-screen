@@ -1,5 +1,5 @@
 use super::workers::{self, Lease};
-use super::{acted_recently, end_cold_start, seen, user_acted_recently};
+use super::{acted_recently, end_cold_start, others_acted_recently, seen, user_acted_recently};
 use crate::mac::{ax, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
 use agent_screen_model::new_window::{Owner, Seen};
@@ -66,16 +66,23 @@ impl Undescribed {
     }
 }
 
+/// Thread-safe authorization predicate evaluated on the catch worker thread
+/// immediately before moving a newly created window (or before an AeroSpace
+/// follower moves it).
+pub(crate) type MoveGuard = Arc<dyn Fn() -> bool + Send + Sync>;
+
 #[derive(Default)]
 struct Options {
     document: Option<std::path::PathBuf>,
     home: Option<Rect>,
     initially_paused: bool,
     tabs: super::TabGuard,
+    can_move: Option<MoveGuard>,
 }
 
 struct Target {
     tabs: super::TabGuard,
+    can_move: Option<MoveGuard>,
     pid: i32,
     display: DisplayId,
     bounds: Rect,
@@ -143,6 +150,7 @@ impl Catch {
         limit: Option<usize>,
         initially_paused: bool,
         tabs: super::TabGuard,
+        can_move: Option<MoveGuard>,
     ) -> Option<Self> {
         Self::start_with(
             pid,
@@ -152,6 +160,7 @@ impl Catch {
             Options {
                 initially_paused,
                 tabs,
+                can_move,
                 ..Options::default()
             },
         )
@@ -175,13 +184,15 @@ impl Catch {
     }
 
     /// A catch for the one window that shows `document`, for a running app
-    /// still opening a file: no window of the user's can match it.
+    /// still opening a file. Moves only while `can_move` authorizes the launch
+    /// and ADR 0007 sees no competing user or other-display activity.
     pub(crate) async fn for_document(
         pid: i32,
         display: DisplayId,
         screen: Option<String>,
         document: std::path::PathBuf,
         tabs: super::TabGuard,
+        can_move: MoveGuard,
     ) -> Option<Self> {
         Self::start_with(
             pid,
@@ -191,6 +202,7 @@ impl Catch {
             Options {
                 document: Some(document),
                 tabs,
+                can_move: Some(can_move),
                 ..Options::default()
             },
         )
@@ -209,6 +221,7 @@ impl Catch {
             home,
             initially_paused,
             tabs,
+            can_move,
         } = options;
         let bounds = crate::mac::cg::display_bounds(display);
         let lease = workers::lease(pid)?;
@@ -224,6 +237,7 @@ impl Catch {
                 }
                 let target = Box::into_raw(Box::new(Target {
                     tabs,
+                    can_move,
                     pid,
                     display,
                     bounds,
@@ -513,23 +527,11 @@ extern "C" fn created(
             }
         }
     }
-    // A window that doesn't name its document yet may be the file's: look
-    // again when its title changes, as it does once the file loads.
-    if let Some(document) = &target.document {
-        if target.taken.lock().is_some() {
-            return;
-        }
-        match ax::document_path(window) {
-            Some(shown) if shown == *document => {}
-            Some(_) => return,
-            None => {
-                let name = CFString::from_static_str("AXTitleChanged");
-                // SAFETY: `observer` is the one delivering this callback, `window` is live for it, `name` outlives the
-                // call and `refcon` is the same `Target` as above.
-                unsafe { AXObserverAddNotification(observer, window, &raw const *name, refcon) };
-                return;
-            }
-        }
+    if target.document.is_some() && !match_document_target(observer, window, refcon, target) {
+        return;
+    }
+    if !target.kept.load(Ordering::Relaxed) && !can_move_launch_target(target) {
+        return;
     }
     let (taken, left) = take(*target.left.lock());
     *target.left.lock() = left;
@@ -544,6 +546,9 @@ extern "C" fn created(
     if !target.kept.load(Ordering::Relaxed) && !target.tabs.allows(target.pid, window) {
         return;
     }
+    if !target.kept.load(Ordering::Relaxed) && !can_move_launch_target(target) {
+        return;
+    }
     *target.taken.lock() = ax::window_id(window);
     let bounds = crate::mac::cg::display_bounds(target.display);
     let moved = ax::move_element_into(window, bounds).is_ok();
@@ -554,6 +559,9 @@ extern "C" fn created(
     let (Some(id), Some(screen)) = (ax::window_id(window), target.screen.clone()) else {
         return;
     };
+    let follow_guard = (!target.kept.load(Ordering::Relaxed))
+        .then(|| target.can_move.clone())
+        .flatten();
     if let Some(handle) = follow_aerospace_unless(
         WindowTarget {
             pid: target.pid,
@@ -562,11 +570,47 @@ extern "C" fn created(
         target.display,
         screen,
         Arc::clone(&target.stopped),
+        follow_guard,
     ) {
         let mut followers = target.followers.lock();
         followers.retain(|h| !h.is_finished());
         followers.push(handle);
     }
+}
+
+/// Check document identity, revocable launch authorization, and ADR 0007
+/// activity before a document catch claims or moves `window`.
+fn match_document_target(
+    observer: Observer,
+    window: &AXUIElement,
+    refcon: *mut c_void,
+    target: &Target,
+) -> bool {
+    let Some(document) = &target.document else {
+        return true;
+    };
+    if target.taken.lock().is_some()
+        || !can_move_launch_target(target)
+        || user_acted_recently(target.pid)
+        || others_acted_recently(target.display, target.pid)
+    {
+        return false;
+    }
+    match ax::document_path(window) {
+        Some(shown) if shown == *document => true,
+        Some(_) => false,
+        None => {
+            let name = CFString::from_static_str("AXTitleChanged");
+            // SAFETY: `observer` is the one delivering this callback, `window` is live for it, `name` outlives the
+            // call and `refcon` is the same `Target` as above.
+            unsafe { AXObserverAddNotification(observer, window, &raw const *name, refcon) };
+            false
+        }
+    }
+}
+
+fn can_move_launch_target(target: &Target) -> bool {
+    target.can_move.as_ref().is_none_or(|guard| guard())
 }
 
 /// Once AeroSpace registers a new window, which it files in the user's
@@ -578,25 +622,29 @@ fn follow_aerospace_unless(
     display: DisplayId,
     screen: String,
     stopped: Arc<(Mutex<bool>, Condvar)>,
+    can_move: Option<MoveGuard>,
 ) -> Option<std::thread::JoinHandle<()>> {
-    let is_stopped = |signal: &(Mutex<bool>, Condvar)| *signal.0.lock();
+    let still_ok = |signal: &(Mutex<bool>, Condvar), guard: Option<&MoveGuard>| {
+        !*signal.0.lock() && guard.is_none_or(|g| g())
+    };
     let id = target.window_id;
     // With ignored-monitors, AeroSpace leaves the window alone.
-    if is_stopped(&stopped) || crate::mac::aerospace::ignores_now() {
+    if !still_ok(&stopped, can_move.as_ref()) || crate::mac::aerospace::ignores_now() {
         return None;
     }
     let aerospace = crate::mac::aerospace::AeroSpace::current()?;
     Some(std::thread::spawn(move || {
         for wait in [10, 20, 40, 80, 160, 320] {
-            if is_stopped(&stopped) {
+            if !still_ok(&stopped, can_move.as_ref()) {
                 return;
             }
             if let Ok(Some((monitor, _))) = aerospace.whereabouts(id) {
-                if monitor != screen && !is_stopped(&stopped) {
+                if monitor != screen && still_ok(&stopped, can_move.as_ref()) {
                     let check = Arc::clone(&stopped);
+                    let guard = can_move.clone();
                     if let Err(error) =
                         windows::place_for_agent_if(target, display, Some(&screen), move || {
-                            !*check.0.lock()
+                            !*check.0.lock() && guard.as_ref().is_none_or(|g| g())
                         })
                     {
                         tracing::debug!("catch: moving window {id} after AeroSpace: {error}");

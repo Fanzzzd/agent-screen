@@ -31,6 +31,7 @@ fn probe(
         display_live: true,
         display_takeover: false,
         pid,
+        live_process: None,
         window_id,
         now_ms,
         user_acted: false,
@@ -205,16 +206,16 @@ fn launched_unsupported_and_pending_outcomes_are_explicit_and_immutable() {
     coord
         .finish_pending(id3, PendingReason::StillStarting, Some(31_000), None)
         .unwrap();
+    coord.release_execution_slot(id3);
     assert_eq!(
         coord.get(id3).unwrap().outcome_kind(),
         Some(LaunchOutcomeKind::RequestedPending)
     );
     assert_eq!(coord.active_len(), 1);
     assert!(
-        !coord.has_in_flight(),
-        "pending watch must not hold bundle slot"
+        !coord.has_in_flight_for_path("/Applications/WeCom.app"),
+        "pending watch releases bundle slot once execution ends"
     );
-    assert!(!coord.has_in_flight_for_path("/Applications/WeCom.app"));
 }
 
 #[test]
@@ -316,10 +317,13 @@ fn concurrent_duplicate_bundle_slots_serialize_and_release_on_pending_or_finish(
         .unwrap();
     assert_eq!(coord.active_len(), 2);
 
-    // Moving id1 to RequestedPending releases its bundle slot while keeping id1 active.
+    // Moving id1 to RequestedPending does NOT release its bundle slot until
+    // the async launch execution calls release_execution_slot(id1).
     coord
         .finish_pending(id1, PendingReason::StillStarting, Some(30_010), None)
         .unwrap();
+    assert!(coord.has_in_flight_for_path("/Applications/Safari.app"));
+    coord.release_execution_slot(id1);
     assert!(!coord.has_in_flight_for_path("/Applications/Safari.app"));
     let id2 = coord
         .try_begin(spec(8, 2, "Safari", Some("/Applications/Safari.app")), 30)
@@ -337,9 +341,11 @@ fn concurrent_duplicate_bundle_slots_serialize_and_release_on_pending_or_finish(
             40,
         )
         .unwrap();
+    coord.release_execution_slot(other);
     coord
         .finish_launched(id2, LaunchedKind::NewWindow, Some(20), Some(200), None, 50)
         .unwrap();
+    coord.release_execution_slot(id2);
     assert_eq!(coord.active_len(), 1);
     assert!(coord.get(id1).is_some());
 }
@@ -359,6 +365,7 @@ fn active_in_flight_and_pending_requests_are_never_evicted_by_bounded_settled_hi
     coord
         .finish_pending(pending, PendingReason::StillStarting, Some(100_000), None)
         .unwrap();
+    coord.release_execution_slot(pending);
 
     // Churn far more than KEEP settled requests.
     let mut first_settled = None;
@@ -381,6 +388,7 @@ fn active_in_flight_and_pending_requests_are_never_evicted_by_bounded_settled_hi
                 now + 1,
             )
             .unwrap();
+        coord.release_execution_slot(id);
         if first_settled.is_none() {
             first_settled = Some(id);
         }
@@ -713,6 +721,7 @@ fn newer_user_intervention_blocks_falling_back_to_older_launch_for_same_app() {
     coord
         .finish_pending(older, PendingReason::StillStarting, Some(31_000), None)
         .unwrap();
+    coord.release_execution_slot(older);
 
     let newer = coord
         .try_begin(

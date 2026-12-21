@@ -2,7 +2,7 @@
 
 use super::{LaunchAttempt, PendingWindow, Start};
 
-use super::super::windows::follow::{settle, settle_following};
+use super::super::windows::follow::{settle_following, settle_for_lifetime};
 use super::super::windows::place_lifecycle::REOPEN_USER_TAKEN_MSG;
 use super::super::windows::reopen::{
     ReopenCascade, ReopenStep, promote_reopen_watch, reopen_watch_user_took,
@@ -10,10 +10,12 @@ use super::super::windows::reopen::{
 };
 use super::super::windows::strays::keep_catch;
 use super::coordinator::{
-    active_user_intervention, classify_no_window_outcome, deadline_from_instant, deadline_from_now,
-    note_user_intervened_on_core, too_busy_to_describe, url_not_opened,
+    active_user_intervention, check_launch_gate, deadline_from_instant, deadline_from_now,
+    note_user_intervened_on_core,
 };
 use super::find_ours::FindOurs;
+use super::late_document::document_catch;
+use super::reply::{classify_no_window_outcome, too_busy_to_describe, url_not_opened};
 use super::running::{
     finish_key_hold, open_url_in_new_window, spawn_url_handback, start_key_hold,
     unclaim_and_already_running, waited_long_enough,
@@ -109,7 +111,7 @@ pub(super) async fn settle_window(
                 pending.outcome.finished.map(|(_, at)| at),
             )
         {
-            waiting.document_catch = document_catch(a).await;
+            waiting.document_catch = document_catch(a, cx).await;
             tracing::debug!(
                 "launch: {} file catch armed: {}",
                 a.name,
@@ -188,17 +190,6 @@ async fn check_settle_intervention(
         ));
     }
     None
-}
-
-async fn document_catch(a: &LaunchAttempt<'_>) -> Option<crate::mac::catch::Catch> {
-    crate::mac::catch::Catch::for_document(
-        a.pid,
-        a.id,
-        a.screen.clone(),
-        a.document.clone()?,
-        a.tabs.clone(),
-    )
-    .await
 }
 
 async fn tab_reply(
@@ -393,7 +384,7 @@ async fn place_found(
     // A starting app's later windows, such as a main window after a
     // loading one, may come while it is too busy for the catch.
     let cold_watch = !a.was_running && !a.start.shared_instance;
-    core.update(cx, |c, _| {
+    let should_cold_watch = core.update(cx, |c, _| {
         let now_ms = c.elapsed_ms();
         let cold_deadline =
             cold_watch.then(|| deadline_from_instant(c, a.launched_at, LATE_WINDOW_WAIT));
@@ -408,8 +399,13 @@ async fn place_found(
                 now_ms,
             )
             .ok();
+        c.sync_launch_auth(a.launch_id);
+        cold_watch
+            && c.launches
+                .get(a.launch_id)
+                .is_some_and(|r| !r.is_late_window_revoked())
     });
-    if cold_watch {
+    if should_cold_watch {
         let mut seen = a.before.clone();
         seen.insert(placed.target.window_id);
         watch_cold_start(
@@ -462,8 +458,13 @@ async fn place_on_display(
     cx: &mut AsyncApp,
 ) -> Result<windows::Window, ControlError> {
     let (core, id, name, pid) = (a.core, a.id, a.name, a.pid);
+    if check_launch_gate(core, a.launch_id, id, a.display_lifetime, a.was_running, cx)?.is_some() {
+        return Err(ControlError::failed(
+            "the user intervened before the window reached the display",
+        ));
+    }
     let Some(watch) = pending.reopen_watch.take() else {
-        return settle(core, target, id, cx).await;
+        return settle_for_lifetime(core, target, id, a.display_lifetime, cx).await;
     };
     let watch_id = watch.id;
     let promoted = off(cx, move || promote_reopen_watch(watch_id, target)).await;
@@ -665,6 +666,7 @@ async fn no_window(
         display_lifetime,
         id,
         pid,
+        attempt.requested_at,
         &before,
         tabs,
         document,
@@ -686,6 +688,7 @@ async fn no_window(
                     None,
                 )
                 .ok();
+            c.sync_launch_auth(launch_id);
         });
         watch_cold_start(
             core,
@@ -716,6 +719,7 @@ async fn no_window(
                 .launches
                 .finish_timed_out(launch_id, TimeoutStage::SettleWindow, None, now_ms)
                 .ok();
+            c.sync_launch_auth(launch_id);
         });
         return Err(url_not_opened(name, turns));
     }
@@ -761,6 +765,7 @@ async fn finish_undescribed(
                 Some(1),
             )
             .ok();
+        c.sync_launch_auth(a.launch_id);
     });
     adopt_undescribed(
         a.core.clone(),
@@ -769,6 +774,7 @@ async fn finish_undescribed(
         a.id,
         a.pid,
         &a.path,
+        a.document.clone(),
         window,
         a.all_before.clone(),
         a.tabs.clone(),

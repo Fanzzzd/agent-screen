@@ -8,7 +8,7 @@ mod tabs;
 pub(crate) use tabs::{BlockedTab, TabGuard};
 mod workers;
 
-pub(crate) use observer::Catch;
+pub(crate) use observer::{Catch, MoveGuard};
 
 use super::{ax, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
@@ -540,6 +540,21 @@ pub(crate) fn seen(display: DisplayId, pid: i32, bounds: Rect, new: Option<u32>)
         user_acted_recently(pid),
         || only_on(pid, bounds, new),
     )
+}
+
+/// Live ADR 0007 activity tuple for a late-arriving window of `pid`:
+/// `(user_acted, other_display_active, only_on_display)`.
+pub(crate) fn probe_activity(
+    display: DisplayId,
+    pid: i32,
+    bounds: Rect,
+    new: Option<u32>,
+    since: std::time::Instant,
+) -> (bool, bool, bool) {
+    let user_acted = user_acted_recently(pid) || user_acted_since(pid, since);
+    let other_display_active = others_acted_recently(display, pid);
+    let only_on_display = only_on(pid, bounds, new);
+    (user_acted, other_display_active, only_on_display)
 }
 
 /// What Accessibility says the window is, as the catch reads it. Blocking:

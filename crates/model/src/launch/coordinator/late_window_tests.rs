@@ -1,0 +1,351 @@
+//! Focused regression tests for Launch Coordinator ownership, ADR 0007
+//! document matching, execution-slot isolation, PID-reuse protection,
+//! hidden-recovery confirmation, and Linux post-scan outcome resolution.
+
+use super::*;
+use crate::new_window::Owner;
+
+fn spec(display_id: DisplayId, lifetime: u64, name: &str, path: &str) -> LaunchSpec {
+    LaunchSpec {
+        display_id,
+        display_lifetime: lifetime,
+        session_key: Some(format!("s-{display_id}")),
+        app: LaunchApp {
+            name: name.into(),
+            path: Some(path.into()),
+            bundle_id: None,
+            pid: None,
+        },
+        target: None,
+        mode: LaunchMode::Pending,
+        requested_args_or_env: false,
+    }
+}
+
+fn identity(pid: i32, start_time_us: u64, pid_version: u32, bundle_id: &str) -> ProcessIdentity {
+    ProcessIdentity {
+        pid,
+        start_time_us: Some(start_time_us),
+        pid_version: Some(pid_version),
+        bundle_id: Some(bundle_id.into()),
+    }
+}
+
+fn probe(
+    display_id: DisplayId,
+    lifetime: u64,
+    pid: i32,
+    window_id: u32,
+    now_ms: u64,
+) -> LateWindowProbe {
+    LateWindowProbe {
+        display_id,
+        display_lifetime: lifetime,
+        display_live: true,
+        display_takeover: false,
+        pid,
+        live_process: None,
+        window_id,
+        now_ms,
+        user_acted: false,
+        other_display_active: false,
+        only_on_display: false,
+        is_user_window: false,
+        document_matches: None,
+        was_pre_existing: false,
+    }
+}
+
+#[test]
+fn matching_document_still_rejects_concurrent_user_or_other_display_activity() {
+    let mut coord = LaunchCoordinator::new();
+    let id = coord
+        .try_begin(
+            spec(5, 2, "TextEdit", "/System/Applications/TextEdit.app"),
+            1_000,
+        )
+        .unwrap();
+    coord
+        .bind_process(id, 600, None, true, LaunchMode::RunningApp)
+        .unwrap();
+    coord
+        .bind_document(id, Some("/tmp/shared.txt".into()))
+        .unwrap();
+    coord
+        .finish_pending(id, PendingReason::StillOpening, Some(31_000), Some(1))
+        .unwrap();
+    coord.release_execution_slot(id);
+
+    // Document matches, but the user acted in the app -> ADR 0007 rejects it.
+    let mut user_opened = probe(5, 2, 600, 44, 5_000);
+    user_opened.document_matches = Some(true);
+    user_opened.user_acted = true;
+    assert_eq!(
+        coord.evaluate_late_window(id, &user_opened),
+        LateWindowVerdict::Reject(LateWindowRejection::Adr0007OwnerNotAgent(Owner::Unknown))
+    );
+
+    // Document matches, but another Agent Display is active -> ADR 0007 rejects it.
+    let mut other_display = probe(5, 2, 600, 44, 5_000);
+    other_display.document_matches = Some(true);
+    other_display.other_display_active = true;
+    assert_eq!(
+        coord.evaluate_late_window(id, &other_display),
+        LateWindowVerdict::Reject(LateWindowRejection::Adr0007OwnerNotAgent(Owner::Unknown))
+    );
+
+    // Document matches with clean ADR 0007 ownership -> accepted.
+    let mut clean = probe(5, 2, 600, 44, 5_000);
+    clean.document_matches = Some(true);
+    assert!(matches!(
+        coord.evaluate_late_window(id, &clean),
+        LateWindowVerdict::Accept { launch_id, .. } if launch_id == id
+    ));
+}
+
+#[test]
+fn bundle_slot_stays_held_after_intervention_until_execution_finishes() {
+    let mut coord = LaunchCoordinator::new();
+    let id1 = coord
+        .try_begin(spec(7, 1, "Safari", "/Applications/Safari.app"), 100)
+        .unwrap();
+
+    // Asynchronous Takeover settles the outcome to UserIntervened,
+    // but the original async launch has not released its execution slot yet.
+    assert_eq!(
+        coord.note_user_intervened_display(7, 1, UserIntervention::DisplayTakeover, 200),
+        1
+    );
+    assert_eq!(
+        coord.get(id1).unwrap().outcome_kind(),
+        Some(LaunchOutcomeKind::UserIntervened)
+    );
+    assert!(coord.is_executing(id1));
+    assert!(coord.has_in_flight());
+    assert!(coord.has_in_flight_for_path("/Applications/Safari.app"));
+
+    // A second launch of the same bundle is serialized until id1 finishes unwinding.
+    assert_eq!(
+        coord.try_begin(spec(8, 2, "Safari", "/Applications/Safari.app"), 250),
+        Err(BeginError::SlotBusy {
+            holder: id1,
+            display_id: 7,
+        })
+    );
+
+    // Resetting for SharedRetry after intervention is rejected at the domain layer.
+    assert_eq!(
+        coord.reset_for_shared_retry(id1),
+        Err(LaunchTransitionError::AlreadyTerminal {
+            id: id1,
+            current: LaunchOutcomeKind::UserIntervened,
+        })
+    );
+
+    // Once the LaunchTicket finishes/drops, the bundle slot becomes available.
+    coord.release_execution_slot(id1);
+    assert!(!coord.is_executing(id1));
+    assert!(!coord.has_in_flight());
+    assert!(!coord.has_in_flight_for_path("/Applications/Safari.app"));
+    let id2 = coord
+        .try_begin(spec(8, 2, "Safari", "/Applications/Safari.app"), 300)
+        .unwrap();
+    assert_ne!(id1, id2);
+}
+
+#[test]
+fn pid_reuse_or_mismatched_live_process_identity_is_rejected() {
+    let mut coord = LaunchCoordinator::new();
+    let id = coord
+        .try_begin(spec(3, 1, "WeCom", "/Applications/WeCom.app"), 1_000)
+        .unwrap();
+    coord
+        .bind_process(
+            id,
+            888,
+            Some("com.tencent.WeWorkMac".into()),
+            false,
+            LaunchMode::ColdStart,
+        )
+        .unwrap();
+    coord
+        .bind_process_identity(id, identity(888, 10_000_000, 7, "com.tencent.WeWorkMac"))
+        .unwrap();
+    coord
+        .finish_pending(id, PendingReason::StillStarting, Some(31_000), None)
+        .unwrap();
+    coord.release_execution_slot(id);
+
+    // Missing live process (exited) fails closed.
+    let exited = probe(3, 1, 888, 500, 5_000);
+    assert_eq!(
+        coord.evaluate_late_window(id, &exited),
+        LateWindowVerdict::Reject(LateWindowRejection::ProcessExited)
+    );
+
+    // Recycled PID with different start time is rejected.
+    let mut recycled_time = probe(3, 1, 888, 500, 5_000);
+    recycled_time.live_process = Some(identity(888, 99_999_999, 7, "com.tencent.WeWorkMac"));
+    assert_eq!(
+        coord.evaluate_late_window(id, &recycled_time),
+        LateWindowVerdict::Reject(LateWindowRejection::ProcessIdentityMismatch)
+    );
+
+    // Recycled PID with different pid_version is rejected.
+    let mut recycled_ver = probe(3, 1, 888, 500, 5_000);
+    recycled_ver.live_process = Some(identity(888, 10_000_000, 8, "com.tencent.WeWorkMac"));
+    assert_eq!(
+        coord.evaluate_late_window(id, &recycled_ver),
+        LateWindowVerdict::Reject(LateWindowRejection::ProcessIdentityMismatch)
+    );
+
+    // Recycled PID belonging to another bundle is rejected.
+    let mut wrong_bundle = probe(3, 1, 888, 500, 5_000);
+    wrong_bundle.live_process = Some(identity(888, 10_000_000, 7, "com.apple.Terminal"));
+    assert_eq!(
+        coord.evaluate_late_window(id, &wrong_bundle),
+        LateWindowVerdict::Reject(LateWindowRejection::ProcessIdentityMismatch)
+    );
+
+    // Exact matching live process identity is accepted.
+    let mut exact = probe(3, 1, 888, 500, 5_000);
+    exact.live_process = Some(identity(888, 10_000_000, 7, "com.tencent.WeWorkMac"));
+    assert!(matches!(
+        coord.evaluate_late_window(id, &exact),
+        LateWindowVerdict::Accept { launch_id, .. } if launch_id == id
+    ));
+}
+
+#[test]
+fn confirmed_hidden_recovery_cannot_be_overwritten_by_late_expiry() {
+    let mut coord = LaunchCoordinator::new();
+    let id = coord
+        .try_begin(spec(4, 1, "WeCom", "/Applications/WeCom.app"), 1_000)
+        .unwrap();
+    coord
+        .bind_process(id, 420, None, false, LaunchMode::ColdStart)
+        .unwrap();
+    coord
+        .finish_pending(id, PendingReason::StillStarting, Some(31_000), None)
+        .unwrap();
+    coord.release_execution_slot(id);
+
+    // Hidden recovery extends deadline for its grace placement and confirms placed window.
+    coord.extend_late_window_deadline(id, 33_500).unwrap();
+    assert!(matches!(
+        coord.evaluate_late_window(id, &probe(4, 1, 420, 701, 31_200)),
+        LateWindowVerdict::Accept { launch_id, .. } if launch_id == id
+    ));
+    coord.confirm_late_window(id, 701, 31_250).unwrap();
+    assert_eq!(
+        coord.get(id).unwrap().outcome(),
+        Some(&LaunchOutcome::Launched {
+            kind: LaunchedKind::NewWindow,
+            window_id: Some(701),
+            pid: Some(420),
+            late_adopted: true,
+        })
+    );
+
+    // Subsequent expire_pending_request returns false and preserves Launched.
+    assert!(!coord.expire_pending_request(id, 35_000));
+    assert_eq!(
+        coord.get(id).unwrap().outcome_kind(),
+        Some(LaunchOutcomeKind::Launched)
+    );
+}
+
+#[test]
+fn polled_launch_recheck_rejects_mapped_window_on_takeover_or_display_closure() {
+    assert_eq!(
+        resolve_polled_launch(true, false, false),
+        (LaunchOutcomeKind::Launched, None, None)
+    );
+    assert_eq!(
+        resolve_polled_launch(false, false, false),
+        (
+            LaunchOutcomeKind::RequestedPending,
+            Some("still_starting"),
+            None
+        )
+    );
+    // Takeover arriving during the async scan overrides a mapped window.
+    assert_eq!(
+        resolve_polled_launch(true, false, true),
+        (
+            LaunchOutcomeKind::UserIntervened,
+            Some("user_intervened"),
+            Some(UserIntervention::DisplayTakeover),
+        )
+    );
+    // Display closure takes highest precedence even if a window mapped or Takeover is set.
+    assert_eq!(
+        resolve_polled_launch(true, true, false),
+        (LaunchOutcomeKind::Failed, Some("failed"), None)
+    );
+    assert_eq!(
+        resolve_polled_launch(true, true, true),
+        (LaunchOutcomeKind::Failed, Some("failed"), None)
+    );
+}
+
+#[test]
+fn settled_requests_with_live_late_watches_are_never_evicted_before_expiry() {
+    let mut coord = LaunchCoordinator::new();
+    let cold_id = coord
+        .try_begin(spec(1, 1, "WeCom", "/Applications/WeCom.app"), 1_000)
+        .unwrap();
+    coord
+        .bind_process(cold_id, 555, None, false, LaunchMode::ColdStart)
+        .unwrap();
+    coord
+        .finish_launched(
+            cold_id,
+            LaunchedKind::NewWindow,
+            Some(100),
+            Some(555),
+            Some(31_000),
+            1_200,
+        )
+        .unwrap();
+    coord.release_execution_slot(cold_id);
+
+    // Churn far more than KEEP finished launches while cold_id's 30s watch is live.
+    for i in 0..(KEEP * 2) {
+        let now = 2_000 + i as u64;
+        let path = format!("/Applications/Churn{i}.app");
+        let id = coord.try_begin(spec(2, 1, "Churn", &path), now).unwrap();
+        coord
+            .finish_launched(id, LaunchedKind::NewWindow, Some(1), Some(2), None, now + 1)
+            .unwrap();
+        coord.release_execution_slot(id);
+    }
+
+    // cold_id MUST still be retained and eligible for a late main window!
+    assert!(
+        coord.get(cold_id).is_some(),
+        "settled cold-start request with live late watch must never be evicted"
+    );
+    assert!(matches!(
+        coord.evaluate_late_window(cold_id, &probe(1, 1, 555, 101, 5_000)),
+        LateWindowVerdict::Accept { launch_id, .. } if launch_id == cold_id
+    ));
+
+    // Once its deadline has passed, the next settled churn trims it down to KEEP.
+    let after_expiry = coord
+        .try_begin(spec(2, 1, "After", "/Applications/After.app"), 40_000)
+        .unwrap();
+    coord
+        .finish_launched(
+            after_expiry,
+            LaunchedKind::NewWindow,
+            Some(2),
+            Some(3),
+            None,
+            40_001,
+        )
+        .unwrap();
+    coord.release_execution_slot(after_expiry);
+    assert!(coord.get(cold_id).is_none());
+    assert_eq!(coord.settled_len(), KEEP);
+}

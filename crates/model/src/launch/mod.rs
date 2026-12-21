@@ -14,8 +14,8 @@ pub use coordinator::{
     BeginError, FailureKind, KEEP as LAUNCH_HISTORY_KEEP, LateWindowProbe, LateWindowRejection,
     LateWindowRevocation, LateWindowVerdict, LaunchApp, LaunchCoordinator, LaunchId, LaunchMode,
     LaunchOutcome, LaunchOutcomeKind, LaunchPhase, LaunchRequest, LaunchSpec,
-    LaunchTransitionError, LaunchedKind, PendingReason, TimeoutStage, UnsupportedReason,
-    UserIntervention, normalize_slot_key,
+    LaunchTransitionError, LaunchedKind, PendingReason, ProcessIdentity, TimeoutStage,
+    UnsupportedReason, UserIntervention, normalize_slot_key, resolve_polled_launch,
 };
 pub use lookup::{
     AppCandidate, AppLookup, AppLookupError, InstalledBundle, app_folders, find_app, resolve_app,

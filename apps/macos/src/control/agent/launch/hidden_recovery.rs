@@ -1,12 +1,32 @@
 //! Hidden-app recovery during cold-start late-window watching.
 
 use super::super::windows::strays::still_agents;
+use super::coordinator::{
+    LateWindowActivity, LateWindowCheck, classify_cancellation, confirm_late_window_on_core,
+    deadline_from_now, evaluate_late_window_on_core, note_user_intervened_on_core,
+};
 use crate::control::off;
 use crate::core::Core;
 use crate::mac::{app, ax, cg, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
+use agent_screen_model::launch::{LateWindowVerdict, LaunchId};
 use gpui::{AsyncApp, Entity};
 use std::time::Instant;
+
+/// Result of attempting deadline-time recovery of a hidden cold-started app.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum HiddenRecoveryOutcome {
+    /// At least one window was confirmed placed on the display and confirmed
+    /// in `LaunchCoordinator`.
+    Placed(Vec<u32>),
+    /// Placement could not be confirmed yet; windows remain marked pending.
+    Pending,
+    /// Recovery stopped due to Takeover, display end, revocation, user window,
+    /// or process identity mismatch.
+    Cancelled,
+    /// No recoverable hidden windows existed.
+    NoWindows,
+}
 
 fn select_hidden_recovery_windows(
     mut hidden: Vec<u32>,
@@ -39,8 +59,13 @@ fn hidden_recovery_windows(pid: i32) -> Vec<u32> {
     select_hidden_recovery_windows(hidden, ax_status.as_ref())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hidden-app reveal threads launch ticket, display lifetime, pid, bounds, and launch start"
+)]
 pub(super) async fn show_hidden_if_valid(
     core: &Entity<Core>,
+    launch_id: LaunchId,
     id: DisplayId,
     lifetime: u64,
     pid: i32,
@@ -48,7 +73,8 @@ pub(super) async fn show_hidden_if_valid(
     launched_at: Instant,
     cx: &mut AsyncApp,
 ) {
-    let Some(still_valid) = recovery_validity(core, id, lifetime, pid, launched_at, cx) else {
+    let Some(still_valid) = recovery_validity(core, launch_id, id, lifetime, pid, launched_at, cx)
+    else {
         return;
     };
     let deadline = Instant::now() + super::first_window::RECOVERY_PLACEMENT_BUDGET;
@@ -71,80 +97,126 @@ pub(super) async fn show_hidden_if_valid(
 
 fn recovery_validity(
     core: &Entity<Core>,
+    launch_id: LaunchId,
     id: DisplayId,
     lifetime: u64,
     pid: i32,
     launched_at: Instant,
     cx: &mut AsyncApp,
 ) -> Option<super::first_window::ValidityCheck> {
-    let (live_flag, forwarder) = core.update(cx, |c, _| {
+    let (auth, forwarder) = core.update(cx, |c, _| {
         let d = c.displays.get(id)?;
         if !c.displays.is_same_live_display(id, lifetime) || d.takeover || !d.started.contains(&pid)
         {
             return None;
         }
-        Some((c.live_flag(id, lifetime)?, c.forwarder(id)))
+        let req = c.launches.get(launch_id)?;
+        let now_ms = c.elapsed_ms();
+        if req.display_id != id
+            || req.display_lifetime != lifetime
+            || req.app.pid != Some(pid)
+            || req.is_late_window_revoked()
+            || req.late_window_deadline_ms.is_none_or(|dl| now_ms > dl)
+        {
+            return None;
+        }
+        Some((c.launch_auth(launch_id)?, c.forwarder(id)))
     })?;
-    if forwarder.agent_stopped() {
+    if !auth.is_valid() || forwarder.agent_stopped() {
         return None;
     }
-    Some(std::sync::Arc::new(move || {
-        live_flag.load(std::sync::atomic::Ordering::Acquire)
-            && !forwarder.agent_stopped()
-            && !crate::mac::catch::user_acted_since(pid, launched_at)
-    }))
+    Some(auth.move_guard(forwarder, Some((pid, launched_at)), true))
 }
 
+/// Authorize a short placement grace deadline on `launch_id` when hidden
+/// recovery triggers at `COLD_START` expiry, only if the request is still
+/// non-revoked, awaiting a late window, and matches `(id, lifetime, pid)`.
+fn authorize_hidden_recovery_window(
+    core: &Entity<Core>,
+    launch_id: LaunchId,
+    id: DisplayId,
+    lifetime: u64,
+    pid: i32,
+    cx: &mut AsyncApp,
+) -> bool {
+    core.update(cx, |c, _| {
+        let Some(d) = c.displays.get(id) else {
+            return false;
+        };
+        if !c.displays.is_same_live_display(id, lifetime) || d.takeover || !d.started.contains(&pid)
+        {
+            return false;
+        }
+        let Some(req) = c.launches.get(launch_id) else {
+            return false;
+        };
+        if req.display_id != id
+            || req.display_lifetime != lifetime
+            || req.app.pid != Some(pid)
+            || req.is_late_window_revoked()
+            || !req.is_awaiting_late_window()
+        {
+            return false;
+        }
+        let grace_deadline = deadline_from_now(
+            c,
+            super::first_window::RECOVERY_PLACEMENT_BUDGET + std::time::Duration::from_millis(500),
+        );
+        let ok = c
+            .launches
+            .extend_late_window_deadline(launch_id, grace_deadline)
+            .is_ok();
+        c.sync_launch_auth(launch_id);
+        ok
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hidden-app recovery threads launch ticket, display lifetime, pid, start time, and baseline windows"
+)]
 pub(super) async fn recover_hidden_app(
     core: &Entity<Core>,
+    launch_id: LaunchId,
     id: DisplayId,
     lifetime: u64,
     pid: i32,
     launched_at: Instant,
     seen: std::collections::HashSet<u32>,
     cx: &mut AsyncApp,
-) {
-    if recovery_validity(core, id, lifetime, pid, launched_at, cx).is_none() {
-        return;
+) -> HiddenRecoveryOutcome {
+    if !authorize_hidden_recovery_window(core, launch_id, id, lifetime, pid, cx) {
+        return HiddenRecoveryOutcome::Cancelled;
     }
     let ids = off(cx, move || hidden_recovery_windows(pid)).await;
     if ids.is_empty() {
         tracing::info!("launch: pid {pid} is hidden with no recoverable window");
-        return;
+        return HiddenRecoveryOutcome::NoWindows;
     }
     let targets: Vec<WindowTarget> = ids
         .into_iter()
         .map(|window_id| WindowTarget { pid, window_id })
         .collect();
-    let all_targets: Vec<WindowTarget> = off(cx, move || {
-        cg::windows_of(pid)
-            .into_iter()
-            .filter(|w| w.layer == 0 && w.bounds.width > 40.0 && w.bounds.height > 40.0)
-            .map(|w| WindowTarget {
-                pid,
-                window_id: w.target.window_id,
-            })
-            .collect()
-    })
-    .await;
-    for target in &all_targets {
-        if windows::is_users(target.window_id) || !still_agents(core, id, *target, cx) {
-            tracing::info!(
-                "launch: pid {pid} is hidden, but at least one window is the user's; left alone"
-            );
-            return;
-        }
-    }
-    let Some(still_valid) = recovery_validity(core, id, lifetime, pid, launched_at, cx) else {
-        return;
-    };
-    if !off(cx, move || app::is_hidden(pid)).await
-        || off(cx, move || {
-            crate::mac::catch::user_acted_since(pid, launched_at)
-        })
-        .await
+    if !verify_hidden_targets(
+        core,
+        launch_id,
+        id,
+        lifetime,
+        pid,
+        launched_at,
+        &targets,
+        cx,
+    )
+    .await
     {
-        return;
+        return HiddenRecoveryOutcome::Cancelled;
+    }
+    let Some(still_valid) = recovery_validity(core, launch_id, id, lifetime, pid, launched_at, cx)
+    else {
+        return HiddenRecoveryOutcome::Cancelled;
+    };
+    if !off(cx, move || app::is_hidden(pid)).await {
+        return HiddenRecoveryOutcome::Cancelled;
     }
     tracing::info!(
         "launch: pid {pid} is hidden at its placement deadline; placing windows {targets:?}"
@@ -164,20 +236,118 @@ pub(super) async fn recover_hidden_app(
         cx,
     )
     .await;
+    finish_hidden_recovery(core, launch_id, id, lifetime, pid, &targets, placed, cx).await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "verifies all candidate hidden windows against ADR 0007 and live process identity"
+)]
+async fn verify_hidden_targets(
+    core: &Entity<Core>,
+    launch_id: LaunchId,
+    id: DisplayId,
+    lifetime: u64,
+    pid: i32,
+    launched_at: Instant,
+    targets: &[WindowTarget],
+    cx: &mut AsyncApp,
+) -> bool {
+    let all_targets: Vec<WindowTarget> = off(cx, move || {
+        cg::windows_of(pid)
+            .into_iter()
+            .filter(|w| w.layer == 0 && w.bounds.width > 40.0 && w.bounds.height > 40.0)
+            .map(|w| WindowTarget {
+                pid,
+                window_id: w.target.window_id,
+            })
+            .collect()
+    })
+    .await;
+    for target in &all_targets {
+        if windows::is_users(target.window_id) || !still_agents(core, id, *target, cx) {
+            tracing::info!(
+                "launch: pid {pid} is hidden, but at least one window is the user's; left alone"
+            );
+            return false;
+        }
+    }
+    let bounds = cg::display_bounds(id);
+    let (live_process, activity) = off(cx, move || {
+        (
+            app::process_identity(pid),
+            crate::mac::catch::probe_activity(id, pid, bounds, None, launched_at),
+        )
+    })
+    .await;
+    for target in targets {
+        let verdict = evaluate_late_window_on_core(
+            core,
+            launch_id,
+            LateWindowCheck {
+                display_id: id,
+                display_lifetime: lifetime,
+                pid,
+                live_process: live_process.clone(),
+                window_id: target.window_id,
+                activity: LateWindowActivity::from_tuple(activity),
+                document_matches: None,
+            },
+            cx,
+        );
+        if let LateWindowVerdict::Reject(why) = verdict {
+            tracing::info!(
+                "launch {launch_id}: rejecting hidden recovery window {} of pid {pid}: {why:?}",
+                target.window_id
+            );
+            return false;
+        }
+    }
+    true
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "commits hidden-recovery claim and confirms coordinator outcome"
+)]
+async fn finish_hidden_recovery(
+    core: &Entity<Core>,
+    launch_id: LaunchId,
+    id: DisplayId,
+    lifetime: u64,
+    pid: i32,
+    targets: &[WindowTarget],
+    placed: super::first_window::Placement,
+    cx: &mut AsyncApp,
+) -> HiddenRecoveryOutcome {
     if placed == super::first_window::Placement::Cancelled {
-        return;
+        if let Ok(intervention) = classify_cancellation(core, launch_id, id, lifetime, cx) {
+            note_user_intervened_on_core(core, launch_id, intervention, cx);
+        }
+        return HiddenRecoveryOutcome::Cancelled;
     }
     let pending = matches!(placed, super::first_window::Placement::Incomplete { .. });
-    core.update(cx, |c, _| {
+    let live_process = off(cx, move || app::process_identity(pid)).await;
+    let claimed = core.update(cx, |c, _| {
         if !c.displays.is_same_live_display(id, lifetime)
             || c.displays
                 .get(id)
                 .is_none_or(|d| d.takeover || !d.started.contains(&pid))
         {
-            return;
+            return false;
+        }
+        let Some(req) = c.launches.get(launch_id) else {
+            return false;
+        };
+        if req.is_late_window_revoked()
+            || !c
+                .launch_auth(launch_id)
+                .is_some_and(|a| a.matches_live_process(live_process.as_ref()))
+        {
+            return false;
         }
         let origin = c.displays.adopted_origin(id, pid);
-        for target in &targets {
+        for target in targets {
             let recorded = c
                 .displays
                 .get(id)
@@ -189,7 +359,19 @@ pub(super) async fn recover_hidden_app(
                 _ = d.set_pending_recovery(target.window_id, pending);
             }
         }
+        true
     });
+    if !claimed {
+        return HiddenRecoveryOutcome::Cancelled;
+    }
+    if pending {
+        return HiddenRecoveryOutcome::Pending;
+    }
+    let confirmed: Vec<u32> = targets.iter().map(|t| t.window_id).collect();
+    for &wid in &confirmed {
+        confirm_late_window_on_core(core, launch_id, wid, cx);
+    }
+    HiddenRecoveryOutcome::Placed(confirmed)
 }
 
 #[cfg(test)]

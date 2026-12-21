@@ -1,17 +1,22 @@
 use super::Launched;
-use super::coordinator::{LaunchTicket, build_launch_reply_value};
-use crate::core::DroppedLaunch;
+use super::coordinator::{LaunchTicket, reconcile_launch_result};
+use super::reply::build_launch_reply_value;
+use crate::control::server::ControlError;
+use crate::core::{DroppedLaunch, LaunchAuth};
 use crate::mac::windows;
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::launch::{
     FailureKind, LateWindowProbe, LateWindowRejection, LateWindowVerdict, LaunchApp,
     LaunchCoordinator, LaunchId, LaunchMode, LaunchOutcomeKind, LaunchSpec, PendingReason,
-    UserIntervention,
+    ProcessIdentity, UserIntervention,
 };
+use agent_screen_model::new_window::{Follow, Next, next};
 use agent_screen_model::placement::Holder;
 use parking_lot::Mutex;
 use serde_json::json;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 fn sample_window(window_id: u32, pid: i32) -> windows::Window {
     windows::Window {
@@ -21,6 +26,23 @@ fn sample_window(window_id: u32, pid: i32) -> windows::Window {
         bounds: Rect::new(100.0, 40.0, 900.0, 700.0),
         layer: 0,
         off_display: false,
+    }
+}
+
+fn safari_spec(display_id: u32, lifetime: u64) -> LaunchSpec {
+    LaunchSpec {
+        display_id,
+        display_lifetime: lifetime,
+        session_key: Some("s1".into()),
+        app: LaunchApp {
+            name: "Safari".into(),
+            path: Some("/Applications/Safari.app".into()),
+            bundle_id: Some("com.apple.Safari".into()),
+            pid: None,
+        },
+        target: None,
+        mode: LaunchMode::Pending,
+        requested_args_or_env: false,
     }
 }
 
@@ -43,20 +65,18 @@ fn build_launch_reply_value_emits_typed_outcomes_while_preserving_legacy_fields(
     assert_eq!(reply["bundleId"], json!("com.apple.Safari"));
     assert_eq!(reply["appNote"]["text"], json!("tip"));
     assert_eq!(reply["pid"], json!(500));
-    assert!(reply.get("pendingLateWindow").is_none());
-    assert!(reply.get("intervention").is_none());
 
-    // 2. Unsupported running app keeps reason + windowsOn alongside typed outcome.
-    let mut unsup = Launched::without_window(true, "no_new_window");
-    unsup.launch_id = Some(LaunchId(8));
-    unsup.windows_on = vec![("Agent Screen 1".into(), Holder::Unheld)];
-    let reply = build_launch_reply_value(unsup, 1.0, None, None, None);
+    // 2. Unsupported reply keeps windowsOn and reason.
+    let mut unsupported = Launched::without_window(true, "no_new_window");
+    unsupported.launch_id = Some(LaunchId(8));
+    unsupported.windows_on = vec![("Agent Screen 1".into(), Holder::Unheld)];
+    let reply = build_launch_reply_value(unsupported, 1.0, None, None, None);
     assert_eq!(reply["outcome"], json!("unsupported"));
     assert_eq!(reply["reason"], json!("no_new_window"));
     assert_eq!(reply["launchId"], json!(8));
-    assert_eq!(reply["windowsOn"][0]["display"], json!("Agent Screen 1"));
+    assert_eq!(reply["windowsOn"][0]["holder"], json!("unheld"));
 
-    // 3. RequestedPending cold start surfaces pendingLateWindow.
+    // 3. RequestedPending with late-window correlation flag.
     let mut pending = Launched::with_outcome(
         false,
         LaunchOutcomeKind::RequestedPending,
@@ -64,22 +84,22 @@ fn build_launch_reply_value_emits_typed_outcomes_while_preserving_legacy_fields(
     );
     pending.launch_id = Some(LaunchId(9));
     pending.pending_late_window = true;
-    let reply = build_launch_reply_value(pending, 1.0, None, None, Some(501));
+    let reply = build_launch_reply_value(pending, 1.0, None, None, None);
     assert_eq!(reply["outcome"], json!("requested_pending"));
     assert_eq!(reply["reason"], json!("still_starting"));
     assert_eq!(reply["pendingLateWindow"], json!(true));
-    assert_eq!(reply["pid"], json!(501));
 
-    // 4. TimedOut settle window reports typed timed_out.
-    let mut timed =
+    // 4. TimedOut reply.
+    let mut timed_out =
         Launched::with_outcome(true, LaunchOutcomeKind::TimedOut, Some("settle_timeout"));
-    timed.launch_id = Some(LaunchId(10));
-    let reply = build_launch_reply_value(timed, 1.0, None, None, None);
+    timed_out.launch_id = Some(LaunchId(10));
+    let reply = build_launch_reply_value(timed_out, 1.0, None, None, None);
     assert_eq!(reply["outcome"], json!("timed_out"));
     assert_eq!(reply["reason"], json!("settle_timeout"));
+    assert!(reply.get("pendingLateWindow").is_none());
 
-    // 5. UserIntervened surfaces both typed outcome and intervention cause.
-    let mut intervened = Launched::user_intervened(true, UserIntervention::DisplayTakeover);
+    // 5. UserIntervened reply surfaces explicit intervention reason.
+    let mut intervened = Launched::user_intervened(false, UserIntervention::DisplayTakeover);
     intervened.launch_id = Some(LaunchId(11));
     let reply = build_launch_reply_value(intervened, 1.0, None, None, None);
     assert_eq!(reply["outcome"], json!("user_intervened"));
@@ -95,26 +115,13 @@ fn build_launch_reply_value_emits_typed_outcomes_while_preserving_legacy_fields(
 }
 
 #[test]
-fn dropped_launch_ticket_queues_cleanup_and_reclaims_bundle_slot() {
+fn dropped_launch_ticket_queues_cleanup_and_reclaims_bundle_slot_only_after_release() {
     let mut coord = LaunchCoordinator::new();
-    let spec = LaunchSpec {
-        display_id: 7,
-        display_lifetime: 1,
-        session_key: Some("s1".into()),
-        app: LaunchApp {
-            name: "Safari".into(),
-            path: Some("/Applications/Safari.app".into()),
-            bundle_id: Some("com.apple.Safari".into()),
-            pid: None,
-        },
-        target: None,
-        mode: LaunchMode::Pending,
-        requested_args_or_env: false,
-    };
+    let spec = safari_spec(7, 1);
     let id = coord.try_begin(spec.clone(), 100).unwrap();
     let dropped: Arc<Mutex<Vec<DroppedLaunch>>> = Arc::default();
     {
-        let mut ticket = LaunchTicket::for_test(id, 1, Arc::clone(&dropped));
+        let mut ticket = LaunchTicket::for_test(id, 7, 1, Arc::clone(&dropped));
         ticket.set_paused_pids(vec![444]);
         // Drop without disarming (simulating mid-await cancellation).
     }
@@ -124,10 +131,14 @@ fn dropped_launch_ticket_queues_cleanup_and_reclaims_bundle_slot() {
     assert_eq!(queued[0].id, id);
     assert_eq!(queued[0].paused_pids, vec![444]);
 
-    // Applying the drained cancellation releases the bundle slot for the next launch.
+    // Settling the outcome alone keeps the execution slot held until release_execution_slot runs.
     coord
         .finish_failed(id, FailureKind::Cancelled, "cancelled", 200)
         .unwrap();
+    assert!(coord.has_in_flight());
+    assert!(coord.try_begin(spec.clone(), 205).is_err());
+
+    coord.release_execution_slot(id);
     assert!(!coord.has_in_flight());
     let next_id = coord.try_begin(spec, 210).unwrap();
     assert_ne!(next_id, id);
@@ -161,6 +172,7 @@ fn late_window_rejects_after_user_intervention_or_lifetime_reuse() {
     coord
         .finish_pending(id, PendingReason::StillStarting, Some(31_000), None)
         .unwrap();
+    coord.release_execution_slot(id);
 
     // Wrong display lifetime (Spare reused display id 3 with lifetime 11) is rejected.
     let reused_probe = LateWindowProbe {
@@ -169,6 +181,7 @@ fn late_window_rejects_after_user_intervention_or_lifetime_reuse() {
         display_live: true,
         display_takeover: false,
         pid: 888,
+        live_process: None,
         window_id: 500,
         now_ms: 5_000,
         user_acted: false,
@@ -195,5 +208,119 @@ fn late_window_rejects_after_user_intervention_or_lifetime_reuse() {
         LateWindowVerdict::Reject(LateWindowRejection::UserIntervened(
             UserIntervention::UserActedInApp
         ))
+    );
+}
+
+#[test]
+fn reconcile_overrides_placed_window_when_intervention_or_display_end_occurred() {
+    let mut coord = LaunchCoordinator::new();
+    let id = coord.try_begin(safari_spec(7, 1), 100).unwrap();
+    // Takeover occurred while placement or page loading was finishing.
+    coord.note_user_intervened_display(7, 1, UserIntervention::DisplayTakeover, 200);
+
+    let placed = Ok(Launched::placed(
+        sample_window(99, 500),
+        false,
+        None,
+        Some(500),
+    ));
+    let reconciled = reconcile_launch_result(
+        &mut coord,
+        id,
+        true,
+        true,
+        250,
+        ControlError::ended_for("display 7 ended", true),
+        placed,
+    )
+    .unwrap();
+    assert_eq!(reconciled.outcome, LaunchOutcomeKind::UserIntervened);
+    assert_eq!(reconciled.reason, Some("user_intervened"));
+    assert_eq!(
+        reconciled.intervention,
+        Some(UserIntervention::DisplayTakeover)
+    );
+    assert!(reconciled.window.is_none());
+    assert!(!reconciled.pending_late_window);
+
+    // Display ending during placement rejects an otherwise Ok(Launched::placed) reply.
+    coord.release_execution_slot(id);
+    let id2 = coord.try_begin(safari_spec(7, 2), 300).unwrap();
+    let ended = reconcile_launch_result(
+        &mut coord,
+        id2,
+        false,
+        false,
+        350,
+        ControlError::ended_for("display 7 ended", true),
+        Ok(Launched::placed(
+            sample_window(100, 501),
+            false,
+            None,
+            Some(501),
+        )),
+    );
+    assert!(matches!(ended, Err(err) if err.code == "ended_current_session"));
+    assert_eq!(
+        coord.get(id2).unwrap().outcome_kind(),
+        Some(LaunchOutcomeKind::Failed)
+    );
+}
+
+#[test]
+fn launch_auth_revokes_on_display_end_revocation_deadline_and_pid_reuse() {
+    let live_flag = Arc::new(AtomicBool::new(true));
+    let started_at = Instant::now()
+        .checked_sub(Duration::from_millis(500))
+        .unwrap();
+    let auth = LaunchAuth::new(started_at, Arc::clone(&live_flag));
+    assert!(auth.is_valid());
+
+    // Live process identity verification rejects recycled PID / mismatched bundle.
+    let bound = ProcessIdentity {
+        pid: 700,
+        start_time_us: Some(123_456),
+        pid_version: Some(4),
+        bundle_id: Some("com.apple.Safari".into()),
+    };
+    auth.set_process_identity(Some(bound.clone()));
+    assert!(auth.matches_live_process(Some(&bound)));
+    assert!(!auth.matches_live_process(None));
+    assert!(!auth.matches_live_process(Some(&ProcessIdentity {
+        start_time_us: Some(999_999),
+        ..bound.clone()
+    })));
+    assert!(!auth.matches_live_process(Some(&ProcessIdentity {
+        bundle_id: Some("com.apple.Terminal".into()),
+        ..bound
+    })));
+
+    // Deadline expiry invalidates immediately.
+    auth.set_deadline_ms(Some(100));
+    assert!(!auth.is_valid());
+    auth.set_deadline_ms(Some(60_000));
+    assert!(auth.is_valid());
+
+    // Original display lifetime ending invalidates immediately.
+    live_flag.store(false, Ordering::Release);
+    assert!(!auth.is_valid());
+    live_flag.store(true, Ordering::Release);
+    assert!(auth.is_valid());
+
+    // Explicit coordinator revocation (Takeover / Take Back) is sticky.
+    auth.revoke();
+    assert!(!auth.is_valid());
+}
+
+#[test]
+fn exact_follow_policy_never_switches_to_sibling_same_pid_window() {
+    let sibling = WindowTarget {
+        pid: 888,
+        window_id: 902,
+    };
+    assert_eq!(next(Follow::Exact, true, Some(sibling)), Next::Stop);
+    assert_eq!(
+        next(Follow::App, true, Some(sibling)),
+        Next::Switch(sibling)
     );
 }

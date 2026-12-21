@@ -1,7 +1,8 @@
 //! Starts or finds the target process and arms its window catch.
 
 use super::coordinator::{
-    BoundProcess, bind_launch_process, record_pid_start_failure, record_reservation_refused,
+    BoundProcess, bind_launch_process, check_launch_gate, launch_move_guard,
+    record_reservation_refused,
 };
 use super::first_window::{
     HiddenColdStart, ReservationOutcome, ShowOnDisplay, ValidityCheck, hide_while_starting,
@@ -9,15 +10,15 @@ use super::first_window::{
 };
 use super::open_window::open_window;
 use super::running::{
-    OpenOutcome, ProcessOrigin, note_launching, spawn_piped_browser, unclaim_and_already_running,
+    Found, OpenOutcome, PidSearch, ProcessOrigin, claim_cold_start, note_launching,
+    spawn_piped_browser, unclaim_and_already_running,
 };
-use super::watch::LATE_WINDOW_WAIT;
 use super::{LaunchAttempt, Start};
 use super::{Launched, already_running, open_in_background, user_key_window};
 use crate::control::off;
 use crate::control::server::ControlError;
 use crate::core::Core;
-use crate::mac::{app, ax, catch::TabGuard, cg, devtools};
+use crate::mac::{app, ax, catch::MoveGuard, catch::TabGuard, cg, devtools};
 use crate::model::{DisplayId, WindowTarget};
 use agent_screen_model::launch::{LaunchId, LaunchMode};
 use gpui::{AsyncApp, Entity};
@@ -43,10 +44,26 @@ pub(super) async fn launch_now(
     let path = path.to_path_buf();
     let agents = start.agents.clone();
     let started = Instant::now();
-    let s = match before_launch(core, id, &path, target, start, cx).await {
+    let s = match before_launch(
+        core,
+        launch_id,
+        display_lifetime,
+        id,
+        &path,
+        target,
+        start,
+        cx,
+    )
+    .await
+    {
         Ok(before) => before,
         Err(launched) => return Ok(*launched),
     };
+    if let Some(intervened) =
+        check_launch_gate(core, launch_id, id, display_lifetime, s.was_running, cx)?
+    {
+        return Ok(intervened);
+    }
     // The watch that read the instances before the launch: its first
     // scan was pre-launch, so a process that starts now counts as new.
     let poll_pids = pid_poller(&s.process_watch);
@@ -88,6 +105,7 @@ pub(super) async fn launch_now(
     let search = PidSearch {
         core,
         launch_id,
+        display_lifetime,
         id,
         name,
         spawned,
@@ -116,13 +134,17 @@ pub(super) async fn launch_now(
     } else {
         LaunchMode::ColdStart
     };
-    let pid_bundle = off(cx, move || app::bundle_id(pid)).await;
+    let (pid_bundle, live_identity) = off(cx, move || {
+        (app::bundle_id(pid), app::process_identity(pid))
+    })
+    .await;
     bind_launch_process(
         core,
         launch_id,
         BoundProcess {
             pid,
             bundle_id: pid_bundle,
+            live_identity,
             was_running: s.was_running,
             mode,
             document: document.as_deref(),
@@ -135,10 +157,15 @@ pub(super) async fn launch_now(
     // Two sessions launching an app at once both see it start; it's the
     // first one's. Its cold start counts from here.
     let launched_at = Instant::now();
-    if !s.was_running {
-        claim_cold_start(core, id, pid, start, cx);
+    if !s.was_running
+        && let Some(intervened) =
+            claim_cold_start(core, launch_id, id, display_lifetime, pid, start, cx)?
+    {
+        drop(catch);
+        return Ok(intervened);
     }
-    let still_valid = launch_validity_guard(core, id, pid, started, cx);
+    let still_valid =
+        launch_validity_guard(core, launch_id, id, display_lifetime, pid, started, cx);
     // NSApp.activate can unhide a launching app while a provider wait or the
     // catch is still pending. Start hiding before waiting for admission.
     let hide = !s.was_running && !windowless;
@@ -220,6 +247,13 @@ pub(super) async fn launch_now(
         return Ok(intervened);
     }
 
+    if let Some(intervened) =
+        check_launch_gate(core, launch_id, id, display_lifetime, s.was_running, cx)?
+    {
+        drop(catch);
+        return Ok(intervened);
+    }
+
     open_window(
         LaunchAttempt {
             core,
@@ -286,8 +320,14 @@ impl Surroundings {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pre-launch scan threads launch ticket, original lifetime, display, app path, and start config"
+)]
 async fn before_launch(
     core: &Entity<Core>,
+    launch_id: LaunchId,
+    display_lifetime: u64,
     id: DisplayId,
     path: &std::path::Path,
     target: Option<&str>,
@@ -354,12 +394,14 @@ async fn before_launch(
     // all Agent Screen's.
     let limit = was_running.then_some(1);
     let start_paused = asked_for_window && agents.is_none();
+    let can_move = launch_move_guard(core, launch_id, id, display_lifetime, None, true, cx);
     let catcher = Catcher {
         tabs,
         id,
         screen: screen.clone(),
         limit,
         start_paused,
+        can_move,
     };
     let running = instances_before.first().copied();
     Ok(Surroundings {
@@ -419,6 +461,7 @@ struct Catcher {
     screen: Option<String>,
     limit: Option<usize>,
     start_paused: bool,
+    can_move: MoveGuard,
 }
 
 impl Catcher {
@@ -431,124 +474,9 @@ impl Catcher {
             limit,
             self.start_paused,
             self.tabs.clone(),
+            Some(std::sync::Arc::clone(&self.can_move)),
         )
         .await
-    }
-}
-
-enum Found {
-    Pid(i32),
-    /// The launch is answered already: the app was running and quit.
-    Done(Box<Launched>),
-}
-
-struct PidSearch<'a> {
-    core: &'a Entity<Core>,
-    launch_id: LaunchId,
-    id: DisplayId,
-    name: &'a str,
-    spawned: Option<i32>,
-    fresh: bool,
-    asked: Vec<String>,
-    instances_before: &'a [i32],
-    single_instance_risk: bool,
-}
-
-impl PidSearch<'_> {
-    async fn find(
-        &self,
-        outcome: &mut OpenOutcome,
-        poll_pids: &(impl Fn() -> Vec<i32> + Clone + Send + 'static),
-        cx: &mut AsyncApp,
-    ) -> Result<Found, ControlError> {
-        let (core, id, name) = (self.core, self.id, self.name);
-        let could_not_open = || ControlError::failed(format!("could not open {name}"));
-        let mut pid = None;
-        // One that restarted itself under another pid matches neither, so
-        // the first new one is it after all.
-        let mut other = None;
-        for _ in 0..200 {
-            // Started here: its pid is known.
-            if self.spawned.is_some() {
-                pid = self.spawned;
-                break;
-            }
-            let now = off(cx, poll_pids.clone()).await;
-            pid = if self.fresh {
-                let new: Vec<i32> = now
-                    .into_iter()
-                    .filter(|p| !self.instances_before.contains(p))
-                    .collect();
-                other = other.or_else(|| new.first().copied());
-                let asked = self.asked.clone();
-                off(cx, move || {
-                    new.into_iter().find(|&p| {
-                        let parent = app::parent_pid(p).unwrap_or(0);
-                        let argv = app::arguments(p).unwrap_or_default();
-                        agent_screen_model::launch::is_opened(parent, &argv, &asked)
-                    })
-                })
-                .await
-            } else {
-                now.into_iter().next()
-            };
-            if pid.is_some() {
-                break;
-            }
-            if outcome.failed() {
-                return Err(could_not_open());
-            }
-            // `open` came back and no new process runs: an app that allows one
-            // instance passed the launch to the running one and quit (#29).
-            if self.single_instance_risk
-                && other.is_none()
-                && matches!(outcome.finished, Some((true, at)) if at.elapsed() > Duration::from_millis(500))
-            {
-                return already_running(core, id, name, self.instances_before, cx)
-                    .await
-                    .map(|launched| Found::Done(Box::new(launched)));
-            }
-            cx.background_executor()
-                .timer(Duration::from_millis(20))
-                .await;
-        }
-        if pid.is_none() && other.is_some() {
-            tracing::info!(
-                "launch: no new instance of {name} matched its launch; taking {other:?}"
-            );
-        }
-        let Some(pid) = pid.or(other) else {
-            let lock_msg = off(cx, ax::lock_shield_error_message).await;
-            let message = match lock_msg {
-                Some(why) => format!("{name} did not start: {why}"),
-                None => format!("{name} did not start"),
-            };
-            record_pid_start_failure(core, self.launch_id, lock_msg.is_some(), &message, cx);
-            return Err(ControlError::failed(message));
-        };
-        Ok(Found::Pid(pid))
-    }
-}
-
-fn claim_cold_start(
-    core: &Entity<Core>,
-    id: DisplayId,
-    pid: i32,
-    start: &Start,
-    cx: &mut AsyncApp,
-) {
-    let ours = start.shared_instance
-        || core.update(cx, |c, _| {
-            let claimed = c.displays.list.iter().any(|d| d.started.contains(&pid));
-            !claimed
-                && c.displays
-                    .get_mut(id)
-                    .is_some_and(|d| d.started.insert(pid))
-        });
-    // Its windows are the agent's for 30 s from now unless the user
-    // acts on it, whenever launch_app answers.
-    if ours {
-        crate::mac::catch::agent_acted_for(id, pid, LATE_WINDOW_WAIT);
     }
 }
 

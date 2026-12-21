@@ -1,23 +1,27 @@
 use super::{
     BeginError, FailureKind, KEEP, LateWindowProbe, LateWindowRejection, LateWindowVerdict,
     LaunchId, LaunchMode, LaunchOutcome, LaunchPhase, LaunchRequest, LaunchSpec,
-    LaunchTransitionError, LaunchedKind, PendingReason, TimeoutStage, UnsupportedReason,
-    UserIntervention, normalize_slot_key,
+    LaunchTransitionError, LaunchedKind, PendingReason, ProcessIdentity, TimeoutStage,
+    UnsupportedReason, UserIntervention, normalize_slot_key,
 };
 use crate::model::{DisplayId, WindowId};
 #[cfg(not(test))]
 use crate::prelude::*;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Unified launch coordinator registry.
 ///
 /// Active requests (`InFlight` RPCs and `RequestedPending` late-window watches)
 /// live in an unbounded `active` map so they are never evicted by settled
 /// history churn. Settled requests live in `settled`, bounded at [`KEEP`].
+/// Execution-slot ownership (`executing` / `slot_owners`) is tracked separately
+/// from outcome settlement so an interrupted launch never releases its bundle
+/// slot while its async task is still unwinding.
 #[derive(Clone, Debug, Default)]
 pub struct LaunchCoordinator {
     next_id: u64,
     active: BTreeMap<LaunchId, LaunchRequest>,
+    executing: BTreeSet<LaunchId>,
     slot_owners: BTreeMap<String, LaunchId>,
     settled_order: VecDeque<LaunchId>,
     settled: BTreeMap<LaunchId, LaunchRequest>,
@@ -28,6 +32,7 @@ impl LaunchCoordinator {
         Self {
             next_id: 0,
             active: BTreeMap::new(),
+            executing: BTreeSet::new(),
             slot_owners: BTreeMap::new(),
             settled_order: VecDeque::new(),
             settled: BTreeMap::new(),
@@ -36,9 +41,10 @@ impl LaunchCoordinator {
 
     /// Register a new active launch request and claim its bundle slot (when
     /// `spec.app.path` is present). Fails with [`BeginError::SlotBusy`] if
-    /// another in-flight launch currently holds the same bundle slot.
+    /// another executing launch currently holds the same bundle slot.
     pub fn try_begin(&mut self, spec: LaunchSpec, now_ms: u64) -> Result<LaunchId, BeginError> {
         self.expire_pending(now_ms);
+        self.trim_settled(now_ms);
         let slot_key = spec
             .app
             .path
@@ -48,10 +54,7 @@ impl LaunchCoordinator {
         if let Some(key) = &slot_key
             && let Some(&holder) = self.slot_owners.get(key)
         {
-            let display_id = self
-                .active
-                .get(&holder)
-                .map_or(spec.display_id, |r| r.display_id);
+            let display_id = self.get(holder).map_or(spec.display_id, |r| r.display_id);
             return Err(BeginError::SlotBusy { holder, display_id });
         }
         self.next_id += 1;
@@ -60,8 +63,20 @@ impl LaunchCoordinator {
         if let Some(key) = &req.slot_key {
             self.slot_owners.insert(key.clone(), id);
         }
+        self.executing.insert(id);
         self.active.insert(id, req);
         Ok(id)
+    }
+
+    /// Release the execution and bundle-serialization slot held by `id` once
+    /// its async launch task has finished or dropped.
+    pub fn release_execution_slot(&mut self, id: LaunchId) {
+        self.executing.remove(&id);
+        self.release_slot_for(id);
+    }
+
+    pub fn is_executing(&self, id: LaunchId) -> bool {
+        self.executing.contains(&id)
     }
 
     /// Record an already-terminal launch attempt (e.g. slot wait timed out or
@@ -78,7 +93,7 @@ impl LaunchCoordinator {
         let mut req = LaunchRequest::new(id, spec, now_ms);
         req.phase = LaunchPhase::Outcome(outcome);
         req.settled_at_ms = Some(now_ms);
-        self.insert_settled(id, req);
+        self.insert_settled(id, req, now_ms);
         id
     }
 
@@ -102,10 +117,10 @@ impl LaunchCoordinator {
         self.active.is_empty() && self.settled.is_empty()
     }
 
-    /// True while at least one launch RPC is currently in flight (holding a
-    /// launch turn before settling or handing off to a background watch).
+    /// True while at least one launch RPC execution currently holds a launch
+    /// ticket (including an interrupted launch still unwinding before dropping).
     pub fn has_in_flight(&self) -> bool {
-        self.active.values().any(LaunchRequest::is_in_flight)
+        !self.executing.is_empty()
     }
 
     /// True while an in-flight launch RPC holds the bundle slot for `path`.
@@ -142,6 +157,16 @@ impl LaunchCoordinator {
         Ok(())
     }
 
+    pub fn bind_process_identity(
+        &mut self,
+        id: LaunchId,
+        identity: ProcessIdentity,
+    ) -> Result<(), LaunchTransitionError> {
+        let req = self.active_mut(id)?;
+        req.bind_process_identity(identity);
+        Ok(())
+    }
+
     pub fn bind_document(
         &mut self,
         id: LaunchId,
@@ -154,8 +179,7 @@ impl LaunchCoordinator {
 
     pub fn reset_for_shared_retry(&mut self, id: LaunchId) -> Result<(), LaunchTransitionError> {
         let req = self.active_mut(id)?;
-        req.reset_for_shared_retry();
-        Ok(())
+        req.reset_for_shared_retry()
     }
 
     pub fn extend_late_window_deadline(
@@ -255,9 +279,8 @@ impl LaunchCoordinator {
         if let Some(req) = self.active.get_mut(&id) {
             req.record_late_window(window_id, now_ms)?;
             let settled = req.is_settled();
-            self.release_slot_for(id);
             if settled && let Some(done) = self.active.remove(&id) {
-                self.insert_settled(id, done);
+                self.insert_settled(id, done, now_ms);
             }
             return Ok(());
         }
@@ -315,9 +338,8 @@ impl LaunchCoordinator {
         if let Some(req) = self.active.get_mut(&id) {
             let changed = req.apply_user_intervention(intervention, now_ms);
             let settled = req.is_settled();
-            self.release_slot_for(id);
             if settled && let Some(done) = self.active.remove(&id) {
-                self.insert_settled(id, done);
+                self.insert_settled(id, done, now_ms);
             }
             return changed;
         }
@@ -463,15 +485,10 @@ impl LaunchCoordinator {
     ) -> Result<(), LaunchTransitionError> {
         if let Some(req) = self.active.get_mut(&id) {
             f(req)?;
-            let release_slot = !req.is_in_flight();
             let settled = req.is_settled();
-            // Once the RPC leaves InFlight (including moving to RequestedPending),
-            // release the bundle serialization slot so other launches are not blocked.
-            if release_slot {
-                self.release_slot_for(id);
-            }
             if settled && let Some(done) = self.active.remove(&id) {
-                self.insert_settled(id, done);
+                let ts = done.settled_at_ms.unwrap_or(done.started_at_ms);
+                self.insert_settled(id, done, ts);
             }
             return Ok(());
         }
@@ -499,13 +516,10 @@ impl LaunchCoordinator {
                 if apply(req) {
                     count += 1;
                 }
-                let release_slot = !req.is_in_flight();
                 let settled = req.is_settled();
-                if release_slot {
-                    self.release_slot_for(id);
-                }
                 if settled && let Some(done) = self.active.remove(&id) {
-                    self.insert_settled(id, done);
+                    let ts = done.settled_at_ms.unwrap_or(done.started_at_ms);
+                    self.insert_settled(id, done, ts);
                 }
             }
         }
@@ -521,11 +535,28 @@ impl LaunchCoordinator {
         self.slot_owners.retain(|_, holder| *holder != id);
     }
 
-    fn insert_settled(&mut self, id: LaunchId, req: LaunchRequest) {
+    fn insert_settled(&mut self, id: LaunchId, req: LaunchRequest, now_ms: u64) {
         self.settled.insert(id, req);
         self.settled_order.push_back(id);
-        while self.settled_order.len() > KEEP {
-            if let Some(evicted) = self.settled_order.pop_front() {
+        self.trim_settled(now_ms);
+    }
+
+    /// Evict only expired/finished settled entries beyond [`KEEP`], never
+    /// evicting a settled request whose late-window / cold-start watch is still
+    /// live or whose execution slot is still held.
+    fn trim_settled(&mut self, now_ms: u64) {
+        while self.settled.len() > KEEP {
+            let victim = self.settled_order.iter().position(|id| {
+                !self.executing.contains(id)
+                    && self
+                        .settled
+                        .get(id)
+                        .is_none_or(|req| !req.has_live_late_watch(now_ms))
+            });
+            let Some(idx) = victim else {
+                break;
+            };
+            if let Some(evicted) = self.settled_order.remove(idx) {
                 self.settled.remove(&evicted);
             }
         }

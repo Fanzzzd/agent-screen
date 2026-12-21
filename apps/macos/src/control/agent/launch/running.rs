@@ -1,5 +1,7 @@
 //! Requests windows and opens targets in running apps.
 
+use super::super::displays::lifetime::ended_during_lifetime_in;
+use super::coordinator::{check_launch_gate, record_pid_start_failure};
 use super::plan::{PageWindow, new_window_in};
 use super::watch::{ASKED_WINDOW_WAIT, LATE_WINDOW_WAIT};
 use super::{AgentsInstance, Start};
@@ -8,7 +10,8 @@ use crate::control::off;
 use crate::control::server::ControlError;
 use crate::core::Core;
 use crate::mac::{app, ax, cg, devtools, windows};
-use crate::model::{DisplayId, Rect, WindowTarget};
+use crate::model::{DisplayId, DisplayKind, Rect, WindowTarget};
+use agent_screen_model::launch::{LaunchId, UserIntervention};
 use gpui::{AsyncApp, Entity};
 use std::time::{Duration, Instant};
 
@@ -508,5 +511,162 @@ pub(in crate::control::agent) fn waited_long_enough(
     } else {
         requested_at.elapsed() > running_app_turn()
             || opened_at.is_some_and(|at| at.elapsed() > OPENED_WINDOW_WAIT)
+    }
+}
+
+pub(super) enum Found {
+    Pid(i32),
+    /// The launch is answered already: the app was running and quit, or user intervened.
+    Done(Box<Launched>),
+}
+
+pub(super) struct PidSearch<'a> {
+    pub(super) core: &'a Entity<Core>,
+    pub(super) launch_id: LaunchId,
+    pub(super) display_lifetime: u64,
+    pub(super) id: DisplayId,
+    pub(super) name: &'a str,
+    pub(super) spawned: Option<i32>,
+    pub(super) fresh: bool,
+    pub(super) asked: Vec<String>,
+    pub(super) instances_before: &'a [i32],
+    pub(super) single_instance_risk: bool,
+}
+
+impl PidSearch<'_> {
+    pub(super) async fn find(
+        &self,
+        outcome: &mut OpenOutcome,
+        poll_pids: &(impl Fn() -> Vec<i32> + Clone + Send + 'static),
+        cx: &mut AsyncApp,
+    ) -> Result<Found, ControlError> {
+        let (core, id, name) = (self.core, self.id, self.name);
+        let could_not_open = || ControlError::failed(format!("could not open {name}"));
+        let mut pid = None;
+        let mut other = None;
+        for _ in 0..200 {
+            if let Some(intervened) = check_launch_gate(
+                core,
+                self.launch_id,
+                id,
+                self.display_lifetime,
+                !self.fresh,
+                cx,
+            )? {
+                return Ok(Found::Done(Box::new(intervened)));
+            }
+            if self.spawned.is_some() {
+                pid = self.spawned;
+                break;
+            }
+            let now = off(cx, poll_pids.clone()).await;
+            pid = if self.fresh {
+                let new: Vec<i32> = now
+                    .into_iter()
+                    .filter(|p| !self.instances_before.contains(p))
+                    .collect();
+                other = other.or_else(|| new.first().copied());
+                let asked = self.asked.clone();
+                off(cx, move || {
+                    new.into_iter().find(|&p| {
+                        let parent = app::parent_pid(p).unwrap_or(0);
+                        let argv = app::arguments(p).unwrap_or_default();
+                        agent_screen_model::launch::is_opened(parent, &argv, &asked)
+                    })
+                })
+                .await
+            } else {
+                now.into_iter().next()
+            };
+            if pid.is_some() {
+                break;
+            }
+            if outcome.failed() {
+                return Err(could_not_open());
+            }
+            if self.single_instance_risk
+                && other.is_none()
+                && matches!(outcome.finished, Some((true, at)) if at.elapsed() > Duration::from_millis(500))
+            {
+                return already_running(core, id, name, self.instances_before, cx)
+                    .await
+                    .map(|launched| Found::Done(Box::new(launched)));
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(20))
+                .await;
+        }
+        if pid.is_none() && other.is_some() {
+            tracing::info!(
+                "launch: no new instance of {name} matched its launch; taking {other:?}"
+            );
+        }
+        let Some(pid) = pid.or(other) else {
+            let lock_msg = off(cx, ax::lock_shield_error_message).await;
+            let message = match lock_msg {
+                Some(why) => format!("{name} did not start: {why}"),
+                None => format!("{name} did not start"),
+            };
+            record_pid_start_failure(core, self.launch_id, lock_msg.is_some(), &message, cx);
+            return Err(ControlError::failed(message));
+        };
+        Ok(Found::Pid(pid))
+    }
+}
+
+pub(super) fn claim_cold_start(
+    core: &Entity<Core>,
+    launch_id: LaunchId,
+    id: DisplayId,
+    display_lifetime: u64,
+    pid: i32,
+    start: &Start,
+    cx: &mut AsyncApp,
+) -> Result<Option<Launched>, ControlError> {
+    let ours = core.update(cx, |c, _| {
+        if !c.displays.is_same_live_display(id, display_lifetime) {
+            return Err(ended_during_lifetime_in(
+                c,
+                id,
+                Some((DisplayKind::Virtual, display_lifetime)),
+            ));
+        }
+        if let Some(intervention) = c.launches.user_intervention(launch_id) {
+            return Ok(Err(intervention));
+        }
+        if c.displays.get(id).is_some_and(|d| d.takeover) {
+            let now_ms = c.elapsed_ms();
+            c.launches
+                .note_user_intervened(launch_id, UserIntervention::DisplayTakeover, now_ms);
+            c.sync_launch_auth(launch_id);
+            return Ok(Err(UserIntervention::DisplayTakeover));
+        }
+        if c.launches.get(launch_id).is_none_or(|r| {
+            r.display_id != id
+                || r.display_lifetime != display_lifetime
+                || r.is_late_window_revoked()
+                || r.is_settled()
+        }) {
+            return Err(ControlError::failed(
+                "launch was cancelled before pid claim",
+            ));
+        }
+        let claimed_here = start.shared_instance || {
+            let claimed = c.displays.list.iter().any(|d| d.started.contains(&pid));
+            !claimed
+                && c.displays
+                    .get_mut(id)
+                    .is_some_and(|d| d.started.insert(pid))
+        };
+        Ok(Ok(claimed_here))
+    })?;
+    match ours {
+        Err(intervention) => Ok(Some(Launched::user_intervened(false, intervention))),
+        Ok(claimed_here) => {
+            if claimed_here {
+                crate::mac::catch::agent_acted_for(id, pid, LATE_WINDOW_WAIT);
+            }
+            Ok(None)
+        }
     }
 }

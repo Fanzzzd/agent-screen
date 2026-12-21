@@ -1,8 +1,8 @@
 use super::{
     FailureKind, LateWindowProbe, LateWindowRejection, LateWindowRevocation, LateWindowVerdict,
     LaunchApp, LaunchId, LaunchMode, LaunchOutcome, LaunchOutcomeKind, LaunchPhase, LaunchSpec,
-    LaunchTransitionError, LaunchedKind, PendingReason, TimeoutStage, UnsupportedReason,
-    UserIntervention, normalize_slot_key,
+    LaunchTransitionError, LaunchedKind, PendingReason, ProcessIdentity, TimeoutStage,
+    UnsupportedReason, UserIntervention, normalize_slot_key,
 };
 use crate::model::{DisplayId, WindowId};
 use crate::new_window::{Owner, Seen};
@@ -17,6 +17,9 @@ pub struct LaunchRequest {
     pub display_lifetime: u64,
     pub session_key: Option<String>,
     pub app: LaunchApp,
+    /// Captured live OS process identity (start time, pid version, bundle id)
+    /// bound to this launch so PID reuse cannot authorize an unrelated app.
+    pub process_identity: Option<ProcessIdentity>,
     pub slot_key: Option<String>,
     pub target: Option<String>,
     pub document: Option<String>,
@@ -53,6 +56,7 @@ impl LaunchRequest {
             display_lifetime: spec.display_lifetime,
             session_key: spec.session_key,
             app: spec.app,
+            process_identity: None,
             slot_key,
             target: spec.target,
             document: None,
@@ -112,6 +116,19 @@ impl LaunchRequest {
         )
     }
 
+    /// True while a settled request (`Launched` cold start or `TimedOut` settle
+    /// grace) still has a live, non-revoked late-window watch at `now_ms` and
+    /// must not be evicted from bounded history.
+    pub fn has_live_late_watch(&self, now_ms: u64) -> bool {
+        !self.is_late_window_revoked()
+            && self
+                .late_window_deadline_ms
+                .is_some_and(|deadline| now_ms <= deadline)
+            && self
+                .max_windows
+                .is_none_or(|max| self.adopted_windows.len() < max)
+    }
+
     /// True when this request is watching a specific `(pid, document)` pair.
     pub fn is_watching_document(&self, pid: i32, document: &str) -> bool {
         self.is_awaiting_late_window()
@@ -168,16 +185,30 @@ impl LaunchRequest {
         }
     }
 
+    pub fn bind_process_identity(&mut self, identity: ProcessIdentity) {
+        self.app.pid = Some(identity.pid);
+        if identity.bundle_id.is_some() {
+            self.app.bundle_id.clone_from(&identity.bundle_id);
+        }
+        self.process_identity = Some(identity);
+    }
+
     pub fn bind_document(&mut self, document: Option<String>) {
         self.document = document;
     }
 
-    pub fn reset_for_shared_retry(&mut self) {
+    pub fn reset_for_shared_retry(&mut self) -> Result<(), LaunchTransitionError> {
+        self.ensure_mutable()?;
+        if !self.is_in_flight() || self.is_late_window_revoked() {
+            return Err(LaunchTransitionError::Revoked { id: self.id });
+        }
         self.app.pid = None;
+        self.process_identity = None;
         self.was_running = None;
         self.mode = LaunchMode::Pending;
         self.max_windows = None;
         self.shared_browser = true;
+        Ok(())
     }
 
     pub fn extend_late_window_deadline(&mut self, deadline_ms: u64) {
@@ -387,6 +418,15 @@ impl LaunchRequest {
         if self.app.pid != Some(probe.pid) {
             return Some(LateWindowRejection::PidMismatch);
         }
+        if let Some(bound) = &self.process_identity {
+            match &probe.live_process {
+                None => return Some(LateWindowRejection::ProcessExited),
+                Some(live) if !bound.matches_live(live) => {
+                    return Some(LateWindowRejection::ProcessIdentityMismatch);
+                }
+                Some(_) => {}
+            }
+        }
         if probe.is_user_window {
             return Some(LateWindowRejection::UserOwnedWindow);
         }
@@ -425,11 +465,8 @@ impl LaunchRequest {
         {
             return Some(LateWindowRejection::WindowMismatch);
         }
-        if self.document.is_some() {
-            if probe.document_matches != Some(true) {
-                return Some(LateWindowRejection::DocumentMismatch);
-            }
-            return None;
+        if self.document.is_some() && probe.document_matches != Some(true) {
+            return Some(LateWindowRejection::DocumentMismatch);
         }
         let seen = Seen::from(true, probe.other_display_active, probe.user_acted, || {
             probe.only_on_display

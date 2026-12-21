@@ -458,8 +458,48 @@ pub enum LateWindowRevocation {
     ProcessExited,
 }
 
+/// Live OS process identity captured when a launch binds to a PID and
+/// re-queried before authorizing late windows, preventing PID reuse from
+/// authorizing an unrelated process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub pid: i32,
+    /// Kernel process start timestamp in microseconds when available.
+    pub start_time_us: Option<u64>,
+    /// Kernel PID incarnation/version counter when available.
+    pub pid_version: Option<u32>,
+    /// Live bundle or application identifier reported for `pid`.
+    pub bundle_id: Option<String>,
+}
+
+impl ProcessIdentity {
+    /// True only when `live` matches the same process incarnation and bundle
+    /// identity captured in `self`.
+    pub fn matches_live(&self, live: &Self) -> bool {
+        if self.pid != live.pid {
+            return false;
+        }
+        if let Some(expected) = self.start_time_us
+            && live.start_time_us != Some(expected)
+        {
+            return false;
+        }
+        if let Some(expected) = self.pid_version
+            && live.pid_version != Some(expected)
+        {
+            return false;
+        }
+        if let Some(expected) = &self.bundle_id
+            && live.bundle_id.as_deref() != Some(expected.as_str())
+        {
+            return false;
+        }
+        true
+    }
+}
+
 /// Pure OS-free facts observed when a late-arriving window appears.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "independent ADR 0007 ownership facts captured at late-window evaluation"
@@ -470,6 +510,9 @@ pub struct LateWindowProbe {
     pub display_live: bool,
     pub display_takeover: bool,
     pub pid: i32,
+    /// Live OS process identity queried for `pid` at probe time. Required when
+    /// the launch request bound a [`ProcessIdentity`].
+    pub live_process: Option<ProcessIdentity>,
     pub window_id: WindowId,
     pub now_ms: u64,
     /// True when the user acted in the app or an opener within ADR 0007's span.
@@ -495,6 +538,7 @@ pub enum LateWindowRejection {
     DisplayEnded,
     LifetimeMismatch,
     PidMismatch,
+    ProcessIdentityMismatch,
     WindowMismatch,
     UserIntervened(UserIntervention),
     UserOwnedWindow,
@@ -542,7 +586,40 @@ pub enum LaunchTransitionError {
         id: LaunchId,
         current: LaunchOutcomeKind,
     },
+    Revoked {
+        id: LaunchId,
+    },
     EmptyFailureReason,
+}
+
+/// Resolve the final launch outcome for a polled backend (such as Linux Wayland)
+/// after rechecking display closure and Takeover state post-scan.
+pub const fn resolve_polled_launch(
+    mapped: bool,
+    display_closing: bool,
+    display_takeover: bool,
+) -> (
+    LaunchOutcomeKind,
+    Option<&'static str>,
+    Option<UserIntervention>,
+) {
+    if display_closing {
+        (LaunchOutcomeKind::Failed, Some("failed"), None)
+    } else if display_takeover {
+        (
+            LaunchOutcomeKind::UserIntervened,
+            Some("user_intervened"),
+            Some(UserIntervention::DisplayTakeover),
+        )
+    } else if mapped {
+        (LaunchOutcomeKind::Launched, None, None)
+    } else {
+        (
+            LaunchOutcomeKind::RequestedPending,
+            Some("still_starting"),
+            None,
+        )
+    }
 }
 
 /// Normalize an app bundle path into a canonical case-insensitive slot key.
@@ -551,5 +628,7 @@ pub fn normalize_slot_key(path: &str) -> String {
     normalized.trim_end_matches('/').to_lowercase()
 }
 
+#[cfg(test)]
+mod late_window_tests;
 #[cfg(test)]
 mod tests;

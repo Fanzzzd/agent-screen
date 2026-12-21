@@ -33,23 +33,35 @@ pub(super) fn build_validity_guard(
 
 pub(super) fn launch_validity_guard(
     core: &Entity<Core>,
+    launch_id: LaunchId,
     id: DisplayId,
+    expected_lifetime: u64,
     pid: i32,
     since: Instant,
     cx: &mut AsyncApp,
 ) -> ValidityCheck {
     let guards = core.update(cx, |c, _| {
         let d = c.displays.get(id)?;
-        let lifetime = d.lifetime;
-        if d.takeover || !c.displays.is_same_live_display(id, lifetime) {
+        if d.takeover || !c.displays.is_same_live_display(id, expected_lifetime) {
             return None;
         }
-        Some((c.live_flag(id, lifetime)?, c.forwarder(id)))
+        let req = c.launches.get(launch_id)?;
+        if req.display_id != id
+            || req.display_lifetime != expected_lifetime
+            || req.is_late_window_revoked()
+        {
+            return None;
+        }
+        Some((
+            c.live_flag(id, expected_lifetime)?,
+            c.launch_auth(launch_id)?,
+            c.forwarder(id),
+        ))
     });
     match guards {
-        Some((live_flag, forwarder)) => build_validity_guard(
+        Some((live_flag, auth, forwarder)) => build_validity_guard(
             live_flag,
-            move || forwarder.agent_stopped(),
+            move || !auth.is_valid() || forwarder.agent_stopped(),
             move || crate::mac::catch::user_acted_since(pid, since),
         ),
         None => Arc::new(|| false),

@@ -5,8 +5,10 @@ mod execute;
 mod find_ours;
 mod first_window;
 mod hidden_recovery;
+mod late_document;
 mod open_window;
 pub(super) mod plan;
+mod reply;
 pub(super) mod running;
 mod settle;
 mod shared_retry;
@@ -15,13 +17,14 @@ pub(super) mod watch;
 #[cfg(test)]
 mod coordinator_tests;
 
-use self::coordinator::{build_launch_reply, claim_launch_ticket, settle_launch_ticket};
+use self::coordinator::{claim_launch_ticket, settle_launch_ticket};
 use self::execute::launch_now;
 pub(super) use self::plan::file_target;
 use self::plan::{
     PageWindow, already_running, browser_plan, fit_agents_window, replace_pipeless, resolve_app,
     start_for,
 };
+use self::reply::build_launch_reply;
 use self::running::{OpenOutcome, ProcessOrigin};
 use self::shared_retry::SharedRetry;
 use super::Args;
@@ -639,6 +642,7 @@ async fn run_planned_launch(
                 .launches
                 .finish_unsupported(p.launch_id, UnsupportedReason::Other(msg.clone()), now_ms)
                 .ok();
+            c.sync_launch_auth(p.launch_id);
         });
         return Err(ControlError::failed(msg));
     }
@@ -658,6 +662,7 @@ async fn run_planned_launch(
                         now_ms,
                     )
                     .ok();
+                c.sync_launch_auth(p.launch_id);
             });
             Err(ControlError::failed(format!(
                 "the agents' own {} already runs (pid {}), separate from the user's, and arguments and environment apply only when it starts. Call launch_app without them for a new window in it, or pass --user-data-dir with another folder for a separate instance",
