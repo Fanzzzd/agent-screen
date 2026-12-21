@@ -1,5 +1,6 @@
 use super::{UiaAction, UiaActionOutcome, UiaError, UiaNode, UiaPatterns, UiaRuntimeId};
 use crate::win::ccd::ScreenRect;
+use agent_screen_model::tree::{MAX_DEPTH, MAX_VISITS, TruncationReasons};
 use std::ffi::c_void;
 use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows::Win32::System::Com::{
@@ -94,11 +95,91 @@ fn runtime_id_of(elem: &IUIAutomationElement) -> UiaRuntimeId {
     out
 }
 
+fn read_node_patterns(
+    elem: &IUIAutomationElement,
+    value_pat: Option<&IUIAutomationValuePattern>,
+    sel_pat: Option<&IUIAutomationSelectionItemPattern>,
+) -> UiaPatterns {
+    // SAFETY: UIA COM pattern queries on a valid `IUIAutomationElement`.
+    unsafe {
+        let value_read_only =
+            value_pat.is_some_and(|p| p.CurrentIsReadOnly().is_ok_and(BOOL::as_bool));
+        UiaPatterns {
+            invoke: elem
+                .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                .is_ok(),
+            toggle: elem
+                .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                .is_ok(),
+            selection_item: sel_pat.is_some(),
+            expand_collapse: elem
+                .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                    UIA_ExpandCollapsePatternId,
+                )
+                .is_ok(),
+            value: value_pat.is_some(),
+            value_read_only,
+            scroll_item: elem
+                .GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId)
+                .is_ok(),
+            range_value: elem
+                .GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
+                .is_ok(),
+            text: elem
+                .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                .is_ok(),
+        }
+    }
+}
+
+fn read_node_children(
+    walker: &IUIAutomationTreeWalker,
+    elem: &IUIAutomationElement,
+    depth: usize,
+    budget: &mut usize,
+    truncation: &mut TruncationReasons,
+) -> Vec<UiaNode> {
+    if depth >= MAX_DEPTH {
+        // SAFETY: probing whether any child exists beyond MAX_DEPTH.
+        if unsafe { walker.GetFirstChildElement(elem) }.is_ok() {
+            *truncation |= TruncationReasons::DEPTH_CAP;
+        }
+        return Vec::new();
+    }
+    if *budget >= MAX_VISITS {
+        // SAFETY: probing whether any child exists beyond MAX_VISITS.
+        if unsafe { walker.GetFirstChildElement(elem) }.is_ok() {
+            *truncation |= TruncationReasons::NODE_CAP;
+        }
+        return Vec::new();
+    }
+    let mut children = Vec::new();
+    // SAFETY: walking direct control-view children.
+    let mut next = unsafe { walker.GetFirstChildElement(elem) }.ok();
+    while let Some(child) = next {
+        if *budget >= MAX_VISITS {
+            *truncation |= TruncationReasons::NODE_CAP;
+            break;
+        }
+        children.push(read_node_recursive(
+            walker,
+            &child,
+            depth + 1,
+            budget,
+            truncation,
+        ));
+        // SAFETY: advancing to next sibling in control view.
+        next = unsafe { walker.GetNextSiblingElement(&child) }.ok();
+    }
+    children
+}
+
 fn read_node_recursive(
     walker: &IUIAutomationTreeWalker,
     elem: &IUIAutomationElement,
     depth: usize,
     budget: &mut usize,
+    truncation: &mut TruncationReasons,
 ) -> UiaNode {
     *budget = budget.saturating_add(1);
     // SAFETY: UIA COM property getters on a valid `IUIAutomationElement`.
@@ -132,9 +213,6 @@ fn read_node_recursive(
         let value_pat = elem
             .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
             .ok();
-        let value_read_only = value_pat
-            .as_ref()
-            .is_some_and(|p| p.CurrentIsReadOnly().is_ok_and(BOOL::as_bool));
         let value = if is_password {
             None
         } else {
@@ -149,32 +227,7 @@ fn read_node_recursive(
         let selected = sel_pat
             .as_ref()
             .and_then(|p| p.CurrentIsSelected().ok().map(BOOL::as_bool));
-
-        let patterns = UiaPatterns {
-            invoke: elem
-                .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-                .is_ok(),
-            toggle: elem
-                .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
-                .is_ok(),
-            selection_item: sel_pat.is_some(),
-            expand_collapse: elem
-                .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
-                    UIA_ExpandCollapsePatternId,
-                )
-                .is_ok(),
-            value: value_pat.is_some(),
-            value_read_only,
-            scroll_item: elem
-                .GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId)
-                .is_ok(),
-            range_value: elem
-                .GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
-                .is_ok(),
-            text: elem
-                .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
-                .is_ok(),
-        };
+        let patterns = read_node_patterns(elem, value_pat.as_ref(), sel_pat.as_ref());
 
         (
             runtime_id,
@@ -190,20 +243,7 @@ fn read_node_recursive(
         )
     };
 
-    let mut children = Vec::new();
-    if depth < agent_screen_model::tree::MAX_DEPTH && *budget < agent_screen_model::tree::MAX_VISITS
-    {
-        // SAFETY: walking direct control-view children.
-        let mut next = unsafe { walker.GetFirstChildElement(elem) }.ok();
-        while let Some(child) = next {
-            if *budget >= agent_screen_model::tree::MAX_VISITS {
-                break;
-            }
-            children.push(read_node_recursive(walker, &child, depth + 1, budget));
-            // SAFETY: advancing to next sibling in control view.
-            next = unsafe { walker.GetNextSiblingElement(&child) }.ok();
-        }
-    }
+    let children = read_node_children(walker, elem, depth, budget, truncation);
 
     UiaNode {
         runtime_id,
@@ -220,7 +260,7 @@ fn read_node_recursive(
     }
 }
 
-pub(super) fn read_window_uia_tree(hwnd: u64) -> Result<UiaNode, UiaError> {
+pub(super) fn read_window_uia_tree(hwnd: u64) -> Result<super::UiaTreeRead, UiaError> {
     let _com = ComGuard::init_mta()?;
     let uia = create_automation()?;
     let raw_hwnd = hwnd_from_u64(hwnd)?;
@@ -231,7 +271,9 @@ pub(super) fn read_window_uia_tree(hwnd: u64) -> Result<UiaNode, UiaError> {
     let walker = unsafe { uia.ControlViewWalker() }
         .map_err(|e| UiaError::Platform(format!("ControlViewWalker: {e}")))?;
     let mut budget = 0usize;
-    Ok(read_node_recursive(&walker, &root, 0, &mut budget))
+    let mut truncation = TruncationReasons::empty();
+    let root = read_node_recursive(&walker, &root, 0, &mut budget, &mut truncation);
+    Ok(super::UiaTreeRead { root, truncation })
 }
 
 fn find_live_element(

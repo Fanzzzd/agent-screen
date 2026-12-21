@@ -39,30 +39,46 @@ fn a_call_after_the_connection_ended_does_not_wait_forever() {
 
 #[test]
 fn change_baselines_are_separate_for_roots_and_traversal_depths() {
+    use agent_screen_model::tree::{Scope, TreeSnapshot, TruncationReasons};
     let control = Control::default();
-    let full = agent_screen_model::tree::Scope::default();
-    let shallow = agent_screen_model::tree::Scope {
+    let full = Scope::default();
+    let shallow = Scope {
         root: None,
         max_depth: Some(1),
     };
-    let pane = agent_screen_model::tree::Scope {
+    let pane = Scope {
         root: Some(2),
         max_depth: Some(1),
     };
-    assert_eq!(control.swap_tree(7, 8, full, "full".into(), false), None);
+    let complete = TreeSnapshot::complete;
+    assert_eq!(control.record_tree(7, 8, full, complete("full")), None);
     assert_eq!(
-        control.swap_tree(7, 8, shallow, "shallow".into(), false),
+        control.record_tree(7, 8, shallow, complete("shallow")),
         None
     );
-    assert_eq!(control.swap_tree(7, 8, pane, "pane".into(), false), None);
+    assert_eq!(control.record_tree(7, 8, pane, complete("pane")), None);
     assert_eq!(
-        control.swap_tree(7, 8, pane, "new pane".into(), false),
-        Some("pane".into())
+        control.record_tree(7, 8, pane, complete("new pane")),
+        Some(complete("pane"))
     );
     assert_eq!(
-        control.swap_tree(7, 8, full, "new full".into(), false),
-        Some("full".into())
+        control.record_tree(7, 8, full, complete("new full")),
+        Some(complete("full"))
     );
+    // Truncated read does not replace a complete baseline.
+    let truncated = TreeSnapshot::truncated("partial", TruncationReasons::NODE_CAP);
+    assert_eq!(
+        control.record_tree(7, 8, full, truncated),
+        Some(complete("new full"))
+    );
+    assert_eq!(control.last_tree(7, 8, full), Some(complete("new full")));
+    // Window and display invalidation clear cached baselines.
+    control.invalidate_window_trees(7, 8);
+    assert_eq!(control.last_tree(7, 8, full), None);
+    assert_eq!(control.last_tree(7, 8, pane), None);
+    control.record_tree(7, 9, full, complete("win9"));
+    control.invalidate_display_trees(7);
+    assert_eq!(control.last_tree(7, 9, full), None);
 }
 
 #[tokio::test]

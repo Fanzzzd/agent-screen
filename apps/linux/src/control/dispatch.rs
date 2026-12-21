@@ -17,7 +17,7 @@ use agent_screen_model::app_notes as notes;
 use agent_screen_model::keychord::KeyChord;
 use agent_screen_model::model::{DisplayId, EndReason};
 #[cfg(target_os = "linux")]
-use agent_screen_model::watch::Conditions;
+use agent_screen_model::{tree::Completeness, watch::Conditions};
 use serde_json::{Map, Value, json};
 #[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
@@ -547,9 +547,10 @@ async fn handle_wait_for_change(
     let cond_val = args.raw().get("conditions").unwrap_or(&Value::Null);
     let conditions = Conditions::from_json(cond_val).map_err(ControlError::invalid)?;
     let timeout = args.opt_f64("timeoutSeconds").unwrap_or(30.0);
-    let baseline = args.opt_str("baseline").map(String::from);
-    let baseline_truncated = args.opt_bool("baselineTruncated").unwrap_or(false);
-
+    let baseline_completeness = Completeness::from_wire_json(
+        args.opt_bool("baselineTruncated"),
+        args.raw().get("baselineTruncationReasons"),
+    );
     let (wait_seq, token) = core.register_wait(connection, wait_id);
     let result = windows::wait_for_change(
         core.clone(),
@@ -559,8 +560,8 @@ async fn handle_wait_for_change(
         args.opt_usize("maxDepth"),
         conditions,
         timeout,
-        baseline,
-        baseline_truncated,
+        args.opt_str("baseline").map(String::from),
+        baseline_completeness,
         token,
     )
     .await

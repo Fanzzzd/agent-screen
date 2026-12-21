@@ -10,7 +10,9 @@ use super::atspi_format::{
     window_coords_to_display_center,
 };
 use super::sway_ipc::SwayWindow;
-use agent_screen_model::tree::{Cut, MAX_DEPTH, MAX_ELEMENTS, MAX_VISITS, cut_line};
+use agent_screen_model::tree::{
+    Completeness, Cut, MAX_DEPTH, MAX_ELEMENTS, MAX_VISITS, TruncationReasons, cut_line,
+};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,7 +38,7 @@ const STATE_SENSITIVE: u32 = 24;
 pub(crate) struct AtspiSnapshot {
     pub tree: String,
     pub elements: Vec<AtspiRef>,
-    pub truncated: bool,
+    pub completeness: Completeness,
     pub depth_limited: bool,
 }
 
@@ -92,7 +94,7 @@ pub(crate) async fn snapshot_window(
     };
 
     let mut visited = 0usize;
-    let mut truncated = false;
+    let mut truncation = TruncationReasons::empty();
     let mut depth_limited = false;
     let mut elements = Vec::new();
     let mut lines = Vec::new();
@@ -104,11 +106,11 @@ pub(crate) async fn snapshot_window(
 
     while let Some((node_ref, depth, raw_depth)) = stack.pop() {
         if elements.len() >= MAX_ELEMENTS || visited >= MAX_VISITS {
-            truncated = true;
+            truncation |= TruncationReasons::NODE_CAP;
             break;
         }
         if raw_depth > MAX_DEPTH + 16 || depth > MAX_DEPTH {
-            truncated = true;
+            truncation |= TruncationReasons::DEPTH_CAP;
             continue;
         }
         if !seen.insert(node_ref.clone()) {
@@ -118,8 +120,10 @@ pub(crate) async fn snapshot_window(
 
         let Ok(info) = read_node_info(&conn, &node_ref, window.content_origin, shot_scale).await
         else {
+            truncation |= TruncationReasons::PARTIAL_READ;
             continue;
         };
+        truncation |= info.truncation;
 
         let is_named = match info.role_kind {
             RoleKind::Named(_) => true,
@@ -168,7 +172,7 @@ pub(crate) async fn snapshot_window(
     Ok(AtspiSnapshot {
         tree,
         elements,
-        truncated,
+        completeness: Completeness::from_reasons(truncation),
         depth_limited,
     })
 }
@@ -274,7 +278,7 @@ pub(crate) async fn is_password_focused(atspi_address: &str, window: &SwayWindow
         {
             return true;
         }
-        if let Ok(children) = get_children(&conn, &node).await {
+        if let Ok((children, _)) = get_children(&conn, &node).await {
             stack.extend(children);
         }
     }
@@ -289,6 +293,7 @@ struct NodeInfo {
     focused: bool,
     bounds: Option<(i32, i32, i32, i32)>,
     children: Vec<AtspiRef>,
+    truncation: TruncationReasons,
 }
 
 async fn read_node_info(
@@ -313,8 +318,9 @@ async fn read_node_info(
     };
 
     let bounds = get_bounds(conn, node, window_origin, shot_scale).await;
-    let children = get_children(conn, node).await.unwrap_or_default();
-
+    let (children, truncation) = get_children(conn, node)
+        .await
+        .unwrap_or_else(|_| (Vec::new(), TruncationReasons::PARTIAL_READ));
     Ok(NodeInfo {
         role_kind,
         label,
@@ -323,6 +329,7 @@ async fn read_node_info(
         focused,
         bounds,
         children,
+        truncation,
     })
 }
 
@@ -344,17 +351,19 @@ async fn uncached_proxy<'a>(
     Ok(proxy)
 }
 
+async fn node_proxy<'a>(
+    conn: &'a Connection,
+    node: &'a AtspiRef,
+    iface: &'a str,
+) -> Result<Proxy<'a>> {
+    uncached_proxy(conn, &node.bus_name, &node.path, iface).await
+}
+
 async fn read_node_value(conn: &Connection, node: &AtspiRef, role_id: u32) -> Option<String> {
     // Only query Text/Value interfaces on authoritative text/entry/range roles:
     // 52=SPIN_BUTTON, 60=TERMINAL, 61=TEXT, 73=PARAGRAPH, 79=ENTRY, 94=DOCUMENT_TEXT.
     if matches!(role_id, 52 | 60 | 61 | 73 | 79 | 94)
-        && let Ok(proxy) = uncached_proxy(
-            conn,
-            node.bus_name.as_str(),
-            node.path.as_str(),
-            "org.a11y.atspi.Text",
-        )
-        .await
+        && let Ok(proxy) = node_proxy(conn, node, "org.a11y.atspi.Text").await
         && let Ok(count) = proxy.get_property::<i32>("CharacterCount").await
         && count > 0
     {
@@ -366,13 +375,7 @@ async fn read_node_value(conn: &Connection, node: &AtspiRef, role_id: u32) -> Op
         }
     }
     if matches!(role_id, 42 | 48 | 51 | 52)
-        && let Ok(proxy) = uncached_proxy(
-            conn,
-            node.bus_name.as_str(),
-            node.path.as_str(),
-            "org.a11y.atspi.Value",
-        )
-        .await
+        && let Ok(proxy) = node_proxy(conn, node, "org.a11y.atspi.Value").await
         && let Ok(v) = proxy.get_property::<f64>("CurrentValue").await
     {
         return Some(format!("{v}"));
@@ -431,7 +434,10 @@ async fn find_window_accessible(
         bus_name: ATSPI_REGISTRY_BUS.to_string(),
         path: ATSPI_ROOT_PATH.to_string(),
     };
-    let apps = get_children(conn, &root).await.unwrap_or_default();
+    let apps = get_children(conn, &root)
+        .await
+        .map(|(v, _)| v)
+        .unwrap_or_default();
     let target_pid = u32::try_from(window.pid).ok();
     let mut candidates = WindowMatchCandidates::default();
     let mut debug_apps = Vec::new();
@@ -443,7 +449,10 @@ async fn find_window_accessible(
             candidates.saw_pid_match = true;
         }
         let app_name = get_name(conn, &app).await.unwrap_or_default();
-        let frames = get_children(conn, &app).await.unwrap_or_default();
+        let frames = get_children(conn, &app)
+            .await
+            .map(|(v, _)| v)
+            .unwrap_or_default();
         debug_apps.push(format!(
             "{}(pid={:?}, bus={}, frames={})",
             app_name,
@@ -498,35 +507,17 @@ async fn connection_pid(conn: &Connection, bus_name: &str) -> Option<u32> {
 }
 
 async fn get_role(conn: &Connection, node: &AtspiRef) -> Result<u32> {
-    let proxy = uncached_proxy(
-        conn,
-        node.bus_name.as_str(),
-        node.path.as_str(),
-        "org.a11y.atspi.Accessible",
-    )
-    .await?;
+    let proxy = node_proxy(conn, node, "org.a11y.atspi.Accessible").await?;
     Ok(proxy.call("GetRole", &()).await?)
 }
 
 async fn get_name(conn: &Connection, node: &AtspiRef) -> Result<String> {
-    let proxy = uncached_proxy(
-        conn,
-        node.bus_name.as_str(),
-        node.path.as_str(),
-        "org.a11y.atspi.Accessible",
-    )
-    .await?;
+    let proxy = node_proxy(conn, node, "org.a11y.atspi.Accessible").await?;
     Ok(proxy.get_property("Name").await?)
 }
 
 async fn get_state(conn: &Connection, node: &AtspiRef) -> Result<Vec<u32>> {
-    let proxy = uncached_proxy(
-        conn,
-        node.bus_name.as_str(),
-        node.path.as_str(),
-        "org.a11y.atspi.Accessible",
-    )
-    .await?;
+    let proxy = node_proxy(conn, node, "org.a11y.atspi.Accessible").await?;
     Ok(proxy.call("GetState", &()).await?)
 }
 
@@ -536,19 +527,21 @@ fn has_state(words: &[u32], bit: u32) -> bool {
     words.get(word).is_some_and(|w| (w & mask) != 0)
 }
 
-async fn get_children(conn: &Connection, node: &AtspiRef) -> Result<Vec<AtspiRef>> {
-    let proxy = uncached_proxy(
-        conn,
-        node.bus_name.as_str(),
-        node.path.as_str(),
-        "org.a11y.atspi.Accessible",
-    )
-    .await?;
+async fn get_children(
+    conn: &Connection,
+    node: &AtspiRef,
+) -> Result<(Vec<AtspiRef>, TruncationReasons)> {
+    let proxy = node_proxy(conn, node, "org.a11y.atspi.Accessible").await?;
     if let Ok(list) = proxy
         .call::<_, _, Vec<(String, OwnedObjectPath)>>("GetChildren", &())
         .await
     {
-        return Ok(list
+        let reasons = if list.len() > 256 {
+            TruncationReasons::NODE_CAP
+        } else {
+            TruncationReasons::empty()
+        };
+        let children = list
             .into_iter()
             .take(256)
             .filter(|(bus, _)| !bus.is_empty())
@@ -556,27 +549,34 @@ async fn get_children(conn: &Connection, node: &AtspiRef) -> Result<Vec<AtspiRef
                 bus_name,
                 path: path.to_string(),
             })
-            .collect());
+            .collect();
+        return Ok((children, reasons));
     }
-    let count: i32 = proxy.get_property("ChildCount").await.unwrap_or(0);
+    let count: i32 = proxy.get_property("ChildCount").await?;
     if count <= 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), TruncationReasons::empty()));
     }
+    let mut reasons = if count > 256 {
+        TruncationReasons::NODE_CAP
+    } else {
+        TruncationReasons::empty()
+    };
     let capped = count.min(256);
     let mut out = Vec::with_capacity(usize::try_from(capped).unwrap_or(0));
     for idx in 0..capped {
-        if let Ok((bus, path)) = proxy
+        match proxy
             .call::<_, _, (String, OwnedObjectPath)>("GetChildAtIndex", &(idx,))
             .await
-            && !bus.is_empty()
         {
-            out.push(AtspiRef {
+            Ok((bus, path)) if !bus.is_empty() => out.push(AtspiRef {
                 bus_name: bus,
                 path: path.to_string(),
-            });
+            }),
+            Ok(_) => {}
+            Err(_) => reasons |= TruncationReasons::PARTIAL_READ,
         }
     }
-    Ok(out)
+    Ok((out, reasons))
 }
 
 async fn get_bounds(
@@ -675,13 +675,7 @@ async fn read_element_text(conn: &Connection, target: &AtspiRef) -> Result<Eleme
             selected: None,
         });
     }
-    let proxy = uncached_proxy(
-        conn,
-        target.bus_name.as_str(),
-        target.path.as_str(),
-        "org.a11y.atspi.Text",
-    )
-    .await?;
+    let proxy = node_proxy(conn, target, "org.a11y.atspi.Text").await?;
     let count: i32 = proxy.get_property("CharacterCount").await.unwrap_or(0);
     let text = if count > 0 {
         proxy
@@ -714,13 +708,7 @@ async fn set_element_text(
     text: &str,
     in_takeover: &AtomicBool,
 ) -> Result<()> {
-    let proxy = uncached_proxy(
-        conn,
-        target.bus_name.as_str(),
-        target.path.as_str(),
-        "org.a11y.atspi.EditableText",
-    )
-    .await?;
+    let proxy = node_proxy(conn, target, "org.a11y.atspi.EditableText").await?;
     ensure_agent_control(in_takeover)?;
     let ok: bool = proxy.call("SetTextContents", &(text,)).await?;
     if !ok {
@@ -735,21 +723,9 @@ async fn insert_element_text(
     text: &str,
     in_takeover: &AtomicBool,
 ) -> Result<()> {
-    let text_proxy = uncached_proxy(
-        conn,
-        target.bus_name.as_str(),
-        target.path.as_str(),
-        "org.a11y.atspi.Text",
-    )
-    .await?;
+    let text_proxy = node_proxy(conn, target, "org.a11y.atspi.Text").await?;
     let caret: i32 = text_proxy.get_property("CaretOffset").await.unwrap_or(0);
-    let edit_proxy = uncached_proxy(
-        conn,
-        target.bus_name.as_str(),
-        target.path.as_str(),
-        "org.a11y.atspi.EditableText",
-    )
-    .await?;
+    let edit_proxy = node_proxy(conn, target, "org.a11y.atspi.EditableText").await?;
     ensure_agent_control(in_takeover)?;
     let len = i32::try_from(text.chars().count()).unwrap_or(i32::MAX);
     let ok: bool = edit_proxy.call("InsertText", &(caret, text, len)).await?;

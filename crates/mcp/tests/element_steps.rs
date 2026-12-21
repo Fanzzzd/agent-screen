@@ -512,3 +512,108 @@ async fn images_can_be_left_out() {
         ]
     );
 }
+
+#[tokio::test]
+async fn truncated_reads_never_emit_fake_deletions_or_corrupt_complete_baselines() {
+    let seen_wait_baselines = run_session(
+        (0usize, Vec::<Value>::new()),
+        |(reads, wait_baselines), method, req| match method {
+            "settle" | "elementAction" => Reply::Ok(json!({})),
+            "windowState" => {
+                *reads += 1;
+                match *reads {
+                    // 1. Complete read establishes baseline [1], [2], [3].
+                    1 => Reply::Ok(json!({
+                        "tree": "[1] button \"Save\"\n[2] row \"Inbox\"\n[3] row \"Sent\"",
+                        "elements": 3,
+                        "truncated": false
+                    })),
+                    // 2. Truncated read omits [3] and edits [1]: must not emit `- [3]`.
+                    2 => Reply::Ok(json!({
+                        "tree": "[1] button \"Saved\"\n[2] row \"Inbox\"",
+                        "elements": 2,
+                        "truncated": true,
+                        "truncationReasons": ["node_cap"]
+                    })),
+                    // 3. Complete read returns with [3] still present: must not emit `+ [3]`.
+                    3 => Reply::Ok(json!({
+                        "tree": "[1] button \"Saved\"\n[2] row \"Inbox\"\n[3] row \"Sent\"",
+                        "elements": 3,
+                        "truncated": false
+                    })),
+                    other => panic!("unexpected windowState read #{other}"),
+                }
+            }
+            "waitForChange" => {
+                wait_baselines.push(json!({
+                    "baseline": req["params"]["baseline"],
+                    "baselineTruncated": req["params"]["baselineTruncated"],
+                    "baselineTruncationReasons": req["params"].get("baselineTruncationReasons"),
+                }));
+                Reply::Ok(json!({
+                    "outcome": "timedOut",
+                    "elements": 2,
+                    "truncated": true,
+                    "truncationReasons": ["partial_read"],
+                    "tree": "[1] button \"Saved\"",
+                    "treeTruncated": true,
+                    "treeTruncationReasons": ["partial_read"],
+                    "waitedSeconds": 0.1
+                }))
+            }
+            other => panic!("unexpected control method {other}"),
+        },
+        |mcp| {
+            let first = mcp.call(
+                "get_window_state",
+                &json!({"display_id":7,"window_id":8,"image":false}),
+            );
+            assert!(assert_ok(&first).contains("[3] row \"Sent\""));
+
+            let second = mcp.call(
+                "act_on_element",
+                &json!({"display_id":7,"window_id":8,"element":1,"action":"press","result":"changes"}),
+            );
+            let text2 = assert_ok(&second);
+            assert!(text2.contains("~ [1] button \"Saved\""), "{text2}");
+            assert!(!text2.contains("- [3]"), "bogus deletion on truncated read: {text2}");
+            assert!(text2.contains("element budget"), "{text2}");
+
+            // Complete baseline from read 1 was preserved across read 2, so read 3
+            // sees only `~ [1] button "Saved"` and ZERO fake `+ [3]` churn.
+            let third = mcp.call(
+                "act_on_element",
+                &json!({"display_id":7,"window_id":8,"element":1,"action":"press","result":"changes"}),
+            );
+            let text3 = assert_ok(&third);
+            assert!(text3.contains("~ [1] button \"Saved\""), "{text3}");
+            assert!(!text3.contains("+ [3]"), "baseline corrupted by truncated read: {text3}");
+
+            // wait_for_change sends complete baseline, receives truncated timeout, and
+            // does NOT overwrite the complete baseline.
+            let wait = mcp.call(
+                "wait_for_change",
+                &json!({"display_id":7,"window_id":8,"timeout_seconds":0.1}),
+            );
+            let wait_text = assert_ok(&wait);
+            assert!(wait_text.contains("partial read error"), "{wait_text}");
+
+            let wait2 = mcp.call(
+                "wait_for_change",
+                &json!({"display_id":7,"window_id":8,"timeout_seconds":0.1}),
+            );
+            assert!(assert_ok(&wait2).contains("timed_out"));
+        },
+    )
+    .await
+    .1;
+    assert_eq!(seen_wait_baselines.len(), 2);
+    assert_eq!(seen_wait_baselines[0]["baselineTruncated"], false);
+    assert_eq!(seen_wait_baselines[1]["baselineTruncated"], false);
+    assert!(
+        seen_wait_baselines[1]["baseline"]
+            .as_str()
+            .unwrap()
+            .contains("[3] row \"Sent\"")
+    );
+}

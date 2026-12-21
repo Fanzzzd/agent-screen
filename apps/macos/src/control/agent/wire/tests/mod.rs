@@ -25,6 +25,7 @@ use agent_screen_mcp::protocol::{
 use agent_screen_model::input_queue::Action;
 use agent_screen_model::report::{self, Via};
 use agent_screen_model::session::Orphans;
+use agent_screen_model::tree::{Completeness, TruncationReasons};
 use agent_screen_model::watch;
 use agent_screen_model::window_turn::{Promise, Turn};
 use serde::Serialize;
@@ -506,6 +507,7 @@ fn watch_requests_decode_through_production_parsers() {
         timeout_seconds: 10.0,
         baseline: Some("[1] button \"Save\"".into()),
         baseline_truncated: true,
+        baseline_truncation_reasons: vec!["node_cap".into()],
         wait_id: 99,
     });
     assert_eq!(display_id_arg(&Args(&wait)).unwrap(), 7);
@@ -516,20 +518,19 @@ fn watch_requests_decode_through_production_parsers() {
     assert_eq!(parsed_wait.scope.max_depth, Some(2));
     assert_eq!(parsed_wait.timeout, Duration::from_secs(10));
     assert_eq!(parsed_wait.baseline.as_deref(), Some("[1] button \"Save\""));
-    assert!(parsed_wait.baseline_truncated);
-    let mut watcher = watch::Watch::new(
-        parsed_wait.conditions,
-        Some(watch::Read {
-            tree: parsed_wait.baseline.unwrap(),
-            truncated: parsed_wait.baseline_truncated,
-        }),
+    assert_eq!(
+        parsed_wait.baseline_completeness,
+        Completeness::Truncated(TruncationReasons::NODE_CAP)
     );
+    let init = watch::Read::new(
+        parsed_wait.baseline.unwrap(),
+        parsed_wait.baseline_completeness,
+    );
+    let mut watcher = watch::Watch::new(parsed_wait.conditions, Some(init));
+    let next = watch::Read::complete("[1] button \"Save\"\n[2] statictext \"Done\"");
     assert!(
         watcher
-            .read(watch::Read {
-                tree: "[1] button \"Save\"\n[2] statictext \"Done\"".into(),
-                truncated: false,
-            })
+            .read(next)
             .iter()
             .any(|f| matches!(f, watch::Fired::Appeared(_))),
         "decoded wait_for_change conditions must fire Appeared on matching update"

@@ -564,6 +564,12 @@ pub(super) fn multiple_values(element: &AXUIElement) -> Option<Vec<CFRetained<CF
     multiple_values_with(element, &NAMES, &NAMES_ARRAY)
 }
 
+pub(super) fn multiple_values_checked(
+    element: &AXUIElement,
+) -> Result<Vec<CFRetained<CFType>>, AXError> {
+    multiple_values_result(element, &NAMES, &NAMES_ARRAY)
+}
+
 pub(super) fn multiple_values_with(
     element: &AXUIElement,
     expected: &[&str],

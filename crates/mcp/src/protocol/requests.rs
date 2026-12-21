@@ -368,6 +368,8 @@ pub struct WaitForChangeRequest {
     pub timeout_seconds: f64,
     pub baseline: Option<String>,
     pub baseline_truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub baseline_truncation_reasons: Vec<String>,
     pub wait_id: u64,
 }
 

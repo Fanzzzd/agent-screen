@@ -13,7 +13,7 @@ use crate::protocol::{
     WaitConditionsRequest, WaitElementMatchRequest, WaitForChangeRequest, WindowStateRequest,
 };
 use crate::session::Session;
-use agent_screen_model::tree::Scope;
+use agent_screen_model::tree::{Completeness, Scope, TreeSnapshot, TruncationReasons};
 use serde_json::Value;
 use std::fmt::Write as _;
 use tokio_util::sync::CancellationToken;
@@ -76,8 +76,11 @@ pub(super) async fn wait_for_change(
         max_depth: scope.max_depth,
         conditions,
         timeout_seconds: timeout.as_secs_f64(),
-        baseline: baseline.as_ref().map(|(tree, _)| tree.clone()),
-        baseline_truncated: baseline.as_ref().is_some_and(|(_, cut)| *cut),
+        baseline: baseline.as_ref().map(|b| b.tree.clone()),
+        baseline_truncated: baseline.as_ref().is_some_and(TreeSnapshot::is_truncated),
+        baseline_truncation_reasons: baseline
+            .as_ref()
+            .map_or_else(Vec::new, |b| b.completeness.wire_owned_tags()),
         wait_id: wait,
     };
     // The client cancelled the call: stop the app's reads too.
@@ -90,16 +93,34 @@ pub(super) async fn wait_for_change(
             cancel,
         )
         .await?;
+    // Drop cached baselines when the window or display leaves scope so reused
+    // IDs never diff against stale state.
+    let outcome = reply.get("outcome").and_then(Value::as_str);
+    match outcome {
+        Some("windowClosed" | "windowLeft" | "gone") => {
+            control.invalidate_window_trees(display, window);
+        }
+        Some("displayEnded") => control.invalidate_display_trees(display),
+        _ => {}
+    }
     // The tree becomes the one the agent got only if it saw every
     // change; otherwise the next comparison still shows the rest.
-    let fired = reply.get("outcome").and_then(Value::as_str) == Some("fired");
+    let fired = outcome == Some("fired");
     let changes = reply.get("changes").and_then(Value::as_str);
     if let Some(tree) = reply.get("tree").and_then(Value::as_str)
         && (fired || agent_screen_model::watch::shown_whole(changes))
     {
         // The tree's own read, not whether any read of the wait was cut.
-        let cut = reply.get("treeTruncated") == Some(&Value::Bool(true));
-        control.swap_tree(display, window, scope, tree.to_string(), cut);
+        let completeness = Completeness::from_wire_json(
+            reply.get("treeTruncated").and_then(Value::as_bool),
+            reply.get("treeTruncationReasons"),
+        );
+        control.record_tree(
+            display,
+            window,
+            scope,
+            TreeSnapshot::new(tree, completeness),
+        );
     }
     Ok(Output::Content(vec![text(wait_output(
         display, window, scope.root, &reply,
@@ -273,6 +294,7 @@ async fn read_after_action(
             if error.code_kind() == ErrorCode::NotFound
                 && !error.message.contains("to another agent session") =>
         {
+            control.invalidate_window_trees(display, window);
             match control
                 .call_cancellable(
                     ControlMethod::ListWindows,
@@ -341,7 +363,7 @@ pub(super) fn closed_window_text(window: i64, list: &Object, shot: &Object) -> S
     )
 }
 
-/// One window's state from the app, and the tree it had before.
+/// One window's state from the app, and the snapshot it had before.
 pub(super) struct WindowState {
     pub(super) window: i64,
     pub(super) root: Option<usize>,
@@ -349,8 +371,8 @@ pub(super) struct WindowState {
     /// The window and its element count.
     pub(super) header: String,
     pub(super) strayed: String,
-    pub(super) tree: String,
-    pub(super) before: Option<String>,
+    pub(super) snapshot: TreeSnapshot,
+    pub(super) before: Option<TreeSnapshot>,
     pub(super) image: Option<Value>,
     /// The window's App Note, as the app sent it (ADR 0037).
     pub(super) app_note: Option<Value>,
@@ -375,7 +397,7 @@ impl WindowState {
                 ""
             },
             self.strayed,
-            self.tree
+            self.snapshot.tree
         ))];
         if let Some(img) = &self.image {
             content.push(img.clone());
@@ -394,9 +416,21 @@ impl WindowState {
             .root
             .map(|root| format!(", subtree [{root}]"))
             .unwrap_or_default();
-        let body = match agent_screen_model::tree::changes(before, &self.tree) {
-            Some(changes) => format!(
-                "Done. Changes in window {window}{scope} since its last tree in the same scope (+ new, ~ changed, - gone):{}\n\n{changes}",
+        let truncation_note = truncation_diff_note(self.snapshot.completeness);
+        let body = match before.diff(&self.snapshot) {
+            Some(changes) => {
+                let legend = if self.snapshot.is_complete() {
+                    "+ new, ~ changed, - gone"
+                } else {
+                    "+ new, ~ changed; deletions omitted while truncated"
+                };
+                format!(
+                    "Done. Changes in window {window}{scope} since its last tree in the same scope ({legend}):{truncation_note}{}\n\n{changes}",
+                    self.strayed
+                )
+            }
+            None if self.snapshot.is_truncated() => format!(
+                "Done. No visited elements in window {window}{scope} changed.{truncation_note}{}",
                 self.strayed
             ),
             None => format!(
@@ -409,6 +443,39 @@ impl WindowState {
             content.push(img.clone());
         }
         content
+    }
+}
+
+fn truncation_diff_note(completeness: Completeness) -> String {
+    if completeness.is_complete() {
+        return String::new();
+    }
+    let reasons = completeness.reasons();
+    if reasons.is_empty() {
+        " Read was truncated, so unvisited elements were not checked for deletions.".into()
+    } else {
+        format!(
+            " Read was truncated ({}), so unvisited elements were not checked for deletions.",
+            reasons.describe()
+        )
+    }
+}
+
+fn wait_truncation_note(completeness: Completeness) -> String {
+    if completeness.is_complete() {
+        return String::new();
+    }
+    let reasons = completeness.reasons();
+    if reasons.is_empty() || reasons == TruncationReasons::NODE_CAP {
+        format!(
+            " A read stopped at its budget of {} elements, so elements past it are not watched and none counts as gone; pass root to watch the part you need.",
+            agent_screen_model::tree::MAX_ELEMENTS
+        )
+    } else {
+        format!(
+            " A read was truncated ({}), so unvisited elements are not watched and none counts as gone; pass root to watch a smaller subtree.",
+            reasons.describe()
+        )
     }
 }
 
@@ -437,14 +504,11 @@ pub(super) fn wait_output(
     } else {
         ""
     };
-    let mut cut = if reply.get("truncated") == Some(&Value::Bool(true)) {
-        format!(
-            " A read stopped at its budget of {} elements, so elements past it are not watched and none counts as gone; pass root to watch the part you need.",
-            agent_screen_model::tree::MAX_ELEMENTS
-        )
-    } else {
-        String::new()
-    };
+    let completeness = Completeness::from_wire_json(
+        reply.get("truncated").and_then(Value::as_bool),
+        reply.get("truncationReasons"),
+    );
+    let mut cut = wait_truncation_note(completeness);
     if reply.get("depthLimited") == Some(&Value::Bool(true)) {
         cut.push_str(" Elements deeper than max_depth are not watched.");
     }
@@ -619,19 +683,30 @@ async fn window_state(
             cancel,
         )
         .await?;
-    let is_truncated = state.get("truncated") == Some(&Value::Bool(true));
-    let truncated = if is_truncated { " (truncated)" } else { "" };
+    let completeness = Completeness::from_wire_json(
+        state.get("truncated").and_then(Value::as_bool),
+        state.get("truncationReasons"),
+    );
+    let truncated = if completeness.is_complete() {
+        String::new()
+    } else if completeness.reasons().is_empty() {
+        " (truncated)".into()
+    } else {
+        format!(" (truncated: {})", completeness.reasons().describe())
+    };
     let tree = state
         .get("tree")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    let snapshot = TreeSnapshot::new(tree, completeness);
     let root_note = scope
         .root
         .map(|root| format!(" Subtree root [{root}]."))
         .unwrap_or_default();
     let window_label = state.get("window").unwrap_or(&Value::Null);
     let elements = state.get("elements").unwrap_or(&Value::Null);
+    let before = control.record_tree(display, window, scope, snapshot.clone());
     Ok(WindowState {
         window,
         root: scope.root,
@@ -640,8 +715,8 @@ async fn window_state(
             "Window {window}: {window_label} {elements} elements{truncated}.{root_note}"
         ),
         strayed: strayed_note(&state),
-        before: control.swap_tree(display, window, scope, tree.clone(), is_truncated),
-        tree,
+        before,
+        snapshot,
         image: reply_image(&state),
         app_note: state.get("appNote").cloned(),
     })

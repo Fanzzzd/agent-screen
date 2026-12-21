@@ -1,11 +1,12 @@
 use super::actions::actions;
 use super::ffi::{
     application, ask_for_web_tree, attribute, element_attribute, elements, elements_attribute,
-    multiple_values, string_attribute,
+    multiple_values, multiple_values_checked, string_attribute,
 };
 use super::window::{frame, frame_from, window_element};
 use super::{Element, in_window, window_or_sheet};
 use crate::model::{Rect, WindowTarget};
+use agent_screen_model::tree::{Completeness, TruncationReasons};
 use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{CFBoolean, CFNumber, CFRetained, CFString};
 use std::fmt::Write as _;
@@ -157,7 +158,7 @@ pub(crate) fn page(target: WindowTarget) -> Page {
 pub(crate) struct Snapshot {
     pub tree: String,
     pub elements: Vec<Element>,
-    pub truncated: bool,
+    pub completeness: Completeness,
     pub depth_limited: bool,
 }
 // See Sendable.
@@ -197,6 +198,7 @@ pub(crate) fn snapshot(
         scale,
         lines: Vec::new(),
         elements: Vec::new(),
+        partial_read: false,
     };
     let scoped = root.is_some();
     let read =
@@ -235,10 +237,14 @@ pub(crate) fn snapshot(
         ));
         walker.elements.push(item);
     }
+    let mut truncation = read.truncation;
+    if walker.partial_read {
+        truncation |= TruncationReasons::PARTIAL_READ;
+    }
     Ok(Snapshot {
         tree: walker.lines.join("\n"),
         elements: walker.elements,
-        truncated: read.truncated,
+        completeness: Completeness::from_reasons(truncation),
         depth_limited: read.depth_limited,
     })
 }
@@ -268,6 +274,7 @@ struct TreeWalker {
     scale: f64,
     lines: Vec<String>,
     elements: Vec<Element>,
+    partial_read: bool,
 }
 
 const CONTAINERS: [&str; 7] = [
@@ -286,7 +293,14 @@ impl TreeWalker {
         element: &AXUIElement,
         depth: usize,
     ) -> Option<agent_screen_model::tree::Branch<Element>> {
-        let values = multiple_values(element)?;
+        let values = match multiple_values_checked(element) {
+            Ok(values) => values,
+            Err(AXError::InvalidUIElement) => return None,
+            Err(_) => {
+                self.partial_read = true;
+                return None;
+            }
+        };
         let string = |i: usize| {
             let text = values[i].downcast_ref::<CFString>()?.to_string();
             // Apps wrap numbers and names in invisible direction marks.

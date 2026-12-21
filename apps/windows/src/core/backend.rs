@@ -20,7 +20,7 @@ use crate::win::sudovda::{
     VirtualDisplayWatchdog, WinGuid, probe_driver,
 };
 use crate::win::uia::{
-    UiaAction, UiaActionOutcome, UiaError, UiaNode, perform_uia_action, read_window_uia_tree,
+    UiaAction, UiaActionOutcome, UiaError, UiaTreeRead, perform_uia_action, read_window_uia_tree,
 };
 use crate::win::windows::{
     KeyChord, MouseButton, WindowError, WindowInfo, list_windows, place_window_no_activate,
@@ -293,7 +293,7 @@ pub trait HostBackend: Send + Sync {
         Err(WindowError::UnsupportedPlatform)
     }
 
-    fn read_window_uia_tree(&self, hwnd: u64) -> Result<UiaNode, UiaError> {
+    fn read_window_uia_tree(&self, hwnd: u64) -> Result<UiaTreeRead, UiaError> {
         let _ = hwnd;
         Err(UiaError::UnsupportedPlatform)
     }
@@ -630,7 +630,7 @@ impl HostBackend for LiveWindowsBackend {
         send_input_hold_key(permit, hwnd, chord, duration)
     }
 
-    fn read_window_uia_tree(&self, hwnd: u64) -> Result<UiaNode, UiaError> {
+    fn read_window_uia_tree(&self, hwnd: u64) -> Result<UiaTreeRead, UiaError> {
         read_window_uia_tree(hwnd)
     }
 

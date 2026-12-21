@@ -85,7 +85,8 @@ pub(super) async fn window_state_action(
         ),
     })?;
     let count = snapshot.elements.len();
-    let complete = scope.root.is_none() && !snapshot.truncated && !snapshot.depth_limited;
+    let complete =
+        scope.root.is_none() && snapshot.completeness.is_complete() && !snapshot.depth_limited;
     if binding.kind == crate::model::DisplayKind::User {
         verify_user_display_window_read(core, &binding, target, cx).await?;
     }
@@ -109,7 +110,11 @@ pub(super) async fn window_state_action(
     result["window"] = in_shot(window.json(), scale);
     result["tree"] = json!(tree);
     result["elements"] = json!(count);
-    result["truncated"] = json!(snapshot.truncated);
+    result["truncated"] = json!(snapshot.completeness.is_truncated());
+    let truncation_reasons = snapshot.completeness.wire_tags();
+    if !truncation_reasons.is_empty() {
+        result["truncationReasons"] = json!(truncation_reasons);
+    }
     result["depthLimited"] = json!(snapshot.depth_limited);
     result["root"] = json!(scope.root);
     // The window's app and its App Note (ADR 0037): the MCP server shows

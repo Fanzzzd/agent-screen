@@ -3,6 +3,7 @@
 use crate::host::HashMap;
 #[cfg(not(test))]
 use crate::prelude::*;
+use crate::tree::{Completeness, TreeSnapshot, TruncationReasons};
 use core::fmt::Write as _;
 
 /// One node in a phone's UI accessibility tree.
@@ -74,6 +75,18 @@ impl PhoneTree {
         max_depth: Option<usize>,
         max_lines: usize,
     ) -> Result<String, String> {
+        self.format_snapshot(root, max_depth, max_lines)
+            .map(|snapshot| snapshot.tree)
+    }
+
+    /// Render the tree into a [`TreeSnapshot`] carrying explicit truncation
+    /// completeness when `max_lines` cuts the output short.
+    pub fn format_snapshot(
+        &self,
+        root: Option<usize>,
+        max_depth: Option<usize>,
+        max_lines: usize,
+    ) -> Result<TreeSnapshot, String> {
         let start_nodes: Vec<&PhoneNode> = match root {
             Some(n) => {
                 let Some(found) = self.find(n) else {
@@ -93,17 +106,21 @@ impl PhoneTree {
         for node in start_nodes {
             writer.emit(node, 0);
         }
-        if writer.truncated {
+        let completeness = if writer.truncated {
             writer.lines.push(format!(
                 "... truncated at {} lines (use root or max_depth to inspect a subtree)",
                 writer.limit
             ));
-        }
-        if writer.lines.is_empty() {
-            Ok("(no accessible elements found)".into())
+            Completeness::Truncated(TruncationReasons::NODE_CAP)
         } else {
-            Ok(writer.lines.join("\n"))
-        }
+            Completeness::Complete
+        };
+        let tree = if writer.lines.is_empty() {
+            "(no accessible elements found)".into()
+        } else {
+            writer.lines.join("\n")
+        };
+        Ok(TreeSnapshot::new(tree, completeness))
     }
 }
 

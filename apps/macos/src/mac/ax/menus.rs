@@ -224,16 +224,16 @@ pub(crate) fn menu_items(item: &AXUIElement, first: usize) -> Option<Snapshot> {
         return None;
     }
     let menu = elements_attribute(item, "AXChildren").into_iter().next()?;
-    let mut snapshot = Snapshot {
-        tree: String::new(),
-        elements: Vec::new(),
-        truncated: false,
-        depth_limited: false,
-    };
+    let mut truncation = agent_screen_model::tree::TruncationReasons::empty();
+    let mut elements = Vec::new();
     let mut lines = Vec::new();
-    list_menu(&menu, 0, first, &mut lines, &mut snapshot.elements);
-    snapshot.tree = lines.join("\n");
-    Some(snapshot)
+    list_menu(&menu, 0, first, &mut lines, &mut elements, &mut truncation);
+    Some(Snapshot {
+        tree: lines.join("\n"),
+        elements,
+        completeness: agent_screen_model::tree::Completeness::from_reasons(truncation),
+        depth_limited: false,
+    })
 }
 
 pub(super) const MENU_NAMES: [&str; 6] = [
@@ -251,6 +251,7 @@ fn list_menu(
     first: usize,
     lines: &mut Vec<String>,
     elements: &mut Vec<Element>,
+    truncation: &mut agent_screen_model::tree::TruncationReasons,
 ) {
     let indent = "  ".repeat(depth);
     for element in elements_attribute(menu, "AXChildren") {
@@ -268,7 +269,9 @@ fn list_menu(
         if let Some(sub) = children.first() {
             if depth < 2 {
                 lines.push(format!("{indent}\"{title}\" submenu:"));
-                list_menu(sub, depth + 1, first, lines, elements);
+                list_menu(sub, depth + 1, first, lines, elements, truncation);
+            } else {
+                *truncation |= agent_screen_model::tree::TruncationReasons::DEPTH_CAP;
             }
             continue;
         }

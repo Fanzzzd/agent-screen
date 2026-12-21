@@ -6,6 +6,7 @@
 use crate::host::{HashMap, HashSet};
 #[cfg(not(test))]
 use crate::prelude::*;
+use crate::tree::{Completeness, TreeSnapshot};
 use core::time::Duration;
 use serde_json::Value;
 
@@ -190,78 +191,92 @@ impl Fired {
 /// from firing, and still fires when a matching row is added beside an
 /// equal one, or when an element's text changes to match. Position, focus
 /// and enabled state don't count. Disappearing is the same the other way,
-/// and never holds when either read stopped at the element budget
-/// (`truncated`): an element past the budget is unseen, not gone.
-pub fn check(conditions: &Conditions, before: &str, after: &str, truncated: bool) -> Vec<Fired> {
+/// and never holds when either read is truncated: an element past the
+/// truncation boundary is unseen, not gone. Similarly, `changed` uses
+/// [`TreeSnapshot::diff`], so a truncated `after` snapshot never fires on
+/// absent nodes.
+pub fn check_snapshots(
+    conditions: &Conditions,
+    before: &TreeSnapshot,
+    after: &TreeSnapshot,
+) -> Vec<Fired> {
     let mut fired = Vec::new();
     if let Some(m) = &conditions.appears {
-        let lines = gained(m, before, after);
+        let lines = gained(m, &before.tree, &after.tree);
         if !lines.is_empty() {
             fired.push(Fired::Appeared(lines));
         }
     }
-    if let Some(m) = conditions.disappears.as_ref().filter(|_| !truncated) {
-        let lines = gained(m, after, before);
+    if let Some(m) = conditions
+        .disappears
+        .as_ref()
+        .filter(|_| before.is_complete() && after.is_complete())
+    {
+        let lines = gained(m, &after.tree, &before.tree);
         if !lines.is_empty() {
             fired.push(Fired::Disappeared(lines));
         }
     }
-    if conditions.changed && crate::tree::changes(before, after).is_some() {
+    if conditions.changed && before.diff(after).is_some() {
         fired.push(Fired::Changed);
     }
     fired
 }
 
-/// A tree read during a wait, and whether that read stopped at the
-/// element budget.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Read {
-    pub tree: String,
-    pub truncated: bool,
+/// Convenience wrapper over [`check_snapshots`] for callers with a single
+/// legacy `truncated` flag.
+pub fn check(conditions: &Conditions, before: &str, after: &str, truncated: bool) -> Vec<Fired> {
+    let completeness = Completeness::from_legacy_truncated(truncated);
+    check_snapshots(
+        conditions,
+        &TreeSnapshot::new(before, completeness),
+        &TreeSnapshot::new(after, completeness),
+    )
 }
 
+/// A tree read during a wait, paired with its [`Completeness`].
+pub type Read = TreeSnapshot;
+
 /// One wait's reads: the baseline, the last read and how many reads in a
-/// row found the tree as before. Each read is checked with its own cut and
-/// the baseline's, so one cut read doesn't turn disappears off for the
-/// rest of the wait, nor a cut baseline for later waits.
+/// row found the tree as before. Each read is checked with its own
+/// completeness and the baseline's, so one truncated read doesn't turn
+/// disappears off for the rest of the wait, nor a truncated baseline for
+/// later waits.
 #[derive(Debug)]
 pub struct Watch {
     conditions: Conditions,
     baseline: Option<Read>,
     last: Option<Read>,
     quiet: u32,
-    any_cut: bool,
+    any_truncation: Completeness,
 }
 
 impl Watch {
     /// A wait from the agent's last tree, or from its first read when
     /// `baseline` is None.
     pub fn new(conditions: Conditions, baseline: Option<Read>) -> Self {
-        let any_cut = baseline.as_ref().is_some_and(|b| b.truncated);
+        let any_truncation = baseline
+            .as_ref()
+            .map_or(Completeness::Complete, |b| b.completeness);
         Self {
             conditions,
             baseline,
             last: None,
             quiet: 0,
-            any_cut,
+            any_truncation,
         }
     }
 
     /// Take a read: the conditions it fires, none for the first read of a
     /// wait with no baseline.
     pub fn read(&mut self, read: Read) -> Vec<Fired> {
-        self.any_cut |= read.truncated;
+        self.any_truncation = self.any_truncation.merge(read.completeness);
         let fired = match &self.baseline {
             None => {
                 self.baseline = Some(read.clone());
                 Vec::new()
             }
-            Some(before) => check(
-                &self.conditions,
-                &before.tree,
-                &read.tree,
-                before.truncated || read.truncated,
-            ),
+            Some(before) => check_snapshots(&self.conditions, before, &read),
         };
         let same = self.last.as_ref().is_some_and(|l| l.tree == read.tree);
         self.quiet = if same { self.quiet + 1 } else { 0 };
@@ -278,14 +293,20 @@ impl Watch {
         self.quiet
     }
 
-    /// Whether the baseline or any read was cut: for the notice only.
+    /// Whether the baseline or any read was truncated: for the notice only.
     pub fn any_cut(&self) -> bool {
-        self.any_cut
+        self.any_truncation.is_truncated()
     }
 
-    /// What changed from the baseline to the last read.
+    /// Combined completeness across the baseline and every read in this wait.
+    pub fn any_completeness(&self) -> Completeness {
+        self.any_truncation
+    }
+
+    /// What changed from the baseline to the last read. Never emits `-`
+    /// deletions when the last read is truncated.
     pub fn changes(&self) -> Option<String> {
-        crate::tree::changes(&self.baseline.as_ref()?.tree, &self.last.as_ref()?.tree)
+        self.baseline.as_ref()?.diff(self.last.as_ref()?)
     }
 
     /// Whether the baseline has no element `disappears` matches, so
@@ -646,10 +667,8 @@ mod tests {
     #[test]
     fn a_cut_read_turns_disappears_off_for_that_read_only() {
         let c = conditions(&json!({ "disappears": { "text": "sending" } }));
-        let read = |tree: &str, truncated| Read {
-            tree: tree.into(),
-            truncated,
-        };
+        let read =
+            |tree: &str, truncated| Read::new(tree, Completeness::from_legacy_truncated(truncated));
         let gone = BEFORE.replace(
             "  [2] statictext value=\"Sending…\" at (40,40) 300×20\n",
             "",
@@ -661,7 +680,7 @@ mod tests {
             shrunk.read(read(&gone, false)).is_empty(),
             "the baseline was cut"
         );
-        assert!(shrunk.any_cut() && !shrunk.last().unwrap().truncated);
+        assert!(shrunk.any_cut() && !shrunk.last().unwrap().is_truncated());
         // The next wait starts from that uncut read and fires.
         let mut next = Watch::new(c.clone(), Some(read(BEFORE, false)));
         assert_eq!(next.read(read(&gone, false)).len(), 1);
@@ -681,6 +700,41 @@ mod tests {
         assert!(one.any_cut());
         assert_eq!(one.quiet(), 1);
         assert!(one.changes().is_some() && !one.disappears_absent());
+    }
+
+    #[test]
+    fn truncated_read_never_fires_changed_on_omitted_nodes_or_emits_deletions() {
+        use crate::tree::TruncationReasons;
+        let c = conditions(&Value::Null); // changed: true
+        let partial = "[0] group \"Messages\"\n  [1] statictext value=\"hello\" at (40,20) 300×20";
+        let mut watch = Watch::new(c, Some(TreeSnapshot::complete(BEFORE)));
+        let trunc = TreeSnapshot::truncated(partial, TruncationReasons::NODE_CAP);
+        assert!(
+            watch.read(trunc).is_empty(),
+            "omitted nodes must not fire Changed"
+        );
+        assert_eq!(watch.changes(), None);
+        assert_eq!(
+            watch.any_completeness(),
+            Completeness::Truncated(TruncationReasons::NODE_CAP)
+        );
+        // An edit in the visited prefix still fires Changed without bogus `-` lines.
+        let edited = format!("{partial}\n[9] statictext value=\"New\"");
+        assert_eq!(
+            watch.read(TreeSnapshot::truncated(
+                edited,
+                TruncationReasons::PARTIAL_READ
+            )),
+            vec![Fired::Changed]
+        );
+        assert_eq!(
+            watch.changes().as_deref(),
+            Some("+ [9] statictext value=\"New\"")
+        );
+        assert_eq!(
+            watch.any_completeness(),
+            Completeness::Truncated(TruncationReasons::NODE_CAP | TruncationReasons::PARTIAL_READ)
+        );
     }
 
     #[test]

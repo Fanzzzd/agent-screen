@@ -395,6 +395,7 @@ fn keyboard_and_element_requests_serialize_to_expected_wire_json() {
             timeout_seconds: 30.0,
             baseline: Some("[1] button".into()),
             baseline_truncated: false,
+            baseline_truncation_reasons: Vec::new(),
             wait_id: 9,
         },
         "windowState": WindowStateRequest {
@@ -684,4 +685,35 @@ fn takeover_and_queue_requests_serialize_to_expected_wire_json() {
         }
         "###);
     });
+}
+
+#[test]
+fn wait_for_change_request_preserves_wire_backwards_compatibility_for_truncation_reasons() {
+    // Legacy payload without `baselineTruncationReasons` decodes cleanly.
+    let legacy: WaitForChangeRequest = serde_json::from_value(serde_json::json!({
+        "displayId": 7,
+        "windowId": 12,
+        "root": null,
+        "maxDepth": null,
+        "conditions": { "changed": true },
+        "timeoutSeconds": 10.0,
+        "baseline": "[1] button",
+        "baselineTruncated": true,
+        "waitId": 5
+    }))
+    .expect("legacy WaitForChangeRequest must decode");
+    assert!(legacy.baseline_truncated);
+    assert!(legacy.baseline_truncation_reasons.is_empty());
+
+    // Modern payload includes `baselineTruncationReasons` only when non-empty.
+    let modern = WaitForChangeRequest {
+        baseline_truncation_reasons: vec!["node_cap".into(), "partial_read".into()],
+        ..legacy
+    };
+    let serialized = serde_json::to_value(&modern).expect("serialize modern WaitForChangeRequest");
+    assert_eq!(serialized["baselineTruncated"], true);
+    assert_eq!(
+        serialized["baselineTruncationReasons"],
+        serde_json::json!(["node_cap", "partial_read"])
+    );
 }

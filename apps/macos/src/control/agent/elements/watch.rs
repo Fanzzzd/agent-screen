@@ -117,7 +117,7 @@ pub(in crate::control::agent) async fn wait_for_change(
         conditions,
         timeout,
         baseline: baseline_tree,
-        baseline_truncated,
+        baseline_completeness,
     } = super::super::wire::wait_for_change_params(p)?;
     let id = display(core, p, true, cx)?;
     // A window away on a visit: wait until it is back (ADR 0030).
@@ -141,10 +141,9 @@ pub(in crate::control::agent) async fn wait_for_change(
     // The agent's tree names numbers of this app run only if it read the
     // window since the app started.
     let numbered = core.read_with(cx, |c, _| c.elements.contains_key(&(id, target.window_id)));
-    let baseline = baseline_tree.filter(|_| numbered).map(|tree| watch::Read {
-        tree,
-        truncated: baseline_truncated,
-    });
+    let baseline = baseline_tree
+        .filter(|_| numbered)
+        .map(|tree| watch::Read::new(tree, baseline_completeness));
     let mut progress = Progress {
         from_agent: baseline.is_some(),
         watch: watch::Watch::new(conditions, baseline),
@@ -250,8 +249,8 @@ impl ChangeWait<'_> {
         }
         progress.count = Some(snapshot.elements.len());
         progress.depth_limited |= snapshot.depth_limited;
-        let truncated = snapshot.truncated;
-        let complete = whole_window && !truncated && !snapshot.depth_limited;
+        let completeness = snapshot.completeness;
+        let complete = whole_window && completeness.is_complete() && !snapshot.depth_limited;
         let tree = core.update(cx, |c, _| {
             let numbers = c.elements.entry((id, target.window_id)).or_default();
             numbers::relabel(
@@ -260,35 +259,49 @@ impl ChangeWait<'_> {
             )
         });
         let watch = &mut progress.watch;
-        let fired = watch.read(watch::Read { tree, truncated });
+        let fired = watch.read(watch::Read::new(tree, completeness));
         if fired.is_empty() {
             return Ok(None);
         }
         let names: Vec<&str> = fired.iter().map(watch::Fired::name).collect();
         let matched: Vec<&String> = fired.iter().flat_map(watch::Fired::elements).collect();
-        Ok(Some(json!({
+        let mut reply = json!({
             "outcome": "fired",
             "fired": names,
             "matched": matched,
             "changes": watch.changes(),
             "tree": watch.last().map(|r| &r.tree),
-            "treeTruncated": truncated,
+            "treeTruncated": completeness.is_truncated(),
             "elements": progress.count,
             "truncated": watch.any_cut(),
             "depthLimited": progress.depth_limited,
             "baselineFromAgent": progress.from_agent,
             "takeover": takeover(core, id, cx),
             "waitedSeconds": self.waited(),
-        })))
+        });
+        let tree_reasons = completeness.wire_tags();
+        if !tree_reasons.is_empty() {
+            reply["treeTruncationReasons"] = json!(tree_reasons);
+        }
+        let any_reasons = watch.any_completeness().wire_tags();
+        if !any_reasons.is_empty() {
+            reply["truncationReasons"] = json!(any_reasons);
+        }
+        Ok(Some(reply))
     }
 
     fn finished(&self, progress: &Progress, outcome: &str, cx: &mut AsyncApp) -> Value {
         let watch = &progress.watch;
-        json!({
+        let last_completeness = watch
+            .last()
+            .map_or(agent_screen_model::tree::Completeness::Complete, |r| {
+                r.completeness
+            });
+        let mut reply = json!({
             "outcome": outcome,
             "changes": watch.changes(),
             "tree": watch.last().map(|r| &r.tree),
-            "treeTruncated": watch.last().is_some_and(|r| r.truncated),
+            "treeTruncated": last_completeness.is_truncated(),
             "elements": watch.last().and(progress.count),
             "unanswered": progress.unanswered,
             "truncated": watch.any_cut(),
@@ -297,7 +310,16 @@ impl ChangeWait<'_> {
             "baselineFromAgent": progress.from_agent,
             "takeover": takeover(self.core, self.id, cx),
             "waitedSeconds": self.waited(),
-        })
+        });
+        let tree_reasons = last_completeness.wire_tags();
+        if !tree_reasons.is_empty() {
+            reply["treeTruncationReasons"] = json!(tree_reasons);
+        }
+        let any_reasons = watch.any_completeness().wire_tags();
+        if !any_reasons.is_empty() {
+            reply["truncationReasons"] = json!(any_reasons);
+        }
+        reply
     }
 
     fn waited(&self) -> f64 {

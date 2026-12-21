@@ -474,12 +474,13 @@ impl HostBackend for SemanticMockBackend {
         Ok(())
     }
 
-    fn read_window_uia_tree(&self, hwnd: u64) -> Result<UiaNode, UiaError> {
+    fn read_window_uia_tree(&self, hwnd: u64) -> Result<crate::win::uia::UiaTreeRead, UiaError> {
         self.state
             .lock()
             .uia_trees
             .get(&hwnd)
             .cloned()
+            .map(crate::win::uia::UiaTreeRead::complete)
             .ok_or(UiaError::WindowUnavailable(hwnd))
     }
 
