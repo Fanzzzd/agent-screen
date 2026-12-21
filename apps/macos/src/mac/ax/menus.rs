@@ -3,8 +3,8 @@ use super::ffi::{
     Budget, DOCK_NAMES, DOCK_NAMES_ARRAY, ITEM_NAMES, ITEM_NAMES_ARRAY, MENU_NAMES_ARRAY,
     NEW_WINDOW_NAMES, NEW_WINDOW_NAMES_ARRAY, application, attribute, children_from_slot,
     element_attribute, elements, elements_attribute, multiple_values_result, multiple_values_with,
-    pid_of, same, string_attribute, try_element_attribute, try_elements_attribute,
-    try_string_attribute,
+    pid_of, same, string_attribute, string_from_slot, try_element_attribute,
+    try_elements_attribute, try_string_attribute,
 };
 use super::{Element, MenuEntry, Snapshot, pick_new_window};
 use agent_screen_model::menu_press::{MenuWalkStep, menu_item_walk_step};
@@ -280,12 +280,13 @@ fn list_menu(
             *truncation |= TruncationReasons::PARTIAL_READ;
             continue;
         };
-        let Some(title) = values[0]
-            .downcast_ref::<CFString>()
-            .map(ToString::to_string)
-            .filter(|t| !t.is_empty())
-        else {
-            continue; // a separator
+        let title = match string_from_slot(&values[0]) {
+            Ok(Some(t)) if !t.is_empty() => t,
+            Ok(_) => continue, // a separator
+            Err(_) => {
+                *truncation |= TruncationReasons::PARTIAL_READ;
+                continue;
+            }
         };
         let sub_children = children_from_slot(&values[1]).unwrap_or_else(|_| {
             *truncation |= TruncationReasons::PARTIAL_READ;

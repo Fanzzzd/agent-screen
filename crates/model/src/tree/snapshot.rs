@@ -272,6 +272,12 @@ impl TreeSnapshot {
     /// Merge visited numbered elements from a truncated `partial` snapshot into
     /// `self`, keeping any unseen elements from `self`.
     ///
+    /// Element numbers are stable across truncated reads (unseen IDs are never
+    /// retired and new elements receive fresh IDs); each element number is
+    /// emitted at most once so reordered or shifted partial reads cannot
+    /// duplicate entries, and any later complete snapshot replaces the merged
+    /// baseline wholesale.
+    ///
     /// When `self` is [`Completeness::Complete`], the merged snapshot remains
     /// [`Completeness::Complete`] because it still reflects every known element
     /// updated with all observed edits/additions. When `self` is
@@ -291,14 +297,15 @@ impl TreeSnapshot {
         let mut merged = Vec::new();
         for line in self.tree.lines() {
             if let Some(n) = number(line) {
-                kept.insert(n);
-                merged.push(updates.get(&n).copied().unwrap_or(line));
+                if kept.insert(n) {
+                    merged.push(updates.get(&n).copied().unwrap_or(line));
+                }
             } else {
                 merged.push(line);
             }
         }
         for n in partial_order {
-            if !kept.contains(&n)
+            if kept.insert(n)
                 && let Some(&line) = updates.get(&n)
             {
                 merged.push(line);
@@ -309,6 +316,43 @@ impl TreeSnapshot {
             Completeness::Truncated(_) => self.completeness.merge(partial.completeness),
         };
         Self::new(merged.join("\n"), completeness)
+    }
+
+    /// Build a reporting baseline when promoting from a truncated `prior`
+    /// baseline to a complete `self` snapshot: retain `prior`'s lines for every
+    /// element number already observed in `prior` (so observable edits and
+    /// deletions on visited elements remain visible in subsequent diffs), and
+    /// keep `self`'s lines for previously unseen elements (so recovery never
+    /// invents fake `+` additions).
+    #[must_use]
+    pub fn overlay_prior(&self, prior: &Self) -> Self {
+        let mut prior_lines: FxHashMap<usize, &str> = FxHashMap::default();
+        let mut prior_order: Vec<usize> = Vec::new();
+        for line in prior.tree.lines() {
+            let Some(n) = number(line) else { continue };
+            if prior_lines.insert(n, line).is_none() {
+                prior_order.push(n);
+            }
+        }
+        let mut kept = FxHashSet::default();
+        let mut lines = Vec::new();
+        for line in self.tree.lines() {
+            if let Some(n) = number(line) {
+                if kept.insert(n) {
+                    lines.push(prior_lines.get(&n).copied().unwrap_or(line));
+                }
+            } else {
+                lines.push(line);
+            }
+        }
+        for n in prior_order {
+            if kept.insert(n)
+                && let Some(&line) = prior_lines.get(&n)
+            {
+                lines.push(line);
+            }
+        }
+        Self::new(lines.join("\n"), self.completeness)
     }
 }
 
@@ -393,7 +437,18 @@ impl TreeBaselines {
         before
     }
 
-    pub fn get(&self, display: i64, window: i64, scope: Scope) -> Option<&TreeSnapshot> {
+    /// Look up a cached baseline and refresh its LRU recency.
+    pub fn get(&mut self, display: i64, window: i64, scope: Scope) -> Option<&TreeSnapshot> {
+        let key = (display, window, scope);
+        if self.entries.contains_key(&key) {
+            self.order.retain(|k| k != &key);
+            self.order.push(key);
+        }
+        self.entries.get(&key)
+    }
+
+    /// Inspect a cached baseline without modifying LRU recency.
+    pub fn peek(&self, display: i64, window: i64, scope: Scope) -> Option<&TreeSnapshot> {
         self.entries.get(&(display, window, scope))
     }
 

@@ -135,6 +135,9 @@ fn read_node_patterns(
     }
 }
 
+/// `windows-core` maps a NULL COM out-pointer with `S_OK`/`S_FALSE` (`is_ok()`)
+/// to `Err(Error::empty())` (`code() == HRESULT(0)` -> `UiaWalkStep::End`),
+/// while failed COM HRESULTs have `code().is_err()` (`< 0` -> `UiaWalkStep::Error`).
 fn classify_step<T>(res: windows::core::Result<T>) -> UiaWalkStep<T> {
     classify_uia_hresult(res.map_err(|err| err.code().0))
 }

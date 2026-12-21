@@ -722,3 +722,56 @@ async fn direct_window_state_not_found_invalidates_baseline_and_legacy_wait_diff
     .1;
     assert_eq!(seen_baseline.as_deref(), Some("[1] button \"Fresh\""));
 }
+
+#[tokio::test]
+async fn wait_for_change_preserves_promoted_partial_diff_from_completeness_aware_daemon() {
+    run_session(
+        (),
+        |(), method, _| match method {
+            // Seed a truncated baseline containing only [1] A.
+            "windowState" => Reply::Ok(json!({
+                "tree": "[1] button \"A\"",
+                "elements": 1,
+                "truncated": true,
+                "truncationReasons": ["node_cap"]
+            })),
+            // Daemon promoted baseline mid-wait on a complete read revealing [2] B, then fired
+            // `changed` on a later partial read where [2] became C. MCP must preserve `~ [2] C`.
+            "waitForChange" => Reply::Ok(json!({
+                "outcome": "fired",
+                "fired": ["changed"],
+                "baselineFromAgent": true,
+                "changes": "~ [2] statictext \"C\"",
+                "tree": "[1] button \"A\"\n[2] statictext \"C\"",
+                "truncated": true,
+                "truncationReasons": ["node_cap"],
+                "treeTruncated": true,
+                "treeTruncationReasons": ["node_cap"],
+                "waitedSeconds": 0.3
+            })),
+            other => panic!("unexpected control method {other}"),
+        },
+        |mcp| {
+            let first = mcp.call(
+                "get_window_state",
+                &json!({"display_id":7,"window_id":8,"image":false}),
+            );
+            assert!(assert_ok(&first).contains("[1] button \"A\""));
+
+            let wait = mcp.call(
+                "wait_for_change",
+                &json!({"display_id":7,"window_id":8,"timeout_seconds":0.5}),
+            );
+            let text = assert_ok(&wait);
+            assert!(
+                text.contains("~ [2] statictext \"C\""),
+                "post-promotion partial diff was dropped: {text}"
+            );
+            assert!(
+                text.contains("deletions omitted while truncated") && !text.contains("- gone"),
+                "{text}"
+            );
+        },
+    )
+    .await;
+}

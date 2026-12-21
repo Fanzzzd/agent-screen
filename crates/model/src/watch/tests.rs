@@ -331,6 +331,38 @@ fn recovery_from_truncated_baseline_promotes_without_false_fires_and_enables_dis
 }
 
 #[test]
+fn promotion_preserves_observable_edits_on_unrelated_timeout_without_fake_additions() {
+    // Waiting for an unrelated condition while [1] changes A -> B during recovery.
+    let c_unrelated = conditions(&json!({ "appears": { "text": "NeverAppears" } }));
+    let mut watch = Watch::new(
+        c_unrelated,
+        Some(TreeSnapshot::truncated(
+            "[1] button \"A\"",
+            TruncationReasons::NODE_CAP,
+        )),
+    );
+    // Complete recovery reveals unseen [2] and edits visited [1] A -> B; condition doesn't fire.
+    let recovered = TreeSnapshot::complete("[1] button \"B\"\n[2] statictext \"UnseenBefore\"");
+    assert!(watch.read(recovered.clone()).is_empty());
+    // Wait times out on the same tree: observable edit [1] A -> B MUST still be reported,
+    // while unseen recovery node [2] MUST NOT appear as a fake `+` addition.
+    assert!(watch.read(recovered).is_empty());
+    assert_eq!(watch.changes().as_deref(), Some("~ [1] button \"B\""));
+
+    // Subsequent edit on the promoted node [2] (even via a truncated read) is also reported
+    // alongside the earlier edit on [1], with zero fake `-` deletions.
+    let later_partial = TreeSnapshot::truncated(
+        "[1] button \"B\"\n[2] statictext \"Updated\"",
+        TruncationReasons::PARTIAL_READ,
+    );
+    assert!(watch.read(later_partial).is_empty());
+    assert_eq!(
+        watch.changes().as_deref(),
+        Some("~ [1] button \"B\"\n~ [2] statictext \"Updated\"")
+    );
+}
+
+#[test]
 fn text_matches_the_label_or_the_value_not_the_markup_between() {
     let m = |t: &str| {
         Match::from_json("appears", &json!({ "text": t }))

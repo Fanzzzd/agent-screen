@@ -252,7 +252,13 @@ pub type Read = TreeSnapshot;
 #[derive(Debug)]
 pub struct Watch {
     conditions: Conditions,
+    /// Detection baseline; promotes to `Complete` on the first complete read
+    /// that does not fire a condition so `disappears` works within the wait.
     baseline: Option<Read>,
+    /// Reporting baseline for `changes()`; preserves pre-promotion visited
+    /// lines via [`TreeSnapshot::overlay_prior`] so observable edits made
+    /// before or during promotion are never erased on timeout.
+    report_baseline: Option<Read>,
     last: Option<Read>,
     quiet: u32,
     any_truncation: Completeness,
@@ -265,9 +271,11 @@ impl Watch {
         let any_truncation = baseline
             .as_ref()
             .map_or(Completeness::Complete, |b| b.completeness);
+        let report_baseline = baseline.clone();
         Self {
             conditions,
             baseline,
+            report_baseline,
             last: None,
             quiet: 0,
             any_truncation,
@@ -281,12 +289,18 @@ impl Watch {
         let fired = match &self.baseline {
             None => {
                 self.baseline = Some(read.clone());
+                self.report_baseline = Some(read.clone());
                 Vec::new()
             }
             Some(before) => {
                 let fired = check_snapshots(&self.conditions, before, &read);
                 if fired.is_empty() && before.is_truncated() && read.is_complete() {
+                    let report = self
+                        .report_baseline
+                        .as_ref()
+                        .map_or_else(|| read.clone(), |prior| read.overlay_prior(prior));
                     self.baseline = Some(read.clone());
+                    self.report_baseline = Some(report);
                 }
                 fired
             }
@@ -318,9 +332,10 @@ impl Watch {
 
     /// What changed from the baseline to the last read. Never emits `-`
     /// deletions when the last read is truncated or `+` additions when the
-    /// baseline is truncated.
+    /// baseline is truncated, while preserving observable edits across
+    /// truncated-to-complete promotion.
     pub fn changes(&self) -> Option<String> {
-        self.baseline.as_ref()?.diff(self.last.as_ref()?)
+        self.report_baseline.as_ref()?.diff(self.last.as_ref()?)
     }
 
     /// Whether a complete baseline has no element `disappears` matches, so

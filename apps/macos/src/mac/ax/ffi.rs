@@ -6,7 +6,7 @@ use super::tree::web_area;
 use super::window::window_element;
 use crate::model::WindowTarget;
 use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
-use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType};
+use objc2_core_foundation::{CFArray, CFBoolean, CFNull, CFRetained, CFString, CFType};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
@@ -131,10 +131,13 @@ pub(super) fn ax_value_error(value: &CFType) -> Option<AXError> {
 }
 
 /// Decode an `AXChildren` slot from `copy_multiple_attribute_values`.
-/// Legitimate leaves (`AttributeUnsupported` or `NoValue`) return `Ok(Vec::new())`;
-/// any other `AXError` or non-array payload returns `Err` so callers record
-/// `TruncationReasons::PARTIAL_READ`.
+/// Legitimate leaves (`CFNull`, `AttributeUnsupported`, or `NoValue`) return
+/// `Ok(Vec::new())`; any other `AXError` or non-array payload returns `Err` so
+/// callers record `TruncationReasons::PARTIAL_READ`.
 pub(super) fn children_from_slot(value: &CFType) -> Result<Vec<Element>, AXError> {
+    if value.downcast_ref::<CFNull>().is_some() {
+        return Ok(Vec::new());
+    }
     if let Some(err) = ax_value_error(value) {
         return match err {
             AXError::AttributeUnsupported | AXError::NoValue => Ok(Vec::new()),
@@ -146,6 +149,26 @@ pub(super) fn children_from_slot(value: &CFType) -> Result<Vec<Element>, AXError
     } else {
         Err(AXError::Failure)
     }
+}
+
+/// Decode a string slot (such as `AXTitle`) from `copy_multiple_attribute_values`.
+/// Legitimate absence (`CFNull`, `AttributeUnsupported`, or `NoValue`) returns
+/// `Ok(None)`; any other `AXError` or non-string payload returns `Err` so
+/// callers record `TruncationReasons::PARTIAL_READ`.
+pub(super) fn string_from_slot(value: &CFType) -> Result<Option<String>, AXError> {
+    if value.downcast_ref::<CFNull>().is_some() {
+        return Ok(None);
+    }
+    if let Some(err) = ax_value_error(value) {
+        return match err {
+            AXError::AttributeUnsupported | AXError::NoValue => Ok(None),
+            other => Err(other),
+        };
+    }
+    value
+        .downcast_ref::<CFString>()
+        .map(|s| Some(s.to_string()))
+        .ok_or(AXError::Failure)
 }
 
 pub(crate) fn string_attribute(element: &AXUIElement, name: &str) -> Option<String> {

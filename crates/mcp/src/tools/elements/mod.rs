@@ -116,21 +116,27 @@ pub(super) async fn wait_for_change(
         _ => {}
     }
     let final_completeness = final_tree_completeness(&reply);
-    // Recompute or sanitize wait diffs on truncated final reads so legacy
-    // daemons never surface fake `-` deletions or corrupt `shown_whole`.
+    // Preserve completeness-aware daemons' promoted-baseline diffs while
+    // sanitizing any `-` deletions on truncated final reads; only recompute
+    // against our pre-wait baseline when the daemon omitted `changes` or is a
+    // legacy peer without structured truncation reasons.
     if final_completeness.is_truncated() {
-        let cleaned = match (
-            reply.get("baselineFromAgent") == Some(&Value::Bool(true)),
-            baseline.as_ref(),
-            reply.get("tree").and_then(Value::as_str),
-        ) {
-            (true, Some(before), Some(tree)) => {
-                before.diff(&TreeSnapshot::new(tree, final_completeness))
+        let daemon_changes = reply.get("changes").and_then(Value::as_str);
+        let completeness_aware_daemon =
+            reply.contains_key("treeTruncationReasons") || reply.contains_key("truncationReasons");
+        let cleaned = if daemon_changes.is_some() && completeness_aware_daemon {
+            sanitize_wait_changes(daemon_changes, final_completeness)
+        } else {
+            match (
+                reply.get("baselineFromAgent") == Some(&Value::Bool(true)),
+                baseline.as_ref(),
+                reply.get("tree").and_then(Value::as_str),
+            ) {
+                (true, Some(before), Some(tree)) => {
+                    before.diff(&TreeSnapshot::new(tree, final_completeness))
+                }
+                _ => sanitize_wait_changes(daemon_changes, final_completeness),
             }
-            _ => sanitize_wait_changes(
-                reply.get("changes").and_then(Value::as_str),
-                final_completeness,
-            ),
         };
         match cleaned {
             Some(c) => {

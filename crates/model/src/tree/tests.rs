@@ -399,14 +399,17 @@ fn baselines_enforce_bounded_lru_eviction_by_display_window_and_scope() {
     };
     small.record(1, 10, full, TreeSnapshot::complete("[0] a"));
     small.record(1, 10, sub, TreeSnapshot::complete("[1] b"));
-    // Touch (1, 10, full) so (1, 10, sub) becomes the oldest entry.
-    small.record(1, 10, full, TreeSnapshot::complete("[0] a2"));
-    // Adding a third distinct key evicts (1, 10, sub), not (1, 10, full).
+    // Reading (1, 10, full) via `get` refreshes true LRU recency so (1, 10, sub) becomes oldest.
+    assert_eq!(
+        small.get(1, 10, full),
+        Some(&TreeSnapshot::complete("[0] a"))
+    );
+    // Adding a third distinct key evicts the older unread (1, 10, sub), not the recently-read (1, 10, full).
     small.record(1, 20, full, TreeSnapshot::complete("[0] c"));
     assert_eq!(small.len(), 2);
-    assert!(small.get(1, 10, sub).is_none());
-    assert!(small.get(1, 10, full).is_some());
-    assert!(small.get(1, 20, full).is_some());
+    assert!(small.peek(1, 10, sub).is_none());
+    assert!(small.peek(1, 10, full).is_some());
+    assert!(small.peek(1, 20, full).is_some());
 
     // Default capacity bounds growth to MAX_BASELINES.
     let mut default_store = TreeBaselines::new();
@@ -415,9 +418,29 @@ fn baselines_enforce_bounded_lru_eviction_by_display_window_and_scope() {
         default_store.record(1, wid, full, TreeSnapshot::complete(format!("[0] w{wid}")));
     }
     assert_eq!(default_store.len(), MAX_BASELINES);
-    assert!(default_store.get(1, 0, full).is_none());
-    assert!(default_store.get(1, 9, full).is_none());
-    assert!(default_store.get(1, 10, full).is_some());
+    assert!(default_store.peek(1, 0, full).is_none());
+    assert!(default_store.peek(1, 9, full).is_none());
+    assert!(default_store.peek(1, 10, full).is_some());
+}
+
+#[test]
+fn merge_partial_never_duplicates_entries_when_partial_numbering_shifts_or_reorders() {
+    let base = TreeSnapshot::complete(
+        "[0] win\n  [1] button \"A\"\n  [2] button \"B\"\n  [3] button \"C\"",
+    );
+    let shifted = TreeSnapshot::truncated(
+        "[0] win\n  [2] button \"B2\"\n  [1] button \"A2\"\n  [4] button \"New\"",
+        TruncationReasons::NODE_CAP,
+    );
+    let merged = base.merge_partial(&shifted);
+    let numbers: Vec<usize> = merged.tree.lines().filter_map(number).collect();
+    assert_eq!(numbers, vec![0, 1, 2, 3, 4]);
+    assert!(merged.tree.contains("[1] button \"A2\""));
+    assert!(merged.tree.contains("[2] button \"B2\""));
+    assert!(merged.tree.contains("[3] button \"C\""));
+    assert!(merged.tree.contains("[4] button \"New\""));
+    // Repeating the shifted partial read produces no diff.
+    assert_eq!(merged.diff(&shifted), None);
 }
 
 #[test]
