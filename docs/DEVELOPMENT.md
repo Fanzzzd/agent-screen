@@ -863,7 +863,7 @@ On first install, release builds prefer Developer ID Application and debug build
 
 To test in another directory, set `AGENTSCREEN_INSTALL_DIR` for both scripts. Run `.github/scripts/test-signing.sh` on macOS to check identity selection and upgrades with temporary bundles.
 
-Switching signing identities can make macOS ask for Accessibility and Screen Recording access again and reset Autonomy Mode to Ask. The keychain item that seals Autonomy Mode trusts only the signed app that created it. If the replacement can't read that key, Agent Screen creates a new one and rejects the previous seal. macOS can still show a direct capture reminder for a copy launched from a different path; named instances share the bundle identity.
+Switching signing identities can make macOS ask for Accessibility and Screen Recording access again for both release and Dev builds. For team-signed release builds, it can also reset Autonomy Mode to Ask: the keychain item that seals Autonomy Mode trusts only the signed app that created it, so a replacement that can't read that key creates a new one and rejects the previous seal (debug builds use a file-backed seal instead of the keychain). macOS can still show a direct capture reminder for a copy launched from a different path; named instances share the bundle identity.
 
 Running `bundle.sh` alone only builds in `target`. An app started from a terminal borrows the terminal's privacy grants, so a build that works from the shell can still lack its own.
 

@@ -3,10 +3,11 @@
 #
 # Usage: scripts/bundle.sh [debug|release]
 #
-# macOS ties privacy grants and the Autonomy Mode keychain seal to the
-# signature and bundle ID. Match the installed copy of this build, failing
-# when its signing identity is missing. On first install, release builds
-# prefer Developer ID Application and debug builds prefer Apple Development.
+# macOS ties Screen Recording and Accessibility grants to the signature and
+# bundle ID (and for team-signed release builds, the Autonomy Mode keychain
+# seal). Match the installed copy of this build, failing when its signing
+# identity is missing. On first install, release builds prefer Developer ID
+# Application and debug builds prefer Apple Development.
 # Override with AGENTSCREEN_SIGN_IDENTITY (use "-" for ad-hoc).
 #
 # Environment flags:
@@ -20,7 +21,25 @@
 # - AGENTSCREEN_ALLOW_ADHOC=1: explicitly permit ad-hoc ("-") signing.
 # - AGENTSCREEN_INSTALL_DIR: override `/Applications` when resolving the
 #   installed copy's signing identity.
+# - AGENTSCREEN_BUNDLE_OUT: write the `.app` bundle to this path instead of
+#   `target/Agent Screen*.app` (used by `install.sh` to stage without
+#   modifying an existing `target/*.app`).
 set -euo pipefail
+
+bundle_out=""
+if [[ -n "${AGENTSCREEN_BUNDLE_OUT:-}" ]]; then
+  bundle_out="${AGENTSCREEN_BUNDLE_OUT%/}"
+  if [[ -z "$bundle_out" || "$bundle_out" == "/" || "$bundle_out" != *.app ]]; then
+    echo "error: AGENTSCREEN_BUNDLE_OUT must end in .app, not '$AGENTSCREEN_BUNDLE_OUT'" >&2
+    exit 1
+  fi
+  bundle_out_parent="$(dirname "$bundle_out")"
+  if [[ ! -d "$bundle_out_parent" ]]; then
+    echo "error: AGENTSCREEN_BUNDLE_OUT parent directory does not exist: $bundle_out_parent" >&2
+    exit 1
+  fi
+  bundle_out="$(cd "$bundle_out_parent" && pwd -P)/$(basename "$bundle_out")"
+fi
 
 cd "$(dirname "$0")/.."
 # shellcheck source=apps/macos/scripts/signing.sh
@@ -74,9 +93,13 @@ target="$ROOT/target"
 installed="$(installed_app "$config")"
 # Development builds are a separate app, "Agent Screen Dev", so they never
 # take the installed app's privacy grants, socket or agent registration.
-app="$target/${installed##*/}"
-if [[ "$target" -ef "${installed%/*}" || "$app" -ef "$installed" ]]; then
-  echo "error: the install directory must be separate from the build directory" >&2
+if [[ -n "$bundle_out" ]]; then
+  app="$bundle_out"
+else
+  app="$target/${installed##*/}"
+fi
+if [[ "${app%/*}" -ef "${installed%/*}" || "$app" -ef "$installed" ]]; then
+  echo "error: the bundle output directory must be separate from the install directory" >&2
   exit 1
 fi
 
@@ -86,14 +109,14 @@ identity="$(signing_identity "$installed" "$config")"
 if [[ -z "$identity" || "$identity" == "-" ]]; then
   if [[ "$require_signing" == 1 && "$allow_adhoc" != 1 ]]; then
     echo "error: refusing ad-hoc signing for $config bundle (no valid Developer ID Application or Apple Development identity found, or '-' requested)." >&2
-    echo "error: ad-hoc signing wipes macOS privacy grants and triggers 'seal forged' on Autonomy Mode." >&2
+    echo "error: ad-hoc signing wipes macOS privacy grants (and on team-signed release builds triggers 'seal forged' on Autonomy Mode)." >&2
     echo "error: set AGENTSCREEN_SIGN_IDENTITY to a real signing identity, or opt in explicitly with AGENTSCREEN_ALLOW_ADHOC=1." >&2
     exit 1
   fi
   identity="-"
   # An ad-hoc signature changes with every build, and macOS drops the
   # grants of a bundle whose signature it no longer recognizes.
-  echo "warning: no real signing identity; ad-hoc signing, so privacy grants and keychain seals won't carry over" >&2
+  echo "warning: no real signing identity; ad-hoc signing, so privacy grants (and keychain seals on team-signed release builds) won't carry over" >&2
 fi
 sign_label="$identity"
 if [[ "$identity" == "-" ]]; then

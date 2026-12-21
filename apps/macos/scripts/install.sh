@@ -3,10 +3,11 @@
 #
 # Usage: scripts/install.sh [release|debug]
 #
-# The installed copy keeps Screen Recording and Accessibility grants and the
-# Autonomy Mode keychain seal, which follow the bundle id and signature. The
-# installer stages and verifies the new bundle against the installed copy's
-# designated requirement before quitting the app or replacing the bundle.
+# The installed copy keeps Screen Recording and Accessibility grants (and
+# for team-signed release builds, the Autonomy Mode keychain seal), which
+# follow the bundle id and signature. The installer builds into a temporary
+# staging bundle and verifies it against the installed copy's designated
+# requirement before quitting the app or replacing the bundle.
 #
 # Environment flags:
 # - AGENTSCREEN_LOCAL_INSTALL=1 (default): for release installs, disables
@@ -47,21 +48,26 @@ if [[ "$config" == release ]]; then
   fi
 fi
 
-AGENTSCREEN_LOCAL_INSTALL="$local_install" \
-AGENTSCREEN_REQUIRE_SIGNING=1 \
-scripts/bundle.sh "$config"
-
 stage="$(mktemp -d "${installed%/*}/.agent-screen.XXXXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 candidate="$stage/${installed##*/}"
-ditto "$built" "$candidate"
+
+AGENTSCREEN_LOCAL_INSTALL="$local_install" \
+AGENTSCREEN_REQUIRE_SIGNING=1 \
+AGENTSCREEN_BUNDLE_OUT="$candidate" \
+scripts/bundle.sh "$config"
+
+if [[ ! -d "$candidate" ]]; then
+  echo "error: bundle.sh did not produce $candidate" >&2
+  exit 1
+fi
 codesign --verify --deep --strict "$candidate"
 mode=install
 if [[ -e "$installed" || -L "$installed" ]]; then
   codesign --verify --strict "$installed"
   requirement="$(codesign -d -r- "$installed" 2>/dev/null | sed -n 's/^designated => //p')"
   if [[ -z "$requirement" ]] || ! codesign --verify --strict -R="$requirement" "$candidate"; then
-    echo "error: the new signature does not meet the designated requirement of $installed. Leaving it in place to preserve privacy grants and Autonomy Mode." >&2
+    echo "error: the new signature does not meet the designated requirement of $installed. Leaving it in place to preserve privacy grants (and Autonomy Mode on team-signed release builds)." >&2
     exit 1
   fi
   mode=replace
@@ -241,24 +247,51 @@ read_launch_log() {
 }
 
 # Give the async displays log writer a brief window to flush startup lines
-# (including any seal-check result emitted during Core::new()).
+# (including the new 'app started' line and any seal-check result emitted
+# during Core::new()).
 new_log=""
-for _ in $(seq 1 8); do
+started_line=""
+for _ in $(seq 1 12); do
   new_log="$(read_launch_log)"
-  if grep -q "app started" <<<"$new_log"; then
+  started_line="$(grep -E "app started pid=[0-9]+" <<<"$new_log" | tail -n 1 || true)"
+  if [[ -n "$started_line" ]]; then
     sleep 0.25
     new_log="$(read_launch_log)"
+    started_line="$(grep -E "app started pid=[0-9]+" <<<"$new_log" | tail -n 1 || true)"
     break
   fi
   sleep 0.25
 done
 
+if [[ -z "$started_line" ]]; then
+  echo "error: $installed did not emit a new 'app started' entry in $log_file within 3 s (another instance may have answered diagnostics)" >&2
+  print_failure_context
+  exit 1
+fi
+
+started_pid="$(sed -n 's/.*app started pid=\([0-9][0-9]*\).*/\1/p' <<<"$started_line")"
+started_exec="$(ps -p "$started_pid" -o comm= 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' || true)"
+if [[ -z "$started_exec" ]]; then
+  echo "error: launched process pid=$started_pid from $log_file is not running" >&2
+  print_failure_context
+  exit 1
+fi
+if [[ -e "$started_exec" ]]; then
+  started_exec="$(cd "$(dirname "$started_exec")" && pwd -P)/$(basename "$started_exec")"
+fi
+expected_exec="$installed/Contents/MacOS/AgentScreen"
+if [[ "$started_exec" != "$expected_exec" ]]; then
+  echo "error: launched process pid=$started_pid runs '$started_exec', expected '$expected_exec'" >&2
+  print_failure_context
+  exit 1
+fi
+
 if grep -q "seal forged" <<<"$new_log"; then
-  echo "error: $installed logged 'seal forged' in $log_file on launch (signing identity / keychain seal mismatch)" >&2
+  echo "error: $installed logged 'seal forged' in $log_file on launch (Autonomy Mode seal verification failed)" >&2
   print_failure_context
   exit 1
 fi
 
 app_diag_line="$(grep -m 1 "^App: Available" <<<"$diag_out")"
-echo "verify [ok]: $app_diag_line (zero 'seal forged' in $(basename "$log_file"))"
+echo "verify [ok]: $app_diag_line (pid $started_pid, zero 'seal forged' in $(basename "$log_file"))"
 echo "$installed"
