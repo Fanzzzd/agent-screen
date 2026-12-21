@@ -140,7 +140,7 @@ brew install --cask agent-screen
 
 ## 隐私
 
-- 无遥测。应用运行在你的 Mac 本机，Sparkle 会在启动时及每 4 小时检查一次 GitHub 更新。为通过 USB 连接的 iPhone 或 iPad（iOS/iPadOS 27 及以上）挂载 Developer Disk Image 时，若本机未缓存且不存在 Xcode 27 及以上版本的映像，Agent Screen 会从 GitHub（`raw.githubusercontent.com`）或 jsDelivr（`cdn.jsdelivr.net`）下载经 SHA-384 校验的固定版本映像（约 20 MB），并将设备的芯片标识和一次性随机数发送给 Apple 签名服务（`gs.apple.com`）以完成设备签名。
+- 无遥测。应用运行在你的 Mac 本机，Sparkle 会在启动时及每 4 小时检查一次 GitHub 更新。为通过 USB 连接的 iPhone 或 iPad（iOS/iPadOS 27 及以上）挂载 Developer Disk Image 时，若本机未缓存且不存在兼容的本地 Xcode 映像（构建号 `27B52` 及以上），Agent Screen 会从 GitHub（`raw.githubusercontent.com`）或 jsDelivr（`cdn.jsdelivr.net`）下载经固定 SHA-384 哈希校验的映像（约 18 MB）。无论映像来自下载、本地缓存还是 Xcode，每次挂载都会将设备的芯片标识（含唯一 ECID）和一次性随机数发送给 Apple 签名服务（`gs.apple.com`），为该设备个性化映像。
 
 - Agent Screen 将录屏和系统录音保存在你的 Mac 上。MCP 客户端与 Agent Screen 通信使用的本地 socket 仅限你当前的用户账号打开。
 
