@@ -3,6 +3,7 @@ use agent_screen_model::omniwm_claims::{
     Acknowledgement, ClaimDocument, DisplayClaim, DisplayReservation, SkippedResource, WindowClaim,
     WindowOwnerReservation,
 };
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -211,6 +212,95 @@ fn a_new_capability_session_rewrites_the_current_ownership() {
     assert_eq!(document.session, "SESSION-B");
     assert_eq!(document.generation, 2);
     assert_eq!(document.windows, vec![window(7, 99)]);
+}
+
+#[test]
+fn a_watch_tick_skips_inactive_scans_and_publishes_the_new_session_only() {
+    let temp = root();
+    let running = Arc::new(AtomicBool::new(true));
+    let flag = Arc::clone(&running);
+    let running_checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted_running_checks = Arc::clone(&running_checks);
+    let publisher = Publisher::with_running(
+        temp.path().to_path_buf(),
+        Arc::new(move || {
+            counted_running_checks.fetch_add(1, Ordering::Relaxed);
+            flag.load(Ordering::Acquire)
+        }),
+    );
+    let owners: Option<std::collections::HashMap<u32, i32>> =
+        Some(std::collections::HashMap::from([(7, 99), (8, 99)]));
+    let mut claims = Claims::new();
+    claims.add_display(5);
+    claims.claim(7, 5);
+    let scans = Cell::new(0);
+    let tick = |claims: &Claims| {
+        watch_tick(temp.path(), &publisher, || {
+            scans.set(scans.get() + 1);
+            sync_with_inventory(&publisher, claims, owners.clone())
+        });
+    };
+
+    tick(&claims);
+    assert_eq!(scans.get(), 1);
+    assert_eq!(
+        claim_file(temp.path(), &publisher).windows,
+        vec![window(7, 99)]
+    );
+
+    running.store(false, Ordering::Release);
+    claims.release(7);
+    claims.claim(8, 5);
+    tick(&claims);
+    assert_eq!(scans.get(), 1);
+    let document = claim_file(temp.path(), &publisher);
+    assert_eq!(document.session, "SESSION-A");
+    assert_eq!(document.windows, vec![window(7, 99)]);
+
+    running.store(true, Ordering::Release);
+    fs_err::write(
+        temp.path().join("capability.json"),
+        r#"{"protocol":"omniwm.external-claims","versions":[1],
+            "session":"SESSION-B","claimsDirectory":"v1/claims"}"#,
+    )
+    .unwrap();
+    tick(&claims);
+    assert_eq!(scans.get(), 2);
+    let document = claim_file(temp.path(), &publisher);
+    assert_eq!(document.session, "SESSION-B");
+    assert_eq!(document.windows, vec![window(8, 99)]);
+
+    fs_err::write(
+        temp.path().join("capability.json"),
+        r#"{"protocol":"omniwm.external-claims","versions":[1],
+            "session":"SESSION-C","claimsDirectory":"v1/claims"}"#,
+    )
+    .unwrap();
+    tick(&claims);
+    assert_eq!(scans.get(), 3);
+    let document = claim_file(temp.path(), &publisher);
+    assert_eq!(document.session, "SESSION-C");
+    assert_eq!(document.windows, vec![window(8, 99)]);
+
+    fs_err::remove_file(temp.path().join("capability.json")).unwrap();
+    let checks_before_missing_capability = running_checks.load(Ordering::Relaxed);
+    tick(&claims);
+    assert_eq!(scans.get(), 3);
+    assert_eq!(
+        running_checks.load(Ordering::Relaxed),
+        checks_before_missing_capability
+    );
+
+    fs_err::write(
+        temp.path().join("capability.json"),
+        r#"{"protocol":"omniwm.external-claims","versions":[1],
+            "session":"SESSION-C","claimsDirectory":"v1/claims"}"#,
+    )
+    .unwrap();
+    claims.release(8);
+    tick(&claims);
+    assert_eq!(scans.get(), 4);
+    assert!(claim_file(temp.path(), &publisher).windows.is_empty());
 }
 
 #[test]

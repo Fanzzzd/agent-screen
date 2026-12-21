@@ -651,14 +651,23 @@ pub(crate) fn start() {
         .name("omniwm-claims".into())
         .spawn(|| {
             while !publisher().is_stopped() {
-                if let Err(error) = crate::mac::claims::with_desired(sync_from_claims) {
-                    tracing::warn!("omniwm: {error}");
-                }
+                watch_tick(&root(), publisher(), || {
+                    crate::mac::claims::with_desired(sync_from_claims)
+                });
                 std::thread::sleep(WATCH);
             }
         });
     if let Err(error) = spawned {
         tracing::warn!("omniwm: could not start the capability watcher: {error}");
+    }
+}
+
+fn watch_tick(root: &Path, publisher: &Publisher, sync: impl FnOnce() -> Result<(), String>) {
+    if read_capability(root).is_some()
+        && publisher.still_running()
+        && let Err(error) = sync()
+    {
+        tracing::warn!("omniwm: {error}");
     }
 }
 
