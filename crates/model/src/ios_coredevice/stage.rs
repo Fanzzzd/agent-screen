@@ -95,6 +95,8 @@ impl RemountGuard {
 pub enum CdFailure {
     /// Download failed across all mirror hosts (`ios-ddi-download`).
     DdiDownload { hosts: Vec<String>, detail: String },
+    /// Can't read or update the support files on this Mac.
+    DdiCache { detail: String },
     /// Downloaded or cached DDI failed size or SHA-384 verification (`ios-ddi-hash`).
     DdiHashMismatch { file: String, detail: String },
     /// Apple TSS (`gs.apple.com`) could not be reached (`ios-ddi-tss-offline`).
@@ -120,6 +122,7 @@ impl CdFailure {
     pub fn setup_code(&self) -> &'static str {
         match self {
             Self::DdiDownload { .. } => "ios-ddi-download",
+            Self::DdiCache { .. } => "ios-ddi-cache",
             Self::DdiHashMismatch { .. } => "ios-ddi-hash",
             Self::TssOffline { .. } => "ios-ddi-tss-offline",
             Self::TssRejected { .. } => "ios-ddi-tss-rejected",
@@ -133,6 +136,7 @@ impl CdFailure {
     /// English one-line diagnostic summary for logs, agent errors, and `debugPhones`.
     pub fn summary_en(&self) -> String {
         match self {
+            Self::DdiCache { detail } => format!("Cannot access the local DDI cache: {detail}"),
             Self::DdiDownload { hosts, detail } => {
                 format!(
                     "couldn't download DDI from [{}]: {detail}",
@@ -425,6 +429,12 @@ mod tests {
                     message: "not eligible".into(),
                 },
                 "ios-ddi-tss-rejected",
+            ),
+            (
+                CdFailure::DdiCache {
+                    detail: "Disk full".into(),
+                },
+                "ios-ddi-cache",
             ),
             (
                 CdFailure::DdiInstall {

@@ -164,9 +164,7 @@ pub(crate) struct Viewer {
     /// Preview override for `debugShow phone-setup-<code>`: the Viewer shows
     /// this Setup plan even when the phone is available.
     phone_setup_preview: Option<SetupPlan>,
-    /// Code of the Setup plan on screen, or `None` while live video or the
-    /// connecting view shows (`debugPhones` reports it as `viewerSetupCode`).
-    active_setup_code: Rc<Cell<Option<&'static str>>>,
+    setup_controls: setup_view::Controls,
     /// True while a manual Retry Connection / Reconnect phone scan is in flight,
     /// so setup buttons show immediate "Checking…" feedback.
     pub(crate) phone_retrying: bool,
@@ -254,7 +252,7 @@ impl Viewer {
             phone_notice: None,
             phone_notices: 0,
             phone_setup_preview: None,
-            active_setup_code: Rc::new(Cell::new(None)),
+            setup_controls: setup_view::Controls::default(),
             phone_retrying: false,
             phone_rect: Rc::new(Cell::new(None)),
             menu_bar: None,
@@ -280,7 +278,7 @@ impl Viewer {
 
     pub(crate) fn clear_phone_setup_preview(&mut self) {
         self.phone_setup_preview = None;
-        self.active_setup_code.set(None);
+        self.setup_controls = setup_view::Controls::default();
     }
 
     /// Preview a Setup screen for `debugShow phone-setup-<code>`.
@@ -295,7 +293,7 @@ impl Viewer {
 
     /// Code of the Setup screen the phone Viewer shows now, if any.
     pub(crate) fn setup_code(&self) -> Option<&'static str> {
-        self.active_setup_code.get()
+        self.setup_controls.code
     }
 
     /// Why the phone didn't take the user's last input, while it shows.

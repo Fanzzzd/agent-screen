@@ -1,7 +1,7 @@
 //! Setup plans for routes that drive a Mac window: iPhone Mirroring and the
 //! iOS Simulator.
 
-use super::{SetupPlan, mirroring_button, reconnect_button};
+use super::{SetupPlan, mirroring_button, retry_button};
 use crate::i18n::t;
 use crate::phone::ios_mirroring;
 use agent_screen_model::phone::PhoneInfo;
@@ -14,25 +14,21 @@ pub(crate) fn plan_for_mirroring(info: &PhoneInfo, retrying: bool) -> Option<Set
         "ios-mirroring-closed",
         t("iPhone Mirroring isn’t open", "“iPhone 镜像”未打开"),
     );
-    plan.steps = vec![
+    plan.note = Some(
         t(
-            "Click Open iPhone Mirroring below",
-            "点击下方“打开 iPhone 镜像”",
+            "Keep your iPhone locked nearby. If prompted, use Touch ID or your Mac password.",
+            "请将 iPhone 锁屏并放在 Mac 附近。按提示使用触控 ID 或 Mac 密码验证。",
         )
         .into(),
-        t(
-            "Unlock it once with your Mac password or Touch ID",
-            "用 Mac 密码或触控 ID 解锁一次",
-        )
-        .into(),
-    ];
+    );
     if ios_mirroring::is_installed() {
         plan.actions.push(mirroring_button(
             t("Open iPhone Mirroring", "打开“iPhone 镜像”"),
             true,
         ));
     }
-    plan.actions.push(reconnect_button(retrying));
+    plan.actions
+        .push(retry_button("setup-reconnect", retrying, false));
     Some(plan)
 }
 

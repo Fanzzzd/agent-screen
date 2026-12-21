@@ -1,8 +1,6 @@
 //! Setup plans for the iOS 27 `CoreDevice` route.
 
-use super::{
-    SetupAction, SetupButton, SetupPlan, SetupTone, mirroring_button, non_empty, try_again_button,
-};
+use super::{SetupAction, SetupButton, SetupPlan, mirroring_button, retry_button};
 use crate::i18n::t;
 use crate::phone::ios_mirroring;
 use agent_screen_model::ios_coredevice::{CdFailure, CdStage};
@@ -47,11 +45,7 @@ pub(crate) fn usb_needs_27_plan(os_version: Option<&str>, has_mirroring: bool) -
 
 /// The setup screen for a `CoreDevice` session `stage`, or `None` once the
 /// phone is live (`Ready`).
-pub(crate) fn plan_for_coredevice_stage(
-    stage: &CdStage,
-    is_first_download: bool,
-    retrying: bool,
-) -> Option<SetupPlan> {
+pub(crate) fn plan_for_coredevice_stage(stage: &CdStage, retrying: bool) -> Option<SetupPlan> {
     let code = stage.setup_code()?;
     let has_mirroring = ios_mirroring::is_installed();
     let mut plan = SetupPlan::new(code, "");
@@ -69,7 +63,7 @@ pub(crate) fn plan_for_coredevice_stage(
             ];
             plan.actions.push(SetupButton {
                 id: "setup-ios-ask-trust",
-                label: t("Ask Again", "重新询问").into(),
+                label: t("Show Trust Prompt Again", "重新显示信任提示").into(),
                 action: SetupAction::AskTrust,
                 primary: true,
                 busy: false,
@@ -88,28 +82,31 @@ pub(crate) fn plan_for_coredevice_stage(
         CdStage::DeveloperModeOff => {
             plan.title = t("Turn on Developer Mode", "打开开发者模式").into();
             plan.steps = vec![
-                t("Click Show Switch on iPhone", "点击“在 iPhone 上显示开关”").into(),
                 t(
-                    "On iPhone: Settings > Privacy & Security > Developer Mode",
-                    "在 iPhone 上：设置 > 隐私与安全性 > 开发者模式",
+                    "On your iPhone, open Settings > Privacy & Security > Developer Mode.",
+                    "前往“设置” > “隐私与安全性” > “开发者模式”。",
                 )
                 .into(),
                 t(
-                    "Tap Restart, then Turn On, and enter your passcode",
-                    "轻点“重新启动”，重启后轻点“打开”并输入密码",
+                    "Turn it on, restart, then confirm on your iPhone.",
+                    "打开开关并重启，再在 iPhone 上确认。",
                 )
                 .into(),
             ];
             plan.note = Some(
                 t(
-                    "Apple requires Developer Mode for USB control. You can turn it off in Settings at any time.",
-                    "Apple 要求打开开发者模式才能通过 USB 控制，可随时在设置中关闭。",
+                    "If the switch is missing, use the button below.",
+                    "如果找不到开关，请点下方按钮。",
                 )
                 .into(),
             );
             plan.actions.push(SetupButton {
                 id: "setup-ios-reveal-devmode",
-                label: t("Show Switch on iPhone", "在 iPhone 上显示开关").into(),
+                label: t(
+                    "Show Developer Mode on iPhone",
+                    "在 iPhone 上显示开发者模式",
+                )
+                .into(),
                 action: SetupAction::RevealDeveloperMode,
                 primary: true,
                 busy: false,
@@ -130,8 +127,8 @@ pub(crate) fn plan_for_coredevice_stage(
             plan.title = t("Preparing USB control", "正在准备 USB 控制").into();
             let status = match stage {
                 CdStage::Downloading { pct } => tf!(
-                    "Downloading Apple developer support files (18 MB)… {pct}%",
-                    "正在下载 Apple 开发者支持文件（18 MB）… {pct}%"
+                    "Preparing Apple developer support files… {pct}%",
+                    "正在准备 Apple 开发者支持文件… {pct}%"
                 ),
                 CdStage::Signing => {
                     t("Requesting Apple's signature…", "正在向 Apple 请求签名…").to_string()
@@ -146,13 +143,13 @@ pub(crate) fn plan_for_coredevice_stage(
                 }
                 _ => t("Checking iPhone…", "正在检查 iPhone…").to_string(),
             };
-            plan.detail = Some((status, SetupTone::Neutral));
+            plan.status = Some(status);
             plan.progress = stage.progress();
-            if is_first_download || matches!(stage, CdStage::Downloading { .. }) {
+            if matches!(stage, CdStage::Downloading { .. }) {
                 plan.note = Some(
                     t(
-                        "One-time download from github.com/doronz88/DeveloperDiskImage, checked before use.",
-                        "仅首次下载，来源 github.com/doronz88/DeveloperDiskImage，使用前校验。",
+                        "Agent Screen downloads only missing or damaged files and checks them before use.",
+                        "仅下载缺失或损坏的文件，校验后自动使用。",
                     )
                     .into(),
                 );
@@ -166,12 +163,13 @@ pub(crate) fn plan_for_coredevice_stage(
 /// Fill `plan` for a failed `CoreDevice` session.
 fn fill_failed(plan: &mut SetupPlan, failure: &CdFailure, has_mirroring: bool, retrying: bool) {
     if !matches!(failure, CdFailure::NoServices { .. }) {
-        plan.actions.push(try_again_button(retrying));
+        plan.actions
+            .push(retry_button("setup-reconnect", retrying, true));
     }
+    plan.detail = Some(failure.summary_en());
     match failure {
-        CdFailure::DdiDownload { hosts, detail } => {
+        CdFailure::DdiDownload { .. } => {
             plan.title = t("Couldn't download the support files", "无法下载支持文件").into();
-            plan.detail = download_detail(hosts, detail).map(|text| (text, SetupTone::Warning));
             plan.note = Some(
                 t(
                     "Check the network or proxy, then try again.",
@@ -180,22 +178,20 @@ fn fill_failed(plan: &mut SetupPlan, failure: &CdFailure, has_mirroring: bool, r
                 .into(),
             );
         }
-        CdFailure::DdiHashMismatch { file, detail } => {
+        CdFailure::DdiHashMismatch { .. } => {
             plan.title = t(
                 "The downloaded files failed the check",
                 "下载的文件未通过校验",
             )
             .into();
-            plan.detail = Some((format!("{file}: {detail}"), SetupTone::Warning));
             plan.note = Some(t("Agent Screen removed them.", "已移除这些文件。").into());
         }
-        CdFailure::TssOffline { detail } => {
+        CdFailure::TssOffline { .. } => {
             plan.title = t(
                 "Couldn't reach Apple to sign the files",
                 "无法连接 Apple 完成签名",
             )
             .into();
-            plan.detail = non_empty(detail).map(|text| (text, SetupTone::Warning));
             plan.note = Some(
                 t(
                     "This step needs internet after each iPhone restart.",
@@ -204,13 +200,12 @@ fn fill_failed(plan: &mut SetupPlan, failure: &CdFailure, has_mirroring: bool, r
                 .into(),
             );
         }
-        CdFailure::TssRejected { status, message } => {
+        CdFailure::TssRejected { .. } => {
             plan.title = t(
                 "Apple declined to sign for this iPhone",
                 "Apple 拒绝为这台 iPhone 签名",
             )
             .into();
-            plan.detail = Some((format!("status={status}: {message}"), SetupTone::Warning));
             plan.note = Some(
                 t(
                     "Update Agent Screen, or use iPhone Mirroring.",
@@ -225,21 +220,33 @@ fn fill_failed(plan: &mut SetupPlan, failure: &CdFailure, has_mirroring: bool, r
                 ));
             }
         }
-        CdFailure::DdiInstall { routine, detail } => {
+        CdFailure::DdiCache { .. } => {
+            plan.title = t(
+                "Can't access support files on this Mac",
+                "无法读写这台 Mac 上的支持文件",
+            )
+            .into();
+            plan.note = Some(
+                t(
+                    "Check disk space and file permissions, then try again.",
+                    "请检查磁盘空间和文件权限后重试。",
+                )
+                .into(),
+            );
+        }
+        CdFailure::DdiInstall { .. } => {
             plan.title = t(
                 "iPhone refused the support files",
                 "iPhone 拒绝安装支持文件",
             )
             .into();
-            plan.detail = Some((format!("{routine}: {detail}"), SetupTone::Warning));
         }
-        CdFailure::XcodeLoop { old_build } => {
+        CdFailure::XcodeLoop { .. } => {
             plan.title = t(
                 "Xcode on this Mac keeps restoring older support files",
                 "这台 Mac 上的 Xcode 不断恢复旧版支持文件",
             )
             .into();
-            plan.detail = non_empty(old_build).map(|text| (text, SetupTone::Warning));
             plan.note = Some(
                 t(
                     "Quit Xcode or update to Xcode 27, then try again.",
@@ -248,23 +255,12 @@ fn fill_failed(plan: &mut SetupPlan, failure: &CdFailure, has_mirroring: bool, r
                 .into(),
             );
         }
-        CdFailure::NoServices {
-            ios_build,
-            ddi_build,
-            missing,
-        } => {
+        CdFailure::NoServices { .. } => {
             plan.title = t(
                 "This iOS version doesn't offer USB screen control",
                 "此 iOS 版本不提供 USB 画面控制",
             )
             .into();
-            plan.detail = Some((
-                format!(
-                    "iOS {ios_build}\nDDI {ddi_build}\nmissing: {}",
-                    missing.join(", ")
-                ),
-                SetupTone::Warning,
-            ));
             plan.note = Some(t("Update Agent Screen.", "请更新 Agent Screen。").into());
             if has_mirroring {
                 plan.actions.push(mirroring_button(
@@ -273,38 +269,22 @@ fn fill_failed(plan: &mut SetupPlan, failure: &CdFailure, has_mirroring: bool, r
                 ));
             }
         }
-        CdFailure::UsbLost { detail } => {
+        CdFailure::UsbLost { .. } => {
             plan.title = t("Lost the USB connection", "USB 连接已断开").into();
-            plan.detail = non_empty(detail).map(|text| (text, SetupTone::Secondary));
             plan.note = Some(t("Reconnect the cable.", "请重新连接数据线。").into());
         }
     }
 }
 
-/// The hosts tried, then the error, for a failed support-file download.
-fn download_detail(hosts: &[String], detail: &str) -> Option<String> {
-    let mut text = hosts.join(", ");
-    if let Some(detail) = non_empty(detail) {
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        text.push_str(&detail);
-    }
-    non_empty(&text)
-}
-
 /// Realistic sample plan for `debugShow phone-setup-<code>`; `None` for an
 /// unknown code.
 pub(crate) fn preview_plan(code: &str) -> Option<SetupPlan> {
-    let failed =
-        |failure: CdFailure| plan_for_coredevice_stage(&CdStage::Failed(failure), false, false);
+    let failed = |failure: CdFailure| plan_for_coredevice_stage(&CdStage::Failed(failure), false);
     match code {
-        "ios-trust" => {
-            plan_for_coredevice_stage(&CdStage::TrustNeeded { denied: false }, false, false)
-        }
-        "ios-locked" => plan_for_coredevice_stage(&CdStage::Locked, false, false),
-        "ios-devmode" => plan_for_coredevice_stage(&CdStage::DeveloperModeOff, false, false),
-        "ios-ddi" => plan_for_coredevice_stage(&CdStage::Downloading { pct: 42 }, true, false),
+        "ios-trust" => plan_for_coredevice_stage(&CdStage::TrustNeeded { denied: false }, false),
+        "ios-locked" => plan_for_coredevice_stage(&CdStage::Locked, false),
+        "ios-devmode" => plan_for_coredevice_stage(&CdStage::DeveloperModeOff, false),
+        "ios-ddi" => plan_for_coredevice_stage(&CdStage::Downloading { pct: 42 }, false),
         "ios-ddi-download" => failed(CdFailure::DdiDownload {
             hosts: vec![
                 "raw.githubusercontent.com".into(),
@@ -322,6 +302,9 @@ pub(crate) fn preview_plan(code: &str) -> Option<SetupPlan> {
         "ios-ddi-tss-rejected" => failed(CdFailure::TssRejected {
             status: "94".into(),
             message: "This device isn't eligible for the requested build.".into(),
+        }),
+        "ios-ddi-cache" => failed(CdFailure::DdiCache {
+            detail: "No space left on device".into(),
         }),
         "ios-ddi-install" => failed(CdFailure::DdiInstall {
             routine: "InstallCryptex".into(),

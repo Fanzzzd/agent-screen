@@ -9,7 +9,7 @@
 //!   Mirroring while USB is unavailable, then USB when ready.
 //!   Agents still reach both, and each names the other as the same phone.
 //! - A phone's Peek tile is narrower than a display's.
-//! - Each of the 13 iOS 27 setup screens (`phone-setup-<code>`) shows in the
+//! - Each iOS 27 setup screen (`phone-setup-<code>`) shows in the
 //!   Viewer with its code and the buttons it owns.
 //!
 //! The Viewer and Peek show on your screen for a moment. No virtual
@@ -219,6 +219,11 @@ const SCREENS: &[Screen] = &[
         lacks: &[],
     },
     Screen {
+        code: "ios-ddi-cache",
+        has: &[RECONNECT],
+        lacks: &[],
+    },
+    Screen {
         code: "ios-ddi-install",
         has: &[RECONNECT],
         lacks: &[],
@@ -269,13 +274,33 @@ fn setup_screens(control: &Control, alive: &dyn Fn(&Control) -> bool) -> Result<
             phones["viewerSetupCode"] == code,
             phones["viewerSetupCode"].to_string(),
         );
-        for name in screen.has {
+        for name in screen
+            .has
+            .iter()
+            .chain(&["setup-copy-agent", "setup-details"])
+        {
             check(
                 &format!("{code}: offers {name}"),
                 has_control(&phones, name),
                 phones["viewerControls"].to_string(),
             );
         }
+        check(
+            &format!("{code}: technical details start collapsed"),
+            !has_control(&phones, "setup-copy-details"),
+            phones["viewerControls"].to_string(),
+        );
+        control.call(
+            "debugPhoneViewerClick",
+            json!({ "control": "setup-details" }),
+        )?;
+        sleep_ms(250);
+        let expanded = control.call("debugPhones", json!({}))?;
+        check(
+            &format!("{code}: expanding details reveals the copy action"),
+            has_control(&expanded, "setup-copy-details"),
+            expanded["viewerControls"].to_string(),
+        );
         for name in screen.lacks {
             check(
                 &format!("{code}: never offers {name}"),
