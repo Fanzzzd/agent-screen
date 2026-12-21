@@ -9,7 +9,7 @@ use crate::ui::shell::{Shell, tell};
 use crate::ui::theme::Theme;
 use gpui::{
     AnimationExt, InteractiveElement, IntoElement, MouseButton, ParentElement, Role,
-    StatefulInteractiveElement, Styled, WeakEntity, div, px, svg,
+    StatefulInteractiveElement, Styled, WeakEntity, div, prelude::FluentBuilder, px, svg,
 };
 use std::time::Duration;
 
@@ -59,7 +59,7 @@ pub(super) fn reminder(
             div()
                 .absolute()
                 .inset_0()
-                .rounded(px(9.))
+                .rounded(px(super::TILE_RADIUS))
                 .border(px(2.))
                 .border_color(orange)
                 // A glow that swells twice, then stays as a ring.
@@ -97,12 +97,11 @@ pub(super) fn reminder(
                 })
                 .child(
                     div()
-                        .px(px(10.))
-                        .py(px(3.))
-                        .rounded(kit::control_radius(20.))
+                        .flex()
+                        .items_center()
+                        .map(|d| kit::ButtonSize::Small.style(d))
                         .bg(gpui::black().opacity(0.6))
                         .hover(|s| s.bg(gpui::black().opacity(0.8)))
-                        .text_size(px(11.))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(gpui::white())
                         .child(t("Take Back", "取回")),
@@ -130,7 +129,7 @@ fn narrow_button(tile: &AddTile, theme: &Theme, on_press: OnPress) -> gpui::Stat
         .tooltip_show_delay(kit::HINT_DELAY)
         .w_full()
         .flex_1()
-        .rounded(px(9.))
+        .rounded(px(super::TILE_RADIUS))
         .bg(theme.label.opacity(0.06))
         .border(px(if tile.focused { 2. } else { 0. }))
         .border_color(theme.accent.opacity(0.6))
@@ -180,7 +179,7 @@ fn wide_card(
             div()
                 .w_full()
                 .h(px(thumb))
-                .rounded(px(9.))
+                .rounded(px(super::TILE_RADIUS))
                 .bg(theme.label.opacity(0.06))
                 .border(px(if tile.focused { 2. } else { 0. }))
                 .border_color(theme.accent.opacity(0.6))

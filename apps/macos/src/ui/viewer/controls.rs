@@ -4,7 +4,7 @@ use super::display::recording_badge;
 use super::{HEADER, LET_CONTINUE, MENU_BUTTONS};
 use crate::i18n::t;
 use crate::model::DisplayId;
-use crate::ui::kit::control_radius;
+use crate::ui::kit::{ButtonSize, Fill};
 use crate::ui::shell::{Shell, tell};
 use crate::ui::status::{Kind, Wait};
 use crate::ui::theme::Theme;
@@ -216,9 +216,9 @@ pub(super) fn header(
         .child(
             div()
                 .flex_none()
-                .h(px(28.))
+                .h(px(ButtonSize::Large.height()))
                 .flex()
-                .rounded(control_radius(28.))
+                .rounded(px(ButtonSize::Large.radius()))
                 .overflow_hidden()
                 .bg(theme.control)
                 .child(menu_button(
@@ -313,7 +313,7 @@ pub(super) fn menu_button(
         .role(Role::Button)
         .aria_label(title)
         .flex_none()
-        .h(px(28.))
+        .h(px(ButtonSize::Large.height()))
         .flex()
         .items_center()
         .gap(px(5.))
@@ -321,11 +321,11 @@ pub(super) fn menu_button(
         // GPUI clips children to rectangles, so each half rounds its own
         // outer side for the hover to match the capsule.
         .map(|d| match menu {
-            WindowMenu::Give => d.rounded_l(control_radius(28.)),
-            WindowMenu::TakeBack => d.rounded_r(control_radius(28.)),
+            WindowMenu::Give => d.rounded_l(px(ButtonSize::Large.radius())),
+            WindowMenu::TakeBack => d.rounded_r(px(ButtonSize::Large.radius())),
         })
-        .text_size(px(12.))
-        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_size(px(13.))
+        .font_weight(gpui::FontWeight::NORMAL)
         .text_color(fg)
         .when(enabled, |d| {
             d.hover(|s| s.bg(theme.control_hover))
@@ -367,11 +367,7 @@ pub(super) fn button(
     theme: &Theme,
     action: impl Fn(&mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
-    // Tinted buttons rest a little faded and light up on hover.
-    let (bg, hover, fg) = match prominent {
-        Some(color) => (color.opacity(0.88), color, gpui::white()),
-        None => (theme.control, theme.control_hover, theme.label),
-    };
+    let Fill { bg, hover, fg } = Fill::prominent(prominent, theme);
     div()
         .id(id)
         .role(Role::Button)
@@ -379,17 +375,14 @@ pub(super) fn button(
         .flex_none()
         // A long agent name truncates instead of squeezing the title.
         .max_w(px(220.))
-        .h(px(28.))
-        .px(px(14.))
+        .map(|d| ButtonSize::Large.style(d))
         .flex()
         .items_center()
-        .gap(px(4.))
-        .rounded(control_radius(28.))
+        .gap(px(5.))
         .bg(bg)
         .hover(move |s| s.bg(hover))
         .active(|s| s.opacity(0.7))
-        .text_size(px(12.))
-        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .when(icon.is_some(), |d| d.font_weight(gpui::FontWeight::MEDIUM))
         .text_color(fg)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, _, cx| action(cx))
@@ -413,7 +406,7 @@ pub(super) fn icon_button(
         .tooltip(move |_, cx| crate::ui::shell::hint(hint, cx))
         .tooltip_show_delay(crate::ui::shell::HINT_DELAY)
         .flex_none()
-        .size(px(28.))
+        .size(px(ButtonSize::Large.height()))
         .flex()
         .items_center()
         .justify_center()

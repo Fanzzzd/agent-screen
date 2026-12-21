@@ -106,6 +106,7 @@ pub(crate) fn display_thumb(
     fit: (f32, f32),
     theme: &Theme,
     surround: gpui::Hsla,
+    radius: f32,
     overlays: impl FnOnce(gpui::Div) -> gpui::Div,
 ) -> gpui::Div {
     let picture = match frame.filter(|_| crate::mac::permissions::last().screen) {
@@ -119,12 +120,12 @@ pub(crate) fn display_thumb(
         .relative()
         .w(px(fit.0))
         .h(px(fit.1))
-        .rounded(px(super::THUMB_RADIUS))
+        .rounded(px(radius))
         .overflow_hidden()
         .bg(theme.screen_empty)
         .child(picture)
         .map(overlays)
-        .child(super::corner_mask(super::THUMB_RADIUS, surround))
+        .child(super::corner_mask(radius, surround))
 }
 
 /// The family's reason: up to two lines, the rest in its tooltip.

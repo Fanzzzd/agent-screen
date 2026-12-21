@@ -3,6 +3,7 @@
 use super::measure;
 use crate::i18n::t;
 use crate::phone::setup::{SetupPlan, SetupTone};
+use crate::ui::kit::ButtonSize;
 use crate::ui::shell::{Shell, tell};
 use crate::ui::theme::Theme;
 use gpui::{
@@ -43,9 +44,7 @@ pub(super) fn setup_button(
         .id(id)
         .role(Role::Button)
         .aria_label(label.clone())
-        .h(px(30.))
-        .px(px(14.))
-        .rounded(px(8.))
+        .map(|d| ButtonSize::Large.style(d))
         .bg(bg)
         .when(!disabled, |d| {
             d.hover(|s| {
@@ -66,8 +65,6 @@ pub(super) fn setup_button(
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(12.))
-        .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(fg)
         .child(label)
         .child(measure(id))

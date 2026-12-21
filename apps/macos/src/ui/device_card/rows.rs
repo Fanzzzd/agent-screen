@@ -3,6 +3,7 @@
 use super::mesh_suggest::MeshSuggestion;
 use super::{GUIDE_ROW, ROW_H, SECTION_HEADER, release_window_keys};
 use crate::i18n::t;
+use crate::ui::kit::ButtonSize;
 use crate::ui::shell::{Shell, tell};
 use crate::ui::theme::Theme;
 use agent_screen_model::phone::{PhoneId, PhoneSession};
@@ -112,12 +113,11 @@ pub(super) fn mesh_suggestion_row(
                 .role(Role::Button)
                 .aria_label(add_aria)
                 .flex_none()
-                .px(px(8.))
-                .py(px(3.))
-                .rounded(px(6.))
+                .map(|d| ButtonSize::Small.style(d))
+                .flex()
+                .items_center()
                 .bg(theme.label.opacity(0.08))
                 .hover(|s| s.bg(theme.control_hover))
-                .text_size(px(10.5))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(theme.label)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -198,12 +198,11 @@ pub(super) fn removed_device_row(
                 ))
                 .role(Role::Button)
                 .aria_label(restore_aria)
-                .px(px(8.))
-                .py(px(3.))
-                .rounded(px(6.))
+                .map(|d| ButtonSize::Small.style(d))
+                .flex()
+                .items_center()
                 .bg(theme.accent)
                 .hover(|s| s.opacity(0.88))
-                .text_size(px(11.))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(gpui::white())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -380,12 +379,11 @@ pub(super) fn guide_row(
                 .role(Role::Button)
                 .aria_label(action.label)
                 .flex_none()
-                .px(px(8.))
-                .py(px(3.))
-                .rounded(px(6.))
+                .map(|d| ButtonSize::Small.style(d))
+                .flex()
+                .items_center()
                 .bg(theme.control)
                 .hover(|s| s.bg(theme.control_hover))
-                .text_size(px(11.))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(theme.label)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

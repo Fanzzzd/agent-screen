@@ -316,9 +316,15 @@ impl HelpCard {
                     })
             })
             .child(
-                display_thumb(id, frame, fit, theme, theme.asking_card, |d| {
-                    d.child(pointer::layer(id, display.pointer, size, theme.accent))
-                })
+                display_thumb(
+                    id,
+                    frame,
+                    fit,
+                    theme,
+                    theme.asking_card,
+                    kit::THUMB_RADIUS,
+                    |d| d.child(pointer::layer(id, display.pointer, size, theme.accent)),
+                )
                 .when(takeover, |d| {
                     d.child(
                         div()

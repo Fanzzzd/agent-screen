@@ -3,7 +3,7 @@
 //! reach shows the same focus ring.
 
 use crate::i18n::t;
-use crate::ui::kit::{Keyboard, control_radius, elevation, key_button, small_key_button};
+use crate::ui::kit::{ButtonSize, Keyboard, elevation, key_button, small_key_button};
 use crate::ui::theme::Theme;
 use gpui::{
     AnyElement, App, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
@@ -83,7 +83,7 @@ pub(super) fn toggle(
         .into_any_element()
 }
 
-/// Two or three choices in a pill, the chosen one filled: `id-<name>` for
+/// Two or three choices in a segmented control, the chosen one filled: `id-<name>` for
 /// each segment's element id. `red` names the choice filled red.
 pub(super) fn segmented<T: Copy + PartialEq + 'static, const N: usize>(
     id: &str,
@@ -99,7 +99,7 @@ pub(super) fn segmented<T: Copy + PartialEq + 'static, const N: usize>(
         .flex_none()
         .p(px(2.))
         .gap(px(2.))
-        .rounded(control_radius(24.) + px(2.))
+        .rounded(px(ButtonSize::Regular.radius() + 2.))
         .bg(theme.card)
         .children(options.map(|(value, name, label)| {
             let pick = pick.clone();
@@ -113,13 +113,13 @@ pub(super) fn segmented<T: Copy + PartialEq + 'static, const N: usize>(
                 .id(ElementId::Name(format!("{id}-{name}").into()))
                 .role(Role::Button)
                 .aria_label(label)
-                .h(px(24.))
+                .h(px(ButtonSize::Regular.height()))
                 .px(px(padding))
                 .flex()
                 .items_center()
-                .rounded(control_radius(24.))
-                .text_size(px(11.5))
-                .font_weight(FontWeight::SEMIBOLD)
+                .rounded(px(ButtonSize::Regular.radius()))
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
                 .whitespace_nowrap()
                 .when(chosen, |d| {
                     d.bg(color.opacity(0.9)).text_color(gpui::white())

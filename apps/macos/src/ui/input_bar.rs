@@ -289,8 +289,7 @@ impl Render for InputBar {
                         d.child(
                             kit::button("input-bar-stop", t("Stop", "停止"), Tone::Stop, &theme)
                                 .flex_none()
-                                .h(px(30.))
-                                .px(px(13.))
+                                .px(px(kit::BUTTONS / 2.))
                                 .on_click(move |_, _, cx| press_stop(stops, &stop, cx)),
                         )
                     })
