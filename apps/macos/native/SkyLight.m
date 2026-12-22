@@ -199,10 +199,20 @@ bool SSFocusWithoutRaiseForHost(pid_t pid, pid_t hostPid, CGWindowID windowID) {
     SSResolve();
     if (SS.postEventRecordTo == NULL || SS.getFrontProcess == NULL) return false;
 
-    SSProcessSerialNumber front = {0, 0};
     SSProcessSerialNumber target = {0, 0};
-    if (SS.getFrontProcess(&front) != 0) return false;
     if (!SSProcessForWindow(windowID, pid, &target)) return false;
+
+    bool hasHost = hostPid > 0 && hostPid != pid;
+    SSProcessSerialNumber host = {0, 0};
+    if (hasHost) {
+        if (SS.getProcessForPID == NULL) return false;
+        if (SS.getProcessForPID(hostPid, &host) != 0) return false;
+    }
+
+    // Read the live front process after resolving both target and host PSNs so
+    // host activation during PSN lookups cannot leave the front check stale.
+    SSProcessSerialNumber front = {0, 0};
+    if (SS.getFrontProcess(&front) != 0) return false;
 
     // The front process is the user's. Telling it its window lost focus,
     // as a raise would, ends its text input session: the input method
@@ -211,12 +221,7 @@ bool SSFocusWithoutRaiseForHost(pid_t pid, pid_t hostPid, CGWindowID windowID) {
     // front app (or a hosted panel whose host app is frontmost, #696) is
     // left alone.
     if (memcmp(&front, &target, sizeof(front)) == 0) return false;
-    if (hostPid > 0 && hostPid != pid) {
-        if (SS.getProcessForPID == NULL) return false;
-        SSProcessSerialNumber host = {0, 0};
-        if (SS.getProcessForPID(hostPid, &host) != 0) return false;
-        if (memcmp(&front, &host, sizeof(front)) == 0) return false;
-    }
+    if (hasHost && memcmp(&front, &host, sizeof(front)) == 0) return false;
     uint8_t record[0xF8];
     SSFocusRecord(record, windowID, 0x01);
     return SS.postEventRecordTo(&target, record) == 0;

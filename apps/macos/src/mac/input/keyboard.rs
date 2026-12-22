@@ -1,12 +1,12 @@
 use super::focus::{
-    KeyPrep, LiveReach, WakeOutcome, beside, display_id_of, key_window_now_checked,
-    prepare_wake_and_focus_with, run_background_wake_with, title_bar_point,
+    KeyPrep, LiveReach, WakeOutcome, beside, deliver_wake_click_with, display_id_of,
+    key_window_now_checked, prepare_wake_and_focus_with, run_background_wake_with, title_bar_point,
 };
 pub(super) use super::routing::keys_on_display;
 use super::routing::{Hit, hits};
 #[cfg(test)]
 pub(super) use super::routing::{choose_for_keys, focused_hit};
-use super::stamping::deliver;
+use super::stamping::{deliver, deliver_if};
 use super::worker::Worker;
 use super::{
     Button, Refused, SSFocusWithoutRaiseForHost, activations, app_or_host_front, on_agent_display,
@@ -527,25 +527,31 @@ impl Worker {
                 Some((moved, down, up))
             },
             |worker, (moved, down, up)| {
-                if let Some(ev) = moved {
-                    deliver(&ev, target.pid, false);
-                }
-                if stopped() {
-                    return WakeOutcome::Stopped;
-                }
-                if app_or_host_front(target, host) {
-                    return WakeOutcome::Regate;
-                }
-                worker.woken = Some((target.window_id, activations()));
-                deliver(&down, target.pid, false);
-                deliver(&up, target.pid, false);
-                for _ in 0..5 {
-                    if stopped() {
-                        return WakeOutcome::Done;
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                }
-                WakeOutcome::Done
+                deliver_wake_click_with(
+                    worker,
+                    stopped,
+                    &fronted,
+                    |_, allowed| {
+                        if let Some(ev) = moved {
+                            let _ = deliver_if(&ev, target.pid, false, allowed);
+                        }
+                    },
+                    |_, allowed| deliver_if(&down, target.pid, false, allowed),
+                    |worker| worker.woken = Some((target.window_id, activations())),
+                    |_| {
+                        // Once mouse-down has been posted, always pair it with
+                        // mouse-up so the button is never left stuck down.
+                        let _ = deliver(&up, target.pid, false);
+                    },
+                    || {
+                        for _ in 0..5 {
+                            if stopped() {
+                                return;
+                            }
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                    },
+                )
             },
         )
     }
