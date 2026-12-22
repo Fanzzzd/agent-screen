@@ -1,6 +1,6 @@
 use super::super::focus::{
-    KeyPrep, LiveReach, WakeOutcome, deliver_wake_click_with, prepare_wake_and_focus_with,
-    run_background_wake_with,
+    KeyPrep, LiveReach, WakeKind, WakeOutcome, deliver_wake_click_with,
+    prepare_wake_and_focus_with, run_background_wake_with,
 };
 use super::super::{FrontState, app_or_host_front_live, combine_front_state, server_front};
 use crate::model::WindowTarget;
@@ -468,5 +468,48 @@ fn native_is_front_for_host_fails_closed_on_invalid_or_unresolvable_pids() {
         if server_front() == front {
             assert_eq!(state, FrontState::Front);
         }
+    }
+}
+
+#[test]
+fn only_a_borrowed_wake_clicks_in_the_front_app_and_none_while_it_is_unknown() {
+    let click = |kind: WakeKind, front| {
+        let front = || kind.bearing(front);
+        let mut log = WakeLog::default();
+        let outcome = run_background_wake_with(
+            &mut log,
+            kind == WakeKind::Record,
+            &|| false,
+            &front,
+            || Some((2100.0, 120.0)),
+            |_| {},
+            |log| {
+                log.0.push("record");
+                WakeOutcome::Done
+            },
+            |_| {},
+            |_, _| Some(FakeClick),
+            |log, _| {
+                log.0.push("click");
+                WakeOutcome::Done
+            },
+        );
+        (outcome, log.0)
+    };
+    for kind in [WakeKind::Record, WakeKind::Click] {
+        assert_eq!(
+            click(kind, FrontState::Front),
+            (WakeOutcome::Regate, vec![])
+        );
+    }
+    assert_eq!(
+        click(WakeKind::Borrowed, FrontState::Front),
+        (WakeOutcome::Done, vec!["click"])
+    );
+    for kind in [WakeKind::Record, WakeKind::Click, WakeKind::Borrowed] {
+        assert_eq!(
+            click(kind, FrontState::Unknown),
+            (WakeOutcome::Regate, vec![])
+        );
     }
 }

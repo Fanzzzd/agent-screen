@@ -12,8 +12,10 @@ mod click_target;
 mod drag;
 mod focus;
 mod forwarder;
+mod held_chord;
 mod keyboard;
 mod mouse;
+mod popup_keys;
 mod probe;
 mod readback;
 mod routing;
@@ -142,6 +144,9 @@ pub(crate) enum Sent {
     /// focused window may be the user's: how many characters went in
     /// before (#110).
     Fronted(usize),
+    /// macOS couldn't make the next character's key events: how many
+    /// characters went in before.
+    Unbuilt(usize),
     /// No window to send it to.
     Nowhere,
 }
@@ -205,6 +210,13 @@ pub(crate) enum PopupTyped {
     /// Another window of the app took key focus, or the button's window
     /// left the display, after this many characters.
     Interrupted(usize),
+    /// Its app came to the front since the call began, where its keys may
+    /// reach the user's window, or macOS couldn't say whether it had, after
+    /// this many characters.
+    Regate(usize),
+    /// macOS couldn't make the next character's key events: stopped after
+    /// this many characters.
+    Unbuilt(usize),
     /// The next key would have come so long after the last that the app's
     /// search might have ended, and a space then presses the button and
     /// opens its menu: stopped after this many characters.
@@ -415,6 +427,7 @@ pub(super) fn app_or_host_front_cached(target: WindowTarget, host: WindowTarget)
 
 /// Live WindowServer PSN-first tri-state check for whether `target` or `host`
 /// is frontmost (must only run outside the global App Turn mutex, #696).
+/// `target`'s window is its own process's, or 0 when that isn't known.
 pub(super) fn app_or_host_front_live(target: WindowTarget, host: WindowTarget) -> FrontState {
     // SAFETY: plain integers in; the native side resolves target and host PSNs
     // first, then reads WindowServer's front process and compares PSNs.

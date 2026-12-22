@@ -1,3 +1,4 @@
+use super::held_chord::HeldKey;
 use super::routing::{Hit, hits, topmost_hit_in};
 use super::stamping::stamp_routing;
 use super::{Button, Refused, SSEventSetIntegerField};
@@ -59,6 +60,10 @@ pub(super) struct Worker {
     pub(super) refused: Option<Refused>,
 
     pub(super) posted: Option<PostedDown>,
+    /// Chords an agent holds down, each owed its release.
+    pub(super) held_keys: Vec<HeldKey>,
+    /// The id the last held chord got.
+    pub(super) last_held: u64,
     pub(super) cache: Option<(Vec<Hit>, Instant)>,
     /// For a click that stands for an element's press: the element's own
     /// windows. A press whose window there, by the window its panels
@@ -102,6 +107,8 @@ impl Worker {
             refused: None,
 
             posted: None,
+            held_keys: Vec::new(),
+            last_held: 0,
             cache: None,
             expect: None,
             check_front: false,

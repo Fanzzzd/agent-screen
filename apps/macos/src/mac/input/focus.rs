@@ -61,6 +61,66 @@ pub(super) enum KeyDelivery {
     /// App Turn was not granted (`app_turn::take_while` returned false without
     /// cancellation or frontmost rejection).
     Busy,
+    /// macOS couldn't make the key's events: nothing was posted.
+    Unbuilt,
+}
+
+/// Whether `front` rules out keys authorized as `gate`: always when
+/// WindowServer can't say, and whenever a background-gated app is in front.
+pub(super) fn gate_blocks(gate: Option<PostGate>, front: FrontState) -> bool {
+    front == FrontState::Unknown
+        || (gate == Some(PostGate::Background) && front.blocks_background())
+}
+
+/// Send `text` one character at a time: `build` its events, then `press` them,
+/// told how many went before. Stops at the first character that can't be built
+/// or isn't accepted, so nothing after it goes out. How many were accepted,
+/// and `Sent` when that is all of them.
+pub(super) fn stream_keys_with<S, E>(
+    state: &mut S,
+    text: &str,
+    stopped: &dyn Fn() -> bool,
+    mut build: impl FnMut(&S, char) -> Option<E>,
+    mut press: impl FnMut(&mut S, usize, E) -> KeyDelivery,
+) -> (usize, KeyDelivery) {
+    let mut accepted = 0;
+    for character in text.chars() {
+        if stopped() {
+            return (accepted, KeyDelivery::Stopped);
+        }
+        let Some(events) = build(state, character) else {
+            tracing::warn!("input: macOS made no key event for character {accepted}; stopped");
+            return (accepted, KeyDelivery::Unbuilt);
+        };
+        match press(state, accepted, events) {
+            KeyDelivery::Sent => accepted += 1,
+            end => return (accepted, end),
+        }
+    }
+    (accepted, KeyDelivery::Sent)
+}
+
+/// What a wake click may do about the app being in front.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WakeKind {
+    /// Tell the app in the background it has focus, then click.
+    Record,
+    /// Click only: the app in the background names a key window.
+    Click,
+    /// Click only, in an app a Keyboard Borrow has brought to the front,
+    /// which the user allowed (ADR 0008).
+    Borrowed,
+}
+
+impl WakeKind {
+    /// `front` as it bears on this wake: a borrow expects its app in front.
+    /// `Unknown` holds back every kind.
+    pub(super) fn bearing(self, front: FrontState) -> FrontState {
+        match (self, front) {
+            (Self::Borrowed, FrontState::Front) => FrontState::Background,
+            _ => front,
+        }
+    }
 }
 
 /// Run the background wake sequence (`find_point` -> optional `send_focus` ->
@@ -329,10 +389,7 @@ pub(super) fn prepare_wake_and_focus_with<S>(
     if stopped() {
         return KeyPrep::Unavailable;
     }
-    let blocks_prep = |front: FrontState| {
-        front == FrontState::Unknown
-            || (gate == Some(PostGate::Background) && front.blocks_background())
-    };
+    let blocks_prep = |front| gate_blocks(gate, front);
     let front = front_state();
     if blocks_prep(front) {
         return KeyPrep::Regate;

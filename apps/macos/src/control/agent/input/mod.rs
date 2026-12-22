@@ -2,6 +2,7 @@
 
 pub(super) mod click;
 pub(super) mod drag_route;
+pub(super) mod hold_key;
 pub(super) mod keyboard;
 pub(super) mod keyboard_borrow;
 pub(super) mod mouse;

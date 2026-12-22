@@ -1,12 +1,13 @@
 use super::focus::{
-    KeyPrep, LiveReach, WakeOutcome, beside, deliver_wake_click_with, display_id_of,
-    key_window_now_checked, prepare_wake_and_focus_with, run_background_wake_with, title_bar_point,
+    KeyPrep, LiveReach, WakeKind, WakeOutcome, beside, deliver_wake_click_with, display_id_of,
+    gate_blocks, key_window_now_checked, prepare_wake_and_focus_with, run_background_wake_with,
+    title_bar_point,
 };
 pub(super) use super::routing::keys_on_display;
 use super::routing::{Hit, hits};
 #[cfg(test)]
 pub(super) use super::routing::{choose_for_keys, focused_hit};
-use super::stamping::{character_events, deliver, deliver_guarded, key_event};
+use super::stamping::{character_events, deliver, deliver_guarded, key_event, post_now};
 use super::worker::Worker;
 use super::{
     Button, FrontState, Refused, SSFocusWithoutRaiseForHost, activations, app_or_host_front_cached,
@@ -111,7 +112,11 @@ impl Worker {
             let outcome = self.wake_with_point_checked(
                 target,
                 host,
-                record,
+                if record {
+                    WakeKind::Record
+                } else {
+                    WakeKind::Click
+                },
                 stopped,
                 || {
                     let bounds = cg::window_bounds(target.window_id)
@@ -343,7 +348,7 @@ impl Worker {
     pub(super) fn viewer_key(&mut self, code: u16, down: bool, flags: CGEventFlags, within: Rect) {
         // A key-up goes where its key-down went.
         if !down {
-            self.key(code, down, flags, false);
+            self.key(code, down, flags);
             return;
         }
         // Only a window on the Viewer's display: the one focused may have
@@ -353,7 +358,7 @@ impl Worker {
             tracing::debug!("input: key {code} dropped, no window on the display");
             return;
         };
-        self.key(code, down, flags, false);
+        self.key(code, down, flags);
     }
 
     /// Text the user's input method finished in the Viewer: picked and
@@ -366,48 +371,44 @@ impl Worker {
         let Some(target) = self.focused.target() else {
             return;
         };
-        for character in text.chars() {
-            self.character(target, character);
+        for (typed, character) in text.chars().enumerate() {
+            if !self.character(target, character) {
+                tracing::warn!("input: composed text stopped after {typed} characters");
+                return;
+            }
             thread::sleep(Duration::from_millis(4));
         }
     }
 
     /// One character to `target` as Unicode text, whatever the keyboard
     /// layout, with no modifiers. Newlines and tabs are the Return and Tab
-    /// keys, so they submit and move between fields.
-    pub(super) fn character(&mut self, target: WindowTarget, character: char) {
+    /// keys, so they submit and move between fields. False when it didn't
+    /// go out.
+    fn character(&mut self, target: WindowTarget, character: char) -> bool {
         let Some((down, up)) = character_events(self.source.as_deref(), character) else {
-            return;
+            return false;
         };
-        if deliver(&down, target.pid, true) {
-            let _ = deliver(&up, target.pid, true);
-            self.last_key = Some(Instant::now());
+        if !deliver(&down, target.pid, true) {
+            return false;
         }
+        post_now(&up, target.pid, true);
+        self.last_key = Some(Instant::now());
+        true
     }
 
-    /// A key to the focused window, already picked and focused. `ansi` for
-    /// an agent's chord, whose codes are ANSI key positions.
-    pub(super) fn key(&mut self, code: u16, down: bool, flags: CGEventFlags, ansi: bool) {
+    /// A key of the user's to the focused window, already picked and focused.
+    fn key(&mut self, code: u16, down: bool, flags: CGEventFlags) {
         let Some(target) = self.focused.target() else {
             tracing::debug!("input: key {code} dropped, no window focused");
             return;
         };
-        self.key_to(target, code, down, flags, ansi);
-    }
-
-    pub(super) fn key_to(
-        &mut self,
-        target: WindowTarget,
-        code: u16,
-        down: bool,
-        flags: CGEventFlags,
-        ansi: bool,
-    ) {
-        let Some(event) = key_event(self.source.as_deref(), code, down, flags, ansi) else {
-            return;
-        };
-        deliver(&event, target.pid, true);
-        self.last_key = Some(Instant::now());
+        let sent = key_event(self.source.as_deref(), code, down, flags, false)
+            .is_some_and(|event| deliver(&event, target.pid, true));
+        if sent {
+            self.last_key = Some(Instant::now());
+        } else {
+            tracing::warn!("input: key {code} (down {down}) to {target:?} didn't go out");
+        }
     }
 
     pub(super) fn flags_changed(&mut self, code: u16, flags: CGEventFlags) {
@@ -455,10 +456,22 @@ impl Worker {
         bounds: Rect,
         stopped: &dyn Fn() -> bool,
     ) -> WakeOutcome {
+        self.wake_strip_checked(target, host, bounds, WakeKind::Record, stopped)
+    }
+
+    /// `wake_checked` as `kind`.
+    pub(super) fn wake_strip_checked(
+        &mut self,
+        target: WindowTarget,
+        host: WindowTarget,
+        bounds: Rect,
+        kind: WakeKind,
+        stopped: &dyn Fn() -> bool,
+    ) -> WakeOutcome {
         self.wake_with_point_checked(
             target,
             host,
-            true,
+            kind,
             stopped,
             || {
                 let middle = (bounds.x + bounds.width / 2.0, bounds.y + 6.0);
@@ -472,15 +485,15 @@ impl Worker {
         &mut self,
         target: WindowTarget,
         host: WindowTarget,
-        record: bool,
+        kind: WakeKind,
         stopped: &dyn Fn() -> bool,
         find_point: impl FnOnce() -> Option<(f64, f64)>,
         on_before_send: impl FnOnce(&mut Self),
     ) -> WakeOutcome {
-        let front_state = || app_or_host_front_state(target, host);
+        let front_state = || kind.bearing(app_or_host_front_state(target, host));
         run_background_wake_with(
             self,
-            record,
+            kind == WakeKind::Record,
             stopped,
             &front_state,
             find_point,
@@ -503,8 +516,9 @@ impl Worker {
                 Some((moved, down, up))
             },
             |worker, (moved, down, up)| {
-                let fronted_cached = || app_or_host_front_cached(target, host);
-                let fronted_live = || app_or_host_front_live(target, host);
+                let fronted_cached =
+                    || kind != WakeKind::Borrowed && app_or_host_front_cached(target, host);
+                let fronted_live = || kind.bearing(app_or_host_front_live(target, host));
                 deliver_wake_click_with(
                     worker,
                     stopped,
@@ -522,8 +536,9 @@ impl Worker {
                     |worker| worker.woken = Some((target.window_id, activations())),
                     |_| {
                         // Once mouse-down has been posted, always pair it with
-                        // mouse-up so the button is never left stuck down.
-                        let _ = deliver(&up, target.pid, false);
+                        // mouse-up so the button is never left stuck down:
+                        // the press took the turn.
+                        post_now(&up, target.pid, false);
                     },
                     || {
                         for _ in 0..5 {
@@ -559,16 +574,18 @@ impl Worker {
         // the app: another session's keys or click can't make its own
         // window key in the middle. The pick is recorded only once the
         // turn is taken, so a repeat after `app_busy` still sees a window
-        // opened since the last pick.
+        // opened since the last pick. A hosted panel's keys go to its
+        // service: both turns, so neither is waited for with the other held.
+        let take_turns = |hit: Hit| {
+            let pids = [hit.host.pid, hit.target.pid];
+            crate::mac::app_turn::take_all_while(&pids, What::Keys, || !stopped())
+        };
         let peeked = self.peek_for_keys(within);
         if let Some(p) = peeked {
-            let state = app_or_host_front_state(p.target, p.host);
-            if state == FrontState::Unknown
-                || (gate == Some(PostGate::Background) && state.blocks_background())
-            {
+            if gate_blocks(gate, app_or_host_front_state(p.target, p.host)) {
                 return KeyPrep::Regate;
             }
-            if !crate::mac::app_turn::take_while(p.host.pid, What::Keys, || !stopped()) {
+            if !take_turns(p) {
                 return KeyPrep::Unavailable;
             }
         }
@@ -578,15 +595,11 @@ impl Worker {
         let Some(target) = self.pick_for_keys(within) else {
             return KeyPrep::Unavailable;
         };
-        let target_front = app_or_host_front_state(target.target, target.host);
-        if target_front == FrontState::Unknown
-            || (gate == Some(PostGate::Background) && target_front.blocks_background())
-        {
+        if gate_blocks(gate, app_or_host_front_state(target.target, target.host)) {
             return KeyPrep::Regate;
         }
-        if peeked.map(|p| p.host.pid) != Some(target.host.pid)
-            && !crate::mac::app_turn::take_while(target.host.pid, What::Keys, || !stopped())
-        {
+        // Already held, unless this pick isn't the one just peeked.
+        if !take_turns(target) {
             return KeyPrep::Unavailable;
         }
         tracing::debug!(

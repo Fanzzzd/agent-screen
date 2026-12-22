@@ -55,6 +55,11 @@ pub(super) enum Typed {
     /// Another window of the app took key focus, or the button's window
     /// left the display, after this many characters.
     Interrupted(usize),
+    /// Its app came to the front, or macOS couldn't say whether it had,
+    /// after this many characters.
+    Fronted(usize),
+    /// macOS couldn't make the next key event, after this many characters.
+    Unbuilt(usize),
     /// The next key would have come too late to continue the search, and
     /// a space then would open the menu: stopped after this many.
     Slow(usize),

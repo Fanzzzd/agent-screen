@@ -1,7 +1,7 @@
 //! Keyboard Borrow through the user’s input method (ADR 0008).
 
 use super::super::Params;
-use super::keyboard::{app_turn, keys_allowed, keys_refused};
+use super::keyboard::{app_turns, keys_allowed, keys_refused};
 use super::stopped_input;
 use crate::control::off;
 use crate::control::server::ControlError;
@@ -29,7 +29,7 @@ pub(in crate::control::agent) async fn through_input_method(
     let forwarder = core.update(cx, |c, _| c.forwarder(id));
     let bounds = cg::display_bounds(id);
     let _ = keys_allowed(core, id, &forwarder, bounds, cx).await?;
-    let Some(target) = forwarder.keys_target(bounds).await else {
+    let Some((target, host)) = forwarder.keys_focus(bounds).await else {
         if forwarder.agent_stopped() {
             forwarder.keys_done().await;
             return Err(stopped_input(id, "the keys", false));
@@ -62,8 +62,9 @@ pub(in crate::control::agent) async fn through_input_method(
     }
     // The app's turn from here to the last key (ADR 0030), taken after
     // the wait for quiet hands so other sessions don't wait on it.
-    let turn = match app_turn(core, id, target.pid, What::Keys, cx).await {
-        Ok(turn) => turn,
+    let pids = [host.pid, target.pid];
+    let turns = match app_turns(core, id, pids, What::Keys, cx).await {
+        Ok(turns) => turns,
         Err(busy) => {
             run.forwarder.keys_done().await;
             return Err(busy);
@@ -92,7 +93,7 @@ pub(in crate::control::agent) async fn through_input_method(
         run.forwarder.keys_done().await;
         return Err(ControlError::failed(why));
     }
-    run.type_keys(turn, keys, source, mode, cx).await
+    run.type_keys(turns, keys, source, mode, cx).await
 }
 
 struct Borrowing<'a> {
@@ -144,7 +145,7 @@ impl Borrowing<'_> {
 
     async fn type_keys(
         &self,
-        turn: impl Sized,
+        turns: Vec<crate::mac::app_turn::Held>,
         keys: Vec<KeyChord>,
         source: Option<String>,
         mode: autonomy::Mode,
@@ -180,7 +181,7 @@ impl Borrowing<'_> {
         let total = keys.len();
         if forwarder.agent_stopped() {
             drop(borrow);
-            drop(turn);
+            drop(turns);
             self.give_back(cx);
             sync_glow(cx);
             return Err(stopped_input(id, "the keys", false));
@@ -210,7 +211,7 @@ impl Borrowing<'_> {
                 typed
             })
             .await;
-        drop(turn);
+        drop(turns);
         self.give_back(cx);
         sync_glow(cx);
         if !forwarder.agent_stopped()

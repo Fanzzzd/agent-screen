@@ -10,11 +10,6 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 
-typedef struct {
-    uint32_t high;
-    uint32_t low;
-} SSProcessSerialNumber;
-
 typedef int32_t (*NewRegionFn)(const CGRect *, void **);
 typedef int32_t (*SetEventShapeFn)(uint32_t, CGWindowID, const void *);
 typedef void (*ReleaseRegionFn)(void *);
@@ -175,17 +170,38 @@ bool SSEventSetIntegerField(CGEventRef event, uint32_t field, int64_t value) {
     return true;
 }
 
-static bool SSProcessForWindow(CGWindowID windowID, pid_t pid, SSProcessSerialNumber *psn) {
+bool SSResolveProcess(const SSProcessLookups *lookups, uint32_t connection, CGWindowID windowID,
+                      pid_t pid, SSProcessSerialNumber *psn) {
     if (pid <= 0) return false;
-    if (windowID != 0 && SS.mainConnectionID != NULL && SS.getWindowOwner != NULL &&
-        SS.getConnectionPSN != NULL) {
+    if (windowID != 0 && lookups->windowOwner != NULL && lookups->connectionPSN != NULL &&
+        lookups->processPID != NULL) {
         uint32_t owner = 0;
-        if (SS.getWindowOwner(SS.mainConnectionID(), windowID, &owner) == 0 && owner != 0 &&
-            SS.getConnectionPSN(owner, psn) == 0) {
+        SSProcessSerialNumber found = {0, 0};
+        pid_t actual = 0;
+        // Only the window's own process: a remote view service named with its
+        // host's window would otherwise be taken for the host.
+        if (lookups->windowOwner(connection, windowID, &owner) == 0 && owner != 0 &&
+            lookups->connectionPSN(owner, &found) == 0 &&
+            lookups->processPID(&found, &actual) == 0 && actual == pid) {
+            *psn = found;
             return true;
         }
     }
-    return SS.getProcessForPID != NULL && SS.getProcessForPID(pid, psn) == 0;
+    SSProcessSerialNumber found = {0, 0};
+    if (lookups->processForPID == NULL || lookups->processForPID(pid, &found) != 0) return false;
+    *psn = found;
+    return true;
+}
+
+static bool SSProcessForWindow(CGWindowID windowID, pid_t pid, SSProcessSerialNumber *psn) {
+    const SSProcessLookups lookups = {
+        .windowOwner = SS.mainConnectionID != NULL ? SS.getWindowOwner : NULL,
+        .connectionPSN = SS.getConnectionPSN,
+        .processPID = SS.getProcessPID,
+        .processForPID = SS.getProcessForPID,
+    };
+    uint32_t connection = SS.mainConnectionID != NULL ? SS.mainConnectionID() : 0;
+    return SSResolveProcess(&lookups, connection, windowID, pid, psn);
 }
 
 // Returns 1 when `a` and `b` name the same process, 0 when different, or -1 on
