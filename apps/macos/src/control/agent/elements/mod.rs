@@ -398,6 +398,13 @@ async fn before_action(
     Ok(())
 }
 
+fn lost_menu_item(place: &ax::MenuPlace) -> &'static str {
+    match place {
+        ax::MenuPlace::Unanswered => shared_app::MENU_UNANSWERED,
+        _ => shared_app::MENU_ITEM_STALE,
+    }
+}
+
 struct MenuAsk<'a> {
     core: &'a Entity<Core>,
     connection: u64,
@@ -452,38 +459,45 @@ impl MenuAsk<'_> {
         let pid = target.pid;
         let (press, path, menu_button) = off(cx, move || {
             let e = item.get();
-            let role = ax::string_attribute(e, "AXRole");
+            let role = match ax::try_string_attribute(e, "AXRole") {
+                Ok(None) if real_input == Some(true) => {
+                    return Err(shared_app::MENU_UNANSWERED);
+                }
+                Err(why) if real_input == Some(true) => {
+                    return Err(lost_menu_item(&ax::MenuPlace::unread(why)));
+                }
+                role => role.ok().flatten(),
+            };
             if role.as_deref() != Some("AXMenuItem") {
                 let button = role
                     .as_deref()
                     .is_some_and(agent_screen_model::shared_app::may_open_menu);
-                return (None, None, button);
+                return Ok((None, None, button));
             }
             let electron = app::is_electron(pid);
-            let path = electron
-                .then(|| ax::menu_bar_path(e))
-                .flatten()
-                .filter(|(owner, _)| *owner == pid)
-                .map(|(_, path)| path);
-            let enabled = ax::attribute(e, "AXEnabled")
-                .and_then(|v| {
-                    v.downcast_ref::<objc2_core_foundation::CFBoolean>()
-                        .map(objc2_core_foundation::CFBoolean::as_bool)
-                })
-                .unwrap_or(true);
+            let path = if electron {
+                match ax::menu_place(e) {
+                    ax::MenuPlace::InBar(owner, path) if owner == pid => Some(path),
+                    ax::MenuPlace::InBar(..) | ax::MenuPlace::Elsewhere => None,
+                    lost => return Err(lost_menu_item(&lost)),
+                }
+            } else {
+                None
+            };
             let press = agent_screen_model::menu_press::Press {
-                in_menu_bar: path.is_some() && enabled,
+                in_menu_bar: path.is_some(),
                 apple_menu: path
                     .as_ref()
-                    .and_then(|p| p.first())
-                    .is_some_and(|(index, _)| *index == 0),
+                    .is_some_and(agent_screen_model::menu_press::MenuPath::is_apple_menu),
                 electron,
+                enabled: ax::menu_item_enabled(e).unwrap_or(true),
                 editing: electron && ax::editing(target),
                 real_input,
             };
-            (Some((press, app::is_vs_code_based(pid))), path, false)
+            Ok((Some((press, app::is_vs_code_based(pid))), path, false))
         })
-        .await;
+        .await
+        .map_err(ControlError::failed)?;
         let item_pressed = press.is_some();
         if let (Some((press, _)), Some(path)) = (press, &path)
             && press.route() == agent_screen_model::menu_press::Route::RealClick
@@ -512,7 +526,7 @@ impl MenuAsk<'_> {
         }
         if real_input == Some(true) {
             return Err(ControlError::invalid(
-                "real_input applies to press on an enabled menu item of an Electron app's own menu bar, not the Apple menu",
+                "real_input applies to press on a menu item of an Electron app's own menu bar, not the Apple menu",
             ));
         }
         let note = press

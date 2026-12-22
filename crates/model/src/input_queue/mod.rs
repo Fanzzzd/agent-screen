@@ -75,6 +75,13 @@ impl Request {
     pub fn attached(&self) -> bool {
         self.waiters > 0
     }
+
+    /// End it while it still waits: nothing of it went out.
+    fn end_unrun(&mut self, status: Status, now: u64) {
+        self.status = status;
+        self.times.ended = Some(now);
+        self.sent = Some(false);
+    }
 }
 
 impl Status {
@@ -124,6 +131,9 @@ pub struct Request {
     pub expect_secs: Option<u64>,
     /// Peer label this request explicitly deferred behind (`after: <peer>`, #412).
     pub deferred_after: Option<String>,
+    /// Whether anything of it was sent before it ended. None until it ends,
+    /// and when its run can't tell.
+    pub sent: Option<bool>,
 }
 
 /// Compact read-only queue summary item exposed to every session (`queue: [...]`, #412).

@@ -109,7 +109,11 @@ pub(super) async fn queue_if_blocked(
         }
     };
     let refused = || ControlError::failed(why.clone());
-    let Some((pid, app)) = first.as_ref().err().and_then(|e| e.blocked.clone()) else {
+    let Some((pid, app)) = first
+        .as_ref()
+        .err()
+        .and_then(|e| e.blocked.as_deref().cloned())
+    else {
         return Err(refused());
     };
     let id = display(core, p, true, cx).map_err(|_| refused())?;
@@ -415,18 +419,33 @@ pub(in crate::control) fn settle(
     outcome: Reply,
     cx: &mut AsyncApp,
 ) -> Reply {
-    let failure = outcome.as_ref().err().map(|e| e.message.clone());
+    let (failure, sent) = receipt(&outcome);
     if background {
         core.update(cx, |c, cx| {
-            c.input_queue.finish_front(request, failure);
+            c.input_queue.finish_front(request, failure, sent);
             let kept = outcome.clone().map_err(|e| (e.code, e.message));
             c.input_queue.keep_outcome(request, kept);
             cx.notify();
         });
     } else {
-        finish(core, request, failure, cx);
+        // Its call reads the result now, so it goes, and the same action
+        // again is a new request.
+        core.update(cx, |c, cx| {
+            c.input_queue.finish_front(request, failure, sent);
+            cx.notify();
+        });
+        forget(core, request, cx);
     }
     outcome
+}
+
+/// Why a front request's run failed, if it did, and whether any of its
+/// input went out.
+fn receipt(outcome: &Reply) -> (Option<String>, Option<bool>) {
+    match outcome {
+        Ok(_) => (None, Some(true)),
+        Err(e) => (Some(e.message.clone()), e.sent),
+    }
 }
 
 pub(in crate::control) fn detach(core: &Entity<Core>, request: RequestId, cx: &mut AsyncApp) {
@@ -434,16 +453,6 @@ pub(in crate::control) fn detach(core: &Entity<Core>, request: RequestId, cx: &m
         c.input_queue.detach(request);
         cx.notify();
     });
-}
-
-/// The request ran, or `failure` says why not; its call reads the result
-/// now, so it goes, and the same action again is a new request.
-fn finish(core: &Entity<Core>, request: RequestId, failure: Option<String>, cx: &mut AsyncApp) {
-    core.update(cx, |c, cx| {
-        c.input_queue.finish_front(request, failure);
-        cx.notify();
-    });
-    forget(core, request, cx);
 }
 
 pub(in crate::control) fn forget(core: &Entity<Core>, request: RequestId, cx: &mut AsyncApp) {
@@ -456,6 +465,18 @@ pub(in crate::control) fn forget(core: &Entity<Core>, request: RequestId, cx: &m
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_run_reports_what_it_sent_and_not_that_it_failed() {
+        let failed = |e: ControlError| receipt(&Err(e));
+        let why = || ControlError::failed("typed 3 of 5 characters");
+        let message = Some("typed 3 of 5 characters".to_string());
+        assert_eq!(failed(why().with_sent(true)), (message.clone(), Some(true)));
+        assert_eq!(failed(why().before_input()), (message.clone(), Some(false)));
+        assert_eq!(failed(why()), (message, None));
+        assert_eq!(failed(ControlError::app_busy("busy")).1, Some(false));
+        assert_eq!(receipt(&Ok(serde_json::Map::new())), (None, Some(true)));
+    }
 
     #[test]
     fn probe_guard_contention_returns_none_without_panicking_or_releasing_winner() {

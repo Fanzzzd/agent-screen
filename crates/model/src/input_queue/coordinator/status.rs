@@ -193,6 +193,7 @@ impl InputQueue {
                         _ => None,
                     },
                     "failure": self.failures.get(&request.id),
+                    "sent": request.sent,
                     "runnable": self.plans.contains_key(&request.id)
                         || self.fronts.contains_key(&request.id),
                     "elapsedSeconds": seconds(request.times.elapsed_ms(self.now())),

@@ -36,6 +36,9 @@ fn a_replaced_or_withdrawn_token_is_requested_afresh_and_keeps_its_history() {
         "a retry finds the newest A"
     );
     assert!(q.withdraw(a2, &owner("a", 1), 4));
+    for unrun in [a, b, a2] {
+        assert_eq!(q.request(unrun).unwrap().sent, Some(false));
+    }
     let a3 = add(&mut q, "a", 1, "A", 5);
     assert_ne!(a3, a2);
     assert_eq!(
@@ -538,6 +541,6 @@ fn front_blocked_requests_appear_in_the_shared_queue() {
         Some("waiting_for_app")
     );
     assert!(q.start_front(front_id, 13_000));
-    q.finish_front(front_id, true, 14_000);
+    q.finish_front(front_id, true, Some(true), 14_000);
     assert!(!q.entries(14_000, peer).iter().any(|e| e.peer == "Peer-3"));
 }

@@ -77,7 +77,7 @@ pub(crate) fn request_text(
 fn plan_text(plan: &Plan) -> String {
     match plan {
         Plan::MenuItem(item) => {
-            let label = agent_screen_model::menu_press::label(&item.titles());
+            let label = item.path.label();
             let app = &item.app;
             tf!("Choose “{label}” in {app}", "在 {app} 中选择“{label}”")
         }

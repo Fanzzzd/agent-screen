@@ -5,7 +5,10 @@ use super::super::input::drag_route::modifier_bits;
 use super::super::input::popups::{Aimed, aimed_at, forget_shown, popup_closed};
 use super::super::input::show_pointer;
 use super::super::{Args, reply};
-use super::{interrupted_note, mode_note, submit_with_intent, wait_submitted_request};
+use super::{
+    ended_unrun, interrupted_note, mode_note, sent_note, stopped_midway, submit_with_intent,
+    wait_submitted_request,
+};
 
 pub(in crate::control::agent) fn click_verb_label(verb: real_click::Verb) -> &'static str {
     match verb {
@@ -22,6 +25,7 @@ use crate::core::Core;
 use crate::mac::input::Button;
 use crate::mac::{app, cg, windows};
 use crate::model::{DEFAULT_SIZE, DisplayId, Rect, WindowTarget, shot_scale};
+use agent_screen_model::menu_press::MenuPath;
 use agent_screen_model::open_menu::{AIM_GONE, AIM_GONE_AFTER_PRESS};
 use agent_screen_model::real_click;
 use gpui::{AsyncApp, Entity};
@@ -130,7 +134,7 @@ pub(in crate::control::agent) async fn queued_drag(
             forget_shown(id);
             Err(popup_closed(id, p))
         }
-        Some("stopped") if r["stopReason"] != "Replaced" && r["stopReason"] != "Withdrawn" => {
+        _ if stopped_midway(r) => {
             if r["failure"].as_str() == Some(AIM_GONE_AFTER_PRESS) {
                 forget_shown(id);
             }
@@ -144,9 +148,13 @@ pub(in crate::control::agent) async fn queued_drag(
                 interrupted_note(&state),
             )))
         }
+        _ if r["state"] == "stopped" => {
+            Err(ended_unrun(r, "The drag", "No drag or press was sent."))
+        }
         _ => Err(ControlError::input_pending(
             format!(
-                "{why} No drag or press was sent. Input queue status: {state}. {}{}",
+                "{why} {} Input queue status: {state}. {}{}",
+                sent_note(r, "No drag or press was sent."),
                 mode_note(&state),
                 if plan.is_some() {
                     "The drag runs with the user's pointer once they allow it and while your call waits: retry the same drag with real_input to wait again, or use input_queue to inspect or withdraw it."
@@ -313,7 +321,14 @@ fn click_ran(
 ) -> Result<bool, ControlError> {
     Ok(match r["state"].as_str() {
         Some("completed") => true,
-        Some("stopped") if r["stopReason"] != "Replaced" && r["stopReason"] != "Withdrawn" => false,
+        _ if stopped_midway(r) => false,
+        Some("stopped") => {
+            return Err(ended_unrun(
+                r,
+                &format!("The {} at ({x}, {y})", verb.to_lowercase()),
+                "No click was sent.",
+            ));
+        }
         state_now => {
             let next = if state_now == Some("declined") {
                 "The user declined: the same click again returns this answer. Use another way, such as act_on_element, or call request_help."
@@ -322,8 +337,9 @@ fn click_ran(
             };
             return Err(ControlError::input_pending(
                 format!(
-                    "The {} at ({x}, {y}) waits for the user to allow their pointer. No click was sent, not on the background route either. Input queue status: {state}. {}{next}",
+                    "The {} at ({x}, {y}) waits for the user to allow their pointer. {} Input queue status: {state}. {}{next}",
                     verb.to_lowercase(),
+                    sent_note(r, "No click was sent, not on the background route either."),
                     mode_note(state),
                 ),
                 state.get("queue").and_then(Value::as_array).cloned(),
@@ -471,16 +487,9 @@ fn held_popup_note(named: &str) -> String {
 }
 
 /// The Input Queue's token for a real click on a menu item: the same press
-/// made again finds its request.
-pub(in crate::control::agent) fn menu_operation(
-    target: WindowTarget,
-    path: &[(usize, String)],
-) -> String {
-    let path: Vec<String> = path
-        .iter()
-        .map(|(index, title)| format!("{index}={title}"))
-        .collect();
-    format!("menu:{}:{}", target.window_id, path.join("/"))
+/// made again finds its request, even after the app rebuilt its menus.
+pub(in crate::control::agent) fn menu_operation(target: WindowTarget, path: &MenuPath) -> String {
+    format!("menu:{}:{}", target.window_id, path.token())
 }
 
 /// Choose an item of an Electron app's menu bar with a real click, once the
@@ -493,7 +502,7 @@ pub(in crate::control::agent) async fn queued_menu_press(
     id: DisplayId,
     p: &Args<'_>,
     target: WindowTarget,
-    path: Vec<(usize, String)>,
+    path: MenuPath,
     cx: &mut AsyncApp,
 ) -> Reply {
     let (purpose, expect_secs) = super::super::wire::turn_intent_arg(p)?;
@@ -501,15 +510,15 @@ pub(in crate::control::agent) async fn queued_menu_press(
     let app = off(cx, move || app::name(target.pid))
         .await
         .unwrap_or_else(|| "the app".into());
+    let label = path.label();
+    let reason = format!("Choose {label} in {app} with a click on its menu");
+    let operation = menu_operation(target, &path);
     let item = agent_screen_model::input_queue::MenuItem {
         target,
         area,
-        app: app.clone(),
+        app,
         path,
     };
-    let label = agent_screen_model::menu_press::label(&item.titles());
-    let reason = format!("Choose {label} in {app} with a click on its menu");
-    let operation = menu_operation(target, &item.path);
     let owner = core
         .read_with(cx, |c, _| c.input_queue.owner(id, connection))
         .map_err(ControlError::invalid)?;
@@ -530,24 +539,7 @@ pub(in crate::control::agent) async fn queued_menu_press(
         .map_err(ControlError::invalid)?;
     let state = wait_submitted_request(core, connection, id, &owner, request, cx).await?;
     let r = &state["requests"][0];
-    let ran = match r["state"].as_str() {
-        Some("completed") => true,
-        Some("stopped") if r["stopReason"] != "Replaced" && r["stopReason"] != "Withdrawn" => false,
-        state_now => {
-            let next = if state_now == Some("declined") {
-                "The user declined: pressing the same item again returns this answer. Press it with real_input: false to send it as the shortcut, or call request_help."
-            } else {
-                "The click runs with the user's pointer once they allow it and while your call waits: press the same item again to wait again, or use input_queue to inspect or withdraw it. To send it as the shortcut instead, withdraw the request and press the item with real_input: false."
-            };
-            return Err(ControlError::input_pending(
-                format!(
-                    "{label} needs a real click, as Electron takes an item pressed through accessibility for its shortcut. No click was sent, and the item was not pressed through accessibility either. Input queue status: {state}. {}{next}",
-                    mode_note(&state),
-                ),
-                state.get("queue").and_then(Value::as_array).cloned(),
-            ));
-        }
-    };
+    let ran = menu_press_ran(r, &state, &label)?;
     // The session is done with the user's pointer unless it has more
     // waiting: the approval ends and their pointer and app come back.
     core.update(cx, |c, cx| {
@@ -561,14 +553,59 @@ pub(in crate::control::agent) async fn queued_menu_press(
             "note": format!("Chose {label} with a real click on the display's menu bar, as the user allowed. Electron saw a click, not a shortcut."),
         }));
     }
-    Err(ControlError::failed(format!(
-        "Choosing {label} with the user's pointer stopped ({}{}). No key was sent and any menu it opened was closed. Take a screenshot before retrying. Input queue status: {state}",
+    Err(ControlError::failed(menu_press_stopped(r, &state, &label)))
+}
+
+/// Whether the click on a menu item ran to its end; the error while it
+/// waits or when it never had its turn.
+fn menu_press_ran(r: &Value, state: &Value, label: &str) -> Result<bool, ControlError> {
+    Ok(match r["state"].as_str() {
+        Some("completed") => true,
+        _ if stopped_midway(r) => false,
+        Some("stopped") => {
+            return Err(ended_unrun(
+                r,
+                &format!("The click on {label}"),
+                "No click was sent.",
+            ));
+        }
+        state_now => {
+            let next = if state_now == Some("declined") {
+                "The user declined: pressing the same item again returns this answer. Press it with real_input: false to send it as the shortcut, or call request_help."
+            } else {
+                "The click runs with the user's pointer once they allow it and while your call waits: press the same item again to wait again, or use input_queue to inspect or withdraw it. To send it as the shortcut instead, withdraw the request and press the item with real_input: false."
+            };
+            return Err(ControlError::input_pending(
+                format!(
+                    "{label} needs a real click, as Electron takes an item pressed through accessibility for its shortcut. {} Input queue status: {state}. {}{next}",
+                    sent_note(
+                        r,
+                        "No click was sent, and the item was not pressed through accessibility either."
+                    ),
+                    mode_note(state),
+                ),
+                state.get("queue").and_then(Value::as_array).cloned(),
+            ));
+        }
+    })
+}
+
+fn menu_press_stopped(r: &Value, state: &Value, label: &str) -> String {
+    let sent = match r["sent"].as_bool() {
+        Some(false) => "Nothing was clicked and no key was sent.",
+        Some(true) => {
+            "It had clicked by then, so the item may have been chosen. No key was sent, and the menu it used on the display was told to close."
+        }
+        None => "Whether it had clicked by then is not known. No key was sent.",
+    };
+    format!(
+        "Choosing {label} with the user's pointer stopped ({}{}). {sent} Take a screenshot before retrying. Input queue status: {state}",
         r["stopReason"].as_str().unwrap_or("stopped"),
         r["failure"]
             .as_str()
             .map(|f| format!(": {f}"))
             .unwrap_or_default(),
-    )))
+    )
 }
 
 #[test]
@@ -585,4 +622,41 @@ fn popup_hold_copy_names_both_deadlines_and_a_new_hold() {
         "{note}"
     );
     assert!(note.contains("starts a new hold"), "{note}");
+}
+
+#[test]
+fn a_withdrawn_click_that_went_out_is_never_reported_as_unsent() {
+    let ended = |state: &str, why: &str, sent: Value| json!({ "state": state, "stopReason": why, "sent": sent });
+    let menu = |r: &Value| menu_press_ran(r, &json!({}), "Edit > Paste");
+    let click = |r: &Value| click_ran(r, &json!({}), "Click", (10, 20));
+    for why in ["Withdrawn", "Replaced"] {
+        let sent = ended("stopped", why, json!(true));
+        assert!(matches!(menu(&sent), Ok(false)), "{why}");
+        assert!(matches!(click(&sent), Ok(false)), "{why}");
+        let reply = menu_press_stopped(&sent, &json!({}), "Edit > Paste");
+        assert!(reply.contains("It had clicked by then"), "{reply}");
+        assert!(!reply.contains("Nothing was clicked"), "{reply}");
+        for (unsent, says) in [
+            (json!(false), "No click was sent"),
+            (Value::Null, "is not known"),
+        ] {
+            let r = ended("stopped", why, unsent);
+            for reply in [menu(&r), click(&r)] {
+                let error = reply.expect_err("never had its turn");
+                assert_eq!(error.code, "failed", "{error}");
+                assert!(error.to_string().contains(says), "{error}");
+            }
+        }
+    }
+    let running = ended("stopping", "Withdrawn", Value::Null);
+    for reply in [menu(&running), click(&running)] {
+        let error = reply.expect_err("still running");
+        assert_eq!(error.code, "input_pending", "{error}");
+        let error = error.to_string();
+        assert!(!error.contains("No click was sent"), "{error}");
+    }
+    let refused = ended("stopped", "Failed", json!(false));
+    assert!(matches!(menu(&refused), Ok(false)));
+    let reply = menu_press_stopped(&refused, &json!({}), "Edit > Paste");
+    assert!(reply.contains("Nothing was clicked"), "{reply}");
 }

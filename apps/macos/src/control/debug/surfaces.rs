@@ -4,6 +4,7 @@ use crate::control::server::cast;
 use crate::mac::cg;
 use crate::model::{DisplayId, WindowTarget};
 use agent_screen_model::held::{Held, Place};
+use agent_screen_model::menu_press::{MenuPath, MenuStep};
 use agent_screen_model::request::NamedWindow;
 use std::time::Duration;
 
@@ -268,6 +269,12 @@ fn queue_previews(
         }
     }
     if surface == "input-queue-menu" {
+        let path = ["Go", "Back"]
+            .into_iter()
+            .map(|title| MenuStep::new(vec![title.into()], 0))
+            .collect::<Option<Vec<_>>>()
+            .and_then(|steps| MenuPath::new(false, steps))
+            .ok_or_else(|| ControlError::failed("the preview names no menu item"))?;
         let item = agent_screen_model::input_queue::MenuItem {
             target: WindowTarget {
                 pid: 0,
@@ -275,7 +282,7 @@ fn queue_previews(
             },
             area: cg::display_bounds(id),
             app: p.string("app").unwrap_or_else(|| "Slack".into()),
-            path: vec![(4, "Go".into()), (1, "Back".into())],
+            path,
         };
         submit_preview(
             core,

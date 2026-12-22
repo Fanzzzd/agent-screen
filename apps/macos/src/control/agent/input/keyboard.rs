@@ -75,14 +75,7 @@ pub(in crate::control::agent) async fn type_action(
     let bounds = cg::display_bounds(id);
     let chars: Vec<char> = crate::mac::input::typed_text(&text).chars().collect();
     let total = chars.len();
-    let partial = |done: usize, e: ControlError| match done {
-        0 => e,
-        _ => ControlError::failed(format!(
-            "typed {done} of {total} characters, then stopped: {} If you retry, type only the rest, or replace the whole field with set_value.",
-            e.message
-                .replace("Nothing was sent.", "Nothing more was sent.")
-        )),
-    };
+    let partial = |done: usize, e: ControlError| typed_partly(done, total, e);
     let _turn = keys_turn(core, id, &forwarder, bounds, cx).await?;
     let typed = async {
         let mut done = 0;
@@ -95,7 +88,9 @@ pub(in crate::control::agent) async fn type_action(
                 .map_err(|e| partial(done, e))?;
             if let Gate::Beside(beside) = gate {
                 let rest: String = chars[done..].iter().collect();
-                return shared_app::type_text(id, beside, &rest, done, &forwarder, cx).await;
+                return shared_app::type_text(id, beside, &rest, done, &forwarder, cx)
+                    .await
+                    .map_err(|e| if done > 0 { e.with_sent(true) } else { e });
             }
             let run: String = chars[done..].iter().take(20).collect();
             let length = run.chars().count();
@@ -111,19 +106,22 @@ pub(in crate::control::agent) async fn type_action(
                     let shown: String = shown.chars().take(300).collect();
                     return Err(ControlError::failed(format!(
                         "sent {typed} of {total} characters, but the field holds {shown:?}, without some of them: the app dropped keys that came too fast, or changed the text. Typing stopped there. Select the field's text and type it again in shorter calls, a word or a few characters each, then check the field."
-                    )));
+                    ))
+                    .with_sent(true));
                 }
                 Sent::Unverified => {
                     let typed = done + length;
                     return Err(ControlError::failed(format!(
                         "sent {typed} of {total} characters, then the field stopped answering accessibility before the text could be read back. Typing stopped there. Take a screenshot before you type the rest."
-                    )));
+                    ))
+                    .with_sent(true));
                 }
                 Sent::Typed(typed) => {
                     let typed = done + typed;
                     return Err(ControlError::takeover(format!(
                         "the user took over display {id} after {typed} of {total} characters. Call wait_for_control, then take a screenshot before you type the rest."
-                    )));
+                    ))
+                    .with_sent(typed > 0));
                 }
                 Sent::Fronted(typed) => done += typed,
                 Sent::All | Sent::Stopped(_) => done += length,
@@ -138,6 +136,19 @@ pub(in crate::control::agent) async fn type_action(
     .await;
     forwarder.keys_done().await;
     Ok(Arm::Finish(typed))
+}
+
+/// `e` stopped the text after `done` of its `total` characters went out.
+fn typed_partly(done: usize, total: usize, e: ControlError) -> ControlError {
+    match done {
+        0 => e.before_input(),
+        _ => ControlError::failed(format!(
+            "typed {done} of {total} characters, then stopped: {} If you retry, type only the rest, or replace the whole field with set_value.",
+            e.message
+                .replace("Nothing was sent.", "Nothing more was sent.")
+        ))
+        .with_sent(true),
+    }
 }
 
 pub(in crate::control::agent) async fn key_action(
@@ -264,7 +275,8 @@ impl KeyRun<'_> {
                 self.total,
                 e.message
                     .replace("Nothing was sent.", "Nothing more was sent.")
-            )),
+            ))
+            .with_sent(true),
         }
     }
 
@@ -283,11 +295,12 @@ impl KeyRun<'_> {
             return Err(ControlError::takeover(format!(
                 "the user took over display {id} after {pressed} of {} keys. Call wait_for_control, then take a screenshot before you press the rest.",
                 self.total
-            )));
+            ))
+            .with_sent(pressed > 0));
         }
         let gate = keys_gate(core, id, forwarder, bounds, cx)
             .await
-            .map_err(partial)?;
+            .map_err(|e| partial(e.before_input()))?;
         if let Gate::Beside(beside) = gate {
             if repeat > 1 {
                 return Err(partial(shared_app::refusal(
@@ -317,7 +330,9 @@ impl KeyRun<'_> {
             return Err(partial(stopped_input(id, "the keys", some)));
         }
         match sent {
-            None => Err(partial(keys_refused(core, forwarder, id, cx).await)),
+            None => Err(partial(
+                keys_refused(core, forwarder, id, cx).await.before_input(),
+            )),
             // The app came to the front partway through.
             Some(sent) if sent < repeat.max(1) => {
                 let why = match keys_gate(core, id, forwarder, bounds, cx).await {
@@ -325,9 +340,12 @@ impl KeyRun<'_> {
                     Err(e) => e.message,
                     Ok(Gate::Post) => "its app came to the front.".into(),
                 };
-                Err(partial(ControlError::failed(format!(
-                    "{name} went out {sent} of {repeat} times, then stopped: {why}"
-                ))))
+                Err(partial(
+                    ControlError::failed(format!(
+                        "{name} went out {sent} of {repeat} times, then stopped: {why}"
+                    ))
+                    .with_sent(sent > 0),
+                ))
             }
             Some(_) => Ok(None),
         }
@@ -640,4 +658,13 @@ pub(in crate::control::agent) async fn hold_key(
         )));
     }
     Ok(Arm::Finish(Ok(json!({}))))
+}
+
+#[test]
+fn text_that_stops_partway_says_that_some_went_out() {
+    let stop = || ControlError::not_found("no window there");
+    assert_eq!(typed_partly(0, 5, stop()).sent, Some(false));
+    assert_eq!(typed_partly(3, 5, stop()).sent, Some(true));
+    let some_went_out = typed_partly(0, 5, stop().with_sent(true));
+    assert_eq!(some_went_out.sent, Some(true));
 }

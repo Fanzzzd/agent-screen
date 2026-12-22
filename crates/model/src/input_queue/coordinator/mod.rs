@@ -17,6 +17,7 @@ use crate::direct_input::EndpointPids;
 use crate::front_hold;
 use crate::host::Mutex;
 use crate::input_queue::{Owner, Queue, RequestId};
+use crate::menu_press::MenuPath;
 use crate::model::{DisplayId, Rect, WindowTarget};
 use crate::popup_hold::Transient;
 use crate::sync::LockExt as _;
@@ -317,9 +318,7 @@ pub struct MenuItem {
     pub area: Rect,
     /// The app's name, for the card.
     pub app: String,
-    /// Index among its siblings and title of each element from the menu
-    /// bar title down to the item.
-    pub path: Vec<(usize, String)>,
+    pub path: MenuPath,
 }
 
 /// One complete click with the user's pointer, in global points (ADR 0013,
@@ -401,12 +400,6 @@ impl Plan {
                 DirectAction::Element { window: w, .. } if w.window_id == window
             ),
         }
-    }
-}
-
-impl MenuItem {
-    pub fn titles(&self) -> Vec<String> {
-        self.path.iter().map(|(_, title)| title.clone()).collect()
     }
 }
 

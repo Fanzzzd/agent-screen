@@ -16,8 +16,7 @@ impl Queue {
             };
             let admitted = self.grant.as_ref().is_some_and(|g| g.admits(&r.owner));
             if refuse(*id, admitted) {
-                r.status = Status::Stopped(Stop::Failed);
-                r.times.ended = Some(now);
+                r.end_unrun(Status::Stopped(Stop::Failed), now);
                 return false;
             }
             true
@@ -48,8 +47,7 @@ impl Queue {
         let id = self.waiting.remove(index)?;
         let r = self.requests.get_mut(&id)?;
         if !eligible(id) {
-            r.status = Status::Stopped(Stop::Failed);
-            r.times.ended = Some(now);
+            r.end_unrun(Status::Stopped(Stop::Failed), now);
             self.refresh_idle(now);
             self.tick(now);
             return None;
@@ -93,22 +91,43 @@ impl Queue {
         true
     }
 
-    /// The front request `id` ran (`sent`) or could not. One still queued
-    /// can only fail: its run ended before sending, as when it lapsed or
-    /// the window under its click changed.
-    pub fn finish_front(&mut self, id: RequestId, sent: bool, now: u64) -> bool {
+    /// The front request `id` ran to its end (`completed`) or could not.
+    /// `sent` says whether any of its input went out, None when its run
+    /// can't tell. One still queued can only fail, with nothing sent: its
+    /// run ended first, as when it lapsed or the window under its click
+    /// changed. One stopped while it ran, as when its owner left, stays
+    /// stopped for that reason, and its run still says what it sent.
+    pub fn finish_front(
+        &mut self,
+        id: RequestId,
+        completed: bool,
+        sent: Option<bool>,
+        now: u64,
+    ) -> bool {
         let Some(r) = self.requests.get_mut(&id) else {
             return false;
         };
-        let ends = match r.status {
-            Status::Running => true,
-            Status::Queued => !sent,
-            _ => false,
-        };
-        if !r.front || !ends {
+        if !r.front {
             return false;
         }
-        r.status = if sent {
+        let ends = match r.status {
+            Status::Running => true,
+            Status::Queued => !completed,
+            Status::Stopped(_) if r.sent.is_none() => {
+                r.sent = sent;
+                return sent.is_some();
+            }
+            _ => false,
+        };
+        if !ends {
+            return false;
+        }
+        r.sent = if r.status == Status::Queued {
+            Some(false)
+        } else {
+            sent
+        };
+        r.status = if completed {
             Status::Completed
         } else {
             Status::Stopped(Stop::Failed)
@@ -201,6 +220,7 @@ impl Queue {
             _ => return false,
         };
         r.times.ended = Some(now);
+        r.sent = Some(input == Input::Sent);
         self.active = None;
         // The holding session's next loan is over, with no pop-up of its
         // own to hold for (`hold_popup` would have begun a new hold): what

@@ -306,6 +306,13 @@ async fn space_methods(
             crate::mac::input::set_press_delay_for_tests(ms);
             Ok(json!({ "ms": ms }))
         }
+        // Test hook: how long the next real click on a menu item waits,
+        // once its app is in front, for the script to open a menu.
+        "debugMenuWait" => {
+            let ms = cast::ms(p.int("ms").unwrap_or(0).clamp(0, 5000));
+            crate::mac::real_input::set_menu_wait_for_tests(ms);
+            Ok(json!({ "ms": ms }))
+        }
         "debugActivationHold" => Ok(crate::mac::activation_hold::stats()),
         // Test hook: what the last hold of the user's keys during a launch
         // did (#110): how many events and key downs, how long, and why it

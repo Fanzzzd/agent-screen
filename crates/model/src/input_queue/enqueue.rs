@@ -145,8 +145,7 @@ impl Queue {
         match r.status {
             Status::Queued => {
                 let was_ask_only = r.ask_only;
-                r.status = Status::Stopped(Stop::Withdrawn);
-                r.times.ended = Some(now);
+                r.end_unrun(Status::Stopped(Stop::Withdrawn), now);
                 if r.front {
                     return true;
                 }
@@ -463,8 +462,7 @@ impl Queue {
                 return false;
             };
             if r.owner == owner && replaces {
-                r.status = Status::Stopped(Stop::Replaced);
-                r.times.ended = Some(now);
+                r.end_unrun(Status::Stopped(Stop::Replaced), now);
                 replaced_any = true;
                 false
             } else {
@@ -495,6 +493,7 @@ impl Queue {
                     purpose: None,
                     expect_secs: None,
                     deferred_after: None,
+                    sent: None,
                 },
             );
             return Ok(id);
@@ -532,6 +531,7 @@ impl Queue {
                 purpose: None,
                 expect_secs: None,
                 deferred_after: None,
+                sent: None,
             },
         );
         self.waiting.push_back(id);

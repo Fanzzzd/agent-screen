@@ -2,7 +2,9 @@
 
 use super::displays::lifetime::ended_error;
 use super::elements::{format_read_text, read_element_text};
-use super::queue::{mode_note, submit_with_intent, wait_submitted_request};
+use super::queue::{
+    ended_unrun, mode_note, stopped_midway, submit_with_intent, wait_submitted_request,
+};
 use super::{Args, reply};
 use crate::control::off;
 use crate::control::server::{ControlError, Reply};
@@ -477,24 +479,7 @@ pub(super) async fn queued_direct_input(
     };
     let state = wait_submitted_request(core, connection, id, &owner, request, cx).await?;
     let r = &state["requests"][0];
-    let ran = match r["state"].as_str() {
-        Some("completed") => true,
-        Some("stopped") if r["stopReason"] != "Replaced" && r["stopReason"] != "Withdrawn" => false,
-        state_now => {
-            let next = if state_now == Some("declined") {
-                "The user declined this input on their screen. Ask the user or call request_help."
-            } else {
-                "Input on the user's physical display runs through the Input Queue once allowed (or in Auto when hands are at rest). Retry to wait again, or use input_queue to inspect or withdraw it."
-            };
-            return Err(ControlError::input_pending(
-                format!(
-                    "Input on the user's screen waits in the Input Queue. Status: {state}. {}{next}",
-                    mode_note(&state),
-                ),
-                state.get("queue").and_then(Value::as_array).cloned(),
-            ));
-        }
-    };
+    let ran = direct_input_ran(r, &state)?;
     core.update(cx, |c, cx| {
         c.input_queue.loan_done(&owner, request);
         cx.notify();
@@ -506,12 +491,80 @@ pub(super) async fn queued_direct_input(
             "timing": r["timing"],
         }));
     }
+    Err(ControlError::failed(direct_input_stopped(r)))
+}
+
+/// Whether the input ran to its end; the error while it waits or when it
+/// never had its turn.
+fn direct_input_ran(r: &Value, state: &Value) -> Result<bool, ControlError> {
+    Ok(match r["state"].as_str() {
+        Some("completed") => true,
+        _ if stopped_midway(r) => false,
+        Some("stopped") => {
+            return Err(ended_unrun(
+                r,
+                "The input on the user's screen",
+                "None of it was sent.",
+            ));
+        }
+        state_now => {
+            let next = if state_now == Some("declined") {
+                "The user declined this input on their screen. Ask the user or call request_help."
+            } else {
+                "Input on the user's physical display runs through the Input Queue once allowed (or in Auto when hands are at rest). Retry to wait again, or use input_queue to inspect or withdraw it."
+            };
+            return Err(ControlError::input_pending(
+                format!(
+                    "Input on the user's screen waits in the Input Queue. Status: {state}. {}{next}",
+                    mode_note(state),
+                ),
+                state.get("queue").and_then(Value::as_array).cloned(),
+            ));
+        }
+    })
+}
+
+fn direct_input_stopped(r: &Value) -> String {
     let why = r["failure"]
         .as_str()
+        .or_else(|| r["stopReason"].as_str())
         .unwrap_or("the input stopped before finishing");
-    Err(ControlError::failed(format!(
-        "Input on the user's screen did not complete: {why}. Take a screenshot before retrying."
-    )))
+    let sent = match r["sent"].as_bool() {
+        Some(true) => "Some or all of it had been sent by then.",
+        Some(false) => "None of it was sent.",
+        None => "Whether any of it was sent is not known.",
+    };
+    format!(
+        "Input on the user's screen did not complete: {why}. {sent} Take a screenshot before retrying."
+    )
+}
+
+#[test]
+fn stopped_input_on_the_users_screen_says_whether_it_was_sent() {
+    let stopped = |r: Value| {
+        assert!(stopped_midway(&r), "{r}");
+        direct_input_stopped(&r)
+    };
+    let withdrawn = stopped(json!({ "state": "stopped", "stopReason": "Withdrawn", "sent": true }));
+    assert!(
+        withdrawn.contains("Withdrawn. Some or all of it had been sent"),
+        "{withdrawn}"
+    );
+    let failed = |sent: Value| {
+        stopped(json!({
+            "state": "stopped",
+            "stopReason": "Failed",
+            "failure": "the window closed",
+            "sent": sent,
+        }))
+    };
+    let refused = failed(json!(false));
+    assert!(
+        refused.contains("the window closed. None of it was sent"),
+        "{refused}"
+    );
+    let unsure = failed(Value::Null);
+    assert!(unsure.contains("is not known"), "{unsure}");
 }
 
 #[expect(
@@ -581,4 +634,26 @@ pub(super) async fn user_element_action(
         cx,
     )
     .await
+}
+
+#[test]
+fn withdrawn_input_on_the_users_screen_is_over_not_waiting() {
+    let reply = |state: &str, why: &str, sent: Value| {
+        let r = json!({ "state": state, "stopReason": why, "sent": sent });
+        direct_input_ran(&r, &json!({}))
+    };
+    for why in ["Withdrawn", "Replaced"] {
+        for (sent, says) in [
+            (json!(false), "None of it was sent"),
+            (Value::Null, "is not known"),
+        ] {
+            let error = reply("stopped", why, sent).expect_err("never ran");
+            assert_eq!(error.code, "failed", "{error}");
+            assert!(error.to_string().contains(says), "{error}");
+            assert!(!error.to_string().contains("waits"), "{error}");
+        }
+        assert!(matches!(reply("stopped", why, json!(true)), Ok(false)));
+    }
+    let queued = reply("queued", "", Value::Null).expect_err("still waits");
+    assert_eq!(queued.code, "input_pending");
 }

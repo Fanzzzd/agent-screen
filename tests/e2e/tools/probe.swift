@@ -18,6 +18,7 @@
 //   probe focused PID         the window number of PID's focused window, as Accessibility names it, or 0
 //   probe close PID ID        press the close button of PID's window ID through accessibility: "closed", "refused" or "no window"
 //   probe openmenus PID       each title of PID's menu bar whose menu is open, "title x y w h" per line
+//   probe openmenu PID TITLE DISPLAY S opens TITLE's menu in PID's menu bar once PID was in front for 0.3 s, within S seconds: "opened" once DISPLAY shows it, then "closed" when it goes, within S seconds more; exits 1 with why, also if it opens again within 300 ms
 //   probe fronts SECONDS      the front app now and at each change for SECONDS, notified or polled every 10 ms, "epoch-ms pid name" per line
 //   probe frontsources S [PID] the front app as AppKit notices, NSWorkspace, LaunchServices and WindowServer name it, polled every 5 ms for S seconds: "epoch-ms note|ns|ls|ws pid name" at each change of each; with PID, also "epoch-ms key window" as PID's focused window changes
 //   probe above PID SECONDS   every 10 ms for SECONDS, whether PID's top window on the main screen is above the front app's there: "epoch-ms above|below|apart" at each change
@@ -326,6 +327,96 @@ case "openmenus":
       }
     }
   }
+case "openmenu":
+  let app = AXUIElementCreateApplication(pid_t(args[2])!)
+  let display = CGDisplayBounds(CGDirectDisplayID(args[4])!)
+  let until = Date().addingTimeInterval(Double(args[5])!)
+  func read(_ e: AXUIElement, _ name: String) -> CFTypeRef? {
+    var v: CFTypeRef?
+    AXUIElementCopyAttributeValue(e, name as CFString, &v)
+    return v
+  }
+  // The open menu's frame. A closed one has no size.
+  func shown(_ title: AXUIElement) -> CGRect? {
+    guard let menu = (read(title, "AXChildren") as? [AXUIElement])?.first,
+      let p = read(menu, "AXPosition"), let s = read(menu, "AXSize")
+    else { return nil }
+    var origin = CGPoint.zero, size = CGSize.zero
+    AXValueGetValue(p as! AXValue, .cgPoint, &origin)
+    AXValueGetValue(s as! AXValue, .cgSize, &size)
+    return size.width > 10 && size.height > 10 ? CGRect(origin: origin, size: size) : nil
+  }
+  func title() -> AXUIElement? {
+    guard let bar = read(app, "AXMenuBar") else { return nil }
+    let titles = (read(bar as! AXUIElement, "AXChildren") as? [AXUIElement]) ?? []
+    return titles.first { read($0, "AXTitle") as? String == args[3] }
+  }
+  // The menu stays open until something closes it, and stays closed after.
+  func watchClose() -> Never {
+    let watched = Date()
+    // A title that isn't there is a menu bar the app rebuilds right now.
+    while title().map({ shown($0) != nil }) ?? true {
+      if Date().timeIntervalSince(watched) > Double(args[5])! {
+        print("the menu stayed open")
+        exit(1)
+      }
+      usleep(2000)
+    }
+    let closed = Date()
+    while Date().timeIntervalSince(closed) < 0.3 {
+      if title().flatMap(shown) != nil {
+        print("the menu closed and opened again")
+        exit(1)
+      }
+      usleep(2000)
+    }
+    print("closed")
+    exit(0)
+  }
+  // An app that swaps its menus as it comes to the front has done so by then.
+  var front: Date?
+  while Date() < until {
+    guard read(app, "AXFrontmost") as? Bool == true, let target = title() else {
+      front = nil
+      usleep(2000)
+      continue
+    }
+    let since = front ?? Date()
+    front = since
+    guard Date().timeIntervalSince(since) > 0.3 else {
+      usleep(2000)
+      continue
+    }
+    if let frame = shown(target) {
+      print("already open at", frame)
+      exit(1)
+    }
+    // The press may answer only once the menu closes, so a timeout counts
+    // as sent and the frame decides.
+    AXUIElementSetMessagingTimeout(target, 0.05)
+    let pressed = AXUIElementPerformAction(target, "AXPress" as CFString)
+    guard pressed == .success || pressed == .cannotComplete else {
+      print("AXPress failed", pressed.rawValue)
+      exit(1)
+    }
+    let asked = Date()
+    while Date().timeIntervalSince(asked) < 1 {
+      if let frame = title().flatMap(shown) {
+        guard display.contains(frame) else {
+          print("opened off the display at", frame)
+          exit(1)
+        }
+        print("opened")
+        fflush(stdout)
+        watchClose()
+      }
+      usleep(5000)
+    }
+    print("the menu never opened")
+    exit(1)
+  }
+  print("never in front")
+  exit(1)
 case "fronts":
   // Each activation as it is notified, and the front app polled every
   // 10 ms, so a change the notifications miss still shows.

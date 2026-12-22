@@ -154,6 +154,57 @@ pub fn rest_before_release(over_ms: u64) -> u64 {
     REST_MS.max(OVER_DROP_MS.saturating_sub(over_ms))
 }
 
+/// What a release at a point where one may go would reach.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Spot {
+    /// The window the press started in is there.
+    pub source: bool,
+    /// The window the press would end in is there.
+    pub drop: bool,
+    /// No window is there.
+    pub empty: bool,
+}
+
+/// Where on `display` the button of a press that has to stop goes up:
+/// back at `from`, where the pointer is (`current`), or at a point that
+/// drops nothing, one with no window first. Never a point off `display`:
+/// the pointer goes there, and other displays are the user's. `look` gives
+/// None where no release may go, as over a Protected App, and this gives
+/// None when that is so everywhere.
+pub fn release_point(
+    display: Rect,
+    (from, to): ((f64, f64), (f64, f64)),
+    current: (f64, f64),
+    look: impl Fn((f64, f64)) -> Option<Spot>,
+) -> Option<(f64, f64)> {
+    const CELLS: u32 = 5;
+    let on_display = |p| Some(p).filter(|p| display.contains(*p)).and_then(&look);
+    let back = on_display(from);
+    if back.is_some_and(|spot| spot.source) {
+        return Some(from);
+    }
+    let drops_nothing = |p| on_display(p).filter(|spot| !spot.drop);
+    if current != to && drops_nothing(current).is_some() {
+        return Some(current);
+    }
+    let along = |start: f64, length: f64, cell: u32| {
+        start + length * (f64::from(cell) + 0.5) / f64::from(CELLS)
+    };
+    let mut over_window = None;
+    for cell in 0..CELLS * CELLS {
+        let p = (
+            along(display.x, display.width, cell % CELLS),
+            along(display.y, display.height, cell / CELLS),
+        );
+        match drops_nothing(p) {
+            Some(spot) if spot.empty => return Some(p),
+            Some(_) => over_window = over_window.or(Some(p)),
+            None => {}
+        }
+    }
+    over_window.or_else(|| back.map(|_| from))
+}
+
 /// The index in `points` after which a drag between two windows waits for
 /// the source's system drag session: the first point `SESSION_AFTER` from
 /// the press, or the last point of a shorter drag.
@@ -185,6 +236,67 @@ mod tests {
         pid: 4,
         window_id: 40,
     };
+
+    const RELEASE_AREA: Rect = Rect::new(2000.0, 0.0, 1280.0, 800.0);
+
+    #[test]
+    fn a_release_never_leaves_the_display_for_the_users() {
+        let users = (500.0, 300.0);
+        let only_users_is_clear = |p| {
+            (!RELEASE_AREA.contains(p)).then(|| Spot {
+                source: p == users,
+                empty: true,
+                ..Spot::default()
+            })
+        };
+        let item = (2300.0, 300.0);
+        for ends in [(item, item), (users, item), (item, users)] {
+            for current in [item, users] {
+                assert_eq!(
+                    release_point(RELEASE_AREA, ends, current, only_users_is_clear),
+                    None,
+                    "{ends:?} {current:?}"
+                );
+            }
+        }
+        let gone = Rect::new(0.0, 0.0, 0.0, 0.0);
+        assert_eq!(
+            release_point(gone, (item, item), users, |_| Some(Spot::default())),
+            None
+        );
+    }
+
+    #[test]
+    fn a_release_goes_back_or_to_a_point_that_drops_nothing() {
+        let (from, to) = ((2300.0, 300.0), (2900.0, 300.0));
+        let release = |current, look: &dyn Fn((f64, f64)) -> Option<Spot>| {
+            release_point(RELEASE_AREA, (from, to), current, look)
+        };
+        let source = |_| {
+            Some(Spot {
+                source: true,
+                ..Spot::default()
+            })
+        };
+        assert_eq!(release(to, &source), Some(from));
+        let midway = (2600.0, 300.0);
+        assert_eq!(release(midway, &|_| Some(Spot::default())), Some(midway));
+        let desktop_right = |p: (f64, f64)| {
+            Some(Spot {
+                drop: p.0 < 2900.0,
+                empty: p.0 > 3000.0,
+                ..Spot::default()
+            })
+        };
+        assert!(release(to, &desktop_right).is_some_and(|p| p.0 > 3000.0));
+        let all_drop = |_| {
+            Some(Spot {
+                drop: true,
+                ..Spot::default()
+            })
+        };
+        assert_eq!(release(to, &all_drop), Some(from));
+    }
 
     fn path() -> Path {
         Path {

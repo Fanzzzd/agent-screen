@@ -4,7 +4,7 @@ use crate::mac::{ax, cg, input, screenshot, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
 use agent_screen_model::input_queue::{Click, Drag, MenuItem};
 use agent_screen_model::open_menu::{AIM_GONE, Listed};
-use agent_screen_model::{real_click, real_drag};
+use agent_screen_model::{menu_press, real_click, real_drag};
 use std::time::Duration;
 
 const OWN_UI: &str = "cannot send input to Agent Screen's own window";
@@ -175,10 +175,10 @@ pub(super) fn execute_click(
         |current_at| {
             find_safe_release(
                 display,
-                area,
                 (click.target, menu_target.unwrap_or(click.target)),
                 (click.at, click.at),
                 &click_protected,
+                &[],
                 current_at,
             )
         },
@@ -206,7 +206,7 @@ pub(super) fn execute_menu_item(
     };
     real_input::pick_menu_item(
         item.target,
-        area,
+        || Some(cg::display_bounds(display)).filter(|now| now.width > 0.0 && now.height > 0.0),
         &item.path,
         auth,
         &real_input::Checks {
@@ -227,20 +227,20 @@ pub(super) fn execute_menu_item(
                 }
             },
         },
-        // The release goes off the app's windows and menus, which the
-        // closed menu no longer covers, and never onto a protected app or
-        // Agent Screen's own window.
-        |current_at| {
+        // The release goes off the app's windows and the menus that may
+        // still be open, and never onto a protected app or Agent Screen's
+        // own window.
+        |current_at, menus| {
             let nowhere = WindowTarget {
                 pid: 0,
                 window_id: 0,
             };
             find_safe_release(
                 display,
-                area,
                 (nowhere, item.target),
                 (current_at, current_at),
                 &protected,
+                menus,
                 current_at,
             )
         },
@@ -378,10 +378,10 @@ pub(super) fn execute_drag(
         |current_at| {
             find_safe_release(
                 display,
-                area,
                 (plan.target, plan.drop),
                 (plan.from, plan.to),
                 &unapproved_protected,
+                &[],
                 current_at,
             )
         },
@@ -389,80 +389,36 @@ pub(super) fn execute_drag(
 }
 
 /// Where a press that has to stop goes up (a drag's, or a click's that
-/// stopped while its button was down): an unprotected point on the live
-/// display bounds, or on another active display when this one is covered
-/// by Protected Apps, never over Agent Screen's own windows. Not gated on
-/// the loan's `ok`, so a cancelled loan never forces a release over a
-/// protected destination. `source` and `drop` are the windows the press
-/// starts and would end in; `from` and `to` its points. None when no such
-/// point exists: the caller posts the release to its app alone.
+/// stopped while its button was down): an unprotected point on the Agent
+/// Display's live bounds, never on another display and never over Agent
+/// Screen's own windows. Not gated on the loan's `ok`, so a cancelled loan
+/// never forces a release over a protected destination. `source` and `drop`
+/// are the windows the press starts and would end in; `ends` its points;
+/// `menus` the open menus, where a release could choose an item. None when
+/// no such point exists, as when the display is gone: the caller posts the
+/// release to its app alone.
 fn find_safe_release(
     display: DisplayId,
-    area: Rect,
     (source, drop): (WindowTarget, WindowTarget),
-    (from, to): ((f64, f64), (f64, f64)),
+    ends: ((f64, f64), (f64, f64)),
     unapproved_protected: &dyn Fn(i32) -> bool,
+    menus: &[Rect],
     current_at: (f64, f64),
 ) -> Option<(f64, f64)> {
-    let sight = input::DragSight;
-    let live_area = cg::display_bounds(display);
-    let search_area = if live_area.width > 0.0 && live_area.height > 0.0 {
-        live_area
-    } else {
-        area
-    };
-    let scene = sight.look(source, drop, search_area);
-    let unsafe_in = |sc: &input::DragScene, p: (f64, f64)| {
-        cg::own_ui_at(p)
-            || sc.raw_hit_pids(p).is_some_and(|(tp, hp)| {
-                unapproved_protected(tp) || (hp != tp && unapproved_protected(hp))
-            })
-    };
-    let safe_non_drop = |sc: &input::DragScene, rect: Rect, p: (f64, f64)| {
-        rect.contains(p) && sc.under(p) != Some(drop) && !unsafe_in(sc, p)
-    };
-    if search_area.contains(from) && scene.under(from) == Some(source) && !unsafe_in(&scene, from) {
-        return Some(from);
-    }
-    if current_at != to && safe_non_drop(&scene, search_area, current_at) {
-        return Some(current_at);
-    }
-    let scan_scene = |sc: &input::DragScene, rect: Rect| -> Option<(f64, f64)> {
-        if rect.width <= 0.0 || rect.height <= 0.0 {
-            return None;
-        }
-        let mut fallback = None;
-        for row in 0..5 {
-            for col in 0..5 {
-                let fx = (f64::from(col) + 0.5) / 5.0;
-                let fy = (f64::from(row) + 0.5) / 5.0;
-                let p = (rect.x + rect.width * fx, rect.y + rect.height * fy);
-                if !safe_non_drop(sc, rect, p) {
-                    continue;
-                }
-                if sc.raw_hit_pids(p).is_none() {
-                    return Some(p);
-                }
-                fallback.get_or_insert(p);
-            }
-        }
-        fallback
-    };
-    if let Some(p) = scan_scene(&scene, search_area) {
-        return Some(p);
-    }
-    if search_area.contains(from) && !unsafe_in(&scene, from) {
-        return Some(from);
-    }
-    for other in cg::active_displays().into_iter().filter(|&d| d != display) {
-        let other_area = cg::display_bounds(other);
-        if other_area.width <= 0.0 || other_area.height <= 0.0 {
-            continue;
-        }
-        let other_scene = sight.look(source, drop, other_area);
-        if let Some(p) = scan_scene(&other_scene, other_area) {
-            return Some(p);
-        }
-    }
-    None
+    let area = cg::display_bounds(display);
+    let scene = input::DragSight.look(source, drop, area);
+    real_drag::release_point(area, ends, current_at, |p| {
+        let pids = scene.raw_hit_pids(p);
+        let under = scene.under(p);
+        let barred = menu_press::covered(menus, p)
+            || cg::own_ui_at(p)
+            || pids.is_some_and(|(target, host)| {
+                unapproved_protected(target) || (host != target && unapproved_protected(host))
+            });
+        (!barred).then(|| real_drag::Spot {
+            source: under == Some(source),
+            drop: under == Some(drop),
+            empty: pids.is_none(),
+        })
+    })
 }

@@ -639,11 +639,7 @@ impl Shell {
                 shell.loan_running = false;
                 // What the loan sent decides a pop-up hold it ran under
                 // (`Queue::finish`): refused, nothing was pressed.
-                let (failure, sent) = match outcome {
-                    Outcome::Done => (None, true),
-                    Outcome::Stopped(why) => (Some(why.to_string()), true),
-                    Outcome::Refused(why) => (Some(why.to_string()), false),
-                };
+                let (failure, sent) = outcome.receipt();
                 if failure.is_some() {
                     tracing::warn!("input queue: request {id} ended: {outcome:?}");
                 } else {
@@ -662,7 +658,8 @@ impl Shell {
                         .filter(|(pid, popup, _)| {
                             core.input_queue.popup_opened(id, *pid, *popup)
                         });
-                    core.input_queue.finish_loan(id, failure, sent);
+                    core.input_queue
+                        .finish_loan(id, failure.map(ToString::to_string), sent);
                     cx.notify();
                     held
                 });

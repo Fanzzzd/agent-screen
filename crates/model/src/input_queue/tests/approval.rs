@@ -118,7 +118,9 @@ fn not_now_beside_a_mode_grant_declines_only_what_it_asked_for() {
     assert!(q.open_by_mode(Mode::Auto, 0));
     q.decline(q.approval(), 1);
     assert_eq!(q.request(bank).unwrap().status, Status::Declined);
+    assert_eq!(q.request(bank).unwrap().sent, Some(false));
     assert_eq!(q.request(drag).unwrap().status, Status::Queued);
+    assert_eq!(q.request(drag).unwrap().sent, None);
     assert_eq!(q.mode_grant(), Some(Mode::Auto));
 }
 

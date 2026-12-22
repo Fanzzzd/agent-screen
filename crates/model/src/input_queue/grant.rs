@@ -270,8 +270,7 @@ impl Queue {
                     return false;
                 };
                 if r.ask_only && visible(r.id) {
-                    r.status = Status::Declined;
-                    r.times.ended = Some(now);
+                    r.end_unrun(Status::Declined, now);
                     false
                 } else {
                     true
@@ -285,8 +284,7 @@ impl Queue {
         self.approval = self.approval.saturating_add(1);
         for id in self.waiting.drain(..) {
             if let Some(r) = self.requests.get_mut(&id) {
-                r.status = Status::Declined;
-                r.times.ended = Some(now);
+                r.end_unrun(Status::Declined, now);
             }
         }
     }
@@ -500,8 +498,7 @@ impl Queue {
             };
             if matches(&r.owner) {
                 removed_ask_only |= r.ask_only;
-                r.status = Status::Stopped(why);
-                r.times.ended = Some(now);
+                r.end_unrun(Status::Stopped(why), now);
                 false
             } else {
                 true
@@ -513,10 +510,17 @@ impl Queue {
             self.approval = self.approval.saturating_add(1);
         }
         for r in self.requests.values_mut() {
-            if r.front && matches(&r.owner) && matches!(r.status, Status::Queued | Status::Running)
-            {
-                r.status = Status::Stopped(why);
-                r.times.ended = Some(now);
+            if !r.front || !matches(&r.owner) {
+                continue;
+            }
+            match r.status {
+                Status::Queued => r.end_unrun(Status::Stopped(why), now),
+                // Its run is in another call: what it sent isn't known.
+                Status::Running => {
+                    r.status = Status::Stopped(why);
+                    r.times.ended = Some(now);
+                }
+                _ => {}
             }
         }
         if let Some(grant) = self.grant.as_mut() {

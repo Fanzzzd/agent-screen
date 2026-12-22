@@ -13,7 +13,7 @@ pub(crate) mod observer;
 mod portal_return;
 mod restore;
 pub(super) mod returning;
-pub(crate) use menu::pick_menu_item;
+pub(crate) use menu::{pick_menu_item, set_menu_wait_for_tests};
 pub(crate) use observer::{
     ObserverToken, cached_observer_tapped_idle, debug_down, debug_is_down, debug_observer_timeout,
     note_user_activity, note_user_input, observer_enabled, observer_tapped_idle, observer_token,
@@ -72,11 +72,21 @@ pub(crate) enum Outcome {
     Done,
     /// Nothing was pressed.
     Refused(&'static str),
-    /// Stopped partway; the button the loan pressed was let go.
+    /// Stopped after some of its input went out; the button the loan
+    /// pressed was let go.
     Stopped(&'static str),
 }
 
 impl Outcome {
+    /// Why it failed, if it did, and whether any input went out.
+    pub(crate) fn receipt(&self) -> (Option<&'static str>, bool) {
+        match self {
+            Self::Done => (None, true),
+            Self::Stopped(why) => (Some(why), true),
+            Self::Refused(why) => (Some(why), false),
+        }
+    }
+
     fn fail(started: bool, why: &'static str) -> Self {
         if started {
             Self::Stopped(why)

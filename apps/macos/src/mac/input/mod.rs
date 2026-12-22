@@ -22,7 +22,7 @@ pub(crate) use agent_pointer::{AgentClickRoute, PrepareError};
 pub(crate) use click_target::{
     host_at, real_click_at, real_click_hit_pid, real_drag_window_at, remote_panel_pid_at, window_at,
 };
-pub(crate) use drag::{DragScene, DragSight};
+pub(crate) use drag::DragSight;
 pub(crate) use forwarder::Forwarder;
 pub(crate) use probe::lookup_ms;
 pub(crate) use routing::{
