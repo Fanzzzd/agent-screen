@@ -133,6 +133,25 @@ fn placement_request_from_before_a_failed_close_cannot_move_the_returned_window(
 }
 
 #[test]
+fn a_client_without_displays_can_leave_during_a_placement() {
+    let (backend, core, id) = given_window();
+    let hwnd = backend.state.lock().windows[0].hwnd;
+    let (hook, entered, release) = pause_once();
+    backend.state.lock().list_windows_hook = Some(hook);
+    let placing = std::thread::spawn({
+        let core = Arc::clone(&core);
+        move || {
+            let params = map(json!({"displayId": id, "windowId": hwnd, "x": 5, "y": 5}));
+            core.dispatch(1, "placeWindow", &params)
+        }
+    });
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    core.release_connection(2);
+    release.send(()).unwrap();
+    placing.join().unwrap().unwrap();
+}
+
+#[test]
 fn closing_a_display_returns_minimized_hidden_and_cloaked_windows() {
     for state in ["minimized", "hidden", "cloaked"] {
         let (backend, core, id) = given_window();

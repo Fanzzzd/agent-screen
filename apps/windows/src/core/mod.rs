@@ -245,7 +245,6 @@ impl WindowsCore {
         // Interrupt this connection's loan first: a held key keeps the read lock.
         self.disconnect_queue_connection(connection);
         let mut revision = self.placement.write();
-        *revision = revision.wrapping_add(1);
         let owned: Vec<ManagedDisplay> = {
             let mut reg = self.registry.lock();
             reg.closed_connections.insert(connection);
@@ -254,6 +253,9 @@ impl WindowsCore {
                 .map(|(_, d)| d)
                 .collect()
         };
+        if !owned.is_empty() {
+            *revision = revision.wrapping_add(1);
+        }
         // Cancel any active foreground loan and clear queued state for this
         // connection before blocking SudoVDA driver removal loops over displays.
         self.disconnect_queue_connection(connection);
