@@ -3,6 +3,8 @@
 
 use core::fmt;
 
+use roxmltree::{Document, ExpandedName, Node};
+
 use super::Channel;
 
 /// `Nightly` comes first: a nightly of `X.Y.Z` ranks below its release.
@@ -77,48 +79,64 @@ fn number(text: &str) -> Option<u64> {
         .flatten()
 }
 
+const SPARKLE: &str = "http://www.andymatuschak.org/xml-namespaces/sparkle";
+
 /// The newest version `channel` takes from its `feed`, for a Mac on
-/// `macos`. None for a feed that is cut short, malformed or no feed at
-/// all, and for one that offers nothing this Mac can install: the staged
-/// update then stays.
-///
-/// Sparkle parses the feed itself before it installs anything. This reads
-/// only the form `apps/macos/scripts/appcast.sh` writes.
+/// `macos`. None for a feed that isn't well-formed XML, and for one that
+/// offers nothing this Mac can download and run: the staged update then
+/// stays. Sparkle parses the feed itself before it installs anything.
 pub fn newest_offer(feed: &str, channel: Channel, macos: (u32, u32, u32)) -> Option<Version> {
-    if !feed.trim_end().ends_with("</rss>") || feed.contains("<!--") {
+    let document = Document::parse(feed).ok()?;
+    let rss = document.root_element();
+    if rss.tag_name() != "rss".into() {
         return None;
     }
-    let mut newest = None;
-    let mut rest = feed;
-    while let Some((_, after)) = rest.split_once("<item>") {
-        let (item, next) = after.split_once("</item>")?;
-        if item.contains("<item>") {
-            return None;
-        }
-        let offer = offer_of(item, macos)
-            .filter(|v| channel == Channel::Nightly || v.build == Build::Release);
-        newest = newest.max(offer);
-        rest = next;
-    }
-    newest
+    children(rss, "channel".into())
+        .flat_map(|channel| children(channel, "item".into()))
+        .filter_map(|item| offer_of(item, macos))
+        .filter(|v| channel == Channel::Nightly || v.build == Build::Release)
+        .max()
 }
 
 /// The version of one `<item>`, when this Mac can download and run it.
-fn offer_of(item: &str, macos: (u32, u32, u32)) -> Option<Version> {
-    let runs = !item.contains("<sparkle:minimumSystemVersion")
-        || element(item, "sparkle:minimumSystemVersion")
+fn offer_of(item: Node<'_, '_>, macos: (u32, u32, u32)) -> Option<Version> {
+    let sparkle = |name| children(item, (SPARKLE, name).into()).next();
+    let runs = sparkle("minimumSystemVersion").is_none_or(|minimum| {
+        text(minimum)
             .and_then(parse_macos)
-            .is_some_and(|minimum| minimum <= macos);
-    if !runs || !item.contains("<enclosure ") {
+            .is_some_and(|m| m <= macos)
+    });
+    let download = children(item, "enclosure".into())
+        .next()?
+        .attributes()
+        .find(|a| a.namespace().is_none() && a.name() == "url")?
+        .value();
+    if !runs || !downloads(download) {
         return None;
     }
-    Version::parse(element(item, "sparkle:version")?)
+    Version::parse(text(sparkle("version")?)?)
 }
 
-fn element<'a>(item: &'a str, name: &str) -> Option<&'a str> {
-    let (_, after) = item.split_once(&format!("<{name}>"))?;
-    let (text, _) = after.split_once(&format!("</{name}>"))?;
-    Some(text.trim())
+fn children<'a, 'input: 'a>(
+    parent: Node<'a, 'input>,
+    name: ExpandedName<'a, 'a>,
+) -> impl Iterator<Item = Node<'a, 'input>> {
+    parent
+        .children()
+        .filter(move |node| node.is_element() && node.tag_name() == name)
+}
+
+fn text<'a>(node: Node<'a, '_>) -> Option<&'a str> {
+    node.text().map(str::trim)
+}
+
+/// Whether `url` names a file on a web server.
+fn downloads(url: &str) -> bool {
+    url.strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(host, file)| !host.is_empty() && !file.is_empty())
+        && !url.contains(char::is_whitespace)
 }
 
 /// `15`, `15.5` or `15.5.1`.
@@ -299,5 +317,87 @@ mod tests {
         for unknown in ["0.2.0-beta.1", "2", "latest"] {
             assert_eq!(offer(&feed(&[item(unknown, "15.0")])), None, "{unknown}");
         }
+    }
+
+    #[test]
+    fn an_item_that_is_only_text_offers_nothing() {
+        let old = item("0.1.61", "15.0");
+        let fake = item("0.9.0", "15.0");
+        for (open, close) in [("<![CDATA[", "]]>"), ("<!--", "-->")] {
+            for hidden in [
+                format!("{open}{fake}{close}"),
+                format!("<description>{open}{fake}{close}</description>"),
+            ] {
+                let feed = feed(&[hidden, old.clone()]);
+                assert_eq!(
+                    newest_offer(&feed, Channel::Stable, MACOS),
+                    Some(v("0.1.61")),
+                    "{open}"
+                );
+            }
+        }
+        let notes = old.replace(
+            "<title>",
+            "<description><![CDATA[<item> <sparkle:version>0.9.0</sparkle:version>]]></description><title>",
+        );
+        assert_eq!(
+            newest_offer(&feed(&[notes]), Channel::Stable, MACOS),
+            Some(v("0.1.61"))
+        );
+    }
+
+    #[test]
+    fn a_feed_with_broken_nesting_offers_nothing() {
+        let good = feed(&[item("0.1.61", "15.0")]);
+        for (whole, broken) in [
+            ("</sparkle:version>", "</version>"),
+            ("</title>\n      <pubDate>", "<pubDate></title>"),
+            ("<sparkle:version>", "<b><sparkle:version></b>"),
+            ("</channel>", ""),
+            ("</channel>\n</rss>", "</rss>\n</channel>"),
+            ("</rss>", "</rss><rss></rss>"),
+            ("<channel>", "<channel attribute>"),
+            ("<rss version=\"2.0\"", "<rss version=2.0"),
+            (" xmlns:sparkle=", " xmlns:other="),
+        ] {
+            let bad = good.replacen(whole, broken, 1);
+            assert_ne!(bad, good, "{whole}");
+            assert_eq!(newest_offer(&bad, Channel::Stable, MACOS), None, "{broken}");
+        }
+        let elsewhere = good
+            .replace("<channel>", "<other>")
+            .replace("</channel>", "</other>");
+        assert_eq!(newest_offer(&elsewhere, Channel::Stable, MACOS), None);
+    }
+
+    #[test]
+    fn a_version_without_a_download_is_no_offer() {
+        let old = item("0.1.61", "15.0");
+        let url = "url=\"https://example.com/0.9.0.dmg\"";
+        for bad in [
+            "",
+            "url=\"\"",
+            "url=\" \"",
+            "url=\"0.9.0.dmg\"",
+            "url=\"https://\"",
+            "url=\"https:///0.9.0.dmg\"",
+            "url=\"file:///tmp/0.9.0.dmg\"",
+            "url=\"ftp://example.com/0.9.0.dmg\"",
+            "url=\"https://exa mple.com/0.9.0.dmg\"",
+            "sparkle:url=\"https://example.com/0.9.0.dmg\"",
+        ] {
+            let broken = item("0.9.0", "15.0").replace(url, bad);
+            let feed = feed(&[broken, old.clone()]);
+            assert_eq!(
+                newest_offer(&feed, Channel::Stable, MACOS),
+                Some(v("0.1.61")),
+                "{bad}"
+            );
+        }
+        let plain = item("0.9.0", "15.0").replace("https://", "http://");
+        assert_eq!(
+            newest_offer(&feed(&[plain]), Channel::Stable, MACOS),
+            Some(v("0.9.0"))
+        );
     }
 }

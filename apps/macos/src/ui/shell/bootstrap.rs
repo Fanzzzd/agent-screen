@@ -35,6 +35,7 @@ use objc2::rc::Retained;
 use objc2_app_kit::NSWindow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 thread_local! {
@@ -336,7 +337,7 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
         // sends them, as if each display were closed. It runs on its own
         // thread: the AeroSpace CLI it calls queries this app over AX.
         let (core, app) = (core.clone(), cx.to_async());
-        native::intercept_terminate(mtm, move || {
+        let tidy = Rc::new(move || {
             viewer_input::portal::shutdown();
             let plans: Vec<Item> = app.update(|cx| {
                 core.read(cx)
@@ -351,10 +352,6 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
             let recording = crate::mac::recording::any_active();
             if plans.is_empty() {
                 if !recording && !crate::mac::devtools::any_agents() {
-                    if update::disarming() {
-                        update::when_disarmed(native::reply_terminate);
-                        return true;
-                    }
                     return false;
                 }
                 // Left running, the agents' browser would take the user's
@@ -363,9 +360,7 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
                 std::thread::spawn(|| {
                     crate::mac::recording::stop_all();
                     crate::mac::devtools::end_agents(true);
-                    native::main_runloop(|| {
-                        update::when_disarmed(native::reply_terminate);
-                    });
+                    native::main_runloop(|| update::when_cancelled(native::reply_terminate));
                 });
                 return true;
             }
@@ -374,9 +369,20 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
                 crate::mac::recording::stop_all();
                 dismissal::execute(&plans, main.as_deref());
                 crate::mac::devtools::end_agents(true);
-                native::main_runloop(|| {
-                    update::when_disarmed(native::reply_terminate);
-                });
+                native::main_runloop(|| update::when_cancelled(native::reply_terminate));
+            });
+            true
+        });
+        native::intercept_terminate(mtm, move || {
+            if !update::disarming() {
+                return tidy();
+            }
+            // Before anything is tidied up: this may call the quit off.
+            let tidy = tidy.clone();
+            update::when_cancelled(move |goes| {
+                if !goes || !tidy() {
+                    native::reply_terminate(goes);
+                }
             });
             true
         });

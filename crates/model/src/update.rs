@@ -26,8 +26,11 @@
 //! 10. The waiting update's installer is cancelled before the newer one is
 //!     fetched, and leaving Nightly cancels a nightly the same way. After
 //!     Restart to Update the newer one installs without another question.
+//!     It counts as cancelled only once its process is gone: a quit waits
+//!     `QUIT_WAIT` for that, then ends the process, and doesn't go ahead
+//!     while it runs.
 //! 11. Displays the user agreed to end don't warn a second time. One more
-//!     does.
+//!     does, also when an agent opens it while the feed is read.
 
 #[cfg(not(test))]
 use crate::prelude::*;
@@ -36,7 +39,10 @@ mod feed;
 mod refresh;
 
 pub use feed::{Build, Version, newest_offer};
-pub use refresh::{By, DISARM_CHECKS, Found, Next, PEEK_FRESH_SECS, Peeked, Phase, Refresh};
+pub use refresh::{
+    By, DISARM_CHECKS, Found, Next, PEEK_FRESH_SECS, Peeked, Phase, QUIT_END_WAIT, QUIT_WAIT, Quit,
+    Refresh,
+};
 
 /// How often Sparkle checks the feed while the app runs: every 4 hours.
 /// A release then reaches a user who keeps the app running within half a

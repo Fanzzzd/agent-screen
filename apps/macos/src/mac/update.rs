@@ -18,8 +18,13 @@
 //! The framework loads at run time, so a build without it, such as the
 //! development bundle, runs without updates.
 
+mod installer;
 mod peek;
+#[cfg(test)]
+mod tests;
 mod user_driver;
+
+pub(crate) use installer::when_cancelled;
 
 use super::native::{self, MenuAction, Native};
 use agent_screen_model::update::{By, Channel, Next, Peeked, Refresh};
@@ -44,9 +49,6 @@ const RESTART_PEEK_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Between Sparkle checks while a cancelled `Autoupdate` exits.
 const DISARM_RETRY: Duration = Duration::from_millis(300);
-
-/// How long quitting waits for a cancelled `Autoupdate` to exit.
-const DISARM_QUIT_WAIT: Duration = Duration::from_secs(3);
 
 /// Agent Displays an agent uses now, kept current by the Shell on every
 /// change of the model, for Sparkle's callbacks.
@@ -79,8 +81,6 @@ thread_local! {
     static NEXT_CHECK: Cell<u64> = const { Cell::new(0) };
     /// The channel Sparkle last asked the feed of.
     static CHECKED: Cell<Channel> = const { Cell::new(Channel::Stable) };
-    /// Termination waiting for a cancelled installer to exit.
-    static ON_DISARMED: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 define_class!(
@@ -102,12 +102,12 @@ define_class!(
             Some(NSString::from_str(&feed()))
         }
 
-        /// Sparkle loads a feed only when no staged `Autoupdate` runs
-        /// (`resumeInstallingUpdate` skips it), so a cancelled one is gone.
+        /// Sparkle loads a feed only when it finds no staged installer
+        /// (`resumeInstallingUpdate` skips it).
         #[unsafe(method(updater:didFinishLoadingAppcast:))]
         fn did_finish_loading_appcast(&self, _updater: &AnyObject, _appcast: &AnyObject) {
-            refresh(Refresh::feed_loaded);
-            release_quit();
+            let running = disarming() && installer::running();
+            refresh(|r| r.feed_loaded(running));
         }
 
         /// Sparkle asks before every install. NO ends the update driver
@@ -198,8 +198,12 @@ define_class!(
             if disarming() {
                 clear_skipped_version();
             }
-            match refresh(Refresh::cycle_done) {
-                Next::Nothing => release_quit(),
+            let running = disarming() && installer::running();
+            match refresh(|r| r.cycle_done(running)) {
+                Next::Nothing if running => {
+                    tracing::warn!("update: the cancelled installer still runs");
+                }
+                Next::Nothing => {}
                 next => check_soon(next),
             }
         }
@@ -256,11 +260,8 @@ fn ready(version: String, install: Box<dyn Fn()>) {
         return;
     }
     tracing::info!("update: {version} is downloaded and waits to be installed");
-    refresh(|r| {
-        if !r.disarming() {
-            r.reset();
-        }
-    });
+    // Sparkle ends the installer before when it launches this one's.
+    refresh(Refresh::reset);
     PENDING.with(|p| *p.borrow_mut() = Some((version, install)));
     native::send(Native::UpdateReady);
 }
@@ -464,23 +465,6 @@ fn after(wait: Duration, f: impl FnOnce() + Send + 'static) {
 /// True while a staged `Autoupdate` installer is being cancelled.
 pub(crate) fn disarming() -> bool {
     refresh(|r| r.disarming())
-}
-
-/// Run `done` on the main thread once no installer is being cancelled, at
-/// most `DISARM_QUIT_WAIT` from now so quitting can never hang.
-pub(crate) fn when_disarmed(done: impl FnOnce() + 'static) {
-    if !disarming() {
-        done();
-        return;
-    }
-    ON_DISARMED.with(|slot| *slot.borrow_mut() = Some(Box::new(done)));
-    after(DISARM_QUIT_WAIT, release_quit);
-}
-
-fn release_quit() {
-    if let Some(done) = ON_DISARMED.with(|slot| slot.borrow_mut().take()) {
-        done();
-    }
 }
 
 fn start_updater() -> bool {
@@ -709,7 +693,9 @@ fn macos_version() -> (u32, u32, u32) {
 }
 
 /// Install the waiting update and restart Agent Screen. Ends every Agent
-/// Display.
+/// Display, so agents' displays that `by` didn't agree to end stop it here:
+/// Sparkle asks `postpone_relaunch` once per update, and not again when the
+/// block it was given then runs.
 fn install(by: By) {
     let pending = PENDING.with(|p| p.borrow_mut().take());
     if let Some((version, block)) = pending {
@@ -722,8 +708,16 @@ fn install(by: By) {
             native::send(Native::UpdateReady);
             return;
         }
+        let agents = agents_using();
+        if !refresh(|r| r.install(by, agents)) {
+            tracing::info!("update: {version} waits, agents use {agents} Agent Displays by now");
+            PENDING.with(|p| *p.borrow_mut() = Some((version, block)));
+            if by != By::Watch {
+                native::send(Native::Menu(MenuAction::InstallUpdate));
+            }
+            return;
+        }
         tracing::info!("update: installing {version} and restarting");
-        refresh(|r| r.installing(by));
         block();
     }
 }

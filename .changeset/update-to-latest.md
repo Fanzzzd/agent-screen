@@ -6,6 +6,6 @@ An update that had downloaded and waited to be installed kept every newer versio
 
 - Restart to Update asks the update feed first. If a newer version is out, Agent Screen cancels the one that waited, downloads the newer one with Sparkle's progress window and restarts into it. Without a network, or when the feed doesn't answer within 2 seconds, it installs the version it has.
 - An update that waits for your agents' displays to end is replaced in the background when a newer version comes out. The Update card then names the newer version.
-- Restart Anyway, once you were told that agents' displays end, doesn't ask a second time after the newer version downloads.
+- Restart Anyway, once you were told that agents' displays end, doesn't ask a second time after the newer version downloads. If an agent opens another display meanwhile, the Update card asks again and nothing restarts.
 - Switching from Nightly to Stable cancels a nightly that had downloaded. It used to install at the next quit.
-- Quitting while an older update is being cancelled waits at most 3 seconds, and the cancelled version doesn't install.
+- Quitting while an older update is being cancelled waits until its installer is gone, and ends the installer after 3 seconds. The cancelled version doesn't install.

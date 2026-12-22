@@ -26,6 +26,8 @@
 //! - `offline`: Restart to Update installs 0.0.2 when the feed is gone.
 //! - `quit`: quitting while 0.0.2 is cancelled neither hangs nor installs
 //!   it.
+//! - `stuck`: the same with 0.0.2's installer frozen, so that it never
+//!   reads the cancellation.
 //! - `nightly`: leaving Nightly cancels a downloaded nightly and gets the
 //!   release below it. Shows the Update card once.
 //! - `agents`: Restart Anyway with an agent's display up restarts on that
@@ -62,6 +64,7 @@ const CASES: &[Case] = &[
     ("restart", restart),
     ("offline", offline),
     ("quit", quit),
+    ("stuck", stuck),
     ("nightly", nightly),
     ("agents", agents),
 ];
@@ -634,9 +637,22 @@ fn offline(bench: &Bench) -> Result<()> {
 }
 
 fn quit(bench: &Bench) -> Result<()> {
+    quit_while_cancelling(bench, "quit", false)
+}
+
+fn stuck(bench: &Bench) -> Result<()> {
+    quit_while_cancelling(bench, "stuck", true)
+}
+
+fn quit_while_cancelling(bench: &Bench, name: &str, frozen: bool) -> Result<()> {
     let _server = bench.serve()?;
-    let mut app = Debug::start(bench, "quit", Channel::Stable, &["0.0.2", "0.0.3"])?;
+    let versions_out = ["0.0.2", "0.0.3"];
+    let mut app = Debug::start(bench, name, Channel::Stable, &versions_out)?;
     app.publish("0.0.3")?;
+    if frozen {
+        let installer = format!("Autoupdate {BUNDLE_ID}");
+        sh("/usr/bin/pkill", &["-STOP", "-f", &installer])?;
+    }
     app.control.call("debugCheckForUpdates", json!({}))?;
     let mut state = Value::Null;
     for _ in 0..500 {
@@ -654,12 +670,15 @@ fn quit(bench: &Bench) -> Result<()> {
     app.control.call("debugQuit", json!({}))?;
     let took = app.exited(Duration::from_secs(10));
     check(
-        "quitting meanwhile takes 3 s at most",
+        "quitting meanwhile waits for the installer to be gone, not for ever",
         // The quit itself starts 0.1 s after the reply and tidies up.
-        took.is_some_and(|t| t < Duration::from_millis(4000)),
+        took.is_some_and(|t| t < Duration::from_millis(4500)),
         format!("{took:?}\n{}", Bench::log(&app.app)),
     );
-    let seen = versions(&app.app, "0.0.2", 5);
+    // One the quit left behind installs once it runs again.
+    let installer = format!("Autoupdate {BUNDLE_ID}");
+    sh_lenient("/usr/bin/pkill", &["-CONT", "-f", &installer]);
+    let seen = versions(&app.app, "0.0.2", 10);
     check(
         "and doesn't install the cancelled version",
         seen == ["0.0.1"],

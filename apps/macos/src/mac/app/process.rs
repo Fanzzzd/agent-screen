@@ -218,7 +218,7 @@ pub(crate) fn running_pid(bundle: &Path) -> Option<i32> {
 }
 
 /// Every process id on the Mac.
-fn process_ids() -> Vec<i32> {
+pub(crate) fn process_ids() -> Vec<i32> {
     let mut pids = vec![0i32; 4096];
     // SAFETY: `pids` is writable for the byte size passed (its length times four); the call writes at most that many
     // bytes of pids and returns how many, or 0 or less on failure.

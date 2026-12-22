@@ -465,12 +465,12 @@ pub(crate) fn quit() {
     });
 }
 
-/// Let a held quit go ahead. Callable from any thread: the reply goes
+/// Let a held quit go ahead, or call it off. Callable from any thread: the reply goes
 /// through the main run loop, which the waiting quit keeps running.
-pub(crate) fn reply_terminate() {
-    main_runloop(|| {
+pub(crate) fn reply_terminate(goes: bool) {
+    main_runloop(move || {
         if let Some(mtm) = MainThreadMarker::new() {
-            NSApplication::sharedApplication(mtm).replyToApplicationShouldTerminate(true);
+            NSApplication::sharedApplication(mtm).replyToApplicationShouldTerminate(goes);
         }
     });
 }
