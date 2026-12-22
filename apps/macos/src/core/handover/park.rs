@@ -54,15 +54,15 @@ impl Core {
         let ids = self.virtual_ids();
         cx.spawn(async move |this, cx| {
             let pids = panels::pids(&targets);
-            let (layout, physical, waits_on_panel) = cx
+            let (layout, physical, panels) = cx
                 .background_executor()
                 .spawn(async move {
                     let layout = cg::display_change_state();
                     let physical = physical_windows(id, &ids);
                     // An app waiting on a panel goes home, where the user
                     // can answer it (#700).
-                    let waits_on_panel = !windows::hosted_panels_on(id, &pids).is_empty();
-                    (layout, physical, waits_on_panel)
+                    let panels = windows::hosted_panels_on(id, &pids);
+                    (layout, physical, panels)
                 })
                 .await;
             this.update(cx, |core, cx| {
@@ -99,10 +99,12 @@ impl Core {
                     for target in &targets {
                         core.reconcile_ineligible_end_handover(id, lifetime, target.window_id);
                     }
-                    return;
+                    // The user's Take Back began meanwhile: its panels remain.
+                    return core.return_handover_targets(id, lifetime, Vec::new(), cx);
                 }
                 let now = core.elapsed_ms();
-                if !waits_on_panel
+                let panels = panels::with_hosts(&core.end_transactions, (id, lifetime), panels);
+                if !targets.iter().any(|t| panels::waits_on_panel(*t, &panels))
                     && !layout.reconfiguring
                     && core.can_park(id, lifetime)
                     && with_idle_windows(&targets, &mut || {

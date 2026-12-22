@@ -123,6 +123,9 @@ pub(crate) struct Core {
     /// `end_display` calls awaiting settlement of an in-flight transaction.
     end_transaction_waiters:
         FxHashMap<(DisplayId, u64), Vec<futures::channel::oneshot::Sender<()>>>,
+    /// Open and Save panels awaiting the next settled return of their hosts
+    /// (`handover::panels`).
+    end_host_waiters: handover::transaction::EndWaiters,
     /// End-transaction handovers piggybacking on a concurrent user Take Back.
     concurrent_end_return_waits: FxHashSet<(DisplayId, u64, WindowId)>,
     forwarders: FxHashMap<DisplayId, Forwarder>,
@@ -270,6 +273,7 @@ impl Core {
             end_transactions: agent_screen_model::end_transaction::EndTransactions::new(),
             end_compat_windows: FxHashMap::default(),
             end_transaction_waiters: FxHashMap::default(),
+            end_host_waiters: FxHashMap::default(),
             concurrent_end_return_waits: FxHashSet::default(),
             forwarders: FxHashMap::default(),
             live_flags: FxHashMap::default(),

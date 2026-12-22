@@ -7,9 +7,10 @@ pub(crate) use transaction::{CompatWindowEntry, EndSeed};
 use super::Core;
 use crate::model::{DisplayId, WindowId, WindowTarget};
 use crate::numbers::Sent;
-use agent_screen_model::hosted_panel::{self, HostedPanel};
+use agent_screen_model::hosted_panel;
 use agent_screen_model::request::{Answer, Effect, Kind, RequestId, Unanswered};
 use gpui::{AsyncApp, Context, Entity, WeakEntity};
+use panels::PanelReturn;
 use rustc_hash::FxHashMap;
 
 impl Core {
@@ -59,7 +60,8 @@ impl Core {
             return;
         }
         if self.is_returning_handover(id, lt, window) {
-            self.concurrent_end_return_waits.insert((id, lt, window));
+            self.await_take_back(id, lt, window);
+            self.return_handover_targets(id, lt, Vec::new(), cx);
             return;
         }
         let Some(target) = self
@@ -104,7 +106,8 @@ impl Core {
                 continue;
             }
             if self.is_returning_handover(id, lt, w) {
-                self.concurrent_end_return_waits.insert((id, lt, w));
+                self.await_take_back(id, lt, w);
+                ready.entry((id, lt)).or_default();
                 continue;
             }
             if let Some(target) = self
@@ -196,10 +199,8 @@ impl Core {
         for w in missing {
             self.reconcile_ineligible_end_handover(id, from_lifetime, w);
         }
-        if targets.is_empty() {
-            return;
-        }
         if moving.is_empty()
+            && !targets.is_empty()
             && let Some(candidate) = self.parking_candidate(id, from_lifetime, &targets)
         {
             self.check_transit(id, from_lifetime, candidate, targets, cx);
@@ -208,6 +209,8 @@ impl Core {
         }
     }
 
+    /// Return `targets`, and the Open and Save panels of their apps and of
+    /// the apps whose windows the user is taking back already (#700).
     fn return_handover_targets(
         &mut self,
         id: DisplayId,
@@ -215,7 +218,13 @@ impl Core {
         targets: Vec<WindowTarget>,
         cx: &mut Context<Self>,
     ) {
-        if targets.is_empty() {
+        let taken_back = panels::taken_back_in(
+            &self.end_transactions,
+            (id, from_lifetime),
+            &self.in_flight_returning_handovers(id, from_lifetime),
+            &targets,
+        );
+        if targets.is_empty() && taken_back.is_empty() {
             return;
         }
         if !super::hooks::ui_ready() {
@@ -232,18 +241,27 @@ impl Core {
             .get(id)
             .map(agent_screen_model::model::Display::label)
             .unwrap_or_default();
+        // The end waits for these until their panels are its to wait for.
+        for host in &taken_back {
+            self.begin_returning_handover(id, from_lifetime, host.window_id);
+        }
         // After this update: sending a window home updates Core too.
         cx.spawn(async move |this, cx| {
             let Some(core) = this.upgrade() else {
                 return;
             };
-            let panels = panels::probe(id, &targets, cx).await;
+            let hosts = [targets.as_slice(), &taken_back].concat();
+            let panels = panels::probe(id, &hosts, cx).await;
             // Before any window's return is confirmed, so the end stays
             // `returning` until its panels have gone too (#700).
-            let Ok((targets, wants_transit)) = this.update(cx, |core, _| {
-                let targets = core.claim_hosted_panels(id, from_lifetime, &targets, &panels);
+            let Ok((targets, panels, wants_transit)) = this.update(cx, |core, _| {
+                let (targets, panels) =
+                    core.claim_hosted_panels(id, from_lifetime, &targets, panels);
+                for host in &taken_back {
+                    core.end_returning_handover(id, from_lifetime, host.window_id);
+                }
                 let wants = core.wants_transit(id, &targets, &panels);
-                (targets, wants)
+                (targets, panels, wants)
             }) else {
                 return;
             };
@@ -259,26 +277,41 @@ impl Core {
                 from_label,
                 panels,
             };
+            let unavailable = "window return runner is unavailable";
+            let mut waiting: Vec<WindowTarget> = Vec::new();
             for (idx, target) in targets.iter().copied().enumerate() {
                 let step = match ctx.panel(target) {
                     Some(panel) => panels::run_one_return(&this, &core, &ctx, panel, cx).await,
                     None => run_one_handover_return(&this, &core, &ctx, target, cx).await,
                 };
-                if step == TargetStep::RunnerUnavailable {
-                    this.update(cx, |core, _| {
-                        core.fail_end_handovers(
-                            id,
-                            from_lifetime,
-                            &targets[idx..],
-                            "window return runner is unavailable",
-                        );
-                    })
-                    .ok();
-                    break;
+                match step {
+                    TargetStep::Done | TargetStep::Stayed => {}
+                    TargetStep::HostMoves => waiting.push(target),
+                    TargetStep::RunnerUnavailable => {
+                        waiting.extend(&targets[idx..]);
+                        this.update(cx, |core, _| {
+                            core.fail_end_handovers(id, from_lifetime, &waiting, unavailable);
+                        })
+                        .ok();
+                        waiting.clear();
+                        break;
+                    }
                 }
             }
             if transit.is_some() {
                 crate::transit::arrived(&core, cx);
+            }
+            // Last, so a slow Take Back holds up no other window.
+            for (idx, panel) in waiting.iter().filter_map(|t| ctx.panel(*t)).enumerate() {
+                panels::hosts_settled(&this, &ctx, panel, cx).await;
+                let step = panels::run_one_return(&this, &core, &ctx, panel, cx).await;
+                if step == TargetStep::RunnerUnavailable {
+                    this.update(cx, |core, _| {
+                        core.fail_end_handovers(id, from_lifetime, &waiting[idx..], unavailable);
+                    })
+                    .ok();
+                    break;
+                }
             }
             this.update(cx, |core, cx| {
                 core.wake_if_end_transaction_settled(id, from_lifetime);
@@ -581,25 +614,25 @@ struct ReturnCtx {
     from_label: String,
     /// The Open and Save panels that keep the returning apps from taking
     /// input (#700).
-    panels: Vec<HostedPanel>,
+    panels: Vec<PanelReturn>,
 }
 
 impl ReturnCtx {
-    fn panel(&self, target: WindowTarget) -> Option<&HostedPanel> {
-        self.panels.iter().find(|p| p.target == target)
+    fn panel(&self, target: WindowTarget) -> Option<&PanelReturn> {
+        self.panels.iter().find(|p| p.panel.target == target)
     }
 
     /// The Transit Display for `target`, unless its app waits on a panel:
     /// out of sight there, the user couldn't answer it.
     fn transit_for(&self, target: WindowTarget) -> Option<DisplayId> {
         self.transit
-            .filter(|_| !panels::waits_on_panel(target.pid, &self.panels))
+            .filter(|_| !panels::waits_on_panel(target, &self.panels))
     }
 
     /// Why `target` stays when it can't leave the ended display.
     fn stayed(&self, target: WindowTarget) -> String {
         self.panel(target)
-            .map_or_else(|| STAYED.into(), |p| hosted_panel::stayed(&p.app))
+            .map_or_else(|| STAYED.into(), |p| hosted_panel::stayed(&p.panel.app))
     }
 }
 
@@ -610,6 +643,8 @@ enum TargetStep {
     Done,
     /// The window is still on the ended display.
     Stayed,
+    /// A panel whose host is still on its way.
+    HostMoves,
     RunnerUnavailable,
 }
 

@@ -1,7 +1,6 @@
 //! An Open panel goes home with its app when the agent ends its display
-//! (#700). An app the user handed over opened a file panel there; the
-//! app's window went back to the user at `end_display`, its panel stayed on
-//! the ended display, and the app took no input, with nothing to say why.
+//! (#700). An app takes no input while its file panel is open, so one that
+//! returns to the user without its panel is stuck.
 //!
 //! A stage session starts `FilePanel` on a user stand-in stage and gives it
 //! up to the user. The agent session, over MCP, takes it with the user's

@@ -21,6 +21,10 @@ typedef uint32_t (*MainConnectionIDFn)(void);
 typedef int32_t (*GetWindowOwnerFn)(uint32_t, uint32_t, uint32_t *);
 typedef CFArrayRef (*CopyAssociatedWindowsFn)(uint32_t, CGWindowID);
 typedef CFTypeRef (*TransactionCreateFn)(uint32_t);
+typedef CFTypeRef (*WindowQueryFn)(uint32_t, CFArrayRef, uint32_t);
+typedef CFTypeRef (*CopyQueriedWindowsFn)(CFTypeRef);
+typedef bool (*IteratorAdvanceFn)(CFTypeRef);
+typedef uint32_t (*IteratorParentFn)(CFTypeRef);
 typedef void (*TransactionMoveFn)(CFTypeRef, CGWindowID, CGPoint);
 typedef void (*TransactionCommitFn)(CFTypeRef, int32_t);
 typedef int32_t (*GetConnectionPSNFn)(uint32_t, SSProcessSerialNumber *);
@@ -49,6 +53,10 @@ static struct {
     GetWindowOwnerFn getWindowOwner;
     CopyAssociatedWindowsFn associatedWindows;
     TransactionCreateFn createTransaction;
+    WindowQueryFn queryWindows;
+    CopyQueriedWindowsFn copyQueriedWindows;
+    IteratorAdvanceFn iteratorAdvance;
+    IteratorParentFn iteratorParent;
     TransactionMoveFn moveWithGroup;
     TransactionCommitFn commitTransaction;
     GetConnectionPSNFn getConnectionPSN;
@@ -82,6 +90,10 @@ static void SSResolve(void) {
         SS.getWindowOwner = (GetWindowOwnerFn)dlsym(RTLD_DEFAULT, "SLSGetWindowOwner");
         if (skylight != NULL) {
             SS.associatedWindows = (CopyAssociatedWindowsFn)dlsym(skylight, "SLSCopyAssociatedWindows");
+            SS.queryWindows = (WindowQueryFn)dlsym(skylight, "SLSWindowQueryWindows");
+            SS.copyQueriedWindows = (CopyQueriedWindowsFn)dlsym(skylight, "SLSWindowQueryResultCopyWindows");
+            SS.iteratorAdvance = (IteratorAdvanceFn)dlsym(skylight, "SLSWindowIteratorAdvance");
+            SS.iteratorParent = (IteratorParentFn)dlsym(skylight, "SLSWindowIteratorGetParentID");
             SS.createTransaction = (TransactionCreateFn)dlsym(skylight, "SLSTransactionCreate");
             SS.moveWithGroup = (TransactionMoveFn)dlsym(skylight, "SLSTransactionMoveWindowWithGroup");
             SS.commitTransaction = (TransactionCommitFn)dlsym(skylight, "SLSTransactionCommit");
@@ -694,6 +706,24 @@ int SSWindowSpaceIDs(CGWindowID windowID, uint64_t *out, int capacity) {
         count++;
     }
     return count;
+}
+
+// The window `windowID` is attached to, as a sheet to its document, into
+// `parent`; 0 when it stands alone. False if SkyLight can't say.
+bool SSWindowParent(CGWindowID windowID, CGWindowID *parent) {
+    SSResolve();
+    if (SS.mainConnectionID == NULL || SS.queryWindows == NULL || SS.copyQueriedWindows == NULL ||
+        SS.iteratorAdvance == NULL || SS.iteratorParent == NULL) return false;
+    NSArray *windows = @[@(windowID)];
+    CFTypeRef query = SS.queryWindows(SS.mainConnectionID(), (__bridge CFArrayRef)windows, 1);
+    if (query == NULL) return false;
+    CFTypeRef iterator = SS.copyQueriedWindows(query);
+    CFRelease(query);
+    if (iterator == NULL) return false;
+    bool found = SS.iteratorAdvance(iterator);
+    if (found) *parent = SS.iteratorParent(iterator);
+    CFRelease(iterator);
+    return found;
 }
 
 // Ask the window server to move `windowID`, another app's window, to

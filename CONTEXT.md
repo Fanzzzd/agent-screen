@@ -142,11 +142,11 @@ Moving an app window onto or off an Agent Display, by the Agent Session or the u
 _Avoid_: pull, move, send back
 
 **Handover** (交给):
-The user giving one of their windows to an Agent Display, or the Autonomy Mode taking it. It always returns to the user, who can also Take Back (取回) it. When the session stops using the display, a Hosted Panel of its app returns with it.
+The user giving one of their windows to an Agent Display, or the Autonomy Mode taking it. It always returns to the user, who can also Take Back (取回) it. When the session stops using the display, a Hosted Panel attached to it, or one that stands alone and stops its app, returns with it.
 _Avoid_: share, assign. Its buttons are Give (交给) in the Viewer, Give a Window (交给它一个窗口) on the Help Card and Hand Over (交给它) on a Window Request card.
 
 **Hosted Panel** (打开或存储面板):
-An Open or Save panel that another process draws at the frame of an empty window of the app that shows it. Accessibility can't move it, and the app takes no input until it closes. If its app returns from an ended display and it can't, the Viewer opens on the Review Display it is on, unless a Viewer is open.
+An Open or Save panel that another process draws at the frame of an empty window of the app that shows it. Accessibility can't move it, and the app takes no input until it closes. A sheet belongs to the window it is attached to and stays for review with one that does. If its app returns from an ended display and it can't, or macOS doesn't show that it did, the Viewer opens on the Review Display it is on, unless a Viewer is open.
 _Avoid_: remote window, sheet (only some are), file dialog
 
 **Window Request**:

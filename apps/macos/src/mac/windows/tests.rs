@@ -1,10 +1,11 @@
 use super::lanes::{return_home, times_returned, write_frame_unless_returned};
 use super::presence::{
-    counts_on, filter_on_display, is_off, panels_among, window_belongs_on_display,
+    counts_on, filter_on_display, panels_among, placed, window_belongs_on_display,
 };
 use super::{Lanes, Window, away_by_app, physically_occupied_displays};
 use crate::mac::cg;
 use crate::model::{Rect, WindowTarget};
+use agent_screen_model::hosted_panel::Departure;
 use agent_screen_model::placement::PutAway;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -372,11 +373,16 @@ fn a_window_is_off_a_display_only_on_evidence() {
         (1, Rect::new(0.0, 0.0, 1512.0, 982.0), false),
         (7, Rect::new(3000.0, 0.0, 1280.0, 800.0), true),
     ];
-    let windows = [window(1, 100.0), window(2, 3100.0)];
-    assert!(is_off(7, target(1), &windows, &online));
-    assert!(!is_off(7, target(2), &windows, &online));
-    // Closed or out of sight, unless the display or the list is missing.
-    assert!(is_off(7, target(3), &windows, &online));
-    assert!(!is_off(7, target(3), &windows, &online[..1]));
-    assert!(!is_off(7, target(3), &[], &online));
+    let windows = [window(1, 100.0), window(2, 3100.0), window(3, 9000.0)];
+    let at = |id, online| placed(7, target(id), &windows, online);
+    assert_eq!(at(1, &online), Some(Departure::Left));
+    assert_eq!(at(2, &online), Some(Departure::Here));
+    // On no display macOS lists, as when the ended one is missing.
+    assert_eq!(at(3, &online), Some(Departure::Unknown));
+    assert_eq!(at(2, &online[..1]), Some(Departure::Unknown));
+    assert_eq!(at(1, &online[..1]), Some(Departure::Left));
+    assert_eq!(at(1, &[]), Some(Departure::Unknown));
+    // Not listed says nothing: its Spaces tell.
+    assert_eq!(at(4, &online), None);
+    assert_eq!(placed(7, target(1), &[], &online), None);
 }

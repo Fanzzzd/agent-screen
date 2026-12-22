@@ -303,7 +303,10 @@ impl Core {
         prune_closed_waiters_in(&mut self.end_transaction_waiters, id, lifetime);
     }
 
+    /// After each settled return: wakes a panel that waits for its hosts, and
+    /// `end_display` once nothing returns any more.
     pub(crate) fn wake_if_end_transaction_settled(&mut self, id: DisplayId, lifetime: u64) {
+        super::panels::wake_hosts_in(&mut self.end_host_waiters, id, lifetime);
         let _ = wake_if_settled_in(
             &self.end_transactions,
             &mut self.end_transaction_waiters,
@@ -331,6 +334,19 @@ impl Core {
             "begin_returning",
             self.end_transactions
                 .begin_returning(id, lifetime, target.window_id),
+        );
+    }
+
+    /// The user's own Take Back moves deferred Handover `window` now: the end
+    /// waits for it to finish.
+    pub(super) fn await_take_back(&mut self, id: DisplayId, lifetime: u64, window: WindowId) {
+        self.concurrent_end_return_waits
+            .insert((id, lifetime, window));
+        log_transition(
+            id,
+            lifetime,
+            "begin_returning",
+            self.end_transactions.begin_returning(id, lifetime, window),
         );
     }
 

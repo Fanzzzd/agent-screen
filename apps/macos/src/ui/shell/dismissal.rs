@@ -397,10 +397,7 @@ impl Shell {
                     // Only on evidence it left: on screen, off the display.
                     // A minimized window, or one of a hidden app, is off the
                     // on-screen list and still moves home.
-                    if only_from_display
-                        && windows::find(target.window_id).is_some()
-                        && !windows::physically_on_display(id, target)
-                    {
+                    if only_from_display && windows::shows_elsewhere(id, target) {
                         tracing::info!(
                             "display {id}: window {} already left the display; it stays where it is",
                             target.window_id

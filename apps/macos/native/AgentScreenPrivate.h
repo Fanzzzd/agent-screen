@@ -150,6 +150,9 @@ int SSDisplaySpaces(char *out, int size);
 /// SLSCopySpacesForWindows: the ids of the Spaces that hold a window, up to
 /// `capacity`, into `out`; how many hold it, -1 if unknown.
 int SSWindowSpaceIDs(CGWindowID windowID, uint64_t *out, int capacity);
+/// SLSWindowIteratorGetParentID: the window that `windowID` is attached to,
+/// 0 for none, into `parent`. False if unknown.
+bool SSWindowParent(CGWindowID windowID, CGWindowID *parent);
 /// Ask the window server to move another app's window to a Space, as
 /// yabai does since macOS 14.5: asynchronous, never focusing, raising or
 /// switching a Space. False when this macOS lacks the operation.
