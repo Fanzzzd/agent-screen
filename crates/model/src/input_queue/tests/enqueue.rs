@@ -531,7 +531,7 @@ fn front_blocked_requests_appear_in_the_shared_queue() {
     assert_eq!(running_entry.expect_s, Some(5));
 
     // Requeuing returns it to `waiting_for_app`; finishing removes it.
-    q.requeue_front(front_id);
+    q.requeue_front(front_id, 120);
     let requeued = q.entries(12_000, peer);
     assert_eq!(
         requeued

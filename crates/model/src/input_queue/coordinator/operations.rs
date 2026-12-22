@@ -4,7 +4,7 @@ use super::{
     compact_front_operation, compact_front_operation_owned,
 };
 use crate::front_hold;
-use crate::input_queue::{EnqueueError, Owner, RequestId, Status};
+use crate::input_queue::{EnqueueError, Owner, Request, RequestId, Status, Stop};
 use crate::model::{DisplayId, Displays, Owner as DisplayOwner};
 #[cfg(not(test))]
 use crate::prelude::*;
@@ -16,6 +16,11 @@ fn trim_owned(mut text: String) -> String {
     let lead = text.len() - text.trim_start().len();
     text.drain(..lead);
     text
+}
+
+/// Whether a front request's run may be sending it now.
+fn sending(r: &Request) -> bool {
+    matches!(r.status, Status::Running | Status::Stopping(_))
 }
 
 impl InputQueue {
@@ -194,50 +199,55 @@ impl InputQueue {
     }
 
     /// The app display `display`'s front requests wait on: the app a front
-    /// hold takes the front from. None when none waits there.
+    /// hold takes the front from. None when none waits there, or only one
+    /// no call waits for, which a hold can't run.
     pub fn waits_on(&self, display: DisplayId) -> Option<i32> {
         front_hold::waits_on(
             display,
-            self.queue
-                .fronts()
+            self.runnable_fronts()
                 .filter_map(|r| Some((r.owner.display, self.fronts.get(&r.id)?.pid))),
         )
     }
 
     /// The oldest waiting front request's display and the app it waits
     /// on, for a front hold the mode starts: oldest first, one at a time.
+    /// Only one a call waits for: the mode sends nothing after the agent's
+    /// call answered (#698).
     pub fn first_front(&self) -> Option<(DisplayId, i32)> {
-        self.queue
-            .fronts()
-            .filter(|r| r.status == Status::Queued)
-            .find_map(|r| {
-                let pid = self.fronts.get(&r.id)?.pid;
-                (pid > 0).then_some((r.owner.display, pid))
-            })
-    }
-
-    /// Display `display`'s front requests on app `app` still waiting or
-    /// running.
-    pub fn pending_on(&self, display: DisplayId, app: i32) -> usize {
-        self.held_requests(display, app, |s| {
-            matches!(s, Status::Queued | Status::Running)
+        self.runnable_fronts().find_map(|r| {
+            let pid = self.fronts.get(&r.id)?.pid;
+            (pid > 0).then_some((r.owner.display, pid))
         })
     }
 
-    /// Display `display`'s front requests on app `app` running now.
+    /// The front requests that may start now, as far as the queue goes: a
+    /// call waits for each, outside a Takeover.
+    fn runnable_fronts(&self) -> impl Iterator<Item = &Request> {
+        self.queue.fronts().filter(|r| self.queue.runnable(r))
+    }
+
+    /// Display `display`'s front requests on app `app` that may still start
+    /// or are running.
+    pub fn pending_on(&self, display: DisplayId, app: i32) -> usize {
+        self.held_requests(display, app, |r| self.queue.runnable(r) || sending(r))
+    }
+
+    /// Display `display`'s front requests on app `app` running now. A
+    /// withdrawn one counts until its run lets go of it: the front must
+    /// not go back while it may still send.
     pub fn running_on(&self, display: DisplayId, app: i32) -> usize {
-        self.held_requests(display, app, |s| s == Status::Running)
+        self.held_requests(display, app, sending)
     }
 
     fn held_requests(
         &self,
         display: DisplayId,
         app: i32,
-        status: impl Fn(Status) -> bool,
+        counts: impl Fn(&Request) -> bool,
     ) -> usize {
         self.queue
             .requests()
-            .filter(|r| r.front && r.owner.display == display && status(r.status))
+            .filter(|r| r.front && r.owner.display == display && counts(r))
             .filter(|r| self.fronts.get(&r.id).is_some_and(|f| f.pid == app))
             .count()
     }
@@ -287,10 +297,12 @@ impl InputQueue {
         started
     }
 
-    /// Front request `id` started, but its app came back to the front
-    /// first: it waits again.
+    /// Front request `id` started and sent nothing, as when its app came
+    /// back to the front first: it waits again, or, withdrawn meanwhile, it
+    /// is over.
     pub fn requeue_front(&mut self, id: RequestId) {
-        self.queue.requeue_front(id);
+        let now = self.now();
+        self.queue.requeue_front(id, now);
         self.tick();
     }
 
@@ -300,20 +312,30 @@ impl InputQueue {
         self.tick();
     }
 
-    /// Whether a background run should start for front request `id`:
-    /// once per request.
-    pub fn drive(&mut self, id: RequestId) -> bool {
-        self.driven.insert(id)
-    }
-
-    /// What front request `id`'s background run came to, for the call
-    /// that reads it.
+    /// What front request `id`'s run came to, for each call that waits
+    /// for it.
     pub fn keep_outcome(&mut self, id: RequestId, outcome: Outcome) {
         self.outcomes.insert(id, outcome);
     }
 
-    pub fn take_outcome(&mut self, id: RequestId) -> Option<Outcome> {
-        self.outcomes.remove(&id)
+    /// A call that waits for front request `id` (`registered`) reads what
+    /// came of it, and leaves. The request goes with its last waiter; a
+    /// withdrawn one stays until the agent's next action, so its status
+    /// still says so.
+    pub fn read_front(&mut self, id: RequestId, registered: &mut bool) -> Option<Outcome> {
+        let outcome = self.outcomes.get(&id).cloned();
+        self.queue.read_front(id);
+        if core::mem::take(registered) {
+            self.detach(id);
+        }
+        if self
+            .queue
+            .request(id)
+            .is_some_and(|r| !r.attached() && r.status != Status::Stopped(Stop::Withdrawn))
+        {
+            self.forget(id);
+        }
+        outcome
     }
 
     /// How long ago front request `id` was asked, in ms.
@@ -343,8 +365,9 @@ impl InputQueue {
 
     /// The app a front request of `display` has waited on for at least
     /// `WAITING_LINE_MS`, for the display's card: a quiet line, with no
-    /// notification. The agent's next action replaces the request, and the
-    /// line goes with it.
+    /// notification. It goes once no call waits for the request, as "Let
+    /// the agent continue" would run nothing, or the agent's next action
+    /// replaces it.
     pub fn waiting_line(&self, display: DisplayId) -> Option<String> {
         let now = self.now();
         self.queue
@@ -352,7 +375,8 @@ impl InputQueue {
             .filter(|r| {
                 r.owner.display == display
                     && (self.previews.contains(&r.id)
-                        || now.saturating_sub(r.times.asked) >= self.line_ms)
+                        || (self.queue.runnable(r)
+                            && now.saturating_sub(r.times.asked) >= self.line_ms))
             })
             .find_map(|r| Some(self.fronts.get(&r.id)?.app.clone()))
     }
@@ -443,13 +467,14 @@ impl InputQueue {
 
     /// The agent's call waits for `id` again, if it can run.
     /// Whether this call now counts as one of the request's waiters: it
-    /// has a plan to run, and is still queued.
+    /// has a plan to run and is still queued, or it is a front request,
+    /// whose every call reads how it ended.
     pub fn attach(&mut self, id: RequestId) -> bool {
         let queued = self
             .queue
             .request(id)
             .is_some_and(|r| r.status == Status::Queued);
-        if queued && (self.plans.contains_key(&id) || self.fronts.contains_key(&id)) {
+        if self.fronts.contains_key(&id) || (queued && self.plans.contains_key(&id)) {
             let now = self.now();
             self.queue.attach(id, now);
             self.tick();
@@ -459,13 +484,13 @@ impl InputQueue {
     }
 
     /// Whether a request counts the call that submitted it as a waiter: one
-    /// with a plan, still queued.
+    /// with a plan, still queued, or a front request.
     pub fn counts_submitter(&self, id: RequestId) -> bool {
-        self.plans.contains_key(&id)
-            && self
-                .queue
-                .request(id)
-                .is_some_and(|r| r.status == Status::Queued && r.attached())
+        self.queue.request(id).is_some_and(|r| {
+            r.attached()
+                && (self.fronts.contains_key(&id)
+                    || (r.status == Status::Queued && self.plans.contains_key(&id)))
+        })
     }
 
     /// One look by a call waiting on `id`: whether it keeps waiting. It

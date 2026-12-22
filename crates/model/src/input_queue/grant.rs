@@ -516,7 +516,7 @@ impl Queue {
             match r.status {
                 Status::Queued => r.end_unrun(Status::Stopped(why), now),
                 // Its run is in another call: what it sent isn't known.
-                Status::Running => {
+                Status::Running | Status::Stopping(_) => {
                     r.status = Status::Stopped(why);
                     r.times.ended = Some(now);
                 }

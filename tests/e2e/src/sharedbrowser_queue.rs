@@ -77,11 +77,86 @@ pub fn user_input(lines: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// A withdraw's answer: over, with nothing sent.
+fn withdrawn_unsent(reply: &Result<Value>) -> bool {
+    reply.as_ref().is_ok_and(|v| {
+        let r = &v["requests"][0];
+        r["state"] == "stopped" && r["stopReason"] == "Withdrawn" && r["sent"] == false
+    })
+}
+
+/// #698: a key whose call answered `input_pending` runs only once a call
+/// waits for it again. Your front app comes back meanwhile, and nothing
+/// reaches the page; `input_queue withdraw` then cancels it for good.
+/// `input_queue wait` keeps to its own timeout. Leaves the harness in front.
+fn detached(
+    control: &Control,
+    id: &Value,
+    log: &std::path::Path,
+    pid: &str,
+    your_front: &str,
+) -> Result<()> {
+    let queue = |params: Value| {
+        let mut all = json!({ "sessionKey": KEY, "displayId": id });
+        for (k, v) in params.as_object().into_iter().flatten() {
+            all[k.as_str()] = v.clone();
+        }
+        control.call("inputQueue", all)
+    };
+    let from = lines(log, 0).len();
+    let pending = key(control, id, "w");
+    let Some(n) = request_number(&pending) else {
+        bail!("the key made no input request: {}", said(&pending));
+    };
+    let started = std::time::Instant::now();
+    let waited = queue(json!({ "action": "wait", "requestId": n, "timeout": 1.0 }));
+    let ms = started.elapsed().as_millis();
+    check(
+        "input_queue wait answers input_pending at its own timeout",
+        said(&waited).contains("input_pending") && (900..4000).contains(&ms),
+        format!("{ms} ms {}", cut(&said(&waited), 300)),
+    );
+    let status = queue(json!({ "action": "status", "requestId": n }));
+    check(
+        "the key no call waits for reads detached",
+        status.as_ref().is_ok_and(|v| {
+            let r = &v["requests"][0];
+            r["state"] == "waiting_for_app" && r["waitingOn"] == "detached"
+        }),
+        cut(&said(&status), 400),
+    );
+    leave_after(your_front, 0).join().ok();
+    sleep_ms(2500);
+    let front = front_app();
+    let seen = lines(log, from);
+    check(
+        "your app comes back to the front, and the key no call waits for never runs",
+        front != "Electron" && !has(&seen, "pair agent keydown") && user_input(&seen).is_empty(),
+        format!("front {front} | log {seen:?}"),
+    );
+    let gone = queue(json!({ "action": "withdraw", "requestId": n }));
+    sleep_ms(500);
+    let seen = lines(log, from);
+    check(
+        "input_queue withdraw then says it is over with nothing sent, and nothing is",
+        withdrawn_unsent(&gone) && !has(&seen, "pair agent keydown"),
+        format!("{} | log {seen:?}", cut(&said(&gone), 400)),
+    );
+    if !harness_in_front(pid, log) {
+        bail!(
+            "the harness didn't come back to the front with its user window key: front {}",
+            front_app()
+        );
+    }
+    Ok(())
+}
+
 /// Actions only the user's front app blocks wait in the Input Queue
 /// (#219). With the harness in front and its user window key, a plain
 /// key has no accessibility route: the call answers `input_pending`, with
-/// the wait shortened by debugFrontWait. Withdrawn, it never runs. The
-/// same call again waits, and runs the key in the agent's page once your
+/// the wait shortened by debugFrontWait. Withdrawn, it never runs, nor
+/// does one that no call waits for (#698, `detached`). The same call
+/// again waits, and runs the key in the agent's page once your
 /// front app comes back; `input_queue wait` does the same. The user's
 /// page sees none of it.
 #[expect(clippy::too_many_lines, reason = "one linear scenario")]
@@ -99,7 +174,6 @@ pub fn queued(
             json!({ "sessionKey": KEY, "displayId": id, "action": action, "requestId": request }),
         )
     };
-    let from = lines(log, 0).len();
     let withdrawn = key(control, id, "z");
     let n1 = request_number(&withdrawn);
     check(
@@ -109,11 +183,13 @@ pub fn queued(
     );
     let gone = n1.map(|n| queue("withdraw", n));
     check(
-        "input_queue withdraw cancels it",
-        gone.as_ref().is_some_and(std::result::Result::is_ok),
+        "input_queue withdraw cancels it, and says it is over with nothing sent",
+        gone.as_ref().is_some_and(withdrawn_unsent),
         gone.map(|r| cut(&said(&r), 300)).unwrap_or_default(),
     );
+    detached(control, id, log, pid, your_front)?;
 
+    let from = lines(log, 0).len();
     let pending = key(control, id, "x");
     let n2 = request_number(&pending);
     let status = n2.map(|n| queue("status", n));

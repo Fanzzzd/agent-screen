@@ -357,7 +357,6 @@ impl InputQueue {
             }
             request.is_some()
         });
-        self.driven.retain(|id| requests.request(*id).is_some());
         self.outcomes
             .retain(|id, _| requests.request(*id).is_some());
         self.previews.retain(|id| {

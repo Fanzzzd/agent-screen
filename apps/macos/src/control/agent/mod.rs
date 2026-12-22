@@ -44,8 +44,8 @@ pub(super) use input::popups::AIMED_POPUP;
 pub(crate) use input::release_hold;
 pub(super) use input::{replay, target};
 pub(super) use int_gate::whole as whole_int;
-pub(super) use queue::front_drive::{Drive, Step};
-pub(super) use queue::resolve_queue_intent;
+pub(super) use queue::front_drive::{Drive, Pass, Step};
+pub(super) use queue::{Waiter, resolve_queue_intent};
 pub(crate) use windows::place_lifecycle::{guard_after_real_input, place_and_hold};
 pub(crate) use windows::reopen::{
     begin_reopen_handover, forget_reopened, forget_reopened_for_pid, keep_reopened_with_user,

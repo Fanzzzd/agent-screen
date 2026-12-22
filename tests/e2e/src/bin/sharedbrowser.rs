@@ -24,11 +24,12 @@
 //! (#219): the call answers `input_pending`, the same call again or
 //! `input_queue wait` runs it in the agent's page once your front app
 //! comes back, with your app staying in front (sampled every 10 ms), and
-//! a withdrawn key never runs. Switching back to the harness then lands in
+//! a withdrawn key never runs, nor does one no call waits for (#698).
+//! Switching back to the harness then lands in
 //! its user window. A queued double click runs the same way, and one whose
 //! control changed while it waited is not sent. With the harness in front
 //! again, a real click on Let the agent continue, beside the Viewer's
-//! waiting line, runs a queued key at once, and the harness is back in
+//! waiting line, runs a key whose call waits at once, and the harness is back in
 //! front with its user window key. Then, with your front app back, the
 //! same harness takes posted keys as before.
 //!
@@ -46,7 +47,7 @@ use std::process::ExitCode;
 use agent_screen_tests::sharedbrowser_cases::{
     KEY, agent_key, agent_window, element, expander, focus_unknown, focused_window, form,
     front_app, harness_in_front, has, key, large_page, lines, menu_bar, names_users_window, queued,
-    rect, request_number, said, select_and_link, tree, user_input, user_touched,
+    rect, said, select_and_link, tree, user_input, user_touched,
 };
 use agent_screen_tests::{
     Control, Value, allow_on_your_screen, check, cut, e2e_main, e2e_println, fixture,
@@ -376,13 +377,14 @@ fn background_takes_posted_keys(
 }
 
 /// "Let the agent continue" (ADR 0013, the front hold): with the harness
-/// in front and its user window key, a queued key runs at once when the
-/// user presses the button beside the Viewer's waiting line, a real click.
+/// in front and its user window key, a key whose call waits runs at once when
+/// the user presses the button beside the Viewer's waiting line, a real click.
 /// Agent Screen holds the front for that moment: the key reaches the
 /// agent's page, the user's page sees none of it, and the harness is back
 /// in front with its user window key.
 fn held(control: &Control, id: &Value, log: &std::path::Path, pid: &str) -> Result<()> {
-    control.call("debugFrontWait", json!({ "ms": 1500 }))?;
+    // The line shows halfway through the call's wait, with time left to press.
+    control.call("debugFrontWait", json!({ "ms": 8000 }))?;
     control.call("debugShow", json!({ "surface": "viewer", "displayId": id }))?;
     sleep_ms(1200);
     if !harness_in_front(pid, log) {
@@ -392,37 +394,41 @@ fn held(control: &Control, id: &Value, log: &std::path::Path, pid: &str) -> Resu
         );
     }
     let from = lines(log, 0).len();
-    let pending = key(control, id, "v");
-    let n = request_number(&pending);
-    check(
-        "with the Viewer open, a key beside the user's window still answers input_pending",
-        said(&pending).contains("input_pending") && n.is_some(),
-        cut(&said(&pending), 300),
-    );
-    sleep_ms(300);
-    let viewer = control.call("debugViewer", json!({}))?;
-    let frame = rect(&viewer["frame"]);
-    let button = rect(&viewer["letContinue"]);
-    check(
-        "the Viewer header shows Let the agent continue beside the waiting line",
-        frame.is_some() && button.is_some(),
-        viewer.to_string(),
-    );
-    let (Some(frame), Some(button), Some(n)) = (frame, button, n) else {
-        return Ok(());
-    };
-    let x = frame[0] + button[0] + button[2] / 2.0;
-    let y = frame[1] + button[1] + button[3] / 2.0;
-    e2e_println!("     actual HID click Let the agent continue at ({x}, {y})");
-    let (_, fronts) = fronts_during(4, None, || {
-        let clicked = hid(&["click", &x.to_string(), &y.to_string()]);
-        sleep_ms(2500);
-        clicked
+    // The key runs only while its call waits: the press comes meanwhile.
+    let ((reply, pressed), fronts) = fronts_during(9, None, || {
+        std::thread::scope(|scope| {
+            let presser = scope.spawn(|| -> Result<Value> {
+                sleep_ms(5000);
+                let viewer = Control::connect()?.call("debugViewer", json!({}))?;
+                if let (Some(frame), Some(button)) =
+                    (rect(&viewer["frame"]), rect(&viewer["letContinue"]))
+                {
+                    let x = frame[0] + button[0] + button[2] / 2.0;
+                    let y = frame[1] + button[1] + button[3] / 2.0;
+                    e2e_println!("     actual HID click Let the agent continue at ({x}, {y})");
+                    hid(&["click", &x.to_string(), &y.to_string()])?;
+                }
+                Ok(viewer)
+            });
+            let reply = key(control, id, "v");
+            let pressed = presser
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("the presser panicked")));
+            sleep_ms(1500);
+            (reply, pressed)
+        })
     })?;
+    check(
+        "the Viewer header shows Let the agent continue while the key's call waits",
+        pressed
+            .as_ref()
+            .is_ok_and(|v| rect(&v["frame"]).is_some() && rect(&v["letContinue"]).is_some()),
+        format!("{pressed:?}"),
+    );
     let seen = lines(log, from);
     e2e_println!("     fronts: {fronts:?}");
     check(
-        "the press runs the queued key in the agent's page, and the user's page sees nothing",
+        "the press runs the waiting key in the agent's page, and the user's page sees nothing",
         agent_key(&seen, "v") && user_input(&seen).is_empty(),
         format!("{seen:?}"),
     );
@@ -440,14 +446,10 @@ fn held(control: &Control, id: &Value, log: &std::path::Path, pid: &str) -> Resu
             focused_window(pid)
         ),
     );
-    let waited = control.call(
-        "inputQueue",
-        json!({ "sessionKey": KEY, "displayId": id, "action": "wait", "requestId": n }),
-    );
     check(
-        "input_queue wait then reads the key's result, which names the press",
-        said(&waited).contains("Let the agent continue"),
-        cut(&said(&waited), 600),
+        "the key's own call reads its result, which names the press",
+        reply.is_ok() && said(&reply).contains("Let the agent continue"),
+        cut(&said(&reply), 600),
     );
     let hold = control.call("debugKeyHold", json!({}))?;
     e2e_println!("     key hold: {hold}");

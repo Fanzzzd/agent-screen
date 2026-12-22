@@ -203,20 +203,57 @@ proptest! {
 #[derive(Clone, Copy, Debug)]
 enum QueueOp {
     Advance(u64),
-    Enqueue { display: u8, kind: u8, token: u8 },
-    Allow { stale_offset: u8 },
-    AllowHands { display: u8, stale_offset: u8 },
-    OpenByMode { yolo: bool },
+    Enqueue {
+        display: u8,
+        kind: u8,
+        token: u8,
+    },
+    Allow {
+        stale_offset: u8,
+    },
+    AllowHands {
+        display: u8,
+        stale_offset: u8,
+    },
+    OpenByMode {
+        yolo: bool,
+    },
     Start,
-    Finish { sent: bool },
-    Withdraw { slot: u8 },
+    Finish {
+        sent: bool,
+    },
+    Withdraw {
+        slot: u8,
+    },
     Decline,
     UserInput,
     Stop,
     AcknowledgeEnd,
-    SetTakeover { display: u8, active: bool },
-    SessionDone { display: u8 },
+    SetTakeover {
+        display: u8,
+        active: bool,
+    },
+    SessionDone {
+        display: u8,
+    },
     Tick,
+    StartFront {
+        slot: u8,
+    },
+    Attach {
+        slot: u8,
+    },
+    Detach {
+        slot: u8,
+    },
+    RequeueFront {
+        slot: u8,
+    },
+    FinishFront {
+        slot: u8,
+        completed: bool,
+        sent: Option<bool>,
+    },
 }
 
 fn queue_op() -> impl Strategy<Value = QueueOp> {
@@ -244,7 +281,23 @@ fn queue_op() -> impl Strategy<Value = QueueOp> {
             .prop_map(|(display, active)| QueueOp::SetTakeover { display, active }),
         (0u8..3).prop_map(|display| QueueOp::SessionDone { display }),
         Just(QueueOp::Tick),
+        (0u8..8).prop_map(|slot| QueueOp::StartFront { slot }),
+        (0u8..8).prop_map(|slot| QueueOp::Attach { slot }),
+        (0u8..8).prop_map(|slot| QueueOp::Detach { slot }),
+        (0u8..8).prop_map(|slot| QueueOp::RequeueFront { slot }),
+        (0u8..8, any::<bool>(), any::<Option<bool>>()).prop_map(|(slot, completed, sent)| {
+            QueueOp::FinishFront {
+                slot,
+                completed,
+                sent,
+            }
+        }),
     ]
+}
+
+/// The request in `slot`, one of the latest eight still kept.
+fn at_slot(ids: &[RequestId], slot: u8) -> Option<RequestId> {
+    ids.iter().rev().nth(usize::from(slot)).copied()
 }
 
 fn assert_queue_invariants(
@@ -278,6 +331,10 @@ fn assert_queue_invariants(
         // `may_send` must be false for displays in Takeover and non-active requests.
         if takeovers.contains(&r.owner.display) {
             prop_assert!(!q.may_send(r.id, &r.owner));
+            prop_assert!(!q.front_may_send(r.id));
+        }
+        if r.status != Status::Running || !r.front {
+            prop_assert!(!q.front_may_send(r.id));
         }
         if q.active().map(|a| a.id) != Some(r.id) {
             prop_assert!(!q.may_send(r.id, &r.owner));
@@ -422,6 +479,55 @@ proptest! {
                 }
                 QueueOp::Tick => {
                     let _ = q.tick(now);
+                }
+                QueueOp::StartFront { slot } => {
+                    if let Some(id) = at_slot(&ids, slot) {
+                        let before = q.request(id).cloned();
+                        if q.start_front(id, now) {
+                            let before = before.unwrap();
+                            prop_assert!(before.front && before.status == Status::Queued);
+                            prop_assert!(before.attached(), "a front started with no call waiting");
+                            prop_assert!(!takeovers.contains(&before.owner.display));
+                            prop_assert!(q.front_may_send(id));
+                        }
+                    }
+                }
+                QueueOp::Attach { slot } => {
+                    if let Some(id) = at_slot(&ids, slot) {
+                        q.attach(id, now);
+                    }
+                }
+                QueueOp::Detach { slot } => {
+                    if let Some(id) = at_slot(&ids, slot) {
+                        q.detach(id, now);
+                    }
+                }
+                QueueOp::RequeueFront { slot } => {
+                    if let Some(id) = at_slot(&ids, slot) {
+                        let before = q.request(id).map(|r| r.status);
+                        let _ = q.requeue_front(id, now);
+                        if let Some(Status::Stopping(why)) = before
+                            && q.request(id).is_some_and(|r| r.front)
+                        {
+                            prop_assert_eq!(q.request(id).unwrap().status, Status::Stopped(why));
+                        }
+                    }
+                }
+                QueueOp::FinishFront { slot, completed, sent } => {
+                    if let Some(id) = at_slot(&ids, slot)
+                        && q.request(id).is_some_and(|r| r.front)
+                    {
+                        let before = q.request(id).unwrap().status;
+                        let _ = q.finish_front(id, completed, sent, now);
+                        let after = q.request(id).unwrap().status;
+                        if matches!(before, Status::Running | Status::Stopping(_)) {
+                            prop_assert!(after.terminal());
+                        }
+                        // A front never ran unless a call started it.
+                        if before == Status::Queued {
+                            prop_assert_ne!(after, Status::Completed);
+                        }
+                    }
                 }
             }
             assert_queue_invariants(&q, &takeovers, had_pending, was_grant)?;

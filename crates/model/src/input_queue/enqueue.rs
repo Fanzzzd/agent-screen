@@ -124,7 +124,9 @@ impl Queue {
             .values()
             .rev()
             .find(|r| &r.owner == owner && r.operation == operation && r.front == front)
-            .filter(|r| !matches!(r.status, Status::Stopped(Stop::Replaced | Stop::Withdrawn)))
+            .filter(|r| {
+                !r.read && !matches!(r.status, Status::Stopped(Stop::Replaced | Stop::Withdrawn))
+            })
             .map(|r| r.id)
     }
 
@@ -134,7 +136,10 @@ impl Queue {
 
     /// The owning session cancels its own request. A queued one stops at
     /// once; a running one keeps its loan until the platform releases held
-    /// input and calls finish. Other sessions' grant share is untouched.
+    /// input and calls finish. A running front request stops the same way:
+    /// its run lets go of it before it sends (`front_may_send`), or, once
+    /// its input went out, completes. Other sessions' grant share is
+    /// untouched.
     pub fn withdraw(&mut self, id: RequestId, owner: &Owner, now: u64) -> bool {
         let Some(r) = self.requests.get_mut(&id) else {
             return false;
@@ -154,7 +159,7 @@ impl Queue {
                     self.approval = self.approval.saturating_add(1);
                 }
             }
-            Status::Running if self.active == Some(id) => {
+            Status::Running if r.front || self.active == Some(id) => {
                 r.status = Status::Stopping(Stop::Withdrawn);
             }
             _ => return false,
@@ -255,11 +260,12 @@ impl Queue {
             });
         }
         // Running front requests execute outside the single pointer-grant slot
-        // (`self.active`), so include them alongside `self.active` as `running`.
+        // (`self.active`), so include them alongside `self.active` as `running`,
+        // a withdrawn one until its run lets go.
         let mut front_running: Vec<&Request> = self
             .requests
             .values()
-            .filter(|r| r.status == Status::Running && r.front && Some(r.id) != self.active)
+            .filter(|r| r.front && matches!(r.status, Status::Running | Status::Stopping(_)))
             .collect();
         front_running.sort_by_key(|r| r.id);
         for r in front_running {
@@ -290,7 +296,8 @@ impl Queue {
             }
         }
         // Front-blocked requests bypass the pointer-grant FIFO (`waiting`)
-        // because they run in the background once the user's window blurs,
+        // because they run through the background route once the user's window
+        // blurs,
         // but they are still queued in the Input Queue and belong in the
         // shared read-only summary.
         let mut front_queued: Vec<&Request> = self
@@ -344,7 +351,8 @@ impl Queue {
     /// Queue an action that only the user's front app blocks: their window
     /// of the target's app has focus, so posting it would reach their
     /// window or take its focus. It waits outside the grant's FIFO, and
-    /// `start_front` runs it once the app is no longer in front. A newer
+    /// `start_front` runs it once the app is no longer in front, while a
+    /// call waits for it. A newer
     /// action of the same owner replaces it, as for loans.
     pub fn enqueue_front(
         &mut self,
@@ -494,6 +502,7 @@ impl Queue {
                     expect_secs: None,
                     deferred_after: None,
                     sent: None,
+                    read: false,
                 },
             );
             return Ok(id);
@@ -532,6 +541,7 @@ impl Queue {
                 expect_secs: None,
                 deferred_after: None,
                 sent: None,
+                read: false,
             },
         );
         self.waiting.push_back(id);
@@ -553,10 +563,12 @@ impl Queue {
         true
     }
 
-    /// One more of the agent's calls waits for it.
+    /// One more of the agent's calls waits for it. A front request counts
+    /// its waiters whatever its state: another call may join while one
+    /// sends it, and each reads how it ended.
     pub fn attach(&mut self, id: RequestId, now: u64) {
         if let Some(r) = self.requests.get_mut(&id)
-            && r.status == Status::Queued
+            && (r.front || r.status == Status::Queued)
         {
             r.waiters += 1;
         }
@@ -567,7 +579,7 @@ impl Queue {
     /// place, and is detached once the last waiting call leaves.
     pub fn detach(&mut self, id: RequestId, now: u64) {
         if let Some(r) = self.requests.get_mut(&id)
-            && r.status == Status::Queued
+            && (r.front || r.status == Status::Queued)
         {
             r.waiters = r.waiters.saturating_sub(1);
         }

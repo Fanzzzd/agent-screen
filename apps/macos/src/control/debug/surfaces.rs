@@ -191,7 +191,7 @@ fn on_stage_or_waiting(
             |c, _| json!({ "line": crate::ui::status::turn_line(c, id) }),
         )));
     }
-    // An action that has waited 30 s for the user to leave an app, as
+    // An action that has waited 15 s for the user to leave an app, as
     // its display's card and the Viewer header say. It never runs.
     if surface == "waiting-line" {
         usable(core, connection, p, id, None, cx)?;

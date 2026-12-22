@@ -105,7 +105,8 @@ pub struct Request {
     /// How many of the agent's calls wait to perform it now: the call that
     /// asked, a retry of it, an `input_queue wait`. A call that gives up
     /// waiting leaves its request queued, and runnable only while another
-    /// still waits (#342).
+    /// still waits (#342). A front request counts them to its end and past
+    /// it, until each has read how it ended.
     pub waiters: u32,
     /// When, by the queue's clock, the agent asked, the user's approval
     /// came to cover it, its loan started, and its loan ended, so the agent
@@ -114,7 +115,8 @@ pub struct Request {
     /// An action refused only because the user's window of the target app
     /// has focus (`enqueue_front`). It needs no grant and never takes the
     /// user's pointer: it runs through the background route once that app
-    /// is no longer in front, while the agent's call waits.
+    /// is no longer in front, and only while one of the agent's calls waits
+    /// for it.
     pub front: bool,
     /// Its target belongs to a Protected App: only the user's Allow covers
     /// it, never a grant the Autonomy Mode opened (ADR 0025).
@@ -134,6 +136,8 @@ pub struct Request {
     /// Whether anything of it was sent before it ended. None until it ends,
     /// and when its run can't tell.
     pub sent: Option<bool>,
+    /// A call read how it ended (`Queue::read_front`), for a front request.
+    pub read: bool,
 }
 
 /// Compact read-only queue summary item exposed to every session (`queue: [...]`, #412).
