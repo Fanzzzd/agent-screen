@@ -220,7 +220,7 @@ impl Shell {
     }
 
     /// In Auto or YOLO, start the front hold for the oldest front request
-    /// by itself: in Auto when the hands are At Rest, in YOLO once a hold
+    /// a call waits for, by itself: in Auto when the hands are At Rest, in YOLO once a hold
     /// may start. Not for a Protected App, nor a display in Takeover
     /// (ADR 0025).
     pub(super) fn front_by_mode(&mut self, cx: &mut Context<Self>) {
@@ -243,7 +243,7 @@ impl Shell {
             return;
         };
         // Only while the app is the user's front: otherwise the request
-        // runs by itself.
+        // runs without a hold.
         if crate::mac::input::front() != Some(app) {
             return;
         }

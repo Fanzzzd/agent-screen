@@ -575,18 +575,18 @@ fn a_finished_request_reports_when_it_was_asked_allowed_started_and_ended() {
 fn a_call_that_leaves_for_a_takeover_leaves_its_request_detached() {
     let (mut input, owner) = one();
     let id = submit(&mut input, &owner, "a", "Drag", Some(drag(10.0)));
-    let mut registered = input.counts_submitter(id);
-    assert!(registered);
-    assert!(input.wait_look(Some(id), true, &mut registered, false, false));
+    let mut seat = input.submitter_seat(id);
+    assert!(seat.is_some());
+    assert!(input.wait_look(Some(id), true, &mut seat, false, false));
     // The user takes the display over: the call answers input_pending,
     // and gives up its place.
     input.takeover(1, true);
-    assert!(!input.wait_look(Some(id), true, &mut registered, false, true));
-    assert!(!registered);
-    assert_eq!(input.queue.request(id).unwrap().waiters, 0);
+    assert!(!input.wait_look(Some(id), true, &mut seat, false, true));
+    assert!(seat.is_none());
+    assert_eq!(input.queue.request(id).unwrap().waiters.count(), 0);
     // Leaving again changes nothing.
-    assert!(!input.wait_look(Some(id), true, &mut registered, true, false));
-    assert_eq!(input.queue.request(id).unwrap().waiters, 0);
+    assert!(!input.wait_look(Some(id), true, &mut seat, true, false));
+    assert_eq!(input.queue.request(id).unwrap().waiters.count(), 0);
     // Handed back and allowed, the drag no call waits for doesn't run.
     input.takeover(1, false);
     approve(&mut input);
@@ -598,9 +598,9 @@ fn a_call_that_leaves_for_a_takeover_leaves_its_request_detached() {
 fn a_click_runs_only_while_a_call_still_waits_for_it() {
     let (mut input, owner) = one();
     let id = submit(&mut input, &owner, "a", "Drag", Some(drag(10.0)));
-    let mut first = input.counts_submitter(id);
+    let mut first = input.submitter_seat(id);
     let mut second = input.attach(id);
-    assert!(first && second);
+    assert!(first.is_some() && second.is_some());
     // The second call's time is up; the first still waits.
     assert!(!input.wait_look(Some(id), true, &mut second, true, false));
     assert!(input.queue.request(id).unwrap().attached());
@@ -612,7 +612,7 @@ fn a_click_runs_only_while_a_call_still_waits_for_it() {
     assert_eq!(input.start_loan(), None);
     // A request with no plan never counted its caller.
     let ask_id = ask(&mut input, &owner, "b", "Ask");
-    assert!(!input.counts_submitter(ask_id) && !input.attach(ask_id));
+    assert!(input.submitter_seat(ask_id).is_none() && input.attach(ask_id).is_none());
 }
 
 #[test]

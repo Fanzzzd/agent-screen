@@ -233,7 +233,7 @@ fn a_detached_request_waits_without_running_or_keeping_the_grant_busy() {
     let mut q = queue();
     let a = add(&mut q, "a", 1, "drag", 0);
     let b = add(&mut q, "b", 2, "drag", 0);
-    q.detach(a, 1);
+    leave(&mut q, a, 1);
     assert!(q.allow(q.approval(), 1));
     assert_eq!(q.start(1), Some(b));
     q.finish(b, 2);
@@ -372,27 +372,27 @@ fn a_request_is_detached_only_when_its_last_waiting_call_leaves() {
     let mut q = queue();
     let a = add(&mut q, "a", 1, "drag", 0);
     q.attach(a, 1);
-    q.detach(a, 2);
+    leave(&mut q, a, 2);
     assert!(q.request(a).unwrap().attached(), "the wait still waits");
     assert!(q.runnable(q.request(a).unwrap()));
-    q.detach(a, 3);
+    leave(&mut q, a, 3);
     assert!(!q.request(a).unwrap().attached());
     assert!(!q.runnable(q.request(a).unwrap()));
     // The wait times out first, then the asking call.
     let mut q = queue();
     let b = add(&mut q, "b", 2, "drag", 0);
     q.attach(b, 1);
-    q.detach(b, 2);
+    leave(&mut q, b, 2);
     assert!(
         q.request(b).unwrap().attached(),
         "the asking call still waits"
     );
-    q.detach(b, 3);
+    leave(&mut q, b, 3);
     assert!(!q.request(b).unwrap().attached());
     // A detach past the last waiter changes nothing; a retry attaches
     // again.
-    q.detach(b, 4);
-    assert_eq!(q.request(b).unwrap().waiters, 0);
+    leave(&mut q, b, 4);
+    assert_eq!(q.request(b).unwrap().waiters.count(), 0);
     assert_eq!(add(&mut q, "b", 2, "drag", 5), b);
     assert!(q.request(b).unwrap().attached());
 }
@@ -404,7 +404,7 @@ fn an_attached_retry_at_the_idle_deadline_does_not_revive_the_grant() {
     let b = add(&mut q, "b", 2, "drag", 0);
     q.allow(q.approval(), 0);
     q.start(0);
-    q.detach(b, 0);
+    leave(&mut q, b, 0);
     q.finish(a, 1);
     assert_eq!(add(&mut q, "b", 2, "drag", 1 + IDLE_MS), b);
     assert!(q.grant().is_none());
@@ -422,7 +422,7 @@ fn an_attached_retry_before_the_deadline_keeps_the_grant() {
     let b = add(&mut q, "b", 2, "drag", 0);
     q.allow(q.approval(), 0);
     q.start(0);
-    q.detach(b, 0);
+    leave(&mut q, b, 0);
     q.finish(a, 1);
     assert_eq!(add(&mut q, "b", 2, "drag", IDLE_MS), b);
     assert!(q.grant().is_some());
@@ -531,7 +531,7 @@ fn front_blocked_requests_appear_in_the_shared_queue() {
     assert_eq!(running_entry.expect_s, Some(5));
 
     // Requeuing returns it to `waiting_for_app`; finishing removes it.
-    q.requeue_front(front_id);
+    q.requeue_front(front_id, 120);
     let requeued = q.entries(12_000, peer);
     assert_eq!(
         requeued

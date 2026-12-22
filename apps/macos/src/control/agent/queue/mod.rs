@@ -9,7 +9,7 @@ use crate::control::server::ControlError;
 use crate::core::Core;
 use crate::model::DisplayId;
 use agent_screen_model::autonomy;
-use agent_screen_model::input_queue::{Action, Owner, Plan, RequestId};
+use agent_screen_model::input_queue::{Action, InputQueue, Owner, Plan, RequestId, Seat};
 use gpui::{AsyncApp, Context, Entity, WeakEntity};
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -67,7 +67,7 @@ pub(super) async fn wait_submitted_request(
     request: RequestId,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    let registered = core.read_with(cx, |c, _| c.input_queue.counts_submitter(request));
+    let seat = core.read_with(cx, |c, _| c.input_queue.submitter_seat(request));
     wait_for_queue_request(
         core,
         connection,
@@ -75,7 +75,7 @@ pub(super) async fn wait_submitted_request(
         owner,
         Some(request),
         true,
-        registered,
+        seat,
         60.0,
         cx,
     )
@@ -118,31 +118,48 @@ pub(super) async fn input_queue_action(
     if let Action::Wait(request) = action
         && core.read_with(cx, |c, _| c.input_queue.front(request).is_some())
     {
-        return crate::control::front_queue::wait(core, connection, id, request, cx).await;
+        let limit = Duration::from_secs_f64(params.timeout);
+        return crate::control::front_queue::wait(core, connection, id, request, limit, cx).await;
     }
+    // A withdrawn front request may be going in right now, in another call:
+    // this one waits until that is over, so its answer is final (#698).
+    let withdrawn = match action {
+        Action::Withdraw(request) => core
+            .read_with(cx, |c, _| c.input_queue.front(request).is_some())
+            .then_some(request),
+        _ => None,
+    };
     // A wait on a drag makes it runnable again: its result comes back here.
     // The call is one of the request's waiters until it leaves, however it
     // leaves (#342).
-    let registered = match action {
+    let seat = match action {
         Action::Wait(request) => core.update(cx, |c, _| c.input_queue.attach(request)),
-        Action::Request => {
-            wait_for.is_some_and(|r| core.read_with(cx, |c, _| c.input_queue.counts_submitter(r)))
+        Action::Withdraw(_) => {
+            withdrawn.and_then(|r| core.update(cx, |c, _| c.input_queue.attach(r)))
         }
-        _ => false,
+        Action::Request => {
+            wait_for.and_then(|r| core.read_with(cx, |c, _| c.input_queue.submitter_seat(r)))
+        }
+        _ => None,
     };
-    let waits = matches!(action, Action::Request | Action::Wait(_));
-    wait_for_queue_request(
+    let waits = matches!(action, Action::Request | Action::Wait(_)) || withdrawn.is_some();
+    let state = wait_for_queue_request(
         core,
         connection,
         id,
         &owner,
         wait_for,
         waits,
-        registered,
+        seat,
         params.timeout,
         cx,
     )
-    .await
+    .await;
+    if let Some(request) = withdrawn {
+        // The agent knows now how it ended: the same action again is new.
+        core.update(cx, |c, _| c.input_queue.queue.read_front(request));
+    }
+    state
 }
 
 fn apply_action(
@@ -227,15 +244,11 @@ async fn wait_for_queue_request(
     owner: &Owner,
     wait_for: Option<RequestId>,
     waits: bool,
-    registered: bool,
+    seat: Option<Seat>,
     timeout: f64,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    let mut waiter = Waiter {
-        core: core.downgrade(),
-        cx: cx.clone(),
-        request: wait_for.filter(|_| registered),
-    };
+    let mut waiter = Waiter::new(core, wait_for.zip(seat), cx);
     let until = Instant::now() + Duration::from_secs_f64(timeout);
     let initial = core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime)));
     loop {
@@ -258,13 +271,9 @@ async fn wait_for_queue_request(
             // started loan must release its inputs before this call
             // returns, even if the deadline has passed.
             let expired = Instant::now() >= until;
-            let mut registered = waiter.request.is_some();
-            let keep = c
-                .input_queue
-                .wait_look(wait_for, waits, &mut registered, expired, paused);
-            if !registered {
-                waiter.request = None;
-            }
+            let keep = waiter.look(c, |queue, seat| {
+                queue.wait_look(wait_for, waits, seat, expired, paused)
+            });
             // After a detach, so a call that leaves reads what it left.
             let state = c
                 .input_queue
@@ -288,15 +297,43 @@ async fn wait_for_queue_request(
 /// it left, as when its connection closes or an error ends it, it gives up
 /// its place on the next turn, so the request can't run after the call is
 /// gone (#342).
-struct Waiter {
+pub(in crate::control) struct Waiter {
     core: WeakEntity<Core>,
     cx: AsyncApp,
-    request: Option<RequestId>,
+    place: Option<(RequestId, Seat)>,
+}
+
+impl Waiter {
+    /// `place`: the request the call waits for, and its place there.
+    pub(in crate::control) fn new(
+        core: &Entity<Core>,
+        place: Option<(RequestId, Seat)>,
+        cx: &AsyncApp,
+    ) -> Self {
+        Self {
+            core: core.downgrade(),
+            cx: cx.clone(),
+            place,
+        }
+    }
+
+    /// One step on the queue that may take the call off the request's
+    /// waiters: it takes the seat it is given when it does.
+    pub(in crate::control) fn look<R>(
+        &mut self,
+        c: &mut Core,
+        step: impl FnOnce(&mut InputQueue, &mut Option<Seat>) -> R,
+    ) -> R {
+        let (request, mut seat) = self.place.take().unzip();
+        let result = step(&mut c.input_queue, &mut seat);
+        self.place = request.zip(seat);
+        result
+    }
 }
 
 impl Drop for Waiter {
     fn drop(&mut self) {
-        let Some(request) = self.request.take() else {
+        let Some((request, seat)) = self.place.take() else {
             return;
         };
         let core = self.core.clone();
@@ -304,7 +341,7 @@ impl Drop for Waiter {
             .spawn(async move |cx| {
                 // The app is shutting down when the context is gone.
                 core.update(cx, |c, cx| {
-                    c.input_queue.detach(request);
+                    c.input_queue.detach(request, seat);
                     cx.notify();
                 })
                 .ok();

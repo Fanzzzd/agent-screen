@@ -43,17 +43,22 @@ pub(super) enum Arm {
     Early(Reply),
 }
 
-/// Run a queued click, key or type call again (`front_queue`): a click for
-/// an element action only while `named` still is what the agent saw.
+pub(in crate::control) use crate::mac::input::RunStop;
+
+/// Run a queued click, key or type call again (`front_queue`), up to `stop`:
+/// a click for an element action only while `named` still is what the agent
+/// saw.
 pub(in crate::control) async fn replay(
     core: &Entity<Core>,
     connection: u64,
     method: agent_screen_model::input_queue::FrontMethod,
     p: &Args<'_>,
     named: Option<crate::mac::ax::Named>,
+    stop: &RunStop,
     cx: &mut AsyncApp,
 ) -> Reply {
     use agent_screen_model::input_queue::FrontMethod;
+    let stop = Some(stop);
     let acted = super::wire::opt_display_id(p);
     let refresh = || {
         if let Some(id) = acted {
@@ -64,9 +69,9 @@ pub(in crate::control) async fn replay(
     // its error says otherwise.
     let arm = match method {
         // Boxed: a click with real_input waits in the Input Queue too.
-        FrontMethod::Click => Box::pin(click_action(core, connection, p, named, cx)).await,
-        FrontMethod::Type => Box::pin(type_action(core, connection, p, cx)).await,
-        FrontMethod::Key => Box::pin(key_action(core, connection, p, cx)).await,
+        FrontMethod::Click => Box::pin(click_action(core, connection, p, named, stop, cx)).await,
+        FrontMethod::Type => Box::pin(type_action(core, connection, p, stop, cx)).await,
+        FrontMethod::Key => Box::pin(key_action(core, connection, p, stop, cx)).await,
     };
     finish_arm(arm.map_err(ControlError::before_input), refresh)
 }
@@ -626,7 +631,7 @@ pub(super) fn note_sent<T>(
     hit: Option<WindowId>,
     cx: &mut AsyncApp,
 ) {
-    if let Some(what) = what.filter(|_| went_out(ended)) {
+    if let Some(what) = sent_by(ended, what) {
         core.update(cx, |c, _| c.note_sent(id, what, hit));
     }
 }
@@ -641,6 +646,11 @@ pub(super) fn going_out(
 ) -> Option<Delivery> {
     what.filter(|what| *what != Sent::Scroll)
         .map(|_| core.update(cx, |c, _| c.navigating(id)))
+}
+
+/// `what`, unless the action that `ended` sent nothing.
+fn sent_by<T>(ended: &Result<T, ControlError>, what: Option<Sent>) -> Option<Sent> {
+    what.filter(|_| went_out(ended))
 }
 
 fn went_out<T>(ended: &Result<T, ControlError>) -> bool {

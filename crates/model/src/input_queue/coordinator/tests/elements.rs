@@ -70,7 +70,7 @@ fn a_joined_click_keeps_the_element_it_was_asked_with() {
     let (mut input, a) = queued();
     let op = element_operation(10, 7, 3, RIGHT);
     let id = submit(&mut input, &a, &op, "Right-click", Some(element_click(5)));
-    let waiters = |input: &InputQueue| input.queue.request(id).unwrap().waiters;
+    let waiters = |input: &InputQueue| input.queue.request(id).unwrap().waiters.count();
     let before = waiters(&input);
     assert_eq!(input.join(&a, &op), Some(id));
     assert_eq!(waiters(&input), before + 1);
@@ -107,4 +107,35 @@ fn a_front_click_releases_its_element_once_it_is_over() {
     assert_eq!(input.drain_retired_element_tokens(), [5]);
     input.end_display(10);
     assert_eq!(input.drain_retired_element_tokens(), [7]);
+}
+
+#[test]
+fn a_front_click_keeps_its_element_until_its_last_run_is_over() {
+    let (mut input, a) = queued();
+    let click = Front {
+        element: Some(5),
+        ..front(FrontMethod::Click, json!({}), 42, "Notes")
+    };
+    let id = input
+        .submit_front(a.clone(), "elementAction 3".into(), "Click".into(), click)
+        .unwrap();
+    let keeps = |input: &mut InputQueue| {
+        assert_eq!(input.front(id).and_then(|f| f.element), Some(5));
+        assert!(input.drain_retired_element_tokens().is_empty());
+    };
+    // A Takeover cuts the first run, and the request waits detached.
+    let mut seat = input.submitter_seat(id);
+    assert!(input.claim_front(id, false, &mut seat).is_some());
+    input.takeover(10, true);
+    input.takeover(10, false);
+    keeps(&mut input);
+    input.requeue_front(id);
+    keeps(&mut input);
+    // A new call runs it, and the agent withdraws it meanwhile.
+    let mut seat = input.attach(id);
+    assert!(input.claim_front(id, false, &mut seat).is_some());
+    input.withdraw(&a, id).unwrap();
+    keeps(&mut input);
+    input.requeue_front(id);
+    assert_eq!(input.drain_retired_element_tokens(), [5]);
 }

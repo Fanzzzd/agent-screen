@@ -301,9 +301,9 @@ async fn route_acting(
 ) -> Option<Reply> {
     if let Some(front_method) = method.front_method() {
         let first = match front_method {
-            FrontMethod::Click => click_action(core, connection, p, None, cx).await,
-            FrontMethod::Type => type_action(core, connection, p, cx).await,
-            FrontMethod::Key => key_action(core, connection, p, cx).await,
+            FrontMethod::Click => click_action(core, connection, p, None, None, cx).await,
+            FrontMethod::Type => type_action(core, connection, p, None, cx).await,
+            FrontMethod::Key => key_action(core, connection, p, None, cx).await,
         };
         let first = finish_arm(first, refresh_acted);
         return Some(

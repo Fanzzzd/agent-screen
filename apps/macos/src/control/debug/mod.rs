@@ -287,13 +287,13 @@ async fn space_methods(
             Ok(json!({ "on": on }))
         }
         // Test hook: how long a call waits for an action the user's front
-        // app blocks before it answers input_pending; 0 restores 30 s.
+        // app blocks before it answers input_pending; 0 restores 30 s. The waiting line shows
+        // halfway through it, as it does without the hook.
         "debugFrontWait" => {
             let ms = cast::ms(p.int("ms").unwrap_or(0));
             super::front_queue::set_wait_for_tests(ms);
-            // The waiting line shows as soon as the call answers.
             core.update(cx, |c, cx| {
-                c.input_queue.set_line_ms_for_tests(ms);
+                c.input_queue.set_line_ms_for_tests(ms.div_ceil(2));
                 cx.notify();
             });
             Ok(json!({ "ms": ms }))

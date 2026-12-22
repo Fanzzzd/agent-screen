@@ -14,11 +14,14 @@ mod coordinator;
 mod enqueue;
 mod grant;
 mod loan;
+mod waiters;
 
 pub use coordinator::{
     Click, Direct, DirectAction, DisplayGeometry, Drag, Front, FrontMethod, Gate, GeometryChange,
     HeldPopup, InputQueue, Look, MenuItem, Plan, WAITING_LINE_MS,
 };
+
+pub use waiters::{Seat, Waiters};
 
 pub const IDLE_MS: u64 = 30_000;
 pub const MAX_REQUESTS: usize = 256;
@@ -73,7 +76,12 @@ pub enum Status {
 impl Request {
     /// Whether any of the agent's calls waits to perform it now.
     pub fn attached(&self) -> bool {
-        self.waiters > 0
+        self.waiters.current() > 0
+    }
+
+    /// A front request that ended, and a call has yet to read how.
+    fn unread(&self) -> bool {
+        self.front && self.waiters.count() > 0 && self.status.terminal()
     }
 
     /// End it while it still waits: nothing of it went out.
@@ -105,8 +113,9 @@ pub struct Request {
     /// How many of the agent's calls wait to perform it now: the call that
     /// asked, a retry of it, an `input_queue wait`. A call that gives up
     /// waiting leaves its request queued, and runnable only while another
-    /// still waits (#342).
-    pub waiters: u32,
+    /// still waits (#342). A front request counts them to its end and past
+    /// it, until each has read how it ended.
+    pub waiters: Waiters,
     /// When, by the queue's clock, the agent asked, the user's approval
     /// came to cover it, its loan started, and its loan ended, so the agent
     /// can tell the user's time from the executor's.
@@ -114,7 +123,8 @@ pub struct Request {
     /// An action refused only because the user's window of the target app
     /// has focus (`enqueue_front`). It needs no grant and never takes the
     /// user's pointer: it runs through the background route once that app
-    /// is no longer in front, while the agent's call waits.
+    /// is no longer in front, and only while one of the agent's calls waits
+    /// for it.
     pub front: bool,
     /// Its target belongs to a Protected App: only the user's Allow covers
     /// it, never a grant the Autonomy Mode opened (ADR 0025).
@@ -134,6 +144,8 @@ pub struct Request {
     /// Whether anything of it was sent before it ended. None until it ends,
     /// and when its run can't tell.
     pub sent: Option<bool>,
+    /// A call read how it ended (`Queue::read_front`), for a front request.
+    pub read: bool,
 }
 
 /// Compact read-only queue summary item exposed to every session (`queue: [...]`, #412).

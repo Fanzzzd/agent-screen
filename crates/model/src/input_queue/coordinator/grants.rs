@@ -357,7 +357,6 @@ impl InputQueue {
             }
             request.is_some()
         });
-        self.driven.retain(|id| requests.request(*id).is_some());
         self.outcomes
             .retain(|id, _| requests.request(*id).is_some());
         self.previews.retain(|id| {
@@ -394,6 +393,14 @@ impl InputQueue {
                     || self.grant_can_hold_popup())
         });
         self.loan_ok.store(ok, Ordering::Relaxed);
+        let queue = &self.queue;
+        self.front_stops.retain(|id, stop| {
+            let goes = queue.front_may_send(*id);
+            if !goes {
+                stop.store(true, Ordering::Release);
+            }
+            goes
+        });
         self.follow_grant();
         stopped || was.is_some() || self.queue.grant().is_some()
     }

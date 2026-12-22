@@ -305,6 +305,12 @@ impl Queue {
     }
 
     pub fn takeover(&mut self, display: DisplayId, user: bool, now: u64) {
+        if user != self.takeovers.contains(&display) {
+            self.requests
+                .values_mut()
+                .filter(|r| r.front && r.owner.display == display)
+                .for_each(|r| r.waiters.outdate());
+        }
         if user {
             let had_visible = self.waiting().any(|r| {
                 r.owner.display == display
@@ -421,8 +427,8 @@ impl Queue {
         }
     }
 
-    /// The call that asked for it is waiting, and its display is not in
-    /// a Takeover.
+    /// A call waits for it, since the last Takeover of its display for a
+    /// front request, and the display is not in one.
     pub fn runnable(&self, r: &Request) -> bool {
         r.status == Status::Queued && r.attached() && !self.takeovers.contains(&r.owner.display)
     }
@@ -516,7 +522,7 @@ impl Queue {
             match r.status {
                 Status::Queued => r.end_unrun(Status::Stopped(why), now),
                 // Its run is in another call: what it sent isn't known.
-                Status::Running => {
+                Status::Running | Status::Stopping(_) => {
                     r.status = Status::Stopped(why);
                     r.times.ended = Some(now);
                 }

@@ -15,7 +15,7 @@ mod desk;
 pub(crate) mod handback;
 mod idle;
 pub(crate) mod source;
-pub(crate) use borrow::{may_borrow, type_keys};
+pub(crate) use borrow::{Cancel, may_borrow, type_keys};
 pub(crate) use handback::return_front_unless;
 pub(in crate::mac) use idle::{commit_posted, prepare_post_idle};
 pub(crate) use idle::{note_posted, tidy_user_idle, user_idle};
@@ -115,7 +115,7 @@ pub(crate) struct BorrowOutcome {
 
 impl Typed {
     /// How many of `total` keys went.
-    fn sent(self, total: usize) -> usize {
+    pub(crate) fn sent(self, total: usize) -> usize {
         match self {
             Self::All => total,
             Self::Halted(sent)

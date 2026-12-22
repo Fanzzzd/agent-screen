@@ -371,14 +371,14 @@ impl Core {
             #[cfg(debug_assertions)]
             crate::mac::cg::clear_user_stage(id);
             crate::web::expire_display(id);
+            if let Some(forwarder) = self.forwarders.get(&id) {
+                forwarder.stop_agent(true);
+            }
             self.input_queue.end_display(id);
             for token in self.input_queue.drain_retired_element_tokens() {
                 crate::loan::release_direct_element(token);
             }
             self.stop_live_flags(id);
-            if let Some(forwarder) = self.forwarders.get(&id) {
-                forwarder.stop_agent(true);
-            }
             super::hooks::release_hold(id);
             super::hooks::forget_display(id);
             stop_recording(id, cx);
@@ -426,7 +426,7 @@ impl Core {
     /// The user took the display over, or handed it back: an agent's
     /// typing or drag in flight stops while they're in control.
     pub(crate) fn stop_agent_input(
-        &self,
+        &mut self,
         id: DisplayId,
         takeover: agent_screen_model::takeover_end::Takeover,
     ) {
@@ -446,9 +446,12 @@ impl Core {
             id,
             serde_json::json!({ "action": if stop { "takeoverStart" } else { "takeoverEnd" } }),
         );
-        if let Some(forwarder) = self.forwarders.get(&id) {
-            forwarder.takeover(takeover);
-        }
+        super::handover::publish_takeover(
+            self.forwarders.get(&id),
+            &mut self.input_queue,
+            id,
+            takeover,
+        );
         if stop {
             super::hooks::release_hold(id);
         }

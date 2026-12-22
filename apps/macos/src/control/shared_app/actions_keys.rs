@@ -11,6 +11,8 @@ use agent_screen_model::shared_app::Watch;
 use agent_screen_model::shared_app::{Front, KeyRoute, TextRoute, key_route, text_route};
 use gpui::AsyncApp;
 use serde_json::{Value, json};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 fn stopped_err(id: DisplayId) -> ControlError {
     ControlError::takeover(format!(
@@ -42,6 +44,59 @@ fn type_text_framing(b: Beside, n: &super::Names) -> (Front, String, &'static st
     }
 }
 
+/// `stopped_err` before anything was written.
+fn stopped_before(id: DisplayId) -> ControlError {
+    stopped_err(id).before_input()
+}
+
+/// When an accessibility write stops: until it, also once the queued
+/// action it is for ended (`Forwarder::for_run`); after it, only for a
+/// Takeover, so the check that gives the user's window its focus again
+/// still runs. Clones share whether a write was attempted.
+#[derive(Clone)]
+struct WriteStop {
+    id: DisplayId,
+    before: crate::mac::input::Forwarder,
+    after: crate::mac::input::Forwarder,
+    attempted: Arc<AtomicBool>,
+}
+
+impl WriteStop {
+    fn new(id: DisplayId, forwarder: &crate::mac::input::Forwarder) -> Self {
+        Self {
+            id,
+            before: forwarder.clone(),
+            after: forwarder.once_sent(),
+            attempted: Arc::default(),
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        if self.attempted.load(Ordering::Acquire) {
+            self.after.agent_stopped()
+        } else {
+            self.before.agent_stopped()
+        }
+    }
+
+    /// The write goes out next, unless it is stopped by now.
+    fn write(&self) {
+        if !self.stopped() {
+            self.attempted.store(true, Ordering::Release);
+        }
+    }
+
+    /// What the agent hears once `stopped`: nothing was sent, or something
+    /// may have been.
+    fn error(&self) -> ControlError {
+        if self.attempted.load(Ordering::Acquire) {
+            stopped_err(self.id)
+        } else {
+            stopped_before(self.id)
+        }
+    }
+}
+
 /// Text into the picked field beside the user's window. `posted` is how
 /// many characters went out as keys before the app came to the front.
 pub(crate) async fn type_text(
@@ -53,7 +108,7 @@ pub(crate) async fn type_text(
     cx: &AsyncApp,
 ) -> Result<Value, ControlError> {
     if forwarder.agent_stopped() {
-        return Err(stopped_err(id));
+        return Err(stopped_before(id));
     }
     let n = names(b);
     let before = match posted {
@@ -86,16 +141,18 @@ pub(crate) async fn type_text(
     };
     let (field, last) = resolve(id, b, cx).await.map_err(&fail)?;
     if forwarder.agent_stopped() {
-        return Err(stopped_err(id));
+        return Err(stopped_before(id));
     }
     let target = b.target;
     let typed = text.to_string();
-    let stop_check = forwarder.clone();
+    let stop = WriteStop::new(id, forwarder);
+    let writes = stop.clone();
     let (result, field, label) = off(cx, move || {
-        let is_stopped = || stop_check.agent_stopped();
-        let stopped_err_worker = || stopped_err(id);
+        let stop = writes;
+        let is_stopped = || stop.stopped();
+        let stopped_err_worker = || stop.error();
         if is_stopped() {
-            return (Ok(Err(WriteError::Stopped)), field, String::new());
+            return (Err(stop.error()), field, String::new());
         }
         if !beside::takes_text(field.get(), target) {
             let label = beside::label(field.get());
@@ -114,7 +171,10 @@ pub(crate) async fn type_text(
             &typed,
             last.as_ref(),
             &is_stopped,
-            || FocusGuard::refresh(&mut guard.borrow_mut(), b),
+            || {
+                FocusGuard::refresh(&mut guard.borrow_mut(), b);
+                stop.write();
+            },
             || {
                 if let Some(g) = guard.borrow().as_ref() {
                     g.check_sync("The text", &is_stopped, &stopped_err_worker)
@@ -128,7 +188,7 @@ pub(crate) async fn type_text(
     .await;
     let selection = match result? {
         Ok(selection) => selection,
-        Err(WriteError::Stopped) => return Err(stopped_err(id)),
+        Err(WriteError::Stopped) => return Err(stop.error()),
         Err(WriteError::Refused(why)) => return Err(fail(why)),
         Err(WriteError::Unverified(why)) => {
             return Err(ControlError::failed(format!(
@@ -136,7 +196,7 @@ pub(crate) async fn type_text(
             )));
         }
     };
-    if forwarder.agent_stopped() {
+    if forwarder.once_sent().agent_stopped() {
         return Err(stopped_err(id));
     }
     keep_selection(id, &field, selection);
@@ -161,7 +221,7 @@ pub(crate) async fn key(
     cx: &AsyncApp,
 ) -> Result<(String, Option<bool>), ControlError> {
     if forwarder.agent_stopped() {
-        return Err(stopped_err(id));
+        return Err(stopped_before(id));
     }
     let route = key_route(Front::OtherFocused, chord);
     if route == KeyRoute::Refuse {
@@ -186,7 +246,7 @@ pub(crate) async fn key(
     }
     let (element, last) = resolve(id, b, cx).await.map_err(&fail)?;
     if forwarder.agent_stopped() {
-        return Err(stopped_err(id));
+        return Err(stopped_before(id));
     }
     let (watcher, before) = match press_watch(id, b, route, &element, forwarder, cx).await? {
         Some((w, before)) => (Some(w), Some(before)),
@@ -194,22 +254,15 @@ pub(crate) async fn key(
     };
     let what_key = format!("The key {name}");
     let what_for_worker = what_key.clone();
-    let stop_check = forwarder.clone();
+    let stop = WriteStop::new(id, forwarder);
+    let writes = stop.clone();
     let (done, element, guard, already_checked) = off(cx, move || {
-        write_key(
-            id,
-            b,
-            route,
-            element,
-            last.as_ref(),
-            &what_for_worker,
-            &stop_check,
-        )
+        write_key(b, route, element, last.as_ref(), &what_for_worker, &writes)
     })
     .await;
     let ((how, selection, answer), label) = match done? {
         Ok(ok) => ok,
-        Err(WriteError::Stopped) => return Err(stopped_err(id)),
+        Err(WriteError::Stopped) => return Err(stop.error()),
         Err(WriteError::Refused(why)) => return Err(fail(why)),
         Err(WriteError::Unverified(why)) => {
             return Err(ControlError::failed(format!(
@@ -219,6 +272,8 @@ pub(crate) async fn key(
             )));
         }
     };
+    // The key went in: what follows it stops only for a Takeover.
+    let forwarder = &forwarder.once_sent();
     if forwarder.agent_stopped() {
         return Err(stopped_err(id));
     }
@@ -276,25 +331,25 @@ async fn press_watch(
     cx: &AsyncApp,
 ) -> Result<Option<(Watcher, Watch)>, ControlError> {
     if forwarder.agent_stopped() {
-        return Err(stopped_err(id));
+        return Err(stopped_before(id));
     }
     let presses = route == KeyRoute::Confirm && press_check() && {
         let e = ax::Sendable(element.get().clone());
         off(cx, move || beside::confirm_acts(e.get())).await
     };
     if forwarder.agent_stopped() {
-        return Err(stopped_err(id));
+        return Err(stopped_before(id));
     }
     if !presses {
         return Ok(None);
     }
     let watcher = Watcher::new(id, b.target, element, cx).await;
     if forwarder.agent_stopped() {
-        return Err(stopped_err(id));
+        return Err(stopped_before(id));
     }
     let before = watcher.read(true, true, cx).await;
     if forwarder.agent_stopped() {
-        return Err(stopped_err(id));
+        return Err(stopped_before(id));
     }
     Ok(Some((watcher, before)))
 }
@@ -309,25 +364,25 @@ type KeyWrite = (
 );
 
 fn write_key(
-    id: DisplayId,
     b: Beside,
     route: KeyRoute,
     element: ax::Sendable,
     last: Option<&Selection>,
     what_for_worker: &str,
-    stop_check: &crate::mac::input::Forwarder,
+    stop: &WriteStop,
 ) -> KeyWrite {
     let target = b.target;
-    let is_stopped = || stop_check.agent_stopped();
-    let stopped_err_worker = || stopped_err(id);
+    let is_stopped = || stop.stopped();
+    let stopped_err_worker = || stop.error();
     if is_stopped() {
-        return (Ok(Err(WriteError::Stopped)), element, None, false);
+        return (Err(stop.error()), element, None, false);
     }
     let e = element.get();
     let label = beside::label(e);
     let guard = std::cell::RefCell::new(None::<FocusGuard>);
     let capture = || {
         FocusGuard::refresh(&mut guard.borrow_mut(), b);
+        stop.write();
     };
     let check_now = || {
         guard
@@ -338,7 +393,9 @@ fn write_key(
     };
     let mut already_checked = false;
     let done = match route {
-        KeyRoute::Confirm => Ok(beside::confirm(e, &is_stopped, capture)
+        // It tries a second action only once the app refused the first, so a
+        // queued action that ended by then stops there.
+        KeyRoute::Confirm => Ok(beside::confirm(e, &|| stop.before.agent_stopped(), capture)
             .map(|(action, answer)| (format!("its {action} action"), None, Some(answer)))),
         KeyRoute::Cancel => {
             already_checked = true;
@@ -400,22 +457,24 @@ async fn tab(
     cx: &AsyncApp,
 ) -> Result<String, Result<ControlError, String>> {
     if forwarder.agent_stopped() {
-        return Err(Ok(stopped_err(id)));
+        return Err(Ok(stopped_before(id)));
     }
     // From what the last click or Tab picked; with nothing picked, from
     // the page's focused element or its start.
     let from = resolve(id, b, cx).await.ok().map(|(e, _)| e);
     if forwarder.agent_stopped() {
-        return Err(Ok(stopped_err(id)));
+        return Err(Ok(stopped_before(id)));
     }
     let target = b.target;
     let what_key = format!("The key {name}");
-    let stop_check = forwarder.clone();
+    let stop = WriteStop::new(id, forwarder);
+    let writes = stop.clone();
     let moved = off(cx, move || {
-        let is_stopped = || stop_check.agent_stopped();
-        let stopped_err_worker = || stopped_err(id);
+        let stop = writes;
+        let is_stopped = || stop.stopped();
+        let stopped_err_worker = || stop.error();
         if is_stopped() {
-            return Ok(Err(WriteError::Stopped));
+            return Err(stop.error());
         }
         let guard = std::cell::RefCell::new(None::<FocusGuard>);
         let check_now = || {
@@ -432,6 +491,7 @@ async fn tab(
             &is_stopped,
             || {
                 FocusGuard::refresh(&mut guard.borrow_mut(), b);
+                stop.write();
             },
             check_now,
         )? {
@@ -455,7 +515,7 @@ async fn tab(
     .await;
     let (element, label, point) = match moved.map_err(Ok)? {
         Ok(ok) => ok,
-        Err(WriteError::Stopped) => return Err(Ok(stopped_err(id))),
+        Err(WriteError::Stopped) => return Err(Ok(stop.error())),
         Err(WriteError::Refused(why)) => return Err(Err(why)),
         Err(WriteError::Unverified(why)) => {
             let n = names(b);
@@ -466,7 +526,7 @@ async fn tab(
             ))));
         }
     };
-    if forwarder.agent_stopped() {
+    if forwarder.once_sent().agent_stopped() {
         return Err(Ok(stopped_err(id)));
     }
     PICKED.with(|p| {
@@ -488,3 +548,6 @@ async fn tab(
         which = if forward { "next" } else { "previous" },
     ))
 }
+
+#[cfg(test)]
+mod tests;

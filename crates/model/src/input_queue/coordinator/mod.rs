@@ -28,8 +28,11 @@ use core::sync::atomic::AtomicBool;
 use serde_json::Value;
 
 pub(super) const EXECUTOR_AVAILABLE: bool = true;
-/// How long a front request waits before the display's card says so.
-pub const WAITING_LINE_MS: u64 = 30_000;
+/// How long a front request waits before the display's card says so, with
+/// "Let the agent continue". It runs only while a call waits for it, so the
+/// line shows halfway through a click's, key's or type's 30 s wait, as
+/// `HANDS_LINE_MS` is half of a real click's 60 s.
+pub const WAITING_LINE_MS: u64 = 15_000;
 const REASON_CHARS: usize = 300;
 const OPERATION_CHARS: usize = 2048;
 
@@ -151,11 +154,12 @@ pub struct InputQueue {
     waiting_shown: usize,
     /// Front requests `preview_waiting` made, shown as waiting at once.
     previews: BTreeSet<RequestId>,
-    /// Front requests a background run drives once their call returned
-    /// `input_pending`, and what each run came to, kept until a call
-    /// reads it.
-    driven: BTreeSet<RequestId>,
+    /// What each ended front request came to, kept until every call that
+    /// waits for it has read it (`read_front`).
     outcomes: BTreeMap<RequestId, Outcome>,
+    /// Whether each running front request must send no more
+    /// (`claim_front`). The input thread reads it before every event.
+    front_stops: BTreeMap<RequestId, Arc<AtomicBool>>,
     /// The front hold going on, if any (`crate::front_hold`).
     hold: Option<front_hold::Hold>,
     /// How long a front request waits before its display's card says so:
@@ -169,7 +173,7 @@ pub struct InputQueue {
     pub hands_preview: BTreeSet<DisplayId>,
 }
 
-/// What a front request's background run came to: the reply's result, or
+/// What a front request's run came to: the reply's result, or
 /// its error's code and message.
 pub(super) type Outcome = Result<serde_json::Map<String, Value>, (&'static str, String)>;
 
@@ -482,8 +486,8 @@ impl InputQueue {
             retired_element_tokens: Vec::new(),
             waiting_shown: 0,
             previews: BTreeSet::new(),
-            driven: BTreeSet::new(),
             outcomes: BTreeMap::new(),
+            front_stops: BTreeMap::new(),
             hold: None,
             line_ms: WAITING_LINE_MS,
             waiting_on: None,

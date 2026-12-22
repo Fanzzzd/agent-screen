@@ -3,6 +3,7 @@ use super::focus::{
     display_id_of, gate_blocks, key_window_now_checked, prepare_wake_and_focus_with,
     run_background_wake_with, title_bar_point,
 };
+use super::hand_back::TakenBy;
 pub(super) use super::routing::keys_on_display;
 use super::routing::{Hit, hits};
 #[cfg(test)]
@@ -19,6 +20,7 @@ use agent_screen_model::app_turn::What;
 use agent_screen_model::key_window::{
     AppWindow, Focus, KeyTarget, KeyWindow, PostGate, remote_stream_front_safe,
 };
+use agent_screen_model::shared_app;
 use objc2_core_graphics::{CGEvent, CGEventFlags, CGEventType};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -33,7 +35,7 @@ fn focus_read_fails_test() -> bool {
 }
 
 impl Worker {
-    /// Make `target` the window keys go to, without raising it.
+    /// Make `target` the window the user's keys go to, without raising it.
     ///
     /// Focused before, it is focused again once the system's front app has
     /// changed since: the change, even a moment's while another app starts,
@@ -50,7 +52,8 @@ impl Worker {
     /// `focus`, with `wake` false where a click there would get in the way,
     /// as in a drag by the title bar.
     pub(super) fn focus_waking(&mut self, target: WindowTarget, wake: bool) {
-        let _ = self.focus_waking_checked(target, target, wake, Stops::flag(&|| false));
+        let _ =
+            self.focus_waking_checked(target, target, wake, TakenBy::User, Stops::flag(&|| false));
     }
 
     pub(super) fn focus_waking_checked(
@@ -58,6 +61,7 @@ impl Worker {
         target: WindowTarget,
         host: WindowTarget,
         wake: bool,
+        by: TakenBy,
         stops: Stops<'_>,
     ) -> WakeOutcome {
         let stopped = stops.full;
@@ -90,7 +94,7 @@ impl Worker {
                 other.window_id
             );
             if !on_agent_display(other.window_id) {
-                self.remember(other);
+                self.remember(other, by);
             }
             // A focus record doesn't make another window of an app in the
             // background key again; a click does.
@@ -101,7 +105,7 @@ impl Worker {
         // Nor while the app names any window key, the target included:
         // AppKit in the app would take it for its app's activation (#273).
         // Nor where the read failed: the app may have a key window.
-        let record = agent_screen_model::shared_app::focus_record_needed(before, answered);
+        let record = shared_app::focus_record_needed(before, answered);
         // A window of an app in the background becomes key on a click and
         // drops that click: a new window, or any once the front app has
         // changed. Spend one where nothing is pressed, unless it had one
@@ -234,113 +238,6 @@ impl Worker {
             title,
         });
         self.focused_at = None;
-    }
-
-    /// The user's window of an app to hand key focus back to: the latest,
-    /// one per app.
-    pub(super) fn remember(&mut self, window: WindowTarget) {
-        self.restore.retain(|(w, _)| w.pid != window.pid);
-        self.restore.push((window, 0));
-    }
-
-    /// Hand key focus back to the user's window the agent's keys took it
-    /// from. The agent's window is focused again on its next keys.
-    pub(super) fn restore_focus(&mut self, stopped: &std::sync::atomic::AtomicBool) {
-        use agent_screen_model::shared_app::{
-            HAND_BACK_RETRY_MS, HandBack, after_hand_back, hand_back,
-        };
-        use std::sync::atomic::Ordering;
-        self.retry_at = None;
-        if stopped.load(Ordering::Acquire) {
-            return;
-        }
-        for (window, failures) in std::mem::take(&mut self.restore) {
-            if stopped.load(Ordering::Acquire) {
-                self.restore.push((window, failures));
-                self.retry_at = None;
-                continue;
-            }
-            // Not in the middle of another display's input to the app:
-            // after its turn, or on the next hand-back.
-            if !crate::mac::app_turn::take_while(window.pid, What::Keys, || {
-                !stopped.load(Ordering::Acquire)
-            }) {
-                self.restore.push((window, failures));
-                if !stopped.load(Ordering::Acquire) {
-                    self.retry_at =
-                        Some(Instant::now() + Duration::from_millis(HAND_BACK_RETRY_MS));
-                }
-                continue;
-            }
-            if stopped.load(Ordering::Acquire) {
-                self.restore.push((window, failures));
-                self.retry_at = None;
-                continue;
-            }
-            let now = crate::mac::ax::focused_window_id(window.pid);
-            // The window the agent's keys and clicks went to, in that app.
-            let agent = self
-                .focused
-                .target()
-                .filter(|f| f.pid == window.pid && f.window_id != window.window_id);
-            let agent_main = agent
-                .filter(|f| on_agent_display(f.window_id))
-                .and_then(crate::mac::ax::is_main)
-                .unwrap_or(false);
-            tracing::debug!(
-                "input: hand-back to {window:?}: focused {now:?}, agent's window {agent:?} main {agent_main}"
-            );
-            let step = hand_back(
-                window.window_id,
-                now,
-                now.is_some_and(on_agent_display),
-                agent_main,
-            );
-            // Still the user's, as when an action that will take it is
-            // still running: keep it for that action's hand-back. Or the
-            // app didn't answer in time, as under load: try again on the
-            // next hand-back rather than lose the user's window. A window
-            // the user picked since is left alone.
-            //
-            // Otherwise the agent's window is key: a focus record would
-            // move nothing and only tell the app it became active (#273).
-            // Make the user's window main through accessibility, as their
-            // click would, so switching back to the app lands in it.
-            let written = step == HandBack::Restore
-                && !stopped.load(Ordering::Acquire)
-                && {
-                    let main =
-                        crate::mac::ax::make_main_if(window, || !stopped.load(Ordering::Acquire));
-                    tracing::debug!(
-                        "input: focus back to {window:?} from {now:?}: made main through accessibility {main}, focused now {:?}",
-                        crate::mac::ax::focused_window_id(window.pid)
-                    );
-                    main
-                };
-            if stopped.load(Ordering::Acquire) {
-                if !written {
-                    self.restore.push((window, failures));
-                }
-                self.retry_at = None;
-                continue;
-            }
-            match after_hand_back(step, written, failures) {
-                Some(failures) => {
-                    if failures > 0 {
-                        tracing::debug!(
-                            "input: hand-back to {window:?} failed {failures} times; again in {HAND_BACK_RETRY_MS} ms"
-                        );
-                        self.retry_at =
-                            Some(Instant::now() + Duration::from_millis(HAND_BACK_RETRY_MS));
-                    }
-                    self.restore.push((window, failures));
-                }
-                None if step != HandBack::Leave && !written => {
-                    tracing::warn!("input: gave up handing focus back to {window:?}");
-                }
-                None => {}
-            }
-        }
     }
 
     /// A key the user types in the Viewer. The app may have moved its key
@@ -556,8 +453,10 @@ impl Worker {
         )
     }
 
+    /// `focus_something_waking_checked` for the user's keys.
     fn focus_something(&mut self, within: Rect) -> Option<()> {
-        (self.focus_something_waking_checked(within, true, None, &|| false) == KeyPrep::Ready)
+        (self.focus_something_waking_checked(within, true, None, TakenBy::User, &|| false)
+            == KeyPrep::Ready)
             .then_some(())
     }
 
@@ -566,6 +465,7 @@ impl Worker {
         within: Rect,
         wake: bool,
         gate: Option<PostGate>,
+        by: TakenBy,
         stopped: &dyn Fn() -> bool,
     ) -> KeyPrep {
         if stopped() {
@@ -623,7 +523,13 @@ impl Worker {
             },
             |worker| worker.wake_panel_checked(target, stopped),
             |worker| {
-                worker.focus_waking_checked(target.target, target.host, wake, Stops::flag(stopped))
+                worker.focus_waking_checked(
+                    target.target,
+                    target.host,
+                    wake,
+                    by,
+                    Stops::flag(stopped),
+                )
             },
             |worker| worker.keys_reach_checked(target.target, target.host, stopped),
         )

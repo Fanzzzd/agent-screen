@@ -388,6 +388,8 @@ impl PointerClick<'_> {
                 ),
             ));
         }
+        // The press went in: what follows it stops only for a Takeover.
+        let forwarder = &forwarder.once_sent();
         let what_pressed = format!("The press on \"{label}\"");
         let watch = match (&watcher, before) {
             (Some(w), Some(before)) => Some(w.after(before, forwarder, cx)),

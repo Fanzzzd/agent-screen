@@ -7,7 +7,9 @@
 //! - A front request: with the Electron harness in front, its user window
 //!   key, a plain key for its agent window waits; at rest Agent Screen
 //!   starts the front hold itself, the key reaches the agent's page, and
-//!   the harness is in front again. With `composing` set it waits.
+//!   the harness is in front again. With `composing` set it waits. Once
+//!   its call answered `input_pending`, Auto starts no hold for it, until
+//!   the same call waits for it again (#698).
 //!
 //! The second part needs an Electron.app (`target/e2e/Electron.app`, or
 //! `E2E_ELECTRON`) and is skipped without one, saying so.
@@ -314,6 +316,43 @@ fn front_request(control: &Control, id: &Value) -> Result<()> {
             && agent_key(&lines(&log), "y")
             && started.elapsed().as_millis() >= 2400,
         format!("{reply:?} early {ran_early}"),
+    );
+    detached(control, &log, &pid, &key)
+}
+
+/// A front request no call waits for (#698): Auto starts no hold for it
+/// until the same call waits again.
+fn detached(
+    control: &Control,
+    log: &std::path::Path,
+    pid: &str,
+    key: &impl Fn(&str) -> Result<Value>,
+) -> Result<()> {
+    // The user composes until the call has answered, then rests.
+    control.call(
+        "debugActivity",
+        json!({ "idleMs": 9000, "composing": true }),
+    )?;
+    control.call("debugFrontWait", json!({ "ms": 1500 }))?;
+    let pending = key("z");
+    control.call("debugFrontWait", json!({ "ms": 0 }))?;
+    control.call("debugActivity", json!({ "composing": false }))?;
+    sleep_ms(2500);
+    check(
+        "after input_pending, Auto runs nothing that no call waits for",
+        pending
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("input_pending"))
+            && !agent_key(&lines(log), "z")
+            && probe(&["frontpid"])?.trim() == pid,
+        format!("{pending:?} log {:?}", lines(log)),
+    );
+    let reply = key("z");
+    sleep_ms(800);
+    check(
+        "the same call again waits for it, and Auto runs it",
+        reply.is_ok() && agent_key(&lines(log), "z"),
+        format!("{reply:?} log {:?}", lines(log)),
     );
     Ok(())
 }

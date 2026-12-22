@@ -11,6 +11,7 @@ mod app;
 mod approvals;
 mod elements;
 mod execution;
+mod front_runs;
 mod protected_apps;
 mod sent;
 
@@ -56,6 +57,12 @@ use gate::{protect, set_mode};
 
 fn queue() -> InputQueue {
     InputQueue::new(gate::THREAD)
+}
+
+/// A call that joined since the last Takeover stops waiting.
+fn leave(input: &mut InputQueue, id: RequestId) {
+    let seat = input.queue.seat(id).unwrap();
+    input.detach(id, seat);
 }
 
 fn owner(connection: u64) -> model::Owner {

@@ -2,17 +2,18 @@
 
 use super::super::Params;
 use super::keyboard::{app_turns, keys_allowed, keys_refused};
-use super::stopped_input;
+use super::{RunStop, stopped_input};
 use crate::control::off;
 use crate::control::server::ControlError;
 use crate::control::ui_bridge::sync_glow;
 use crate::core::Core;
 use crate::keychord::KeyChord;
 use crate::mac::{app, cg};
-use crate::model::DisplayId;
+use crate::model::{Display, DisplayId};
 use agent_screen_model::autonomy;
 use gpui::{AsyncApp, Entity};
 use serde_json::json;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Keys through the user's input method (ADR 0008). The display says the
@@ -23,20 +24,53 @@ pub(in crate::control::agent) async fn through_input_method(
     id: DisplayId,
     keys: Vec<KeyChord>,
     source: Option<String>,
+    stop: Option<&RunStop>,
     cx: &mut AsyncApp,
 ) -> Result<Params, ControlError> {
-    let forwarder = core.update(cx, |c, _| c.forwarder(id));
+    let ready = ready(core, id, keys.len(), stop, cx).await?;
+    ready.type_keys(keys, source, cx).await
+}
+
+/// Why keys were refused before any of them went out. Its error says that
+/// nothing was sent.
+struct Unsent(ControlError);
+
+impl From<ControlError> for Unsent {
+    fn from(error: ControlError) -> Self {
+        Self(error.before_input())
+    }
+}
+
+impl From<Unsent> for ControlError {
+    fn from(unsent: Unsent) -> Self {
+        unsent.0
+    }
+}
+
+/// Waits until `count` keys may borrow the user's keyboard, and refuses them
+/// if they may not.
+async fn ready<'a>(
+    core: &'a Entity<Core>,
+    id: DisplayId,
+    count: usize,
+    stop: Option<&RunStop>,
+    cx: &mut AsyncApp,
+) -> Result<Ready<'a>, Unsent> {
+    let forwarder = core
+        .update(cx, |c, _| c.forwarder(id))
+        .for_run(stop)
+        .until_takeover();
     let bounds = cg::display_bounds(id);
     let _ = keys_allowed(core, id, &forwarder, bounds, cx).await?;
     let Some((target, host)) = forwarder.keys_focus(bounds).await else {
         if forwarder.agent_stopped() {
             forwarder.keys_done().await;
-            return Err(stopped_input(id, "the keys", false));
+            return Err(stopped_input(id, "the keys", false).into());
         }
         // Busy first: every forwarder job, `keys_done` too, clears it.
         let error = keys_refused(core, &forwarder, id, cx).await;
         forwarder.keys_done().await;
-        return Err(error);
+        return Err(error.into());
     };
     let run = Borrowing {
         core,
@@ -57,7 +91,7 @@ pub(in crate::control::agent) async fn through_input_method(
         && let Err(e) = run.after_wait(cx).await
     {
         run.forwarder.keys_done().await;
-        return Err(e);
+        return Err(e.into());
     }
     // The app's turn from here to the last key (ADR 0030), taken after
     // the wait for quiet hands so other sessions don't wait on it.
@@ -66,7 +100,7 @@ pub(in crate::control::agent) async fn through_input_method(
         Ok(turns) => turns,
         Err(stop) => {
             run.forwarder.keys_done().await;
-            return Err(stop);
+            return Err(stop.into());
         }
     };
     let current = run.forwarder.keys_target(bounds).await;
@@ -74,25 +108,37 @@ pub(in crate::control::agent) async fn through_input_method(
         if current.is_none() && !run.forwarder.agent_stopped() {
             let error = keys_refused(core, &run.forwarder, id, cx).await;
             run.forwarder.keys_done().await;
-            return Err(error);
+            return Err(error.into());
         }
         let was_stopped = run.forwarder.agent_stopped();
         run.forwarder.keys_done().await;
         if was_stopped {
-            return Err(stopped_input(id, "the keys", false));
+            return Err(stopped_input(id, "the keys", false).into());
         }
         return Err(ControlError::failed(
             "the window that would take the keys changed while they waited for the app's turn, so nothing was typed. Take a screenshot and try again",
-        ));
+        )
+        .into());
     }
     // The user may have changed the mode meanwhile.
     let mode = autonomy::for_target(crate::autonomy::mode(), protected);
     // Refused before the glow shows: no flash for a call that sends nothing.
-    if let Err(why) = crate::mac::ime::may_borrow(keys.len(), mode) {
+    if let Err(refused) = may_borrow(count, mode) {
         run.forwarder.keys_done().await;
-        return Err(ControlError::failed(why));
+        return Err(refused);
     }
-    run.type_keys(turns, keys, source, mode, cx).await
+    Ok(Ready { run, turns, mode })
+}
+
+fn may_borrow(count: usize, mode: autonomy::Mode) -> Result<(), Unsent> {
+    crate::mac::ime::may_borrow(count, mode).map_err(|why| ControlError::failed(why).into())
+}
+
+/// Keys that may go out: their run, with the app's turn held for it.
+struct Ready<'a> {
+    run: Borrowing<'a>,
+    turns: Vec<crate::mac::app_turn::Held>,
+    mode: autonomy::Mode,
 }
 
 struct Borrowing<'a> {
@@ -106,16 +152,7 @@ struct Borrowing<'a> {
 impl Borrowing<'_> {
     async fn after_wait(&self, cx: &mut AsyncApp) -> Result<(), ControlError> {
         let (core, id, forwarder, bounds) = (self.core, self.id, &self.forwarder, self.bounds);
-        let gone = core.read_with(cx, |c, _| {
-            c.displays
-                .get(id)
-                .is_none_or(|d| d.takeover || !d.is_live())
-        });
-        if gone {
-            return Err(ControlError::takeover(format!(
-                "the user took over display {id} or it ended while the keys waited for their hands to rest. Call wait_for_control to wait until they hand it back."
-            )));
-        }
+        core.read_with(cx, |c, _| still_the_agents(c.displays.get(id), id))?;
         let _ = keys_allowed(core, id, forwarder, bounds, cx).await?;
         let current = forwarder.keys_target(bounds).await;
         if current != Some(self.target) {
@@ -141,16 +178,26 @@ impl Borrowing<'_> {
             cx.notify();
         });
     }
+}
 
+/// Whether the agent still has display `id` once the user's hands rested.
+fn still_the_agents<H>(display: Option<&Display<H>>, id: DisplayId) -> Result<(), ControlError> {
+    match display {
+        Some(d) if !d.takeover && d.is_live() => Ok(()),
+        _ => Err(stopped_input(id, "the keys", false)),
+    }
+}
+
+impl Ready<'_> {
     async fn type_keys(
-        &self,
-        turns: Vec<crate::mac::app_turn::Held>,
+        self,
         keys: Vec<KeyChord>,
         source: Option<String>,
-        mode: autonomy::Mode,
         cx: &mut AsyncApp,
     ) -> Result<Params, ControlError> {
-        let (core, id, forwarder, target) = (self.core, self.id, &self.forwarder, self.target);
+        let Self { run, turns, mode } = self;
+        let (core, id, forwarder, target) = (run.core, run.id, &run.forwarder, run.target);
+        let taken_over = || forwarder.once_sent().agent_stopped();
         // Calls can overlap, and one that loses the session's input lock
         // returns while another types: each returns only its own borrow, so
         // the glow stays while any runs. The worker holds `borrow` until it
@@ -168,33 +215,31 @@ impl Borrowing<'_> {
         }
         if !sync_glow(cx) {
             drop(borrow);
-            self.give_back(cx);
+            run.give_back(cx);
             sync_glow(cx);
-            if !forwarder.agent_stopped() {
+            if !taken_over() {
                 forwarder.keys_done().await;
             }
             return Err(ControlError::failed(
                 "Agent Screen couldn't show the red glow on the user's screens, which must show while their keyboard is borrowed, so nothing was typed",
-            ));
+            )
+            .before_input());
         }
         let total = keys.len();
         if forwarder.agent_stopped() {
             drop(borrow);
             drop(turns);
-            self.give_back(cx);
+            run.give_back(cx);
             sync_glow(cx);
+            if !taken_over() {
+                forwarder.keys_done().await;
+            }
             return Err(stopped_input(id, "the keys", false));
         }
-        let waker = forwarder.clone();
-        let wake = move |extra_stop: std::sync::Arc<dyn Fn() -> bool + Send + Sync>| {
-            if waker.agent_stopped() || extra_stop() {
-                return;
-            }
-            if let Some(bounds) = cg::window_bounds(target.window_id) {
-                futures::executor::block_on(waker.wake_now_if(target, bounds, extra_stop));
-            }
-        };
-        let stop_ime = forwarder.clone();
+        let wake = waker(forwarder.clone(), target, move || {
+            cg::window_bounds(target.window_id)
+        });
+        let cancel = cancel(forwarder);
         let typed = cx
             .background_executor()
             .spawn(async move {
@@ -204,27 +249,47 @@ impl Borrowing<'_> {
                     source.as_deref(),
                     wake,
                     mode,
-                    move || stop_ime.agent_stopped(),
+                    cancel,
                 );
                 drop(borrow);
                 typed
             })
             .await;
         drop(turns);
-        self.give_back(cx);
+        run.give_back(cx);
         sync_glow(cx);
-        if !forwarder.agent_stopped()
-            && !matches!(
-                typed,
-                Ok(crate::mac::ime::BorrowOutcome {
-                    typed: crate::mac::ime::Typed::Cancelled(_),
-                    ..
-                })
-            )
-        {
+        if !taken_over() {
             forwarder.keys_done().await;
         }
-        borrow_reply(typed, id, total, forwarder.agent_stopped())
+        // Keys that all went in count, also when the agent withdrew them.
+        borrow_reply(typed, id, total, taken_over())
+    }
+}
+
+/// What ends the borrow of `forwarder`'s keys: a Takeover since the call
+/// came, also one handed back by now, or the end of the queued action they
+/// are for (`Forwarder::for_run`).
+fn cancel(forwarder: &crate::mac::input::Forwarder) -> crate::mac::ime::Cancel {
+    let (run, display) = (forwarder.clone(), forwarder.once_sent());
+    crate::mac::ime::Cancel {
+        cancelled: Arc::new(move || run.agent_stopped()),
+        taken_over: Arc::new(move || display.agent_stopped()),
+    }
+}
+
+/// The wake click of a borrow, which `cancel`'s stop keeps from going out.
+fn waker(
+    forwarder: crate::mac::input::Forwarder,
+    target: crate::model::WindowTarget,
+    bounds: impl FnOnce() -> Option<crate::model::Rect>,
+) -> impl FnOnce(Arc<dyn Fn() -> bool + Send + Sync>) {
+    move |extra_stop| {
+        if forwarder.agent_stopped() || extra_stop() {
+            return;
+        }
+        if let Some(bounds) = bounds() {
+            futures::executor::block_on(forwarder.wake_now_if(target, bounds, extra_stop));
+        }
     }
 }
 
@@ -250,7 +315,8 @@ fn borrow_reply(
             };
             Err(ControlError::takeover(format!(
                 "the user took over display {id} after {sent} of {total} keys, so the input method stopped{suffix}. Call wait_for_control, then take a screenshot before you type the rest."
-            )))
+            ))
+            .with_sent(true))
         }
         Ok(outcome) => match borrow_stopped(outcome, total) {
             None if stopped => {
@@ -261,7 +327,8 @@ fn borrow_reply(
                 };
                 Err(ControlError::takeover(format!(
                     "the user took over display {id} as the {total} keys finished, so the input method stopped{suffix}. Call wait_for_control, then take a screenshot before continuing."
-                )))
+                ))
+                .with_sent(true))
             }
             None => {
                 let mut params = Params::new();
@@ -273,9 +340,12 @@ fn borrow_reply(
                 }
                 Ok(params)
             }
+            Some(why) if outcome.typed.sent(total) == 0 => {
+                Err(ControlError::failed(why).before_input())
+            }
             Some(why) => Err(ControlError::failed(why)),
         },
-        Err(reason) => Err(ControlError::failed(reason)),
+        Err(reason) => Err(ControlError::failed(reason).before_input()),
     }
 }
 
@@ -361,3 +431,6 @@ async fn borrow_wait(mode: autonomy::Mode, cx: &mut AsyncApp) -> bool {
             .await;
     }
 }
+
+#[cfg(test)]
+mod tests;

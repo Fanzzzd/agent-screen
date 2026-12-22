@@ -191,7 +191,7 @@ fn on_stage_or_waiting(
             |c, _| json!({ "line": crate::ui::status::turn_line(c, id) }),
         )));
     }
-    // An action that has waited 30 s for the user to leave an app, as
+    // An action that has waited 15 s for the user to leave an app, as
     // its display's card and the Viewer header say. It never runs.
     if surface == "waiting-line" {
         usable(core, connection, p, id, None, cx)?;
@@ -231,8 +231,8 @@ fn submit_preview(
             .input_queue
             .submit(owner, op, reason.into(), plan)
             .map_err(ControlError::invalid)?;
-        if detach {
-            c.input_queue.detach(request);
+        if detach && let Some(seat) = c.input_queue.submitter_seat(request) {
+            c.input_queue.detach(request, seat);
         }
         cx.notify();
         Ok(())
@@ -411,7 +411,9 @@ fn preview_drags(
                 Some(first),
             )
             .map_err(ControlError::invalid)?;
-        c.input_queue.detach(request);
+        if let Some(seat) = c.input_queue.submitter_seat(request) {
+            c.input_queue.detach(request, seat);
+        }
         crate::ui::cards::help::preview_steps(plans.map(|plan| (id, plan)).collect());
         cx.notify();
         Ok(())

@@ -532,7 +532,6 @@ impl Core {
             match effect {
                 Effect::Takeover { display, takeover } => {
                     let on = takeover.on;
-                    self.input_queue.takeover(display, on);
                     if !on {
                         // The user may have gone anywhere in its windows.
                         // Said before the agent's input goes on.
@@ -568,6 +567,21 @@ impl Core {
             cx.notify();
         }
     }
+}
+
+/// Tell display `id`'s input of a Takeover's start or end, then the queue. The
+/// queue stops the runs of the display's actions, and a run that sees its
+/// stop reads right then whether a Takeover caused it.
+pub(super) fn publish_takeover(
+    forwarder: Option<&crate::mac::input::Forwarder>,
+    queue: &mut agent_screen_model::input_queue::InputQueue,
+    id: DisplayId,
+    takeover: agent_screen_model::takeover_end::Takeover,
+) {
+    if let Some(forwarder) = forwarder {
+        forwarder.takeover(takeover);
+    }
+    queue.takeover(id, takeover.on);
 }
 
 struct ReturnCtx {
@@ -711,3 +725,6 @@ async fn run_one_handover_return(
     }
     TargetStep::Done
 }
+
+#[cfg(test)]
+mod takeover_tests;

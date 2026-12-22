@@ -2,6 +2,7 @@ use super::focus::{
     KeyDelivery, KeyPrep, Stops, WakeKind, deliver_guarded_key_with, stream_keys_with,
 };
 use super::forwarder::Forwarder;
+use super::hand_back::TakenBy;
 use super::held_chord::HeldChord;
 use super::readback::{ReadbackOutcome, wait_readback_with};
 use super::stamping::{character_events, deliver_guarded, key_event, post_now};
@@ -53,9 +54,16 @@ impl Forwarder {
     /// when no window on the display can take the text.
     pub(crate) async fn type_text(&self, text: String, within: Rect, gate: PostGate) -> Sent {
         let stopped = self.stopped.clone();
+        let taken_over = self.taken_over();
         self.run(move |w| {
-            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
-            match w.focus_something_waking_checked(within, true, Some(gate), &is_stopped) {
+            let is_stopped = || stopped.is_set();
+            match w.focus_something_waking_checked(
+                within,
+                true,
+                Some(gate),
+                TakenBy::Agent,
+                &is_stopped,
+            ) {
                 KeyPrep::Ready => {}
                 KeyPrep::Regate => return Sent::Fronted(0),
                 KeyPrep::Unavailable => return Sent::Nowhere,
@@ -127,7 +135,7 @@ impl Forwarder {
                 let outcome = wait_readback_with(
                     &text,
                     &before,
-                    || stopped.load(std::sync::atomic::Ordering::Relaxed),
+                    || taken_over.is_set(),
                     || started.elapsed(),
                     |budget| {
                         crate::mac::ax::try_string_attribute_with_timeout(&field, "AXValue", budget)
@@ -166,7 +174,7 @@ impl Forwarder {
                 tracing::debug!(
                     "input: pid {pid}'s user window {id} has focus; handing it back after"
                 );
-                w.remember(WindowTarget { pid, window_id: id });
+                w.remember(WindowTarget { pid, window_id: id }, TakenBy::Agent);
             } else {
                 tracing::debug!(
                     "input: pid {pid}'s focused window {focused:?} isn't the user's; nothing to hand back"
@@ -180,7 +188,7 @@ impl Forwarder {
     /// [`Self::keys_done`]: the agent's keys meanwhile used up an earlier
     /// note of it.
     pub(crate) async fn remember_window(&self, window: WindowTarget) {
-        self.run(move |w| w.remember(window)).await;
+        self.run(move |w| w.remember(window, TakenBy::Agent)).await;
     }
 
     /// Send keys to `target` from now on, as a click on it would.
@@ -192,7 +200,7 @@ impl Forwarder {
     pub(crate) fn wake(&self, target: WindowTarget, bounds: Rect) {
         let stopped = self.stopped.clone();
         self.send(move |w| {
-            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            let is_stopped = || stopped.is_set();
             if is_stopped() {
                 return;
             }
@@ -216,7 +224,7 @@ impl Forwarder {
         self.run(move |w| {
             // `extra_stop` asks WindowServer, so it stays out of every wait
             // for an App Turn, the wake click's own included.
-            let flagged = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            let flagged = || stopped.is_set();
             let is_stopped = || flagged() || extra_stop();
             if is_stopped() {
                 return;
@@ -246,7 +254,7 @@ impl Forwarder {
     ) {
         let stopped = self.stopped.clone();
         self.run(move |w| {
-            let flagged = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            let flagged = || stopped.is_set();
             let is_stopped = || flagged() || !still_valid();
             if is_stopped() {
                 return;
@@ -256,7 +264,7 @@ impl Forwarder {
                     flagged: &flagged,
                     full: &is_stopped,
                 };
-                let _ = w.focus_waking_checked(target, target, true, stops);
+                let _ = w.focus_waking_checked(target, target, true, TakenBy::Agent, stops);
             }
         })
         .await;
@@ -278,13 +286,19 @@ impl Forwarder {
         self.run(move |w| {
             // A takeover since the agent asked: no key goes down. The caller
             // reads `agent_stopped`.
-            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            let is_stopped = || stopped.is_set();
             if is_stopped() {
                 w.refused = None;
                 w.lost = None;
                 return None;
             }
-            match w.focus_something_waking_checked(within, true, Some(gate), &is_stopped) {
+            match w.focus_something_waking_checked(
+                within,
+                true,
+                Some(gate),
+                TakenBy::Agent,
+                &is_stopped,
+            ) {
                 KeyPrep::Ready => {}
                 KeyPrep::Regate => {
                     w.refused = None;
@@ -321,15 +335,15 @@ impl Forwarder {
     /// The user left the Viewer: hand focus back to their window in a
     /// shared app, if keys typed there took it.
     pub(crate) fn hand_back(&self) {
-        let stopped = self.stopped.clone();
-        self.send(move |w| w.restore_focus(&stopped));
+        let taken_over = self.taken_over().until_takeover();
+        self.send(move |w| w.restore_focus(&taken_over));
     }
 
     /// Done with keys for now: hand focus back to the user's window in a
     /// shared app, if the agent's keys took it.
     pub(crate) async fn keys_done(&self) {
-        let stopped = self.stopped.clone();
-        self.run(move |w| w.restore_focus(&stopped)).await;
+        let taken_over = self.taken_over().until_takeover();
+        self.run(move |w| w.restore_focus(&taken_over)).await;
     }
 
     /// Mark the keyboard target lost (`Lost(Left)`) if it is `target`, as when
@@ -365,13 +379,14 @@ impl Forwarder {
     pub(crate) async fn keys_focus(&self, within: Rect) -> Option<(WindowTarget, WindowTarget)> {
         let stopped = self.stopped.clone();
         self.run(move |w| {
-            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            let is_stopped = || stopped.is_set();
             if is_stopped() {
                 return None;
             }
             // No wake: its click would count as the user's input and stop
             // the borrow, which brings the app to the front itself.
-            if w.focus_something_waking_checked(within, false, None, &is_stopped) != KeyPrep::Ready
+            if w.focus_something_waking_checked(within, false, None, TakenBy::Agent, &is_stopped)
+                != KeyPrep::Ready
             {
                 return None;
             }
@@ -403,8 +418,14 @@ impl Forwarder {
     ) -> Option<i64> {
         let stopped = self.stopped.clone();
         self.run(move |w| {
-            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
-            match w.focus_something_waking_checked(within, true, Some(gate), &is_stopped) {
+            let is_stopped = || stopped.is_set();
+            match w.focus_something_waking_checked(
+                within,
+                true,
+                Some(gate),
+                TakenBy::Agent,
+                &is_stopped,
+            ) {
                 KeyPrep::Ready => {}
                 KeyPrep::Regate => return Some(0),
                 KeyPrep::Unavailable => return None,

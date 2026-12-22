@@ -11,6 +11,8 @@ mod probe_tests;
 mod process_lookup_tests;
 mod readback_tests;
 mod remote_panel_tests;
+mod restore_tests;
 mod routing_bounds_tests;
+mod run_stop_tests;
 mod scroll_tests;
 mod wake_gate_tests;
