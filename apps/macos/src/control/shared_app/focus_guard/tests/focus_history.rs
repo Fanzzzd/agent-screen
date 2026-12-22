@@ -20,13 +20,13 @@ fn refresh_keeps_the_guards_history() {
         .checked_sub(Duration::from_secs(5))
         .expect("monotonic clock exceeds 5s");
     let existing = FocusGuard {
-        beside: Beside {
-            target: WindowTarget {
+        beside: Beside::users_window(
+            WindowTarget {
                 pid: 1,
                 window_id: 99,
             },
-            focused: 10,
-        },
+            10,
+        ),
         current_user_window: Arc::new(AtomicU32::new(20)),
         agent_host: None,
         user_windows_before: vec![10, 20],
@@ -39,13 +39,13 @@ fn refresh_keeps_the_guards_history() {
     let mut slot = Some(existing);
     FocusGuard::refresh(
         &mut slot,
-        Beside {
-            target: WindowTarget {
+        Beside::users_window(
+            WindowTarget {
                 pid: 1,
                 window_id: 99,
             },
-            focused: 10,
-        },
+            10,
+        ),
     );
     let kept = slot.as_ref().unwrap();
     assert_eq!(kept.activity_since, original_at);

@@ -337,3 +337,54 @@ pub(super) fn hits_fresh() -> Vec<Hit> {
     mark_panels(&mut list, &panels, popup_menu);
     list
 }
+
+/// On-screen host proxy window IDs backed by an exact-fit out-of-process
+/// remote view (`Fit::Exact`, such as `NSOpenPanel` / `NSSavePanel` drawn by
+/// `openAndSavePanelService.xpc`), whose host proxy Accessibility cannot move
+/// (#694). Excludes `Fit::Inset` popovers/panes embedded in movable windows.
+pub(crate) fn hosted_panel_host_ids() -> std::collections::HashSet<u32> {
+    hits()
+        .into_iter()
+        .filter(|h| h.target != h.host && h.content.is_none())
+        .map(|h| h.host.window_id)
+        .collect()
+}
+
+/// Every remote view window `(remote_id, host_id, bounds)` owned by `pid`:
+/// paired host frames first, plus any unpaired off-screen remote panel windows
+/// of `pid` (such as a Go-to-Folder sub-sheet, #696).
+pub(super) fn remote_views_for(pid: i32, fresh: bool) -> Vec<(u32, u32, Rect)> {
+    let mut list = hits_on_screen();
+    let panels = if fresh {
+        cg::remote_panels()
+    } else {
+        cached_remote_panels(&list)
+    };
+    let popup_menu = i64::from(CGWindowLevelForKey(
+        CGWindowLevelKey::PopUpMenuWindowLevelKey,
+    ));
+    mark_panels(&mut list, &panels, popup_menu);
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for hit in &list {
+        if hit.target != hit.host && hit.target.pid == pid && seen.insert(hit.target.window_id) {
+            out.push((hit.target.window_id, hit.host.window_id, hit.bounds));
+        }
+    }
+    for panel in &panels {
+        if panel.target.pid == pid && seen.insert(panel.target.window_id) {
+            out.push((panel.target.window_id, panel.target.window_id, panel.bounds));
+        }
+    }
+    out
+}
+
+/// Global bounds of an off-screen remote view window `window_id`, when known.
+pub(super) fn remote_view_bounds(window_id: u32) -> Option<Rect> {
+    let list = hits_on_screen();
+    let panels = cached_remote_panels(&list);
+    panels
+        .into_iter()
+        .find(|p| p.target.window_id == window_id)
+        .map(|p| p.bounds)
+}

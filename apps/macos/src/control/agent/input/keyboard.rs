@@ -83,7 +83,7 @@ pub(in crate::control::agent) async fn type_action(
         // the app mid-way stops the rest; the app coming to the
         // front stops a run at the next key.
         while done < total {
-            let gate = keys_gate(core, id, &forwarder, bounds, cx)
+            let gate = keys_gate(core, id, &forwarder, bounds, KeyGateMode::Stream, cx)
                 .await
                 .map_err(|e| partial(done, e))?;
             if let Gate::Beside(beside) = gate {
@@ -298,7 +298,12 @@ impl KeyRun<'_> {
             ))
             .with_sent(pressed > 0));
         }
-        let gate = keys_gate(core, id, forwarder, bounds, cx)
+        let gate_mode = if repeat > 1 {
+            KeyGateMode::Stream
+        } else {
+            KeyGateMode::DiscreteKey
+        };
+        let gate = keys_gate(core, id, forwarder, bounds, gate_mode, cx)
             .await
             .map_err(|e| partial(e.before_input()))?;
         if let Gate::Beside(beside) = gate {
@@ -335,11 +340,12 @@ impl KeyRun<'_> {
             )),
             // The app came to the front partway through.
             Some(sent) if sent < repeat.max(1) => {
-                let why = match keys_gate(core, id, forwarder, bounds, cx).await {
-                    Ok(Gate::Beside(beside)) => shared_app::refusal(beside, "the rest").message,
-                    Err(e) => e.message,
-                    Ok(Gate::Post) => "its app came to the front.".into(),
-                };
+                let why =
+                    match keys_gate(core, id, forwarder, bounds, KeyGateMode::Stream, cx).await {
+                        Ok(Gate::Beside(beside)) => shared_app::refusal(beside, "the rest").message,
+                        Err(e) => e.message,
+                        Ok(Gate::Post) => "its app came to the front.".into(),
+                    };
                 Err(partial(
                     ControlError::failed(format!(
                         "{name} went out {sent} of {repeat} times, then stopped: {why}"
@@ -376,6 +382,20 @@ impl KeyRun<'_> {
     }
 }
 
+/// Whether the caller is sending a single discrete key chord (`repeat <= 1`)
+/// or a multi-key stream (`type`, repeated keys, held key, input method).
+///
+/// When another window on the same Agent Display has focus (`#162` / `#696`,
+/// e.g. a Go-to-Folder sub-sheet) while the app also has a user window, a
+/// single discrete key posts directly to the Agent Display; a multi-key stream
+/// stays on the Accessibility route so a mid-stream focus change cannot leak
+/// characters into the user's window.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyGateMode {
+    DiscreteKey,
+    Stream,
+}
+
 /// Where an agent's keys go: posted to the app, or, when it is the user's
 /// front app with their window focused, beside that window (#110).
 enum Gate {
@@ -388,6 +408,7 @@ async fn keys_gate(
     id: DisplayId,
     forwarder: &crate::mac::input::Forwarder,
     within: Rect,
+    mode: KeyGateMode,
     cx: &mut AsyncApp,
 ) -> Result<Gate, ControlError> {
     if forwarder.agent_stopped() {
@@ -410,7 +431,16 @@ async fn keys_gate(
         // In front with the agent's window focused, as when an app it
         // started activates itself, keys go to that window: fine.
         (Front::No | Front::TargetFocused, _) => Ok(Gate::Post),
-        (Front::OtherFocused, Some(focused)) => Ok(Gate::Beside(Beside { target, focused })),
+        // Another window or sheet on the same Agent Display has focus (#696):
+        // a discrete key posts cleanly; a multi-key stream preserves #162's
+        // Accessibility insert path without mislabeling it as the user's window.
+        (Front::AgentDisplayFocused, _) if mode == KeyGateMode::DiscreteKey => Ok(Gate::Post),
+        (Front::AgentDisplayFocused, Some(focused)) => {
+            Ok(Gate::Beside(Beside::agent_display(target, focused)))
+        }
+        (Front::OtherFocused, Some(focused)) => {
+            Ok(Gate::Beside(Beside::users_window(target, focused)))
+        }
         _ => {
             let name = windows::find(target.window_id).map_or_else(|| "that app".into(), |w| w.app);
             Err(shared_app::unknown_focus(target, &name))
@@ -427,7 +457,7 @@ pub(in crate::control::agent) async fn keys_allowed(
     within: Rect,
     cx: &mut AsyncApp,
 ) -> Result<(), ControlError> {
-    match keys_gate(core, id, forwarder, within, cx).await? {
+    match keys_gate(core, id, forwarder, within, KeyGateMode::Stream, cx).await? {
         Gate::Post => Ok(()),
         Gate::Beside(beside) => Err(shared_app::refusal(beside, "the keys")),
     }
@@ -559,13 +589,19 @@ pub(in crate::control::agent) fn refused_error(
     refused: &crate::mac::input::Refused,
     id: DisplayId,
 ) -> ControlError {
+    use agent_screen_model::key_window::RefusedWindow;
     let app = &refused.app;
     let focused = match &refused.window {
-        Some(title) if !title.is_empty() => {
+        RefusedWindow::Named(title) => {
             format!("{app}'s focused window, {title:?}, is not on an Agent Display")
         }
-        Some(_) => format!("{app}'s focused window is untitled and not on an Agent Display"),
-        None => format!(
+        RefusedWindow::Untitled(_) => {
+            format!("{app}'s focused window is untitled and not on an Agent Display")
+        }
+        RefusedWindow::Unlisted(wid) => format!(
+            "{app}'s focused window (window {wid}) could not be verified on an Agent Display"
+        ),
+        RefusedWindow::Unknown => format!(
             "Accessibility could not say which window of {app} has focus, and {app} has a window that is not on an Agent Display"
         ),
     };

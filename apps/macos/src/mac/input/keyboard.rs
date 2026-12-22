@@ -549,7 +549,7 @@ impl Worker {
             return None;
         }
         // Without the wake, as for `keys_target`, nothing goes out yet.
-        if wake && !self.keys_reach_checked(target.target, stopped) {
+        if wake && !self.keys_reach_checked(target.target, target.host, stopped) {
             return None;
         }
         Some(())
@@ -564,12 +564,13 @@ impl Worker {
     pub(super) fn keys_reach_checked(
         &mut self,
         target: WindowTarget,
+        host: WindowTarget,
         stopped: &dyn Fn() -> bool,
     ) -> bool {
         if stopped() {
             return false;
         }
-        let (mut reach, mut windows) = key_window_now_checked(target, 5, stopped);
+        let (mut reach, mut windows) = key_window_now_checked(target, host, 5, stopped);
         if stopped() {
             return false;
         }
@@ -578,6 +579,7 @@ impl Worker {
         // front; the window is on an Agent Display. Never in the user's
         // front app, where it would take their keys, and never after Takeover.
         if !reach.safe()
+            && !is_front(host.pid)
             && !is_front(target.pid)
             && !stopped()
             && crate::mac::ax::make_main_if(target, || !stopped())
@@ -586,7 +588,7 @@ impl Worker {
             if stopped() {
                 return false;
             }
-            (reach, windows) = key_window_now_checked(target, 3, stopped);
+            (reach, windows) = key_window_now_checked(target, host, 3, stopped);
             if stopped() {
                 return false;
             }
@@ -595,11 +597,11 @@ impl Worker {
         // would reach it (ADR 0030, App Turn).
         if let KeyWindow::OtherSession(id) = reach {
             tracing::warn!(
-                "input: keys for {target:?} refused: its app's focused window {id} is on another Agent Display"
+                "input: keys for {target:?} (host {host:?}) refused: its app's focused window {id} is on another Agent Display"
             );
             if let Some(holder) = display_id_of(id) {
                 crate::mac::app_turn::note(crate::mac::app_turn::Busy::KeyWindow {
-                    pid: target.pid,
+                    pid: host.pid,
                     holder,
                 });
             }
@@ -609,16 +611,19 @@ impl Worker {
             return true;
         };
         tracing::warn!(
-            "input: keys for {target:?} refused: its app's focused window {focused:?} is off the Agent Displays"
+            "input: keys for {target:?} (host {host:?}) refused: its app's focused window {focused:?} is off the Agent Displays"
         );
-        let window = focused.and_then(|id| windows.iter().find(|w| w.target.window_id == id));
+        let listed_title = focused
+            .and_then(|id| windows.iter().find(|w| w.target.window_id == id))
+            .map(|w| w.title.as_str());
         self.refused = Some(Refused {
             app: windows
                 .first()
                 .map(|w| w.app.clone())
-                .or_else(|| crate::mac::windows::find(target.window_id).map(|w| w.app))
+                .or_else(|| crate::mac::windows::find(host.window_id).map(|w| w.app))
+                .or_else(|| crate::mac::app::name(host.pid))
                 .unwrap_or_else(|| "the app".into()),
-            window: window.map(|w| w.title.clone()),
+            window: agent_screen_model::key_window::RefusedWindow::classify(focused, listed_title),
         });
         false
     }

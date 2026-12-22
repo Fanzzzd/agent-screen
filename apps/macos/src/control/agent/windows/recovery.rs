@@ -347,11 +347,29 @@ fn why_off_screen(away: &[(windows::Window, PutAway)]) -> Option<PutAway> {
 /// window of the user's on screen: where the window is. It names the app
 /// only for a window on the user's screen. Blocking.
 pub(in crate::control::agent) fn no_such_window(id: i64, holders: &Holders) -> String {
+    let hosted_panels = windows::hosted_panel_ids();
     let on_screen = windows::all()
         .into_iter()
         .find(|w| i64::from(w.target.window_id) == id);
     let mut label = None;
     let sighting = match on_screen {
+        Some(w) if hosted_panels.contains(&w.target.window_id) => {
+            if windows::display_role(&w).accepts_window_request() {
+                WindowSighting::HostedPanel {
+                    app: Some(w.app),
+                    holder: None,
+                }
+            } else {
+                let (holder, name) = holders.at_named(w.target.window_id, &w.bounds);
+                label = name;
+                let app =
+                    (!matches!(holder, Holder::OtherSession | Holder::Other)).then_some(w.app);
+                WindowSighting::HostedPanel {
+                    app,
+                    holder: Some(holder),
+                }
+            }
+        }
         Some(w) if w.layer != 0 && windows::display_role(&w).accepts_window_request() => {
             WindowSighting::NotDocument { app: w.app }
         }
@@ -406,16 +424,22 @@ pub(in crate::control::agent) fn no_app_window(
     found: Option<access::AppId>,
     holders: &Holders,
 ) -> String {
+    let hosted_panels = windows::hosted_panel_ids();
     let mut ids = AppIds::default();
     let mine: Vec<windows::Window> = windows::all()
         .into_iter()
         .filter(|w| is_named(w, None, Some(named), &mut ids))
         .collect();
-    let online = windows::online_display_areas();
-    // A document window that matched yet wasn't offered is on an Agent
-    // Display.
-    let documents: Vec<&windows::Window> = mine
+    let (hosted, movable): (Vec<&windows::Window>, Vec<&windows::Window>) = mine
         .iter()
+        .partition(|w| hosted_panels.contains(&w.target.window_id));
+    let online = windows::online_display_areas();
+    // A movable document window that matched yet wasn't offered is on an Agent
+    // Display. Out-of-process hosted panels are excluded so an unmovable open
+    // or save panel is never reported as an already-placed document window.
+    let documents: Vec<&windows::Window> = movable
+        .iter()
+        .copied()
         .filter(|w| w.layer == 0 && !windows::display_role(w).accepts_window_request())
         .collect();
     let mut holder_labels: Option<(String, usize)> = None;
@@ -430,15 +454,40 @@ pub(in crate::control::agent) fn no_app_window(
         AppSighting::OnThisDisplay {
             window_id: here.target.window_id,
         }
-    } else if let Some(w) = mine
+    } else if !documents.is_empty() {
+        let resolved: Vec<(Holder, Option<String>)> = documents
+            .iter()
+            .map(|w| holders.at_named(w.target.window_id, &w.bounds))
+            .collect();
+        holder_labels =
+            placement::join_holder_labels(resolved.iter().filter_map(|(_, l)| l.as_deref()));
+        AppSighting::OnAgentDisplay(Holder::of_all(resolved.into_iter().map(|(h, _)| h)))
+    } else if let Some(w) = movable
         .iter()
         .find(|w| windows::display_role(w).accepts_window_request())
     {
         AppSighting::OnlyPanels {
             name: w.app.clone(),
         }
-    } else if !mine.is_empty() {
-        let resolved: Vec<(Holder, Option<String>)> = mine
+    } else if !hosted.is_empty() {
+        let name = hosted[0].app.clone();
+        let on_user_screen = hosted
+            .iter()
+            .any(|w| windows::display_role(w).accepts_window_request());
+        let holder = if on_user_screen {
+            None
+        } else {
+            let resolved: Vec<(Holder, Option<String>)> = hosted
+                .iter()
+                .map(|w| holders.at_named(w.target.window_id, &w.bounds))
+                .collect();
+            holder_labels =
+                placement::join_holder_labels(resolved.iter().filter_map(|(_, l)| l.as_deref()));
+            Some(Holder::of_all(resolved.into_iter().map(|(h, _)| h)))
+        };
+        AppSighting::OnlyHostedPanels { name, holder }
+    } else if !movable.is_empty() {
+        let resolved: Vec<(Holder, Option<String>)> = movable
             .iter()
             .map(|w| holders.at_named(w.target.window_id, &w.bounds))
             .collect();

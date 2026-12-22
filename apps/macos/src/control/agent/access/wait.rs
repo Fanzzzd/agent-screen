@@ -446,6 +446,7 @@ impl Requesting<'_> {
                 .await?
                 {
                     ByMode::Took(reply, _) => return Ok(Some(reply)),
+                    ByMode::NoWindow { error, .. } => return Err(error),
                     ByMode::Ask {
                         why,
                         held: next_held,

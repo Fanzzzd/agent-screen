@@ -82,7 +82,7 @@ fn ready_popup_button(
     if is_stopped() {
         return Err(PopupTyped::Stopped(0));
     }
-    if !w.keys_reach_checked(target, &is_stopped) {
+    if !w.keys_reach_checked(target, target, &is_stopped) {
         return Err(if is_stopped() {
             PopupTyped::Stopped(0)
         } else {

@@ -22,6 +22,9 @@ use std::time::{Duration, Instant};
 pub(in crate::control::agent) enum ByMode {
     /// It took this one, as a Handover.
     Took(Map<String, Value>, WindowTarget),
+    /// Candidate `index` failed with Accessibility `no_such_window` (#694),
+    /// allowing `place_window` to try remaining movable candidates.
+    NoWindow { index: usize, error: ControlError },
     /// The user answers on a card, for candidate `index`, and why the
     /// mode left it to them.
     Ask {
@@ -137,9 +140,13 @@ pub(in crate::control::agent) async fn by_mode(
     if let Some(i) = decisions.iter().position(|d| *d == autonomy::Decision::Go) {
         let window = candidates[i].0.clone();
         let target = window.target;
-        return take_by_mode(core, id, initial, window, mode, None, cx)
-            .await
-            .map(|reply| ByMode::Took(reply, target));
+        return match take_by_mode(core, id, initial, window, mode, None, cx).await {
+            Ok(reply) => Ok(ByMode::Took(reply, target)),
+            Err(error) if error.code == super::handover::NO_SUCH_WINDOW => {
+                Ok(ByMode::NoWindow { index: i, error })
+            }
+            Err(error) => Err(error),
+        };
     }
     if let Some(i) = decisions
         .iter()
@@ -287,9 +294,15 @@ pub(in crate::control::agent) async fn ask_from_now(
             if autonomy::decide(mode, autonomy::Crossing::UserWindow, subject, &hands)
                 == autonomy::Decision::Go
             {
-                let reply =
-                    take_by_mode(core, id, initial, window.clone(), mode, Some(seq), cx).await?;
-                return Ok(ByMode::Took(reply, target));
+                return match take_by_mode(core, id, initial, window.clone(), mode, Some(seq), cx)
+                    .await
+                {
+                    Ok(reply) => Ok(ByMode::Took(reply, target)),
+                    Err(error) if error.code == super::handover::NO_SUCH_WINDOW => {
+                        Ok(ByMode::NoWindow { index, error })
+                    }
+                    Err(error) => Err(error),
+                };
             }
             Ok(ByMode::Ask {
                 index,

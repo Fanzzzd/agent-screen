@@ -191,6 +191,135 @@ mod fallback_tests {
     }
 }
 
+/// A remote-view window (such as `openAndSavePanelService.xpc`) paired with
+/// an on-screen host window, carrying where that host sits (#696).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemoteWindow {
+    pub remote_id: u32,
+    pub host_id: u32,
+    pub on_agent_display: bool,
+    pub on_other_display: bool,
+}
+
+/// How a `KeyWindow::Elsewhere` refusal describes the focused window, keeping
+/// an unlisted focused window ID distinct from Accessibility returning no focus.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RefusedWindow {
+    Named(String),
+    Untitled(u32),
+    Unlisted(u32),
+    Unknown,
+}
+
+impl RefusedWindow {
+    /// Classify a `KeyWindow::Elsewhere(focused)` window using the matched
+    /// on-screen window's title (`Some(title)` when listed, `None` when absent
+    /// from the on-screen window list).
+    pub fn classify(focused: Option<u32>, listed_title: Option<&str>) -> Self {
+        match (focused, listed_title) {
+            (Some(_), Some(title)) if !title.is_empty() => Self::Named(title.into()),
+            (Some(id), Some(_)) => Self::Untitled(id),
+            (Some(id), None) => Self::Unlisted(id),
+            (None, _) => Self::Unknown,
+        }
+    }
+}
+
+/// Where keys posted to an out-of-process remote view go (#696).
+///
+/// Checks the host app's focused window first so a host app focused on the
+/// user's screen (or on another Agent Session's display) always fails closed,
+/// then resolves the remote service's focused window against paired remote
+/// views (such as a Go-to-Folder sub-sheet on the same Agent Display) and the
+/// host app's on-screen windows.
+pub fn remote_key_window(
+    target_remote_id: u32,
+    host_window_id: u32,
+    remote_focused: Option<u32>,
+    host_focused: Option<u32>,
+    host_windows: &[AppWindow],
+    remote_views: &[RemoteWindow],
+) -> KeyWindow {
+    // 1. Host app focus check: fail closed if the host app focused a window on
+    // another session's display, off Agent Displays, or unlisted.
+    let host_confirmed_on_this_display = match host_focused {
+        Some(hid) => {
+            if let Some(w) = host_windows.iter().find(|w| w.id == hid) {
+                if w.on_other_display {
+                    return KeyWindow::OtherSession(hid);
+                }
+                if !w.on_agent_display {
+                    return KeyWindow::Elsewhere(Some(hid));
+                }
+                true
+            } else if hid == host_window_id {
+                true
+            } else {
+                return KeyWindow::Elsewhere(Some(hid));
+            }
+        }
+        None => false,
+    };
+
+    // Helper: check where the target panel's own host proxy sits.
+    let target_host_location = host_windows
+        .iter()
+        .find(|w| w.id == host_window_id)
+        .map(|w| (w.on_agent_display, w.on_other_display))
+        .or_else(|| {
+            remote_views
+                .iter()
+                .find(|r| r.remote_id == target_remote_id || r.host_id == host_window_id)
+                .map(|r| (r.on_agent_display, r.on_other_display))
+        });
+
+    // 2. Remote view focus check.
+    match remote_focused {
+        Some(rid) if rid == target_remote_id => match target_host_location {
+            Some((_, true)) => KeyWindow::OtherSession(host_window_id),
+            Some((false, _)) => KeyWindow::Elsewhere(Some(host_window_id)),
+            Some((true, false)) | None => KeyWindow::Target,
+        },
+        Some(rid) => {
+            if let Some(view) = remote_views.iter().find(|r| r.remote_id == rid) {
+                if view.on_other_display {
+                    KeyWindow::OtherSession(view.host_id)
+                } else if view.on_agent_display {
+                    KeyWindow::AgentDisplay
+                } else {
+                    KeyWindow::Elsewhere(Some(view.host_id))
+                }
+            } else if let Some(host_w) = host_windows.iter().find(|w| w.id == rid) {
+                if host_w.on_other_display {
+                    KeyWindow::OtherSession(rid)
+                } else if host_w.on_agent_display {
+                    KeyWindow::AgentDisplay
+                } else {
+                    KeyWindow::Elsewhere(Some(rid))
+                }
+            } else {
+                KeyWindow::Elsewhere(Some(rid))
+            }
+        }
+        None => {
+            let all_remote_on_this_display = !remote_views.is_empty()
+                && remote_views
+                    .iter()
+                    .all(|r| r.on_agent_display && !r.on_other_display);
+            let all_host_on_this_display = host_windows
+                .iter()
+                .all(|w| w.on_agent_display && !w.on_other_display);
+            if (host_confirmed_on_this_display || all_host_on_this_display)
+                && all_remote_on_this_display
+            {
+                KeyWindow::AgentDisplay
+            } else {
+                KeyWindow::Elsewhere(None)
+            }
+        }
+    }
+}
+
 /// Where keys go with `focused` the app's focused window, for keys meant
 /// for window `target`. A focused window missing from `windows` is hidden
 /// or minimized, so it can't be shown to be on an Agent Display.
@@ -265,6 +394,176 @@ mod tests {
         assert_eq!(
             key_window(1, None, &[AGENT, USER]),
             KeyWindow::Elsewhere(None)
+        );
+    }
+
+    #[test]
+    fn remote_panel_subsheet_focused_on_same_agent_display_is_safe() {
+        let host_windows = [
+            AppWindow {
+                id: 49295,
+                on_agent_display: true,
+                on_other_display: false,
+            },
+            AppWindow {
+                id: 49301,
+                on_agent_display: true,
+                on_other_display: false,
+            },
+            USER,
+        ];
+        let remote_views = [
+            RemoteWindow {
+                remote_id: 8440,
+                host_id: 49295,
+                on_agent_display: true,
+                on_other_display: false,
+            },
+            RemoteWindow {
+                remote_id: 8441,
+                host_id: 49301,
+                on_agent_display: true,
+                on_other_display: false,
+            },
+        ];
+        let reach = remote_key_window(
+            8440,
+            49295,
+            Some(8441),
+            Some(49301),
+            &host_windows,
+            &remote_views,
+        );
+        assert_eq!(reach, KeyWindow::AgentDisplay);
+        assert!(reach.safe());
+    }
+
+    #[test]
+    fn remote_panel_when_host_app_focuses_user_window_refuses() {
+        let host_windows = [
+            AppWindow {
+                id: 49295,
+                on_agent_display: true,
+                on_other_display: false,
+            },
+            USER,
+        ];
+        let remote_views = [RemoteWindow {
+            remote_id: 8440,
+            host_id: 49295,
+            on_agent_display: true,
+            on_other_display: false,
+        }];
+        let reach = remote_key_window(
+            8440,
+            49295,
+            Some(8440),
+            Some(USER.id),
+            &host_windows,
+            &remote_views,
+        );
+        assert_eq!(reach, KeyWindow::Elsewhere(Some(USER.id)));
+        assert!(!reach.safe());
+    }
+
+    #[test]
+    fn unlisted_focused_id_distinguished_from_unknown_focus() {
+        assert_eq!(
+            RefusedWindow::classify(Some(49301), None),
+            RefusedWindow::Unlisted(49301)
+        );
+        assert_eq!(RefusedWindow::classify(None, None), RefusedWindow::Unknown);
+        assert_eq!(
+            RefusedWindow::classify(Some(10), Some("Notes")),
+            RefusedWindow::Named("Notes".into())
+        );
+        assert_eq!(
+            RefusedWindow::classify(Some(10), Some("")),
+            RefusedWindow::Untitled(10)
+        );
+    }
+
+    #[test]
+    fn remote_panel_edge_cases_fail_closed_for_other_session_unlisted_and_unknown() {
+        let host_on_this = AppWindow {
+            id: 49295,
+            on_agent_display: true,
+            on_other_display: false,
+        };
+        let host_on_other = AppWindow {
+            id: 50000,
+            on_agent_display: true,
+            on_other_display: true,
+        };
+        let remote_on_this = RemoteWindow {
+            remote_id: 8440,
+            host_id: 49295,
+            on_agent_display: true,
+            on_other_display: false,
+        };
+        let remote_on_other = RemoteWindow {
+            remote_id: 8442,
+            host_id: 50000,
+            on_agent_display: true,
+            on_other_display: true,
+        };
+
+        // Focused remote sub-sheet on another session's display -> OtherSession.
+        assert_eq!(
+            remote_key_window(
+                8440,
+                49295,
+                Some(8442),
+                None,
+                &[host_on_this, host_on_other],
+                &[remote_on_this, remote_on_other],
+            ),
+            KeyWindow::OtherSession(50000)
+        );
+
+        // Unlisted remote focused ID -> Elsewhere(Some(id)), never safe.
+        assert_eq!(
+            remote_key_window(
+                8440,
+                49295,
+                Some(99999),
+                Some(49295),
+                &[host_on_this, USER],
+                &[remote_on_this],
+            ),
+            KeyWindow::Elsewhere(Some(99999))
+        );
+
+        // Both XPC and host focus unknown while a user window exists -> Elsewhere(None).
+        assert_eq!(
+            remote_key_window(
+                8440,
+                49295,
+                None,
+                None,
+                &[host_on_this, USER],
+                &[remote_on_this],
+            ),
+            KeyWindow::Elsewhere(None)
+        );
+
+        // XPC focus unknown, host explicitly confirms Agent Display sheet focus,
+        // and all remote views sit on this Agent Display -> AgentDisplay.
+        let sheet_on_this = AppWindow {
+            id: 49301,
+            on_agent_display: true,
+            on_other_display: false,
+        };
+        assert_eq!(
+            remote_key_window(
+                8440,
+                49295,
+                None,
+                Some(49301),
+                &[host_on_this, sheet_on_this, USER],
+                &[remote_on_this],
+            ),
+            KeyWindow::AgentDisplay
         );
     }
 }

@@ -26,7 +26,8 @@ pub(crate) use drag::DragSight;
 pub(crate) use forwarder::Forwarder;
 pub(crate) use probe::lookup_ms;
 pub(crate) use routing::{
-    aimed_press_reaches, click_check_at, foreign_window_at, press_hit_at, reachable_listed,
+    aimed_press_reaches, click_check_at, foreign_window_at, hosted_panel_host_ids, press_hit_at,
+    reachable_listed,
 };
 
 #[cfg(test)]
@@ -144,12 +145,12 @@ pub(crate) enum Sent {
 }
 
 /// Keys refused because the app's focused window, which every key posted
-/// to the app reaches, is off the Agent Displays (#120).
+/// to the app reaches, is off the Agent Displays (#120, #696).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Refused {
     pub app: String,
-    /// The focused window's title, when Accessibility names the window.
-    pub window: Option<String>,
+    /// Classification of the focused window reported by Accessibility.
+    pub window: agent_screen_model::key_window::RefusedWindow,
 }
 
 pub(crate) use agent_screen_model::typing::typed_text;

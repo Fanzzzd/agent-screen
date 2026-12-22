@@ -438,6 +438,15 @@ fn windows_on_note(reason: &str, on: Option<&Value>) -> Option<String> {
     if places.is_empty() {
         return None;
     }
+    if on
+        .iter()
+        .all(|d| d.get("hostedPanelsOnly") == Some(&Value::Bool(true)))
+    {
+        return Some(format!(
+            "The app was already running, and its only on-screen window is an open or save panel hosted out of process on {}; {why}, so nothing was created or moved. Agent Screen cannot move a hosted open or save panel with place_window; review and dismiss the panel on that display, or open a regular window of the app.",
+            places.join(" and ")
+        ));
+    }
     let next = if on
         .iter()
         .all(|d| d.get("holder").and_then(Value::as_str) == Some("other"))

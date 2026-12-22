@@ -300,12 +300,13 @@ mod frame_request_tests {
 #[cfg(test)]
 mod key_window_refusal_tests {
     use crate::mac::input::Refused;
+    use agent_screen_model::key_window::RefusedWindow;
 
     #[test]
     fn a_refusal_names_the_focused_window_and_what_to_do_instead() {
         let refused = Refused {
             app: "TextEdit".into(),
-            window: Some("Notes".into()),
+            window: RefusedWindow::Named("Notes".into()),
         };
         let message = super::refused_error(&refused, 7).message;
         assert!(
@@ -320,10 +321,29 @@ mod key_window_refusal_tests {
     fn a_refusal_says_when_accessibility_named_no_window() {
         let refused = Refused {
             app: "TextEdit".into(),
-            window: None,
+            window: RefusedWindow::Unknown,
         };
         let message = super::refused_error(&refused, 7).message;
         assert!(message.contains("Accessibility could not say which window of TextEdit has focus"));
+    }
+
+    #[test]
+    fn a_refusal_for_unlisted_focused_id_reports_the_id_not_unknown_focus() {
+        let refused = Refused {
+            app: "WeCom".into(),
+            window: RefusedWindow::Unlisted(49301),
+        };
+        let message = super::refused_error(&refused, 190).message;
+        assert!(
+            message.contains(
+                "WeCom's focused window (window 49301) could not be verified on an Agent Display"
+            ),
+            "{message}"
+        );
+        assert!(
+            !message.contains("Accessibility could not say"),
+            "{message}"
+        );
     }
 }
 

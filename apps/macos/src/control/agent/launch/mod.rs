@@ -321,34 +321,57 @@ pub(super) fn user_key_window(pid: i32) -> Option<WindowTarget> {
     (!crate::mac::input::on_agent_display_at(window.bounds)).then_some(window.target)
 }
 
+/// An Agent Display holding window(s) of a running app when none of its
+/// movable windows is on the user's screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AwayDisplay {
+    pub(super) label: String,
+    pub(super) holder: Holder,
+    /// True when every layer-0 window of the app on this display is an
+    /// out-of-process hosted open/save panel (`Fit::Exact`, #694) that
+    /// `place_window` cannot move.
+    pub(super) hosted_panels_only: bool,
+}
+
 /// Where app `pid`'s document windows are when none is on the user's
 /// screen: each Agent Display that has one, labelled, with who has it, as
-/// the session of display `id` sees them. Empty when one is on the user's
-/// screen or it has none on screen.
+/// the session of display `id` sees them. Empty when a movable document
+/// window is on the user's screen or it has none on screen.
 async fn windows_away(
     core: &Entity<Core>,
     id: DisplayId,
     pid: i32,
     cx: &mut AsyncApp,
-) -> Vec<(String, Holder)> {
+) -> Vec<AwayDisplay> {
     let holders = core.read_with(cx, |c, _| Holders::of(c, id));
     off(cx, move || {
+        let hosted_panels = windows::hosted_panel_ids();
         let windows: Vec<windows::Window> = windows::all()
             .into_iter()
             .filter(|w| w.target.pid == pid && w.layer == 0)
             .collect();
-        if windows
-            .iter()
-            .any(|w| windows::display_role(w).accepts_window_request())
-        {
+        if windows.iter().any(|w| {
+            !hosted_panels.contains(&w.target.window_id)
+                && windows::display_role(w).accepts_window_request()
+        }) {
             return Vec::new();
         }
-        let mut away: Vec<(String, Holder)> = Vec::new();
+        let mut away: Vec<AwayDisplay> = Vec::new();
         for w in &windows {
+            if windows::display_role(w).accepts_window_request() {
+                continue;
+            }
+            let hosted = hosted_panels.contains(&w.target.window_id);
             let (holder, label) = holders.at_named(w.target.window_id, &w.bounds);
             let label = label.unwrap_or_else(|| "another display".into());
-            if !away.iter().any(|(l, _)| *l == label) {
-                away.push((label, holder));
+            if let Some(existing) = away.iter_mut().find(|d| d.label == label) {
+                existing.hosted_panels_only &= hosted;
+            } else {
+                away.push(AwayDisplay {
+                    label,
+                    holder,
+                    hosted_panels_only: hosted,
+                });
             }
         }
         away
@@ -381,12 +404,18 @@ pub(super) async fn held_turn(
         return None;
     }
     let found = off(cx, move || {
+        let hosted_panels = windows::hosted_panel_ids();
         holders
             .into_iter()
             .flat_map(|o| {
+                let hosted_panels = &hosted_panels;
                 windows::on_display(o)
                     .into_iter()
-                    .filter(|w| w.target.pid == pid && w.layer == 0)
+                    .filter(move |w| {
+                        w.target.pid == pid
+                            && w.layer == 0
+                            && !hosted_panels.contains(&w.target.window_id)
+                    })
                     .map(move |w| (o, w))
             })
             .collect::<Vec<_>>()
@@ -433,11 +462,11 @@ pub(super) struct Launched {
     /// the launch opened none for that reason.
     turns: Option<window_turn::Entry>,
     tab: Option<crate::mac::catch::BlockedTab>,
-    /// When the launch opened none and none of the running app's windows
-    /// is on the user's screen: the Agent Displays its windows are on, with
-    /// who has each, so the reply doesn't send the agent to the user's
+    /// When the launch opened none and none of the running app's movable
+    /// windows is on the user's screen: the Agent Displays its windows are on,
+    /// with who has each, so the reply doesn't send the agent to the user's
     /// screen.
-    windows_on: Vec<(String, Holder)>,
+    windows_on: Vec<AwayDisplay>,
 }
 
 impl Launched {

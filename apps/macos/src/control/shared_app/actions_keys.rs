@@ -18,6 +18,30 @@ fn stopped_err(id: DisplayId) -> ControlError {
     ))
 }
 
+fn type_text_framing(b: Beside, n: &super::Names) -> (Front, String, &'static str) {
+    if b.on_agent_display {
+        (
+            Front::AgentDisplayFocused,
+            format!(
+                "{app} is the user's front app and has another window on the user's screen while {focused} has focus on your display",
+                app = n.app,
+                focused = n.user,
+            ),
+            "a multi-character key stream could reach the user's window if focus changes",
+        )
+    } else {
+        (
+            Front::OtherFocused,
+            format!(
+                "{app} is the user's front app with their window {user} focused",
+                app = n.app,
+                user = n.user,
+            ),
+            "keys would reach the user's window",
+        )
+    }
+}
+
 /// Text into the picked field beside the user's window. `posted` is how
 /// many characters went out as keys before the app came to the front.
 pub(crate) async fn type_text(
@@ -42,18 +66,22 @@ pub(crate) async fn type_text(
         0 => blocked(b.target, message),
         _ => ControlError::failed(message),
     };
-    if text_route(Front::OtherFocused, text) == TextRoute::RefuseKeysInText {
-        return Err(refuse(format!(
-            "{before}{app} is the user's front app with their window {user} focused, and Return and Tab in text are keys, which would reach {user}; nothing more was sent. Type the text without them, then press key Return or Tab on its own. {ROUTES}",
-            app = n.app,
-            user = n.user,
-        )));
+    let (front_state, lead, key_risk) = type_text_framing(b, &n);
+    if text_route(front_state, text) == TextRoute::RefuseKeysInText {
+        return Err(refuse(if b.on_agent_display {
+            format!(
+                "{before}{lead}, and Return and Tab in text are keys, which were not posted inside a text stream; nothing more was sent. Type the text without them, then press key Return or Tab on its own."
+            )
+        } else {
+            format!(
+                "{before}{lead}, and Return and Tab in text are keys, which would reach {user}; nothing more was sent. Type the text without them, then press key Return or Tab on its own. {ROUTES}",
+                user = n.user,
+            )
+        }));
     }
     let fail = |why: String| {
         refuse(format!(
-            "{before}{app} is the user's front app with their window {user} focused, so keys would reach {user}, and the text couldn't go in through accessibility instead: {why}. Nothing reached the user's window. Click the text field in your window first, which picks it, then type again.",
-            app = n.app,
-            user = n.user,
+            "{before}{lead}, so {key_risk}, and the text couldn't go in through accessibility instead: {why}. Nothing reached the user's window. Click the text field in your window first, which picks it, then type again.",
         ))
     };
     let (field, last) = resolve(id, b, cx).await.map_err(&fail)?;
@@ -87,9 +115,14 @@ pub(crate) async fn type_text(
             last.as_ref(),
             &is_stopped,
             || {
-                FocusGuard::refresh(&mut guard.borrow_mut(), b);
+                if !b.on_agent_display {
+                    FocusGuard::refresh(&mut guard.borrow_mut(), b);
+                }
             },
             || {
+                if b.on_agent_display {
+                    return Ok(());
+                }
                 guard
                     .borrow()
                     .as_ref()
@@ -106,9 +139,7 @@ pub(crate) async fn type_text(
         Err(WriteError::Refused(why)) => return Err(fail(why)),
         Err(WriteError::Unverified(why)) => {
             return Err(ControlError::failed(format!(
-                "{before}{app} is the user's front app with their window {user} focused, so keys would reach {user}, and the text write through accessibility could not be verified: {why}. Take a screenshot before you retry.",
-                app = n.app,
-                user = n.user,
+                "{before}{lead}, so {key_risk}, and the text write through accessibility could not be verified: {why}. Take a screenshot before you retry.",
             )));
         }
     };
@@ -119,9 +150,7 @@ pub(crate) async fn type_text(
     Ok(json!({
         "route": "accessibility",
         "note": format!(
-            "{before}{app} is the user's front app with their window {user} focused, so no key events were sent: the text went into the field \"{label}\" of your window through accessibility, and reads back with it. A page that acts on each key, such as a search box's suggestions, saw no keys.",
-            app = n.app,
-            user = n.user,
+            "{before}{lead}, so no key events were sent: the text went into the field \"{label}\" of your window through accessibility, and reads back with it. A page that acts on each key, such as a search box's suggestions, saw no keys.",
         ),
     }))
 }

@@ -330,3 +330,160 @@ fn no_off_screen_answer_asks_the_user_to_bring_a_window_up() {
         }
     }
 }
+
+#[test]
+fn skips_hosted_panel_when_document_window_exists() {
+    let candidates = [
+        CandidateWindow {
+            window_id: 47463,
+            kind: WindowKind::HostedPanel,
+        },
+        CandidateWindow {
+            window_id: 34803,
+            kind: WindowKind::Document,
+        },
+    ];
+    assert_eq!(
+        select_candidates(None, &candidates),
+        CandidatePlan::Movable {
+            indices: vec![1],
+            skipped_panels: vec![47463],
+        }
+    );
+}
+
+#[test]
+fn reports_stranded_hosted_panel_when_no_document_window_exists() {
+    let candidates = [CandidateWindow {
+        window_id: 47463,
+        kind: WindowKind::HostedPanel,
+    }];
+    assert_eq!(
+        select_candidates(None, &candidates),
+        CandidatePlan::OnlyHostedPanels {
+            panel_ids: vec![47463],
+        }
+    );
+    let msg = no_app_window_named(
+        "WeChat",
+        &AppSighting::OnlyHostedPanels {
+            name: "WeChat".into(),
+            holder: Some(Holder::Review),
+        },
+        Some(("Agent Screen 1", 1)),
+    );
+    assert!(msg.contains("open or save panel"), "{msg}");
+    assert!(msg.contains("Agent Screen 1"), "{msg}");
+    assert!(msg.contains("dismiss"), "{msg}");
+    assert!(!msg.contains("Call place_window again"), "{msg}");
+}
+
+#[test]
+fn explicit_window_id_for_hosted_panel_returns_unmovable_panel_reason() {
+    let candidates = [
+        CandidateWindow {
+            window_id: 47463,
+            kind: WindowKind::HostedPanel,
+        },
+        CandidateWindow {
+            window_id: 34803,
+            kind: WindowKind::Document,
+        },
+    ];
+    assert_eq!(
+        select_candidates(Some(47463), &candidates),
+        CandidatePlan::ExplicitHostedPanel { window_id: 47463 }
+    );
+    let msg = no_window_named(
+        47463,
+        &WindowSighting::HostedPanel {
+            app: Some("WeChat".into()),
+            holder: Some(Holder::Review),
+        },
+        Some("Agent Screen 1"),
+    );
+    assert!(msg.contains("47463"), "{msg}");
+    assert!(msg.contains("open or save panel"), "{msg}");
+    assert!(msg.contains("cannot move"), "{msg}");
+    assert!(msg.contains("dismiss"), "{msg}");
+    assert!(!msg.contains("Call place_window again"), "{msg}");
+}
+
+#[test]
+fn held_window_filtering_skips_orphan_hosted_panel_on_review_display() {
+    use Holder::*;
+
+    // When a Review Display holds only an orphan NSOpenPanel (no movable
+    // document window), held-window filtering yields OnlyHostedPanels so
+    // `place_window` does not route into `take_held` and instead falls
+    // through to `put_away()` / `reopen_for_place`.
+    let orphan_only = [CandidateWindow {
+        window_id: 47463,
+        kind: WindowKind::HostedPanel,
+    }];
+    assert_eq!(
+        select_candidates(None, &orphan_only),
+        CandidatePlan::OnlyHostedPanels {
+            panel_ids: vec![47463],
+        }
+    );
+
+    // If a movable document window also sits on a held display alongside an
+    // orphan hosted panel, only the movable window is selected for `take_held`.
+    let panel_and_doc = [
+        CandidateWindow {
+            window_id: 47463,
+            kind: WindowKind::HostedPanel,
+        },
+        CandidateWindow {
+            window_id: 34803,
+            kind: WindowKind::Document,
+        },
+    ];
+    assert_eq!(
+        select_candidates(None, &panel_and_doc),
+        CandidatePlan::Movable {
+            indices: vec![1],
+            skipped_panels: vec![47463],
+        }
+    );
+
+    // Every holder variant produces a truthful non-looping message for
+    // `OnlyHostedPanels` and `HostedPanel`.
+    for holder in [
+        None,
+        Some(Mine),
+        Some(Review),
+        Some(Unheld),
+        Some(OtherSession),
+        Some(Other),
+    ] {
+        let app_msg = no_app_window_named(
+            "WeChat",
+            &AppSighting::OnlyHostedPanels {
+                name: "WeChat".into(),
+                holder,
+            },
+            Some(("Agent Screen 1", 1)),
+        );
+        let win_msg = no_window_named(
+            47463,
+            &WindowSighting::HostedPanel {
+                app: if matches!(holder, Some(OtherSession | Other)) {
+                    None
+                } else {
+                    Some("WeChat".into())
+                },
+                holder,
+            },
+            Some("Agent Screen 1"),
+        );
+        for text in [&app_msg, &win_msg] {
+            assert!(text.contains("open or save panel"), "{text}");
+            assert!(!text.contains("Call place_window again"), "{text}");
+        }
+        if matches!(holder, Some(OtherSession | Other)) {
+            assert!(!win_msg.contains("WeChat"), "{win_msg}");
+        }
+    }
+}

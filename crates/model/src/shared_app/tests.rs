@@ -52,15 +52,25 @@ fn a_focused_window_on_the_agents_display_is_not_the_users() {
     assert_eq!(key_route(theirs, chord("Right")), KeyRoute::Refuse);
     // Not the front app: nothing changes.
     assert_eq!(Front::of(false, handover, 7), Front::No);
-    // A Handover focused while the app has another window on the
-    // user's screen: they may click that window mid-type, so it
-    // refuses as theirs.
+    // A Handover or sheet focused on the target Agent Display while the app
+    // also has a window on the user's screen: not the user's window (#696),
+    // so discrete keys and clicks post cleanly, while multi-character `type`
+    // streams still avoid posting (#162).
     let beside_theirs = Some(Focused {
         window: 9,
         on_target_display: true,
         user_window: true,
     });
-    assert_eq!(Front::of(true, beside_theirs, 7), Front::OtherFocused);
+    let on_agent = Front::of(true, beside_theirs, 7);
+    assert_eq!(on_agent, Front::AgentDisplayFocused);
+    assert!(!on_agent.posts());
+    assert!(!on_agent.shared(true));
+    assert_eq!(text_route(on_agent, "hi"), TextRoute::Insert);
+    assert_eq!(key_route(on_agent, chord("Return")), KeyRoute::Post);
+    assert_eq!(
+        click_route(on_agent, true, true, 1, false),
+        ClickRoute::Post
+    );
 }
 
 #[test]
@@ -116,6 +126,54 @@ fn keys_are_posted_where_they_reach_only_the_agents_window() {
         key_route(Front::FocusUnknown, chord("Return")),
         KeyRoute::Refuse
     );
+}
+
+#[test]
+fn sheet_focused_on_target_agent_display_with_user_window_present_is_not_users_window() {
+    let sheet_on_agent_display = Some(Focused {
+        window: 49301,
+        on_target_display: true,
+        user_window: true,
+    });
+    let front = Front::of(true, sheet_on_agent_display, 34803);
+    assert_ne!(front, Front::OtherFocused);
+    assert!(!front.shared(true));
+    assert_eq!(key_route(front, chord("Return")), KeyRoute::Post);
+    assert_eq!(click_route(front, true, true, 1, false), ClickRoute::Post);
+    // #162 safety for multi-character type streams is preserved.
+    assert!(!front.posts());
+    assert_eq!(text_route(front, "hello"), TextRoute::Insert);
+    assert_eq!(text_route(front, "hello\n"), TextRoute::RefuseKeysInText);
+}
+
+#[test]
+fn user_window_focused_off_agent_display_still_blocks() {
+    let front = Front::of(true, users(99), 34803);
+    assert_eq!(front, Front::OtherFocused);
+    assert!(front.shared(true));
+    assert!(!front.posts());
+    assert_eq!(key_route(front, chord("Return")), KeyRoute::Confirm);
+    assert_eq!(key_route(front, chord("Down")), KeyRoute::Refuse);
+    assert_eq!(
+        click_route(front, true, true, 1, false),
+        ClickRoute::Accessibility
+    );
+    assert_eq!(click_route(front, true, true, 2, false), ClickRoute::Refuse);
+    assert_eq!(text_route(front, "hello"), TextRoute::Insert);
+}
+
+#[test]
+fn focus_unknown_with_user_window_still_blocks() {
+    let front = Front::of(true, None, 34803);
+    assert_eq!(front, Front::FocusUnknown);
+    assert!(front.shared(true));
+    assert!(!front.posts());
+    assert_eq!(key_route(front, chord("Return")), KeyRoute::Refuse);
+    assert_eq!(
+        click_route(front, true, true, 1, false),
+        ClickRoute::Accessibility
+    );
+    assert_eq!(text_route(front, "hello"), TextRoute::Refuse);
 }
 
 #[test]
@@ -337,9 +395,10 @@ fn a_press_goes_in_only_on_an_element_that_lists_it() {
     assert!(!press_goes_in(false));
 }
 
-const FRONTS: [Front; 4] = [
+const FRONTS: [Front; 5] = [
     Front::No,
     Front::TargetFocused,
+    Front::AgentDisplayFocused,
     Front::OtherFocused,
     Front::FocusUnknown,
 ];
@@ -372,6 +431,8 @@ fn an_unlisted_press_is_a_posted_click_when_the_app_takes_input() {
         (Front::No, true),
         (Front::No, false),
         (Front::TargetFocused, true),
+        (Front::AgentDisplayFocused, true),
+        (Front::AgentDisplayFocused, false),
         (Front::FocusUnknown, false),
     ] {
         assert_eq!(

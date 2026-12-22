@@ -505,3 +505,10 @@ pub(crate) fn held(target: WindowTarget, display: DisplayId, screen_name: Option
         Err(_) => false,
     }
 }
+
+/// On-screen host proxy window IDs that are out-of-process hosted open/save
+/// panels (`Fit::Exact`) and therefore absent from the host app's `AXWindows`
+/// (#694).
+pub(crate) fn hosted_panel_ids() -> HashSet<u32> {
+    crate::mac::input::hosted_panel_host_ids()
+}

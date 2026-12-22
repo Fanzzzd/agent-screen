@@ -15,6 +15,12 @@ use gpui::{AsyncApp, Entity};
 use objc2::MainThreadMarker;
 use serde_json::{Map, Value, json};
 
+/// Internal error code returned by `hand_over` when Accessibility reports
+/// `MoveError::NoWindow` (`"no such window"`), such as for an unpaired
+/// out-of-process hosted panel (#694). `place_window` strips this code before
+/// returning any error to an agent.
+pub(in crate::control::agent) const NO_SUCH_WINDOW: &str = "no_such_window";
+
 /// Hand one of the user's windows over on their word or under the
 /// session's Window Access: claimed with the check in one step, checked
 /// again right before it moves, and given up if a revoke, a Takeover, a
@@ -281,6 +287,12 @@ impl Moving<'_> {
             return Err(ControlError::failed(format!(
                 "the {app_name} window wasn't moved: the user changed the Autonomy Mode or started using it. Call place_window again to ask for it"
             )));
+        }
+        if crate::control::agent::windows::hosted_panel::is_no_such_window_error(e) {
+            return Err(ControlError::with_code(
+                NO_SUCH_WINDOW,
+                format!("could not move the {app_name} window: {e}"),
+            ));
         }
         Err(ControlError::failed(format!(
             "could not move the {app_name} window: {e}"

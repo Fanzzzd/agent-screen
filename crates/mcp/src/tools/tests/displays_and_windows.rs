@@ -278,6 +278,29 @@ fn launch_output_says_where_the_window_is_and_never_sends_the_agent_to_the_user(
 }
 
 #[test]
+fn launch_output_does_not_loop_to_place_window_when_only_hosted_panel_exists() {
+    let on = json!([{
+        "display": "Agent Screen 1",
+        "holder": "review",
+        "hostedPanelsOnly": true
+    }]);
+    let away = launch_output(&json!({
+        "wasRunning": true,
+        "reason": "no_new_window",
+        "windowsOn": on
+    }));
+    assert_eq!(away["windowsOn"], on);
+    let note = away["note"].as_str().unwrap();
+    assert!(
+        note.contains("open or save panel hosted out of process"),
+        "{note}"
+    );
+    assert!(note.contains("Agent Screen 1"), "{note}");
+    assert!(note.contains("dismiss"), "{note}");
+    assert!(!note.contains("Call place_window"), "{note}");
+}
+
+#[test]
 fn launch_output_marks_a_shared_browser() {
     let placed = launch_output(&json!({ "window": { "windowId": 7 }, "wasRunning": true }));
     let shared = launch_output(&json!({
