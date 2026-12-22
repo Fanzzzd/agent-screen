@@ -472,3 +472,26 @@ fn revoking_a_display_leaves_other_displays_input_running() {
     q.revoke_display(owner("a", 1).display, 4);
     assert!(!q.may_send(a, &owner("a", 1)));
 }
+
+#[test]
+fn stopping_a_display_ends_only_its_running_request() {
+    let mut q = queue();
+    let a = add(&mut q, "a", 1, "drag", 0);
+    let b = add(&mut q, "b", 2, "drag", 0);
+    assert!(q.allow(q.approval(), 1));
+    assert_eq!(q.start(2), Some(a));
+    let next = add(&mut q, "a", 1, "click", 2);
+    q.stop_display(owner("b", 2).display, 3);
+    assert!(q.may_send(a, &owner("a", 1)));
+    q.stop_display(owner("a", 1).display, 4);
+    assert!(!q.may_send(a, &owner("a", 1)));
+    assert!(q.finish(a, 5));
+    assert_eq!(q.request(a).unwrap().status, Status::Stopped(Stop::User));
+    assert_eq!(
+        q.start(6),
+        Some(b),
+        "the grant goes on without a new approval"
+    );
+    assert!(q.finish(b, 7));
+    assert_eq!(q.start(8), Some(next));
+}

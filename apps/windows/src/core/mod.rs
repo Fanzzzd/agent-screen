@@ -58,6 +58,8 @@ const MAX_HEIGHT: i64 = 4320;
 pub(super) struct DisplayRegistry {
     pub(super) displays: HashMap<u64, ManagedDisplay>,
     pub(super) closed_connections: HashSet<u64>,
+    /// Every screen this process created, including ones whose removal is pending.
+    pub(super) agent_screens: HashSet<(AdapterLuid, u32)>,
 }
 
 /// Shared state for the Windows Agent Screen daemon.
@@ -432,6 +434,10 @@ impl WindowsCore {
             .backend
             .add_display(&add_params)
             .map_err(|e| CoreError::failed(e.to_string()))?;
+        self.registry
+            .lock()
+            .agent_screens
+            .insert((added.adapter_luid, added.target_id));
 
         let verified_bounds = self.park_and_verify_display(added, width, height, guid)?;
 

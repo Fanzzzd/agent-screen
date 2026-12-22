@@ -62,12 +62,10 @@ impl WindowsCore {
         let registry = self.registry.lock();
         let users = active
             .into_iter()
-            .filter(|screen| {
-                (screen.adapter_luid != display.adapter_luid
-                    || screen.target_id != display.target_id)
-                    && !registry.displays.values().any(|d| {
-                        d.adapter_luid == screen.adapter_luid && d.target_id == screen.target_id
-                    })
+            .filter(|s| {
+                !registry
+                    .agent_screens
+                    .contains(&(s.adapter_luid, s.target_id))
             })
             .collect();
         Ok((bounds, users))
@@ -147,6 +145,9 @@ impl WindowsCore {
             .map_err(|e| CoreError::failed(e.to_string()))?;
         if direction == Transfer::Give {
             let mut reg = self.registry.lock();
+            for d in reg.displays.values_mut() {
+                d.handovers.remove(&w.hwnd);
+            }
             let Some(d) = reg.displays.get_mut(&id) else {
                 drop(reg);
                 self.backend.place_window_no_activate(w.hwnd, w.bounds).ok();
@@ -176,6 +177,14 @@ impl WindowsCore {
         };
         if !landed {
             self.backend.place_window_no_activate(w.hwnd, w.bounds).ok();
+            let back = self.backend.inspect_window(w.hwnd).is_none_or(|now| {
+                users
+                    .iter()
+                    .any(|s| window_belongs_to_display(now.bounds, s.bounds))
+            });
+            if direction == Transfer::Give && back {
+                self.forget_handovers(id, &[w.hwnd]);
+            }
             return Err(CoreError::failed("window rejected placement"));
         }
         let mut reg = self.registry.lock();
@@ -219,6 +228,7 @@ impl WindowsCore {
         self.stop_display_input(d.display_id);
         let (_, users) = self.topology(d)?;
         let mut result = Ok(());
+        let mut settled = Vec::new();
         for (hwnd, home) in &d.handovers {
             let away = || {
                 self.backend.inspect_window(*hwnd).filter(|w| {
@@ -229,19 +239,33 @@ impl WindowsCore {
                 })
             };
             let Some(w) = away() else {
+                settled.push(*hwnd);
                 continue;
             };
-            let target = return_target(d, &w, &users)?;
+            let target = match return_target(d, &w, &users) {
+                Ok(target) => target,
+                Err(err) => {
+                    result = Err(err);
+                    continue;
+                }
+            };
             match self.backend.return_window(w.hwnd, target) {
                 Ok(Returned::Queued) => {}
-                Ok(Returned::Placed) if away().is_none() => {}
+                Ok(Returned::Placed) if away().is_none() => settled.push(*hwnd),
                 Ok(Returned::Placed) => {
                     result = Err(CoreError::failed("window rejected placement"));
                 }
                 Err(err) => result = Err(CoreError::failed(err.to_string())),
             }
         }
+        self.forget_handovers(d.display_id, &settled);
         result
+    }
+
+    fn forget_handovers(&self, id: u64, windows: &[u64]) {
+        if let Some(d) = self.registry.lock().displays.get_mut(&id) {
+            d.handovers.retain(|hwnd, _| !windows.contains(hwnd));
+        }
     }
 
     pub(super) fn return_on_disconnect(&self, d: &ManagedDisplay) {

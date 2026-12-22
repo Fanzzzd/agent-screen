@@ -191,10 +191,8 @@ fn an_unresponsive_window_does_not_keep_the_display_open() {
     core.end_display_from_ui(id).unwrap();
 }
 
-#[test]
-fn a_window_returned_to_another_agent_display_keeps_the_display_open() {
-    let (backend, core, id) = given_window();
-    let other = core
+fn second_display(core: &WindowsCore) -> (u64, ScreenRect) {
+    let id = core
         .dispatch(
             1,
             "createDisplay",
@@ -203,11 +201,80 @@ fn a_window_returned_to_another_agent_display_keeps_the_display_open() {
         .unwrap()["displayId"]
         .as_u64()
         .unwrap();
-    let elsewhere = {
-        let reg = core.registry.lock();
-        let bounds = reg.displays[&other].bounds;
-        ScreenRect::new(bounds.x + 10, bounds.y + 10, 400, 300)
-    };
+    let bounds = core.registry.lock().displays[&id].bounds;
+    let inside = ScreenRect::new(bounds.x + 10, bounds.y + 10, 400, 300);
+    (id, inside)
+}
+
+fn give(core: &WindowsCore, id: u64) -> Result<(), super::CoreError> {
+    let choice = core
+        .transfer_candidates(id, Transfer::Give)
+        .unwrap()
+        .remove(0);
+    core.transfer_window(id, Transfer::Give, &choice)
+}
+
+/// `other` keeps the window given to it when `id`, which held it before, closes.
+fn assert_only_owner(backend: &SemanticMockBackend, core: &WindowsCore, id: u64, other: u64) {
+    assert!(core.registry.lock().displays[&id].handovers.is_empty());
+    give(core, other).unwrap();
+    let given = backend.state.lock().windows[0].bounds;
+    core.end_display_from_ui(id).unwrap();
+    assert_eq!(backend.state.lock().windows[0].bounds, given);
+}
+
+#[test]
+fn a_window_whose_give_was_undone_belongs_to_the_next_display() {
+    let (backend, core, id) = given_window();
+    let (other, _) = second_display(&core);
+    backend.state.lock().windows[0].bounds = HOME;
+    let hwnd = backend.state.lock().windows[0].hwnd;
+    backend.state.lock().reject_placement = Some(hwnd);
+    assert!(give(&core, id).is_err());
+    backend.state.lock().reject_placement = None;
+    assert_only_owner(&backend, &core, id, other);
+}
+
+#[test]
+fn a_window_returned_before_a_failed_close_belongs_to_the_next_display() {
+    let (backend, core, id) = given_window();
+    let (other, _) = second_display(&core);
+    backend.state.lock().fail_remove = true;
+    assert!(core.end_display_from_ui(id).is_err());
+    backend.state.lock().fail_remove = false;
+    assert_only_owner(&backend, &core, id, other);
+}
+
+#[test]
+fn a_window_that_left_its_display_belongs_to_the_next_display() {
+    let (backend, core, id) = given_window();
+    let (other, _) = second_display(&core);
+    backend.state.lock().windows[0].bounds = HOME;
+    give(&core, other).unwrap();
+    let given = backend.state.lock().windows[0].bounds;
+    core.end_display_from_ui(id).unwrap();
+    assert_eq!(backend.state.lock().windows[0].bounds, given);
+}
+
+#[test]
+fn disconnect_and_quit_return_a_window_from_a_sibling_display() {
+    for quit in [false, true] {
+        let (backend, core, _) = given_window();
+        let (_, inside) = second_display(&core);
+        backend.state.lock().windows[0].bounds = inside;
+        if quit {
+            drop(core);
+        } else {
+            core.release_connection(1);
+        }
+        assert_eq!(backend.state.lock().windows[0].bounds, HOME, "quit: {quit}");
+    }
+}
+
+#[test]
+fn a_window_returned_to_another_agent_display_keeps_the_display_open() {
+    let (backend, core, id) = given_window();
+    let (_, elsewhere) = second_display(&core);
     for stray in [elsewhere, ScreenRect::new(-30_000, -30_000, 400, 300)] {
         backend.state.lock().redirect_placement = Some(stray);
         assert!(core.end_display_from_ui(id).is_err());
