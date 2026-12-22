@@ -229,6 +229,12 @@ impl ElementNumbers {
         self.by_index.get(&index)
     }
 
+    /// Make every number wait for the next read, which gives an element its old number again
+    /// and never gives that number to another element.
+    pub fn retire(&mut self) {
+        self.by_index.clear();
+    }
+
     /// Assign stable numbers to `entries`, retiring vanished elements on a complete read.
     pub fn assign(&mut self, entries: &mut [UiaElementEntry], complete: bool) {
         let mut seen = HashSet::with_capacity(entries.len());

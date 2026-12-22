@@ -140,7 +140,13 @@ impl WindowsCore {
         let w = self
             .transfer_candidates(id, direction)?
             .into_iter()
-            .find(|w| w == choice)
+            .find(|w| match direction {
+                Transfer::Give => w == choice,
+                // A title may change by the second; the window is still the same.
+                Transfer::TakeBack => {
+                    (w.hwnd, w.pid, &w.class_name) == (choice.hwnd, choice.pid, &choice.class_name)
+                }
+            })
             .ok_or_else(|| CoreError::forbidden("window changed since selection"))?;
         let display = self.display_for_transfer(id)?;
         let (bounds, users) = self.topology(&display)?;
@@ -160,7 +166,7 @@ impl WindowsCore {
             _ => return Err(CoreError::forbidden("display layout changed")),
         };
         *revision = revision.wrapping_add(1);
-        self.elements.lock().clear_windows([w.hwnd]);
+        self.elements.lock().retire_windows([w.hwnd]);
         self.backend
             .place_window_no_activate(w.hwnd, target)
             .map_err(|e| CoreError::failed(e.to_string()))?;
@@ -323,7 +329,7 @@ pub(super) fn return_windows(
     queue_state: &Mutex<InputQueueState>,
     d: &ManagedDisplay,
 ) -> Result<(), CoreError> {
-    elements.lock().clear_windows(d.handovers.keys().copied());
+    elements.lock().retire_windows(d.handovers.keys().copied());
     // The display itself may already be gone or mirrored; only where the windows are counts.
     let active = backend
         .query_active_displays()

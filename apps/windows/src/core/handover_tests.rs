@@ -636,3 +636,50 @@ fn real_input_never_lands_on_a_window_that_is_on_its_way_back() {
         assert!(core.ui_snapshot().queue.pending.is_empty());
     }
 }
+
+fn renew(node: &mut crate::win::uia::UiaNode) {
+    node.runtime_id.push(7);
+    node.children.iter_mut().for_each(renew);
+}
+
+#[test]
+fn an_element_number_never_moves_to_another_control() {
+    let (backend, core, id) = given_window();
+    let hwnd = backend.state.lock().windows[0].hwnd;
+    let window = map(json!({"displayId": id, "windowId": hwnd}));
+    let press = map(json!({"displayId": id, "windowId": hwnd, "element": 1, "action": "press"}));
+    for failed_close in [false, true] {
+        core.dispatch(1, "windowState", &window).unwrap();
+        if failed_close {
+            backend.state.lock().fail_remove = true;
+            assert!(core.end_display_from_ui(id).is_err());
+        } else {
+            take_back(&core, id);
+        }
+        // The user opens another page, whose controls are new.
+        let mut page = backend.state.lock().uia_trees[&hwnd].clone();
+        renew(&mut page);
+        backend.state.lock().uia_trees.insert(hwnd, page);
+        give(&core, id).unwrap();
+        core.dispatch(1, "windowState", &window).unwrap();
+        assert!(core.dispatch(1, "elementAction", &press).is_err());
+    }
+}
+
+#[test]
+fn take_back_accepts_a_window_whose_title_changed_since_the_list_opened() {
+    let (backend, core, id) = given_window();
+    let choice = core
+        .transfer_candidates(id, Transfer::TakeBack)
+        .unwrap()
+        .remove(0);
+    backend.state.lock().windows[0].title = "Copying, 41%".into();
+    core.transfer_window(id, Transfer::TakeBack, &choice)
+        .unwrap();
+    assert_eq!(backend.state.lock().windows[0].bounds, HOME);
+    backend.state.lock().windows[0].pid += 1;
+    assert!(
+        core.transfer_window(id, Transfer::TakeBack, &choice)
+            .is_err()
+    );
+}

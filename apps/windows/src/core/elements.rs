@@ -39,10 +39,20 @@ impl ElementTable {
             .cloned()
     }
 
-    /// End the numbers of windows whose place changes, whichever display read them.
-    pub(super) fn clear_windows(&mut self, windows: impl IntoIterator<Item = u64>) {
+    /// Retire the numbers of windows whose place changes, whichever display read them.
+    pub(super) fn retire_windows(&mut self, windows: impl IntoIterator<Item = u64>) {
         for hwnd in windows {
-            self.tables.retain(|(_, w), _| *w != hwnd);
+            self.retire(|(_, window)| window == hwnd);
+        }
+    }
+
+    pub(super) fn retire_display(&mut self, display_id: u64) {
+        self.retire(|(display, _)| display == display_id);
+    }
+
+    fn retire(&mut self, which: impl Fn((u64, u64)) -> bool) {
+        for (_, numbers) in self.tables.iter_mut().filter(|(key, _)| which(**key)) {
+            numbers.retire();
         }
     }
 
