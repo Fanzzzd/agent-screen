@@ -36,6 +36,9 @@ fn a_replaced_or_withdrawn_token_is_requested_afresh_and_keeps_its_history() {
         "a retry finds the newest A"
     );
     assert!(q.withdraw(a2, &owner("a", 1), 4));
+    for unrun in [a, b, a2] {
+        assert_eq!(q.request(unrun).unwrap().sent, Some(false));
+    }
     let a3 = add(&mut q, "a", 1, "A", 5);
     assert_ne!(a3, a2);
     assert_eq!(

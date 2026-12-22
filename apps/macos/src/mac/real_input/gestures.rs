@@ -141,7 +141,7 @@ fn abort_release(
     }
     release.pressed = false;
     tracing::warn!(
-        "input queue: drag abort found no unprotected release point on any display; avoiding global mouse-up over protected destination"
+        "input queue: drag abort found no unprotected release point on the Agent Display; avoiding global mouse-up over protected destination"
     );
 }
 
@@ -296,7 +296,7 @@ pub(crate) fn drag(
     // `!secure_blocked()`, and `can_escape()`. Then ALWAYS pick a verified
     // unprotected release point — even if `touched()` fired (the user may have
     // moved the pointer over a Protected App or pressed a key while the pointer
-    // sat over a newly protected destination). If every active display is
+    // sat over a newly protected destination). If the Agent Display is
     // covered by unapproved Protected Apps, deliver the release only directly to
     // `target.pid` when unprotected, or suppress global HID release.
     if stopped.is_some() {
@@ -363,7 +363,7 @@ fn abort_click(
     }
     held.pressed = false;
     tracing::warn!(
-        "input queue: click abort found no safe release point on any display; avoiding a global mouse-up"
+        "input queue: click abort found no safe release point on the Agent Display; avoiding a global mouse-up"
     );
 }
 
@@ -555,7 +555,7 @@ pub(super) fn click(
             }
             release.pressed = false;
             tracing::warn!(
-                "input queue: menu click abort found no safe release point on any display; avoiding a global mouse-up"
+                "input queue: menu click abort found no safe release point on the Agent Display; avoiding a global mouse-up"
             );
         }
         drop(release);

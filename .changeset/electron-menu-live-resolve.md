@@ -12,3 +12,5 @@ Choosing a menu item of an Electron app with a real click could stop with "the m
 - When nothing was clicked, the agent's reply says so. A click that was withdrawn after it went out is no longer reported as not sent, and one the app doesn't confirm is reported as unconfirmed.
 - While you work in another window of the same app, a menu command that Agent Screen can't identify is no longer sent.
 - The status of a stopped input request says whether any of its input went out, as when typing stopped partway. A reply about input on your own screen says so too.
+- Input that was withdrawn or replaced before its turn is reported as over. The agent used to hear that it still waits.
+- A drag or click on an Agent Display that has to stop never lets go of the button on another display.

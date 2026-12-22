@@ -75,6 +75,13 @@ impl Request {
     pub fn attached(&self) -> bool {
         self.waiters > 0
     }
+
+    /// End it while it still waits: nothing of it went out.
+    fn stop_unrun(&mut self, why: Stop, now: u64) {
+        self.status = Status::Stopped(why);
+        self.times.ended = Some(now);
+        self.sent = Some(false);
+    }
 }
 
 impl Status {
@@ -124,7 +131,8 @@ pub struct Request {
     pub expect_secs: Option<u64>,
     /// Peer label this request explicitly deferred behind (`after: <peer>`, #412).
     pub deferred_after: Option<String>,
-    /// Whether its loan sent anything before it ended. None until one ends.
+    /// Whether anything of it was sent before it ended. None until it ends,
+    /// and when its run can't tell.
     pub sent: Option<bool>,
 }
 

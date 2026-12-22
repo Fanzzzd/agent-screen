@@ -16,8 +16,7 @@ impl Queue {
             };
             let admitted = self.grant.as_ref().is_some_and(|g| g.admits(&r.owner));
             if refuse(*id, admitted) {
-                r.status = Status::Stopped(Stop::Failed);
-                r.times.ended = Some(now);
+                r.stop_unrun(Stop::Failed, now);
                 return false;
             }
             true
@@ -48,8 +47,7 @@ impl Queue {
         let id = self.waiting.remove(index)?;
         let r = self.requests.get_mut(&id)?;
         if !eligible(id) {
-            r.status = Status::Stopped(Stop::Failed);
-            r.times.ended = Some(now);
+            r.stop_unrun(Stop::Failed, now);
             self.refresh_idle(now);
             self.tick(now);
             return None;

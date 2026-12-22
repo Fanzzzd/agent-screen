@@ -323,6 +323,24 @@ pub(super) fn stopped_midway(r: &Value) -> bool {
         && (r["sent"] == true || (r["stopReason"] != "Replaced" && r["stopReason"] != "Withdrawn"))
 }
 
+/// The error for a request that was replaced or withdrawn before its turn
+/// came. It is over, so the reply never says that it waits.
+pub(super) fn ended_unrun(r: &Value, what: &str, nothing_sent: &str) -> ControlError {
+    let how = match r["stopReason"].as_str() {
+        Some("Withdrawn") => "was withdrawn",
+        Some("Replaced") => "was replaced by a newer one",
+        _ => "stopped",
+    };
+    let sent = if r["sent"] == false {
+        nothing_sent
+    } else {
+        "Whether any of it was sent is not known: take a screenshot before retrying."
+    };
+    ControlError::failed(format!(
+        "{what} is over: its input request {how} and won't run. {sent} Ask again only if you still need it."
+    ))
+}
+
 /// What a reply may say about input of a request that has not ended yet:
 /// `nothing_sent`, unless it runs now.
 pub(super) fn sent_note<'a>(r: &Value, nothing_sent: &'a str) -> &'a str {

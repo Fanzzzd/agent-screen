@@ -6,7 +6,7 @@ use super::super::input::popups::{Aimed, aimed_at, forget_shown, popup_closed};
 use super::super::input::show_pointer;
 use super::super::{Args, reply};
 use super::{
-    interrupted_note, mode_note, sent_note, stopped_midway, submit_with_intent,
+    ended_unrun, interrupted_note, mode_note, sent_note, stopped_midway, submit_with_intent,
     wait_submitted_request,
 };
 
@@ -147,6 +147,9 @@ pub(in crate::control::agent) async fn queued_drag(
                     .unwrap_or_default(),
                 interrupted_note(&state),
             )))
+        }
+        _ if r["state"] == "stopped" => {
+            Err(ended_unrun(r, "The drag", "No drag or press was sent."))
         }
         _ => Err(ControlError::input_pending(
             format!(
@@ -319,6 +322,13 @@ fn click_ran(
     Ok(match r["state"].as_str() {
         Some("completed") => true,
         _ if stopped_midway(r) => false,
+        Some("stopped") => {
+            return Err(ended_unrun(
+                r,
+                &format!("The {} at ({x}, {y})", verb.to_lowercase()),
+                "No click was sent.",
+            ));
+        }
         state_now => {
             let next = if state_now == Some("declined") {
                 "The user declined: the same click again returns this answer. Use another way, such as act_on_element, or call request_help."
@@ -552,6 +562,13 @@ fn menu_press_ran(r: &Value, state: &Value, label: &str) -> Result<bool, Control
     Ok(match r["state"].as_str() {
         Some("completed") => true,
         _ if stopped_midway(r) => false,
+        Some("stopped") => {
+            return Err(ended_unrun(
+                r,
+                &format!("The click on {label}"),
+                "No click was sent.",
+            ));
+        }
         state_now => {
             let next = if state_now == Some("declined") {
                 "The user declined: pressing the same item again returns this answer. Press it with real_input: false to send it as the shortcut, or call request_help."
@@ -619,17 +636,23 @@ fn a_withdrawn_click_that_went_out_is_never_reported_as_unsent() {
         let reply = menu_press_stopped(&sent, &json!({}), "Edit > Paste");
         assert!(reply.contains("It had clicked by then"), "{reply}");
         assert!(!reply.contains("Nothing was clicked"), "{reply}");
-        for unsent in [json!(false), Value::Null] {
+        for (unsent, says) in [
+            (json!(false), "No click was sent"),
+            (Value::Null, "is not known"),
+        ] {
             let r = ended("stopped", why, unsent);
             for reply in [menu(&r), click(&r)] {
-                let error = reply.expect_err("never had its turn").to_string();
-                assert!(error.contains("No click was sent"), "{error}");
+                let error = reply.expect_err("never had its turn");
+                assert_eq!(error.code, "failed", "{error}");
+                assert!(error.to_string().contains(says), "{error}");
             }
         }
     }
     let running = ended("stopping", "Withdrawn", Value::Null);
     for reply in [menu(&running), click(&running)] {
-        let error = reply.expect_err("still running").to_string();
+        let error = reply.expect_err("still running");
+        assert_eq!(error.code, "input_pending", "{error}");
+        let error = error.to_string();
         assert!(!error.contains("No click was sent"), "{error}");
     }
     let refused = ended("stopped", "Failed", json!(false));
