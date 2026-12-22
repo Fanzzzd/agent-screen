@@ -389,9 +389,17 @@ pub fn landed(frame: Option<Rect>, screens: &[Screen]) -> bool {
 }
 
 /// Give-back and the Transit sweep keep a window missing from the list
-/// unless the window server confirms that no Space holds it.
-pub fn window_gone(frame: Option<Rect>, membership: impl FnOnce() -> Option<Vec<u64>>) -> bool {
-    frame.is_none() && membership().is_some_and(|spaces| spaces.is_empty())
+/// unless the window server confirms that no Space holds it and that it has
+/// no such window (`exists`). One its app ordered out is on no Space either,
+/// and may show again.
+pub fn window_gone(
+    frame: Option<Rect>,
+    membership: impl FnOnce() -> Option<Vec<u64>>,
+    exists: impl FnOnce() -> Option<bool>,
+) -> bool {
+    frame.is_none()
+        && membership().is_some_and(|spaces| spaces.is_empty())
+        && exists() == Some(false)
 }
 
 /// After a verified landing and a move to another Space, the window list

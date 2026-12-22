@@ -9,6 +9,7 @@ use super::placement::MoveError;
 use super::{Element, file_url_path};
 use crate::model::{Rect, WindowTarget};
 use crate::numbers::{Face, Live};
+use agent_screen_model::hosted_panel::Sheet;
 use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{CFBoolean, CFRetained, CFType, CGPoint, CGSize};
 use std::ffi::c_void;
@@ -637,8 +638,6 @@ pub(crate) fn set_minimized_if(
     )
 }
 
-/// Press the window's close button. The app may still keep it open, for
-/// example to ask about unsaved changes.
 /// Whether the window shows a sheet, such as one asking whether to save.
 pub(crate) fn has_sheet(target: WindowTarget) -> bool {
     window_element(target).is_some_and(|window| {
@@ -648,6 +647,34 @@ pub(crate) fn has_sheet(target: WindowTarget) -> bool {
     })
 }
 
+/// The sheets the window shows, or the error when the app didn't answer for
+/// the window or one of its children. A window the app doesn't list, as one
+/// on another Space, shows none.
+pub(crate) fn sheets(target: WindowTarget) -> Result<Vec<Sheet>, AXError> {
+    let windows = try_elements_attribute(&application(target.pid), "AXWindows")?;
+    let ids: Vec<Option<u32>> = windows.iter().map(|w| window_id(w)).collect();
+    let Some(at) = ids.iter().position(|id| *id == Some(target.window_id)) else {
+        return if ids.contains(&None) {
+            Err(AXError::Failure)
+        } else {
+            Ok(Vec::new())
+        };
+    };
+    let mut sheets = Vec::new();
+    for child in try_elements_attribute(&windows[at], "AXChildren")? {
+        if try_string_attribute(&child, "AXRole")?.as_deref() == Some("AXSheet") {
+            sheets.push(Sheet {
+                on: target.window_id,
+                window: window_id(&child),
+                frame: frame(&child),
+            });
+        }
+    }
+    Ok(sheets)
+}
+
+/// Press the window's close button. The app may still keep it open, for
+/// example to ask about unsaved changes.
 pub(crate) fn close(target: WindowTarget) -> Result<(), MoveError> {
     let window = window_element(target).ok_or(MoveError::NoWindow)?;
     let button = element_attribute(&window, "AXCloseButton").ok_or(MoveError::Rejected)?;

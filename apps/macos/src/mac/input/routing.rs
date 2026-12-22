@@ -370,24 +370,31 @@ fn is_unmovable_hosted_proxy(
 /// (#694). Excludes `Fit::Inset` popovers/panes embedded in movable windows and
 /// real `AXWindow` documents whose frame/layer coincide with a remote panel.
 pub(crate) fn hosted_panel_host_ids() -> std::collections::HashSet<u32> {
-    let candidates: Vec<(i32, u32)> = hits()
-        .into_iter()
-        .filter(|h| h.target != h.host && h.content.is_none())
-        .map(|h| (h.host.pid, h.host.window_id))
-        .collect();
-    if candidates.is_empty() {
-        return std::collections::HashSet::new();
-    }
+    unmovable_hosts(
+        hits()
+            .into_iter()
+            .filter(|h| h.target != h.host && h.content.is_none())
+            .map(|h| h.host),
+    )
+}
+
+/// The windows among `hosts`, each at the frame and layer of a remote view,
+/// that Accessibility says are no movable `AXWindow` of their app
+/// (`is_unmovable_hosted_proxy`). Blocking: one Accessibility read for each
+/// app.
+pub(crate) fn unmovable_hosts(
+    hosts: impl IntoIterator<Item = WindowTarget>,
+) -> std::collections::HashSet<u32> {
     let mut probed = std::collections::HashMap::<i32, Option<crate::mac::ax::QuickWindows>>::new();
-    candidates
+    hosts
         .into_iter()
-        .filter(|&(pid, wid)| {
+        .filter(|host| {
             let status = probed
-                .entry(pid)
-                .or_insert_with(|| crate::mac::ax::windows_quick_status(pid));
-            is_unmovable_hosted_proxy(wid, status.as_ref())
+                .entry(host.pid)
+                .or_insert_with(|| crate::mac::ax::windows_quick_status(host.pid));
+            is_unmovable_hosted_proxy(host.window_id, status.as_ref())
         })
-        .map(|(_, wid)| wid)
+        .map(|host| host.window_id)
         .collect()
 }
 

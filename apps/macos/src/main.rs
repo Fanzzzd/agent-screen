@@ -86,10 +86,10 @@ fn register_layer_hooks() {
                 .update(cx, |shell, cx| shell.send_home(target, id, given, cx))
                 .ok()
         },
-        send_home_if_there: |target, id, given, cx| {
+        send_home_if_there: |target, id, given, when, cx| {
             ui::shell::current()?
                 .update(cx, |shell, cx| {
-                    shell.send_home_if_there(target, id, given, cx)
+                    shell.send_home_if_there(target, id, given, when, cx)
                 })
                 .ok()
         },
@@ -108,6 +108,13 @@ fn register_layer_hooks() {
                 })
             {
                 tracing::debug!("hand_over_with_seq skipped: {error}");
+            }
+        },
+        open_review_viewer: |id, cx| {
+            if let Some(shell) = ui::shell::current()
+                && let Err(error) = shell.update(cx, |shell, cx| shell.open_review_viewer(id, cx))
+            {
+                tracing::debug!("open_review_viewer skipped: {error}");
             }
         },
     });

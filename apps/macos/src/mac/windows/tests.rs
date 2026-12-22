@@ -1,7 +1,12 @@
 use super::lanes::{return_home, times_returned, write_frame_unless_returned};
-use super::presence::{counts_on, filter_on_display, window_belongs_on_display};
+use super::presence::{
+    LeftWhen, any_shows_among, counts_on, filter_on_display, left_when, panels_among, placed,
+    siblings, window_belongs_on_display,
+};
 use super::{Lanes, Window, away_by_app, physically_occupied_displays};
+use crate::mac::cg;
 use crate::model::{Rect, WindowTarget};
+use agent_screen_model::hosted_panel::Departure;
 use agent_screen_model::placement::PutAway;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -312,4 +317,149 @@ fn a_display_missing_from_the_active_list_has_no_count() {
     assert_eq!(counts.get(&8), None);
     // The active list failed: nothing is known.
     assert!(counts_on(&[7, 8], &windows, &[], &BTreeMap::new()).is_empty());
+}
+
+#[test]
+fn panels_among_matches_views_in_global_points() {
+    let window = |pid, id, bounds, layer, off_display| Window {
+        target: WindowTarget { pid, window_id: id },
+        app: "Preview".into(),
+        title: String::new(),
+        bounds,
+        layer,
+        off_display,
+    };
+    let area = Rect::new(3000.0, 100.0, 1280.0, 800.0);
+    let local = Rect::new(240.0, 120.0, 800.0, 450.0);
+    let view = |bounds| cg::WindowInfo {
+        target: WindowTarget {
+            pid: 90,
+            window_id: 50,
+        },
+        owner_name: "Open and Save Panel Service".into(),
+        title: String::new(),
+        bounds,
+        layer: 8,
+    };
+    let shown = [
+        window(10, 2, local, 8, false),
+        window(10, 1, Rect::new(0.0, 40.0, 900.0, 700.0), 0, false),
+    ];
+    let drawn = [view(local.offset(area.x, area.y))];
+    let panels = panels_among(&shown, area, &drawn, &[10]);
+    assert_eq!(panels.len(), 1);
+    assert_eq!(panels[0].target.window_id, 2);
+    assert_eq!(panels[0].app, "Preview");
+    assert_eq!(panels[0].size, (800.0, 450.0));
+    // Another app's, one at the same place on another display, and one that
+    // already left the display.
+    assert!(panels_among(&shown, area, &drawn, &[11]).is_empty());
+    assert!(panels_among(&shown, area, &[view(local)], &[10]).is_empty());
+    let left = [window(10, 2, local, 8, true)];
+    assert!(panels_among(&left, area, &drawn, &[10]).is_empty());
+}
+
+#[test]
+fn a_window_is_off_a_display_only_on_evidence() {
+    let target = |window_id| WindowTarget { pid: 10, window_id };
+    let window = |id, x| Window {
+        target: target(id),
+        app: "Preview".into(),
+        title: String::new(),
+        bounds: Rect::new(x, 100.0, 400.0, 300.0),
+        layer: 0,
+        off_display: false,
+    };
+    let online = [
+        (1, Rect::new(0.0, 0.0, 1512.0, 982.0), false),
+        (7, Rect::new(3000.0, 0.0, 1280.0, 800.0), true),
+    ];
+    let windows = [window(1, 100.0), window(2, 3100.0), window(3, 9000.0)];
+    let at = |id, online| placed(7, target(id), &windows, online);
+    assert_eq!(at(1, &online), Some(Departure::Left));
+    assert_eq!(at(2, &online), Some(Departure::Here));
+    // On no display macOS lists, as when the ended one is missing.
+    assert_eq!(at(3, &online), Some(Departure::Unknown));
+    assert_eq!(at(2, &online[..1]), Some(Departure::Unknown));
+    assert_eq!(at(1, &online[..1]), Some(Departure::Left));
+    assert_eq!(at(1, &[]), Some(Departure::Unknown));
+    // Not listed says nothing: its Spaces tell.
+    assert_eq!(at(4, &online), None);
+    assert_eq!(placed(7, target(1), &[], &online), None);
+}
+
+#[test]
+fn a_panels_app_keeps_its_windows_out_of_sight() {
+    let info = |pid, window_id, layer, size| cg::WindowInfo {
+        target: WindowTarget { pid, window_id },
+        owner_name: "Preview".into(),
+        title: String::new(),
+        bounds: Rect::new(0.0, 0.0, size, size),
+        layer,
+    };
+    let shown = [window(10, 1), window(20, 2)];
+    let listed = [
+        info(10, 1, 0, 500.0),
+        // Minimized, or of a hidden app.
+        info(10, 3, 0, 500.0),
+        // On the user's screen, ordered out, a menu bar strip, a menu.
+        info(10, 4, 0, 500.0),
+        info(10, 5, 0, 500.0),
+        info(10, 6, 0, 30.0),
+        info(10, 7, 101, 500.0),
+        info(20, 8, 0, 500.0),
+    ];
+    let on_screen = HashSet::from([1, 2, 4]);
+    assert_eq!(
+        siblings(10, &shown, &listed, &on_screen, |w| w == 5),
+        [1, 3]
+    );
+}
+
+#[test]
+fn an_ordinary_window_in_the_closet_already_left() {
+    let target = WindowTarget {
+        pid: 10,
+        window_id: 1,
+    };
+    let at = |x| {
+        [Window {
+            bounds: Rect::new(x, 100.0, 400.0, 300.0),
+            ..window(10, 1)
+        }]
+    };
+    // `online_display_areas` leaves the closet out: it covers no area here.
+    let online = [
+        (1, Rect::new(0.0, 0.0, 1512.0, 982.0), false),
+        (7, Rect::new(3000.0, 0.0, 1280.0, 800.0), true),
+    ];
+    let left = |when, windows: &[Window]| left_when(when, 7, target, windows, &online);
+    let (closet, here, user) = (at(9000.0), at(3100.0), at(100.0));
+    assert!(left(LeftWhen::OffDisplay, &closet));
+    assert!(!left(LeftWhen::OnAnother, &closet));
+    for when in [LeftWhen::OffDisplay, LeftWhen::OnAnother] {
+        assert!(left(when, &user));
+        assert!(!left(when, &here));
+        // Off the on-screen list, as a minimized one, it still moves home.
+        assert!(!left(when, &[]));
+    }
+}
+
+#[test]
+fn a_returned_window_still_shows_until_its_layout_moves_it() {
+    let online = [
+        (1, Rect::new(0.0, 0.0, 1512.0, 982.0), false),
+        (7, Rect::new(3000.0, 0.0, 1280.0, 800.0), true),
+    ];
+    let at = |id, x| Window {
+        bounds: Rect::new(x, 100.0, 400.0, 300.0),
+        ..window(10, id)
+    };
+    let targets = [1, 2].map(|window_id| WindowTarget { pid: 10, window_id });
+    let shows = |windows: &[Window]| any_shows_among(7, &targets, windows, &online);
+    assert!(shows(&[at(1, 100.0), at(2, 3100.0)]));
+    // On the user's display, in the closet, minimized, or another window.
+    assert!(!shows(&[at(1, 100.0), at(2, 9000.0)]));
+    assert!(!shows(&[at(1, 100.0)]));
+    assert!(!shows(&[at(3, 3100.0)]));
 }

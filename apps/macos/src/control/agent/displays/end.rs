@@ -391,10 +391,24 @@ pub(crate) fn end_transaction_reply(
         let mut emitted_returned = FxHashSet::default();
         let mut list = Vec::with_capacity(entries.len());
         for entry in entries {
-            if !entry.is_handover
-                || (returned.contains(&entry.window_id) && emitted_returned.insert(entry.window_id))
-            {
+            // A panel claimed after the end was its app's window until then,
+            // and a Handover may be a panel that stays for review.
+            let claimed = !entry.is_handover && tx.handovers.contains_key(&entry.window_id);
+            let for_review = summary
+                .review
+                .iter()
+                .any(|r| r.window_id == entry.window_id);
+            if for_review || (!entry.is_handover && !claimed) {
                 list.push(entry.json.clone());
+            } else if returned.contains(&entry.window_id)
+                && emitted_returned.insert(entry.window_id)
+            {
+                let mut json = entry.json.clone();
+                if claimed {
+                    json["origin"] = json!("handedOver");
+                    json["disposition"] = Value::Null;
+                }
+                list.push(json);
             }
         }
         for &wid in &summary.returned {
@@ -406,6 +420,12 @@ pub(crate) fn end_transaction_reply(
                     "origin": "handedOver",
                     "disposition": Value::Null,
                 }));
+            }
+        }
+        // A panel that opened after the end's look has no entry.
+        for (review, json) in summary.review.iter().zip(&review_windows) {
+            if !entries.iter().any(|e| e.window_id == review.window_id) {
+                list.push(json.clone());
             }
         }
         list
@@ -646,5 +666,125 @@ mod tests {
         );
         assert_eq!(compat[4]["windowId"], json!(12));
         assert_eq!(compat[4]["offScreen"], json!("minimized"));
+    }
+
+    #[test]
+    fn a_claimed_panel_is_listed_once_it_returned() {
+        let shown = vec![
+            win(20, 3, "Preview", "Photo", 0, false),
+            win(24, 3, "Preview", "Open", 8, false),
+        ];
+        let records = BTreeMap::from([(20, rec(20, 3, Origin::HandedOver, None))]);
+        let seed = build_end_seed(
+            &shown,
+            &[],
+            1.0,
+            &records,
+            &BTreeSet::new(),
+            &HashSet::new(),
+            &FxHashSet::default(),
+        );
+        let target = |window_id| WindowTarget { pid: 3, window_id };
+        let mut tx = EndDisplayTransaction::new(
+            7,
+            1,
+            EndReason::Finished,
+            None,
+            seed.review_windows,
+            [(target(20), Some("Preview".into()), false)],
+        );
+        tx.track_deferred_handover(target(24), Some("Preview".into()));
+        tx.confirm_returned(20).unwrap();
+
+        let ids = |reply: &Value| -> Vec<u64> {
+            reply["windows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|w| w["windowId"].as_u64())
+                .collect()
+        };
+        let returning = end_transaction_reply(&tx, Some(&seed.compat_windows));
+        assert_eq!(returning["review"], json!([]));
+        assert_eq!(returning["returning"], json!([24]));
+        assert_eq!(ids(&returning), vec![20]);
+
+        let mut stayed = tx.clone();
+        stayed.fail(24, "Preview is waiting").unwrap();
+        let failed = end_transaction_reply(&stayed, Some(&seed.compat_windows));
+        assert_eq!(
+            failed["failed"],
+            json!([{ "windowId": 24, "app": "Preview", "reason": "Preview is waiting" }])
+        );
+        assert_eq!(ids(&failed), vec![20]);
+
+        tx.confirm_returned(24).unwrap();
+        let returned = end_transaction_reply(&tx, Some(&seed.compat_windows));
+        assert_eq!(returned["state"], json!("returned"));
+        assert_eq!(ids(&returned), vec![20, 24]);
+        assert_eq!(returned["windows"][1]["title"], json!("Open"));
+        assert_eq!(returned["windows"][1]["origin"], json!("handedOver"));
+    }
+
+    #[test]
+    fn a_handed_over_panel_left_for_review_is_listed_once() {
+        let shown = vec![
+            win(20, 3, "Preview", "Photo", 0, false),
+            win(24, 3, "Preview", "Open", 8, false),
+        ];
+        let handed_over = |id| (id, rec(id, 3, Origin::HandedOver, None));
+        let seed = build_end_seed(
+            &shown,
+            &[],
+            1.0,
+            &BTreeMap::from([handed_over(20), handed_over(24)]),
+            &BTreeSet::new(),
+            &HashSet::new(),
+            &FxHashSet::default(),
+        );
+        assert!(seed.review_windows.is_empty());
+        let handover = |window_id| {
+            let target = WindowTarget { pid: 3, window_id };
+            (target, Some("Preview".into()), false)
+        };
+        let mut tx = EndDisplayTransaction::new(
+            7,
+            1,
+            EndReason::Finished,
+            None,
+            seed.review_windows,
+            [handover(20), handover(24)],
+        );
+        tx.fail(20, "stayed").unwrap();
+        let panel = ReviewWindow {
+            window_id: 24,
+            app: Some("Preview".into()),
+            origin: "handedOver".into(),
+            disposition: None,
+            off_screen: None,
+        };
+        tx.release(panel).unwrap();
+        let mut late = tx.clone();
+        let reply = end_transaction_reply(&tx, Some(&seed.compat_windows));
+        assert_eq!(reply["review"][0]["windowId"], json!(24));
+        assert_eq!(reply["failed"].as_array().unwrap().len(), 1);
+        let windows = reply["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0]["windowId"], json!(24));
+        assert_eq!(windows[0]["title"], json!("Open"));
+
+        // Another panel opened after the look for `compat_windows`.
+        late.add_review(ReviewWindow {
+            window_id: 25,
+            app: Some("Preview".into()),
+            origin: "unknown".into(),
+            disposition: None,
+            off_screen: None,
+        });
+        let reply = end_transaction_reply(&late, Some(&seed.compat_windows));
+        assert_eq!(reply["review"][1]["windowId"], json!(25));
+        let windows = reply["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[1]["windowId"], json!(25));
     }
 }

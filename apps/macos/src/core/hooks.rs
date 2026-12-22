@@ -2,6 +2,7 @@
 //! depending on higher layers (`ARCHITECTURE.md`).
 
 use super::Core;
+use crate::mac::windows::LeftWhen;
 use crate::model::{DisplayId, GivenBack, Rect, WindowId, WindowTarget};
 use gpui::{App, AsyncApp, Context, Entity, Task};
 use std::sync::OnceLock;
@@ -23,18 +24,21 @@ pub(crate) struct ControlHooks {
 
 pub(crate) type SendHomeHook =
     fn(WindowTarget, DisplayId, Option<GivenBack>, &mut AsyncApp) -> Option<Task<bool>>;
+pub(crate) type SendHomeIfThereHook =
+    fn(WindowTarget, DisplayId, Option<GivenBack>, LeftWhen, &mut AsyncApp) -> Option<Task<bool>>;
 pub(crate) type HandOverHook =
     fn(WindowTarget, Option<Rect>, DisplayId, bool, Option<u64>, &mut App);
 
-/// Callbacks owned by `ui` that `core` invokes for handover return and
-/// Takeover recovery.
+/// Callbacks owned by `ui` that `core` invokes for handover return, a panel
+/// that stayed on an ended display and Takeover recovery.
 #[derive(Clone, Copy)]
 pub(crate) struct UiHooks {
     pub(crate) is_ready: fn() -> bool,
     pub(crate) send_home: SendHomeHook,
-    pub(crate) send_home_if_there: SendHomeHook,
+    pub(crate) send_home_if_there: SendHomeIfThereHook,
     pub(crate) put_back_stranded: fn(DisplayId, &mut App),
     pub(crate) hand_over_with_seq: HandOverHook,
+    pub(crate) open_review_viewer: fn(DisplayId, &mut AsyncApp),
 }
 
 static CONTROL: OnceLock<ControlHooks> = OnceLock::new();
@@ -117,10 +121,11 @@ pub(super) fn send_home_if_there(
     target: WindowTarget,
     id: DisplayId,
     given: Option<GivenBack>,
+    when: LeftWhen,
     cx: &mut AsyncApp,
 ) -> Option<Task<bool>> {
     UI.get()
-        .and_then(|h| (h.send_home_if_there)(target, id, given, cx))
+        .and_then(|h| (h.send_home_if_there)(target, id, given, when, cx))
 }
 
 pub(super) fn put_back_stranded(display: DisplayId, cx: &mut App) {
@@ -139,5 +144,12 @@ pub(super) fn hand_over_with_seq(
 ) {
     if let Some(h) = UI.get() {
         (h.hand_over_with_seq)(target, frame, display, gave, request_seq, cx);
+    }
+}
+
+/// Show Review Display `id` in the Viewer, unless a Viewer is open.
+pub(super) fn open_review_viewer(id: DisplayId, cx: &mut AsyncApp) {
+    if let Some(h) = UI.get() {
+        (h.open_review_viewer)(id, cx);
     }
 }

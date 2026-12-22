@@ -73,6 +73,12 @@ pub fn login_app() -> Result<PathBuf> {
     swift_app("login", "Login")
 }
 
+/// tools/filepanel.swift as an app: a window whose app opens a file panel
+/// on a signal.
+pub fn file_panel_app() -> Result<PathBuf> {
+    swift_app("filepanel", "FilePanel")
+}
+
 /// tools/childwindow.swift as an app: a window whose click opens a second
 /// window on the main screen, `CHILD_DELAY_MS` later.
 pub fn child_window_app() -> Result<PathBuf> {

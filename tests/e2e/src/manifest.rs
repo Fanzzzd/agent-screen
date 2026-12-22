@@ -299,6 +299,7 @@ pub const SCRIPTS: &[Script] = &[
     script("endedaway", &[Displays, Windows], Full, Agent, 1).hands_off(),
     script("endedreason", &[Displays], Full, Agent, 1),
     script("endhandover", &[WindowAccess, Windows], Full, Hook, 3),
+    script("endpanel", &[WindowAccess, Windows, Displays, Viewer], Full, Hook, 3).hands_off(),
     script("filedrag", &[InputQueue, AgentInput, Browser], Full, Real, 1).hands_off(),
     script("firstclick", &[Browser, AgentInput], Full, Agent, 1),
     script("flash", &[Performance, Windows], Full, Agent, 1).hands_off().manual(MEASURES),

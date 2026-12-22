@@ -736,8 +736,8 @@ fn stale_sweep_probe_from_inflight_take_back_never_removes_display_after_failed_
 
     // 1. User Take Back starts: removes `hidden` from `records` into `returned_records`.
     let given = displays.give_back(7, hidden).unwrap();
-    let mut returning_handovers: FxHashMap<(DisplayId, u64, WindowId), u32> =
-        FxHashMap::from_iter([((7, lt, 600), 1)]);
+    let mut returning_handovers = handover::in_flight::Moves::default();
+    returning_handovers.entry((7, lt, 600)).or_default();
     assert!(displays.end(7, EndReason::Finished));
     let (tx, _) = build_end_transaction(&displays, 7, &[], &[600], None).unwrap();
     let mut reg = EndTransactions::new();

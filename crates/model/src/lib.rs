@@ -47,6 +47,7 @@ pub mod glow;
 pub mod held;
 pub mod hidden;
 pub mod hold_takeover;
+pub mod hosted_panel;
 pub mod i18n;
 pub mod ime;
 pub mod input_front;

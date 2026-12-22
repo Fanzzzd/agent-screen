@@ -1,4 +1,5 @@
 use super::Core;
+use super::in_flight::Moves;
 use crate::model::{Display, DisplayId, Displays, Origin, WindowId, WindowTarget};
 use agent_screen_model::end_transaction::{EndDisplayTransaction, EndTransactions, ReviewWindow};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -303,7 +304,10 @@ impl Core {
         prune_closed_waiters_in(&mut self.end_transaction_waiters, id, lifetime);
     }
 
+    /// After each settled return: wakes a panel that waits for its hosts, and
+    /// `end_display` once nothing returns any more.
     pub(crate) fn wake_if_end_transaction_settled(&mut self, id: DisplayId, lifetime: u64) {
+        super::panels::wake_hosts_in(&mut self.end_host_waiters, id, lifetime);
         let _ = wake_if_settled_in(
             &self.end_transactions,
             &mut self.end_transaction_waiters,
@@ -331,6 +335,19 @@ impl Core {
             "begin_returning",
             self.end_transactions
                 .begin_returning(id, lifetime, target.window_id),
+        );
+    }
+
+    /// The user's own Take Back moves deferred Handover `window` now: the end
+    /// waits for it to finish.
+    pub(super) fn await_take_back(&mut self, id: DisplayId, lifetime: u64, window: WindowId) {
+        self.concurrent_end_return_waits
+            .insert((id, lifetime, window));
+        log_transition(
+            id,
+            lifetime,
+            "begin_returning",
+            self.end_transactions.begin_returning(id, lifetime, window),
         );
     }
 
@@ -530,12 +547,7 @@ impl Core {
             .get(id)
             .is_some_and(|d| d.lifetime == lifetime && d.records.contains_key(&window));
         if still_recorded {
-            self.fail_end_handover(
-                id,
-                lifetime,
-                window,
-                "window did not leave the ended display and stays there for review",
-            );
+            self.fail_end_handover(id, lifetime, window, super::STAYED);
         } else {
             self.reconcile_ineligible_end_handover(id, lifetime, window);
         }
@@ -592,7 +604,7 @@ impl SweepProbe {
 pub(crate) fn collect_ended_sweep_probes<H>(
     displays: &Displays<H>,
     end_transactions: &EndTransactions,
-    returning_handovers: &FxHashMap<(DisplayId, u64, WindowId), u32>,
+    returning_handovers: &Moves,
 ) -> Vec<SweepProbe> {
     displays
         .virtual_displays()
@@ -616,7 +628,7 @@ pub(crate) fn collect_ended_sweep_probes<H>(
 pub(crate) fn can_sweep_ended_probe<H>(
     displays: &Displays<H>,
     end_transactions: &EndTransactions,
-    returning_handovers: &FxHashMap<(DisplayId, u64, WindowId), u32>,
+    returning_handovers: &Moves,
     probe: &SweepProbe,
     shown_count: Option<usize>,
     held_away: usize,
@@ -632,7 +644,7 @@ pub(crate) fn can_sweep_ended_probe<H>(
         && !displays.turn_waits_on(probe.id)
 }
 
-fn log_transition<T>(
+pub(super) fn log_transition<T>(
     id: DisplayId,
     lifetime: u64,
     op: &'static str,

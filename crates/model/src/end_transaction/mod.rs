@@ -107,7 +107,8 @@ impl HandoverReturnState {
     }
 }
 
-/// A non-handover window staying on an ended display for the user's review.
+/// A window staying on an ended display for the user's review. A Handover is
+/// none, except an Open or Save panel left with its app's window (#700).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewWindow {
     pub window_id: WindowId,

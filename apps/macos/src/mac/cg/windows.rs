@@ -404,6 +404,42 @@ pub(in crate::mac) fn remote_panels_in(options: CGWindowListOption) -> Vec<Windo
     })
 }
 
+unsafe extern "C" {
+    safe fn SSWindowExists(window: u32) -> i32;
+    fn SSWindowParent(window: u32, parent: *mut u32) -> bool;
+}
+
+/// Whether the window server has `window`, on screen or not: false once it
+/// closed, None when SkyLight can't say.
+pub(crate) fn window_exists(window: u32) -> Option<bool> {
+    match SSWindowExists(window) {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+/// The windows `window` is attached to, nearest first, as a sheet to its
+/// document: empty for one that stands alone, None when SkyLight can't say.
+pub(crate) fn window_ancestors(window: u32) -> Option<Vec<u32>> {
+    const DEEPEST: usize = 8;
+    let mut ancestors = Vec::new();
+    let mut child = window;
+    while ancestors.len() < DEEPEST {
+        let mut parent = 0;
+        // SAFETY: `parent` is a live `u32` the shim writes through for the duration of the call; `child` is a plain id.
+        if !unsafe { SSWindowParent(child, &raw mut parent) } {
+            return None;
+        }
+        if parent == 0 || parent == window || ancestors.contains(&parent) {
+            break;
+        }
+        ancestors.push(parent);
+        child = parent;
+    }
+    Some(ancestors)
+}
+
 fn is_remote_service_path(path: &str) -> bool {
     path.contains(".xpc/Contents/MacOS/") || path.contains(".appex/Contents/MacOS/")
 }
