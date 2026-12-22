@@ -63,6 +63,104 @@ fn first_reversal_after_click_uses_the_corrected_origin() {
     assert_eq!(p.surrogate(), Some((at.0 + 12., at.1)));
 }
 
+fn grab_window_at_center() -> (ViewerPortal, Point) {
+    let mut p = ViewerPortal::new();
+    let from = enter_at(&mut p, geom(), PICTURE.mid(), 0);
+    p.step(down(0, from, 10), USERS);
+    p.grab_window(Rect::new(from.0 - 100., from.1 - 16., 480., 280.), from);
+    (p, from)
+}
+
+#[test]
+fn queued_window_drag_keeps_a_constant_speed_across_pointer_corrections() {
+    let (mut p, from) = grab_window_at_center();
+    let start = PICTURE.mid();
+    let mut hardware = from;
+    let mut last = from;
+    let mut pending = None;
+    let mut expected = start;
+    let travel = [4.; 12].into_iter().chain([0., 0.]).chain([-4.; 12]);
+    for (ms, dx) in (20..).step_by(8).zip(travel) {
+        let raw = (hardware.0 + dx, hardware.1);
+        let delta = (raw.0 - last.0, raw.1 - last.1);
+        let PortalStep::Route {
+            target, surrogate, ..
+        } = p.step(drag(0, raw, delta, ms), USERS)
+        else {
+            panic!("lost drag");
+        };
+        hardware = pending.take().unwrap_or(raw);
+        if let Some(at) = p.pointer_correction(
+            PortalEventKind::Drag(0),
+            PortalMotion::Quartz(delta),
+            raw,
+            || None,
+        ) {
+            p.note_pointer_warp(raw, at, t(ms + 10));
+            pending = Some(at);
+        }
+        last = raw;
+        expected.0 += dx;
+        assert_close(surrogate, expected, 1e-6);
+        assert_close(
+            target,
+            viewer_to_agent(expected, PICTURE, AGENT_BOUNDS),
+            1e-6,
+        );
+    }
+    assert_eq!(
+        p.step(up(0, from, 260), USERS),
+        PortalStep::Route {
+            target: from,
+            surrogate: start,
+            held: false
+        }
+    );
+}
+
+#[test]
+fn slow_window_drag_crosses_click_slop_after_three_points_of_travel() {
+    let (mut p, from) = grab_window_at_center();
+    for i in 1_u32..=12 {
+        let raw = (from.0 + f64::from(i) / 4., from.1);
+        let step = p.step(drag(0, raw, (0., 0.), 10 + u64::from(i)), USERS);
+        if i < 12 {
+            assert_eq!(step, PortalStep::Hold { target: from });
+        } else {
+            assert_eq!(p.target(), Some((from.0 + 6., from.1)));
+        }
+    }
+}
+
+#[test]
+fn a_queued_window_drag_keeps_subpoint_travel_when_quartz_rounds() {
+    let (mut p, from) = grab_window_at_center();
+    let point = |x| (from.0 + x, from.1);
+    p.step(drag(0, point(3.75), (4., 0.), 20), USERS);
+    assert_eq!(p.target(), Some(point(7.5)));
+    p.note_pointer_warp(point(3.75), point(8.), t(30));
+    p.step(drag(0, point(4.), (0., 0.), 25), USERS);
+    assert_eq!(p.target(), Some(point(8.)));
+    p.step(drag(0, point(4.), (0., 0.), 35), USERS);
+    assert_eq!(p.target(), Some(from));
+}
+
+#[test]
+fn a_drag_uses_only_the_latest_correction_at_sample_time() {
+    let (mut p, from) = grab_window_at_center();
+    let point = |x| (from.0 + x, from.1);
+    for (ms, x) in [(20, 4.), (22, 8.), (24, 12.)] {
+        let mut sample = drag(0, point(x), (4., 0.), ms);
+        sample.motion = PortalMotion::Relative((4., 0.));
+        p.step(sample, USERS);
+        p.note_pointer_warp(point(x), p.target().unwrap(), t(ms + 10));
+    }
+    p.step(drag(0, point(13.), (1., 0.), 32), USERS);
+    assert_eq!(p.target(), Some(point(18.)));
+    p.step(drag(0, point(22.), (9., 0.), 40), USERS);
+    assert_eq!(p.target(), Some(point(14.)));
+}
+
 #[test]
 fn tiny_drag_after_cursor_correction_keeps_its_direction() {
     let mut p = ViewerPortal::new();
@@ -293,7 +391,12 @@ fn absolute_window_drag_keeps_the_window_inside_and_exits_at_the_device() {
     delayed.release_window();
     let outside = (800., 300.);
     let raw = tablet_raw(outside, USER_SCREEN, AGENT_BOUNDS);
-    portal.step(drag(0, raw, (379., 0.), 60), USERS);
+    let sample = drag(0, raw, (379., 0.), 60);
+    portal.step(sample, USERS);
+    assert_eq!(
+        portal.pointer_correction(sample.kind, sample.motion, raw, || None),
+        None
+    );
     let edge = portal.target().unwrap();
     assert_close(edge, (AGENT_BOUNDS.max_x() - 380., from.1), 1e-6);
     delayed.step(drag(0, raw, (379., 0.), 60), USERS);

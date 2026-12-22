@@ -346,32 +346,6 @@ struct Route {
     held: bool,
 }
 
-fn needs_warp(
-    kind: PortalEventKind,
-    motion: PortalMotion,
-    g: &PortalGeometry,
-    raw: Point,
-    target: Point,
-    live: impl FnOnce() -> Option<Point>,
-) -> bool {
-    let aligned = |p: Point| {
-        g.display_bounds.contains(p) && (p.0 - target.0).abs() < 1. && (p.1 - target.1).abs() < 1.
-    };
-    match kind {
-        PortalEventKind::Move => !g.display_bounds.contains(raw) && !g.entry.contains(raw),
-        // A native drag can track the unscaled hardware position between
-        // deliveries of the rewritten event. Absolute devices own their origin.
-        PortalEventKind::Drag(_) => match motion {
-            PortalMotion::Relative(_) => !aligned(raw),
-            PortalMotion::Quartz(_) => !g.display_bounds.contains(raw),
-        },
-        // CGEventCreate reports the last delivered point even when the HID
-        // device still measures the next drag from the unscaled position.
-        PortalEventKind::Down(_) | PortalEventKind::Up(_) => !aligned(raw),
-        PortalEventKind::Scroll => !aligned(raw) && !live().is_some_and(aligned),
-    }
-}
-
 fn prepare_route_locked(
     rt: &mut PortalRuntime,
     cg: &CGEvent,
@@ -400,24 +374,11 @@ fn prepare_route_locked(
     } else {
         None
     };
-    if rt.model.geometry().is_some_and(|g| {
-        (kind == PortalEventKind::Drag(0)
-            && rt.model.dragging_window()
-            && matches!(route.motion, PortalMotion::Quartz(_))
-            && raw != route.target)
-            || needs_warp(
-                kind,
-                route.motion,
-                &g,
-                raw,
-                route.target,
-                real_input::cursor_location,
-            )
-    }) {
+    if let Some(at) =
+        rt.model
+            .pointer_correction(kind, route.motion, raw, real_input::cursor_location)
+    {
         let _turn = real_input::lock_turn_for_portal();
-        // CGWarpMouseCursorPosition truncates global coordinates, including
-        // negative ones. Round only the hardware correction, never the event.
-        let at = (route.target.0.round(), route.target.1.round());
         if real_input::warp_cursor_raw(at) && kind != PortalEventKind::Move {
             rt.model
                 .note_pointer_warp(raw, at, crate::mac::clock::now());

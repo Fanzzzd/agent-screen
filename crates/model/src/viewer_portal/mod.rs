@@ -13,6 +13,7 @@ use crate::pointer_turn::visible;
 use alloc::vec::Vec;
 use core::time::Duration;
 
+mod history;
 mod motion;
 
 #[cfg(test)]
@@ -156,6 +157,15 @@ pub enum PortalMotion {
     Quartz(Point),
 }
 
+impl PortalMotion {
+    fn delta(self) -> Point {
+        match self {
+            Self::Relative(d) | Self::Quartz(d) if is_finite_point(d) => d,
+            _ => (0., 0.),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MotionMode {
     Unknown,
@@ -200,8 +210,7 @@ enum Primary {
 struct ActivePortal {
     geometry: PortalGeometry,
     virtual_pos: Point,
-    entered_at: Stamp,
-    origin: motion::Origin,
+    history: history::MotionHistory,
     motion_mode: MotionMode,
     last_target: Point,
     projection_dirty: bool,
@@ -304,10 +313,8 @@ impl ViewerPortal {
     /// actually moves. A queued button-up can predate that move even when
     /// its hardware timestamp is much later than the original button-down.
     pub fn note_entry_warp(&mut self, completed: Stamp) {
-        if let Some(active) = &mut self.active
-            && matches!(active.origin, motion::Origin::Entry(_))
-        {
-            active.entered_at = completed;
+        if let Some(active) = &mut self.active {
+            active.history.entry_completed(completed);
         }
     }
 
@@ -317,11 +324,7 @@ impl ViewerPortal {
         if let Some(active) = &mut self.active
             && active.motion_mode == MotionMode::Relative
         {
-            active.origin = motion::Origin::Corrected {
-                old: raw,
-                at,
-                completed,
-            };
+            active.history.corrected(raw, at, completed);
         }
     }
 
@@ -368,8 +371,7 @@ impl ViewerPortal {
         self.active = Some(ActivePortal {
             geometry,
             virtual_pos: at,
-            entered_at: timestamp,
-            origin: motion::Origin::Entry(target),
+            history: history::MotionHistory::new(target, timestamp),
             motion_mode: MotionMode::Unknown,
             last_target: target,
             projection_dirty: false,
@@ -500,13 +502,9 @@ impl ViewerPortal {
             self.active = None;
             return PortalStep::Exit { to, rewrite: true };
         }
-        let delta = match input.motion {
-            PortalMotion::Relative(d) | PortalMotion::Quartz(d) if is_finite_point(d) => d,
-            _ => (0., 0.),
-        };
         let relative = matches!(input.motion, PortalMotion::Relative(_));
-        let in_grace = matches!(active.origin, motion::Origin::Entry(_))
-            && input.timestamp.0 <= active.entered_at.0.saturating_add(ENTRY_WARP_GRACE);
+        let in_grace = active.history.in_entry_grace(input.timestamp);
+        active.history.advance_clock(input.timestamp);
         if input.kind == PortalEventKind::Move && !input.any_button_down {
             active.primary = Primary::Idle;
             active.other_buttons = 0;
@@ -526,7 +524,7 @@ impl ViewerPortal {
         }
         let on_agent = relative
             || on_display
-            || active.crossed_seam(input.raw, delta)
+            || active.crossed_seam(input.raw, input.motion.delta())
             || (captured && active.motion_mode == MotionMode::Relative);
         let queued = in_grace && (geometry.entry.contains(input.raw) || active.held());
         if !on_agent && !captured && !queued {
@@ -545,7 +543,7 @@ impl ViewerPortal {
         let next_virtual = if !moving {
             active.virtual_pos
         } else if on_agent {
-            active.advance_on_agent(input, delta, users, relative)
+            active.advance_on_agent(input, users)
         } else {
             input.raw
         };

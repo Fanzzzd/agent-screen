@@ -1,3 +1,4 @@
+mod drag;
 mod presses;
 use super::*;
 use core::time::Duration;
