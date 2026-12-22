@@ -28,7 +28,7 @@ pub(in crate::control::agent) async fn through_input_method(
 ) -> Result<Params, ControlError> {
     let forwarder = core.update(cx, |c, _| c.forwarder(id));
     let bounds = cg::display_bounds(id);
-    keys_allowed(core, id, &forwarder, bounds, cx).await?;
+    let _ = keys_allowed(core, id, &forwarder, bounds, cx).await?;
     let Some(target) = forwarder.keys_target(bounds).await else {
         if forwarder.agent_stopped() {
             forwarder.keys_done().await;
@@ -116,7 +116,7 @@ impl Borrowing<'_> {
                 "the user took over display {id} or it ended while the keys waited for their hands to rest. Call wait_for_control to wait until they hand it back."
             )));
         }
-        keys_allowed(core, id, forwarder, bounds, cx).await?;
+        let _ = keys_allowed(core, id, forwarder, bounds, cx).await?;
         let current = forwarder.keys_target(bounds).await;
         if current != Some(self.target) {
             if forwarder.agent_stopped() {

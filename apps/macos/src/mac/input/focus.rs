@@ -6,6 +6,18 @@ use agent_screen_model::key_window::{
 use std::thread;
 use std::time::Duration;
 
+/// Result of a live frontmost reachability check before posting a key (#696).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LiveReach {
+    Safe,
+    /// Focus moved to a disallowed window or unreadable focus (`self.refused`
+    /// or `Busy::KeyWindow` populated).
+    Refused,
+    /// Focus stayed on the Agent Display, but a remote `FrontStream` now sees a
+    /// host user window off-display and must re-gate through Accessibility.
+    Regate,
+}
+
 /// Where keys posted to `target`'s app go, asked up to `tries` times 40 ms
 /// apart until they stay on the Agent Displays, with the host app's windows as
 /// last listed. Stops early if `stopped()` turns true (Takeover).
@@ -81,7 +93,10 @@ pub(super) fn key_window_now_checked(
             .into_iter()
             .filter(|w| w.target.pid == host.pid)
             .collect();
-        let remote_pairs = super::routing::remote_views_for(target.pid, attempt > 0);
+        let remote_pairs =
+            resolve_remote_views_with(target.window_id, remote_focused, attempt > 0, |fresh| {
+                super::routing::remote_views_for(target.pid, fresh)
+            });
         let home = windows
             .iter()
             .find(|w| w.target.window_id == host.window_id)
@@ -178,4 +193,113 @@ pub(super) fn title_bar_point(target: WindowTarget, bounds: Rect) -> Option<(f64
         .map(|f| (bounds.x + bounds.width * f, bounds.y + 6.0))
         .into_iter()
         .find(|&at| crate::mac::ax::on_title_bar(target, bounds, at))
+}
+
+/// Whether a cached remote-view snapshot must refresh live from
+/// `cg::remote_panels()` before classifying focus (#696): true when
+/// `remote_focused` is absent from `cached` (for example a newly opened
+/// Go-to-Folder sheet whose host geometry stayed unchanged within
+/// `PANEL_CACHE_TTL`), unknown (`None`), or `target_remote_id` is missing.
+pub(super) fn needs_fresh_remote_views(
+    target_remote_id: u32,
+    remote_focused: Option<u32>,
+    cached: &[(u32, u32, Rect)],
+) -> bool {
+    let has = |id: u32| cached.iter().any(|&(remote_id, _, _)| remote_id == id);
+    !has(target_remote_id) || remote_focused.is_none_or(|id| !has(id))
+}
+
+fn resolve_remote_views_with(
+    target_remote_id: u32,
+    remote_focused: Option<u32>,
+    force_fresh: bool,
+    mut load: impl FnMut(bool) -> Vec<(u32, u32, Rect)>,
+) -> Vec<(u32, u32, Rect)> {
+    let pairs = load(force_fresh);
+    if !force_fresh && needs_fresh_remote_views(target_remote_id, remote_focused, &pairs) {
+        load(true)
+    } else {
+        pairs
+    }
+}
+
+#[cfg(test)]
+mod remote_cache_tests {
+    use super::{needs_fresh_remote_views, resolve_remote_views_with};
+    use crate::model::Rect;
+    use agent_screen_model::key_window::{AppWindow, KeyWindow, RemoteWindow, remote_key_window};
+
+    #[test]
+    fn newly_opened_remote_sheet_missing_from_cache_refreshes_and_stays_safe() {
+        let on_agent = Rect::new(2000.0, 100.0, 600.0, 400.0);
+        let sheet_rect = Rect::new(2100.0, 180.0, 420.0, 120.0);
+        let cached = vec![(8440, 49295, on_agent)];
+        let fresh = vec![(8440, 49295, on_agent), (8441, 49301, sheet_rect)];
+
+        assert!(needs_fresh_remote_views(8440, Some(8441), &cached));
+
+        let mut fresh_calls = 0usize;
+        let resolved = resolve_remote_views_with(8440, Some(8441), false, |want_fresh| {
+            if want_fresh {
+                fresh_calls += 1;
+                fresh.clone()
+            } else {
+                cached.clone()
+            }
+        });
+        assert_eq!(fresh_calls, 1);
+
+        let host_listed = [
+            AppWindow {
+                id: 49295,
+                on_agent_display: true,
+                on_other_display: false,
+            },
+            AppWindow {
+                id: 49301,
+                on_agent_display: true,
+                on_other_display: false,
+            },
+            AppWindow {
+                id: 10,
+                on_agent_display: false,
+                on_other_display: false,
+            },
+        ];
+        let remote_listed: Vec<_> = resolved
+            .iter()
+            .map(|&(remote_id, host_id, _)| RemoteWindow {
+                remote_id,
+                host_id,
+                on_agent_display: true,
+                on_other_display: false,
+            })
+            .collect();
+        assert_eq!(
+            remote_key_window(
+                8440,
+                49295,
+                Some(8441),
+                Some(49301),
+                &host_listed,
+                &remote_listed,
+            ),
+            KeyWindow::AgentDisplay
+        );
+
+        // Once the cache contains both target and focused sheet, no fresh scan runs.
+        let mut cached_fresh_calls = 0usize;
+        let hit = resolve_remote_views_with(8440, Some(8441), false, |want_fresh| {
+            if want_fresh {
+                cached_fresh_calls += 1;
+            }
+            fresh.clone()
+        });
+        assert_eq!(cached_fresh_calls, 0);
+        assert_eq!(hit.len(), 2);
+
+        // Unknown remote focus or missing target triggers a fresh scan.
+        assert!(needs_fresh_remote_views(8440, None, &fresh));
+        assert!(needs_fresh_remote_views(8440, Some(8440), &[]));
+    }
 }

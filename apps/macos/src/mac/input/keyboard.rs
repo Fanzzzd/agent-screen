@@ -1,12 +1,17 @@
-use super::focus::{beside, display_id_of, key_window_now_checked, title_bar_point};
+use super::focus::{LiveReach, beside, display_id_of, key_window_now_checked, title_bar_point};
 use super::routing::{Hit, hits};
 use super::stamping::deliver;
 use super::worker::Worker;
-use super::{Button, Refused, SSFocusWithoutRaise, activations, is_front, on_agent_display};
+use super::{
+    Button, Refused, SSFocusWithoutRaise, activations, is_front, on_agent_display,
+    on_agent_display_at,
+};
 use crate::mac::cg;
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::app_turn::What;
-use agent_screen_model::key_window::{Focus, KeyTarget, KeyWindow, Lost, keys_fallback};
+use agent_screen_model::key_window::{
+    AppWindow, Focus, KeyTarget, KeyWindow, Lost, PostGate, keys_fallback, remote_stream_front_safe,
+};
 use objc2_core_graphics::{CGEvent, CGEventField, CGEventFlags, CGEventType};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -114,7 +119,7 @@ impl Worker {
         if stopped() {
             return;
         }
-        if record && (wake || (!is_front(target.pid) && !is_front(host.pid))) {
+        if record && !is_front(target.pid) && !is_front(host.pid) {
             self.send_focus_checked(target, stopped);
         } else if answered {
             self.focused_at = Some(activations());
@@ -551,7 +556,12 @@ impl Worker {
         if wake {
             if target.target.pid != target.host.pid
                 && is_front(target.host.pid)
-                && !self.keys_still_reach_now(target.target, target.host, stopped)
+                && self.keys_still_reach_now(
+                    target.target,
+                    target.host,
+                    PostGate::FrontDiscrete,
+                    stopped,
+                ) != LiveReach::Safe
             {
                 return None;
             }
@@ -574,22 +584,39 @@ impl Worker {
     }
 
     /// Single-attempt live check that keys to `target` (hosted by `host`) stay
-    /// on this Agent Display, recording `self.refused` or `Busy::KeyWindow` if
-    /// focus moved to another window or became unreadable (#696).
+    /// on this Agent Display and still satisfy `gate`, recording `self.refused`
+    /// or `Busy::KeyWindow` if focus moved off-display or became unreadable (#696).
     pub(super) fn keys_still_reach_now(
         &mut self,
         target: WindowTarget,
         host: WindowTarget,
+        gate: PostGate,
         stopped: &dyn Fn() -> bool,
-    ) -> bool {
+    ) -> LiveReach {
         if stopped() {
-            return false;
+            return LiveReach::Refused;
         }
         let (reach, windows) = key_window_now_checked(target, host, 1, stopped);
         if stopped() {
-            return false;
+            return LiveReach::Refused;
         }
-        self.accept_key_window(target, host, reach, &windows)
+        if !self.accept_key_window(target, host, reach, &windows) {
+            return LiveReach::Refused;
+        }
+        if target.pid != host.pid {
+            let listed: Vec<_> = windows
+                .iter()
+                .map(|w| AppWindow {
+                    id: w.target.window_id,
+                    on_agent_display: on_agent_display_at(w.bounds),
+                    on_other_display: false,
+                })
+                .collect();
+            if !remote_stream_front_safe(gate, &listed, reach) {
+                return LiveReach::Regate;
+            }
+        }
+        LiveReach::Safe
     }
 
     fn accept_key_window(

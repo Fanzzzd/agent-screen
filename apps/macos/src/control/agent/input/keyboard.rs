@@ -18,6 +18,7 @@ use crate::mac::input::Sent;
 use crate::mac::{app, ax, cg, windows};
 use crate::model::{DisplayId, Rect};
 use agent_screen_model::app_turn::What;
+use agent_screen_model::key_window::PostGate;
 use agent_screen_model::shared_app::Front;
 use gpui::{AsyncApp, Entity};
 use serde_json::json;
@@ -71,14 +72,24 @@ pub(in crate::control::agent) async fn type_action(
             through_input_method(core, id, keys, input_source, cx).await,
         ));
     }
+    type_on_agent_display(core, id, &text, cx).await
+}
+
+async fn type_on_agent_display(
+    core: &Entity<Core>,
+    id: DisplayId,
+    text: &str,
+    cx: &mut AsyncApp,
+) -> Result<Arm, ControlError> {
     let forwarder = core.update(cx, |c, _| c.forwarder(id));
     let bounds = cg::display_bounds(id);
-    let chars: Vec<char> = crate::mac::input::typed_text(&text).chars().collect();
+    let chars: Vec<char> = crate::mac::input::typed_text(text).chars().collect();
     let total = chars.len();
     let partial = |done: usize, e: ControlError| typed_partly(done, total, e);
     let _turn = keys_turn(core, id, &forwarder, bounds, cx).await?;
     let typed = async {
         let mut done = 0;
+        let mut zero_fronts = 0u8;
         // In runs of 20, about 100 ms each, so the user switching to
         // the app mid-way stops the rest; the app coming to the
         // front stops a run at the next key.
@@ -86,15 +97,18 @@ pub(in crate::control::agent) async fn type_action(
             let gate = keys_gate(core, id, &forwarder, bounds, KeyGateMode::Stream, cx)
                 .await
                 .map_err(|e| partial(done, e))?;
-            if let Gate::Beside(beside) = gate {
-                let rest: String = chars[done..].iter().collect();
-                return shared_app::type_text(id, beside, &rest, done, &forwarder, cx)
-                    .await
-                    .map_err(|e| if done > 0 { e.with_sent(true) } else { e });
-            }
+            let post_gate = match gate {
+                Gate::Post(post_gate) => post_gate,
+                Gate::Beside(beside) => {
+                    let rest: String = chars[done..].iter().collect();
+                    return shared_app::type_text(id, beside, &rest, done, &forwarder, cx)
+                        .await
+                        .map_err(|e| if done > 0 { e.with_sent(true) } else { e });
+                }
+            };
             let run: String = chars[done..].iter().take(20).collect();
             let length = run.chars().count();
-            match forwarder.type_text(run, bounds).await {
+            match forwarder.type_text(run, bounds, post_gate).await {
                 Sent::Nowhere => {
                     if forwarder.agent_stopped() {
                         return Err(partial(done, stopped_input(id, "the text", false)));
@@ -123,8 +137,25 @@ pub(in crate::control::agent) async fn type_action(
                     ))
                     .with_sent(typed > 0));
                 }
-                Sent::Fronted(typed) => done += typed,
-                Sent::All | Sent::Stopped(_) => done += length,
+                Sent::Fronted(0) => {
+                    zero_fronts += 1;
+                    if zero_fronts >= 3 {
+                        return Err(partial(
+                            done,
+                            ControlError::failed(
+                                "the target app kept coming to the front before typing could start. Nothing was sent. Retry once focus settles.",
+                            ),
+                        ));
+                    }
+                }
+                Sent::Fronted(typed) => {
+                    zero_fronts = 0;
+                    done += typed;
+                }
+                Sent::All | Sent::Stopped(_) => {
+                    zero_fronts = 0;
+                    done += length;
+                }
             }
         }
         // Return and Tab move on from what the last click picked.
@@ -303,58 +334,72 @@ impl KeyRun<'_> {
         } else {
             KeyGateMode::DiscreteKey
         };
-        let gate = keys_gate(core, id, forwarder, bounds, gate_mode, cx)
-            .await
-            .map_err(|e| partial(e.before_input()))?;
-        if let Gate::Beside(beside) = gate {
-            if repeat > 1 {
-                return Err(partial(shared_app::refusal(
-                    beside,
-                    &format!("{name} with repeat"),
-                )));
-            }
-            let (note, after) = shared_app::key(id, beside, chord, name, forwarder, cx)
+        for attempt in 0..2 {
+            let gate = keys_gate(core, id, forwarder, bounds, gate_mode, cx)
                 .await
-                .map_err(partial)?;
-            notes.push(note);
-            return Ok(after);
-        }
-        // Select All needs a first responder, which an app in the
-        // background lacks; set the selection through accessibility.
-        if chord == KeyChord::parse("cmd+a").expect("a chord")
-            && self.select_all(cx).await.map_err(partial)?
-        {
-            return Ok(None);
-        }
-        // A posted key may move focus on from what the last
-        // click picked, as Tab does.
-        shared_app::forget(id);
-        let sent = forwarder.press(chord, repeat, bounds).await;
-        if forwarder.agent_stopped() && sent.is_none_or(|n| n < repeat.max(1)) {
-            let some = sent.is_some_and(|n| n > 0);
-            return Err(partial(stopped_input(id, "the keys", some)));
-        }
-        match sent {
-            None => Err(partial(
-                keys_refused(core, forwarder, id, cx).await.before_input(),
-            )),
-            // The app came to the front partway through.
-            Some(sent) if sent < repeat.max(1) => {
-                let why =
-                    match keys_gate(core, id, forwarder, bounds, KeyGateMode::Stream, cx).await {
+                .map_err(|e| partial(e.before_input()))?;
+            let post_gate = match gate {
+                Gate::Post(post_gate) => post_gate,
+                Gate::Beside(beside) => {
+                    if repeat > 1 {
+                        return Err(partial(shared_app::refusal(
+                            beside,
+                            &format!("{name} with repeat"),
+                        )));
+                    }
+                    let (note, after) = shared_app::key(id, beside, chord, name, forwarder, cx)
+                        .await
+                        .map_err(partial)?;
+                    notes.push(note);
+                    return Ok(after);
+                }
+            };
+            // Select All needs a first responder, which an app in the
+            // background lacks; set the selection through accessibility.
+            if chord == KeyChord::parse("cmd+a").expect("a chord")
+                && self.select_all(cx).await.map_err(partial)?
+            {
+                return Ok(None);
+            }
+            let sent = forwarder.press(chord, repeat, bounds, post_gate).await;
+            // A posted key may move focus on from what the last
+            // click picked, as Tab does.
+            if sent.is_some_and(|n| n > 0) {
+                shared_app::forget(id);
+            }
+            if forwarder.agent_stopped() && sent.is_none_or(|n| n < repeat.max(1)) {
+                let some = sent.is_some_and(|n| n > 0);
+                return Err(partial(stopped_input(id, "the keys", some)));
+            }
+            // Host came to the front between gating and key 0: re-gate cleanly
+            // before sending anything so stream/Accessibility rules apply (#696).
+            if sent == Some(0) && attempt == 0 {
+                continue;
+            }
+            return match sent {
+                None => Err(partial(
+                    keys_refused(core, forwarder, id, cx).await.before_input(),
+                )),
+                // The app came to the front partway through.
+                Some(sent) if sent < repeat.max(1) => {
+                    let why = match keys_gate(core, id, forwarder, bounds, KeyGateMode::Stream, cx)
+                        .await
+                    {
                         Ok(Gate::Beside(beside)) => shared_app::refusal(beside, "the rest").message,
                         Err(e) => e.message,
-                        Ok(Gate::Post) => "its app came to the front.".into(),
+                        Ok(Gate::Post(_)) => "its app came to the front.".into(),
                     };
-                Err(partial(
-                    ControlError::failed(format!(
-                        "{name} went out {sent} of {repeat} times, then stopped: {why}"
+                    Err(partial(
+                        ControlError::failed(format!(
+                            "{name} went out {sent} of {repeat} times, then stopped: {why}"
+                        ))
+                        .with_sent(sent > 0),
                     ))
-                    .with_sent(sent > 0),
-                ))
-            }
-            Some(_) => Ok(None),
+                }
+                Some(_) => Ok(None),
+            };
         }
+        unreachable!("press loop always returns on attempt 1")
     }
 
     async fn select_all(&self, cx: &mut AsyncApp) -> Result<bool, ControlError> {
@@ -399,7 +444,7 @@ enum KeyGateMode {
 /// Where an agent's keys go: posted to the app, or, when it is the user's
 /// front app with their window focused, beside that window (#110).
 enum Gate {
-    Post,
+    Post(PostGate),
     Beside(Beside),
 }
 
@@ -428,13 +473,16 @@ async fn keys_gate(
         return Err(stopped_input(id, "the keys", false));
     }
     match front {
+        (Front::No, _) => Ok(Gate::Post(PostGate::Background)),
         // In front with the agent's window focused, as when an app it
         // started activates itself, keys go to that window: fine.
-        (Front::No | Front::TargetFocused, _) => Ok(Gate::Post),
+        (Front::TargetFocused, _) => Ok(Gate::Post(PostGate::FrontStream)),
         // Another window or sheet on the same Agent Display has focus (#696):
         // a discrete key posts cleanly; a multi-key stream preserves #162's
         // Accessibility insert path without mislabeling it as the user's window.
-        (Front::AgentDisplayFocused, _) if mode == KeyGateMode::DiscreteKey => Ok(Gate::Post),
+        (Front::AgentDisplayFocused, _) if mode == KeyGateMode::DiscreteKey => {
+            Ok(Gate::Post(PostGate::FrontDiscrete))
+        }
         (Front::AgentDisplayFocused, Some(focused)) => Ok(Gate::Beside(
             Beside::agent_display(target, focused).with_host(host),
         )),
@@ -458,9 +506,9 @@ pub(in crate::control::agent) async fn keys_allowed(
     forwarder: &crate::mac::input::Forwarder,
     within: Rect,
     cx: &mut AsyncApp,
-) -> Result<(), ControlError> {
+) -> Result<PostGate, ControlError> {
     match keys_gate(core, id, forwarder, within, KeyGateMode::Stream, cx).await? {
-        Gate::Post => Ok(()),
+        Gate::Post(post_gate) => Ok(post_gate),
         Gate::Beside(beside) => Err(shared_app::refusal(beside, "the keys")),
     }
 }
@@ -473,17 +521,14 @@ pub(in crate::control::agent) fn forwarder_stopped(
     core.update(cx, |c, _| c.forwarder(id)).agent_stopped()
 }
 
-/// Why keys found nowhere to go: another display's App Turn kept them out
-/// (ADR 0030), their app's focused window was off the Agent Displays, so
-/// they were refused (#120), or no window on the display takes keys.
-pub(super) async fn keys_refused(
+async fn keys_refused_known(
     core: &Entity<Core>,
     forwarder: &crate::mac::input::Forwarder,
     id: DisplayId,
     cx: &mut AsyncApp,
-) -> ControlError {
+) -> Option<ControlError> {
     if let Some(busy) = app_busy(core, forwarder, cx).await {
-        return busy;
+        return Some(busy);
     }
     if let Some(lost) = forwarder.take_lost().await {
         use agent_screen_model::key_window::Loss;
@@ -518,10 +563,25 @@ pub(super) async fn keys_refused(
         {
             crate::control::turn::put_on_error(&mut error, &[turn]);
         }
-        return error;
+        return Some(error);
     }
-    match forwarder.take_refused().await {
-        Some(refused) => refused_error(&refused, id),
+    forwarder
+        .take_refused()
+        .await
+        .map(|refused| refused_error(&refused, id))
+}
+
+/// Why keys found nowhere to go: another display's App Turn kept them out
+/// (ADR 0030), their app's focused window was off the Agent Displays, so
+/// they were refused (#120), or no window on the display takes keys.
+pub(super) async fn keys_refused(
+    core: &Entity<Core>,
+    forwarder: &crate::mac::input::Forwarder,
+    id: DisplayId,
+    cx: &mut AsyncApp,
+) -> ControlError {
+    match keys_refused_known(core, forwarder, id, cx).await {
+        Some(error) => error,
         None => no_keyboard_target(),
     }
 }
@@ -666,18 +726,41 @@ pub(in crate::control::agent) async fn hold_key(
     let within = cg::display_bounds(id);
     // The app's turn from the press to the release (ADR 0030).
     let _turn = keys_turn(core, id, &forwarder, within, cx).await?;
-    if let Err(e) = keys_allowed(core, id, &forwarder, within, cx).await {
-        forwarder.keys_done().await;
-        return Err(e);
-    }
-    let Some(pressed) = forwarder.chord(chord, true, within).await else {
-        let e = if forwarder.agent_stopped() {
-            stopped_input(id, "the held keys", false)
-        } else {
-            keys_refused(core, &forwarder, id, cx).await
+    let mut pressed = None;
+    for attempt in 0..2 {
+        let post_gate = match keys_allowed(core, id, &forwarder, within, cx).await {
+            Ok(post_gate) => post_gate,
+            Err(e) => {
+                forwarder.keys_done().await;
+                return Err(e);
+            }
         };
+        if let Some(target) = forwarder.chord(chord, true, within, post_gate).await {
+            pressed = Some(target);
+            break;
+        }
+        let e = if forwarder.agent_stopped() {
+            Some(stopped_input(id, "the held keys", false))
+        } else if let Some(known) = keys_refused_known(core, &forwarder, id, cx).await {
+            Some(known)
+        } else if attempt == 0 {
+            None
+        } else {
+            Some(match keys_allowed(core, id, &forwarder, within, cx).await {
+                Err(e) => e,
+                Ok(_) => ControlError::failed(
+                    "the target app kept coming to the front before the held keys could start. Nothing was sent. Retry once focus settles.",
+                ),
+            })
+        };
+        if let Some(e) = e {
+            forwarder.keys_done().await;
+            return Err(e);
+        }
+    }
+    let Some(pressed) = pressed else {
         forwarder.keys_done().await;
-        return Err(e);
+        return Err(no_keyboard_target());
     };
     // Let go at once if the user takes over: their keys would come
     // out with the agent's modifier held.

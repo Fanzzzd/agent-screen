@@ -1,3 +1,4 @@
+use super::focus::LiveReach;
 use super::forwarder::Forwarder;
 use super::stamping::post_now;
 use super::worker::Worker;
@@ -6,9 +7,20 @@ use crate::keychord::KeyChord;
 use crate::mac::{app_turn, cg};
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::app_turn::What;
+use agent_screen_model::key_window::{PostGate, stream_key_allowed};
 use objc2_core_graphics::{CGEvent, CGEventFlags};
 use std::thread;
 use std::time::{Duration, Instant};
+
+fn app_or_host_front(target: WindowTarget, host: WindowTarget) -> bool {
+    is_front(target.pid) || (host.pid != target.pid && is_front(host.pid))
+}
+
+fn background_gate_fronted(w: &mut Worker, within: Rect, gate: PostGate) -> bool {
+    gate == PostGate::Background
+        && w.peek_for_keys(within)
+            .is_some_and(|hit| app_or_host_front(hit.target, hit.host))
+}
 
 /// After a key, give the app a moment to take it and to run what a new
 /// choice triggers, such as a change handler that focuses another field,
@@ -151,10 +163,13 @@ impl Forwarder {
     /// and Tab keys, so they submit and move between fields. The events
     /// carry no modifiers, whatever the user holds down meanwhile. False
     /// when no window on the display can take the text.
-    pub(crate) async fn type_text(&self, text: String, within: Rect) -> Sent {
+    pub(crate) async fn type_text(&self, text: String, within: Rect, gate: PostGate) -> Sent {
         let stopped = self.stopped.clone();
         self.run(move |w| {
             let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            if background_gate_fronted(w, within, gate) {
+                return Sent::Fronted(0);
+            }
             let Some(()) = w.focus_something_waking_checked(within, true, &is_stopped) else {
                 return Sent::Nowhere;
             };
@@ -165,11 +180,6 @@ impl Forwarder {
                 return Sent::Nowhere;
             };
             let host = w.focused.host().unwrap_or(target);
-            let app_is_front =
-                || is_front(target.pid) || (host.pid != target.pid && is_front(host.pid));
-            // Stop before the next key if a background app comes to the front,
-            // or if a frontmost app switches away from this Agent Display (#696).
-            let front_at_start = app_is_front();
             let text = typed_text(&text);
             // Right after another call, the first key waits, so a page
             // that drops keys coming too fast gets it (#369). Before the
@@ -194,14 +204,14 @@ impl Forwarder {
                 if is_stopped() {
                     return Sent::Typed(typed);
                 }
-                if !agent_screen_model::key_window::stream_key_allowed(
-                    front_at_start,
-                    app_is_front(),
-                    || w.keys_still_reach_now(target, host, &is_stopped),
-                ) {
+                let mut reach = LiveReach::Regate;
+                if !stream_key_allowed(gate, app_or_host_front(target, host), || {
+                    reach = w.keys_still_reach_now(target, host, gate, &is_stopped);
+                    reach == LiveReach::Safe
+                }) {
                     return if is_stopped() {
                         Sent::Typed(typed)
-                    } else if typed == 0 && front_at_start {
+                    } else if typed == 0 && reach == LiveReach::Refused {
                         Sent::Nowhere
                     } else {
                         Sent::Fronted(typed)
@@ -481,13 +491,16 @@ impl Forwarder {
         chord: KeyChord,
         down: bool,
         within: Rect,
+        gate: PostGate,
     ) -> Option<WindowTarget> {
         let stopped = self.stopped.clone();
         self.run(move |w| {
             // A takeover since the agent asked: no key goes down. The caller
             // reads `agent_stopped`.
             let is_stopped = || down && stopped.load(std::sync::atomic::Ordering::Relaxed);
-            if is_stopped() {
+            if is_stopped() || (down && background_gate_fronted(w, within, gate)) {
+                w.refused = None;
+                w.lost = None;
                 return None;
             }
             w.focus_something_waking_checked(within, true, &is_stopped)?;
@@ -495,6 +508,14 @@ impl Forwarder {
                 return None;
             }
             let target = w.focused.target()?;
+            let host = w.focused.host().unwrap_or(target);
+            if down
+                && !stream_key_allowed(gate, app_or_host_front(target, host), || {
+                    w.keys_still_reach_now(target, host, gate, &is_stopped) == LiveReach::Safe
+                })
+            {
+                return None;
+            }
             w.key(chord.code, down, flags(chord.modifiers), true);
             Some(target)
         })
@@ -581,34 +602,40 @@ impl Forwarder {
     /// display can take the keys. Fewer than `count` when the target's app
     /// came to the front meanwhile, where its focused window may be the
     /// user's (#110).
-    pub(crate) async fn press(&self, chord: KeyChord, count: i64, within: Rect) -> Option<i64> {
+    pub(crate) async fn press(
+        &self,
+        chord: KeyChord,
+        count: i64,
+        within: Rect,
+        gate: PostGate,
+    ) -> Option<i64> {
         let stopped = self.stopped.clone();
         self.run(move |w| {
             let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            if background_gate_fronted(w, within, gate) {
+                return Some(0);
+            }
             w.focus_something_waking_checked(within, true, &is_stopped)?;
             if is_stopped() {
                 return None;
             }
             let target = w.focused.target()?;
             let host = w.focused.host().unwrap_or(target);
-            let app_is_front =
-                || is_front(target.pid) || (host.pid != target.pid && is_front(host.pid));
-            let front_at_start = app_is_front();
             for pressed in 0..count.max(1) {
                 // A takeover stops the presses still to go, the first
                 // included (#287). The caller reads `agent_stopped`.
                 if is_stopped() {
                     return Some(pressed);
                 }
-                if !agent_screen_model::key_window::stream_key_allowed(
-                    front_at_start,
-                    app_is_front(),
-                    || w.keys_still_reach_now(target, host, &is_stopped),
-                ) {
+                let mut reach = LiveReach::Regate;
+                if !stream_key_allowed(gate, app_or_host_front(target, host), || {
+                    reach = w.keys_still_reach_now(target, host, gate, &is_stopped);
+                    reach == LiveReach::Safe
+                }) {
                     return if is_stopped() {
                         Some(pressed)
                     } else {
-                        (pressed > 0 || !front_at_start).then_some(pressed)
+                        (pressed > 0 || reach != LiveReach::Refused).then_some(pressed)
                     };
                 }
                 w.key(chord.code, true, flags(chord.modifiers), true);
@@ -622,11 +649,11 @@ impl Forwarder {
     }
 }
 
-const READBACK_DEADLINE: Duration = Duration::from_secs(5);
-const READBACK_SLICE: Duration = Duration::from_millis(100);
+pub(super) const READBACK_DEADLINE: Duration = Duration::from_secs(5);
+pub(super) const READBACK_SLICE: Duration = Duration::from_millis(100);
 
 #[derive(Debug, PartialEq, Eq)]
-enum ReadbackOutcome {
+pub(super) enum ReadbackOutcome {
     Landed,
     Unconfirmed,
     Dropped(String),
@@ -634,7 +661,7 @@ enum ReadbackOutcome {
     Stopped,
 }
 
-fn wait_readback_with(
+pub(super) fn wait_readback_with(
     text: &str,
     before: &str,
     mut stopped: impl FnMut() -> bool,
@@ -695,89 +722,5 @@ fn wait_readback_with(
         ReadbackOutcome::Unverified
     } else {
         ReadbackOutcome::Unconfirmed
-    }
-}
-
-#[cfg(test)]
-mod readback_tests {
-    use super::{READBACK_DEADLINE, READBACK_SLICE, ReadbackOutcome, wait_readback_with};
-    use crate::mac::ax::{MIN_READ_TIMEOUT, StringRead};
-    use std::cell::Cell;
-    use std::time::Duration;
-
-    #[test]
-    fn persistent_unreadable_readback_caps_each_read_and_total_wait_within_deadline() {
-        for (initial_skew, read_cost) in [
-            (Duration::ZERO, Duration::from_secs(1)),
-            (Duration::from_millis(37), Duration::from_secs(1)),
-            (Duration::ZERO, Duration::from_millis(60)),
-        ] {
-            let clock = Cell::new(initial_skew);
-            let max_budget = Cell::new(Duration::ZERO);
-            let outcome = wait_readback_with(
-                "abc",
-                "old",
-                || false,
-                || clock.get(),
-                |budget| {
-                    assert!(budget >= MIN_READ_TIMEOUT);
-                    assert!(budget <= READBACK_SLICE);
-                    max_budget.set(max_budget.get().max(budget));
-                    // Hung AX query blocks up to the per-element timeout `budget`.
-                    clock.set(clock.get() + read_cost.min(budget));
-                    StringRead::Unavailable
-                },
-                |dt| clock.set(clock.get() + dt),
-            );
-            assert_eq!(outcome, ReadbackOutcome::Unverified);
-            let total = clock.get().saturating_sub(initial_skew);
-            assert!(
-                total <= READBACK_DEADLINE,
-                "elapsed {total:?} exceeded {READBACK_DEADLINE:?}"
-            );
-            assert_eq!(max_budget.get(), READBACK_SLICE);
-        }
-    }
-
-    #[test]
-    fn transient_unreadable_readback_recovers_when_text_lands() {
-        let clock = Cell::new(Duration::ZERO);
-        let calls = Cell::new(0usize);
-        let outcome = wait_readback_with(
-            "abc",
-            "old",
-            || false,
-            || clock.get(),
-            |_| {
-                let n = calls.get();
-                calls.set(n + 1);
-                if n < 2 {
-                    StringRead::Unavailable
-                } else {
-                    StringRead::Text("oldabc".into())
-                }
-            },
-            |dt| clock.set(clock.get() + dt),
-        );
-        assert_eq!(outcome, ReadbackOutcome::Landed);
-        assert_eq!(calls.get(), 3);
-    }
-
-    #[test]
-    fn takeover_during_unreadable_readback_returns_stopped() {
-        let clock = Cell::new(Duration::ZERO);
-        let stopped = Cell::new(false);
-        let outcome = wait_readback_with(
-            "abc",
-            "old",
-            || stopped.get(),
-            || clock.get(),
-            |_| {
-                stopped.set(true);
-                StringRead::Unavailable
-            },
-            |dt| clock.set(clock.get() + dt),
-        );
-        assert_eq!(outcome, ReadbackOutcome::Stopped);
     }
 }

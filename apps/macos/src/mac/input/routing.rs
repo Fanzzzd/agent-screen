@@ -214,6 +214,13 @@ pub(super) fn panel_cache_valid(entry: &PanelCacheEntry, key: &[PanelKey], now: 
     entry.0.as_slice() == key && now.saturating_duration_since(entry.1) < PANEL_CACHE_TTL
 }
 
+fn fresh_remote_panels(list: &[Hit]) -> Vec<cg::WindowInfo> {
+    let key = panel_keys(list);
+    let panels = cg::remote_panels();
+    *PANEL_CACHE.lock() = Some((key, Instant::now(), panels.clone()));
+    panels
+}
+
 fn cached_remote_panels(list: &[Hit]) -> Vec<cg::WindowInfo> {
     let key = panel_keys(list);
     let now = Instant::now();
@@ -222,9 +229,7 @@ fn cached_remote_panels(list: &[Hit]) -> Vec<cg::WindowInfo> {
     {
         return entry.2.clone();
     }
-    let panels = cg::remote_panels();
-    *PANEL_CACHE.lock() = Some((key, Instant::now(), panels.clone()));
-    panels
+    fresh_remote_panels(list)
 }
 
 /// Windows input can reach, front to back. The desktop is left out on
@@ -391,7 +396,7 @@ pub(crate) fn hosted_panel_host_ids() -> std::collections::HashSet<u32> {
 pub(super) fn remote_views_for(pid: i32, fresh: bool) -> Vec<(u32, u32, Rect)> {
     let mut list = hits_on_screen();
     let panels = if fresh {
-        cg::remote_panels()
+        fresh_remote_panels(&list)
     } else {
         cached_remote_panels(&list)
     };
@@ -415,13 +420,16 @@ pub(super) fn remote_views_for(pid: i32, fresh: bool) -> Vec<(u32, u32, Rect)> {
 }
 
 /// Global bounds of an off-screen remote view window `window_id`, when known.
+/// Refreshes the panel cache once if `window_id` is absent from the cached set.
 pub(super) fn remote_view_bounds(window_id: u32) -> Option<Rect> {
     let list = hits_on_screen();
-    let panels = cached_remote_panels(&list);
-    panels
-        .into_iter()
-        .find(|p| p.target.window_id == window_id)
-        .map(|p| p.bounds)
+    let find = |panels: Vec<cg::WindowInfo>| {
+        panels
+            .into_iter()
+            .find(|p| p.target.window_id == window_id)
+            .map(|p| p.bounds)
+    };
+    find(cached_remote_panels(&list)).or_else(|| find(fresh_remote_panels(&list)))
 }
 
 #[cfg(test)]
