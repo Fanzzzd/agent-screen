@@ -28,17 +28,20 @@ pub(in crate::control::agent) struct AxValues<'a> {
 }
 
 impl crate::control::values::ValueAccess for AxValues<'_> {
-    async fn role(&mut self) -> Option<String> {
+    async fn role(&mut self) -> (Option<String>, Option<String>) {
         let item = ax::Sendable(self.element.clone());
-        let (role, secure) = off(self.cx, move || {
-            (
-                ax::string_attribute(item.get(), "AXRole"),
-                ax::is_secure_field(item.get()),
-            )
+        let (role, subrole, secure) = off(self.cx, move || {
+            let role = ax::string_attribute(item.get(), "AXRole");
+            let subrole = ax::string_attribute(item.get(), "AXSubrole");
+            let secure = agent_screen_model::direct_input::is_secure_field(
+                role.as_deref(),
+                subrole.as_deref(),
+            );
+            (role, subrole, secure)
         })
         .await;
         self.secure = secure;
-        role
+        (role, subrole)
     }
 
     fn now(&self) -> Duration {

@@ -13,6 +13,7 @@ fn unless_stopped<T>(stopped: impl Fn() -> bool, act: impl FnOnce() -> T) -> Opt
 /// the step during which the user takes over.
 struct Fake {
     role: Option<&'static str>,
+    subrole: Option<&'static str>,
     set: Set,
     confirm: Confirm,
     reads: VecDeque<Option<&'static str>>,
@@ -35,6 +36,7 @@ impl Fake {
     fn new(role: &'static str) -> Self {
         Self {
             role: Some(role),
+            subrole: None,
             set: Set::Sent,
             confirm: Confirm::Done,
             reads: VecDeque::from([Some("Cherry")]),
@@ -70,9 +72,9 @@ impl Fake {
 }
 
 impl Fake {
-    fn role_now(&mut self) -> Option<String> {
+    fn role_now(&mut self) -> (Option<String>, Option<String>) {
         self.step("role");
-        self.role.map(Into::into)
+        (self.role.map(Into::into), self.subrole.map(Into::into))
     }
     fn popup_facts_now(&mut self) -> PopupFacts {
         self.step("facts");
@@ -154,7 +156,7 @@ impl Fake {
 }
 
 impl ValueAccess for Fake {
-    fn role(&mut self) -> impl Future<Output = Option<String>> {
+    fn role(&mut self) -> impl Future<Output = (Option<String>, Option<String>)> {
         std::future::ready(self.role_now())
     }
     fn stopped(&self) -> bool {
