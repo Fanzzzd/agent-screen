@@ -71,16 +71,19 @@ pub(crate) fn hold(pid: i32, display: DisplayId, what: What) -> Result<Held, Bus
 }
 
 /// Take every one of `pids`' turns for `display`, or none, within one
-/// `WAIT_MS`: a hosted panel's service and its host app.
-pub(crate) fn hold_all(pids: &[i32], display: DisplayId, what: What) -> Result<Vec<Held>, Busy> {
+/// `WAIT_MS`: a hosted panel's service and its host app. Once `go` turns
+/// false the wait ends and the turns already taken are let go. As in
+/// [`hold_while`], `go` must only check a local flag.
+pub(crate) fn hold_all_while(
+    pids: &[i32],
+    display: DisplayId,
+    what: What,
+    go: impl Fn() -> bool,
+) -> Result<Vec<Held>, Stop> {
     let since = Instant::now();
     in_order(pids)
         .into_iter()
-        .map(|pid| match hold_while(pid, display, what, since, || true) {
-            Ok(held) => Ok(held),
-            Err(Stop::Busy(busy)) => Err(busy),
-            Err(Stop::Cancelled) => unreachable!("a wait with no stop never cancels"),
-        })
+        .map(|pid| hold_while(pid, display, what, since, &go))
         .collect()
 }
 
@@ -106,7 +109,8 @@ const LOOK: Duration = Duration::from_millis(50);
 
 /// [`hold`], counting the wait from `since` and giving up as soon as `go`
 /// turns false: a loan's wait ends at once when the user touches their
-/// mouse or keyboard, or stops the grant.
+/// mouse or keyboard, or stops the grant. `go` runs with every display's
+/// turns locked: it must never ask WindowServer or an app.
 pub(crate) fn hold_while(
     pid: i32,
     display: DisplayId,
@@ -416,6 +420,29 @@ mod tests {
         assert!(waited < Duration::from_secs(1));
         assert_eq!(turns().holder(pid).map(|t| t.display), Some(10));
         drop(other);
+    }
+
+    #[test]
+    fn takeover_during_the_wait_for_a_second_turn_lets_go_of_the_first() -> Result<(), Busy> {
+        let (low, high) = (101_034, 101_035);
+        let other = hold(high, 65, What::Keys)?;
+        // The first look takes the free low turn and the second starts the
+        // wait for the high one. The Takeover comes at the third.
+        let looks = std::cell::Cell::new(0);
+        let start = Instant::now();
+        let got = hold_all_while(&[high, low], 66, What::Keys, || {
+            looks.set(looks.get() + 1);
+            looks.get() < 3
+        });
+        assert_eq!(got.err(), Some(Stop::Cancelled));
+        assert_eq!(looks.get(), 3);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!((holder(low), holder(high)), (None, Some(65)));
+        drop(other);
+        let both = hold_all_while(&[high, low], 66, What::Keys, || true);
+        assert_eq!(both.map(|held| held.len()), Ok(2));
+        assert_eq!((holder(low), holder(high)), (None, None));
+        Ok(())
     }
 
     #[test]

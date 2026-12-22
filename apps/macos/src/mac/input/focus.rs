@@ -191,6 +191,27 @@ pub(super) fn run_background_wake_with<S, Click>(
     deliver_click(state, click)
 }
 
+/// When a wake click stops. Waits for an App Turn call their check with every
+/// display's turns locked, so they get only `flagged`.
+#[derive(Clone, Copy)]
+pub(super) struct Stops<'a> {
+    /// Reads only this process's flags: no WindowServer or Accessibility call.
+    pub(super) flagged: &'a dyn Fn() -> bool,
+    /// Every reason to stop, `flagged` included. It may ask WindowServer, as a
+    /// Keyboard Borrow's does, so it never runs with the App Turns locked.
+    pub(super) full: &'a dyn Fn() -> bool,
+}
+
+impl<'a> Stops<'a> {
+    /// For input that only a flag stops.
+    pub(super) fn flag(flagged: &'a dyn Fn() -> bool) -> Self {
+        Self {
+            flagged,
+            full: flagged,
+        }
+    }
+}
+
 /// Deliver the wake click (`moved`, guarded `down`, then paired `up`).
 ///
 /// Separates `fronted_cached` (fast local activation-cache check safe to run
@@ -205,7 +226,7 @@ pub(super) fn run_background_wake_with<S, Click>(
 )]
 pub(super) fn deliver_wake_click_with<S>(
     state: &mut S,
-    stopped: &dyn Fn() -> bool,
+    stops: Stops<'_>,
     fronted_cached: &dyn Fn() -> bool,
     front_live: &dyn Fn() -> FrontState,
     deliver_moved: impl FnOnce(&mut S, &dyn Fn() -> bool, &dyn Fn() -> bool),
@@ -214,6 +235,7 @@ pub(super) fn deliver_wake_click_with<S>(
     deliver_up: impl FnOnce(&mut S),
     settle: impl FnOnce(),
 ) -> WakeOutcome {
+    let stopped = stops.full;
     if stopped() {
         return WakeOutcome::Stopped;
     }
@@ -223,7 +245,7 @@ pub(super) fn deliver_wake_click_with<S>(
     let rejected_by_front = std::cell::Cell::new(false);
     // Fast local-only predicate safe while holding the App Turn mutex.
     let wait_allowed = || {
-        if stopped() {
+        if (stops.flagged)() {
             return false;
         }
         if fronted_cached() {
@@ -276,7 +298,8 @@ pub(super) fn deliver_wake_click_with<S>(
 ///
 /// - `wait_allowed` (run under the global App Turn mutex) checks only fast
 ///   local state (`stopped` and, for `PostGate::Background`, `fronted_cached`)
-///   with zero WindowServer or Accessibility IPC.
+///   with zero WindowServer or Accessibility IPC, so `stopped` must read only
+///   a local flag.
 /// - `post_allowed` (run after the App Turn mutex is released and after
 ///   `prepare_post`, immediately before posting) revalidates `stopped`, live
 ///   `FrontState` (failing closed on `Unknown`), `stream_key_allowed(gate, ...)`

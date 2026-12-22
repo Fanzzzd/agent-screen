@@ -1,7 +1,7 @@
 use super::focus::{
-    KeyPrep, LiveReach, WakeKind, WakeOutcome, beside, deliver_wake_click_with, display_id_of,
-    gate_blocks, key_window_now_checked, prepare_wake_and_focus_with, run_background_wake_with,
-    title_bar_point,
+    KeyPrep, LiveReach, Stops, WakeKind, WakeOutcome, beside, deliver_wake_click_with,
+    display_id_of, gate_blocks, key_window_now_checked, prepare_wake_and_focus_with,
+    run_background_wake_with, title_bar_point,
 };
 pub(super) use super::routing::keys_on_display;
 use super::routing::{Hit, hits};
@@ -50,7 +50,7 @@ impl Worker {
     /// `focus`, with `wake` false where a click there would get in the way,
     /// as in a drag by the title bar.
     pub(super) fn focus_waking(&mut self, target: WindowTarget, wake: bool) {
-        let _ = self.focus_waking_checked(target, target, wake, &|| false);
+        let _ = self.focus_waking_checked(target, target, wake, Stops::flag(&|| false));
     }
 
     pub(super) fn focus_waking_checked(
@@ -58,8 +58,9 @@ impl Worker {
         target: WindowTarget,
         host: WindowTarget,
         wake: bool,
-        stopped: &dyn Fn() -> bool,
+        stops: Stops<'_>,
     ) -> WakeOutcome {
+        let stopped = stops.full;
         if stopped() {
             return WakeOutcome::Stopped;
         }
@@ -117,7 +118,7 @@ impl Worker {
                 } else {
                     WakeKind::Click
                 },
-                stopped,
+                stops,
                 || {
                     let bounds = cg::window_bounds(target.window_id)
                         .filter(|_| on_agent_display(target.window_id));
@@ -438,7 +439,8 @@ impl Worker {
             return WakeOutcome::Done;
         }
         tracing::debug!("input: waking file panel {:?}", panel.target);
-        let outcome = self.wake_checked(panel.target, panel.host, panel.bounds, stopped);
+        let stops = Stops::flag(stopped);
+        let outcome = self.wake_checked(panel.target, panel.host, panel.bounds, stops);
         if outcome == WakeOutcome::Done {
             self.pressed_panels.push(id);
         }
@@ -454,9 +456,9 @@ impl Worker {
         target: WindowTarget,
         host: WindowTarget,
         bounds: Rect,
-        stopped: &dyn Fn() -> bool,
+        stops: Stops<'_>,
     ) -> WakeOutcome {
-        self.wake_strip_checked(target, host, bounds, WakeKind::Record, stopped)
+        self.wake_strip_checked(target, host, bounds, WakeKind::Record, stops)
     }
 
     /// `wake_checked` as `kind`.
@@ -466,13 +468,13 @@ impl Worker {
         host: WindowTarget,
         bounds: Rect,
         kind: WakeKind,
-        stopped: &dyn Fn() -> bool,
+        stops: Stops<'_>,
     ) -> WakeOutcome {
         self.wake_with_point_checked(
             target,
             host,
             kind,
-            stopped,
+            stops,
             || {
                 let middle = (bounds.x + bounds.width / 2.0, bounds.y + 6.0);
                 Some(title_bar_point(target, bounds).unwrap_or(middle))
@@ -486,10 +488,11 @@ impl Worker {
         target: WindowTarget,
         host: WindowTarget,
         kind: WakeKind,
-        stopped: &dyn Fn() -> bool,
+        stops: Stops<'_>,
         find_point: impl FnOnce() -> Option<(f64, f64)>,
         on_before_send: impl FnOnce(&mut Self),
     ) -> WakeOutcome {
+        let stopped = stops.full;
         let front_state = || kind.bearing(app_or_host_front_state(target, host));
         run_background_wake_with(
             self,
@@ -521,7 +524,7 @@ impl Worker {
                 let fronted_live = || kind.bearing(app_or_host_front_live(target, host));
                 deliver_wake_click_with(
                     worker,
-                    stopped,
+                    stops,
                     &fronted_cached,
                     &fronted_live,
                     |_, wait_allowed, post_allowed| {
@@ -619,7 +622,9 @@ impl Worker {
                 worker.keys_still_reach_now(target.target, target.host, live_gate, stopped)
             },
             |worker| worker.wake_panel_checked(target, stopped),
-            |worker| worker.focus_waking_checked(target.target, target.host, wake, stopped),
+            |worker| {
+                worker.focus_waking_checked(target.target, target.host, wake, Stops::flag(stopped))
+            },
             |worker| worker.keys_reach_checked(target.target, target.host, stopped),
         )
     }

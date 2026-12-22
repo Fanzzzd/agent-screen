@@ -62,7 +62,7 @@ pub(in crate::control::agent) async fn hold_key(
     let forwarder = core.update(cx, |c, _| c.forwarder(id));
     let within = cg::display_bounds(id);
     // The app's turn from the press to the release (ADR 0030).
-    let _turns = keys_turns(core, id, &forwarder, within, cx).await?;
+    let _turns = keys_turns(core, id, &forwarder, within, "the held keys", cx).await?;
     let mut pressed = None;
     for attempt in 0..2 {
         let post_gate = match keys_allowed(core, id, &forwarder, within, cx).await {

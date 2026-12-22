@@ -1,7 +1,8 @@
 //! Type-ahead into a closed pop-up button (#219).
 
 use super::focus::{
-    KeyDelivery, LiveReach, WakeOutcome, deliver_guarded_key_with, gate_blocks, stream_keys_with,
+    KeyDelivery, LiveReach, Stops, WakeOutcome, deliver_guarded_key_with, gate_blocks,
+    stream_keys_with,
 };
 use super::forwarder::Forwarder;
 use super::stamping::{deliver_guarded, post_now, unicode_key_events};
@@ -216,7 +217,7 @@ impl Button {
             gate,
             &is_stopped,
             &|| self.front(),
-            |w| w.focus_waking_checked(target, target, false, &is_stopped),
+            |w| w.focus_waking_checked(target, target, false, Stops::flag(&is_stopped)),
             |w| w.keys_reach_checked(target, target, &is_stopped),
             |w| {
                 if ax::is_window_or_sheet_focused(target) || !self.front().is_background() {

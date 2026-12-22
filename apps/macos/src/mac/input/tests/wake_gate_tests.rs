@@ -1,5 +1,5 @@
 use super::super::focus::{
-    KeyPrep, LiveReach, WakeKind, WakeOutcome, deliver_wake_click_with,
+    KeyPrep, LiveReach, Stops, WakeKind, WakeOutcome, deliver_wake_click_with,
     prepare_wake_and_focus_with, run_background_wake_with,
 };
 use super::super::{FrontState, app_or_host_front_live, combine_front_state, server_front};
@@ -180,7 +180,7 @@ fn host_becoming_frontmost_during_wake_click_delivery_gate_rejects_down_and_skip
                 |log, _| {
                     deliver_wake_click_with(
                         log,
-                        &|| false,
+                        Stops::flag(&|| false),
                         &|| cached_front.get(),
                         &|| {
                             live_checks.set(live_checks.get() + 1);
@@ -269,7 +269,7 @@ fn unknown_front_state_rejects_wake_click_and_prep_fail_closed() {
     let mut log = WakeLog::default();
     let outcome = deliver_wake_click_with(
         &mut log,
-        &|| false,
+        Stops::flag(&|| false),
         &|| false,
         &|| {
             live_checks.set(live_checks.get() + 1);
@@ -312,7 +312,7 @@ fn takeover_during_live_pre_post_check_rejects_mouse_down_without_up_or_woken() 
 
     let outcome = deliver_wake_click_with(
         &mut log,
-        &|| stopped.get(),
+        Stops::flag(&|| stopped.get()),
         &|| false,
         &|| {
             // Takeover fires during the live WindowServer PSN check for down.
@@ -376,7 +376,7 @@ fn background_host_completes_wake_and_front_stream_regates_on_off_display_window
                 |log, _| {
                     deliver_wake_click_with(
                         log,
-                        &|| false,
+                        Stops::flag(&|| false),
                         &|| false,
                         &|| FrontState::Background,
                         |log, wait_allowed, post_allowed| {
@@ -512,4 +512,82 @@ fn only_a_borrowed_wake_clicks_in_the_front_app_and_none_while_it_is_unknown() {
             (WakeOutcome::Regate, vec![])
         );
     }
+}
+
+/// The wake click of a Keyboard Borrow, whose full stop check asks
+/// WindowServer: with the App Turns locked (`in_wait`) only the flag is read.
+/// `ends_at` is the event whose full check just before posting finds the
+/// borrow over.
+fn borrowed_click(ends_at: Option<&'static str>) -> (WakeOutcome, Vec<&'static str>) {
+    let in_wait = Cell::new(false);
+    let ended = Cell::new(false);
+    let (flag_reads, full_reads) = (Cell::new(0), Cell::new(0));
+    let flagged = || {
+        flag_reads.set(flag_reads.get() + 1);
+        false
+    };
+    let full = || {
+        assert!(!in_wait.get(), "the full stop check ran in a turn wait");
+        full_reads.set(full_reads.get() + 1);
+        ended.get()
+    };
+    let deliver = |log: &mut WakeLog,
+                   name: &'static str,
+                   wait_allowed: &dyn Fn() -> bool,
+                   post_allowed: &dyn Fn() -> bool| {
+        let flags = flag_reads.get();
+        in_wait.set(true);
+        let went = wait_allowed();
+        in_wait.set(false);
+        assert!(went);
+        assert_eq!(flag_reads.get(), flags + 1);
+        if ends_at == Some(name) {
+            ended.set(true);
+        }
+        let fulls = full_reads.get();
+        let posts = post_allowed();
+        assert!(full_reads.get() > fulls, "nothing checked before {name}");
+        if posts {
+            log.0.push(name);
+        }
+        posts
+    };
+    let mut log = WakeLog::default();
+    let outcome = deliver_wake_click_with(
+        &mut log,
+        Stops {
+            flagged: &flagged,
+            full: &full,
+        },
+        &|| false,
+        &|| FrontState::Background,
+        |log, wait, post| {
+            deliver(log, "moved", wait, post);
+        },
+        |log, wait, post| deliver(log, "down", wait, post),
+        |log| log.0.push("woken"),
+        |log| log.0.push("up"),
+        || {},
+    );
+    (outcome, log.0)
+}
+
+#[test]
+fn a_borrowed_wake_click_reads_only_the_flag_in_its_turn_wait() {
+    assert_eq!(
+        borrowed_click(None),
+        (WakeOutcome::Done, vec!["moved", "down", "woken", "up"])
+    );
+}
+
+#[test]
+fn a_borrow_that_ends_before_the_post_sends_no_click() {
+    assert_eq!(
+        borrowed_click(Some("moved")),
+        (WakeOutcome::Stopped, vec![])
+    );
+    assert_eq!(
+        borrowed_click(Some("down")),
+        (WakeOutcome::Stopped, vec!["moved"])
+    );
 }

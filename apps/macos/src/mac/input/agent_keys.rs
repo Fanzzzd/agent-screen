@@ -1,4 +1,6 @@
-use super::focus::{KeyDelivery, KeyPrep, WakeKind, deliver_guarded_key_with, stream_keys_with};
+use super::focus::{
+    KeyDelivery, KeyPrep, Stops, WakeKind, deliver_guarded_key_with, stream_keys_with,
+};
 use super::forwarder::Forwarder;
 use super::held_chord::HeldChord;
 use super::readback::{ReadbackOutcome, wait_readback_with};
@@ -195,7 +197,7 @@ impl Forwarder {
                 return;
             }
             if app_turn::take_while(target.pid, What::Pointer, || !is_stopped()) && !is_stopped() {
-                let _ = w.wake_checked(target, target, bounds, &is_stopped);
+                let _ = w.wake_checked(target, target, bounds, Stops::flag(&is_stopped));
             }
         });
     }
@@ -212,17 +214,19 @@ impl Forwarder {
     ) {
         let stopped = self.stopped.clone();
         self.run(move |w| {
-            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed) || extra_stop();
+            // `extra_stop` asks WindowServer, so it stays out of every wait
+            // for an App Turn, the wake click's own included.
+            let flagged = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            let is_stopped = || flagged() || extra_stop();
             if is_stopped() {
                 return;
             }
-            // Keep the caller's extra check outside the App Turn lock.
-            if app_turn::take_while(target.pid, What::Pointer, || {
-                !stopped.load(std::sync::atomic::Ordering::Relaxed)
-            }) && !is_stopped()
-            {
-                let _ =
-                    w.wake_strip_checked(target, target, bounds, WakeKind::Borrowed, &is_stopped);
+            if app_turn::take_while(target.pid, What::Pointer, || !flagged()) && !is_stopped() {
+                let stops = Stops {
+                    flagged: &flagged,
+                    full: &is_stopped,
+                };
+                let _ = w.wake_strip_checked(target, target, bounds, WakeKind::Borrowed, stops);
             }
         })
         .await;
@@ -242,16 +246,17 @@ impl Forwarder {
     ) {
         let stopped = self.stopped.clone();
         self.run(move |w| {
-            let is_stopped =
-                || stopped.load(std::sync::atomic::Ordering::Relaxed) || !still_valid();
+            let flagged = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            let is_stopped = || flagged() || !still_valid();
             if is_stopped() {
                 return;
             }
-            if app_turn::take_while(target.pid, What::Pointer, || {
-                !stopped.load(std::sync::atomic::Ordering::Relaxed)
-            }) && !is_stopped()
-            {
-                let _ = w.focus_waking_checked(target, target, true, &is_stopped);
+            if app_turn::take_while(target.pid, What::Pointer, || !flagged()) && !is_stopped() {
+                let stops = Stops {
+                    flagged: &flagged,
+                    full: &is_stopped,
+                };
+                let _ = w.focus_waking_checked(target, target, true, stops);
             }
         })
         .await;

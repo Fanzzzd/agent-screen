@@ -10,7 +10,6 @@ use crate::core::Core;
 use crate::keychord::KeyChord;
 use crate::mac::{app, cg};
 use crate::model::DisplayId;
-use agent_screen_model::app_turn::What;
 use agent_screen_model::autonomy;
 use gpui::{AsyncApp, Entity};
 use serde_json::json;
@@ -63,11 +62,11 @@ pub(in crate::control::agent) async fn through_input_method(
     // The app's turn from here to the last key (ADR 0030), taken after
     // the wait for quiet hands so other sessions don't wait on it.
     let pids = [host.pid, target.pid];
-    let turns = match app_turns(core, id, pids, What::Keys, cx).await {
+    let turns = match app_turns(core, id, &run.forwarder, pids, "the keys", cx).await {
         Ok(turns) => turns,
-        Err(busy) => {
+        Err(stop) => {
             run.forwarder.keys_done().await;
-            return Err(busy);
+            return Err(stop);
         }
     };
     let current = run.forwarder.keys_target(bounds).await;
