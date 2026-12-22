@@ -1,8 +1,11 @@
 //! User-initiated, non-activating moves between the desktop and an Agent Display.
-use super::{CoreError, ManagedDisplay, WindowsCore, ensure_isolated_virtual_display};
+use super::backend::HostBackend;
+use super::{
+    CoreError, DisplayRegistry, ManagedDisplay, WindowsCore, ensure_isolated_virtual_display,
+};
 use crate::win::ccd::{ActiveDisplay, ScreenRect, find_by_target};
 use crate::win::windows::{Returned, WindowInfo, window_belongs_to_display};
-use parking_lot::RwLockWriteGuard;
+use parking_lot::{Mutex, RwLockWriteGuard};
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -59,17 +62,7 @@ impl WindowsCore {
             .ok_or_else(|| CoreError::not_found("display disconnected"))?;
         ensure_isolated_virtual_display(live, &active)?;
         let bounds = live.bounds;
-        Ok((bounds, self.user_displays(active)))
-    }
-
-    fn user_displays(&self, mut active: Vec<ActiveDisplay>) -> Vec<ActiveDisplay> {
-        let registry = self.registry.lock();
-        active.retain(|s| {
-            !registry
-                .agent_screens
-                .contains(&(s.adapter_luid, s.target_id))
-        });
-        active
+        Ok((bounds, user_displays(&self.registry, active)))
     }
 
     pub(crate) fn transfer_candidates(
@@ -184,7 +177,7 @@ impl WindowsCore {
                     .any(|s| window_belongs_to_display(now.bounds, s.bounds))
             });
             if direction == Transfer::Give && back {
-                self.forget_handovers(id, &[w.hwnd]);
+                forget_handovers(&self.registry, id, &[w.hwnd]);
             }
             return Err(CoreError::failed("window rejected placement"));
         }
@@ -227,51 +220,7 @@ impl WindowsCore {
             return Ok(());
         }
         self.stop_display_input(d.display_id);
-        // The display itself may already be gone or mirrored; only where the windows are counts.
-        let active = self
-            .backend
-            .query_active_displays()
-            .map_err(|e| CoreError::failed(e.to_string()))?;
-        let users = self.user_displays(active);
-        let mut result = Ok(());
-        let mut settled = Vec::new();
-        for (hwnd, home) in &d.handovers {
-            let away = || {
-                self.backend.inspect_window(*hwnd).filter(|w| {
-                    let on_user_display = users
-                        .iter()
-                        .any(|s| window_belongs_to_display(w.bounds, s.bounds));
-                    same_window(home, w) && !on_user_display
-                })
-            };
-            let Some(w) = away() else {
-                settled.push(*hwnd);
-                continue;
-            };
-            let target = match return_target(d, &w, &users) {
-                Ok(target) => target,
-                Err(err) => {
-                    result = Err(err);
-                    continue;
-                }
-            };
-            match self.backend.return_window(w.hwnd, target) {
-                Ok(Returned::Queued) => {}
-                Ok(Returned::Placed) if away().is_none() => settled.push(*hwnd),
-                Ok(Returned::Placed) => {
-                    result = Err(CoreError::failed("window rejected placement"));
-                }
-                Err(err) => result = Err(CoreError::failed(err.to_string())),
-            }
-        }
-        self.forget_handovers(d.display_id, &settled);
-        result
-    }
-
-    fn forget_handovers(&self, id: u64, windows: &[u64]) {
-        if let Some(d) = self.registry.lock().displays.get_mut(&id) {
-            d.handovers.retain(|hwnd, _| !windows.contains(hwnd));
-        }
+        return_windows(self.backend.as_ref(), &self.registry, d)
     }
 
     pub(super) fn return_on_disconnect(&self, d: &ManagedDisplay) {
@@ -279,6 +228,71 @@ impl WindowsCore {
             tracing::warn!(display_id=d.display_id,%err,"could not restore handed-over windows before disconnect");
         }
     }
+}
+
+/// Return every window handed to `d` that is not on a User Display.
+pub(super) fn return_windows(
+    backend: &dyn HostBackend,
+    registry: &Mutex<DisplayRegistry>,
+    d: &ManagedDisplay,
+) -> Result<(), CoreError> {
+    // The display itself may already be gone or mirrored; only where the windows are counts.
+    let active = backend
+        .query_active_displays()
+        .map_err(|e| CoreError::failed(e.to_string()))?;
+    let users = user_displays(registry, active);
+    let mut result = Ok(());
+    let mut settled = Vec::new();
+    for (hwnd, home) in &d.handovers {
+        let away = || {
+            backend.inspect_window(*hwnd).filter(|w| {
+                let on_user_display = users
+                    .iter()
+                    .any(|s| window_belongs_to_display(w.bounds, s.bounds));
+                same_window(home, w) && !on_user_display
+            })
+        };
+        let Some(w) = away() else {
+            settled.push(*hwnd);
+            continue;
+        };
+        let target = match return_target(d, &w, &users) {
+            Ok(target) => target,
+            Err(err) => {
+                result = Err(err);
+                continue;
+            }
+        };
+        match backend.return_window(w.hwnd, target) {
+            Ok(Returned::Queued) => {}
+            Ok(Returned::Placed) if away().is_none() => settled.push(*hwnd),
+            Ok(Returned::Placed) => {
+                result = Err(CoreError::failed("window rejected placement"));
+            }
+            Err(err) => result = Err(CoreError::failed(err.to_string())),
+        }
+    }
+    forget_handovers(registry, d.display_id, &settled);
+    result
+}
+
+fn forget_handovers(registry: &Mutex<DisplayRegistry>, id: u64, windows: &[u64]) {
+    if let Some(d) = registry.lock().displays.get_mut(&id) {
+        d.handovers.retain(|hwnd, _| !windows.contains(hwnd));
+    }
+}
+
+fn user_displays(
+    registry: &Mutex<DisplayRegistry>,
+    mut active: Vec<ActiveDisplay>,
+) -> Vec<ActiveDisplay> {
+    let registry = registry.lock();
+    active.retain(|s| {
+        !registry
+            .agent_screens
+            .contains(&(s.adapter_luid, s.target_id))
+    });
+    active
 }
 
 fn return_target(

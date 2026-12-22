@@ -159,6 +159,8 @@ impl WindowsCore {
         let mut revision = self.placement.write();
         *revision = revision.wrapping_add(1);
         let managed = self.display_for_transfer(display_id)?;
+        // Restoring may succeed where removing fails: old element numbers must not outlive it.
+        self.elements.lock().clear_display(display_id);
         let removed = self.restore_handovers(&managed).and_then(|()| {
             self.backend
                 .remove_display(managed.monitor_guid)

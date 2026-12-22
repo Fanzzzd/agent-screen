@@ -70,7 +70,7 @@ pub struct WindowsCore {
     registry: Arc<Mutex<DisplayRegistry>>,
     /// Revision of user window moves. Agent input holds a read lock from target
     /// lookup to delivery, so a move never lands between the two.
-    placement: RwLock<u64>,
+    placement: Arc<RwLock<u64>>,
     pending_cleanup: Arc<Mutex<Vec<WinGuid>>>,
     next_display_id: AtomicU64,
     park_side: Mutex<Side>,
@@ -174,7 +174,7 @@ impl WindowsCore {
             sealer,
             backend,
             registry: Arc::new(Mutex::new(DisplayRegistry::default())),
-            placement: RwLock::new(0),
+            placement: Arc::new(RwLock::new(0)),
             pending_cleanup: Arc::new(Mutex::new(Vec::new())),
             next_display_id: AtomicU64::new(1),
             park_side: Mutex::new(Side::Right),
@@ -673,6 +673,7 @@ impl WindowsCore {
             &self.elements,
             &self.takeover_displays,
             &self.loan_cancel,
+            &self.placement,
             &self.pending_cleanup,
             &self.watchdog_error,
             self.watchdog_interval_override,

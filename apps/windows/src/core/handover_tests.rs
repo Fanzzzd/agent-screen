@@ -404,3 +404,43 @@ fn a_display_that_is_gone_or_mirrored_can_be_closed() {
         }
     }
 }
+
+#[test]
+fn a_failed_close_ends_the_element_numbers_from_before_it() {
+    let (backend, core, id) = given_window();
+    let hwnd = backend.state.lock().windows[0].hwnd;
+    let window = map(json!({"displayId": id, "windowId": hwnd}));
+    let press = map(json!({"displayId": id, "windowId": hwnd, "element": 1, "action": "press"}));
+    core.dispatch(1, "windowState", &window).unwrap();
+    backend.state.lock().fail_remove = true;
+    assert!(core.end_display_from_ui(id).is_err());
+    give(&core, id).unwrap();
+    assert!(core.dispatch(1, "elementAction", &press).is_err());
+    core.dispatch(1, "windowState", &window).unwrap();
+    core.dispatch(1, "elementAction", &press).unwrap();
+}
+
+#[test]
+fn a_display_that_disappears_returns_its_window_from_a_sibling() {
+    let (backend, core, id) = given_window();
+    let (other, inside) = second_display(&core);
+    {
+        let target = core.registry.lock().displays[&id].target_id;
+        let mut st = backend.state.lock();
+        st.windows[0].bounds = inside;
+        st.ccd_displays.retain(|d| d.target_id != target);
+    }
+    let dyn_backend: Arc<dyn super::backend::HostBackend> = backend.clone();
+    super::watchdog::reconcile_displays_against_ccd(
+        &dyn_backend,
+        &core.registry,
+        &core.queue_state,
+        &core.elements,
+        &core.takeover_displays,
+        &core.loan_cancel,
+        &core.placement,
+    );
+    assert_eq!(backend.state.lock().windows[0].bounds, HOME);
+    let displays: Vec<u64> = core.registry.lock().displays.keys().copied().collect();
+    assert_eq!(displays, [other]);
+}
