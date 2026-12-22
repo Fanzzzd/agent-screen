@@ -222,35 +222,43 @@ pub(super) fn reconcile_displays_against_ccd(
     }
     match backend.query_active_displays() {
         Ok(active) => {
-            let (evicted, remaining_targets) = {
-                let mut reg = registry.lock();
-                let mut evicted: Vec<(u64, ManagedDisplay)> = Vec::new();
-                evicted.extend(reg.displays.extract_if(|id, d| {
-                    snapshot_ids.contains(id)
-                        && find_by_target(&active, d.adapter_luid, d.target_id).is_none()
-                }));
-                let targets = reg
-                    .displays
-                    .values()
-                    .map(|d| (d.adapter_luid, d.target_id))
-                    .collect::<HashSet<_>>();
-                (evicted, targets)
+            let gone = |id: &u64, d: &ManagedDisplay| {
+                snapshot_ids.contains(id)
+                    && find_by_target(&active, d.adapter_luid, d.target_id).is_none()
             };
-            for (display_id, _) in &evicted {
-                takeover_displays.lock().remove(display_id);
-                elements.lock().clear_display(*display_id);
-                unregister_queue_display_locked(queue_state, loan_cancel, *display_id);
-            }
-            if !evicted.is_empty() {
+            let missing: Vec<u64> = {
+                let reg = registry.lock();
+                let missing = reg.displays.iter().filter(|(id, d)| gone(id, d));
+                missing.map(|(id, _)| *id).collect()
+            };
+            if !missing.is_empty() {
+                // A held key keeps the placement lock until its display leaves the queue.
+                for id in missing {
+                    unregister_queue_display_locked(queue_state, loan_cancel, id);
+                }
                 let mut revision = placement.write();
                 *revision = revision.wrapping_add(1);
-                for (display_id, display) in &evicted {
-                    if let Err(err) = return_windows(backend.as_ref(), registry, elements, display)
+                let evicted: Vec<(u64, ManagedDisplay)> = registry
+                    .lock()
+                    .displays
+                    .extract_if(|id, d| gone(id, d))
+                    .collect();
+                for (id, display) in &evicted {
+                    takeover_displays.lock().remove(id);
+                    elements.lock().clear_display(*id);
+                    if let Err(err) =
+                        return_windows(backend.as_ref(), registry, elements, queue_state, display)
                     {
-                        tracing::warn!(display_id, %err, "windows: could not return handed-over windows");
+                        tracing::warn!(display_id = id, %err, "windows: could not return handed-over windows");
                     }
                 }
             }
+            let remaining_targets: HashSet<_> = registry
+                .lock()
+                .displays
+                .values()
+                .map(|d| (d.adapter_luid, d.target_id))
+                .collect();
             let layout = build_guard_layout(&active, &remaining_targets, &HashSet::new());
             backend.update_cursor_guard(layout);
         }

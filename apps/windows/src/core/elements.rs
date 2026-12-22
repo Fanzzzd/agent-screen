@@ -14,6 +14,12 @@ use base64::Engine as _;
 use parking_lot::RwLockReadGuard;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::Duration;
+
+const ELEMENT_ACTION_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Per-`(display_id, hwnd)` stable element numbering tables.
 #[derive(Default)]
@@ -58,6 +64,7 @@ fn map_uia_error(err: UiaError) -> CoreError {
         )),
         UiaError::InvalidArgument(msg) => CoreError::invalid(msg),
         UiaError::UnsupportedAction(msg) => CoreError::failed(msg),
+        err @ UiaError::Unresponsive => CoreError::failed(err.to_string()),
         UiaError::PasswordProtected => CoreError::forbidden(
             "cannot read or modify password field while restrictions are active",
         ),
@@ -93,10 +100,7 @@ impl WindowsCore {
     ) -> Result<WindowInfo, CoreError> {
         let hwnd = u64::try_from(raw_window_id)
             .map_err(|_| CoreError::invalid("windowId must be a non-negative integer"))?;
-        let all = self
-            .backend
-            .list_windows()
-            .map_err(|e| CoreError::failed(e.to_string()))?;
+        let all = self.agent_windows()?;
         let _ = self.sync_window_tracking(managed.display_id, &all, managed.bounds);
         let win = all.into_iter().find(|w| w.hwnd == hwnd).ok_or_else(|| {
             CoreError::not_found(format!("window {hwnd} does not exist or is not visible"))
@@ -270,6 +274,46 @@ impl WindowsCore {
         }
     }
 
+    /// Act on an element, and stop waiting for an app that hangs so the user can still move
+    /// its window. An action that did not start by then never does.
+    fn act_in_time(
+        &self,
+        hwnd: u64,
+        runtime_id: &[i32],
+        action: &UiaAction,
+        unrestricted: bool,
+    ) -> Result<UiaActionOutcome, UiaError> {
+        let claimed = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let (backend, claimed) = (Arc::clone(&self.backend), Arc::clone(&claimed));
+            let (runtime_id, action) = (runtime_id.to_vec(), action.clone());
+            std::thread::spawn(move || {
+                let start = || !claimed.swap(true, Ordering::SeqCst);
+                let done =
+                    backend.perform_uia_action(hwnd, &runtime_id, &action, unrestricted, &start);
+                // Nobody listens once the wait ended.
+                tx.send(done).ok();
+            });
+        }
+        match rx.recv_timeout(ELEMENT_ACTION_TIMEOUT) {
+            Ok(done) => done,
+            Err(RecvTimeoutError::Disconnected) => {
+                Err(UiaError::Platform("the element action failed".into()))
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let started = claimed.swap(true, Ordering::SeqCst);
+                if started && !matches!(action, UiaAction::ReadText) {
+                    Ok(UiaActionOutcome::Done {
+                        note: Some("The app is still handling this action. Read the window again to see the result.".into()),
+                    })
+                } else {
+                    Err(UiaError::Unresponsive)
+                }
+            }
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "internal UIA action executor with explicit policy and fallback context"
@@ -297,10 +341,7 @@ impl WindowsCore {
                 "cannot read or modify password field while restrictions are active",
             ));
         }
-        match self
-            .backend
-            .perform_uia_action(win.hwnd, &entry.runtime_id, uia_action, unrestricted)
-        {
+        match self.act_in_time(win.hwnd, &entry.runtime_id, uia_action, unrestricted) {
             Ok(UiaActionOutcome::ReadText { text, selected }) => {
                 let mut out = Map::new();
                 if let Some(t) = text {

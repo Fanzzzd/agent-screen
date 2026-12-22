@@ -29,6 +29,7 @@ pub use self::watchdog::watchdog_ping_interval;
 
 use self::backend::{HostBackend, LiveWindowsBackend};
 use self::elements::ElementTable;
+use self::handover::Home;
 use self::queue::InputQueueState;
 use self::watchdog::WatchdogState;
 use crate::win::ccd::{ActiveDisplay, ScreenRect, compute_park_origin, find_by_target};
@@ -60,6 +61,8 @@ pub(super) struct DisplayRegistry {
     pub(super) closed_connections: HashSet<u64>,
     /// Every screen this process created, including ones whose removal is pending.
     pub(super) agent_screens: HashSet<(AdapterLuid, u32)>,
+    /// Windows on their way back to the user, which move once their app responds.
+    pub(super) returning: HashMap<u64, Home>,
 }
 
 /// Shared state for the Windows Agent Screen daemon.

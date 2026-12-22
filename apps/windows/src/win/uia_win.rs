@@ -339,6 +339,7 @@ pub(super) fn perform_uia_action(
     runtime_id: &[i32],
     action: &UiaAction,
     unrestricted: bool,
+    start: &dyn Fn() -> bool,
 ) -> Result<UiaActionOutcome, UiaError> {
     let _com = ComGuard::init_mta()?;
     let uia = create_automation()?;
@@ -369,6 +370,9 @@ pub(super) fn perform_uia_action(
         return Err(UiaError::PasswordProtected);
     }
 
+    if !start() {
+        return Err(UiaError::Unresponsive);
+    }
     // SAFETY: executing UIA pattern calls on the validated live COM element.
     unsafe { execute_pattern(&elem, action) }
 }

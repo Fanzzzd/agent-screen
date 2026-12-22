@@ -305,14 +305,16 @@ pub trait HostBackend: Send + Sync {
         Err(UiaError::UnsupportedPlatform)
     }
 
+    /// `start` runs right before the element acts; when it answers false, nothing happens.
     fn perform_uia_action(
         &self,
         hwnd: u64,
         runtime_id: &[i32],
         action: &UiaAction,
         unrestricted: bool,
+        start: &dyn Fn() -> bool,
     ) -> Result<UiaActionOutcome, UiaError> {
-        let _ = (hwnd, runtime_id, action, unrestricted);
+        let _ = (hwnd, runtime_id, action, unrestricted, start);
         Err(UiaError::UnsupportedPlatform)
     }
 
@@ -655,8 +657,9 @@ impl HostBackend for LiveWindowsBackend {
         runtime_id: &[i32],
         action: &UiaAction,
         unrestricted: bool,
+        start: &dyn Fn() -> bool,
     ) -> Result<UiaActionOutcome, UiaError> {
-        perform_uia_action(hwnd, runtime_id, action, unrestricted)
+        perform_uia_action(hwnd, runtime_id, action, unrestricted, start)
     }
 
     fn is_process_elevated(&self, pid: u32) -> Result<bool, WindowError> {

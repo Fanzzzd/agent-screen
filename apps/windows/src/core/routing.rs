@@ -104,10 +104,7 @@ impl WindowsCore {
         screen_x: i32,
         screen_y: i32,
     ) -> Result<Option<WindowInfo>, CoreError> {
-        let all = self
-            .backend
-            .list_windows()
-            .map_err(|e| CoreError::failed(e.to_string()))?;
+        let all = self.agent_windows()?;
         let _ = self.sync_window_tracking(managed.display_id, &all, managed.bounds);
         Ok(all
             .into_iter()
@@ -120,10 +117,7 @@ impl WindowsCore {
         screen_x: i32,
         screen_y: i32,
     ) -> Result<Option<WindowInfo>, CoreError> {
-        let all = self
-            .backend
-            .list_windows()
-            .map_err(|e| CoreError::failed(e.to_string()))?;
+        let all = self.agent_windows()?;
         let _ = self.sync_window_tracking(managed.display_id, &all, managed.bounds);
         Ok(all.into_iter().find(|w| {
             !w.minimized

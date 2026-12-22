@@ -470,3 +470,128 @@ fn a_window_returned_from_a_sibling_ends_its_element_numbers_there() {
     core.dispatch(1, "windowState", &window).unwrap();
     core.dispatch(1, "elementAction", &press).unwrap();
 }
+
+fn click_with_ctrl(id: u64, bounds: ScreenRect, display: ScreenRect) -> Map<String, Value> {
+    map(json!({
+        "displayId": id,
+        "x": bounds.x - display.x + 50,
+        "y": bounds.y - display.y + 50,
+        "button": "left",
+        "count": 1,
+        "modifiers": ["ctrl"],
+        "realInput": true,
+    }))
+}
+
+#[test]
+fn a_return_from_a_sibling_withdraws_the_input_waiting_there() {
+    for manual in [true, false] {
+        let (backend, core, id) = given_window();
+        let (other, inside) = second_display(&core);
+        backend.state.lock().windows[0].bounds = inside;
+        let display = core.registry.lock().displays[&other].bounds;
+        let click = click_with_ctrl(other, inside, display);
+        let err = core.dispatch(1, "click", &click).unwrap_err();
+        assert_eq!(err.code, "input_pending");
+        assert_eq!(core.ui_snapshot().queue.pending.len(), 1);
+        if manual {
+            // The user moves it to the first display and takes it back there.
+            let first = core.registry.lock().displays[&id].bounds;
+            backend.state.lock().windows[0].bounds =
+                ScreenRect::new(first.x + 10, first.y + 10, 400, 300);
+            take_back(&core, id);
+        } else {
+            core.end_display_from_ui(id).unwrap();
+        }
+        assert!(core.ui_snapshot().queue.pending.is_empty(), "{manual}");
+    }
+}
+
+#[test]
+fn a_window_that_returns_once_it_responds_is_out_of_reach_until_then() {
+    let (backend, core, id) = given_window();
+    let (other, inside) = second_display(&core);
+    let hwnd = {
+        let mut st = backend.state.lock();
+        st.windows[0].bounds = inside;
+        st.unresponsive = Some(st.windows[0].hwnd);
+        st.windows[0].hwnd
+    };
+    core.end_display_from_ui(id).unwrap();
+    let list = map(json!({"displayId": other}));
+    let seen = || {
+        let reply = core.dispatch(1, "listWindows", &list).unwrap();
+        reply["windows"].as_array().unwrap().len()
+    };
+    assert_eq!(seen(), 0);
+    assert!(core.dispatch(1, "type", &typed(other, "hi")).is_err());
+    let window = map(json!({"displayId": other, "windowId": hwnd}));
+    assert!(core.dispatch(1, "windowState", &window).is_err());
+    // The move lands; the user may hand the window over again.
+    backend.state.lock().windows[0].bounds = HOME;
+    backend.state.lock().unresponsive = None;
+    give(&core, other).unwrap();
+    assert_eq!(seen(), 1);
+}
+
+#[test]
+fn a_display_that_disappears_keeps_its_windows_until_the_move_can_start() {
+    let (backend, core, id) = given_window();
+    let target = core.registry.lock().displays[&id].target_id;
+    backend
+        .state
+        .lock()
+        .ccd_displays
+        .retain(|d| d.target_id != target);
+    let moving = core.placement.read();
+    let evicting = std::thread::spawn({
+        let core = Arc::clone(&core);
+        let backend: Arc<dyn super::backend::HostBackend> = backend.clone();
+        move || {
+            super::watchdog::reconcile_displays_against_ccd(
+                &backend,
+                &core.registry,
+                &core.queue_state,
+                &core.elements,
+                &core.takeover_displays,
+                &core.loan_cancel,
+                &core.placement,
+            );
+        }
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(core.registry.lock().displays.contains_key(&id));
+    drop(moving);
+    evicting.join().unwrap();
+    assert!(core.registry.lock().displays.is_empty());
+    assert_eq!(backend.state.lock().windows[0].bounds, HOME);
+}
+
+#[test]
+fn an_element_action_that_hangs_leaves_the_window_to_the_user() {
+    for started in [true, false] {
+        let (backend, core, id) = given_window();
+        let hwnd = backend.state.lock().windows[0].hwnd;
+        let window = map(json!({"displayId": id, "windowId": hwnd}));
+        let press =
+            map(json!({"displayId": id, "windowId": hwnd, "element": 1, "action": "press"}));
+        core.dispatch(1, "windowState", &window).unwrap();
+        let (hook, entered, release) = pause_once();
+        {
+            let mut st = backend.state.lock();
+            if started {
+                st.uia_act_hook = Some(hook);
+            } else {
+                st.uia_find_hook = Some(hook);
+            }
+        }
+        let reply = core.dispatch(1, "elementAction", &press);
+        assert_eq!(reply.is_ok(), started);
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        take_back(&core, id);
+        assert_eq!(backend.state.lock().windows[0].bounds, HOME);
+        release.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(backend.state.lock().uia_actions.len(), usize::from(started));
+    }
+}

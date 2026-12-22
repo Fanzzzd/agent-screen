@@ -67,10 +67,7 @@ impl WindowsCore {
     ) -> Result<Map<String, Value>, CoreError> {
         let req: ListWindowsRequest = parse_request(params)?;
         let managed = self.live_owned_display(connection, req.display_id)?;
-        let all = self
-            .backend
-            .list_windows()
-            .map_err(|e| CoreError::failed(e.to_string()))?;
+        let all = self.agent_windows()?;
         let authorized = self.sync_window_tracking(managed.display_id, &all, managed.bounds);
         let visible_on_display: Vec<Value> = all
             .into_iter()
@@ -109,10 +106,7 @@ impl WindowsCore {
         let hwnd = u64::try_from(raw_window_id)
             .map_err(|_| CoreError::invalid("windowId must be a non-negative integer"))?;
 
-        let all = self
-            .backend
-            .list_windows()
-            .map_err(|e| CoreError::failed(e.to_string()))?;
+        let all = self.agent_windows()?;
         let _ = self.sync_window_tracking(managed.display_id, &all, managed.bounds);
         let existing = all.into_iter().find(|w| w.hwnd == hwnd).ok_or_else(|| {
             CoreError::not_found(format!("window {hwnd} does not exist or is not visible"))
@@ -279,10 +273,7 @@ impl WindowsCore {
         &self,
         managed: &ManagedDisplay,
     ) -> Result<WindowInfo, CoreError> {
-        let all = self
-            .backend
-            .list_windows()
-            .map_err(|e| CoreError::failed(e.to_string()))?;
+        let all = self.agent_windows()?;
         let _ = self.sync_window_tracking(managed.display_id, &all, managed.bounds);
         let on_display: Vec<WindowInfo> = all
             .into_iter()

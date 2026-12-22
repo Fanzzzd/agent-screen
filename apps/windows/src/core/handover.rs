@@ -1,6 +1,7 @@
 //! User-initiated, non-activating moves between the desktop and an Agent Display.
 use super::backend::HostBackend;
 use super::elements::ElementTable;
+use super::queue::{InputQueueState, withdraw_input_to};
 use super::{
     CoreError, DisplayRegistry, ManagedDisplay, WindowsCore, ensure_isolated_virtual_display,
 };
@@ -10,7 +11,7 @@ use parking_lot::{Mutex, RwLockWriteGuard};
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
-pub(super) struct Home {
+pub(crate) struct Home {
     pid: u32,
     class_name: String,
     bounds: ScreenRect,
@@ -186,6 +187,7 @@ impl WindowsCore {
             return Err(CoreError::failed("window rejected placement"));
         }
         let mut reg = self.registry.lock();
+        reg.returning.remove(&w.hwnd);
         for d in reg.displays.values_mut() {
             d.authorized_windows.remove(&w.hwnd);
             if d.focused_window == Some(w.hwnd) {
@@ -204,6 +206,7 @@ impl WindowsCore {
             d.focused_window = Some(w.hwnd);
         }
         drop(reg);
+        withdraw_input_to(&self.queue_state, &[w.hwnd]);
         if direction == Transfer::TakeBack {
             self.revoke_display_input(id);
         }
@@ -221,12 +224,49 @@ impl WindowsCore {
         }
     }
 
+    /// The windows agents may see: every one except those on their way back to the user.
+    pub(super) fn agent_windows(&self) -> Result<Vec<WindowInfo>, CoreError> {
+        let failed = |e: String| CoreError::failed(e);
+        let mut windows = self
+            .backend
+            .list_windows()
+            .map_err(|e| failed(e.to_string()))?;
+        let returning = self.registry.lock().returning.clone();
+        if returning.is_empty() {
+            return Ok(windows);
+        }
+        windows.retain(|w| !returning.contains_key(&w.hwnd));
+        let active = self
+            .backend
+            .query_active_displays()
+            .map_err(|e| failed(e.to_string()))?;
+        let users = user_displays(&self.registry, active);
+        let arrived: Vec<u64> = returning
+            .iter()
+            .filter(|(hwnd, home)| {
+                away_from_user(self.backend.as_ref(), &users, **hwnd, home).is_none()
+            })
+            .map(|(hwnd, _)| *hwnd)
+            .collect();
+        self.registry
+            .lock()
+            .returning
+            .retain(|hwnd, _| !arrived.contains(hwnd));
+        Ok(windows)
+    }
+
     pub(super) fn restore_handovers(&self, d: &ManagedDisplay) -> Result<(), CoreError> {
         if d.handovers.is_empty() {
             return Ok(());
         }
         self.stop_display_input(d.display_id);
-        return_windows(self.backend.as_ref(), &self.registry, &self.elements, d)
+        return_windows(
+            self.backend.as_ref(),
+            &self.registry,
+            &self.elements,
+            &self.queue_state,
+            d,
+        )
     }
 
     pub(super) fn return_on_disconnect(&self, d: &ManagedDisplay) {
@@ -236,11 +276,27 @@ impl WindowsCore {
     }
 }
 
+/// The window from `home`, while it exists and is on no User Display.
+fn away_from_user(
+    backend: &dyn HostBackend,
+    users: &[ActiveDisplay],
+    hwnd: u64,
+    home: &Home,
+) -> Option<WindowInfo> {
+    backend.inspect_window(hwnd).filter(|w| {
+        let with_user = users
+            .iter()
+            .any(|s| window_belongs_to_display(w.bounds, s.bounds));
+        same_window(home, w) && !with_user
+    })
+}
+
 /// Return every window handed to `d` that is not on a User Display.
 pub(super) fn return_windows(
     backend: &dyn HostBackend,
     registry: &Mutex<DisplayRegistry>,
     elements: &Mutex<ElementTable>,
+    queue_state: &Mutex<InputQueueState>,
     d: &ManagedDisplay,
 ) -> Result<(), CoreError> {
     elements.lock().clear_windows(d.handovers.keys().copied());
@@ -250,16 +306,9 @@ pub(super) fn return_windows(
         .map_err(|e| CoreError::failed(e.to_string()))?;
     let users = user_displays(registry, active);
     let mut result = Ok(());
-    let mut settled = Vec::new();
+    let (mut settled, mut queued) = (Vec::new(), Vec::new());
     for (hwnd, home) in &d.handovers {
-        let away = || {
-            backend.inspect_window(*hwnd).filter(|w| {
-                let on_user_display = users
-                    .iter()
-                    .any(|s| window_belongs_to_display(w.bounds, s.bounds));
-                same_window(home, w) && !on_user_display
-            })
-        };
+        let away = || away_from_user(backend, &users, *hwnd, home);
         let Some(w) = away() else {
             settled.push(*hwnd);
             continue;
@@ -272,7 +321,10 @@ pub(super) fn return_windows(
             }
         };
         match backend.return_window(w.hwnd, target) {
-            Ok(Returned::Queued) => {}
+            Ok(Returned::Queued) => {
+                registry.lock().returning.insert(*hwnd, home.clone());
+                queued.push(*hwnd);
+            }
             Ok(Returned::Placed) if away().is_none() => settled.push(*hwnd),
             Ok(Returned::Placed) => {
                 result = Err(CoreError::failed("window rejected placement"));
@@ -280,6 +332,7 @@ pub(super) fn return_windows(
             Err(err) => result = Err(CoreError::failed(err.to_string())),
         }
     }
+    withdraw_input_to(queue_state, &[&settled[..], &queued[..]].concat());
     forget_handovers(registry, d.display_id, &settled);
     result
 }

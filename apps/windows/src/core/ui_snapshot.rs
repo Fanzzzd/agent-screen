@@ -65,7 +65,7 @@ impl WindowsCore {
     /// and pending Input Queue approvals.
     pub fn ui_snapshot(&self) -> CoreUiSnapshot {
         let diagnostics = self.diagnostics();
-        let all_windows = self.backend.list_windows().unwrap_or_default();
+        let all_windows = self.agent_windows().unwrap_or_default();
         let takeover = self.takeover_displays.lock().clone();
         let mut displays: Vec<DisplaySummary> = self
             .registry
