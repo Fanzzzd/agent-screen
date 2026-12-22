@@ -412,6 +412,7 @@ impl Shell {
     /// Each Agent Display and Phone Display, as the update's install gate
     /// sees it (ADR 0012). Spares aren't in the list: they block nothing.
     pub(super) fn display_uses(&self, cx: &App) -> Vec<agent_screen_model::update::DisplayUse> {
+        use agent_screen_model::update::Agent;
         let viewing = self.viewer_open.then_some(self.viewer_display).flatten();
         let viewing_phone = self
             .viewer_open
@@ -427,7 +428,7 @@ impl Shell {
             .iter()
             .filter(|d| Some(d.id) != stage)
             .map(|d| agent_screen_model::update::DisplayUse {
-                agent: d.is_live(),
+                agent: d.is_live().then_some(Agent::Display(d.lifetime)),
                 user_made: d.owner.is_none() && !d.is_ended(),
                 viewed: viewing == Some(d.id),
                 review: d.is_ended(),
@@ -437,7 +438,7 @@ impl Shell {
                 .devices
                 .iter()
                 .map(|(id, p)| agent_screen_model::update::DisplayUse {
-                    agent: p.is_live(),
+                    agent: p.is_live().then_some(Agent::Phone(p.attachment_id)),
                     viewed: viewing_phone == Some(id),
                     ..Default::default()
                 });

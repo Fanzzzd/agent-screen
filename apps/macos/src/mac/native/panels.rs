@@ -413,9 +413,11 @@ thread_local! {
 /// Answer the app delegate's `applicationShouldTerminate:` with `hold`:
 /// true makes the quit wait for `reply_terminate`.
 ///
-/// GPUI sends `terminate:` from a main-queue block, and the quit waits in a
-/// nested run loop inside it, so no GPUI task runs until it is answered.
-/// `hold` therefore does its work right away or on its own thread.
+/// The quit waits in a nested run loop. GPUI's own `App::quit` sends
+/// `terminate:` from a main-queue block, inside which the main queue serves
+/// nothing, so there no GPUI task or Sparkle callback runs until the reply:
+/// `quit` is the way to quit. `hold` still does its work right away or on
+/// its own thread.
 pub(crate) fn intercept_terminate(mtm: MainThreadMarker, hold: impl Fn() -> bool + 'static) {
     extern "C-unwind" fn should_terminate(_: &AnyObject, _: Sel, _: *mut AnyObject) -> usize {
         let later = ON_TERMINATE.with(|f| f.borrow().as_ref().is_some_and(|hold| hold()));
@@ -453,12 +455,22 @@ pub(crate) fn intercept_terminate(mtm: MainThreadMarker, hold: impl Fn() -> bool
     }
 }
 
-/// Let a held quit go ahead. Callable from any thread: the reply goes
-/// through the main run loop, which the waiting quit keeps running.
-pub(crate) fn reply_terminate() {
+/// Quit as the menu's Quit does, once the caller's GPUI update has returned.
+/// The main queue goes on while the quit is held.
+pub(crate) fn quit() {
     main_runloop(|| {
         if let Some(mtm) = MainThreadMarker::new() {
-            NSApplication::sharedApplication(mtm).replyToApplicationShouldTerminate(true);
+            NSApplication::sharedApplication(mtm).terminate(None);
+        }
+    });
+}
+
+/// Let a held quit go ahead, or call it off. Callable from any thread: the reply goes
+/// through the main run loop, which the waiting quit keeps running.
+pub(crate) fn reply_terminate(goes: bool) {
+    main_runloop(move || {
+        if let Some(mtm) = MainThreadMarker::new() {
+            NSApplication::sharedApplication(mtm).replyToApplicationShouldTerminate(goes);
         }
     });
 }

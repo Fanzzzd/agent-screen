@@ -204,7 +204,7 @@ fn app_menu(cx: &mut App) {
         ));
     });
     cx.on_action(|_: &HideApp, cx| cx.hide());
-    cx.on_action(|_: &QuitApp, cx| cx.quit());
+    cx.on_action(|_: &QuitApp, _| mac::native::quit());
     cx.set_menus(vec![Menu {
         name: "Agent Screen".into(),
         items: vec![

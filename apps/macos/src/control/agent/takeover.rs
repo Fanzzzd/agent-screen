@@ -114,7 +114,7 @@ pub(super) async fn reset_permissions(
                     .timer(std::time::Duration::from_millis(100))
                     .await;
                 match crate::mac::permissions::spawn_reset_and_clear(&script) {
-                    Ok(()) => cx.update(|cx| cx.quit()),
+                    Ok(()) => crate::mac::native::quit(),
                     Err(error) => tracing::warn!("reset permissions: {error}"),
                 }
             })

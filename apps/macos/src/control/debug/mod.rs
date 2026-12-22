@@ -441,10 +441,10 @@ async fn window_methods(
         // The e2e instance only: the Transit Display's setting, `on` to set
         // it as Settings' row does, and what waits there (ADR 0031).
         "debugTransit" => debug_transit(core, p, cx).await,
-        // Test hooks for updates: check the feed now without a window, and
-        // what is waiting to be installed.
+        // Test hooks for updates: check the feed now without a window, also
+        // while an update waits, and what is waiting to be installed.
         "debugCheckForUpdates" => {
-            crate::mac::update::check_in_background();
+            crate::mac::update::debug_check();
             Ok(json!({ "available": crate::mac::update::available() }))
         }
         // Test hook: a made-up update of `version` is downloaded, as
@@ -459,11 +459,15 @@ async fn window_methods(
             let card = crate::ui::shell::current()
                 .and_then(|shell| shell.read_with(cx, |shell, _| shell.debug_update()).ok())
                 .unwrap_or(Value::Null);
+            let (phase, target) = crate::mac::update::debug_refresh();
             Ok(json!({
                 "available": crate::mac::update::available(),
+                // Moving on to a newer version, and the one it last went for.
+                "phase": phase,
+                "target": target,
                 "pending": crate::mac::update::pending(),
                 // What Install and Relaunch in Sparkle's window reads.
-                "agentDisplays": crate::mac::update::agents_using(),
+                "agentDisplays": crate::mac::update::agents_using().len(),
                 "installs": crate::mac::update::debug_installs(),
                 "card": card,
                 // Settings' channel and the feed Sparkle's next check reads.
@@ -552,7 +556,7 @@ async fn app_methods(
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
                     .await;
-                cx.update(|cx| cx.quit());
+                crate::mac::native::quit();
             })
             .detach();
             Ok(json!({}))

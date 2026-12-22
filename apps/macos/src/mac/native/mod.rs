@@ -26,7 +26,7 @@ pub(crate) use panels::{
     Curve, LEVEL_FLOATING, LEVEL_POP_UP_MENU, animate, animate_alpha, animate_frame, card_keys_for,
     card_keys_on, frame, front_anchor, front_anchor_away, give_up_keys, has_shadow,
     hide_giving_back, intercept_terminate, is_key, is_visible, make_key, ns_window, order_front,
-    order_out, own_shadow, post_click, post_mouse_event, post_scroll_wheel, reply_terminate,
+    order_out, own_shadow, post_click, post_mouse_event, post_scroll_wheel, quit, reply_terminate,
     set_alpha, set_frame, set_frame_later, set_keyable, set_keyable_while_typing, style_panel,
     window_frame,
 };

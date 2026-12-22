@@ -88,7 +88,7 @@ With foreground computer use, your real mouse and keyboard are driven while an a
 
 ## Install
 
-1. **Install.** Requires macOS 15 or later. You can use the Homebrew commands above (`brew trust` authorizes third-party taps), or you can [download the notarized DMG](https://agentscreen.app/download) into `/Applications`. Sparkle updates the app by itself when the app is idle. If you choose **Nightly** in Settings (Updates), the app gets each build of `main` a few hours after it changes, the builds releases are promoted from; choose **Stable** there to go back at the next release.
+1. **Install.** Requires macOS 15 or later. You can use the Homebrew commands above (`brew trust` authorizes third-party taps), or you can [download the notarized DMG](https://agentscreen.app/download) into `/Applications`. Sparkle updates the app by itself when the app is idle, straight to the newest version. If you choose **Nightly** in Settings (Updates), the app gets each build of `main` a few hours after it changes, the builds releases are promoted from; choose **Stable** there to go back at the next release.
 
 2. **Grant permissions.** Open Agent Screen and allow **Accessibility** and **Screen & System Audio Recording**. macOS may separately ask about direct screen and audio access when capture starts. Agent Screen selects the Agent Display automatically, without the system window picker. Review that prompt yourself. If both permissions are on, leave them on.
 
@@ -149,7 +149,7 @@ If the focused window leaves an Agent Display, keyboard input stops until the ag
 
 ## Privacy
 
-- No telemetry. The app runs on your Mac, and Sparkle checks GitHub for updates at launch and every 4 hours. USB control on iOS or iPadOS 27 or later reuses a compatible Developer Disk Image already mounted on the device. When a mount is needed, Agent Screen looks for a compatible Xcode image (build `27B52` or later) or verified local files. It automatically downloads missing or damaged files from GitHub (`raw.githubusercontent.com`) or jsDelivr (`cdn.jsdelivr.net`). The full set is about 18 MB. Each file that passes its pinned SHA-384 check stays cached across retries. On each mount, Agent Screen sends the device's chip identifiers (including its unique ECID) and a one-time nonce to Apple's signing service (`gs.apple.com`) to personalize the image for that device.
+- No telemetry. The app runs on your Mac, and Sparkle checks GitHub for updates at launch and every 4 hours. While a downloaded update waits, Agent Screen reads the same update feed every 4 hours and again before it installs. USB control on iOS or iPadOS 27 or later reuses a compatible Developer Disk Image already mounted on the device. When a mount is needed, Agent Screen looks for a compatible Xcode image (build `27B52` or later) or verified local files. It automatically downloads missing or damaged files from GitHub (`raw.githubusercontent.com`) or jsDelivr (`cdn.jsdelivr.net`). The full set is about 18 MB. Each file that passes its pinned SHA-384 check stays cached across retries. On each mount, Agent Screen sends the device's chip identifiers (including its unique ECID) and a one-time nonce to Apple's signing service (`gs.apple.com`) to personalize the image for that device.
 
 - Agent Screen saves screen recordings and system audio on your Mac. Only your user account can open the local socket that connects your MCP client to Agent Screen.
 

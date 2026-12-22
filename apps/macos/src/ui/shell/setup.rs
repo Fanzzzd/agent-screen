@@ -56,7 +56,7 @@ impl Shell {
     pub(crate) fn settings_restart(&mut self, anyway: bool, cx: &mut Context<Self>) {
         use agent_screen_model::settings::Confirm;
         let agents = agent_screen_model::update::agents_using(&self.display_uses(cx));
-        if !anyway && (agents > 0 || self.previews.update) {
+        if !anyway && (!agents.is_empty() || self.previews.update) {
             self.open_confirm(Confirm::Restart, cx);
             return;
         }
@@ -67,7 +67,7 @@ impl Shell {
             return;
         }
         tracing::info!("update: the user chose Restart to Update in Settings");
-        update::install();
+        update::restart(agents);
     }
 
     /// Settings came to the front: fixes made in System Settings, Finder
@@ -290,7 +290,7 @@ impl Shell {
             } else {
                 update::pending()
             },
-            agents_using: agent_screen_model::update::agents_using(&self.display_uses(cx)),
+            agents_using: agent_screen_model::update::agents_using(&self.display_uses(cx)).len(),
         };
         if update_state.pending.is_none()
             && self.confirm == Some(agent_screen_model::settings::Confirm::Restart)

@@ -1,5 +1,8 @@
 use super::main_executable;
 use objc2_app_kit::NSRunningApplication;
+use std::ffi::OsString;
+use std::io;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 /// Every running instance of the app at `bundle`. Reads the process table
@@ -217,47 +220,105 @@ pub(crate) fn running_pid(bundle: &Path) -> Option<i32> {
     running_pids(bundle).into_iter().next()
 }
 
-/// Every process id on the Mac.
-fn process_ids() -> Vec<i32> {
-    let mut pids = vec![0i32; 4096];
-    // SAFETY: `pids` is writable for the byte size passed (its length times four); the call writes at most that many
-    // bytes of pids and returns how many, or 0 or less on failure.
-    let bytes = unsafe {
-        libc::proc_listallpids(
-            pids.as_mut_ptr().cast(),
-            crate::num::buffer_len_i32(pids.len() * size_of::<i32>()),
-        )
-    };
-    let Some(bytes) = crate::num::nonneg(bytes).filter(|&n| n > 0) else {
-        return Vec::new();
-    };
-    pids.truncate(bytes);
-    pids.retain(|&pid| pid > 0);
-    pids
+/// Every process id on the Mac, empty when macOS doesn't say.
+pub(crate) fn process_ids() -> Vec<i32> {
+    all_process_ids().unwrap_or_default()
+}
+
+/// Every process id on the Mac, or why the list isn't known to be whole.
+pub(crate) fn all_process_ids() -> io::Result<Vec<i32>> {
+    whole_list(|pids| {
+        // SAFETY: `pids` is writable for the byte size passed (its length times four); the call writes at most that
+        // many bytes and returns how many pids it wrote, or 0 or less on failure.
+        let count = unsafe {
+            libc::proc_listallpids(
+                pids.as_mut_ptr().cast(),
+                crate::num::buffer_len_i32(size_of_val(pids)),
+            )
+        };
+        match crate::num::nonneg(count) {
+            Some(count) if count > 0 => Ok(count),
+            _ => Err(io::Error::last_os_error()),
+        }
+    })
+}
+
+/// How often a list that isn't whole is read again.
+const LIST_TRIES: u32 = 4;
+
+/// The pids `fill` writes, read again with more room while they fill all of
+/// it, and again when it fails or leaves out this very process.
+pub(super) fn whole_list(
+    mut fill: impl FnMut(&mut [i32]) -> io::Result<usize>,
+) -> io::Result<Vec<i32>> {
+    let own = std::process::id().cast_signed();
+    let mut room = 4096;
+    let mut failed = None;
+    for _ in 0..LIST_TRIES {
+        let mut pids = vec![0i32; room];
+        match fill(&mut pids) {
+            Ok(count) if count < room => {
+                pids.truncate(count);
+                pids.retain(|&pid| pid > 0);
+                if pids.contains(&own) {
+                    return Ok(pids);
+                }
+            }
+            Ok(_) => room *= 4,
+            Err(error) => failed = Some(error),
+        }
+    }
+    Err(failed.unwrap_or_else(|| io::Error::other("the process list isn't whole")))
 }
 
 /// The executable a process runs.
 pub(crate) fn process_path(pid: i32) -> Option<PathBuf> {
+    executable(pid).ok()
+}
+
+/// The executable a process runs, any user's. `ESRCH` for one that exited,
+/// waited for by its parent or not.
+pub(crate) fn executable(pid: i32) -> io::Result<PathBuf> {
     let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    let length = pid_path_into(pid, &mut buffer)?;
+    let length = pid_path_into(pid, &mut buffer).ok_or_else(io::Error::last_os_error)?;
     buffer.truncate(length);
-    Some(PathBuf::from(String::from_utf8(buffer).ok()?))
+    Ok(PathBuf::from(OsString::from_vec(buffer)))
+}
+
+/// The first 15 bytes of a process's name, any user's: macOS keeps
+/// `proc_bsdinfo` of another user's from this one (`EPERM`), but not its
+/// short form.
+pub(crate) fn short_name(pid: i32) -> io::Result<String> {
+    // SAFETY: `proc_bsdshortinfo` is a plain C struct of integers and a byte array, which is what this flavor fills.
+    let info: libc::proc_bsdshortinfo = unsafe { process_info(pid, libc::PROC_PIDT_SHORTBSDINFO) }?;
+    let name: Vec<u8> = info
+        .pbsi_comm
+        .iter()
+        .map(|c| c.to_ne_bytes()[0])
+        .take_while(|&b| b != 0)
+        .collect();
+    Ok(String::from_utf8_lossy(&name).into_owned())
 }
 
 /// The pid of a process's parent.
 pub(crate) fn parent_pid(pid: i32) -> Option<i32> {
-    let info = bsd_info(pid)?;
+    let info = bsd_info(pid).ok()?;
     i32::try_from(info.pbi_ppid).ok()
 }
 
 /// Monotonic kernel process start timestamp in microseconds for `pid`.
 pub(crate) fn process_start_us(pid: i32) -> Option<u64> {
+    process_start(pid).ok()
+}
+
+/// `process_start_us`, or why macOS doesn't say: `EPERM` for another
+/// user's process, `ESRCH` for one that exited.
+pub(crate) fn process_start(pid: i32) -> io::Result<u64> {
     let info = bsd_info(pid)?;
-    Some(
-        info.pbi_start_tvsec
-            .saturating_mul(1_000_000)
-            .saturating_add(info.pbi_start_tvusec),
-    )
+    Ok(info
+        .pbi_start_tvsec
+        .saturating_mul(1_000_000)
+        .saturating_add(info.pbi_start_tvusec))
 }
 
 /// Live OS process identity for `pid` (start timestamp, Mach pid version, and
@@ -272,14 +333,26 @@ pub(crate) fn process_identity(pid: i32) -> Option<agent_screen_model::launch::P
     })
 }
 
-fn bsd_info(pid: i32) -> Option<libc::proc_bsdinfo> {
-    // SAFETY: `proc_bsdinfo` is a plain C struct of integers and byte arrays, for which all-zero bytes is a valid value.
-    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = crate::num::buffer_len_i32(size_of::<libc::proc_bsdinfo>());
-    // SAFETY: `info` is writable for the `size` bytes passed, and the call fills it with a `proc_bsdinfo` or returns a different size on failure.
-    let read =
-        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
-    (read == size).then_some(info)
+fn bsd_info(pid: i32) -> io::Result<libc::proc_bsdinfo> {
+    // SAFETY: `proc_bsdinfo` is a plain C struct of integers and byte arrays, which is what this flavor fills.
+    unsafe { process_info(pid, libc::PROC_PIDTBSDINFO) }
+}
+
+/// `proc_pidinfo`'s answer of `flavor`.
+///
+/// # Safety
+///
+/// `T` is the C struct `flavor` fills, and valid with any bytes.
+unsafe fn process_info<T>(pid: i32, flavor: i32) -> io::Result<T> {
+    let mut info = std::mem::MaybeUninit::<T>::zeroed();
+    let size = crate::num::buffer_len_i32(size_of::<T>());
+    // SAFETY: `info` is writable for the `size` bytes passed, and the call writes at most that many.
+    let read = unsafe { libc::proc_pidinfo(pid, flavor, 0, info.as_mut_ptr().cast(), size) };
+    if read != size {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: zeroed and then filled, and the caller vouches that `T` is valid with any bytes.
+    Ok(unsafe { info.assume_init() })
 }
 
 /// An audit token's eight words; word 7 is the pid version, which macOS

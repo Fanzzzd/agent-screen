@@ -353,8 +353,8 @@ impl Shell {
             return;
         };
         let agents = agent_screen_model::update::agents_using(&self.display_uses(cx));
-        if self.update_notice.restart_from_menu(&version, agents) {
-            update::install();
+        if self.update_notice.restart_from_menu(&version, agents.len()) {
+            update::restart(agents);
         } else {
             // Later on the warning leaves the install to the watch.
             self.watch_updates(cx);
@@ -365,9 +365,9 @@ impl Shell {
     /// Restart to Update, or Restart Anyway, on the Update card.
     pub(crate) fn update_restart(&mut self, cx: &mut Context<Self>) {
         let agents = agent_screen_model::update::agents_using(&self.display_uses(cx));
-        if self.update_notice.restart(agents) {
+        if self.update_notice.restart(agents.len()) {
             tracing::info!("update: the user chose Restart to Update on the card");
-            update::install();
+            update::restart(agents);
         }
         self.sync_card(cx);
     }
@@ -390,7 +390,7 @@ impl Shell {
         }
         // The icon's tooltip names the update until it installs.
         self.icon.set_update(pending);
-        let agents = agent_screen_model::update::agents_using(&self.display_uses(cx));
+        let agents = agent_screen_model::update::agents_using(&self.display_uses(cx)).len();
         let free = self.card_shown.is_none()
             && !self.resumed_card_shown
             && self.report_shown.is_none()
@@ -450,7 +450,8 @@ impl Shell {
     /// A downloaded update installs once no display has been in use for
     /// two checks in a row: the restart ends nothing anyone uses, and
     /// agents' MCP servers reconnect. A Review Display holds it, so no
-    /// window closes or lands on the user's screen unasked.
+    /// window closes or lands on the user's screen unasked. Meanwhile a
+    /// newer version replaces the one that waits.
     fn watch_updates(&mut self, cx: &mut Context<Self>) {
         if self.watching_updates {
             return;
@@ -475,17 +476,11 @@ impl Shell {
                 }) else {
                     return;
                 };
-                if update::pending().is_none() {
-                    this.update(cx, |shell, cx| {
-                        shell.watching_updates = false;
-                        shell.sync_card(cx);
-                    })
-                    .ok();
-                    return;
+                let idle = gate.check(in_use);
+                if update::pending().is_some() {
+                    update::poll(idle);
                 }
-                if gate.check(in_use) {
-                    tracing::info!("update: no display is in use, so it installs");
-                    update::install();
+                if update::pending().is_none() {
                     this.update(cx, |shell, cx| {
                         shell.watching_updates = false;
                         shell.sync_card(cx);

@@ -82,7 +82,7 @@ brew install --cask agent-screen
 
 ## 安装
 
-1. **安装应用。** 需要 macOS 15 或更高版本。使用开头的 Homebrew 命令安装（`brew trust` 用于信任第三方 tap），或[下载经公证的 DMG](https://agentscreen.app/download)，打开后将 Agent Screen 拖入 `/Applications`。应用空闲时会通过 Sparkle 自动更新。如果在“设置（更新）”中切换到 **Nightly**，应用会在 `main` 变更后几小时内获取最新构建（正式版即由这些构建晋升）；切回 **Stable** 则会在下个正式版发布时回到稳定通道。
+1. **安装应用。** 需要 macOS 15 或更高版本。使用开头的 Homebrew 命令安装（`brew trust` 用于信任第三方 tap），或[下载经公证的 DMG](https://agentscreen.app/download)，打开后将 Agent Screen 拖入 `/Applications`。应用空闲时会通过 Sparkle 自动更新，直接升级到最新版本。如果在“设置（更新）”中切换到 **Nightly**，应用会在 `main` 变更后几小时内获取最新构建（正式版即由这些构建晋升）；切回 **Stable** 则会在下个正式版发布时回到稳定通道。
 
 2. **授予权限。** 打开 Agent Screen，允许 **辅助功能（Accessibility）** 与 **录屏与系统录音（Screen & System Audio Recording）** 权限。
 
@@ -141,7 +141,7 @@ brew install --cask agent-screen
 
 ## 隐私
 
-- 无遥测。应用运行在你的 Mac 本机，Sparkle 会在启动时及每 4 小时检查一次 GitHub 更新。通过 USB 连接 iOS 或 iPadOS 27 及以上设备时，Agent Screen 优先复用设备已挂载的兼容开发者磁盘映像。需要挂载时，应用会先检查本机的 Xcode 映像（构建号 `27B52` 及以上）和缓存。应用仅从 GitHub（`raw.githubusercontent.com`）或 jsDelivr（`cdn.jsdelivr.net`）自动下载缺失或损坏的文件。完整映像约 18 MB，已通过 SHA-384 校验的文件可在重试时复用。每次挂载都会将设备的芯片标识（含唯一 ECID）和一次性随机数发送给 Apple 签名服务（`gs.apple.com`），为该设备个性化映像。
+- 无遥测。应用运行在你的 Mac 本机，Sparkle 会在启动时及每 4 小时检查一次 GitHub 更新。已下载的更新等待安装期间，Agent Screen 每 4 小时读取一次同一更新源，安装前会再读取一次。通过 USB 连接 iOS 或 iPadOS 27 及以上设备时，Agent Screen 优先复用设备已挂载的兼容开发者磁盘映像。需要挂载时，应用会先检查本机的 Xcode 映像（构建号 `27B52` 及以上）和缓存。应用仅从 GitHub（`raw.githubusercontent.com`）或 jsDelivr（`cdn.jsdelivr.net`）自动下载缺失或损坏的文件。完整映像约 18 MB，已通过 SHA-384 校验的文件可在重试时复用。每次挂载都会将设备的芯片标识（含唯一 ECID）和一次性随机数发送给 Apple 签名服务（`gs.apple.com`），为该设备个性化映像。
 
 - Agent Screen 将录屏和系统录音保存在你的 Mac 上。MCP 客户端与 Agent Screen 通信使用的本地 socket 仅限你当前的用户账号打开。
 

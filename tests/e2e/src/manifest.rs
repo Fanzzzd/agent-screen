@@ -376,7 +376,7 @@ pub const SCRIPTS: &[Script] = &[
     script("scrolljump", &[AgentInput, Browser], Full, Agent, 1),
     script("secondwindow", &[Windows], Full, Agent, 1).hands_off(),
     script("selectvalue", &[Elements, Browser], Full, Agent, 1),
-    script("selfupdate", &[Release], Full, Hook, 1).no_app().manual(
+    script("selfupdate", &[Release], Full, Hook, 3).no_app().hands_off().manual(
         "it needs SPARKLE_ED_KEY_FILE and builds the release bundle, which takes minutes",
     ),
     script("serials", &[Displays], Full, Agent, 6),

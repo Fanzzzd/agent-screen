@@ -1,4 +1,4 @@
-use super::process::{PidPathCheck, classify_pid_path};
+use super::process::{PidPathCheck, classify_pid_path, whole_list};
 use super::{
     BUILT_IN_PICTURES, ProcessWatch, bundle_from_executable_path, is_bundle_pid_running,
     read_handles_web, resolve, running_pids,
@@ -151,4 +151,79 @@ fn process_watch_catches_xpcproxy_exec_failed_pidpath_and_pid_reuse_immediately(
     // 20 (reused), 30 (previously failed), and 99 (new xpcproxy -> exec)
     // were all caught on the very next tick.
     assert_eq!(probed, vec![15, 20, 30, 99]);
+}
+
+#[test]
+fn a_process_list_that_is_not_whole_is_read_again() {
+    use std::io;
+    let own = crate::num::own_pid();
+
+    // Full: some may be missing, so it asks again with more room.
+    let mut rooms = Vec::new();
+    let list = whole_list(|pids| {
+        rooms.push(pids.len());
+        let count = pids.len().min(5_000);
+        pids[..count].fill(7);
+        pids[0] = own;
+        Ok(count)
+    });
+    assert_eq!(list.unwrap().len(), 5_000);
+    assert_eq!(rooms, [4_096, 16_384]);
+
+    // A read that fails once, or leaves out this process.
+    let mut answers = [
+        Err(io::Error::from_raw_os_error(libc::ENOMEM)),
+        Ok(vec![1]),
+        Ok(vec![1, own, 0]),
+    ]
+    .into_iter();
+    let list = whole_list(|pids| {
+        let some: Vec<i32> = answers.next().unwrap()?;
+        pids[..some.len()].copy_from_slice(&some);
+        Ok(some.len())
+    });
+    assert_eq!(list.unwrap(), [1, own]);
+
+    // One that never is whole is an error, not an empty Mac.
+    let failed = whole_list(|_| Err(io::Error::from_raw_os_error(libc::ENOMEM)));
+    assert_eq!(failed.unwrap_err().raw_os_error(), Some(libc::ENOMEM));
+    assert!(whole_list(|pids| Ok(pids.len())).is_err());
+    assert!(whole_list(|_| Ok(0)).is_err());
+}
+
+#[test]
+fn every_process_shows_its_program_and_name_or_that_it_is_gone() {
+    let own = crate::num::own_pid();
+    let (pids, exe) = (
+        super::all_process_ids().unwrap(),
+        std::env::current_exe().unwrap(),
+    );
+    assert!(pids.contains(&own) && pids.contains(&1));
+    assert_eq!(
+        super::executable(own).unwrap(),
+        fs_err::canonicalize(&exe).unwrap()
+    );
+    let name = exe.file_name().unwrap().to_str().unwrap();
+    let short = super::short_name(own).unwrap();
+    assert!(!short.is_empty() && name.starts_with(&short), "{short}");
+    super::process_start(own).unwrap();
+
+    // `launchd` runs as root, whose full record macOS keeps to itself.
+    assert_eq!(super::executable(1).unwrap(), Path::new("/sbin/launchd"));
+    assert_eq!(super::short_name(1).unwrap(), "launchd");
+
+    // One that exited and that its parent hasn't waited for.
+    let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+    let pid = child.id().cast_signed();
+    for _ in 0..200 {
+        if super::executable(pid).is_err() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let gone = Some(libc::ESRCH);
+    assert_eq!(super::executable(pid).unwrap_err().raw_os_error(), gone);
+    assert_eq!(super::short_name(pid).unwrap_err().raw_os_error(), gone);
+    assert_eq!(super::process_start(pid).unwrap_err().raw_os_error(), gone);
+    child.wait().unwrap();
 }
