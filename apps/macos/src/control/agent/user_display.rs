@@ -491,13 +491,11 @@ pub(super) async fn submitted_direct_input(
     (owner, request): (&QueueOwner, RequestId),
     cx: &mut AsyncApp,
 ) -> Reply {
-    let state = wait_submitted_request(core, connection, id, owner, request, cx).await?;
+    let state = wait_submitted_request(core, connection, id, owner, request, cx)
+        .await?
+        .state;
     let r = &state["requests"][0];
     let ran = direct_input_ran(r, &state)?;
-    core.update(cx, |c, cx| {
-        c.input_queue.loan_done(owner, request);
-        cx.notify();
-    });
     if ran {
         return reply(json!({
             "route": "real_input",

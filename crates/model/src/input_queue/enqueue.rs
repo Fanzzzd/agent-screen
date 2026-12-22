@@ -384,7 +384,9 @@ impl Queue {
         let mode_grant = self.mode_grant().is_some();
         if let Some(r) = self.requests.get_mut(&id) {
             // The caller asks for its place with `seat`.
-            r.waiters.join();
+            if r.counts_waiter() {
+                r.waiters.join();
+            }
             // Never weaken protection on retry: attaching a protected or
             // per-request `each` plan to an earlier unprotected/planless
             // request upgrades its flags, invalidates stale approval state,
@@ -571,7 +573,7 @@ impl Queue {
         let seat = self
             .requests
             .get_mut(&id)
-            .filter(|r| r.front || matches!(r.status, Status::Queued | Status::Running))
+            .filter(|r| r.counts_waiter())
             .map(|r| r.waiters.join());
         self.refresh_idle(now);
         seat

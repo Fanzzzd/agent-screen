@@ -499,10 +499,7 @@ impl InputQueue {
         self.plans.get(&id)
     }
 
-    /// The agent's call waits for `id` again, if it can run. Its place among
-    /// the request's waiters, when it now counts as one: the request has a
-    /// queued or running loan, or a front request whose every call reads
-    /// how it ended.
+    /// Join a loan through cleanup, or a front request until its result is read.
     pub fn attach(&mut self, id: RequestId) -> Option<Seat> {
         if !self.fronts.contains_key(&id) && !self.plans.contains_key(&id) {
             return None;
@@ -513,13 +510,13 @@ impl InputQueue {
         seat
     }
 
-    /// The place of the call that just submitted request `id`, when the
-    /// request counts it as a waiter on a queued or running loan or a front request.
+    /// The seat counted by submission or retry, including during cleanup.
     pub fn submitter_seat(&self, id: RequestId) -> Option<Seat> {
-        let r = self.queue.request(id).filter(|r| r.attached())?;
-        let waits = self.fronts.contains_key(&id)
-            || (matches!(r.status, Status::Queued | Status::Running)
-                && self.plans.contains_key(&id));
+        let r = self
+            .queue
+            .request(id)
+            .filter(|r| r.attached() && r.counts_waiter())?;
+        let waits = r.front || self.plans.contains_key(&id);
         waits.then(|| self.queue.seat(id)).flatten()
     }
 

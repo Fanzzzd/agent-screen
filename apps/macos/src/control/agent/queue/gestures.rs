@@ -118,7 +118,9 @@ pub(in crate::control::agent) async fn queued_drag(
             )
         })
         .map_err(ControlError::invalid)?;
-    let state = wait_submitted_request(core, connection, id, &owner, request, cx).await?;
+    let state = wait_submitted_request(core, connection, id, &owner, request, cx)
+        .await?
+        .state;
     let r = &state["requests"][0];
     match r["state"].as_str() {
         Some("completed") => {
@@ -295,22 +297,18 @@ pub(in crate::control::agent) async fn submitted_click(
     let (at, click, target) = (asked.at, asked.click, asked.target);
     let (x, y) = real_click::display_point(at, asked.area);
     let verb = click_verb_label(click.verb());
-    let state = wait_submitted_request(core, connection, id, owner, request, cx).await?;
+    let super::Submission { state, popup } =
+        wait_submitted_request(core, connection, id, owner, request, cx).await?;
     let r = &state["requests"][0];
     let ran = click_ran(r, &state, verb, (x, y))?;
-    // The session is done with the user's pointer unless it has more
-    // waiting: the approval ends and their pointer and app come back.
     let changed = r["failure"].as_str() == Some(real_click::CONTENT_CHANGED);
-    let (waited, refusals, popup) = core.update(cx, |c, cx| {
+    let (waited, refusals) = core.update(cx, |c, cx| {
         let waited = real_click::waited_seconds(asked.asked_ms, c.input_queue.now());
         let refusals = c
             .input_queue
             .content_changed(owner, changed.then_some(operation.as_str()));
-        // Read before the request is forgotten.
-        let popup = c.input_queue.popup_of(request);
-        c.input_queue.loan_done(owner, request);
         cx.notify();
-        (waited, refusals, popup)
+        (waited, refusals)
     });
     if ran {
         show_pointer(core, id, at, true, cx);
@@ -584,15 +582,11 @@ pub(in crate::control::agent) async fn queued_menu_press(
             )
         })
         .map_err(ControlError::invalid)?;
-    let state = wait_submitted_request(core, connection, id, &owner, request, cx).await?;
+    let state = wait_submitted_request(core, connection, id, &owner, request, cx)
+        .await?
+        .state;
     let r = &state["requests"][0];
     let ran = menu_press_ran(r, &state, &label)?;
-    // The session is done with the user's pointer unless it has more
-    // waiting: the approval ends and their pointer and app come back.
-    core.update(cx, |c, cx| {
-        c.input_queue.loan_done(&owner, request);
-        cx.notify();
-    });
     if ran {
         return reply(json!({
             "route": "real_input",

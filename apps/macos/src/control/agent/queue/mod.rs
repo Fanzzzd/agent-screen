@@ -58,6 +58,11 @@ pub(super) fn submit_with_intent(
     Ok(req)
 }
 
+pub(super) struct Submission {
+    pub(super) state: Value,
+    popup: Option<(agent_screen_model::popup_hold::Transient, bool)>,
+}
+
 /// Wait on an already-submitted request whose own submit counted it as a waiter.
 pub(super) async fn wait_submitted_request(
     core: &Entity<Core>,
@@ -66,9 +71,9 @@ pub(super) async fn wait_submitted_request(
     owner: &Owner,
     request: RequestId,
     cx: &mut AsyncApp,
-) -> Result<Value, ControlError> {
+) -> Result<Submission, ControlError> {
     let seat = core.read_with(cx, |c, _| c.input_queue.submitter_seat(request));
-    wait_for_queue_request(
+    let state = wait_for_queue_request(
         core,
         connection,
         id,
@@ -79,7 +84,13 @@ pub(super) async fn wait_submitted_request(
         60.0,
         cx,
     )
-    .await
+    .await?;
+    let popup = core.update(cx, |c, cx| {
+        let popup = c.input_queue.read_submission(request);
+        cx.notify();
+        popup
+    });
+    Ok(Submission { state, popup })
 }
 
 pub(super) async fn input_queue_action(
