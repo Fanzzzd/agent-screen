@@ -55,6 +55,9 @@ if [[ -n "$tagged" ]]; then
       exit 1
     fi
     promote=true
+  else
+    mode="$("$(dirname "$0")/check-packagers.sh" "$tagged" --existing-release)"
+    out "$mode"
   fi
   echo "v$version is already tagged, at $tagged."
   out "commit=$tagged"

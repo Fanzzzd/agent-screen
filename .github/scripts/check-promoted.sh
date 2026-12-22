@@ -27,6 +27,7 @@ if [[ "${1:-}" == --skip-soak ]]; then
   shift
 fi
 target="$(git rev-parse "${1:-HEAD}^{commit}")"
+"$(dirname "$0")/check-packagers.sh" "$target"
 soak="${SOAK_SECONDS:-7200}"
 now="${NOW:-$(date +%s)}"
 

@@ -69,6 +69,7 @@ jobs:
       version: ${{ steps.decide.outputs.version }}
       commit: ${{ steps.source.outputs.commit }}
       ref: ${{ steps.source.outputs.ref }}
+      macos_only: ${{ steps.source.outputs.macos_only }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -134,7 +135,7 @@ jobs:
 
   build-windows:
     needs: decide
-    if: needs.decide.outputs.release == 'true'
+    if: needs.decide.outputs.release == 'true' && needs.decide.outputs.macos_only != 'true'
     permissions:
       contents: read
       id-token: write
@@ -149,7 +150,7 @@ jobs:
 
   build-linux:
     needs: decide
-    if: needs.decide.outputs.release == 'true'
+    if: needs.decide.outputs.release == 'true' && needs.decide.outputs.macos_only != 'true'
     permissions:
       contents: read
       id-token: write
@@ -300,7 +301,11 @@ jobs:
       contents: write
       discussions: write
     needs: [decide, build-macos, build-windows, build-linux]
-    if: github.event_name != 'workflow_dispatch' || inputs.publish
+    if: >-
+      !cancelled() && needs.decide.result == 'success' && needs.build-macos.result == 'success' &&
+      (github.event_name != 'workflow_dispatch' || inputs.publish) &&
+      ((needs.decide.outputs.macos_only == 'true' && needs.build-windows.result == 'skipped' && needs.build-linux.result == 'skipped') ||
+       (needs.build-windows.result == 'success' && needs.build-linux.result == 'success'))
     runs-on: ubuntu-latest
     environment: release
     concurrency: release-publish
@@ -316,8 +321,7 @@ jobs:
         env:
           COMMIT: ${{ needs.decide.outputs.commit }}
         run: test "$(git rev-parse HEAD)" = "$COMMIT"
-      # Load the release scripts and footer from the workflow revision so
-      # promoting a nightly older than this change still publishes cleanly.
+      # Recovery uses the workflow's publisher even for older tags.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -339,6 +343,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.decide.outputs.version }}
+          MACOS_ONLY: ${{ needs.decide.outputs.macos_only }}
         run: |
           set -euo pipefail
           .release-tools/.github/scripts/release-notes.sh \
@@ -402,7 +407,7 @@ jobs:
     permissions:
       contents: write
     needs: [decide, publish]
-    if: github.event_name != 'workflow_dispatch' || inputs.publish
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
     runs-on: ubuntu-latest
     environment: release
     concurrency:
@@ -539,7 +544,7 @@ jobs:
     permissions:
       contents: write
     needs: [decide, publish]
-    if: github.event_name != 'workflow_dispatch' || inputs.publish
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
     runs-on: ubuntu-latest
     environment: release
     concurrency:
@@ -603,7 +608,7 @@ jobs:
       contents: read
       id-token: write
     needs: [decide, sync-website]
-    if: github.event_name != 'workflow_dispatch' || inputs.publish
+    if: ${{ !cancelled() && needs.sync-website.result == 'success' }}
     runs-on: ubuntu-latest
     # Steps time out first, so the report step still runs; past that, a
     # hung job still leaves the run green.

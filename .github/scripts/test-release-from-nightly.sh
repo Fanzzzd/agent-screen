@@ -150,7 +150,27 @@ set_version 0.1.54
 git commit -qm "chore(release): Agent Screen 0.1.54"
 git tag v0.1.54
 git push -q origin main
+FAKE_RELEASED=v0.1.54 expect "recover a published macOS-only tag" 0 "macos_only=true" "$find_commit"
+expect "a tag alone does not authorize macOS-only recovery" 0 "promote=true" "$find_commit"
+mkdir -p apps/{windows,linux}/scripts
+echo 'param([switch]$SkipBuild)' > apps/windows/scripts/package-beta.ps1
 changeset first-fix
+nightly old-macos 7
+expect "reject a soaked macOS-only nightly before checkout" 1 "Linux and Windows packagers" "$pick"
+expect "skip_soak cannot bypass packaging" 1 "Linux and Windows packagers" "$pick" --skip-soak
+expect "reject an older promotion at release time" 1 "Linux and Windows packagers" "$check" --skip-soak
+git checkout -q main
+echo '#!/bin/bash' > apps/linux/scripts/package.sh
+chmod +x apps/linux/scripts/package.sh
+git add apps/linux/scripts/package.sh
+git commit -qm "add Linux packaging"
+git push -q origin main
+nightly old-windows 6
+echo 'param([string]$Version)' > apps/windows/scripts/package-beta.ps1
+git commit -qam "support -Version"
+git push -q origin main
+expect "check the nightly's Windows parameter even when main has it" 1 "Linux and Windows packagers" "$pick"
+git checkout -q main
 nightly 0.1.55-nightly.20261215.1 5
 n1="$(git rev-parse HEAD)"
 # main moves on after the nightly, with a changeset for the next release.
@@ -249,6 +269,7 @@ else
   fail "an unreleased tag is checked for promotion" "$ran_out"
 fi
 FAKE_RELEASED=v0.1.55 expect "a released tag is finished without the check" 0 "promote=false" "$find_commit"
+FAKE_RELEASED=v0.1.55 expect "retry all packages for a modern tag" 0 "macos_only=false" "$find_commit"
 FAKE_GH_FAIL=1 expect "GitHub does not say whether the tag is released" 1 "Could not ask GitHub" "$find_commit"
 git tag -f v0.1.55 "$n1" > /dev/null
 expect "a tag on a commit of another version" 1 "Not releasing it" "$find_commit"

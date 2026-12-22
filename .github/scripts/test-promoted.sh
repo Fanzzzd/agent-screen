@@ -72,6 +72,10 @@ expect() { # <name> <want status> <want output substring> <args...>
   fi
 }
 
+mkdir -p apps/{linux,windows}/scripts
+echo '#!/bin/bash' > apps/linux/scripts/package.sh
+chmod +x apps/linux/scripts/package.sh
+echo 'param([string]$Version)' > apps/windows/scripts/package-beta.ps1
 set_version 0.1.40
 git commit -qm "chore(release): Agent Screen 0.1.40"
 git tag v0.1.40

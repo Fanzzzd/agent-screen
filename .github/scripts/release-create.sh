@@ -12,7 +12,13 @@ tag="v$version"
 if [[ "$version" == *-nightly.* ]]; then tag=nightly; fi
 prefix="AgentScreen-$version"
 dmg="$prefix.dmg"
-packages=("$dmg" "$prefix-windows-x86_64-preview.zip" "$prefix-linux-x86_64.tar.gz" "$prefix-linux-x86_64.deb")
+packages=("$dmg")
+if [[ "${MACOS_ONLY:-false}" != true ]]; then
+  packages+=("$prefix-windows-x86_64-preview.zip" "$prefix-linux-x86_64.tar.gz" "$prefix-linux-x86_64.deb")
+elif [[ "$tag" == nightly ]]; then
+  echo "::error::Nightlies require all desktop packages." >&2
+  exit 1
+fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -79,8 +85,6 @@ if lookup; then
   for file in "${files[@]}" "$feed"; do
     if jq -e --arg name "${file##*/}" 'any(.assets[]; .name == $name)' "$work/release" >/dev/null; then
       present+=("$file")
-    elif [[ "$file" != "$feed" ]]; then
-      missing+=("$file")
     fi
   done
   prior="$work/prior"
@@ -90,12 +94,19 @@ if lookup; then
     [[ -s "$prior/${file##*/}" ]] || fail "Missing download for $file"
   done
   for name in "${packages[@]}"; do
-    if [[ -f "$prior/$name" && -f "$prior/$name.sha256" ]]; then
+    if [[ -f "$prior/$name" ]]; then
+      if [[ ! -f "$prior/$name.sha256" ]]; then
+        (cd "$prior" && sha256sum "$name" > "$name.sha256")
+        missing+=("$prior/$name.sha256")
+      fi
       verify "$prior/$name"
-    elif [[ -f "$prior/$name" || -f "$prior/$name.sha256" ]]; then
-      for part in "$name" "$name.sha256"; do
-        [[ ! -f "$prior/$part" ]] || cmp -s "$prior/$part" "$dir/$part" || fail "Published $part differs"
-      done
+    else
+      missing+=("$dir/$name")
+      if [[ -f "$prior/$name.sha256" ]]; then
+        cmp -s "$prior/$name.sha256" "$dir/$name.sha256" || fail "Published $name.sha256 differs"
+      else
+        missing+=("$dir/$name.sha256")
+      fi
     fi
   done
   if [[ "$tag" == nightly || ! -f "$prior/appcast.xml" ]]; then
@@ -115,6 +126,7 @@ if lookup; then
     gh release upload "$tag" "$feed"
   fi
 else
+  [[ "${MACOS_ONLY:-false}" != true ]] || fail "Cannot create a macOS-only release"
   create
 fi
 

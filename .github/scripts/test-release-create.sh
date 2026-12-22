@@ -130,6 +130,11 @@ for name in "$dmg" "$zip" "$tar" "$deb"; do
   mv "$tmp/hold" "$REMOTE/$name.sha256"
 done
 mv "$REMOTE/$tar" "$tmp/hold"
+echo rebuilt > "$dir/$tar"
+(cd "$dir" && sha256sum "$tar" > "$tar.sha256")
+run fail 'reject a rebuild that contradicts the surviving checksum'
+no_writes
+fixtures 0.1.60
 mv "$REMOTE/$deb.sha256" "$tmp/hold2"
 run ok 'repair missing package and checksum only'
 diff -r "$dir" "$REMOTE"
@@ -139,12 +144,31 @@ echo rebuilt >> "$dir/appcast.xml"
 run ok 'keep an existing signed pair and use the published DMG hash'
 no_writes
 [[ "$(tail -1 "$GITHUB_OUTPUT")" == "dmg_sha=$(cut -d' ' -f1 "$REMOTE/$dmg.sha256")" ]]
+mv "$REMOTE/$dmg.sha256" "$tmp/original.sha256"
+run ok 'recover a missing checksum from the published DMG after a rebuild'
+cmp "$tmp/original.sha256" "$REMOTE/$dmg.sha256"
+[[ "$(tail -1 "$GITHUB_OUTPUT")" == "dmg_sha=$(cut -d' ' -f1 "$tmp/original.sha256")" ]]
+[[ $(grep -c '^release upload' "$LOG") == 1 ]]
+mv "$REMOTE/$dmg.sha256" "$tmp/original.sha256"
 mv "$REMOTE/appcast.xml" "$tmp/feed"
 run fail 'never attach a rebuilt feed to different bytes'
 no_writes
 fixtures 0.1.60
 run ok 'repair a missing appcast with the original build'
 diff -r "$dir" "$REMOTE"
+
+REMOTE="$tmp/legacy"
+mkdir "$REMOTE"
+cp "$dir/$dmg" "$dir/appcast.xml" "$REMOTE/"
+mkdir "$tmp/desktop"
+mv "$dir/"*-x86_64* "$tmp/desktop/"
+MACOS_ONLY=true run ok 'repair only the DMG checksum on a macOS-only release'
+cmp "$dir/$dmg.sha256" "$REMOTE/$dmg.sha256"
+legacy_files=("$REMOTE"/*)
+[[ ${#legacy_files[@]} == 3 ]]
+REMOTE="$tmp/absent"
+MACOS_ONLY=true run fail 'never create a macOS-only release'
+no_writes
 
 REMOTE="$tmp/rolling"
 fixtures 0.1.61-nightly.20261222.1
