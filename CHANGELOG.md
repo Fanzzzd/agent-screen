@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.1.62 (2026-12-22)
+
+### Features
+
+- The Displays window now shows each screen's desktop alongside its name and size when Screen Recording is available. Drag the Agent Displays marker between the two top corners to change the parking side. Select a screen and click + to place it, or drag it to see where it will snap. The thumbnail follows your pointer and the map pans at the edges. Apply Arrangement saves the layout for that set of screens. Load Saved Layout lets you preview it before moving any screens.
+- Lock keyboard and mouse input while Red Glow is live so stray input cannot dismiss open context menus, trigger busy-input failures, or interrupt an active Input Loan, Popup Hold, or Keyboard Borrow. Swallowed input is discarded (safely releasing pre-lock keys, buttons, and modifiers), Auto preserves its 400 ms advance-warning window before locking, Popup Hold tightens to a 5-second idle cap and 8-second max hold matching the mandatory 8-second dead-man watchdog, and `⌃⌥⌘.` unlocks and stops immediately. The Input Bar hides the unclickable Stop button while locked (including during post-grant restoration) and shows four interactive `⌃ + ⌥ + ⌘ + .` keycaps that highlight as you press them.
+- The Mac Viewer opened at a fixed size. Drag any edge or corner to scale the desktop or phone picture proportionally. The controls stay the same size, and the agent can keep working.
+
+### Fixes
+
+- On Mac, `end_display` previously marked handed-over windows as returned before window restoration or Transit Display parking finished, even when a window failed to leave the ended display or stayed in transit. Agent Screen now tracks an explicit `end_display` transaction (`returning`, `returned`, `transit`, `failed`, `review`), waits for restoration or transit placement to settle (returning `returning` if still in flight and allowing idempotent retries), blocks premature display sweeps while returns run, and reports explicit failure reasons without collapsing failed or transit windows into `returned`.
+- On Mac, the experimental Transit setting could create another display and move your windows when a session ended. When only your returning windows remain and no Transit Display exists, Agent Screen can now keep them in place on the same display until you bring them back.
+- When an accessibility tree snapshot was truncated by node, depth, time, or partial-read limits, `get_window_state` and `wait_for_change` could report missing elements beyond the cut as `-` deletions and overwrite the stored diff baseline with the partial tree. Truncated snapshots now preserve the complete baseline, never emit deletion lines for omitted subtrees, and report structured truncation reasons.
+- On Mac, a window in a scaled Viewer could race to the edge of the display or stay still during a slow drag. It now follows your pointer even when several drag events arrive together.
+- On Mac, Agent Screen can now position several windows of a hidden app together at launch. It checks where each window landed and retries unconfirmed moves individually. When displays change, a temporary mask can cover a sliver of a misplaced window at the edge of your screen while Agent Screen moves it back.
+
+#### Unify macOS app-launch tracking in an OS-free Launch Coordinator with typed outcomes (`launched`, `unsupported`, `requested_pending`, `timed_out`, `user_intervened`, and `failed`), request ownership, and bounded settled history.
+
+Before, macOS launch state was split across separate bundle-launch sets and ad-hoc watchers, settle timeouts and user interventions collapsed into generic reasons, and late-arriving windows could bypass display lifetime, process-identity, or intervention boundaries. Now each macOS launch registers a typed request bound to its original display lifetime and live process identity, holds its bundle serialization slot until execution stops or drops, gates catches and exact-window late placement on ADR 0007 ownership and revocable coordinator authorization, and surfaces structured `outcome`, `launch_id`, `pending_late_window`, and `intervention` fields on `launch_app` (with typed `outcome` reporting on Linux and Phone launches as well) while keeping all existing fields intact.
+
+#### `act_on_element` with `result: "none"` previously read the window's accessibility tree after acting and updated the cached change baseline, and `result: "changes"` still captured a window screenshot on every call. `result: "none"` now settles the display without reading the tree or altering change baselines, and `result: "changes"` returns accessibility diffs without forcing screenshots.
+
+`wait_for_control` now carries the wait's remaining timeout budget into Done Signal display looks instead of resetting to a full 3-second look limit near expiry. `report_issue` also tracks GitHub issue search and latest-release lookups with distinct outcomes so a release lookup failure neither masks an open duplicate nor mislabels a closed issue as a regression.
+
+#### Recordings previously kept capturing video and audio during Takeover and wrote typed text, Help reasons, chat instructions, and resume notes into `.timeline.jsonl`. Recordings now blank video and mute audio while you control a display (discarding the files if redaction fails), and `.timeline.jsonl` records only allowlisted metadata such as character counts.
+
+Cancelling an MCP tool call previously left active waits running in the app, and non-queue errors returned only plain text. MCP cancellations now stop active calls and `wait_for_control` waits on macOS and Linux, and every control error returns structured `code` and `message` fields.
+
+`launch_app` now resolves common short aliases and normalized installed app names (such as `Chrome` or `text edit`) while rejecting ambiguous names with candidate details. macOS virtual display management also preflights private CoreGraphics classes and selectors, treats invalid mirror-set queries safely, and retires closed displays on a single shared background thread.
+
+#### Windows and Linux now use the macOS Peek thumbnails and Viewer controls. Select a thumbnail to open a display, then use the up arrow to return to Peek. Linux keeps the hand-back button visible in narrow windows and shows the steps in help requests. Windows now opens Peek near the tray and fits the Viewer to the picture without a second title bar. Use Give and Take Back to move windows and Pause Input to stop the agent while you watch.
+
+The Windows executable and Linux tray now use the Agent Screen icon from macOS. You can add Agent Screen to the Windows Start menu or Linux applications menu without changing your MCP commands.
+
+Launching Agent Screen again reopens a hidden panel on Windows and Linux. On Linux, withdrawing a help request leaves you in control if you have already taken over. On Windows, taking a window back clears stale input requests on that display.
+
 ## 0.1.61 (2026-12-21)
 
 ### Features
