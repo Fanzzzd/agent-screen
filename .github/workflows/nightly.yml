@@ -13,7 +13,7 @@
 #
 # It never changes main, the changelog, the changesets or knope's
 # versions, never touches /releases/latest, and never pushes to the
-# Homebrew tap. The `nightly` release keeps one DMG and its appcast.xml.
+# Homebrew tap. The `nightly` release keeps one set of packages and the macOS appcast.
 #
 # Run it from the Actions tab, on main, to cut a nightly at once; "force"
 # builds even if main hasn't changed since the last one, and inside the
@@ -174,9 +174,41 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Nightly $version from $sha (build: $build)"
 
-  build:
+  build-windows:
+    needs: decide
+    if: needs.decide.outputs.build == 'true'
     permissions:
-      contents: write
+      contents: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/package-desktop.yml
+    with:
+      platform: windows
+      commit: ${{ needs.decide.outputs.sha }}
+      ref: ${{ needs.decide.outputs.sha }}
+      version: ${{ needs.decide.outputs.version }}
+      publish: true
+
+  build-linux:
+    needs: decide
+    if: needs.decide.outputs.build == 'true'
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/package-desktop.yml
+    with:
+      platform: linux
+      commit: ${{ needs.decide.outputs.sha }}
+      ref: ${{ needs.decide.outputs.sha }}
+      version: ${{ needs.decide.outputs.version }}
+      publish: true
+
+  build-macos:
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     needs: decide
     if: needs.decide.outputs.build == 'true'
     runs-on: macos-26
@@ -271,13 +303,23 @@ jobs:
           # live latest release's item under the shared feed lock.
           test -s target/appcast.xml
           cat target/appcast.xml
+          cd target
+          dmg="AgentScreen-$AGENTSCREEN_VERSION.dmg"
+          shasum -a 256 "$dmg" > "$dmg.sha256"
+
+      - name: Attest the DMG, checksum and signed nightly item
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            target/AgentScreen-*.dmg*
+            target/appcast.xml
 
       - name: Keep the DMG and appcast
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: nightly
+          name: desktop-macos
           path: |
-            target/AgentScreen-*.dmg
+            target/AgentScreen-*.dmg*
             target/appcast.xml
           if-no-files-found: error
 
@@ -288,7 +330,7 @@ jobs:
   publish:
     permissions:
       contents: write
-    needs: [decide, build]
+    needs: [decide, build-macos, build-windows, build-linux]
     runs-on: ubuntu-latest
     environment: release
     # One nightly publish at a time; release.yml's refresh-nightly uses its
@@ -300,11 +342,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5.1.0  # zizmor: ignore[artipacked] this job pushes with the persisted credentials
         with:
+          ref: ${{ needs.decide.outputs.sha }}
           # History and tags, for the log since the last release.
           fetch-depth: 0
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: nightly
+          pattern: desktop-*
+          merge-multiple: true
           path: target
 
       - name: Publish the nightly pre-release
@@ -319,7 +363,7 @@ jobs:
           set -euo pipefail
           dmg="AgentScreen-$VERSION.dmg"
           test -s "target/$dmg"
-          test -s target/appcast.xml
+          mv target/appcast.xml "$RUNNER_TEMP/nightly-item.xml"
 
           # Distinguish 404 (first nightly ever) from API failures so a
           # transient lookup error never bypasses rollback protection or
@@ -378,7 +422,7 @@ jobs:
               "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/latest")"
             if [[ "$latest_code" == 404 ]]; then
               MERGED_STABLE_STATE="none"
-              cp target/appcast.xml "$RUNNER_TEMP/appcast.xml"
+              cp "$RUNNER_TEMP/nightly-item.xml" target/appcast.xml
               return 0
             fi
             if [[ "$latest_code" != 200 ]]; then
@@ -396,45 +440,26 @@ jobs:
             if [[ -z "$latest_appcast_id" ]]; then
               echo "::warning::Latest Stable release $latest_tag has no appcast.xml asset; publishing nightly item only"
               MERGED_STABLE_STATE="$latest_tag|none|"
-              cp target/appcast.xml "$RUNNER_TEMP/appcast.xml"
+              cp "$RUNNER_TEMP/nightly-item.xml" target/appcast.xml
               return 0
             fi
             rm -rf "$RUNNER_TEMP/stable"
             mkdir -p "$RUNNER_TEMP/stable"
             gh release download "$latest_tag" --pattern appcast.xml --dir "$RUNNER_TEMP/stable"
             apps/macos/scripts/appcast.sh --merge-stable \
-              target/appcast.xml "$RUNNER_TEMP/stable/appcast.xml" \
+              "$RUNNER_TEMP/nightly-item.xml" "$RUNNER_TEMP/stable/appcast.xml" \
               > "$RUNNER_TEMP/merged-appcast.xml"
-            mv "$RUNNER_TEMP/merged-appcast.xml" "$RUNNER_TEMP/appcast.xml"
+            mv "$RUNNER_TEMP/merged-appcast.xml" target/appcast.xml
             MERGED_STABLE_STATE="$latest_tag|$latest_appcast_id|$latest_appcast_updated"
           }
 
           MERGED_STABLE_STATE=""
           build_merged_appcast
-          cat "$RUNNER_TEMP/appcast.xml"
-
-          in_progress_notes="$(printf 'Publishing nightly build %s...\n\n<!-- nightly-run: %s -->\n' "$VERSION" "$RUN")"
-
-          # Do NOT move the nightly tag or write nightly-sha until BOTH
-          # assets upload cleanly. Writing nightly-run first prevents an
-          # older rerun from rolling back if an upload fails partway.
-          if [[ "$release_exists" == true ]]; then
-            gh release edit nightly --prerelease --latest=false --notes "$in_progress_notes"
-            # Upload the DMG first so appcast.xml never names a missing file.
-            gh release upload nightly "target/$dmg" --clobber
-            gh release upload nightly "$RUNNER_TEMP/appcast.xml" --clobber
-          else
-            # First nightly ever: create the pre-release and upload both
-            # assets directly (DMG first, then appcast.xml) without
-            # force-pushing a tag beforehand.
-            gh release create nightly "target/$dmg" "$RUNNER_TEMP/appcast.xml" \
-              --target "$SHA" --prerelease --latest=false \
-              --title "Agent Screen Nightly ($VERSION)" \
-              --notes "$in_progress_notes"
-          fi
-
-          # Both uploads succeeded: now move the tag and publish the final
-          # release notes with the SHA and run-number markers.
+          # Record the run before uploading. Move the tag only after all
+          # downloads and the merged feed have been verified.
+          printf 'Publishing nightly build %s...\n\n<!-- nightly-run: %s -->\n' "$VERSION" "$RUN" \
+            > "$RUNNER_TEMP/in-progress.md"
+          .github/scripts/release-create.sh "$VERSION" target "$SHA" "$RUNNER_TEMP/in-progress.md"
           git tag -f nightly "$SHA"
           git push -f origin refs/tags/nightly
 
@@ -454,12 +479,14 @@ jobs:
           # writer: this workflow) so release.yml's refresh-nightly always reads
           # the authoritative current nightly item even if a concurrent upload
           # raced with appcast.xml.
-          nightly_item_b64="$(base64 -w 0 target/appcast.xml)"
+          nightly_item_b64="$(base64 -w 0 "$RUNNER_TEMP/nightly-item.xml")"
 
           {
             echo "A build of \`main\` at $SHA, for the Nightly update channel. It is not a release and may break."
             echo
-            echo "Turn it on in Agent Screen: Settings, Updates, Nightly. Installed nightlies update by themselves, and move to the next release when it ships."
+            echo "On macOS, choose Settings, Updates, Nightly for automatic updates."
+            echo
+            echo "Linux packages and the unsigned Windows Preview zip are for x86_64. SudoVDA is test-signed and installed separately."
             echo
             if git rev-parse -q --verify "refs/tags/v$RELEASED^{commit}" > /dev/null; then
               echo "Changes since v$RELEASED:"
@@ -476,10 +503,8 @@ jobs:
             --title "Agent Screen Nightly ($VERSION)" \
             --notes-file "$RUNNER_TEMP/notes.md"
 
-          # Only the latest DMG stays.
           gh release view nightly --json assets --jq '.assets[].name' |
-            { grep -E '^AgentScreen-.*-nightly\..*\.dmg$' || true; } |
-            { grep -vxF "$dmg" || true; } |
+            .github/scripts/nightly-expired.sh "$RUN" |
             while IFS= read -r old; do
               gh release delete-asset nightly "$old" --yes
             done
@@ -493,7 +518,7 @@ jobs:
               break
             fi
             echo "Stable feed changed ($prev_state -> $MERGED_STABLE_STATE) during publish; refreshing appcast.xml"
-            gh release upload nightly "$RUNNER_TEMP/appcast.xml" --clobber
+            gh release upload nightly target/appcast.xml --clobber
           done
 
           gh release view nightly --json isPrerelease,assets --jq '{isPrerelease, assets: [.assets[].name]}'

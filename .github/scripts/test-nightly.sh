@@ -139,6 +139,14 @@ expect "an hour after: wait, though appcast.xml is newer" wait "$(gap)"
 printf '{"body":"x","assets":[{"name":"appcast.xml","created_at":"2025-12-15T11:59:00Z"}]}' >"$work/release.json"
 expect "a release with no DMG: publish" publish "$(gap)"
 
+old=AgentScreen-0.1.50-nightly.20261204.9
+for ext in .dmg -windows-x86_64-preview.zip -linux-x86_64.tar.gz -linux-x86_64.deb; do
+  expired=$(printf '%s\n' "$old$ext" "$old$ext.sha256" "$old$ext.asc" appcast.xml \
+    "AgentScreen-0.1.50$ext" "${old%.*}.10$ext" "${old%.*}.11$ext.sha256" |
+    "$root/.github/scripts/nightly-expired.sh" 10)
+  expect "expire only older $ext and its checksum" "$(printf '%s\n' "$old$ext" "$old$ext.sha256")" "$expired"
+done
+
 if ((failed)); then
   echo "test-nightly: failed"
   exit 1
