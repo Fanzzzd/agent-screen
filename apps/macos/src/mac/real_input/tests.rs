@@ -10,6 +10,59 @@ use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEvent, CGEventField, CGEventType, CGMouseButton};
 
 #[test]
+fn pid_only_abort_checks_button_ownership_after_source_approval() {
+    for (slot, button) in [(0, LEFT), (1, RIGHT), (2, OTHER)] {
+        let state = UserButtonState::new();
+        let mut posts = Vec::new();
+        super::dispatch_abort(
+            Some(42),
+            false,
+            || {
+                state.on_delivered_at(slot, true, None);
+                true
+            },
+            button,
+            || state.snapshot(),
+            |pid| posts.push(pid),
+        );
+        assert!(posts.is_empty());
+        state.on_delivered_at(slot, false, None);
+        super::dispatch_abort(
+            Some(42),
+            false,
+            || true,
+            button,
+            || state.snapshot(),
+            |pid| posts.push(pid),
+        );
+        assert_eq!(posts, [42]);
+    }
+}
+
+#[test]
+fn only_an_allowed_source_can_receive_a_pid_only_release() {
+    let state = UserButtonState::new();
+    state.on_delivered_at(1, true, None);
+    let dispatch = |source, secure, allowed| {
+        let mut posts = Vec::new();
+        super::dispatch_abort(
+            source,
+            secure,
+            || allowed,
+            LEFT,
+            || state.snapshot(),
+            |pid| posts.push(pid),
+        );
+        posts
+    };
+    assert_eq!(dispatch(Some(42), false, true), [42]);
+    assert!(dispatch(Some(42), true, true).is_empty());
+    assert!(dispatch(Some(42), false, false).is_empty());
+    assert!(dispatch(None, false, true).is_empty());
+    assert!(dispatch(Some(0), false, true).is_empty());
+}
+
+#[test]
 fn a_user_event_is_counted() {
     // Other tests note events too: the shared count only ever grows.
     let seq = user_input_seq();

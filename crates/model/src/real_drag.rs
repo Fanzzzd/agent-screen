@@ -267,6 +267,35 @@ mod tests {
     }
 
     #[test]
+    fn release_probes_only_inside_the_target_even_at_shared_edges() {
+        let left = Rect::new(-100.0, -50.0, 100.0, 100.0);
+        let to = (-50.0, 0.0);
+        let clear = |p| {
+            assert!(left.contains(p));
+            Some(Spot {
+                empty: true,
+                ..Spot::default()
+            })
+        };
+        let ends = ((0.0, 0.0), to);
+        assert_eq!(
+            release_point(left, ends, (-100.0, -50.0), clear),
+            Some((-100.0, -50.0))
+        );
+        assert_eq!(
+            release_point(left, ends, (-50.0, 50.0), clear),
+            Some((-90.0, -40.0))
+        );
+        assert_eq!(
+            release_point(left, ends, (0.0, 0.0), |p| {
+                assert!(left.contains(p));
+                None
+            }),
+            None
+        );
+    }
+
+    #[test]
     fn a_release_goes_back_or_to_a_point_that_drops_nothing() {
         let (from, to) = ((2300.0, 300.0), (2900.0, 300.0));
         let release = |current, look: &dyn Fn((f64, f64)) -> Option<Spot>| {

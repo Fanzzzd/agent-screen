@@ -11,7 +11,7 @@ use agent_screen_model::direct_input::{
     EndpointPids, Lift, LiveObservation, TargetExpectation, verify_execution,
 };
 use agent_screen_model::input_queue::{Direct, DirectAction};
-use agent_screen_model::real_click;
+use agent_screen_model::{real_click, real_drag};
 use element::execute_direct_element;
 
 fn observe_direct(
@@ -205,7 +205,10 @@ impl Destination {
         }
     }
 
-    fn is_safe_abort_point(&self, p: (f64, f64)) -> bool {
+    fn abort_spot(&self, p: (f64, f64), from: (f64, f64)) -> Option<real_drag::Spot> {
+        if p == self.at {
+            return None;
+        }
         // Re-sample the live destination window on every check so a
         // window moving onto `p` during the scan can never pass.
         let live_hit = cg::user_display_hit_at(self.at);
@@ -215,70 +218,70 @@ impl Destination {
             .map(|h| h.target.window_id);
         let to_desktop = self.desktop || live_hit.is_none();
         let is_destination_window = |wid: u32| self.window == Some(wid) || live_window == Some(wid);
-        match cg::user_display_hit_at(p) {
+        let empty = match cg::user_display_hit_at(p) {
             Some(hit) => {
                 if hit.is_self_ui || !hit.owner_known || is_destination_window(hit.target.window_id)
                 {
-                    return false;
+                    return None;
                 }
                 let (_, protected) = resolve_user_display_target(p, hit.target);
-                !protected
+                if protected {
+                    return None;
+                }
+                false
             }
-            None => !to_desktop,
-        }
-    }
-
-    fn scan_rect(&self, rect: Rect) -> Option<(f64, f64)> {
-        if rect.width <= 0.0 || rect.height <= 0.0 {
-            return None;
-        }
-        let grid = || {
-            (0..25).map(move |i| {
-                let fx = (f64::from(i % 5) + 0.5) / 5.0;
-                let fy = (f64::from(i / 5) + 0.5) / 5.0;
-                (rect.x + rect.width * fx, rect.y + rect.height * fy)
-            })
+            None if to_desktop => return None,
+            None => true,
         };
-        if !self.desktop && cg::user_display_hit_at(self.at).is_some() {
-            let empty = grid().find(|&p| {
-                p != self.at && cg::user_display_hit_at(p).is_none() && self.is_safe_abort_point(p)
-            });
-            if empty.is_some() {
-                return empty;
-            }
-        }
-        grid().find(|&p| p != self.at && self.is_safe_abort_point(p))
+        Some(real_drag::Spot {
+            source: p == from,
+            drop: false,
+            empty,
+        })
     }
 
     fn find_abort_point(
         &self,
         display: DisplayId,
-        area: Rect,
         from: (f64, f64),
         current_at: (f64, f64),
     ) -> Option<(f64, f64)> {
-        let live_area = cg::display_bounds(display);
-        let search_area = if live_area.width > 0.0 && live_area.height > 0.0 {
-            live_area
-        } else {
+        real_drag::release_point(abort_area(display)?, (from, self.at), current_at, |p| {
+            self.abort_spot(p, from)
+        })
+    }
+}
+
+fn abort_area(display: DisplayId) -> Option<Rect> {
+    target_bounds(display, &cg::physical_displays(), cg::display_bounds)
+}
+
+fn target_bounds(
+    display: DisplayId,
+    physical: &[DisplayId],
+    bounds: impl FnOnce(DisplayId) -> Rect,
+) -> Option<Rect> {
+    physical.contains(&display).then(|| bounds(display))
+}
+
+#[test]
+fn abort_uses_only_the_live_target_in_the_physical_display_list() {
+    let (target, other, closet) = (1, 2, 3);
+    let physical = [other, target];
+    let area = Rect::new(-800.0, 0.0, 800.0, 600.0);
+    assert_eq!(
+        target_bounds(target, &physical, |id| {
+            assert_eq!(id, target);
             area
-        };
-        if search_area.contains(from) && self.is_safe_abort_point(from) {
-            return Some(from);
-        }
-        if current_at != self.at
-            && search_area.contains(current_at)
-            && self.is_safe_abort_point(current_at)
-        {
-            return Some(current_at);
-        }
-        if let Some(p) = self.scan_rect(search_area) {
-            return Some(p);
-        }
-        cg::active_displays()
-            .into_iter()
-            .filter(|&d| d != display)
-            .find_map(|other| self.scan_rect(cg::display_bounds(other)))
+        }),
+        Some(area)
+    );
+    for (id, displays) in [
+        (target, &[][..]),
+        (target, &[other][..]),
+        (closet, &physical[..]),
+    ] {
+        assert_eq!(target_bounds(id, displays, |_| area), None);
     }
 }
 
@@ -490,8 +493,11 @@ impl Run<'_> {
             source_pid,
             |pt, phase| self.drag_step_ok(from, to, pt, phase),
             || self.source_allowed(source_pid, source_pids),
-            |current_at| destination.find_abort_point(self.display, self.area, from, current_at),
-            |p| destination.is_safe_abort_point(p),
+            |current_at| destination.find_abort_point(self.display, from, current_at),
+            |p| {
+                destination.abort_spot(p, from).is_some()
+                    && abort_area(self.display).is_some_and(|area| area.contains(p))
+            },
         )
     }
 

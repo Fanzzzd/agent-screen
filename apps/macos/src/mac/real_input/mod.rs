@@ -75,8 +75,7 @@ pub(crate) enum Outcome {
     Done,
     /// Nothing was pressed.
     Refused(&'static str),
-    /// Stopped after some of its input went out; the button the loan
-    /// pressed was let go.
+    /// Stopped after some input went out. Safety checks may suppress release.
     Stopped(&'static str),
 }
 
@@ -255,6 +254,52 @@ struct Release {
     pressed: bool,
     /// The button's bit in `USER_DOWN`.
     button: u8,
+}
+
+impl Release {
+    fn abort_to_source(
+        &mut self,
+        source: Option<i32>,
+        from: (f64, f64),
+        allowed: impl FnOnce() -> bool,
+    ) {
+        self.pressed = false;
+        dispatch_abort(
+            source,
+            secure_blocked(),
+            allowed,
+            self.button,
+            buttons,
+            |pid| {
+                CGEvent::set_location(Some(&self.event), CGPoint::new(from.0, from.1));
+                CGEvent::set_integer_value_field(
+                    Some(&self.event),
+                    CGEventField::EventSourceUserData,
+                    TAG,
+                );
+                super::ime::note_posted();
+                CGEvent::post_to_pid(pid, Some(&self.event));
+            },
+        );
+    }
+}
+
+fn dispatch_abort(
+    source: Option<i32>,
+    secure: bool,
+    allowed: impl FnOnce() -> bool,
+    button: u8,
+    current: impl FnOnce() -> agent_screen_model::key_hold::UserButtons,
+    post: impl FnOnce(i32),
+) {
+    if let Some(pid) = source
+        && pid > 0
+        && !secure
+        && allowed()
+        && current().should_release_synthetic(button)
+    {
+        post(pid);
+    }
 }
 
 impl Drop for Release {
