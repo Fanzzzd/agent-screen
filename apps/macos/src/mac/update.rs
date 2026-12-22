@@ -185,6 +185,13 @@ define_class!(
             fetch::launches(channel_version(item));
         }
 
+        /// Sparkle calls this once launchd has taken the installer's job, in
+        /// place of the one before, and not when that failed.
+        #[unsafe(method(updater:didExtractUpdate:))]
+        fn did_extract(&self, _updater: &AnyObject, item: &AnyObject) {
+            FETCH.lock().replaced(&channel_version(item));
+        }
+
         /// Sparkle downloaded an update and would install it when the app
         /// quits: Agent Screen takes the install, to run it once no Agent
         /// Display is open. One the channel no longer allows is cancelled

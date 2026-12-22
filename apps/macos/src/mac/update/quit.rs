@@ -41,7 +41,7 @@ pub(crate) fn begin_quit(decided: impl FnOnce(bool) + 'static) -> bool {
         Begun::Settles => {
             fetch::end_refused_soon();
             std::thread::spawn(|| {
-                let goes = settled(installer::presence, installer::end, installer::withdraw);
+                let goes = settled(installer::presence, installer::end, installer::job_is_gone);
                 native::main_runloop(move || decide(goes));
             });
         }
@@ -80,12 +80,12 @@ pub(super) fn begin(decided: impl FnOnce(bool) + 'static) -> Begun {
 }
 
 /// Wait until nothing that was cancelled can install any more. `look` finds
-/// the installer's process, `end` ends it, and `withdraw` says whether
+/// the installer's process, `end` ends it, and `job_is_gone` says whether
 /// launchd has no job left that starts one.
 pub(super) fn settled(
     look: impl Fn() -> Presence,
     end: impl Fn(&[Process]),
-    withdraw: impl Fn() -> bool,
+    job_is_gone: impl Fn() -> bool,
 ) -> bool {
     installer::wait_until_gone(
         || {
@@ -97,8 +97,10 @@ pub(super) fn settled(
                 return presence;
             }
             let submitted = FETCH.lock().submitted_refused(channel());
-            if submitted && withdraw() {
-                FETCH.lock().withdrawn();
+            if let Some(launch) = submitted
+                && job_is_gone()
+            {
+                FETCH.lock().gone(launch);
             }
             // launchd may have started it since the look, so look again.
             Presence::Unknown

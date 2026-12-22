@@ -198,12 +198,11 @@ pub(super) fn end(processes: &[Process]) {
     }
 }
 
-/// Whether launchd has no job left for this app's installer. It removes one
-/// it has.
-pub(super) fn withdraw() -> bool {
+/// Whether launchd has no job left for this app's installer.
+pub(super) fn job_is_gone() -> bool {
     match of_this_app() {
         Ok(None) => true,
-        Ok(Some(installer)) => installer.withdraw(),
+        Ok(Some(installer)) => installer.job_is_gone(),
         Err(_) => false,
     }
 }

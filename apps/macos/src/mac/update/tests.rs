@@ -1,9 +1,11 @@
 use super::channels::CHANNEL;
 use super::installer::{Installer, Presence, Process, Seen, wait_until_gone};
+use super::job::Job;
 use super::quit::{Begun, begin, decide, settled};
 use super::user_driver::{CHOICE_DISMISS, CHOICE_INSTALL, CHOICE_SKIP, ask};
 use super::*;
 use agent_screen_model::update::{Agent, Fetch, QUIT_END_WAIT, QUIT_WAIT};
+use objc2_foundation::{NSArray, NSNumber};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -284,7 +286,7 @@ fn ends_nothing(_: &[Process]) {
     panic!("nothing to end");
 }
 
-fn withdraws_nothing() -> bool {
+fn asks_nothing() -> bool {
     panic!("launchd was asked for nothing");
 }
 
@@ -315,7 +317,7 @@ fn a_quit_waits_for_a_download_the_channel_refuses() {
 
     // The download doesn't end, and no installer shows.
     let start = Instant::now();
-    assert!(!settled(absent, ends_nothing, withdraws_nothing));
+    assert!(!settled(absent, ends_nothing, asks_nothing));
     assert!(start.elapsed() >= QUIT_WAIT + QUIT_END_WAIT);
     called_off_then_goes(&answers);
 }
@@ -326,14 +328,14 @@ fn a_quit_waits_until_launchd_has_no_job_for_a_refused_installer() {
     let answers = Answers::default();
     on(Channel::Stable);
     // Sparkle asked for the installer and gave up on it. None has shown.
-    FETCH.lock().launches(NIGHTLY.into());
+    let launch = FETCH.lock().launches(NIGHTLY.into());
     FETCH.lock().session_over();
     assert_eq!(quit(&answers), Begun::Settles);
     assert!(
-        !settled(absent, ends_nothing, withdraws_nothing),
+        !settled(absent, ends_nothing, asks_nothing),
         "launchd may not have the job yet"
     );
-    FETCH.lock().submitted();
+    FETCH.lock().submitted(launch);
     assert!(!settled(absent, ends_nothing, || false), "it keeps the job");
     decide(false);
     assert_eq!(*answers.borrow(), [false]);
@@ -381,7 +383,7 @@ fn an_installer_that_cannot_be_seen_or_ended_calls_the_quit_off() {
         FETCH.lock().session_over();
         assert!(!FETCH.lock().may_stage_refused(Channel::Stable));
         let ended = Cell::new(0);
-        let goes = settled(look, |_| ended.set(ended.get() + 1), withdraws_nothing);
+        let goes = settled(look, |_| ended.set(ended.get() + 1), asks_nothing);
         assert!(!goes, "{:?}", look());
         assert_eq!(ended.get() > 0, ends, "{:?}", look());
         called_off_then_goes(&answers);
@@ -455,7 +457,7 @@ fn a_quit_that_settles_takes_no_install() {
     assert_eq!(quit(&answers), Begun::Settles);
     refresh(|r| r.cycle_done(false));
     refresh(|r| r.feed_loaded(false));
-    assert!(settled(absent, ends_nothing, withdraws_nothing));
+    assert!(settled(absent, ends_nothing, asks_nothing));
     let (press, replies) = offer("0.0.3", false);
     press.call((CHOICE_INSTALL,));
     assert!(!replies.borrow().contains(&CHOICE_INSTALL));
@@ -483,14 +485,29 @@ fn a_quit_right_after_an_install_was_agreed_to_waits_for_its_download() {
     *CHANNEL.lock() = Some(Channel::Stable);
     let answers = Answers::default();
     assert_eq!(quit(&answers), Begun::Settles);
-    assert!(!settled(absent, ends_nothing, withdraws_nothing));
+    assert!(!settled(absent, ends_nothing, asks_nothing));
+    called_off_then_goes(&answers);
+}
+
+#[test]
+fn a_quit_finds_the_refused_installer_that_a_failed_one_did_not_replace() {
+    let _shared = SHARED.lock();
+    let answers = Answers::default();
+    on(Channel::Stable);
+    let nightly = FETCH.lock().launches(NIGHTLY.into());
+    FETCH.lock().submitted(nightly);
+    let release = FETCH.lock().launches("0.0.2".into());
+    FETCH.lock().submitted(release);
+    FETCH.lock().session_over();
+    assert_eq!(quit(&answers), Begun::Settles);
+    assert!(!settled(absent, ends_nothing, || false));
     called_off_then_goes(&answers);
 }
 
 /// Ends launchd's test job, passed or not.
-struct Job(String);
+struct EndsJob(String);
 
-impl Drop for Job {
+impl Drop for EndsJob {
     fn drop(&mut self) {
         Command::new("/bin/launchctl")
             .args(["remove", &self.0])
@@ -499,33 +516,98 @@ impl Drop for Job {
     }
 }
 
-#[test]
-fn launchd_drops_the_job_of_this_apps_installer_and_no_other_one() {
-    let dir = tempfile::tempdir().unwrap();
-    let dir = fs_err::canonicalize(dir.path()).unwrap();
-    let installer = |app: &str| Installer {
-        bundle: dir.join(app),
-        bundle_id: format!("{BUNDLE_ID}.job{}", std::process::id()),
-    };
-    let (ours, copy) = (installer("Agent Screen.app"), installer("Copy.app"));
-    assert!(ours.withdraw(), "launchd has no such job");
+/// The installers of an app and of its copy, with the same label, each
+/// program a file that can't run.
+fn app_and_copy(dir: &Path, bundle_id: &str) -> [Installer; 2] {
+    let dir = fs_err::canonicalize(dir).unwrap();
+    ["Agent Screen.app", "Copy.app"].map(|app| {
+        let bundle = dir.join(app);
+        let program = autoupdate(&bundle);
+        fs_err::create_dir_all(program.parent().unwrap()).unwrap();
+        fs_err::write(program, "").unwrap();
+        Installer {
+            bundle,
+            bundle_id: bundle_id.into(),
+        }
+    })
+}
 
-    // No program is there, so no process ever shows.
-    let job = Job(format!("{}-sparkle-updater", ours.bundle_id));
-    let submitted = Command::new("/bin/launchctl")
-        .args(["submit", "-l", &job.0, "--"])
-        .arg(autoupdate(&ours.bundle))
-        .status()
-        .unwrap();
-    assert!(submitted.success());
-    assert_eq!(ours.presence(), Presence::Absent);
-    assert!(copy.withdraw(), "another copy's isn't its own");
-    assert!(!ours.withdraw(), "the job was there still");
+/// A job as launchd lists it, with these `ProgramArguments`.
+fn job(label: &str, arguments: Option<&AnyObject>) -> Retained<NSArray<Job>> {
+    let label = NSString::from_str(label);
+    let mut keys = vec![NSString::from_str("Label")];
+    let mut values: Vec<&AnyObject> = vec![&label];
+    if let Some(arguments) = arguments {
+        keys.push(NSString::from_str("ProgramArguments"));
+        values.push(arguments);
+    }
+    let keys: Vec<&NSString> = keys.iter().map(|key| &**key).collect();
+    NSArray::from_retained_slice(&[NSDictionary::from_slices(&keys, &values)])
+}
+
+#[test]
+fn a_job_that_does_not_say_what_it_runs_may_be_this_apps() {
+    let dir = tempfile::tempdir().unwrap();
+    let [ours, copy] = app_and_copy(dir.path(), BUNDLE_ID);
+    let label = ours.job_label();
+    let runs = |program: &Path| {
+        NSArray::from_retained_slice(&[NSString::from_str(&program.to_string_lossy())])
+    };
+    assert!(ours.may_have_one_of(&job(&label, None)), "no arguments");
+    let text = NSString::from_str("/a/Autoupdate");
+    assert!(ours.may_have_one_of(&job(&label, Some(&text))), "no list");
+    let empty = NSArray::<NSString>::new();
+    assert!(ours.may_have_one_of(&job(&label, Some(&empty))), "empty");
+    let numbers = NSArray::from_retained_slice(&[NSNumber::new_i32(1)]);
+    assert!(
+        ours.may_have_one_of(&job(&label, Some(&numbers))),
+        "no text"
+    );
+    let missing = runs(Path::new("/nonexistent/Autoupdate"));
+    assert!(
+        ours.may_have_one_of(&job(&label, Some(&missing))),
+        "deleted"
+    );
+
+    let own = runs(&autoupdate(&ours.bundle));
+    assert!(ours.may_have_one_of(&job(&label, Some(&own))));
+    assert!(!copy.may_have_one_of(&job(&label, Some(&own))), "not its");
+    assert!(!ours.may_have_one_of(&job("app.other-sparkle-updater", None)));
+}
+
+#[test]
+fn a_look_at_launchds_jobs_leaves_every_copys_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = format!("{BUNDLE_ID}.job{}", std::process::id());
+    let [ours, copy] = app_and_copy(dir.path(), &id);
+    assert!(ours.job_is_gone(), "launchd has no such job");
+
+    // launchd tries this one again and again, so it stays.
+    let job = EndsJob(ours.job_label());
+    let launchctl = |arguments: &[&str]| {
+        let done = Command::new("/bin/launchctl").args(arguments).output();
+        done.unwrap().status.success()
+    };
+    let submit = |installer: &Installer| {
+        let program = autoupdate(&installer.bundle);
+        launchctl(&["submit", "-l", &job.0, "--", &program.to_string_lossy()])
+    };
+    assert!(submit(&ours));
+    assert_eq!(ours.presence(), Presence::Absent, "no process shows");
+    assert!(!ours.job_is_gone() && copy.job_is_gone());
+    assert!(!ours.job_is_gone(), "it isn't removed");
+    assert!(launchctl(&["list", &job.0]));
+
+    // The copy's takes its place, as Sparkle replaces one, between two looks.
+    assert!(launchctl(&["remove", &job.0]));
     let start = Instant::now();
-    while !ours.withdraw() {
-        assert!(start.elapsed() < Duration::from_secs(5), "it stays");
+    while !submit(&copy) || copy.job_is_gone() {
+        assert!(start.elapsed() < Duration::from_secs(5));
         std::thread::sleep(Duration::from_millis(50));
     }
+    assert!(ours.job_is_gone());
+    assert!(!copy.job_is_gone(), "the copy's is still there");
+    assert!(launchctl(&["list", &job.0]));
 }
 
 const PLAYS_INSTALLER: &str = "AGENTSCREEN_TEST_PLAYS_INSTALLER";

@@ -29,9 +29,8 @@
 //! - `stuck`: the same with 0.0.2's installer frozen, so that it never
 //!   reads the cancellation.
 //! - `nightly`: leaving Nightly cancels a downloaded nightly and gets the
-//!   release below it. Shows the Update card once.
-//! - `late`: quitting while a nightly still downloads, after leaving
-//!   Nightly, ends the download.
+//!   release below it, which a quit installs. Shows the Update card once.
+//! - `late`: a quit ends the download of a nightly the user left.
 //! - `agents`: Restart Anyway with an agent's display up restarts on that
 //!   press. 2 displays, one a stage for the card.
 //!
@@ -750,6 +749,8 @@ fn nightly(bench: &Bench) -> Result<()> {
         skipped().is_empty(),
         skipped(),
     );
+    app.control.call("debugQuit", json!({}))?;
+    app.installs("quitting installs that release, not the nightly", "0.0.2");
     Ok(())
 }
 

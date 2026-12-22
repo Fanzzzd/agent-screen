@@ -1,26 +1,28 @@
 //! The launchd job Sparkle starts its installer with. The process table
 //! can't show an installer that launchd has yet to start; the list of
-//! launchd's jobs can. Sparkle 2.10.1 submits the job with these same calls
-//! (`SUInstallerLauncher.m`), whose header says that a later macOS may drop
-//! them, so they are looked up at run time.
+//! launchd's jobs can. launchd drops this kind of job, which runs only once,
+//! as soon as its process exits or can't start.
+//!
+//! The job is only looked at, never removed. Sparkle 2.10.1 labels it
+//! `<bundle id>-sparkle-updater` (`SUInstallerLauncher.m`), which every copy
+//! of this app shares, and launchd removes by label: a copy that updates
+//! itself meanwhile would lose its job.
 
 use super::installer::Installer;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_foundation::{NSArray, NSDictionary, NSString};
 use std::ffi::c_void;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
-type Job = NSDictionary<NSString, AnyObject>;
+pub(super) type Job = NSDictionary<NSString, AnyObject>;
 
+/// The header calls these deprecated and says that a later macOS drops
+/// them, so they are looked up at run time.
 struct Calls {
     /// `SMCopyAllJobDictionaries(domain)`: null when launchd doesn't say.
     copy_all: unsafe extern "C" fn(*const c_void) -> *mut NSArray<Job>,
-    /// `SMJobRemove(domain, label, auth, wait, &error)`. In the user's domain
-    /// it returns true even for a job that isn't there.
-    remove:
-        unsafe extern "C" fn(*const c_void, *const c_void, *const c_void, u8, *mut c_void) -> u8,
     user: usize,
     system: usize,
 }
@@ -42,7 +44,7 @@ fn load() -> Option<Calls> {
         let symbol = unsafe { libc::dlsym(lib, name.as_ptr()) };
         (!symbol.is_null()).then_some(symbol)
     };
-    // SAFETY: each symbol is ServiceManagement's of that name: two functions with the C signatures in its header, and
+    // SAFETY: each symbol is ServiceManagement's of that name: a function with the C signature in its header, and
     // two `CFStringRef` constants, read through their address. A failed lookup returns early.
     unsafe {
         Some(Calls {
@@ -50,78 +52,53 @@ fn load() -> Option<Calls> {
                 *mut c_void,
                 unsafe extern "C" fn(*const c_void) -> *mut NSArray<Job>,
             >(find(c"SMCopyAllJobDictionaries")?),
-            remove: std::mem::transmute::<
-                *mut c_void,
-                unsafe extern "C" fn(
-                    *const c_void,
-                    *const c_void,
-                    *const c_void,
-                    u8,
-                    *mut c_void,
-                ) -> u8,
-            >(find(c"SMJobRemove")?),
             user: find(c"kSMDomainUserLaunchd")?.cast::<usize>().read(),
             system: find(c"kSMDomainSystemLaunchd")?.cast::<usize>().read(),
         })
     }
 }
 
+/// The jobs in launchd's `domain`, None when launchd doesn't say.
+fn jobs(calls: &Calls, domain: usize) -> Option<Retained<NSArray<Job>>> {
+    // SAFETY: `domain` is one of the framework's two constants. The result is null or a new CFArray of CFDictionary,
+    // bridged to their Foundation classes, which the caller owns.
+    let jobs = unsafe { Retained::from_raw((calls.copy_all)(domain as *const c_void)) };
+    if jobs.is_none() {
+        tracing::warn!("update: launchd doesn't list its jobs");
+    }
+    jobs
+}
+
 impl Installer {
+    pub(super) fn job_label(&self) -> String {
+        format!("{}-sparkle-updater", self.bundle_id)
+    }
+
     /// Whether launchd has no job for this app's installer, neither to start
-    /// nor running. It is asked to remove one it has, which a later call
-    /// then finds gone. Also false when launchd doesn't say.
-    pub(super) fn withdraw(&self) -> bool {
+    /// nor running. Also false when launchd doesn't say.
+    pub(super) fn job_is_gone(&self) -> bool {
         let Some(calls) = calls() else {
-            tracing::warn!("update: macOS has no calls to list launchd's jobs");
+            tracing::warn!("update: macOS has no call to list launchd's jobs");
             return false;
         };
-        let label = NSString::from_str(&format!("{}-sparkle-updater", self.bundle_id));
-        // Both, one after the other: each may have the job.
         [calls.user, calls.system]
-            .map(|domain| self.withdraw_from(calls, domain, &label))
-            .iter()
-            .all(|gone| *gone)
+            .into_iter()
+            .all(|domain| jobs(calls, domain).is_some_and(|jobs| !self.may_have_one_of(&jobs)))
     }
 
-    fn withdraw_from(&self, calls: &Calls, domain: usize, label: &NSString) -> bool {
-        let domain = domain as *const c_void;
-        // SAFETY: `domain` is one of the framework's two constants. The result is null or a new CFArray of CFDictionary,
-        // bridged to their Foundation classes, which the caller owns.
-        let jobs = unsafe { Retained::from_raw((calls.copy_all)(domain)) };
-        let Some(jobs) = jobs else {
-            tracing::warn!("update: launchd doesn't list its jobs");
-            return false;
-        };
-        let ours = jobs
-            .iter()
-            .any(|job| labelled(&job, label) && self.has(program(&job).as_deref()));
-        if ours {
-            tracing::info!("update: removing the cancelled installer's job from launchd");
-            let label: *const NSString = label;
-            // SAFETY: a live NSString is a CFString; no authorization and no error out-parameter are both allowed, and
-            // 0 returns at once. The system's domain refuses this without an authorization.
-            unsafe {
-                (calls.remove)(
-                    domain,
-                    label.cast(),
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null_mut(),
-                )
-            };
-        }
-        !ours
+    pub(super) fn may_have_one_of(&self, jobs: &NSArray<Job>) -> bool {
+        let label = NSString::from_str(&self.job_label());
+        jobs.iter()
+            .any(|job| labelled(&job, &label) && !self.is_another_copys(&job))
     }
 
-    /// Whether `program` is in this app. Every copy of the app has the same
-    /// label, and the last one to launch an installer has the job. One
-    /// without a program may be this app's.
-    fn has(&self, program: Option<&Path>) -> bool {
-        program.is_none_or(|program| {
-            let real = fs_err::canonicalize(program);
-            real.unwrap_or_else(|_| program.into())
-                .starts_with(&self.bundle)
-        })
+    /// Whether `job` runs a program outside this app. A label names one job,
+    /// so this app then has none. False for a job whose program is missing,
+    /// or that doesn't say what it runs: it may be this app's.
+    fn is_another_copys(&self, job: &Job) -> bool {
+        program(job)
+            .and_then(|program| fs_err::canonicalize(program).ok())
+            .is_some_and(|program| !program.starts_with(&self.bundle))
     }
 }
 

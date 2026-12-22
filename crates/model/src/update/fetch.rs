@@ -7,20 +7,27 @@ use crate::prelude::*;
 
 use super::{Channel, channel_allows};
 
-/// The installer Sparkle last asked launchd for.
+/// Which launch it is, counted from the first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Launch(u64);
+
+/// An installer Sparkle asked launchd for.
 #[derive(Clone, Debug)]
-struct Launch {
+struct Installer {
+    launch: Launch,
     version: String,
     /// Sparkle's request has run, so launchd knows the job or never will.
     submitted: bool,
 }
 
-/// What Sparkle fetches, and the installer it asked for. Time proves
+/// What Sparkle fetches, and the installers it asked for. Time proves
 /// nothing here: launchd may start a job long after Sparkle gave up on it.
 #[derive(Clone, Debug, Default)]
 pub struct Fetch {
     download: Option<String>,
-    launch: Option<Launch>,
+    launches: u64,
+    /// Those that may be with launchd, the oldest first.
+    installers: Vec<Installer>,
 }
 
 impl Fetch {
@@ -29,20 +36,38 @@ impl Fetch {
         self.download = Some(version);
     }
 
-    /// The download is done and Sparkle asks for the installer, which ends
-    /// the one before.
-    pub fn launches(&mut self, version: String) {
+    /// The download is done and Sparkle asks for the installer. The one
+    /// before stays until `replaced`, since the request may fail.
+    pub fn launches(&mut self, version: String) -> Launch {
         self.download = None;
-        self.launch = Some(Launch {
+        self.launches += 1;
+        let launch = Launch(self.launches);
+        self.installers.push(Installer {
+            launch,
             version,
             submitted: false,
         });
+        launch
     }
 
-    /// Sparkle's request to launchd has run, whatever came of it.
-    pub fn submitted(&mut self) {
-        if let Some(launch) = &mut self.launch {
-            launch.submitted = true;
+    /// Sparkle's request for `launch` has run, whatever came of it.
+    pub fn submitted(&mut self, launch: Launch) {
+        for installer in &mut self.installers {
+            installer.submitted |= installer.launch == launch;
+        }
+    }
+
+    /// launchd took the job for `version`, and with it dropped those before.
+    /// Sparkle names no launch, so this counts for the first of `version`
+    /// whose request has run, which can only keep too many.
+    pub fn replaced(&mut self, version: &str) {
+        let first = self
+            .installers
+            .iter()
+            .find(|i| i.submitted && i.version == version)
+            .map(|i| i.launch);
+        if let Some(first) = first {
+            self.installers.retain(|i| i.launch >= first);
         }
     }
 
@@ -52,11 +77,10 @@ impl Fetch {
         self.download = None;
     }
 
-    /// launchd has no job left that starts the installer.
-    pub fn withdrawn(&mut self) {
-        if self.launch.as_ref().is_some_and(|launch| launch.submitted) {
-            self.launch = None;
-        }
+    /// launchd has no job for `launch`, nor for one submitted before it.
+    pub fn gone(&mut self, launch: Launch) {
+        self.installers
+            .retain(|i| !i.submitted || i.launch > launch);
     }
 
     /// Whether a download runs for a version `channel` refuses.
@@ -66,20 +90,24 @@ impl Fetch {
             .is_some_and(|version| !channel_allows(channel, version))
     }
 
-    /// Whether launchd may hold a job for a version `channel` refuses.
-    pub fn submitted_refused(&self, channel: Channel) -> bool {
-        self.launch
-            .as_ref()
-            .is_some_and(|l| l.submitted && !channel_allows(channel, &l.version))
+    /// The last launch launchd may have a job for, of a version `channel`
+    /// refuses.
+    pub fn submitted_refused(&self, channel: Channel) -> Option<Launch> {
+        self.refused(channel)
+            .filter(|i| i.submitted)
+            .map(|i| i.launch)
+            .last()
     }
 
     /// Whether an installer may yet start for a version `channel` refuses.
     pub fn may_stage_refused(&self, channel: Channel) -> bool {
-        self.downloads_refused(channel)
-            || self
-                .launch
-                .as_ref()
-                .is_some_and(|l| !channel_allows(channel, &l.version))
+        self.downloads_refused(channel) || self.refused(channel).next().is_some()
+    }
+
+    fn refused(&self, channel: Channel) -> impl Iterator<Item = &Installer> {
+        self.installers
+            .iter()
+            .filter(move |i| !channel_allows(channel, &i.version))
     }
 }
 
@@ -108,23 +136,60 @@ mod tests {
     fn a_launch_may_stage_until_launchd_has_no_job() {
         let mut fetch = Fetch::default();
         fetch.downloads(NIGHTLY.into());
-        fetch.launches(NIGHTLY.into());
+        let launch = fetch.launches(NIGHTLY.into());
         assert!(!fetch.downloads_refused(Channel::Stable), "it is done");
-        fetch.withdrawn();
+        fetch.gone(launch);
         assert!(
             fetch.may_stage_refused(Channel::Stable),
             "launchd didn't know the job yet"
         );
-        assert!(!fetch.submitted_refused(Channel::Stable));
-        fetch.submitted();
+        assert_eq!(fetch.submitted_refused(Channel::Stable), None);
+        fetch.submitted(launch);
         fetch.session_over();
-        assert!(fetch.submitted_refused(Channel::Stable), "Sparkle gave up");
+        assert_eq!(fetch.submitted_refused(Channel::Stable), Some(launch));
+        assert_eq!(fetch.submitted_refused(Channel::Nightly), None, "wanted");
         // The next download doesn't take it back either.
         fetch.downloads("0.0.2".into());
         fetch.session_over();
         assert!(fetch.may_stage_refused(Channel::Stable));
-        assert!(!fetch.may_stage_refused(Channel::Nightly), "wanted");
-        fetch.withdrawn();
+        fetch.gone(launch);
         assert!(!fetch.may_stage_refused(Channel::Stable));
+    }
+
+    #[test]
+    fn a_refused_launch_is_kept_until_another_replaced_it() {
+        let mut fetch = Fetch::default();
+        let nightly = fetch.launches(NIGHTLY.into());
+        fetch.submitted(nightly);
+        let release = fetch.launches("0.0.2".into());
+        assert!(fetch.may_stage_refused(Channel::Stable), "only asked for");
+        fetch.replaced("0.0.2");
+        assert!(fetch.may_stage_refused(Channel::Stable), "before it ran");
+        // The request fails, and Sparkle ends its session.
+        fetch.submitted(release);
+        fetch.session_over();
+        assert_eq!(fetch.submitted_refused(Channel::Stable), Some(nightly));
+
+        // The next one succeeds.
+        let release = fetch.launches("0.0.2".into());
+        fetch.submitted(release);
+        fetch.replaced("0.0.2");
+        assert!(!fetch.may_stage_refused(Channel::Stable));
+    }
+
+    #[test]
+    fn a_late_callback_counts_for_its_own_launch_only() {
+        let mut fetch = Fetch::default();
+        let first = fetch.launches(NIGHTLY.into());
+        let second = fetch.launches("0.0.4-nightly.20261223.1".into());
+        fetch.submitted(first);
+        fetch.replaced(NIGHTLY);
+        assert_eq!(fetch.submitted_refused(Channel::Stable), Some(first));
+        fetch.gone(first);
+        assert!(fetch.may_stage_refused(Channel::Stable), "the second one");
+        assert_eq!(fetch.submitted_refused(Channel::Stable), None);
+        fetch.submitted(second);
+        fetch.gone(first);
+        assert_eq!(fetch.submitted_refused(Channel::Stable), Some(second));
     }
 }

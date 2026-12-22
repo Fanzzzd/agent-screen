@@ -17,8 +17,10 @@ pub(super) static FETCH: LazyLock<Mutex<Fetch>> = LazyLock::new(Mutex::default);
 /// block that is ahead of Sparkle's runs after it, and Sparkle's request is
 /// done by then, also when its session was ended meanwhile.
 pub(super) fn launches(version: String) {
-    FETCH.lock().launches(version);
-    native::main_async(|| native::main_async(|| FETCH.lock().submitted()));
+    let launch = FETCH.lock().launches(version);
+    native::main_async(move || {
+        native::main_async(move || FETCH.lock().submitted(launch));
+    });
 }
 
 /// End a download that the channel refuses, if one runs, in the main
