@@ -104,11 +104,7 @@ impl WindowsCore {
         screen_x: i32,
         screen_y: i32,
     ) -> Result<Option<WindowInfo>, CoreError> {
-        let all = self.agent_windows()?;
-        let _ = self.sync_window_tracking(managed.display_id, &all, managed.bounds);
-        Ok(all
-            .into_iter()
-            .find(|w| !w.minimized && w.bounds.contains_point(screen_x, screen_y)))
+        self.window_hit(managed, |w| w.bounds.contains_point(screen_x, screen_y))
     }
 
     fn find_window_at(
@@ -117,13 +113,29 @@ impl WindowsCore {
         screen_x: i32,
         screen_y: i32,
     ) -> Result<Option<WindowInfo>, CoreError> {
-        let all = self.agent_windows()?;
-        let _ = self.sync_window_tracking(managed.display_id, &all, managed.bounds);
-        Ok(all.into_iter().find(|w| {
-            !w.minimized
-                && window_belongs_to_display(w.bounds, managed.bounds)
+        self.window_hit(managed, |w| {
+            window_belongs_to_display(w.bounds, managed.bounds)
                 && w.bounds.contains_point(screen_x, screen_y)
-        }))
+        })
+    }
+
+    /// The topmost window that `hits`. One on its way back to the user still covers what is
+    /// below it, so real input there would reach it.
+    fn window_hit(
+        &self,
+        managed: &ManagedDisplay,
+        hits: impl Fn(&WindowInfo) -> bool,
+    ) -> Result<Option<WindowInfo>, CoreError> {
+        let (all, returning) = self.windows_and_returning()?;
+        let _ = self.sync_window_tracking(managed.display_id, &all, managed.bounds);
+        let hit = all.into_iter().find(|w| !w.minimized && hits(w));
+        match hit {
+            Some(w) if returning.contains(&w.hwnd) => Err(CoreError::forbidden(format!(
+                "window {} is on its way back to the user",
+                w.hwnd
+            ))),
+            hit => Ok(hit),
+        }
     }
 
     pub(super) fn resolve_window_at(

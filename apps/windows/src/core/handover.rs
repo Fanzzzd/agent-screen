@@ -8,6 +8,7 @@ use super::{
 use crate::win::ccd::{ActiveDisplay, ScreenRect, find_by_target};
 use crate::win::windows::{Returned, WindowInfo, window_belongs_to_display};
 use parking_lot::{Mutex, RwLockWriteGuard};
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -226,33 +227,35 @@ impl WindowsCore {
 
     /// The windows agents may see: every one except those on their way back to the user.
     pub(super) fn agent_windows(&self) -> Result<Vec<WindowInfo>, CoreError> {
-        let failed = |e: String| CoreError::failed(e);
-        let mut windows = self
+        let (mut windows, returning) = self.windows_and_returning()?;
+        windows.retain(|w| !returning.contains(&w.hwnd));
+        Ok(windows)
+    }
+
+    /// Every window, and which ones are on their way back to the user.
+    pub(super) fn windows_and_returning(
+        &self,
+    ) -> Result<(Vec<WindowInfo>, HashSet<u64>), CoreError> {
+        let mut returning = self.registry.lock().returning.clone();
+        if !returning.is_empty() {
+            let active = self
+                .backend
+                .query_active_displays()
+                .map_err(|e| CoreError::failed(e.to_string()))?;
+            let users = user_displays(&self.registry, active);
+            let backend = self.backend.as_ref();
+            let (away, arrived): (HashMap<_, _>, HashMap<_, _>) = returning
+                .into_iter()
+                .partition(|(hwnd, home)| away_from_user(backend, &users, *hwnd, home).is_some());
+            let mut reg = self.registry.lock();
+            reg.returning.retain(|hwnd, _| !arrived.contains_key(hwnd));
+            returning = away;
+        }
+        let windows = self
             .backend
             .list_windows()
-            .map_err(|e| failed(e.to_string()))?;
-        let returning = self.registry.lock().returning.clone();
-        if returning.is_empty() {
-            return Ok(windows);
-        }
-        windows.retain(|w| !returning.contains_key(&w.hwnd));
-        let active = self
-            .backend
-            .query_active_displays()
-            .map_err(|e| failed(e.to_string()))?;
-        let users = user_displays(&self.registry, active);
-        let arrived: Vec<u64> = returning
-            .iter()
-            .filter(|(hwnd, home)| {
-                away_from_user(self.backend.as_ref(), &users, **hwnd, home).is_none()
-            })
-            .map(|(hwnd, _)| *hwnd)
-            .collect();
-        self.registry
-            .lock()
-            .returning
-            .retain(|hwnd, _| !arrived.contains(hwnd));
-        Ok(windows)
+            .map_err(|e| CoreError::failed(e.to_string()))?;
+        Ok((windows, returning.into_keys().collect()))
     }
 
     pub(super) fn restore_handovers(&self, d: &ManagedDisplay) -> Result<(), CoreError> {
