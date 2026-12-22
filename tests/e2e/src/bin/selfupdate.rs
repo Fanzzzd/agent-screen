@@ -361,16 +361,58 @@ fn launch(app: &Path, instance: &str, watch: &str) -> Result<(Child, Control)> {
     bail!("0.0.1 didn't start")
 }
 
+/// What the `e2e` instance's store held before a case gave it a record of
+/// its own, put back when this drops.
+struct Saved<R: agent_screen_store::Record>(Option<R>);
+
+impl<R: agent_screen_store::Record> Saved<R> {
+    fn swap(record: &R) -> Result<Self> {
+        swap_record(Some(record)).map(Self)
+    }
+}
+
+impl<R: agent_screen_store::Record> Drop for Saved<R> {
+    fn drop(&mut self) {
+        put_back_record(self.0.take());
+    }
+}
+
+/// The staged update's installer, stopped so that it answers nothing, and
+/// ended when this drops before `resume`.
+struct Frozen;
+
+impl Frozen {
+    fn stop() -> Result<Self> {
+        sh("/usr/bin/pkill", &["-STOP", "-f", &Self::pattern()])?;
+        Ok(Self)
+    }
+
+    fn resume(self) {
+        sh_lenient("/usr/bin/pkill", &["-CONT", "-f", &Self::pattern()]);
+        std::mem::forget(self);
+    }
+
+    fn pattern() -> String {
+        format!("Autoupdate {BUNDLE_ID}")
+    }
+}
+
+impl Drop for Frozen {
+    fn drop(&mut self) {
+        sh_lenient("/usr/bin/pkill", &["-KILL", "-f", &Self::pattern()]);
+    }
+}
+
 /// The debug build's 0.0.1 as the `e2e` instance on `channel`, whose store
-/// is put back when this drops.
+/// is put back once the app is gone.
 struct Debug<'a> {
     bench: &'a Bench,
     app: PathBuf,
     child: Child,
     control: Control,
     stand_in: PathBuf,
-    channel: Option<Channel>,
-    told: Option<UpdateTold>,
+    _channel: Saved<Channel>,
+    _told: Saved<UpdateTold>,
 }
 
 impl<'a> Debug<'a> {
@@ -397,9 +439,9 @@ impl<'a> Debug<'a> {
         let staged = *versions.first().context("a version to download")?;
         bench.publish(staged, &stand_in)?;
         let app = bench.old(name, &debug_app())?;
-        let channel = swap_record(Some(&channel))?;
+        let channel = Saved::swap(&channel)?;
         // Told already, so the Update card stays away.
-        let told = swap_record(Some(&UpdateTold(staged.into())))?;
+        let told = Saved::swap(&UpdateTold(staged.into()))?;
         let (child, control) = launch(&app, "e2e", watch)?;
         let debug = Self {
             bench,
@@ -407,8 +449,8 @@ impl<'a> Debug<'a> {
             child,
             control,
             stand_in,
-            channel,
-            told,
+            _channel: channel,
+            _told: told,
         };
         let state = wait_state(&debug.control, |s| s["pending"] == staged);
         check(
@@ -464,8 +506,6 @@ impl Drop for Debug<'_> {
             self.child.kill().ok();
             self.child.wait().ok();
         }
-        put_back_record(self.channel.take());
-        put_back_record(self.told.take());
     }
 }
 
@@ -649,10 +689,7 @@ fn quit_while_cancelling(bench: &Bench, name: &str, frozen: bool) -> Result<()> 
     let versions_out = ["0.0.2", "0.0.3"];
     let mut app = Debug::start(bench, name, Channel::Stable, &versions_out)?;
     app.publish("0.0.3")?;
-    if frozen {
-        let installer = format!("Autoupdate {BUNDLE_ID}");
-        sh("/usr/bin/pkill", &["-STOP", "-f", &installer])?;
-    }
+    let frozen = if frozen { Some(Frozen::stop()?) } else { None };
     app.control.call("debugCheckForUpdates", json!({}))?;
     let mut state = Value::Null;
     for _ in 0..500 {
@@ -676,8 +713,9 @@ fn quit_while_cancelling(bench: &Bench, name: &str, frozen: bool) -> Result<()> 
         format!("{took:?}\n{}", Bench::log(&app.app)),
     );
     // One the quit left behind installs once it runs again.
-    let installer = format!("Autoupdate {BUNDLE_ID}");
-    sh_lenient("/usr/bin/pkill", &["-CONT", "-f", &installer]);
+    if let Some(frozen) = frozen {
+        frozen.resume();
+    }
     let seen = versions(&app.app, "0.0.2", 10);
     check(
         "and doesn't install the cancelled version",
