@@ -1,7 +1,7 @@
 //! User-initiated, non-activating moves between the desktop and an Agent Display.
 use super::{CoreError, ManagedDisplay, WindowsCore, ensure_isolated_virtual_display};
 use crate::win::ccd::{ActiveDisplay, ScreenRect, find_by_target};
-use crate::win::windows::{WindowInfo, window_belongs_to_display};
+use crate::win::windows::{Returned, WindowInfo, window_belongs_to_display};
 use parking_lot::RwLockWriteGuard;
 use std::time::Duration;
 
@@ -228,8 +228,17 @@ impl WindowsCore {
                 continue;
             };
             let target = return_target(d, &w, &users)?;
-            if let Err(err) = self.backend.return_window(w.hwnd, target) {
-                result = Err(CoreError::failed(err.to_string()));
+            match self.backend.return_window(w.hwnd, target) {
+                Ok(Returned::Queued) => {}
+                Ok(Returned::Placed) => {
+                    let stayed = self.backend.inspect_window(*hwnd).is_some_and(|w| {
+                        same_window(home, &w) && window_belongs_to_display(w.bounds, bounds)
+                    });
+                    if stayed {
+                        result = Err(CoreError::failed("window rejected placement"));
+                    }
+                }
+                Err(err) => result = Err(CoreError::failed(err.to_string())),
             }
         }
         result

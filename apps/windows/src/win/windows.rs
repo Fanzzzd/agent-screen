@@ -310,9 +310,16 @@ pub fn inspect_window(hwnd: u64) -> Option<WindowInfo> {
     }
 }
 
+/// Whether a window took its new bounds or takes them once it responds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Returned {
+    Placed,
+    Queued,
+}
+
 /// Set the bounds `hwnd` shows or restores to, and keep it hidden or minimized.
 /// A window that doesn't respond moves once it does.
-pub fn return_window(hwnd: u64, target: ScreenRect) -> Result<(), WindowError> {
+pub fn return_window(hwnd: u64, target: ScreenRect) -> Result<Returned, WindowError> {
     #[cfg(windows)]
     {
         win_impl::return_window(hwnd, target)

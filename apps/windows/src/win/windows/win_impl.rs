@@ -1,7 +1,8 @@
 //! Win32 window queries, placement and message delivery.
 
 use super::{
-    KeyChord, MouseButton, WindowError, WindowInfo, is_extended_vk, key_lparam, pack_point_lparam,
+    KeyChord, MouseButton, Returned, WindowError, WindowInfo, is_extended_vk, key_lparam,
+    pack_point_lparam,
 };
 use crate::win::ccd::ScreenRect;
 use std::io;
@@ -15,10 +16,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::MapVirtualKeyW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW,
     GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
-    SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOWMINNOACTIVE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
-    SWP_NOOWNERZORDER, SWP_NOZORDER, SendMessageTimeoutW, SetWindowPlacement, SetWindowPos,
-    WINDOWPLACEMENT, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WPF_ASYNCWINDOWPLACEMENT,
+    SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS,
+    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SendMessageTimeoutW, SetWindowPlacement,
+    SetWindowPos, WINDOWPLACEMENT, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WPF_ASYNCWINDOWPLACEMENT,
 };
 
 const MAPVK_VK_TO_VSC_EX: u32 = 4;
@@ -251,16 +253,35 @@ pub(super) fn place_window_no_activate(
     set_bounds(hwnd, target, 0)
 }
 
-pub(super) fn return_window(raw_hwnd: u64, target: ScreenRect) -> Result<(), WindowError> {
+fn apply_placement(
+    hwnd: HWND,
+    placement: &mut WINDOWPLACEMENT,
+    show: i32,
+) -> Result<(), WindowError> {
+    placement.showCmd = show.cast_unsigned();
+    // SAFETY: `placement` came from `GetWindowPlacement` for the same window.
+    if unsafe { SetWindowPlacement(hwnd, placement) } == 0 {
+        return Err(WindowError::Io(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+pub(super) fn return_window(raw_hwnd: u64, target: ScreenRect) -> Result<Returned, WindowError> {
     let hwnd = decode_hwnd(raw_hwnd)?;
+    let returned = if responds(hwnd) {
+        Returned::Placed
+    } else {
+        Returned::Queued
+    };
     // SAFETY: Standard read-only iconic check.
     if unsafe { IsIconic(hwnd) } == 0 {
-        let flags = if responds(hwnd) {
+        let flags = if returned == Returned::Placed {
             0
         } else {
             SWP_ASYNCWINDOWPOS
         };
-        return set_bounds(hwnd, target, flags);
+        set_bounds(hwnd, target, flags)?;
+        return Ok(returned);
     }
     let mut placement = window_placement(hwnd)?;
     let normal = RECT {
@@ -271,16 +292,19 @@ pub(super) fn return_window(raw_hwnd: u64, target: ScreenRect) -> Result<(), Win
     };
     let (dx, dy) = workspace_offset(&normal);
     placement.rcNormalPosition = shifted(normal, (-dx, -dy));
-    placement.flags |= WPF_ASYNCWINDOWPLACEMENT;
-    // SAFETY: Standard read-only visibility check.
-    let visible = unsafe { IsWindowVisible(hwnd) } != 0;
-    let show = if visible { SW_SHOWMINNOACTIVE } else { SW_HIDE };
-    placement.showCmd = show.cast_unsigned();
-    // SAFETY: `placement` came from `GetWindowPlacement` for the same window.
-    if unsafe { SetWindowPlacement(hwnd, &raw const placement) } == 0 {
-        return Err(WindowError::Io(io::Error::last_os_error()));
+    if returned == Returned::Queued {
+        placement.flags |= WPF_ASYNCWINDOWPLACEMENT;
     }
-    Ok(())
+    // SAFETY: Standard read-only visibility check.
+    if unsafe { IsWindowVisible(hwnd) } == 0 {
+        return apply_placement(hwnd, &mut placement, SW_HIDE).map(|()| returned);
+    }
+    // Windows ties a minimized window to the monitor it was last shown on. When that
+    // monitor goes away, Windows restores the window at its old position there, unless
+    // the window was shown elsewhere first.
+    apply_placement(hwnd, &mut placement, SW_SHOWNOACTIVATE)?;
+    apply_placement(hwnd, &mut placement, SW_SHOWMINNOACTIVE)?;
+    Ok(returned)
 }
 
 pub(super) fn post_click_screen(

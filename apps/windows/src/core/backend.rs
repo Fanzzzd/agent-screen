@@ -23,7 +23,7 @@ use crate::win::uia::{
     UiaAction, UiaActionOutcome, UiaError, UiaTreeRead, perform_uia_action, read_window_uia_tree,
 };
 use crate::win::windows::{
-    KeyChord, MouseButton, WindowError, WindowInfo, inspect_window, list_windows,
+    KeyChord, MouseButton, Returned, WindowError, WindowInfo, inspect_window, list_windows,
     place_window_no_activate, post_click_screen, post_key_chord, post_text, return_window,
 };
 use agent_screen_model::cursor_guard::GuardLayout;
@@ -144,7 +144,7 @@ pub trait HostBackend: Send + Sync {
     fn inspect_window(&self, hwnd: u64) -> Option<WindowInfo>;
     /// Set the bounds `hwnd` shows or restores to, and keep it hidden or minimized.
     /// A window that doesn't respond moves once it does.
-    fn return_window(&self, hwnd: u64, target: ScreenRect) -> Result<(), WindowError>;
+    fn return_window(&self, hwnd: u64, target: ScreenRect) -> Result<Returned, WindowError>;
     fn post_click_screen(
         &self,
         hwnd: u64,
@@ -494,7 +494,7 @@ impl HostBackend for LiveWindowsBackend {
         inspect_window(hwnd)
     }
 
-    fn return_window(&self, hwnd: u64, target: ScreenRect) -> Result<(), WindowError> {
+    fn return_window(&self, hwnd: u64, target: ScreenRect) -> Result<Returned, WindowError> {
         return_window(hwnd, target)
     }
 

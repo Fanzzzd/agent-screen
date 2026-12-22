@@ -7,7 +7,7 @@ use crate::win::sudovda::{
     VirtualDisplayAddParams, VirtualDisplayWatchdog, WinGuid,
 };
 use crate::win::uia::{UiaAction, UiaActionOutcome, UiaError, UiaNode, UiaPatterns};
-use crate::win::windows::{KeyChord, MouseButton, WindowError, WindowInfo};
+use crate::win::windows::{KeyChord, MouseButton, Returned, WindowError, WindowInfo};
 use agent_screen_model::cursor_guard::GuardLayout;
 use agent_screen_model::user_activity::Hands;
 use parking_lot::Mutex;
@@ -310,11 +310,17 @@ impl HostBackend for SemanticMockBackend {
         st.windows.iter().find(|w| w.hwnd == hwnd).cloned()
     }
 
-    fn return_window(&self, hwnd: u64, target: ScreenRect) -> Result<(), WindowError> {
+    fn return_window(&self, hwnd: u64, target: ScreenRect) -> Result<Returned, WindowError> {
         let mut st = self.state.lock();
+        if st.unresponsive == Some(hwnd) {
+            return Ok(Returned::Queued);
+        }
+        if st.reject_placement == Some(hwnd) {
+            return Ok(Returned::Placed);
+        }
         let window = st.windows.iter_mut().find(|w| w.hwnd == hwnd);
         window.ok_or(WindowError::InvalidHandle(hwnd))?.bounds = target;
-        Ok(())
+        Ok(Returned::Placed)
     }
 
     fn post_click_screen(

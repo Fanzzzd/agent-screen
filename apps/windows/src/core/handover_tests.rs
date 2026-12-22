@@ -169,3 +169,24 @@ fn a_window_that_does_not_respond_stays_and_can_be_taken_back_later() {
         .unwrap();
     assert_eq!(backend.state.lock().windows[0].bounds, HOME);
 }
+
+#[test]
+fn a_window_that_ignores_its_return_keeps_the_display_open() {
+    let (backend, core, id) = given_window();
+    let given = backend.state.lock().windows[0].bounds;
+    let hwnd = backend.state.lock().windows[0].hwnd;
+    backend.state.lock().reject_placement = Some(hwnd);
+    assert!(core.end_display_from_ui(id).is_err());
+    assert_eq!(backend.state.lock().windows[0].bounds, given);
+    backend.state.lock().reject_placement = None;
+    core.end_display_from_ui(id).unwrap();
+    assert_eq!(backend.state.lock().windows[0].bounds, HOME);
+}
+
+#[test]
+fn an_unresponsive_window_does_not_keep_the_display_open() {
+    let (backend, core, id) = given_window();
+    let hwnd = backend.state.lock().windows[0].hwnd;
+    backend.state.lock().unresponsive = Some(hwnd);
+    core.end_display_from_ui(id).unwrap();
+}
