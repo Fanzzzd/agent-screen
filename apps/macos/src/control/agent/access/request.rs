@@ -98,6 +98,24 @@ pub(in crate::control::agent) fn same_lifetime_in(
     initial.is_some_and(|(_, lt)| c.displays.get(id).is_some_and(|d| d.lifetime == lt))
 }
 
+/// Convert an automatic `take_by_mode` result into `ByMode`: Accessibility
+/// `no_such_window` (#694) becomes `ByMode::NoWindow` preserving candidate
+/// `index` so `place_window` can try remaining movable candidates; all other
+/// errors remain terminal.
+pub(in crate::control::agent) fn map_mode_take(
+    index: usize,
+    target: WindowTarget,
+    result: Result<Map<String, Value>, ControlError>,
+) -> Result<ByMode, ControlError> {
+    match result {
+        Ok(reply) => Ok(ByMode::Took(reply, target)),
+        Err(error) if error.code == super::handover::NO_SUCH_WINDOW => {
+            Ok(ByMode::NoWindow { index, error })
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// The mode decides a Window Request for the user's windows: take the
 /// first, front to back, it may take; in Auto, wait for the first In Use
 /// to be free; or leave it to the user.
@@ -140,13 +158,11 @@ pub(in crate::control::agent) async fn by_mode(
     if let Some(i) = decisions.iter().position(|d| *d == autonomy::Decision::Go) {
         let window = candidates[i].0.clone();
         let target = window.target;
-        return match take_by_mode(core, id, initial, window, mode, None, cx).await {
-            Ok(reply) => Ok(ByMode::Took(reply, target)),
-            Err(error) if error.code == super::handover::NO_SUCH_WINDOW => {
-                Ok(ByMode::NoWindow { index: i, error })
-            }
-            Err(error) => Err(error),
-        };
+        return map_mode_take(
+            i,
+            target,
+            take_by_mode(core, id, initial, window, mode, None, cx).await,
+        );
     }
     if let Some(i) = decisions
         .iter()
@@ -294,15 +310,11 @@ pub(in crate::control::agent) async fn ask_from_now(
             if autonomy::decide(mode, autonomy::Crossing::UserWindow, subject, &hands)
                 == autonomy::Decision::Go
             {
-                return match take_by_mode(core, id, initial, window.clone(), mode, Some(seq), cx)
-                    .await
-                {
-                    Ok(reply) => Ok(ByMode::Took(reply, target)),
-                    Err(error) if error.code == super::handover::NO_SUCH_WINDOW => {
-                        Ok(ByMode::NoWindow { index, error })
-                    }
-                    Err(error) => Err(error),
-                };
+                return map_mode_take(
+                    index,
+                    target,
+                    take_by_mode(core, id, initial, window.clone(), mode, Some(seq), cx).await,
+                );
             }
             Ok(ByMode::Ask {
                 index,
@@ -417,4 +429,40 @@ pub(in crate::control::agent) async fn request_window_with(
         }
     });
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ByMode, map_mode_take};
+    use crate::control::agent::access::handover::NO_SUCH_WINDOW;
+    use crate::control::server::ControlError;
+    use crate::model::WindowTarget;
+    use serde_json::Map;
+
+    #[test]
+    fn map_mode_take_converts_no_such_window_preserving_index() {
+        let target = WindowTarget {
+            pid: 42,
+            window_id: 99,
+        };
+        let err = ControlError::with_code(NO_SUCH_WINDOW, "no such window");
+        match map_mode_take(3, target, Err(err)) {
+            Ok(ByMode::NoWindow { index, error }) => {
+                assert_eq!(index, 3);
+                assert_eq!(error.code, NO_SUCH_WINDOW);
+            }
+            _ => panic!("expected ByMode::NoWindow"),
+        }
+
+        let other = ControlError::failed("app rejected the move");
+        match map_mode_take(1, target, Err(other)) {
+            Err(error) => assert_eq!(error.code, "failed"),
+            _ => panic!("expected terminal error"),
+        }
+
+        match map_mode_take(0, target, Ok(Map::new())) {
+            Ok(ByMode::Took(_, took)) => assert_eq!(took, target),
+            _ => panic!("expected ByMode::Took"),
+        }
+    }
 }

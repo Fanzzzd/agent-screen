@@ -177,6 +177,33 @@ fn focus_unknown_with_user_window_still_blocks() {
 }
 
 #[test]
+fn remote_hosted_panel_classifies_by_host_app_and_keeps_stream_protection() {
+    let host_panel = Some(Focused {
+        window: 49295,
+        on_target_display: true,
+        user_window: true,
+    });
+    let only_on_agent = Some(Focused {
+        window: 49295,
+        on_target_display: true,
+        user_window: false,
+    });
+    assert_eq!(Front::of_remote(false, host_panel), Front::No);
+    assert_eq!(Front::of_remote(true, only_on_agent), Front::TargetFocused);
+    // Even when the panel proxy itself is focused, a host app that also has a
+    // user window classifies as AgentDisplayFocused so multi-char streams use
+    // Accessibility while discrete keys post cleanly (#696).
+    let front = Front::of_remote(true, host_panel);
+    assert_eq!(front, Front::AgentDisplayFocused);
+    assert!(!front.posts());
+    assert_eq!(key_route(front, chord("Return")), KeyRoute::Post);
+    assert_eq!(text_route(front, "hello"), TextRoute::Insert);
+    // Host focused on the user's window or unknown focus blocks posting.
+    assert_eq!(Front::of_remote(true, users(99)), Front::OtherFocused);
+    assert_eq!(Front::of_remote(true, None), Front::FocusUnknown);
+}
+
+#[test]
 fn only_a_plain_left_click_has_an_accessibility_route() {
     let f = Front::OtherFocused;
     assert_eq!(

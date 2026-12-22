@@ -63,7 +63,7 @@ pub(crate) async fn type_text(
     // Nothing sent yet: the text waits in the queue for the app to leave
     // the front. Some of it sent: it stops with what went in.
     let refuse = |message: String| match posted {
-        0 => blocked(b.target, message),
+        0 => blocked(b.host, message),
         _ => ControlError::failed(message),
     };
     let (front_state, lead, key_risk) = type_text_framing(b, &n);
@@ -170,7 +170,7 @@ pub(crate) async fn key(
     let n = names(b);
     let fail = |why: String| {
         blocked(
-            b.target,
+            b.host,
             format!(
                 "{app} is the user's front app with their window {user} focused, so the key {name} was not posted, and it couldn't go in through accessibility: {why}. Nothing reached either window. {ROUTES}",
                 app = n.app,

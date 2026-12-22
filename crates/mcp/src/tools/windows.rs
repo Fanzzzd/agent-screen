@@ -477,28 +477,51 @@ fn hosted_panels_next(entries: &[(&Value, String)]) -> &'static str {
     let all_unmanaged = entries
         .iter()
         .all(|(d, _)| matches!(holder(d), Some("other") | None));
-    let has_local_actionable = entries
+    let has_review = entries.iter().any(|(d, _)| holder(d) == Some("review"));
+    let has_own = entries
         .iter()
-        .any(|(d, _)| matches!(holder(d), Some("review" | "unheld" | "mine")));
+        .any(|(d, _)| matches!(holder(d), Some("unheld" | "mine")));
+    let has_unmanaged = entries
+        .iter()
+        .any(|(d, _)| matches!(holder(d), Some("other") | None));
 
     if all_other_session {
         "Agent Screen cannot move hosted open or save panels with place_window; wait for the other agent session to finish, or open a regular window of the app."
     } else if all_unmanaged {
         if plural_displays {
-            "Agent Screen cannot move hosted open or save panels or windows on displays it doesn't manage; open a regular window of the app or dismiss the panels on those displays."
+            "Agent Screen cannot move hosted open or save panels or windows on displays it doesn't manage; open a regular window of the app or ask the user to dismiss the panels on those displays."
         } else {
-            "Agent Screen cannot move hosted open or save panels or windows on displays it doesn't manage; open a regular window of the app or dismiss the panels on that display."
+            "Agent Screen cannot move hosted open or save panels or windows on displays it doesn't manage; open a regular window of the app or ask the user to dismiss the panels on that display."
         }
     } else if has_other_session {
-        if has_local_actionable {
-            "Agent Screen cannot move hosted open or save panels with place_window; wait for the other agent session to finish on its display, review and dismiss panels only on your or ended displays, or open a regular window of the app."
-        } else {
-            "Agent Screen cannot move hosted open or save panels with place_window; wait for the other agent session to finish on its display, or open a regular window of the app."
+        match (has_own, has_review) {
+            (true, true) => {
+                "Agent Screen cannot move hosted open or save panels with place_window; wait for the other agent session to finish on its display, dismiss panels only on your displays, ask the user to review and dismiss panels on ended displays, or open a regular window of the app."
+            }
+            (true, false) => {
+                "Agent Screen cannot move hosted open or save panels with place_window; wait for the other agent session to finish on its display, dismiss panels only on your displays, or open a regular window of the app."
+            }
+            (false, true) => {
+                "Agent Screen cannot move hosted open or save panels with place_window; wait for the other agent session to finish on its display, ask the user to review and dismiss panels on ended displays, or open a regular window of the app."
+            }
+            (false, false) => {
+                "Agent Screen cannot move hosted open or save panels with place_window; wait for the other agent session to finish on its display, ask the user to dismiss panels on unmanaged displays, or open a regular window of the app."
+            }
         }
+    } else if has_review && has_own {
+        "Agent Screen cannot move hosted open or save panels with place_window; dismiss panels on your displays, ask the user to review and dismiss panels on ended displays, or open a regular window of the app."
+    } else if has_review {
+        if plural_displays {
+            "Agent Screen cannot move hosted open or save panels with place_window; ask the user to review and dismiss them on those displays, or open a regular window of the app."
+        } else {
+            "Agent Screen cannot move hosted open or save panels with place_window; ask the user to review and dismiss them on that display, or open a regular window of the app."
+        }
+    } else if has_unmanaged {
+        "Agent Screen cannot move hosted open or save panels with place_window; dismiss panels on your displays, ask the user to dismiss panels on unmanaged displays, or open a regular window of the app."
     } else if plural_displays {
-        "Agent Screen cannot move hosted open or save panels with place_window; review and dismiss them on those displays, or open a regular window of the app."
+        "Agent Screen cannot move hosted open or save panels with place_window; dismiss them on those displays, or open a regular window of the app."
     } else {
-        "Agent Screen cannot move hosted open or save panels with place_window; review and dismiss them on that display, or open a regular window of the app."
+        "Agent Screen cannot move hosted open or save panels with place_window; dismiss them on that display, or open a regular window of the app."
     }
 }
 

@@ -414,7 +414,7 @@ async fn keys_gate(
     if forwarder.agent_stopped() {
         return Err(stopped_input(id, "the keys", false));
     }
-    let Some(target) = forwarder.keys_target(within).await else {
+    let Some((target, host)) = forwarder.keys_focus(within).await else {
         if forwarder.agent_stopped() {
             return Err(stopped_input(id, "the keys", false));
         }
@@ -423,7 +423,7 @@ async fn keys_gate(
     if forwarder.agent_stopped() {
         return Err(stopped_input(id, "the keys", false));
     }
-    let front = shared_app::front(target, cx).await;
+    let front = shared_app::front_for_host(target, host, cx).await;
     if forwarder.agent_stopped() {
         return Err(stopped_input(id, "the keys", false));
     }
@@ -435,15 +435,17 @@ async fn keys_gate(
         // a discrete key posts cleanly; a multi-key stream preserves #162's
         // Accessibility insert path without mislabeling it as the user's window.
         (Front::AgentDisplayFocused, _) if mode == KeyGateMode::DiscreteKey => Ok(Gate::Post),
-        (Front::AgentDisplayFocused, Some(focused)) => {
-            Ok(Gate::Beside(Beside::agent_display(target, focused)))
-        }
-        (Front::OtherFocused, Some(focused)) => {
-            Ok(Gate::Beside(Beside::users_window(target, focused)))
-        }
+        (Front::AgentDisplayFocused, Some(focused)) => Ok(Gate::Beside(
+            Beside::agent_display(target, focused).with_host(host),
+        )),
+        (Front::OtherFocused, Some(focused)) => Ok(Gate::Beside(
+            Beside::users_window(target, focused).with_host(host),
+        )),
         _ => {
-            let name = windows::find(target.window_id).map_or_else(|| "that app".into(), |w| w.app);
-            Err(shared_app::unknown_focus(target, &name))
+            let name = windows::find(host.window_id)
+                .or_else(|| windows::find(target.window_id))
+                .map_or_else(|| "that app".into(), |w| w.app);
+            Err(shared_app::unknown_focus(host, &name))
         }
     }
 }

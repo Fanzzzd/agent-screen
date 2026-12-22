@@ -325,6 +325,29 @@ pub fn remote_key_window(
     }
 }
 
+/// Whether the next character or key press in a posted stream or discrete key
+/// call may go out (#696).
+///
+/// Stops immediately when a background app (or remote panel host) comes to the
+/// front mid-stream. Whenever the target app (or remote panel host) is already
+/// frontmost (`is_front_now`, including when `front_at_start` was true on an
+/// Agent Display sheet), calls `revalidate_focus` right before posting so a
+/// switch to a user window or unreadable focus stops immediately instead of
+/// leaking keys to the user's window.
+pub fn stream_key_allowed(
+    front_at_start: bool,
+    is_front_now: bool,
+    revalidate_focus: impl FnOnce() -> bool,
+) -> bool {
+    if !front_at_start && is_front_now {
+        return false;
+    }
+    if is_front_now {
+        return revalidate_focus();
+    }
+    true
+}
+
 /// Where keys go with `focused` the app's focused window, for keys meant
 /// for window `target`. A focused window missing from `windows` is hidden
 /// or minimized, so it can't be shown to be on an Agent Display.
@@ -663,5 +686,98 @@ mod tests {
             remote_key_window(8440, 49295, Some(8440), Some(49301), &[sheet_on_this], &[]);
         assert_eq!(reach_missing, KeyWindow::Elsewhere(Some(49295)));
         assert!(!reach_missing.safe());
+    }
+
+    #[test]
+    fn remote_stream_stays_open_on_agent_sheet_and_stops_on_user_window_switch() {
+        let host_on_this = AppWindow {
+            id: 49295,
+            on_agent_display: true,
+            on_other_display: false,
+        };
+        let sheet_on_this = AppWindow {
+            id: 49301,
+            on_agent_display: true,
+            on_other_display: false,
+        };
+        let remote_on_this = RemoteWindow {
+            remote_id: 8440,
+            host_id: 49295,
+            on_agent_display: true,
+            on_other_display: false,
+        };
+        let subsheet_on_this = RemoteWindow {
+            remote_id: 8441,
+            host_id: 49301,
+            on_agent_display: true,
+            on_other_display: false,
+        };
+        let host_windows = [host_on_this, sheet_on_this, USER];
+        let remote_views = [remote_on_this, subsheet_on_this];
+
+        // (a) Frontmost host staying focused on Agent Display Go-to-Folder
+        // sheet sends every key in the stream.
+        let mut sent = 0;
+        for _ in 0..4 {
+            assert!(stream_key_allowed(true, true, || {
+                remote_key_window(
+                    8440,
+                    49295,
+                    Some(8441),
+                    Some(49301),
+                    &host_windows,
+                    &remote_views,
+                )
+                .safe()
+            }));
+            sent += 1;
+        }
+        assert_eq!(sent, 4);
+
+        // (b) Frontmost host switching mid-stream to the user's window (or
+        // losing readable host focus) stops immediately before the next key.
+        let focus_sequence = [
+            (Some(8441), Some(49301)),
+            (Some(8441), Some(49301)),
+            (Some(8441), Some(USER.id)),
+            (Some(8441), Some(49301)),
+        ];
+        let mut sent_before_switch = 0;
+        for (remote_f, host_f) in focus_sequence {
+            if !stream_key_allowed(true, true, || {
+                remote_key_window(8440, 49295, remote_f, host_f, &host_windows, &remote_views)
+                    .safe()
+            }) {
+                break;
+            }
+            sent_before_switch += 1;
+        }
+        assert_eq!(sent_before_switch, 2);
+
+        // Unreadable host focus mid-stream while a user window exists also stops.
+        assert!(!stream_key_allowed(true, true, || {
+            remote_key_window(8440, 49295, Some(8441), None, &host_windows, &remote_views).safe()
+        }));
+
+        // Same-app frontmost discrete key also stops immediately if focus moved
+        // to the user's window before posting.
+        assert!(!stream_key_allowed(true, true, || {
+            key_window(AGENT.id, Some(USER.id), &[AGENT, USER]).safe()
+        }));
+
+        // Background host coming to front stops immediately without revalidating.
+        let mut revalidated = false;
+        assert!(!stream_key_allowed(false, true, || {
+            revalidated = true;
+            true
+        }));
+        assert!(!revalidated);
+
+        // Background app staying in background skips revalidation.
+        assert!(stream_key_allowed(false, false, || {
+            revalidated = true;
+            false
+        }));
+        assert!(!revalidated);
     }
 }

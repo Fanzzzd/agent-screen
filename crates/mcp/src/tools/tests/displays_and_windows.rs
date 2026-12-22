@@ -297,7 +297,7 @@ fn launch_output_does_not_loop_to_place_window_when_only_hosted_panel_exists() {
     );
     assert!(note.contains("Agent Screen 1"), "{note}");
     assert!(
-        note.contains("review and dismiss them on that display"),
+        note.contains("ask the user to review and dismiss them on that display"),
         "{note}"
     );
     assert!(!note.contains("Call place_window"), "{note}");
@@ -313,18 +313,31 @@ fn launch_output_hosted_panels_note_handles_plural_and_foreign_holders() {
             .to_string()
     };
 
-    // Multiple displays use plural wording ("those displays").
+    // Multiple Review Displays use plural wording and name the user.
     let note = note_for(json!([
         { "display": "Agent Screen 1", "holder": "review", "hostedPanelsOnly": true },
-        { "display": "Agent Screen 2", "holder": "unheld", "hostedPanelsOnly": true }
+        { "display": "Agent Screen 2", "holder": "review", "hostedPanelsOnly": true }
     ]));
     assert!(
         note.contains("Agent Screen 1")
             && note.contains("Agent Screen 2")
-            && note.contains("those displays")
+            && note.contains("ask the user to review and dismiss them on those displays")
             && !note.contains("that display")
             && !note.contains("Call place_window"),
         "{note}"
+    );
+
+    // Mixed review + own display separates agent dismissal from user review.
+    let own_and_review = note_for(json!([
+        { "display": "Agent Screen 1", "holder": "review", "hostedPanelsOnly": true },
+        { "display": "Agent Screen 2", "holder": "mine", "hostedPanelsOnly": true }
+    ]));
+    assert!(
+        own_and_review.contains("dismiss panels on your displays")
+            && own_and_review
+                .contains("ask the user to review and dismiss panels on ended displays")
+            && !own_and_review.contains("Call place_window"),
+        "{own_and_review}"
     );
 
     // Foreign session's display never tells the agent to dismiss it.
@@ -338,24 +351,26 @@ fn launch_output_hosted_panels_note_handles_plural_and_foreign_holders() {
         "{foreign}"
     );
 
-    // Mixed foreign + review waits on the foreign session and scopes dismissal.
+    // Mixed foreign + review waits on the foreign session and asks the user for ended displays.
     let mixed = note_for(json!([
         { "display": "Agent Screen 1", "holder": "review", "hostedPanelsOnly": true },
         { "display": "Agent Screen 2", "holder": "otherSession", "hostedPanelsOnly": true }
     ]));
     assert!(
         mixed.contains("wait for the other agent session")
-            && mixed.contains("only on your or ended displays")
+            && mixed.contains("ask the user to review and dismiss panels on ended displays")
             && !mixed.contains("Call place_window"),
         "{mixed}"
     );
 
-    // Unmanaged display notes that Agent Screen doesn't manage it.
+    // Unmanaged display notes that Agent Screen doesn't manage it and names the user.
     let unmanaged = note_for(json!([
         { "display": "Built-in Retina Display", "holder": "other", "hostedPanelsOnly": true }
     ]));
     assert!(
-        unmanaged.contains("doesn't manage") && !unmanaged.contains("Call place_window"),
+        unmanaged.contains("doesn't manage")
+            && unmanaged.contains("ask the user to dismiss the panels on that display")
+            && !unmanaged.contains("Call place_window"),
         "{unmanaged}"
     );
 }

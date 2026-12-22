@@ -89,7 +89,11 @@ impl Worker {
         // drops that click: a new window, or any once the front app has
         // changed. Spend one where nothing is pressed, unless it had one
         // since. Never in the user's front app, where it would take keys.
-        if wake && self.woken != Some((target.window_id, activations())) && !is_front(target.pid) {
+        if wake
+            && self.woken != Some((target.window_id, activations()))
+            && !is_front(target.pid)
+            && !is_front(host.pid)
+        {
             let bounds =
                 cg::window_bounds(target.window_id).filter(|_| on_agent_display(target.window_id));
             let at = bounds.and_then(|bounds| {
@@ -110,7 +114,7 @@ impl Worker {
         if stopped() {
             return;
         }
-        if record {
+        if record && (wake || (!is_front(target.pid) && !is_front(host.pid))) {
             self.send_focus_checked(target, stopped);
         } else if answered {
             self.focused_at = Some(activations());
@@ -540,9 +544,23 @@ impl Worker {
             target.target,
             target.host
         );
-        self.wake_panel_checked(target, stopped);
-        if stopped() {
-            return None;
+        // Before posting (`wake`), verify frontmost remote-panel host/remote
+        // focus ahead of any wake click or focus record; never click-wake a
+        // panel while its host app is frontmost or during a read-only gate
+        // probe (`!wake`, #696).
+        if wake {
+            if target.target.pid != target.host.pid
+                && is_front(target.host.pid)
+                && !self.keys_still_reach_now(target.target, target.host, stopped)
+            {
+                return None;
+            }
+            if !is_front(target.host.pid) {
+                self.wake_panel_checked(target, stopped);
+                if stopped() {
+                    return None;
+                }
+            }
         }
         self.focus_waking_checked(target.target, target.host, wake, stopped);
         if stopped() {
@@ -553,6 +571,65 @@ impl Worker {
             return None;
         }
         Some(())
+    }
+
+    /// Single-attempt live check that keys to `target` (hosted by `host`) stay
+    /// on this Agent Display, recording `self.refused` or `Busy::KeyWindow` if
+    /// focus moved to another window or became unreadable (#696).
+    pub(super) fn keys_still_reach_now(
+        &mut self,
+        target: WindowTarget,
+        host: WindowTarget,
+        stopped: &dyn Fn() -> bool,
+    ) -> bool {
+        if stopped() {
+            return false;
+        }
+        let (reach, windows) = key_window_now_checked(target, host, 1, stopped);
+        if stopped() {
+            return false;
+        }
+        self.accept_key_window(target, host, reach, &windows)
+    }
+
+    fn accept_key_window(
+        &mut self,
+        target: WindowTarget,
+        host: WindowTarget,
+        reach: KeyWindow,
+        windows: &[crate::mac::windows::Window],
+    ) -> bool {
+        if let KeyWindow::OtherSession(id) = reach {
+            tracing::warn!(
+                "input: keys for {target:?} (host {host:?}) refused: its app's focused window {id} is on another Agent Display"
+            );
+            if let Some(holder) = display_id_of(id) {
+                crate::mac::app_turn::note(crate::mac::app_turn::Busy::KeyWindow {
+                    pid: host.pid,
+                    holder,
+                });
+            }
+            return false;
+        }
+        let KeyWindow::Elsewhere(focused) = reach else {
+            return true;
+        };
+        tracing::warn!(
+            "input: keys for {target:?} (host {host:?}) refused: its app's focused window {focused:?} is off the Agent Displays"
+        );
+        let listed_title = focused
+            .and_then(|id| windows.iter().find(|w| w.target.window_id == id))
+            .map(|w| w.title.as_str());
+        self.refused = Some(Refused {
+            app: windows
+                .first()
+                .map(|w| w.app.clone())
+                .or_else(|| crate::mac::windows::find(host.window_id).map(|w| w.app))
+                .or_else(|| crate::mac::app::name(host.pid))
+                .unwrap_or_else(|| "the app".into()),
+            window: agent_screen_model::key_window::RefusedWindow::classify(focused, listed_title),
+        });
+        false
     }
 
     /// Whether keys posted to `target`'s app now stay on the Agent
@@ -593,39 +670,7 @@ impl Worker {
                 return false;
             }
         }
-        // Still another session's window, as behind its dialog: the keys
-        // would reach it (ADR 0030, App Turn).
-        if let KeyWindow::OtherSession(id) = reach {
-            tracing::warn!(
-                "input: keys for {target:?} (host {host:?}) refused: its app's focused window {id} is on another Agent Display"
-            );
-            if let Some(holder) = display_id_of(id) {
-                crate::mac::app_turn::note(crate::mac::app_turn::Busy::KeyWindow {
-                    pid: host.pid,
-                    holder,
-                });
-            }
-            return false;
-        }
-        let KeyWindow::Elsewhere(focused) = reach else {
-            return true;
-        };
-        tracing::warn!(
-            "input: keys for {target:?} (host {host:?}) refused: its app's focused window {focused:?} is off the Agent Displays"
-        );
-        let listed_title = focused
-            .and_then(|id| windows.iter().find(|w| w.target.window_id == id))
-            .map(|w| w.title.as_str());
-        self.refused = Some(Refused {
-            app: windows
-                .first()
-                .map(|w| w.app.clone())
-                .or_else(|| crate::mac::windows::find(host.window_id).map(|w| w.app))
-                .or_else(|| crate::mac::app::name(host.pid))
-                .unwrap_or_else(|| "the app".into()),
-            window: agent_screen_model::key_window::RefusedWindow::classify(focused, listed_title),
-        });
-        false
+        self.accept_key_window(target, host, reach, &windows)
     }
 
     fn pick_for_keys(&mut self, within: Rect) -> Option<Hit> {

@@ -284,11 +284,16 @@ fn agent_display_guard_construction_and_preservation_across_writes() {
         pid: 1,
         window_id: 99,
     };
+    let host = WindowTarget {
+        pid: 2,
+        window_id: 49295,
+    };
     let t0 = Instant::now();
 
     assert!(
         FocusGuard::guard_for_agent_display_prewrite(
             target,
+            host,
             None,
             vec![10],
             t0,
@@ -298,9 +303,11 @@ fn agent_display_guard_construction_and_preservation_across_writes() {
     );
 
     // Switching to user window 10 creates a normal FocusGuard for window 10
-    // and preserves it on subsequent refreshes within the same action.
+    // preserving both remote `target` and `host`, and preserves it on subsequent
+    // refreshes within the same action.
     let mut slot = FocusGuard::guard_for_agent_display_prewrite(
         target,
+        host,
         None,
         vec![10, 20],
         t0,
@@ -311,15 +318,21 @@ fn agent_display_guard_construction_and_preservation_across_writes() {
     );
     let g = slot.as_ref().expect("user switch engages FocusGuard");
     assert!(!g.beside.on_agent_display);
+    assert_eq!(g.beside.target, target);
+    assert_eq!(g.beside.host, host);
     assert_eq!(g.beside.focused, 10);
     assert!(!g.capture_ambiguous);
-    FocusGuard::refresh(&mut slot, Beside::agent_display(target, 49301));
+    FocusGuard::refresh(
+        &mut slot,
+        Beside::agent_display(target, 49301).with_host(host),
+    );
     assert_eq!(slot.as_ref().unwrap().beside.focused, 10);
 
     // Ambiguous pre-write with a known user window attaches capture_ambiguous
     // to that real user window rather than the Agent Display sheet.
     let amb = FocusGuard::guard_for_agent_display_prewrite(
         target,
+        host,
         None,
         vec![10],
         t0,
@@ -327,6 +340,8 @@ fn agent_display_guard_construction_and_preservation_across_writes() {
     )
     .expect("ambiguous focus engages FocusGuard");
     assert!(!amb.beside.on_agent_display);
+    assert_eq!(amb.beside.target, target);
+    assert_eq!(amb.beside.host, host);
     assert_eq!(amb.beside.focused, 10);
     assert!(amb.capture_ambiguous);
 
@@ -334,6 +349,7 @@ fn agent_display_guard_construction_and_preservation_across_writes() {
     // Agent Display window (49301) is never treated as `Kept` post-write.
     let amb_empty = FocusGuard::guard_for_agent_display_prewrite(
         target,
+        host,
         None,
         Vec::new(),
         t0,
@@ -341,9 +357,10 @@ fn agent_display_guard_construction_and_preservation_across_writes() {
     )
     .expect("ambiguous focus engages FocusGuard even with empty user list");
     assert!(amb_empty.beside.on_agent_display);
+    assert_eq!(amb_empty.beside.host, host);
     assert_eq!(amb_empty.beside.focused, 0);
     assert!(amb_empty.capture_ambiguous);
-    let post = RestoreCase::new(0, 99, &[])
+    let post = RestoreCase::new(0, 49295, &[])
         .ambiguous(true)
         .placement(AgentDisplay)
         .run(&[sample(Some(49301), false, false)]);

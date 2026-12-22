@@ -294,6 +294,7 @@ impl FocusGuard {
     ) -> Self {
         let live_user = beside.focused;
         if live_user != 0
+            && live_user != beside.host.window_id
             && live_user != beside.target.window_id
             && agent_host != Some(live_user)
             && !user_windows_before.contains(&live_user)
@@ -318,16 +319,17 @@ impl FocusGuard {
     /// confirms focus is still on an Agent Display, and engage `FocusGuard` if
     /// focus moved to a user window or became ambiguous/unreadable.
     fn capture_if_needed(b: Beside) -> Option<Self> {
-        let agent_host = ax::host_window_id(b.target);
+        let host = b.host;
+        let agent_host = ax::host_window_id(host);
         let captured_at = Instant::now();
-        let user_windows_before = snapshot_user_windows(b.target, agent_host);
+        let user_windows_before = snapshot_user_windows(host, agent_host);
         let read_live = || {
             let read_started = Instant::now();
-            let kind = match ax::strict_focused_window_or_sheet_id(b.target.pid) {
-                Some(w) if is_agent_display_window(b.target, agent_host, w) => {
+            let kind = match ax::strict_focused_window_or_sheet_id(host.pid) {
+                Some(w) if is_agent_display_window(host, agent_host, w) => {
                     LiveFocusKind::AgentDisplay(w)
                 }
-                Some(w) if is_user_window(b.target, agent_host, &user_windows_before, w) => {
+                Some(w) if is_user_window(host, agent_host, &user_windows_before, w) => {
                     LiveFocusKind::UserWindow(w)
                 }
                 _ => LiveFocusKind::Unverified,
@@ -339,6 +341,7 @@ impl FocusGuard {
         let retry = first.1.then(read_live);
         Self::guard_for_agent_display_prewrite(
             b.target,
+            host,
             agent_host,
             user_windows_before,
             captured_at,
@@ -348,6 +351,7 @@ impl FocusGuard {
 
     fn guard_for_agent_display_prewrite(
         target: WindowTarget,
+        host: WindowTarget,
         agent_host: Option<u32>,
         user_windows_before: Vec<u32>,
         captured_at: Instant,
@@ -359,7 +363,7 @@ impl FocusGuard {
                 user_window,
                 capture_ambiguous,
             } => Some(Self::from_parts(
-                Beside::users_window(target, user_window),
+                Beside::users_window(target, user_window).with_host(host),
                 agent_host,
                 user_windows_before,
                 captured_at,
@@ -370,8 +374,8 @@ impl FocusGuard {
                 // checks cannot treat an Agent Display window as `Kept`, and
                 // `on_agent_display: true` keeps the error message honest.
                 let beside = user_windows_before.first().copied().map_or_else(
-                    || Beside::agent_display(target, 0),
-                    |user_window| Beside::users_window(target, user_window),
+                    || Beside::agent_display(target, 0).with_host(host),
+                    |user_window| Beside::users_window(target, user_window).with_host(host),
                 );
                 Some(Self::from_parts(
                     beside,
@@ -385,7 +389,8 @@ impl FocusGuard {
     }
 
     pub(super) fn capture(b: Beside) -> Self {
-        let agent_host = ax::host_window_id(b.target);
+        let host = b.host;
+        let agent_host = ax::host_window_id(host);
         // Record `captured_at` BEFORE reading `windows_of` and live focus so
         // any Cmd+N opened during capture is either adopted as `live_user` or
         // falls after `captured_at` (never misclassified as an idle theft).
@@ -394,15 +399,15 @@ impl FocusGuard {
         // other-Space, small, and non-layer-0 utility windows via
         // `cg::windows_of`), excluding only the agent's window, its host, and
         // windows currently on an Agent Display.
-        let user_windows_before = snapshot_user_windows(b.target, agent_host);
+        let user_windows_before = snapshot_user_windows(host, agent_host);
         // Refresh the user's live focused window right before the AX action
         // (after App Turn acquisition and all pre-action reads). Re-read once
         // if user input landed during the AX parent walk so a switch A -> B
         // during capture is adopted rather than keeping stale A.
         let read_live = || {
             let read_started = Instant::now();
-            let focused = ax::strict_focused_window_or_sheet_id(b.target.pid)
-                .filter(|&w| is_user_window(b.target, agent_host, &user_windows_before, w));
+            let focused = ax::strict_focused_window_or_sheet_id(host.pid)
+                .filter(|&w| is_user_window(host, agent_host, &user_windows_before, w));
             let acted = user_key_or_click_since(read_started);
             (focused, acted, read_started)
         };
@@ -447,7 +452,7 @@ impl FocusGuard {
         if stopped() {
             return Err(stopped_err());
         }
-        let pid = self.beside.target.pid;
+        let pid = self.beside.host.pid;
         if crate::mac::input::front() != Some(pid) {
             return Ok(());
         }
@@ -460,7 +465,7 @@ impl FocusGuard {
         let last_read_started = self.last_read_started.clone();
         let outcome = check_and_restore_with_history(
             current_user,
-            self.beside.target.window_id,
+            self.beside.host.window_id,
             self.agent_host,
             &self.user_windows_before,
             self.capture_ambiguous,
@@ -509,11 +514,12 @@ impl FocusGuard {
         let n = names(current_beside);
         match outcome {
             FocusOutcome::Stolen { took, restored, .. } => {
-                let took_name = if took == self.beside.target.window_id {
-                    format!("your window {}", n.agent)
-                } else {
-                    format!("its window {}", title_of(took))
-                };
+                let took_name =
+                    if took == self.beside.host.window_id || took == self.beside.target.window_id {
+                        format!("your window {}", n.agent)
+                    } else {
+                        format!("its window {}", title_of(took))
+                    };
                 tracing::warn!(
                     "shared app: {what} moved {}'s focus to window {took}, restored: {restored}",
                     n.app

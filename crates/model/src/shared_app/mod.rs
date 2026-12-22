@@ -76,6 +76,23 @@ impl Front {
         }
     }
 
+    /// Same as [`Self::of`] for an out-of-process hosted panel (`target.pid != host.pid`,
+    /// such as `NSOpenPanel` / `NSSavePanel`, #696). Frontmost state is evaluated
+    /// against the host app; whenever the host app also has a user window off the
+    /// Agent Display (`user_window`), focus on the Agent Display (including the
+    /// panel host proxy or its Go-to-Folder sub-sheet) classifies as
+    /// `AgentDisplayFocused` so multi-character streams keep `#162` protection
+    /// while single discrete keys post cleanly.
+    pub fn of_remote(host_is_front: bool, focused: Option<Focused>) -> Self {
+        match (host_is_front, focused) {
+            (false, _) => Self::No,
+            (true, Some(f)) if f.on_target_display && !f.user_window => Self::TargetFocused,
+            (true, Some(f)) if f.on_target_display => Self::AgentDisplayFocused,
+            (true, Some(_)) => Self::OtherFocused,
+            (true, None) => Self::FocusUnknown,
+        }
+    }
+
     /// Whether posted events (including multi-character streams) reach the
     /// target window and nothing else.
     pub fn posts(self) -> bool {

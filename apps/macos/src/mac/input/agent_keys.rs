@@ -164,12 +164,11 @@ impl Forwarder {
             let Some(target) = w.focused.target() else {
                 return Sent::Nowhere;
             };
-            let host_pid = w.focused.host().map_or(target.pid, |h| h.pid);
+            let host = w.focused.host().unwrap_or(target);
             let app_is_front =
-                || is_front(target.pid) || (host_pid != target.pid && is_front(host_pid));
-            // The caller checked where keys go with the app in the
-            // background. Brought to the front since, it sends keys to its
-            // focused window, maybe the user's: stop before the next key.
+                || is_front(target.pid) || (host.pid != target.pid && is_front(host.pid));
+            // Stop before the next key if a background app comes to the front,
+            // or if a frontmost app switches away from this Agent Display (#696).
             let front_at_start = app_is_front();
             let text = typed_text(&text);
             // Right after another call, the first key waits, so a page
@@ -192,11 +191,21 @@ impl Forwarder {
                     Some((f, before))
                 });
             for (typed, character) in text.chars().enumerate() {
-                if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                if is_stopped() {
                     return Sent::Typed(typed);
                 }
-                if !front_at_start && app_is_front() {
-                    return Sent::Fronted(typed);
+                if !agent_screen_model::key_window::stream_key_allowed(
+                    front_at_start,
+                    app_is_front(),
+                    || w.keys_still_reach_now(target, host, &is_stopped),
+                ) {
+                    return if is_stopped() {
+                        Sent::Typed(typed)
+                    } else if typed == 0 && front_at_start {
+                        Sent::Nowhere
+                    } else {
+                        Sent::Fronted(typed)
+                    };
                 }
                 w.character(target, character);
                 thread::sleep(Duration::from_millis(4));
@@ -541,8 +550,9 @@ impl Forwarder {
             .flatten()
     }
 
-    /// The window keys would go to now, if any.
-    pub(crate) async fn keys_target(&self, within: Rect) -> Option<WindowTarget> {
+    /// The `(target, host)` pair keys would go to now, if any (`target` receives
+    /// key events; `host` owns frontmost state and window focus, #696).
+    pub(crate) async fn keys_focus(&self, within: Rect) -> Option<(WindowTarget, WindowTarget)> {
         let stopped = self.stopped.clone();
         self.run(move |w| {
             let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
@@ -555,10 +565,16 @@ impl Forwarder {
             if is_stopped() {
                 return None;
             }
-            w.focused.target()
+            let target = w.focused.target()?;
+            Some((target, w.focused.host().unwrap_or(target)))
         })
         .await
         .flatten()
+    }
+
+    /// The window keys would go to now, if any.
+    pub(crate) async fn keys_target(&self, within: Rect) -> Option<WindowTarget> {
+        self.keys_focus(within).await.map(|(target, _)| target)
     }
 
     /// How many times the chord went out, or None when no window on the
@@ -574,18 +590,26 @@ impl Forwarder {
                 return None;
             }
             let target = w.focused.target()?;
-            let host_pid = w.focused.host().map_or(target.pid, |h| h.pid);
+            let host = w.focused.host().unwrap_or(target);
             let app_is_front =
-                || is_front(target.pid) || (host_pid != target.pid && is_front(host_pid));
+                || is_front(target.pid) || (host.pid != target.pid && is_front(host.pid));
             let front_at_start = app_is_front();
             for pressed in 0..count.max(1) {
                 // A takeover stops the presses still to go, the first
                 // included (#287). The caller reads `agent_stopped`.
-                if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                if is_stopped() {
                     return Some(pressed);
                 }
-                if !front_at_start && app_is_front() {
-                    return Some(pressed);
+                if !agent_screen_model::key_window::stream_key_allowed(
+                    front_at_start,
+                    app_is_front(),
+                    || w.keys_still_reach_now(target, host, &is_stopped),
+                ) {
+                    return if is_stopped() {
+                        Some(pressed)
+                    } else {
+                        (pressed > 0 || !front_at_start).then_some(pressed)
+                    };
                 }
                 w.key(chord.code, true, flags(chord.modifiers), true);
                 thread::sleep(Duration::from_millis(20));

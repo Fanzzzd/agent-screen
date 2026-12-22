@@ -367,7 +367,8 @@ impl Place<'_> {
                 self.asked,
                 cx,
             )
-            .await;
+            .await
+            .map_err(normalize_no_such_window);
         }
         let mut candidates = self.put_away(cx).await?;
         let recovering = !candidates.is_empty();
@@ -488,7 +489,8 @@ impl Place<'_> {
                     consent.intent.clone(),
                     cx,
                 )
-                .await?
+                .await
+                .map_err(normalize_no_such_window)?
                 {
                     ByMode::Took(reply, target) => {
                         return self.framed_into(reply, target, cx).await;
