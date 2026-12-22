@@ -5,27 +5,27 @@ use super::Permit;
 use crate::mac::input::Forwarder;
 use crate::mac::real_input::UserStill;
 use crate::mac::{ax, cg, claims, windows};
-use crate::model::{DisplayId, DisplayKind, Rect, WindowTarget};
+use crate::model::{Display, DisplayId, DisplayKind, Rect, WindowTarget};
 use agent_screen_model::input_queue::Plan;
 use std::fmt;
 
-/// The live display a loan's real input goes to, and its Takeover then.
+/// The live display a loan's real input goes to, with its Takeover and the
+/// windows it held then.
 pub(crate) struct Stage {
     pub(super) display: DisplayId,
     pub(super) lifetime: (DisplayKind, u64),
+    /// Each window held, with its record's serial.
+    pub(super) records: Vec<(WindowTarget, u64)>,
     pub(super) forwarder: Forwarder,
     pub(super) takeover_epoch: u64,
 }
 
 impl Stage {
-    pub(crate) fn new(
-        display: DisplayId,
-        lifetime: (DisplayKind, u64),
-        forwarder: Forwarder,
-    ) -> Self {
+    pub(crate) fn new<H>(d: &Display<H>, forwarder: Forwarder) -> Self {
         Self {
-            display,
-            lifetime,
+            display: d.id,
+            lifetime: (d.kind, d.lifetime),
+            records: d.settled_records(),
             takeover_epoch: forwarder.takeover_epoch(),
             forwarder,
         }
@@ -42,8 +42,8 @@ pub(crate) struct Baseline {
 pub(crate) struct Watched {
     pub(crate) target: WindowTarget,
     pub(crate) before: Location,
-    /// The window's record on the display before the input. None for one the
-    /// display did not own, which is never moved.
+    /// The window's record in the `Stage`. None for one the display did not
+    /// hold then, which is never moved.
     pub(crate) record: Option<u64>,
     pub(crate) permit: Permit,
 }
@@ -57,14 +57,13 @@ impl Baseline {
         let targets = gesture_windows(plan)?;
         let still = UserStill::capture();
         let (display, lifetime) = (stage.display, stage.lifetime);
-        let record = |t: WindowTarget| windows::record_serial(display, lifetime.1, t.window_id);
-        let windows = watched(&targets, |t| record(t).is_some(), ax::host_window_target)
+        let windows = watched(&targets, &stage.records, ax::host_window_target)
             .into_iter()
-            .filter(|&target| windows::physically_on_display(display, target))
-            .map(|target| Watched {
+            .filter(|&(target, _)| windows::physically_on_display(display, target))
+            .map(|(target, record)| Watched {
                 target,
                 before: Location::read(target),
-                record: record(target),
+                record,
                 permit: Permit::begin(still, stage, target.window_id, request),
             })
             .collect();
@@ -85,22 +84,21 @@ fn gesture_windows(plan: &Plan) -> Option<Vec<WindowTarget>> {
     }
 }
 
-/// Each window once. A sheet has no record of its own: its recorded host
-/// stands in for it, as the two move together.
+/// Each window once, with its record's serial. A sheet has no record of its
+/// own: its recorded host stands in for it, as the two move together. Asking
+/// for the host blocks, so whether a window is recorded comes from `records`
+/// alone, read before.
 fn watched(
     targets: &[WindowTarget],
-    recorded: impl Fn(WindowTarget) -> bool,
+    records: &[(WindowTarget, u64)],
     host: impl Fn(WindowTarget) -> WindowTarget,
-) -> Vec<WindowTarget> {
-    let mut out: Vec<WindowTarget> = Vec::new();
+) -> Vec<(WindowTarget, Option<u64>)> {
+    let recorded = |target| records.iter().find(|&&(held, _)| held == target);
+    let mut out: Vec<(WindowTarget, Option<u64>)> = Vec::new();
     for &target in targets {
-        let window = if recorded(target) {
-            target
-        } else {
-            Some(host(target))
-                .filter(|&h| recorded(h))
-                .unwrap_or(target)
-        };
+        let window = recorded(target)
+            .or_else(|| recorded(host(target)))
+            .map_or((target, None), |&(held, serial)| (held, Some(serial)));
         if !out.contains(&window) {
             out.push(window);
         }
@@ -151,6 +149,8 @@ impl fmt::Display for Location {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{DEFAULT_SIZE, Displays, Origin, Owner};
+    use std::cell::RefCell;
 
     fn window(window_id: u32) -> WindowTarget {
         WindowTarget { pid: 40, window_id }
@@ -158,34 +158,74 @@ mod tests {
 
     #[test]
     fn a_drag_within_one_window_watches_it_once() {
+        let records = [(window(1), 5), (window(2), 6)];
+        let (one, two) = ((window(1), Some(5)), (window(2), Some(6)));
+        assert_eq!(watched(&[window(1), window(1)], &records, |w| w), [one]);
         assert_eq!(
-            watched(&[window(1), window(1)], |_| true, |w| w),
-            [window(1)]
-        );
-        assert_eq!(
-            watched(&[window(1), window(2)], |_| true, |w| w),
-            [window(1), window(2)]
+            watched(&[window(1), window(2)], &records, |w| w),
+            [one, two]
         );
     }
 
     #[test]
     fn a_sheet_is_watched_through_its_recorded_host() {
-        let recorded = |w| w == window(1);
-        assert_eq!(watched(&[window(9)], recorded, |_| window(1)), [window(1)]);
+        let records = [(window(1), 5)];
+        let host = [(window(1), Some(5))];
+        assert_eq!(watched(&[window(9)], &records, |_| window(1)), host);
         assert_eq!(
-            watched(&[window(1), window(9)], recorded, |_| window(1)),
-            [window(1)]
+            watched(&[window(1), window(9)], &records, |_| window(1)),
+            host
         );
     }
 
     #[test]
     fn an_unrecorded_host_never_replaces_the_clicked_window() {
-        assert_eq!(watched(&[window(9)], |_| false, |_| window(1)), [window(9)]);
+        let clicked = [(window(9), None)];
+        assert_eq!(watched(&[window(9)], &[], |_| window(1)), clicked);
     }
 
     #[test]
     fn a_recorded_window_is_never_swapped_for_its_host() {
-        assert_eq!(watched(&[window(1)], |_| true, |_| window(7)), [window(1)]);
+        let records = [(window(1), 5), (window(7), 6)];
+        let clicked = [(window(1), Some(5))];
+        assert_eq!(watched(&[window(1)], &records, |_| window(7)), clicked);
+    }
+
+    #[test]
+    fn a_window_recorded_while_its_host_is_looked_up_stays_unrecorded() {
+        let mut displays = Displays::<()>::default();
+        let owner = Owner {
+            session_key: "session".into(),
+            client: "Codex".into(),
+            title: "Task".into(),
+            connection: 1,
+        };
+        displays.add(7, "Task".into(), DEFAULT_SIZE, Some(owner), ());
+        let stage = Stage::new(displays.get(7).unwrap(), Forwarder::for_display(7));
+        let displays = RefCell::new(displays);
+        let claimed_meanwhile = |target| {
+            let mut displays = displays.borrow_mut();
+            let d = displays.get_mut(7).unwrap();
+            d.claim(target, Origin::Launched, None);
+            target
+        };
+        let clicked = [(window(9), None)];
+        assert_eq!(
+            watched(&[window(9)], &stage.records, claimed_meanwhile),
+            clicked
+        );
+        let displays = displays.borrow();
+        assert!(displays.get(7).unwrap().settled_serial(window(9)).is_some());
+    }
+
+    #[test]
+    fn a_record_of_another_process_with_the_same_window_number_is_not_the_targets() {
+        let records = [(window(1), 5)];
+        let recycled = WindowTarget {
+            pid: 41,
+            window_id: 1,
+        };
+        assert_eq!(watched(&[recycled], &records, |w| w), [(recycled, None)]);
     }
 
     #[test]

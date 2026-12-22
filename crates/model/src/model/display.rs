@@ -197,6 +197,27 @@ impl<H> Display<H> {
         self.record_serial.get(&window).copied()
     }
 
+    /// The serial of `target`'s record while the display holds that very
+    /// window: not returned, given away or being handed over. A window with
+    /// the same number in another process is not it.
+    pub fn settled_serial(&self, target: WindowTarget) -> Option<u64> {
+        let window = target.window_id;
+        self.records
+            .get(&window)
+            .filter(|r| r.target == target)
+            .filter(|_| !self.returned.contains(&window) && !self.given.contains(&window))
+            .filter(|_| !self.is_handing_over(window))?;
+        self.record_serial(window)
+    }
+
+    /// Every window with a `settled_serial`, with it.
+    pub fn settled_records(&self) -> Vec<(WindowTarget, u64)> {
+        self.records
+            .values()
+            .filter_map(|r| Some((r.target, self.settled_serial(r.target)?)))
+            .collect()
+    }
+
     /// Monotonic stamp over record and give-back mutations on this display,
     /// used to reject stale off-thread sweep probes when ownership changes
     /// mid-probe.

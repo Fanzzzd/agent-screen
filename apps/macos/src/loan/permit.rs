@@ -87,7 +87,13 @@ impl Drop for Latest {
 #[cfg(test)]
 impl Permit {
     pub(crate) fn for_test(forwarder: Forwarder, window: u32, request: u64) -> Self {
-        let stage = Stage::new(7, (crate::model::DisplayKind::Virtual, 1), forwarder);
+        let stage = Stage {
+            display: 7,
+            lifetime: (crate::model::DisplayKind::Virtual, 1),
+            records: Vec::new(),
+            takeover_epoch: forwarder.takeover_epoch(),
+            forwarder,
+        };
         Self::begin(UserStill::capture(), &stage, window, request)
     }
 }

@@ -5,9 +5,10 @@ use gpui::Context;
 impl Core {
     /// The live display a loan's real input is about to go to.
     pub(crate) fn loan_stage(&mut self, id: DisplayId) -> Option<crate::loan::Stage> {
-        let d = self.displays.get(id).filter(|d| d.is_live())?;
-        let lifetime = (d.kind, d.lifetime);
-        Some(crate::loan::Stage::new(id, lifetime, self.forwarder(id)))
+        self.displays.get(id).filter(|d| d.is_live())?;
+        let forwarder = self.forwarder(id);
+        let d = self.displays.get(id)?;
+        Some(crate::loan::Stage::new(d, forwarder))
     }
 
     /// The user picked an Autonomy Mode, in Settings or the menu: Ask or

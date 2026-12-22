@@ -82,26 +82,6 @@ pub(crate) fn has_record_serial(
         == Some((lifetime, record_serial, handing_over_serial))
 }
 
-/// The serial `has_record_serial` checks, for a window recorded on `display`
-/// during `lifetime` with no Hand Over in flight.
-pub(crate) fn record_serial(display: DisplayId, lifetime: u64, window_id: u32) -> Option<u64> {
-    let serials = RECORDED_SERIALS.read().ok()?;
-    settled_serial(&serials, display, lifetime, window_id)
-}
-
-/// What `record_serial` reads in `serials`.
-pub(crate) fn settled_serial(
-    serials: &agent_screen_model::model::RecordSerialsMap,
-    display: DisplayId,
-    lifetime: u64,
-    window_id: u32,
-) -> Option<u64> {
-    match serials.get(&(display, window_id)) {
-        Some(&(at, serial, None)) if at == lifetime => Some(serial),
-        _ => None,
-    }
-}
-
 pub(crate) fn space_eligible_owner(window_id: u32) -> Option<(DisplayId, i32)> {
     SPACE_ELIGIBLE
         .read()

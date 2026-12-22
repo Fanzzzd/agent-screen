@@ -92,26 +92,23 @@ pub(crate) fn guard_after_real_input(
     }
 }
 
-/// Whether live display `d` still holds `window` as it did when the watch
-/// began: the same display lifetime and the same record, or still none for a
-/// window that was not `recorded`.
+/// Whether live display `d` still holds `target` as it did when the watch
+/// began: the same display lifetime and the same record of the same window.
+/// `serial` is None for a window it did not hold; only `log_only` watches go
+/// on for one, and only while it still doesn't.
 fn same_holding<H>(
     d: &Display<H>,
-    window: u32,
+    target: WindowTarget,
     lifetime: (DisplayKind, u64),
     serial: Option<u64>,
-    recorded: bool,
+    log_only: bool,
 ) -> bool {
-    let has_record = d.records.contains_key(&window);
     (d.kind, d.lifetime) == lifetime
         && d.is_live()
-        && !d.is_handing_over(window)
-        && !d.returned.contains(&window)
-        && if recorded {
-            has_record && d.record_serial(window) == serial
-        } else {
-            !has_record
-        }
+        && !d.is_handing_over(target.window_id)
+        && !d.returned.contains(&target.window_id)
+        && d.settled_serial(target) == serial
+        && (serial.is_some() || log_only)
 }
 
 /// What a look finds before it looks for the window. After real input a
@@ -156,10 +153,10 @@ impl Guard {
             return (false, false);
         }
         let taken_over = gesture.is_some_and(|g| g.permit.taken_over());
-        let recorded = gesture.is_none_or(|g| g.recorded);
-        let (window, serial) = (target.window_id, self.expected_serial);
+        let log_only = gesture.is_some_and(|g| !g.recorded);
+        let serial = self.expected_serial;
         c.displays.get(id).map_or((false, false), |d| {
-            let live = same_holding(d, window, self.initial, serial, recorded)
+            let live = same_holding(d, target, self.initial, serial, log_only)
                 && self
                     .reopen_token
                     .is_none_or(|tok| reopened_can_return(target, tok));
@@ -437,17 +434,15 @@ mod tests {
         d.claim(WINDOW, Origin::Launched, None);
     }
 
-    /// Reads the window's holding as a baseline does, and returns whether a
-    /// later state of the display still has it.
+    /// The window's record as a loan reads it, and whether a later state of
+    /// the display still has it.
     fn holding(displays: &Displays<()>) -> (Option<u64>, impl Fn(&Displays<()>) -> bool + use<>) {
         let d = displays.get(7).unwrap();
         let lifetime = (d.kind, d.lifetime);
-        let serials = displays.recorded_serials();
-        let serial = windows::settled_serial(&serials, 7, d.lifetime, WINDOW.window_id);
-        let recorded = serial.is_some();
+        let serial = d.settled_serial(WINDOW);
         let same = move |now: &Displays<()>| {
             now.get(7)
-                .is_some_and(|d| same_holding(d, WINDOW.window_id, lifetime, serial, recorded))
+                .is_some_and(|d| same_holding(d, WINDOW, lifetime, serial, serial.is_none()))
         };
         (serial, same)
     }
@@ -500,6 +495,30 @@ mod tests {
         let (serial, same) = holding(&displays);
         assert_eq!(serial, None);
         assert!(same(&displays));
+    }
+
+    #[test]
+    fn a_record_of_a_process_that_reused_the_window_number_is_not_the_windows() {
+        let recycled = WindowTarget { pid: 41, ..WINDOW };
+        let mut displays = Displays::default();
+        add(&mut displays);
+        let d = displays.get_mut(7).unwrap();
+        d.claim(recycled, Origin::Launched, None);
+        let (lifetime, serial) = ((d.kind, d.lifetime), d.record_serial(WINDOW.window_id));
+        assert!(serial.is_some());
+        assert!(same_holding(d, recycled, lifetime, serial, false));
+        assert!(!same_holding(d, WINDOW, lifetime, serial, false));
+        let (serial, same) = holding(&displays);
+        assert_eq!(serial, None, "the clicked window is not recorded");
+        assert!(same(&displays), "so it is watched for the log only");
+    }
+
+    #[test]
+    fn a_placement_ends_with_the_windows_record() {
+        let mut displays = Displays::default();
+        add(&mut displays);
+        let d = displays.get(7).unwrap();
+        assert!(!same_holding(d, WINDOW, (d.kind, d.lifetime), None, false));
     }
 
     #[test]
