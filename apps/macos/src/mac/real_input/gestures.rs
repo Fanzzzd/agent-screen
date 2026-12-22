@@ -1,6 +1,6 @@
 use super::buttons::LEFT;
 use super::{
-    AFTER_RELEASE, HOVER, Outcome, PRESS_HOLD, Poster, Release, SESSION_WAIT, STEP_GAP, TAG,
+    AFTER_RELEASE, HOVER, Outcome, PRESS_HOLD, Poster, Release, SESSION_WAIT, STEP_GAP,
     begin_poster, secure_blocked, touched,
 };
 use super::{come_forward, cursor_location};
@@ -10,7 +10,7 @@ use agent_screen_model::open_menu::Listed;
 use agent_screen_model::real_click;
 use agent_screen_model::real_click::Event;
 use objc2_core_foundation::CGPoint;
-use objc2_core_graphics::{CGEvent, CGEventField, CGEventFlags, CGEventType, CGMouseButton};
+use objc2_core_graphics::{CGEvent, CGEventFlags, CGEventType, CGMouseButton};
 use std::thread;
 use std::time::Duration;
 
@@ -129,17 +129,7 @@ fn abort_release(
         release.at = safe_at;
         return;
     }
-    if !secure_blocked() && can_escape() {
-        CGEvent::set_location(Some(&release.event), CGPoint::new(from.0, from.1));
-        CGEvent::set_integer_value_field(
-            Some(&release.event),
-            CGEventField::EventSourceUserData,
-            TAG,
-        );
-        crate::mac::ime::note_posted();
-        CGEvent::post_to_pid(target_pid, Some(&release.event));
-    }
-    release.pressed = false;
+    release.abort_to_source(Some(target_pid), from, can_escape);
     tracing::warn!(
         "input queue: drag abort found no unprotected release point on the Agent Display; avoiding global mouse-up over protected destination"
     );

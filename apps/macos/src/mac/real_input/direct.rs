@@ -179,11 +179,10 @@ pub(crate) fn direct_move(
 fn abort_release(
     candidate: Option<(f64, f64)>,
     verify: impl Fn((f64, f64)) -> bool,
-    move_to: impl FnOnce((f64, f64)),
+    move_to: impl FnOnce((f64, f64)) -> bool,
 ) -> Option<(f64, f64)> {
     let at = candidate.filter(|&p| verify(p))?;
-    move_to(at);
-    verify(at).then_some(at)
+    (move_to(at) && verify(at)).then_some(at)
 }
 
 /// Direct drag from `from` to `to` (global points) on a physical User Display.
@@ -273,16 +272,17 @@ pub(crate) fn direct_drag(
             release.at
         };
         let safe = abort_release(find_safe_release(live_at), verify_safe_release, |at| {
-            if !touched() && at != release.at {
-                let _ = Poster::send_abort(poster.mouse(dragged, at, cg_button, 1));
+            if touched() {
+                return cursor_location() == Some(at);
             }
+            at == release.at || Poster::send_abort(poster.mouse(dragged, at, cg_button, 1))
         });
         if let Some(at) = safe {
             release.at = at;
         } else {
-            release.pressed = false;
+            release.abort_to_source(source_pid, from, can_escape);
             tracing::warn!(
-                "input queue: no safe direct drag release on the target display; suppressing mouse-up"
+                "input queue: no safe direct drag release on the target display; suppressing global mouse-up"
             );
         }
     }
@@ -486,7 +486,14 @@ mod abort_tests {
     fn missing_or_stale_points_skip_both_drag_and_global_release() {
         for candidate in [None, Some((50.0, 20.0))] {
             let mut moved = false;
-            let release = abort_release(candidate, |_| candidate.is_none(), |_| moved = true);
+            let release = abort_release(
+                candidate,
+                |_| candidate.is_none(),
+                |_| {
+                    moved = true;
+                    true
+                },
+            );
             assert!(!moved);
             assert_eq!(release, None);
         }
@@ -500,10 +507,29 @@ mod abort_tests {
             let release = abort_release(
                 Some(at),
                 |_| moved.get().is_none() || stays_safe,
-                |p| moved.set(Some(p)),
+                |p| {
+                    moved.set(Some(p));
+                    true
+                },
             );
             assert_eq!(moved.get(), Some(at));
             assert_eq!(release, stays_safe.then_some(at));
         }
+    }
+
+    #[test]
+    fn a_failed_move_cannot_release_at_the_unreached_point() {
+        assert_eq!(abort_release(Some((50.0, 20.0)), |_| true, |_| false), None);
+    }
+
+    #[test]
+    fn only_an_allowed_source_can_receive_a_pid_only_release() {
+        use super::super::abort_pid;
+
+        assert_eq!(abort_pid(Some(42), false, || true), Some(42));
+        assert_eq!(abort_pid(Some(42), true, || true), None);
+        assert_eq!(abort_pid(Some(42), false, || false), None);
+        assert_eq!(abort_pid(None, false, || true), None);
+        assert_eq!(abort_pid(Some(0), false, || true), None);
     }
 }
