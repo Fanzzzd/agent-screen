@@ -23,8 +23,9 @@ use crate::win::uia::{
     UiaAction, UiaActionOutcome, UiaError, UiaTreeRead, perform_uia_action, read_window_uia_tree,
 };
 use crate::win::windows::{
-    KeyChord, MouseButton, Placement, WindowError, WindowInfo, inspect_window, list_windows,
-    place_window_no_activate, post_click_screen, post_key_chord, post_text, return_window,
+    KeyChord, MouseButton, Placement, WindowError, WindowInfo, inspect_window, is_moving,
+    list_windows, place_window_no_activate, post_click_screen, post_key_chord, post_text,
+    return_window,
 };
 use agent_screen_model::cursor_guard::GuardLayout;
 use agent_screen_model::user_activity::Hands;
@@ -137,6 +138,8 @@ pub trait HostBackend: Send + Sync {
         y: i32,
     ) -> Result<(), CcdError>;
     fn list_windows(&self) -> Result<Vec<WindowInfo>, WindowError>;
+    /// Whether a `Queued` move of `hwnd` has yet to finish.
+    fn is_moving(&self, hwnd: u64) -> bool;
     /// A window that doesn't respond stays where it is.
     fn place_window_no_activate(
         &self,
@@ -499,6 +502,10 @@ impl HostBackend for LiveWindowsBackend {
         target: ScreenRect,
     ) -> Result<Placement, WindowError> {
         place_window_no_activate(hwnd, target)
+    }
+
+    fn is_moving(&self, hwnd: u64) -> bool {
+        is_moving(hwnd)
     }
 
     fn inspect_window(&self, hwnd: u64) -> Option<WindowInfo> {

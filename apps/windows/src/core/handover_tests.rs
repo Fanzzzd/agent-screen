@@ -568,7 +568,7 @@ fn a_display_that_disappears_keeps_its_windows_until_the_move_can_start() {
 }
 
 #[test]
-fn an_element_action_that_hangs_leaves_the_window_to_the_user() {
+fn an_element_action_that_opens_a_dialog_leaves_the_window_to_the_user() {
     for started in [true, false] {
         let (backend, core, id) = given_window();
         let hwnd = backend.state.lock().windows[0].hwnd;
@@ -718,6 +718,7 @@ fn a_window_that_hangs_during_take_back_is_out_of_reach_until_it_moves() {
     assert!(core.agent_windows().unwrap().is_empty());
     assert!(core.dispatch(1, "type", &typed(id, "hi")).is_err());
     backend.state.lock().windows[0].bounds = HOME;
+    backend.state.lock().unresponsive = None;
     assert_eq!(core.agent_windows().unwrap().len(), 1);
     core.end_display_from_ui(id).unwrap();
     assert_eq!(backend.state.lock().windows[0].bounds, HOME);
@@ -733,4 +734,63 @@ fn a_window_that_hangs_while_it_is_given_goes_back() {
     let queued = backend.state.lock().queued_moves.clone();
     assert_eq!(queued.len(), 2);
     assert_eq!(queued[1], HOME);
+    for bounds in queued {
+        assert!(core.agent_windows().unwrap().is_empty());
+        backend.state.lock().windows[0].bounds = bounds;
+    }
+    assert!(core.agent_windows().unwrap().is_empty());
+    {
+        let mut st = backend.state.lock();
+        (st.unresponsive, st.hangs_on_move) = (None, None);
+    }
+    give(&core, id).unwrap();
+    assert_eq!(core.agent_windows().unwrap().len(), 1);
+}
+
+#[test]
+fn take_back_waits_until_a_hung_app_has_taken_the_last_action() {
+    let (backend, core, id) = given_window();
+    let hwnd = backend.state.lock().windows[0].hwnd;
+    let window = map(json!({"displayId": id, "windowId": hwnd}));
+    let press = map(json!({"displayId": id, "windowId": hwnd, "element": 1, "action": "press"}));
+    core.dispatch(1, "windowState", &window).unwrap();
+    let (hook, _entered, release) = pause_once();
+    backend.state.lock().uia_act_hook = Some(hook);
+    core.dispatch(1, "elementAction", &press).unwrap();
+    let choice = core
+        .transfer_candidates(id, Transfer::TakeBack)
+        .unwrap()
+        .remove(0);
+    let given = choice.bounds;
+    backend.state.lock().unresponsive = Some(hwnd);
+    core.transfer_window(id, Transfer::TakeBack, &choice)
+        .unwrap_err();
+    assert_eq!(backend.state.lock().windows[0].bounds, given);
+    // The app answers again and works off what it was sent.
+    backend.state.lock().unresponsive = None;
+    let app = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        release.send(()).unwrap();
+    });
+    take_back(&core, id);
+    assert_eq!(backend.state.lock().uia_actions.len(), 1);
+    assert_eq!(backend.state.lock().windows[0].bounds, HOME);
+    app.join().unwrap();
+}
+
+#[test]
+fn an_agent_cannot_place_a_window_the_user_took_while_it_waited() {
+    let (backend, core, id) = given_window();
+    let hwnd = backend.state.lock().windows[0].hwnd;
+    let place = map(json!({"displayId": id, "windowId": hwnd, "x": 0.0, "y": 0.0}));
+    let held = core.placement.read();
+    let agent = {
+        let core = Arc::clone(&core);
+        std::thread::spawn(move || core.dispatch(1, "placeWindow", &place))
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    backend.state.lock().windows[0].bounds = HOME;
+    drop(held);
+    assert!(agent.join().unwrap().is_err());
+    assert_eq!(backend.state.lock().windows[0].bounds, HOME);
 }

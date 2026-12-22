@@ -106,11 +106,14 @@ impl WindowsCore {
         let hwnd = u64::try_from(raw_window_id)
             .map_err(|_| CoreError::invalid("windowId must be a non-negative integer"))?;
 
-        let all = self.agent_windows()?;
-        let _ = self.sync_window_tracking(managed.display_id, &all, managed.bounds);
-        let existing = all.into_iter().find(|w| w.hwnd == hwnd).ok_or_else(|| {
-            CoreError::not_found(format!("window {hwnd} does not exist or is not visible"))
-        })?;
+        let read_window = || {
+            let all = self.agent_windows()?;
+            let _ = self.sync_window_tracking(managed.display_id, &all, managed.bounds);
+            all.into_iter().find(|w| w.hwnd == hwnd).ok_or_else(|| {
+                CoreError::not_found(format!("window {hwnd} does not exist or is not visible"))
+            })
+        };
+        read_window()?;
 
         let guard = self.placement.write();
         if *guard != revision
@@ -124,6 +127,8 @@ impl WindowsCore {
                 "window placement changed during request",
             ));
         }
+        // The user may have moved the window while this waited for the lock.
+        let existing = read_window()?;
         let target = compute_placed_rect(managed.bounds, existing.bounds, &req)?;
 
         // Enforce strict display membership or atomically claim one-shot PID-matched

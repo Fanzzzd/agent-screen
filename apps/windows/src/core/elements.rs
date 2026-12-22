@@ -14,9 +14,9 @@ use base64::Engine as _;
 use parking_lot::RwLockReadGuard;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 const ELEMENT_ACTION_TIMEOUT: Duration = Duration::from_secs(2);
@@ -25,6 +25,8 @@ const ELEMENT_ACTION_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Default)]
 pub(super) struct ElementTable {
     tables: HashMap<(u64, u64), ElementNumbers>,
+    /// The window each running action is for. The action holds the other end.
+    acting: Vec<(u64, Weak<AtomicBool>)>,
 }
 
 impl ElementTable {
@@ -37,6 +39,12 @@ impl ElementTable {
             .get(&(display_id, hwnd))
             .and_then(|numbers| numbers.get(index))
             .cloned()
+    }
+
+    /// Whether an action on `hwnd` is still running, even if its caller stopped waiting.
+    pub(super) fn is_acting(&mut self, hwnd: u64) -> bool {
+        self.acting.retain(|(_, action)| action.strong_count() > 0);
+        self.acting.iter().any(|(window, _)| *window == hwnd)
     }
 
     /// Retire the numbers of windows whose place changes, whichever display read them.
@@ -294,6 +302,8 @@ impl WindowsCore {
         unrestricted: bool,
     ) -> Result<UiaActionOutcome, UiaError> {
         let claimed = Arc::new(AtomicBool::new(false));
+        let acting = (hwnd, Arc::downgrade(&claimed));
+        self.elements.lock().acting.push(acting);
         let (tx, rx) = std::sync::mpsc::channel();
         {
             let (backend, claimed) = (Arc::clone(&self.backend), Arc::clone(&claimed));

@@ -325,6 +325,11 @@ impl HostBackend for SemanticMockBackend {
         }
     }
 
+    fn is_moving(&self, hwnd: u64) -> bool {
+        let st = self.state.lock();
+        st.unresponsive == Some(hwnd) && !st.queued_moves.is_empty()
+    }
+
     fn inspect_window(&self, hwnd: u64) -> Option<WindowInfo> {
         let st = self.state.lock();
         st.windows.iter().find(|w| w.hwnd == hwnd).cloned()

@@ -331,6 +331,19 @@ pub fn return_window(hwnd: u64, target: ScreenRect) -> Result<Placement, WindowE
     }
 }
 
+/// Whether a move `hwnd` was asked for is still running or waiting to run.
+pub fn is_moving(hwnd: u64) -> bool {
+    #[cfg(windows)]
+    {
+        win_impl::is_moving(hwnd)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        false
+    }
+}
+
 /// Move and resize `hwnd` to `target` without activating or stealing keyboard focus.
 /// A window that doesn't respond stays where it is. One that stops responding during the
 /// move is `Queued`.

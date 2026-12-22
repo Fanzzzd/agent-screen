@@ -9,7 +9,7 @@ use crate::win::ccd::{ActiveDisplay, ScreenRect, find_by_target};
 use crate::win::windows::{Placement, WindowInfo, window_belongs_to_display};
 use parking_lot::{Mutex, RwLockWriteGuard};
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub(crate) struct Home {
@@ -169,6 +169,7 @@ impl WindowsCore {
             _ => return Err(CoreError::forbidden("display layout changed")),
         };
         *revision = revision.wrapping_add(1);
+        wait_for_actions(&self.elements, w.hwnd);
         self.elements.lock().retire_windows([w.hwnd]);
         let placed = self
             .backend
@@ -303,9 +304,13 @@ impl WindowsCore {
                 .map_err(|e| CoreError::failed(e.to_string()))?;
             let users = user_displays(&self.registry, active);
             let backend = self.backend.as_ref();
-            let (away, arrived): (HashMap<_, _>, HashMap<_, _>) = returning
-                .into_iter()
-                .partition(|(hwnd, home)| away_from_user(backend, &users, *hwnd, home).is_some());
+            let (away, arrived): (HashMap<_, _>, HashMap<_, _>) =
+                returning.into_iter().partition(|(hwnd, home)| {
+                    let exists = backend.inspect_window(*hwnd);
+                    let moving = backend.is_moving(*hwnd);
+                    exists.is_some_and(|w| same_window(home, &w) && moving)
+                        || away_from_user(backend, &users, *hwnd, home).is_some()
+                });
             let mut reg = self.registry.lock();
             reg.returning.retain(|hwnd, _| !arrived.contains_key(hwnd));
             returning = away;
@@ -353,6 +358,16 @@ fn away_from_user(
     })
 }
 
+/// Let an element action that is still running reach its app before the window moves. An app
+/// that answers runs it at once, and one still busy with it after that shows a dialog and
+/// has taken it. An app that hangs also fails the move.
+fn wait_for_actions(elements: &Mutex<ElementTable>, hwnd: u64) {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while elements.lock().is_acting(hwnd) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Return every window handed to `d` that is not on a User Display.
 pub(super) fn return_windows(
     backend: &dyn HostBackend,
@@ -382,6 +397,7 @@ pub(super) fn return_windows(
                 continue;
             }
         };
+        wait_for_actions(elements, w.hwnd);
         match backend.return_window(w.hwnd, target) {
             Ok(Placement::Queued) => {
                 registry.lock().returning.insert(*hwnd, home.clone());

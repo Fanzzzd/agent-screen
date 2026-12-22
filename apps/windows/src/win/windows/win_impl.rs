@@ -5,10 +5,12 @@ use super::{
     pack_point_lparam,
 };
 use crate::win::ccd::ScreenRect;
+use parking_lot::Mutex;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::ptr::null_mut;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -224,16 +226,6 @@ fn responds(hwnd: HWND) -> bool {
     }
 }
 
-fn window_rect(hwnd: HWND) -> Option<RECT> {
-    let mut rect = RECT::default();
-    // SAFETY: `GetWindowRect` writes into `rect`.
-    (unsafe { GetWindowRect(hwnd, &raw mut rect) } != 0).then_some(rect)
-}
-
-fn same_rect(a: &RECT, b: &RECT) -> bool {
-    (a.left, a.top, a.right, a.bottom) == (b.left, b.top, b.right, b.bottom)
-}
-
 fn to_rect(bounds: ScreenRect) -> RECT {
     RECT {
         left: bounds.x,
@@ -243,9 +235,60 @@ fn to_rect(bounds: ScreenRect) -> RECT {
     }
 }
 
-/// Ask for a move. A synchronous one would wait for the app's handlers without a limit.
-fn queue_bounds(hwnd: HWND, target: ScreenRect) -> Result<(), WindowError> {
-    let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
+type Move = Box<dyn FnOnce() + Send>;
+
+/// The moves each window still has to make, oldest first. A window is here until the
+/// thread that runs its moves is done.
+static MOVES: Mutex<BTreeMap<u64, VecDeque<Move>>> = Mutex::new(BTreeMap::new());
+
+pub(super) fn is_moving(raw_hwnd: u64) -> bool {
+    MOVES.lock().contains_key(&raw_hwnd)
+}
+
+/// Run `step` after the window's earlier moves, and wait up to `patience` for it. A move
+/// runs the app's handlers, which may never return, so it gets a thread. `SetWindowPlacement`
+/// has no usable alternative: a minimized window ignores `WPF_ASYNCWINDOWPLACEMENT`.
+fn move_in_order(
+    raw_hwnd: u64,
+    patience: Duration,
+    step: impl FnOnce() -> Result<(), WindowError> + Send + 'static,
+) -> Result<Placement, WindowError> {
+    let (done, result) = mpsc::channel();
+    let step: Move = Box::new(move || {
+        done.send(step()).ok();
+    });
+    {
+        let mut moves = MOVES.lock();
+        if let Some(waiting) = moves.get_mut(&raw_hwnd) {
+            waiting.push_back(step);
+        } else {
+            moves.insert(raw_hwnd, VecDeque::from([step]));
+            std::thread::spawn(move || run_moves(raw_hwnd));
+        }
+    }
+    match result.recv_timeout(patience) {
+        Ok(moved) => moved.map(|()| Placement::Done),
+        Err(_) => Ok(Placement::Queued),
+    }
+}
+
+fn run_moves(raw_hwnd: u64) {
+    loop {
+        let step = {
+            let mut moves = MOVES.lock();
+            let Some(step) = moves.get_mut(&raw_hwnd).and_then(VecDeque::pop_front) else {
+                moves.remove(&raw_hwnd);
+                return;
+            };
+            step
+        };
+        step();
+    }
+}
+
+fn set_bounds(raw_hwnd: u64, target: ScreenRect, extra_flags: u32) -> Result<(), WindowError> {
+    let hwnd = decode_hwnd(raw_hwnd)?;
+    let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | extra_flags;
     // SAFETY: `hwnd` was validated by `IsWindow`; `SWP_NOACTIVATE` prevents focus steal.
     let ok = unsafe {
         SetWindowPos(
@@ -264,47 +307,17 @@ fn queue_bounds(hwnd: HWND, target: ScreenRect) -> Result<(), WindowError> {
     Ok(())
 }
 
-/// Wait for a queued move. An app that keeps answering but never `moved` turned it down.
-fn wait_for_move(hwnd: HWND, moved: impl Fn() -> bool) -> Placement {
-    let deadline = Instant::now() + MOVE_TIMEOUT;
-    while !moved() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    if responds(hwnd) {
-        Placement::Done
-    } else {
-        Placement::Queued
-    }
-}
-
-fn set_bounds(hwnd: HWND, target: ScreenRect) -> Result<Placement, WindowError> {
-    let before = window_rect(hwnd);
-    let wanted = to_rect(target);
-    let arrived = || window_rect(hwnd).is_some_and(|now| same_rect(&now, &wanted));
-    queue_bounds(hwnd, target)?;
-    let placement = wait_for_move(hwnd, || {
-        arrived()
-            || match (before, window_rect(hwnd)) {
-                (Some(before), Some(now)) => !same_rect(&before, &now),
-                _ => true,
-            }
-    });
-    Ok(if arrived() {
-        Placement::Done
-    } else {
-        placement
-    })
-}
-
 pub(super) fn place_window_no_activate(
     raw_hwnd: u64,
     target: ScreenRect,
 ) -> Result<Placement, WindowError> {
     let hwnd = decode_hwnd(raw_hwnd)?;
-    if !responds(hwnd) {
+    if is_moving(raw_hwnd) || !responds(hwnd) {
         return Err(WindowError::Unresponsive(raw_hwnd));
     }
-    set_bounds(hwnd, target)
+    move_in_order(raw_hwnd, MOVE_TIMEOUT, move || {
+        set_bounds(raw_hwnd, target, 0)
+    })
 }
 
 fn apply_placement(
@@ -320,36 +333,24 @@ fn apply_placement(
     Ok(())
 }
 
-/// Apply `shows` in order. A minimized window ignores `WPF_ASYNCWINDOWPLACEMENT`, so a
-/// thread waits for the app instead.
-fn place_on_thread(
-    hwnd: HWND,
-    mut placement: WINDOWPLACEMENT,
-    shows: &'static [i32],
-) -> Result<Placement, WindowError> {
-    let (done, result) = mpsc::channel();
-    let raw = hwnd as usize;
-    std::thread::spawn(move || {
-        let placed = shows
-            .iter()
-            .try_for_each(|show| apply_placement(raw as HWND, &mut placement, *show));
-        done.send(placed).ok();
-    });
-    match result.recv_timeout(MOVE_TIMEOUT) {
-        Ok(placed) => placed.map(|()| Placement::Done),
-        Err(_) => Ok(Placement::Queued),
+pub(super) fn return_window(raw_hwnd: u64, target: ScreenRect) -> Result<Placement, WindowError> {
+    let hwnd = decode_hwnd(raw_hwnd)?;
+    let ready = responds(hwnd);
+    // SAFETY: Standard read-only iconic check.
+    if !ready && !is_moving(raw_hwnd) && unsafe { IsIconic(hwnd) } == 0 {
+        // Windows keeps this request even if Agent Screen quits before the app answers.
+        set_bounds(raw_hwnd, target, SWP_ASYNCWINDOWPOS)?;
+        return Ok(Placement::Queued);
     }
+    let patience = if ready { MOVE_TIMEOUT } else { Duration::ZERO };
+    move_in_order(raw_hwnd, patience, move || move_home(raw_hwnd, target))
 }
 
-pub(super) fn return_window(raw_hwnd: u64, target: ScreenRect) -> Result<Placement, WindowError> {
+fn move_home(raw_hwnd: u64, target: ScreenRect) -> Result<(), WindowError> {
     let hwnd = decode_hwnd(raw_hwnd)?;
     // SAFETY: Standard read-only iconic check.
     if unsafe { IsIconic(hwnd) } == 0 {
-        if responds(hwnd) {
-            return set_bounds(hwnd, target);
-        }
-        queue_bounds(hwnd, target)?;
-        return Ok(Placement::Queued);
+        return set_bounds(raw_hwnd, target, 0);
     }
     let mut placement = window_placement(hwnd)?;
     let normal = to_rect(target);
@@ -357,12 +358,13 @@ pub(super) fn return_window(raw_hwnd: u64, target: ScreenRect) -> Result<Placeme
     placement.rcNormalPosition = shifted(normal, (-dx, -dy));
     // SAFETY: Standard read-only visibility check.
     if unsafe { IsWindowVisible(hwnd) } == 0 {
-        return place_on_thread(hwnd, placement, &[SW_HIDE]);
+        return apply_placement(hwnd, &mut placement, SW_HIDE);
     }
     // Windows ties a minimized window to the monitor it was last shown on. When that
     // monitor goes away, Windows restores the window at its old position there, unless
     // the window was shown elsewhere first.
-    place_on_thread(hwnd, placement, &[SW_SHOWNOACTIVATE, SW_SHOWMINNOACTIVE])
+    apply_placement(hwnd, &mut placement, SW_SHOWNOACTIVATE)?;
+    apply_placement(hwnd, &mut placement, SW_SHOWMINNOACTIVE)
 }
 
 pub(super) fn post_click_screen(

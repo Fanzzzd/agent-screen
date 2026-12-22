@@ -213,6 +213,10 @@ impl HostBackend for MockBackend {
         Ok(snapshot)
     }
 
+    fn is_moving(&self, _hwnd: u64) -> bool {
+        false
+    }
+
     fn inspect_window(&self, hwnd: u64) -> Option<WindowInfo> {
         self.list_windows()
             .ok()?
