@@ -5,7 +5,10 @@
 //! real input event.
 
 mod actions;
+mod baseline;
 mod direct;
+
+pub(crate) use baseline::{Baseline, Location};
 
 use crate::mac::armed_hold::LoanGate;
 use crate::mac::real_input::{self, Outcome};

@@ -1,5 +1,7 @@
-//! Keeps a placed window on its Agent Display while other layouts settle.
+//! Keeps a window on its Agent Display while other layouts settle, after a
+//! placement or a real input gesture.
 
+use super::gesture::{Gesture, Latest};
 use super::{MoveAuth, ReopenCheck, held, place_once_for_lifetime};
 use crate::control::agent::windows::reopen::{
     forget_reopened_for_pid, forget_reopened_if_token, keep_reopened_with_user,
@@ -7,10 +9,12 @@ use crate::control::agent::windows::reopen::{
 };
 use crate::control::off;
 use crate::core::Core;
+use crate::loan::Baseline;
 use crate::mac::{cg, windows};
 use crate::model::{DisplayId, WindowTarget};
-use gpui::{AsyncApp, Entity};
-use std::time::Duration;
+use agent_screen_model::containment::{End, Policy, Sight, Step, Watch};
+use gpui::{App, AsyncApp, Entity};
+use std::time::{Duration, Instant};
 
 /// Watch a window just placed for 3 s more, and place it again if it leaves
 /// the display. AeroSpace files a window that opened on the user's screen in
@@ -44,18 +48,64 @@ pub(in crate::control::agent) fn guard_placed_with(
         reopen_token,
         initial,
         expected_serial,
+        gesture: None,
     };
     cx.spawn(async move |cx: &mut AsyncApp| guard.watch(cx).await)
         .detach();
 }
 
-enum Look {
-    /// No longer ours, or gone: the watch ends.
-    Over,
-    /// Where it should be, or not ours to move now.
-    Fine,
-    /// On the user's screen.
-    Left,
+/// Watch the windows real input `request` went to for 3 s, and put back
+/// one that leaves the display because of it, as when a click makes an app
+/// resize its window onto the user's screen. The user's first touch of the
+/// mouse or keyboard ends the watch, and the window stays where it is.
+/// Without a `baseline`, no input went out or it was the user's own window.
+pub(crate) fn guard_after_real_input(
+    core: &Entity<Core>,
+    request: u64,
+    baseline: Option<Baseline>,
+    cx: &mut App,
+) {
+    let Some(baseline) = baseline else {
+        return;
+    };
+    let (id, still) = (baseline.display, baseline.still);
+    for (target, before) in baseline.windows {
+        let Some((initial, expected_serial, recorded)) = core
+            .read(cx)
+            .displays
+            .get(id)
+            .filter(|d| d.is_live())
+            .map(|d| {
+                let window = target.window_id;
+                (
+                    (d.kind, d.lifetime),
+                    d.record_serial(window),
+                    d.records.contains_key(&window),
+                )
+            })
+        else {
+            return;
+        };
+        let guard = Guard {
+            core: core.clone(),
+            target,
+            id,
+            move_auth: Some(MoveAuth::RealInput(still)),
+            request_seq: None,
+            reopen_token: None,
+            initial,
+            expected_serial,
+            gesture: Some(Gesture {
+                request,
+                before,
+                recorded,
+                latest: Latest::begin(target.window_id, request),
+                since: Instant::now(),
+            }),
+        };
+        cx.spawn(async move |cx: &mut AsyncApp| guard.watch(cx).await)
+            .detach();
+    }
 }
 
 struct Guard {
@@ -67,6 +117,8 @@ struct Guard {
     reopen_token: Option<u64>,
     initial: (crate::model::DisplayKind, u64),
     expected_serial: Option<u64>,
+    /// The real input this watch follows. None after a placement.
+    gesture: Option<Gesture>,
 }
 
 impl Guard {
@@ -81,11 +133,15 @@ impl Guard {
         {
             return (false, false);
         }
+        let recorded = self.gesture.as_ref().is_none_or(|g| g.recorded);
+        if self.gesture.as_ref().is_some_and(|g| !g.latest.holds()) {
+            return (false, false);
+        }
         c.displays.get(id).map_or((false, false), |d| {
             let live = (d.kind, d.lifetime) == self.initial
                 && d.is_live()
                 && !d.is_handing_over(target.window_id)
-                && d.records.contains_key(&target.window_id)
+                && d.records.contains_key(&target.window_id) == recorded
                 && d.record_serial(target.window_id) == self.expected_serial
                 && !d.returned.contains(&target.window_id)
                 && self
@@ -100,40 +156,94 @@ impl Guard {
     }
 
     async fn watch(&self, cx: &mut AsyncApp) {
-        // 3 s of looking, not counting while displays change, up to 10 s.
-        let mut looks = 0;
-        for _ in 0..40 {
-            if looks == 12 {
-                return;
+        let mut watch = Watch::new(if self.gesture.is_some() {
+            Policy::RealInput
+        } else {
+            Policy::Placement
+        });
+        while let Some(wait) = watch.next_look() {
+            if !wait.is_zero() {
+                cx.background_executor().timer(wait).await;
             }
-            cx.background_executor()
-                .timer(Duration::from_millis(250))
-                .await;
-            // While another display comes or goes, this one moves and its
-            // windows follow a moment apart: the window only seems to have
-            // left. Putting it back then would put it on another display.
-            if cg::displays_changed_within(Duration::from_millis(1000)) {
-                continue;
+            let sight = self.look(cx).await;
+            let end = match watch.step(sight, self.user_still(cx).await) {
+                Step::Wait => continue,
+                Step::PutBack => {
+                    if let Some(gesture) = &self.gesture {
+                        if !gesture.recorded {
+                            gesture.log_escape(self.target, "unrecorded", cx).await;
+                            return;
+                        }
+                        let action = format!("put_back_{}", watch.put_backs());
+                        gesture.log_escape(self.target, &action, cx).await;
+                    }
+                    match self.put_back(cx).await {
+                        Some(end) => end,
+                        None => continue,
+                    }
+                }
+                Step::End(end) => end,
+            };
+            if sight == Sight::Away {
+                self.leave_with_user(end, cx).await;
             }
-            looks += 1;
-            match self.look(cx).await {
-                Look::Over => return,
-                Look::Fine => continue,
-                Look::Left => {}
-            }
-            if !held(self.target, self.id, cx).await && self.put_back(cx).await {
-                return;
-            }
+            return;
         }
     }
 
-    async fn look(&self, cx: &mut AsyncApp) -> Look {
+    async fn user_still(&self, cx: &AsyncApp) -> bool {
+        let Some(MoveAuth::RealInput(_)) = &self.move_auth else {
+            return true;
+        };
+        self.may_move(cx).await
+    }
+
+    async fn may_move(&self, cx: &AsyncApp) -> bool {
+        let Some(auth) = self.move_auth.clone() else {
+            return true;
+        };
+        let window = self.target.window_id;
+        off(cx, move || auth.allowed_now(window)).await
+    }
+
+    /// Real input's window is off its display for good: it stays there as a
+    /// stray, so a later regather doesn't pull it from under the user.
+    async fn leave_with_user(&self, end: End, cx: &mut AsyncApp) {
+        let action = match end {
+            End::UserActed => "left_user_acted",
+            End::KeepsLeaving => "left_keeps_leaving",
+            End::Settled | End::NotOurs | End::Takeover => return,
+        };
+        let Some(gesture) = &self.gesture else {
+            return;
+        };
+        let (id, window) = (self.id, self.target.window_id);
+        let ours = self.core.update(cx, |c, cx| {
+            let ours = self.still_ours(c);
+            if ours {
+                c.displays.mark_left_on(id, window, true);
+                cx.notify();
+            }
+            ours
+        });
+        if ours {
+            gesture.log_escape(self.target, action, cx).await;
+        }
+    }
+
+    async fn look(&self, cx: &mut AsyncApp) -> Sight {
+        // While another display comes or goes, this one moves and its
+        // windows follow a moment apart: the window only seems to have
+        // left. Putting it back then would put it on another display.
+        if cg::displays_changed_within(Duration::from_millis(1000)) {
+            return Sight::DisplaysChanging;
+        }
         let (target, reopen_token) = (self.target, self.reopen_token);
         // Ended, replaced, taken back by the user, superseded by a newer
         // placement/Hand Over, or closed: no longer ours to keep.
         let (same_live_recorded, in_takeover) = self.core.read_with(cx, |c, _| self.ownership(c));
         if !same_live_recorded {
-            return Look::Over;
+            return Sight::Gone;
         }
         // Match both numeric window ID AND PID so a recycled window ID
         // belonging to another process is never mistaken for `target` (#413).
@@ -153,10 +263,10 @@ impl Guard {
                     forget_reopened_for_pid(target);
                 }
             }
-            return Look::Over;
+            return Sight::Gone;
         }
         if in_takeover {
-            return Look::Fine;
+            return Sight::Takeover;
         }
         // Displays move as others come and go, and their windows a
         // moment apart, so a window may seem to sit on the display next
@@ -170,17 +280,22 @@ impl Guard {
             )
         })
         .await;
-        if on_virtual && !aerospace_tiles {
-            Look::Fine
+        // After real input only the frame counts: asking AeroSpace at every
+        // look costs a process, and a failed answer would read as an escape.
+        if (on_virtual && (!aerospace_tiles || self.gesture.is_some()))
+            || held(target, self.id, cx).await
+        {
+            Sight::Home
         } else {
-            Look::Left
+            Sight::Away
         }
     }
 
-    async fn put_back(&self, cx: &mut AsyncApp) -> bool {
+    /// Put the window back. Some when the watch is over instead.
+    async fn put_back(&self, cx: &mut AsyncApp) -> Option<End> {
         let (target, id) = (self.target, self.id);
         if !self.core.read_with(cx, |c, _| self.still_ours(c)) {
-            return false;
+            return None;
         }
         let Some(now) = off(cx, move || {
             windows::find(target.window_id)
@@ -189,31 +304,30 @@ impl Guard {
         })
         .await
         else {
-            return true;
+            return Some(End::NotOurs);
         };
         if !self.core.read_with(cx, |c, _| self.still_ours(c)) {
-            return false;
+            return None;
         }
-        if let Some(auth) = self.move_auth.clone() {
-            let allowed = off(cx, move || auth.allowed_now(target.window_id)).await;
-            if !allowed {
-                return true;
-            }
-            if !self.core.read_with(cx, |c, _| self.still_ours(c)) {
-                return false;
-            }
+        if !self.may_move(cx).await {
+            return Some(End::UserActed);
+        }
+        if !self.core.read_with(cx, |c, _| self.still_ours(c)) {
+            return None;
         }
         // A reopened window the user has since activated or used stays
         // with them, and stops being this display's.
         if let Some(tok) = self.reopen_token
             && off(cx, move || reopened_user_took_for(target, Some(tok))).await
         {
-            return self.keep_with_user(cx);
+            return self.keep_with_user(cx).then_some(End::NotOurs);
         }
-        tracing::info!(
-            "window {} left display {id} after placing, for {now:?}; placing again",
-            target.window_id,
-        );
+        if self.gesture.is_none() {
+            tracing::info!(
+                "window {} left display {id} after placing, for {now:?}; placing again",
+                target.window_id,
+            );
+        }
         let w = target.window_id;
         let token = self.core.update(cx, |c, _| c.displays.turns.placing(w));
         let placed = place_once_for_lifetime(
@@ -234,15 +348,21 @@ impl Guard {
         .await;
         self.core
             .update(cx, |c, _| c.displays.turns.placed(w, token));
+        if let Err(why) = &placed
+            && self.gesture.is_some()
+        {
+            tracing::info!("window {w} could not go back to display {id} after real input: {why}");
+        }
         if placed.is_err()
             && let Some(tok) = self.reopen_token
-        {
-            return off(cx, move || {
+            && off(cx, move || {
                 !reopened_can_return(target, tok) || reopened_user_took_for(target, Some(tok))
             })
-            .await;
+            .await
+        {
+            return Some(End::NotOurs);
         }
-        false
+        None
     }
 
     /// Checks the live location and commits `keep_reopened_with_user`

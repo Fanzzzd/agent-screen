@@ -278,6 +278,59 @@ pub(crate) fn observer_token() -> Option<ObserverToken> {
     token
 }
 
+/// Proof that the user touched nothing since `capture`. Without a watching
+/// observer it never holds, so an unseen touch cannot pass for stillness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UserStill {
+    pub(super) token: Option<ObserverToken>,
+    pub(super) input_seq: u64,
+    pub(super) emergency_seq: u64,
+}
+
+impl UserStill {
+    /// Makes a WindowServer call.
+    pub(crate) fn capture() -> Self {
+        Self {
+            input_seq: user_input_seq(),
+            emergency_seq: crate::mac::armed_hold::emergency_seq(),
+            token: observer_token(),
+        }
+    }
+
+    /// Whether no input, observer outage or emergency unlock came since
+    /// `capture`. Makes a WindowServer call.
+    pub(crate) fn holds(&self) -> bool {
+        self.holds_with(
+            observer_token,
+            user_input_seq,
+            crate::mac::armed_hold::emergency_seq,
+        )
+    }
+
+    /// Whether no input or observer outage came since `capture`, an
+    /// emergency unlock aside. Makes a WindowServer call.
+    pub(super) fn untouched(&self) -> bool {
+        self.untouched_with(observer_token, user_input_seq)
+    }
+
+    pub(super) fn holds_with(
+        &self,
+        token: impl FnOnce() -> Option<ObserverToken>,
+        input_seq: impl FnOnce() -> u64,
+        emergency_seq: impl FnOnce() -> u64,
+    ) -> bool {
+        self.untouched_with(token, input_seq) && self.emergency_seq == emergency_seq()
+    }
+
+    fn untouched_with(
+        &self,
+        token: impl FnOnce() -> Option<ObserverToken>,
+        input_seq: impl FnOnce() -> u64,
+    ) -> bool {
+        self.token.is_some() && self.token == token() && self.input_seq == input_seq()
+    }
+}
+
 /// The tap's port, retained, so the WindowServer call doesn't hold `TAP`'s
 /// lock, which `recover_observer` takes on the main thread.
 fn tap_port() -> Option<CFRetained<CFMachPort>> {

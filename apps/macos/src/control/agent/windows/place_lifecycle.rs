@@ -1,7 +1,9 @@
 //! Validates claims and keeps placed windows on the right Agent Display.
 
+mod gesture;
 mod guard;
 
+pub(crate) use guard::guard_after_real_input;
 pub(in crate::control::agent) use guard::guard_placed_with;
 
 use super::super::access::request::same_lifetime_in;
@@ -37,6 +39,9 @@ pub(in crate::control::agent) enum MoveAuth {
     /// (checks revocation, original display lifetime, deadline, forwarder stop,
     /// live process identity, and optional user activity).
     Launch(crate::mac::catch::MoveGuard),
+    /// Containment after real input: only while the user has touched nothing
+    /// since before the gesture.
+    RealInput(crate::mac::real_input::UserStill),
 }
 
 impl MoveAuth {
@@ -63,6 +68,11 @@ impl MoveAuth {
                 crate::autonomy::unrestricted() || !crate::autonomy::is_protected_raw(b.as_deref())
             }
             Self::Launch(guard) => guard(),
+            Self::RealInput(still) => {
+                crate::mac::activity::session_pause().is_none()
+                    && !crate::mac::real_input::user_button_down()
+                    && still.holds()
+            }
         }
     }
 }
@@ -279,6 +289,13 @@ fn regression_529_a_superseded_placement_is_not_a_display_end() {
             "the window moved meanwhile"
         );
     }
+}
+
+#[test]
+fn a_window_never_goes_back_after_real_input_the_observer_did_not_watch() {
+    assert_eq!(crate::mac::real_input::observer_token(), None);
+    let still = crate::mac::real_input::UserStill::capture();
+    assert!(!MoveAuth::RealInput(still).allowed_now(10192));
 }
 
 struct ReturnedReopen {

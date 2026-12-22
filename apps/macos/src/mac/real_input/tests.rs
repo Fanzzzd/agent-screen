@@ -3,7 +3,7 @@ use super::observer::{
     ObserverState, note_user_input, noted_here, now_us, observe_tap_event, observed_idle,
     observer_token_with, user_input_seq, vouched_check,
 };
-use super::{TAG, observer_user_idle, user_event};
+use super::{ObserverToken, TAG, UserStill, observer_user_idle, user_event};
 use agent_screen_model::app_turn::What;
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEvent, CGEventField, CGEventType, CGMouseButton};
@@ -332,6 +332,52 @@ fn timestamped_user_buttons_ignore_older_out_of_order_events() {
     state.on_delivered_at(slot4_up, up4, t(500));
     assert_eq!(state.snapshot().delivered, 0);
     assert_eq!(state.snapshot().held, 0);
+}
+
+#[test]
+fn stillness_ends_with_input_an_outage_or_an_emergency_unlock() {
+    let token = ObserverToken::for_test(3);
+    let still = UserStill {
+        token: Some(token),
+        input_seq: 10,
+        emergency_seq: 2,
+    };
+    let holds = |token, input, emergency| still.holds_with(|| token, || input, || emergency);
+    assert!(holds(Some(token), 10, 2));
+    assert!(!holds(Some(token), 11, 2), "the user touched something");
+    assert!(
+        !holds(Some(ObserverToken::for_test(5)), 10, 2),
+        "the tap restarted"
+    );
+    assert!(!holds(None, 10, 2), "the tap is down");
+    assert!(!holds(Some(token), 10, 3), "the user stopped the agent");
+}
+
+#[test]
+fn stillness_never_holds_when_no_observer_watched_at_its_start() {
+    let still = UserStill {
+        token: None,
+        input_seq: 10,
+        emergency_seq: 2,
+    };
+    assert!(!still.holds_with(|| None, || 10, || 2));
+    assert!(!still.holds_with(|| Some(ObserverToken::for_test(3)), || 10, || 2));
+}
+
+#[test]
+fn a_touch_during_the_live_tap_check_ends_stillness() {
+    let token = ObserverToken::for_test(3);
+    let still = UserStill {
+        token: Some(token),
+        input_seq: 10,
+        emergency_seq: 2,
+    };
+    let input = std::cell::Cell::new(10);
+    let during_check = || {
+        input.set(11);
+        Some(token)
+    };
+    assert!(!still.holds_with(during_check, || input.get(), || 2));
 }
 
 #[test]

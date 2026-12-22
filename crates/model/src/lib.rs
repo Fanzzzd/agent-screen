@@ -28,6 +28,7 @@ pub mod card;
 pub mod catch_workers;
 pub mod claims;
 pub mod connect_policy;
+pub mod containment;
 pub mod continuous_corner;
 pub mod crash;
 pub mod cursor_guard;

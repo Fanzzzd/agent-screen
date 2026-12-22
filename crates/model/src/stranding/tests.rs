@@ -458,6 +458,29 @@ fn held_reads_records_and_the_transit_display_from_real_displays() {
     assert!(due.contains(&153_103));
 }
 
+#[test]
+fn a_recorded_window_that_left_after_real_input_keeps_its_claim_past_the_grace() {
+    use crate::model::{Origin, WindowTarget};
+    let (claims, screens) = incident();
+    let mut displays: Displays<()> = Displays::default();
+    displays.add(735, "d735".into(), (1280.0, 800.0), None, ());
+    let target = WindowTarget {
+        pid: PID,
+        window_id: 2028,
+    };
+    displays.claim_on(735, target, Origin::Launched, None);
+    let on_built_in = |_| Some((PID, rect(100.0, 100.0, 400.0, 300.0)));
+    let start = crate::test_instant();
+    let mut strandings = Strandings::new();
+    for (secs, left) in [(0, false), (4, false), (8, true), (12, true)] {
+        displays.mark_left_on(735, 2028, left);
+        let seen = stranded(&claims, &Held::of(&displays), on_built_in, &screens);
+        let now = start + Duration::from_secs(secs);
+        let due = ids(&strandings.due(1, &seen, now, GRACE));
+        assert!(!due.contains(&2028), "at {secs} s, left {left}");
+    }
+}
+
 /// Where `return_to` sends a window, by display.
 #[derive(Debug, PartialEq)]
 enum To {

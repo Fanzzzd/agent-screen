@@ -597,7 +597,7 @@ impl Shell {
             .request(id)
             .is_some_and(|r| r.each && r.approved);
         cx.spawn(async move |this, cx| {
-            let (outcome, popup) = cx
+            let (outcome, popup, baseline) = cx
                 .background_executor()
                 .spawn(async move {
                     struct Unbind(crate::mac::armed_hold::LockId);
@@ -612,8 +612,9 @@ impl Shell {
                     // is never detached while the loan waits for one.
                     let turns = match crate::loan::take_turns(display, &plan, auth) {
                         Ok(turns) => turns,
-                        Err(outcome) => return (outcome, None),
+                        Err(outcome) => return (outcome, None, None),
                     };
+                    let baseline = crate::loan::Baseline::read(display, &plan);
                     let run = || {
                         let before = clicks.map(|pid| (pid, crate::mac::popups::before()));
                         let outcome = crate::loan::execute(display, plan, auth, user_allowed);
@@ -626,13 +627,14 @@ impl Shell {
                             });
                         (outcome, popup)
                     };
-                    crate::loan::run_gated(
+                    let (outcome, popup) = crate::loan::run_gated(
                         auth,
                         detach,
                         || real_input::detach_mouse_if(|| auth.valid()),
                         run,
                     )
-                    .unwrap_or_else(|why| (Outcome::Refused(why), None))
+                    .unwrap_or_else(|why| (Outcome::Refused(why), None));
+                    (outcome, popup, baseline)
                 })
                 .await;
             this.update(cx, |shell, cx| {
@@ -645,6 +647,8 @@ impl Shell {
                 } else {
                     tracing::info!("input queue: request {id} completed");
                 }
+                let watched = baseline.filter(|_| sent);
+                crate::control::agent::guard_after_real_input(&shell.core, id, watched, cx);
                 let emergency_stopped = shell.grant_emergency_stopped();
                 let held = shell.core.update(cx, |core, cx| {
                     if emergency_stopped && core.input_queue.queue.grant().is_some() {
