@@ -4,12 +4,14 @@
 use super::{CoreError, ManagedDisplay, WindowsCore, parse_request};
 use crate::win::ccd::ScreenRect;
 use crate::win::uia::{
-    ElementNumbers, UiaAction, UiaActionOutcome, UiaElementEntry, UiaError, render_uia_read,
+    ElementNumbers, UiaAction, UiaActionOutcome, UiaElementEntry, UiaError, UiaTreeRead,
+    render_uia_read,
 };
 use crate::win::windows::{MouseButton, WindowInfo, window_belongs_to_display};
 use agent_screen_mcp::protocol::{ElementActionRequest, WindowStateRequest};
 use agent_screen_model::tree::Scope;
 use base64::Engine as _;
+use parking_lot::RwLockReadGuard;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
@@ -69,6 +71,13 @@ fn element_center_display_local(
     Some((cx, cy))
 }
 
+type PlacedRead<'a> = (
+    UiaTreeRead,
+    ManagedDisplay,
+    WindowInfo,
+    RwLockReadGuard<'a, u64>,
+);
+
 impl WindowsCore {
     fn resolve_display_window(
         &self,
@@ -94,34 +103,49 @@ impl WindowsCore {
         Ok(win)
     }
 
+    /// Read a window that stayed where it was throughout. The slow read runs without the
+    /// placement lock, so an app that hangs never delays the user's Take Back.
+    fn read_placed_window(
+        &self,
+        connection: u64,
+        req: &WindowStateRequest,
+    ) -> Result<PlacedRead<'_>, CoreError> {
+        for _ in 0..3 {
+            let revision = *self.placement.read();
+            let managed = self.live_owned_display(connection, req.display_id)?;
+            let win = self.resolve_display_window(&managed, req.window_id)?;
+            let policy = self.check_target_policy(win.pid)?;
+            if policy.blocks_background() {
+                return Err(CoreError::forbidden(
+                    "window belongs to a Protected App; enable unrestricted mode to inspect its UI Automation tree",
+                ));
+            }
+
+            let uia_read = self
+                .backend
+                .read_window_uia_tree(win.hwnd)
+                .map_err(map_uia_error)?;
+            let placement = self.placement.read();
+            if *placement == revision {
+                return Ok((uia_read, managed, win, placement));
+            }
+        }
+        Err(CoreError::failed(
+            "windows kept moving during the read; try again",
+        ))
+    }
+
     pub(super) fn handle_window_state(
         &self,
         connection: u64,
         params: &Map<String, Value>,
     ) -> Result<Map<String, Value>, CoreError> {
         let req: WindowStateRequest = parse_request(params)?;
-        let managed = self.live_owned_display(connection, req.display_id)?;
-        let win = self.resolve_display_window(&managed, req.window_id)?;
-        let policy = self.check_target_policy(win.pid)?;
-        if policy.blocks_background() {
-            return Err(CoreError::forbidden(
-                "window belongs to a Protected App; enable unrestricted mode to inspect its UI Automation tree",
-            ));
-        }
-
-        let uia_read = self
-            .backend
-            .read_window_uia_tree(win.hwnd)
-            .map_err(map_uia_error)?;
-
+        let (uia_read, managed, win, _placement) = self.read_placed_window(connection, &req)?;
         let scope = Scope {
             root: req.root,
             max_depth: req.max_depth,
         };
-        // The user may have taken the window back during the read, which then stays with them.
-        let _placement = self.placement.read();
-        let managed = self.live_owned_display(connection, req.display_id)?;
-        let win = self.resolve_display_window(&managed, req.window_id)?;
         let snapshot = {
             let mut tables = self.elements.lock();
             let numbers = tables.entry_mut(managed.display_id, win.hwnd);

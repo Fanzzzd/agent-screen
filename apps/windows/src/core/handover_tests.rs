@@ -7,7 +7,7 @@ use crate::win::ccd::ScreenRect;
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
@@ -282,16 +282,28 @@ fn a_window_returned_to_another_agent_display_keeps_the_display_open() {
     assert!(core.registry.lock().displays.contains_key(&id));
 }
 
-#[test]
-fn reading_a_window_ends_when_the_user_takes_it_back() {
+struct Interrupted {
+    answer: Result<Map<String, Value>, super::CoreError>,
+    reads: usize,
+    backend: Arc<SemanticMockBackend>,
+    core: Arc<WindowsCore>,
+    id: u64,
+}
+
+/// Pause an agent's window read while `during` moves the window, then return its answer
+/// and how often the window was read.
+fn read_during(during: impl FnOnce(&WindowsCore, u64)) -> Interrupted {
     let (backend, core, id) = given_window();
-    let choice = core
-        .transfer_candidates(id, Transfer::TakeBack)
-        .unwrap()
-        .remove(0);
-    let hwnd = choice.hwnd;
-    let (hook, entered, release) = pause_once();
-    backend.state.lock().read_tree_hook = Some(hook);
+    let hwnd = backend.state.lock().windows[0].hwnd;
+    let (pause, entered, release) = pause_once();
+    let reads = Arc::new(AtomicUsize::new(0));
+    backend.state.lock().read_tree_hook = Some(Arc::new({
+        let reads = Arc::clone(&reads);
+        move || {
+            reads.fetch_add(1, Ordering::SeqCst);
+            pause();
+        }
+    }));
     let reading = std::thread::spawn({
         let core = Arc::clone(&core);
         move || {
@@ -300,13 +312,51 @@ fn reading_a_window_ends_when_the_user_takes_it_back() {
         }
     });
     entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    during(&core, id);
+    release.send(()).unwrap();
+    let answer = reading.join().unwrap();
+    Interrupted {
+        answer,
+        reads: reads.load(Ordering::SeqCst),
+        backend,
+        core,
+        id,
+    }
+}
+
+fn take_back(core: &WindowsCore, id: u64) {
+    let choice = core
+        .transfer_candidates(id, Transfer::TakeBack)
+        .unwrap()
+        .remove(0);
     core.transfer_window(id, Transfer::TakeBack, &choice)
         .unwrap();
-    release.send(()).unwrap();
-    assert_eq!(reading.join().unwrap().unwrap_err().code, "not_found");
+}
+
+#[test]
+fn reading_a_window_ends_when_the_user_takes_it_back() {
+    let Interrupted {
+        answer,
+        backend,
+        core,
+        id,
+        ..
+    } = read_during(take_back);
+    assert_eq!(answer.unwrap_err().code, "not_found");
+    let hwnd = backend.state.lock().windows[0].hwnd;
     let press = map(json!({"displayId": id, "windowId": hwnd, "element": 1, "action": "press"}));
     assert!(core.dispatch(1, "elementAction", &press).is_err());
     assert!(backend.state.lock().uia_actions.is_empty());
+}
+
+#[test]
+fn a_window_that_was_with_the_user_meanwhile_is_read_again() {
+    let Interrupted { answer, reads, .. } = read_during(|core, id| {
+        take_back(core, id);
+        give(core, id).unwrap();
+    });
+    answer.unwrap();
+    assert_eq!(reads, 2);
 }
 
 #[test]
