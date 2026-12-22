@@ -264,6 +264,7 @@ pub const SCRIPTS: &[Script] = &[
     script("chrometakeover", &[Browser, Takeover], Full, Real, 2).hands_off(),
     script("claims", &[Windows], Full, Hook, 1).hands_off(),
     script("closetwindow", &[WindowAccess, Windows], Full, Hook, 1).hands_off(),
+    script("clickescape", &[InputQueue, Windows], Full, Real, 1).hands_off(),
     script("coldflash", &[Windows, Browser], Full, Agent, 1).hands_off(),
     script("compactstate", &[Elements], Core, Agent, 1),
     script("control", &[Takeover], Full, Hook, 1).no_app().manual(NEEDS_APP),

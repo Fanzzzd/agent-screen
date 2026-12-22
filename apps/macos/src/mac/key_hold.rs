@@ -659,6 +659,7 @@ unsafe extern "C-unwind" fn seen(
                 ) =>
         {
             drop(state);
+            super::real_input::note_user_activity();
             tracing::info!("autonomy: the Stop chord, during a key hold");
             dispatch2::DispatchQueue::main()
                 .exec_async(|| super::native::send(super::native::Native::StopChord));

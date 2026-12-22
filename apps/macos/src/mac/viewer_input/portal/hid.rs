@@ -122,6 +122,7 @@ pub(in crate::mac::viewer_input) fn handle_hid_event(
     capture: Capture,
     probe: &mut HitTest,
 ) -> Option<bool> {
+    real_input::note_user_activity();
     if super::reconcile_after_panic() {
         return Some(true);
     }

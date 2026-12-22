@@ -378,6 +378,8 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/omniwm_claims.rs", &[Displays, Windows]),
     ("crates/model/src/omniwm_claims/**", &[Displays, Windows]),
     ("crates/model/src/connect_policy.rs", &[Displays]),
+    ("crates/model/src/containment.rs", &[InputQueue, Windows]),
+    ("crates/model/src/containment/**", &[InputQueue, Windows]),
     (
         "crates/model/src/continuous_corner.rs",
         &[Viewer, Peek, Recording, InputQueue],

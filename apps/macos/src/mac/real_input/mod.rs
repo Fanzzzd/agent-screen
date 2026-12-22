@@ -15,9 +15,10 @@ mod restore;
 pub(super) mod returning;
 pub(crate) use menu::{pick_menu_item, set_menu_wait_for_tests};
 pub(crate) use observer::{
-    ObserverToken, cached_observer_tapped_idle, debug_down, debug_is_down, debug_observer_timeout,
-    note_user_activity, note_user_input, observer_enabled, observer_tapped_idle, observer_token,
-    recover_observer, user_event_at, user_input_seq, watch, watching,
+    ObserverToken, UserStill, cached_observer_tapped_idle, debug_down, debug_is_down,
+    debug_observer_timeout, note_user_activity, note_user_input, observer_enabled,
+    observer_tapped_idle, observer_token, recover_observer, user_event_at, user_input_seq, watch,
+    watching,
 };
 pub(crate) use observer::{check_tap_health, last_seen_idle, tap_checks, tidy_tapped_idle};
 pub(crate) use portal_return::{remap_after_exit, session_pause};
@@ -30,6 +31,8 @@ pub(crate) use direct::{
     direct_click, direct_drag, direct_hold_key, direct_key, direct_move, direct_scroll, direct_type,
 };
 pub(crate) use gestures::{Checks, click_at, drag};
+#[cfg(test)]
+pub(crate) use observer::activity_here;
 #[cfg(test)]
 pub(crate) use observer::{observer_user_idle, user_event};
 pub(crate) use restore::{

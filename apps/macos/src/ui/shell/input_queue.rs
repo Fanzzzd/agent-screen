@@ -589,15 +589,11 @@ impl Shell {
             _ => None,
         };
         // The user allowed this very request on its card (ADR 0032).
-        let user_allowed = self
-            .core
-            .read(cx)
-            .input_queue
-            .queue
-            .request(id)
-            .is_some_and(|r| r.each && r.approved);
+        let queue = &self.core.read(cx).input_queue.queue;
+        let user_allowed = queue.request(id).is_some_and(|r| r.each && r.approved);
+        let stage = self.core.update(cx, |core, _| core.loan_stage(display));
         cx.spawn(async move |this, cx| {
-            let (outcome, popup) = cx
+            let (outcome, popup, watched) = cx
                 .background_executor()
                 .spawn(async move {
                     struct Unbind(crate::mac::armed_hold::LockId);
@@ -612,11 +608,13 @@ impl Shell {
                     // is never detached while the loan waits for one.
                     let turns = match crate::loan::take_turns(display, &plan, auth) {
                         Ok(turns) => turns,
-                        Err(outcome) => return (outcome, None),
+                        Err(outcome) => return (outcome, None, None),
                     };
+                    let baseline = crate::loan::Baseline::read(stage.as_ref(), &plan);
                     let run = || {
                         let before = clicks.map(|pid| (pid, crate::mac::popups::before()));
                         let outcome = crate::loan::execute(display, plan, auth, user_allowed);
+                        let ended = Instant::now();
                         drop(turns);
                         let popup = before
                             .filter(|_| matches!(outcome, Outcome::Done))
@@ -624,15 +622,16 @@ impl Shell {
                                 crate::mac::popups::opened_by_click(display, pid, &before, &ok)
                                     .map(|popup| (pid, popup, before))
                             });
-                        (outcome, popup)
+                        (outcome, popup, Some(ended))
                     };
-                    crate::loan::run_gated(
+                    let (outcome, popup, ended) = crate::loan::run_gated(
                         auth,
                         detach,
                         || real_input::detach_mouse_if(|| auth.valid()),
                         run,
                     )
-                    .unwrap_or_else(|why| (Outcome::Refused(why), None))
+                    .unwrap_or_else(|why| (Outcome::Refused(why), None, None));
+                    (outcome, popup, baseline.zip(ended))
                 })
                 .await;
             this.update(cx, |shell, cx| {
@@ -645,6 +644,8 @@ impl Shell {
                 } else {
                     tracing::info!("input queue: request {id} completed");
                 }
+                let watched = watched.filter(|_| sent);
+                crate::control::agent::guard_after_real_input(&shell.core, id, watched, cx);
                 let emergency_stopped = shell.grant_emergency_stopped();
                 let held = shell.core.update(cx, |core, cx| {
                     if emergency_stopped && core.input_queue.queue.grant().is_some() {

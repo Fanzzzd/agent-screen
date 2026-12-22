@@ -1,7 +1,9 @@
 //! Validates claims and keeps placed windows on the right Agent Display.
 
+mod gesture;
 mod guard;
 
+pub(crate) use guard::guard_after_real_input;
 pub(in crate::control::agent) use guard::guard_placed_with;
 
 use super::super::access::request::same_lifetime_in;
@@ -10,6 +12,7 @@ use super::reopen::{
 };
 use crate::control::off;
 use crate::core::Core;
+use crate::loan::GestureMark;
 use crate::mac::{app, ax, windows};
 use crate::model::{DisplayId, Origin, WindowTarget};
 use agent_screen_model::held;
@@ -37,6 +40,14 @@ pub(in crate::control::agent) enum MoveAuth {
     /// (checks revocation, original display lifetime, deadline, forwarder stop,
     /// live process identity, and optional user activity).
     Launch(crate::mac::catch::MoveGuard),
+    /// Containment after real input.
+    RealInput(crate::loan::Permit),
+    /// The guard after a placement, with the placement's own authority. A
+    /// real input gesture on the window takes over from it.
+    Guard {
+        auth: Option<Box<Self>>,
+        gestures: GestureMark,
+    },
 }
 
 impl MoveAuth {
@@ -63,6 +74,18 @@ impl MoveAuth {
                 crate::autonomy::unrestricted() || !crate::autonomy::is_protected_raw(b.as_deref())
             }
             Self::Launch(guard) => guard(),
+            Self::RealInput(permit) => permit.holds(),
+            Self::Guard { auth, gestures } => {
+                auth.as_ref().is_none_or(|auth| auth.allowed_now(window)) && !gestures.superseded()
+            }
+        }
+    }
+
+    const fn gestures(&self) -> Option<&GestureMark> {
+        match self {
+            Self::RealInput(permit) => Some(permit.gestures()),
+            Self::Guard { gestures, .. } => Some(gestures),
+            _ => None,
         }
     }
 }
@@ -157,6 +180,8 @@ pub(in crate::control::agent) async fn place_once_for_lifetime(
         .map(|((_, lt), ser)| (lt, ser));
     let screen = MainThreadMarker::new().and_then(|mtm| app::screen_name(id, mtm));
     let reopen_spec = reopen_check.resolve_initial(target).spec();
+    let gestures = move_auth.as_ref().and_then(MoveAuth::gestures).cloned();
+    let write_gestures = gestures.clone();
     let placed = cx
         .background_executor()
         .spawn(async move {
@@ -168,6 +193,7 @@ pub(in crate::control::agent) async fn place_once_for_lifetime(
                 let fast_state_ok = || {
                     live_flag.load(std::sync::atomic::Ordering::Acquire)
                         && !forwarder.agent_stopped()
+                        && !write_gestures.as_ref().is_some_and(GestureMark::superseded)
                         && seq_guard
                             .as_ref()
                             .is_none_or(|(a, s)| a.load(std::sync::atomic::Ordering::Acquire) == *s)
@@ -229,6 +255,7 @@ pub(in crate::control::agent) async fn place_once_for_lifetime(
         })
         .await;
     if placed.is_err()
+        && !gestures.as_ref().is_some_and(GestureMark::superseded)
         && let Some((tok, from_src, _)) = reopen_spec
         && off(cx, move || reopened_user_took_for(target, Some(tok))).await
     {
@@ -241,6 +268,7 @@ pub(in crate::control::agent) async fn place_once_for_lifetime(
             expected_record,
             expected_record_serial,
             own_handover_serial,
+            gestures,
         };
         if back.to_user(core, cx).await {
             return Err(REOPEN_USER_TAKEN_MSG.into());
@@ -281,6 +309,7 @@ fn regression_529_a_superseded_placement_is_not_a_display_end() {
     }
 }
 
+#[derive(Clone)]
 struct ReturnedReopen {
     target: WindowTarget,
     id: DisplayId,
@@ -290,45 +319,50 @@ struct ReturnedReopen {
     expected_record: Option<(u64, u64)>,
     expected_record_serial: Option<u64>,
     own_handover_serial: Option<u64>,
+    gestures: Option<GestureMark>,
 }
 
 impl ReturnedReopen {
+    /// Whether the window is still the reopened one this placement moved. A
+    /// gesture that began since then takes it over.
+    fn still_reopened(&self) -> bool {
+        reopened_can_return(self.target, self.tok)
+            && !self.gestures.as_ref().is_some_and(GestureMark::superseded)
+    }
+
+    fn owns_now(&self) -> bool {
+        self.still_reopened()
+            && self.expected_record.is_none_or(|(lt, ser)| {
+                windows::has_record_serial(
+                    self.id,
+                    lt,
+                    self.target.window_id,
+                    ser,
+                    self.own_handover_serial,
+                )
+            })
+    }
+
+    /// Whether the window may become the user's right now. `on_user_display`
+    /// asks the window server, so what can change meanwhile is read again.
+    fn may_commit(&self, on_user_display: impl FnOnce() -> bool) -> bool {
+        self.still_reopened() && on_user_display() && self.still_reopened()
+    }
+
     async fn to_user(&self, core: &Entity<Core>, cx: &mut AsyncApp) -> bool {
-        let Self {
-            target,
-            id,
-            initial,
-            tok,
-            from_src,
-            expected_record,
-            expected_record_serial,
-            own_handover_serial,
-        } = *self;
+        let (target, id) = (self.target, self.id);
         // Lane-serialized check & return if AXPosition landed on `id` before
         // AXSize cancelled, gated on `reopened_can_return` + active record
         // serial AFTER the source-display geometry check, and only returning
         // `true` when positively confirmed on a physical User Display (#413).
+        let back = self.clone();
         let off_id_and_ours = off(cx, move || {
             windows::return_reopened_if(target, id, || {
-                let owns_now = || {
-                    reopened_can_return(target, tok)
-                        && expected_record.is_none_or(|(lt, ser)| {
-                            windows::has_record_serial(
-                                id,
-                                lt,
-                                target.window_id,
-                                ser,
-                                own_handover_serial,
-                            )
-                        })
-                };
-                if !owns_now() {
-                    return false;
-                }
-                if from_src.is_some_and(|src| windows::physically_on_display(src, target)) {
-                    return false;
-                }
-                owns_now()
+                back.owns_now()
+                    && !back
+                        .from_src
+                        .is_some_and(|src| windows::physically_on_display(src, target))
+                    && back.owns_now()
             })
         })
         .await;
@@ -337,15 +371,14 @@ impl ReturnedReopen {
         }
         core.update(cx, |c, cx| {
             windows::try_in_window_lane(target.window_id, || {
-                if same_lifetime_in(c, id, initial)
-                    && reopened_can_return(target, tok)
+                if same_lifetime_in(c, id, self.initial)
                     && c.displays.get(id).is_some_and(|d| {
-                        d.handing_over_serial(target.window_id) == own_handover_serial
-                            && expected_record_serial
+                        d.handing_over_serial(target.window_id) == self.own_handover_serial
+                            && self
+                                .expected_record_serial
                                 .is_none_or(|ser| d.record_serial(target.window_id) == Some(ser))
                     })
-                    && windows::confirmed_on_user_display(target)
-                    && reopened_can_return(target, tok)
+                    && self.may_commit(|| windows::confirmed_on_user_display(target))
                 {
                     keep_reopened_with_user(c, id, target);
                     cx.notify();
@@ -356,6 +389,53 @@ impl ReturnedReopen {
             })
             .unwrap_or(false)
         })
+    }
+}
+
+#[test]
+fn a_gesture_keeps_a_superseded_placement_from_giving_the_window_away() {
+    let reopened = |window_id| {
+        let target = WindowTarget {
+            window_id,
+            pid: 701_000,
+        };
+        ReturnedReopen {
+            target,
+            id: 701,
+            initial: None,
+            tok: super::reopen::reopened_for_test(target),
+            from_src: None,
+            expected_record: None,
+            expected_record_serial: None,
+            own_handover_serial: None,
+            gestures: Some(GestureMark::now(window_id)),
+        }
+    };
+    let gesture_on = |window| {
+        crate::loan::Permit::for_test(crate::mac::input::Forwarder::for_display(701), window)
+    };
+    let (before, during) = (reopened(701_201), reopened(701_202));
+    for back in [&before, &during] {
+        assert!(back.owns_now());
+        assert!(back.may_commit(|| true));
+        assert!(!back.may_commit(|| false));
+    }
+
+    let _gesture = gesture_on(before.target.window_id);
+    assert!(!before.owns_now(), "the move to the user's screen stops");
+    assert!(!before.may_commit(|| true));
+
+    assert!(
+        during.owns_now(),
+        "another window's gesture changes nothing"
+    );
+    let committed = during.may_commit(|| {
+        drop(gesture_on(during.target.window_id));
+        true
+    });
+    assert!(!committed, "a gesture during the last look counts");
+    for back in [before, during] {
+        super::reopen::forget_reopened(back.target.window_id);
     }
 }
 

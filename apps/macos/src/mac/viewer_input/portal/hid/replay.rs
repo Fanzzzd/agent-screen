@@ -439,3 +439,13 @@ fn relative_hid_replay_tracks_each_frame_through_drag_reversal_and_exit() {
         assert!(!portal.is_active());
     }
 }
+
+#[test]
+fn the_portal_notes_the_users_input_whether_or_not_it_takes_it() {
+    let event = packet(CGEventType::MouseMoved, (1, 1), false);
+    let (kind, capture) = (CGEventType::MouseMoved, Capture::read(&event));
+    let before = real_input::activity_here();
+    let routed = handle_hid_event(kind, &event, capture, &mut HitTest::default());
+    assert_eq!(routed, None, "no Portal is open");
+    assert_eq!(real_input::activity_here(), before + 1);
+}
