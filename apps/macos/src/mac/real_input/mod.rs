@@ -264,21 +264,42 @@ impl Release {
         allowed: impl FnOnce() -> bool,
     ) {
         self.pressed = false;
-        if let Some(pid) = abort_pid(source, secure_blocked(), allowed) {
-            CGEvent::set_location(Some(&self.event), CGPoint::new(from.0, from.1));
-            CGEvent::set_integer_value_field(
-                Some(&self.event),
-                CGEventField::EventSourceUserData,
-                TAG,
-            );
-            super::ime::note_posted();
-            CGEvent::post_to_pid(pid, Some(&self.event));
-        }
+        dispatch_abort(
+            source,
+            secure_blocked(),
+            allowed,
+            self.button,
+            buttons,
+            |pid| {
+                CGEvent::set_location(Some(&self.event), CGPoint::new(from.0, from.1));
+                CGEvent::set_integer_value_field(
+                    Some(&self.event),
+                    CGEventField::EventSourceUserData,
+                    TAG,
+                );
+                super::ime::note_posted();
+                CGEvent::post_to_pid(pid, Some(&self.event));
+            },
+        );
     }
 }
 
-fn abort_pid(source: Option<i32>, secure: bool, allowed: impl FnOnce() -> bool) -> Option<i32> {
-    source.filter(|&pid| pid > 0 && !secure && allowed())
+fn dispatch_abort(
+    source: Option<i32>,
+    secure: bool,
+    allowed: impl FnOnce() -> bool,
+    button: u8,
+    current: impl FnOnce() -> agent_screen_model::key_hold::UserButtons,
+    post: impl FnOnce(i32),
+) {
+    if let Some(pid) = source
+        && pid > 0
+        && !secure
+        && allowed()
+        && current().should_release_synthetic(button)
+    {
+        post(pid);
+    }
 }
 
 impl Drop for Release {
