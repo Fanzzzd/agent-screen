@@ -181,7 +181,7 @@ jobs:
       contents: read
       id-token: write
       attestations: write
-    uses: ./.github/workflows/package-desktop.yml
+    uses: ./.github/workflows/package-desktop.yml  # zizmor: ignore[self-repository] actionlint 1.7.12 rejects the $/ syntax
     with:
       platform: windows
       commit: ${{ needs.decide.outputs.sha }}
@@ -196,7 +196,7 @@ jobs:
       contents: read
       id-token: write
       attestations: write
-    uses: ./.github/workflows/package-desktop.yml
+    uses: ./.github/workflows/package-desktop.yml  # zizmor: ignore[self-repository] actionlint 1.7.12 rejects the $/ syntax
     with:
       platform: linux
       commit: ${{ needs.decide.outputs.sha }}
