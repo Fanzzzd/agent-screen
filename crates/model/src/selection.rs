@@ -32,10 +32,12 @@ pub fn is_search_field(role: Option<&str>, subrole: Option<&str>) -> bool {
 }
 
 pub fn value_route(role: Option<&str>, subrole: Option<&str>) -> ValueRoute {
+    if is_search_field(role, subrole) {
+        return ValueRoute::SearchField;
+    }
     match role {
         Some("AXPopUpButton") => ValueRoute::PopupTypeAhead,
         Some("AXComboBox") => ValueRoute::ComboConfirm,
-        _ if is_search_field(role, subrole) => ValueRoute::SearchField,
         _ => ValueRoute::Attribute,
     }
 }
@@ -210,6 +212,10 @@ mod tests {
         assert_eq!(
             value_route(Some("AXComboBox"), None),
             ValueRoute::ComboConfirm
+        );
+        assert_eq!(
+            value_route(Some("AXComboBox"), Some("AXSearchField")),
+            ValueRoute::SearchField
         );
         assert_eq!(
             value_route(Some("AXTextField"), Some("AXSearchField")),
