@@ -76,18 +76,19 @@ fn close_menu(pid: i32, area_now: &dyn Fn() -> Option<Rect>) -> bool {
             tracing::info!("input queue: no menu to close, the Agent Display is gone");
             return false;
         };
-        match ax::open_menus(pid).on(area) {
-            MenuState::Closed => {
+        let menus = ax::open_menus(pid);
+        // The look can take a while: it says nothing of a display that
+        // moved or went away meanwhile.
+        let still_there = area_now() == Some(area);
+        match menus.on(area) {
+            MenuState::Closed if still_there => {
                 if let Some(error) = cancelled {
                     tracing::info!("input queue: closed the menu with AXCancel ({error:?})");
                 }
                 return true;
             }
             MenuState::Unknown if !crate::mac::app::is_pid_running(pid) => return true,
-            // The look can take a while: the display may have moved since.
-            MenuState::Open(menu)
-                if cancelled != Some(AXError::Success) && area_now() == Some(area) =>
-            {
+            MenuState::Open(menu) if still_there && cancelled != Some(AXError::Success) => {
                 if cancelled.is_none() {
                     asked = Instant::now();
                 }
@@ -96,7 +97,7 @@ fn close_menu(pid: i32, area_now: &dyn Fn() -> Option<Rect>) -> bool {
                 // SAFETY: `menu` is a live AXUIElement, and `cancel` is a live CFString borrowed for the call.
                 cancelled = Some(unsafe { menu.perform_action(&cancel) });
             }
-            MenuState::Open(_) | MenuState::Unknown => {}
+            MenuState::Closed | MenuState::Open(_) | MenuState::Unknown => {}
         }
         if asked.elapsed() > MENU_CLOSES {
             tracing::warn!("input queue: a menu may still be open, after AXCancel {cancelled:?}");
