@@ -7,6 +7,7 @@ use crate::control::agent::{Args, RunStop, replay};
 use crate::control::front_queue::{MAX_AGE, ProbeGuard, look_kept, settle, stopped};
 use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
+use crate::mac::ax::Named;
 use crate::model::DisplayId;
 use agent_screen_mcp::protocol::ControlMethod;
 use agent_screen_model::input_queue::{Front, RequestId, Status, Stop};
@@ -384,12 +385,8 @@ impl Drive<'_> {
         });
         let result = if may_send {
             let args = Args::new(&params);
-            Some(match front.element.map(crate::loan::stashed_element) {
-                Some(None) => {
-                    Err(ControlError::failed(crate::loan::EXPIRED_ELEMENT).with_sent(false))
-                }
-                named => {
-                    let named = named.flatten();
+            Some(match asked_element(front) {
+                Ok(named) => {
                     replay(
                         self.core,
                         self.connection,
@@ -401,6 +398,7 @@ impl Drive<'_> {
                     )
                     .await
                 }
+                Err(expired) => Err(expired),
             })
         } else {
             None
@@ -491,6 +489,17 @@ impl Drive<'_> {
     }
 }
 
+/// The element an element's click was asked with, as the agent saw it then.
+/// Every run of the request looks at that one again.
+fn asked_element(front: &Front) -> Result<Option<Named>, ControlError> {
+    let Some(token) = front.element else {
+        return Ok(None);
+    };
+    crate::loan::stashed_element(token)
+        .map(Some)
+        .ok_or_else(|| ControlError::failed(crate::loan::EXPIRED_ELEMENT).with_sent(false))
+}
+
 /// What a call may do after the look at its click's target, which other
 /// calls and the user can act during.
 #[derive(Debug, PartialEq, Eq)]
@@ -541,6 +550,34 @@ mod tests {
     }
 
     #[test]
+    fn each_run_of_an_elements_click_looks_at_the_element_it_was_asked_with() {
+        use agent_screen_model::input_queue::FrontMethod;
+        let traffic = crate::numbers::Traffic::default();
+        let (_numbers, named) = crate::mac::ax::chat_field(&traffic);
+        let number = named.number();
+        let token = crate::loan::stash_direct_element(named);
+        let click = |element| Front {
+            method: FrontMethod::Click,
+            params: json!({}),
+            pid: 42,
+            app: "Dia".into(),
+            look: None,
+            element,
+        };
+        let asked = |element| asked_element(&click(element)).map(|n| n.map(|n| n.number()));
+        assert_eq!(asked(None).unwrap(), None);
+        // The app may come back to the front before a run sends anything.
+        for _ in 0..2 {
+            assert_eq!(asked(Some(token)).unwrap(), Some(number));
+        }
+        crate::loan::release_direct_element(token);
+        let expired = asked(Some(token)).unwrap_err();
+        assert_eq!(expired.sent, Some(false));
+        // It is over: no later run finds the element again.
+        assert!(!unsent(&Err(expired)));
+    }
+
+    #[test]
     fn a_takeover_during_the_look_leaves_the_click_to_a_call_that_comes_after() {
         use agent_screen_model::input_queue::{FrontMethod, Gate, InputQueue};
         let mut queue = InputQueue::new(Gate::ASK);
@@ -558,6 +595,7 @@ mod tests {
             pid: 42,
             app: "Dia".into(),
             look: None,
+            element: None,
         };
         let id = queue
             .submit_front(owner, "click".into(), "Click in Dia".into(), click)

@@ -291,7 +291,9 @@ pub(super) async fn read_root(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mac::input::RunStop;
     use agent_screen_model::takeover_end::Takeover;
+    use std::sync::atomic::Ordering;
 
     fn gate(display: DisplayId, action: &str) -> (Numbers<&'static str>, Gate) {
         let traffic = Traffic::default();
@@ -381,6 +383,59 @@ mod tests {
         }));
         drop(press);
         assert_eq!(other.stamp().still(), Ok(()));
+    }
+
+    /// `named`'s click as a run of its queued request makes it.
+    fn queued_click(named: &ax::Named, display: &Forwarder, run: &RunStop, on: &Traffic) -> Gate {
+        let forwarder = display.clone().for_run(Some(run));
+        let epoch = forwarder.takeover_epoch();
+        Gate::new(named.clone(), 90, "the click", forwarder, epoch, on.clone()).at((1.0, 1.0))
+    }
+
+    #[test]
+    fn a_withdrawn_click_leaves_its_elements_view_as_it_was() {
+        for admitted in [false, true] {
+            let traffic = Traffic::default();
+            let (_numbers, named) = ax::chat_field(&traffic);
+            let display = Forwarder::for_display(90);
+            let run = display.run_stop(Arc::default());
+            let gate = queued_click(&named, &display, &run, &traffic);
+            if admitted {
+                assert!(same_look(&gate));
+                assert_eq!(named.stamp().still(), Err(Stale::Input));
+            }
+            run.ended.store(true, Ordering::Release);
+            assert!(!gate.open_if(|| unreachable!("a withdrawn click asks the app nothing")));
+            let error = gate.check().unwrap_err();
+            assert_eq!((error.code, error.sent), ("takeover", Some(false)));
+            // Nothing went out, so the agent may still use what it read.
+            assert_eq!(named.stamp().still(), Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_click_a_takeover_cut_runs_again_only_on_a_view_read_after_it() {
+        let traffic = Traffic::default();
+        let (mut numbers, named) = ax::chat_field(&traffic);
+        let display = Forwarder::for_display(91);
+        // The user had the display between the claim and the click.
+        let cut = display.run_stop(Arc::default());
+        display.takeover(Takeover { on: true, epoch: 1 });
+        numbers.sent(Sent::Navigate);
+        display.takeover(Takeover {
+            on: false,
+            epoch: 2,
+        });
+        let gate = queued_click(&named, &display, &cut, &traffic);
+        assert!(!same_look(&gate));
+        assert_eq!(gate.check().unwrap_err().code, "takeover");
+        // A call that comes now may run the request, on the element it was
+        // asked with.
+        let next = display.run_stop(Arc::default());
+        let gate = queued_click(&named, &display, &next, &traffic);
+        assert!(!same_look(&gate));
+        let error = gate.check().unwrap_err();
+        assert_eq!((error.code, error.sent), ("stale_element", Some(false)));
     }
 
     fn titled(title: &str) -> ax::Belongs {

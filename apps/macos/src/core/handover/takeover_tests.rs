@@ -42,6 +42,7 @@ fn a_run_a_takeover_stops_sees_the_takeover_also_once_handed_back() {
         pid: 42,
         app: "Dia".into(),
         look: None,
+        element: None,
     };
     let id = queue
         .submit_front(owner, "key x".into(), "Keys in Dia".into(), front)
