@@ -1,213 +1,158 @@
 #!/usr/bin/env bash
-# Tests release-create.sh with a fake gh CLI in PATH.
+# Exercise the publisher against a directory of assets instead of GitHub.
 set -euo pipefail
-
-here="$(cd "$(dirname "$0")" && pwd)"
-script="$here/release-create.sh"
-tmp="$(mktemp -d)"
+here=$(cd "$(dirname "$0")" && pwd)
+tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-
-mkdir -p "$tmp/bin"
-dmg="$tmp/AgentScreen-0.1.60.dmg"
-notes="$tmp/notes.md"
-printf 'fake-dmg\n' > "$dmg"
-printf '## Fixes\n\n- Example.\n' > "$notes"
-
-cat > "$tmp/bin/gh" << 'EOF'
+export PATH="$tmp:$PATH" GITHUB_OUTPUT="$tmp/output"
+export REMOTE="$tmp/remote" LOG="$tmp/log" MODE=ok
+cat > "$tmp/gh" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
-printf '%s\n' "$*" >> "$FAKE_GH_LOG"
-case "${1:-} ${2:-}" in
-  "release create")
-    has_cat=0
-    for arg in "$@"; do
-      if [[ "$arg" == "--discussion-category" ]]; then
-        has_cat=1
-      fi
-    done
-    case "$FAKE_GH_MODE" in
-      ok)
-        echo "https://github.com/Fanzzzd/agent-screen/releases/tag/v0.1.60"
-        exit 0
-        ;;
-      403_integration_fallback)
-        if ((has_cat == 1)); then
-          echo "HTTP 403: Resource not accessible by integration (https://api.github.com/repos/Fanzzzd/agent-screen/releases)" >&2
+echo "$*" >> "$LOG"
+[[ $1 == release ]]
+op=$2
+shift 3
+case $op in
+  view)
+    if [[ $MODE == unavailable || ($MODE == after502 && -f "$REMOTE.attempt") ]]; then
+      echo "HTTP 502: Bad Gateway" >&2
+      exit 1
+    fi
+    if [[ ! -d "$REMOTE" ]]; then
+      if [[ $MODE == http404 ]]; then echo 'HTTP 404' >&2; else echo 'release not found' >&2; fi
+      exit 1
+    fi
+    ls -1 "$REMOTE" | jq -Rn '[inputs | {name: .}] | {assets: ., isDraft: false}'
+    ;;
+  create)
+    touch "$REMOTE.attempt"
+    case $MODE in
+      after403) mkdir "$REMOTE"; echo 'HTTP 403' >&2; exit 1 ;;
+      always403|after502) echo 'HTTP 403' >&2; exit 1 ;;
+      fallback|http404)
+        if [[ "$*" == *--discussion-category* ]]; then
+          echo 'Resource not accessible by integration' >&2
           exit 1
-        fi
-        echo "https://github.com/Fanzzzd/agent-screen/releases/tag/v0.1.60"
-        exit 0
-        ;;
-      403_always)
-        echo "HTTP 403: Resource not accessible by integration" >&2
-        exit 1
-        ;;
-      403_after_release_created | 403_view_502)
-        echo "HTTP 403: Resource not accessible by integration" >&2
-        exit 1
-        ;;
-      422_bad_tag)
-        echo "HTTP 422: Validation Failed (target_commitish)" >&2
-        exit 1
-        ;;
-      missing_file_with_403_in_name)
-        echo "open AgentScreen-0.403.0.dmg: no such file or directory" >&2
-        exit 1
-        ;;
-      *)
-        echo "unknown FAKE_GH_MODE: $FAKE_GH_MODE" >&2
-        exit 99
-        ;;
+        fi ;;
+      invalid) echo 'HTTP 422' >&2; exit 1 ;;
+      filename) echo 'cannot open 0.403.0.dmg' >&2; exit 1 ;;
     esac
+    mkdir "$REMOTE"
+    while [[ $1 != --* ]]; do cp "$1" "$REMOTE/"; shift; done
+    if [[ "$MODE" == corrupt ]]; then echo corrupt >> "$REMOTE/"*.zip; fi
     ;;
-  "release view")
-    case "${FAKE_GH_VIEW:-not_found}" in
-      exists)
-        echo "v0.1.60"
-        exit 0
-        ;;
-      not_found)
-        echo "release not found" >&2
-        exit 1
-        ;;
-      http_404)
-        echo "HTTP 404: Not Found" >&2
-        exit 1
-        ;;
-      http_502)
-        echo "HTTP 502: Bad Gateway" >&2
-        exit 1
-        ;;
-      *)
-        echo "unknown FAKE_GH_VIEW: $FAKE_GH_VIEW" >&2
-        exit 97
-        ;;
-    esac
-    ;;
-  *)
-    echo "unexpected gh args: $*" >&2
-    exit 98
-    ;;
+  upload)
+    for file in "$@"; do
+      [[ $file != --clobber ]] || continue
+      [[ ! -e "$REMOTE/${file##*/}" || "$*" == *--clobber* ]]
+      cp "$file" "$REMOTE/"
+    done ;;
+  download)
+    [[ $1 == --dir ]]
+    dir=$2
+    mkdir -p "$dir"
+    shift 2
+    while (($#)); do
+      [[ $1 == --pattern ]]
+      cp "$REMOTE/$2" "$dir/"
+      shift 2
+    done ;;
+  edit) ;;
+  *) exit 99 ;;
 esac
-EOF
-chmod +x "$tmp/bin/gh"
-
-failed=0
-pass() { echo "ok   $1"; }
-fail() { echo "FAIL $1: $2"; failed=1; }
-
-run_case() {
-  local name="$1" mode="$2" view_mode="$3"
-  local log="$tmp/gh-$name.log"
-  local out="$tmp/out-$name.txt"
-  local err="$tmp/err-$name.txt"
-  : > "$log"
-  local rc=0
-  PATH="$tmp/bin:$PATH" FAKE_GH_MODE="$mode" FAKE_GH_VIEW="$view_mode" FAKE_GH_LOG="$log" \
-    "$script" 0.1.60 "$dmg" "deadbeef" "$notes" > "$out" 2> "$err" || rc=$?
-  CASE_RC="$rc"
-  CASE_LOG="$log"
-  CASE_OUT="$out"
-  CASE_ERR="$err"
+SH
+chmod +x "$tmp/gh"
+echo notes > "$tmp/notes"
+dir="$tmp/assets"
+mkdir "$dir"
+fixtures() {
+  version=$1
+  dmg="AgentScreen-$version.dmg"
+  zip="AgentScreen-$version-windows-x86_64-preview.zip"
+  tar="AgentScreen-$version-linux-x86_64.tar.gz"
+  deb="AgentScreen-$version-linux-x86_64.deb"
+  for name in "$dmg" "$zip" "$tar" "$deb"; do
+    echo "$name" > "$dir/$name"
+    (cd "$dir" && sha256sum "$name" > "$name.sha256")
+  done
+  echo "<enclosure url=\"https://example.org/$dmg\" />" > "$dir/appcast.xml"
+}
+run() {
+  : > "$LOG"
+  local result=ok
+  "$here/release-create.sh" "$version" "$dir" deadbeef "$tmp/notes" > "$tmp/out" 2>&1 || result=fail
+  if [[ "$result" != "$1" ]]; then cat "$tmp/out" "$LOG"; exit 1; fi
+  echo "ok   $2"
+}
+no_writes() {
+  if grep -Eq '^release (create|upload|edit)' "$LOG"; then cat "$LOG"; exit 1; fi
 }
 
-# 1. Succeeds on first attempt with --discussion-category.
-run_case ok ok not_found
-if ((CASE_RC == 0)) && [[ "$(wc -l < "$CASE_LOG" | tr -d ' ')" == "1" ]] \
-  && grep -q -- "--discussion-category Announcements" "$CASE_LOG" \
-  && ! grep -q "::warning::" "$CASE_OUT"; then
-  pass "succeeds directly when --discussion-category is accepted"
-else
-  fail "succeeds directly when --discussion-category is accepted" "rc=$CASE_RC log=$(cat "$CASE_LOG")"
-fi
+fixtures 0.1.60
+for MODE in fallback http404 always403 after403 after502 invalid filename unavailable corrupt; do
+  REMOTE="$tmp/$MODE"
+  case "$MODE" in
+    fallback|http404) run ok "$MODE"; grep -q '::warning::' "$tmp/out" ;;
+    *) run fail "$MODE" ;;
+  esac
+  count=$(grep -c '^release create' "$LOG" || true)
+  case "$MODE" in
+    fallback|http404|always403) [[ $count == 2 ]] ;;
+    unavailable) [[ $count == 0 ]] ;;
+    *) [[ $count == 1 ]] ;;
+  esac
+done
+MODE=ok
+REMOTE="$tmp/stable"
+for name in "$dmg" "$zip" "$tar" "$deb"; do
+  mv "$dir/$name" "$tmp/hold"
+  run fail "reject missing $name"
+  [[ ! -s "$LOG" ]]
+  mv "$tmp/hold" "$dir/$name"
+  echo bad >> "$dir/$name.sha256"
+  run fail "reject bad $name.sha256"
+  [[ ! -s "$LOG" ]]
+  fixtures 0.1.60
+done
+run ok 'create with all four downloads, checksums and signed feed'
+grep -q 'release create v0.1.60 .*appcast.xml .*--discussion-category Announcements' "$LOG"
+no_uploads=$(grep -c 'release upload' "$LOG" || true)
+[[ "$no_uploads" == 0 ]]
+diff -r "$dir" "$REMOTE"
+run ok 'unchanged retry'
+no_writes
+for name in "$dmg" "$zip" "$tar" "$deb"; do
+  mv "$REMOTE/$name.sha256" "$tmp/hold"
+  echo bad > "$REMOTE/$name.sha256"
+  run fail "reject published checksum mismatch for $name"
+  no_writes
+  mv "$tmp/hold" "$REMOTE/$name.sha256"
+done
+mv "$REMOTE/$tar" "$tmp/hold"
+mv "$REMOTE/$deb.sha256" "$tmp/hold2"
+run ok 'repair missing package and checksum only'
+diff -r "$dir" "$REMOTE"
+echo rebuilt > "$dir/$dmg"
+(cd "$dir" && sha256sum "$dmg" > "$dmg.sha256")
+echo rebuilt >> "$dir/appcast.xml"
+run ok 'keep an existing signed pair and use the published DMG hash'
+no_writes
+[[ "$(tail -1 "$GITHUB_OUTPUT")" == "dmg_sha=$(cut -d' ' -f1 "$REMOTE/$dmg.sha256")" ]]
+mv "$REMOTE/appcast.xml" "$tmp/feed"
+run fail 'never attach a rebuilt feed to different bytes'
+no_writes
+fixtures 0.1.60
+run ok 'repair a missing appcast with the original build'
+diff -r "$dir" "$REMOTE"
 
-# 2. Falls back cleanly on HTTP 403 integration restriction when release is confirmed absent.
-run_case fallback_not_found 403_integration_fallback not_found
-if ((CASE_RC == 0)) \
-  && [[ "$(grep -c '^release create ' "$CASE_LOG")" == "2" ]] \
-  && grep -q '^release view v0.1.60$' "$CASE_LOG" \
-  && ! tail -n 1 "$CASE_LOG" | grep -q -- "--discussion-category" \
-  && grep -q "::warning::" "$CASE_OUT" \
-  && grep -q "Resource not accessible by integration" "$CASE_ERR"; then
-  pass "falls back without --discussion-category on HTTP 403 integration failure"
-else
-  fail "falls back without --discussion-category on HTTP 403 integration failure" "rc=$CASE_RC log=$(cat "$CASE_LOG") out=$(cat "$CASE_OUT")"
-fi
-
-# 3. Also falls back when gh release view reports HTTP 404.
-run_case fallback_404 403_integration_fallback http_404
-if ((CASE_RC == 0)) \
-  && [[ "$(grep -c '^release create ' "$CASE_LOG")" == "2" ]] \
-  && grep -q '^release view v0.1.60$' "$CASE_LOG" \
-  && ! tail -n 1 "$CASE_LOG" | grep -q -- "--discussion-category"; then
-  pass "falls back when gh release view reports HTTP 404"
-else
-  fail "falls back when gh release view reports HTTP 404" "rc=$CASE_RC log=$(cat "$CASE_LOG")"
-fi
-
-# 4. Does not mask a real 403 that persists without --discussion-category.
-run_case 403_always 403_always not_found
-if ((CASE_RC != 0)) && [[ "$(grep -c '^release create ' "$CASE_LOG")" == "2" ]]; then
-  pass "fails if retry without --discussion-category also returns 403"
-else
-  fail "fails if retry without --discussion-category also returns 403" "rc=$CASE_RC log=$(cat "$CASE_LOG")"
-fi
-
-# 5. Does not retry if the release already exists after a partial failure.
-run_case already_exists 403_after_release_created exists
-if ((CASE_RC != 0)) \
-  && [[ "$(grep -c '^release create ' "$CASE_LOG")" == "1" ]] \
-  && grep -q '^release view v0.1.60$' "$CASE_LOG" \
-  && ! grep -q "::warning::" "$CASE_OUT"; then
-  pass "does not retry when release already exists"
-else
-  fail "does not retry when release already exists" "rc=$CASE_RC log=$(cat "$CASE_LOG")"
-fi
-
-# 6. Does not retry when gh release view fails with an inconclusive error (HTTP 502).
-run_case view_502 403_view_502 http_502
-if ((CASE_RC != 0)) \
-  && [[ "$(grep -c '^release create ' "$CASE_LOG")" == "1" ]] \
-  && grep -q '^release view v0.1.60$' "$CASE_LOG" \
-  && ! grep -q "::warning::" "$CASE_OUT" \
-  && grep -q "HTTP 502: Bad Gateway" "$CASE_ERR"; then
-  pass "does not retry when gh release view fails with HTTP 502"
-else
-  fail "does not retry when gh release view fails with HTTP 502" "rc=$CASE_RC log=$(cat "$CASE_LOG") err=$(cat "$CASE_ERR")"
-fi
-
-# 7. Does not retry on non-403 errors (e.g. HTTP 422 bad tag/target).
-run_case 422_bad_tag 422_bad_tag not_found
-if ((CASE_RC != 0)) \
-  && [[ "$(grep -c '^release create ' "$CASE_LOG")" == "1" ]] \
-  && ! grep -q '^release view ' "$CASE_LOG" \
-  && ! grep -q "::warning::" "$CASE_OUT"; then
-  pass "does not retry on HTTP 422 validation errors"
-else
-  fail "does not retry on HTTP 422 validation errors" "rc=$CASE_RC log=$(cat "$CASE_LOG")"
-fi
-
-# 8. Does not confuse a bare 403 in a filename with an HTTP 403 error.
-run_case bare_403_name missing_file_with_403_in_name not_found
-if ((CASE_RC != 0)) \
-  && [[ "$(grep -c '^release create ' "$CASE_LOG")" == "1" ]] \
-  && ! grep -q '^release view ' "$CASE_LOG" \
-  && ! grep -q "::warning::" "$CASE_OUT"; then
-  pass "does not match bare 403 in filenames"
-else
-  fail "does not match bare 403 in filenames" "rc=$CASE_RC log=$(cat "$CASE_LOG")"
-fi
-
-# 9. Rejects a missing DMG before calling gh.
-log_missing="$tmp/gh-missing-dmg.log"
-: > "$log_missing"
-if PATH="$tmp/bin:$PATH" FAKE_GH_MODE=ok FAKE_GH_LOG="$log_missing" \
-  "$script" 0.1.60 "$tmp/does-not-exist.dmg" "deadbeef" "$notes" > /dev/null 2>&1; then
-  fail "rejects missing DMG before calling gh" "expected non-zero exit"
-elif [[ -s "$log_missing" ]]; then
-  fail "rejects missing DMG before calling gh" "gh was called unexpectedly"
-else
-  pass "rejects missing DMG before calling gh"
-fi
-
-exit "$failed"
+REMOTE="$tmp/rolling"
+fixtures 0.1.61-nightly.20261222.1
+run ok 'first nightly'
+grep -q 'release create nightly .*--prerelease --latest=false' "$LOG"
+fixtures 0.1.61-nightly.20261222.2
+run ok 'rolling nightly'
+grep -q 'release upload nightly .*appcast.xml --clobber' "$LOG"
+[[ $(grep -c -- --clobber "$LOG") == 1 ]]
+run ok 'retry nightly without overwriting packages'
+[[ $(grep -c 'release upload' "$LOG") == 1 ]]

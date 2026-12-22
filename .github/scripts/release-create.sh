@@ -1,74 +1,133 @@
 #!/usr/bin/env bash
-# Creates a stable GitHub release with a linked Announcements discussion,
-# falling back to creating the release without --discussion-category when
-# GITHUB_TOKEN hits GitHub's integration permission restriction
-# (HTTP 403: Resource not accessible by integration).
-# Usage: release-create.sh <version> <dmg_path> <target_sha> <notes_file> [discussion_category]
+# Usage: release-create.sh <version> <asset directory> <target SHA> <notes file> [discussion category]
 set -euo pipefail
 
-if (($# < 4 || $# > 5)); then
-  echo "Usage: $0 <version> <dmg_path> <target_sha> <notes_file> [discussion_category]" >&2
-  exit 2
-fi
-
-version="$1"
-dmg="$2"
-target="$3"
-notes_file="$4"
-category="${5:-Announcements}"
+version=${1:?missing version}
+dir=${2:?missing asset directory}
+target=${3:?missing commit}
+notes=${4:?missing notes}
+category=${5:-Announcements}
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-nightly\.[0-9]+\.[0-9]+)?$ && -s "$notes" ]]
 tag="v$version"
+if [[ "$version" == *-nightly.* ]]; then tag=nightly; fi
+prefix="AgentScreen-$version"
+dmg="$prefix.dmg"
+packages=("$dmg" "$prefix-windows-x86_64-preview.zip" "$prefix-linux-x86_64.tar.gz" "$prefix-linux-x86_64.deb")
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
 
-[[ -n "$version" ]] || { echo "::error::version must not be empty" >&2; exit 1; }
-[[ -f "$dmg" ]] || { echo "::error::DMG not found: $dmg" >&2; exit 1; }
-[[ -n "$target" ]] || { echo "::error::target commit must not be empty" >&2; exit 1; }
-[[ -f "$notes_file" ]] || { echo "::error::release notes not found: $notes_file" >&2; exit 1; }
-[[ -n "$category" ]] || { echo "::error::discussion category must not be empty" >&2; exit 1; }
+fail() { echo "::error::$*" >&2; exit 1; }
+verify() {
+  local file=$1 name=${1##*/} hash
+  [[ -s "$file" ]] || fail "Missing $name"
+  hash=$(sha256sum < "$file" | cut -d' ' -f1)
+  printf '%s  %s\n' "$hash" "$name" | cmp -s - "$file.sha256" || fail "Invalid $name.sha256"
+}
 
-tmp_dir="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
-err_file="$(mktemp "${tmp_dir%/}/release-create.XXXXXX")"
-view_err_file="$(mktemp "${tmp_dir%/}/release-view.XXXXXX")"
-trap 'rm -f "$err_file" "$view_err_file"' EXIT
+files=()
+for name in "${packages[@]}"; do
+  verify "$dir/$name"
+  files+=("$dir/$name" "$dir/$name.sha256")
+done
+feed="$dir/appcast.xml"
+grep -Fq "/$dmg\"" "$feed" || fail "Feed does not reference $dmg"
 
-status=0
-gh release create "$tag" "$dmg" \
-  --target "$target" \
-  --title "Agent Screen $version" \
-  --notes-file "$notes_file" \
-  --discussion-category "$category" 2> "$err_file" || status=$?
+lookup() {
+  if gh release view "$tag" --json assets,isDraft,targetCommitish > "$work/release" 2> "$work/error"; then
+    return 0
+  fi
+  grep -Eiq 'release not found|HTTP 404|404 Not Found' "$work/error" || {
+    cat "$work/error" >&2
+    fail "Could not confirm whether $tag exists"
+  }
+  return 1
+}
 
-if [[ -s "$err_file" ]]; then
-  cat "$err_file" >&2
+create() {
+  local args=(release create "$tag" "${files[@]}" "$feed" --target "$target" --notes-file "$notes")
+  if [[ "$tag" == nightly ]]; then
+    gh "${args[@]}" --title "Agent Screen Nightly ($version)" --prerelease --latest=false
+    return
+  fi
+  args+=(--title "Agent Screen $version")
+  if ! gh "${args[@]}" --discussion-category "$category" 2> "$work/create-error"; then
+    cat "$work/create-error" >&2
+    grep -Eq 'Resource not accessible by integration|HTTP 403|403 Forbidden' "$work/create-error" ||
+      fail "Could not create $tag"
+    if lookup; then fail "$tag already exists after failed creation. Retry this publish job."; fi
+    echo "::warning::HTTP 403 linking $category. Retrying without a discussion."
+    gh "${args[@]}"
+  fi
+}
+
+download() {
+  local destination=$1 file
+  shift
+  local args=(release download "$tag" --dir "$destination")
+  for file in "$@"; do args+=(--pattern "${file##*/}"); done
+  gh "${args[@]}"
+}
+
+draft=false
+if lookup; then
+  draft=$(jq -er '.isDraft | tostring' "$work/release")
+  if [[ "$draft" == true ]]; then
+    [[ "$(jq -r .targetCommitish "$work/release")" == "$target" ]] || fail "Draft targets another commit"
+  fi
+  present=()
+  missing=()
+  for file in "${files[@]}" "$feed"; do
+    if jq -e --arg name "${file##*/}" 'any(.assets[]; .name == $name)' "$work/release" >/dev/null; then
+      present+=("$file")
+    elif [[ "$file" != "$feed" ]]; then
+      missing+=("$file")
+    fi
+  done
+  prior="$work/prior"
+  mkdir "$prior"
+  if ((${#present[@]})); then download "$prior" "${present[@]}"; fi
+  for file in "${present[@]}"; do
+    [[ -s "$prior/${file##*/}" ]] || fail "Missing download for $file"
+  done
+  for name in "${packages[@]}"; do
+    if [[ -f "$prior/$name" && -f "$prior/$name.sha256" ]]; then
+      verify "$prior/$name"
+    elif [[ -f "$prior/$name" || -f "$prior/$name.sha256" ]]; then
+      for part in "$name" "$name.sha256"; do
+        [[ ! -f "$prior/$part" ]] || cmp -s "$prior/$part" "$dir/$part" || fail "Published $part differs"
+      done
+    fi
+  done
+  if [[ "$tag" == nightly || ! -f "$prior/appcast.xml" ]]; then
+    [[ ! -f "$prior/$dmg" ]] || cmp -s "$prior/$dmg" "$dir/$dmg" ||
+      fail "Cannot attach this appcast to a different DMG. Retry the original publish job."
+  else
+    [[ -f "$prior/$dmg" ]] || fail "Cannot replace a missing DMG under an existing appcast"
+    feed="$prior/appcast.xml"
+  fi
+  if [[ "$tag" == nightly ]]; then
+    gh release edit nightly --prerelease --latest=false --notes-file "$notes"
+  fi
+  if ((${#missing[@]})); then gh release upload "$tag" "${missing[@]}"; fi
+  if [[ "$tag" == nightly ]]; then
+    gh release upload nightly "$feed" --clobber
+  elif [[ ! -f "$prior/appcast.xml" ]]; then
+    gh release upload "$tag" "$feed"
+  fi
+else
+  create
 fi
 
-if ((status == 0)); then
-  exit 0
+check="$work/check"
+download "$check" "${files[@]}" "$feed"
+cmp "$check/appcast.xml" "$feed"
+for name in "${packages[@]}"; do
+  verify "$check/$name"
+  expected="$dir/$name.sha256"
+  if [[ -f "$work/prior/$name.sha256" ]]; then expected="$work/prior/$name.sha256"; fi
+  cmp "$expected" "$check/$name.sha256"
+done
+if [[ "$draft" == true ]]; then gh release edit "$tag" --draft=false; fi
+if [[ "$tag" != nightly && -n "${GITHUB_OUTPUT:-}" ]]; then
+  echo "dmg_sha=$(cut -d' ' -f1 "$check/$dmg.sha256")" >> "$GITHUB_OUTPUT"
 fi
-
-# Retry without --discussion-category only when stderr reports the GITHUB_TOKEN
-# integration 403 rejection and gh release view explicitly confirms the release
-# does not exist (not an inconclusive API or network error).
-if ! grep -Eq 'Resource not accessible by integration|HTTP 403|403 Forbidden' "$err_file"; then
-  exit "$status"
-fi
-
-view_status=0
-gh release view "$tag" > /dev/null 2> "$view_err_file" || view_status=$?
-
-if ((view_status == 0)); then
-  exit "$status"
-fi
-
-if grep -Eiq 'release not found|HTTP 404|404 Not Found' "$view_err_file"; then
-  echo "::warning::gh release create with --discussion-category \"$category\" failed under GITHUB_TOKEN (HTTP 403 / integration restriction); retrying without --discussion-category."
-  gh release create "$tag" "$dmg" \
-    --target "$target" \
-    --title "Agent Screen $version" \
-    --notes-file "$notes_file"
-  exit 0
-fi
-
-if [[ -s "$view_err_file" ]]; then
-  cat "$view_err_file" >&2
-fi
-echo "::error::Could not confirm whether $tag exists after HTTP 403; refusing to retry release creation." >&2
-exit "$status"
