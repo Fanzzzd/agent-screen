@@ -1,11 +1,24 @@
 # Agent Screen with OmniWM
 
-**Official OmniWM does not yet support External Claims.** Use the temporary fork
-[Fanzzzd/OmniWM `v0.9.6-agent-screen-preview.1`](https://github.com/Fanzzzd/OmniWM/releases/tag/v0.9.6-agent-screen-preview.1)
-(macOS 26+ on Apple Silicon) until upstream merges and ships
-[OmniNull/OmniWM#1603](https://github.com/OmniNull/OmniWM/pull/1603).
+> [!WARNING]
+> **Official OmniWM does not yet support External Claims, and recommendation of the temporary fork preview is paused.**
+>
+> On 2026-12-22, OmniWM maintainer `@BarutSRB` [commented on `OmniNull/OmniWM#1603`](https://github.com/OmniNull/OmniWM/pull/1603#issuecomment-7935680097) that he noticed issues including a "possibly critical crash" and plans to write the upstream implementation himself. Because [Fanzzzd/OmniWM `v0.9.6-agent-screen-preview.1`](https://github.com/Fanzzzd/OmniWM/releases/tag/v0.9.6-agent-screen-preview.1) is built from the exact same commit (`9e9befa9`) as `#1603`, Agent Screen has paused recommending it.
+>
+> No reproduction steps, stack trace, or crash details have been published yet, so this pause is precautionary. The maintainer-authored upstream implementation may also differ in protocol details, and Agent Screen will verify compatibility once upstream ships. Until then, use [AeroSpace](aerospace.md) or wait for official OmniWM support.
 
-## Setup
+## Switching back to official OmniWM
+
+If you already installed `v0.9.6-agent-screen-preview.1` and want to return to official OmniWM:
+
+1. Quit OmniWM.
+2. Download and install an official build from [OmniNull/OmniWM releases](https://github.com/OmniNull/OmniWM/releases), replacing `/Applications/OmniWM.app`.
+3. Open OmniWM and re-grant **Accessibility** in System Settings if prompted.
+
+## Paused temporary preview (not currently recommended)
+
+> [!CAUTION]
+> This temporary fork preview (`v0.9.6-agent-screen-preview.1`, macOS 26+ on Apple Silicon, commit `9e9befa9`) is paused following the maintainer's crash warning on [OmniNull/OmniWM#1603](https://github.com/OmniNull/OmniWM/pull/1603#issuecomment-7935680097). Do not install it for daily use; if you install it for testing, you do so at your own risk.
 
 1. Quit OmniWM. Download `OmniWM-0.9.6-agent-screen-preview.1-arm64.zip` and
    `OmniWM-0.9.6-agent-screen-preview.1-arm64.zip.sha256` from the fork release.
@@ -28,12 +41,9 @@
 5. In Agent Screen, verify that **Settings > Agent Displays > Keep OmniWM Off
    Agent Displays** shows **On**.
 
-Once #1603 ships, switch back to [official OmniWM](https://github.com/OmniNull/OmniWM/releases)
-and keep **External Claims** enabled.
-
 ## How it works
 
-Agent Screen checks for the [`omniwm.external-claims` protocol](https://github.com/Fanzzzd/OmniWM/blob/feat/agent-screen-external-claims/docs/external-claims.md)
+Agent Screen currently checks for the [`omniwm.external-claims` protocol](https://github.com/Fanzzzd/OmniWM/blob/feat/agent-screen-external-claims/docs/external-claims.md)
 at `~/Library/Application Support/com.barut.OmniWM/external-claims/capability.json`.
 If OmniWM is running and External Claims is enabled, Agent Screen waits for
 OmniWM to acknowledge each display reservation before creation and each window
