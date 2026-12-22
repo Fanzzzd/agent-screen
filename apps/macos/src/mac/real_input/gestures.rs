@@ -5,6 +5,7 @@ use super::{
 };
 use super::{come_forward, cursor_location};
 use crate::model::{Rect, WindowTarget};
+use agent_screen_model::menu_press::point_off_menus;
 use agent_screen_model::open_menu::Listed;
 use agent_screen_model::real_click;
 use agent_screen_model::real_click::Event;
@@ -477,12 +478,18 @@ pub(crate) fn click_at(
     Outcome::Done
 }
 
+/// From where the pointer is and the menus to stay off, where a button may
+/// go up.
+type FindRelease<'a> = &'a dyn Fn((f64, f64), &[Rect]) -> Option<(f64, f64)>;
+
 /// How a menu click that has to stop while its button is down ends.
 pub(super) struct Abort<'a> {
     pub(super) pid: i32,
-    /// Closes the open menu, so the release picks nothing.
-    pub(super) close: &'a dyn Fn(),
-    pub(super) find_safe_release: &'a dyn Fn((f64, f64)) -> Option<(f64, f64)>,
+    pub(super) area: Rect,
+    /// Closes the open menu, and gives the frames of the menus that may
+    /// still be on screen: a release there could choose an item.
+    pub(super) close: &'a dyn Fn() -> Vec<Rect>,
+    pub(super) find_safe_release: FindRelease<'a>,
     pub(super) can_post_to_target: &'a dyn Fn() -> bool,
 }
 
@@ -526,19 +533,23 @@ pub(super) fn click(
     // The point may have gone under Agent Screen's own window or a
     // Protected App, or the approval ended, while the button was down.
     if let Err(stopped) = still_there().and_then(|()| allowed(at)) {
-        (abort.close)();
+        let menus = (abort.close)();
         let live_at = if touched() {
             cursor_location().unwrap_or(at)
         } else {
             at
         };
-        if let Some(safe_at) = (abort.find_safe_release)(live_at) {
+        if let Some(safe_at) = (abort.find_safe_release)(live_at, &menus) {
             if !touched() && safe_at != at {
                 let _ = poster.post_abort(CGEventType::LeftMouseDragged, safe_at);
             }
             release.at = safe_at;
         } else {
-            if !secure_blocked() && (abort.can_post_to_target)() {
+            if let Some(off) = point_off_menus(abort.area, &menus)
+                && !secure_blocked()
+                && (abort.can_post_to_target)()
+            {
+                CGEvent::set_location(Some(&release.event), CGPoint::new(off.0, off.1));
                 crate::mac::ime::note_posted();
                 CGEvent::post_to_pid(abort.pid, Some(&release.event));
             }

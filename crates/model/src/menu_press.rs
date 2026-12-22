@@ -124,11 +124,38 @@ impl<M> OpenMenus<(M, Rect)> {
 
     /// Whether a menu is open anywhere but on `display`, as one the user
     /// opened on their own screen is.
-    pub fn any_off(&self, display: Rect) -> bool {
-        self.open
-            .iter()
-            .any(|(_, frame)| !on_display(*frame, display))
+    pub fn off(&self, display: Rect) -> MenuState<()> {
+        let users = |(_, frame): &(M, Rect)| !on_display(*frame, display);
+        if self.open.iter().any(users) {
+            MenuState::Open(())
+        } else if self.unread {
+            MenuState::Unknown
+        } else {
+            MenuState::Closed
+        }
     }
+}
+
+/// A point of `display` that none of `menus` covers, for letting a button
+/// go without choosing an item. None when they cover all it looks at.
+pub fn point_off_menus(display: Rect, menus: &[Rect]) -> Option<(f64, f64)> {
+    const CELLS: u32 = 8;
+    let along = |start: f64, length: f64, cell: u32| {
+        start + length * (f64::from(cell) + 0.5) / f64::from(CELLS)
+    };
+    (0..CELLS * CELLS)
+        .map(|cell| {
+            (
+                along(display.x, display.width, cell % CELLS),
+                along(display.y, display.height, cell / CELLS),
+            )
+        })
+        .find(|at| !covered(menus, *at))
+}
+
+/// Whether one of `menus` is at `at`.
+pub fn covered(menus: &[Rect], at: (f64, f64)) -> bool {
+    menus.iter().any(|menu| menu.contains(at))
 }
 
 /// One level of a menu path: the item, among the titles its menu had when
@@ -545,10 +572,30 @@ mod tests {
     #[test]
     fn the_users_open_menu_is_off_the_display_and_never_the_loans() {
         assert_eq!(look(&[USERS], false).on(DISPLAY), MenuState::Closed);
-        assert!(look(&[USERS], false).any_off(DISPLAY));
-        assert!(look(&[HERE, USERS], true).any_off(DISPLAY));
-        assert!(!look(&[HERE], false).any_off(DISPLAY));
-        assert!(!look(&[], true).any_off(DISPLAY));
+        let off = |open: &[_], unread| look(open, unread).off(DISPLAY);
+        assert_eq!(off(&[USERS], false), MenuState::Open(()));
+        assert_eq!(off(&[HERE, USERS], true), MenuState::Open(()));
+        assert_eq!(off(&[HERE], false), MenuState::Closed);
+        assert_eq!(off(&[], false), MenuState::Closed);
+    }
+
+    #[test]
+    fn a_menu_bar_read_in_part_never_rules_out_the_users_menu() {
+        assert_eq!(look(&[], true).off(DISPLAY), MenuState::Unknown);
+        assert_eq!(look(&[HERE], true).off(DISPLAY), MenuState::Unknown);
+    }
+
+    #[test]
+    fn a_button_is_let_go_off_every_menu_or_nowhere() {
+        let submenu = Rect::new(3440.0, 40.0, 200.0, 500.0);
+        let menus = [HERE.1, submenu];
+        let at = point_off_menus(DISPLAY, &menus).expect("room beside the menus");
+        assert!(DISPLAY.contains(at) && !covered(&menus, at), "{at:?}");
+        let first = point_off_menus(DISPLAY, &[]).expect("an empty display");
+        let over_first = Rect::new(first.0 - 5.0, first.1 - 5.0, 10.0, 10.0);
+        let next = point_off_menus(DISPLAY, &[over_first]).expect("room elsewhere");
+        assert!(!over_first.contains(next));
+        assert_eq!(point_off_menus(DISPLAY, &[DISPLAY]), None);
     }
 
     #[test]

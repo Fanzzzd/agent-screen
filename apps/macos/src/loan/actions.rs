@@ -4,7 +4,7 @@ use crate::mac::{ax, cg, input, screenshot, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
 use agent_screen_model::input_queue::{Click, Drag, MenuItem};
 use agent_screen_model::open_menu::{AIM_GONE, Listed};
-use agent_screen_model::{real_click, real_drag};
+use agent_screen_model::{menu_press, real_click, real_drag};
 use std::time::Duration;
 
 const OWN_UI: &str = "cannot send input to Agent Screen's own window";
@@ -179,6 +179,7 @@ pub(super) fn execute_click(
                 (click.target, menu_target.unwrap_or(click.target)),
                 (click.at, click.at),
                 &click_protected,
+                &[],
                 current_at,
             )
         },
@@ -227,10 +228,10 @@ pub(super) fn execute_menu_item(
                 }
             },
         },
-        // The release goes off the app's windows and menus, which the
-        // closed menu no longer covers, and never onto a protected app or
-        // Agent Screen's own window.
-        |current_at| {
+        // The release goes off the app's windows and the menus that may
+        // still be open, and never onto a protected app or Agent Screen's
+        // own window.
+        |current_at, menus| {
             let nowhere = WindowTarget {
                 pid: 0,
                 window_id: 0,
@@ -241,6 +242,7 @@ pub(super) fn execute_menu_item(
                 (nowhere, item.target),
                 (current_at, current_at),
                 &protected,
+                menus,
                 current_at,
             )
         },
@@ -382,6 +384,7 @@ pub(super) fn execute_drag(
                 (plan.target, plan.drop),
                 (plan.from, plan.to),
                 &unapproved_protected,
+                &[],
                 current_at,
             )
         },
@@ -394,14 +397,16 @@ pub(super) fn execute_drag(
 /// by Protected Apps, never over Agent Screen's own windows. Not gated on
 /// the loan's `ok`, so a cancelled loan never forces a release over a
 /// protected destination. `source` and `drop` are the windows the press
-/// starts and would end in; `from` and `to` its points. None when no such
-/// point exists: the caller posts the release to its app alone.
+/// starts and would end in; `from` and `to` its points; `menus` the open
+/// menus, where a release could choose an item. None when no such point
+/// exists: the caller posts the release to its app alone.
 fn find_safe_release(
     display: DisplayId,
     area: Rect,
     (source, drop): (WindowTarget, WindowTarget),
     (from, to): ((f64, f64), (f64, f64)),
     unapproved_protected: &dyn Fn(i32) -> bool,
+    menus: &[Rect],
     current_at: (f64, f64),
 ) -> Option<(f64, f64)> {
     let sight = input::DragSight;
@@ -413,7 +418,8 @@ fn find_safe_release(
     };
     let scene = sight.look(source, drop, search_area);
     let unsafe_in = |sc: &input::DragScene, p: (f64, f64)| {
-        cg::own_ui_at(p)
+        menu_press::covered(menus, p)
+            || cg::own_ui_at(p)
             || sc.raw_hit_pids(p).is_some_and(|(tp, hp)| {
                 unapproved_protected(tp) || (hp != tp && unapproved_protected(hp))
             })

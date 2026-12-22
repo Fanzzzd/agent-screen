@@ -506,12 +506,50 @@ pub(super) async fn queued_direct_input(
             "timing": r["timing"],
         }));
     }
+    Err(ControlError::failed(direct_input_stopped(r)))
+}
+
+fn direct_input_stopped(r: &Value) -> String {
     let why = r["failure"]
         .as_str()
+        .or_else(|| r["stopReason"].as_str())
         .unwrap_or("the input stopped before finishing");
-    Err(ControlError::failed(format!(
-        "Input on the user's screen did not complete: {why}. Take a screenshot before retrying."
-    )))
+    let sent = match r["sent"].as_bool() {
+        Some(true) => "Some or all of it had been sent by then.",
+        Some(false) => "None of it was sent.",
+        None => "Whether any of it was sent is not known.",
+    };
+    format!(
+        "Input on the user's screen did not complete: {why}. {sent} Take a screenshot before retrying."
+    )
+}
+
+#[test]
+fn stopped_input_on_the_users_screen_says_whether_it_was_sent() {
+    let stopped = |r: Value| {
+        assert!(stopped_midway(&r), "{r}");
+        direct_input_stopped(&r)
+    };
+    let withdrawn = stopped(json!({ "state": "stopped", "stopReason": "Withdrawn", "sent": true }));
+    assert!(
+        withdrawn.contains("Withdrawn. Some or all of it had been sent"),
+        "{withdrawn}"
+    );
+    let failed = |sent: Value| {
+        stopped(json!({
+            "state": "stopped",
+            "stopReason": "Failed",
+            "failure": "the window closed",
+            "sent": sent,
+        }))
+    };
+    let refused = failed(json!(false));
+    assert!(
+        refused.contains("the window closed. None of it was sent"),
+        "{refused}"
+    );
+    let unsure = failed(Value::Null);
+    assert!(unsure.contains("is not known"), "{unsure}");
 }
 
 #[expect(

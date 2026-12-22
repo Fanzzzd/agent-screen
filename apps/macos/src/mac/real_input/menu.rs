@@ -2,9 +2,11 @@ use super::come_forward;
 use super::gestures::{Abort, Checks, check_front, click};
 use super::{Outcome, Poster, begin_poster};
 use crate::mac::ax::{self, MenuLookupError};
-use crate::mac::cg;
+use crate::mac::{cg, popups};
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::menu_press::{self, MenuPath, MenuState, Miss};
+use agent_screen_model::open_menu::MENU_LAYER;
+use objc2_application_services::AXError;
 use objc2_core_graphics::{CGEventFlags, CGEventType};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,10 +49,24 @@ fn wait_for_open_menu_in_tests(pid: i32, area: Rect) {
     }
 }
 
+/// Refuse while `pid` has a menu open off the Agent Display, or doesn't
+/// say that it has none: coming forward would close it.
+fn no_menu_elsewhere(pid: i32, area: Rect) -> Result<(), &'static str> {
+    let asked = Instant::now();
+    loop {
+        match ax::open_menus(pid).off(area) {
+            MenuState::Closed => return Ok(()),
+            MenuState::Open(()) => return Err(OPEN_ELSEWHERE),
+            MenuState::Unknown if asked.elapsed() > MENU_CLOSES => return Err(UNANSWERED),
+            MenuState::Unknown => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
 /// Close the menu of `pid`'s menu bar open on the Agent Display, with
 /// accessibility: never a key. A menu on another display is the user's
-/// and stays open.
-fn close_menu(pid: i32, area: Rect) {
+/// and stays open. Whether the app confirms that none is open there now.
+fn close_menu(pid: i32, area: Rect) -> bool {
     let mut asked = Instant::now();
     let mut cancelled = None;
     loop {
@@ -59,23 +75,35 @@ fn close_menu(pid: i32, area: Rect) {
                 if let Some(error) = cancelled {
                     tracing::info!("input queue: closed the menu with AXCancel ({error:?})");
                 }
-                return;
+                return true;
             }
-            MenuState::Open(menu) if cancelled.is_none() => {
+            MenuState::Unknown if !crate::mac::app::is_pid_running(pid) => return true,
+            MenuState::Open(menu) if cancelled != Some(AXError::Success) => {
+                if cancelled.is_none() {
+                    asked = Instant::now();
+                }
                 let cancel = objc2_core_foundation::CFString::from_static_str("AXCancel");
                 // The loan holds the process's input gate, so this skips it.
                 // SAFETY: `menu` is a live AXUIElement, and `cancel` is a live CFString borrowed for the call.
                 cancelled = Some(unsafe { menu.perform_action(&cancel) });
-                asked = Instant::now();
             }
             MenuState::Open(_) | MenuState::Unknown => {}
         }
         if asked.elapsed() > MENU_CLOSES {
             tracing::warn!("input queue: a menu may still be open, after AXCancel {cancelled:?}");
-            return;
+            return false;
         }
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// The menus of `pid` the window server shows, submenus too, whether the
+/// app answers or not.
+fn drawn_menus(pid: i32) -> impl Iterator<Item = Rect> {
+    popups::before()
+        .into_iter()
+        .filter(move |w| w.pid == pid && w.layer == MENU_LAYER)
+        .map(|w| w.bounds)
 }
 
 /// Where the Agent Display's menu bar shows `title`, read from where
@@ -137,6 +165,18 @@ impl From<MenuLookupError> for Lost {
     }
 }
 
+/// What a look at the title's menu settles: whether it is open on the
+/// Agent Display, or why the pick stops. A click on the title would close
+/// a menu open elsewhere. None when the look has to be repeated.
+fn title_open(look: Result<(), Lost>) -> Option<Result<bool, &'static str>> {
+    match look {
+        Ok(()) => Some(Ok(true)),
+        Err(Lost::NotOpen { elsewhere: false }) => Some(Ok(false)),
+        Err(Lost::NotOpen { elsewhere: true }) => Some(Err(OPEN_ELSEWHERE)),
+        Err(_) => None,
+    }
+}
+
 /// The item of one step, read from the live open menu.
 struct Spot {
     frame: Rect,
@@ -154,6 +194,8 @@ struct Picker<'a> {
     allowed: &'a dyn Fn((f64, f64)) -> Result<(), &'static str>,
     /// The depths whose move is logged, as bits.
     moved: Cell<u32>,
+    /// Where the menu read last was open.
+    menu_at: Cell<Option<Rect>>,
 }
 
 impl Picker<'_> {
@@ -171,8 +213,7 @@ impl Picker<'_> {
         if found.index != step.index() && self.moved.get() & bit == 0 {
             self.moved.set(self.moved.get() | bit);
             tracing::info!(
-                "input queue: menu item {:?} at depth {depth} moved from {} to {} of {}",
-                step.title(),
+                "input queue: the menu item at depth {depth} moved from {} to {} of {}",
                 step.index(),
                 found.index,
                 found.siblings
@@ -189,7 +230,10 @@ impl Picker<'_> {
             menu = ax::submenu(&opener)?.ok_or(Lost::NotOpen { elsewhere: false })?;
         }
         match ax::menu_frame(&menu)?.filter(|frame| menu_press::is_open(*frame)) {
-            Some(frame) if menu_press::on_display(frame, self.area) => Ok((menu, frame)),
+            Some(frame) if menu_press::on_display(frame, self.area) => {
+                self.menu_at.set(Some(frame));
+                Ok((menu, frame))
+            }
             frame => Err(Lost::NotOpen {
                 elsewhere: frame.is_some(),
             }),
@@ -212,8 +256,8 @@ impl Picker<'_> {
         })
     }
 
-    /// Log why the pick stops, without the titles of other items, which
-    /// can name the user's files.
+    /// Log why the pick stops, without any title: they can name the user's
+    /// files.
     fn reason(&self, lost: Lost) -> &'static str {
         if let Lost::Missed {
             depth,
@@ -223,8 +267,7 @@ impl Picker<'_> {
         {
             let step = &self.path.steps()[depth];
             tracing::info!(
-                "input queue: menu item {:?} at depth {depth}, listed at {}, is {miss:?} among {siblings}",
-                step.title(),
+                "input queue: the menu item at depth {depth}, listed at {}, is {miss:?} among {siblings}",
                 step.index()
             );
         } else {
@@ -271,16 +314,13 @@ impl Picker<'_> {
         loop {
             (self.allowed)(pointer.unwrap_or_else(|| self.area.mid()))?;
             let menus = ax::open_menus(self.pid);
-            if menus.any_off(self.area) {
-                return Err(OPEN_ELSEWHERE);
-            }
-            let mut spot = if menus.unread {
-                Err(Lost::Unanswered)
-            } else {
-                ax::menu_bar(self.pid)
+            let mut spot = match menus.off(self.area) {
+                MenuState::Open(()) => return Err(OPEN_ELSEWHERE),
+                MenuState::Unknown => Err(Lost::Unanswered),
+                MenuState::Closed => ax::menu_bar(self.pid)
                     .map_err(Lost::from)
                     .and_then(|bar| self.child(&bar, 0))
-                    .map(|title| title_on_display(&title, self.area))
+                    .map(|title| title_on_display(&title, self.area)),
             };
             if let Ok(Some(at)) = spot {
                 if pointer != Some(at) {
@@ -295,21 +335,16 @@ impl Picker<'_> {
                     0
                 };
                 if seen == 2 {
-                    let open = match self.menu(1) {
-                        Ok(_) => Some(true),
-                        Err(Lost::NotOpen { .. }) => Some(false),
-                        Err(lost) => {
-                            spot = Err(lost);
-                            seen = 0;
-                            None
-                        }
-                    };
-                    if let Some(open) = open {
+                    let look = self.menu(1).map(|_| ());
+                    if let Some(open) = title_open(look) {
+                        let open = open?;
                         tracing::info!(
                             "input queue: menu bar title on the display at {at:?}, open: {open}"
                         );
                         return Ok((at, open));
                     }
+                    spot = look.map(|()| Some(at));
+                    seen = 0;
                 }
             } else {
                 seen = 0;
@@ -447,13 +482,15 @@ impl Picker<'_> {
 /// No key is ever sent. Once this pressed a button, on the title or on an
 /// item of a menu that was open already, any stop closes the menu on the
 /// Agent Display with `AXCancel`; before that every menu stays as it was.
-/// One open on another display refuses the pick. `Stopped` means a button
-/// went down, `Refused` that none did.
+/// One open on another display refuses the pick, and so does an app that
+/// doesn't say whether it has one. `Stopped` means a button went down,
+/// `Refused` that none did.
 /// A press that has to stop while its button is down closes the menu
-/// first, so the release picks nothing, then goes up where
-/// `find_safe_release` says, never over Agent Screen's own windows or a
-/// Protected App; with no such point it goes to the app alone, when
-/// `can_post_to_target` allows.
+/// first. The button then goes up where `find_safe_release` says, off the
+/// menus it is given, which the app may not have closed, and never over
+/// Agent Screen's own windows or a Protected App. With no such point it
+/// goes to the app alone, when `can_post_to_target` allows, at a point off
+/// those menus, or not at all.
 pub(crate) fn pick_menu_item(
     target: WindowTarget,
     area: Rect,
@@ -463,7 +500,7 @@ pub(crate) fn pick_menu_item(
         impl Fn() -> Result<(), &'static str>,
         impl Fn((f64, f64)) -> Option<&'static str>,
     >,
-    find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
+    find_safe_release: impl Fn((f64, f64), &[Rect]) -> Option<(f64, f64)>,
     can_post_to_target: impl Fn() -> bool,
 ) -> Outcome {
     let (_session, poster) = match begin_poster(Some(target.pid), CGEventFlags(0), gate) {
@@ -471,13 +508,11 @@ pub(crate) fn pick_menu_item(
         Err(out) => return out,
     };
     let pid = target.pid;
-    if ax::open_menus(pid).any_off(area) {
-        return Outcome::Refused(OPEN_ELSEWHERE);
-    }
     let check = |at| guards.target_ok(at);
     let target_ok = || check(area.mid());
-    if let Err(why) =
-        target_ok().and_then(|()| come_forward(target, || guards.loan_ok(), target_ok))
+    if let Err(why) = target_ok()
+        .and_then(|()| no_menu_elsewhere(pid, area))
+        .and_then(|()| come_forward(target, || guards.loan_ok(), target_ok))
     {
         return Outcome::Refused(why);
     }
@@ -490,14 +525,20 @@ pub(crate) fn pick_menu_item(
         poster: &poster,
         allowed: &allowed,
         moved: Cell::new(0),
+        menu_at: Cell::new(None),
     };
     let (title, open) = match picker.wait_for_title() {
         Ok(found) => found,
         Err(why) => return Outcome::Refused(why),
     };
-    let close = || close_menu(pid, area);
+    let close = || {
+        let closed = close_menu(pid, area);
+        let last_seen = picker.menu_at.get().filter(|_| !closed);
+        drawn_menus(pid).chain(last_seen).collect()
+    };
     let abort = Abort {
         pid,
+        area,
         close: &close,
         find_safe_release: &find_safe_release,
         can_post_to_target: &can_post_to_target,
@@ -524,7 +565,7 @@ pub(crate) fn pick_menu_item(
         Ok(()) => Outcome::Done,
         Err(why) => {
             if pressed.get() {
-                close();
+                close_menu(pid, area);
             }
             Outcome::fail(pressed.get(), why)
         }
@@ -552,4 +593,14 @@ fn glide(
     }
     thread::sleep(Duration::from_millis(60));
     Ok(())
+}
+
+#[test]
+fn a_menu_open_elsewhere_never_reads_as_closed() {
+    let elsewhere = Lost::NotOpen { elsewhere: true };
+    assert_eq!(title_open(Err(elsewhere)), Some(Err(OPEN_ELSEWHERE)));
+    let closed = Lost::NotOpen { elsewhere: false };
+    assert_eq!(title_open(Err(closed)), Some(Ok(false)));
+    assert_eq!(title_open(Ok(())), Some(Ok(true)));
+    assert_eq!(title_open(Err(Lost::Unanswered)), None);
 }

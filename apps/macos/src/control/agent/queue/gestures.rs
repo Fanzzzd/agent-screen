@@ -574,10 +574,12 @@ fn menu_press_ran(r: &Value, state: &Value, label: &str) -> Result<bool, Control
 }
 
 fn menu_press_stopped(r: &Value, state: &Value, label: &str) -> String {
-    let sent = if r["sent"] == true {
-        "It had clicked by then. No key was sent, and the menu it used on the display was told to close."
-    } else {
-        "Nothing was clicked and no key was sent."
+    let sent = match r["sent"].as_bool() {
+        Some(false) => "Nothing was clicked and no key was sent.",
+        Some(true) => {
+            "It had clicked by then, so the item may have been chosen. No key was sent, and the menu it used on the display was told to close."
+        }
+        None => "Whether it had clicked by then is not known. No key was sent.",
     };
     format!(
         "Choosing {label} with the user's pointer stopped ({}{}). {sent} Take a screenshot before retrying. Input queue status: {state}",
