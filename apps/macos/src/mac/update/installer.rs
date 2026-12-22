@@ -2,118 +2,241 @@
 //! installs it once this app is gone. Its exit is the only proof that it
 //! won't: Sparkle answers `SPUCancelInstallation` with nothing, and its own
 //! probe takes an installer that doesn't reply for gone (2.10.1).
+//!
+//! Sparkle runs the copy in its own framework, inside the app it updates.
+//! That path is what makes an installer this app's: another copy of Agent
+//! Screen has the same bundle id, and an installer with the same arguments.
 
-use super::disarming;
-use crate::mac::{app, native};
+use crate::mac::app;
 use agent_screen_model::update::Quit;
 use objc2_foundation::NSBundle;
-use std::cell::RefCell;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_millis(50);
+const PROGRAM: &str = "Autoupdate";
 
-type Waiting = Box<dyn FnOnce(bool)>;
-
-thread_local! {
-    /// The quit that waits, told whether it goes ahead.
-    static QUIT: RefCell<Option<Waiting>> = const { RefCell::new(None) };
+/// A process by its pid and its start, in microseconds, which a later
+/// process with the same pid doesn't share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Process {
+    pub(super) pid: i32,
+    pub(super) start: u64,
 }
 
-/// The app an installer works for: `Autoupdate <bundle id> <home> <user>`.
+/// What the process table says of an app's installer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Presence {
+    Absent,
+    Running(Vec<Process>),
+    /// The table can't be read, or has a process that may be the installer
+    /// and that this user can't tell apart or end.
+    Unknown,
+}
+
+/// What macOS shows of one process, or why it doesn't.
+pub(super) struct Seen {
+    pub(super) start: io::Result<u64>,
+    pub(super) executable: io::Result<PathBuf>,
+    pub(super) name: io::Result<String>,
+    /// `<its own path> <bundle id> <home> <user>` for an `Autoupdate`.
+    pub(super) arguments: Option<Vec<String>>,
+}
+
+impl Seen {
+    /// The start comes first: a pid that changes hands in between then
+    /// carries one that `Installer::end` finds changed.
+    fn of(pid: i32) -> Self {
+        let start = app::process_start(pid);
+        let executable = app::executable(pid);
+        Self {
+            start,
+            name: app::short_name(pid),
+            // Only what the path leaves open needs them.
+            arguments: executable.is_err().then(|| app::arguments(pid)).flatten(),
+            executable,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    /// It isn't this app's installer, or it has exited.
+    Other,
+    /// It is, and started then.
+    Ours(u64),
+    Unclear,
+}
+
+/// The installer of the app at `bundle`, a path as the kernel gives it.
 pub(super) struct Installer {
-    pub(super) bundle_id: String,
     pub(super) bundle: PathBuf,
+    pub(super) bundle_id: String,
 }
 
 impl Installer {
-    fn of_this_app() -> Option<Self> {
-        let main = NSBundle::mainBundle();
-        let bundle = PathBuf::from(main.bundlePath().to_string());
-        Some(Self {
-            bundle_id: main.bundleIdentifier()?.to_string(),
-            bundle: fs_err::canonicalize(&bundle).unwrap_or(bundle),
-        })
+    /// The one of the app whose main program is `executable`. None for a
+    /// program outside an app, which has no Sparkle.
+    fn of(executable: &Path) -> Option<Self> {
+        let contents = executable.parent()?.parent()?;
+        let bundle = contents.parent()?.into();
+        let bundle_id = NSBundle::mainBundle().bundleIdentifier()?.to_string();
+        contents
+            .ends_with("Contents")
+            .then_some(Self { bundle, bundle_id })
     }
 
-    pub(super) fn pids(&self) -> Vec<i32> {
-        app::process_ids()
-            .into_iter()
-            .filter(|&pid| {
-                app::process_path(pid).is_some_and(|path| {
-                    path.file_name().is_some_and(|name| name == "Autoupdate")
-                        // Another user's process, such as an installer that
-                        // runs as root, hides its arguments.
-                        && app::arguments(pid).map_or_else(
-                            || path.starts_with(&self.bundle),
-                            |arguments| arguments.get(1) == Some(&self.bundle_id),
-                        )
-                })
-            })
-            .collect()
+    /// Whether `arguments` are those of another app's installer. The same
+    /// bundle id proves nothing: every copy of this app has it.
+    fn for_another_app(&self, arguments: Option<&[String]>) -> bool {
+        arguments
+            .and_then(|arguments| arguments.get(1))
+            .is_some_and(|bundle_id| *bundle_id != self.bundle_id)
     }
 
-    /// Before this app is gone the installer has touched nothing but its
-    /// own copy of the update, so ending it there leaves the app whole.
-    pub(super) fn end(&self) {
-        for pid in self.pids() {
+    fn judge(&self, seen: &Seen) -> Verdict {
+        let gone = |error: &io::Error| error.raw_os_error() == Some(libc::ESRCH);
+        match &seen.executable {
+            Ok(path) if path.ends_with(PROGRAM) && path.starts_with(&self.bundle) => {
+                match &seen.start {
+                    Ok(start) => Verdict::Ours(*start),
+                    Err(error) if gone(error) => Verdict::Other,
+                    Err(_) => Verdict::Unclear,
+                }
+            }
+            Ok(_) => Verdict::Other,
+            Err(error) if gone(error) => Verdict::Other,
+            Err(_) => match &seen.name {
+                Ok(name) if name != PROGRAM => Verdict::Other,
+                Err(error) if gone(error) => Verdict::Other,
+                // An app that replaced itself leaves its installer without
+                // a path until that exits.
+                Ok(_) if self.for_another_app(seen.arguments.as_deref()) => Verdict::Other,
+                _ => Verdict::Unclear,
+            },
+        }
+    }
+
+    pub(super) fn presence(&self) -> Presence {
+        self.presence_among(app::all_process_ids(), Seen::of)
+    }
+
+    pub(super) fn presence_among(
+        &self,
+        pids: io::Result<Vec<i32>>,
+        see: impl Fn(i32) -> Seen,
+    ) -> Presence {
+        let pids = match pids {
+            Ok(pids) => pids,
+            Err(error) => {
+                tracing::warn!("update: couldn't list the processes: {error}");
+                return Presence::Unknown;
+            }
+        };
+        let mut ours = Vec::new();
+        let mut unclear = false;
+        for pid in pids {
+            match self.judge(&see(pid)) {
+                Verdict::Ours(start) => ours.push(Process { pid, start }),
+                Verdict::Unclear => {
+                    tracing::warn!("update: process {pid} may be the installer");
+                    unclear = true;
+                }
+                Verdict::Other => {}
+            }
+        }
+        if !ours.is_empty() {
+            Presence::Running(ours)
+        } else if unclear {
+            Presence::Unknown
+        } else {
+            Presence::Absent
+        }
+    }
+
+    /// End those of `processes` that still are this app's installer. Before
+    /// this app is gone it has touched nothing but its own copy of the
+    /// update, so ending it there leaves the app whole.
+    pub(super) fn end(&self, processes: &[Process]) {
+        for &Process { pid, start } in processes {
+            if self.judge(&Seen::of(pid)) != Verdict::Ours(start) {
+                continue;
+            }
             // SAFETY: `kill` takes any pid and signal and touches no memory. The process is this app's own installer.
             let failed = unsafe { libc::kill(pid, libc::SIGKILL) } != 0;
             if failed {
-                let error = std::io::Error::last_os_error();
+                let error = io::Error::last_os_error();
                 tracing::warn!("update: couldn't end the installer {pid}: {error}");
             }
         }
     }
 }
 
-/// Whether a staged update's installer runs.
-pub(super) fn running() -> bool {
-    Installer::of_this_app().is_some_and(|installer| !installer.pids().is_empty())
+/// This app's installer. The error: macOS doesn't say where this app is.
+fn of_this_app() -> io::Result<Option<Installer>> {
+    app::executable(crate::num::own_pid()).map(|path| Installer::of(&path))
 }
 
-/// Tell `done` on the main thread whether a quit goes ahead: at once unless
-/// an installer is being cancelled, else once its process is gone. One that
-/// doesn't exit by itself is ended. False when even that fails: quitting
-/// would install what was cancelled.
-pub(crate) fn when_cancelled(done: impl FnOnce(bool) + 'static) {
-    if !disarming() {
-        done(true);
-        return;
+fn presence() -> Presence {
+    match of_this_app() {
+        Ok(None) => Presence::Absent,
+        Ok(Some(installer)) => installer.presence(),
+        Err(error) => {
+            tracing::warn!("update: couldn't read this app's own path: {error}");
+            Presence::Unknown
+        }
     }
-    QUIT.with(|quit| *quit.borrow_mut() = Some(Box::new(done)));
-    std::thread::spawn(|| {
-        let goes = wait_until_gone(Installer::of_this_app().as_ref());
-        native::main_runloop(move || {
-            if let Some(done) = QUIT.with(|quit| quit.borrow_mut().take()) {
-                done(goes);
-            }
-        });
-    });
 }
 
-pub(super) fn wait_until_gone(installer: Option<&Installer>) -> bool {
+fn end(processes: &[Process]) {
+    if let Ok(Some(installer)) = of_this_app() {
+        installer.end(processes);
+    }
+}
+
+/// Whether a staged update's installer runs, or may.
+pub(super) fn may_run() -> bool {
+    presence() != Presence::Absent
+}
+
+/// End this app's installer now, whatever it holds.
+pub(super) fn end_now() {
+    if let Presence::Running(processes) = presence() {
+        end(&processes);
+    }
+}
+
+/// Wait for this app's cancelled installer to exit, and end it when it
+/// doesn't. False when it may still run after that.
+pub(super) fn cancelled_is_gone() -> bool {
+    wait_until_gone(presence, end)
+}
+
+pub(super) fn wait_until_gone(look: impl Fn() -> Presence, end: impl Fn(&[Process])) -> bool {
     let start = Instant::now();
     let mut ended = false;
     loop {
-        let running = installer.is_some_and(|installer| !installer.pids().is_empty());
-        match Quit::next(start.elapsed(), running, ended) {
-            Quit::Wait => std::thread::sleep(POLL),
-            Quit::EndInstaller => {
-                tracing::warn!("update: the cancelled installer doesn't exit, so the quit ends it");
-                if let Some(installer) = installer {
-                    installer.end();
-                }
-                ended = true;
-            }
+        let presence = look();
+        let step = Quit::next(start.elapsed(), presence != Presence::Absent, ended);
+        match step {
             Quit::Go => return true,
             Quit::Stay => {
                 tracing::error!(
-                    "update: the cancelled installer still runs and would install once the app \
-                     is gone, so the app doesn't quit"
+                    "update: the cancelled installer may still run and would install once the \
+                     app is gone, so the app doesn't quit ({presence:?})"
                 );
                 return false;
             }
+            Quit::EndInstaller => {
+                tracing::warn!("update: the cancelled installer doesn't exit, so the quit ends it");
+                ended = true;
+            }
+            Quit::Wait => {}
         }
+        if ended && let Presence::Running(processes) = &presence {
+            end(processes);
+        }
+        std::thread::sleep(POLL);
     }
 }

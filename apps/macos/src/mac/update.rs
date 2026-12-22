@@ -20,23 +20,25 @@
 
 mod installer;
 mod peek;
+mod quit;
 #[cfg(test)]
 mod tests;
 mod user_driver;
 
-pub(crate) use installer::when_cancelled;
+pub(crate) use quit::begin_quit;
 
 use super::native::{self, MenuAction, Native};
-use agent_screen_model::update::{By, Channel, Next, Peeked, Refresh};
+use agent_screen_model::update::{Agents, By, Channel, Next, Peeked, Refresh};
 use block2::{DynBlock, RcBlock};
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject, NSObjectProtocol};
 use objc2::{AnyThread, define_class, msg_send};
 use objc2_foundation::{
-    NSBundle, NSDictionary, NSError, NSLocalizedDescriptionKey, NSProcessInfo, NSString,
+    NSBundle, NSDictionary, NSError, NSLocalizedDescriptionKey, NSProcessInfo, NSSet, NSString,
     NSUserDefaults,
 };
 use parking_lot::Mutex;
+use quit::quitting;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -50,9 +52,9 @@ const RESTART_PEEK_TIMEOUT: Duration = Duration::from_secs(2);
 /// Between Sparkle checks while a cancelled `Autoupdate` exits.
 const DISARM_RETRY: Duration = Duration::from_millis(300);
 
-/// Agent Displays an agent uses now, kept current by the Shell on every
-/// change of the model, for Sparkle's callbacks.
-static AGENTS_USING: AtomicUsize = AtomicUsize::new(0);
+/// The displays agents use now, kept current by the Shell on every change
+/// of the model, for Sparkle's callbacks.
+static AGENTS_USING: Mutex<Agents> = Mutex::new(Agents::new());
 
 /// The update channel, read from its file on first use. The control
 /// socket's diagnostics read it off the main thread.
@@ -73,7 +75,7 @@ thread_local! {
     static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
     static REFRESH: RefCell<Refresh> = RefCell::new(Refresh::default());
     /// The read of the feed in flight: its number, and who waits for it.
-    static PEEK: Cell<Option<(u64, By)>> = const { Cell::new(None) };
+    static PEEK: RefCell<Option<(u64, By)>> = const { RefCell::new(None) };
     /// Numbers reads of the feed and pending checks, so a late one is told
     /// from the latest.
     static TURN: Cell<u64> = const { Cell::new(0) };
@@ -102,11 +104,18 @@ define_class!(
             Some(NSString::from_str(&feed()))
         }
 
+        /// Asked before every check, as the feed's URL is.
+        #[unsafe(method_id(allowedChannelsForUpdater:))]
+        fn allowed_channels(&self, _updater: &AnyObject) -> Retained<NSSet<NSString>> {
+            let names = channel().sparkle_channels().iter();
+            NSSet::from_retained_slice(&names.map(|name| NSString::from_str(name)).collect::<Vec<_>>())
+        }
+
         /// Sparkle loads a feed only when it finds no staged installer
         /// (`resumeInstallingUpdate` skips it).
         #[unsafe(method(updater:didFinishLoadingAppcast:))]
         fn did_finish_loading_appcast(&self, _updater: &AnyObject, _appcast: &AnyObject) {
-            let running = disarming() && installer::running();
+            let running = disarming() && installer::may_run();
             refresh(|r| r.feed_loaded(running));
         }
 
@@ -117,7 +126,7 @@ define_class!(
         /// connection while the driver keeps the first (Sparkle 2.10.1).
         #[unsafe(method(updaterShouldRelaunchApplication:))]
         fn should_relaunch(&self, _updater: &AnyObject) -> Bool {
-            Bool::new(!disarming())
+            Bool::new(!disarming() && !quitting())
         }
 
         /// Reject a Nightly update before downloading if the user switched
@@ -174,6 +183,11 @@ define_class!(
                     "update: rejecting downloaded {version} because channel is {}",
                     channel().as_str()
                 );
+                if quitting() {
+                    // Too late to cancel it as Sparkle does, and the quit
+                    // would install it.
+                    installer::end_now();
+                }
                 refresh(Refresh::disarm);
                 return Bool::NO;
             }
@@ -195,10 +209,10 @@ define_class!(
             if CHECKED.get() != channel() {
                 refresh(Refresh::disarm);
             }
-            if disarming() {
+            if disarming() || quitting() {
                 clear_skipped_version();
             }
-            let running = disarming() && installer::running();
+            let running = disarming() && installer::may_run();
             match refresh(|r| r.cycle_done(running)) {
                 Next::Nothing if running => {
                     tracing::warn!("update: the cancelled installer still runs");
@@ -226,8 +240,7 @@ define_class!(
                 );
                 return Bool::YES;
             }
-            let agents = AGENTS_USING.load(Ordering::Relaxed);
-            if !refresh(|r| r.warns(agents)) {
+            if !refresh(|r| r.warns(&AGENTS_USING.lock())) {
                 return Bool::NO;
             }
             refresh(Refresh::reset);
@@ -333,8 +346,12 @@ pub(crate) fn channel() -> Channel {
 /// and read by Sparkle's next check. Switching checks at once, so the
 /// latest nightly downloads without waiting hours. Leaving Nightly cancels
 /// a nightly that waits, or that finishes downloading afterwards.
-/// False when `channel` was already the one.
+/// False when `channel` was already the one, or the app quits: what waits
+/// then installs as the channel before had it.
 pub(crate) fn set_channel(channel: Channel) -> bool {
+    if quitting() {
+        return false;
+    }
     {
         let mut cached = CHANNEL.lock();
         if *cached.get_or_insert_with(load_channel) == channel {
@@ -363,7 +380,7 @@ fn leave_nightly() {
         return;
     }
     refresh(Refresh::disarm);
-    cancel_staged(By::Watch);
+    cancel_staged(Next::CheckSilently);
 }
 
 /// The channel in the instance's store (ADR 0035), as Autonomy Mode keeps
@@ -406,17 +423,17 @@ pub(crate) fn start() {
     }
 }
 
-/// Cancel the update that waits, then have Sparkle check for `by`. The
+/// Cancel the update that waits, then have Sparkle check as `next`. The
 /// refresh is disarming, so its install ends in `should_relaunch`'s NO,
 /// which lets go of `Autoupdate`; the next checks resume that and
 /// `UserDriver` cancels it.
-fn cancel_staged(by: By) {
+fn cancel_staged(next: Next) {
     let staged = PENDING.with(|p| p.borrow_mut().take());
     if available() {
         if let Some((_, refused)) = &staged {
             refused();
         }
-        check_soon(by.check());
+        check_soon(next);
     } else {
         refresh(Refresh::reset);
     }
@@ -586,14 +603,24 @@ pub(crate) fn pending() -> Option<String> {
     PENDING.with(|p| p.borrow().as_ref().map(|(v, _)| v.clone()))
 }
 
-/// The user chose Restart to Update, told that `agents` displays an agent
-/// uses end. The newest version installs, or the waiting one when the feed
+/// The user chose Restart to Update, told that it ends `agents`. The newest version installs, or the waiting one when the feed
 /// names none, or doesn't answer in `RESTART_PEEK_TIMEOUT`.
-pub(crate) fn restart(agents: usize) {
+pub(crate) fn restart(agents: Agents) {
+    if quitting() {
+        return;
+    }
     let by = By::User { agents };
-    if let Some((turn, By::User { .. })) = PEEK.get() {
-        PEEK.set(Some((turn, by)));
-    } else if pending().is_some() && peeks() && refresh(|r| r.due(now(), true)) {
+    let reading = PEEK.with(|peek| match &mut *peek.borrow_mut() {
+        Some((_, waits @ By::User { .. })) => {
+            *waits = by.clone();
+            true
+        }
+        _ => false,
+    });
+    if reading {
+        return;
+    }
+    if pending().is_some() && peeks() && refresh(|r| r.due(now(), true)) {
         peek(by, RESTART_PEEK_TIMEOUT);
     } else {
         install(by);
@@ -605,7 +632,7 @@ pub(crate) fn restart(agents: usize) {
 /// recent read of the feed. Without one this call reads it and the next
 /// installs, so a display made meanwhile still holds the restart.
 pub(crate) fn poll(idle: bool) {
-    if PEEK.get().is_some() {
+    if peeking() || quitting() {
         return;
     }
     if peeks() && refresh(|r| r.due(now(), idle)) {
@@ -618,9 +645,12 @@ pub(crate) fn poll(idle: bool) {
 
 /// Check now for scripts, whether or not an update waits.
 pub(crate) fn debug_check() {
+    if quitting() {
+        return;
+    }
     if pending().is_none() {
         check_in_background();
-    } else if PEEK.get().is_none() && peeks() {
+    } else if !peeking() && peeks() {
         peek(By::Watch, PEEK_TIMEOUT);
     }
 }
@@ -636,6 +666,10 @@ fn peeks() -> bool {
     available() || test_feed().is_some()
 }
 
+fn peeking() -> bool {
+    PEEK.with(|peek| peek.borrow().is_some())
+}
+
 /// Read the feed for `by` while an update waits.
 fn peek(by: By, timeout: Duration) {
     let turn = next_turn();
@@ -648,10 +682,10 @@ fn peek(by: By, timeout: Duration) {
 }
 
 fn peeked(turn: u64, read_for: Channel, feed: Option<&str>) {
-    let Some((_, by)) = PEEK.get().filter(|(current, _)| *current == turn) else {
+    let Some((_, by)) = PEEK.with(|p| p.borrow_mut().take_if(|(current, _)| *current == turn))
+    else {
         return;
     };
-    PEEK.set(None);
     let Some(pending) = pending() else {
         return;
     };
@@ -663,10 +697,10 @@ fn peeked(turn: u64, read_for: Channel, feed: Option<&str>) {
     }
     let offer =
         feed.and_then(|f| agent_screen_model::update::newest_offer(f, read_for, macos_version()));
-    match refresh(|r| r.peeked(now(), &pending, offer, by)) {
+    match refresh(|r| r.peeked(now(), &pending, offer, by.clone())) {
         Peeked::Supersede(newer) => {
             tracing::info!("update: {newer} is out, so it replaces {pending}");
-            cancel_staged(by);
+            cancel_staged(by.check());
         }
         Peeked::Keep if by == By::Watch => {
             tracing::debug!("update: {pending} stays, the feed offers nothing newer");
@@ -697,6 +731,9 @@ fn macos_version() -> (u32, u32, u32) {
 /// Sparkle asks `postpone_relaunch` once per update, and not again when the
 /// block it was given then runs.
 fn install(by: By) {
+    if quitting() {
+        return;
+    }
     let pending = PENDING.with(|p| p.borrow_mut().take());
     if let Some((version, block)) = pending {
         let active = channel();
@@ -709,10 +746,11 @@ fn install(by: By) {
             return;
         }
         let agents = agents_using();
-        if !refresh(|r| r.install(by, agents)) {
-            tracing::info!("update: {version} waits, agents use {agents} Agent Displays by now");
+        let watch = by == By::Watch;
+        if !refresh(|r| r.install(by, &agents)) {
+            tracing::info!("update: {version} waits, agents use {agents:?} by now");
             PENDING.with(|p| *p.borrow_mut() = Some((version, block)));
-            if by != By::Watch {
+            if !watch {
                 native::send(Native::Menu(MenuAction::InstallUpdate));
             }
             return;
@@ -722,15 +760,17 @@ fn install(by: By) {
     }
 }
 
-pub(crate) fn set_agents_using(count: usize) {
-    if AGENTS_USING.swap(count, Ordering::Relaxed) != count {
-        tracing::debug!("update: agents use {count} Agent Displays");
+pub(crate) fn set_agents_using(agents: Agents) {
+    let mut using = AGENTS_USING.lock();
+    if *using != agents {
+        tracing::debug!("update: agents use {agents:?}");
+        *using = agents;
     }
 }
 
-/// The count Install and Relaunch reads, for scripts.
-pub(crate) fn agents_using() -> usize {
-    AGENTS_USING.load(Ordering::Relaxed)
+/// What Install and Relaunch reads, also for scripts.
+pub(crate) fn agents_using() -> Agents {
+    AGENTS_USING.lock().clone()
 }
 
 /// The last version the Update card told the user about, in the

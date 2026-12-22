@@ -2,7 +2,7 @@
 
 use core::time::Duration;
 
-use super::{CHECK_EVERY_SECS, Version};
+use super::{Agents, CHECK_EVERY_SECS, Version};
 
 /// How old the last read of the feed may be when a staged update installs.
 pub const PEEK_FRESH_SECS: u64 = 5 * 60;
@@ -30,7 +30,8 @@ pub enum Quit {
 
 impl Quit {
     /// The step after `waited`, with the installer's process still
-    /// `running`, and `ended` once the quit tried to end it.
+    /// `running` for all anyone can tell, and `ended` once the quit tried to
+    /// end it.
     pub fn next(waited: Duration, running: bool, ended: bool) -> Self {
         if !running {
             Self::Go
@@ -47,26 +48,25 @@ impl Quit {
 }
 
 /// Who asked for the update.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum By {
     /// The install watch.
     Watch,
-    /// Restart to Update, with the user told that `agents` displays an
-    /// agent uses end.
-    User { agents: usize },
+    /// Restart to Update, with the user told that it ends `agents`.
+    User { agents: Agents },
 }
 
 impl By {
-    /// Whether they agreed to end the `agents` displays agents use now.
-    fn accepts(self, agents: usize) -> bool {
+    /// Whether they agreed to end each of `agents`, what agents use now.
+    fn accepts(&self, agents: &Agents) -> bool {
         match self {
-            Self::Watch => agents == 0,
-            Self::User { agents: accepted } => agents <= accepted,
+            Self::Watch => agents.is_empty(),
+            Self::User { agents: accepted } => agents.is_subset(accepted),
         }
     }
 
     /// How Sparkle checks for them: the user sees its progress.
-    pub fn check(self) -> Next {
+    pub fn check(&self) -> Next {
         match self {
             Self::Watch => Next::CheckSilently,
             Self::User { .. } => Next::CheckVisibly,
@@ -74,7 +74,7 @@ impl By {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Phase {
     #[default]
     Idle,
@@ -90,7 +90,7 @@ pub enum Phase {
 
 impl Phase {
     /// The name the control socket uses.
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &'static str {
         match self {
             Self::Idle => "idle",
             Self::Disarming { .. } => "disarming",
@@ -114,6 +114,8 @@ pub enum Found {
     /// Leave it to Sparkle's window.
     Show,
     Cancel,
+    /// Not now: one that is staged installs when the app quits.
+    Dismiss,
     Install,
 }
 
@@ -125,7 +127,7 @@ pub enum Next {
     CheckVisibly,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Refresh {
     /// When the feed was last read, in seconds since 1970, so a Mac's sleep
     /// counts.
@@ -133,6 +135,8 @@ pub struct Refresh {
     /// The version that last superseded a staged one.
     tried: Option<Version>,
     phase: Phase,
+    /// The app quits, and nothing new begins.
+    quitting: bool,
 }
 
 impl Refresh {
@@ -154,6 +158,9 @@ impl Refresh {
     /// version, None when it couldn't be read. Each version supersedes
     /// once, so a feed that goes back and forth can't cancel forever.
     pub fn peeked(&mut self, now: u64, pending: &str, offer: Option<Version>, by: By) -> Peeked {
+        if self.quitting {
+            return Peeked::Keep;
+        }
         self.last_peek = Some(now);
         match (Version::parse(pending), offer) {
             (Some(pending), Some(offer))
@@ -175,10 +182,38 @@ impl Refresh {
 
     /// Cancel what Sparkle staged, with nothing newer in mind.
     pub fn disarm(&mut self) {
+        if self.quitting {
+            return;
+        }
         self.phase = Phase::Disarming {
             by: By::Watch,
             checks: 0,
         };
+    }
+
+    /// The app begins to quit. Until `quit_called_off` no update is
+    /// superseded, cancelled, fetched for the user or installed: what is
+    /// staged installs once the app is gone. A cancellation under way goes
+    /// on.
+    pub fn quit_begins(&mut self) {
+        self.quitting = true;
+    }
+
+    /// The installer that was being cancelled, if any, is gone, so the quit
+    /// goes ahead and can't be called off any more.
+    pub fn quit_goes(&mut self) {
+        if self.disarming() {
+            self.phase = Phase::Idle;
+        }
+    }
+
+    /// The app stays, and updates go on as before.
+    pub fn quit_called_off(&mut self) {
+        self.quitting = false;
+    }
+
+    pub fn quitting(&self) -> bool {
+        self.quitting
     }
 
     pub fn disarming(&self) -> bool {
@@ -188,10 +223,14 @@ impl Refresh {
     /// Sparkle read the feed, with the installer's process still `running`
     /// or not: Sparkle takes one that doesn't answer for gone.
     pub fn feed_loaded(&mut self, running: bool) {
-        if let Phase::Disarming { by, .. } = self.phase
+        if let Phase::Disarming { by, .. } = &self.phase
             && !running
         {
-            self.phase = Phase::Fetching { by };
+            self.phase = if self.quitting {
+                Phase::Idle
+            } else {
+                Phase::Fetching { by: by.clone() }
+            };
         }
     }
 
@@ -204,6 +243,7 @@ impl Refresh {
                 self.disarm();
                 Found::Cancel
             }
+            _ if self.quitting => Found::Dismiss,
             Phase::Fetching {
                 by: By::User { .. },
             } => Found::Install,
@@ -215,19 +255,13 @@ impl Refresh {
     /// process still `running` or not. One that outlasts the checks stays
     /// cancelled: the next scheduled check, or the quit, tries again.
     pub fn cycle_done(&mut self, running: bool) -> Next {
-        match self.phase {
-            Phase::Disarming { by, checks } if checks < DISARM_CHECKS => {
-                self.phase = Phase::Disarming {
-                    by,
-                    checks: checks + 1,
-                };
+        match &mut self.phase {
+            Phase::Disarming { by, checks } if *checks < DISARM_CHECKS => {
+                *checks += 1;
                 by.check()
             }
-            Phase::Disarming { checks, .. } if running => {
-                self.phase = Phase::Disarming {
-                    by: By::Watch,
-                    checks,
-                };
+            Phase::Disarming { by, .. } if running => {
+                *by = By::Watch;
                 Next::Nothing
             }
             _ => {
@@ -238,9 +272,10 @@ impl Refresh {
     }
 
     /// Whether an error only means that the cancelled installer hasn't
-    /// exited yet, and another check follows.
+    /// exited yet, and another check follows, or comes too late to matter.
     pub fn hides_errors(&self) -> bool {
-        matches!(self.phase, Phase::Disarming { checks, .. } if checks < DISARM_CHECKS)
+        self.quitting
+            || matches!(self.phase, Phase::Disarming { checks, .. } if checks < DISARM_CHECKS)
     }
 
     /// Whether the user pressed Restart to Update and waits for the newer
@@ -251,9 +286,12 @@ impl Refresh {
     }
 
     /// The staged update installs now for `by`. False when it doesn't: it
-    /// would end more of the `agents` displays agents use now than they
-    /// agreed to.
-    pub fn install(&mut self, by: By, agents: usize) -> bool {
+    /// would end one of `agents`, what agents use now, that they didn't
+    /// agree to end.
+    pub fn install(&mut self, by: By, agents: &Agents) -> bool {
+        if self.quitting {
+            return false;
+        }
         if !by.accepts(agents) {
             self.phase = Phase::Idle;
             return false;
@@ -262,10 +300,10 @@ impl Refresh {
         true
     }
 
-    /// Whether an install that would end `agents` displays an agent uses
-    /// asks the user first: not for those they already agreed to.
-    pub fn warns(&self, agents: usize) -> bool {
-        !self.asked_by().unwrap_or(By::Watch).accepts(agents)
+    /// Whether an install that would end `agents`, what agents use now, asks
+    /// the user first: not when they already agreed to end each.
+    pub fn warns(&self, agents: &Agents) -> bool {
+        !self.asked_by().unwrap_or(&By::Watch).accepts(agents)
     }
 
     /// Nothing is under way: an update is staged, or none is.
@@ -273,8 +311,8 @@ impl Refresh {
         self.phase = Phase::Idle;
     }
 
-    pub fn phase(&self) -> Phase {
-        self.phase
+    pub fn phase(&self) -> &Phase {
+        &self.phase
     }
 
     /// The version that last superseded a staged one.
@@ -282,8 +320,8 @@ impl Refresh {
         self.tried.as_ref()
     }
 
-    fn asked_by(&self) -> Option<By> {
-        match self.phase {
+    fn asked_by(&self) -> Option<&By> {
+        match &self.phase {
             Phase::Idle => None,
             Phase::Disarming { by, .. } | Phase::Fetching { by } | Phase::Installing { by } => {
                 Some(by)
@@ -295,10 +333,25 @@ impl Refresh {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::update::CHECK_EVERY_SECS;
+    use crate::update::{Agent, CHECK_EVERY_SECS};
 
     const NOW: u64 = 1_800_000_000;
-    const USER: By = By::User { agents: 1 };
+
+    /// The displays and phones agents use, each by its attachment.
+    fn agents<const N: usize>(attached: [u64; N]) -> Agents {
+        attached.map(Agent::Display).into()
+    }
+
+    /// The user, told that `attached` end.
+    fn told<const N: usize>(attached: [u64; N]) -> By {
+        By::User {
+            agents: agents(attached),
+        }
+    }
+
+    fn user() -> By {
+        told([1])
+    }
 
     fn v(text: &str) -> Version {
         Version::parse(text).unwrap()
@@ -353,7 +406,7 @@ mod tests {
                 Peeked::Keep,
                 "{pending} -> {offer:?}"
             );
-            assert_eq!(refresh.phase(), Phase::Idle);
+            assert_eq!(refresh.phase(), &Phase::Idle);
         }
     }
 
@@ -363,9 +416,9 @@ mod tests {
         refresh.feed_loaded(false);
         refresh.reset();
         // The feed handed out 0.0.2 again after it had offered 0.0.3.
-        let again = refresh.peeked(NOW, "0.0.2", Some(v("0.0.3")), USER);
+        let again = refresh.peeked(NOW, "0.0.2", Some(v("0.0.3")), user());
         assert_eq!(again, Peeked::Keep);
-        let newer = refresh.peeked(NOW, "0.0.2", Some(v("0.0.4")), USER);
+        let newer = refresh.peeked(NOW, "0.0.2", Some(v("0.0.4")), user());
         assert_eq!(newer, Peeked::Supersede(v("0.0.4")));
         assert_eq!(refresh.target(), Some(&v("0.0.4")));
     }
@@ -385,9 +438,9 @@ mod tests {
     fn the_staged_installer_is_cancelled_before_the_newer_one_is_fetched() {
         for (by, check, found) in [
             (By::Watch, Next::CheckSilently, Found::Show),
-            (USER, Next::CheckVisibly, Found::Install),
+            (user(), Next::CheckVisibly, Found::Install),
         ] {
-            let mut refresh = superseding(by);
+            let mut refresh = superseding(by.clone());
             assert!(refresh.disarming());
             assert_eq!(
                 refresh.cycle_done(false),
@@ -398,16 +451,16 @@ mod tests {
             assert_eq!(refresh.cycle_done(false), check);
             refresh.feed_loaded(false);
             assert!(!refresh.disarming(), "only a gone installer reads the feed");
-            assert_eq!(refresh.phase(), Phase::Fetching { by });
+            assert_eq!(refresh.phase(), &Phase::Fetching { by });
             assert_eq!(refresh.found(true), found, "the newer version");
             assert_eq!(refresh.cycle_done(false), Next::Nothing);
-            assert_eq!(refresh.phase(), Phase::Idle);
+            assert_eq!(refresh.phase(), &Phase::Idle);
         }
     }
 
     #[test]
     fn an_installer_that_never_exits_stays_cancelled() {
-        let mut refresh = superseding(USER);
+        let mut refresh = superseding(user());
         for check in 0..DISARM_CHECKS {
             assert!(refresh.hides_errors(), "{check}");
             assert_eq!(refresh.cycle_done(true), Next::CheckVisibly, "{check}");
@@ -422,17 +475,17 @@ mod tests {
         assert!(refresh.disarming());
         assert_eq!(refresh.found(true), Found::Cancel);
         assert_eq!(refresh.cycle_done(false), Next::Nothing);
-        assert_eq!(refresh.phase(), Phase::Idle, "gone at last");
+        assert_eq!(refresh.phase(), &Phase::Idle, "gone at last");
     }
 
     #[test]
     fn a_feed_read_past_a_running_installer_fetches_nothing() {
-        let mut refresh = superseding(USER);
+        let mut refresh = superseding(user());
         refresh.feed_loaded(true);
         assert!(refresh.disarming());
         assert_eq!(refresh.found(true), Found::Cancel);
         refresh.feed_loaded(false);
-        assert_eq!(refresh.phase(), Phase::Fetching { by: USER });
+        assert_eq!(refresh.phase(), &Phase::Fetching { by: user() });
     }
 
     #[test]
@@ -463,7 +516,7 @@ mod tests {
         assert!(refresh.disarming(), "until the installer is gone");
         assert_eq!(refresh.cycle_done(false), Next::CheckSilently);
 
-        let mut refresh = superseding(USER);
+        let mut refresh = superseding(user());
         refresh.feed_loaded(false);
         assert_eq!(refresh.found(false), Found::Cancel);
         assert!(refresh.disarming());
@@ -473,7 +526,7 @@ mod tests {
     fn only_a_waiting_user_skips_sparkles_checking_window() {
         assert!(!Refresh::default().user_waits());
         assert!(!superseding(By::Watch).user_waits());
-        let mut refresh = superseding(USER);
+        let mut refresh = superseding(user());
         assert!(refresh.user_waits());
         refresh.feed_loaded(false);
         assert!(refresh.user_waits());
@@ -484,41 +537,119 @@ mod tests {
     #[test]
     fn an_install_warns_only_of_agents_the_user_has_not_accepted() {
         let mut refresh = Refresh::default();
-        assert!(refresh.warns(1), "nobody was asked");
-        assert!(!refresh.warns(0));
-        assert!(refresh.install(By::User { agents: 2 }, 2));
-        assert!(!refresh.warns(2));
-        assert!(refresh.warns(3), "one more since");
+        assert!(refresh.warns(&agents([1])), "nobody was asked");
+        assert!(!refresh.warns(&agents([])));
+        assert!(refresh.install(told([1, 2]), &agents([1, 2])));
+        assert!(!refresh.warns(&agents([1, 2])));
+        assert!(!refresh.warns(&agents([2])));
+        assert!(refresh.warns(&agents([1, 2, 3])), "one more since");
+        assert!(refresh.warns(&agents([2, 3])), "one closed, one opened");
         refresh.reset();
-        assert!(refresh.warns(1), "an answer holds for one install");
-        assert!(refresh.install(By::Watch, 0));
-        assert!(refresh.warns(1));
+        assert!(
+            refresh.warns(&agents([1])),
+            "an answer holds for one install"
+        );
+        assert!(refresh.install(By::Watch, &agents([])));
+        assert!(refresh.warns(&agents([1])));
 
         // The answer carries over to the newer version.
-        let mut refresh = superseding(By::User { agents: 2 });
+        let mut refresh = superseding(told([1, 2]));
         refresh.feed_loaded(false);
-        assert!(!refresh.warns(2));
-        assert!(refresh.warns(3));
+        assert!(!refresh.warns(&agents([1, 2])));
+        assert!(refresh.warns(&agents([1, 3])));
     }
 
     #[test]
-    fn an_install_waits_when_agents_opened_displays_since_the_answer() {
-        for (by, agents, installs) in [
-            (By::Watch, 0, true),
-            (By::Watch, 1, false),
-            (By::User { agents: 0 }, 1, false),
-            (By::User { agents: 1 }, 0, true),
-            (By::User { agents: 1 }, 1, true),
-            (By::User { agents: 1 }, 2, false),
+    fn an_install_ends_only_the_displays_the_user_agreed_to_end() {
+        for (by, now, installs) in [
+            (By::Watch, agents([]), true),
+            (By::Watch, agents([1]), false),
+            (told([]), agents([1]), false),
+            (told([1]), agents([]), true),
+            (told([1]), agents([1]), true),
+            (told([1]), agents([1, 2]), false),
+            // 1 closed and 2 opened: as many as they agreed to.
+            (told([1]), agents([2]), false),
+            (told([1, 2]), agents([2, 3]), false),
+            (told([1, 2]), agents([2]), true),
         ] {
             let mut refresh = Refresh::default();
-            assert_eq!(refresh.install(by, agents), installs, "{by:?}, {agents}");
+            let went = refresh.install(by.clone(), &now);
+            assert_eq!(went, installs, "{by:?}, {now:?}");
             let phase = if installs {
                 Phase::Installing { by }
             } else {
                 Phase::Idle
             };
-            assert_eq!(refresh.phase(), phase);
+            assert_eq!(refresh.phase(), &phase);
         }
+        // A phone's attachment isn't the display's of the same number.
+        let phone = Agents::from([Agent::Phone(1)]);
+        assert!(!Refresh::default().install(told([1]), &phone));
+    }
+
+    #[test]
+    fn a_quit_lets_no_update_begin() {
+        let mut refresh = Refresh::default();
+        refresh.quit_begins();
+        assert!(refresh.quitting());
+        // A read of the feed that was under way.
+        let peeked = refresh.peeked(NOW, "0.0.2", Some(v("0.0.3")), user());
+        assert_eq!(peeked, Peeked::Keep);
+        refresh.disarm();
+        assert!(!refresh.disarming());
+        assert_eq!(refresh.found(false), Found::Cancel, "a refused version");
+        assert!(!refresh.disarming());
+        assert_eq!(refresh.found(true), Found::Dismiss, "no window");
+        assert!(!refresh.install(user(), &agents([])));
+        assert_eq!(refresh.phase(), &Phase::Idle);
+        assert!(refresh.hides_errors());
+        assert_eq!(refresh.cycle_done(false), Next::Nothing);
+
+        // Called off, the version that came out supersedes as before.
+        refresh.quit_called_off();
+        assert!(!refresh.quitting());
+        assert!(refresh.due(NOW, true), "that read counts for nothing");
+        let peeked = refresh.peeked(NOW, "0.0.2", Some(v("0.0.3")), user());
+        assert_eq!(peeked, Peeked::Supersede(v("0.0.3")));
+    }
+
+    #[test]
+    fn a_quit_finishes_a_cancellation_and_fetches_nothing_after_it() {
+        let mut refresh = superseding(user());
+        refresh.quit_begins();
+        assert!(refresh.disarming(), "the installer still has to go");
+        assert_eq!(refresh.cycle_done(true), Next::CheckVisibly);
+        assert_eq!(refresh.found(true), Found::Cancel);
+        refresh.feed_loaded(false);
+        assert_eq!(refresh.phase(), &Phase::Idle, "it doesn't restart into it");
+        assert_eq!(refresh.found(true), Found::Dismiss);
+
+        let mut refresh = superseding(user());
+        refresh.quit_begins();
+        refresh.quit_goes();
+        assert!(!refresh.disarming(), "nothing left to call the quit off");
+        assert!(refresh.quitting());
+
+        // One that can't be ended calls the quit off and stays cancelled.
+        let mut refresh = superseding(user());
+        refresh.quit_begins();
+        refresh.quit_called_off();
+        assert!(refresh.disarming());
+        refresh.feed_loaded(false);
+        assert_eq!(refresh.phase(), &Phase::Fetching { by: user() });
+    }
+
+    #[test]
+    fn a_quit_drops_a_restart_into_a_version_being_fetched() {
+        let mut refresh = superseding(user());
+        refresh.feed_loaded(false);
+        refresh.quit_begins();
+        assert_eq!(refresh.found(true), Found::Dismiss);
+        // The restart Agent Screen asked Sparkle for is itself a quit.
+        let mut refresh = Refresh::default();
+        assert!(refresh.install(user(), &agents([1])));
+        refresh.quit_begins();
+        assert_eq!(refresh.phase(), &Phase::Installing { by: user() });
     }
 }

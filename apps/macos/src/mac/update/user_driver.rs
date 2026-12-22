@@ -15,6 +15,7 @@ use std::cell::{Cell, RefCell};
 /// Dismiss would leave it to install on quit.
 const CHOICE_SKIP: isize = 0;
 const CHOICE_INSTALL: isize = 1;
+const CHOICE_DISMISS: isize = 2;
 
 thread_local! {
     static STANDARD: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
@@ -41,6 +42,7 @@ fn answered(allowed: bool, reply: &DynBlock<dyn Fn(isize)>) -> bool {
             tracing::info!("update: canceling the staged installer");
             reply.call((CHOICE_SKIP,));
         }
+        Found::Dismiss => reply.call((CHOICE_DISMISS,)),
         Found::Install => reply.call((CHOICE_INSTALL,)),
     }
     true

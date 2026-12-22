@@ -12,9 +12,9 @@ mod wallpaper;
 
 pub(crate) use launch::{open_new_instance, send_reopen_event};
 pub(crate) use process::{
-    ProcessWatch, arguments, is_bundle_pid_running, is_pid_running, launched_within, parent_pid,
-    peer_pid_version, pid_version, process_identity, process_ids, process_path, processes_of,
-    running_pid, running_pids,
+    ProcessWatch, all_process_ids, arguments, executable, is_bundle_pid_running, is_pid_running,
+    launched_within, parent_pid, peer_pid_version, pid_version, process_identity, process_path,
+    process_start, processes_of, running_pid, running_pids, short_name,
 };
 use wallpaper::support_folder;
 pub(crate) use wallpaper::{

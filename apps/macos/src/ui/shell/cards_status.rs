@@ -353,7 +353,7 @@ impl Shell {
             return;
         };
         let agents = agent_screen_model::update::agents_using(&self.display_uses(cx));
-        if self.update_notice.restart_from_menu(&version, agents) {
+        if self.update_notice.restart_from_menu(&version, agents.len()) {
             update::restart(agents);
         } else {
             // Later on the warning leaves the install to the watch.
@@ -365,7 +365,7 @@ impl Shell {
     /// Restart to Update, or Restart Anyway, on the Update card.
     pub(crate) fn update_restart(&mut self, cx: &mut Context<Self>) {
         let agents = agent_screen_model::update::agents_using(&self.display_uses(cx));
-        if self.update_notice.restart(agents) {
+        if self.update_notice.restart(agents.len()) {
             tracing::info!("update: the user chose Restart to Update on the card");
             update::restart(agents);
         }
@@ -390,7 +390,7 @@ impl Shell {
         }
         // The icon's tooltip names the update until it installs.
         self.icon.set_update(pending);
-        let agents = agent_screen_model::update::agents_using(&self.display_uses(cx));
+        let agents = agent_screen_model::update::agents_using(&self.display_uses(cx)).len();
         let free = self.card_shown.is_none()
             && !self.resumed_card_shown
             && self.report_shown.is_none()

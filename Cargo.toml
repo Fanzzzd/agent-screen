@@ -50,6 +50,7 @@ tokio-util = "0.7"
 tracing = "0.1"
 tracing-log = "0.2"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
+url = { version = "2", default-features = false }
 
 # Continuous superellipse corners in Metal shaders; see vendor/gpui_renderer_metal/Cargo.toml.
 [patch."https://github.com/zed-industries/gpui"]

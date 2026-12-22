@@ -1,9 +1,12 @@
 //! The versions a feed names, ordered as Sparkle compares them, and the
 //! newest one it offers this Mac.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 use core::fmt;
 
 use roxmltree::{Document, ExpandedName, Node};
+use url::Url;
 
 use super::Channel;
 
@@ -92,29 +95,96 @@ pub fn newest_offer(feed: &str, channel: Channel, macos: (u32, u32, u32)) -> Opt
         return None;
     }
     children(rss, "channel".into())
-        .flat_map(|channel| children(channel, "item".into()))
-        .filter_map(|item| offer_of(item, macos))
+        .flat_map(|list| children(list, "item".into()))
+        .filter_map(|item| offer_of(item, channel, macos))
         .filter(|v| channel == Channel::Nightly || v.build == Build::Release)
         .max()
 }
 
-/// The version of one `<item>`, when this Mac can download and run it.
-fn offer_of(item: Node<'_, '_>, macos: (u32, u32, u32)) -> Option<Version> {
-    let sparkle = |name| children(item, (SPARKLE, name).into()).next();
-    let runs = sparkle("minimumSystemVersion").is_none_or(|minimum| {
-        text(minimum)
-            .and_then(parse_macos)
-            .is_some_and(|m| m <= macos)
-    });
-    let download = children(item, "enclosure".into())
-        .next()?
+/// What Sparkle also weighs before it offers an item. No feed of ours says
+/// any of it, so an item that does is never the newest version here.
+const SPARKLE_JUDGES: [&str; 6] = [
+    "maximumSystemVersion",
+    "minimumUpdateVersion",
+    "minimumAutoupdateVersion",
+    "hardwareRequirements",
+    "phasedRolloutInterval",
+    "informationalUpdate",
+];
+
+/// The version of one `<item>`, when Sparkle offers it to `channel` and
+/// this Mac can download and run it. A staged update is cancelled for it,
+/// so an item that leaves any doubt has none.
+fn offer_of(item: Node<'_, '_>, channel: Channel, macos: (u32, u32, u32)) -> Option<Version> {
+    if SPARKLE_JUDGES
+        .iter()
+        .any(|name| children(item, (SPARKLE, *name).into()).next().is_some())
+    {
+        return None;
+    }
+    let named = element(item, "channel")
+        .ok()?
+        .filter(|name| !name.is_empty());
+    if named.is_some_and(|name| !channel.sparkle_channels().contains(&name.as_str())) {
+        return None;
+    }
+    if let Some(minimum) = element(item, "minimumSystemVersion").ok()?
+        && parse_macos(&minimum)? > macos
+    {
+        return None;
+    }
+    let enclosure = children(item, "enclosure".into()).next()?;
+    let download = enclosure
         .attributes()
         .find(|a| a.namespace().is_none() && a.name() == "url")?
         .value();
-    if !runs || !downloads(download) {
+    let for_macs = enclosure
+        .attribute((SPARKLE, "os"))
+        .is_none_or(|os| os == "macos");
+    if !for_macs || enclosure.has_attribute((SPARKLE, "deltaFrom")) || !downloads(download) {
         return None;
     }
-    Version::parse(text(sparkle("version")?)?)
+    let version = version_named(item, enclosure, "version").ok()??;
+    // What users see, and what the app compares once it is downloaded.
+    let shown = version_named(item, enclosure, "shortVersionString").ok()?;
+    shown
+        .is_none_or(|shown| shown == version)
+        .then_some(version)
+}
+
+/// An item says something in two ways, or in one nobody can read.
+struct Unclear;
+
+/// The version an item gives as `name`, if it does. Sparkle reads it from
+/// the enclosure's attribute, and from the element without one.
+fn version_named(
+    item: Node<'_, '_>,
+    enclosure: Node<'_, '_>,
+    name: &str,
+) -> Result<Option<Version>, Unclear> {
+    let read = |text: Option<&str>| {
+        text.map(|text| Version::parse(text).ok_or(Unclear))
+            .transpose()
+    };
+    let attribute = read(enclosure.attribute((SPARKLE, name)))?;
+    let element = read(element(item, name)?.as_deref())?;
+    if attribute.is_some() && element.is_some() && attribute != element {
+        return Err(Unclear);
+    }
+    Ok(attribute.or(element))
+}
+
+/// The text of an item's `sparkle:` element `name`, if it has one. Of
+/// several, Sparkle picks one by the user's language.
+fn element(item: Node<'_, '_>, name: &str) -> Result<Option<String>, Unclear> {
+    let mut nodes = item
+        .children()
+        .filter(|node| node.is_element() && node.tag_name() == (SPARKLE, name).into());
+    let first = nodes.next();
+    if nodes.next().is_some() {
+        return Err(Unclear);
+    }
+    Ok(first.map(text))
 }
 
 fn children<'a, 'input: 'a>(
@@ -126,17 +196,25 @@ fn children<'a, 'input: 'a>(
         .filter(move |node| node.is_element() && node.tag_name() == name)
 }
 
-fn text<'a>(node: Node<'a, '_>) -> Option<&'a str> {
-    node.text().map(str::trim)
+/// All the text in `node`, around any comment, as `NSXMLNode` gives it.
+fn text(node: Node<'_, '_>) -> String {
+    let text: String = node
+        .descendants()
+        .filter(Node::is_text)
+        .filter_map(|node| node.text())
+        .collect();
+    text.trim().into()
 }
 
-/// Whether `url` names a file on a web server.
-fn downloads(url: &str) -> bool {
-    url.strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
+/// Whether `link` names a file on a web server. `Url` alone reads past
+/// spaces and missing slashes, which `NSURL` doesn't.
+fn downloads(link: &str) -> bool {
+    link.strip_prefix("https://")
+        .or_else(|| link.strip_prefix("http://"))
         .and_then(|rest| rest.split_once('/'))
         .is_some_and(|(host, file)| !host.is_empty() && !file.is_empty())
-        && !url.contains(char::is_whitespace)
+        && !link.contains(char::is_whitespace)
+        && Url::parse(link).is_ok()
 }
 
 /// `15`, `15.5` or `15.5.1`.
@@ -399,5 +477,156 @@ mod tests {
             newest_offer(&feed(&[plain]), Channel::Stable, MACOS),
             Some(v("0.9.0"))
         );
+    }
+
+    /// `item`, with `extra` elements of its own.
+    fn item_with(version: &str, extra: &str) -> String {
+        item(version, "15.0").replace(
+            "      <enclosure",
+            &format!("      {extra}\n      <enclosure"),
+        )
+    }
+
+    fn offer_of_both(newer: &str, channel: Channel) -> Option<Version> {
+        let feed = feed(&[newer.to_string(), item("0.1.61", "15.0")]);
+        newest_offer(&feed, channel, MACOS)
+    }
+
+    #[test]
+    fn a_channel_takes_only_the_items_sparkle_offers_it() {
+        let (old, new) = (Some(v("0.1.61")), Some(v("0.1.62")));
+        for (channel, stable, nightly) in [
+            ("", new, new),
+            ("<sparkle:channel></sparkle:channel>", new, new),
+            ("<sparkle:channel> </sparkle:channel>", new, new),
+            ("<sparkle:channel>nightly</sparkle:channel>", old, new),
+            ("<sparkle:channel> nightly </sparkle:channel>", old, new),
+            ("<sparkle:channel>beta</sparkle:channel>", old, old),
+            ("<sparkle:channel>Nightly</sparkle:channel>", old, old),
+            (
+                "<sparkle:channel><!-- a -->beta</sparkle:channel>",
+                old,
+                old,
+            ),
+            (
+                "<sparkle:channel><![CDATA[beta]]></sparkle:channel>",
+                old,
+                old,
+            ),
+            (
+                "<sparkle:channel>nightly</sparkle:channel><sparkle:channel/>",
+                old,
+                old,
+            ),
+        ] {
+            let item = item_with("0.1.62", channel);
+            assert_eq!(offer_of_both(&item, Channel::Stable), stable, "{channel}");
+            assert_eq!(offer_of_both(&item, Channel::Nightly), nightly, "{channel}");
+        }
+    }
+
+    #[test]
+    fn an_item_whose_versions_disagree_offers_nothing() {
+        let (old, new) = (Some(v("0.1.61")), Some(v("0.1.62")));
+        let element = "<sparkle:shortVersionString>0.1.62</sparkle:shortVersionString>";
+        let base = item("0.1.62", "15.0");
+        assert!(base.contains(element));
+        let short = |text: &str| {
+            base.replace(
+                element,
+                &format!("<sparkle:shortVersionString>{text}</sparkle:shortVersionString>"),
+            )
+        };
+        let attribute = |item: &str, name: &str, value: &str| {
+            item.replace(
+                "<enclosure",
+                &format!("<enclosure sparkle:{name}=\"{value}\""),
+            )
+        };
+        let without = base.replace(element, "");
+        for (item, offer) in [
+            (base.clone(), new),
+            (without.clone(), new),
+            (attribute(&without, "shortVersionString", "0.1.62"), new),
+            (attribute(&base, "version", "0.1.62"), new),
+            (
+                attribute(
+                    &base.replace("<sparkle:version>0.1.62</sparkle:version>", ""),
+                    "version",
+                    "0.1.62",
+                ),
+                new,
+            ),
+            (short("0.1.60"), old),
+            (short("0.1.62-nightly.20261222.1"), old),
+            (short("latest"), old),
+            (short(""), old),
+            (attribute(&without, "shortVersionString", "0.1.60"), old),
+            (attribute(&base, "shortVersionString", "0.1.60"), old),
+            (attribute(&base, "version", "0.1.63"), old),
+            (attribute(&short("0.1.63"), "version", "0.1.63"), old),
+        ] {
+            assert_eq!(offer_of_both(&item, Channel::Stable), offer, "{item}");
+        }
+        // As `appcast.sh` writes a nightly.
+        let nightly = item("0.1.62.nightly.20261222.2", "15.0").replace(
+            "<sparkle:shortVersionString>0.1.62.nightly.",
+            "<sparkle:shortVersionString>0.1.62-nightly.",
+        );
+        assert!(nightly.contains("0.1.62-nightly.20261222.2"));
+        let offer = offer_of_both(&nightly, Channel::Nightly);
+        assert_eq!(offer, Some(v("0.1.62-nightly.20261222.2")));
+    }
+
+    #[test]
+    fn an_item_with_a_condition_only_sparkle_judges_offers_nothing() {
+        let old = Some(v("0.1.61"));
+        for condition in [
+            "<sparkle:maximumSystemVersion>15.1</sparkle:maximumSystemVersion>",
+            "<sparkle:minimumUpdateVersion>0.1.61</sparkle:minimumUpdateVersion>",
+            "<sparkle:minimumAutoupdateVersion>0.1.61</sparkle:minimumAutoupdateVersion>",
+            "<sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>",
+            "<sparkle:phasedRolloutInterval>86400</sparkle:phasedRolloutInterval>",
+            "<sparkle:informationalUpdate/>",
+        ] {
+            let item = item_with("0.1.62", condition);
+            assert_eq!(offer_of_both(&item, Channel::Stable), old, "{condition}");
+        }
+        let windows =
+            item("0.1.62", "15.0").replace("<enclosure", "<enclosure sparkle:os=\"windows\"");
+        assert_eq!(offer_of_both(&windows, Channel::Stable), old);
+        let mac = item("0.1.62", "15.0").replace("<enclosure", "<enclosure sparkle:os=\"macos\"");
+        assert_eq!(offer_of_both(&mac, Channel::Stable), Some(v("0.1.62")));
+    }
+
+    #[test]
+    fn an_item_with_a_broken_download_link_offers_nothing() {
+        let link = "https://example.com/0.1.62.dmg";
+        let base = item("0.1.62", "15.0");
+        assert!(base.contains(link));
+        let offer = |url: &str| offer_of_both(&base.replace(link, url), Channel::Stable);
+        for good in [
+            "https://github.com/a/b/releases/download/v0.1.62/App.dmg",
+            "http://127.0.0.1:8123/0.1.62.dmg",
+            "http://[::1]:8123/0.1.62.dmg",
+            "https://example.com/A%20b.dmg?x=1",
+        ] {
+            assert_eq!(offer(good), Some(v("0.1.62")), "{good}");
+        }
+        for bad in [
+            "https://[broken/update.dmg",
+            "https://[broken]/update.dmg",
+            "https://broken]/update.dmg",
+            "https://example.com:port/update.dmg",
+            "https://example.com:99999/update.dmg",
+            "https://exa&lt;mple.com/update.dmg",
+            "https://ex%00ample.com/update.dmg",
+            "https://:443/update.dmg",
+            "https://user@/update.dmg",
+            "https:///update.dmg",
+            "https://1.2.3.256/update.dmg",
+        ] {
+            assert_eq!(offer(bad), Some(v("0.1.61")), "{bad}");
+        }
     }
 }

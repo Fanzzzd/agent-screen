@@ -360,7 +360,7 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
                 std::thread::spawn(|| {
                     crate::mac::recording::stop_all();
                     crate::mac::devtools::end_agents(true);
-                    native::main_runloop(|| update::when_cancelled(native::reply_terminate));
+                    native::reply_terminate(true);
                 });
                 return true;
             }
@@ -369,22 +369,20 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
                 crate::mac::recording::stop_all();
                 dismissal::execute(&plans, main.as_deref());
                 crate::mac::devtools::end_agents(true);
-                native::main_runloop(|| update::when_cancelled(native::reply_terminate));
+                native::reply_terminate(true);
             });
             true
         });
         native::intercept_terminate(mtm, move || {
-            if !update::disarming() {
-                return tidy();
-            }
-            // Before anything is tidied up: this may call the quit off.
-            let tidy = tidy.clone();
-            update::when_cancelled(move |goes| {
-                if !goes || !tidy() {
+            // An update may call the quit off, and nothing can once `tidy`
+            // has begun.
+            let tidy_later = tidy.clone();
+            let waits = update::begin_quit(move |goes| {
+                if !goes || !tidy_later() {
                     native::reply_terminate(goes);
                 }
             });
-            true
+            waits || tidy()
         });
     }
     {

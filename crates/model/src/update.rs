@@ -28,12 +28,15 @@
 //!     Restart to Update the newer one installs without another question.
 //!     It counts as cancelled only once its process is gone: a quit waits
 //!     `QUIT_WAIT` for that, then ends the process, and doesn't go ahead
-//!     while it runs.
-//! 11. Displays the user agreed to end don't warn a second time. One more
-//!     does, also when an agent opens it while the feed is read.
+//!     while it runs or may run. From its start a quit lets no update begin
+//!     to move on, so that nothing calls it off once displays are dismissed.
+//! 11. The displays the user agreed to end don't warn a second time. Any
+//!     other does, also when an agent opens it while the feed is read, or
+//!     in place of one that closed.
 
 #[cfg(not(test))]
 use crate::prelude::*;
+use alloc::collections::BTreeSet;
 
 mod feed;
 mod refresh;
@@ -103,6 +106,15 @@ impl Channel {
             }
         }
     }
+
+    /// The `sparkle:channel` names Sparkle offers it on top of the items
+    /// that name none, which every channel gets.
+    pub fn sparkle_channels(self) -> &'static [&'static str] {
+        match self {
+            Self::Stable => &[],
+            Self::Nightly => &[NIGHTLY_TAG],
+        }
+    }
 }
 
 /// The version of a Nightly build (rule 8): the next patch of the crate's
@@ -159,16 +171,24 @@ pub fn sparkle_version(version: &str) -> String {
     version.replacen("-nightly.", ".nightly.", 1)
 }
 
+/// An Agent Session's hold on one display or phone, numbered as it began
+/// and never again. macOS gives the display id of a closed display to a new
+/// one, so an id doesn't say which display the user agreed to end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Agent {
+    Display(u64),
+    Phone(u64),
+}
+
+/// What restarting ends under agents.
+pub type Agents = BTreeSet<Agent>;
+
 /// One Agent Display or Phone Display, as the install gate sees it.
 /// Spares aren't Agent Displays and never get here.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent facts of one display's use"
-)]
 pub struct DisplayUse {
-    /// An Agent Session uses it: live, Takeover or not.
-    pub agent: bool,
+    /// The Agent Session's hold on it while one uses it, Takeover or not.
+    pub agent: Option<Agent>,
     /// The user made it from Peek: it is theirs until they close it.
     pub user_made: bool,
     /// The Viewer shows it now.
@@ -181,7 +201,7 @@ pub struct DisplayUse {
 impl DisplayUse {
     /// Restarting would end it under someone (rules 3 and 4).
     pub fn in_use(&self) -> bool {
-        self.agent || self.user_made || self.viewed || self.review
+        self.agent.is_some() || self.user_made || self.viewed || self.review
     }
 }
 
@@ -190,9 +210,9 @@ pub fn in_use(displays: &[DisplayUse]) -> usize {
     displays.iter().filter(|d| d.in_use()).count()
 }
 
-/// Displays an agent uses: what Restart to Update warns about (rule 6).
-pub fn agents_using(displays: &[DisplayUse]) -> usize {
-    displays.iter().filter(|d| d.agent).count()
+/// The displays agents use: what Restart to Update warns about (rule 6).
+pub fn agents_using(displays: &[DisplayUse]) -> Agents {
+    displays.iter().filter_map(|d| d.agent).collect()
 }
 
 /// The install by itself: a downloaded update installs once no display
@@ -303,19 +323,19 @@ mod tests {
     use super::*;
 
     const AGENT: DisplayUse = DisplayUse {
-        agent: true,
+        agent: Some(Agent::Display(1)),
         user_made: false,
         viewed: false,
         review: false,
     };
     const REVIEW: DisplayUse = DisplayUse {
-        agent: false,
+        agent: None,
         user_made: false,
         viewed: false,
         review: true,
     };
     const IDLE: DisplayUse = DisplayUse {
-        agent: false,
+        agent: None,
         user_made: false,
         viewed: false,
         review: false,
@@ -426,7 +446,7 @@ mod tests {
         // Spares never reach the gate: none means nothing blocks.
         assert_eq!(in_use(&[]), 0);
         // Restart to Update still warns only about agents.
-        assert_eq!(agents_using(&[REVIEW]), 0);
+        assert_eq!(agents_using(&[REVIEW]), Agents::new());
     }
 
     #[test]
@@ -467,6 +487,6 @@ mod tests {
         assert!(notice.restart(1));
         let mut notice = Notice::new(Some("1.0".into()));
         assert!(notice.restart_from_menu("1.0", 0));
-        assert_eq!(agents_using(&[AGENT, REVIEW]), 1);
+        assert_eq!(agents_using(&[AGENT, REVIEW]).len(), 1);
     }
 }
