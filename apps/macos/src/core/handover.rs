@@ -1,7 +1,9 @@
 mod panels;
 mod park;
+mod plan;
 pub(crate) mod transaction;
 
+pub(crate) use panels::PanelClaims;
 pub(crate) use transaction::{CompatWindowEntry, EndSeed};
 
 use super::Core;
@@ -12,6 +14,7 @@ use agent_screen_model::hosted_panel::{self, HostedPanel};
 use agent_screen_model::request::{Answer, Effect, Kind, RequestId, Unanswered};
 use gpui::{AsyncApp, Context, Entity, WeakEntity};
 use panels::PanelReturn;
+use plan::{ReturnPlan, plan_returns};
 use rustc_hash::FxHashMap;
 
 impl Core {
@@ -149,65 +152,38 @@ impl Core {
             return;
         };
         let from_lifetime = d.lifetime;
-        let returns = d
-            .ended
-            .is_some_and(agent_screen_model::model::EndReason::returns_handovers);
-        if returns {
-            // Defer every Window Turn window leaving or arriving on `id` now,
-            // including one whose record was temporarily moved off `id` while
-            // its transfer is in flight (`Displays::transfer`), so a rollback
-            // onto ended `id` still knows its return was never attempted (#414).
-            for &w in moving {
-                if !self
-                    .attempted_end_handovers
+        let ReturnPlan {
+            deferred,
+            taken_back,
+            targets,
+            missing,
+        } = plan_returns(
+            &self.displays,
+            &self.end_transactions,
+            (id, from_lifetime),
+            moving,
+            |w| self.is_returning_handover(id, from_lifetime, w),
+            |w| {
+                self.attempted_end_handovers
                     .contains(&(id, from_lifetime, w))
-                {
-                    self.deferred_end_handovers.insert((id, from_lifetime, w));
-                    self.defer_end_transaction_handover(id, from_lifetime, w);
-                }
-            }
+            },
+        );
+        // Every window a Window Turn moves off or onto `id`, including one
+        // whose record its transfer took off `id` meanwhile
+        // (`Displays::transfer`): one that rolls back onto ended `id` still
+        // needs its return (#414).
+        for w in deferred {
+            self.deferred_end_handovers.insert((id, from_lifetime, w));
+            self.defer_end_transaction_handover(id, from_lifetime, w);
         }
-        let all = self.displays.handovers_at_end(id);
-        let mut targets = Vec::new();
-        for target in all {
-            if moving.contains(&target.window_id) {
-                if !self
-                    .attempted_end_handovers
-                    .contains(&(id, from_lifetime, target.window_id))
-                {
-                    self.deferred_end_handovers
-                        .insert((id, from_lifetime, target.window_id));
-                    self.defer_end_transaction_handover(id, from_lifetime, target.window_id);
-                }
-            } else if self.is_returning_handover(id, from_lifetime, target.window_id) {
-                self.concurrent_end_return_waits
-                    .insert((id, from_lifetime, target.window_id));
-            } else if !self
-                .attempted_end_handovers
-                .contains(&(id, from_lifetime, target.window_id))
-            {
-                self.deferred_end_handovers
-                    .remove(&(id, from_lifetime, target.window_id));
-                targets.push(target);
-            }
+        for w in taken_back {
+            self.concurrent_end_return_waits
+                .insert((id, from_lifetime, w));
         }
-        let missing: Vec<WindowId> = self
-            .end_transactions
-            .get(id, from_lifetime)
-            .map(|tx| {
-                tx.returning_ids()
-                    .into_iter()
-                    .filter(|w| {
-                        !moving.contains(w)
-                            && !targets.iter().any(|t| t.window_id == *w)
-                            && !self
-                                .attempted_end_handovers
-                                .contains(&(id, from_lifetime, *w))
-                            && !self.is_returning_handover(id, from_lifetime, *w)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        for t in &targets {
+            self.deferred_end_handovers
+                .remove(&(id, from_lifetime, t.window_id));
+        }
         for w in missing {
             self.reconcile_ineligible_end_handover(id, from_lifetime, w);
         }
@@ -303,10 +279,8 @@ impl Core {
                     TargetStep::HostMoves => waiting.push(target),
                     TargetStep::RunnerUnavailable => {
                         waiting.extend(&targets[idx..]);
-                        this.update(cx, |core, _| {
-                            core.fail_end_handovers(id, from_lifetime, &waiting, unavailable);
-                        })
-                        .ok();
+                        this.update(cx, |core, _| core.fail_rest(&ctx, &waiting, unavailable))
+                            .ok();
                         waiting.clear();
                         break;
                     }
@@ -320,10 +294,9 @@ impl Core {
                 panels::hosts_settled(&this, &ctx, panel, cx).await;
                 let step = panels::run_one_return(&this, &core, &ctx, panel, cx).await;
                 if step == TargetStep::RunnerUnavailable {
-                    this.update(cx, |core, _| {
-                        core.fail_end_handovers(id, from_lifetime, &waiting[idx..], unavailable);
-                    })
-                    .ok();
+                    let rest = &waiting[idx..];
+                    this.update(cx, |core, _| core.fail_rest(&ctx, rest, unavailable))
+                        .ok();
                     break;
                 }
             }

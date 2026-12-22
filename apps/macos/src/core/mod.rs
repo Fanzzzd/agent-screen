@@ -126,6 +126,8 @@ pub(crate) struct Core {
     /// Open and Save panels awaiting the next settled return of their hosts
     /// (`handover::panels`).
     end_host_waiters: handover::transaction::EndWaiters,
+    /// Panels the end of a display claimed, as they were before.
+    panel_claims: handover::PanelClaims,
     /// End-transaction handovers piggybacking on a concurrent user Take Back.
     concurrent_end_return_waits: FxHashSet<(DisplayId, u64, WindowId)>,
     forwarders: FxHashMap<DisplayId, Forwarder>,
@@ -274,6 +276,7 @@ impl Core {
             end_compat_windows: FxHashMap::default(),
             end_transaction_waiters: FxHashMap::default(),
             end_host_waiters: FxHashMap::default(),
+            panel_claims: FxHashMap::default(),
             concurrent_end_return_waits: FxHashSet::default(),
             forwarders: FxHashMap::default(),
             live_flags: FxHashMap::default(),

@@ -1,4 +1,4 @@
-use super::{EndDisplayTransaction, KEEP, TransitionError};
+use super::{EndDisplayTransaction, KEEP, ReviewWindow, TransitionError};
 use crate::model::{DisplayId, EndReason, WindowId, WindowTarget};
 #[cfg(not(test))]
 use crate::prelude::*;
@@ -148,6 +148,17 @@ impl EndTransactions {
             tx.track_deferred_handover(target, app);
             Ok(())
         })
+    }
+
+    /// See [`EndDisplayTransaction::release`].
+    pub fn release(
+        &mut self,
+        display: DisplayId,
+        lifetime: u64,
+        window: WindowId,
+        review: Option<ReviewWindow>,
+    ) -> Result<(), TransitionError> {
+        self.mutate(display, lifetime, |tx| tx.release(window, review))
     }
 
     pub fn mark_handed_off(

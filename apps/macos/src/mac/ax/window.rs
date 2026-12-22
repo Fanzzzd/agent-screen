@@ -9,6 +9,7 @@ use super::placement::MoveError;
 use super::{Element, file_url_path};
 use crate::model::{Rect, WindowTarget};
 use crate::numbers::{Face, Live};
+use agent_screen_model::hosted_panel::Sheet;
 use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{CFBoolean, CFRetained, CFType, CGPoint, CGSize};
 use std::ffi::c_void;
@@ -637,17 +638,32 @@ pub(crate) fn set_minimized_if(
     )
 }
 
-/// Press the window's close button. The app may still keep it open, for
-/// example to ask about unsaved changes.
-/// Whether the window shows a sheet, such as one asking whether to save.
-pub(crate) fn has_sheet(target: WindowTarget) -> bool {
-    window_element(target).is_some_and(|window| {
-        elements_attribute(&window, "AXChildren")
-            .iter()
-            .any(|child| string_attribute(child, "AXRole").as_deref() == Some("AXSheet"))
-    })
+fn sheet_children(target: WindowTarget) -> impl Iterator<Item = Element> {
+    window_element(target)
+        .map(|window| elements_attribute(&window, "AXChildren"))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|child| string_attribute(child, "AXRole").as_deref() == Some("AXSheet"))
 }
 
+/// Whether the window shows a sheet, such as one asking whether to save.
+pub(crate) fn has_sheet(target: WindowTarget) -> bool {
+    sheet_children(target).next().is_some()
+}
+
+/// The sheets the window shows, empty when the app doesn't answer.
+pub(crate) fn sheets(target: WindowTarget) -> Vec<Sheet> {
+    sheet_children(target)
+        .map(|sheet| Sheet {
+            on: target.window_id,
+            window: window_id(&sheet),
+            frame: frame(&sheet),
+        })
+        .collect()
+}
+
+/// Press the window's close button. The app may still keep it open, for
+/// example to ask about unsaved changes.
 pub(crate) fn close(target: WindowTarget) -> Result<(), MoveError> {
     let window = window_element(target).ok_or(MoveError::NoWindow)?;
     let button = element_attribute(&window, "AXCloseButton").ok_or(MoveError::Rejected)?;

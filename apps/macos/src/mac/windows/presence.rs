@@ -1,7 +1,7 @@
 use super::{Window, all, why_away_on};
 use crate::mac::{ax, cg};
 use crate::model::{DisplayId, Rect, WindowTarget};
-use agent_screen_model::hosted_panel::{self, Departure, HostedPanel, Listed};
+use agent_screen_model::hosted_panel::{self, Attached, Departure, HostedPanel, Listed, Sheet};
 use agent_screen_model::presence::{ClosedMarks, Presence};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
@@ -316,24 +316,33 @@ pub(crate) fn hosted_panels_on(display: DisplayId, pids: &[i32]) -> Vec<HostedPa
         return panels;
     }
     let on_screen = cg::on_screen_ids();
-    let mut sheeted: HashMap<u32, bool> = HashMap::new();
+    let mut sheets_on: HashMap<u32, Vec<Sheet>> = HashMap::new();
     for panel in &mut panels {
-        let pid = panel.target.pid;
+        let WindowTarget { pid, window_id: id } = panel.target;
         panel.beside = siblings(pid, &shown, &cg::windows_of(pid), &on_screen, |window| {
             cg::space_count(window) == 0
         });
         panel.beside.retain(|w| !ids.contains(w));
-        let ancestors = cg::window_ancestors(panel.target.window_id).map(|mut windows| {
+        let ancestors = cg::window_ancestors(id).map(|mut windows| {
             windows.retain(|w| !ids.contains(w));
             windows
         });
-        let mut with_sheets = panel.beside.clone();
-        with_sheets.retain(|&window_id| {
-            *sheeted
+        let mut sheets = Vec::new();
+        for &window_id in &panel.beside {
+            let on = sheets_on
                 .entry(window_id)
-                .or_insert_with(|| ax::has_sheet(WindowTarget { pid, window_id }))
-        });
-        panel.attached = hosted_panel::attached(ancestors, with_sheets);
+                .or_insert_with(|| ax::sheets(WindowTarget { pid, window_id }));
+            sheets.extend(on.iter().copied());
+        }
+        sheets.retain(|s| s.window.is_none_or(|w| w == id || !ids.contains(&w)));
+        let frame = shown
+            .iter()
+            .find(|w| w.target == panel.target)
+            .map(|w| w.bounds.offset(area.x, area.y));
+        if let Some(frame) = frame {
+            panel.attached =
+                hosted_panel::attached((id, frame), ancestors.as_deref(), &panel.beside, &sheets);
+        }
     }
     panels
 }
@@ -396,7 +405,7 @@ pub(super) fn panels_among(
             target: here[i].target,
             app: here[i].app.clone(),
             size: (here[i].bounds.width, here[i].bounds.height),
-            attached: None,
+            attached: Attached::Unknown,
             beside: Vec::new(),
         })
         .collect()

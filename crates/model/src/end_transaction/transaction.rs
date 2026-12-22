@@ -209,6 +209,19 @@ impl EndDisplayTransaction {
         Ok(())
     }
 
+    /// Undo `track_deferred_handover` for a returning `window` that stays
+    /// where it is: it is `review` again, or not part of the end.
+    pub fn release(
+        &mut self,
+        window: WindowId,
+        review: Option<ReviewWindow>,
+    ) -> Result<(), TransitionError> {
+        self.returning_entry(window)?;
+        self.handovers.remove(&window);
+        self.review_windows.extend(review);
+        Ok(())
+    }
+
     /// Record that a Handover moved to another live Agent Session via Window
     /// Turn instead of returning to the user.
     pub fn mark_handed_off(&mut self, window: WindowId) -> Result<(), TransitionError> {

@@ -15,8 +15,10 @@
 //! 3. It goes to the middle of where its host goes, at its size.
 //! 4. It returns after all of its app's own windows: a sheet follows its
 //!    window by itself, and no panel leaves before its app.
-//! 5. It returns only once a host has left the display. While a host still
-//!    moves, as in the user's own Take Back, the panel waits.
+//! 5. It returns only once a host has left the display, or every window that
+//!    may be its parent when macOS doesn't say which is. Until then it waits,
+//!    as for the user's own Take Back. If a possible parent stayed, it is
+//!    left as the end found it.
 //! 6. It left only on evidence: on screen on another display, on another
 //!    display's Space, or closed. One its app only ordered out may show
 //!    again. Without evidence it stays recorded.
@@ -43,12 +45,29 @@ pub struct HostedPanel {
     pub target: WindowTarget,
     pub app: String,
     pub size: (f64, f64),
-    /// The windows it is a sheet of, nearest first: empty when it stands
-    /// alone, None when macOS doesn't say.
-    pub attached: Option<Vec<WindowId>>,
+    pub attached: Attached,
     /// The app's other windows it may belong to, without its panels: on the
     /// display, recorded there, minimized or hidden.
     pub beside: Vec<WindowId>,
+}
+
+/// What a panel is a sheet of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attached {
+    /// No window: it stops the whole app.
+    Alone,
+    To(WindowId),
+    /// macOS names no parent, or more than one window may be it.
+    Unknown,
+}
+
+/// A sheet Accessibility shows on window `on`, with its own window and its
+/// global frame when it gives them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sheet {
+    pub on: WindowId,
+    pub window: Option<WindowId>,
+    pub frame: Option<Rect>,
 }
 
 /// Rule 1: the windows of `shown`, by index, that are panels of the apps
@@ -71,14 +90,64 @@ pub fn pair(shown: &[Listed], views: &[Listed], hosts: &[i32]) -> Vec<usize> {
     panels
 }
 
-/// The windows a panel is a sheet of. `ancestors` holds its parent windows
-/// by the window server, and `sheeted` the app's windows Accessibility shows
-/// a sheet on, which tell when the window server names no parent.
-pub fn attached(ancestors: Option<Vec<WindowId>>, sheeted: Vec<WindowId>) -> Option<Vec<WindowId>> {
-    match ancestors {
-        Some(parents) if !parents.is_empty() => Some(parents),
-        alone_or_unknown if sheeted.is_empty() => alone_or_unknown,
-        _ => Some(sheeted),
+/// The window a panel at global `frame` is a sheet of. `ancestors` holds its
+/// parent windows by the window server, nearest first (None when it doesn't
+/// say), `beside` the app's windows, and `sheets` those Accessibility shows
+/// on them, without the ones known to be other panels. They tell when the
+/// window server names no parent, and only if one window alone can have this
+/// panel: by the sheet's own window, or by its frame.
+pub fn attached(
+    (panel, frame): (WindowId, Rect),
+    ancestors: Option<&[WindowId]>,
+    beside: &[WindowId],
+    sheets: &[Sheet],
+) -> Attached {
+    if let Some(parents @ [nearest, ..]) = ancestors {
+        let own = parents.iter().find(|w| beside.contains(w));
+        return Attached::To(*own.unwrap_or(nearest));
+    }
+    if sheets.is_empty() {
+        return match ancestors {
+            Some(_) => Attached::Alone,
+            None => Attached::Unknown,
+        };
+    }
+    let is_panel = |s: &&Sheet| s.window == Some(panel);
+    let fits = |s: &&Sheet| {
+        s.frame
+            .is_some_and(|f| fit(frame, 0, f, 0, false) == Some(Fit::Exact))
+    };
+    let mut parents: Vec<WindowId> = sheets.iter().filter(is_panel).map(|s| s.on).collect();
+    if parents.is_empty() && sheets.iter().any(|s| fits(&s)) {
+        parents = sheets
+            .iter()
+            .filter(|s| s.frame.is_none() || fits(s))
+            .map(|s| s.on)
+            .collect();
+    }
+    parents.sort_unstable();
+    parents.dedup();
+    match parents[..] {
+        [parent] => Attached::To(parent),
+        _ => Attached::Unknown,
+    }
+}
+
+/// The Handovers a panel goes home with.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Hosts {
+    /// The panel goes once one of these left: its parent, or the windows of
+    /// an app it stops wherever they are.
+    Any(Vec<WindowTarget>),
+    /// Each may be its parent: the panel goes once all of these left.
+    Every(Vec<WindowTarget>),
+}
+
+impl Hosts {
+    pub fn windows(&self) -> &[WindowTarget] {
+        match self {
+            Self::Any(windows) | Self::Every(windows) => windows,
+        }
     }
 }
 
@@ -86,26 +155,24 @@ pub fn attached(ancestors: Option<Vec<WindowId>>, sheeted: Vec<WindowId>) -> Opt
 /// when it stays with a window that isn't returning. A panel macOS names no
 /// parent for goes only when every window of its app does. An empty list is
 /// a panel that returns as the last of its app.
-pub fn hosts(panel: &HostedPanel, returning: &[WindowTarget]) -> Option<Vec<WindowTarget>> {
+pub fn hosts(panel: &HostedPanel, returning: &[WindowTarget]) -> Option<Hosts> {
     let own: Vec<WindowTarget> = returning
         .iter()
         .copied()
         .filter(|t| t.pid == panel.target.pid && *t != panel.target)
         .collect();
     let returns = |w: &WindowId| own.iter().any(|t| t.window_id == *w);
-    let hosts = match &panel.attached {
-        Some(parents) if !parents.is_empty() => own
-            .iter()
-            .copied()
-            .filter(|t| parents.contains(&t.window_id))
-            .collect(),
-        None if !panel.beside.iter().all(returns) => Vec::new(),
-        _ => own,
+    let hosts = match panel.attached {
+        Attached::To(parent) => {
+            let parent = own.into_iter().find(|t| t.window_id == parent)?;
+            return Some(Hosts::Any(vec![parent]));
+        }
+        Attached::Unknown if !panel.beside.iter().all(returns) => return None,
+        Attached::Unknown => Hosts::Every(own),
+        Attached::Alone => Hosts::Any(own),
     };
-    let last_of_its_app = panel.beside.is_empty()
-        && panel.attached.as_ref().is_none_or(Vec::is_empty)
-        && returning.contains(&panel.target);
-    (!hosts.is_empty() || last_of_its_app).then_some(hosts)
+    let last_of_its_app = panel.beside.is_empty() && returning.contains(&panel.target);
+    (!hosts.windows().is_empty() || last_of_its_app).then_some(hosts)
 }
 
 /// Rule 3: the home of a panel of `size` whose app's window goes to `host`.
@@ -149,31 +216,37 @@ pub fn return_order(targets: &[WindowTarget], panels: &[WindowTarget]) -> Vec<Wi
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostOutcome {
     Left,
-    /// One still moves, and none has left.
+    /// Hosts still move, and the panel's return hangs on them.
     Pending,
     Stayed,
 }
 
 /// Rule 5: what became of a panel's hosts, by the return of each; None for
-/// one that went to another agent. One host gone is enough: the panel stops
-/// the app there too. So is no host, since the panel is then all that is
-/// left.
+/// one that went to another agent. No host counts as left, since the panel
+/// is then all that is left of its app.
 pub fn host_outcome<'a>(
-    hosts: impl IntoIterator<Item = Option<&'a HandoverReturnState>>,
+    hosts: &Hosts,
+    state: impl Fn(WindowId) -> Option<&'a HandoverReturnState>,
 ) -> HostOutcome {
-    let mut outcome = None;
-    for state in hosts {
-        match state {
+    let outcomes: Vec<HostOutcome> = hosts
+        .windows()
+        .iter()
+        .map(|t| match state(t.window_id) {
             Some(HandoverReturnState::Returned | HandoverReturnState::Transit { .. }) => {
-                return HostOutcome::Left;
+                HostOutcome::Left
             }
-            Some(HandoverReturnState::Returning { .. }) => outcome = Some(HostOutcome::Pending),
-            Some(HandoverReturnState::Failed { .. }) | None => {
-                outcome = outcome.or(Some(HostOutcome::Stayed));
-            }
-        }
-    }
-    outcome.unwrap_or(HostOutcome::Left)
+            Some(HandoverReturnState::Returning { .. }) => HostOutcome::Pending,
+            Some(HandoverReturnState::Failed { .. }) | None => HostOutcome::Stayed,
+        })
+        .collect();
+    let decisive = match hosts {
+        Hosts::Any(_) => [HostOutcome::Left, HostOutcome::Pending, HostOutcome::Stayed],
+        Hosts::Every(_) => [HostOutcome::Stayed, HostOutcome::Pending, HostOutcome::Left],
+    };
+    decisive
+        .into_iter()
+        .find(|o| outcomes.contains(o))
+        .unwrap_or(HostOutcome::Left)
 }
 
 /// Where a panel is, by one look at the window server.
@@ -335,7 +408,7 @@ mod tests {
         assert_eq!(return_order(&[a1, b1], &[]), vec![a1, b1]);
     }
 
-    fn panel(attached: Option<Vec<WindowId>>, beside: Vec<WindowId>) -> HostedPanel {
+    fn panel(attached: Attached, beside: Vec<WindowId>) -> HostedPanel {
         HostedPanel {
             target: target(APP, 2),
             app: "Preview".into(),
@@ -349,8 +422,8 @@ mod tests {
     fn a_sheet_goes_only_with_the_window_it_is_on() {
         let (handover, review) = (target(APP, 1), 5);
         let returning = [handover, target(APP, 6), target(OTHER, 3)];
-        let on = |window| panel(Some(vec![window]), vec![1, 6, review]);
-        assert_eq!(hosts(&on(1), &returning), Some(vec![handover]));
+        let on = |window| panel(Attached::To(window), vec![1, 6, review]);
+        assert_eq!(hosts(&on(1), &returning), Some(Hosts::Any(vec![handover])));
         assert_eq!(hosts(&on(review), &returning), None);
         // Its own record as a Handover changes nothing.
         assert_eq!(hosts(&on(review), &[handover, target(APP, 2)]), None);
@@ -359,13 +432,13 @@ mod tests {
     #[test]
     fn a_panel_on_its_own_goes_with_its_whole_app() {
         let returning = [target(APP, 1), target(OTHER, 3), target(APP, 6)];
-        let app = Some(vec![target(APP, 1), target(APP, 6)]);
-        let alone = panel(Some(vec![]), vec![1, 6, 5]);
+        let app = Some(Hosts::Any(vec![target(APP, 1), target(APP, 6)]));
+        let alone = panel(Attached::Alone, vec![1, 6, 5]);
         assert_eq!(hosts(&alone, &returning), app);
         assert_eq!(hosts(&alone, &[target(OTHER, 3)]), None);
         // The last of its app, already a Handover.
-        let last = panel(Some(vec![]), vec![]);
-        assert_eq!(hosts(&last, &[target(APP, 2)]), Some(vec![]));
+        let last = panel(Attached::Alone, vec![]);
+        assert_eq!(hosts(&last, &[target(APP, 2)]), Some(Hosts::Any(vec![])));
         assert_eq!(hosts(&last, &[target(OTHER, 3)]), None);
         // An app with a window that stays for review stays too.
         assert_eq!(hosts(&alone, &[target(APP, 2)]), None);
@@ -374,20 +447,59 @@ mod tests {
     #[test]
     fn a_panel_of_unknown_parent_goes_only_when_no_window_stays() {
         let returning = [target(APP, 1)];
+        let unknown = |beside| panel(Attached::Unknown, beside);
         assert_eq!(
-            hosts(&panel(None, vec![1]), &returning),
-            Some(vec![target(APP, 1)])
+            hosts(&unknown(vec![1]), &returning),
+            Some(Hosts::Every(vec![target(APP, 1)]))
         );
-        assert_eq!(hosts(&panel(None, vec![1, 5]), &returning), None);
+        assert_eq!(hosts(&unknown(vec![1, 5]), &returning), None);
+    }
+
+    fn sheet(on: WindowId, window: Option<WindowId>, frame: Option<Rect>) -> Sheet {
+        Sheet { on, window, frame }
     }
 
     #[test]
-    fn accessibility_names_the_parent_the_window_server_does_not() {
-        assert_eq!(attached(Some(vec![1]), vec![5]), Some(vec![1]));
-        assert_eq!(attached(Some(vec![]), vec![5]), Some(vec![5]));
-        assert_eq!(attached(None, vec![5]), Some(vec![5]));
-        assert_eq!(attached(Some(vec![]), vec![]), Some(vec![]));
-        assert_eq!(attached(None, vec![]), None);
+    fn the_window_server_names_the_parent_first() {
+        let on = |parents: Option<&[WindowId]>, sheets: &[Sheet]| {
+            attached((2, PANEL), parents, &[1, 5], sheets)
+        };
+        let elsewhere = [sheet(5, Some(2), Some(PANEL))];
+        assert_eq!(on(Some(&[1]), &elsewhere), Attached::To(1));
+        // The nearest one the user knows as a window of the app.
+        assert_eq!(on(Some(&[8, 5, 1]), &[]), Attached::To(5));
+        assert_eq!(on(Some(&[8]), &[]), Attached::To(8));
+        assert_eq!(on(Some(&[]), &[]), Attached::Alone);
+        assert_eq!(on(None, &[]), Attached::Unknown);
+        assert_eq!(on(Some(&[]), &elsewhere), Attached::To(5));
+    }
+
+    #[test]
+    fn a_sheet_names_a_parent_only_when_it_is_this_panel_alone() {
+        let on = |sheets: &[Sheet]| attached((2, PANEL), None, &[1, 5], sheets);
+        let away = Some(PANEL.offset(300.0, 0.0));
+        let here = Some(PANEL);
+        // Two documents, each with a sheet: its window tells, or its frame.
+        assert_eq!(
+            on(&[sheet(1, Some(3), here), sheet(5, Some(2), away)]),
+            Attached::To(5)
+        );
+        assert_eq!(
+            on(&[sheet(1, None, here), sheet(5, None, away)]),
+            Attached::To(1)
+        );
+        for unclear in [
+            [sheet(1, None, here), sheet(5, None, here)],
+            [sheet(1, None, here), sheet(5, None, None)],
+            [sheet(1, None, away), sheet(5, None, away)],
+            [sheet(1, None, None), sheet(5, None, None)],
+            [sheet(1, Some(2), here), sheet(5, Some(2), here)],
+        ] {
+            assert_eq!(on(&unclear), Attached::Unknown, "{unclear:?}");
+        }
+        // One sheet that is another one, or doesn't say.
+        assert_eq!(on(&[sheet(1, None, away)]), Attached::Unknown);
+        assert_eq!(on(&[sheet(1, None, None)]), Attached::Unknown);
     }
 
     #[test]
@@ -402,21 +514,36 @@ mod tests {
             deferred_for_turn: false,
         };
         let returned = HandoverReturnState::Returned;
-        assert_eq!(host_outcome([Some(&returned)]), HostOutcome::Left);
-        assert_eq!(
-            host_outcome([Some(&take_back), Some(&failed), Some(&returned)]),
-            HostOutcome::Left
-        );
-        for moving in [&turn, &take_back] {
-            assert_eq!(host_outcome([Some(moving)]), HostOutcome::Pending);
-            assert_eq!(
-                host_outcome([Some(&failed), Some(moving), None]),
-                HostOutcome::Pending
-            );
+        let transit = HandoverReturnState::Transit { display: 9 };
+        // What an app that is stopped, and one whose parent isn't known, do.
+        let outcomes = |states: &[Option<&HandoverReturnState>]| {
+            let windows: Vec<WindowTarget> = (0u32..)
+                .zip(states)
+                .map(|(window, _)| target(APP, window))
+                .collect();
+            let state = |w: WindowId| states[w as usize];
+            (
+                host_outcome(&Hosts::Any(windows.clone()), state),
+                host_outcome(&Hosts::Every(windows), state),
+            )
+        };
+        let (left, pending, stayed) =
+            (HostOutcome::Left, HostOutcome::Pending, HostOutcome::Stayed);
+        assert_eq!(outcomes(&[]), (left, left));
+        for gone in [&returned, &transit] {
+            assert_eq!(outcomes(&[Some(gone)]), (left, left));
+            for behind in [Some(&failed), None] {
+                assert_eq!(outcomes(&[Some(gone), behind]), (left, stayed));
+                assert_eq!(outcomes(&[behind, Some(gone)]), (left, stayed));
+            }
         }
-        assert_eq!(host_outcome([Some(&failed)]), HostOutcome::Stayed);
-        assert_eq!(host_outcome([None]), HostOutcome::Stayed);
-        assert_eq!(host_outcome([]), HostOutcome::Left);
+        for moving in [&turn, &take_back] {
+            assert_eq!(outcomes(&[Some(moving)]), (pending, pending));
+            assert_eq!(outcomes(&[Some(&returned), Some(moving)]), (left, pending));
+            assert_eq!(outcomes(&[Some(&failed), Some(moving)]), (pending, stayed));
+        }
+        assert_eq!(outcomes(&[Some(&failed)]), (stayed, stayed));
+        assert_eq!(outcomes(&[None]), (stayed, stayed));
     }
 
     #[test]

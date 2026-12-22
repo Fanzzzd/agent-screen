@@ -1,3 +1,4 @@
+use super::plan::{AfterLook, after_look};
 use super::{Core, panels};
 use crate::core::{DisplayHandle, hooks};
 use crate::mac::{cg, claims, display, windows};
@@ -76,37 +77,38 @@ impl Core {
                 }
                 core.transit_opening = None;
                 cx.notify();
-                let Some(d) = core
+                if core
                     .displays
                     .get(id)
-                    .filter(|d| d.lifetime == lifetime && d.is_ended())
-                else {
+                    .is_none_or(|d| d.lifetime != lifetime || !d.is_ended())
+                {
                     core.fail_all_returning_end_handovers(
                         id,
                         lifetime,
                         "display ended or was removed before transit check finished",
                     );
                     return;
-                };
-                let here = targets
-                    .iter()
-                    .any(|t| d.records.get(&t.window_id).is_some_and(|r| r.target == *t));
-                let moving = core.displays.turn_leaving(id);
-                // The user may have taken a panel's host back meanwhile: the
-                // panel is the end's to wait for before that host settles.
-                let claimed = if here && moving.is_empty() {
-                    Vec::new()
-                } else {
-                    core.claim_found_panels(id, lifetime, &targets, &panels)
-                };
-                if !moving.is_empty() {
-                    return core.return_handovers_with(id, &moving, panels, cx);
                 }
-                if !here {
-                    for target in &targets {
-                        core.reconcile_ineligible_end_handover(id, lifetime, target.window_id);
+                let attempted = &core.attempted_end_handovers;
+                match after_look(
+                    &mut core.displays,
+                    &mut core.end_transactions,
+                    &mut core.panel_claims,
+                    (id, lifetime),
+                    &targets,
+                    &panels,
+                    |w| attempted.contains(&(id, lifetime, w)),
+                ) {
+                    AfterLook::Replan(moving) => {
+                        return core.return_handovers_with(id, &moving, panels, cx);
                     }
-                    return core.return_handover_targets(id, lifetime, claimed, panels, cx);
+                    AfterLook::PanelsOnly(claimed) => {
+                        for target in &targets {
+                            core.reconcile_ineligible_end_handover(id, lifetime, target.window_id);
+                        }
+                        return core.return_handover_targets(id, lifetime, claimed, panels, cx);
+                    }
+                    AfterLook::Unchanged => {}
                 }
                 let now = core.elapsed_ms();
                 let waiting = panels::with_hosts(

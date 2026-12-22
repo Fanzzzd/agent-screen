@@ -595,3 +595,27 @@ fn a_display_the_user_closed_keeps_its_review_windows() {
     tx.track_deferred_handover(target(1, 10), Some("Preview".into()));
     assert_eq!(bucket_ids(&tx), (vec![10], vec![]));
 }
+
+#[test]
+fn a_released_window_is_for_review_again() {
+    let mut tx = EndDisplayTransaction::new(
+        7,
+        1,
+        EndReason::Finished,
+        None,
+        vec![review(10, "Preview", None)],
+        [(target(1, 20), Some("Preview".into()), false)],
+    );
+    let before = tx.clone();
+    tx.track_deferred_handover(target(1, 10), Some("Preview".into()));
+    tx.release(10, Some(review(10, "Preview", None))).unwrap();
+    assert_eq!(tx, before);
+    // One the end didn't list is not part of it, and a settled one stays.
+    tx.track_deferred_handover(target(1, 11), None);
+    tx.release(11, None).unwrap();
+    assert_eq!(tx, before);
+    assert!(tx.release(11, None).is_err());
+    tx.fail(20, "stayed").unwrap();
+    assert!(tx.release(20, None).is_err());
+    assert_eq!(tx.failed_handovers().len(), 1);
+}

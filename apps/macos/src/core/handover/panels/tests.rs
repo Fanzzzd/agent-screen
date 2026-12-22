@@ -1,7 +1,10 @@
 use super::*;
+use crate::core::handover::plan::{AfterLook, ReturnPlan, after_look, plan_returns};
 use crate::core::handover::transaction::{EndSeed, build_end_transaction};
 use crate::model::{Owner, Rect};
-use agent_screen_model::end_transaction::{EndDisplayState, ReviewWindow};
+use agent_screen_model::end_transaction::EndDisplayState;
+use agent_screen_model::hosted_panel::Sheet;
+use agent_screen_model::window_turn::Turn;
 
 const PREVIEW: i32 = 50;
 const DOCUMENT: WindowTarget = WindowTarget {
@@ -29,7 +32,7 @@ fn panel(parent: Option<WindowTarget>) -> HostedPanel {
         target: PANEL,
         app: "Preview".into(),
         size: (800.0, 450.0),
-        attached: Some(parent.iter().map(|t| t.window_id).collect()),
+        attached: parent.map_or(Attached::Alone, |t| Attached::To(t.window_id)),
         beside: vec![DOCUMENT.window_id, DRAFT.window_id],
     }
 }
@@ -37,7 +40,7 @@ fn panel(parent: Option<WindowTarget>) -> HostedPanel {
 fn returning(hosts: &[WindowTarget]) -> PanelReturn {
     PanelReturn {
         panel: panel(None),
-        hosts: Some(hosts.to_vec()),
+        hosts: Some(Hosts::Any(hosts.to_vec())),
     }
 }
 
@@ -54,6 +57,13 @@ fn host_home() -> Home {
 /// Display 7 with two handed-over windows, and Preview's panel as
 /// `end_display` finds it: unrecorded, for review.
 fn ended(reason: EndReason) -> (Displays<()>, EndTransactions, u64) {
+    ended_with(reason, &[DOCUMENT, NOTES])
+}
+
+fn ended_with(
+    reason: EndReason,
+    handovers: &[WindowTarget],
+) -> (Displays<()>, EndTransactions, u64) {
     let mut displays = Displays::<()>::default();
     let owner = Owner {
         session_key: "s1".into(),
@@ -62,8 +72,9 @@ fn ended(reason: EndReason) -> (Displays<()>, EndTransactions, u64) {
         connection: 1,
     };
     displays.add(7, "Agent 1".into(), (1280.0, 800.0), Some(owner), ());
-    displays.claim_on(7, DOCUMENT, Origin::HandedOver, Some(host_home()));
-    displays.claim_on(7, NOTES, Origin::HandedOver, Some(host_home()));
+    for &window in handovers {
+        displays.claim_on(7, window, Origin::HandedOver, Some(host_home()));
+    }
     assert!(displays.end(7, reason));
     let lifetime = displays.get(7).unwrap().lifetime;
     let seed = EndSeed {
@@ -92,6 +103,7 @@ fn claim(
     claim_panels_in(
         displays,
         transactions,
+        &mut PanelClaims::default(),
         (7, lifetime),
         &[DOCUMENT, NOTES],
         &panels,
@@ -203,6 +215,7 @@ fn a_sheet_of_a_window_for_review_stays_with_it() {
             let order = claim_panels_in(
                 &mut displays,
                 &mut transactions,
+                &mut PanelClaims::default(),
                 (7, lt),
                 &targets,
                 &panels,
@@ -216,7 +229,7 @@ fn a_sheet_of_a_window_for_review_stays_with_it() {
         assert!(!waits_on_panel(DOCUMENT, &panels));
         let (order, panels) = claim_sheet_of(DOCUMENT);
         assert_eq!(order, [DOCUMENT, PANEL, NOTES]);
-        assert_eq!(panels[0].hosts, Some(vec![DOCUMENT]));
+        assert_eq!(panels[0].hosts, Some(Hosts::Any(vec![DOCUMENT])));
         assert!(waits_on_panel(DOCUMENT, &panels));
     }
 
@@ -297,6 +310,7 @@ fn a_host_the_user_takes_back_still_brings_its_panel() {
                 claim_panels_in(
                     &mut displays,
                     &mut transactions,
+                    &mut PanelClaims::default(),
                     (7, lt),
                     &[],
                     &panels,
@@ -351,7 +365,7 @@ fn a_window_a_turn_moves_hosts_no_panel() {
     transactions
         .begin_returning(7, lt, DOCUMENT.window_id)
         .unwrap();
-    assert_eq!(hosts(&transactions), Some(vec![DOCUMENT]));
+    assert_eq!(hosts(&transactions), Some(Hosts::Any(vec![DOCUMENT])));
 }
 
 #[test]
@@ -373,7 +387,7 @@ fn only_the_app_with_a_panel_skips_transit() {
 /// A panel macOS names no parent for, in an app that shows only `DOCUMENT`.
 fn unknown() -> HostedPanel {
     HostedPanel {
-        attached: None,
+        attached: Attached::Unknown,
         beside: vec![DOCUMENT.window_id],
         ..panel(None)
     }
@@ -388,63 +402,348 @@ fn a_panel_that_may_belong_to_a_recorded_window_stays() {
                 .hosts
                 .clone()
         };
-        assert_eq!(hosts(&displays), Some(vec![DOCUMENT]));
+        assert_eq!(hosts(&displays), Some(Hosts::Every(vec![DOCUMENT])));
         // The agent's draft is minimized: only its record tells.
         displays.claim_on(7, DRAFT, Origin::Launched, None);
         assert_eq!(hosts(&displays), None);
     }
 }
 
+/// One end of display 7, driven as `Core` drives it.
+struct End {
+    displays: Displays<()>,
+    transactions: EndTransactions,
+    claims: PanelClaims,
+    lt: u64,
+}
+
+impl End {
+    fn new(reason: EndReason, handovers: &[WindowTarget]) -> Self {
+        let (displays, transactions, lt) = ended_with(reason, handovers);
+        Self {
+            displays,
+            transactions,
+            claims: PanelClaims::default(),
+            lt,
+        }
+    }
+
+    fn look(&mut self, targets: &[WindowTarget], found: &[HostedPanel]) -> AfterLook {
+        after_look(
+            &mut self.displays,
+            &mut self.transactions,
+            &mut self.claims,
+            (7, self.lt),
+            targets,
+            found,
+            |_| false,
+        )
+    }
+
+    fn plan(&self, moving: &[WindowId], in_flight: &[WindowId]) -> ReturnPlan {
+        plan_returns(
+            &self.displays,
+            &self.transactions,
+            (7, self.lt),
+            moving,
+            |w| in_flight.contains(&w),
+            |_| false,
+        )
+    }
+
+    fn claim(&mut self, targets: &[WindowTarget], panel: &HostedPanel) -> PanelReturn {
+        let found = vec![panel.clone()];
+        let panels = with_hosts(&self.displays, &self.transactions, (7, self.lt), found);
+        claim_panels_in(
+            &mut self.displays,
+            &mut self.transactions,
+            &mut self.claims,
+            (7, self.lt),
+            targets,
+            &panels,
+            |_| false,
+        );
+        panels.into_iter().next().unwrap()
+    }
+
+    fn settle(&mut self, window: WindowTarget, left: bool) {
+        let w = window.window_id;
+        let settled = if left {
+            self.transactions.confirm_returned(7, self.lt, w)
+        } else {
+            let stayed = crate::core::handover::STAYED;
+            self.transactions.fail(7, self.lt, w, stayed)
+        };
+        settled.unwrap();
+    }
+
+    fn outcome(&self, panel: &PanelReturn) -> HostOutcome {
+        host_outcome_in(&self.transactions, (7, self.lt), panel)
+    }
+
+    fn untouched(&self, panel: &PanelReturn) -> bool {
+        leaves_untouched(&self.claims, (7, self.lt), &panel.panel)
+    }
+
+    fn release(&mut self) -> bool {
+        release_panel_in(
+            &mut self.displays,
+            &mut self.transactions,
+            &mut self.claims,
+            (7, self.lt),
+            PANEL,
+        )
+    }
+
+    fn turn_takes(&mut self, window: WindowTarget) {
+        let WindowTarget { pid, window_id } = window;
+        let turns = &mut self.displays.turns;
+        turns.set_turn(7, window_id, pid, "App", Turn::Use);
+        turns.start_moving_to(window_id, 9).unwrap();
+    }
+
+    fn panel_record(&self) -> Option<&Record> {
+        self.displays.get(7).unwrap().records.get(&PANEL.window_id)
+    }
+
+    fn panel_state(&self) -> Option<HandoverReturnState> {
+        state(&self.transactions, self.lt, PANEL.window_id)
+    }
+
+    fn in_review(&self) -> Vec<WindowId> {
+        let tx = self.transactions.get(7, self.lt).unwrap();
+        tx.review_windows.iter().map(|r| r.window_id).collect()
+    }
+}
+
+const REASONS: [EndReason; 2] = [EndReason::Finished, EndReason::Disconnected];
+
+#[test]
+fn a_look_that_finds_every_window_in_place_claims_nothing_yet() {
+    let mut end = End::new(EndReason::Finished, &[DOCUMENT, NOTES]);
+    let look = end.look(&[DOCUMENT, NOTES], &[panel(Some(DOCUMENT))]);
+    assert_eq!(look, AfterLook::Unchanged);
+    assert_eq!(end.panel_state(), None);
+}
+
 #[test]
 fn a_panel_outlives_a_take_back_that_ends_during_the_transit_check() {
-    for reason in [EndReason::Finished, EndReason::Disconnected] {
-        let (mut displays, mut transactions, lt) = ended(reason);
-        transactions
-            .confirm_returned(7, lt, NOTES.window_id)
-            .unwrap();
-        // The look finds the panel; the user's Take Back starts and ends.
-        let found = vec![panel(Some(DOCUMENT))];
-        displays.give_back(7, DOCUMENT).unwrap();
-        assert!(taken_back_in(&transactions, (7, lt), &[], &[]).is_empty());
+    for (reason, found) in REASONS
+        .into_iter()
+        .flat_map(|r| [(r, panel(Some(DOCUMENT))), (r, unknown())])
+    {
+        for turn in [false, true] {
+            // The look finds the panel; the user's Take Back starts and ends,
+            // and a Window Turn may take the other app's window.
+            let mut end = End::new(reason, &[DOCUMENT, NOTES]);
+            end.displays.give_back(7, DOCUMENT).unwrap();
+            let targets = if turn {
+                end.turn_takes(NOTES);
+                let targets = [DOCUMENT, NOTES];
+                let look = end.look(&targets, std::slice::from_ref(&found));
+                assert_eq!(look, AfterLook::Replan(vec![NOTES.window_id]));
+                let plan = end.plan(&[NOTES.window_id], &[]);
+                assert_eq!(
+                    plan,
+                    ReturnPlan {
+                        deferred: vec![NOTES.window_id],
+                        taken_back: Vec::new(),
+                        targets: vec![PANEL],
+                        missing: vec![DOCUMENT.window_id],
+                    }
+                );
+                plan.targets
+            } else {
+                end.displays.give_back(7, NOTES).unwrap();
+                end.settle(NOTES, true);
+                let look = end.look(&[DOCUMENT], std::slice::from_ref(&found));
+                assert_eq!(look, AfterLook::PanelsOnly(vec![PANEL]));
+                vec![PANEL]
+            };
+            end.settle(DOCUMENT, true);
+            assert!(end.transactions.is_returning(7, end.lt));
 
-        let panels = with_hosts(&displays, &transactions, (7, lt), found.clone());
-        let order = claim_panels_in(
-            &mut displays,
-            &mut transactions,
-            (7, lt),
-            &[DOCUMENT],
-            &panels,
-            |_| false,
-        );
-        assert_eq!(order, [DOCUMENT, PANEL]);
-        transactions
-            .confirm_returned(7, lt, DOCUMENT.window_id)
-            .unwrap();
-        assert!(transactions.is_returning(7, lt));
+            // The return claims it once more, though it left the list since.
+            let again = with_found(Vec::new(), vec![found.clone()]);
+            assert_eq!(again, std::slice::from_ref(&found));
+            assert_eq!(with_found(again.clone(), again.clone()), again);
+            let claimed = end.claim(&targets, &found);
+            assert_eq!(claimed.hosts.as_ref().unwrap().windows(), [DOCUMENT]);
+            assert_eq!(end.outcome(&claimed), HostOutcome::Left);
+            assert!(end.panel_state().unwrap().is_returning());
+        }
+    }
+}
 
-        // The return claims it once more, though it left the list meanwhile.
-        let again = with_found(Vec::new(), found.clone());
-        assert_eq!(again, found);
-        assert_eq!(with_found(found.clone(), found.clone()), found);
-        let panels = with_hosts(&displays, &transactions, (7, lt), again);
-        assert_eq!(panels[0].hosts, Some(vec![DOCUMENT]));
-        assert_eq!(
-            host_outcome_in(&transactions, (7, lt), &panels[0]),
-            HostOutcome::Left
-        );
-        let order = claim_panels_in(
-            &mut displays,
-            &mut transactions,
-            (7, lt),
-            &[PANEL],
-            &panels,
-            |_| false,
-        );
-        assert_eq!(order, [PANEL]);
-        assert!(
-            state(&transactions, lt, PANEL.window_id)
-                .unwrap()
-                .is_returning()
-        );
+#[test]
+fn a_take_back_still_under_way_is_not_missing() {
+    let mut end = End::new(EndReason::Finished, &[DOCUMENT, NOTES]);
+    end.displays.give_back(7, DOCUMENT).unwrap();
+    let in_flight = [DOCUMENT.window_id];
+    let plan = end.plan(&[], &in_flight);
+    assert_eq!(plan.targets, [NOTES]);
+    assert!(plan.missing.is_empty());
+    let plan = end.plan(&[], &[NOTES.window_id]);
+    assert_eq!(plan.taken_back, [NOTES.window_id]);
+    assert_eq!(plan.missing, in_flight);
+}
+
+#[test]
+fn a_panel_stays_with_a_window_a_turn_takes_during_the_transit_check() {
+    for reason in REASONS {
+        // Its own window goes, or one that may be.
+        for (found, taken_back) in [
+            (panel(Some(DRAFT)), None),
+            (unknown(), None),
+            (unknown(), Some(DOCUMENT)),
+        ] {
+            let mut end = End::new(reason, &[DOCUMENT, DRAFT]);
+            if let Some(window) = taken_back {
+                end.displays.give_back(7, window).unwrap();
+            }
+            end.turn_takes(DRAFT);
+            let look = end.look(&[DOCUMENT, DRAFT], std::slice::from_ref(&found));
+            assert_eq!(look, AfterLook::Replan(vec![DRAFT.window_id]));
+            let plan = end.plan(&[DRAFT.window_id], &[]);
+            let still_here = taken_back.is_none().then_some(DOCUMENT);
+            assert_eq!(plan.targets, Vec::from_iter(still_here));
+            assert_eq!(end.panel_state(), None);
+            assert_eq!(end.panel_record(), None);
+            assert_eq!(end.in_review(), [PANEL.window_id]);
+        }
+    }
+}
+
+#[test]
+fn a_panel_moves_only_once_every_possible_parent_left() {
+    let both = [DOCUMENT, DRAFT];
+    for reason in REASONS {
+        for (first, last, leaves) in [
+            (DOCUMENT, DRAFT, true),
+            (DOCUMENT, DRAFT, false),
+            (DRAFT, DOCUMENT, false),
+        ] {
+            let mut end = End::new(reason, &both);
+            let claimed = end.claim(&both, &unknown());
+            assert_eq!(claimed.hosts, Some(Hosts::Every(both.to_vec())));
+            end.settle(first, true);
+            assert_eq!(end.outcome(&claimed), HostOutcome::Pending);
+            let mut waiters = EndWaiters::default();
+            let key = (7, end.lt);
+            assert!(host_waiter_in(&end.transactions, &mut waiters, key, &claimed).is_some());
+            end.settle(last, leaves);
+            assert!(end.transactions.is_returning(7, end.lt));
+            if leaves {
+                assert_eq!(end.outcome(&claimed), HostOutcome::Left);
+                continue;
+            }
+
+            // The panel is as the end found it, and no failure of its own.
+            assert_eq!(end.outcome(&claimed), HostOutcome::Stayed);
+            assert!(end.untouched(&claimed));
+            assert!(end.release());
+            assert_eq!(end.panel_record(), None);
+            assert_eq!(end.panel_state(), None);
+            assert_eq!(end.in_review(), [PANEL.window_id]);
+            let tx = end.transactions.get(7, end.lt).unwrap();
+            assert_eq!(tx.state(), EndDisplayState::Failed);
+            assert_eq!(tx.failed_handovers().len(), 1);
+            assert!(!end.release());
+
+            // Nor does a later look take it.
+            let later = end.claim(&[], &unknown());
+            assert_eq!(later.hosts, None);
+            assert_eq!(end.panel_state(), None);
+        }
+    }
+}
+
+#[test]
+fn one_possible_parent_that_stays_decides_at_once() {
+    let both = [DOCUMENT, DRAFT];
+    for reason in REASONS {
+        let mut end = End::new(reason, &both);
+        let of_unknown = end.claim(&both, &unknown());
+        let alone = PanelReturn {
+            panel: panel(None),
+            hosts: Some(Hosts::Any(both.to_vec())),
+        };
+        let sheet = PanelReturn {
+            panel: panel(Some(DRAFT)),
+            hosts: Some(Hosts::Any(vec![DRAFT])),
+        };
+        end.settle(DOCUMENT, false);
+        assert_eq!(end.outcome(&of_unknown), HostOutcome::Stayed);
+        assert_eq!(end.outcome(&alone), HostOutcome::Pending);
+        end.settle(DRAFT, true);
+        assert_eq!(end.outcome(&of_unknown), HostOutcome::Stayed);
+        // A panel that stops its whole app, or whose own window left, goes.
+        assert_eq!(end.outcome(&alone), HostOutcome::Left);
+        assert_eq!(end.outcome(&sheet), HostOutcome::Left);
+        assert!(!end.untouched(&alone));
+        assert!(!end.untouched(&sheet));
+    }
+}
+
+#[test]
+fn a_released_panel_keeps_the_agents_record() {
+    let mut end = End::new(EndReason::Finished, &[DOCUMENT]);
+    end.displays.claim_on(7, PANEL, Origin::Launched, None);
+    let before = end.panel_record().cloned();
+    end.claim(&[DOCUMENT], &unknown());
+    // Claimed once more, as the return does after the look.
+    end.claim(&[DOCUMENT, PANEL], &unknown());
+    assert_ne!(end.panel_record().cloned(), before);
+    end.settle(DOCUMENT, false);
+    assert!(end.release());
+    assert_eq!(end.panel_record().cloned(), before);
+
+    // The user took the panel back meanwhile: nothing to put back.
+    let mut end = End::new(EndReason::Finished, &[DOCUMENT]);
+    end.claim(&[DOCUMENT], &unknown());
+    end.displays.give_back(7, PANEL).unwrap();
+    assert!(!end.release());
+    assert_eq!(end.panel_record(), None);
+
+    // One the user handed over is the end's to answer for.
+    let mut end = End::new(EndReason::Finished, &[DOCUMENT, PANEL]);
+    let claimed = end.claim(&[DOCUMENT, PANEL], &unknown());
+    assert!(!end.untouched(&claimed));
+}
+
+#[test]
+fn a_sheet_on_each_of_two_documents_names_no_parent_for_either() {
+    let frame = Rect::new(2000.0, 100.0, 800.0, 450.0);
+    let sheet = |on: WindowTarget, window, frame| Sheet {
+        on: on.window_id,
+        window,
+        frame: Some(frame),
+    };
+    for reason in REASONS {
+        // The user's document goes home, the agent's draft is for review.
+        let claimed_of = |sheets: &[Sheet]| {
+            let mut end = End::new(reason, &[DOCUMENT, NOTES]);
+            end.displays.claim_on(7, DRAFT, Origin::Launched, None);
+            let beside = vec![DOCUMENT.window_id, DRAFT.window_id];
+            let found = HostedPanel {
+                attached: hosted_panel::attached((PANEL.window_id, frame), None, &beside, sheets),
+                beside,
+                ..panel(None)
+            };
+            end.claim(&[DOCUMENT, NOTES], &found);
+            (end.panel_state().is_some(), end.in_review().is_empty())
+        };
+        let away = frame.offset(300.0, 0.0);
+        let unclear = [sheet(DOCUMENT, None, frame), sheet(DRAFT, None, frame)];
+        assert_eq!(claimed_of(&unclear), (false, false));
+        let neither = [sheet(DOCUMENT, None, away), sheet(DRAFT, None, away)];
+        assert_eq!(claimed_of(&neither), (false, false));
+        let id = Some(PANEL.window_id);
+        let by_window = [sheet(DOCUMENT, id, away), sheet(DRAFT, None, frame)];
+        assert_eq!(claimed_of(&by_window), (true, true));
+        let by_frame = [sheet(DOCUMENT, None, away), sheet(DRAFT, None, frame)];
+        assert_eq!(claimed_of(&by_frame), (false, false));
+        let by_frame = [sheet(DOCUMENT, None, frame), sheet(DRAFT, None, away)];
+        assert_eq!(claimed_of(&by_frame), (true, true));
     }
 }
