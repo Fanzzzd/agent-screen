@@ -31,7 +31,7 @@ fn a_stopped_run_leaves_the_wait_for_another_sessions_turn_at_once() {
         if taken_over {
             display.takeover(Takeover { on: true, epoch: 1 });
         } else {
-            stop.store(true, Ordering::Release);
+            stop.ended.store(true, Ordering::Release);
         }
         let end = waits.join().unwrap();
         assert_eq!(end, Some(Stop::Cancelled));

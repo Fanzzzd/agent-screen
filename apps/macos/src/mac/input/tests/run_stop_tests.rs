@@ -4,7 +4,7 @@
 use super::super::focus::{
     KeyDelivery, LiveReach, Stops, WakeOutcome, deliver_guarded_key_with, deliver_wake_click_with,
 };
-use super::super::forwarder::{AgentStop, Forwarder};
+use super::super::forwarder::{AgentStop, Forwarder, RunStop};
 use super::super::stamping::{deliver_guarded, key_event};
 use super::super::worker::Worker;
 use super::super::{Button, FrontState};
@@ -16,8 +16,7 @@ use agent_screen_model::key_window::PostGate;
 use agent_screen_model::takeover_end::Takeover;
 use objc2_core_graphics::{CGEventFlags, CGEventType};
 use std::cell::Cell;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 /// What `sends` does for a run whose stop comes while another session has
@@ -26,7 +25,7 @@ use std::time::{Duration, Instant};
 fn stopped_in_the_wait<T: Send + 'static>(pid: i32, sends: fn(i32, &AgentStop) -> T) -> [T; 2] {
     [false, true].map(|taken_over| {
         let display = Forwarder::for_display(74);
-        let stop = Arc::<AtomicBool>::default();
+        let stop = RunStop::default();
         let run = display.clone().for_run(Some(&stop));
         let other = app_turn::hold(pid, 75, What::Keys).unwrap();
         let started = Instant::now();
@@ -41,7 +40,7 @@ fn stopped_in_the_wait<T: Send + 'static>(pid: i32, sends: fn(i32, &AgentStop) -
         if taken_over {
             display.takeover(Takeover { on: true, epoch: 1 });
         } else {
-            stop.store(true, Ordering::Release);
+            stop.ended.store(true, Ordering::Release);
         }
         let sent = sending.join().unwrap();
         assert!(started.elapsed() < Duration::from_secs(5));
@@ -110,7 +109,7 @@ fn a_run_withdrawn_or_taken_over_before_the_worker_gets_to_it_sends_nothing() {
     for taken_over in [false, true] {
         futures::executor::block_on(async {
             let display = Forwarder::for_display(73);
-            let stop = Arc::<AtomicBool>::default();
+            let stop = RunStop::default();
             let run = display.clone().for_run(Some(&stop));
             let (resume, wait) = std::sync::mpsc::channel::<()>();
             display.send(move |_| wait.recv().unwrap());
@@ -128,7 +127,7 @@ fn a_run_withdrawn_or_taken_over_before_the_worker_gets_to_it_sends_nothing() {
             assert!(futures::poll!(&mut click).is_pending());
             // The queue trips the run's stop at a withdrawal and at a Takeover,
             // and the user's hand-back leaves it tripped.
-            stop.store(true, Ordering::Release);
+            stop.ended.store(true, Ordering::Release);
             if taken_over {
                 display.takeover(Takeover { on: true, epoch: 1 });
                 display.takeover(Takeover {
@@ -140,9 +139,10 @@ fn a_run_withdrawn_or_taken_over_before_the_worker_gets_to_it_sends_nothing() {
             let clicked = click.await;
             assert!(clicked.stopped && clicked.hit.is_none());
             assert!(run.agent_stopped());
-            // Another action on the display goes on, as does what follows
-            // input that went out.
-            assert!(!display.agent_stopped() && !run.once_sent().agent_stopped());
+            // Another action on the display goes on. What follows input that
+            // went out goes on after a withdrawal, and not after a Takeover.
+            assert!(!display.agent_stopped());
+            assert_eq!(run.once_sent().agent_stopped(), taken_over);
         });
     }
 }

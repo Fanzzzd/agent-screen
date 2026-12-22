@@ -307,8 +307,8 @@ impl InputQueue {
     /// A call that waits for front request `id` (`seat`) starts it, after a
     /// look at the screen that took a while. One whose time is up by now
     /// (`expired`) leaves instead, so nothing starts past the deadline the
-    /// agent gave. One from before a Takeover can't start it, also while a
-    /// newer call waits. The flag turns true, for good, once the
+    /// agent gave. One that may not decide on it (`may_decide`) keeps its
+    /// seat, and hears why at its next look. The flag turns true, for good, once the
     /// run may send no more: the agent withdrew the request, the user took
     /// the display over, even for a moment, or its display or session
     /// ended. The run reads it on its input thread before each event.
@@ -318,12 +318,14 @@ impl InputQueue {
         expired: bool,
         seat: &mut Option<Seat>,
     ) -> Option<Arc<AtomicBool>> {
+        if !self.may_decide(id, seat.as_ref()) {
+            return None;
+        }
         if expired {
             self.leave(id, seat);
             return None;
         }
-        let waits = seat.as_ref().is_some_and(|s| !self.queue.outdated(id, s));
-        if !waits || !self.start_front(id) {
+        if !self.start_front(id) {
             return None;
         }
         let stop = Arc::<AtomicBool>::default();
@@ -523,6 +525,16 @@ impl InputQueue {
         let waits = self.fronts.contains_key(&id)
             || (r.status == Status::Queued && self.plans.contains_key(&id));
         waits.then(|| self.queue.seat(id)).flatten()
+    }
+
+    /// Whether front request `id` waits, and the call of `seat` may start or
+    /// end it: not one from before a Takeover, also while a newer call
+    /// waits.
+    pub fn may_decide(&self, id: RequestId, seat: Option<&Seat>) -> bool {
+        self.queue
+            .request(id)
+            .is_some_and(|r| r.front && r.status == Status::Queued)
+            && seat.is_some_and(|s| !self.queue.outdated(id, s))
     }
 
     /// Whether front request `id` waits, and the call of `seat` may not

@@ -18,15 +18,32 @@ type Job = Box<dyn FnOnce(&mut Worker) + Send>;
 #[derive(Clone, Default)]
 pub(crate) struct AgentStop {
     /// Set while the user has taken the display over.
-    display: Arc<AtomicBool>,
+    pub(super) display: Arc<AtomicBool>,
+    /// The display's Takeover epoch, stored before each change of `display`.
+    epoch: Arc<AtomicU64>,
+    /// The epoch this input began in: any Takeover since stops it for good.
+    since: Option<u64>,
     /// Set for good once the queued action this input runs for may send no
-    /// more (`InputQueue::claim_front`).
+    /// more.
     run: Option<Arc<AtomicBool>>,
+}
+
+/// What stops one run of a queued action, for good.
+#[derive(Clone, Default)]
+pub(crate) struct RunStop {
+    /// `InputQueue::claim_front`'s flag: also a withdrawal or the session's
+    /// end sets it.
+    pub(crate) ended: Arc<AtomicBool>,
+    /// The display's Takeover epoch as the run began.
+    epoch: u64,
 }
 
 impl AgentStop {
     pub(super) fn is_set(&self) -> bool {
-        self.display.load(Ordering::Relaxed)
+        self.display.load(Ordering::Acquire)
+            || self
+                .since
+                .is_some_and(|since| self.epoch.load(Ordering::Acquire) != since)
             || self
                 .run
                 .as_ref()
@@ -40,9 +57,6 @@ pub(crate) struct Forwarder {
     jobs: mpsc::Sender<Job>,
     /// An agent's typing or drag still running stops at its next step.
     pub(super) stopped: AgentStop,
-    /// The display's Takeover epoch, which the Viewer stamps on the
-    /// user's input it forwards here.
-    takeover_epoch: Arc<AtomicU64>,
     /// What has the keyboard in the target, for the Viewer's input
     /// method, looked up on a thread of its own.
     pub(super) probe: Arc<(parking_lot::Mutex<Probe>, parking_lot::Condvar)>,
@@ -65,7 +79,7 @@ impl Forwarder {
     pub(super) fn spawn(display: Option<crate::model::DisplayId>) -> Self {
         let (jobs, rx) = mpsc::channel::<Job>();
         let stopped = AgentStop::default();
-        let worker_stopped = stopped.display.clone();
+        let worker_stopped = stopped.clone();
         let busy = Arc::<parking_lot::Mutex<Option<crate::mac::app_turn::Busy>>>::default();
         thread::Builder::new()
             .name("agent-screen-input".into())
@@ -110,7 +124,6 @@ impl Forwarder {
         Self {
             jobs,
             stopped,
-            takeover_epoch: Arc::default(),
             probe,
             busy,
         }
@@ -124,44 +137,60 @@ impl Forwarder {
         self.stopped.is_set()
     }
 
-    /// The same display's input, for one run of a queued action: `stop`
-    /// stops it as a Takeover does. None leaves it as it is.
-    pub(crate) fn for_run(self, stop: Option<&Arc<AtomicBool>>) -> Self {
-        let stopped = AgentStop {
-            display: self.stopped.display.clone(),
-            run: stop.cloned().or_else(|| self.stopped.run.clone()),
-        };
-        Self { stopped, ..self }
+    /// The stop of a run of a queued action that begins now, which the queue
+    /// ends through `ended`.
+    pub(crate) fn run_stop(&self, ended: Arc<AtomicBool>) -> RunStop {
+        RunStop {
+            ended,
+            epoch: self.takeover_epoch(),
+        }
+    }
+
+    /// The same display's input, for one run of a queued action, which
+    /// `stop` stops for good. None leaves it as it is.
+    pub(crate) fn for_run(mut self, stop: Option<&RunStop>) -> Self {
+        if let Some(stop) = stop {
+            self.stopped.run = Some(stop.ended.clone());
+            self.stopped.since = Some(stop.epoch);
+        }
+        self
+    }
+
+    /// The same input, which a Takeover from now on stops for good: the
+    /// user's hand-back doesn't let it go on.
+    pub(crate) fn until_takeover(mut self) -> Self {
+        let now = self.takeover_epoch();
+        self.stopped.since.get_or_insert(now);
+        self
     }
 
     /// The same display's input once the run's input went out: what follows
     /// it, such as reading it back or giving the user's window its focus
     /// again, stops only for a Takeover.
     pub(crate) fn once_sent(&self) -> Self {
-        let stopped = AgentStop {
-            display: self.stopped.display.clone(),
-            run: None,
-        };
         Self {
-            stopped,
+            stopped: self.taken_over(),
             ..self.clone()
         }
     }
 
-    /// Set while the user has taken the display over.
-    pub(super) fn taken_over(&self) -> Arc<AtomicBool> {
-        self.stopped.display.clone()
+    /// Only the Takeover part of what stops this input.
+    pub(super) fn taken_over(&self) -> AgentStop {
+        AgentStop {
+            run: None,
+            ..self.stopped.clone()
+        }
     }
 
     /// The display's Takeover started or ended: the agent's input stops
     /// or goes on, and the user's input after it is stamped with it.
     pub(crate) fn takeover(&self, takeover: agent_screen_model::takeover_end::Takeover) {
-        self.takeover_epoch.store(takeover.epoch, Ordering::Relaxed);
+        self.stopped.epoch.store(takeover.epoch, Ordering::Release);
         self.set_stopped(takeover.on, Worker::release_for_takeover);
     }
 
     pub(crate) fn takeover_epoch(&self) -> u64 {
-        self.takeover_epoch.load(Ordering::Relaxed)
+        self.stopped.epoch.load(Ordering::Acquire)
     }
 
     /// Stop the agent's long input at its next step, while the user is in
@@ -171,7 +200,7 @@ impl Forwarder {
     }
 
     fn set_stopped(&self, stop: bool, cleanup: fn(&mut Worker)) {
-        self.stopped.display.store(stop, Ordering::Relaxed);
+        self.stopped.display.store(stop, Ordering::Release);
         if stop {
             self.send(cleanup);
         }

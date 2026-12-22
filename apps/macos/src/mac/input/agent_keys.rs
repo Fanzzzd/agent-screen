@@ -16,7 +16,6 @@ use crate::model::{Rect, WindowTarget};
 use agent_screen_model::app_turn::What;
 use agent_screen_model::key_window::PostGate;
 use objc2_core_graphics::CGEvent;
-use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -129,7 +128,7 @@ impl Forwarder {
                 let outcome = wait_readback_with(
                     &text,
                     &before,
-                    || taken_over.load(Ordering::Relaxed),
+                    || taken_over.is_set(),
                     || started.elapsed(),
                     |budget| {
                         crate::mac::ax::try_string_attribute_with_timeout(&field, "AXValue", budget)

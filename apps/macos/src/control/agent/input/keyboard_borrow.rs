@@ -27,7 +27,10 @@ pub(in crate::control::agent) async fn through_input_method(
     stop: Option<&RunStop>,
     cx: &mut AsyncApp,
 ) -> Result<Params, ControlError> {
-    let forwarder = core.update(cx, |c, _| c.forwarder(id)).for_run(stop);
+    let forwarder = core
+        .update(cx, |c, _| c.forwarder(id))
+        .for_run(stop)
+        .until_takeover();
     let bounds = cg::display_bounds(id);
     let _ = keys_allowed(core, id, &forwarder, bounds, cx).await?;
     let Some((target, host)) = forwarder.keys_focus(bounds).await else {
@@ -221,8 +224,9 @@ impl Borrowing<'_> {
     }
 }
 
-/// What ends the borrow of `forwarder`'s keys: a Takeover, or the end of
-/// the queued action they are for (`Forwarder::for_run`).
+/// What ends the borrow of `forwarder`'s keys: a Takeover since the call
+/// came, also one handed back by now, or the end of the queued action they
+/// are for (`Forwarder::for_run`).
 fn cancel(forwarder: &crate::mac::input::Forwarder) -> crate::mac::ime::Cancel {
     let (run, display) = (forwarder.clone(), forwarder.once_sent());
     crate::mac::ime::Cancel {

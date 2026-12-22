@@ -294,7 +294,8 @@ pub(crate) struct Cancel {
     /// queued action the keys are for ended.
     pub cancelled: Check,
     /// Only the user's Takeover, which also skips the hand-back: they chose
-    /// what is in front. Every other end puts their app back.
+    /// what is in front. It holds once they hand the display back, too.
+    /// Every other end puts their app back.
     pub taken_over: Check,
 }
 

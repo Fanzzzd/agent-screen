@@ -14,10 +14,35 @@ fn a_withdrawal_cancels_a_borrow_that_still_puts_the_users_app_back() {
     let cancel = cancel(&display.clone().for_run(Some(&stop)));
     let now = || ((cancel.cancelled)(), (cancel.taken_over)());
     assert_eq!(now(), (false, false));
-    stop.store(true, Ordering::Release);
+    stop.ended.store(true, Ordering::Release);
     assert_eq!(now(), (true, false));
     display.takeover(Takeover { on: true, epoch: 1 });
     assert_eq!(now(), (true, true));
+}
+
+#[test]
+fn a_borrow_a_takeover_cut_stays_cut_once_the_user_hands_the_display_back() {
+    let display = Forwarder::for_display(88);
+    let queued = display
+        .clone()
+        .for_run(Some(&display.run_stop(Arc::default())));
+    let direct = display.clone();
+    let borrows = [queued, direct].map(|input| cancel(&input.until_takeover()));
+    let now = || {
+        borrows
+            .each_ref()
+            .map(|c| ((c.cancelled)(), (c.taken_over)()))
+    };
+    assert_eq!(now(), [(false, false); 2]);
+    display.takeover(Takeover { on: true, epoch: 1 });
+    display.takeover(Takeover {
+        on: false,
+        epoch: 2,
+    });
+    assert_eq!(now(), [(true, true); 2]);
+    // The next borrow has nothing to do with that Takeover.
+    let next = cancel(&display.until_takeover());
+    assert!(!(next.cancelled)() && !(next.taken_over)());
 }
 
 #[test]
@@ -41,7 +66,7 @@ fn a_run_that_ends_while_its_wake_click_waits_for_the_turn_sends_none() {
         if taken_over {
             display.takeover(Takeover { on: true, epoch: 1 });
         } else {
-            stop.store(true, Ordering::Release);
+            stop.ended.store(true, Ordering::Release);
         }
         wakes.join().unwrap();
         assert!(started.elapsed() < Duration::from_secs(5));

@@ -70,7 +70,7 @@ fn a_joined_click_keeps_the_element_it_was_asked_with() {
     let (mut input, a) = queued();
     let op = element_operation(10, 7, 3, RIGHT);
     let id = submit(&mut input, &a, &op, "Right-click", Some(element_click(5)));
-    let waiters = |input: &InputQueue| input.queue.request(id).unwrap().waiters;
+    let waiters = |input: &InputQueue| input.queue.request(id).unwrap().waiters.count();
     let before = waiters(&input);
     assert_eq!(input.join(&a, &op), Some(id));
     assert_eq!(waiters(&input), before + 1);

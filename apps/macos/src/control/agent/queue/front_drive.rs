@@ -259,31 +259,29 @@ impl Drive<'_> {
         let mut probe_valid = true;
         if let Some(look) = &front.look {
             let kept = look_kept(look, cx).await;
-            let (still_queued, epoch_same) = self.core.read_with(cx, |c, _| {
-                let queued = c
-                    .input_queue
-                    .queue
-                    .request(self.request)
-                    .is_some_and(|r| r.status == Status::Queued);
-                (
-                    queued && self.is_live_in(c),
-                    c.displays.turns.move_epoch(self.id) == epoch_before,
-                )
+            let after = self.core.update(cx, |c, _| {
+                let live = self.is_live_in(c);
+                let moved = c.displays.turns.move_epoch(self.id) != epoch_before;
+                waiter.look(c, |queue, seat| {
+                    let decides = live && queue.may_decide(self.request, seat.as_ref());
+                    after_probe(decides, moved, kept)
+                })
             });
-            if !still_queued {
-                // The next look says how it ended.
-                return Err(Step::Wait);
-            }
-            if !epoch_same {
-                probe_valid = false;
-            } else if !kept {
-                let refused = Err(ControlError::failed(format!(
-                    "The click (input request {}) waited until the user's window of {} lost focus, but {}, so it was not sent. Take a screenshot and click again.",
-                    self.request,
-                    front.app,
-                    real_click::CONTENT_CHANGED
-                )));
-                return Err(Step::Done(self.settled(refused, waiter, cx)));
+            match after {
+                // The next look says how the request ended, or that the
+                // user took the display over since this call came.
+                Probed::NotOurs => return Err(Step::Wait),
+                Probed::Moved => probe_valid = false,
+                Probed::Changed => {
+                    let refused = Err(ControlError::failed(format!(
+                        "The click (input request {}) waited until the user's window of {} lost focus, but {}, so it was not sent. Take a screenshot and click again.",
+                        self.request,
+                        front.app,
+                        real_click::CONTENT_CHANGED
+                    )));
+                    return Err(Step::Done(self.settled(refused, waiter, cx)));
+                }
+                Probed::Kept => {}
             }
         }
         Ok(probe_valid)
@@ -319,10 +317,11 @@ impl Drive<'_> {
             let claimed = waiter.look(c, |queue, seat| {
                 queue.claim_front(self.request, expired, seat)
             });
-            let Some(stop) = claimed else {
+            let Some(ended) = claimed else {
                 cx.notify();
-                return Err(if expired { Step::Pending } else { Step::Wait });
+                return Err(self.look_again(c, waiter));
             };
+            let stop = c.forwarder(self.id).run_stop(ended);
             let call_turn = crate::control::turn::CallTurn::start_in(
                 c,
                 self.id,
@@ -342,6 +341,16 @@ impl Drive<'_> {
         })
     }
 
+    /// The next look, at once: a call whose time is up or whose display the
+    /// user took over leaves in the same step.
+    fn look_again(&self, c: &mut Core, waiter: &mut Waiter) -> Step {
+        match self.look(c, waiter) {
+            Pass::Done(reply) => Step::Done(reply),
+            Pass::Pending(_) => Step::Pending,
+            Pass::Start(_) | Pass::Running => Step::Wait,
+        }
+    }
+
     async fn run_claimed(
         &self,
         front: &Front,
@@ -359,7 +368,10 @@ impl Drive<'_> {
         // key window. The user's window gets that back after, with
         // a focus record that doesn't bring the app forward, so
         // switching back to the app lands them in their window.
-        let forwarder = self.core.update(cx, |c, _| c.forwarder(self.id));
+        let forwarder = self
+            .core
+            .update(cx, |c, _| c.forwarder(self.id))
+            .for_run(Some(&stop));
         forwarder.remember_user_window(front.pid).await;
         // The agent may have withdrawn it, or the user taken the display
         // over, since the claim: nothing goes out then (#698). `stop` keeps
@@ -405,11 +417,7 @@ impl Drive<'_> {
                 return self.core.update(cx, |c, cx| {
                     cx.notify();
                     c.input_queue.requeue_front(self.request);
-                    match self.look(c, waiter) {
-                        Pass::Done(reply) => Step::Done(reply),
-                        Pass::Pending(_) => Step::Pending,
-                        Pass::Start(_) | Pass::Running => Step::Wait,
-                    }
+                    self.look_again(c, waiter)
                 });
             }
         };
@@ -483,6 +491,29 @@ impl Drive<'_> {
     }
 }
 
+/// What a call may do after the look at its click's target, which other
+/// calls and the user can act during.
+#[derive(Debug, PartialEq, Eq)]
+enum Probed {
+    /// The request isn't this call's to start or fail any more.
+    NotOurs,
+    /// A window moved on the display meanwhile: look at the target again.
+    Moved,
+    /// Something else is under the point now.
+    Changed,
+    Kept,
+}
+
+/// `decides`: `InputQueue::may_decide` of the call, on a live display.
+fn after_probe(decides: bool, moved: bool, kept: bool) -> Probed {
+    match (decides, moved, kept) {
+        (false, ..) => Probed::NotOurs,
+        (true, true, _) => Probed::Moved,
+        (true, false, false) => Probed::Changed,
+        (true, false, true) => Probed::Kept,
+    }
+}
+
 /// Whether a run sent nothing because the app came back to the front first,
 /// or the user took the display over: the request waits again.
 fn unsent(result: &Reply) -> bool {
@@ -507,5 +538,47 @@ mod tests {
         assert!(!failed(ControlError::takeover("taken over")));
         assert!(!failed(ControlError::failed("no window").before_input()));
         assert!(!unsent(&Ok(serde_json::Map::new())));
+    }
+
+    #[test]
+    fn a_takeover_during_the_look_leaves_the_click_to_a_call_that_comes_after() {
+        use agent_screen_model::input_queue::{FrontMethod, Gate, InputQueue};
+        let mut queue = InputQueue::new(Gate::ASK);
+        let session = crate::model::Owner {
+            session_key: "s1".into(),
+            client: "Claude".into(),
+            title: "Work".into(),
+            connection: 1,
+        };
+        queue.register(7, &session);
+        let owner = queue.owner(7, 1).unwrap();
+        let click = Front {
+            method: FrontMethod::Click,
+            params: json!({ "displayId": 7 }),
+            pid: 42,
+            app: "Dia".into(),
+            look: None,
+        };
+        let id = queue
+            .submit_front(owner, "click".into(), "Click in Dia".into(), click)
+            .unwrap();
+        let looks = queue.submitter_seat(id);
+        let decided = |queue: &InputQueue, seat: &Option<_>, kept| {
+            after_probe(queue.may_decide(id, seat.as_ref()), false, kept)
+        };
+        assert_eq!(decided(&queue, &looks, false), Probed::Changed);
+        // The user changed what is under the point, and handed the display
+        // back before the look was done.
+        queue.takeover(7, true);
+        assert_eq!(decided(&queue, &looks, false), Probed::NotOurs);
+        queue.takeover(7, false);
+        assert_eq!(decided(&queue, &looks, false), Probed::NotOurs);
+        assert_eq!(decided(&queue, &looks, true), Probed::NotOurs);
+
+        let comes = queue.attach(id);
+        assert_eq!(decided(&queue, &looks, false), Probed::NotOurs);
+        assert_eq!(decided(&queue, &comes, true), Probed::Kept);
+        assert_eq!(decided(&queue, &comes, false), Probed::Changed);
+        assert_eq!(after_probe(true, true, false), Probed::Moved);
     }
 }

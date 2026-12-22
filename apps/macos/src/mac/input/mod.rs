@@ -26,7 +26,7 @@ pub(crate) use click_target::{
     host_at, real_click_at, real_click_hit_pid, real_drag_window_at, remote_panel_pid_at, window_at,
 };
 pub(crate) use drag::DragSight;
-pub(crate) use forwarder::Forwarder;
+pub(crate) use forwarder::{Forwarder, RunStop};
 pub(crate) use probe::lookup_ms;
 pub(crate) use routing::{
     aimed_press_reaches, click_check_at, foreign_window_at, hosted_panel_host_ids, press_hit_at,

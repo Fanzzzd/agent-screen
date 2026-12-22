@@ -19,7 +19,10 @@ use std::sync::{
 #[test]
 fn a_takeover_ends_the_typeahead_wait_at_once() {
     let flag = Arc::new(AtomicBool::new(false));
-    let forwarder = super::super::Forwarder::default().for_run(Some(&flag));
+    let display = super::super::Forwarder::default();
+    let forwarder = display
+        .clone()
+        .for_run(Some(&display.run_stop(flag.clone())));
     let takeover = thread::spawn(move || {
         thread::sleep(Duration::from_millis(20));
         flag.store(true, Ordering::Relaxed);

@@ -245,34 +245,31 @@ impl Worker {
 
     /// Hand key focus back to the user's window the agent's keys took it
     /// from. The agent's window is focused again on its next keys.
-    pub(super) fn restore_focus(&mut self, stopped: &std::sync::atomic::AtomicBool) {
+    pub(super) fn restore_focus(&mut self, stopped: &super::forwarder::AgentStop) {
         use agent_screen_model::shared_app::{
             HAND_BACK_RETRY_MS, HandBack, after_hand_back, hand_back,
         };
-        use std::sync::atomic::Ordering;
         self.retry_at = None;
-        if stopped.load(Ordering::Acquire) {
+        if stopped.is_set() {
             return;
         }
         for (window, failures) in std::mem::take(&mut self.restore) {
-            if stopped.load(Ordering::Acquire) {
+            if stopped.is_set() {
                 self.restore.push((window, failures));
                 self.retry_at = None;
                 continue;
             }
             // Not in the middle of another display's input to the app:
             // after its turn, or on the next hand-back.
-            if !crate::mac::app_turn::take_while(window.pid, What::Keys, || {
-                !stopped.load(Ordering::Acquire)
-            }) {
+            if !crate::mac::app_turn::take_while(window.pid, What::Keys, || !stopped.is_set()) {
                 self.restore.push((window, failures));
-                if !stopped.load(Ordering::Acquire) {
+                if !stopped.is_set() {
                     self.retry_at =
                         Some(Instant::now() + Duration::from_millis(HAND_BACK_RETRY_MS));
                 }
                 continue;
             }
-            if stopped.load(Ordering::Acquire) {
+            if stopped.is_set() {
                 self.restore.push((window, failures));
                 self.retry_at = None;
                 continue;
@@ -307,17 +304,16 @@ impl Worker {
             // Make the user's window main through accessibility, as their
             // click would, so switching back to the app lands in it.
             let written = step == HandBack::Restore
-                && !stopped.load(Ordering::Acquire)
+                && !stopped.is_set()
                 && {
-                    let main =
-                        crate::mac::ax::make_main_if(window, || !stopped.load(Ordering::Acquire));
+                    let main = crate::mac::ax::make_main_if(window, || !stopped.is_set());
                     tracing::debug!(
                         "input: focus back to {window:?} from {now:?}: made main through accessibility {main}, focused now {:?}",
                         crate::mac::ax::focused_window_id(window.pid)
                     );
                     main
                 };
-            if stopped.load(Ordering::Acquire) {
+            if stopped.is_set() {
                 if !written {
                     self.restore.push((window, failures));
                 }

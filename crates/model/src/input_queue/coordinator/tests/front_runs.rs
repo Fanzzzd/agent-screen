@@ -161,6 +161,21 @@ fn a_look_that_outlasts_the_deadline_leaves_instead_of_starting() {
 }
 
 #[test]
+fn a_late_look_from_before_a_takeover_hears_of_the_takeover_not_of_the_deadline() {
+    let (mut input, a) = one();
+    let (id, mut seat) = waiting(&mut input, &a);
+    assert!(input.may_decide(id, seat.as_ref()));
+    input.takeover(1, true);
+    input.takeover(1, false);
+    assert!(input.claim_front(id, true, &mut seat).is_none());
+    // It keeps its seat, so its next look sees that it is out of date.
+    assert!(input.outdated(id, seat.as_ref()));
+    assert!(!input.may_decide(id, seat.as_ref()) && !input.may_decide(id, None));
+    let comes = input.attach(id);
+    assert!(input.may_decide(id, comes.as_ref()));
+}
+
+#[test]
 fn a_late_look_leaves_the_request_to_a_call_that_still_waits() {
     let (mut input, a) = one();
     let (id, mut late) = waiting(&mut input, &a);

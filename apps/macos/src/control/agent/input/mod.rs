@@ -43,9 +43,7 @@ pub(super) enum Arm {
     Early(Reply),
 }
 
-/// The stop of one run of a queued action (`InputQueue::claim_front`): once
-/// set, no more of it goes out.
-pub(in crate::control) type RunStop = std::sync::Arc<std::sync::atomic::AtomicBool>;
+pub(in crate::control) use crate::mac::input::RunStop;
 
 /// Run a queued click, key or type call again (`front_queue`), up to `stop`:
 /// a click for an element action only while `named` still is what the agent
