@@ -57,28 +57,52 @@ impl Filed {
     }
 }
 
-impl Gesture {
-    /// Log one escape, and what is done about it. Asks the window manager,
-    /// so it runs only once the window has left.
-    pub(super) async fn log_escape(&self, target: WindowTarget, action: &str, cx: &AsyncApp) {
-        let elapsed_ms = self.since.elapsed().as_millis();
-        let (after, filed) = off(cx, move || {
-            (Location::read(target), Filed::read(target.window_id))
-        })
-        .await;
+/// Where a window that left its display was found.
+pub(super) struct Escape {
+    after: Location,
+    landed: Option<String>,
+    elapsed_ms: u128,
+}
+
+impl Escape {
+    /// Never asks the window manager, whose answer can take seconds.
+    pub(super) async fn read(gesture: &Gesture, target: WindowTarget, cx: &AsyncApp) -> Self {
+        let elapsed_ms = gesture.since.elapsed().as_millis();
+        let after = off(cx, move || Location::read(target)).await;
         let landed = after
             .display
             .zip(MainThreadMarker::new())
             .and_then(|(display, mtm)| app::screen_name(display, mtm));
-        tracing::warn!(
-            "real_input escape: request={} window={} pid={} before={} after={after} record={} managed_by={} mover={:?} elapsed_ms={elapsed_ms} action={action}",
-            self.request,
-            target.window_id,
-            target.pid,
-            self.before,
-            self.recorded,
-            filed.name(),
-            mover(filed.managed_on(), landed.as_deref()),
-        );
+        Self {
+            after,
+            landed,
+            elapsed_ms,
+        }
+    }
+
+    /// Log the escape and what is done about it, on a task of its own: the
+    /// window manager may take seconds to say where it files the window.
+    pub(super) fn log(
+        self,
+        gesture: &Gesture,
+        target: WindowTarget,
+        action: String,
+        cx: &AsyncApp,
+    ) {
+        let (request, before, recorded) = (gesture.request, gesture.before, gesture.recorded);
+        cx.background_executor()
+            .spawn(async move {
+                let filed = Filed::read(target.window_id);
+                tracing::warn!(
+                    "real_input escape: request={request} window={} pid={} before={before} after={} record={recorded} managed_by={} mover={:?} elapsed_ms={} action={action}",
+                    target.window_id,
+                    target.pid,
+                    self.after,
+                    filed.name(),
+                    mover(filed.managed_on(), self.landed.as_deref()),
+                    self.elapsed_ms,
+                );
+            })
+            .detach();
     }
 }

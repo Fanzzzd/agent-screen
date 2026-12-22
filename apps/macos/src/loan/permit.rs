@@ -8,16 +8,18 @@ use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::Instant;
 
 /// Leave to put a window back after real input: only while the user has
 /// touched nothing, no Takeover began or ended, and no newer gesture went to
-/// the window since `begin`. Clones share one gesture.
+/// the window since `begin`, and not past `until`. Clones share one gesture.
 #[derive(Clone)]
 pub(crate) struct Permit {
     still: UserStill,
     forwarder: Forwarder,
     takeover_epoch: u64,
     gestures: GestureMark,
+    until: Option<Instant>,
 }
 
 impl Permit {
@@ -29,21 +31,45 @@ impl Permit {
             forwarder: stage.forwarder.clone(),
             takeover_epoch: stage.takeover_epoch,
             gestures: GestureMark::begin(window),
+            until: None,
+        }
+    }
+
+    /// The input is out: the window may move until `deadline`, and not
+    /// before this call.
+    pub(crate) fn until(self, deadline: Instant) -> Self {
+        Self {
+            until: Some(deadline),
+            ..self
         }
     }
 
     /// Whether the window may move right now. Makes a WindowServer call.
     pub(crate) fn holds(&self) -> bool {
-        self.holds_with(|| {
-            activity::session_pause().is_none()
-                && !real_input::user_button_down()
-                && self.still.holds()
-        })
+        self.holds_with(|| self.untouched())
+    }
+
+    fn holds_with(&self, untouched: impl FnOnce() -> bool) -> bool {
+        self.undisturbed_with(untouched) && !self.expired()
+    }
+
+    pub(crate) fn expired(&self) -> bool {
+        self.until.is_none_or(|deadline| Instant::now() >= deadline)
+    }
+
+    /// Whether the user and other gestures have left the window alone, the
+    /// deadline aside. Makes a WindowServer call.
+    pub(crate) fn undisturbed(&self) -> bool {
+        self.undisturbed_with(|| self.untouched())
+    }
+
+    fn untouched(&self) -> bool {
+        activity::session_pause().is_none() && !real_input::user_button_down() && self.still.holds()
     }
 
     /// The blocking check for the user's touch comes first, so a Takeover or
     /// a newer gesture during it still ends the permit.
-    fn holds_with(&self, untouched: impl FnOnce() -> bool) -> bool {
+    fn undisturbed_with(&self, untouched: impl FnOnce() -> bool) -> bool {
         untouched() && !self.taken_over() && !self.gestures.superseded()
     }
 
@@ -110,7 +136,8 @@ impl Permit {
             takeover_epoch: forwarder.takeover_epoch(),
             forwarder,
         };
-        Self::begin(UserStill::capture(), &stage, window)
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        Self::begin(UserStill::capture(), &stage, window).until(deadline)
     }
 }
 
@@ -118,6 +145,7 @@ impl Permit {
 mod tests {
     use super::*;
     use agent_screen_model::takeover_end::Takeover;
+    use std::time::Duration;
 
     fn takeover_comes_and_goes(forwarder: &Forwarder) {
         forwarder.takeover(Takeover { on: true, epoch: 1 });
@@ -179,6 +207,25 @@ mod tests {
             takeover_comes_and_goes(&forwarder);
             true
         }));
+    }
+
+    #[test]
+    fn a_window_goes_back_only_within_the_watchs_time() {
+        let forwarder = Forwarder::for_display(701);
+        let permit = Permit::for_test(forwarder, 701_007);
+        assert!(!permit.expired());
+        let late = permit.clone().until(Instant::now());
+        assert!(late.expired());
+        assert!(!late.holds_with(|| true));
+        assert!(late.undisturbed_with(|| true), "the user did nothing");
+        let slow = permit.until(Instant::now() + Duration::from_millis(20));
+        assert!(
+            !slow.holds_with(|| {
+                std::thread::sleep(Duration::from_millis(30));
+                true
+            }),
+            "time that runs out during the touch check counts"
+        );
     }
 
     #[test]

@@ -41,8 +41,13 @@ pub enum End {
     KeepsLeaving,
 }
 
+/// How long after a gesture its window may still be put back, however long
+/// the looks and the moves take.
+pub const REAL_INPUT_WATCH: Duration = Duration::from_secs(3);
+
 const EVERY: Duration = Duration::from_millis(250);
-/// Changing displays cost no look, so rounds bound a layout that never settles.
+/// Changing displays cost a placement no look, so rounds bound a layout that
+/// never settles.
 const MAX_ROUNDS: u32 = 40;
 const MAX_PUT_BACKS: u32 = 2;
 
@@ -99,7 +104,7 @@ impl Watch {
             return Step::End(end);
         }
         self.rounds += 1;
-        if sight != Sight::DisplaysChanging {
+        if sight != Sight::DisplaysChanging || self.policy == Policy::RealInput {
             self.looks += 1;
         }
         let step = self.decide(sight, user_still);

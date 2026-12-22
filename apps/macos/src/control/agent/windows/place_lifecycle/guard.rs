@@ -1,7 +1,7 @@
 //! Keeps a window on its Agent Display while other layouts settle, after a
 //! placement or a real input gesture.
 
-use super::gesture::Gesture;
+use super::gesture::{Escape, Gesture};
 use super::{MoveAuth, ReopenCheck, held, place_once_for_lifetime};
 use crate::control::agent::windows::reopen::{
     forget_reopened_for_pid, forget_reopened_if_token, keep_reopened_with_user,
@@ -12,7 +12,7 @@ use crate::core::Core;
 use crate::loan::{Baseline, GestureMark, Permit};
 use crate::mac::{cg, windows};
 use crate::model::{Display, DisplayId, DisplayKind, Displays, WindowTarget};
-use agent_screen_model::containment::{End, Policy, Sight, Step, Watch};
+use agent_screen_model::containment::{End, Policy, REAL_INPUT_WATCH, Sight, Step, Watch};
 use gpui::{App, AsyncApp, Entity};
 use std::time::{Duration, Instant};
 
@@ -73,8 +73,10 @@ pub(crate) fn guard_after_real_input(
     let Some(baseline) = baseline else {
         return;
     };
+    let since = Instant::now();
     for window in baseline.windows {
-        let (target, permit) = (window.target, window.permit);
+        let target = window.target;
+        let permit = window.permit.until(since + REAL_INPUT_WATCH);
         let guard = Guard {
             core: core.clone(),
             target,
@@ -90,7 +92,7 @@ pub(crate) fn guard_after_real_input(
                 before: window.before,
                 recorded: window.record.is_some(),
                 permit,
-                since: Instant::now(),
+                since,
             }),
         };
         cx.spawn(async move |cx: &mut AsyncApp| guard.watch(cx).await)
@@ -209,15 +211,18 @@ impl Guard {
             }
             let sight = self.look(cx).await;
             let end = match watch.step(sight, self.user_still(cx).await) {
+                Step::Wait if self.expired() => return,
                 Step::Wait => continue,
+                Step::PutBack if self.expired() => End::Settled,
                 Step::PutBack => {
                     if let Some(gesture) = &self.gesture {
+                        let escape = Escape::read(gesture, self.target, cx).await;
                         if !gesture.recorded {
-                            gesture.log_escape(self.target, "unrecorded", cx).await;
+                            escape.log(gesture, self.target, "unrecorded".into(), cx);
                             return;
                         }
                         let action = format!("put_back_{}", watch.put_backs());
-                        gesture.log_escape(self.target, &action, cx).await;
+                        escape.log(gesture, self.target, action, cx);
                     }
                     match self.put_back(cx).await {
                         Some(end) => end,
@@ -234,10 +239,17 @@ impl Guard {
     }
 
     async fn user_still(&self, cx: &AsyncApp) -> bool {
-        let Some(MoveAuth::RealInput(_)) = &self.move_auth else {
+        let Some(gesture) = &self.gesture else {
             return true;
         };
-        self.may_move(cx).await
+        let permit = gesture.permit.clone();
+        off(cx, move || permit.undisturbed()).await
+    }
+
+    /// Whether the time to put the window back after real input is over. A
+    /// placement's watch counts its looks alone.
+    fn expired(&self) -> bool {
+        self.gesture.as_ref().is_some_and(|g| g.permit.expired())
     }
 
     async fn may_move(&self, cx: &AsyncApp) -> bool {
@@ -248,27 +260,30 @@ impl Guard {
         off(cx, move || auth.allowed_now(window)).await
     }
 
-    /// Real input's window is off its display for good: it stays there as a
-    /// stray, so a later regather doesn't pull it from under the user.
+    /// Real input's window is off its display and this watch leaves it
+    /// there. One the user acted on, or that keeps leaving, is a stray from
+    /// then on, so a later regather doesn't pull it from under the user.
     async fn leave_with_user(&self, end: End, cx: &mut AsyncApp) {
-        let action = match end {
-            End::UserActed => "left_user_acted",
-            End::KeepsLeaving => "left_keeps_leaving",
-            End::Settled | End::NotOurs | End::Takeover => return,
+        let (action, stray) = match end {
+            End::UserActed => ("left_user_acted", true),
+            End::KeepsLeaving => ("left_keeps_leaving", true),
+            End::Settled => ("left_watch_over", false),
+            End::NotOurs | End::Takeover => return,
         };
         let Some(gesture) = &self.gesture else {
             return;
         };
         let ours = self.core.update(cx, |c, cx| {
             let ours = self.still_ours(c);
-            if ours {
+            if ours && stray {
                 mark_left(&mut c.displays, self.id, self.target, self.expected_serial);
                 cx.notify();
             }
             ours
         });
         if ours {
-            gesture.log_escape(self.target, action, cx).await;
+            let escape = Escape::read(gesture, self.target, cx).await;
+            escape.log(gesture, self.target, action.into(), cx);
         }
     }
 
@@ -350,7 +365,11 @@ impl Guard {
             return None;
         }
         if !self.may_move(cx).await {
-            return Some(End::UserActed);
+            return Some(if self.expired() {
+                End::Settled
+            } else {
+                End::UserActed
+            });
         }
         if !self.core.read_with(cx, |c, _| self.still_ours(c)) {
             return None;

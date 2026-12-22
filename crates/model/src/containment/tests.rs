@@ -91,6 +91,7 @@ fn real_input_looks_at_once_and_for_three_seconds() {
     let looks: Vec<_> = steps.iter().map(|&(at, _)| at).collect();
     assert_eq!(looks, (0..=12).map(|n| n * 250).collect::<Vec<_>>());
     assert_eq!(end(&steps), Some((3000, Step::End(End::Settled))));
+    assert_eq!(REAL_INPUT_WATCH.as_millis(), 3000);
 }
 
 #[test]
@@ -145,15 +146,26 @@ fn a_window_taken_back_is_not_ours_even_when_the_user_acted() {
 }
 
 #[test]
-fn changing_displays_cost_a_real_input_watch_no_look() {
+fn changing_displays_never_extend_a_real_input_watch() {
     let steps = run(Policy::RealInput, |n| {
         (if n < 8 { DisplaysChanging } else { Away }, true)
     });
     assert_eq!(put_backs(&steps), [2000, 2250]);
+    for changing in [4, 8, 200] {
+        let steps = run(Policy::RealInput, |n| {
+            (if n < changing { DisplaysChanging } else { Home }, true)
+        });
+        assert_eq!(end(&steps), Some((3000, Step::End(End::Settled))));
+        assert!(put_backs(&steps).is_empty());
+    }
+}
+
+#[test]
+fn a_window_that_leaves_after_changing_displays_used_up_the_watch_stays() {
     let steps = run(Policy::RealInput, |n| {
-        (if n < 8 { DisplaysChanging } else { Home }, true)
+        (if n < 13 { DisplaysChanging } else { Away }, true)
     });
-    assert_eq!(end(&steps), Some((5000, Step::End(End::Settled))));
+    assert!(put_backs(&steps).is_empty());
 }
 
 #[test]
