@@ -30,6 +30,8 @@
 //!   reads the cancellation.
 //! - `nightly`: leaving Nightly cancels a downloaded nightly and gets the
 //!   release below it. Shows the Update card once.
+//! - `late`: quitting while a nightly still downloads, after leaving
+//!   Nightly, ends the download.
 //! - `agents`: Restart Anyway with an agent's display up restarts on that
 //!   press. 2 displays, one a stage for the card.
 //!
@@ -66,6 +68,7 @@ const CASES: &[Case] = &[
     ("quit", quit),
     ("stuck", stuck),
     ("nightly", nightly),
+    ("late", late),
     ("agents", agents),
 ];
 
@@ -420,11 +423,22 @@ impl<'a> Debug<'a> {
     /// are ready to publish. The install watch stays away, so the case
     /// decides when to read the feed.
     fn start(bench: &'a Bench, name: &str, channel: Channel, versions: &[&str]) -> Result<Self> {
-        Self::start_watching(bench, name, channel, versions, "100000")
+        Ok(Self::launch(bench, name, channel, versions, "100000")?.downloaded(versions[0]))
     }
 
-    /// As `start`, with the install watch's tick every `watch` seconds.
-    fn start_watching(
+    fn downloaded(self, version: &str) -> Self {
+        let state = wait_state(&self.control, |s| s["pending"] == version);
+        check(
+            "it downloads the feed's version and holds it",
+            state["pending"] == version,
+            format!("{state}\n{}", Bench::log(&self.app)),
+        );
+        self
+    }
+
+    /// As `start`, with the install watch's tick every `watch` seconds, and
+    /// not waiting for the download.
+    fn launch(
         bench: &'a Bench,
         name: &str,
         channel: Channel,
@@ -443,7 +457,7 @@ impl<'a> Debug<'a> {
         // Told already, so the Update card stays away.
         let told = Saved::swap(&UpdateTold(staged.into()))?;
         let (child, control) = launch(&app, "e2e", watch)?;
-        let debug = Self {
+        Ok(Self {
             bench,
             app,
             child,
@@ -451,14 +465,7 @@ impl<'a> Debug<'a> {
             stand_in,
             _channel: channel,
             _told: told,
-        };
-        let state = wait_state(&debug.control, |s| s["pending"] == staged);
-        check(
-            "it downloads the feed's version and holds it",
-            state["pending"] == staged,
-            format!("{state}\n{}", Bench::log(&debug.app)),
-        );
-        Ok(debug)
+        })
     }
 
     fn publish(&self, version: &str) -> Result<()> {
@@ -644,7 +651,8 @@ fn idle(bench: &Bench) -> Result<()> {
 fn watch(bench: &Bench) -> Result<()> {
     let _server = bench.serve()?;
     // Long enough to publish 0.0.3 before the first tick.
-    let app = Debug::start_watching(bench, "watch", Channel::Stable, &["0.0.2", "0.0.3"], "10")?;
+    let app = Debug::launch(bench, "watch", Channel::Stable, &["0.0.2", "0.0.3"], "10")?
+        .downloaded("0.0.2");
     app.publish("0.0.3")?;
     allow_on_your_screen(OWNER, 60_000, "the Update card");
     app.installs("the install watch goes straight to 0.0.3", "0.0.3");
@@ -741,6 +749,30 @@ fn nightly(bench: &Bench) -> Result<()> {
         "Sparkle hides no version afterwards",
         skipped().is_empty(),
         skipped(),
+    );
+    Ok(())
+}
+
+fn late(bench: &Bench) -> Result<()> {
+    bench.item(NIGHTLY, &bench.stand_in()?)?;
+    // The server waits for ever to read a pipe that nobody writes to.
+    let dmg = bench.dir.join(format!("feed/{NIGHTLY}.dmg"));
+    fs_err::remove_file(&dmg)?;
+    sh("/usr/bin/mkfifo", &[&dmg.to_string_lossy()])?;
+    let _server = bench.serve()?;
+    let mut app = Debug::launch(bench, "late", Channel::Nightly, &[NIGHTLY], "100000")?;
+    let start = Instant::now();
+    while !Bench::log(&app.app).contains("downloading") && start.elapsed().as_secs() < 30 {
+        sleep_ms(100);
+    }
+    app.show("update-stable")?;
+    app.control.call("debugQuit", json!({}))?;
+    let took = app.exited(Duration::from_secs(10));
+    let log = Bench::log(&app.app);
+    check(
+        "quitting ends the nightly's download and then goes ahead",
+        took.is_some_and(|t| t.as_secs() < 3) && log.contains("ending a download"),
+        format!("{took:?}\n{log}"),
     );
     Ok(())
 }

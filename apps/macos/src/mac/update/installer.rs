@@ -178,7 +178,8 @@ fn of_this_app() -> io::Result<Option<Installer>> {
     app::executable(crate::num::own_pid()).map(|path| Installer::of(&path))
 }
 
-fn presence() -> Presence {
+/// This app's installer in the process table now.
+pub(super) fn presence() -> Presence {
     match of_this_app() {
         Ok(None) => Presence::Absent,
         Ok(Some(installer)) => installer.presence(),
@@ -189,7 +190,9 @@ fn presence() -> Presence {
     }
 }
 
-fn end(processes: &[Process]) {
+/// End those of `processes` that still are this app's installer. Whether
+/// they are gone shows in the next `presence`.
+pub(super) fn end(processes: &[Process]) {
     if let Ok(Some(installer)) = of_this_app() {
         installer.end(processes);
     }
@@ -200,19 +203,9 @@ pub(super) fn may_run() -> bool {
     presence() != Presence::Absent
 }
 
-/// End this app's installer now, whatever it holds.
-pub(super) fn end_now() {
-    if let Presence::Running(processes) = presence() {
-        end(&processes);
-    }
-}
-
-/// Wait for this app's cancelled installer to exit, and end it when it
-/// doesn't. False when it may still run after that.
-pub(super) fn cancelled_is_gone() -> bool {
-    wait_until_gone(presence, end)
-}
-
+/// Wait until `look` finds no cancelled installer any more, and `end` one
+/// that doesn't exit by itself. False when it may still run or start after
+/// that.
 pub(super) fn wait_until_gone(look: impl Fn() -> Presence, end: impl Fn(&[Process])) -> bool {
     let start = Instant::now();
     let mut ended = false;

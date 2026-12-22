@@ -18,6 +18,8 @@
 //! The framework loads at run time, so a build without it, such as the
 //! development bundle, runs without updates.
 
+mod channels;
+mod fetch;
 mod installer;
 mod peek;
 mod quit;
@@ -25,11 +27,13 @@ mod quit;
 mod tests;
 mod user_driver;
 
+pub(crate) use channels::{channel, set_channel};
 pub(crate) use quit::begin_quit;
 
 use super::native::{self, MenuAction, Native};
 use agent_screen_model::update::{Agents, By, Channel, Next, Peeked, Refresh};
 use block2::{DynBlock, RcBlock};
+use fetch::FETCH;
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject, NSObjectProtocol};
 use objc2::{AnyThread, define_class, msg_send};
@@ -55,10 +59,6 @@ const DISARM_RETRY: Duration = Duration::from_millis(300);
 /// The displays agents use now, kept current by the Shell on every change
 /// of the model, for Sparkle's callbacks.
 static AGENTS_USING: Mutex<Agents> = Mutex::new(Agents::new());
-
-/// The update channel, read from its file on first use. The control
-/// socket's diagnostics read it off the main thread.
-static CHANNEL: Mutex<Option<Channel>> = Mutex::new(None);
 
 /// Installs a script's made-up update ran instead of restarting.
 static DEBUG_INSTALLS: AtomicUsize = AtomicUsize::new(0);
@@ -147,23 +147,38 @@ define_class!(
                 "update: declining {version} because channel is {}",
                 channel().as_str()
             );
-            if !error.is_null() {
-                let domain = NSString::from_str("com.fanzzzd.AgentScreen.update");
-                let message =
-                    NSString::from_str("Skipped a Nightly build after switching to Stable.");
-                // SAFETY: `NSLocalizedDescriptionKey` is a Foundation constant string, valid for the process; `error`
-                // is non-null (checked) and is Sparkle's NSError out-parameter, which this callback may write once.
-                unsafe {
-                    let info: Retained<NSDictionary<NSString, AnyObject>> =
-                        NSDictionary::from_slices(
-                            &[NSLocalizedDescriptionKey],
-                            &[&*message as &AnyObject],
-                        );
-                    let err = NSError::errorWithDomain_code_userInfo(&domain, 1, Some(&info));
-                    *error = Retained::autorelease_ptr(err);
-                }
+            refuse(error, "Skipped a Nightly build after switching to Stable.")
+        }
+
+        /// Asked before every check, Sparkle's own too.
+        #[unsafe(method(updater:mayPerformUpdateCheck:error:))]
+        fn may_check(
+            &self,
+            _updater: &AnyObject,
+            _update_check: isize,
+            error: *mut *mut NSError,
+        ) -> Bool {
+            if refresh(|r| r.may_check()) {
+                return Bool::YES;
             }
-            Bool::NO
+            refuse(error, "Agent Screen quits.")
+        }
+
+        /// Sparkle's window may offer a version from before the channel
+        /// changed. Sparkle starts the download after this returns, so one
+        /// the channel refuses ends in the main thread's next turn.
+        #[unsafe(method(updater:willDownloadUpdate:withRequest:))]
+        fn will_download(&self, _updater: &AnyObject, item: &AnyObject, _request: &AnyObject) {
+            let version = channel_version(item);
+            tracing::info!("update: downloading {version}");
+            FETCH.lock().downloads(version);
+            native::main_async(fetch::end_refused);
+        }
+
+        /// Sparkle starts the installer right after this, which extracts.
+        #[unsafe(method(updater:willExtractUpdate:))]
+        fn will_extract(&self, _updater: &AnyObject, item: &AnyObject) {
+            FETCH.lock().launches(channel_version(item), fetch::now());
         }
 
         /// Sparkle downloaded an update and would install it when the app
@@ -177,17 +192,13 @@ define_class!(
             item: &AnyObject,
             install: &DynBlock<dyn Fn()>,
         ) -> Bool {
+            FETCH.lock().launched(fetch::now());
             if !item_allowed(item) {
                 let version = display_version(item);
                 tracing::info!(
                     "update: rejecting downloaded {version} because channel is {}",
                     channel().as_str()
                 );
-                if quitting() {
-                    // Too late to cancel it as Sparkle does, and the quit
-                    // would install it.
-                    installer::end_now();
-                }
                 refresh(Refresh::disarm);
                 return Bool::NO;
             }
@@ -205,6 +216,7 @@ define_class!(
             _update_check: isize,
             _error: Option<&NSError>,
         ) {
+            FETCH.lock().session_over();
             // The channel changed during the check, so the new one's is due.
             if CHECKED.get() != channel() {
                 refresh(Refresh::disarm);
@@ -254,6 +266,23 @@ define_class!(
         }
     }
 );
+
+/// NO to a question Sparkle takes `error` with.
+fn refuse(error: *mut *mut NSError, why: &str) -> Bool {
+    if !error.is_null() {
+        let domain = NSString::from_str("com.fanzzzd.AgentScreen.update");
+        let message = NSString::from_str(why);
+        // SAFETY: `NSLocalizedDescriptionKey` is a Foundation constant string, valid for the process; `error`
+        // is non-null (checked) and is Sparkle's NSError out-parameter, which its callback may write once.
+        unsafe {
+            let info: Retained<NSDictionary<NSString, AnyObject>> =
+                NSDictionary::from_slices(&[NSLocalizedDescriptionKey], &[&*message as &AnyObject]);
+            let err = NSError::errorWithDomain_code_userInfo(&domain, 1, Some(&info));
+            *error = Retained::autorelease_ptr(err);
+        }
+    }
+    Bool::NO
+}
 
 /// Sparkle's block that installs and restarts, kept for later.
 fn sparkle_install(install: &DynBlock<dyn Fn()>) -> Box<dyn Fn()> {
@@ -309,6 +338,16 @@ fn bundle_version(item: &AnyObject) -> String {
     version.map(|v| v.to_string()).unwrap_or_default()
 }
 
+/// The one of `item`'s versions that tells its channel.
+fn channel_version(item: &AnyObject) -> String {
+    let display = display_version(item);
+    if agent_screen_model::update::is_nightly_version(&display) {
+        display
+    } else {
+        bundle_version(item)
+    }
+}
+
 fn item_is_nightly(item: &AnyObject) -> bool {
     agent_screen_model::update::is_nightly_version(&display_version(item))
         || agent_screen_model::update::is_nightly_version(&bundle_version(item))
@@ -334,66 +373,6 @@ fn test_feed() -> Option<String> {
 /// The feed Sparkle reads: a script's test feed first, then the channel's.
 pub(crate) fn feed() -> String {
     test_feed().unwrap_or_else(|| channel().feed_url(agent_screen_model::update::REPO))
-}
-
-/// The update channel the user picked in Settings, Stable without one.
-pub(crate) fn channel() -> Channel {
-    let mut cached = CHANNEL.lock();
-    *cached.get_or_insert_with(load_channel)
-}
-
-/// Settings' Stable or Nightly: kept in the `update-channel` record,
-/// and read by Sparkle's next check. Switching checks at once, so the
-/// latest nightly downloads without waiting hours. Leaving Nightly cancels
-/// a nightly that waits, or that finishes downloading afterwards.
-/// False when `channel` was already the one, or the app quits: what waits
-/// then installs as the channel before had it.
-pub(crate) fn set_channel(channel: Channel) -> bool {
-    if quitting() {
-        return false;
-    }
-    {
-        let mut cached = CHANNEL.lock();
-        if *cached.get_or_insert_with(load_channel) == channel {
-            return false;
-        }
-        *cached = Some(channel);
-    }
-    save_channel(channel);
-    tracing::info!("update: channel is {}, feed {}", channel.as_str(), feed());
-    clear_skipped_version();
-    refresh(Refresh::changed_channel);
-    match channel {
-        Channel::Stable => leave_nightly(),
-        Channel::Nightly => check_in_background(),
-    }
-    true
-}
-
-fn leave_nightly() {
-    let staged = pending();
-    let nightly = staged
-        .as_deref()
-        .is_some_and(agent_screen_model::update::is_nightly_version);
-    // A release that waits stays: it is this channel's too.
-    if staged.is_some() && !nightly {
-        return;
-    }
-    refresh(Refresh::disarm);
-    cancel_staged(Next::CheckSilently);
-}
-
-/// The channel in the instance's store (ADR 0035), as Autonomy Mode keeps
-/// its setting: the e2e instance never writes the user's. A value this
-/// version doesn't know reads as Stable.
-fn load_channel() -> Channel {
-    crate::state::store().get::<Channel>().unwrap_or_default()
-}
-
-fn save_channel(channel: Channel) {
-    if !crate::state::store().put(&channel) {
-        tracing::warn!("update: couldn't save the channel");
-    }
 }
 
 /// Start Sparkle, when this build carries it. Only the user's own Agent

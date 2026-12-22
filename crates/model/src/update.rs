@@ -28,7 +28,8 @@
 //!     Restart to Update the newer one installs without another question.
 //!     It counts as cancelled only once its process is gone: a quit waits
 //!     `QUIT_WAIT` for that, then ends the process, and doesn't go ahead
-//!     while it runs or may run. From its start a quit lets no update begin
+//!     while it runs or may run, or may yet start for a download the
+//!     channel refuses. From its start a quit lets no update begin
 //!     to move on, so that nothing calls it off once displays are dismissed.
 //! 11. The displays the user agreed to end don't warn a second time. Any
 //!     other does, also when an agent opens it while the feed is read, or
@@ -39,9 +40,11 @@ use crate::prelude::*;
 use alloc::collections::BTreeSet;
 
 mod feed;
+mod fetch;
 mod refresh;
 
 pub use feed::{Build, Version, newest_offer};
+pub use fetch::{Fetch, LAUNCH_WAIT};
 pub use refresh::{
     By, DISARM_CHECKS, Found, Next, PEEK_FRESH_SECS, Peeked, Phase, QUIT_END_WAIT, QUIT_WAIT, Quit,
     Refresh,

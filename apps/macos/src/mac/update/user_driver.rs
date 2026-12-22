@@ -122,6 +122,7 @@ define_class!(
 
         #[unsafe(method(showReadyToInstallAndRelaunch:))]
         fn show_ready_to_install(&self, reply: &DynBlock<dyn Fn(isize)>) {
+            super::FETCH.lock().launched(super::fetch::now());
             let allowed = super::channel() == Channel::Nightly || !FOUND_NIGHTLY.get();
             if answered(allowed, reply) {
                 return;

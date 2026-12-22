@@ -135,8 +135,18 @@ pub struct Refresh {
     /// The version that last superseded a staged one.
     tried: Option<Version>,
     phase: Phase,
-    /// The app quits, and nothing new begins.
-    quitting: bool,
+    quit: Quits,
+}
+
+/// How far the app is in quitting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Quits {
+    #[default]
+    No,
+    /// Nothing new begins, and a cancellation goes on.
+    Settling,
+    /// Displays are dismissed, and nothing calls the quit off.
+    Going,
 }
 
 impl Refresh {
@@ -158,7 +168,7 @@ impl Refresh {
     /// version, None when it couldn't be read. Each version supersedes
     /// once, so a feed that goes back and forth can't cancel forever.
     pub fn peeked(&mut self, now: u64, pending: &str, offer: Option<Version>, by: By) -> Peeked {
-        if self.quitting {
+        if self.quitting() {
             return Peeked::Keep;
         }
         self.last_peek = Some(now);
@@ -182,7 +192,7 @@ impl Refresh {
 
     /// Cancel what Sparkle staged, with nothing newer in mind.
     pub fn disarm(&mut self) {
-        if self.quitting {
+        if self.quitting() {
             return;
         }
         self.phase = Phase::Disarming {
@@ -196,12 +206,13 @@ impl Refresh {
     /// staged installs once the app is gone. A cancellation under way goes
     /// on.
     pub fn quit_begins(&mut self) {
-        self.quitting = true;
+        self.quit = Quits::Settling;
     }
 
     /// The installer that was being cancelled, if any, is gone, so the quit
     /// goes ahead and can't be called off any more.
     pub fn quit_goes(&mut self) {
+        self.quit = Quits::Going;
         if self.disarming() {
             self.phase = Phase::Idle;
         }
@@ -209,11 +220,17 @@ impl Refresh {
 
     /// The app stays, and updates go on as before.
     pub fn quit_called_off(&mut self) {
-        self.quitting = false;
+        self.quit = Quits::No;
     }
 
     pub fn quitting(&self) -> bool {
-        self.quitting
+        self.quit != Quits::No
+    }
+
+    /// Whether Sparkle may start a check: not while displays are dismissed,
+    /// when it is too late to cancel what the check finds.
+    pub fn may_check(&self) -> bool {
+        self.quit != Quits::Going
     }
 
     pub fn disarming(&self) -> bool {
@@ -226,7 +243,7 @@ impl Refresh {
         if let Phase::Disarming { by, .. } = &self.phase
             && !running
         {
-            self.phase = if self.quitting {
+            self.phase = if self.quitting() {
                 Phase::Idle
             } else {
                 Phase::Fetching { by: by.clone() }
@@ -243,7 +260,7 @@ impl Refresh {
                 self.disarm();
                 Found::Cancel
             }
-            _ if self.quitting => Found::Dismiss,
+            _ if self.quitting() => Found::Dismiss,
             Phase::Fetching {
                 by: By::User { .. },
             } => Found::Install,
@@ -274,7 +291,7 @@ impl Refresh {
     /// Whether an error only means that the cancelled installer hasn't
     /// exited yet, and another check follows, or comes too late to matter.
     pub fn hides_errors(&self) -> bool {
-        self.quitting
+        self.quitting()
             || matches!(self.phase, Phase::Disarming { checks, .. } if checks < DISARM_CHECKS)
     }
 
@@ -289,7 +306,7 @@ impl Refresh {
     /// would end one of `agents`, what agents use now, that they didn't
     /// agree to end.
     pub fn install(&mut self, by: By, agents: &Agents) -> bool {
-        if self.quitting {
+        if self.quitting() {
             return false;
         }
         if !by.accepts(agents) {
@@ -592,7 +609,7 @@ mod tests {
     fn a_quit_lets_no_update_begin() {
         let mut refresh = Refresh::default();
         refresh.quit_begins();
-        assert!(refresh.quitting());
+        assert!(refresh.quitting() && refresh.may_check());
         // A read of the feed that was under way.
         let peeked = refresh.peeked(NOW, "0.0.2", Some(v("0.0.3")), user());
         assert_eq!(peeked, Peeked::Keep);
@@ -608,7 +625,7 @@ mod tests {
 
         // Called off, the version that came out supersedes as before.
         refresh.quit_called_off();
-        assert!(!refresh.quitting());
+        assert!(!refresh.quitting() && refresh.may_check());
         assert!(refresh.due(NOW, true), "that read counts for nothing");
         let peeked = refresh.peeked(NOW, "0.0.2", Some(v("0.0.3")), user());
         assert_eq!(peeked, Peeked::Supersede(v("0.0.3")));
@@ -629,7 +646,7 @@ mod tests {
         refresh.quit_begins();
         refresh.quit_goes();
         assert!(!refresh.disarming(), "nothing left to call the quit off");
-        assert!(refresh.quitting());
+        assert!(refresh.quitting() && !refresh.may_check());
 
         // One that can't be ended calls the quit off and stays cancelled.
         let mut refresh = superseding(user());

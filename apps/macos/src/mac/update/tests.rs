@@ -1,3 +1,4 @@
+use super::channels::CHANNEL;
 use super::installer::{Installer, Presence, Process, Seen, wait_until_gone};
 use super::*;
 use agent_screen_model::update::{Agent, QUIT_END_WAIT, QUIT_WAIT};
@@ -255,6 +256,99 @@ fn a_quit_stays_when_nobody_can_tell_whether_the_installer_runs() {
         || looks.borrow_mut().pop().unwrap(),
         |_| {}
     ));
+}
+
+const NIGHTLY: &str = "0.0.3-nightly.20261222.1";
+
+/// A nightly that downloads for a user who has just gone back to Stable.
+fn downloading_a_refused_nightly() {
+    *CHANNEL.lock() = Some(Channel::Stable);
+    FETCH.lock().downloads(NIGHTLY.into());
+}
+
+#[test]
+fn a_quit_waits_for_a_download_the_channel_refuses() {
+    let _shared = SHARED.lock();
+    let answers = Rc::new(RefCell::new(Vec::new()));
+    let quit = || {
+        let answers = answers.clone();
+        begin_quit(move |goes| answers.borrow_mut().push(goes))
+    };
+    downloading_a_refused_nightly();
+    assert!(quit(), "no installer runs, but one may start");
+    assert!(disarming(), "what it stages is cancelled");
+    assert!(
+        answers.borrow().is_empty(),
+        "so no display is dismissed yet"
+    );
+
+    // It doesn't end, and no installer shows.
+    let start = Instant::now();
+    assert!(!quit::settled(
+        || Presence::Absent,
+        |_| panic!("nothing to end")
+    ));
+    assert!(start.elapsed() >= QUIT_WAIT + QUIT_END_WAIT);
+    quit::decide(false);
+    assert_eq!(*answers.borrow(), [false]);
+    assert!(!quitting() && disarming());
+
+    // Once Sparkle's session is over the next quit goes.
+    assert!(quit());
+    FETCH.lock().session_over();
+    assert!(quit::settled(
+        || Presence::Absent,
+        |_| panic!("nothing to end")
+    ));
+    quit::decide(true);
+    assert_eq!(*answers.borrow(), [false, true]);
+    assert!(
+        !refresh(|r| r.may_check()),
+        "and Sparkle starts nothing more"
+    );
+}
+
+#[test]
+fn an_installer_that_starts_late_and_cannot_be_ended_calls_the_quit_off() {
+    let _shared = SHARED.lock();
+    let late = Presence::Running(vec![Process { pid: 7, start: 5 }]);
+    // One this user can't end, and one nobody can tell from others.
+    for (shows, ends) in [(late, true), (Presence::Unknown, false)] {
+        downloading_a_refused_nightly();
+        let answers = Rc::new(RefCell::new(Vec::new()));
+        let told = answers.clone();
+        assert!(begin_quit(move |goes| told.borrow_mut().push(goes)));
+
+        // The download is done, and its installer shows up a second later.
+        FETCH.lock().launches(NIGHTLY.into(), fetch::now());
+        FETCH.lock().session_over();
+        let start = Instant::now();
+        let ended = Cell::new(0);
+        let look = || {
+            if start.elapsed() < Duration::from_secs(1) {
+                Presence::Absent
+            } else {
+                shows.clone()
+            }
+        };
+        let goes = quit::settled(look, |_| ended.set(ended.get() + 1));
+        assert!(!goes, "{shows:?}");
+        assert_eq!(ended.get() > 0, ends, "{shows:?}");
+        quit::decide(goes);
+        assert_eq!(*answers.borrow(), [false], "before any display goes");
+        assert!(!quitting() && disarming());
+        FETCH.lock().launched(fetch::now());
+    }
+}
+
+#[test]
+fn a_quit_leaves_a_download_the_channel_takes() {
+    let _shared = SHARED.lock();
+    *CHANNEL.lock() = Some(Channel::Stable);
+    FETCH.lock().downloads("0.0.3".into());
+    assert!(!begin_quit(|_| panic!("nothing to wait for")));
+    assert!(!disarming());
+    FETCH.lock().session_over();
 }
 
 const PLAYS_INSTALLER: &str = "AGENTSCREEN_TEST_PLAYS_INSTALLER";
