@@ -2,10 +2,12 @@
 
 pub(super) mod act;
 mod insert_text;
+pub(super) mod stale;
 mod values_adapter;
 pub(super) mod watch;
 
 use self::act::{ELECTRON_MENU_NOTE, VS_CODE_MENU_NOTE, act, menu_bar_items};
+use self::stale::{asked_before, numbered_element, read_root};
 use super::displays::lifetime::{display, input_display};
 use super::input::keyboard::app_turn;
 use super::input::{Arm, guard_prompt_window};
@@ -17,7 +19,6 @@ use super::user_display::{
 };
 use super::windows::strays::add_strayed;
 use super::{Args, Params, reply};
-use crate::control::server::cast;
 use crate::control::server::{ControlError, Reply};
 use crate::control::{off, shared_app};
 use crate::core::Core;
@@ -57,6 +58,7 @@ pub(super) async fn window_state_action(
     // Walk the accessibility tree and capture the window picture in
     // parallel: both are read-only and run on background threads.
     let started = Instant::now();
+    let epoch = core.update(cx, |c, _| c.numbers(id, target.window_id).epoch());
     let walk_task = cx.background_executor().spawn(async move {
         let res = ax::snapshot(target, origin, scale, root.map(|r| r.0), scope.max_depth);
         (res, started.elapsed())
@@ -76,7 +78,7 @@ pub(super) async fn window_state_action(
     };
     // The window is there, so this isn't `not_found`, which
     // reads as closed: the app is busy, or AX is off.
-    let snapshot = snapshot.map_err(|error| match error {
+    let mut snapshot = snapshot.map_err(|error| match error {
         ax::SnapshotError::WindowUnavailable => ControlError::failed(
             "the app didn't answer accessibility in time, or Accessibility isn't granted; call get_window_state again",
         ),
@@ -90,17 +92,16 @@ pub(super) async fn window_state_action(
     if binding.kind == crate::model::DisplayKind::User {
         verify_user_display_window_read(core, &binding, target, cx).await?;
     }
-    let tree = core.update(cx, |c, _| {
-        let numbers = c.elements.entry((id, window.target.window_id)).or_default();
-        numbers::relabel(
-            &snapshot.tree,
-            &numbers.refresh(snapshot.elements, complete),
-        )
-    });
     let mut result = match shot {
         Some(shot) => shot.map_err(ControlError::failed)?.into_json(),
         None => json!({}),
     };
+    let tree = core.update(cx, |c, _| {
+        let numbers = c.numbers(id, target.window_id);
+        let given = numbers.refresh(std::mem::take(&mut snapshot.elements), complete);
+        numbers.saw(&snapshot.shown(&given), snapshot.title.as_deref(), epoch);
+        numbers::relabel(&snapshot.tree, &given)
+    });
     tracing::debug!(
         "windowState {}: {count} elements in {} ms, picture by {} ms",
         target.window_id,
@@ -184,7 +185,20 @@ pub(super) async fn element_action(
         action,
         value: body_value,
     } = super::wire::element_action_body(p)?;
-    let element = numbered_element(core, id, window.target, index, cx).await?;
+    let joins = core.read_with(cx, |c, _| {
+        let window = window.target.window_id;
+        asked_before(
+            c,
+            connection,
+            id,
+            window,
+            index,
+            &action,
+            body_value.as_deref(),
+        )
+    });
+    let numbered = numbered_element(core, id, window.target, index, joins, cx).await?;
+    let element = &numbered.element;
     if binding.kind == crate::model::DisplayKind::User {
         live_user_display_guard(core, &binding, cx)?;
         return Ok(Arm::Early(
@@ -194,9 +208,8 @@ pub(super) async fn element_action(
                 &binding,
                 p,
                 window.target,
-                cast::id64(index),
                 &action,
-                &element,
+                &numbered,
                 body_value,
                 cx,
             )
@@ -206,7 +219,7 @@ pub(super) async fn element_action(
     // A menu bar title lists its items rather than opening a menu
     // on the user's own menu bar.
     if matches!(action.as_str(), "press" | "click" | "show_menu")
-        && let Some(out) = menu_bar_items(core, id, window.target, &element, cx).await
+        && let Some(out) = menu_bar_items(core, id, window.target, element, cx).await
     {
         return Ok(Arm::Early(reply(out)));
     }
@@ -217,7 +230,7 @@ pub(super) async fn element_action(
         return Err(refusal);
     }
     if action == "read_text" {
-        return Ok(Arm::Early(read_text(&element, cx).await));
+        return Ok(Arm::Early(read_text(element, cx).await));
     }
     // Electron takes a menu item pressed through accessibility for
     // its shortcut: AppKit runs the press with no current event, and
@@ -233,7 +246,7 @@ pub(super) async fn element_action(
         id,
         p,
         target: window.target,
-        element: &element,
+        element,
         real_input,
     };
     let (menu_item, opens_menu, menu_note) = match menu.route(&action, &binding, cx).await? {
@@ -259,7 +272,7 @@ pub(super) async fn element_action(
         window.target,
         &action,
         opens_menu,
-        &element,
+        &numbered,
         body_value,
         forwarder.clone(),
         cx,
@@ -290,58 +303,6 @@ pub(super) async fn element_action(
         return Ok(Arm::Early(reply(json!({ "note": note }))));
     }
     Ok(Arm::Finish(Ok(json!({}))))
-}
-
-/// Look up a numbered element without clamping negative indices onto element `0`.
-pub(super) fn lookup_numbered<T: Clone + Eq + std::hash::Hash>(
-    numbers: &numbers::Numbers<T>,
-    index: i64,
-) -> (Option<T>, bool) {
-    usize::try_from(index).ok().map_or((None, false), |idx| {
-        (numbers.get(idx).cloned(), numbers.issued(idx))
-    })
-}
-
-async fn numbered_element(
-    core: &Entity<Core>,
-    id: DisplayId,
-    target: WindowTarget,
-    index: i64,
-    cx: &mut AsyncApp,
-) -> Result<ax::Element, ControlError> {
-    let element = core.read_with(cx, |c, _| {
-        c.elements
-            .get(&(id, target.window_id))
-            .map(|n| lookup_numbered(n, index))
-    });
-    let element = match element {
-        None => {
-            return Err(ControlError::invalid(
-                "call get_window_state for this window first",
-            ));
-        }
-        Some((None, true)) => {
-            return Err(ControlError::not_found(format!(
-                "element {index} is no longer in the window; call get_window_state again"
-            )));
-        }
-        Some((None, false)) => {
-            return Err(ControlError::not_found(format!(
-                "no element {index}; call get_window_state again"
-            )));
-        }
-        Some((Some(element), _)) => element,
-    };
-    let current = ax::Sendable(element.clone());
-    match off(cx, move || ax::belongs(current.get(), target, true)).await {
-        Some(true) => Ok(element),
-        Some(false) => Err(ControlError::not_found(format!(
-            "element {index} is no longer in this window; call get_window_state again"
-        ))),
-        None => Err(ControlError::failed(
-            "the app didn't answer accessibility in time; it may be busy. Nothing was done; try again shortly",
-        )),
-    }
 }
 
 pub(super) async fn read_element_text(
@@ -760,36 +721,4 @@ pub(super) async fn window_on(
             "no window {window} on display {id}; see list_windows"
         ))),
     }
-}
-
-/// A number retained from this window, checked against its live AX parent
-/// chain. Failure is an invalid root, never a claim that the window closed.
-pub(super) async fn read_root(
-    core: &Entity<Core>,
-    id: DisplayId,
-    target: WindowTarget,
-    root: Option<usize>,
-    cx: &mut AsyncApp,
-) -> Result<Option<ax::Sendable>, ControlError> {
-    let Some(number) = root else { return Ok(None) };
-    let element = core.read_with(cx, |c, _| {
-        c.elements.get(&(id, target.window_id)).and_then(|numbers| numbers.get(number)).cloned()
-    }).ok_or_else(|| ControlError::invalid(format!(
-        "root element {number} is unavailable in this window; call get_window_state without root and with a small max_depth to find it"
-    )))?;
-    let retained = ax::Sendable(element.clone());
-    match off(cx, move || ax::belongs(retained.get(), target, false)).await {
-        Some(true) => {}
-        Some(false) => {
-            return Err(ControlError::invalid(format!(
-                "root element {number} no longer belongs to this window; call get_window_state without root to find it again"
-            )));
-        }
-        None => {
-            return Err(ControlError::failed(
-                "the app didn't answer accessibility in time; it may be busy. Nothing was done; try again shortly",
-            ));
-        }
-    }
-    Ok(Some(ax::Sendable(element)))
 }

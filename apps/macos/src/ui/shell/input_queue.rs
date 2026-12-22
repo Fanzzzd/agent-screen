@@ -1,4 +1,5 @@
 use super::{Shell, offset, rect};
+use crate::loan::Report;
 use crate::mac::native;
 use crate::model::DisplayId;
 use crate::ui::input_bar;
@@ -17,6 +18,15 @@ pub(super) const MIN_QUEUE_HEIGHT: f32 = 200.0;
 pub(super) fn queue_max_height(visible: NSRect) -> f32 {
     let bar = f64::from(input_bar::size().1);
     crate::num::to_f32((visible.size.height - 6.0 - BAR_MARGIN - bar - 16.0).clamp(240.0, 640.0))
+}
+
+/// Lets go of the loan's input lock however the loan ends.
+struct Unbind(crate::mac::armed_hold::LockId);
+
+impl Drop for Unbind {
+    fn drop(&mut self) {
+        crate::mac::armed_hold::unbind_loan(self.0);
+    }
 }
 
 impl Shell {
@@ -591,29 +601,30 @@ impl Shell {
         // The user allowed this very request on its card (ADR 0032).
         let queue = &self.core.read(cx).input_queue.queue;
         let user_allowed = queue.request(id).is_some_and(|r| r.each && r.approved);
-        let stage = self.core.update(cx, |core, _| core.loan_stage(display));
+        let (stage, stale) = self.core.update(cx, |core, _| {
+            (core.loan_stage(display), core.stale_plan(display, &plan))
+        });
         cx.spawn(async move |this, cx| {
-            let (outcome, popup, watched) = cx
+            let (outcome, popup, watched, report) = cx
                 .background_executor()
                 .spawn(async move {
-                    struct Unbind(crate::mac::armed_hold::LockId);
-                    impl Drop for Unbind {
-                        fn drop(&mut self) {
-                            crate::mac::armed_hold::unbind_loan(self.0);
-                        }
-                    }
                     let _unbind = Unbind(lock_id);
+                    if stale {
+                        let why = Outcome::Refused(crate::loan::STALE_ELEMENT);
+                        return (why, None, None, Report::default());
+                    }
                     let auth = crate::loan::LoanAuth { ok: &ok, lock_id };
                     // The App Turn comes first (ADR 0030): the user's mouse
                     // is never detached while the loan waits for one.
                     let turns = match crate::loan::take_turns(display, &plan, auth) {
                         Ok(turns) => turns,
-                        Err(outcome) => return (outcome, None, None),
+                        Err(outcome) => return (outcome, None, None, Report::default()),
                     };
                     let baseline = crate::loan::Baseline::read(stage.as_ref(), &plan);
+                    let report = crate::loan::Reporting::default();
                     let run = || {
                         let before = clicks.map(|pid| (pid, crate::mac::popups::before()));
-                        let outcome = crate::loan::execute(display, plan, auth, user_allowed);
+                        let outcome = crate::loan::execute(display, plan, auth, user_allowed, &report);
                         let ended = Instant::now();
                         drop(turns);
                         let popup = before
@@ -631,7 +642,7 @@ impl Shell {
                         run,
                     )
                     .unwrap_or_else(|why| (Outcome::Refused(why), None, None));
-                    (outcome, popup, baseline.zip(ended))
+                    (outcome, popup, baseline.zip(ended), report.take())
                 })
                 .await;
             this.update(cx, |shell, cx| {
@@ -659,6 +670,7 @@ impl Shell {
                         .filter(|(pid, popup, _)| {
                             core.input_queue.popup_opened(id, *pid, *popup)
                         });
+                    core.loan_reported(display, report, sent);
                     core.input_queue
                         .finish_loan(id, failure.map(ToString::to_string), sent);
                     cx.notify();

@@ -4,6 +4,7 @@ use super::super::input::keyboard::app_busy;
 use super::super::input::mouse::prepare_error;
 use super::super::input::{show_pointer, stopped_input};
 use super::insert_text;
+use super::stale::{Numbered, live_element};
 use super::values_adapter::AxValues;
 use super::{element_center, unreachable_center};
 use crate::control::server::ControlError;
@@ -12,6 +13,7 @@ use crate::core::Core;
 use crate::mac::input::{Button, Forwarder, PrepareError};
 use crate::mac::{ax, cg};
 use crate::model::{DisplayId, WindowTarget};
+use crate::numbers::Sent;
 use agent_screen_model::shared_app::{Center, ClickEnd, ElementPress, Front, element_press};
 use gpui::{AsyncApp, Entity};
 use std::time::Instant;
@@ -32,7 +34,7 @@ fn a_covering_window_during_release_blocks_the_element_click() {
         });
         let mut click = std::pin::pin!(resolve_click(&forwarder, async {
             let at = Center::of(true, Some(host.load(Ordering::Acquire)), &[7]);
-            (at, Some(()))
+            Ok((at, Some(())))
         }));
         assert!(futures::poll!(&mut click).is_pending());
         resume.send(()).unwrap();
@@ -65,14 +67,15 @@ fn handback_during_release_cancels_element_lookup() {
 /// Wait for the previous up before reading the element's live frame and host.
 async fn resolve_click<T>(
     forwarder: &Forwarder,
-    resolve: impl Future<Output = (Center, Option<T>)>,
+    resolve: impl Future<Output = Result<(Center, Option<T>), ControlError>>,
 ) -> Result<T, PrepareError<ControlError>> {
     let epoch = forwarder.takeover_epoch();
     forwarder.prepare_click(false).await?;
-    let (at, target) = resolve.await;
+    let resolved = resolve.await;
     if forwarder.agent_stopped() || forwarder.takeover_epoch() != epoch {
         return Err(PrepareError::Takeover);
     }
+    let (at, target) = resolved.map_err(PrepareError::Guard)?;
     match (at, target) {
         (Center::Window, Some(target)) => Ok(target),
         _ => Err(PrepareError::Guard(ControlError::failed(
@@ -94,18 +97,20 @@ pub(in crate::control::agent) async fn act(
     window: WindowTarget,
     action: &str,
     opens_menu: bool,
-    element: &ax::Element,
+    numbered: &Numbered,
     value: Option<String>,
     forwarder: Forwarder,
     cx: &mut AsyncApp,
 ) -> Result<Option<String>, ControlError> {
     let bounds = cg::display_bounds(id);
+    let element = &numbered.element;
     let mut act = Act {
         core,
         id,
         window,
         action,
         opens_menu,
+        numbered,
         element,
         forwarder,
         center: None,
@@ -152,7 +157,9 @@ pub(in crate::control::agent) async fn act(
                 id,
                 cx,
             };
-            note = crate::control::values::set_value(&mut access, id, &value).await?;
+            let set = crate::control::values::set_value(&mut access, id, &value).await;
+            act.edited(cx).await;
+            note = set?;
         }
         "insert_text" => {
             let value =
@@ -165,11 +172,18 @@ pub(in crate::control::agent) async fn act(
                 insert_text::attempt_insert(item.get(), &stopped, &value)
             })
             .await;
+            act.edited(cx).await;
             insert_text::insert_verdict(&attempt, &act.forwarder, id)?;
         }
-        "increment" | "decrement" => act.step(cx).await?,
+        "increment" | "decrement" => {
+            let stepped = act.step(cx).await;
+            act.edited(cx).await;
+            stepped?;
+        }
         "scroll_into_view" => {
-            if !act.perform("AXScrollToVisible", cx).await? {
+            let scrolled = act.perform("AXScrollToVisible", cx).await;
+            act.sent(cx);
+            if !scrolled? {
                 return Err(ControlError::failed("the element cannot scroll into view"));
             }
         }
@@ -184,6 +198,7 @@ struct Act<'a> {
     window: WindowTarget,
     action: &'a str,
     opens_menu: bool,
+    numbered: &'a Numbered,
     element: &'a ax::Element,
     forwarder: Forwarder,
     /// The element's center, when it is on the display.
@@ -203,6 +218,25 @@ impl Act<'_> {
             "the user took over display {} during {}, and nothing more was sent; the action may already have taken effect. Call wait_for_control to wait until they hand it back.",
             self.id, self.action
         ))
+    }
+
+    /// The action went out through accessibility, or may have.
+    fn sent(&self, cx: &mut AsyncApp) {
+        if let Some(what) = Sent::of_action(self.action, &self.numbered.live.face, None) {
+            self.core
+                .update(cx, |c, _| c.note_sent(self.id, what, None));
+        }
+    }
+
+    /// An edit is over, and may have changed the window's title even where
+    /// it failed.
+    async fn edited(&self, cx: &mut AsyncApp) {
+        let window = self.window;
+        let title = off(cx, move || ax::window_title(window)).await;
+        self.core.update(cx, |c, _| {
+            c.numbers(self.id, window.window_id)
+                .edited(title.as_deref());
+        });
     }
 
     async fn perform(&self, name: &'static str, cx: &mut AsyncApp) -> Result<bool, ControlError> {
@@ -251,19 +285,15 @@ impl Act<'_> {
         }
         let epoch = forwarder.takeover_epoch();
         let (c, own) = resolve_click(forwarder, async {
-            let item = ax::Sendable(self.element.clone());
             let window = self.window;
-            let frame = off(cx, move || {
-                if !ax::in_window(item.get(), window, true) {
-                    return None;
-                }
-                ax::frame(item.get())
-            })
-            .await;
+            let number = self.numbered.number;
+            live_element(self.core, id, window, number, self.element, false, cx).await?;
+            let item = ax::Sendable(self.element.clone());
+            let frame = off(cx, move || ax::frame(item.get())).await;
             let bounds = cg::display_bounds(id);
             let center = frame.map(|f| f.mid()).filter(|c| bounds.contains(*c));
             let (at, own) = element_center(self.element, window, center, cx).await;
-            (at, center.map(|point| (point, own)))
+            Ok((at, center.map(|point| (point, own))))
         })
         .await
         .map_err(|error| prepare_error(self.core, error, cx))?;
@@ -283,6 +313,11 @@ impl Act<'_> {
                 None,
             )
             .await;
+        if let Some(hit) = clicked.hit {
+            self.core.update(cx, |core, _| {
+                core.note_sent(id, Sent::Click(c), Some(hit.window_id));
+            });
+        }
         if clicked.stopped {
             return Err(stopped_input(id, "the click", clicked.hit.is_some()));
         }
@@ -330,10 +365,14 @@ impl Act<'_> {
         };
         match element_press(listed, front, user_window, at) {
             ElementPress::Ax => {
-                if !self.perform("AXPress", cx).await? {
-                    self.click(Button::Left, 1, cx).await?;
-                }
-                Ok(None)
+                // A press the app didn't confirm may have run too, but the
+                // click that stands in for it needs the element as it was.
+                let pressed = match self.perform("AXPress", cx).await {
+                    Ok(false) => self.click(Button::Left, 1, cx).await,
+                    pressed => pressed.map(|_| ()),
+                };
+                self.sent(cx);
+                pressed.map(|()| None)
             }
             ElementPress::PostedClick => {
                 self.click(Button::Left, 1, cx).await?;
@@ -434,7 +473,7 @@ pub(in crate::control::agent) fn popup_window(
         }
         return Some(WindowTarget { pid, window_id });
     }
-    if ax::belongs(element, fallback, false) == Some(true) {
+    if ax::in_window(element, fallback, false) {
         return Some(fallback);
     }
     None
@@ -460,14 +499,17 @@ pub(super) async fn menu_bar_items(
     element: &ax::Element,
     cx: &mut AsyncApp,
 ) -> Option<serde_json::Value> {
+    let epoch = core.update(cx, |c, _| c.numbers(id, target.window_id).epoch());
     let item = ax::Sendable(element.clone());
-    let menu = cx
+    let mut menu = cx
         .background_executor()
         .spawn(async move { ax::menu_items(item.get(), 0) })
         .await?;
     let tree = core.update(cx, |c, _| {
-        let numbers = c.elements.entry((id, target.window_id)).or_default();
-        crate::numbers::relabel(&menu.tree, &numbers.extend(menu.elements))
+        let numbers = c.numbers(id, target.window_id);
+        let given = numbers.extend(std::mem::take(&mut menu.elements));
+        numbers.saw(&menu.shown(&given), None, epoch);
+        crate::numbers::relabel(&menu.tree, &given)
     });
     let mut out =
         serde_json::json!({ "menu": tree, "truncated": menu.completeness.is_truncated() });

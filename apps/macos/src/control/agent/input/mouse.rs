@@ -12,7 +12,7 @@ use super::keyboard::{app_busy, busy_error, forwarder_stopped};
 use super::popups::{Aimed, aimed_at, aimed_popup, forget_shown, pointer_point, popup_closed};
 use super::{
     Arm, GRAB, HOLDS, check_pointer_bounds, drag_to, ensure_still_acting, global_in,
-    guard_agent_point, live_generation, outside_menu_bar, show_pointer, stopped_input,
+    guard_agent_point, live_generation, note_sent, outside_menu_bar, show_pointer, stopped_input,
     title_bar_for,
 };
 use crate::control::server::{ControlError, Reply};
@@ -21,6 +21,7 @@ use crate::core::Core;
 use crate::mac::devtools::Route;
 use crate::mac::input::{Button, PrepareError, Sent};
 use crate::mac::{ax, cg, devtools, windows};
+use crate::numbers;
 use agent_screen_model::real_click;
 use gpui::{AsyncApp, Entity};
 use serde_json::json;
@@ -236,9 +237,9 @@ impl DragCall<'_> {
         let refused = match web_route(from, cx).await {
             Route::Pipe(page) => {
                 aimed_at(id, p, aim, from, cx).await?;
-                return Ok(Some(Arm::Early(
-                    pipe_drag(core, id, page, from, to, modifiers, cx).await,
-                )));
+                let dragged = pipe_drag(core, id, page, from, to, modifiers, cx).await;
+                note_sent(core, id, &dragged, Some(numbers::Sent::Navigate), None, cx);
+                return Ok(Some(Arm::Early(dragged)));
             }
             Route::Refused(app) => Some(app),
             Route::Unmapped(why) => return Err(unmapped(&why)),
@@ -256,6 +257,9 @@ impl DragCall<'_> {
                 })
             })
             .await;
+            if !matches!(changed, Ok(false)) {
+                note_sent(core, id, &Ok(()), Some(numbers::Sent::Navigate), None, cx);
+            }
             if forwarder.agent_stopped() {
                 return Err(ControlError::takeover(
                     "input stopped during slider routing; inspect its current value before retrying",
@@ -292,6 +296,9 @@ impl DragCall<'_> {
             forget_shown(id);
             return Err(popup_closed(id, p));
         };
+        if dragged != Sent::Nowhere {
+            note_sent(core, id, &Ok(()), Some(numbers::Sent::Navigate), None, cx);
+        }
         if dragged == Sent::Nowhere && forwarder.agent_stopped() {
             return Err(stopped_input(id, "the drag", false));
         }
@@ -420,6 +427,10 @@ pub(in crate::control::agent) async fn mouse_button_action(
         forget_shown(id);
         return Err(popup_closed(id, p));
     };
+    if let Some(window) = hit {
+        let what = Some(numbers::Sent::Click(point));
+        note_sent(core, id, &Ok(()), what, Some(window.window_id), cx);
+    }
     if hit.is_none()
         && let Some(busy) = busy
     {
@@ -446,9 +457,12 @@ async fn release_pipe(
 ) -> Result<Arm, ControlError> {
     show_pointer(core, id, point, false, cx);
     let window = drag.window();
-    off(cx, move || drag.release(point))
+    let released = off(cx, move || drag.release(point))
         .await
-        .map_err(|e| ControlError::failed(format!("the release didn't reach the page: {e}")))?;
+        .map_err(|e| ControlError::failed(format!("the release didn't reach the page: {e}")));
+    let what = Some(numbers::Sent::Click(point));
+    note_sent(core, id, &released, what, Some(window), cx);
+    released?;
     Ok(Arm::Early(reply(json!({ "windowId": window }))))
 }
 
@@ -489,7 +503,10 @@ impl PipePress<'_> {
                     .await
                     .map_err(|e| {
                         ControlError::failed(format!("the press didn't reach the page: {e}"))
-                    })?;
+                    });
+                let what = Some(numbers::Sent::Click(point));
+                note_sent(core, id, &drag, what, Some(window), cx);
+                let drag = drag?;
                 if let Err(err) = ensure_still_acting(
                     core,
                     id,

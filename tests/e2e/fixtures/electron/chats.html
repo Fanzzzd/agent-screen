@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Alice</title>
+<style>
+  body { margin: 16px; font: 14px system-ui; }
+  button, textarea { display: block; margin: 8px 0; }
+  textarea { width: 320px; height: 80px; }
+</style>
+<button id="bob">Open Bob</button>
+<button id="ping">Ping</button>
+<textarea id="message" aria-label="Message"></textarea>
+<p role="status" aria-label="Drafts" id="drafts">none</p>
+<script>
+  // One text area serves every chat, as in a chat app. The button names the
+  // chat in the title; the Down key opens the next chat and leaves the title.
+  const message = document.getElementById('message');
+  const drafts = { Alice: '', Bob: '', Carol: '' };
+  let chat = 'Alice';
+  const show = () => {
+    const text = Object.entries(drafts).map(([name, draft]) => `${name}=${draft}`).join(' ');
+    document.getElementById('drafts').textContent = text;
+  };
+  const open = (name) => {
+    chat = name;
+    message.value = drafts[name];
+  };
+  message.addEventListener('input', () => {
+    drafts[chat] = message.value;
+    show();
+  });
+  document.getElementById('bob').onclick = () => {
+    open('Bob');
+    document.title = 'Bob';
+  };
+  addEventListener('keydown', (event) => {
+    if (event.key === 'ArrowDown') open('Carol');
+  });
+  show();
+</script>
+</html>

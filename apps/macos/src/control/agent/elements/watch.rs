@@ -8,12 +8,13 @@ use super::super::user_display::{
     DisplayBinding, authorize_user_display_pid_read, display_binding,
     verify_user_display_window_read,
 };
-use super::{read_root, window_on};
+use super::stale::read_root;
+use super::window_on;
 use crate::control::off;
 use crate::control::server::ControlError;
 use crate::core::Core;
 use crate::mac::{ax, cg, windows};
-use crate::model::{DisplayId, EndReason, WindowTarget};
+use crate::model::{DisplayId, EndReason, Rect, WindowTarget};
 use crate::numbers;
 use agent_screen_model::presence::Presence;
 use futures::FutureExt;
@@ -140,7 +141,7 @@ pub(in crate::control::agent) async fn wait_for_change(
     let deadline = started + timeout;
     // The agent's tree names numbers of this app run only if it read the
     // window since the app started.
-    let numbered = core.read_with(cx, |c, _| c.elements.contains_key(&(id, target.window_id)));
+    let numbered = core.update(cx, |c, _| c.numbers(id, target.window_id).issued(0));
     let baseline = baseline_tree
         .filter(|_| numbered)
         .map(|tree| watch::Read::new(tree, baseline_completeness));
@@ -150,6 +151,7 @@ pub(in crate::control::agent) async fn wait_for_change(
         depth_limited: false,
         count: None,
         unanswered: 0,
+        last: None,
     };
     let wait = ChangeWait {
         core,
@@ -168,6 +170,7 @@ pub(in crate::control::agent) async fn wait_for_change(
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         let read_root = root.as_ref().map(|r| ax::Sendable(r.get().clone()));
+        let epoch = core.update(cx, |c, _| c.numbers(id, target.window_id).epoch());
         let read_started = Instant::now();
         let read = cx.background_executor().spawn(async move {
             ax::snapshot(
@@ -189,7 +192,7 @@ pub(in crate::control::agent) async fn wait_for_change(
         match snapshot {
             Ok(snapshot) => {
                 if let Some(done) = wait
-                    .fired(&mut progress, snapshot, scope.root.is_none(), cx)
+                    .fired(&mut progress, snapshot, epoch, scope.root.is_none(), cx)
                     .await?
                 {
                     return Ok(done);
@@ -223,6 +226,14 @@ struct Progress {
     depth_limited: bool,
     count: Option<usize>,
     unanswered: u32,
+    last: Option<Shown>,
+}
+
+/// The tree a reply would carry, for `Numbers::saw`.
+struct Shown {
+    elements: Vec<(usize, numbers::Face, Option<Rect>)>,
+    title: Option<String>,
+    epoch: numbers::Epoch,
 }
 
 struct ChangeWait<'a> {
@@ -238,7 +249,8 @@ impl ChangeWait<'_> {
     async fn fired(
         &self,
         progress: &mut Progress,
-        snapshot: ax::Snapshot,
+        mut snapshot: ax::Snapshot,
+        epoch: numbers::Epoch,
         whole_window: bool,
         cx: &mut AsyncApp,
     ) -> Result<Option<Value>, ControlError> {
@@ -251,18 +263,23 @@ impl ChangeWait<'_> {
         progress.depth_limited |= snapshot.depth_limited;
         let completeness = snapshot.completeness;
         let complete = whole_window && completeness.is_complete() && !snapshot.depth_limited;
-        let tree = core.update(cx, |c, _| {
-            let numbers = c.elements.entry((id, target.window_id)).or_default();
-            numbers::relabel(
-                &snapshot.tree,
-                &numbers.refresh(snapshot.elements, complete),
-            )
+        let given = core.update(cx, |c, _| {
+            c.numbers(id, target.window_id)
+                .refresh(std::mem::take(&mut snapshot.elements), complete)
+        });
+        let tree = numbers::relabel(&snapshot.tree, &given);
+        progress.last = Some(Shown {
+            elements: snapshot.shown(&given),
+            title: snapshot.title,
+            epoch,
         });
         let watch = &mut progress.watch;
         let fired = watch.read(watch::Read::new(tree, completeness));
         if fired.is_empty() {
             return Ok(None);
         }
+        self.saw(progress.last.as_ref(), cx);
+        let watch = &progress.watch;
         let names: Vec<&str> = fired.iter().map(watch::Fired::name).collect();
         let matched: Vec<&String> = fired.iter().flat_map(watch::Fired::elements).collect();
         let mut reply = json!({
@@ -290,7 +307,21 @@ impl ChangeWait<'_> {
         Ok(Some(reply))
     }
 
+    /// The agent sees only the tree its reply carries, not the reads
+    /// before it.
+    fn saw(&self, shown: Option<&Shown>, cx: &mut AsyncApp) {
+        let Some(shown) = shown else { return };
+        self.core.update(cx, |c, _| {
+            c.numbers(self.id, self.target.window_id).saw(
+                &shown.elements,
+                shown.title.as_deref(),
+                shown.epoch,
+            );
+        });
+    }
+
     fn finished(&self, progress: &Progress, outcome: &str, cx: &mut AsyncApp) -> Value {
+        self.saw(progress.last.as_ref(), cx);
         let watch = &progress.watch;
         let last_completeness = watch
             .last()

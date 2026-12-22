@@ -1,6 +1,7 @@
 //! Physical User Display attachment and authorization (ADR 0032).
 
 use super::displays::lifetime::ended_error;
+use super::elements::stale::Numbered;
 use super::elements::{format_read_text, read_element_text};
 use super::queue::{
     ended_unrun, mode_note, stopped_midway, submit_with_intent, wait_submitted_request,
@@ -491,7 +492,12 @@ pub(super) async fn queued_direct_input(
             "timing": r["timing"],
         }));
     }
-    Err(ControlError::failed(direct_input_stopped(r)))
+    let code = if r["failure"].as_str() == Some(crate::loan::STALE_ELEMENT) {
+        "stale_element"
+    } else {
+        "failed"
+    };
+    Err(ControlError::with_code(code, direct_input_stopped(r)))
 }
 
 /// Whether the input ran to its end; the error while it waits or when it
@@ -577,9 +583,8 @@ pub(super) async fn user_element_action(
     binding: &DisplayBinding,
     p: &Args<'_>,
     window: WindowTarget,
-    element_num: u64,
     action: &str,
-    element: &ax::Element,
+    numbered: &Numbered,
     value: Option<String>,
     cx: &mut AsyncApp,
 ) -> Reply {
@@ -588,6 +593,8 @@ pub(super) async fn user_element_action(
     };
 
     let id = binding.id;
+    let element = &numbered.element;
+    let element_num = u64::try_from(numbered.number).unwrap_or(u64::MAX);
     let Some(kind) = classify_element_action(action) else {
         return Err(ControlError::invalid(format!("unknown action {action}")));
     };
@@ -612,7 +619,7 @@ pub(super) async fn user_element_action(
             "value is required for {action}"
         )));
     }
-    let token = crate::loan::stash_direct_element(element.clone());
+    let token = crate::loan::stash_direct_element(element.clone(), numbered.live.clone());
     let op = element_operation_token(id, window.window_id, action, element_num, value.as_deref());
     queued_direct_input(
         core,

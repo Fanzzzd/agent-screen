@@ -309,6 +309,8 @@ async fn open_url_in_window(
     cx: &mut AsyncApp,
 ) -> Result<Launched, ControlError> {
     let LaunchAttempt {
+        core,
+        id,
         name,
         ref path,
         target,
@@ -323,6 +325,9 @@ async fn open_url_in_window(
     cx.background_executor()
         .timer(Duration::from_millis(500))
         .await;
+    core.update(cx, |c, _| {
+        c.note_sent(id, crate::numbers::Sent::Navigate, None);
+    });
     drop(catch);
     if !opened {
         return Err(ControlError::failed(format!(

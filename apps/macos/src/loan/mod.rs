@@ -8,14 +8,17 @@ mod actions;
 mod baseline;
 mod direct;
 mod permit;
+mod report;
 
 pub(crate) use baseline::{Baseline, Location, Stage, Watched};
 pub(crate) use permit::{GestureMark, Permit};
+pub(crate) use report::{Report, Reporting};
 
 use crate::mac::armed_hold::LoanGate;
 use crate::mac::real_input::{self, Outcome};
 use crate::mac::{app_turn, ax, cg, input};
 use crate::model::{DisplayId, Rect, WindowTarget};
+use crate::numbers::{Face, Live};
 use actions::{execute_click, execute_drag, execute_menu_item};
 use agent_screen_model::app_turn::What;
 use agent_screen_model::direct_input::EndpointPids;
@@ -25,15 +28,30 @@ use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-static DIRECT_ELEMENTS: Mutex<BTreeMap<u64, ax::Sendable>> = Mutex::new(BTreeMap::new());
+static DIRECT_ELEMENTS: Mutex<BTreeMap<u64, Stashed>> = Mutex::new(BTreeMap::new());
 static NEXT_DIRECT_ELEMENT: AtomicU64 = AtomicU64::new(1);
+
+/// Why a loan leaves an element alone that no longer is what the agent saw.
+pub(crate) const STALE_ELEMENT: &str = "the element or its window changed while the action waited, so it may belong to another view; call get_window_state again";
+
+/// An element waiting for its turn, with how it looked to the agent.
+struct Stashed {
+    element: ax::Sendable,
+    live: Live,
+}
 
 /// Stash an AX element so an OS-free `DirectAction::Element` plan can carry
 /// its numeric token through `InputQueue` without linking macOS AX types.
-pub(crate) fn stash_direct_element(element: ax::Element) -> u64 {
+pub(crate) fn stash_direct_element(element: ax::Element, live: Live) -> u64 {
     let token = NEXT_DIRECT_ELEMENT.fetch_add(1, Ordering::Relaxed);
     let mut map = DIRECT_ELEMENTS.lock();
-    map.insert(token, ax::Sendable(element));
+    map.insert(
+        token,
+        Stashed {
+            element: ax::Sendable(element),
+            live,
+        },
+    );
     token
 }
 
@@ -43,7 +61,15 @@ pub(crate) fn release_direct_element(token: u64) {
     DIRECT_ELEMENTS.lock().remove(&token);
 }
 
-fn take_direct_element(token: u64) -> Option<ax::Sendable> {
+/// How a stashed element looked to the agent.
+pub(crate) fn direct_element_face(token: u64) -> Option<Face> {
+    DIRECT_ELEMENTS
+        .lock()
+        .get(&token)
+        .map(|s| s.live.face.clone())
+}
+
+fn take_direct_element(token: u64) -> Option<Stashed> {
     DIRECT_ELEMENTS.lock().remove(&token)
 }
 
@@ -174,6 +200,7 @@ pub(crate) fn execute(
     plan: Plan,
     auth: LoanAuth<'_>,
     user_allowed: bool,
+    report: &Reporting,
 ) -> Outcome {
     if !auth.valid() {
         return Outcome::Refused("the loan was cancelled");
@@ -185,11 +212,12 @@ pub(crate) fn execute(
         return Outcome::Refused("a target app is protected and requires per-request approval");
     }
     let area = cg::display_bounds(display);
+    report.begin(&plan);
     match plan {
         Plan::Click(click) => execute_click(display, area, &click, auth, user_allowed),
         Plan::MenuItem(item) => execute_menu_item(display, area, &item, auth, user_allowed),
         Plan::Drag(drag) => execute_drag(display, area, drag, auth, user_allowed),
-        Plan::Direct(direct) => execute_direct(display, area, direct, auth, user_allowed),
+        Plan::Direct(direct) => execute_direct(display, area, direct, auth, user_allowed, report),
     }
 }
 

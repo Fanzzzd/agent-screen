@@ -5,8 +5,10 @@ use super::super::displays::lifetime::input_display;
 use super::super::user_display::{
     direct_keyboard_target_pid, display_binding, live_user_display_guard, queued_direct_input,
 };
-use super::keyboard::{keys_allowed, keys_refused_known, keys_turns, no_keyboard_target};
-use super::{Arm, stopped_input};
+use super::keyboard::{
+    keys_allowed, keys_refused_known, keys_send, keys_turns, no_keyboard_target,
+};
+use super::{Arm, note_sent, stopped_input};
 use crate::control::server::ControlError;
 use crate::control::server::cast;
 use crate::core::Core;
@@ -99,6 +101,7 @@ pub(in crate::control::agent) async fn hold_key(
         forwarder.keys_done().await;
         return Err(no_keyboard_target());
     };
+    note_sent(core, id, &Ok(()), keys_send(&[chord]), None, cx);
     // Let go at once if the user takes over: their keys would come
     // out with the agent's modifier held.
     let until = std::time::Instant::now() + held;
@@ -109,6 +112,7 @@ pub(in crate::control::agent) async fn hold_key(
     }
     // Released where it was pressed, wherever keys go now.
     let released = pressed.release().await;
+    note_sent(core, id, &Ok(()), keys_send(&[chord]), None, cx);
     forwarder.keys_done().await;
     if !released {
         return Err(ControlError::failed(format!(

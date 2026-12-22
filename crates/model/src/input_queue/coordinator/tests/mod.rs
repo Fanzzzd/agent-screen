@@ -11,6 +11,7 @@ mod app;
 mod approvals;
 mod execution;
 mod protected_apps;
+mod sent;
 
 mod gate {
     use super::{Gate, Mode};

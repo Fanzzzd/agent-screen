@@ -13,7 +13,7 @@ use super::keyboard::app_busy;
 use super::popups::{Aimed, aimed_at, aimed_popup, forget_shown, popup_closed};
 use super::{
     Arm, check_pointer_bounds, foreign_point_error, guard_agent_point, guard_prompt_point,
-    outside_menu_bar, show_pointer, stopped_input, target_with_bounds,
+    note_sent, outside_menu_bar, show_pointer, stopped_input, target_with_bounds,
 };
 use crate::control::server::ControlError;
 use crate::control::shared_app::Beside;
@@ -21,6 +21,7 @@ use crate::control::{off, shared_app};
 use crate::core::Core;
 use crate::mac::cg;
 use crate::mac::input::{AgentClickRoute, Button};
+use crate::numbers::Sent;
 use agent_screen_model::real_click;
 use agent_screen_model::shared_app::{ClickEnd, Front, bound_click_reaches};
 use gpui::{AsyncApp, Entity};
@@ -242,6 +243,16 @@ impl ClickCall<'_> {
         ))
     }
 
+    fn landed_in<T>(
+        &self,
+        window: crate::model::WindowTarget,
+        ended: &Result<T, ControlError>,
+        cx: &mut AsyncApp,
+    ) {
+        let what = Some(Sent::Click(self.point));
+        note_sent(self.core, self.id, ended, what, Some(window.window_id), cx);
+    }
+
     async fn beside_user_window(
         &self,
         target: crate::model::WindowTarget,
@@ -266,44 +277,42 @@ impl ClickCall<'_> {
                 forwarder.focus(target).await;
                 self.still_acting(cx)?;
                 let beside = Beside::users_window(target, focused);
-                Ok(Some(Arm::Early(
-                    shared_app::click(
-                        core,
-                        id,
-                        self.initial,
-                        point,
-                        beside,
-                        left,
-                        count,
-                        !plain,
-                        forwarder,
-                        cx,
-                    )
-                    .await
-                    .and_then(reply),
-                )))
+                let clicked = shared_app::click(
+                    core,
+                    id,
+                    self.initial,
+                    point,
+                    beside,
+                    left,
+                    count,
+                    !plain,
+                    forwarder,
+                    cx,
+                )
+                .await;
+                self.landed_in(target, &clicked, cx);
+                Ok(Some(Arm::Early(clicked.and_then(reply))))
             }
             // The user's window may have focus: no focus record,
             // and nothing posted (#110).
             _ if shared => {
                 self.still_acting(cx)?;
                 let _ = show_pointer(core, id, point, true, cx);
-                Ok(Some(Arm::Early(
-                    shared_app::click_unverified(
-                        core,
-                        id,
-                        self.initial,
-                        point,
-                        target,
-                        left,
-                        count,
-                        !plain,
-                        forwarder,
-                        cx,
-                    )
-                    .await
-                    .and_then(reply),
-                )))
+                let clicked = shared_app::click_unverified(
+                    core,
+                    id,
+                    self.initial,
+                    point,
+                    target,
+                    left,
+                    count,
+                    !plain,
+                    forwarder,
+                    cx,
+                )
+                .await;
+                self.landed_in(target, &clicked, cx);
+                Ok(Some(Arm::Early(clicked.and_then(reply))))
             }
             _ => Ok(None),
         }
@@ -345,6 +354,9 @@ impl ClickCall<'_> {
             )
             .await;
         let (hit, stopped) = (clicked.hit, clicked.stopped);
+        if let Some(window) = hit {
+            self.landed_in(window, &Ok(()), cx);
+        }
         if let Some(watching) = watching {
             if hit.is_some() && !stopped && clicked.end() == ClickEnd::Sent {
                 watching.sent();

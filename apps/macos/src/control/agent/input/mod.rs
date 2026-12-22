@@ -24,7 +24,8 @@ use crate::core::Core;
 use crate::mac::devtools::Route;
 use crate::mac::windows::Grab;
 use crate::mac::{cg, devtools};
-use crate::model::{DEFAULT_SIZE, DisplayId, Rect, WindowTarget, shot_scale};
+use crate::model::{DEFAULT_SIZE, DisplayId, Rect, WindowId, WindowTarget, shot_scale};
+use crate::numbers::Sent;
 use agent_screen_model::{held, real_click};
 use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
@@ -612,6 +613,35 @@ pub(super) async fn cursor_position(
     })
 }
 
+/// Tell display `id`'s numbered elements what an action sent, and which
+/// window its click hit. An error counts as sent unless it says nothing
+/// went out.
+pub(super) fn note_sent<T>(
+    core: &Entity<Core>,
+    id: DisplayId,
+    ended: &Result<T, ControlError>,
+    what: Option<Sent>,
+    hit: Option<WindowId>,
+    cx: &mut AsyncApp,
+) {
+    if let Some(what) = what.filter(|_| went_out(ended)) {
+        core.update(cx, |c, _| c.note_sent(id, what, hit));
+    }
+}
+
+fn went_out<T>(ended: &Result<T, ControlError>) -> bool {
+    !matches!(ended, Err(e) if e.sent == Some(false))
+}
+
+#[test]
+fn only_an_error_that_says_so_sent_nothing() {
+    let failed = || ControlError::failed("why");
+    assert!(went_out(&Ok(())));
+    assert!(went_out::<()>(&Err(failed())));
+    assert!(went_out::<()>(&Err(failed().with_sent(true))));
+    assert!(!went_out::<()>(&Err(failed().before_input())));
+}
+
 pub(super) async fn scroll(
     core: &Entity<Core>,
     connection: u64,
@@ -652,10 +682,12 @@ pub(super) async fn scroll(
     }
     guard_agent_point(core, id, point, cx).await?;
     let forwarder = show_pointer(core, id, point, false, cx);
-    forwarder
+    let scrolled = forwarder
         .wheel(point, delta, modifiers)
         .await
-        .map_err(|stopped| stopped_input(id, "the scroll", stopped.sent))?;
+        .map_err(|stopped| stopped_input(id, "the scroll", stopped.sent));
+    note_sent(core, id, &scrolled, Some(Sent::Scroll), None, cx);
+    scrolled?;
     if let Some(busy) = app_busy(core, &forwarder, cx).await {
         return Err(busy);
     }

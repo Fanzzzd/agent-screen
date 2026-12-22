@@ -173,6 +173,10 @@ _Avoid_: cleanup flag, keep/delete mark
 A user window the user took back or answered Keep for. No Autonomy Mode takes it unless No restrictions is on. Window Recovery still asks first, even when No restrictions is on.
 _Avoid_: excluded window, pinned, locked
 
+**Element Number**:
+The number `get_window_state` gives an element, never used again for another. It is stale once the element, its window's title or later input says the element may show another view, as when a chat app reuses one text field for every conversation. An agent acts only on what it saw, so a stale number is refused.
+_Avoid_: element id, index
+
 **App Note** (应用笔记):
 What agents learned about operating one Mac app, per bundle id: Built-in (内置) or Learned (已学习). Never messages, personal data or credentials.
 _Avoid_: app memory, app tips, playbook

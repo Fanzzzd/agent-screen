@@ -5,6 +5,7 @@ pub(crate) use transaction::{CompatWindowEntry, EndSeed};
 
 use super::Core;
 use crate::model::{DisplayId, WindowId};
+use crate::numbers::Sent;
 use agent_screen_model::request::{Answer, Effect, Kind, RequestId, Unanswered};
 use gpui::{AsyncApp, Context, Entity, WeakEntity};
 use rustc_hash::FxHashMap;
@@ -535,6 +536,9 @@ impl Core {
                     self.stop_agent_input(display, takeover);
                     if on {
                         self.note_launch_takeover(display);
+                    } else {
+                        // The user may have gone anywhere in its windows.
+                        self.note_sent(display, Sent::Navigate, None);
                     }
                     // A window that left the display meanwhile for no
                     // display at all goes back (#319). The Shell moves

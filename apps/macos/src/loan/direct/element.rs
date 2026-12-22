@@ -1,4 +1,4 @@
-use super::super::LoanAuth;
+use super::super::{LoanAuth, Reporting};
 use super::{direct_containment_ok, lift, observe_direct, pointer_step_ok};
 use crate::mac::real_input::{self, Outcome};
 use crate::mac::{ax, cg};
@@ -27,6 +27,7 @@ pub(super) fn execute_direct_element(
     secure_field: bool,
     user_allowed: bool,
     auth: LoanAuth<'_>,
+    report: &Reporting,
 ) -> Outcome {
     let reverify_ax = || {
         !real_input::touched()
@@ -54,6 +55,7 @@ pub(super) fn execute_direct_element(
         window,
         user_allowed,
         auth,
+        report,
     };
     if let Some(ElementOpKind::Click(click)) = classify_element_action(action) {
         return guard.click_element(element, click, NO_FRAME);
@@ -171,6 +173,7 @@ struct Guard<'a> {
     window: WindowTarget,
     user_allowed: bool,
     auth: LoanAuth<'a>,
+    report: &'a Reporting,
 }
 
 impl Guard<'_> {
@@ -187,6 +190,7 @@ impl Guard<'_> {
             window,
             user_allowed,
             auth,
+            report,
         } = *self;
         // Recompute the element's live frame at execution time rather than
         // clicking a stale enqueue-time coordinate, and verify the exact
@@ -222,6 +226,7 @@ impl Guard<'_> {
         ) {
             return Outcome::Refused(why);
         }
+        report.clicks(at, window.window_id);
         real_input::direct_click(
             at,
             click,

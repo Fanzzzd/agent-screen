@@ -2,11 +2,13 @@ use super::actions::{element_at_in, try_action, try_element_at_in};
 use super::ffi::{
     Budget, DOCK_NAMES, DOCK_NAMES_ARRAY, ITEM_NAMES, ITEM_NAMES_ARRAY, MENU_NAMES_ARRAY,
     NEW_WINDOW_NAMES, NEW_WINDOW_NAMES_ARRAY, application, attribute, children_from_slot,
-    element_attribute, elements, elements_attribute, multiple_values_result, multiple_values_with,
-    string_attribute, string_from_slot, try_element_attribute, try_elements_attribute,
-    try_string_attribute,
+    element_attribute, elements, elements_attribute, face_from, multiple_values_result,
+    multiple_values_with, string_attribute, string_from_slot, try_element_attribute,
+    try_elements_attribute, try_string_attribute,
 };
 use super::{Element, MenuEntry, Snapshot, pick_new_window};
+use crate::model::Rect;
+use crate::numbers::Face;
 use agent_screen_model::menu_press::{MenuWalkStep, menu_item_walk_step};
 use agent_screen_model::tree::{Completeness, TruncationReasons};
 use objc2_application_services::{AXError, AXUIElement};
@@ -232,38 +234,50 @@ pub(crate) fn menu_items(item: &AXUIElement, first: usize) -> Option<Snapshot> {
             return Some(Snapshot {
                 tree: String::new(),
                 elements: Vec::new(),
+                faces: Vec::new(),
+                title: None,
                 completeness: Completeness::Truncated(TruncationReasons::PARTIAL_READ),
                 depth_limited: false,
             });
         }
     };
     let mut truncation = TruncationReasons::empty();
-    let mut elements = Vec::new();
-    let mut lines = Vec::new();
-    list_menu(&menu, 0, first, &mut lines, &mut elements, &mut truncation);
+    let mut listed = Listed::default();
+    list_menu(&menu, 0, first, &mut listed, &mut truncation);
     Some(Snapshot {
-        tree: lines.join("\n"),
-        elements,
+        tree: listed.lines.join("\n"),
+        elements: listed.elements,
+        faces: listed.faces,
+        title: None,
         completeness: Completeness::from_reasons(truncation),
         depth_limited: false,
     })
 }
 
-pub(super) const MENU_NAMES: [&str; 6] = [
+pub(super) const MENU_NAMES: [&str; 9] = [
     "AXTitle",
     "AXChildren",
     "AXMenuItemCmdChar",
     "AXMenuItemCmdModifiers",
     "AXEnabled",
     "AXMenuItemMarkChar",
+    "AXRole",
+    "AXSubrole",
+    "AXDescription",
 ];
+
+#[derive(Default)]
+struct Listed {
+    lines: Vec<String>,
+    elements: Vec<Element>,
+    faces: Vec<(Face, Option<Rect>)>,
+}
 
 fn list_menu(
     menu: &AXUIElement,
     depth: usize,
     first: usize,
-    lines: &mut Vec<String>,
-    elements: &mut Vec<Element>,
+    listed: &mut Listed,
     truncation: &mut TruncationReasons,
 ) {
     let indent = "  ".repeat(depth);
@@ -294,14 +308,21 @@ fn list_menu(
         });
         if let Some(sub) = sub_children.first() {
             if depth < 2 {
-                lines.push(format!("{indent}\"{title}\" submenu:"));
-                list_menu(sub, depth + 1, first, lines, elements, truncation);
+                listed.lines.push(format!("{indent}\"{title}\" submenu:"));
+                list_menu(sub, depth + 1, first, listed, truncation);
             } else {
                 *truncation |= TruncationReasons::DEPTH_CAP;
             }
             continue;
         }
-        let mut line = format!("{indent}[{}] menuitem \"{title}\"", first + elements.len());
+        let Some(face) = face_from([&values[6], &values[7], &values[0], &values[8]]) else {
+            *truncation |= TruncationReasons::PARTIAL_READ;
+            continue;
+        };
+        let mut line = format!(
+            "{indent}[{}] menuitem \"{title}\"",
+            first + listed.elements.len()
+        );
         if let Some(key) = values[2]
             .downcast_ref::<CFString>()
             .map(ToString::to_string)
@@ -327,8 +348,9 @@ fn list_menu(
         {
             line += " checked";
         }
-        lines.push(line);
-        elements.push(element);
+        listed.lines.push(line);
+        listed.elements.push(element);
+        listed.faces.push((face, None));
     }
 }
 

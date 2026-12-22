@@ -356,6 +356,7 @@ impl Shell {
             // later windows stay on the user's screen, even one it opens
             // beside a window of its own still on the display.
             core.kept_catches.retain(|(_, k)| k.pid() != target.pid);
+            core.window_left(id, target.window_id);
             let lt = core.displays.get(id).map(|d| d.lifetime);
             if let Some(lt) = lt {
                 core.begin_returning_handover(id, lt, target.window_id);

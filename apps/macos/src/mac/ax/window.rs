@@ -1,15 +1,16 @@
 use super::actions::{Action, element_at_in, perform};
 use super::ffi::{
     BELONGS_NAMES, BELONGS_NAMES_ARRAY, application, attribute, element_attribute,
-    elements_attribute, multiple_values_result, pid_of, set_attribute, set_attribute_if,
+    elements_attribute, face_from, multiple_values_result, pid_of, set_attribute, set_attribute_if,
     set_attribute_result_if, string_attribute, try_attribute, try_element_attribute,
     try_elements_attribute, try_string_attribute, window_id,
 };
 use super::placement::MoveError;
 use super::{Element, file_url_path};
 use crate::model::{Rect, WindowTarget};
+use crate::numbers::{Face, Live};
 use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
-use objc2_core_foundation::{CFBoolean, CFRetained, CFString, CFType, CGPoint, CGSize};
+use objc2_core_foundation::{CFBoolean, CFRetained, CFType, CGPoint, CGSize};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
@@ -344,59 +345,89 @@ pub(crate) fn window_of(element: &AXUIElement) -> Option<u32> {
     window_id(&*element_attribute(element, "AXWindow")?)
 }
 
+/// Whether an element is in a window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Belongs {
+    Here(Live),
+    Gone,
+    /// The app didn't answer within the messaging timeout, as a busy app
+    /// doesn't.
+    Unanswered,
+}
+
 /// Validate a retained number before a scoped read or action. Partial
 /// snapshots cannot infer that an unvisited element disappeared.
 pub(crate) fn in_window(element: &AXUIElement, target: WindowTarget, allow_menu: bool) -> bool {
-    belongs(element, target, allow_menu) == Some(true)
+    matches!(place_in(element, target, allow_menu), Ok(Some(_)))
 }
 
-/// Whether `element` is in the window, or None when the app didn't answer
-/// within the messaging timeout, as a busy app doesn't.
-pub(crate) fn belongs(
+/// Whether `element` is in the window, with how both look now.
+pub(crate) fn belongs(element: &AXUIElement, target: WindowTarget, allow_menu: bool) -> Belongs {
+    let (face, window) = match place_in(element, target, allow_menu) {
+        Ok(Some(found)) => found,
+        Ok(None) => return Belongs::Gone,
+        Err(_) => return Belongs::Unanswered,
+    };
+    let title = match window.map(|w| try_string_attribute(&w, "AXTitle")) {
+        Some(Ok(title)) => title,
+        Some(Err(AXError::CannotComplete)) => return Belongs::Unanswered,
+        Some(Err(_)) | None => None,
+    };
+    Belongs::Here(Live { face, title })
+}
+
+/// An edited window's title, for [`crate::numbers::Numbers::edited`].
+pub(crate) fn window_title(target: WindowTarget) -> Option<String> {
+    string_attribute(&*window_or_sheet(target)?, "AXTitle")
+}
+
+/// The element's face with the window it is in, which a menu's element
+/// lacks. The error is an app that didn't answer in time.
+fn place_in(
     element: &AXUIElement,
     target: WindowTarget,
     allow_menu: bool,
-) -> Option<bool> {
+) -> Result<Option<(Face, Option<Element>)>, AXError> {
     let mut pid = 0;
     // SAFETY: `pid` is a live local, so the out-pointer is valid; AX writes it only on success.
     if unsafe { element.pid(NonNull::from(&mut pid)) } != AXError::Success
         || (pid != target.pid && !crate::mac::cg::is_remote_view_service(pid))
     {
-        return Some(false);
+        return Ok(None);
     }
     let values = match multiple_values_result(element, &BELONGS_NAMES, &BELONGS_NAMES_ARRAY) {
         Ok(v) => v,
-        Err(AXError::CannotComplete) => return None,
-        Err(_) => return Some(false),
+        Err(why @ AXError::CannotComplete) => return Err(why),
+        Err(_) => return Ok(None),
     };
-    let Some(role) = values[0]
-        .downcast_ref::<CFString>()
-        .map(ToString::to_string)
-    else {
-        return Some(false);
+    let Some(face) = face_from([&values[0], &values[1], &values[2], &values[3]]) else {
+        return Ok(None);
     };
     if allow_menu
         && pid == target.pid
-        && matches!(role.as_str(), "AXMenuBarItem" | "AXMenuItem" | "AXMenu")
+        && matches!(
+            face.role.as_str(),
+            "AXMenuBarItem" | "AXMenuItem" | "AXMenu"
+        )
     {
-        return Some(true);
+        return Ok(Some((face, None)));
     }
     let Some(window) = window_or_sheet(target) else {
-        return Some(false);
+        return Ok(None);
     };
-    let owner_window = values[1]
+    let owner_window = values[4]
         .downcast_ref::<AXUIElement>()
         // SAFETY: `w` is a live reference, so the pointer is non-null and valid; `retain` takes its own reference.
         .map(|w| unsafe { CFRetained::retain(NonNull::from(w)) });
     if owner_window.is_some_and(|owner| owner == window) {
-        return Some(true);
+        return Ok(Some((face, Some(window))));
     }
     // SAFETY: `element` is a live reference, so the pointer is non-null and valid; `retain` takes its own reference.
     let element = unsafe { CFRetained::retain(NonNull::from(element)) };
     // Some web elements expose only AXParent. Both must name this live window.
-    Some(agent_screen_model::tree::within(element, &window, |e| {
-        element_attribute(e, "AXParent")
-    }))
+    let within =
+        agent_screen_model::tree::within(element, &window, |e| element_attribute(e, "AXParent"));
+    Ok(within.then_some((face, Some(window))))
 }
 
 /// Whether a global point is on the title bar or toolbar background of a
