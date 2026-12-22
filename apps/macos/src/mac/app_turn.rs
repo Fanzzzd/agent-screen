@@ -70,6 +70,32 @@ pub(crate) fn hold(pid: i32, display: DisplayId, what: What) -> Result<Held, Bus
     }
 }
 
+/// Take every one of `pids`' turns for `display`, or none, within one
+/// `WAIT_MS`: a hosted panel's service and its host app. Once `go` turns
+/// false the wait ends and the turns already taken are let go. As in
+/// [`hold_while`], `go` must only check a local flag.
+pub(crate) fn hold_all_while(
+    pids: &[i32],
+    display: DisplayId,
+    what: What,
+    go: impl Fn() -> bool,
+) -> Result<Vec<Held>, Stop> {
+    let since = Instant::now();
+    in_order(pids)
+        .into_iter()
+        .map(|pid| hold_while(pid, display, what, since, &go))
+        .collect()
+}
+
+/// The one order in which turns at several processes are taken, so two
+/// displays that want the same two never each wait for the other's.
+fn in_order(pids: &[i32]) -> Vec<i32> {
+    let mut pids = pids.to_vec();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
 /// Why [`hold_while`] took no turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stop {
@@ -83,7 +109,8 @@ const LOOK: Duration = Duration::from_millis(50);
 
 /// [`hold`], counting the wait from `since` and giving up as soon as `go`
 /// turns false: a loan's wait ends at once when the user touches their
-/// mouse or keyboard, or stops the grant.
+/// mouse or keyboard, or stops the grant. `go` runs with every display's
+/// turns locked: it must never ask WindowServer or an app.
 pub(crate) fn hold_while(
     pid: i32,
     display: DisplayId,
@@ -182,6 +209,42 @@ pub(crate) fn take(pid: i32, what: What) -> bool {
 /// display keeps the process busy. As in `hold_while`, `go` runs with
 /// the turns locked and must only check a local flag.
 pub(crate) fn take_while(pid: i32, what: What, go: impl Fn() -> bool) -> bool {
+    take_since(pid, what, Instant::now(), &go)
+}
+
+/// [`take_while`] for all of `pids`, as a hosted panel's service and its host
+/// app, within one `WAIT_MS`. For the start of a job, before anything goes
+/// out: turns the job took for another pick are let go first, so the wait
+/// never holds one turn while asking for a lower one ([`in_order`]).
+pub(crate) fn take_all_while(pids: &[i32], what: What, go: impl Fn() -> bool) -> bool {
+    let pids = in_order(pids);
+    let stale = HERE.with(|here| {
+        let mut here = here.borrow_mut();
+        let holds = |pid: &i32| here.held.iter().any(|h| h.pid == *pid);
+        if pids.iter().all(holds) {
+            Vec::new()
+        } else {
+            std::mem::take(&mut here.held)
+        }
+    });
+    drop(stale);
+    let since = Instant::now();
+    pids.into_iter()
+        .all(|pid| take_since(pid, what, since, &go))
+}
+
+/// Take this job's turns at `pids` out of the job, to outlast it: a key held
+/// down keeps them until its release has gone out.
+pub(crate) fn keep(pids: &[i32]) -> Vec<Held> {
+    HERE.with(|here| {
+        here.borrow_mut()
+            .held
+            .extract_if(.., |h| pids.contains(&h.pid))
+            .collect()
+    })
+}
+
+fn take_since(pid: i32, what: What, since: Instant, go: &impl Fn() -> bool) -> bool {
     let (display, holding, refused) = HERE.with(|here| {
         let here = here.borrow();
         (
@@ -199,7 +262,7 @@ pub(crate) fn take_while(pid: i32, what: What, go: impl Fn() -> bool) -> bool {
     if refused {
         return false;
     }
-    match hold_while(pid, display, what, Instant::now(), go) {
+    match hold_while(pid, display, what, since, go) {
         Ok(held) => {
             HERE.with(|here| here.borrow_mut().held.push(held));
             true
@@ -228,9 +291,61 @@ pub(crate) fn job_done() -> Option<Busy> {
     busy
 }
 
+/// The display that has `pid`'s turn now.
+#[cfg(test)]
+pub(crate) fn holder(pid: i32) -> Option<DisplayId> {
+    turns().holder(pid).map(|t| t.display)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_displays_taking_the_same_two_turns_never_wait_for_each_other() {
+        let (low, high) = (101_030, 101_031);
+        let start = Instant::now();
+        let went = std::thread::scope(|scope| {
+            [(61, [low, high]), (62, [high, low])]
+                .map(|(display, pids)| {
+                    scope.spawn(move || {
+                        bind(display);
+                        (0..200).all(|_| {
+                            let went = take_all_while(&pids, What::Keys, || true);
+                            std::thread::yield_now();
+                            job_done().is_none() && went
+                        })
+                    })
+                })
+                .map(|thread| thread.join().unwrap())
+        });
+        assert_eq!(went, [true, true]);
+        assert!(start.elapsed() < Duration::from_millis(WAIT_MS));
+        assert_eq!((holder(low), holder(high)), (None, None));
+    }
+
+    #[test]
+    fn a_new_pick_lets_go_of_a_higher_turn_before_it_waits_for_a_lower_one() -> Result<(), Busy> {
+        let (low, high) = (101_032, 101_033);
+        let other = hold(low, 63, What::Keys)?;
+        bind(64);
+        assert!(take(high, What::Keys));
+        // While this display waits for the low turn, the high one is free.
+        let free = std::cell::Cell::new(false);
+        let looks = std::cell::Cell::new(0);
+        let went = take_all_while(&[high, low], What::Keys, || {
+            looks.set(looks.get() + 1);
+            free.set(HERE.with(|here| here.borrow().held.is_empty()));
+            looks.get() < 2
+        });
+        assert!(!went && free.get());
+        drop(other);
+        assert!(take_all_while(&[high, low], What::Keys, || true));
+        assert_eq!((holder(low), holder(high)), (Some(64), Some(64)));
+        assert_eq!(job_done(), None);
+        assert_eq!((holder(low), holder(high)), (None, None));
+        Ok(())
+    }
 
     #[test]
     fn a_display_thread_holds_the_turn_for_its_job() {
@@ -305,6 +420,29 @@ mod tests {
         assert!(waited < Duration::from_secs(1));
         assert_eq!(turns().holder(pid).map(|t| t.display), Some(10));
         drop(other);
+    }
+
+    #[test]
+    fn takeover_during_the_wait_for_a_second_turn_lets_go_of_the_first() -> Result<(), Busy> {
+        let (low, high) = (101_034, 101_035);
+        let other = hold(high, 65, What::Keys)?;
+        // The first look takes the free low turn and the second starts the
+        // wait for the high one. The Takeover comes at the third.
+        let looks = std::cell::Cell::new(0);
+        let start = Instant::now();
+        let got = hold_all_while(&[high, low], 66, What::Keys, || {
+            looks.set(looks.get() + 1);
+            looks.get() < 3
+        });
+        assert_eq!(got.err(), Some(Stop::Cancelled));
+        assert_eq!(looks.get(), 3);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!((holder(low), holder(high)), (None, Some(65)));
+        drop(other);
+        let both = hold_all_while(&[high, low], 66, What::Keys, || true);
+        assert_eq!(both.map(|held| held.len()), Ok(2));
+        assert_eq!((holder(low), holder(high)), (None, None));
+        Ok(())
     }
 
     #[test]

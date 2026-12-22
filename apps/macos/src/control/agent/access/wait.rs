@@ -5,7 +5,9 @@ use super::ask::{Asked, ask_window};
 use super::current_window::{Now, where_now, window_autonomy_state};
 use super::handover::hand_over;
 use super::mode_grant::after_mode_grant;
-use super::request::{ByMode, HELD_ELSEWHERE, ask_from_now, card_note, subjects, take_by_mode};
+use super::request::{
+    ByMode, HELD_ELSEWHERE, ask_from_now, card_note, map_mode_take, subjects, take_by_mode,
+};
 use crate::control::off;
 use crate::control::server::ControlError;
 use crate::core::Core;
@@ -129,9 +131,11 @@ pub(in crate::control::agent) async fn wait_for_window(
                         }
                     }
                 }
-                break take_by_mode(core, id, initial, window.clone(), mode, Some(seq), cx)
-                    .await
-                    .map(|reply| ByMode::Took(reply, target));
+                break map_mode_take(
+                    index,
+                    target,
+                    take_by_mode(core, id, initial, window.clone(), mode, Some(seq), cx).await,
+                );
             }
             // Back in Ask, or the window became kept or protected: the
             // card shows.
@@ -446,6 +450,7 @@ impl Requesting<'_> {
                 .await?
                 {
                     ByMode::Took(reply, _) => return Ok(Some(reply)),
+                    ByMode::NoWindow { error, .. } => return Err(error),
                     ByMode::Ask {
                         why,
                         held: next_held,

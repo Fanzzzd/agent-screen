@@ -395,10 +395,11 @@ pub(in crate::mac) fn remote_panels_in(options: CGWindowListOption) -> Vec<Windo
     // The full list runs to a couple of thousand windows: the pid, layer and
     // size sort out all but a few before anything else is read.
     window_list_where(options, 0, |pid, layer, b| {
-        // Normal windows, and modal panels at their own level, as Firefox's.
+        // Normal windows, modal panels (as Firefox's), and compact sub-sheets
+        // such as NSOpenPanel's collapsed Go-to-Folder sheet (~450x80 pt, #696).
         (0..1000).contains(&layer)
-            && b.width > 100.0
-            && b.height > 100.0
+            && b.width > 40.0
+            && b.height > 40.0
             && is_remote_view_service(pid)
     })
 }

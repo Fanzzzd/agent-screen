@@ -421,7 +421,7 @@ fn windows_on_note(reason: &str, on: Option<&Value>) -> Option<String> {
         _ => return None,
     };
     let on = on?.as_array()?;
-    let places: Vec<String> = on
+    let entries: Vec<(&Value, String)> = on
         .iter()
         .filter_map(|d| {
             let label = d.get("display")?.as_str()?;
@@ -432,15 +432,26 @@ fn windows_on_note(reason: &str, on: Option<&Value>) -> Option<String> {
                 Some("otherSession") => "another agent session's display",
                 _ => "a display this Agent Screen doesn't manage",
             };
-            Some(format!("{label} ({whose})"))
+            Some((d, format!("{label} ({whose})")))
         })
         .collect();
-    if places.is_empty() {
+    if entries.is_empty() {
         return None;
     }
-    let next = if on
+    let places: Vec<&str> = entries.iter().map(|(_, place)| place.as_str()).collect();
+    if entries
         .iter()
-        .all(|d| d.get("holder").and_then(Value::as_str) == Some("other"))
+        .all(|(d, _)| d.get("hostedPanelsOnly") == Some(&Value::Bool(true)))
+    {
+        let next = hosted_panels_next(&entries);
+        return Some(format!(
+            "The app was already running, and only open or save panels hosted out of process are on screen on {}; {why}, so nothing was created or moved. {next}",
+            places.join(" and ")
+        ));
+    }
+    let next = if entries
+        .iter()
+        .all(|(d, _)| d.get("holder").and_then(Value::as_str) == Some("other"))
     {
         "Agent Screen can't move a window from a display it doesn't manage: the user can drag it to their screen, then call place_window with the app's name."
     } else {
@@ -450,6 +461,68 @@ fn windows_on_note(reason: &str, on: Option<&Value>) -> Option<String> {
         "The app was already running, and its window is not on the user's screen but on {}; {why}, so nothing was created or moved. {next}",
         places.join(" and ")
     ))
+}
+
+fn hosted_panels_next(entries: &[(&Value, String)]) -> &'static str {
+    fn holder(d: &Value) -> Option<&str> {
+        d.get("holder").and_then(Value::as_str)
+    }
+    let plural_displays = entries.len() > 1;
+    let has_other_session = entries
+        .iter()
+        .any(|(d, _)| holder(d) == Some("otherSession"));
+    let all_other_session = entries
+        .iter()
+        .all(|(d, _)| holder(d) == Some("otherSession"));
+    let all_unmanaged = entries
+        .iter()
+        .all(|(d, _)| matches!(holder(d), Some("other") | None));
+    let has_review = entries.iter().any(|(d, _)| holder(d) == Some("review"));
+    let has_own = entries
+        .iter()
+        .any(|(d, _)| matches!(holder(d), Some("unheld" | "mine")));
+    let has_unmanaged = entries
+        .iter()
+        .any(|(d, _)| matches!(holder(d), Some("other") | None));
+
+    if all_other_session {
+        "Agent Screen cannot move hosted open or save panels with place_window; wait for the other agent session to finish, or open a regular window of the app."
+    } else if all_unmanaged {
+        if plural_displays {
+            "Agent Screen cannot move hosted open or save panels or windows on displays it doesn't manage; open a regular window of the app or ask the user to dismiss the panels on those displays."
+        } else {
+            "Agent Screen cannot move hosted open or save panels or windows on displays it doesn't manage; open a regular window of the app or ask the user to dismiss the panels on that display."
+        }
+    } else if has_other_session {
+        match (has_own, has_review) {
+            (true, true) => {
+                "Agent Screen cannot move hosted open or save panels with place_window; wait for the other agent session to finish on its display, dismiss panels only on your displays, ask the user to review and dismiss panels on ended displays, or open a regular window of the app."
+            }
+            (true, false) => {
+                "Agent Screen cannot move hosted open or save panels with place_window; wait for the other agent session to finish on its display, dismiss panels only on your displays, or open a regular window of the app."
+            }
+            (false, true) => {
+                "Agent Screen cannot move hosted open or save panels with place_window; wait for the other agent session to finish on its display, ask the user to review and dismiss panels on ended displays, or open a regular window of the app."
+            }
+            (false, false) => {
+                "Agent Screen cannot move hosted open or save panels with place_window; wait for the other agent session to finish on its display, ask the user to dismiss panels on unmanaged displays, or open a regular window of the app."
+            }
+        }
+    } else if has_review && has_own {
+        "Agent Screen cannot move hosted open or save panels with place_window; dismiss panels on your displays, ask the user to review and dismiss panels on ended displays, or open a regular window of the app."
+    } else if has_review {
+        if plural_displays {
+            "Agent Screen cannot move hosted open or save panels with place_window; ask the user to review and dismiss them on those displays, or open a regular window of the app."
+        } else {
+            "Agent Screen cannot move hosted open or save panels with place_window; ask the user to review and dismiss them on that display, or open a regular window of the app."
+        }
+    } else if has_unmanaged {
+        "Agent Screen cannot move hosted open or save panels with place_window; dismiss panels on your displays, ask the user to dismiss panels on unmanaged displays, or open a regular window of the app."
+    } else if plural_displays {
+        "Agent Screen cannot move hosted open or save panels with place_window; dismiss them on those displays, or open a regular window of the app."
+    } else {
+        "Agent Screen cannot move hosted open or save panels with place_window; dismiss them on that display, or open a regular window of the app."
+    }
 }
 
 fn launch_reason(reply: &Value) -> Value {

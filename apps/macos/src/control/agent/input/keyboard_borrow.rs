@@ -1,7 +1,7 @@
 //! Keyboard Borrow through the user’s input method (ADR 0008).
 
 use super::super::Params;
-use super::keyboard::{app_turn, keys_allowed, keys_refused};
+use super::keyboard::{app_turns, keys_allowed, keys_refused};
 use super::stopped_input;
 use crate::control::off;
 use crate::control::server::ControlError;
@@ -10,7 +10,6 @@ use crate::core::Core;
 use crate::keychord::KeyChord;
 use crate::mac::{app, cg};
 use crate::model::DisplayId;
-use agent_screen_model::app_turn::What;
 use agent_screen_model::autonomy;
 use gpui::{AsyncApp, Entity};
 use serde_json::json;
@@ -28,8 +27,8 @@ pub(in crate::control::agent) async fn through_input_method(
 ) -> Result<Params, ControlError> {
     let forwarder = core.update(cx, |c, _| c.forwarder(id));
     let bounds = cg::display_bounds(id);
-    keys_allowed(core, id, &forwarder, bounds, cx).await?;
-    let Some(target) = forwarder.keys_target(bounds).await else {
+    let _ = keys_allowed(core, id, &forwarder, bounds, cx).await?;
+    let Some((target, host)) = forwarder.keys_focus(bounds).await else {
         if forwarder.agent_stopped() {
             forwarder.keys_done().await;
             return Err(stopped_input(id, "the keys", false));
@@ -62,11 +61,12 @@ pub(in crate::control::agent) async fn through_input_method(
     }
     // The app's turn from here to the last key (ADR 0030), taken after
     // the wait for quiet hands so other sessions don't wait on it.
-    let turn = match app_turn(core, id, target.pid, What::Keys, cx).await {
-        Ok(turn) => turn,
-        Err(busy) => {
+    let pids = [host.pid, target.pid];
+    let turns = match app_turns(core, id, &run.forwarder, pids, "the keys", cx).await {
+        Ok(turns) => turns,
+        Err(stop) => {
             run.forwarder.keys_done().await;
-            return Err(busy);
+            return Err(stop);
         }
     };
     let current = run.forwarder.keys_target(bounds).await;
@@ -92,7 +92,7 @@ pub(in crate::control::agent) async fn through_input_method(
         run.forwarder.keys_done().await;
         return Err(ControlError::failed(why));
     }
-    run.type_keys(turn, keys, source, mode, cx).await
+    run.type_keys(turns, keys, source, mode, cx).await
 }
 
 struct Borrowing<'a> {
@@ -116,7 +116,7 @@ impl Borrowing<'_> {
                 "the user took over display {id} or it ended while the keys waited for their hands to rest. Call wait_for_control to wait until they hand it back."
             )));
         }
-        keys_allowed(core, id, forwarder, bounds, cx).await?;
+        let _ = keys_allowed(core, id, forwarder, bounds, cx).await?;
         let current = forwarder.keys_target(bounds).await;
         if current != Some(self.target) {
             if forwarder.agent_stopped() {
@@ -144,7 +144,7 @@ impl Borrowing<'_> {
 
     async fn type_keys(
         &self,
-        turn: impl Sized,
+        turns: Vec<crate::mac::app_turn::Held>,
         keys: Vec<KeyChord>,
         source: Option<String>,
         mode: autonomy::Mode,
@@ -180,7 +180,7 @@ impl Borrowing<'_> {
         let total = keys.len();
         if forwarder.agent_stopped() {
             drop(borrow);
-            drop(turn);
+            drop(turns);
             self.give_back(cx);
             sync_glow(cx);
             return Err(stopped_input(id, "the keys", false));
@@ -210,7 +210,7 @@ impl Borrowing<'_> {
                 typed
             })
             .await;
-        drop(turn);
+        drop(turns);
         self.give_back(cx);
         sync_glow(cx);
         if !forwarder.agent_stopped()

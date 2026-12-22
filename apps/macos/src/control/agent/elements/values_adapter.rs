@@ -150,6 +150,8 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
             PopupTyped::Typed => Typed::All,
             PopupTyped::Stopped(done) => Typed::Stopped(done),
             PopupTyped::Interrupted(done) => Typed::Interrupted(done),
+            PopupTyped::Regate(done) => Typed::Fronted(done),
+            PopupTyped::Unbuilt(done) => Typed::Unbuilt(done),
             PopupTyped::Slow(done) => Typed::Slow(done),
             PopupTyped::Gone => Typed::NotSent(ControlError::failed(format!(
                 "the pop-up button's window is no longer on display {id}, so nothing was typed. Call list_windows"

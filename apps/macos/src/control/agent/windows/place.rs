@@ -8,13 +8,17 @@ use super::super::displays::lifetime::{
 };
 use super::super::displays::sync_user_made;
 use super::super::wire::{self, PlaceConsentParams, PlaceTargetParams};
+use super::hosted_panel::{
+    can_fallback_after_no_such_window, collect_candidates, collect_own_display_windows,
+    normalize_no_such_window, own_movable_on_display, pick_movable_stray,
+};
 use super::place_lifecycle::{ReopenCheck, place_and_hold_for_lifetime_with};
 use super::recovery::{
     Recovery, closed_app, no_app_window, no_such_window, put_away_candidates, recover_onto,
     reopen_for_place,
 };
 use super::reopen::reopened_token;
-use super::strays::{AppIds, Holders, is_named, strays};
+use super::strays::{Holders, strays};
 use super::{frame_window, move_between_own};
 use crate::control::off;
 use crate::control::server::{ControlError, Reply};
@@ -23,7 +27,7 @@ use crate::mac::{app, ax, cg, windows};
 use crate::model::{DisplayId, FrameRequest, Moved, WindowTarget};
 use agent_screen_model::access::{self, Authority, Refusal};
 use agent_screen_model::held::Held;
-use agent_screen_model::placement::{NamedApp, frame_in_place};
+use agent_screen_model::placement::NamedApp;
 use gpui::{AsyncApp, Entity};
 use serde_json::{Map, Value};
 
@@ -70,12 +74,14 @@ pub(in crate::control::agent) async fn place_window_action(
         return Ok(done);
     }
     let consent = wire::place_consent_params(p)?;
-    // A window of an app the agent started is its own to place.
-    let mut ids = AppIds::default();
-    let stray = strays(core, id, cx)
-        .await
-        .into_iter()
-        .find(|w| is_named(w, wanted, place.matcher.as_ref(), &mut ids));
+    // A window of an app the agent started is its own to place; skip
+    // out-of-process hosted panels that Accessibility cannot move (#694).
+    let stray_list = strays(core, id, cx).await;
+    let stray = off(cx, {
+        let matcher = place.matcher.clone();
+        move || pick_movable_stray(wanted, stray_list, matcher.as_ref())
+    })
+    .await;
     match stray {
         Some(window) => place.place_stray(window, cx).await,
         None => place.ask_for_other(&consent, cx).await,
@@ -143,12 +149,7 @@ impl Place<'_> {
         if let Ok(w) = u32::try_from(wanted) {
             self.check_existing(w, cx)?;
         }
-        let here = off(cx, move || {
-            let on = windows::on_display(id);
-            let framed = frame_in_place(Some(wanted), on.iter().map(|w| w.target.window_id))?;
-            on.into_iter().find(|w| w.target.window_id == framed)
-        })
-        .await;
+        let here = off(cx, move || own_movable_on_display(id, wanted)).await;
         if let Some(window) = here {
             self.check_existing(window.target.window_id, cx)?;
             return self.framed(window.target, cx).await.map(Some);
@@ -269,29 +270,7 @@ impl Place<'_> {
         }
         let found = off(cx, {
             let matcher = self.matcher.clone();
-            move || {
-                let mut ids = AppIds::default();
-                // The app has a window here already: that one is
-                // what the agent means, as before ADR 0016.
-                if wanted.is_none()
-                    && windows::on_display(id)
-                        .iter()
-                        .any(|w| w.layer == 0 && is_named(w, None, matcher.as_ref(), &mut ids))
-                {
-                    return Vec::new();
-                }
-                let mut found = Vec::new();
-                for o in others {
-                    for w in windows::on_display(o) {
-                        if (wanted.is_some() || w.layer == 0)
-                            && is_named(&w, wanted, matcher.as_ref(), &mut ids)
-                        {
-                            found.push((o, w.target));
-                        }
-                    }
-                }
-                found
-            }
+            move || collect_own_display_windows(id, &others, wanted, matcher.as_ref())
         })
         .await;
         // A window_id names one window: move_between_own says why
@@ -330,35 +309,11 @@ impl Place<'_> {
             ids.extend(unheld.iter().copied());
             (ids, unheld)
         });
-        let candidates: Vec<(windows::Window, Option<String>)> = off(cx, {
+        off(cx, {
             let matcher = self.matcher.clone();
-            move || {
-                let mut ids = AppIds::default();
-                let mut candidates = Vec::new();
-                for w in windows::all() {
-                    if w.layer == 0
-                        && (windows::display_role(&w).accepts_window_request()
-                            || windows::on_any(&w.bounds, &spares))
-                        && is_named(&w, wanted, matcher.as_ref(), &mut ids)
-                    {
-                        let bundle = ids.of(w.target.pid).1.clone();
-                        candidates.push((w, bundle));
-                    }
-                }
-                candidates
-            }
+            move || collect_candidates(id, wanted, matcher.as_ref(), &spares, &unheld)
         })
-        .await;
-        for (w, _) in &candidates {
-            if windows::on_any(&w.bounds, &unheld) {
-                tracing::info!(
-                    "display {id}: place_window found window {} ({}) on a display no session holds; it goes as the user's window, by the Autonomy Mode or the card",
-                    w.target.window_id,
-                    w.app
-                );
-            }
-        }
-        candidates
+        .await
     }
 
     /// Windows the user put away: minimized, their app hidden, or on another
@@ -381,33 +336,43 @@ impl Place<'_> {
 
     async fn ask_for_other(&mut self, consent: &PlaceConsentParams, cx: &mut AsyncApp) -> Reply {
         // Any other window is the user's until they hand it over.
-        let mut candidates = self.candidates(cx).await;
-        let mut recovering = false;
-        if candidates.is_empty() {
-            // Another session's window, or one on a Review Display:
-            // only the user gives it (ADR 0017).
-            if let Some((theirs, held)) =
-                held_window(self.core, self.id, self.wanted, self.matcher.clone(), cx).await
-            {
-                self.ensure_same_live(cx)?;
-                return take_held(
-                    self.core,
-                    self.id,
-                    self.initial,
-                    theirs,
-                    held,
-                    consent.words.clone(),
-                    consent.timeout,
-                    consent.intent.clone(),
-                    self.asked,
-                    cx,
-                )
-                .await;
+        let candidates = self.candidates(cx).await;
+        let mut fallback_err = None;
+        let has_words = consent.words.is_some();
+        if !candidates.is_empty() {
+            self.ensure_same_live(cx)?;
+            match self.hand_over_one(candidates, consent, cx).await {
+                Ok(reply) => return Ok(reply),
+                Err(err) if can_fallback_after_no_such_window(&err, has_words, self.wanted) => {
+                    fallback_err = Some(normalize_no_such_window(err));
+                }
+                Err(err) => return Err(normalize_no_such_window(err)),
             }
-            candidates = self.put_away(cx).await?;
-            recovering = !candidates.is_empty();
         }
-        let mut recover_err = self.own_err.take();
+        // Another session's window, or one on a Review Display:
+        // only the user gives it (ADR 0017).
+        if let Some((theirs, held)) =
+            held_window(self.core, self.id, self.wanted, self.matcher.clone(), cx).await
+        {
+            self.ensure_same_live(cx)?;
+            return take_held(
+                self.core,
+                self.id,
+                self.initial,
+                theirs,
+                held,
+                consent.words.clone(),
+                consent.timeout,
+                consent.intent.clone(),
+                self.asked,
+                cx,
+            )
+            .await
+            .map_err(normalize_no_such_window);
+        }
+        let mut candidates = self.put_away(cx).await?;
+        let recovering = !candidates.is_empty();
+        let mut recover_err = self.own_err.take().or(fallback_err);
         if recovering && consent.words.is_none() {
             self.ensure_same_live(cx)?;
             match recover_onto(self.core, self.id, self.initial, &candidates, cx).await? {
@@ -416,11 +381,11 @@ impl Place<'_> {
                 }
                 // The rest go through the consent flow below.
                 Recovery::NeedsConsent(keep, err) => {
-                    recover_err = err;
+                    recover_err = err.map(normalize_no_such_window).or(recover_err);
                     candidates = keep.into_iter().map(|i| candidates[i].clone()).collect();
                 }
                 Recovery::Failed(err) => {
-                    recover_err = err;
+                    recover_err = err.map(normalize_no_such_window).or(recover_err);
                     candidates.clear();
                 }
             }
@@ -429,7 +394,9 @@ impl Place<'_> {
             return self.nothing_to_place(recover_err, cx).await;
         }
         self.ensure_same_live(cx)?;
-        self.hand_over_one(candidates, consent, cx).await
+        self.hand_over_one(candidates, consent, cx)
+            .await
+            .map_err(normalize_no_such_window)
     }
 
     /// A running app with no window on screen: its window is closed, or its
@@ -486,68 +453,104 @@ impl Place<'_> {
 
     async fn hand_over_one(
         &self,
-        candidates: Vec<(windows::Window, Option<String>)>,
+        mut candidates: Vec<(windows::Window, Option<String>)>,
         consent: &PlaceConsentParams,
         cx: &mut AsyncApp,
     ) -> Reply {
         let (core, id, initial) = (self.core, self.id, self.initial);
-        // The user's word names its window: the front one.
-        let granted = if consent.words.is_some() {
-            None
-        } else {
-            let keys: Vec<(WindowTarget, Option<String>)> = candidates
-                .iter()
-                .map(|(w, b)| (w.target, b.clone()))
-                .collect();
-            core.read_with(cx, |c, _| {
-                c.displays.grantable(
+        let mut last_no_window = None;
+        while !candidates.is_empty() {
+            // The user's word names its window: the front one.
+            let granted = if consent.words.is_some() {
+                None
+            } else {
+                let keys: Vec<(WindowTarget, Option<String>)> = candidates
+                    .iter()
+                    .map(|(w, b)| (w.target, b.clone()))
+                    .collect();
+                core.read_with(cx, |c, _| {
+                    c.displays.grantable(
+                        id,
+                        &keys,
+                        crate::autonomy::window_subject,
+                        crate::autonomy::unrestricted(),
+                    )
+                })
+            };
+            let mut pick = granted.unwrap_or(0);
+            let mut ask = Asking::default();
+            if consent.words.is_none() && granted.is_none() && crate::autonomy::mode().acts() {
+                match by_mode(
+                    core,
                     id,
-                    &keys,
-                    crate::autonomy::window_subject,
-                    crate::autonomy::unrestricted(),
+                    initial,
+                    &candidates,
+                    consent.timeout,
+                    consent.intent.clone(),
+                    cx,
                 )
-            })
-        };
-        let mut pick = granted.unwrap_or(0);
-        let mut ask = Asking::default();
-        if consent.words.is_none() && granted.is_none() && crate::autonomy::mode().acts() {
-            match by_mode(
-                core,
-                id,
-                initial,
-                &candidates,
-                consent.timeout,
-                consent.intent.clone(),
-                cx,
-            )
-            .await?
-            {
-                ByMode::Took(reply, target) => return self.framed_into(reply, target, cx).await,
-                ByMode::Ask {
-                    index,
-                    why,
-                    held,
-                    seq,
-                } => {
-                    pick = index;
-                    ask = Asking {
-                        note: why,
+                .await
+                .map_err(normalize_no_such_window)?
+                {
+                    ByMode::Took(reply, target) => {
+                        return self.framed_into(reply, target, cx).await;
+                    }
+                    ByMode::NoWindow { index, error } => {
+                        if !can_fallback_after_no_such_window(
+                            &error,
+                            consent.words.is_some(),
+                            self.wanted,
+                        ) {
+                            return Err(error);
+                        }
+                        let dropped = candidates.remove(index).0;
+                        tracing::info!(
+                            "display {id}: skipping window {} ({}) after Accessibility no_such_window",
+                            dropped.target.window_id,
+                            dropped.app
+                        );
+                        last_no_window = Some(error);
+                        continue;
+                    }
+                    ByMode::Ask {
+                        index,
+                        why,
                         held,
                         seq,
-                    };
+                    } => {
+                        pick = index;
+                        ask = Asking {
+                            note: why,
+                            held,
+                            seq,
+                        };
+                    }
                 }
             }
+            self.ensure_same_live(cx)?;
+            let (theirs, bundle_id) = candidates.remove(pick);
+            let target = theirs.target;
+            let app_name = theirs.app.clone();
+            match self.handed_over(theirs, bundle_id, ask, consent, cx).await {
+                Ok(Handed::Window(reply)) => return self.framed_into(reply, target, cx).await,
+                Ok(Handed::Final(reply)) => return Ok(reply),
+                Err(err)
+                    if can_fallback_after_no_such_window(
+                        &err,
+                        consent.words.is_some(),
+                        self.wanted,
+                    ) =>
+                {
+                    tracing::info!(
+                        "display {id}: skipping window {} ({app_name}) after Accessibility no_such_window",
+                        target.window_id
+                    );
+                    last_no_window = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
         }
-        self.ensure_same_live(cx)?;
-        let (theirs, bundle_id) = candidates.into_iter().nth(pick).expect("a candidate");
-        let target = theirs.target;
-        match self
-            .handed_over(theirs, bundle_id, ask, consent, cx)
-            .await?
-        {
-            Handed::Window(reply) => self.framed_into(reply, target, cx).await,
-            Handed::Final(reply) => Ok(reply),
-        }
+        Err(last_no_window.expect("non-empty candidates ended only on no_such_window"))
     }
 
     async fn handed_over(

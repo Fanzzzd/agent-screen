@@ -39,7 +39,7 @@ pub(crate) async fn click(
     );
     if click_route(Front::OtherFocused, true, left, count, modifiers) == ClickRoute::Refuse {
         return Err(blocked(
-            b.target,
+            b.host,
             format!(
                 "{why}, so nothing was sent. Beside the user's window only a single left click without modifiers works, through accessibility: it presses the control under the point or picks the text field there for type"
             ),

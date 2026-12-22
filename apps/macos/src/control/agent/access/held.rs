@@ -44,6 +44,7 @@ pub(in crate::control::agent) async fn held_window(
         return None;
     }
     let found = off(cx, move || {
+        let hosted_panels = windows::hosted_panel_ids();
         let mut ids = AppIds::default();
         let mut found = Vec::new();
         for o in holders {
@@ -55,7 +56,18 @@ pub(in crate::control::agent) async fn held_window(
                 }
             }
         }
-        found
+        let (movable, skipped) = super::super::windows::hosted_panel::filter_movable(
+            wanted,
+            found,
+            |(_, w)| w.target.window_id,
+            &hosted_panels,
+        );
+        if !skipped.is_empty() {
+            tracing::info!(
+                "display {id}: held_window skipped out-of-process hosted panel(s) {skipped:?}"
+            );
+        }
+        movable
     })
     .await;
     core.read_with(cx, |c, _| {

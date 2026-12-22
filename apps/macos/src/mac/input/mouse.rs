@@ -1,4 +1,4 @@
-use super::focus::display_of;
+use super::focus::{Stops, display_of};
 use super::routing::{Hit, hits, menu_pids_for, topmost_hit_in};
 use super::stamping::{deliver_if, post_now, post_now_if, scroll_event, stamp_routing};
 use super::worker::{PostedDown, Press, Worker};
@@ -154,7 +154,8 @@ impl Worker {
         if !self.still_goes(at, hit) {
             return None;
         }
-        self.focus_waking_checked(target, hit.host, true, &|| !source.allowed());
+        let stopped = || !source.allowed();
+        let _ = self.focus_waking_checked(target, hit.host, true, Stops::flag(&stopped));
         if !source.allowed() || !self.send_press(hit, at, button, clicks, flags, source) {
             return None;
         }
@@ -430,7 +431,9 @@ impl Worker {
             {
                 return false;
             }
-            self.focus_waking_checked(hit.target, hit.host, true, &|| !source.allowed());
+            let stopped = || !source.allowed();
+            let stops = Stops::flag(&stopped);
+            let _ = self.focus_waking_checked(hit.target, hit.host, true, stops);
         }
         let Some(event) = scroll_event(
             self.source.as_deref(),

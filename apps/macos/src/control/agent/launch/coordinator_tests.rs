@@ -1,6 +1,6 @@
-use super::Launched;
 use super::coordinator::{LaunchTicket, reconcile_launch_result};
 use super::reply::build_launch_reply_value;
+use super::{AwayDisplay, Launched};
 use crate::control::server::ControlError;
 use crate::core::{DroppedLaunch, LaunchAuth};
 use crate::mac::windows;
@@ -69,12 +69,17 @@ fn build_launch_reply_value_emits_typed_outcomes_while_preserving_legacy_fields(
     // 2. Unsupported reply keeps windowsOn and reason.
     let mut unsupported = Launched::without_window(true, "no_new_window");
     unsupported.launch_id = Some(LaunchId(8));
-    unsupported.windows_on = vec![("Agent Screen 1".into(), Holder::Unheld)];
+    unsupported.windows_on = vec![AwayDisplay {
+        label: "Agent Screen 1".into(),
+        holder: Holder::Unheld,
+        hosted_panels_only: false,
+    }];
     let reply = build_launch_reply_value(unsupported, 1.0, None, None, None);
     assert_eq!(reply["outcome"], json!("unsupported"));
     assert_eq!(reply["reason"], json!("no_new_window"));
     assert_eq!(reply["launchId"], json!(8));
     assert_eq!(reply["windowsOn"][0]["holder"], json!("unheld"));
+    assert!(reply["windowsOn"][0].get("hostedPanelsOnly").is_none());
 
     // 3. RequestedPending with late-window correlation flag.
     let mut pending = Launched::with_outcome(
@@ -112,6 +117,20 @@ fn build_launch_reply_value_emits_typed_outcomes_while_preserving_legacy_fields(
     let reply = build_launch_reply_value(failed, 1.0, None, None, None);
     assert_eq!(reply["outcome"], json!("failed"));
     assert_eq!(reply["launchId"], json!(12));
+}
+
+#[test]
+fn build_launch_reply_value_marks_hosted_panel_only_displays() {
+    let mut panel_only = Launched::without_window(true, "no_new_window");
+    panel_only.windows_on = vec![AwayDisplay {
+        label: "Agent Screen 1".into(),
+        holder: Holder::Review,
+        hosted_panels_only: true,
+    }];
+    let reply = build_launch_reply_value(panel_only, 1.0, None, None, None);
+    assert_eq!(reply["windowsOn"][0]["display"], json!("Agent Screen 1"));
+    assert_eq!(reply["windowsOn"][0]["holder"], json!("review"));
+    assert_eq!(reply["windowsOn"][0]["hostedPanelsOnly"], json!(true));
 }
 
 #[test]

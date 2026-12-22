@@ -12,9 +12,12 @@ mod click_target;
 mod drag;
 mod focus;
 mod forwarder;
+mod held_chord;
 mod keyboard;
 mod mouse;
+mod popup_keys;
 mod probe;
+mod readback;
 mod routing;
 mod stamping;
 mod worker;
@@ -26,7 +29,8 @@ pub(crate) use drag::DragSight;
 pub(crate) use forwarder::Forwarder;
 pub(crate) use probe::lookup_ms;
 pub(crate) use routing::{
-    aimed_press_reaches, click_check_at, foreign_window_at, press_hit_at, reachable_listed,
+    aimed_press_reaches, click_check_at, foreign_window_at, hosted_panel_host_ids, press_hit_at,
+    reachable_listed,
 };
 
 #[cfg(test)]
@@ -44,7 +48,8 @@ unsafe extern "C" {
     fn SSPostEventToPid(pid: i32, event: &CGEvent, authenticate: bool) -> bool;
     fn SSEventSetWindowLocation(event: &CGEvent, point: CGPoint) -> bool;
     fn SSEventSetIntegerField(event: &CGEvent, field: u32, value: i64) -> bool;
-    fn SSFocusWithoutRaise(pid: i32, window: u32) -> bool;
+    fn SSFocusWithoutRaiseForHost(pid: i32, host_pid: i32, window: u32) -> bool;
+    fn SSIsFrontForHost(pid: i32, host_pid: i32, window: u32) -> i32;
     fn SSFrontPid() -> i32;
     fn SSMakeSelfFront(window: u32) -> bool;
     fn SSSetFrontProcess(pid: i32, window: u32) -> bool;
@@ -139,17 +144,20 @@ pub(crate) enum Sent {
     /// focused window may be the user's: how many characters went in
     /// before (#110).
     Fronted(usize),
+    /// macOS couldn't make the next character's key events: how many
+    /// characters went in before.
+    Unbuilt(usize),
     /// No window to send it to.
     Nowhere,
 }
 
 /// Keys refused because the app's focused window, which every key posted
-/// to the app reaches, is off the Agent Displays (#120).
+/// to the app reaches, is off the Agent Displays (#120, #696).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Refused {
     pub app: String,
-    /// The focused window's title, when Accessibility names the window.
-    pub window: Option<String>,
+    /// Classification of the focused window reported by Accessibility.
+    pub window: agent_screen_model::key_window::RefusedWindow,
 }
 
 pub(crate) use agent_screen_model::typing::typed_text;
@@ -202,6 +210,13 @@ pub(crate) enum PopupTyped {
     /// Another window of the app took key focus, or the button's window
     /// left the display, after this many characters.
     Interrupted(usize),
+    /// Its app came to the front since the call began, where its keys may
+    /// reach the user's window, or macOS couldn't say whether it had, after
+    /// this many characters.
+    Regate(usize),
+    /// macOS couldn't make the next character's key events: stopped after
+    /// this many characters.
+    Unbuilt(usize),
     /// The next key would have come so long after the last that the app's
     /// search might have ended, and a space then presses the button and
     /// opens its menu: stopped after this many characters.
@@ -359,6 +374,73 @@ pub(crate) fn make_key_window(pid: i32, window: u32) -> bool {
 
 pub(crate) fn is_front(pid: i32) -> bool {
     FRONT.load(Ordering::Acquire) == pid
+}
+
+/// Tri-state live frontmost result for `(target, host)` from WindowServer (#696).
+///
+/// `Unknown` means a target/host PSN lookup, front-process query, or PSN
+/// comparison failed; callers must fail closed instead of treating it as
+/// background.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FrontState {
+    Background,
+    Front,
+    Unknown,
+}
+
+impl FrontState {
+    pub(super) const fn from_native(code: i32) -> Self {
+        match code {
+            0 => Self::Background,
+            1 => Self::Front,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub(super) const fn is_background(self) -> bool {
+        matches!(self, Self::Background)
+    }
+
+    pub(super) const fn blocks_background(self) -> bool {
+        !self.is_background()
+    }
+}
+
+/// Merge the local activation cache with WindowServer's live front state.
+///
+/// `Unknown` always stays `Unknown` (fail closed), and a cached-front reading
+/// never downgrades to `Background`.
+pub(super) const fn combine_front_state(cached_front: bool, live: FrontState) -> FrontState {
+    match live {
+        FrontState::Unknown => FrontState::Unknown,
+        FrontState::Front => FrontState::Front,
+        FrontState::Background if cached_front => FrontState::Front,
+        FrontState::Background => FrontState::Background,
+    }
+}
+
+/// Fast local activation-cache check for whether `target` or `host` is
+/// frontmost (zero WindowServer IPC; safe under the global App Turn mutex).
+pub(super) fn app_or_host_front_cached(target: WindowTarget, host: WindowTarget) -> bool {
+    is_front(target.pid) || (host.pid != target.pid && is_front(host.pid))
+}
+
+/// Live WindowServer PSN-first tri-state check for whether `target` or `host`
+/// is frontmost (must only run outside the global App Turn mutex, #696).
+/// `target`'s window is its own process's, or 0 when that isn't known.
+pub(super) fn app_or_host_front_live(target: WindowTarget, host: WindowTarget) -> FrontState {
+    // SAFETY: plain integers in; the native side resolves target and host PSNs
+    // first, then reads WindowServer's front process and compares PSNs.
+    FrontState::from_native(unsafe { SSIsFrontForHost(target.pid, host.pid, target.window_id) })
+}
+
+/// Combined activation-cache and live WindowServer frontmost state for
+/// `(target, host)`, failing closed when live PSN or front queries fail (#696).
+pub(super) fn app_or_host_front_state(target: WindowTarget, host: WindowTarget) -> FrontState {
+    combine_front_state(
+        app_or_host_front_cached(target, host),
+        app_or_host_front_live(target, host),
+    )
 }
 
 /// The front app as the last activation named it, without asking.

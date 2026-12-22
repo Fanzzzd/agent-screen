@@ -414,6 +414,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ),
     ("crates/model/src/key_hold.rs", &[AgentInput, Windows]),
     ("crates/model/src/key_window.rs", &[AgentInput]),
+    ("crates/model/src/key_window/**", &[AgentInput]),
     ("crates/model/src/keychord.rs", &[AgentInput]),
     ("crates/model/src/landing/**", &[Displays]),
     ("crates/model/src/launch/**", &[Windows]),

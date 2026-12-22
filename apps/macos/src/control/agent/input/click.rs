@@ -265,7 +265,7 @@ impl ClickCall<'_> {
                 let _ = show_pointer(core, id, point, true, cx);
                 forwarder.focus(target).await;
                 self.still_acting(cx)?;
-                let beside = Beside { target, focused };
+                let beside = Beside::users_window(target, focused);
                 Ok(Some(Arm::Early(
                     shared_app::click(
                         core,

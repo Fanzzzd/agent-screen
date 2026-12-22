@@ -1,6 +1,7 @@
 //! Window lists, dispositions, frames, and Placement within one Agent Session.
 
 pub(super) mod follow;
+pub(in crate::control::agent) mod hosted_panel;
 pub(super) mod opened;
 pub(super) mod place;
 pub(super) mod place_lifecycle;

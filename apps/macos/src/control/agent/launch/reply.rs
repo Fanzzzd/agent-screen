@@ -69,7 +69,16 @@ pub(super) fn build_launch_reply_value(
         reply["windowsOn"] = launched
             .windows_on
             .iter()
-            .map(|(label, holder)| json!({ "display": label, "holder": holder.tag() }))
+            .map(|d| {
+                let mut entry = json!({
+                    "display": d.label,
+                    "holder": d.holder.tag(),
+                });
+                if d.hosted_panels_only {
+                    entry["hostedPanelsOnly"] = json!(true);
+                }
+                entry
+            })
             .collect();
     }
     if let Some(bundle) = bundle {

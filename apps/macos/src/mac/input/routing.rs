@@ -1,6 +1,7 @@
 use super::drag::{PanelKey, foreign_recorded_top_window_in};
 use crate::mac::cg;
 use crate::model::{Rect, WindowTarget};
+use agent_screen_model::key_window::{Focus, Lost, keys_fallback};
 use agent_screen_model::open_menu::press_reaches;
 use objc2_core_graphics::{CGWindowLevelForKey, CGWindowLevelKey};
 use std::time::{Duration, Instant};
@@ -214,6 +215,13 @@ pub(super) fn panel_cache_valid(entry: &PanelCacheEntry, key: &[PanelKey], now: 
     entry.0.as_slice() == key && now.saturating_duration_since(entry.1) < PANEL_CACHE_TTL
 }
 
+fn fresh_remote_panels(list: &[Hit]) -> Vec<cg::WindowInfo> {
+    let key = panel_keys(list);
+    let panels = cg::remote_panels();
+    *PANEL_CACHE.lock() = Some((key, Instant::now(), panels.clone()));
+    panels
+}
+
 fn cached_remote_panels(list: &[Hit]) -> Vec<cg::WindowInfo> {
     let key = panel_keys(list);
     let now = Instant::now();
@@ -222,9 +230,7 @@ fn cached_remote_panels(list: &[Hit]) -> Vec<cg::WindowInfo> {
     {
         return entry.2.clone();
     }
-    let panels = cg::remote_panels();
-    *PANEL_CACHE.lock() = Some((key, Instant::now(), panels.clone()));
-    panels
+    fresh_remote_panels(list)
 }
 
 /// Windows input can reach, front to back. The desktop is left out on
@@ -336,4 +342,196 @@ pub(super) fn hits_fresh() -> Vec<Hit> {
     ));
     mark_panels(&mut list, &panels, popup_menu);
     list
+}
+
+/// Whether an exact-fit remote-panel host candidate (`Fit::Exact`) is confirmed
+/// NOT to be an AX-movable `AXWindow` in its host app's `AXWindows` (#694).
+///
+/// Fails open (`false`) when the AX probe timed out (`None`), missed an
+/// element's window ID (`incomplete`), or read `QuickRole::Window` /
+/// `QuickRole::Undescribed`, so a real document window whose frame and layer
+/// coincide with an unrelated remote panel is never excluded.
+fn is_unmovable_hosted_proxy(
+    host_window_id: u32,
+    quick: Option<&crate::mac::ax::QuickWindows>,
+) -> bool {
+    let Some(status) = quick else {
+        return false;
+    };
+    if let Some(window) = status.windows.iter().find(|w| w.id == host_window_id) {
+        return window.role == crate::mac::ax::QuickRole::Other;
+    }
+    !status.incomplete
+}
+
+/// On-screen host proxy window IDs backed by an exact-fit out-of-process
+/// remote view (`Fit::Exact`, such as `NSOpenPanel` / `NSSavePanel` drawn by
+/// `openAndSavePanelService.xpc`), whose host proxy Accessibility cannot move
+/// (#694). Excludes `Fit::Inset` popovers/panes embedded in movable windows and
+/// real `AXWindow` documents whose frame/layer coincide with a remote panel.
+pub(crate) fn hosted_panel_host_ids() -> std::collections::HashSet<u32> {
+    let candidates: Vec<(i32, u32)> = hits()
+        .into_iter()
+        .filter(|h| h.target != h.host && h.content.is_none())
+        .map(|h| (h.host.pid, h.host.window_id))
+        .collect();
+    if candidates.is_empty() {
+        return std::collections::HashSet::new();
+    }
+    let mut probed = std::collections::HashMap::<i32, Option<crate::mac::ax::QuickWindows>>::new();
+    candidates
+        .into_iter()
+        .filter(|&(pid, wid)| {
+            let status = probed
+                .entry(pid)
+                .or_insert_with(|| crate::mac::ax::windows_quick_status(pid));
+            is_unmovable_hosted_proxy(wid, status.as_ref())
+        })
+        .map(|(_, wid)| wid)
+        .collect()
+}
+
+/// Every remote view window `(remote_id, host_id, bounds)` owned by `pid`:
+/// paired host frames first, plus any unpaired off-screen remote panel windows
+/// of `pid` (such as a Go-to-Folder sub-sheet, #696).
+pub(super) fn remote_views_for(pid: i32, fresh: bool) -> Vec<(u32, u32, Rect)> {
+    let mut list = hits_on_screen();
+    let panels = if fresh {
+        fresh_remote_panels(&list)
+    } else {
+        cached_remote_panels(&list)
+    };
+    let popup_menu = i64::from(CGWindowLevelForKey(
+        CGWindowLevelKey::PopUpMenuWindowLevelKey,
+    ));
+    mark_panels(&mut list, &panels, popup_menu);
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for hit in &list {
+        if hit.target != hit.host && hit.target.pid == pid && seen.insert(hit.target.window_id) {
+            out.push((hit.target.window_id, hit.host.window_id, hit.bounds));
+        }
+    }
+    for panel in &panels {
+        if panel.target.pid == pid && seen.insert(panel.target.window_id) {
+            out.push((panel.target.window_id, panel.target.window_id, panel.bounds));
+        }
+    }
+    out
+}
+
+/// Global bounds of an off-screen remote view window `window_id`, when known.
+/// Refreshes the panel cache once if `window_id` is absent from the cached set.
+pub(super) fn remote_view_bounds(window_id: u32) -> Option<Rect> {
+    let list = hits_on_screen();
+    let find = |panels: Vec<cg::WindowInfo>| {
+        panels
+            .into_iter()
+            .find(|p| p.target.window_id == window_id)
+            .map(|p| p.bounds)
+    };
+    find(cached_remote_panels(&list)).or_else(|| find(fresh_remote_panels(&list)))
+}
+
+pub(super) fn keys_on_display(
+    list: &[Hit],
+    within: Rect,
+    focused: &Focus,
+    known: &[u32],
+) -> Result<Option<Hit>, Lost> {
+    choose_for_keys(list, within, focused, known, |host| {
+        crate::mac::windows::recorded_owner(host.window_id)
+            .is_some_and(|id| !within.intersects(&cg::display_bounds(id)))
+            || cg::routing_window_bounds(host).is_some_and(|f| !within.intersects(&f))
+    })
+}
+
+pub(super) fn choose_for_keys(
+    list: &[Hit],
+    within: Rect,
+    focused: &Focus,
+    known: &[u32],
+    off_display: impl FnOnce(WindowTarget) -> bool,
+) -> Result<Option<Hit>, Lost> {
+    let on = list
+        .iter()
+        .copied()
+        .filter(|h| h.layer == 0 && within.contains(h.bounds.mid()));
+    let cached = focused_hit(list, focused.target())
+        .filter(|h| matches!(focused, Focus::Window(w) if h.host.pid == w.host.pid));
+    let current = cached.filter(|h| within.intersects(&h.bounds));
+    let opened = current.and_then(|c| {
+        on.clone()
+            .find(|h| h.host.pid == c.host.pid && !known.contains(&h.host.window_id))
+    });
+    let elsewhere = current.is_none()
+        && (cached.is_some() || matches!(focused, Focus::Window(w) if off_display(w.host)));
+    keys_fallback(
+        focused,
+        opened.or(current),
+        elsewhere,
+        on.map(|h| (h.host.pid, h)),
+    )
+}
+
+pub(super) fn focused_hit(hits: &[Hit], focused: Option<WindowTarget>) -> Option<Hit> {
+    let focused = focused?;
+    let hit = hits
+        .iter()
+        .find(|h| h.host == focused || h.target == focused)?;
+    Some(match hit.content {
+        Some(_) if hit.target != focused => Hit {
+            target: hit.host,
+            content: None,
+            ..*hit
+        },
+        _ => *hit,
+    })
+}
+
+#[cfg(test)]
+mod hosted_proxy_tests {
+    use super::is_unmovable_hosted_proxy;
+    use crate::mac::ax::{QuickRole, QuickWindow, QuickWindows};
+
+    fn quick_window(id: u32, role: QuickRole) -> QuickWindow {
+        QuickWindow {
+            id,
+            frame: None,
+            described: role == QuickRole::Window,
+            role,
+        }
+    }
+
+    #[test]
+    fn excludes_confirmed_absent_or_non_window_host_proxies_and_preserves_real_documents() {
+        let complete_without_proxy = QuickWindows {
+            windows: vec![quick_window(10, QuickRole::Window)],
+            incomplete: false,
+        };
+        assert!(is_unmovable_hosted_proxy(99, Some(&complete_without_proxy)));
+        assert!(!is_unmovable_hosted_proxy(
+            10,
+            Some(&complete_without_proxy)
+        ));
+
+        let non_window_sheet = QuickWindows {
+            windows: vec![quick_window(99, QuickRole::Other)],
+            incomplete: false,
+        };
+        assert!(is_unmovable_hosted_proxy(99, Some(&non_window_sheet)));
+
+        let undescribed = QuickWindows {
+            windows: vec![quick_window(99, QuickRole::Undescribed)],
+            incomplete: false,
+        };
+        assert!(!is_unmovable_hosted_proxy(99, Some(&undescribed)));
+
+        let incomplete = QuickWindows {
+            windows: vec![quick_window(10, QuickRole::Window)],
+            incomplete: true,
+        };
+        assert!(!is_unmovable_hosted_proxy(99, Some(&incomplete)));
+        assert!(!is_unmovable_hosted_proxy(99, None));
+    }
 }

@@ -278,6 +278,104 @@ fn launch_output_says_where_the_window_is_and_never_sends_the_agent_to_the_user(
 }
 
 #[test]
+fn launch_output_does_not_loop_to_place_window_when_only_hosted_panel_exists() {
+    let on = json!([{
+        "display": "Agent Screen 1",
+        "holder": "review",
+        "hostedPanelsOnly": true
+    }]);
+    let away = launch_output(&json!({
+        "wasRunning": true,
+        "reason": "no_new_window",
+        "windowsOn": on
+    }));
+    assert_eq!(away["windowsOn"], on);
+    let note = away["note"].as_str().unwrap();
+    assert!(
+        note.contains("only open or save panels hosted out of process"),
+        "{note}"
+    );
+    assert!(note.contains("Agent Screen 1"), "{note}");
+    assert!(
+        note.contains("ask the user to review and dismiss them on that display"),
+        "{note}"
+    );
+    assert!(!note.contains("Call place_window"), "{note}");
+}
+
+#[test]
+fn launch_output_hosted_panels_note_handles_plural_and_foreign_holders() {
+    let note_for = |on: Value| {
+        launch_output(&json!({ "wasRunning": true, "reason": "no_new_window", "windowsOn": on }))
+            ["note"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    // Multiple Review Displays use plural wording and name the user.
+    let note = note_for(json!([
+        { "display": "Agent Screen 1", "holder": "review", "hostedPanelsOnly": true },
+        { "display": "Agent Screen 2", "holder": "review", "hostedPanelsOnly": true }
+    ]));
+    assert!(
+        note.contains("Agent Screen 1")
+            && note.contains("Agent Screen 2")
+            && note.contains("ask the user to review and dismiss them on those displays")
+            && !note.contains("that display")
+            && !note.contains("Call place_window"),
+        "{note}"
+    );
+
+    // Mixed review + own display separates agent dismissal from user review.
+    let own_and_review = note_for(json!([
+        { "display": "Agent Screen 1", "holder": "review", "hostedPanelsOnly": true },
+        { "display": "Agent Screen 2", "holder": "mine", "hostedPanelsOnly": true }
+    ]));
+    assert!(
+        own_and_review.contains("dismiss panels on your displays")
+            && own_and_review
+                .contains("ask the user to review and dismiss panels on ended displays")
+            && !own_and_review.contains("Call place_window"),
+        "{own_and_review}"
+    );
+
+    // Foreign session's display never tells the agent to dismiss it.
+    let foreign = note_for(json!([
+        { "display": "Agent Screen 2", "holder": "otherSession", "hostedPanelsOnly": true }
+    ]));
+    assert!(
+        foreign.contains("wait for the other agent session")
+            && !foreign.contains("dismiss")
+            && !foreign.contains("Call place_window"),
+        "{foreign}"
+    );
+
+    // Mixed foreign + review waits on the foreign session and asks the user for ended displays.
+    let mixed = note_for(json!([
+        { "display": "Agent Screen 1", "holder": "review", "hostedPanelsOnly": true },
+        { "display": "Agent Screen 2", "holder": "otherSession", "hostedPanelsOnly": true }
+    ]));
+    assert!(
+        mixed.contains("wait for the other agent session")
+            && mixed.contains("ask the user to review and dismiss panels on ended displays")
+            && !mixed.contains("Call place_window"),
+        "{mixed}"
+    );
+
+    // Unmanaged display notes that Agent Screen doesn't manage it and names the user.
+    let unmanaged = note_for(json!([
+        { "display": "Built-in Retina Display", "holder": "other", "hostedPanelsOnly": true }
+    ]));
+    assert!(
+        unmanaged.contains("doesn't manage")
+            && unmanaged.contains("ask the user to dismiss the panels on that display")
+            && !unmanaged.contains("Call place_window"),
+        "{unmanaged}"
+    );
+}
+
+#[test]
 fn launch_output_marks_a_shared_browser() {
     let placed = launch_output(&json!({ "window": { "windowId": 7 }, "wasRunning": true }));
     let shared = launch_output(&json!({

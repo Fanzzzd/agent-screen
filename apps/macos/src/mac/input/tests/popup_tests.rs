@@ -1,7 +1,7 @@
 use super::super::RealClickHit;
-use super::super::agent_keys::wait_typeahead;
 use super::super::click_target::{checked_click_hit, resolve_real_click};
 use super::super::drag::{foreign_recorded_top_window_in, resolve_drag_under};
+use super::super::popup_keys::wait_typeahead;
 use super::super::routing::{
     Hit, PANEL_CACHE_TTL, PanelCacheEntry, click_check_in, panel_cache_valid, panel_keys,
     resolve_menu_pids, topmost_hit_in,

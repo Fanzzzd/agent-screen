@@ -31,31 +31,83 @@ pub(crate) use actions_pointer::{click, click_unverified, set_press_check};
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Beside {
     pub target: WindowTarget,
-    /// The window that has focus, the user's.
+    /// The host app window that owns frontmost state and focus checks
+    /// (equals `target` for ordinary windows; differs for out-of-process
+    /// hosted panels such as `NSOpenPanel`, #696).
+    pub host: WindowTarget,
+    /// The window that has focus (either the user's window, or another window
+    /// on the agent's display when `on_agent_display` is true).
     pub focused: u32,
+    /// True when `focused` is another window on the same Agent Display while
+    /// the app also has a user window off-display (`#162` / `#696`).
+    pub on_agent_display: bool,
 }
 
-/// The state of `target`'s app, and its focused window when it is the
-/// front app.
-pub(crate) async fn front(target: WindowTarget, cx: &AsyncApp) -> (Front, Option<u32>) {
-    let pid = target.pid;
+impl Beside {
+    pub(crate) const fn users_window(target: WindowTarget, focused: u32) -> Self {
+        Self {
+            target,
+            host: target,
+            focused,
+            on_agent_display: false,
+        }
+    }
+
+    pub(crate) const fn agent_display(target: WindowTarget, focused: u32) -> Self {
+        Self {
+            target,
+            host: target,
+            focused,
+            on_agent_display: true,
+        }
+    }
+
+    pub(crate) const fn with_host(mut self, host: WindowTarget) -> Self {
+        self.host = host;
+        self
+    }
+}
+
+/// The state of `host`'s app, and its focused window when it is the
+/// front app. For an out-of-process hosted panel (`target.pid != host.pid`),
+/// classifies frontmost state by `host` and keeps multi-character stream
+/// protection whenever the host app also has a user window (#696).
+pub(crate) async fn front_for_host(
+    target: WindowTarget,
+    host: WindowTarget,
+    cx: &AsyncApp,
+) -> (Front, Option<u32>) {
+    let pid = host.pid;
     if crate::mac::input::front() != Some(pid) {
         return (Front::No, None);
     }
-    let window = target.window_id;
+    let is_remote = target.pid != host.pid;
+    let window = host.window_id;
     let focused = if beside::focus_forced_unknown() {
         None
     } else {
         off(cx, move || {
             ax::focused_window_id(pid).map(|focused| Focused {
                 window: focused,
-                on_target_display: focused != window && beside::on_display_of(window, focused),
+                on_target_display: (is_remote || focused != window)
+                    && beside::on_display_of(window, focused),
                 user_window: beside::user_window(pid),
             })
         })
         .await
     };
-    (Front::of(true, focused, window), focused.map(|f| f.window))
+    let front = if is_remote {
+        Front::of_remote(true, focused)
+    } else {
+        Front::of(true, focused, window)
+    };
+    (front, focused.map(|f| f.window))
+}
+
+/// The state of `target`'s app, and its focused window when it is the
+/// front app.
+pub(crate) async fn front(target: WindowTarget, cx: &AsyncApp) -> (Front, Option<u32>) {
+    front_for_host(target, target, cx).await
 }
 
 /// Test hook (`debugFocusUnknown`): the front app's focused window reads
@@ -73,7 +125,7 @@ struct Names {
 
 fn names(b: Beside) -> Names {
     let user = windows::find(b.focused);
-    let agent = windows::find(b.target.window_id);
+    let agent = windows::find(b.host.window_id).or_else(|| windows::find(b.target.window_id));
     let app = agent
         .as_ref()
         .or(user.as_ref())
@@ -81,7 +133,7 @@ fn names(b: Beside) -> Names {
     Names {
         app,
         user: title(user, b.focused),
-        agent: title(agent, b.target.window_id),
+        agent: title(agent, b.host.window_id),
     }
 }
 
@@ -113,8 +165,18 @@ const ROUTES: &str = "Beside the user's window, type puts text into the field yo
 /// Keys that can't go in beside the user's window.
 pub(crate) fn refusal(b: Beside, what: &str) -> ControlError {
     let n = names(b);
+    if b.on_agent_display {
+        return blocked(
+            b.host,
+            format!(
+                "{app} is the user's front app and has another window on the user's screen while {focused} has focus on your display, so {what} was not posted as a key stream and nothing reached either window. Press a single key without repeat, use act_on_element, or wait until the user switches to another app. Agent Screen won't switch it for them.",
+                app = n.app,
+                focused = n.user,
+            ),
+        );
+    }
     blocked(
-        b.target,
+        b.host,
         format!(
             "{app} is the user's front app with their window {user} focused, not your window {agent}. Keys posted to {app} reach {user}, so {what} was not sent, and nothing reached either window. {ROUTES}",
             app = n.app,
@@ -268,7 +330,7 @@ struct Shared {
 async fn shared(target: WindowTarget, cx: &AsyncApp) -> Option<Shared> {
     match front(target, cx).await {
         (Front::OtherFocused, Some(focused)) => {
-            let n = names(Beside { target, focused });
+            let n = names(Beside::users_window(target, focused));
             Some(Shared {
                 lead: format!(
                     "{} is the user's front app with their window {} focused",
@@ -392,7 +454,7 @@ pub(crate) async fn posted_press_allowed(
         return Ok(());
     };
     match front(target, cx).await {
-        (Front::No | Front::TargetFocused, _) => Ok(()),
+        (Front::No | Front::TargetFocused | Front::AgentDisplayFocused, _) => Ok(()),
         // All the app's windows on Agent Displays: none of the user's can
         // have focus, as in a Java app that never says which one does.
         (Front::FocusUnknown, _) if !user_window(target.pid, cx).await => Ok(()),
@@ -400,7 +462,7 @@ pub(crate) async fn posted_press_allowed(
         // in the Input Queue (`super::front_queue`); a drag or button
         // press doesn't, and answers `failed`.
         (Front::OtherFocused, Some(focused)) => {
-            let n = names(Beside { target, focused });
+            let n = names(Beside::users_window(target, focused));
             Err(blocked(
                 target,
                 format!(
@@ -455,7 +517,7 @@ pub(crate) async fn unlisted_press(target: WindowTarget, cx: &AsyncApp) -> Contr
     let none = "the element lists no accessibility press, as a page element in Dia doesn't, so an accessibility press would do nothing";
     match front(target, cx).await {
         (Front::OtherFocused, Some(focused)) => {
-            let n = names(Beside { target, focused });
+            let n = names(Beside::users_window(target, focused));
             blocked(
                 target,
                 format!(
