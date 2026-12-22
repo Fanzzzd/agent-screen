@@ -504,7 +504,7 @@ jobs:
             --notes-file "$RUNNER_TEMP/notes.md"
 
           gh release view nightly --json assets --jq '.assets[].name' |
-            .github/scripts/nightly-expired.sh "$RUN" |
+            .github/scripts/nightly-expired.sh "$VERSION" |
             while IFS= read -r old; do
               gh release delete-asset nightly "$old" --yes
             done
