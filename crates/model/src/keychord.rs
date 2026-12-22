@@ -110,10 +110,43 @@ fn modifier(name: &str) -> Option<(SetModifier, u16)> {
     })
 }
 
+const FUNCTION_KEYS: [u16; 20] = [
+    122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 64, 79, 80, 90,
+];
+
+/// Whether a chord may show another view: Return, Escape, Tab, a vertical
+/// arrow or page key, a function key, or a shortcut. Typing, deleting,
+/// moving the caret along its line and the clipboard keep the view.
+pub fn navigates(chord: KeyChord) -> bool {
+    let Modifiers {
+        control,
+        shift,
+        alt,
+        command,
+        ..
+    } = chord.modifiers;
+    match chord.code {
+        // Return, Tab, Escape, keypad Enter, Help, the page keys, Down, Up
+        36 | 48 | 53 | 76 | 114 | 116 | 121 | 125 | 126 => true,
+        // A modifier or Caps Lock by itself
+        55..=59 | 63 => false,
+        code if FUNCTION_KEYS.contains(&code) => true,
+        // Select All, Cut, Copy; Paste, also as plain text
+        0 | 7 | 8 if command => control || shift || alt,
+        9 if command => control,
+        _ if command => true,
+        // The text system's caret and delete keys: a, d, f, h, b, e, y, t, k
+        0 | 2 | 3 | 4 | 11 | 14 | 16 | 17 | 40 if control => false,
+        _ => control,
+    }
+}
+
+/// Whether typing `text` presses a key that navigates.
+pub fn text_navigates(text: &str) -> bool {
+    text.contains(['\n', '\r', '\t', '\u{1b}'])
+}
+
 fn key_code(name: &str) -> Option<u16> {
-    const FUNCTION_KEYS: [u16; 20] = [
-        122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 64, 79, 80, 90,
-    ];
     if let Some(n) = name.strip_prefix('f').and_then(|n| n.parse::<usize>().ok()) {
         return FUNCTION_KEYS.get(n.checked_sub(1)?).copied();
     }
@@ -284,5 +317,97 @@ mod tests {
             KeyChord::parse("f21"),
             Err(ParseError::UnknownKey("f21".into()))
         );
+    }
+
+    #[test]
+    fn keys_that_may_show_another_view_navigate() {
+        for keys in [
+            "Return",
+            "kp_enter",
+            "shift+Return",
+            "alt+Return",
+            "Escape",
+            "Tab",
+            "shift+Tab",
+            "ctrl+Tab",
+            "Up",
+            "Down",
+            "alt+Up",
+            "shift+Down",
+            "Page_Up",
+            "Page_Down",
+            "F5",
+            "F13",
+            "Help",
+            "cmd+Return",
+            "cmd+k",
+            "cmd+1",
+            "cmd+z",
+            "cmd+w",
+            "cmd+Left",
+            "cmd+BackSpace",
+            "cmd+bracketleft",
+            "cmd+space",
+            "cmd+shift+c",
+            "cmd+alt+x",
+            "cmd+ctrl+v",
+            "cmd+shift+a",
+            "ctrl+n",
+            "ctrl+p",
+            "ctrl+v",
+            "ctrl+c",
+            "ctrl+Left",
+            "ctrl+space",
+            "ctrl+cmd+a",
+        ] {
+            assert!(navigates(KeyChord::parse(keys).unwrap()), "{keys}");
+        }
+    }
+
+    #[test]
+    fn typing_the_caret_and_the_clipboard_keep_the_view() {
+        for keys in [
+            "a",
+            "A",
+            "5",
+            "space",
+            "plus",
+            "alt+e",
+            "BackSpace",
+            "Delete",
+            "alt+BackSpace",
+            "Left",
+            "Right",
+            "shift+Right",
+            "alt+Left",
+            "Home",
+            "End",
+            "shift+End",
+            "cmd+a",
+            "cmd+c",
+            "cmd+x",
+            "cmd+v",
+            "cmd+shift+v",
+            "cmd+shift+alt+v",
+            "ctrl+a",
+            "ctrl+e",
+            "ctrl+k",
+            "ctrl+h",
+            "shift",
+            "cmd",
+            "ctrl+shift",
+            "caps_lock",
+            "fn",
+        ] {
+            assert!(!navigates(KeyChord::parse(keys).unwrap()), "{keys}");
+        }
+    }
+
+    #[test]
+    fn typed_text_navigates_with_return_tab_or_escape() {
+        for text in ["hi\n", "hi\r", "a\tb", "\u{1b}"] {
+            assert!(text_navigates(text), "{text:?}");
+        }
+        assert!(!text_navigates("hi there, 你好"));
     }
 }

@@ -32,6 +32,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
         "apps/macos/src/core/autonomy.rs",
         &[Autonomy, Takeover, WindowAccess, InputQueue],
     ),
+    ("apps/macos/src/core/elements.rs", &[Elements, AgentInput]),
     (
         "apps/macos/src/core/handover.rs",
         &[WindowAccess, Windows, Takeover],
@@ -426,6 +427,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/menu_press.rs", &[Elements, InputQueue]),
     ("crates/model/src/new_window/**", &[Windows]),
     ("crates/model/src/numbers.rs", &[Elements]),
+    ("crates/model/src/numbers/**", &[Elements]),
     ("crates/model/src/open_menu.rs", &[Elements, AgentInput]),
     ("crates/model/src/peek.rs", &[Peek]),
     ("crates/model/src/phone/**", &[Phones]),

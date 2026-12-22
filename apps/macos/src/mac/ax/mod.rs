@@ -6,6 +6,7 @@ mod focus;
 mod guarded;
 mod menu_path;
 mod menus;
+mod named;
 mod placement;
 #[cfg(test)]
 mod tests;
@@ -39,6 +40,9 @@ pub(crate) use menus::{
     NewWindow, cancel_menu_at, dock_app_at, menu_items, press_menu_item_at, press_new_window_with,
     press_reopen_item,
 };
+pub(crate) use named::{Named, Unfit};
+#[cfg(test)]
+pub(crate) use named::{chat_field, chat_field_here};
 pub(crate) use placement::{
     MoveAllOutcome, MoveError, ReparkMoveError, element_return_size, lock_shield_error_message,
     move_all_into_if, move_element_into_if, move_into, move_into_if, move_selected_into_if,
@@ -57,8 +61,8 @@ pub(crate) use tree::{
 #[cfg(test)]
 pub(crate) use window::QuickWindow;
 pub(crate) use window::{
-    QuickRole, QuickWindows, belongs, close, document_path, frame, has_sheet, host_window_element,
-    host_window_target, in_title_strip, in_window, is_main, is_minimized,
+    Belongs, QuickRole, QuickWindows, belongs, close, document_path, frame, has_sheet,
+    host_window_element, host_window_target, in_title_strip, in_window, is_main, is_minimized,
     is_minimized_or_fullscreen, is_standard_window, make_main, make_main_if, minimize,
     on_title_bar, set_minimized, set_minimized_if, set_position, set_size, show_app, show_app_if,
     title_bar_element, window_element, window_is_standard, window_of, window_or_sheet,

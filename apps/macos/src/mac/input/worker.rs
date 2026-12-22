@@ -1,7 +1,7 @@
 use super::held_chord::HeldKey;
 use super::routing::{Hit, hits, topmost_hit_in};
 use super::stamping::stamp_routing;
-use super::{Button, Refused, SSEventSetIntegerField};
+use super::{Admit, Button, Refused, SSEventSetIntegerField};
 use crate::model::WindowTarget;
 use agent_screen_model::key_window::{Focus, Lost};
 use objc2_core_foundation::{CFRetained, CGPoint};
@@ -72,6 +72,9 @@ pub(super) struct Worker {
     /// For an agent's click on an element (`Forwarder::click_in`): check
     /// the user's focus again as the press goes out.
     pub(super) check_front: bool,
+    /// For an agent's click on a numbered element: the last look at it,
+    /// which holds the press back unless it still is what the agent saw.
+    pub(super) admit: Option<Admit>,
     /// The window whose app's user window took focus as a click checked for
     /// it was about to go out, so nothing was sent.
     pub(super) front_took: Option<WindowTarget>,
@@ -112,6 +115,7 @@ impl Worker {
             cache: None,
             expect: None,
             check_front: false,
+            admit: None,
             aim: None,
             closed: false,
             front_took: None,

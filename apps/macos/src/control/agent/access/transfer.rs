@@ -245,6 +245,7 @@ impl Xfer<'_> {
         if from_same_lt {
             release_hold_on(from, w);
             let stopped = core.update(cx, |c, cx| {
+                c.window_left(from, w);
                 let stopped = if c
                     .displays
                     .get(from)

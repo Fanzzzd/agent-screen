@@ -24,7 +24,8 @@ use crate::core::Core;
 use crate::mac::devtools::Route;
 use crate::mac::windows::Grab;
 use crate::mac::{cg, devtools};
-use crate::model::{DEFAULT_SIZE, DisplayId, Rect, WindowTarget, shot_scale};
+use crate::model::{DEFAULT_SIZE, DisplayId, Rect, WindowId, WindowTarget, shot_scale};
+use crate::numbers::{Delivery, Sent};
 use agent_screen_model::{held, real_click};
 use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
@@ -42,12 +43,14 @@ pub(super) enum Arm {
     Early(Reply),
 }
 
-/// Run a queued click, key or type call again (`front_queue`).
+/// Run a queued click, key or type call again (`front_queue`): a click for
+/// an element action only while `named` still is what the agent saw.
 pub(in crate::control) async fn replay(
     core: &Entity<Core>,
     connection: u64,
     method: agent_screen_model::input_queue::FrontMethod,
     p: &Args<'_>,
+    named: Option<crate::mac::ax::Named>,
     cx: &mut AsyncApp,
 ) -> Reply {
     use agent_screen_model::input_queue::FrontMethod;
@@ -61,7 +64,7 @@ pub(in crate::control) async fn replay(
     // its error says otherwise.
     let arm = match method {
         // Boxed: a click with real_input waits in the Input Queue too.
-        FrontMethod::Click => Box::pin(click_action(core, connection, p, cx)).await,
+        FrontMethod::Click => Box::pin(click_action(core, connection, p, named, cx)).await,
         FrontMethod::Type => Box::pin(type_action(core, connection, p, cx)).await,
         FrontMethod::Key => Box::pin(key_action(core, connection, p, cx)).await,
     };
@@ -612,6 +615,47 @@ pub(super) async fn cursor_position(
     })
 }
 
+/// Tell display `id`'s numbered elements what an action sent, and which
+/// window its click hit. An error counts as sent unless it says nothing
+/// went out.
+pub(super) fn note_sent<T>(
+    core: &Entity<Core>,
+    id: DisplayId,
+    ended: &Result<T, ControlError>,
+    what: Option<Sent>,
+    hit: Option<WindowId>,
+    cx: &mut AsyncApp,
+) {
+    if let Some(what) = what.filter(|_| went_out(ended)) {
+        core.update(cx, |c, _| c.note_sent(id, what, hit));
+    }
+}
+
+/// Held while input that sends `what` goes out, until `note_sent`: nothing
+/// acts on the view it may leave in between.
+pub(super) fn going_out(
+    core: &Entity<Core>,
+    id: DisplayId,
+    what: Option<Sent>,
+    cx: &mut AsyncApp,
+) -> Option<Delivery> {
+    what.filter(|what| *what != Sent::Scroll)
+        .map(|_| core.update(cx, |c, _| c.navigating(id)))
+}
+
+fn went_out<T>(ended: &Result<T, ControlError>) -> bool {
+    !matches!(ended, Err(e) if e.sent == Some(false))
+}
+
+#[test]
+fn only_an_error_that_says_so_sent_nothing() {
+    let failed = || ControlError::failed("why");
+    assert!(went_out(&Ok(())));
+    assert!(went_out::<()>(&Err(failed())));
+    assert!(went_out::<()>(&Err(failed().with_sent(true))));
+    assert!(!went_out::<()>(&Err(failed().before_input())));
+}
+
 pub(super) async fn scroll(
     core: &Entity<Core>,
     connection: u64,
@@ -652,10 +696,13 @@ pub(super) async fn scroll(
     }
     guard_agent_point(core, id, point, cx).await?;
     let forwarder = show_pointer(core, id, point, false, cx);
-    forwarder
+    let scrolled = forwarder
         .wheel(point, delta, modifiers)
         .await
-        .map_err(|stopped| stopped_input(id, "the scroll", stopped.sent))?;
+        .map_err(|stopped| stopped_input(id, "the scroll", stopped.sent));
+    let what = (!matches!(scrolled, Ok(false))).then_some(Sent::Scroll);
+    note_sent(core, id, &scrolled, what, None, cx);
+    scrolled?;
     if let Some(busy) = app_busy(core, &forwarder, cx).await {
         return Err(busy);
     }

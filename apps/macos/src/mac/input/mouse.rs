@@ -251,6 +251,13 @@ impl Worker {
             self.front_took = Some(hit.host);
             return false;
         }
+        if self.admit.as_ref().is_some_and(|admit| !admit()) {
+            tracing::info!(
+                "input: press at {at:?}: the element may show another view; nothing sent"
+            );
+            self.moved = true;
+            return false;
+        }
         true
     }
 

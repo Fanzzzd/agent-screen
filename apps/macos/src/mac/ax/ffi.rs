@@ -5,6 +5,7 @@ use super::menus::MENU_NAMES;
 use super::tree::web_area;
 use super::window::window_element;
 use crate::model::WindowTarget;
+use crate::numbers::Face;
 use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{CFArray, CFBoolean, CFNull, CFRetained, CFString, CFType};
 use std::ffi::c_void;
@@ -169,6 +170,53 @@ pub(super) fn string_from_slot(value: &CFType) -> Result<Option<String>, AXError
         .downcast_ref::<CFString>()
         .map(|s| Some(s.to_string()))
         .ok_or(AXError::Failure)
+}
+
+/// An element's face from its `FACE_NAMES` values, in that order: None where
+/// the app gives no role. An attribute the app has not, or has as another
+/// type, leaves its part out; one the app failed to answer is the error, as
+/// the face without it could be another element's.
+pub(super) fn face_from(values: [&CFType; 4]) -> Result<Option<Face>, AXError> {
+    let text = |value: &CFType| match ax_value_error(value) {
+        None | Some(AXError::AttributeUnsupported | AXError::NoValue) => {
+            Ok(value.downcast_ref::<CFString>().map(ToString::to_string))
+        }
+        Some(why) => Err(why),
+    };
+    let [role, subrole, title, description] = values.map(text);
+    let (subrole, title, description) = (subrole?, title?, description?);
+    Ok(role?.map(|role| Face::new(role, subrole, title.as_deref(), description.as_deref())))
+}
+
+#[test]
+fn a_failed_read_gives_no_face_and_a_missing_attribute_a_smaller_one() {
+    let error = |mut why: AXError| {
+        // SAFETY: `why` is a live `AXError`, the type `AXValueType::AXError` names.
+        unsafe {
+            AXValue::new(
+                AXValueType::AXError,
+                NonNull::from(&mut why).cast::<c_void>(),
+            )
+        }
+        .expect("an AXValue of an error")
+    };
+    let (role, title) = (CFString::from_str("AXButton"), CFString::from_str("Send"));
+    let absent = error(AXError::NoValue);
+    let unsupported = error(AXError::AttributeUnsupported);
+    let failed = error(AXError::CannotComplete);
+    assert_eq!(
+        face_from([&role, &unsupported, &title, &absent]),
+        Ok(Some(Face::new("AXButton", None, Some("Send"), None)))
+    );
+    assert_eq!(face_from([&absent, &absent, &title, &absent]), Ok(None));
+    for values in [
+        [&*role as &CFType, &absent, &failed, &absent],
+        [&role, &failed, &title, &absent],
+        [&role, &absent, &title, &failed],
+        [&failed, &absent, &title, &absent],
+    ] {
+        assert_eq!(face_from(values), Err(AXError::CannotComplete));
+    }
 }
 
 pub(crate) fn string_attribute(element: &AXUIElement, name: &str) -> Option<String> {
@@ -543,7 +591,14 @@ impl Budget {
 
 pub(super) const ITEM_NAMES: [&str; 4] = ["AXRole", "AXValue", "AXTitle", "AXChildren"];
 pub(super) const CURSOR_NAMES: [&str; 3] = ["AXRole", "AXPosition", "AXSize"];
-pub(super) const BELONGS_NAMES: [&str; 2] = ["AXRole", "AXWindow"];
+pub(super) const FACE_NAMES: [&str; 4] = ["AXRole", "AXSubrole", "AXTitle", "AXDescription"];
+pub(super) const BELONGS_NAMES: [&str; 5] = [
+    "AXRole",
+    "AXSubrole",
+    "AXTitle",
+    "AXDescription",
+    "AXWindow",
+];
 pub(super) const NEW_WINDOW_NAMES: [&str; 4] = [
     "AXTitle",
     "AXChildren",
@@ -617,6 +672,7 @@ thread_local! {
     pub(super) static ITEM_NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&ITEM_NAMES);
     pub(super) static CURSOR_NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&CURSOR_NAMES);
     pub(super) static BELONGS_NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&BELONGS_NAMES);
+    pub(super) static FACE_NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&FACE_NAMES);
     pub(super) static NEW_WINDOW_NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&NEW_WINDOW_NAMES);
     pub(super) static DOCK_NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&DOCK_NAMES);
 }

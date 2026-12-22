@@ -8,7 +8,7 @@ use super::forwarder::Forwarder;
 use super::stamping::{deliver_guarded, post_now, unicode_key_events};
 use super::worker::Worker;
 use super::{
-    FrontState, PopupTyped, app_or_host_front_cached, app_or_host_front_live,
+    Admit, FrontState, PopupTyped, app_or_host_front_cached, app_or_host_front_live,
     app_or_host_front_state,
 };
 use crate::mac::ax::Sendable;
@@ -189,6 +189,7 @@ impl Button {
         w: &mut Worker,
         gate: PostGate,
         stopped: &AtomicBool,
+        admit: &Admit,
     ) -> Result<Instant, PopupTyped> {
         let target = self.target;
         let is_stopped = || stopped.load(Ordering::Relaxed);
@@ -210,6 +211,10 @@ impl Button {
         }
         if !self.placed() {
             return Err(PopupTyped::Gone);
+        }
+        // Before the focus write, and after every wait above.
+        if !admit() {
+            return Err(PopupTyped::Stopped(0));
         }
         w.refused = None;
         prepare_popup_with(
@@ -400,6 +405,7 @@ impl Forwarder {
         element: Sendable,
         keys: String,
         within: Rect,
+        admit: Admit,
     ) -> PopupTyped {
         if keys.contains(char::is_whitespace) || keys.is_empty() {
             return PopupTyped::Spaced;
@@ -412,7 +418,8 @@ impl Forwarder {
             let Some(gate) = popup_gate(button.front()) else {
                 return PopupTyped::Regate(0);
             };
-            match button.ready(w, gate, &stopped) {
+            match button.ready(w, gate, &stopped, &admit) {
+                Ok(_) if !admit() => PopupTyped::Stopped(0),
                 Ok(asked) => {
                     button.type_keys(w, &keys, gate, asked, &|| stopped.load(Ordering::Relaxed))
                 }

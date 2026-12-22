@@ -2,6 +2,7 @@
 //! handles, input queues and the latest element trees.
 
 mod autonomy;
+mod elements;
 mod handover;
 pub(crate) mod hooks;
 mod launch;
@@ -26,7 +27,7 @@ use crate::mac::display::{self, VirtualDisplay};
 use crate::mac::input::Forwarder;
 use crate::mac::windows;
 use crate::model::{DisplayId, Displays, WindowId};
-use crate::numbers::Numbers;
+use crate::numbers::{Numbers, Traffic};
 use agent_screen_model::arrangement::OldSide;
 use agent_screen_model::budget::{ColorState, Holds, Keeper, Keeps, MadeLimit, Making, Room};
 use agent_screen_model::phone::{PhoneId, PhoneInfo, Phones};
@@ -133,6 +134,7 @@ pub(crate) struct Core {
     /// The numbered elements of each window an agent has looked at, by
     /// display. Dropped with the display.
     pub elements: FxHashMap<(DisplayId, WindowId), Numbers<ax::Element>>,
+    traffic: FxHashMap<DisplayId, Traffic>,
     /// Connections that have closed. A request from one can still be queued
     /// behind its close, and must not create a display nobody owns.
     pub closed: FxHashSet<u64>,
@@ -272,6 +274,7 @@ impl Core {
             forwarders: FxHashMap::default(),
             live_flags: FxHashMap::default(),
             elements: FxHashMap::default(),
+            traffic: FxHashMap::default(),
             closed: FxHashSet::default(),
             closed_order: std::collections::VecDeque::new(),
             sessions: FxHashMap::default(),

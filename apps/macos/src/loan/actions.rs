@@ -1,4 +1,4 @@
-use super::{LoanAuth, check_containment};
+use super::{EXPIRED_ELEMENT, LoanAuth, check_containment, take_direct_element, unfit};
 use crate::mac::real_input::{self, Outcome};
 use crate::mac::{ax, cg, input, screenshot, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
@@ -114,6 +114,19 @@ pub(super) fn execute_click(
     if !input::aimed_press_reaches(click.aim, click.at) {
         return Outcome::Refused(AIM_GONE);
     }
+    let named = match click.named.map(take_direct_element) {
+        Some(None) => return Outcome::Refused(EXPIRED_ELEMENT),
+        named => named.flatten(),
+    };
+    // Looked at last before each step up to the press, whose own effects
+    // on the view don't count.
+    let element_unfit = || {
+        let looked = named.as_ref()?.look(Some(click.at));
+        looked.err().map(unfit)
+    };
+    if let Some(why) = element_unfit() {
+        return Outcome::Refused(why);
+    }
     let Some(window) = windows::on_display(display)
         .into_iter()
         .find(|w| w.target == click.target)
@@ -169,6 +182,7 @@ pub(super) fn execute_click(
             loan: || check_containment(display, area, auth, || None),
             veto: |before_right_down: Option<&[Listed]>| {
                 click_veto(click, user_allowed, before_right_down)
+                    .or_else(|| before_right_down.is_none().then(&element_unfit).flatten())
             },
         },
         || element_kept("as its window came forward"),

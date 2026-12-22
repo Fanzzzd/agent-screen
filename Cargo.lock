@@ -254,6 +254,7 @@ dependencies = [
  "futures-channel",
  "hex",
  "insta",
+ "once_cell",
  "pretty_assertions",
  "proptest",
  "rustc-hash 2.1.3",

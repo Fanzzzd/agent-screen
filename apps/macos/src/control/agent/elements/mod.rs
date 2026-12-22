@@ -2,10 +2,14 @@
 
 pub(super) mod act;
 mod insert_text;
+mod join;
+pub(super) mod stale;
 mod values_adapter;
 pub(super) mod watch;
 
 use self::act::{ELECTRON_MENU_NOTE, VS_CODE_MENU_NOTE, act, menu_bar_items};
+use self::join::{Asked, RIGHT_CLICK};
+use self::stale::{Gate, numbered_element, read_root};
 use super::displays::lifetime::{display, input_display};
 use super::input::keyboard::app_turn;
 use super::input::{Arm, guard_prompt_window};
@@ -17,7 +21,6 @@ use super::user_display::{
 };
 use super::windows::strays::add_strayed;
 use super::{Args, Params, reply};
-use crate::control::server::cast;
 use crate::control::server::{ControlError, Reply};
 use crate::control::{off, shared_app};
 use crate::core::Core;
@@ -57,6 +60,7 @@ pub(super) async fn window_state_action(
     // Walk the accessibility tree and capture the window picture in
     // parallel: both are read-only and run on background threads.
     let started = Instant::now();
+    let epoch = core.update(cx, |c, _| c.numbers(id, target.window_id).epoch());
     let walk_task = cx.background_executor().spawn(async move {
         let res = ax::snapshot(target, origin, scale, root.map(|r| r.0), scope.max_depth);
         (res, started.elapsed())
@@ -76,7 +80,7 @@ pub(super) async fn window_state_action(
     };
     // The window is there, so this isn't `not_found`, which
     // reads as closed: the app is busy, or AX is off.
-    let snapshot = snapshot.map_err(|error| match error {
+    let mut snapshot = snapshot.map_err(|error| match error {
         ax::SnapshotError::WindowUnavailable => ControlError::failed(
             "the app didn't answer accessibility in time, or Accessibility isn't granted; call get_window_state again",
         ),
@@ -90,17 +94,16 @@ pub(super) async fn window_state_action(
     if binding.kind == crate::model::DisplayKind::User {
         verify_user_display_window_read(core, &binding, target, cx).await?;
     }
-    let tree = core.update(cx, |c, _| {
-        let numbers = c.elements.entry((id, window.target.window_id)).or_default();
-        numbers::relabel(
-            &snapshot.tree,
-            &numbers.refresh(snapshot.elements, complete),
-        )
-    });
     let mut result = match shot {
         Some(shot) => shot.map_err(ControlError::failed)?.into_json(),
         None => json!({}),
     };
+    let tree = core.update(cx, |c, _| {
+        let numbers = c.numbers(id, target.window_id);
+        let given = numbers.refresh(std::mem::take(&mut snapshot.elements), complete);
+        numbers.saw(&snapshot.shown(&given), snapshot.title.as_deref(), epoch);
+        numbers::relabel(&snapshot.tree, &given)
+    });
     tracing::debug!(
         "windowState {}: {count} elements in {} ms, picture by {} ms",
         target.window_id,
@@ -167,6 +170,7 @@ pub(super) async fn element_action(
     // handle instead of letting a later lookup fabricate a fresh unstopped one.
     let binding = display_binding(core, id, cx);
     let forwarder = core.update(cx, |c, _| c.forwarder(id));
+    let epoch = forwarder.takeover_epoch();
     let window = window_on(core, id, p, cx).await?;
     // A User Display checks macOS prompts before each action fires instead
     // (ADR 0032); the prompt is already on the user's screen.
@@ -184,7 +188,18 @@ pub(super) async fn element_action(
         action,
         value: body_value,
     } = super::wire::element_action_body(p)?;
-    let element = numbered_element(core, id, window.target, index, cx).await?;
+    let asked = Asked {
+        window: window.target.window_id,
+        index,
+        action: &action,
+        value: body_value.as_deref(),
+        real_input: matches!(super::wire::real_input_param(p, &action), Ok(Some(true))),
+    };
+    if let Some(reply) = asked.rejoin(core, connection, &binding, p, cx).await {
+        return Ok(Arm::Early(reply));
+    }
+    let named = numbered_element(core, id, window.target, index, cx).await?;
+    let element = named.element();
     if binding.kind == crate::model::DisplayKind::User {
         live_user_display_guard(core, &binding, cx)?;
         return Ok(Arm::Early(
@@ -194,9 +209,8 @@ pub(super) async fn element_action(
                 &binding,
                 p,
                 window.target,
-                cast::id64(index),
                 &action,
-                &element,
+                &named,
                 body_value,
                 cx,
             )
@@ -206,7 +220,7 @@ pub(super) async fn element_action(
     // A menu bar title lists its items rather than opening a menu
     // on the user's own menu bar.
     if matches!(action.as_str(), "press" | "click" | "show_menu")
-        && let Some(out) = menu_bar_items(core, id, window.target, &element, cx).await
+        && let Some(out) = menu_bar_items(core, id, window.target, element, cx).await
     {
         return Ok(Arm::Early(reply(out)));
     }
@@ -217,7 +231,7 @@ pub(super) async fn element_action(
         return Err(refusal);
     }
     if action == "read_text" {
-        return Ok(Arm::Early(read_text(&element, cx).await));
+        return Ok(Arm::Early(read_text(element, cx).await));
     }
     // Electron takes a menu item pressed through accessibility for
     // its shortcut: AppKit runs the press with no current event, and
@@ -233,115 +247,20 @@ pub(super) async fn element_action(
         id,
         p,
         target: window.target,
-        element: &element,
+        named: &named,
         real_input,
     };
-    let (menu_item, opens_menu, menu_note) = match menu.route(&action, &binding, cx).await? {
+    let menu_press = match menu.route(&action, &binding, cx).await? {
         ControlFlow::Break(arm) => return Ok(arm),
-        ControlFlow::Continue(m) => (m.item, m.opens_menu, m.note),
+        ControlFlow::Continue(press) => press,
     };
     // A menu bar command acts on the app's key window, the user's
     // while they work in another window of it (#110).
     if let Some(refusal) = shared_app::menu_bar_refusal(window.target, &action, &item, cx).await {
         return Err(refusal);
     }
-    // Held through the press and the focus after it: another session's
-    // keys or click can't move the app's key window in between.
-    let menu_turn = if menu_item {
-        Some(app_turn(core, id, window.target.pid, What::Menu, cx).await?)
-    } else {
-        None
-    };
-    before_action(id, window.target, &action, &forwarder, cx).await?;
-    let action_note = match act(
-        core,
-        id,
-        window.target,
-        &action,
-        opens_menu,
-        &element,
-        body_value,
-        forwarder.clone(),
-        cx,
-    )
-    .await
-    {
-        // Only the user's front app refused it, before anything was sent:
-        // it waits in the Input Queue as a click at the element's center
-        // (#219). Element numbers go stale, so the click holds a point.
-        Err(e) if e.code == "front_blocked" => {
-            drop(menu_turn);
-            return menu.queue_blocked_click(&action, e, cx).await;
-        }
-        other => other?,
-    };
-    // Typing after focusing a field, or pressing in a window, goes
-    // to that window, as it would after a click there.
-    if matches!(action.as_str(), "focus" | "set_value" | "press") && !forwarder.agent_stopped() {
-        forwarder.focus(window.target).await;
-    }
-    drop(menu_turn);
-    if forwarder.agent_stopped() {
-        return Err(ControlError::takeover(format!(
-            "the user took over display {id} during {action}, and nothing more was sent; the action may already have taken effect. Call wait_for_control to wait until they hand it back."
-        )));
-    }
-    if let Some(note) = menu_note.map(String::from).or(action_note) {
-        return Ok(Arm::Early(reply(json!({ "note": note }))));
-    }
-    Ok(Arm::Finish(Ok(json!({}))))
-}
-
-/// Look up a numbered element without clamping negative indices onto element `0`.
-pub(super) fn lookup_numbered<T: Clone + Eq + std::hash::Hash>(
-    numbers: &numbers::Numbers<T>,
-    index: i64,
-) -> (Option<T>, bool) {
-    usize::try_from(index).ok().map_or((None, false), |idx| {
-        (numbers.get(idx).cloned(), numbers.issued(idx))
-    })
-}
-
-async fn numbered_element(
-    core: &Entity<Core>,
-    id: DisplayId,
-    target: WindowTarget,
-    index: i64,
-    cx: &mut AsyncApp,
-) -> Result<ax::Element, ControlError> {
-    let element = core.read_with(cx, |c, _| {
-        c.elements
-            .get(&(id, target.window_id))
-            .map(|n| lookup_numbered(n, index))
-    });
-    let element = match element {
-        None => {
-            return Err(ControlError::invalid(
-                "call get_window_state for this window first",
-            ));
-        }
-        Some((None, true)) => {
-            return Err(ControlError::not_found(format!(
-                "element {index} is no longer in the window; call get_window_state again"
-            )));
-        }
-        Some((None, false)) => {
-            return Err(ControlError::not_found(format!(
-                "no element {index}; call get_window_state again"
-            )));
-        }
-        Some((Some(element), _)) => element,
-    };
-    let current = ax::Sendable(element.clone());
-    match off(cx, move || ax::belongs(current.get(), target, true)).await {
-        Some(true) => Ok(element),
-        Some(false) => Err(ControlError::not_found(format!(
-            "element {index} is no longer in this window; call get_window_state again"
-        ))),
-        None => Err(ControlError::failed(
-            "the app didn't answer accessibility in time; it may be busy. Nothing was done; try again shortly",
-        )),
-    }
+    menu.run(&action, body_value, menu_press, (&forwarder, epoch), cx)
+        .await
 }
 
 pub(super) async fn read_element_text(
@@ -411,7 +330,7 @@ struct MenuAsk<'a> {
     id: DisplayId,
     p: &'a Args<'a>,
     target: WindowTarget,
-    element: &'a ax::Element,
+    named: &'a ax::Named,
     real_input: Option<bool>,
 }
 
@@ -422,6 +341,64 @@ struct MenuPress {
     opens_menu: bool,
     /// What the agent hears about Electron menus.
     note: Option<&'static str>,
+}
+
+impl MenuAsk<'_> {
+    /// Runs the action through accessibility or a posted click, for as long
+    /// as the element is what the agent saw and `epoch`, the forwarder's
+    /// Takeover epoch as the call began, lasts.
+    async fn run(
+        &self,
+        action: &str,
+        value: Option<String>,
+        press: MenuPress,
+        (forwarder, epoch): (&crate::mac::input::Forwarder, u64),
+        cx: &mut AsyncApp,
+    ) -> Result<Arm, ControlError> {
+        let Self {
+            core,
+            id,
+            target,
+            named,
+            ..
+        } = *self;
+        // Held through the press and the focus after it: another session's
+        // keys or click can't move the app's key window in between.
+        let menu_turn = if press.item {
+            Some(app_turn(core, id, target.pid, What::Menu, cx).await?)
+        } else {
+            None
+        };
+        before_action(id, target, action, forwarder, cx).await?;
+        let traffic = core.update(cx, |c, _| c.traffic(id));
+        let gate = Gate::new(named.clone(), id, action, forwarder.clone(), epoch, traffic);
+        let action_note =
+            match act(core, id, target, action, press.opens_menu, &gate, value, cx).await {
+                // Only the user's front app refused it, before anything was sent:
+                // it waits in the Input Queue as a click at the element's center
+                // (#219), which looks at the element again as it goes out.
+                Err(e) if e.code == "front_blocked" => {
+                    drop((menu_turn, gate));
+                    return self.queue_blocked_click(action, e, cx).await;
+                }
+                other => other?,
+            };
+        // Typing after focusing a field, or pressing in a window, goes
+        // to that window, as it would after a click there.
+        if matches!(action, "focus" | "set_value" | "press") && !gate.taken() {
+            forwarder.focus(target).await;
+        }
+        drop(menu_turn);
+        if forwarder.agent_stopped() {
+            return Err(ControlError::takeover(format!(
+                "the user took over display {id} during {action}, and nothing more was sent; the action may already have taken effect. Call wait_for_control to wait until they hand it back."
+            )));
+        }
+        if let Some(note) = press.note.map(String::from).or(action_note) {
+            return Ok(Arm::Early(reply(json!({ "note": note }))));
+        }
+        Ok(Arm::Finish(Ok(json!({}))))
+    }
 }
 
 impl MenuAsk<'_> {
@@ -451,11 +428,11 @@ impl MenuAsk<'_> {
             id,
             p,
             target,
-            element,
+            named,
             real_input,
             ..
         } = *self;
-        let item = ax::Sendable(element.clone());
+        let item = ax::Sendable(named.element().clone());
         let pid = target.pid;
         let (press, path, menu_button) = off(cx, move || {
             let e = item.get();
@@ -554,14 +531,13 @@ impl MenuAsk<'_> {
     ) -> Result<Arm, ControlError> {
         use super::input::popups::popup_still_open;
         use agent_screen_mcp::protocol::ControlMethod;
-        use agent_screen_model::real_click::{Button, Click};
 
         let params = element_click(
             self.core,
             self.id,
             self.target,
             "right_click",
-            self.element,
+            self.named.element(),
             self.p,
             cx,
         )
@@ -579,12 +555,10 @@ impl MenuAsk<'_> {
                 id,
                 Some((binding.kind, binding.lifetime)),
                 point,
-                Click {
-                    button: Button::Right,
-                    count: 1,
-                },
+                RIGHT_CLICK,
                 crate::keychord::Modifiers::default(),
                 aim,
+                Some(self.named.clone()),
                 &p,
                 cx,
             )
@@ -594,7 +568,7 @@ impl MenuAsk<'_> {
 
     /// Only the user's front app refused the action, before anything was
     /// sent: it waits in the Input Queue as a click at the element's center
-    /// (#219). Element numbers go stale, so the click holds a point.
+    /// (#219), and takes the element along to look at it again.
     async fn queue_blocked_click(
         &self,
         action: &str,
@@ -607,10 +581,10 @@ impl MenuAsk<'_> {
             id,
             p,
             target,
-            element,
+            named,
             ..
         } = *self;
-        let params = match element_click(core, id, target, action, element, p, cx).await {
+        let params = match element_click(core, id, target, action, named.element(), p, cx).await {
             Ok(params) => params,
             Err(None) => return Err(ControlError::failed(refused.message)),
             Err(Some(why)) => {
@@ -627,7 +601,7 @@ impl MenuAsk<'_> {
                 agent_screen_model::input_queue::FrontMethod::Click,
                 &Args::new(&params),
                 Err(refused),
-                Some(super::wire::element_operation(p)),
+                Some((super::wire::element_operation(p), named.clone())),
                 cx,
             )
             .await,
@@ -760,36 +734,4 @@ pub(super) async fn window_on(
             "no window {window} on display {id}; see list_windows"
         ))),
     }
-}
-
-/// A number retained from this window, checked against its live AX parent
-/// chain. Failure is an invalid root, never a claim that the window closed.
-pub(super) async fn read_root(
-    core: &Entity<Core>,
-    id: DisplayId,
-    target: WindowTarget,
-    root: Option<usize>,
-    cx: &mut AsyncApp,
-) -> Result<Option<ax::Sendable>, ControlError> {
-    let Some(number) = root else { return Ok(None) };
-    let element = core.read_with(cx, |c, _| {
-        c.elements.get(&(id, target.window_id)).and_then(|numbers| numbers.get(number)).cloned()
-    }).ok_or_else(|| ControlError::invalid(format!(
-        "root element {number} is unavailable in this window; call get_window_state without root and with a small max_depth to find it"
-    )))?;
-    let retained = ax::Sendable(element.clone());
-    match off(cx, move || ax::belongs(retained.get(), target, false)).await {
-        Some(true) => {}
-        Some(false) => {
-            return Err(ControlError::invalid(format!(
-                "root element {number} no longer belongs to this window; call get_window_state without root to find it again"
-            )));
-        }
-        None => {
-            return Err(ControlError::failed(
-                "the app didn't answer accessibility in time; it may be busy. Nothing was done; try again shortly",
-            ));
-        }
-    }
-    Ok(Some(ax::Sendable(element)))
 }

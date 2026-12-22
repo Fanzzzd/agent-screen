@@ -1,12 +1,14 @@
 use super::actions::actions;
 use super::ffi::{
-    application, ask_for_web_tree, attribute, children_from_slot, element_attribute, elements,
-    elements_attribute, multiple_values, multiple_values_checked, string_attribute,
-    try_element_attribute, try_elements_attribute, try_string_attribute,
+    FACE_NAMES, FACE_NAMES_ARRAY, application, ask_for_web_tree, attribute, children_from_slot,
+    element_attribute, elements, elements_attribute, face_from, multiple_values,
+    multiple_values_checked, multiple_values_result, string_attribute, string_from_slot,
+    try_element_attribute, try_elements_attribute,
 };
 use super::window::{frame, frame_from, window_element};
 use super::{Element, in_window, window_or_sheet};
 use crate::model::{Rect, WindowTarget};
+use crate::numbers::Face;
 use agent_screen_model::tree::{Completeness, TruncationReasons};
 use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{CFBoolean, CFNumber, CFRetained, CFString};
@@ -159,12 +161,29 @@ pub(crate) fn page(target: WindowTarget) -> Page {
 pub(crate) struct Snapshot {
     pub tree: String,
     pub elements: Vec<Element>,
+    /// Each element's face, None where the app failed to answer for it, and
+    /// global frame.
+    pub faces: Vec<(Option<Face>, Option<Rect>)>,
+    /// The window's title as the walk began.
+    pub title: Option<String>,
     pub completeness: Completeness,
     pub depth_limited: bool,
 }
 // See Sendable.
 // SAFETY: `Snapshot` holds plain data and AX elements, which are thread-safe CF objects the AX API accepts calls on from any thread (see `Sendable`).
 unsafe impl Send for Snapshot {}
+
+impl Snapshot {
+    /// What the agent sees in this tree, for [`crate::numbers::Numbers::saw`]:
+    /// `numbers[i]` is the number the tree gives element `i`.
+    pub(crate) fn shown(&self, numbers: &[usize]) -> Vec<(usize, Face, Option<Rect>)> {
+        numbers
+            .iter()
+            .zip(&self.faces)
+            .filter_map(|(n, (face, frame))| Some((*n, face.clone()?, *frame)))
+            .collect()
+    }
+}
 
 /// The window's elements, positioned by their centers in display points
 /// from `origin`, the display's top-left corner: the space the computer
@@ -194,11 +213,13 @@ pub(crate) fn snapshot(
         return Err(SnapshotError::RootUnavailable);
     }
     ask_for_web_tree(target.pid, &window);
+    let title = string_attribute(&window, "AXTitle");
     let mut walker = TreeWalker {
         origin,
         scale,
         lines: Vec::new(),
         elements: Vec::new(),
+        faces: Vec::new(),
         partial_read: false,
     };
     let scoped = root.is_some();
@@ -237,13 +258,21 @@ pub(crate) fn snapshot(
     // The first title is the Apple menu.
     let mut menu_header = false;
     for item in titles.into_iter().skip(1) {
-        let title = match try_string_attribute(&item, "AXTitle") {
+        let Ok(values) = multiple_values_result(&item, &FACE_NAMES, &FACE_NAMES_ARRAY) else {
+            walker.partial_read = true;
+            continue;
+        };
+        let title = match string_from_slot(&values[2]) {
             Ok(Some(t)) if !t.is_empty() => t,
             Ok(_) => continue,
             Err(_) => {
                 walker.partial_read = true;
                 continue;
             }
+        };
+        let Ok(Some(face)) = face_from([&values[0], &values[1], &values[2], &values[3]]) else {
+            walker.partial_read = true;
+            continue;
         };
         if !menu_header {
             walker
@@ -256,6 +285,7 @@ pub(crate) fn snapshot(
             walker.elements.len()
         ));
         walker.elements.push(item);
+        walker.faces.push((Some(face), None));
     }
     let mut truncation = read.truncation;
     if walker.partial_read {
@@ -264,6 +294,8 @@ pub(crate) fn snapshot(
     Ok(Snapshot {
         tree: walker.lines.join("\n"),
         elements: walker.elements,
+        faces: walker.faces,
+        title,
         completeness: Completeness::from_reasons(truncation),
         depth_limited: read.depth_limited,
     })
@@ -294,6 +326,7 @@ struct TreeWalker {
     scale: f64,
     lines: Vec<String>,
     elements: Vec<Element>,
+    faces: Vec<(Option<Face>, Option<Rect>)>,
     partial_read: bool,
 }
 
@@ -371,9 +404,9 @@ impl TreeWalker {
             if boolean(6) == Some(true) {
                 line += " focused";
             }
-            if let Some(f) =
-                frame_from(&values[7], &values[8]).filter(|f| f.width > 0.0 && f.height > 0.0)
-            {
+            let frame =
+                frame_from(&values[7], &values[8]).filter(|f| f.width > 0.0 && f.height > 0.0);
+            if let Some(f) = frame {
                 let scale = self.scale;
                 let x = crate::num::round_i64((f.x - self.origin.0 + f.width / 2.0) * scale);
                 let y = crate::num::round_i64((f.y - self.origin.1 + f.height / 2.0) * scale);
@@ -388,6 +421,9 @@ impl TreeWalker {
             self.elements
                 // SAFETY: `element` is a live reference, so the pointer is non-null and valid; `retain` takes its own reference.
                 .push(unsafe { CFRetained::retain(NonNull::from(element)) });
+            let face = face_from([&values[0], &values[1], &values[2], &values[3]]);
+            self.partial_read |= face.is_err();
+            self.faces.push((face.ok().flatten(), frame));
         }
         Some(agent_screen_model::tree::Branch { named, children })
     }

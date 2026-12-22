@@ -2,6 +2,7 @@
 
 use super::super::input::keyboard::app_busy;
 use super::act::popup_window;
+use super::stale::Gate;
 use crate::control::server::ControlError;
 use crate::control::{off, shared_app};
 use crate::core::Core;
@@ -21,6 +22,7 @@ pub(in crate::control::agent) struct AxValues<'a> {
     pub(super) core: &'a Entity<Core>,
     pub(super) element: &'a ax::Element,
     pub(super) window: WindowTarget,
+    pub(super) gate: &'a Gate,
     pub(super) forwarder: crate::mac::input::Forwarder,
     pub(super) bounds: Rect,
     pub(super) id: DisplayId,
@@ -53,7 +55,7 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
     }
 
     fn stopped(&self) -> bool {
-        self.forwarder.agent_stopped()
+        self.gate.taken()
     }
 
     async fn popup_facts(&mut self) -> crate::control::values::PopupFacts {
@@ -104,7 +106,7 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
         let fallback = self.window;
         let title = title.to_owned();
         let shown = shown.to_owned();
-        let forwarder = self.forwarder.clone();
+        let gate = self.gate.clone();
         let within = self.bounds;
         off(self.cx, move || {
             let Some(target) = popup_window(item.get(), fallback) else {
@@ -119,9 +121,7 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
             if !within.contains(at) {
                 return SelectChoice::Unpiped;
             }
-            devtools::choose_option(target, bounds, at, &title, &shown, || {
-                forwarder.agent_stopped()
-            })
+            devtools::choose_option(target, bounds, at, &title, &shown, || !gate.at(at).open())
         })
         .await
     }
@@ -144,6 +144,7 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
                 ax::Sendable(self.element.clone()),
                 keys.to_owned(),
                 self.bounds,
+                self.gate.admit(),
             )
             .await;
         match typed {
@@ -190,10 +191,9 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
         use crate::control::values::Set;
         let item = ax::Sendable(self.element.clone());
         let value = value.to_owned();
-        let forwarder = self.forwarder.clone();
+        let gate = self.gate.clone();
         off(self.cx, move || {
-            let stopped = || forwarder.agent_stopped();
-            if stopped() {
+            if gate.taken() {
                 return Set::Stopped;
             }
             if !ax::settable(item.get(), "AXValue") {
@@ -203,13 +203,15 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
                 item.get(),
                 "AXValue",
                 &objc2_core_foundation::CFString::from_str(&value),
-                || !stopped(),
+                || gate.open(),
             ) {
-                Some(ax::Action::Done) => Set::Sent,
+                Some(ax::Action::Done) => {
+                    gate.wrote();
+                    Set::Sent
+                }
                 Some(ax::Action::NotTaken) => Set::Refused,
                 Some(ax::Action::Unsure(_)) => Set::Uncertain,
-                None if stopped() => Set::Stopped,
-                None => Set::Refused,
+                None => Set::Stopped,
             }
         })
         .await
@@ -265,19 +267,19 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
     async fn confirm(&mut self) -> crate::control::values::Confirm {
         use crate::control::values::Confirm;
         let item = ax::Sendable(self.element.clone());
-        let forwarder = self.forwarder.clone();
+        let gate = self.gate.clone();
         off(self.cx, move || {
-            if forwarder.agent_stopped() {
+            if gate.taken() {
                 return Confirm::Stopped;
             }
             if !ax::actions(item.get()).iter().any(|a| a == "AXConfirm") {
                 return Confirm::Unsupported;
             }
-            match ax::try_action_if(item.get(), "AXConfirm", || !forwarder.agent_stopped()) {
+            match ax::try_action_if(item.get(), "AXConfirm", || gate.still_edits()) {
                 Some(true) => Confirm::Done,
                 Some(false) => Confirm::Refused,
-                None if forwarder.agent_stopped() => Confirm::Stopped,
-                None => Confirm::Refused,
+                None if gate.taken() => Confirm::Stopped,
+                None => Confirm::OtherView,
             }
         })
         .await

@@ -474,15 +474,15 @@ mod required_params_tests {
         let mut numbers = crate::numbers::Numbers::default();
         assert_eq!(numbers.renumber(vec!["first", "second"]), vec![0, 1]);
         assert_eq!(
-            crate::control::agent::elements::lookup_numbered(&numbers, 0),
-            (Some("first"), true)
+            crate::control::agent::elements::stale::lookup_numbered(&numbers, 0),
+            (Some((0, "first")), true)
         );
         assert_eq!(
-            crate::control::agent::elements::lookup_numbered(&numbers, -1),
+            crate::control::agent::elements::stale::lookup_numbered(&numbers, -1),
             (None, false)
         );
         assert_eq!(
-            crate::control::agent::elements::lookup_numbered(&numbers, i64::MIN),
+            crate::control::agent::elements::stale::lookup_numbered(&numbers, i64::MIN),
             (None, false)
         );
     }

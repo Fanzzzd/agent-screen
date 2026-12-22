@@ -273,6 +273,7 @@ pub(super) async fn move_between_own(
             return Err(ended_during_lifetime_in(c, to, to_initial));
         }
         cx.notify();
+        c.window_left(from, target.window_id);
         c.displays
             .move_between(from, to, target, true)
             .map_err(ControlError::failed)

@@ -727,6 +727,7 @@ impl Place<'_> {
                     return Err(ended_during_lifetime_in(c, id, initial));
                 }
                 cx.notify();
+                c.window_left(from, target.window_id);
                 c.displays
                     .move_between(from, id, target, false)
                     .map_err(ControlError::failed)

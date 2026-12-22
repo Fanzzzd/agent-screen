@@ -5,8 +5,10 @@ use super::super::displays::lifetime::input_display;
 use super::super::user_display::{
     direct_keyboard_target_pid, display_binding, live_user_display_guard, queued_direct_input,
 };
-use super::keyboard::{keys_allowed, keys_refused_known, keys_turns, no_keyboard_target};
-use super::{Arm, stopped_input};
+use super::keyboard::{
+    keys_allowed, keys_refused_known, keys_send, keys_turns, no_keyboard_target,
+};
+use super::{Arm, going_out, note_sent, stopped_input};
 use crate::control::server::ControlError;
 use crate::control::server::cast;
 use crate::core::Core;
@@ -63,6 +65,8 @@ pub(in crate::control::agent) async fn hold_key(
     let within = cg::display_bounds(id);
     // The app's turn from the press to the release (ADR 0030).
     let _turns = keys_turns(core, id, &forwarder, within, "the held keys", cx).await?;
+    let what = keys_send(&[chord]);
+    let _going = going_out(core, id, what, cx);
     let mut pressed = None;
     for attempt in 0..2 {
         let post_gate = match keys_allowed(core, id, &forwarder, within, cx).await {
@@ -99,6 +103,7 @@ pub(in crate::control::agent) async fn hold_key(
         forwarder.keys_done().await;
         return Err(no_keyboard_target());
     };
+    note_sent(core, id, &Ok(()), what, None, cx);
     // Let go at once if the user takes over: their keys would come
     // out with the agent's modifier held.
     let until = std::time::Instant::now() + held;
@@ -109,6 +114,7 @@ pub(in crate::control::agent) async fn hold_key(
     }
     // Released where it was pressed, wherever keys go now.
     let released = pressed.release().await;
+    note_sent(core, id, &Ok(()), what, None, cx);
     forwarder.keys_done().await;
     if !released {
         return Err(ControlError::failed(format!(

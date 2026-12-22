@@ -162,6 +162,10 @@ pub(crate) struct Refused {
 
 pub(crate) use agent_screen_model::typing::typed_text;
 
+/// Whether an element's input may still go out, asked on the input thread
+/// after every wait. It keeps its own reason when it says no.
+pub(crate) type Admit = Box<dyn Fn() -> bool + Send>;
+
 /// What came of `Forwarder::click_in`.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Clicked {
@@ -174,7 +178,7 @@ pub(crate) struct Clicked {
     /// focus as it was about to go out.
     pub front_took: Option<WindowTarget>,
     /// A press of a click bound to an element's window was held back: the
-    /// window there was no longer the element's.
+    /// window there was no longer the element's, or `Admit` said no.
     pub moved: bool,
     /// A press of a click aimed at a pop-up was held back: the pop-up was
     /// no longer at the point (`open_menu::press_reaches`).

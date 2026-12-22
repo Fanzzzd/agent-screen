@@ -1,6 +1,9 @@
 mod element;
 
-use super::{LoanAuth, check_containment, resolve_user_display_target, take_direct_element};
+use super::{
+    EXPIRED_ELEMENT, LoanAuth, Reporting, check_containment, resolve_user_display_target,
+    take_direct_element, unfit,
+};
 use crate::mac::real_input::{self, Outcome};
 use crate::mac::{ax, cg, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
@@ -287,6 +290,7 @@ struct Run<'a> {
     to_pids: Option<EndpointPids>,
     auth: LoanAuth<'a>,
     user_allowed: bool,
+    report: &'a Reporting,
 }
 
 impl Run<'_> {
@@ -498,12 +502,10 @@ impl Run<'_> {
         action: &str,
         value: Option<&str>,
     ) -> Outcome {
-        let Some(elem) = take_direct_element(token) else {
-            return Outcome::Refused(
-                "the element reference expired while waiting; call get_window_state again",
-            );
+        let Some(named) = take_direct_element(token) else {
+            return Outcome::Refused(EXPIRED_ELEMENT);
         };
-        let secure_field = ax::is_secure_field(elem.get());
+        let secure_field = ax::is_secure_field(named.element());
         let expectation = || TargetExpectation::Element {
             expect_pid: window.pid,
             secure_field,
@@ -515,10 +517,9 @@ impl Run<'_> {
         if !self.contained(|| None) || real_input::touched() {
             return element::aborted();
         }
-        if ax::belongs(elem.get(), window, true) != Some(true) {
-            return Outcome::Refused(
-                "the element is no longer in this window; call get_window_state again",
-            );
+        match named.look(None) {
+            Ok(now) => self.report.element(action, &now),
+            Err(why) => return Outcome::Refused(unfit(why)),
         }
         // Re-verify live guards and cancellation right after blocking AX
         // verification and immediately before mutating UI state.
@@ -529,18 +530,22 @@ impl Run<'_> {
         if !self.contained(|| None) || real_input::touched() {
             return element::aborted();
         }
-        execute_direct_element(
+        let outcome = execute_direct_element(
             self.display,
             self.area,
             self.direct_area,
             window,
-            elem.get(),
+            &named,
             action,
             value,
             secure_field,
             self.user_allowed,
             self.auth,
-        )
+            self.report,
+        );
+        self.report
+            .finish(action, window, &outcome, || named.edited());
+        outcome
     }
 }
 
@@ -550,6 +555,7 @@ pub(super) fn execute_direct(
     direct: Direct,
     auth: LoanAuth<'_>,
     user_allowed: bool,
+    report: &Reporting,
 ) -> Outcome {
     let run = Run {
         display,
@@ -559,6 +565,7 @@ pub(super) fn execute_direct(
         to_pids: direct.to_pids,
         auth,
         user_allowed,
+        report,
     };
     match direct.action {
         DirectAction::Click { at, click, flags } => run.pointer(at, |step| {
@@ -568,6 +575,7 @@ pub(super) fn execute_direct(
                 objc2_core_graphics::CGEventFlags(flags),
                 auth,
                 step,
+                || report.lands(cg::user_display_hit_at(at).map(|hit| hit.target.window_id)),
             )
         }),
         DirectAction::Move { at, flags } => run.pointer(at, |step| {

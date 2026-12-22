@@ -7,17 +7,18 @@ use super::super::user_display::{
     queued_direct_input,
 };
 use super::keyboard_borrow::through_input_method;
-use super::{Arm, stopped_input};
+use super::{Arm, going_out, note_sent, stopped_input};
 use crate::control::server::ControlError;
 use crate::control::server::cast;
 use crate::control::shared_app::Beside;
 use crate::control::{off, shared_app};
 use crate::core::Core;
-use crate::keychord::KeyChord;
+use crate::keychord::{KeyChord, navigates, text_navigates};
 use crate::mac::app_turn::{Stop, hold_all_while};
 use crate::mac::input::Sent;
 use crate::mac::{app, ax, cg, windows};
 use crate::model::{DisplayId, Rect};
+use crate::numbers;
 use agent_screen_model::app_turn::What;
 use agent_screen_model::key_window::PostGate;
 use agent_screen_model::shared_app::Front;
@@ -68,9 +69,11 @@ pub(in crate::control::agent) async fn type_action(
                 "{c:?} has no key on a US keyboard. Through the input method, type the keys it composes from, such as pinyin letters."
             ))
         })?;
-        return Ok(Arm::Early(
-            through_input_method(core, id, keys, input_source, cx).await,
-        ));
+        let what = keys_send(&keys);
+        let _going = going_out(core, id, what, cx);
+        let typed = through_input_method(core, id, keys, input_source, cx).await;
+        note_sent(core, id, &typed, what, None, cx);
+        return Ok(Arm::Early(typed));
     }
     type_on_agent_display(core, id, &text, cx).await
 }
@@ -87,6 +90,8 @@ async fn type_on_agent_display(
     let total = chars.len();
     let partial = |done: usize, e: ControlError| typed_partly(done, total, e);
     let _turns = keys_turns(core, id, &forwarder, bounds, "the text", cx).await?;
+    let what = text_navigates(text).then_some(numbers::Sent::Navigate);
+    let _going = going_out(core, id, what, cx);
     let typed = async {
         let mut done = 0;
         let mut zero_fronts = 0u8;
@@ -174,6 +179,7 @@ async fn type_on_agent_display(
     }
     .await;
     forwarder.keys_done().await;
+    note_sent(core, id, &typed, what, None, cx);
     Ok(Arm::Finish(typed))
 }
 
@@ -210,9 +216,11 @@ pub(in crate::control::agent) async fn key_action(
         repeat,
     } = params;
     if via_input_method {
-        return Ok(Arm::Early(
-            through_input_method(core, id, chords, input_source, cx).await,
-        ));
+        let what = keys_send(&chords);
+        let _going = going_out(core, id, what, cx);
+        let pressed = through_input_method(core, id, chords, input_source, cx).await;
+        note_sent(core, id, &pressed, what, None, cx);
+        return Ok(Arm::Early(pressed));
     }
     let forwarder = core.update(cx, |c, _| c.forwarder(id));
     let bounds = cg::display_bounds(id);
@@ -225,6 +233,8 @@ pub(in crate::control::agent) async fn key_action(
         total: chords.len(),
     };
     let _turns = keys_turns(core, id, &forwarder, bounds, "the keys", cx).await?;
+    let what = keys_send(&chords);
+    let _going = going_out(core, id, what, cx);
     let pressed = async {
         let mut notes = Vec::new();
         // Whether anything changed after the last key that pressed.
@@ -248,7 +258,14 @@ pub(in crate::control::agent) async fn key_action(
     }
     .await;
     forwarder.keys_done().await;
+    note_sent(core, id, &pressed, what, None, cx);
     Ok(Arm::Finish(pressed))
+}
+
+/// What pressing all of `keys` sends.
+pub(super) fn keys_send(keys: &[KeyChord]) -> Option<numbers::Sent> {
+    let navigate = keys.iter().any(|chord| navigates(*chord));
+    navigate.then_some(numbers::Sent::Navigate)
 }
 
 async fn queue_user_keys(

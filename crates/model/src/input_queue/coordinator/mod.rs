@@ -7,6 +7,7 @@
 use crate::prelude::*;
 mod grants;
 mod operations;
+mod sent;
 mod status;
 
 #[cfg(test)]
@@ -193,6 +194,9 @@ pub struct Front {
     pub app: String,
     /// For a click, what was under its point as it was queued.
     pub look: Option<Look>,
+    /// For an element's click: the token of the stashed element, which is
+    /// checked again as the click goes out.
+    pub element: Option<u64>,
 }
 
 /// What was under a queued click's point: the window there, and the
@@ -347,6 +351,9 @@ pub struct Click {
     pub region: Rect,
     pub look: Vec<u8>,
     pub element: Option<Box<crate::real_click::Identity>>,
+    /// For a click on a numbered element: the token of the stashed element
+    /// (`DirectAction::Element`), which the loan checks again.
+    pub named: Option<u64>,
     /// When the agent first asked, by the queue's clock.
     pub asked_ms: u64,
     /// The pop-up the agent's screenshot showed at `at`, when the click is
@@ -356,6 +363,28 @@ pub struct Click {
 }
 
 impl Plan {
+    /// Whether it acts on an element the agent named.
+    pub fn on_element(&self) -> bool {
+        match self {
+            Self::Click(click) => click.named.is_some(),
+            Self::Direct(direct) => matches!(direct.action, DirectAction::Element { .. }),
+            Self::Drag(_) | Self::MenuItem(_) => false,
+        }
+    }
+
+    /// The token of the stashed element it acts on. Whoever takes it
+    /// releases the element.
+    pub(super) fn take_element(&mut self) -> Option<u64> {
+        match self {
+            Self::Click(click) => click.named.take(),
+            Self::Direct(Direct {
+                action: DirectAction::Element { token, .. },
+                ..
+            }) => Some(core::mem::take(token)).filter(|token| *token != 0),
+            Self::Direct(_) | Self::Drag(_) | Self::MenuItem(_) => None,
+        }
+    }
+
     /// Only Agent Display right clicks need a second loan to choose a
     /// context menu item. User Display input follows ADR 0032.
     fn needs_popup_hold(&self) -> bool {

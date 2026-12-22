@@ -309,6 +309,8 @@ async fn open_url_in_window(
     cx: &mut AsyncApp,
 ) -> Result<Launched, ControlError> {
     let LaunchAttempt {
+        core,
+        id,
         name,
         ref path,
         target,
@@ -318,11 +320,17 @@ async fn open_url_in_window(
     if let Some(c) = catch.as_ref() {
         c.pause(false);
     }
+    // From before the browser can navigate until its numbers heard of it.
+    let going = core.update(cx, |c, _| c.navigating(id));
     let opened = super::open_url_in_background(path.clone(), url.to_string(), cx).await;
     // Give the catch time to place a new window the URL opens.
     cx.background_executor()
         .timer(Duration::from_millis(500))
         .await;
+    core.update(cx, |c, _| {
+        c.note_sent(id, crate::numbers::Sent::Navigate, None);
+    });
+    drop(going);
     drop(catch);
     if !opened {
         return Err(ControlError::failed(format!(

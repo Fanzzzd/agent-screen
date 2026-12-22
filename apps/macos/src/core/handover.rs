@@ -5,6 +5,7 @@ pub(crate) use transaction::{CompatWindowEntry, EndSeed};
 
 use super::Core;
 use crate::model::{DisplayId, WindowId};
+use crate::numbers::Sent;
 use agent_screen_model::request::{Answer, Effect, Kind, RequestId, Unanswered};
 use gpui::{AsyncApp, Context, Entity, WeakEntity};
 use rustc_hash::FxHashMap;
@@ -532,6 +533,11 @@ impl Core {
                 Effect::Takeover { display, takeover } => {
                     let on = takeover.on;
                     self.input_queue.takeover(display, on);
+                    if !on {
+                        // The user may have gone anywhere in its windows.
+                        // Said before the agent's input goes on.
+                        self.note_sent(display, Sent::Navigate, None);
+                    }
                     self.stop_agent_input(display, takeover);
                     if on {
                         self.note_launch_takeover(display);

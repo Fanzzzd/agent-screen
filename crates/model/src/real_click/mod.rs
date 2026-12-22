@@ -511,6 +511,16 @@ pub fn operation(window: u32, at: (f64, f64), click: Click, modifiers: i64) -> S
     )
 }
 
+/// The operation token of a real click on a numbered element. It never
+/// equals [`operation`]: a click at the same point is another request.
+pub fn element_operation(display: u32, window: u32, element: u64, click: Click) -> String {
+    format!(
+        "element-click:{display}:{window}:{element}:{}:{}",
+        click.button.name(),
+        click.count
+    )
+}
+
 /// A click goes only where the agent may click: inside its Agent Display
 /// and inside the window it aimed at, both in global points.
 pub fn contained(at: (f64, f64), display: Rect, window: Rect) -> bool {
