@@ -89,13 +89,13 @@ impl Installer {
     pub(super) fn may_have_one_of(&self, jobs: &NSArray<Job>) -> bool {
         let label = NSString::from_str(&self.job_label());
         jobs.iter()
-            .any(|job| labelled(&job, &label) && !self.is_another_copys(&job))
+            .any(|job| labelled(&job, &label) && !self.is_of_another_copy(&job))
     }
 
     /// Whether `job` runs a program outside this app. A label names one job,
     /// so this app then has none. False for a job whose program is missing,
     /// or that doesn't say what it runs: it may be this app's.
-    fn is_another_copys(&self, job: &Job) -> bool {
+    fn is_of_another_copy(&self, job: &Job) -> bool {
         program(job)
             .and_then(|program| fs_err::canonicalize(program).ok())
             .is_some_and(|program| !program.starts_with(&self.bundle))

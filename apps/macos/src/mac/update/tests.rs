@@ -576,7 +576,7 @@ fn a_job_that_does_not_say_what_it_runs_may_be_this_apps() {
 }
 
 #[test]
-fn a_look_at_launchds_jobs_leaves_every_copys_there() {
+fn a_look_at_launchds_jobs_removes_none() {
     let dir = tempfile::tempdir().unwrap();
     let id = format!("{BUNDLE_ID}.job{}", std::process::id());
     let [ours, copy] = app_and_copy(dir.path(), &id);
