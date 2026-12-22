@@ -52,6 +52,7 @@ pub(crate) struct SemanticState {
     pub(crate) fail_remove: bool,
     pub(crate) list_windows_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) post_text_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) read_tree_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) fail_send_input: bool,
     pub(crate) fail_ping: bool,
     pub(crate) fail_probe_driver: bool,
@@ -523,6 +524,10 @@ impl HostBackend for SemanticMockBackend {
     }
 
     fn read_window_uia_tree(&self, hwnd: u64) -> Result<crate::win::uia::UiaTreeRead, UiaError> {
+        let hook = self.state.lock().read_tree_hook.clone();
+        if let Some(hook) = hook {
+            hook();
+        }
         self.state
             .lock()
             .uia_trees

@@ -281,3 +281,57 @@ fn a_window_returned_to_another_agent_display_keeps_the_display_open() {
     }
     assert!(core.registry.lock().displays.contains_key(&id));
 }
+
+#[test]
+fn reading_a_window_ends_when_the_user_takes_it_back() {
+    let (backend, core, id) = given_window();
+    let choice = core
+        .transfer_candidates(id, Transfer::TakeBack)
+        .unwrap()
+        .remove(0);
+    let hwnd = choice.hwnd;
+    let (hook, entered, release) = pause_once();
+    backend.state.lock().read_tree_hook = Some(hook);
+    let reading = std::thread::spawn({
+        let core = Arc::clone(&core);
+        move || {
+            let params = map(json!({"displayId": id, "windowId": hwnd}));
+            core.dispatch(1, "windowState", &params)
+        }
+    });
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    core.transfer_window(id, Transfer::TakeBack, &choice)
+        .unwrap();
+    release.send(()).unwrap();
+    assert_eq!(reading.join().unwrap().unwrap_err().code, "not_found");
+    let press = map(json!({"displayId": id, "windowId": hwnd, "element": 1, "action": "press"}));
+    assert!(core.dispatch(1, "elementAction", &press).is_err());
+    assert!(backend.state.lock().uia_actions.is_empty());
+}
+
+#[test]
+fn a_display_that_is_gone_or_mirrored_can_be_closed() {
+    for gone in [true, false] {
+        for closed in [true, false] {
+            let (backend, core, id) = given_window();
+            {
+                let mut st = backend.state.lock();
+                if closed {
+                    st.windows.clear();
+                } else {
+                    st.windows[0].bounds = HOME;
+                }
+                if gone {
+                    st.ccd_displays.retain(|d| d.primary);
+                } else {
+                    let user = st.ccd_displays[0].clone();
+                    st.ccd_displays[1].bounds = user.bounds;
+                    st.ccd_displays[1].source_id = user.source_id;
+                }
+            }
+            core.end_display_from_ui(id)
+                .unwrap_or_else(|e| panic!("gone {gone}, closed {closed}: {e}"));
+            assert!(core.registry.lock().displays.is_empty());
+        }
+    }
+}

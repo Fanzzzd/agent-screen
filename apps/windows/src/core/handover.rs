@@ -59,16 +59,17 @@ impl WindowsCore {
             .ok_or_else(|| CoreError::not_found("display disconnected"))?;
         ensure_isolated_virtual_display(live, &active)?;
         let bounds = live.bounds;
+        Ok((bounds, self.user_displays(active)))
+    }
+
+    fn user_displays(&self, mut active: Vec<ActiveDisplay>) -> Vec<ActiveDisplay> {
         let registry = self.registry.lock();
-        let users = active
-            .into_iter()
-            .filter(|s| {
-                !registry
-                    .agent_screens
-                    .contains(&(s.adapter_luid, s.target_id))
-            })
-            .collect();
-        Ok((bounds, users))
+        active.retain(|s| {
+            !registry
+                .agent_screens
+                .contains(&(s.adapter_luid, s.target_id))
+        });
+        active
     }
 
     pub(crate) fn transfer_candidates(
@@ -226,7 +227,12 @@ impl WindowsCore {
             return Ok(());
         }
         self.stop_display_input(d.display_id);
-        let (_, users) = self.topology(d)?;
+        // The display itself may already be gone or mirrored; only where the windows are counts.
+        let active = self
+            .backend
+            .query_active_displays()
+            .map_err(|e| CoreError::failed(e.to_string()))?;
+        let users = self.user_displays(active);
         let mut result = Ok(());
         let mut settled = Vec::new();
         for (hwnd, home) in &d.handovers {

@@ -22,6 +22,14 @@ impl WindowsShellView {
         failure: &'static str,
     ) {
         if self.host_operation.is_some() {
+            self.state.last_error = Some(
+                t(
+                    "Another window is still moving. Try again in a moment.",
+                    "另一个窗口仍在移动，请稍后再试。",
+                )
+                .into(),
+            );
+            cx.notify();
             return;
         }
         let core = Arc::clone(&self.core);

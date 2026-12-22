@@ -118,6 +118,10 @@ impl WindowsCore {
             root: req.root,
             max_depth: req.max_depth,
         };
+        // The user may have taken the window back during the read, which then stays with them.
+        let _placement = self.placement.read();
+        let managed = self.live_owned_display(connection, req.display_id)?;
+        let win = self.resolve_display_window(&managed, req.window_id)?;
         let snapshot = {
             let mut tables = self.elements.lock();
             let numbers = tables.entry_mut(managed.display_id, win.hwnd);
