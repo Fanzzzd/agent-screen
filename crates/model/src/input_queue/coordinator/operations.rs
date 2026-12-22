@@ -11,7 +11,7 @@ use crate::prelude::*;
 use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 use core::sync::atomic::AtomicBool;
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn trim_owned(mut text: String) -> String {
     text.truncate(text.trim_end().len());
@@ -567,6 +567,21 @@ impl InputQueue {
             self.leave(r, seat);
         }
         keep
+    }
+
+    /// Return the last observer's answer before retiring a one-shot loan.
+    pub fn read_wait_result<H>(
+        &mut self,
+        displays: &Displays<H>,
+        owner: &Owner,
+        id: RequestId,
+        paused: bool,
+    ) -> Value {
+        let state = self.status_with_queue(displays, owner, Some(id), paused);
+        if self.request_for(owner, id).is_ok() {
+            self.finish_unattended_loan(id);
+        }
+        state
     }
 
     /// The agent's call gave up waiting; the request keeps its place.

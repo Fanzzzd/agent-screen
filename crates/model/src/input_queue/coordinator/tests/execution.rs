@@ -46,6 +46,27 @@ fn only_the_last_cancel_stops_a_loan_and_cleanup_precedes_grant_end() {
 }
 
 #[test]
+fn the_last_observer_reads_a_cancelled_callers_click_before_the_grant_ends() {
+    let (mut input, a) = one();
+    let click = click_plan(1, None, 1, "left_click", "Editor");
+    let id = submit(&mut input, &a, "click", "Click", Some(click));
+    let primary = input.submitter_seat(id).unwrap();
+    approve(&mut input);
+    assert_eq!(start_id(&mut input), Some(id));
+    let mut observer = input.attach(id);
+    assert!(observer.is_some());
+    input.cancel_wait(id, primary);
+    assert!(input.loan_ok.load(Ordering::Relaxed));
+    input.finish_loan(id, None, true);
+    assert!(input.ending().is_none());
+    assert!(!input.wait_look(Some(id), true, &mut observer, false, false));
+    let result = input.read_wait_result(&displays(&[a.display]), &a, id, false);
+    assert_eq!(result["requests"][0]["state"], "completed");
+    assert!(input.queue.request(id).is_none());
+    assert!(input.ending().unwrap().restore);
+}
+
+#[test]
 fn cancellation_after_release_finishes_a_one_shot_grant() {
     let (mut input, a) = one();
     let id = submit(

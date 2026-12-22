@@ -356,7 +356,41 @@ async fn input_cancellation_before_connect_and_during_a_partial_write() {
 }
 
 #[tokio::test]
-async fn legacy_input_cancellation_interrupts_a_backpressured_sibling_write() {
+async fn shutdown_publishes_closure_before_waking_writers() {
+    use std::task::{Context, Wake, Waker};
+
+    struct WriterWake {
+        open: Arc<AtomicBool>,
+        woke_closed: AtomicBool,
+    }
+    impl Wake for WriterWake {
+        fn wake(self: Arc<Self>) {
+            self.woke_closed
+                .store(!self.open.load(Ordering::Acquire), Ordering::Release);
+        }
+    }
+
+    let (_app, host) = tokio::io::duplex(128);
+    let (reader, writer) = tokio::io::split(host);
+    let connection = attach(Box::new(reader), Box::new(writer));
+    let writer = Arc::new(WriterWake {
+        open: connection.open.clone(),
+        woke_closed: AtomicBool::new(false),
+    });
+    let waker = Waker::from(writer.clone());
+    let mut shutdown = std::pin::pin!(connection.shutdown.cancelled());
+    assert!(
+        shutdown
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    invalidate(&connection, "cancelled input");
+    assert!(writer.woke_closed.load(Ordering::Acquire));
+}
+
+#[tokio::test]
+async fn legacy_input_cancel_interrupts_a_blocked_write_and_retry_uses_a_fresh_stream() {
     use tokio::io::AsyncReadExt;
     let (tx, mut streams) = tokio::sync::mpsc::unbounded_channel();
     let control = Control::new(
@@ -382,6 +416,22 @@ async fn legacy_input_cancellation_interrupts_a_backpressured_sibling_write() {
         };
         let (result, ()) = tokio::join!(blocked, stop);
         assert!(result.is_err());
+        let retry = control.call(ControlMethod::ListWindows, &args);
+        let serve = async {
+            let mut fresh = BufReader::new(streams.recv().await.unwrap());
+            line.clear();
+            fresh.read_line(&mut line).await.unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], "listWindows");
+            let reply = json!({"id":request["id"],"result":{"fresh":true}});
+            fresh
+                .get_mut()
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        };
+        let (reply, ()) = tokio::join!(retry, serve);
+        assert_eq!(reply.unwrap()["fresh"], true);
         let mut tail = Vec::new();
         app.read_to_end(&mut tail).await.unwrap();
         assert!(!tail.contains(&b'\n'));

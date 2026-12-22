@@ -74,7 +74,7 @@ pub(super) async fn wait_submitted_request(
         id,
         owner,
         Some(request),
-        true,
+        QueueCall::Submit,
         seat,
         60.0,
         cx,
@@ -142,14 +142,18 @@ pub(super) async fn input_queue_action(
         }
         _ => None,
     };
-    let waits = matches!(action, Action::Request | Action::Wait(_)) || withdrawn.is_some();
+    let call = if matches!(action, Action::Request | Action::Wait(_)) || withdrawn.is_some() {
+        QueueCall::Observe
+    } else {
+        QueueCall::Inspect
+    };
     let state = wait_for_queue_request(
         core,
         connection,
         id,
         &owner,
         wait_for,
-        waits,
+        call,
         seat,
         params.timeout,
         cx,
@@ -233,6 +237,13 @@ fn apply_action(
     })
 }
 
+#[derive(Clone, Copy)]
+enum QueueCall {
+    Submit,
+    Observe,
+    Inspect,
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "polls one Input Queue request until terminal or deadline"
@@ -243,11 +254,13 @@ async fn wait_for_queue_request(
     id: DisplayId,
     owner: &Owner,
     wait_for: Option<RequestId>,
-    waits: bool,
+    call: QueueCall,
     seat: Option<Seat>,
     timeout: f64,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
+    let observer = matches!(call, QueueCall::Observe) && seat.is_some();
+    let waits = !matches!(call, QueueCall::Inspect);
     let mut waiter = Waiter::new(core, wait_for.zip(seat), cx);
     let until = Instant::now() + Duration::from_secs_f64(timeout);
     let initial = core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime)));
@@ -276,6 +289,11 @@ async fn wait_for_queue_request(
                 queue.wait_look(wait_for, waits, seat, expired, paused)
             });
             // After a detach, so a call that leaves reads what it left.
+            if observer && !keep && let Some(request) = wait_for {
+                let state = c.input_queue.read_wait_result(&c.displays, owner, request, paused);
+                cx.notify();
+                return Ok((state, false));
+            }
             let state = c
                 .input_queue
                 .status_with_queue(&c.displays, owner, wait_for, paused);
@@ -374,7 +392,7 @@ impl Drop for Waiter {
             .spawn(async move |cx| {
                 // The app is shutting down when the context is gone.
                 core.update(cx, |c, cx| {
-                    c.input_queue.detach(request, seat);
+                    c.input_queue.cancel_wait(request, seat);
                     cx.notify();
                 })
                 .ok();

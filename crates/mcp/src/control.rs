@@ -404,7 +404,7 @@ impl Control {
         {
             invalidate(&connection, "the input wait was cancelled");
         }
-        if !connection.open.load(Ordering::Relaxed) {
+        if !connection.open.load(Ordering::Acquire) {
             let mut slot = self.connection.lock().await;
             if slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, &connection)) {
                 *slot = None;
@@ -531,7 +531,7 @@ impl Control {
             // comes after the drain hears the connection closed, instead of
             // waiting for an answer that never comes.
             let mut pending = connection.pending.lock();
-            if !connection.open.load(Ordering::Relaxed) {
+            if !connection.open.load(Ordering::Acquire) {
                 return Err(closed("the connection closed"));
             }
             pending.insert(id, tx);
@@ -580,7 +580,7 @@ impl Control {
                         .lock()
                         .await
                         .as_ref()
-                        .is_some_and(|c| c.open.load(Ordering::Relaxed));
+                        .is_some_and(|c| c.open.load(Ordering::Acquire));
                     if !open {
                         let _ = control.open_running().await;
                     }
@@ -589,7 +589,7 @@ impl Control {
         }
         *self.greeting.lock() = Some((method, params));
         let slot = self.connection.lock().await;
-        if let Some(connection) = slot.as_ref().filter(|c| c.open.load(Ordering::Relaxed)) {
+        if let Some(connection) = slot.as_ref().filter(|c| c.open.load(Ordering::Acquire)) {
             self.send_greeting(connection).await;
             return;
         }
@@ -628,7 +628,7 @@ impl Control {
 
     async fn open_with(&self, start: bool) -> Result<Arc<Connection>, ControlError> {
         let mut slot = self.connection.lock().await;
-        if let Some(connection) = slot.as_ref().filter(|c| c.open.load(Ordering::Relaxed)) {
+        if let Some(connection) = slot.as_ref().filter(|c| c.open.load(Ordering::Acquire)) {
             return Ok(connection.clone());
         }
         let (reader, writer) = self.link.connect(start).await?;
@@ -667,15 +667,15 @@ fn drain_pending(
     reason: &str,
 ) {
     let mut pending = pending.lock();
-    open.store(false, Ordering::Relaxed);
+    open.store(false, Ordering::Release);
     for (_, reply) in pending.drain() {
         reply.send(Err(closed(reason))).ok();
     }
 }
 
 fn invalidate(connection: &Connection, reason: &str) {
-    connection.shutdown.cancel();
     drain_pending(&connection.pending, &connection.open, reason);
+    connection.shutdown.cancel();
 }
 
 fn attach(reader: Reader, writer: Writer) -> Arc<Connection> {
