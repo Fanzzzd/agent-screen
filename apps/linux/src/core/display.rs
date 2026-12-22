@@ -287,11 +287,9 @@ impl LinuxDisplay {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn takeover_generation_if_active(&self) -> Option<u64> {
+    pub(crate) fn user_takeover_generation(&self) -> Option<u64> {
         let state = self.takeover.lock();
-        self.in_takeover
-            .load(Ordering::Acquire)
-            .then_some(state.generation)
+        state.user_takeover.then_some(state.generation)
     }
 
     #[cfg(target_os = "linux")]

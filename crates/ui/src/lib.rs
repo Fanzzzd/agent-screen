@@ -4,16 +4,35 @@
 //! AppKit-measured button metrics, keyboard-accessible controls, floating card
 //! anatomy, and Settings/Shell widgets without any OS-specific FFI.
 
+pub const APP_NAME: &str = "Agent Screen";
+/// Flat export from AppIcon.icns. Reading the Icon Composer pixels crashes ImageIO on macOS 26.
+pub const APP_ICON: &[u8] = include_bytes!("../assets/app-icon.png");
+
+pub fn app_icon() -> std::sync::Arc<gpui::Image> {
+    static IMAGE: std::sync::LazyLock<std::sync::Arc<gpui::Image>> =
+        std::sync::LazyLock::new(|| {
+            std::sync::Arc::new(gpui::Image::from_bytes(
+                gpui::ImageFormat::PNG,
+                APP_ICON.to_vec(),
+            ))
+        });
+    IMAGE.clone()
+}
+
 pub mod assets;
 pub mod button;
 pub mod card;
 pub mod chrome;
 pub mod corners;
+pub mod desktop;
 pub mod elevation;
 pub mod hint;
 pub mod kbd;
 pub mod metrics;
+pub mod peek;
 pub mod theme;
+pub mod transfer;
+pub mod viewer;
 pub mod widgets;
 
 pub use assets::{Assets, ICON_PATHS};

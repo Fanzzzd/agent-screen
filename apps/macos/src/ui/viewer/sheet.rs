@@ -1,6 +1,6 @@
 //! The Dismissal sheet laid over a display's picture.
 
-use super::{INSET, SCREEN_RADIUS, Sheet, Viewer};
+use super::{SCREEN_RADIUS, Sheet, Viewer};
 use crate::dismissal::Item;
 use crate::i18n::t;
 use crate::model::Fate;
@@ -53,10 +53,7 @@ impl Viewer {
                 }
             }))
             .absolute()
-            .top_0()
-            .bottom(px(INSET))
-            .left(px(INSET))
-            .right(px(INSET))
+            .inset_0()
             .rounded(px(SCREEN_RADIUS))
             .bg(theme.scrim)
             .flex()

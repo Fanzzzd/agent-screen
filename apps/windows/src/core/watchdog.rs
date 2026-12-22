@@ -1,15 +1,16 @@
 //! Synchronized `SudoVDA` watchdog heartbeat, pending cleanup retry, and CCD
 //! reconciliation loop for [`super::WindowsCore`].
 
-use super::DisplayRegistry;
 use super::backend::HostBackend;
 use super::elements::ElementTable;
+use super::handover::return_windows;
 use super::queue::{InputQueueState, unregister_queue_display_locked};
+use super::{DisplayRegistry, ManagedDisplay};
 use crate::win::ccd::find_by_target;
 use crate::win::cursor_guard::build_guard_layout;
 use crate::win::input::LoanCancel;
 use crate::win::sudovda::{VirtualDisplayWatchdog, WinGuid};
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -44,6 +45,7 @@ pub(super) fn ensure_running(
     elements: &Arc<Mutex<ElementTable>>,
     takeover_displays: &Arc<Mutex<HashSet<u64>>>,
     loan_cancel: &LoanCancel,
+    placement: &Arc<RwLock<u64>>,
     pending_cleanup: &Arc<Mutex<Vec<WinGuid>>>,
     last_err: &Arc<Mutex<Option<String>>>,
     interval_override: Option<Duration>,
@@ -78,6 +80,7 @@ pub(super) fn ensure_running(
     let elements = Arc::clone(elements);
     let takeover_displays = Arc::clone(takeover_displays);
     let loan_cancel = loan_cancel.clone();
+    let placement = Arc::clone(placement);
     let pending_cleanup = Arc::clone(pending_cleanup);
     let state_arc = Arc::clone(watchdog_state);
     let last_err = Arc::clone(last_err);
@@ -91,6 +94,7 @@ pub(super) fn ensure_running(
                 &elements,
                 &takeover_displays,
                 &loan_cancel,
+                &placement,
                 &pending_cleanup,
                 &state_arc,
                 &last_err,
@@ -117,6 +121,7 @@ fn run_watchdog_loop(
     elements: &Arc<Mutex<ElementTable>>,
     takeover_displays: &Arc<Mutex<HashSet<u64>>>,
     loan_cancel: &LoanCancel,
+    placement: &Arc<RwLock<u64>>,
     pending_cleanup: &Arc<Mutex<Vec<WinGuid>>>,
     watchdog_state: &Arc<(Mutex<WatchdogState>, Condvar)>,
     last_err: &Arc<Mutex<Option<String>>>,
@@ -168,6 +173,7 @@ fn run_watchdog_loop(
                         elements,
                         takeover_displays,
                         loan_cancel,
+                        placement,
                     );
                 }
             }
@@ -208,6 +214,7 @@ pub(super) fn reconcile_displays_against_ccd(
     elements: &Arc<Mutex<ElementTable>>,
     takeover_displays: &Arc<Mutex<HashSet<u64>>>,
     loan_cancel: &LoanCancel,
+    placement: &RwLock<u64>,
 ) {
     let snapshot_ids: HashSet<u64> = registry.lock().displays.keys().copied().collect();
     if snapshot_ids.is_empty() {
@@ -215,29 +222,43 @@ pub(super) fn reconcile_displays_against_ccd(
     }
     match backend.query_active_displays() {
         Ok(active) => {
-            let (evicted_ids, remaining_targets) = {
-                let mut reg = registry.lock();
-                let mut evicted = Vec::new();
-                reg.displays.retain(|id, d| {
-                    let keep = !snapshot_ids.contains(id)
-                        || find_by_target(&active, d.adapter_luid, d.target_id).is_some();
-                    if !keep {
-                        evicted.push(*id);
-                    }
-                    keep
-                });
-                let targets = reg
-                    .displays
-                    .values()
-                    .map(|d| (d.adapter_luid, d.target_id))
-                    .collect::<HashSet<_>>();
-                (evicted, targets)
+            let gone = |id: &u64, d: &ManagedDisplay| {
+                snapshot_ids.contains(id)
+                    && find_by_target(&active, d.adapter_luid, d.target_id).is_none()
             };
-            for display_id in evicted_ids {
-                takeover_displays.lock().remove(&display_id);
-                elements.lock().clear_display(display_id);
-                unregister_queue_display_locked(queue_state, loan_cancel, display_id);
+            let missing: Vec<u64> = {
+                let reg = registry.lock();
+                let missing = reg.displays.iter().filter(|(id, d)| gone(id, d));
+                missing.map(|(id, _)| *id).collect()
+            };
+            if !missing.is_empty() {
+                // A held key keeps the placement lock until its display leaves the queue.
+                for id in missing {
+                    unregister_queue_display_locked(queue_state, loan_cancel, id);
+                }
+                let mut revision = placement.write();
+                *revision = revision.wrapping_add(1);
+                let evicted: Vec<(u64, ManagedDisplay)> = registry
+                    .lock()
+                    .displays
+                    .extract_if(|id, d| gone(id, d))
+                    .collect();
+                for (id, display) in &evicted {
+                    takeover_displays.lock().remove(id);
+                    elements.lock().clear_display(*id);
+                    if let Err(err) =
+                        return_windows(backend.as_ref(), registry, elements, queue_state, display)
+                    {
+                        tracing::warn!(display_id = id, %err, "windows: could not return handed-over windows");
+                    }
+                }
             }
+            let remaining_targets: HashSet<_> = registry
+                .lock()
+                .displays
+                .values()
+                .map(|d| (d.adapter_luid, d.target_id))
+                .collect();
             let layout = build_guard_layout(&active, &remaining_targets, &HashSet::new());
             backend.update_cursor_guard(layout);
         }

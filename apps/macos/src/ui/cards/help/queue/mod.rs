@@ -14,7 +14,7 @@ use crate::ui::kit::{
     Badge, GAP, PADDING, Panel, RADIUS, Tone, button_row, card_button, clock, label_row, painted,
     reason_text, title_row, zh,
 };
-use crate::ui::shell::{hint, tell};
+use crate::ui::shell::tell;
 use crate::ui::theme::{self, Theme};
 use gpui::{
     Context, HighlightStyle, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
@@ -132,7 +132,7 @@ impl HelpCard {
             let row = row.when(i == 0, |d| d.child(painted("input-request")));
             row.when(i + 1 == count, |d| d.child(painted("input-request-last")))
         });
-        let (allow, decline) = (self.shell.clone(), self.shell.clone());
+        let target = self.shell.clone();
         let approval = core.input_queue.queue.approval();
         let scope = approval_scope(can_approve, count, zh, theme);
         queue_window(
@@ -168,39 +168,10 @@ impl HelpCard {
             .children(waiting)
             .child(scope)
             .child(
-                button_row()
-                    .mt(px(if zh { 3. } else { 2. }))
-                    .child(
-                        card_button("input-allow", t("Allow", "允许"), Tone::Orange, theme)
-                            .flex_1()
-                            .when(!can_approve, |d| {
-                                // Dimmed while the user holds the display: say why
-                                // to VoiceOver and on hover.
-                                let why = t(
-                                    "Unavailable. Hand control back first.",
-                                    "暂不可用。请先交还控制。",
-                                );
-                                d.opacity(0.5)
-                                    .aria_description(why)
-                                    .tooltip(move |_, cx| hint(why, cx))
-                            })
-                            .on_click(move |_, _, cx| {
-                                if can_approve {
-                                    tell(&allow, cx, move |shell, cx| {
-                                        shell.answer_input(approval, true, cx);
-                                    });
-                                }
-                            }),
-                    )
-                    .child(
-                        card_button("input-decline", t("Not Now", "暂不"), Tone::Plain, theme)
-                            .px(px(16.))
-                            .on_click(move |_, _, cx| {
-                                tell(&decline, cx, move |shell, cx| {
-                                    shell.answer_input(approval, false, cx);
-                                });
-                            }),
-                    ),
+                agent_screen_ui::card::approval_actions(theme,t,can_approve,
+                    |id,button|button.child(painted(id)),
+                    move |allow,cx|tell(&target,cx,move |shell,cx|shell.answer_input(approval,allow,cx))
+                ).mt(px(if zh {3.}else{2.})),
             ),
         )
     }

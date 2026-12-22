@@ -66,6 +66,12 @@ cargo build -p agent-screen-linux --release
 
 The binary is `target/release/agent-screen-linux`.
 
+### Add Agent Screen to the applications menu
+
+Run `apps/linux/scripts/install-desktop.sh` from the repository root after the release build. It requires Python 3 and installs the binary in `~/.local/bin`, plus a launcher and the macOS artwork under `$XDG_DATA_HOME` (default `~/.local/share`). You can pass the path to another build as the first argument.
+
+The launcher starts Agent Screen with the Viewer open. If you close the Viewer, launch Agent Screen again to reopen it in the same desktop session. This works without a tray through the host session D-Bus. A headless daemon has no Viewer to reopen. Drag the title to move the window and drag its edges to resize it. The compositor decides how tiled windows move and resize.
+
 ### Start the daemon
 
 ```sh
@@ -117,7 +123,8 @@ Every MCP tool call connects over the user-owned Unix control socket (`$XDG_RUNT
 - **Per-display isolation:** Each `create_display` starts a dedicated headless `sway` compositor (`WLR_BACKENDS=headless`, `WLR_LIBINPUT_NO_DEVICES=1`) with its own `WAYLAND_DISPLAY`, optional XWayland `DISPLAY`, private D-Bus session bus, private AT-SPI2 bus, and isolated browser/Electron profile directories (`--user-data-dir` for Chromium/VS Code, `-profile` for Firefox).
 - **Direct virtual input and capture:** Agent actions go straight to the display's Wayland compositor via `zwlr_virtual_pointer_manager_v1` and `zwp_virtual_keyboard_manager_v1`. Screenshots and live frames use `zwlr_screencopy_manager_v1` (with `ext-image-copy-capture-v1` support when available).
 - **Accessibility:** `get_window_state`, `act_on_element`, and `wait_for_change` query the display's private AT-SPI2 bus (`zbus`) so agent trees never see or affect your host desktop windows.
-- **Desktop shell and Takeover:** The GPUI 0.3 Desktop Viewer streams live display frames, lets you click **Take over** to control an Agent Display with pointer, keyboard, and bidirectional clipboard sync, and returns control with **Hand back**. On Wayland compositors supporting `zwlr_layer_shell_v1` (Sway, Hyprland, KDE Plasma), a non-focusing Peek overlay appears at the screen edge during active displays and Help Requests.
+- **Peek and Viewer.** Click the tray icon to see live display thumbnails. Select a thumbnail to open its Viewer. The up arrow returns to Peek without ending the display or handing back control. On Wayland compositors with layer-shell support, a small status panel also opens Peek. When an agent requests help, the panel opens that display directly.
+- **Takeover.** Choose **Take Over** to pause agent input. A help request pauses the agent and shows **Needs your help**. Clicking the live picture takes over and sends that click. Once you take over, withdrawing the request leaves you in control. The Viewer ignores picture input while waiting for the first frame. The two clipboard buttons copy text between the display and your computer. Choose **Let … Continue** to return control. The close button asks for confirmation before ending the display.
 - **Loopback Web Preview:** Every display is also viewable read-only in a browser through the authenticated loopback URL returned by `create_display` (with strict CSP and no third-party origins).
 - **Crash recovery:** When systemd user scopes are available, displays launch inside `systemd-run --user --scope` and register in the live ledger so surviving displays can be recovered and re-adopted across daemon restarts without stranding orphan compositors.
 

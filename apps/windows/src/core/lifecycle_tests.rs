@@ -541,7 +541,7 @@ fn cloned_or_overlapping_ccd_display_is_rejected_before_operations() {
 }
 
 #[test]
-fn concurrent_place_window_requests_cannot_reuse_single_authorization() {
+fn concurrent_place_window_requests_use_up_the_single_authorization() {
     let backend = MockBackend::with_primary_monitor();
     let core = Arc::new(WindowsCore::with_backend_and_watchdog(
         backend.clone(),
@@ -554,51 +554,47 @@ fn concurrent_place_window_requests_cannot_reuse_single_authorization() {
         .unwrap();
 
     // Synchronize both threads inside `list_windows` so both observe window 1001 on
-    // the primary monitor (on_display == false) before racing on the single approval.
+    // the primary monitor before racing on the single approval.
     let list_barrier = Arc::new(std::sync::Barrier::new(2));
     {
         let barrier = Arc::clone(&list_barrier);
+        let reads = std::sync::atomic::AtomicUsize::new(0);
         *backend.on_list_windows.lock() = Some(Arc::new(move || {
-            barrier.wait();
+            if reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                barrier.wait();
+            }
         }));
     }
-    let results: [Result<Map<String, Value>, CoreError>; 2] = std::thread::scope(|s| {
-        let place_call = || {
-            let core = Arc::clone(&core);
-            s.spawn(move || {
-                core.dispatch(
-                    10,
-                    "placeWindow",
-                    &to_params(&PlaceWindowRequest {
-                        display_id,
-                        window_id: Some(1001),
-                        app: None,
-                        timeout_seconds: None,
-                        user_instruction: None,
-                        purpose: None,
-                        expect_seconds: None,
-                        x: Some(10.0),
-                        y: Some(10.0),
-                        width: Some(600.0),
-                        height: Some(400.0),
-                    }),
-                )
-            })
-        };
-        let first = place_call();
-        let second = place_call();
-        [first.join().unwrap(), second.join().unwrap()]
+    let place_call = || {
+        core.dispatch(
+            10,
+            "placeWindow",
+            &to_params(&PlaceWindowRequest {
+                display_id,
+                window_id: Some(1001),
+                app: None,
+                timeout_seconds: None,
+                user_instruction: None,
+                purpose: None,
+                expect_seconds: None,
+                x: Some(10.0),
+                y: Some(10.0),
+                width: Some(600.0),
+                height: Some(400.0),
+            }),
+        )
+    };
+    std::thread::scope(|s| {
+        let calls = [s.spawn(place_call), s.spawn(place_call)];
+        for call in calls {
+            call.join().unwrap().unwrap();
+        }
     });
-    let ok_count = results.iter().filter(|r| r.is_ok()).count();
-    let forbidden_count = results
-        .iter()
-        .filter(|r| matches!(r, Err(e) if e.code == "forbidden"))
-        .count();
-    assert_eq!(ok_count, 1, "expected exactly 1 success: {results:?}");
-    assert_eq!(
-        forbidden_count, 1,
-        "expected exactly 1 forbidden: {results:?}"
-    );
+    // The user takes the window back; no approval is left to move it again.
+    let home = ScreenRect::new(100, 100, 1200, 800);
+    backend.state.lock().windows[0].bounds = home;
+    assert_eq!(place_call().unwrap_err().code, "forbidden");
+    assert_eq!(backend.state.lock().windows[0].bounds, home);
 }
 
 #[test]
@@ -667,8 +663,11 @@ fn watchdog_reconciliation_does_not_evict_display_registered_during_ccd_query() 
                 refresh_hz: 60,
                 bounds: ScreenRect::new(2560, -1080, 1920, 1080),
                 session_key: "new-during-query".into(),
+                label: "New display".into(),
+                client: "Test".into(),
                 owner_connection: 11,
                 authorized_windows: HashMap::new(),
+                handovers: HashMap::new(),
                 focused_window: None,
                 cursor_pos: None,
             },
@@ -683,6 +682,7 @@ fn watchdog_reconciliation_does_not_evict_display_registered_during_ccd_query() 
         &core.elements,
         &core.takeover_displays,
         &core.loan_cancel,
+        &core.placement,
     );
 
     let reg = core.registry.lock();

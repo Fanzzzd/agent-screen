@@ -144,6 +144,28 @@ pub(super) fn operation_base(operation: &str) -> &str {
         .map_or(operation, |(base, _)| base)
 }
 
+/// Withdraw waiting foreground input to `windows` on every display. An operation reads
+/// `pid:<pids>:<kind>:<windows>:<details>`, with `->` between two windows.
+pub(super) fn withdraw_input_to(queue_state: &Mutex<InputQueueState>, windows: &[u64]) {
+    let aims_at = |operation: &str| {
+        let targets = operation.split(':').nth(3).unwrap_or_default();
+        let mut targets = targets.split("->").filter_map(|hwnd| hwnd.parse().ok());
+        targets.any(|hwnd: u64| windows.contains(&hwnd))
+    };
+    let mut qs = queue_state.lock();
+    let now = qs.now_ms();
+    let stale: Vec<_> = qs
+        .queue
+        .waiting()
+        .filter(|r| aims_at(&r.operation))
+        .map(|r| (r.id, r.owner.clone()))
+        .collect();
+    for (id, owner) in stale {
+        qs.queue.withdraw(id, &owner, now);
+    }
+    reconcile_queue(&mut qs, now);
+}
+
 /// Unregister `display_id` from the Input Queue and cancel the active
 /// foreground loan while still holding the queue lock so a peer acquiring a
 /// permit right after cannot be interrupted by a stale trigger.
@@ -236,6 +258,31 @@ impl WindowsCore {
         qs.queue.user_input();
         self.loan_cancel.trigger();
         reconcile_queue(&mut qs, now);
+    }
+
+    /// Stop `id`'s running foreground input. Other displays keep theirs.
+    pub(super) fn stop_display_input(&self, id: u64) {
+        self.end_display_input(id, Queue::stop_display);
+    }
+
+    /// Stop `id`'s running and waiting foreground input and take it out of the grant.
+    pub(super) fn revoke_display_input(&self, id: u64) {
+        self.end_display_input(id, Queue::revoke_display);
+    }
+
+    fn end_display_input(&self, id: u64, end: fn(&mut Queue, DisplayId, u64)) {
+        let mut qs = self.queue_state.lock();
+        let display = to_model_display_id(id);
+        let now = qs.now_ms();
+        let running = qs
+            .queue
+            .active()
+            .is_some_and(|request| request.owner.display == display);
+        end(&mut qs.queue, display, now);
+        reconcile_queue(&mut qs, now);
+        if running {
+            self.loan_cancel.trigger();
+        }
     }
 
     #[cfg(test)]

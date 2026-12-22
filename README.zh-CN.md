@@ -153,9 +153,9 @@ brew install --cask agent-screen
 
 - **macOS（现已可用）。** 通过 Homebrew 或经公证的 DMG 安装，详见[安装](#安装)。
 
-- **Linux（Beta）。** 为每个 agent 运行独立的无头 Wayland 合成器（`sway`）以及隔离的 D-Bus/AT-SPI2 总线、Web Preview 和 GPUI 桌面查看器，支持 GNOME、KDE、Sway、Hyprland 与 X11。安装步骤、架构说明与 Beta 限制见 [docs/linux.md](docs/linux.md)。
+- **Linux（Beta）。** 安装[桌面入口](docs/linux.md#add-agent-screen-to-the-applications-menu)后，可从应用菜单打开 Agent Screen。每个 agent 使用独立的无头 Wayland 合成器（`sway`）以及隔离的 D-Bus/AT-SPI2 总线、网页预览、Peek 实时缩略图和可直接接手操作的 Viewer，支持 GNOME、KDE、Sway、Hyprland 与 X11。安装步骤、架构说明与 Beta 限制见 [docs/linux.md](docs/linux.md)。
 
-- **Windows（探索中）。** 通过 IddCx 虚拟显示器与 UI Automation 实现。当前后台输入的限制记录在 [docs/feasibility/windows.md](docs/feasibility/windows.md)。
+- **[Windows（Beta）](docs/windows-beta.md)。** 在开始菜单添加 Agent Screen 快捷方式，或从托盘打开 Peek，选择缩略图进入 Viewer。用“交给”和“取回”在桌面与 Agent 显示器之间移动窗口。画面只读，点击“暂停输入”可暂停 Agent 的操作。
 
 ## 文档与开发
 

@@ -2,6 +2,7 @@
 
 pub(crate) mod dispatch;
 pub(crate) mod server;
+mod takeover;
 pub(crate) mod wire;
 
 use serde_json::{Map, Value, json};

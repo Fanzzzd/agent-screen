@@ -67,6 +67,7 @@ pub(crate) struct DesktopOptions {
 #[cfg(target_os = "linux")]
 enum UiEvent {
     DisplaysChanged,
+    Present,
     OpenViewer(Option<DisplayId>),
     Quit,
 }
@@ -87,7 +88,9 @@ impl ShellState {
         if let Some(handle) = self.viewer {
             let updated = cx.update(|cx| {
                 handle.update(cx, |view, window, cx| {
-                    view.select_display(display_id, window, cx);
+                    if display_id.is_some() {
+                        view.select_display(display_id, window, cx);
+                    }
                     window.activate_window();
                 })
             });
@@ -106,7 +109,7 @@ impl ShellState {
                     cx,
                 ))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Agent Screen".into()),
+                    title: Some(agent_screen_ui::APP_NAME.into()),
                     ..Default::default()
                 }),
                 focus: true,
@@ -115,7 +118,12 @@ impl ShellState {
                 is_movable: true,
                 is_resizable: true,
                 is_minimizable: true,
+                window_decorations: Some(gpui::WindowDecorations::Client),
                 app_id: Some("agent-screen".into()),
+                icon: image::load_from_memory(agent_screen_ui::APP_ICON)
+                    .ok()
+                    .and_then(|source| gpui::BgraImage::from_rgba(source.into_rgba8()).ok())
+                    .map(Arc::new),
                 ..Default::default()
             };
             cx.open_window(options, move |window, cx| {
@@ -136,16 +144,18 @@ impl ShellState {
         let displays = self.core.ui_snapshots();
 
         let should_open_overlay = cx.update(|cx| {
+            let mut viewer_active = false;
             if let Some(handle) = self.viewer {
                 let ok = handle.update(cx, |view, window, cx| {
                     view.sync_displays(displays.clone(), window, cx);
+                    viewer_active = window.is_window_active();
                 });
                 if ok.is_err() {
                     self.viewer = None;
                 }
             }
 
-            if displays.is_empty() {
+            if displays.is_empty() || viewer_active {
                 if let Some(handle) = self.overlay.take() {
                     handle
                         .update(cx, |_, window, _| window.remove_window())
@@ -282,8 +292,16 @@ pub(crate) fn run_desktop(
                     UiEvent::DisplaysChanged => {
                         shell.sync_displays(cx).await;
                     }
+                    UiEvent::Present => {
+                        shell.open_or_focus_viewer(None, cx).await;
+                        shell.sync_displays(cx).await;
+                    }
                     UiEvent::OpenViewer(id) => {
                         shell.open_or_focus_viewer(id, cx).await;
+                        if id.is_none() && let Some(handle) = shell.viewer {
+                            cx.update(|cx| handle.update(cx, Viewer::show_peek)).ok();
+                        }
+                        shell.sync_displays(cx).await;
                     }
                     UiEvent::Quit => {
                         shell.shutdown(cx).await;
@@ -312,6 +330,15 @@ fn spawn_bridge(
     // Subscribe synchronously before GPUI starts its initial sync and before
     // awaiting tray registration so no display revision in the startup gap
     // can be missed.
+    let present = ui_tx.clone();
+    let stop = shutdown.clone();
+    rt.spawn(async move {
+        match crate::linux::activation::serve(move || present.send(UiEvent::Present).is_ok()).await
+        {
+            Ok(_service) => stop.cancelled().await,
+            Err(err) => tracing::info!("desktop activation unavailable: {err}"),
+        }
+    });
     let mut rev_rx = core.subscribe_ui();
     rt.spawn(async move {
         let (tray_tx, mut tray_rx) = mpsc::unbounded_channel::<TrayAction>();
@@ -324,7 +351,7 @@ fn spawn_bridge(
             }
             res = tokio::time::timeout(
                 TRAY_RPC_TIMEOUT,
-                TrayHandle::spawn(to_tray_snapshot(&initial_snaps), tray_tx),
+                TrayHandle::spawn(to_tray_snapshot(&initial_snaps), tray_tx, agent_screen_ui::APP_ICON),
             ) => match res {
                 Ok(Ok(handle)) => {
                     tracing::info!("ksni StatusNotifierItem tray registered");
@@ -406,12 +433,13 @@ fn handle_tray_action(
         TrayAction::OpenViewer(id) => {
             ui_tx.send(UiEvent::OpenViewer(id)).ok();
         }
-        TrayAction::ToggleTakeover(id) => {
-            let is_takeover = core.get_display(id).is_some_and(|d| d.is_in_takeover());
-            let res = if is_takeover {
+        TrayAction::SetTakeover(id, active) => {
+            let res = if !active {
                 core.ui_hand_back(id)
             } else {
-                core.ui_take_over(id).map(|_| ())
+                core.ui_take_over(id).map(|_| {
+                    ui_tx.send(UiEvent::OpenViewer(Some(id))).ok();
+                })
             };
             if let Err(err) = res {
                 tracing::warn!("tray takeover toggle failed for {id}: {err}");
@@ -435,7 +463,7 @@ fn to_tray_snapshot(displays: &[UiDisplaySnapshot]) -> TraySnapshot {
         .map(|d| TrayDisplayItem {
             id: d.id,
             label: d.label.clone(),
-            in_takeover: d.in_takeover,
+            in_takeover: d.user_takeover,
             help_requested: d.help_reason.is_some(),
         })
         .collect();
@@ -452,10 +480,10 @@ fn to_tray_snapshot(displays: &[UiDisplaySnapshot]) -> TraySnapshot {
             help_requested: t("Help Requested", "请求协助"),
             takeover: t("Takeover", "已接管"),
             working: t("Working", "运行中"),
-            open_viewer: t("Open Viewer", "打开查看器"),
-            let_agent_continue: t("Let Agent Continue", "交还给 Agent"),
+            open_viewer: t("Open Viewer", "打开 Viewer"),
+            let_agent_continue: t("Let Agent Continue", "让 Agent 继续"),
             take_over: t("Take Over", "接管"),
-            end_display: t("End Display", "结束屏幕"),
+            end_display: t("End Display", "结束显示器"),
             quit: t("Quit Agent Screen", "退出 Agent Screen"),
         },
     }

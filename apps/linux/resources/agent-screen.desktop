@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Agent Screen
+Comment=View and control Agent Displays
+Comment[zh_CN]=查看和接管 Agent 显示器
+Exec=agent-screen-linux --open-viewer
+Icon=agent-screen
+StartupWMClass=agent-screen
+Terminal=false
+Categories=Utility;

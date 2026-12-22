@@ -1,9 +1,7 @@
 //! Floating non-activating Input Queue Approval Card anchored above the
 //! Windows taskbar, plus shared approval request row rendering.
 
-use super::kit::{
-    BadgeTone, ButtonSize, ButtonTone, Theme, button, icon, notice_banner, status_badge,
-};
+use super::kit::{BadgeTone, Theme, icon, notice_banner, status_badge};
 use super::state::{UiAction, UiTab, WindowsUiState};
 use crate::core::{PendingApprovalItem, WindowsCore};
 use crate::i18n::t;
@@ -92,60 +90,40 @@ impl ApprovalPopupView {
                 theme,
             ))
     }
+}
 
-    fn render_actions(
-        approval: u64,
-        reviewed_ids: &[u64],
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let allow_ids = reviewed_ids.to_vec();
-        let decline_ids = reviewed_ids.to_vec();
-        div()
-            .pt(px(8.))
-            .border_t_1()
-            .border_color(theme.hairline)
-            .flex()
-            .items_center()
-            .justify_end()
-            .gap(px(8.))
-            .child(button(
-                "popup-decline",
-                t("Not Now", "暂不"),
-                None,
-                ButtonTone::Plain,
-                ButtonSize::Regular,
-                theme,
-                cx.listener(move |this, _, _, cx| {
-                    let _ = this.state.apply_action(
-                        &this.core,
-                        UiAction::DeclineInputQueue {
-                            approval,
-                            reviewed_ids: decline_ids.clone(),
-                        },
-                    );
-                    cx.notify();
-                }),
-            ))
-            .child(button(
-                "popup-allow",
-                t("Allow", "允许"),
-                Some("icons/check.svg"),
-                ButtonTone::Green,
-                ButtonSize::Regular,
-                theme,
-                cx.listener(move |this, _, _, cx| {
-                    let _ = this.state.apply_action(
-                        &this.core,
-                        UiAction::ApproveInputQueue {
-                            approval,
-                            reviewed_ids: allow_ids.clone(),
-                        },
-                    );
-                    cx.notify();
-                }),
-            ))
-    }
+pub(super) fn queue_actions(
+    approval: u64,
+    reviewed_ids: Vec<u64>,
+    theme: &Theme,
+    trigger: impl Fn(UiAction, &mut gpui::App) + 'static,
+) -> Div {
+    let ring = theme.accent;
+    agent_screen_ui::card::approval_actions(
+        theme,
+        t,
+        true,
+        |_, button| {
+            button
+                .tab_index(0)
+                .focus_visible(move |s| s.shadow(vec![agent_screen_ui::focus_ring(ring)]))
+        },
+        move |allow, cx| {
+            let reviewed_ids = reviewed_ids.clone();
+            let action = if allow {
+                UiAction::ApproveInputQueue {
+                    approval,
+                    reviewed_ids,
+                }
+            } else {
+                UiAction::DeclineInputQueue {
+                    approval,
+                    reviewed_ids,
+                }
+            };
+            trigger(action, cx);
+        },
+    )
 }
 
 impl Render for ApprovalPopupView {
@@ -204,8 +182,19 @@ impl Render for ApprovalPopupView {
             ));
         }
 
-        card.child(list)
-            .child(Self::render_actions(approval, &reviewed_ids, &theme, cx))
+        let view = cx.weak_entity();
+        card.child(list).child(queue_actions(
+            approval,
+            reviewed_ids,
+            &theme,
+            move |action, cx| {
+                view.update(cx, |this, cx| {
+                    let _ = this.state.apply_action(&this.core, action);
+                    cx.notify();
+                })
+                .ok();
+            },
+        ))
     }
 }
 

@@ -615,7 +615,8 @@ mod tests {
         fs_err::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
         fs_err::set_permissions(&good, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let val = query_tailscale_status_from_bins(&[bad, good], Duration::from_secs(2))
+        // macOS scans each new executable on its first launch, which takes seconds under load.
+        let val = query_tailscale_status_from_bins(&[bad, good], Duration::from_secs(30))
             .expect("expected second tailscale binary to succeed");
         assert_eq!(
             val.get("BackendState").and_then(Value::as_str),

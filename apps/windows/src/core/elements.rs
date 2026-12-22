@@ -4,19 +4,29 @@
 use super::{CoreError, ManagedDisplay, WindowsCore, parse_request};
 use crate::win::ccd::ScreenRect;
 use crate::win::uia::{
-    ElementNumbers, UiaAction, UiaActionOutcome, UiaElementEntry, UiaError, render_uia_read,
+    ElementNumbers, UiaAction, UiaActionOutcome, UiaElementEntry, UiaError, UiaTreeRead,
+    render_uia_read,
 };
 use crate::win::windows::{MouseButton, WindowInfo, window_belongs_to_display};
 use agent_screen_mcp::protocol::{ElementActionRequest, WindowStateRequest};
 use agent_screen_model::tree::Scope;
 use base64::Engine as _;
+use parking_lot::RwLockReadGuard;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+const ELEMENT_ACTION_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Per-`(display_id, hwnd)` stable element numbering tables.
 #[derive(Default)]
 pub(super) struct ElementTable {
     tables: HashMap<(u64, u64), ElementNumbers>,
+    /// The window each running action is for. The action holds the other end.
+    acting: Vec<(u64, Weak<AtomicBool>)>,
 }
 
 impl ElementTable {
@@ -29,6 +39,29 @@ impl ElementTable {
             .get(&(display_id, hwnd))
             .and_then(|numbers| numbers.get(index))
             .cloned()
+    }
+
+    /// Whether an action on `hwnd` is still running, even if its caller stopped waiting.
+    pub(super) fn is_acting(&mut self, hwnd: u64) -> bool {
+        self.acting.retain(|(_, action)| action.strong_count() > 0);
+        self.acting.iter().any(|(window, _)| *window == hwnd)
+    }
+
+    /// Retire the numbers of windows whose place changes, whichever display read them.
+    pub(super) fn retire_windows(&mut self, windows: impl IntoIterator<Item = u64>) {
+        for hwnd in windows {
+            self.retire(|(_, window)| window == hwnd);
+        }
+    }
+
+    pub(super) fn retire_display(&mut self, display_id: u64) {
+        self.retire(|(display, _)| display == display_id);
+    }
+
+    fn retire(&mut self, which: impl Fn((u64, u64)) -> bool) {
+        for (_, numbers) in self.tables.iter_mut().filter(|(key, _)| which(**key)) {
+            numbers.retire();
+        }
     }
 
     pub(super) fn clear_display(&mut self, display_id: u64) {
@@ -49,6 +82,7 @@ fn map_uia_error(err: UiaError) -> CoreError {
         )),
         UiaError::InvalidArgument(msg) => CoreError::invalid(msg),
         UiaError::UnsupportedAction(msg) => CoreError::failed(msg),
+        err @ UiaError::Unresponsive => CoreError::failed(err.to_string()),
         UiaError::PasswordProtected => CoreError::forbidden(
             "cannot read or modify password field while restrictions are active",
         ),
@@ -69,6 +103,13 @@ fn element_center_display_local(
     Some((cx, cy))
 }
 
+type PlacedRead<'a> = (
+    UiaTreeRead,
+    ManagedDisplay,
+    WindowInfo,
+    RwLockReadGuard<'a, u64>,
+);
+
 impl WindowsCore {
     fn resolve_display_window(
         &self,
@@ -77,10 +118,7 @@ impl WindowsCore {
     ) -> Result<WindowInfo, CoreError> {
         let hwnd = u64::try_from(raw_window_id)
             .map_err(|_| CoreError::invalid("windowId must be a non-negative integer"))?;
-        let all = self
-            .backend
-            .list_windows()
-            .map_err(|e| CoreError::failed(e.to_string()))?;
+        let all = self.agent_windows()?;
         let _ = self.sync_window_tracking(managed.display_id, &all, managed.bounds);
         let win = all.into_iter().find(|w| w.hwnd == hwnd).ok_or_else(|| {
             CoreError::not_found(format!("window {hwnd} does not exist or is not visible"))
@@ -94,26 +132,45 @@ impl WindowsCore {
         Ok(win)
     }
 
+    /// Read a window that stayed where it was throughout. The slow read runs without the
+    /// placement lock, so an app that hangs never delays the user's Take Back.
+    fn read_placed_window(
+        &self,
+        connection: u64,
+        req: &WindowStateRequest,
+    ) -> Result<PlacedRead<'_>, CoreError> {
+        for _ in 0..3 {
+            let revision = *self.placement.read();
+            let managed = self.live_owned_display(connection, req.display_id)?;
+            let win = self.resolve_display_window(&managed, req.window_id)?;
+            let policy = self.check_target_policy(win.pid)?;
+            if policy.blocks_background() {
+                return Err(CoreError::forbidden(
+                    "window belongs to a Protected App; enable unrestricted mode to inspect its UI Automation tree",
+                ));
+            }
+
+            let uia_read = self
+                .backend
+                .read_window_uia_tree(win.hwnd)
+                .map_err(map_uia_error)?;
+            let placement = self.placement.read();
+            if *placement == revision {
+                return Ok((uia_read, managed, win, placement));
+            }
+        }
+        Err(CoreError::failed(
+            "windows kept moving during the read; try again",
+        ))
+    }
+
     pub(super) fn handle_window_state(
         &self,
         connection: u64,
         params: &Map<String, Value>,
     ) -> Result<Map<String, Value>, CoreError> {
         let req: WindowStateRequest = parse_request(params)?;
-        let managed = self.live_owned_display(connection, req.display_id)?;
-        let win = self.resolve_display_window(&managed, req.window_id)?;
-        let policy = self.check_target_policy(win.pid)?;
-        if policy.blocks_background() {
-            return Err(CoreError::forbidden(
-                "window belongs to a Protected App; enable unrestricted mode to inspect its UI Automation tree",
-            ));
-        }
-
-        let uia_read = self
-            .backend
-            .read_window_uia_tree(win.hwnd)
-            .map_err(map_uia_error)?;
-
+        let (uia_read, managed, win, _placement) = self.read_placed_window(connection, &req)?;
         let scope = Scope {
             root: req.root,
             max_depth: req.max_depth,
@@ -235,6 +292,48 @@ impl WindowsCore {
         }
     }
 
+    /// Act on an element, and stop waiting for an app that hangs so the user can still move
+    /// its window. An action that did not start by then never does.
+    fn act_in_time(
+        &self,
+        hwnd: u64,
+        runtime_id: &[i32],
+        action: &UiaAction,
+        unrestricted: bool,
+    ) -> Result<UiaActionOutcome, UiaError> {
+        let claimed = Arc::new(AtomicBool::new(false));
+        let acting = (hwnd, Arc::downgrade(&claimed));
+        self.elements.lock().acting.push(acting);
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let (backend, claimed) = (Arc::clone(&self.backend), Arc::clone(&claimed));
+            let (runtime_id, action) = (runtime_id.to_vec(), action.clone());
+            std::thread::spawn(move || {
+                let start = || !claimed.swap(true, Ordering::SeqCst);
+                let done =
+                    backend.perform_uia_action(hwnd, &runtime_id, &action, unrestricted, &start);
+                // Nobody listens once the wait ended.
+                tx.send(done).ok();
+            });
+        }
+        match rx.recv_timeout(ELEMENT_ACTION_TIMEOUT) {
+            Ok(done) => done,
+            Err(RecvTimeoutError::Disconnected) => {
+                Err(UiaError::Platform("the element action failed".into()))
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let started = claimed.swap(true, Ordering::SeqCst);
+                if started && !matches!(action, UiaAction::ReadText) {
+                    Ok(UiaActionOutcome::Done {
+                        note: Some("The app is still handling this action. Read the window again to see the result.".into()),
+                    })
+                } else {
+                    Err(UiaError::Unresponsive)
+                }
+            }
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "internal UIA action executor with explicit policy and fallback context"
@@ -262,10 +361,7 @@ impl WindowsCore {
                 "cannot read or modify password field while restrictions are active",
             ));
         }
-        match self
-            .backend
-            .perform_uia_action(win.hwnd, &entry.runtime_id, uia_action, unrestricted)
-        {
+        match self.act_in_time(win.hwnd, &entry.runtime_id, uia_action, unrestricted) {
             Ok(UiaActionOutcome::ReadText { text, selected }) => {
                 let mut out = Map::new();
                 if let Some(t) = text {

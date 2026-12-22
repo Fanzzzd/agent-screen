@@ -5,6 +5,8 @@
 pub mod app;
 pub mod displays_view;
 pub mod kit;
+mod panel;
+mod picker;
 pub mod popup;
 pub mod setup_view;
 pub mod state;

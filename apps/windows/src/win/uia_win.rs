@@ -339,6 +339,7 @@ pub(super) fn perform_uia_action(
     runtime_id: &[i32],
     action: &UiaAction,
     unrestricted: bool,
+    start: &dyn Fn() -> bool,
 ) -> Result<UiaActionOutcome, UiaError> {
     let _com = ComGuard::init_mta()?;
     let uia = create_automation()?;
@@ -369,21 +370,28 @@ pub(super) fn perform_uia_action(
         return Err(UiaError::PasswordProtected);
     }
 
+    // Reads can hang too, so each action asks right before it changes something.
+    let start = || start().then_some(()).ok_or(UiaError::Unresponsive);
     // SAFETY: executing UIA pattern calls on the validated live COM element.
-    unsafe { execute_pattern(&elem, action) }
+    unsafe { execute_pattern(&elem, action, start) }
 }
 
-unsafe fn execute_press(elem: &IUIAutomationElement) -> Result<UiaActionOutcome, UiaError> {
+unsafe fn execute_press(
+    elem: &IUIAutomationElement,
+    start: impl Fn() -> Result<(), UiaError>,
+) -> Result<UiaActionOutcome, UiaError> {
     // SAFETY: querying and invoking COM UIA patterns on a valid `IUIAutomationElement`.
     unsafe {
         if let Ok(inv) = elem.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
         {
+            start()?;
             inv.Invoke()
                 .map_err(|e| UiaError::Platform(format!("Invoke: {e}")))?;
             return Ok(UiaActionOutcome::Done { note: None });
         }
         if let Ok(tog) = elem.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
         {
+            start()?;
             tog.Toggle()
                 .map_err(|e| UiaError::Platform(format!("Toggle: {e}")))?;
             return Ok(UiaActionOutcome::Done { note: None });
@@ -391,6 +399,7 @@ unsafe fn execute_press(elem: &IUIAutomationElement) -> Result<UiaActionOutcome,
         if let Ok(sel) = elem
             .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
         {
+            start()?;
             sel.Select()
                 .map_err(|e| UiaError::Platform(format!("Select: {e}")))?;
             return Ok(UiaActionOutcome::Done { note: None });
@@ -399,6 +408,7 @@ unsafe fn execute_press(elem: &IUIAutomationElement) -> Result<UiaActionOutcome,
             .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
         {
             let state = ec.CurrentExpandCollapseState();
+            start()?;
             let res = if state == Ok(ExpandCollapseState_Expanded)
                 || state == Ok(ExpandCollapseState_PartiallyExpanded)
             {
@@ -454,15 +464,17 @@ unsafe fn execute_read_text(elem: &IUIAutomationElement) -> UiaActionOutcome {
 unsafe fn execute_pattern(
     elem: &IUIAutomationElement,
     action: &UiaAction,
+    start: impl Fn() -> Result<(), UiaError>,
 ) -> Result<UiaActionOutcome, UiaError> {
     // SAFETY: all COM pattern calls below operate on the caller's validated `IUIAutomationElement`.
     unsafe {
         match action {
-            UiaAction::Press => execute_press(elem),
+            UiaAction::Press => execute_press(elem, start),
             UiaAction::ShowMenu => {
                 if let Ok(ec) = elem.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
                     UIA_ExpandCollapsePatternId,
                 ) {
+                    start()?;
                     ec.Expand()
                         .map_err(|e| UiaError::Platform(format!("Expand: {e}")))?;
                     return Ok(UiaActionOutcome::Done { note: None });
@@ -472,6 +484,7 @@ unsafe fn execute_pattern(
                 ))
             }
             UiaAction::Focus => {
+                start()?;
                 elem.SetFocus()
                     .map_err(|e| UiaError::Platform(format!("SetFocus: {e}")))?;
                 Ok(UiaActionOutcome::Done { note: None })
@@ -487,6 +500,7 @@ unsafe fn execute_pattern(
                         "element value is read-only".into(),
                     ));
                 }
+                start()?;
                 pat.SetValue(&BSTR::from(text.as_str()))
                     .map_err(|e| UiaError::Platform(format!("SetValue: {e}")))?;
                 Ok(UiaActionOutcome::Done { note: None })
@@ -506,6 +520,7 @@ unsafe fn execute_pattern(
                     .CurrentValue()
                     .map_or_else(|_| String::new(), |b| b.to_string());
                 current.push_str(text);
+                start()?;
                 pat.SetValue(&BSTR::from(current.as_str()))
                     .map_err(|e| UiaError::Platform(format!("SetValue(insert): {e}")))?;
                 Ok(UiaActionOutcome::Done { note: None })
@@ -517,6 +532,7 @@ unsafe fn execute_pattern(
                     .map_err(|_| {
                         UiaError::UnsupportedAction("element exposes no ScrollItemPattern".into())
                     })?;
+                start()?;
                 pat.ScrollIntoView()
                     .map_err(|e| UiaError::Platform(format!("ScrollIntoView: {e}")))?;
                 Ok(UiaActionOutcome::Done { note: None })
@@ -542,6 +558,7 @@ unsafe fn execute_pattern(
                 } else {
                     (cur - step).max(min)
                 };
+                start()?;
                 pat.SetValue(next)
                     .map_err(|e| UiaError::Platform(format!("RangeValue.SetValue: {e}")))?;
                 Ok(UiaActionOutcome::Done { note: None })

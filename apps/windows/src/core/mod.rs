@@ -3,6 +3,9 @@
 
 pub mod backend;
 mod elements;
+pub(crate) mod handover;
+#[cfg(test)]
+mod handover_tests;
 mod input;
 #[cfg(test)]
 mod input_queue_tests;
@@ -26,6 +29,7 @@ pub use self::watchdog::watchdog_ping_interval;
 
 use self::backend::{HostBackend, LiveWindowsBackend};
 use self::elements::ElementTable;
+use self::handover::Home;
 use self::queue::InputQueueState;
 use self::watchdog::WatchdogState;
 use crate::win::ccd::{ActiveDisplay, ScreenRect, compute_park_origin, find_by_target};
@@ -34,7 +38,7 @@ use agent_screen_mcp::protocol::{AgentReadyRequest, CreateDisplayRequest, Displa
 use agent_screen_model::arrangement::Side;
 use agent_screen_store::Store;
 use agent_screen_store::seal::Sealer;
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, RwLock};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -55,6 +59,10 @@ const MAX_HEIGHT: i64 = 4320;
 pub(super) struct DisplayRegistry {
     pub(super) displays: HashMap<u64, ManagedDisplay>,
     pub(super) closed_connections: HashSet<u64>,
+    /// Every screen this process created, including ones whose removal is pending.
+    pub(super) agent_screens: HashSet<(AdapterLuid, u32)>,
+    /// Windows on their way back to the user, which move once their app responds.
+    pub(super) returning: HashMap<u64, Home>,
 }
 
 /// Shared state for the Windows Agent Screen daemon.
@@ -63,6 +71,9 @@ pub struct WindowsCore {
     sealer: Arc<dyn Sealer>,
     backend: Arc<dyn HostBackend>,
     registry: Arc<Mutex<DisplayRegistry>>,
+    /// Revision of user window moves. Agent input holds a read lock from target
+    /// lookup to delivery, so a move never lands between the two.
+    placement: Arc<RwLock<u64>>,
     pending_cleanup: Arc<Mutex<Vec<WinGuid>>>,
     next_display_id: AtomicU64,
     park_side: Mutex<Side>,
@@ -166,6 +177,7 @@ impl WindowsCore {
             sealer,
             backend,
             registry: Arc::new(Mutex::new(DisplayRegistry::default())),
+            placement: Arc::new(RwLock::new(0)),
             pending_cleanup: Arc::new(Mutex::new(Vec::new())),
             next_display_id: AtomicU64::new(1),
             park_side: Mutex::new(Side::Right),
@@ -233,6 +245,9 @@ impl WindowsCore {
     /// display after disconnect cleanup starts. Any display whose driver removal fails
     /// is queued in `pending_cleanup` for watchdog and shutdown retries.
     pub fn release_connection(&self, connection: u64) {
+        // Interrupt this connection's loan first: a held key keeps the read lock.
+        self.disconnect_queue_connection(connection);
+        let mut revision = self.placement.write();
         let owned: Vec<ManagedDisplay> = {
             let mut reg = self.registry.lock();
             reg.closed_connections.insert(connection);
@@ -241,6 +256,9 @@ impl WindowsCore {
                 .map(|(_, d)| d)
                 .collect()
         };
+        if !owned.is_empty() {
+            *revision = revision.wrapping_add(1);
+        }
         // Cancel any active foreground loan and clear queued state for this
         // connection before blocking SudoVDA driver removal loops over displays.
         self.disconnect_queue_connection(connection);
@@ -251,6 +269,7 @@ impl WindowsCore {
         }
         let mut had_retry = false;
         for disp in owned {
+            self.return_on_disconnect(&disp);
             if let Err(err) = self.backend.remove_display(disp.monitor_guid) {
                 tracing::warn!(
                     %err,
@@ -316,6 +335,26 @@ impl WindowsCore {
             "listWindows" => self.handle_list_windows(connection, params),
             "placeWindow" => self.handle_place_window(connection, params),
             "windowState" => self.handle_window_state(connection, params),
+            "elementAction" | "click" | "move" | "drag" | "mouseDown" | "mouseUp" | "scroll"
+            | "type" | "key" | "holdKey" => self.handle_agent_input(connection, method, params),
+            "cursorPosition" => self.handle_cursor_position(connection, params),
+            "inputQueue" => self.handle_input_queue(connection, params),
+            "screenshot" => self.handle_screenshot(connection, params),
+            "settle" => self.handle_settle(connection, params),
+            other => Err(CoreError::invalid(format!(
+                "method {other:?} is not yet implemented on Windows"
+            ))),
+        }
+    }
+
+    fn handle_agent_input(
+        &self,
+        connection: u64,
+        method: &str,
+        params: &Map<String, Value>,
+    ) -> Result<Map<String, Value>, CoreError> {
+        let _placement = self.placement.read();
+        match method {
             "elementAction" => self.handle_element_action(connection, params),
             "click" => self.handle_click(connection, params),
             "move" => self.handle_move(connection, params),
@@ -325,14 +364,7 @@ impl WindowsCore {
             "scroll" => self.handle_scroll(connection, params),
             "type" => self.handle_type(connection, params),
             "key" => self.handle_key(connection, params),
-            "holdKey" => self.handle_hold_key(connection, params),
-            "cursorPosition" => self.handle_cursor_position(connection, params),
-            "inputQueue" => self.handle_input_queue(connection, params),
-            "screenshot" => self.handle_screenshot(connection, params),
-            "settle" => self.handle_settle(connection, params),
-            other => Err(CoreError::invalid(format!(
-                "method {other:?} is not yet implemented on Windows"
-            ))),
+            _ => self.handle_hold_key(connection, params),
         }
     }
 
@@ -407,6 +439,10 @@ impl WindowsCore {
             .backend
             .add_display(&add_params)
             .map_err(|e| CoreError::failed(e.to_string()))?;
+        self.registry
+            .lock()
+            .agent_screens
+            .insert((added.adapter_luid, added.target_id));
 
         let verified_bounds = self.park_and_verify_display(added, width, height, guid)?;
 
@@ -420,8 +456,11 @@ impl WindowsCore {
             refresh_hz: DEFAULT_REFRESH_HZ,
             bounds: verified_bounds,
             session_key: req.session_key,
+            label,
+            client: req.client,
             owner_connection: connection,
             authorized_windows: HashMap::new(),
+            handovers: HashMap::new(),
             focused_window: None,
             cursor_pos: None,
         };
@@ -568,18 +607,7 @@ impl WindowsCore {
         let req: DisplayOnlyRequest = parse_request(params)?;
         let managed = self.owned_display(connection, req.display_id)?;
 
-        // Retain the registry entry until driver removal succeeds so failures can be retried.
-        self.backend
-            .remove_display(managed.monitor_guid)
-            .map_err(|e| CoreError::failed(e.to_string()))?;
-
-        self.registry.lock().displays.remove(&managed.display_id);
-        self.takeover_displays.lock().remove(&managed.display_id);
-        self.elements.lock().clear_display(managed.display_id);
-        self.unregister_queue_display(managed.display_id);
-        self.refresh_cursor_guard();
-        let (_, cvar) = &*self.watchdog_state;
-        cvar.notify_all();
+        self.end_display_from_ui(managed.display_id)?;
         let mut out = Map::new();
         out.insert("ended".into(), json!(true));
         out.insert("displayId".into(), json!(managed.display_id));
@@ -648,6 +676,7 @@ impl WindowsCore {
             &self.elements,
             &self.takeover_displays,
             &self.loan_cancel,
+            &self.placement,
             &self.pending_cleanup,
             &self.watchdog_error,
             self.watchdog_interval_override,
@@ -663,12 +692,13 @@ impl Drop for WindowsCore {
         if let Some(handle) = self.watchdog_thread.lock().take() {
             handle.join().ok();
         }
-        let mut guids: Vec<WinGuid> = self
-            .registry
-            .lock()
-            .displays
-            .drain()
-            .map(|(_, d)| d.monitor_guid)
+        let displays = std::mem::take(&mut self.registry.lock().displays);
+        let mut guids: Vec<_> = displays
+            .values()
+            .map(|d| {
+                self.return_on_disconnect(d);
+                d.monitor_guid
+            })
             .collect();
         for guid in self.pending_cleanup.lock().drain(..) {
             if !guids.contains(&guid) {

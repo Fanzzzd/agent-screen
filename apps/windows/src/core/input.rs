@@ -4,7 +4,7 @@
 use super::{CoreError, ManagedDisplay, WindowsCore, parse_request};
 use crate::win::capture::CapturedFrame;
 use crate::win::ccd::ScreenRect;
-use crate::win::windows::{WindowInfo, window_belongs_to_display};
+use crate::win::windows::{Placement, WindowInfo, window_belongs_to_display};
 use agent_screen_mcp::protocol::{ListWindowsRequest, PlaceWindowRequest};
 use base64::Engine as _;
 use serde::Deserialize;
@@ -67,10 +67,7 @@ impl WindowsCore {
     ) -> Result<Map<String, Value>, CoreError> {
         let req: ListWindowsRequest = parse_request(params)?;
         let managed = self.live_owned_display(connection, req.display_id)?;
-        let all = self
-            .backend
-            .list_windows()
-            .map_err(|e| CoreError::failed(e.to_string()))?;
+        let all = self.agent_windows()?;
         let authorized = self.sync_window_tracking(managed.display_id, &all, managed.bounds);
         let visible_on_display: Vec<Value> = all
             .into_iter()
@@ -100,6 +97,7 @@ impl WindowsCore {
         connection: u64,
         params: &Map<String, Value>,
     ) -> Result<Map<String, Value>, CoreError> {
+        let revision = *self.placement.read();
         let req: PlaceWindowRequest = parse_request(params)?;
         let managed = self.live_owned_display(connection, req.display_id)?;
         let raw_window_id = req.window_id.ok_or_else(|| {
@@ -108,15 +106,29 @@ impl WindowsCore {
         let hwnd = u64::try_from(raw_window_id)
             .map_err(|_| CoreError::invalid("windowId must be a non-negative integer"))?;
 
-        let all = self
-            .backend
-            .list_windows()
-            .map_err(|e| CoreError::failed(e.to_string()))?;
-        let _ = self.sync_window_tracking(managed.display_id, &all, managed.bounds);
-        let existing = all.into_iter().find(|w| w.hwnd == hwnd).ok_or_else(|| {
-            CoreError::not_found(format!("window {hwnd} does not exist or is not visible"))
-        })?;
+        let read_window = || {
+            let all = self.agent_windows()?;
+            let _ = self.sync_window_tracking(managed.display_id, &all, managed.bounds);
+            all.into_iter().find(|w| w.hwnd == hwnd).ok_or_else(|| {
+                CoreError::not_found(format!("window {hwnd} does not exist or is not visible"))
+            })
+        };
+        read_window()?;
 
+        let guard = self.placement.write();
+        if *guard != revision
+            || !self
+                .registry
+                .lock()
+                .displays
+                .contains_key(&managed.display_id)
+        {
+            return Err(CoreError::forbidden(
+                "window placement changed during request",
+            ));
+        }
+        // The user may have moved the window while this waited for the lock.
+        let existing = read_window()?;
         let target = compute_placed_rect(managed.bounds, existing.bounds, &req)?;
 
         // Enforce strict display membership or atomically claim one-shot PID-matched
@@ -153,9 +165,15 @@ impl WindowsCore {
             }
         }
 
-        self.backend
+        let placed = self
+            .backend
             .place_window_no_activate(hwnd, target)
             .map_err(|e| CoreError::failed(e.to_string()))?;
+        if placed == Placement::Queued {
+            return Err(CoreError::failed(format!(
+                "window {hwnd} stopped responding; it moves once its app answers"
+            )));
+        }
 
         if let Some(d) = self.registry.lock().displays.get_mut(&managed.display_id)
             && d.owner_connection == connection
@@ -266,10 +284,7 @@ impl WindowsCore {
         &self,
         managed: &ManagedDisplay,
     ) -> Result<WindowInfo, CoreError> {
-        let all = self
-            .backend
-            .list_windows()
-            .map_err(|e| CoreError::failed(e.to_string()))?;
+        let all = self.agent_windows()?;
         let _ = self.sync_window_tracking(managed.display_id, &all, managed.bounds);
         let on_display: Vec<WindowInfo> = all
             .into_iter()

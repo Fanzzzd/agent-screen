@@ -268,6 +268,8 @@ pub enum WindowError {
     InvalidHandle(u64),
     #[error("target window {0} could not take foreground focus; SendInput aborted")]
     ForegroundDenied(u64),
+    #[error("window {0} is not responding")]
+    Unresponsive(u64),
     #[error("Win32 window APIs are only available on Windows")]
     UnsupportedPlatform,
 }
@@ -294,8 +296,58 @@ pub fn list_windows() -> Result<Vec<WindowInfo>, WindowError> {
     }
 }
 
+/// Read one top-level window in any state. A minimized window reports the
+/// bounds it restores to.
+pub fn inspect_window(hwnd: u64) -> Option<WindowInfo> {
+    #[cfg(windows)]
+    {
+        win_impl::inspect_window(hwnd)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        None
+    }
+}
+
+/// Whether a window took its new bounds or takes them once it responds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+    Done,
+    Queued,
+}
+
+/// Set the bounds `hwnd` shows or restores to, and keep it hidden or minimized.
+/// A window that doesn't respond moves once it does.
+pub fn return_window(hwnd: u64, target: ScreenRect) -> Result<Placement, WindowError> {
+    #[cfg(windows)]
+    {
+        win_impl::return_window(hwnd, target)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, target);
+        Err(WindowError::UnsupportedPlatform)
+    }
+}
+
+/// Whether a move `hwnd` was asked for is still running or waiting to run.
+pub fn is_moving(hwnd: u64) -> bool {
+    #[cfg(windows)]
+    {
+        win_impl::is_moving(hwnd)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        false
+    }
+}
+
 /// Move and resize `hwnd` to `target` without activating or stealing keyboard focus.
-pub fn place_window_no_activate(hwnd: u64, target: ScreenRect) -> Result<(), WindowError> {
+/// A window that doesn't respond stays where it is. One that stops responding during the
+/// move is `Queued`.
+pub fn place_window_no_activate(hwnd: u64, target: ScreenRect) -> Result<Placement, WindowError> {
     #[cfg(windows)]
     {
         win_impl::place_window_no_activate(hwnd, target)
@@ -383,275 +435,7 @@ pub fn post_key_chord(hwnd: u64, chord: &KeyChord) -> Result<(), WindowError> {
 }
 
 #[cfg(windows)]
-mod win_impl {
-    use super::{
-        KeyChord, MouseButton, WindowError, WindowInfo, is_extended_vk, key_lparam,
-        pack_point_lparam,
-    };
-    use crate::win::ccd::ScreenRect;
-    use std::io;
-    use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
-    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
-    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::MapVirtualKeyW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
-        SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowPos, WM_CHAR, WM_KEYDOWN,
-        WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
-        WM_RBUTTONDOWN, WM_RBUTTONUP,
-    };
-
-    const MAPVK_VK_TO_VSC_EX: u32 = 4;
-    const MK_LBUTTON: usize = 0x0001;
-    const MK_RBUTTON: usize = 0x0002;
-    const MK_MBUTTON: usize = 0x0010;
-
-    fn decode_hwnd(raw: u64) -> Result<HWND, WindowError> {
-        let ptr = usize::try_from(raw).map_err(|_| WindowError::InvalidHandle(raw))? as HWND;
-        if ptr.is_null() {
-            return Err(WindowError::InvalidHandle(raw));
-        }
-        // SAFETY: `IsWindow` validates whether `ptr` is a live window handle.
-        if unsafe { IsWindow(ptr) } == 0 {
-            return Err(WindowError::InvalidHandle(raw));
-        }
-        Ok(ptr)
-    }
-
-    fn read_title(hwnd: HWND) -> String {
-        // SAFETY: `hwnd` is a live window handle from `EnumWindows`.
-        let len = unsafe { GetWindowTextLengthW(hwnd) };
-        if len <= 0 {
-            return String::new();
-        }
-        let mut buf = vec![0u16; len.cast_unsigned() as usize + 1];
-        // SAFETY: `buf` has capacity `len + 1` UTF-16 code units.
-        let written = unsafe {
-            GetWindowTextW(
-                hwnd,
-                buf.as_mut_ptr(),
-                i32::try_from(buf.len()).unwrap_or(0),
-            )
-        };
-        if written <= 0 {
-            return String::new();
-        }
-        String::from_utf16_lossy(&buf[..written.cast_unsigned() as usize])
-    }
-
-    fn read_class_name(hwnd: HWND) -> String {
-        let mut buf = [0u16; 256];
-        // SAFETY: `buf` has length 256 UTF-16 code units.
-        let written = unsafe {
-            GetClassNameW(
-                hwnd,
-                buf.as_mut_ptr(),
-                i32::try_from(buf.len()).unwrap_or(0),
-            )
-        };
-        if written <= 0 {
-            return String::new();
-        }
-        String::from_utf16_lossy(&buf[..written.cast_unsigned() as usize])
-    }
-
-    fn is_cloaked(hwnd: HWND) -> bool {
-        let mut cloaked = 0u32;
-        // SAFETY: `DWMWA_CLOAKED` writes a `u32` attribute into `cloaked`.
-        let hr = unsafe {
-            DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_CLOAKED.cast_unsigned(),
-                std::ptr::from_mut(&mut cloaked).cast(),
-                u32::try_from(size_of::<u32>()).unwrap_or(0),
-            )
-        };
-        hr == 0 && cloaked != 0
-    }
-
-    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
-        // SAFETY: `lparam` is a pointer to our `Vec<WindowInfo>` owned by `list_windows`.
-        let out = unsafe { &mut *(lparam as *mut Vec<WindowInfo>) };
-        // SAFETY: Querying standard read-only Win32 window attributes for `hwnd`.
-        let visible = unsafe { IsWindowVisible(hwnd) } != 0;
-        if !visible {
-            return 1;
-        }
-        let cloaked = is_cloaked(hwnd);
-        if cloaked {
-            return 1;
-        }
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-        // SAFETY: `GetWindowRect` writes into `rect`.
-        if unsafe { GetWindowRect(hwnd, &raw mut rect) } == 0 {
-            return 1;
-        }
-        let width = rect.right.saturating_sub(rect.left).max(0).cast_unsigned();
-        let height = rect.bottom.saturating_sub(rect.top).max(0).cast_unsigned();
-        if width == 0 || height == 0 {
-            return 1;
-        }
-        let class_name = read_class_name(hwnd);
-        if super::is_shell_chrome_class(&class_name) {
-            return 1;
-        }
-        let mut pid = 0u32;
-        // SAFETY: Writes owning PID into `pid`.
-        unsafe {
-            GetWindowThreadProcessId(hwnd, &raw mut pid);
-        }
-        // SAFETY: Standard read-only iconic check.
-        let minimized = unsafe { IsIconic(hwnd) } != 0;
-        out.push(WindowInfo {
-            hwnd: hwnd as usize as u64,
-            pid,
-            title: read_title(hwnd),
-            class_name,
-            bounds: ScreenRect::new(rect.left, rect.top, width, height),
-            visible,
-            minimized,
-            cloaked,
-        });
-        1
-    }
-
-    pub(super) fn list_windows() -> Result<Vec<WindowInfo>, WindowError> {
-        let mut out: Vec<WindowInfo> = Vec::new();
-        let lparam = std::ptr::from_mut(&mut out) as LPARAM;
-        // SAFETY: `enum_proc` only borrows `out` synchronously during `EnumWindows`.
-        let ok = unsafe { EnumWindows(Some(enum_proc), lparam) };
-        if ok == 0 {
-            return Err(WindowError::Io(io::Error::last_os_error()));
-        }
-        Ok(out)
-    }
-
-    pub(super) fn place_window_no_activate(
-        raw_hwnd: u64,
-        target: ScreenRect,
-    ) -> Result<(), WindowError> {
-        let hwnd = decode_hwnd(raw_hwnd)?;
-        let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER;
-        // SAFETY: `hwnd` was validated by `IsWindow`; `SWP_NOACTIVATE` prevents focus steal.
-        let ok = unsafe {
-            SetWindowPos(
-                hwnd,
-                null_mut(),
-                target.x,
-                target.y,
-                target.width.cast_signed(),
-                target.height.cast_signed(),
-                flags,
-            )
-        };
-        if ok == 0 {
-            return Err(WindowError::Io(io::Error::last_os_error()));
-        }
-        Ok(())
-    }
-
-    pub(super) fn post_click_screen(
-        raw_hwnd: u64,
-        screen_x: i32,
-        screen_y: i32,
-        button: MouseButton,
-        count: u8,
-    ) -> Result<(), WindowError> {
-        let hwnd = decode_hwnd(raw_hwnd)?;
-        let mut pt = POINT {
-            x: screen_x,
-            y: screen_y,
-        };
-        // SAFETY: `hwnd` was validated by `IsWindow`; `ScreenToClient` maps desktop pixels
-        // to the window's client coordinate origin (excluding titlebar and borders).
-        if unsafe { ScreenToClient(hwnd, &raw mut pt) } == 0 {
-            return Err(WindowError::Io(io::Error::last_os_error()));
-        }
-        let clicks = count.max(1);
-        for _ in 0..clicks {
-            post_click(raw_hwnd, pt.x, pt.y, button)?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn post_click(
-        raw_hwnd: u64,
-        x: i32,
-        y: i32,
-        button: MouseButton,
-    ) -> Result<(), WindowError> {
-        let hwnd = decode_hwnd(raw_hwnd)?;
-        let lparam = pack_point_lparam(x, y);
-        let (down_msg, up_msg, wparam) = match button {
-            MouseButton::Left => (WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON),
-            MouseButton::Right => (WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON),
-            MouseButton::Middle => (WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON),
-        };
-        for (msg, wp) in [(WM_MOUSEMOVE, 0usize), (down_msg, wparam), (up_msg, 0usize)] {
-            // SAFETY: `hwnd` is a validated window handle; `PostMessageW` posts asynchronously
-            // without warping the cursor or activating the target window.
-            let ok = unsafe { PostMessageW(hwnd, msg, wp, lparam) };
-            if ok == 0 {
-                return Err(WindowError::Io(io::Error::last_os_error()));
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn post_text(raw_hwnd: u64, text: &str) -> Result<(), WindowError> {
-        let hwnd = decode_hwnd(raw_hwnd)?;
-        for code_unit in text.encode_utf16() {
-            // SAFETY: `hwnd` is a validated window handle; `WM_CHAR` delivers UTF-16 units directly.
-            let ok = unsafe { PostMessageW(hwnd, WM_CHAR, usize::from(code_unit), 1) };
-            if ok == 0 {
-                return Err(WindowError::Io(io::Error::last_os_error()));
-            }
-        }
-        Ok(())
-    }
-
-    fn post_vk_event(hwnd: HWND, vk: u16, is_up: bool) -> Result<(), WindowError> {
-        // SAFETY: `MapVirtualKeyW(MAPVK_VK_TO_VSC_EX)` returns scan code in low byte
-        // and 0xE0/0xE1 prefix in high byte for extended keys.
-        let raw_scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
-        let scan = u8::try_from(raw_scan & 0xFF).unwrap_or(0);
-        let extended = is_extended_vk(vk) || matches!((raw_scan >> 8) & 0xFF, 0xE0 | 0xE1);
-        let lparam = key_lparam(scan, extended, is_up);
-        let msg = if is_up { WM_KEYUP } else { WM_KEYDOWN };
-        // SAFETY: Validated `hwnd`; asynchronous `WM_KEYDOWN`/`WM_KEYUP` does not steal focus.
-        let ok = unsafe { PostMessageW(hwnd, msg, usize::from(vk), lparam) };
-        if ok == 0 {
-            return Err(WindowError::Io(io::Error::last_os_error()));
-        }
-        Ok(())
-    }
-
-    pub(super) fn post_virtual_key(raw_hwnd: u64, vk: u16) -> Result<(), WindowError> {
-        let hwnd = decode_hwnd(raw_hwnd)?;
-        post_vk_event(hwnd, vk, false)?;
-        post_vk_event(hwnd, vk, true)
-    }
-
-    pub(super) fn post_key_chord(raw_hwnd: u64, chord: &KeyChord) -> Result<(), WindowError> {
-        let hwnd = decode_hwnd(raw_hwnd)?;
-        for &m in &chord.modifiers {
-            post_vk_event(hwnd, m, false)?;
-        }
-        post_vk_event(hwnd, chord.key, false)?;
-        post_vk_event(hwnd, chord.key, true)?;
-        for &m in chord.modifiers.iter().rev() {
-            post_vk_event(hwnd, m, true)?;
-        }
-        Ok(())
-    }
-}
+mod win_impl;
 
 #[cfg(test)]
 mod tests {

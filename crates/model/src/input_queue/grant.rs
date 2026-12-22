@@ -346,6 +346,20 @@ impl Queue {
         );
     }
 
+    /// Stop `display`'s running request. Its waiting requests and the grant stay.
+    pub fn stop_display(&mut self, display: DisplayId, now: u64) {
+        if self.active().is_some_and(|r| r.owner.display == display) {
+            self.stop_active(Stop::User);
+        }
+        self.tick(now);
+    }
+
+    /// The user took a window back from `display`: its running and waiting requests
+    /// stop and it leaves the grant. Other displays keep theirs.
+    pub fn revoke_display(&mut self, display: DisplayId, now: u64) {
+        self.remove_owners(|owner| owner.display == display, Stop::User, now);
+    }
+
     pub fn end_display(&mut self, display: DisplayId, now: u64) {
         self.owners.remove(&display);
         self.remove_owners(|owner| owner.display == display, Stop::DisplayEnded, now);

@@ -50,6 +50,42 @@ pub fn title_row(
             )
         })
 }
+/// The same approval order, disabled state and click guard in every Input Queue surface.
+pub fn approval_actions(
+    theme: &Theme,
+    t: crate::viewer::Translate,
+    can_approve: bool,
+    decorate: impl Fn(&'static str, gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div>,
+    answer: impl Fn(bool, &mut gpui::App) + 'static,
+) -> gpui::Div {
+    let answer = std::rc::Rc::new(answer);
+    let allow = answer.clone();
+    let action = |id, label, tone| decorate(id, crate::button(id, label, tone, theme));
+    button_row()
+        .child(
+            action("input-allow", t("Allow", "允许"), crate::Tone::Orange)
+                .flex_1()
+                .when(!can_approve, |d| {
+                    let why = t(
+                        "Unavailable. Hand control back first.",
+                        "暂不可用。请先交还控制。",
+                    );
+                    d.opacity(0.5)
+                        .aria_description(why)
+                        .tooltip(move |_, cx| hint(why, cx))
+                })
+                .on_click(move |_, _, cx| {
+                    if can_approve {
+                        allow(true, cx);
+                    }
+                }),
+        )
+        .child(
+            action("input-decline", t("Not Now", "暂不"), crate::Tone::Plain)
+                .px(px(16.))
+                .on_click(move |_, _, cx| answer(false, cx)),
+        )
+}
 
 /// The card family's floating dialog container: full-size rounded card with
 /// border and padding. `asking` switches to the warm amber asking tint and border.

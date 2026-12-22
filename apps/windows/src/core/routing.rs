@@ -104,14 +104,7 @@ impl WindowsCore {
         screen_x: i32,
         screen_y: i32,
     ) -> Result<Option<WindowInfo>, CoreError> {
-        let all = self
-            .backend
-            .list_windows()
-            .map_err(|e| CoreError::failed(e.to_string()))?;
-        let _ = self.sync_window_tracking(managed.display_id, &all, managed.bounds);
-        Ok(all
-            .into_iter()
-            .find(|w| !w.minimized && w.bounds.contains_point(screen_x, screen_y)))
+        self.window_hit(managed, (screen_x, screen_y), |_| true)
     }
 
     fn find_window_at(
@@ -120,16 +113,32 @@ impl WindowsCore {
         screen_x: i32,
         screen_y: i32,
     ) -> Result<Option<WindowInfo>, CoreError> {
-        let all = self
-            .backend
-            .list_windows()
-            .map_err(|e| CoreError::failed(e.to_string()))?;
+        self.window_hit(managed, (screen_x, screen_y), |w| {
+            window_belongs_to_display(w.bounds, managed.bounds)
+        })
+    }
+
+    /// The topmost window at a point that is `ours`. One on its way back to the user still
+    /// covers what is below it, so real input there would reach it.
+    fn window_hit(
+        &self,
+        managed: &ManagedDisplay,
+        (x, y): (i32, i32),
+        ours: impl Fn(&WindowInfo) -> bool,
+    ) -> Result<Option<WindowInfo>, CoreError> {
+        let (all, returning) = self.windows_and_returning()?;
         let _ = self.sync_window_tracking(managed.display_id, &all, managed.bounds);
-        Ok(all.into_iter().find(|w| {
-            !w.minimized
-                && window_belongs_to_display(w.bounds, managed.bounds)
-                && w.bounds.contains_point(screen_x, screen_y)
-        }))
+        let hit = all.into_iter().find(|w| {
+            let here = !w.minimized && w.bounds.contains_point(x, y);
+            here && (returning.contains(&w.hwnd) || ours(w))
+        });
+        match hit {
+            Some(w) if returning.contains(&w.hwnd) => Err(CoreError::forbidden(format!(
+                "window {} is on its way back to the user",
+                w.hwnd
+            ))),
+            hit => Ok(hit),
+        }
     }
 
     pub(super) fn resolve_window_at(

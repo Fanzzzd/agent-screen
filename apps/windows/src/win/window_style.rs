@@ -10,6 +10,7 @@ use thiserror::Error;
 /// Events emitted by the Windows notification area (system tray) icon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayEvent {
+    Present,
     TogglePanel,
     OpenSetup,
     StopAutonomy,
@@ -86,6 +87,40 @@ pub const fn tray_event_from_command(cmd_id: usize) -> Option<TrayEvent> {
         MENU_ID_STOP_AUTONOMY => Some(TrayEvent::StopAutonomy),
         MENU_ID_QUIT => Some(TrayEvent::Quit),
         _ => None,
+    }
+}
+
+#[cfg(windows)]
+pub(crate) use win_impl::present_existing;
+
+/// Release only a private console created for a GUI launch. An invoking terminal stays attached.
+#[cfg(windows)]
+pub(crate) fn detach_private_console() {
+    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+    let mut pid = 0;
+    // SAFETY: The one-entry buffer receives at most one PID. Windows returns the total count.
+    unsafe {
+        if GetConsoleProcessList(&raw mut pid, 1) == 1 && pid == std::process::id() {
+            FreeConsole();
+        }
+    }
+}
+
+/// Windows 11 lets apps with custom title bars opt into native rounded corners.
+#[cfg(windows)]
+pub(crate) fn request_panel_corners(hwnd: isize) {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+    };
+    let pref = DWMWCP_ROUND;
+    // SAFETY: The caller supplies the live GPUI panel handle. DWM reads one preference during the call.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd as windows_sys::Win32::Foundation::HWND,
+            DWMWA_WINDOW_CORNER_PREFERENCE.cast_unsigned(),
+            (&raw const pref).cast(),
+            u32::try_from(size_of_val(&pref)).unwrap_or(4),
+        );
     }
 }
 
@@ -181,8 +216,8 @@ mod win_impl {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CallWindowProcW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-        DestroyMenu, DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GWLP_USERDATA, GWLP_WNDPROC,
-        GetCursorPos, GetMessageW, GetWindowLongPtrW, HWND_MESSAGE, HWND_TOPMOST, IDI_APPLICATION,
+        DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowExW, GWL_EXSTYLE, GWLP_USERDATA,
+        GWLP_WNDPROC, GetCursorPos, GetMessageW, GetWindowLongPtrW, HWND_MESSAGE, HWND_TOPMOST,
         LoadIconW, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
         RegisterClassExW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
         SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
@@ -192,6 +227,29 @@ mod win_impl {
     };
 
     const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
+    const WM_PRESENT: u32 = WM_APP + 2;
+    const TRAY_CLASS: &str = "AgentScreenWinTrayMessageWindow";
+
+    fn tray_title() -> Vec<u16> {
+        let instance = agent_screen_mcp::endpoint::instance().unwrap_or_default();
+        utf16_nul(&format!("{TRAY_CLASS}:{instance}"))
+    }
+
+    pub(crate) fn present_existing() -> bool {
+        let class = utf16_nul(TRAY_CLASS);
+        let title = tray_title();
+        // SAFETY: Both UTF-16 buffers are NUL-terminated. WM_PRESENT carries no pointers.
+        unsafe {
+            let hwnd = FindWindowExW(
+                HWND_MESSAGE,
+                std::ptr::null_mut(),
+                class.as_ptr(),
+                title.as_ptr(),
+            );
+            !hwnd.is_null() && PostMessageW(hwnd, WM_PRESENT, 0, 0) != 0
+        }
+    }
+
     const TRAY_ICON_UID: u32 = 1;
 
     static ORIGINAL_WNDPROCS: OnceLock<Mutex<HashMap<isize, WNDPROC>>> = OnceLock::new();
@@ -379,7 +437,8 @@ mod win_impl {
         labels: &TrayLabels,
         ready_tx: &mpsc::SyncSender<Result<isize, String>>,
     ) {
-        let class_name = utf16_nul("AgentScreenWinTrayMessageWindow");
+        let class_name = utf16_nul(TRAY_CLASS);
+        let title = tray_title();
         // SAFETY: `GetModuleHandleW(null)` returns the current executable module handle.
         let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
 
@@ -414,7 +473,7 @@ mod win_impl {
             CreateWindowExW(
                 0,
                 class_name.as_ptr(),
-                class_name.as_ptr(),
+                title.as_ptr(),
                 0,
                 0,
                 0,
@@ -448,8 +507,9 @@ mod win_impl {
         nid.uID = TRAY_ICON_UID;
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY_CALLBACK;
-        // SAFETY: loading the standard Win32 application icon resource.
-        nid.hIcon = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
+        // GPUI loads the application icon from resource 1 in the executable.
+        // SAFETY: The module handle is live and the low word names an integer resource.
+        nid.hIcon = unsafe { LoadIconW(hinstance, std::ptr::without_provenance(1)) };
         nid.szTip = encode_tray_tooltip(&labels.tooltip);
 
         // SAFETY: `nid` is initialized with valid size, window handle, and NUL-terminated tip.
@@ -495,14 +555,16 @@ mod win_impl {
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
-            WM_TRAY_CALLBACK => {
+            WM_TRAY_CALLBACK | WM_PRESENT => {
                 // SAFETY: reading `GWLP_USERDATA` on our own message-only window.
                 let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
                 if raw != 0 {
                     // SAFETY: `GWLP_USERDATA` holds our live `TrayContext` while the window runs.
                     let ctx = unsafe { &*(raw as *const c_void).cast::<TrayContext>() };
                     let event_code = u32::try_from(lparam & 0xFFFF).unwrap_or(0);
-                    if event_code == WM_LBUTTONUP {
+                    if msg == WM_PRESENT {
+                        ctx.tx.send(TrayEvent::Present).ok();
+                    } else if event_code == WM_LBUTTONUP {
                         ctx.tx.send(TrayEvent::TogglePanel).ok();
                     } else if event_code == WM_RBUTTONUP || event_code == WM_CONTEXTMENU {
                         show_tray_menu(hwnd, ctx);

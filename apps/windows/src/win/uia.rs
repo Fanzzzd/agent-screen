@@ -157,6 +157,8 @@ pub enum UiaError {
     UnsupportedAction(String),
     #[error("cannot read or modify password field while restrictions are active")]
     PasswordProtected,
+    #[error("the window did not answer UI Automation in time")]
+    Unresponsive,
     #[error("UI Automation error: {0}")]
     Platform(String),
 }
@@ -225,6 +227,12 @@ impl ElementNumbers {
     /// Look up the live element entry for bracketed number `index`.
     pub fn get(&self, index: usize) -> Option<&UiaElementEntry> {
         self.by_index.get(&index)
+    }
+
+    /// Make every number wait for the next read, which gives an element its old number again
+    /// and never gives that number to another element.
+    pub fn retire(&mut self) {
+        self.by_index.clear();
     }
 
     /// Assign stable numbers to `entries`, retiring vanished elements on a complete read.
@@ -487,14 +495,15 @@ pub fn perform_uia_action(
     runtime_id: &[i32],
     action: &UiaAction,
     unrestricted: bool,
+    start: &dyn Fn() -> bool,
 ) -> Result<UiaActionOutcome, UiaError> {
     #[cfg(windows)]
     {
-        win_impl::perform_uia_action(hwnd, runtime_id, action, unrestricted)
+        win_impl::perform_uia_action(hwnd, runtime_id, action, unrestricted, start)
     }
     #[cfg(not(windows))]
     {
-        let _ = (hwnd, runtime_id, action, unrestricted);
+        let _ = (hwnd, runtime_id, action, unrestricted, start);
         Err(UiaError::UnsupportedPlatform)
     }
 }
