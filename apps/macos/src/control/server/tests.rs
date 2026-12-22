@@ -206,7 +206,7 @@ fn a_connection_the_host_opens_after_its_pipe_ended_serves_nothing() {
         let fake = Arc::new(Fake::default());
         let (shared, mut events) = shared(&fake, Ledger::default());
         let closed = CancellationToken::new();
-        let AppLink::InProcess(open) = in_process(shared.clone(), closed.clone()) else {
+        let AppLink::Session(open) = in_process(shared.clone(), closed.clone()) else {
             panic!("not in process");
         };
         closed.cancel();
@@ -216,7 +216,7 @@ fn a_connection_the_host_opens_after_its_pipe_ended_serves_nothing() {
         // then the write finds the pipe broken; either way nothing may
         // be served.
         for _ in 0..20 {
-            let (reader, mut writer) = open();
+            let (reader, mut writer) = open(None);
             match writer
                 .write_all(b"{\"id\":1,\"method\":\"listDisplays\"}\n")
                 .await
@@ -420,7 +420,10 @@ fn cancelling_closed_token_aborts_pending_responders_immediately() {
                 None,
                 99,
                 &events_tx,
-                Some(serve_closed),
+                StreamLifetime::Host {
+                    closed: serve_closed,
+                    input_wait: None,
+                },
                 || {},
             )
             .await;
@@ -459,15 +462,62 @@ fn cancelling_closed_token_aborts_pending_responders_immediately() {
 }
 
 #[test]
+fn input_eof_cancels_only_its_wait_and_keeps_the_session() {
+    runtime().block_on(async {
+        let fake = Arc::new(Fake::default());
+        let (shared, mut events) = shared(&fake, Ledger::default());
+        let closed = CancellationToken::new();
+        let AppLink::Session(open) = in_process(shared, closed.clone()) else {
+            panic!("not in process");
+        };
+        let (_session, mut main) = open(None);
+        let (_reader, mut input) = open(Some(CancellationToken::new()));
+        input
+            .write_all(b"{\"id\":1,\"method\":\"key\"}\n")
+            .await
+            .unwrap();
+        let Some(Event::Request {
+            connection,
+            input_wait,
+            reply,
+            ..
+        }) = events.next().await
+        else {
+            panic!("missing input")
+        };
+        assert!(!input_wait.is_cancelled());
+        drop(input);
+        tokio::time::timeout(Duration::from_secs(1), input_wait.cancelled())
+            .await
+            .expect("wait detached");
+        assert!(until(|| reply.is_canceled()).await);
+        main.write_all(b"{\"id\":2,\"method\":\"listWindows\"}\n")
+            .await
+            .unwrap();
+        let Some(Event::Request {
+            connection: next,
+            input_wait,
+            ..
+        }) = events.next().await
+        else {
+            panic!("input closed the session")
+        };
+        assert_eq!(next, connection);
+        assert!(!input_wait.is_cancelled());
+        closed.cancel();
+    });
+}
+
+#[test]
 fn in_process_cancel_mid_request_exits_serve_and_writer_cleanly() {
     runtime().block_on(async {
         let fake = Arc::new(Fake::default());
         let (shared, mut events_rx) = shared(&fake, Ledger::default());
         let closed = CancellationToken::new();
-        let AppLink::InProcess(open) = in_process(shared, closed.clone()) else {
+        let AppLink::Session(open) = in_process(shared, closed.clone()) else {
             panic!("not in process");
         };
-        let (reader, mut writer) = open();
+        let (reader, mut writer) = open(None);
         writer
             .write_all(b"{\"id\":1,\"method\":\"waitForControl\",\"params\":{}}\n")
             .await

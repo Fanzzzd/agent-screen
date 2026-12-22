@@ -232,6 +232,9 @@ impl Drive<'_> {
             Ok(valid) => valid,
             Err(step) => return step,
         };
+        if let Err(error) = waiter.check_cancelled() {
+            return Step::Done(Err(error));
+        }
         match self.claim(front, epoch_before, probe_valid, waiter, cx) {
             Ok(claimed) => self.run_claimed(front, claimed, waiter, cx).await,
             Err(step) => step,
@@ -259,7 +262,10 @@ impl Drive<'_> {
         // `ProbeGuard` prevents another waiting call from racing `look_kept`.
         let mut probe_valid = true;
         if let Some(look) = &front.look {
-            let kept = look_kept(look, cx).await;
+            let kept = waiter
+                .until(look_kept(look, cx))
+                .await
+                .map_err(|e| Step::Done(Err(e)))?;
             let after = self.core.update(cx, |c, _| {
                 let live = self.is_live_in(c);
                 let moved = c.displays.turns.move_epoch(self.id) != epoch_before;

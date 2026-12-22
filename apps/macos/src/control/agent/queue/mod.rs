@@ -252,6 +252,7 @@ async fn wait_for_queue_request(
     let until = Instant::now() + Duration::from_secs_f64(timeout);
     let initial = core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime)));
     loop {
+        waiter.check_cancelled()?;
         let state = core.update(cx, |c, cx| -> Result<(Value, bool), ControlError> {
             if !initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime)) {
                 return Err(ended_during_lifetime_in(c, id, initial));
@@ -287,9 +288,9 @@ async fn wait_for_queue_request(
         if !waiting {
             return Ok(state);
         }
-        cx.background_executor()
-            .timer(Duration::from_millis(250))
-            .await;
+        waiter
+            .until(cx.background_executor().timer(Duration::from_millis(250)))
+            .await?;
     }
 }
 
@@ -301,6 +302,7 @@ pub(in crate::control) struct Waiter {
     core: WeakEntity<Core>,
     cx: AsyncApp,
     place: Option<(RequestId, Seat)>,
+    cancel: tokio_util::sync::CancellationToken,
 }
 
 impl Waiter {
@@ -314,7 +316,27 @@ impl Waiter {
             core: core.downgrade(),
             cx: cx.clone(),
             place,
+            cancel: crate::control::server::INPUT_WAIT
+                .try_with(Clone::clone)
+                .unwrap_or_default(),
         }
+    }
+
+    pub(in crate::control) fn check_cancelled(&self) -> Result<(), ControlError> {
+        if self.cancel.is_cancelled() {
+            return Err(ControlError::failed("the input wait was cancelled"));
+        }
+        Ok(())
+    }
+
+    pub(in crate::control) async fn until<F: Future>(
+        &self,
+        work: F,
+    ) -> Result<F::Output, ControlError> {
+        self.cancel
+            .run_until_cancelled(work)
+            .await
+            .ok_or_else(|| ControlError::failed("the input wait was cancelled"))
     }
 
     /// One step on the queue that may take the call off the request's

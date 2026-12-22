@@ -401,17 +401,22 @@ fn start_control_socket(core: gpui::Entity<core::Core>, cx: &mut App) {
                             method,
                             params,
                             reply,
+                            input_wait,
                         } => {
                             let core = core.clone();
                             cx.spawn(async move |cx: &mut AsyncApp| {
-                                let result = control::agent::handle(
-                                    core.clone(),
-                                    connection,
-                                    &method,
-                                    params,
-                                    cx,
-                                )
-                                .await;
+                                let result = server::INPUT_WAIT
+                                    .scope(
+                                        input_wait,
+                                        control::agent::handle(
+                                            core.clone(),
+                                            connection,
+                                            &method,
+                                            params,
+                                            cx,
+                                        ),
+                                    )
+                                    .await;
                                 // Before the reply: an abort right after
                                 // it still leaves what it made or launched.
                                 core.read_with(cx, |core, _| {

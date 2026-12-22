@@ -52,12 +52,16 @@ pub enum AppLink {
     /// The app's own connection handler, in the app's process: the MCP host.
     /// Each call opens one connection.
     InProcess(Arc<dyn Fn() -> (Reader, Writer) + Send + Sync>),
+    /// One session stream (None) plus disposable input streams (Some).
+    /// All streams share the session's display ownership.
+    Session(Arc<dyn Fn(Option<CancellationToken>) -> (Reader, Writer) + Send + Sync>),
 }
 
 impl AppLink {
     async fn connect(&self, start: bool) -> Result<(Reader, Writer), ControlError> {
         match self {
             Self::InProcess(open) => Ok(open()),
+            Self::Session(open) => Ok(open(None)),
             Self::Socket => match endpoint::connect().await {
                 Ok(ends) => Ok(ends),
                 // The app isn't running: start it, as the user would, and
@@ -321,7 +325,7 @@ impl Control {
         method: ControlMethod,
         params: &R,
     ) -> Result<Object, ControlError> {
-        self.call_inner(method, params, None, &CancellationToken::new())
+        self.call_inner(method, params, OnCancel::Ignore, &CancellationToken::new())
             .await
     }
 
@@ -332,13 +336,24 @@ impl Control {
         params: &R,
         cancel: &CancellationToken,
     ) -> Result<Object, ControlError> {
-        self.call_inner(method, params, None, cancel).await
+        self.call_inner(method, params, OnCancel::Ignore, cancel)
+            .await
+    }
+
+    pub(crate) async fn call_cancellable_wait<R: Serialize>(
+        &self,
+        method: ControlMethod,
+        params: &R,
+        cancel: &CancellationToken,
+    ) -> Result<Object, ControlError> {
+        self.call_inner(method, params, OnCancel::Disconnect, cancel)
+            .await
     }
 
     /// Invoke a long-running wait control method, sending `cancel_method` on
     /// the same open connection if `cancel` fires after the wait request was
     /// written to the wire.
-    pub async fn call_cancellable_wait<R: Serialize, C: Serialize>(
+    pub async fn call_with_cancel_method<R: Serialize, C: Serialize>(
         &self,
         method: ControlMethod,
         params: &R,
@@ -348,15 +363,20 @@ impl Control {
     ) -> Result<Object, ControlError> {
         let cancel_value = serde_json::to_value(cancel_params)
             .map_err(|e| ControlError::new("failed", e.to_string()))?;
-        self.call_inner(method, params, Some((cancel_method, cancel_value)), cancel)
-            .await
+        self.call_inner(
+            method,
+            params,
+            OnCancel::Send(cancel_method, cancel_value),
+            cancel,
+        )
+        .await
     }
 
     async fn call_inner<R: Serialize>(
         &self,
         method: ControlMethod,
         params: &R,
-        on_cancel: Option<(ControlMethod, Value)>,
+        on_cancel: OnCancel,
         cancel: &CancellationToken,
     ) -> Result<Object, ControlError> {
         if cancel.is_cancelled() {
@@ -369,11 +389,31 @@ impl Control {
             () = cancel.cancelled() => return Err(ControlError::cancelled()),
             res = self.open() => res?,
         };
-        match self.call_wire(&connection, method, value, cancel).await? {
+        if let (OnCancel::Disconnect, AppLink::Session(open)) = (&on_cancel, &self.link) {
+            let token = cancel.child_token();
+            let (reader, writer) = open(Some(token.clone()));
+            let _end = token.drop_guard();
+            return self
+                .call_on_cancellable(&attach(reader, writer), method, value, cancel)
+                .await;
+        }
+        let outcome = self.call_wire(&connection, method, value, cancel).await;
+        if matches!(outcome, Ok(WireCall::CancelledAfterSend))
+            && matches!(on_cancel, OnCancel::Disconnect)
+        {
+            invalidate(&connection, "the input wait was cancelled");
+        }
+        if !connection.open.load(Ordering::Relaxed) {
+            let mut slot = self.connection.lock().await;
+            if slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, &connection)) {
+                *slot = None;
+            }
+        }
+        match outcome? {
             WireCall::Replied(reply) => reply,
             WireCall::CancelledBeforeSend => Err(ControlError::cancelled()),
             WireCall::CancelledAfterSend => {
-                if let Some((cancel_method, cancel_value)) = on_cancel {
+                if let OnCancel::Send(cancel_method, cancel_value) = on_cancel {
                     self.send_cancel_bounded(
                         &connection,
                         cancel_method,
@@ -590,6 +630,12 @@ impl Control {
         *slot = Some(connection.clone());
         Ok(connection)
     }
+}
+
+enum OnCancel {
+    Ignore,
+    Disconnect,
+    Send(ControlMethod, Value),
 }
 
 enum SentRequest {

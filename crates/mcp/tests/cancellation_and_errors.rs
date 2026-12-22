@@ -116,6 +116,110 @@ fn spawn_mcp(home: &PathBuf) -> (ChildGuard, Mcp) {
 }
 
 #[tokio::test]
+async fn cancelling_input_over_jsonrpc_closes_the_socket_and_reconnects() {
+    let (_guard, home, listener) = temp_socket();
+    let (_child, mut mcp) = tokio::task::spawn_blocking(move || spawn_mcp(&home))
+        .await
+        .expect("start MCP client");
+    let wait = json!({"display_id":7,"action":"wait","request_id":42,"timeout_seconds":60});
+    for (tool, method, args) in [
+        (
+            "computer",
+            "key",
+            json!({"display_id":7,"action":"key","text":"Return"}),
+        ),
+        (
+            "computer",
+            "click",
+            json!({"display_id":7,"action":"left_click","coordinate":[1,2]}),
+        ),
+        (
+            "act_on_element",
+            "elementAction",
+            json!({"display_id":7,"window_id":8,"element":9,"action":"press"}),
+        ),
+        ("input_queue", "inputQueue", wait.clone()),
+        (
+            "input_queue",
+            "inputQueue",
+            json!({"display_id":7,"action":"withdraw","request_id":42}),
+        ),
+        (
+            "input_queue",
+            "inputQueue",
+            json!({"display_id":7,"action":"request","operation":"op","reason":"click"}),
+        ),
+    ] {
+        let id = mcp.send_call(tool, &args);
+        let (mut lines, _writer, req) = next_input(&listener).await;
+        assert_eq!(req["method"], method);
+        if method == "inputQueue" {
+            assert_eq!(req["params"]["timeout"], 60.0);
+        }
+        mcp.cancel(id);
+        let eof = tokio::time::timeout(Duration::from_secs(1), lines.next_line())
+            .await
+            .unwrap_or_else(|_| panic!("{tool} {method} kept its socket open"))
+            .expect("read socket EOF");
+        assert_eq!(eof, None);
+    }
+
+    let id = mcp.send_call("input_queue", &wait);
+    let (_lines, mut writer, req) = next_input(&listener).await;
+    assert_eq!(req["method"], "inputQueue");
+    let reply = json!({"id":req["id"],"result":{"status":"completed"}});
+    writer
+        .write_all(format!("{reply}\n").as_bytes())
+        .await
+        .expect("write successful queue reply");
+    let result = tokio::task::spawn_blocking(move || {
+        for line in mcp.output.lines() {
+            let response: Value =
+                serde_json::from_str(&line.expect("read reply")).expect("MCP reply");
+            if response["id"] == id {
+                return response;
+            }
+        }
+        panic!("missing reply")
+    });
+    let reply = tokio::time::timeout(Duration::from_secs(3), result)
+        .await
+        .expect("timely reply")
+        .expect("read task");
+    assert_eq!(
+        reply["result"]["structuredContent"]["status"], "completed",
+        "{reply}"
+    );
+}
+
+async fn next_input(
+    listener: &UnixListener,
+) -> (
+    tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+    tokio::net::unix::OwnedWriteHalf,
+    Value,
+) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (socket, _) = listener.accept().await.expect("accept input");
+        let (reader, writer) = socket.into_split();
+        let mut lines = BufReader::new(reader).lines();
+        loop {
+            let line = lines
+                .next_line()
+                .await
+                .expect("read input")
+                .expect("open socket");
+            let req: Value = serde_json::from_str(&line).expect("input request JSON");
+            if req["method"] != "agentReady" {
+                return (lines, writer, req);
+            }
+        }
+    })
+    .await
+    .expect("input request")
+}
+
+#[tokio::test]
 async fn every_control_error_emits_structured_content_on_the_wire() {
     let (_guard, home, listener) = temp_socket();
     let queue_summary = json!([{
