@@ -16,6 +16,7 @@ fn a_call_after_the_connection_ended_does_not_wait_forever() {
             let open = Arc::new(AtomicBool::new(true));
             let connection = Connection {
                 writer: Mutex::new(Box::new(writer)),
+                shutdown: CancellationToken::new(),
                 pending: pending.clone(),
                 open: open.clone(),
                 _receive_task: None,
@@ -352,6 +353,48 @@ async fn input_cancellation_before_connect_and_during_a_partial_write() {
     })
     .await
     .expect("partial input frame must close promptly");
+}
+
+#[tokio::test]
+async fn legacy_input_cancellation_interrupts_a_backpressured_sibling_write() {
+    use tokio::io::AsyncReadExt;
+    let (tx, mut streams) = tokio::sync::mpsc::unbounded_channel();
+    let control = Control::new(
+        AppLink::InProcess(Arc::new(move || {
+            let (host, app) = tokio::io::duplex(128);
+            tx.send(app).unwrap();
+            let (reader, writer) = tokio::io::split(host);
+            (Box::new(reader), Box::new(writer))
+        })),
+        Arc::default(),
+    );
+    let cancel = CancellationToken::new();
+    let args = json!({});
+    let driver = async {
+        let mut app = BufReader::new(streams.recv().await.unwrap());
+        let mut line = String::new();
+        app.read_line(&mut line).await.unwrap();
+        let large = json!({"text": "x".repeat(4096)});
+        let blocked = control.call(ControlMethod::Type, &large);
+        let stop = async {
+            assert_eq!(app.read_u8().await.unwrap(), b'{');
+            cancel.cancel();
+        };
+        let (result, ()) = tokio::join!(blocked, stop);
+        assert!(result.is_err());
+        let mut tail = Vec::new();
+        app.read_to_end(&mut tail).await.unwrap();
+        assert!(!tail.contains(&b'\n'));
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        let (reply, ()) = tokio::join!(
+            control.call_cancellable_wait(ControlMethod::Key, &args, &cancel),
+            driver
+        );
+        assert!(reply.unwrap_err().message.contains("cancelled"));
+    })
+    .await
+    .expect("a stalled sibling must not pin the socket");
 }
 
 #[tokio::test]

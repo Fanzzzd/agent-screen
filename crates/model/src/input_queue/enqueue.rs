@@ -571,7 +571,7 @@ impl Queue {
         let seat = self
             .requests
             .get_mut(&id)
-            .filter(|r| r.front || r.status == Status::Queued)
+            .filter(|r| r.front || matches!(r.status, Status::Queued | Status::Running))
             .map(|r| r.waiters.join());
         self.refresh_idle(now);
         seat
@@ -592,10 +592,12 @@ impl Queue {
     /// One of the agent's calls stopped waiting; the request keeps its
     /// place, and is detached once the last waiting call leaves.
     pub fn detach(&mut self, id: RequestId, seat: Seat, now: u64) {
-        if let Some(r) = self.requests.get_mut(&id)
-            && (r.front || r.status == Status::Queued)
-        {
+        if let Some(r) = self.requests.get_mut(&id) {
             r.waiters.leave(seat);
+            if !r.front && !r.attached() && r.status == Status::Running {
+                let owner = r.owner.clone();
+                self.withdraw(id, &owner, now);
+            }
         }
         self.refresh_idle(now);
     }

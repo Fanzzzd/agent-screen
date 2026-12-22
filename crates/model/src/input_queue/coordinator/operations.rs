@@ -501,14 +501,10 @@ impl InputQueue {
 
     /// The agent's call waits for `id` again, if it can run. Its place among
     /// the request's waiters, when it now counts as one: the request has a
-    /// plan to run and is still queued, or it is a front request, whose
-    /// every call reads how it ended.
+    /// queued or running loan, or a front request whose every call reads
+    /// how it ended.
     pub fn attach(&mut self, id: RequestId) -> Option<Seat> {
-        let queued = self
-            .queue
-            .request(id)
-            .is_some_and(|r| r.status == Status::Queued);
-        if !(self.fronts.contains_key(&id) || (queued && self.plans.contains_key(&id))) {
+        if !self.fronts.contains_key(&id) && !self.plans.contains_key(&id) {
             return None;
         }
         let now = self.now();
@@ -518,12 +514,12 @@ impl InputQueue {
     }
 
     /// The place of the call that just submitted request `id`, when the
-    /// request counts it as a waiter: one with a plan, still queued, or a
-    /// front request.
+    /// request counts it as a waiter on a queued or running loan or a front request.
     pub fn submitter_seat(&self, id: RequestId) -> Option<Seat> {
         let r = self.queue.request(id).filter(|r| r.attached())?;
         let waits = self.fronts.contains_key(&id)
-            || (r.status == Status::Queued && self.plans.contains_key(&id));
+            || (matches!(r.status, Status::Queued | Status::Running)
+                && self.plans.contains_key(&id));
         waits.then(|| self.queue.seat(id)).flatten()
     }
 
@@ -578,6 +574,12 @@ impl InputQueue {
         let now = self.now();
         self.queue.detach(id, seat, now);
         self.tick();
+    }
+
+    /// Release a cancelled call's seat before the next loan can start.
+    pub fn cancel_wait(&mut self, id: RequestId, seat: Seat) {
+        self.detach(id, seat);
+        self.finish_unattended_loan(id);
     }
 
     fn leave(&mut self, id: RequestId, seat: &mut Option<Seat>) {

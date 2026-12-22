@@ -37,6 +37,7 @@ type Reply = Result<Object, ControlError>;
 
 struct Connection {
     writer: Mutex<Writer>,
+    shutdown: CancellationToken,
     pending: Arc<parking_lot::Mutex<FxHashMap<u64, oneshot::Sender<Reply>>>>,
     open: Arc<AtomicBool>,
     _receive_task: Option<AbortOnDrop<tokio::task::AbortHandle>>,
@@ -518,6 +519,7 @@ impl Control {
         let mut writer = tokio::select! {
             biased;
             () = cancel.cancelled() => return Ok(SentRequest::CancelledBeforeWrite),
+            () = connection.shutdown.cancelled() => return Err(closed("the connection closed")),
             guard = connection.writer.lock() => guard,
         };
         if cancel.is_cancelled() {
@@ -540,6 +542,7 @@ impl Control {
                 invalidate(connection, "the connection closed after a cancelled write");
                 return Ok(SentRequest::CancelledDuringWrite);
             }
+            () = connection.shutdown.cancelled() => return Err(closed("the connection closed")),
             res = writer.write_all(&line) => res,
         };
         if let Err(error) = write_result {
@@ -607,7 +610,12 @@ impl Control {
             return;
         };
         line.push(b'\n');
-        connection.writer.lock().await.write_all(&line).await.ok();
+        connection
+            .shutdown
+            .run_until_cancelled(async {
+                connection.writer.lock().await.write_all(&line).await.ok();
+            })
+            .await;
     }
 
     async fn open_running(&self) -> Option<Arc<Connection>> {
@@ -666,19 +674,23 @@ fn drain_pending(
 }
 
 fn invalidate(connection: &Connection, reason: &str) {
+    connection.shutdown.cancel();
     drain_pending(&connection.pending, &connection.open, reason);
 }
 
 fn attach(reader: Reader, writer: Writer) -> Arc<Connection> {
     let pending: Arc<parking_lot::Mutex<FxHashMap<u64, oneshot::Sender<Reply>>>> = Arc::default();
     let open = Arc::new(AtomicBool::new(true));
-    let receive_task = tokio::spawn(receive(
-        BufReader::new(reader),
-        pending.clone(),
-        open.clone(),
-    ));
+    let shutdown = CancellationToken::new();
+    let reader_shutdown = shutdown.clone();
+    let replies = receive(BufReader::new(reader), pending.clone(), open.clone());
+    let receive_task = tokio::spawn(async move {
+        reader_shutdown.run_until_cancelled(replies).await;
+        reader_shutdown.cancel();
+    });
     Arc::new(Connection {
         writer: Mutex::new(writer),
+        shutdown,
         pending,
         open,
         _receive_task: Some(AbortOnDrop(receive_task.abort_handle())),

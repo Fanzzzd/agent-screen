@@ -1,6 +1,69 @@
 use super::*;
 
 #[test]
+fn cancelling_before_drive_detaches_the_seat_in_the_same_step() {
+    let (mut input, a) = one();
+    let id = submit(
+        &mut input,
+        &a,
+        "menu",
+        "Choose",
+        Some(menu_item(1, "Electron")),
+    );
+    let seat = input.submitter_seat(id).unwrap();
+    approve(&mut input);
+    input.cancel_wait(id, seat);
+    assert!(input.start_loan().is_none());
+    assert_eq!(state(&input, &a, id), "approved");
+    assert!(!input.queue.request(id).unwrap().attached());
+    assert!(input.queue.grant().is_some());
+}
+
+#[test]
+fn only_the_last_cancel_stops_a_loan_and_cleanup_precedes_grant_end() {
+    let (mut input, a) = one();
+    let id = submit(
+        &mut input,
+        &a,
+        "menu",
+        "Choose",
+        Some(menu_item(1, "Electron")),
+    );
+    let first = input.submitter_seat(id).unwrap();
+    approve(&mut input);
+    assert_eq!(start_id(&mut input), Some(id));
+    let last = input.attach(id).unwrap();
+    input.cancel_wait(id, first);
+    assert!(input.loan_ok.load(Ordering::Relaxed));
+    input.cancel_wait(id, last);
+    assert!(!input.loan_ok.load(Ordering::Relaxed));
+    assert_eq!(state(&input, &a, id), "stopping");
+    assert_eq!(input.queue.active().unwrap().id, id);
+    assert!(input.ending().is_none());
+    input.finish_loan(id, None, true);
+    assert!(input.queue.request(id).is_none());
+    assert!(input.ending().unwrap().restore);
+}
+
+#[test]
+fn cancellation_after_release_finishes_a_one_shot_grant() {
+    let (mut input, a) = one();
+    let id = submit(
+        &mut input,
+        &a,
+        "menu",
+        "Choose",
+        Some(menu_item(1, "Electron")),
+    );
+    let seat = input.submitter_seat(id).unwrap();
+    approve(&mut input);
+    run_loan(&mut input, id);
+    input.cancel_wait(id, seat);
+    assert!(input.queue.request(id).is_none());
+    assert!(input.ending().unwrap().restore);
+}
+
+#[test]
 fn real_input_keeps_display_geometry_from_submission_through_cleanup() {
     let (mut input, a) = one();
     let worker = input.display_geometry();

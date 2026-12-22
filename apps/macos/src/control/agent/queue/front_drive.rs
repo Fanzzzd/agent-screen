@@ -328,7 +328,10 @@ impl Drive<'_> {
                 cx.notify();
                 return Err(self.look_again(c, waiter));
             };
-            let stop = c.forwarder(self.id).run_stop(ended);
+            let stop = c
+                .forwarder(self.id)
+                .run_stop(ended)
+                .with_cancellation(waiter.cancellation());
             let call_turn = crate::control::turn::CallTurn::start_in(
                 c,
                 self.id,
@@ -379,14 +382,14 @@ impl Drive<'_> {
             .core
             .update(cx, |c, _| c.forwarder(self.id))
             .for_run(Some(&stop));
-        forwarder.remember_user_window(front.pid).await;
+        let prepared = prepare_replay(&forwarder, forwarder.remember_user_window(front.pid)).await;
         // The agent may have withdrawn it, or the user taken the display
         // over, since the claim: nothing goes out then (#698). `stop` keeps
         // watching for both while the action finds its window.
         let (waited, may_send) = self.core.read_with(cx, |c, _| {
             (
                 c.input_queue.age(self.request).unwrap_or_default(),
-                self.is_live_in(c) && c.input_queue.queue.front_may_send(self.request),
+                prepared && self.is_live_in(c) && c.input_queue.queue.front_may_send(self.request),
             )
         });
         let result = if may_send {
@@ -495,6 +498,14 @@ impl Drive<'_> {
     }
 }
 
+async fn prepare_replay(
+    forwarder: &crate::mac::input::Forwarder,
+    remember: impl Future<Output = ()>,
+) -> bool {
+    remember.await;
+    !forwarder.agent_stopped()
+}
+
 /// The element an element's click was asked with, as the agent saw it then.
 /// Every run of the request looks at that one again.
 fn asked_element(front: &Front) -> Result<Option<Named>, ControlError> {
@@ -540,6 +551,23 @@ pub(in crate::control::agent) fn unsent(result: &Reply) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_during_focus_preparation_blocks_replay_but_allows_cleanup() {
+        let display = crate::mac::input::Forwarder::for_display(74);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let stop = display
+            .run_stop(std::sync::Arc::default())
+            .with_cancellation(cancel.clone());
+        let run = display.clone().for_run(Some(&stop));
+        let prepared = futures::executor::block_on(prepare_replay(&run, async {
+            assert!(!run.agent_stopped());
+            cancel.cancel();
+        }));
+        assert!(!prepared);
+        assert!(display.for_run(Some(&stop)).agent_stopped());
+        assert!(!run.once_sent().agent_stopped());
+    }
 
     #[test]
     fn only_a_run_that_sent_nothing_waits_again() {

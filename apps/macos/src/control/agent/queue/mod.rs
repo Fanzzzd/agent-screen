@@ -322,21 +322,32 @@ impl Waiter {
         }
     }
 
-    pub(in crate::control) fn check_cancelled(&self) -> Result<(), ControlError> {
+    pub(super) fn cancellation(&self) -> tokio_util::sync::CancellationToken {
+        self.cancel.clone()
+    }
+
+    pub(in crate::control) fn check_cancelled(&mut self) -> Result<(), ControlError> {
         if self.cancel.is_cancelled() {
+            if let Some((request, seat)) = self.place.take() {
+                self.core
+                    .update(&mut self.cx, |c, cx| {
+                        c.input_queue.cancel_wait(request, seat);
+                        cx.notify();
+                    })
+                    .ok();
+            }
             return Err(ControlError::failed("the input wait was cancelled"));
         }
         Ok(())
     }
 
     pub(in crate::control) async fn until<F: Future>(
-        &self,
+        &mut self,
         work: F,
     ) -> Result<F::Output, ControlError> {
-        self.cancel
-            .run_until_cancelled(work)
-            .await
-            .ok_or_else(|| ControlError::failed("the input wait was cancelled"))
+        let result = self.cancel.run_until_cancelled(work).await;
+        self.check_cancelled()?;
+        result.ok_or_else(|| ControlError::failed("the input wait was cancelled"))
     }
 
     /// One step on the queue that may take the call off the request's

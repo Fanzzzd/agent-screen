@@ -100,7 +100,23 @@ impl InputQueue {
             // End/disconnect retained the active record only until release.
             self.queue.forget(id);
         }
+        self.finish_unattended_loan(id);
         self.tick();
+    }
+
+    pub(super) fn finish_unattended_loan(&mut self, id: RequestId) {
+        if let Some(r) = self.queue.request(id)
+            && !r.attached()
+            && r.times.started.is_some()
+            && r.status.terminal()
+            && matches!(
+                self.plans.get(&id),
+                Some(Plan::Click(_) | Plan::MenuItem(_) | Plan::Direct(_))
+            )
+        {
+            let owner = r.owner.clone();
+            self.loan_done(&owner, id);
+        }
     }
 
     /// The running real click `id` opened `popup` of app `pid`: in a grant
