@@ -1,4 +1,5 @@
 use super::forwarder::AgentStop;
+use super::hand_back::Restore;
 use super::held_chord::HeldKey;
 use super::routing::{Hit, hits, topmost_hit_in};
 use super::stamping::stamp_routing;
@@ -46,11 +47,11 @@ pub(super) struct Worker {
     pub(super) focused_at: Option<u64>,
     /// The window that last had a click, and `ACTIVATIONS` then.
     pub(super) woken: Option<(u32, u64)>,
-    /// The user's window in a shared app whose key focus the agent's keys
-    /// took, with its failed hand-backs; handed back when they are done.
-    pub(super) restore: Vec<(WindowTarget, u8)>,
-    /// When a failed hand-back runs again, and what stops it: a Takeover
-    /// since the first try, too.
+    /// The user's windows whose key focus keys here took, one per app;
+    /// handed back when the keys are done.
+    pub(super) restore: Vec<Restore>,
+    /// When a failed hand-back runs again, and what stops the agent's: a
+    /// Takeover since the first try, too.
     pub(super) retry: Option<(Instant, AgentStop)>,
     /// The display's windows when keys last went out, to tell one a
     /// shortcut opened since.

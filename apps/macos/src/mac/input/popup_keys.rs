@@ -5,6 +5,7 @@ use super::focus::{
     stream_keys_with,
 };
 use super::forwarder::{AgentStop, Forwarder};
+use super::hand_back::TakenBy;
 use super::stamping::{deliver_guarded, post_now, unicode_key_events};
 use super::worker::Worker;
 use super::{
@@ -221,7 +222,15 @@ impl Button {
             gate,
             &is_stopped,
             &|| self.front(),
-            |w| w.focus_waking_checked(target, target, false, Stops::flag(&is_stopped)),
+            |w| {
+                w.focus_waking_checked(
+                    target,
+                    target,
+                    false,
+                    TakenBy::Agent,
+                    Stops::flag(&is_stopped),
+                )
+            },
             |w| w.keys_reach_checked(target, target, &is_stopped),
             |w| {
                 if ax::is_window_or_sheet_focused(target) || !self.front().is_background() {

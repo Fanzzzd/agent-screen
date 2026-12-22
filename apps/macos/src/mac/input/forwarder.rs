@@ -56,6 +56,16 @@ impl AgentStop {
         self.since.get_or_insert(now);
         self
     }
+
+    /// The part that holds only while the user has the display: for what
+    /// the user's own input left to do.
+    pub(super) fn while_taken_over(&self) -> Self {
+        Self {
+            since: None,
+            run: None,
+            ..self.clone()
+        }
+    }
 }
 
 /// One display's input queue. Cheap to clone.

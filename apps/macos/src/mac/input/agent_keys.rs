@@ -2,6 +2,7 @@ use super::focus::{
     KeyDelivery, KeyPrep, Stops, WakeKind, deliver_guarded_key_with, stream_keys_with,
 };
 use super::forwarder::Forwarder;
+use super::hand_back::TakenBy;
 use super::held_chord::HeldChord;
 use super::readback::{ReadbackOutcome, wait_readback_with};
 use super::stamping::{character_events, deliver_guarded, key_event, post_now};
@@ -56,7 +57,13 @@ impl Forwarder {
         let taken_over = self.taken_over();
         self.run(move |w| {
             let is_stopped = || stopped.is_set();
-            match w.focus_something_waking_checked(within, true, Some(gate), &is_stopped) {
+            match w.focus_something_waking_checked(
+                within,
+                true,
+                Some(gate),
+                TakenBy::Agent,
+                &is_stopped,
+            ) {
                 KeyPrep::Ready => {}
                 KeyPrep::Regate => return Sent::Fronted(0),
                 KeyPrep::Unavailable => return Sent::Nowhere,
@@ -167,7 +174,7 @@ impl Forwarder {
                 tracing::debug!(
                     "input: pid {pid}'s user window {id} has focus; handing it back after"
                 );
-                w.remember(WindowTarget { pid, window_id: id });
+                w.remember(WindowTarget { pid, window_id: id }, TakenBy::Agent);
             } else {
                 tracing::debug!(
                     "input: pid {pid}'s focused window {focused:?} isn't the user's; nothing to hand back"
@@ -181,7 +188,7 @@ impl Forwarder {
     /// [`Self::keys_done`]: the agent's keys meanwhile used up an earlier
     /// note of it.
     pub(crate) async fn remember_window(&self, window: WindowTarget) {
-        self.run(move |w| w.remember(window)).await;
+        self.run(move |w| w.remember(window, TakenBy::Agent)).await;
     }
 
     /// Send keys to `target` from now on, as a click on it would.
@@ -257,7 +264,7 @@ impl Forwarder {
                     flagged: &flagged,
                     full: &is_stopped,
                 };
-                let _ = w.focus_waking_checked(target, target, true, stops);
+                let _ = w.focus_waking_checked(target, target, true, TakenBy::Agent, stops);
             }
         })
         .await;
@@ -285,7 +292,13 @@ impl Forwarder {
                 w.lost = None;
                 return None;
             }
-            match w.focus_something_waking_checked(within, true, Some(gate), &is_stopped) {
+            match w.focus_something_waking_checked(
+                within,
+                true,
+                Some(gate),
+                TakenBy::Agent,
+                &is_stopped,
+            ) {
                 KeyPrep::Ready => {}
                 KeyPrep::Regate => {
                     w.refused = None;
@@ -372,7 +385,8 @@ impl Forwarder {
             }
             // No wake: its click would count as the user's input and stop
             // the borrow, which brings the app to the front itself.
-            if w.focus_something_waking_checked(within, false, None, &is_stopped) != KeyPrep::Ready
+            if w.focus_something_waking_checked(within, false, None, TakenBy::Agent, &is_stopped)
+                != KeyPrep::Ready
             {
                 return None;
             }
@@ -405,7 +419,13 @@ impl Forwarder {
         let stopped = self.stopped.clone();
         self.run(move |w| {
             let is_stopped = || stopped.is_set();
-            match w.focus_something_waking_checked(within, true, Some(gate), &is_stopped) {
+            match w.focus_something_waking_checked(
+                within,
+                true,
+                Some(gate),
+                TakenBy::Agent,
+                &is_stopped,
+            ) {
                 KeyPrep::Ready => {}
                 KeyPrep::Regate => return Some(0),
                 KeyPrep::Unavailable => return None,

@@ -1,5 +1,6 @@
 use super::focus::{Stops, display_of};
 use super::forwarder::AgentStop;
+use super::hand_back::TakenBy;
 use super::routing::{Hit, hits, menu_pids_for, topmost_hit_in};
 use super::stamping::{deliver_if, post_now, post_now_if, scroll_event, stamp_routing};
 use super::worker::{PostedDown, Press, Worker};
@@ -155,7 +156,13 @@ impl Worker {
             return None;
         }
         let stopped = || !source.allowed();
-        let _ = self.focus_waking_checked(target, hit.host, true, Stops::flag(&stopped));
+        let _ = self.focus_waking_checked(
+            target,
+            hit.host,
+            true,
+            TakenBy::Agent,
+            Stops::flag(&stopped),
+        );
         if !source.allowed() || !self.send_press(hit, at, button, clicks, flags, source) {
             return None;
         }
@@ -276,12 +283,14 @@ impl Worker {
     }
 
     /// Only a Takeover hands recovery of the agent's release to the Viewer.
-    /// It also drops the user's windows the agent's keys took focus from: the
-    /// user picks the focus from here on, and what their own keys in the
-    /// Viewer take is remembered after this.
+    /// It also drops the user's windows the agent's input took focus from:
+    /// the user picks the focus from here on. A window their own keys in the
+    /// Viewer took it from still waits for its hand-back.
     pub(super) fn release_for_takeover(&mut self) {
-        self.restore.clear();
-        self.retry = None;
+        self.restore.retain(|r| r.by == TakenBy::User);
+        if self.restore.is_empty() {
+            self.retry = None;
+        }
         self.release_agent_button();
         if let Some(g) = self.posted.as_mut().filter(|g| g.press.split()) {
             g.press = Press::TakeoverRelease;
@@ -445,7 +454,7 @@ impl Worker {
             }
             let stopped = || !source.allowed();
             let stops = Stops::flag(&stopped);
-            let _ = self.focus_waking_checked(hit.target, hit.host, true, stops);
+            let _ = self.focus_waking_checked(hit.target, hit.host, true, TakenBy::Agent, stops);
         }
         let Some(event) = scroll_event(
             self.source.as_deref(),
