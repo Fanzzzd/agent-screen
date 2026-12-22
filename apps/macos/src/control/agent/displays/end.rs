@@ -422,6 +422,12 @@ pub(crate) fn end_transaction_reply(
                 }));
             }
         }
+        // A panel that opened after the end's look has no entry.
+        for (review, json) in summary.review.iter().zip(&review_windows) {
+            if !entries.iter().any(|e| e.window_id == review.window_id) {
+                list.push(json.clone());
+            }
+        }
         list
     } else {
         let mut list = review_windows.clone();
@@ -757,7 +763,8 @@ mod tests {
             disposition: None,
             off_screen: None,
         };
-        tx.release(24, Some(panel)).unwrap();
+        tx.release(panel).unwrap();
+        let mut late = tx.clone();
         let reply = end_transaction_reply(&tx, Some(&seed.compat_windows));
         assert_eq!(reply["review"][0]["windowId"], json!(24));
         assert_eq!(reply["failed"].as_array().unwrap().len(), 1);
@@ -765,5 +772,19 @@ mod tests {
         assert_eq!(windows.len(), 1);
         assert_eq!(windows[0]["windowId"], json!(24));
         assert_eq!(windows[0]["title"], json!("Open"));
+
+        // Another panel opened after the look for `compat_windows`.
+        late.add_review(ReviewWindow {
+            window_id: 25,
+            app: Some("Preview".into()),
+            origin: "unknown".into(),
+            disposition: None,
+            off_screen: None,
+        });
+        let reply = end_transaction_reply(&late, Some(&seed.compat_windows));
+        assert_eq!(reply["review"][1]["windowId"], json!(25));
+        let windows = reply["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[1]["windowId"], json!(25));
     }
 }

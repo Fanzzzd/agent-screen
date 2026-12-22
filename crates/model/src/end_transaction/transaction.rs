@@ -209,17 +209,25 @@ impl EndDisplayTransaction {
         Ok(())
     }
 
-    /// Stop waiting for a returning `window` that stays where it is: it is
-    /// for `review`, or without an entry not part of the end.
-    pub fn release(
-        &mut self,
-        window: WindowId,
-        review: Option<ReviewWindow>,
-    ) -> Result<(), TransitionError> {
-        self.returning_entry(window)?;
-        self.handovers.remove(&window);
-        self.review_windows.extend(review);
+    /// Stop waiting for a returning window that stays where it is, for
+    /// `review`.
+    pub fn release(&mut self, review: ReviewWindow) -> Result<(), TransitionError> {
+        self.returning_entry(review.window_id)?;
+        self.handovers.remove(&review.window_id);
+        self.add_review(review);
         Ok(())
+    }
+
+    /// List a window that stays for review, as one that opened after the
+    /// display ended, unless the end tracks or lists it already.
+    pub fn add_review(&mut self, review: ReviewWindow) {
+        let window = review.window_id;
+        if !self.handovers.contains_key(&window)
+            && !self.handed_off.contains(&window)
+            && !self.review_windows.iter().any(|r| r.window_id == window)
+        {
+            self.review_windows.push(review);
+        }
     }
 
     /// Record that a Handover moved to another live Agent Session via Window

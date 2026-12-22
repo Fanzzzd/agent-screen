@@ -12,12 +12,20 @@ fn a_hidden_space_return_treats_zero_bounds_as_unreadable() {
 
 #[test]
 fn a_transit_sweep_needs_confirmed_empty_membership_when_bounds_are_missing() {
-    assert!(!window_gone(None, || Some(vec![42])));
-    assert!(!window_gone(None, || None));
-    assert!(window_gone(None, || Some(vec![])));
-    assert!(!window_gone(Some(rect(10.0, 20.0, 600.0, 400.0)), || Some(
-        vec![]
-    )));
+    let closed = || Some(false);
+    assert!(!window_gone(None, || Some(vec![42]), closed));
+    assert!(!window_gone(None, || None, closed));
+    assert!(window_gone(None, || Some(vec![]), closed));
+    let listed = Some(rect(10.0, 20.0, 600.0, 400.0));
+    assert!(!window_gone(listed, || Some(vec![]), closed));
+}
+
+#[test]
+fn a_window_ordered_out_during_a_failed_move_is_not_gone() {
+    // It lost its bounds and its Spaces, and its app still has it.
+    assert!(!window_gone(None, || Some(vec![]), || Some(true)));
+    // The window server doesn't say.
+    assert!(!window_gone(None, || Some(vec![]), || None));
 }
 
 #[test]

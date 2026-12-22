@@ -134,6 +134,11 @@ fn adopted(reason: EndReason, handovers: &[WindowTarget], home: Option<Home>) ->
         displays.claim_on(7, window, Origin::HandedOver, Some(host_home()));
     }
     displays.claim_on(7, PANEL, Origin::HandedOver, home);
+    unlisted(displays, reason)
+}
+
+/// The end of display 7 whose look listed nothing for review.
+fn unlisted(mut displays: Displays<()>, reason: EndReason) -> End {
     assert!(displays.end(7, reason));
     let lt = displays.get(7).unwrap().lifetime;
     let seed = EndSeed {
@@ -148,6 +153,48 @@ fn adopted(reason: EndReason, handovers: &[WindowTarget], home: Option<Home>) ->
         transactions,
         claims: PanelClaims::default(),
         lt,
+    }
+}
+
+#[test]
+fn a_panel_that_opened_after_the_ends_look_is_for_review_too() {
+    for reason in REASONS {
+        for (origin, started) in [("unknown", false), ("launched", true)] {
+            // A possible parent stays, on its own or as the agent's draft.
+            for claimed in [true, false] {
+                let mut displays = Displays::<()>::default();
+                displays.add(7, "Agent 1".into(), (1280.0, 800.0), None, ());
+                displays.claim_on(7, DOCUMENT, Origin::HandedOver, Some(host_home()));
+                if !claimed {
+                    displays.claim_on(7, DRAFT, Origin::Launched, None);
+                }
+                if started {
+                    displays.get_mut(7).unwrap().started.insert(PREVIEW);
+                }
+                let mut end = unlisted(displays, reason);
+                assert!(end.in_review().is_empty());
+                let found = end.claim(&[DOCUMENT], &unknown());
+                assert_eq!(found.hosts.is_some(), claimed);
+                assert_eq!(end.panel_state().is_some(), claimed);
+                end.settle(DOCUMENT, !claimed);
+                assert_eq!(end.outcome(&found), HostOutcome::Stayed);
+                assert_eq!(end.release(), claimed);
+                assert_eq!(end.panel_record(), None);
+                assert_eq!(end.panel_state(), None);
+                let in_review = ReviewWindow {
+                    window_id: PANEL.window_id,
+                    app: Some("Preview".into()),
+                    origin: origin.into(),
+                    disposition: None,
+                    off_screen: None,
+                };
+                let tx = end.transactions.get(7, end.lt).unwrap();
+                assert_eq!(tx.review_windows, [in_review]);
+                // A later look lists it no second time.
+                end.claim(&[], &unknown());
+                assert_eq!(end.in_review(), [PANEL.window_id]);
+            }
+        }
     }
 }
 

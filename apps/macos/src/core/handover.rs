@@ -1,3 +1,4 @@
+mod by_app;
 mod panels;
 mod park;
 mod plan;
@@ -268,31 +269,30 @@ impl Core {
                 panels,
             };
             let unavailable = "window return runner is unavailable";
-            let mut waiting: Vec<WindowTarget> = Vec::new();
-            for (idx, target) in targets.iter().copied().enumerate() {
-                let step = match ctx.panel(target) {
-                    Some(panel) => panels::run_one_return(&this, &core, &ctx, panel, cx).await,
-                    None => run_one_handover_return(&this, &core, &ctx, target, cx).await,
-                };
-                match step {
-                    TargetStep::Done | TargetStep::Stayed => {}
-                    TargetStep::HostMoves => waiting.push(target),
-                    TargetStep::RunnerUnavailable => {
-                        waiting.extend(&targets[idx..]);
-                        this.update(cx, |core, _| core.fail_rest(&ctx, &waiting, unavailable))
-                            .ok();
-                        waiting.clear();
-                        break;
+            let (panels, own): (Vec<WindowTarget>, Vec<WindowTarget>) =
+                targets.iter().partition(|t| ctx.panel(**t).is_some());
+            let app = &*cx;
+            let left = by_app::run(
+                &own,
+                &panels,
+                async |target| {
+                    let cx = &mut app.clone();
+                    let step = run_one_handover_return(&this, &core, &ctx, target, cx).await;
+                    step != TargetStep::RunnerUnavailable
+                },
+                || {
+                    if transit.is_some() {
+                        crate::transit::arrived(&core, &mut app.clone());
                     }
-                }
-            }
-            if transit.is_some() {
-                crate::transit::arrived(&core, cx);
-            }
-            // Last, so a slow Take Back holds up no other window.
-            panels::return_waiting(&this, &core, &ctx, &mut waiting, cx).await;
+                },
+                async |panels| {
+                    let cx = &mut app.clone();
+                    panels::return_waiting(&this, &core, &ctx, panels, cx).await
+                },
+            )
+            .await;
             this.update(cx, |core, cx| {
-                core.fail_rest(&ctx, &waiting, unavailable);
+                core.fail_rest(&ctx, &left, unavailable);
                 core.wake_if_end_transaction_settled(id, from_lifetime);
                 core.sweep_ended(cx);
             })

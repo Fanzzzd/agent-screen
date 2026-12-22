@@ -155,10 +155,22 @@ impl EndTransactions {
         &mut self,
         display: DisplayId,
         lifetime: u64,
-        window: WindowId,
-        review: Option<ReviewWindow>,
+        review: ReviewWindow,
     ) -> Result<(), TransitionError> {
-        self.mutate(display, lifetime, |tx| tx.release(window, review))
+        self.mutate(display, lifetime, |tx| tx.release(review))
+    }
+
+    /// See [`EndDisplayTransaction::add_review`].
+    pub fn add_review(
+        &mut self,
+        display: DisplayId,
+        lifetime: u64,
+        review: ReviewWindow,
+    ) -> Result<(), TransitionError> {
+        self.mutate(display, lifetime, |tx| {
+            tx.add_review(review);
+            Ok(())
+        })
     }
 
     pub fn mark_handed_off(

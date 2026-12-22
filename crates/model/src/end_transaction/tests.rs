@@ -608,14 +608,19 @@ fn a_released_window_is_for_review_again() {
     );
     let before = tx.clone();
     tx.track_deferred_handover(target(1, 10), Some("Preview".into()));
-    tx.release(10, Some(review(10, "Preview", None))).unwrap();
+    tx.release(review(10, "Preview", None)).unwrap();
     assert_eq!(tx, before);
-    // One the end didn't list is not part of it, and a settled one stays.
+    // One the end didn't list is for review from now on.
+    let late = || review(11, "Preview", None);
     tx.track_deferred_handover(target(1, 11), None);
-    tx.release(11, None).unwrap();
-    assert_eq!(tx, before);
-    assert!(tx.release(11, None).is_err());
+    tx.release(late()).unwrap();
+    assert_eq!(tx.review_windows, [review(10, "Preview", None), late()]);
+    assert!(tx.release(late()).is_err());
+    // Listed once, and a tracked or settled one isn't.
+    tx.add_review(late());
+    tx.add_review(review(20, "Notes", None));
+    assert_eq!(tx.review_windows.len(), 2);
     tx.fail(20, "stayed").unwrap();
-    assert!(tx.release(20, None).is_err());
+    assert!(tx.release(review(20, "Notes", None)).is_err());
     assert_eq!(tx.failed_handovers().len(), 1);
 }
