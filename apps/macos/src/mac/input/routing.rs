@@ -1,6 +1,7 @@
 use super::drag::{PanelKey, foreign_recorded_top_window_in};
 use crate::mac::cg;
 use crate::model::{Rect, WindowTarget};
+use agent_screen_model::key_window::{Focus, Lost, keys_fallback};
 use agent_screen_model::open_menu::press_reaches;
 use objc2_core_graphics::{CGWindowLevelForKey, CGWindowLevelKey};
 use std::time::{Duration, Instant};
@@ -430,6 +431,62 @@ pub(super) fn remote_view_bounds(window_id: u32) -> Option<Rect> {
             .map(|p| p.bounds)
     };
     find(cached_remote_panels(&list)).or_else(|| find(fresh_remote_panels(&list)))
+}
+
+pub(super) fn keys_on_display(
+    list: &[Hit],
+    within: Rect,
+    focused: &Focus,
+    known: &[u32],
+) -> Result<Option<Hit>, Lost> {
+    choose_for_keys(list, within, focused, known, |host| {
+        crate::mac::windows::recorded_owner(host.window_id)
+            .is_some_and(|id| !within.intersects(&cg::display_bounds(id)))
+            || cg::routing_window_bounds(host).is_some_and(|f| !within.intersects(&f))
+    })
+}
+
+pub(super) fn choose_for_keys(
+    list: &[Hit],
+    within: Rect,
+    focused: &Focus,
+    known: &[u32],
+    off_display: impl FnOnce(WindowTarget) -> bool,
+) -> Result<Option<Hit>, Lost> {
+    let on = list
+        .iter()
+        .copied()
+        .filter(|h| h.layer == 0 && within.contains(h.bounds.mid()));
+    let cached = focused_hit(list, focused.target())
+        .filter(|h| matches!(focused, Focus::Window(w) if h.host.pid == w.host.pid));
+    let current = cached.filter(|h| within.intersects(&h.bounds));
+    let opened = current.and_then(|c| {
+        on.clone()
+            .find(|h| h.host.pid == c.host.pid && !known.contains(&h.host.window_id))
+    });
+    let elsewhere = current.is_none()
+        && (cached.is_some() || matches!(focused, Focus::Window(w) if off_display(w.host)));
+    keys_fallback(
+        focused,
+        opened.or(current),
+        elsewhere,
+        on.map(|h| (h.host.pid, h)),
+    )
+}
+
+pub(super) fn focused_hit(hits: &[Hit], focused: Option<WindowTarget>) -> Option<Hit> {
+    let focused = focused?;
+    let hit = hits
+        .iter()
+        .find(|h| h.host == focused || h.target == focused)?;
+    Some(match hit.content {
+        Some(_) if hit.target != focused => Hit {
+            target: hit.host,
+            content: None,
+            ..*hit
+        },
+        _ => *hit,
+    })
 }
 
 #[cfg(test)]

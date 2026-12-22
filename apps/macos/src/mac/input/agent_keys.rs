@@ -1,8 +1,10 @@
-use super::focus::LiveReach;
+use super::focus::{KeyPrep, LiveReach};
 use super::forwarder::Forwarder;
 use super::stamping::post_now;
 use super::worker::Worker;
-use super::{PopupTyped, Refused, Sent, flags, is_front, on_agent_display, typed_text};
+use super::{
+    PopupTyped, Refused, Sent, app_or_host_front, flags, is_front, on_agent_display, typed_text,
+};
 use crate::keychord::KeyChord;
 use crate::mac::{app_turn, cg};
 use crate::model::{Rect, WindowTarget};
@@ -11,16 +13,6 @@ use agent_screen_model::key_window::{PostGate, stream_key_allowed};
 use objc2_core_graphics::{CGEvent, CGEventFlags};
 use std::thread;
 use std::time::{Duration, Instant};
-
-fn app_or_host_front(target: WindowTarget, host: WindowTarget) -> bool {
-    is_front(target.pid) || (host.pid != target.pid && is_front(host.pid))
-}
-
-fn background_gate_fronted(w: &mut Worker, within: Rect, gate: PostGate) -> bool {
-    gate == PostGate::Background
-        && w.peek_for_keys(within)
-            .is_some_and(|hit| app_or_host_front(hit.target, hit.host))
-}
 
 /// After a key, give the app a moment to take it and to run what a new
 /// choice triggers, such as a change handler that focuses another field,
@@ -90,7 +82,7 @@ fn ready_popup_button(
         return Err(PopupTyped::Gone);
     }
     w.refused = None;
-    w.focus_waking_checked(target, target, false, &is_stopped);
+    let _ = w.focus_waking_checked(target, target, false, &is_stopped);
     if is_stopped() {
         return Err(PopupTyped::Stopped(0));
     }
@@ -106,7 +98,7 @@ fn ready_popup_button(
             return Err(PopupTyped::Stopped(0));
         }
         let _ = crate::mac::ax::make_main_if(target, || !is_stopped());
-        w.send_focus_checked(target, &is_stopped);
+        let _ = w.send_focus_checked(target, target, &is_stopped);
     }
     if is_stopped() {
         return Err(PopupTyped::Stopped(0));
@@ -167,12 +159,11 @@ impl Forwarder {
         let stopped = self.stopped.clone();
         self.run(move |w| {
             let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
-            if background_gate_fronted(w, within, gate) {
-                return Sent::Fronted(0);
+            match w.focus_something_waking_checked(within, true, Some(gate), &is_stopped) {
+                KeyPrep::Ready => {}
+                KeyPrep::Regate => return Sent::Fronted(0),
+                KeyPrep::Unavailable => return Sent::Nowhere,
             }
-            let Some(()) = w.focus_something_waking_checked(within, true, &is_stopped) else {
-                return Sent::Nowhere;
-            };
             if is_stopped() {
                 return Sent::Nowhere;
             }
@@ -423,7 +414,7 @@ impl Forwarder {
                 return;
             }
             if app_turn::take_while(target.pid, What::Pointer, || !is_stopped()) && !is_stopped() {
-                w.wake_checked(target, target, bounds, &is_stopped);
+                let _ = w.wake_checked(target, target, bounds, &is_stopped);
             }
         });
     }
@@ -448,7 +439,7 @@ impl Forwarder {
                 !stopped.load(std::sync::atomic::Ordering::Relaxed)
             }) && !is_stopped()
             {
-                w.wake_checked(target, target, bounds, &is_stopped);
+                let _ = w.wake_checked(target, target, bounds, &is_stopped);
             }
         })
         .await;
@@ -477,7 +468,7 @@ impl Forwarder {
                 !stopped.load(std::sync::atomic::Ordering::Relaxed)
             }) && !is_stopped()
             {
-                w.focus_waking_checked(target, target, true, &is_stopped);
+                let _ = w.focus_waking_checked(target, target, true, &is_stopped);
             }
         })
         .await;
@@ -498,12 +489,21 @@ impl Forwarder {
             // A takeover since the agent asked: no key goes down. The caller
             // reads `agent_stopped`.
             let is_stopped = || down && stopped.load(std::sync::atomic::Ordering::Relaxed);
-            if is_stopped() || (down && background_gate_fronted(w, within, gate)) {
+            if is_stopped() {
                 w.refused = None;
                 w.lost = None;
                 return None;
             }
-            w.focus_something_waking_checked(within, true, &is_stopped)?;
+            match w.focus_something_waking_checked(within, true, down.then_some(gate), &is_stopped)
+            {
+                KeyPrep::Ready => {}
+                KeyPrep::Regate => {
+                    w.refused = None;
+                    w.lost = None;
+                    return None;
+                }
+                KeyPrep::Unavailable => return None,
+            }
             if is_stopped() {
                 return None;
             }
@@ -582,7 +582,10 @@ impl Forwarder {
             }
             // No wake: its click would count as the user's input and stop
             // the borrow, which brings the app to the front itself.
-            w.focus_something_waking_checked(within, false, &is_stopped)?;
+            if w.focus_something_waking_checked(within, false, None, &is_stopped) != KeyPrep::Ready
+            {
+                return None;
+            }
             if is_stopped() {
                 return None;
             }
@@ -612,10 +615,11 @@ impl Forwarder {
         let stopped = self.stopped.clone();
         self.run(move |w| {
             let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
-            if background_gate_fronted(w, within, gate) {
-                return Some(0);
+            match w.focus_something_waking_checked(within, true, Some(gate), &is_stopped) {
+                KeyPrep::Ready => {}
+                KeyPrep::Regate => return Some(0),
+                KeyPrep::Unavailable => return None,
             }
-            w.focus_something_waking_checked(within, true, &is_stopped)?;
             if is_stopped() {
                 return None;
             }

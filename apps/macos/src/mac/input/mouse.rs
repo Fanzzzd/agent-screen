@@ -154,7 +154,7 @@ impl Worker {
         if !self.still_goes(at, hit) {
             return None;
         }
-        self.focus_waking_checked(target, hit.host, true, &|| !source.allowed());
+        let _ = self.focus_waking_checked(target, hit.host, true, &|| !source.allowed());
         if !source.allowed() || !self.send_press(hit, at, button, clicks, flags, source) {
             return None;
         }
@@ -430,7 +430,7 @@ impl Worker {
             {
                 return false;
             }
-            self.focus_waking_checked(hit.target, hit.host, true, &|| !source.allowed());
+            let _ = self.focus_waking_checked(hit.target, hit.host, true, &|| !source.allowed());
         }
         let Some(event) = scroll_event(
             self.source.as_deref(),

@@ -195,7 +195,7 @@ static void SSFocusRecord(uint8_t record[0xF8], CGWindowID windowID, uint8_t dir
     record[0x8A] = direction;
 }
 
-bool SSFocusWithoutRaise(pid_t pid, CGWindowID windowID) {
+bool SSFocusWithoutRaiseForHost(pid_t pid, pid_t hostPid, CGWindowID windowID) {
     SSResolve();
     if (SS.postEventRecordTo == NULL || SS.getFrontProcess == NULL) return false;
 
@@ -208,11 +208,22 @@ bool SSFocusWithoutRaise(pid_t pid, CGWindowID windowID) {
     // as a raise would, ends its text input session: the input method
     // stops composing, and Chinese typing breaks until the user clicks.
     // Only the target hears about focus, and a window of the user's own
-    // front app is left alone.
+    // front app (or a hosted panel whose host app is frontmost, #696) is
+    // left alone.
     if (memcmp(&front, &target, sizeof(front)) == 0) return false;
+    if (hostPid > 0 && hostPid != pid) {
+        if (SS.getProcessForPID == NULL) return false;
+        SSProcessSerialNumber host = {0, 0};
+        if (SS.getProcessForPID(hostPid, &host) != 0) return false;
+        if (memcmp(&front, &host, sizeof(front)) == 0) return false;
+    }
     uint8_t record[0xF8];
     SSFocusRecord(record, windowID, 0x01);
     return SS.postEventRecordTo(&target, record) == 0;
+}
+
+bool SSFocusWithoutRaise(pid_t pid, CGWindowID windowID) {
+    return SSFocusWithoutRaiseForHost(pid, pid, windowID);
 }
 
 bool SSAXWindowID(AXUIElementRef element, CGWindowID *outWindowID) {

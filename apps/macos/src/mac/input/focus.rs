@@ -1,7 +1,7 @@
 use super::on_agent_display_at;
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::key_window::{
-    AppWindow, KeyWindow, RemoteWindow, key_window, remote_key_window,
+    AppWindow, KeyWindow, PostGate, RemoteWindow, key_window, remote_key_window,
 };
 use std::thread;
 use std::time::Duration;
@@ -16,6 +16,171 @@ pub(super) enum LiveReach {
     /// Focus stayed on the Agent Display, but a remote `FrontStream` now sees a
     /// host user window off-display and must re-gate through Accessibility.
     Regate,
+}
+
+/// Result of preparing a target window for keyboard input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum KeyPrep {
+    /// Target is picked, focused/woken if needed, and ready for keys.
+    Ready,
+    /// No window can take keys, or stopped/refused/lost/busy.
+    Unavailable,
+    /// Target or host became frontmost before or during background-gated
+    /// wake/focus preparation (or a frontmost remote stream saw an off-display
+    /// host window); nothing was sent and the caller must re-gate.
+    Regate,
+}
+
+/// Outcome of a background wake or focus-record step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WakeOutcome {
+    /// Completed normally (or no wake/focus was needed).
+    Done,
+    /// Target or host became frontmost before sending the focus record or wake
+    /// click; both were suppressed and a gated caller must re-gate.
+    Regate,
+    /// Aborted due to Takeover (`stopped`) or missing mouse event.
+    Stopped,
+}
+
+/// Run the background wake sequence (`find_point` -> optional `send_focus` ->
+/// `prepare_click` -> `deliver_click`), checking `stopped` and `fronted`
+/// (target or host frontmost) before and after every blocking step so a host
+/// coming to the front during AX lookup, focus settle, or routing suppresses
+/// both the focus record and wake click and returns `WakeOutcome::Regate`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "injectable step callbacks for deterministic wake race testing"
+)]
+pub(super) fn run_background_wake_with<S, Click>(
+    state: &mut S,
+    record: bool,
+    stopped: &dyn Fn() -> bool,
+    fronted: &dyn Fn() -> bool,
+    find_point: impl FnOnce() -> Option<(f64, f64)>,
+    on_before_send: impl FnOnce(&mut S),
+    send_focus: impl FnOnce(&mut S) -> WakeOutcome,
+    mark_focused: impl FnOnce(&mut S),
+    prepare_click: impl FnOnce(&mut S, (f64, f64)) -> Option<Click>,
+    deliver_click: impl FnOnce(&mut S, Click) -> WakeOutcome,
+) -> WakeOutcome {
+    if stopped() {
+        return WakeOutcome::Stopped;
+    }
+    if fronted() {
+        return WakeOutcome::Regate;
+    }
+    let at = find_point();
+    if stopped() {
+        return WakeOutcome::Stopped;
+    }
+    if fronted() {
+        return WakeOutcome::Regate;
+    }
+    let Some(at) = at else {
+        return if record {
+            send_focus(state)
+        } else {
+            WakeOutcome::Done
+        };
+    };
+    on_before_send(state);
+    if record {
+        match send_focus(state) {
+            WakeOutcome::Done => {}
+            other => return other,
+        }
+    } else {
+        mark_focused(state);
+    }
+    if stopped() {
+        return WakeOutcome::Stopped;
+    }
+    if fronted() {
+        return WakeOutcome::Regate;
+    }
+    let Some(click) = prepare_click(state, at) else {
+        return WakeOutcome::Stopped;
+    };
+    if stopped() {
+        return WakeOutcome::Stopped;
+    }
+    if fronted() {
+        return WakeOutcome::Regate;
+    }
+    deliver_click(state, click)
+}
+
+/// Orchestrate the post-pick wake, focus, and reachability phase of
+/// `focus_something_waking_checked` so both panel-wake and sibling focus-wake
+/// paths honor `gate` and return `KeyPrep::Regate` if the target or host
+/// becomes frontmost before or during preparation (#696).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "injectable step callbacks for deterministic wake/focus gate testing"
+)]
+pub(super) fn prepare_wake_and_focus_with<S>(
+    state: &mut S,
+    is_remote: bool,
+    wake: bool,
+    gate: Option<PostGate>,
+    stopped: &dyn Fn() -> bool,
+    fronted: &dyn Fn() -> bool,
+    check_front_remote: impl FnOnce(&mut S, PostGate) -> LiveReach,
+    wake_panel: impl FnOnce(&mut S) -> WakeOutcome,
+    focus_waking: impl FnOnce(&mut S) -> WakeOutcome,
+    keys_reach: impl FnOnce(&mut S) -> bool,
+) -> KeyPrep {
+    if stopped() {
+        return KeyPrep::Unavailable;
+    }
+    let is_front_now = fronted();
+    if gate == Some(PostGate::Background) && is_front_now {
+        return KeyPrep::Regate;
+    }
+    if wake {
+        if is_remote && is_front_now {
+            match check_front_remote(state, gate.unwrap_or(PostGate::FrontDiscrete)) {
+                LiveReach::Safe => {}
+                LiveReach::Refused => return KeyPrep::Unavailable,
+                LiveReach::Regate => return KeyPrep::Regate,
+            }
+        } else if !is_front_now {
+            match wake_panel(state) {
+                WakeOutcome::Done => {}
+                WakeOutcome::Stopped => return KeyPrep::Unavailable,
+                WakeOutcome::Regate if gate.is_some() => return KeyPrep::Regate,
+                WakeOutcome::Regate => {}
+            }
+        }
+        if stopped() {
+            return KeyPrep::Unavailable;
+        }
+        if gate == Some(PostGate::Background) && fronted() {
+            return KeyPrep::Regate;
+        }
+    }
+    match focus_waking(state) {
+        WakeOutcome::Done => {}
+        WakeOutcome::Stopped => return KeyPrep::Unavailable,
+        WakeOutcome::Regate if gate.is_some() => return KeyPrep::Regate,
+        WakeOutcome::Regate => {}
+    }
+    if stopped() {
+        return KeyPrep::Unavailable;
+    }
+    if gate == Some(PostGate::Background) && fronted() {
+        return KeyPrep::Regate;
+    }
+    if wake {
+        if !keys_reach(state) {
+            return KeyPrep::Unavailable;
+        }
+        if gate == Some(PostGate::Background) && fronted() {
+            return KeyPrep::Regate;
+        }
+    }
+    KeyPrep::Ready
 }
 
 /// Where keys posted to `target`'s app go, asked up to `tries` times 40 ms
@@ -301,5 +466,211 @@ mod remote_cache_tests {
         // Unknown remote focus or missing target triggers a fresh scan.
         assert!(needs_fresh_remote_views(8440, None, &fresh));
         assert!(needs_fresh_remote_views(8440, Some(8440), &[]));
+    }
+}
+
+#[cfg(test)]
+mod wake_gate_tests {
+    use super::{
+        KeyPrep, LiveReach, WakeOutcome, prepare_wake_and_focus_with, run_background_wake_with,
+    };
+    use agent_screen_model::key_window::PostGate;
+    use std::cell::Cell;
+
+    #[derive(Default)]
+    struct WakeLog(Vec<&'static str>);
+
+    struct FakeClick;
+
+    #[test]
+    fn host_becoming_frontmost_during_remote_panel_ax_lookup_suppresses_focus_and_click() {
+        let host_front = Cell::new(false);
+        let mut log = WakeLog::default();
+
+        let prep = prepare_wake_and_focus_with(
+            &mut log,
+            true,
+            true,
+            Some(PostGate::Background),
+            &|| false,
+            &|| host_front.get(),
+            |_, _| panic!("front remote check should not run on background gate"),
+            |log| {
+                run_background_wake_with(
+                    log,
+                    true,
+                    &|| false,
+                    &|| host_front.get(),
+                    || {
+                        // Host activates while AX title_bar_point is running.
+                        host_front.set(true);
+                        Some((2100.0, 120.0))
+                    },
+                    |_| panic!("on_before_send must not run after host becomes frontmost"),
+                    |log| {
+                        log.0.push("focus");
+                        WakeOutcome::Done
+                    },
+                    |_| {},
+                    |log, _| {
+                        log.0.push("prepare_click");
+                        Some(FakeClick)
+                    },
+                    |log, _| {
+                        log.0.push("deliver_click");
+                        WakeOutcome::Done
+                    },
+                )
+            },
+            |log| {
+                log.0.push("focus_waking");
+                WakeOutcome::Done
+            },
+            |log| {
+                log.0.push("keys_reach");
+                true
+            },
+        );
+
+        assert_eq!(prep, KeyPrep::Regate);
+        assert!(log.0.is_empty());
+    }
+
+    #[test]
+    fn host_becoming_frontmost_during_sibling_focus_wake_without_title_bar_suppresses_focus() {
+        let host_front = Cell::new(false);
+        let mut log = WakeLog::default();
+
+        let prep = prepare_wake_and_focus_with(
+            &mut log,
+            true,
+            true,
+            Some(PostGate::Background),
+            &|| false,
+            &|| host_front.get(),
+            |_, _| LiveReach::Safe,
+            |_| WakeOutcome::Done,
+            |log| {
+                run_background_wake_with(
+                    log,
+                    true,
+                    &|| false,
+                    &|| host_front.get(),
+                    || {
+                        // Host activates during title_bar_point/beside fallback lookup.
+                        host_front.set(true);
+                        None
+                    },
+                    |_| {},
+                    |log| {
+                        log.0.push("focus");
+                        WakeOutcome::Done
+                    },
+                    |_| {},
+                    |_, _| Some(FakeClick),
+                    |log, _| {
+                        log.0.push("deliver_click");
+                        WakeOutcome::Done
+                    },
+                )
+            },
+            |log| {
+                log.0.push("keys_reach");
+                true
+            },
+        );
+
+        assert_eq!(prep, KeyPrep::Regate);
+        assert!(log.0.is_empty());
+    }
+
+    #[test]
+    fn host_becoming_frontmost_during_click_routing_suppresses_wake_click() {
+        let host_front = Cell::new(false);
+        let mut log = WakeLog::default();
+
+        let outcome = run_background_wake_with(
+            &mut log,
+            true,
+            &|| false,
+            &|| host_front.get(),
+            || Some((2100.0, 120.0)),
+            |_| {},
+            |log| {
+                log.0.push("focus");
+                WakeOutcome::Done
+            },
+            |_| {},
+            |_, _| {
+                host_front.set(true);
+                Some(FakeClick)
+            },
+            |log, _| {
+                log.0.push("deliver_click");
+                WakeOutcome::Done
+            },
+        );
+
+        assert_eq!(outcome, WakeOutcome::Regate);
+        assert_eq!(log.0, ["focus"]);
+    }
+
+    #[test]
+    fn background_host_completes_wake_and_front_stream_regates_on_off_display_window() {
+        let mut log = WakeLog::default();
+
+        let ready = prepare_wake_and_focus_with(
+            &mut log,
+            true,
+            true,
+            Some(PostGate::Background),
+            &|| false,
+            &|| false,
+            |_, _| panic!("front check should not run in background"),
+            |log| {
+                run_background_wake_with(
+                    log,
+                    true,
+                    &|| false,
+                    &|| false,
+                    || Some((2100.0, 120.0)),
+                    |_| {},
+                    |log| {
+                        log.0.push("focus");
+                        WakeOutcome::Done
+                    },
+                    |_| {},
+                    |log, _| {
+                        log.0.push("prepare_click");
+                        Some(FakeClick)
+                    },
+                    |log, _| {
+                        log.0.push("deliver_click");
+                        WakeOutcome::Done
+                    },
+                )
+            },
+            |_| WakeOutcome::Done,
+            |_| true,
+        );
+        assert_eq!(ready, KeyPrep::Ready);
+        assert_eq!(log.0, ["focus", "prepare_click", "deliver_click"]);
+
+        let regate = prepare_wake_and_focus_with(
+            &mut log,
+            true,
+            true,
+            Some(PostGate::FrontStream),
+            &|| false,
+            &|| true,
+            |_, gate| {
+                assert_eq!(gate, PostGate::FrontStream);
+                LiveReach::Regate
+            },
+            |_| panic!("wake_panel must not run when host is already frontmost"),
+            |_| panic!("focus_waking must not run after front check regates"),
+            |_| true,
+        );
+        assert_eq!(regate, KeyPrep::Regate);
     }
 }

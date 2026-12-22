@@ -73,6 +73,9 @@ bool SSEventSetIntegerField(CGEventRef event, uint32_t field, int64_t value);
 /// Make `windowID` the input target of `pid` without raising it or switching
 /// Spaces: defocus the current front process, then focus the target window.
 bool SSFocusWithoutRaise(pid_t pid, CGWindowID windowID);
+/// Like `SSFocusWithoutRaise`, also aborting when a hosted panel's host app
+/// (`hostPid`) is WindowServer's front process (#696).
+bool SSFocusWithoutRaiseForHost(pid_t pid, pid_t hostPid, CGWindowID windowID);
 bool SSMakeSelfFront(CGWindowID windowID);
 /// Make `pid` WindowServer's front process with `windowID` its key window,
 /// as the user's click on that window would: the front hold's hand-back.
