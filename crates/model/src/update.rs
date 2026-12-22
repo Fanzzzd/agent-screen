@@ -18,9 +18,26 @@
 //! 8. A nightly build of the next patch ranks above the current release
 //!    and below that patch's release, and later nightlies rank above
 //!    earlier ones, as Sparkle compares them.
+//! 9. A downloaded update that waits is replaced once the channel offers a
+//!    newer one this Mac can run: the feed is read every
+//!    `CHECK_EVERY_SECS`, and again before an install when the last read is
+//!    older than `PEEK_FRESH_SECS`. A feed that can't be read changes
+//!    nothing, and a version replaces a waiting one only once.
+//! 10. The waiting update's installer is cancelled before the newer one is
+//!     fetched, and leaving Nightly cancels a nightly the same way. After
+//!     Restart to Update the newer one installs without another question.
+//! 11. Displays the user agreed to end don't warn a second time. One more
+//!     does.
 
 #[cfg(not(test))]
 use crate::prelude::*;
+
+mod feed;
+mod refresh;
+
+pub use feed::{Build, Version, newest_offer};
+pub use refresh::{By, DISARM_CHECKS, Found, Next, PEEK_FRESH_SECS, Peeked, Phase, Refresh};
+
 /// How often Sparkle checks the feed while the app runs: every 4 hours.
 /// A release then reaches a user who keeps the app running within half a
 /// working day, where the daily check took up to a day, and the feed is
@@ -92,39 +109,21 @@ pub fn nightly_version(
     date_yyyymmdd: &str,
     run_number: u64,
 ) -> Result<String, String> {
-    let parts: Vec<&str> = current_cargo_version.trim().split('.').collect();
-    let numbers: Vec<u64> = parts
-        .iter()
-        .map(|p| {
-            // Digits, without a leading zero, as SemVer has them.
-            (!p.is_empty()
-                && p.bytes().all(|b| b.is_ascii_digit())
-                && (*p == "0" || !p.starts_with('0')))
-            .then(|| p.parse::<u64>().ok())
-            .flatten()
-        })
-        .collect::<Option<_>>()
-        .filter(|n: &Vec<u64>| n.len() == 3)
+    let (major, minor, patch) = feed::parse_base(current_cargo_version.trim())
         .ok_or_else(|| format!("{current_cargo_version:?} is not X.Y.Z"))?;
-    let date = date_yyyymmdd.trim();
-    let month = date.get(4..6).and_then(|m| m.parse::<u32>().ok());
-    let day = date.get(6..8).and_then(|d| d.parse::<u32>().ok());
-    if date.len() != 8
-        || !date.bytes().all(|b| b.is_ascii_digit())
-        || !month.is_some_and(|m| (1..=12).contains(&m))
-        || !day.is_some_and(|d| (1..=31).contains(&d))
-    {
-        return Err(format!("{date_yyyymmdd:?} is not a YYYYMMDD date"));
-    }
+    let date = feed::parse_date(date_yyyymmdd.trim())
+        .ok_or_else(|| format!("{date_yyyymmdd:?} is not a YYYYMMDD date"))?;
     if run_number == 0 {
         return Err("the run number starts at 1".into());
     }
-    Ok(format!(
-        "{}.{}.{}-nightly.{date}.{run_number}",
-        numbers[0],
-        numbers[1],
-        numbers[2] + 1
-    ))
+    let version = Version {
+        base: (major, minor, patch + 1),
+        build: Build::Nightly {
+            date,
+            run: run_number,
+        },
+    };
+    Ok(version.to_string())
 }
 
 /// Whether `version` is a Nightly build's, in either form.
@@ -364,7 +363,7 @@ mod tests {
     }
 
     #[test]
-    fn nightlies_rank_between_releases_as_sparkle_compares() {
+    fn only_nightly_takes_nightly_builds() {
         let v = nightly_version("0.1.49", "20261204", 1).unwrap();
         assert!(is_nightly_version(&v));
         assert!(is_nightly_version(&sparkle_version(&v)));
@@ -382,51 +381,6 @@ mod tests {
         );
         // Sparkle drops everything from a '-': no dash may reach it.
         assert!(!sparkle_version(&v).contains('-'));
-        // The order Sparkle 2.10.1 gave these, numbers compared as numbers
-        // and a trailing word ranking below the bare release.
-        let ordered = [
-            "0.1.49".to_string(),
-            sparkle_version(&nightly_version("0.1.49", "20261204", 1).unwrap()),
-            sparkle_version(&nightly_version("0.1.49", "20261204", 2).unwrap()),
-            sparkle_version(&nightly_version("0.1.49", "20261204", 10).unwrap()),
-            sparkle_version(&nightly_version("0.1.49", "20261205", 11).unwrap()),
-            "0.1.50".to_string(),
-        ];
-        for pair in ordered.windows(2) {
-            assert_eq!(
-                sparkle_order(&pair[0], &pair[1]),
-                std::cmp::Ordering::Less,
-                "{} < {}",
-                pair[0],
-                pair[1]
-            );
-        }
-    }
-
-    /// Sparkle's standard comparison for the versions above: dot-separated
-    /// parts, numbers as numbers, words as text, and a version with one
-    /// more word part ranking below the shorter one, as `1.0b1 < 1.0`.
-    /// The real one is checked by `check-sparkle-order.sh`.
-    fn sparkle_order(a: &str, b: &str) -> std::cmp::Ordering {
-        use std::cmp::Ordering;
-        let (a, b): (Vec<&str>, Vec<&str>) = (a.split('.').collect(), b.split('.').collect());
-        for (x, y) in a.iter().zip(&b) {
-            let order = match (x.parse::<u64>(), y.parse::<u64>()) {
-                (Ok(x), Ok(y)) => x.cmp(&y),
-                (Ok(_), Err(_)) => Ordering::Greater,
-                (Err(_), Ok(_)) => Ordering::Less,
-                (Err(_), Err(_)) => x.cmp(y),
-            };
-            if order != Ordering::Equal {
-                return order;
-            }
-        }
-        let word = |rest: &[&str]| rest.first().is_some_and(|p| p.parse::<u64>().is_err());
-        match a.len().cmp(&b.len()) {
-            Ordering::Greater if word(&a[b.len()..]) => Ordering::Less,
-            Ordering::Less if word(&b[a.len()..]) => Ordering::Greater,
-            order => order,
-        }
     }
 
     #[test]

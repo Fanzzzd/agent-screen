@@ -354,7 +354,7 @@ impl Shell {
         };
         let agents = agent_screen_model::update::agents_using(&self.display_uses(cx));
         if self.update_notice.restart_from_menu(&version, agents) {
-            update::install();
+            update::restart(agents);
         } else {
             // Later on the warning leaves the install to the watch.
             self.watch_updates(cx);
@@ -367,7 +367,7 @@ impl Shell {
         let agents = agent_screen_model::update::agents_using(&self.display_uses(cx));
         if self.update_notice.restart(agents) {
             tracing::info!("update: the user chose Restart to Update on the card");
-            update::install();
+            update::restart(agents);
         }
         self.sync_card(cx);
     }
@@ -450,7 +450,8 @@ impl Shell {
     /// A downloaded update installs once no display has been in use for
     /// two checks in a row: the restart ends nothing anyone uses, and
     /// agents' MCP servers reconnect. A Review Display holds it, so no
-    /// window closes or lands on the user's screen unasked.
+    /// window closes or lands on the user's screen unasked. Meanwhile a
+    /// newer version replaces the one that waits.
     fn watch_updates(&mut self, cx: &mut Context<Self>) {
         if self.watching_updates {
             return;
@@ -475,17 +476,11 @@ impl Shell {
                 }) else {
                     return;
                 };
-                if update::pending().is_none() {
-                    this.update(cx, |shell, cx| {
-                        shell.watching_updates = false;
-                        shell.sync_card(cx);
-                    })
-                    .ok();
-                    return;
+                let idle = gate.check(in_use);
+                if update::pending().is_some() {
+                    update::poll(idle);
                 }
-                if gate.check(in_use) {
-                    tracing::info!("update: no display is in use, so it installs");
-                    update::install();
+                if update::pending().is_none() {
                     this.update(cx, |shell, cx| {
                         shell.watching_updates = false;
                         shell.sync_card(cx);

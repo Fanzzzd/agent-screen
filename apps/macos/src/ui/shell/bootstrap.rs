@@ -564,6 +564,6 @@ impl Shell {
     pub(super) fn quit(&mut self, cx: &mut Context<Self>) {
         self.hide_peek(cx);
         self.peek.stop();
-        cx.quit();
+        native::quit();
     }
 }

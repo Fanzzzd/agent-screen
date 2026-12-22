@@ -67,7 +67,7 @@ impl Shell {
             return;
         }
         tracing::info!("update: the user chose Restart to Update in Settings");
-        update::install();
+        update::restart(agents);
     }
 
     /// Settings came to the front: fixes made in System Settings, Finder

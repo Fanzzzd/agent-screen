@@ -209,6 +209,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ),
     ("apps/macos/src/mac/uc.rs", &[Settings]),
     ("apps/macos/src/mac/update.rs", &[Release]),
+    ("apps/macos/src/mac/update/**", &[Release]),
     (
         "apps/macos/src/mac/viewer_input/**",
         &[ViewerInput, InputMethod],
@@ -488,6 +489,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/typing.rs", &[AgentInput]),
     ("crates/model/src/uc/**", &[Settings]),
     ("crates/model/src/update.rs", &[Displays]),
+    ("crates/model/src/update/**", &[Displays]),
     ("crates/model/src/user_activity.rs", &[Autonomy]),
     ("crates/model/src/viewer_frame.rs", &[Viewer, Displays]),
     (
