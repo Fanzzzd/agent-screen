@@ -485,7 +485,8 @@ type FindRelease<'a> = &'a dyn Fn((f64, f64), &[Rect]) -> Option<(f64, f64)>;
 /// How a menu click that has to stop while its button is down ends.
 pub(super) struct Abort<'a> {
     pub(super) pid: i32,
-    pub(super) area: Rect,
+    /// The Agent Display's bounds now, empty once it is gone.
+    pub(super) area_now: &'a dyn Fn() -> Rect,
     /// Closes the open menu, and gives the frames of the menus that may
     /// still be on screen: a release there could choose an item.
     pub(super) close: &'a dyn Fn() -> Vec<Rect>,
@@ -545,7 +546,7 @@ pub(super) fn click(
             }
             release.at = safe_at;
         } else {
-            if let Some(off) = point_off_menus(abort.area, &menus)
+            if let Some(off) = point_off_menus((abort.area_now)(), &menus)
                 && !secure_blocked()
                 && (abort.can_post_to_target)()
             {

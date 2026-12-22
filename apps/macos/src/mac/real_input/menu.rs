@@ -490,10 +490,11 @@ impl Picker<'_> {
 /// menus it is given, which the app may not have closed, and never over
 /// Agent Screen's own windows or a Protected App. With no such point it
 /// goes to the app alone, when `can_post_to_target` allows, at a point off
-/// those menus, or not at all.
+/// those menus, or not at all. `area_now` gives the Agent Display's bounds,
+/// empty once it is gone: a stop looks at where the display is by then.
 pub(crate) fn pick_menu_item(
     target: WindowTarget,
-    area: Rect,
+    area_now: impl Fn() -> Rect,
     path: &MenuPath,
     gate: crate::mac::armed_hold::LoanGate<'_>,
     guards: &Checks<
@@ -508,6 +509,7 @@ pub(crate) fn pick_menu_item(
         Err(out) => return out,
     };
     let pid = target.pid;
+    let area = area_now();
     let check = |at| guards.target_ok(at);
     let target_ok = || check(area.mid());
     if let Err(why) = target_ok()
@@ -532,13 +534,13 @@ pub(crate) fn pick_menu_item(
         Err(why) => return Outcome::Refused(why),
     };
     let close = || {
-        let closed = close_menu(pid, area);
+        let closed = close_menu(pid, area_now());
         let last_seen = picker.menu_at.get().filter(|_| !closed);
         drawn_menus(pid).chain(last_seen).collect()
     };
     let abort = Abort {
         pid,
-        area,
+        area_now: &area_now,
         close: &close,
         find_safe_release: &find_safe_release,
         can_post_to_target: &can_post_to_target,
@@ -565,7 +567,7 @@ pub(crate) fn pick_menu_item(
         Ok(()) => Outcome::Done,
         Err(why) => {
             if pressed.get() {
-                close_menu(pid, area);
+                close_menu(pid, area_now());
             }
             Outcome::fail(pressed.get(), why)
         }

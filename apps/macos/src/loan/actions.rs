@@ -206,7 +206,7 @@ pub(super) fn execute_menu_item(
     };
     real_input::pick_menu_item(
         item.target,
-        area,
+        || cg::display_bounds(display),
         &item.path,
         auth,
         &real_input::Checks {

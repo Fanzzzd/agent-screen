@@ -77,8 +77,8 @@ impl Request {
     }
 
     /// End it while it still waits: nothing of it went out.
-    fn stop_unrun(&mut self, why: Stop, now: u64) {
-        self.status = Status::Stopped(why);
+    fn end_unrun(&mut self, status: Status, now: u64) {
+        self.status = status;
         self.times.ended = Some(now);
         self.sent = Some(false);
     }

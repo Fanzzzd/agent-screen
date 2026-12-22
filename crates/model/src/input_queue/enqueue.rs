@@ -145,7 +145,7 @@ impl Queue {
         match r.status {
             Status::Queued => {
                 let was_ask_only = r.ask_only;
-                r.stop_unrun(Stop::Withdrawn, now);
+                r.end_unrun(Status::Stopped(Stop::Withdrawn), now);
                 if r.front {
                     return true;
                 }
@@ -462,7 +462,7 @@ impl Queue {
                 return false;
             };
             if r.owner == owner && replaces {
-                r.stop_unrun(Stop::Replaced, now);
+                r.end_unrun(Status::Stopped(Stop::Replaced), now);
                 replaced_any = true;
                 false
             } else {

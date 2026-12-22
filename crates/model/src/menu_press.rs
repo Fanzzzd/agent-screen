@@ -137,7 +137,8 @@ impl<M> OpenMenus<(M, Rect)> {
 }
 
 /// A point of `display` that none of `menus` covers, for letting a button
-/// go without choosing an item. None when they cover all it looks at.
+/// go without choosing an item. None when they cover all it looks at, and
+/// for a display that is gone, whose bounds are empty.
 pub fn point_off_menus(display: Rect, menus: &[Rect]) -> Option<(f64, f64)> {
     const CELLS: u32 = 8;
     let along = |start: f64, length: f64, cell: u32| {
@@ -150,7 +151,7 @@ pub fn point_off_menus(display: Rect, menus: &[Rect]) -> Option<(f64, f64)> {
                 along(display.y, display.height, cell / CELLS),
             )
         })
-        .find(|at| !covered(menus, *at))
+        .find(|at| display.contains(*at) && !covered(menus, *at))
 }
 
 /// Whether one of `menus` is at `at`.
@@ -596,6 +597,10 @@ mod tests {
         let next = point_off_menus(DISPLAY, &[over_first]).expect("room elsewhere");
         assert!(!over_first.contains(next));
         assert_eq!(point_off_menus(DISPLAY, &[DISPLAY]), None);
+        let moved = DISPLAY.offset(-9000.0, 700.0);
+        let at = point_off_menus(moved, &menus).expect("the display where it is now");
+        assert!(moved.contains(at) && !DISPLAY.contains(at), "{at:?}");
+        assert_eq!(point_off_menus(Rect::new(0.0, 0.0, 0.0, 0.0), &[]), None);
     }
 
     #[test]

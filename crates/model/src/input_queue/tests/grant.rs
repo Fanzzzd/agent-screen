@@ -73,6 +73,62 @@ fn every_way_a_request_ends_stops_its_clock() {
     assert_eq!(q.request(gone).map(|r| r.times.ended), Some(Some(50)));
     for r in q.requests() {
         assert_eq!(r.status.terminal(), r.times.ended.is_some(), "{r:?}");
+        let unsent = r.status.terminal().then_some(false);
+        assert_eq!(r.sent, unsent, "none of them ran: {r:?}");
+    }
+}
+
+/// The three ways an owner's requests all end at once.
+const LEAVE: [fn(&mut Queue); 3] = [
+    |q| q.end_display(1, 5),
+    |q| q.revoke_display(1, 5),
+    |q| q.disconnect(owner("a", 1).connection, 5),
+];
+
+#[test]
+fn a_queued_request_whose_owner_leaves_sent_nothing() {
+    for leave in LEAVE {
+        let mut q = queue();
+        let id = add(&mut q, "a", 1, "drag", 0);
+        leave(&mut q);
+        let r = q.request(id).unwrap();
+        assert!(matches!(r.status, Status::Stopped(_)), "{r:?}");
+        assert_eq!(r.sent, Some(false));
+    }
+}
+
+#[test]
+fn a_running_loan_whose_owner_leaves_says_what_it_sent_once_it_is_over() {
+    for leave in LEAVE {
+        let mut q = queue();
+        let id = add(&mut q, "a", 1, "drag", 0);
+        q.allow(q.approval(), 0);
+        assert_eq!(q.start(1), Some(id));
+        leave(&mut q);
+        let r = q.request(id).unwrap();
+        assert!(matches!(r.status, Status::Stopping(_)), "{r:?}");
+        assert_eq!(r.sent, None);
+        assert!(q.finish(id, 6));
+        assert_eq!(q.request(id).unwrap().sent, Some(true));
+    }
+}
+
+#[test]
+fn a_front_request_whose_owner_leaves_sent_nothing_only_if_it_never_ran() {
+    for leave in LEAVE {
+        for started in [false, true] {
+            let mut q = queue();
+            let id = q
+                .enqueue_front(owner("a", 1), "key".into(), "Return in Dia".into(), 0)
+                .unwrap();
+            if started {
+                assert!(q.start_front(id, 1));
+            }
+            leave(&mut q);
+            let r = q.request(id).unwrap();
+            assert!(matches!(r.status, Status::Stopped(_)), "{r:?}");
+            assert_eq!(r.sent, (!started).then_some(false));
+        }
     }
 }
 
