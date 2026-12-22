@@ -1,24 +1,7 @@
 use super::{
     ABSOLUTE_TOLERANCE, ActivePortal, MotionMode, POST_WARP_ABS_GAP_SQ, Point, Rect, close_pt,
-    dist_sq, project_to_screen,
+    dist_sq, history::whole_point, project_to_screen,
 };
-
-#[derive(Clone, Copy, Debug)]
-pub(super) enum Origin {
-    Entry(Point),
-    Warped(Point),
-    Quartz(Point),
-    Reposted {
-        old: Point,
-        at: Point,
-    },
-    Corrected {
-        old: Point,
-        at: Point,
-        completed: super::Stamp,
-    },
-    Device,
-}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct WindowDrag {
@@ -116,78 +99,24 @@ impl ActivePortal {
             )
     }
 
-    pub(super) fn advance_on_agent(
-        &mut self,
-        input: super::PortalInput,
-        delta: Point,
-        users: &[Rect],
-        device: bool,
-    ) -> Point {
-        use Origin::{Corrected, Device, Entry, Quartz, Reposted, Warped};
+    pub(super) fn advance_on_agent(&mut self, input: super::PortalInput, users: &[Rect]) -> Point {
         let raw = input.raw;
-        let previous =
-            core::mem::replace(&mut self.origin, if device { Device } else { Quartz(raw) });
-        if let Corrected { at, completed, .. } = previous
-            && !input.timestamp.0.is_zero()
-            && input.timestamp < completed
-        {
-            self.origin = Corrected {
-                old: raw,
-                at,
-                completed,
-            };
-            return self.offset(delta);
-        }
-        let warp = match previous {
-            Entry(target) => target,
-            _ => self.last_target,
-        };
-        if !device && self.motion_mode == MotionMode::Relative {
-            // Quartz can omit the accelerated HID child on a drag. Its
-            // location still has subpoint precision when the deltas round.
-            if input.kind == super::PortalEventKind::Drag(0) && !whole_point(raw) {
-                let travel = (raw.0 - self.last_target.0, raw.1 - self.last_target.1);
-                if close_pt(travel, delta, 0.5) {
-                    return self.offset(travel);
-                }
-            }
-            let stationary = delta == (0., 0.) && input.kind == super::PortalEventKind::Move;
-            let from = (raw.0 - delta.0, raw.1 - delta.1);
-            match previous {
-                Corrected { .. } if stationary => {
-                    self.origin = previous;
-                    return self.virtual_pos;
-                }
-                // Quartz can include the warp even after reversing past it.
-                Corrected { old, at, .. } if close_pt(from, old, ABSOLUTE_TOLERANCE) => {
-                    return self.offset((raw.0 - at.0, raw.1 - at.1));
-                }
-                Quartz(old) | Warped(old) | Reposted { old, .. } if stationary => {
-                    self.origin = Reposted { old, at: raw };
-                }
-                Warped(old) if whole_point(raw) => {
-                    // On direction reversal after a warp, Quartz can round
-                    // the next integer delta one point towards zero.
-                    return self.offset((
-                        after_warp(raw.0 - old.0, delta.0),
-                        after_warp(raw.1 - old.1, delta.1),
-                    ));
-                }
-                Reposted { old, at }
-                    if close_pt(from, old, ABSOLUTE_TOLERANCE)
-                        && dist_sq(raw, at) < dist_sq(raw, old) =>
-                {
-                    return self.offset((raw.0 - at.0, raw.1 - at.1));
-                }
-                _ => {}
-            }
-        }
-        match self.motion_mode {
-            MotionMode::Relative => self.offset(delta),
-            MotionMode::Absolute => self.user_screen(users).map_or(self.virtual_pos, |screen| {
+        if self.motion_mode == MotionMode::Absolute {
+            return self.user_screen(users).map_or(self.virtual_pos, |screen| {
                 project_to_screen(raw, self.geometry.display_bounds, screen)
-            }),
-            MotionMode::Unknown => self.classify_motion(raw, delta, users, warp),
+            });
+        }
+        let warp = self.history.entry_target().unwrap_or(self.last_target);
+        let travel = self.history.travel(
+            input,
+            self.motion_mode,
+            self.last_target,
+            self.window_drag.is_some(),
+        );
+        if self.motion_mode == MotionMode::Unknown {
+            self.classify_motion(raw, travel, users, warp)
+        } else {
+            self.offset(travel)
         }
     }
 
@@ -222,7 +151,7 @@ impl ActivePortal {
                 // Integer Quartz events use a truncated warp origin. A
                 // device reporting fractional positions keeps its precision.
                 let warp = if whole_point(raw) {
-                    self.origin = Origin::Warped(raw);
+                    self.history.integer_entry(raw);
                     (warp.0.trunc(), warp.1.trunc())
                 } else {
                     warp
@@ -246,18 +175,6 @@ impl ActivePortal {
             return proj;
         }
         self.virtual_pos
-    }
-}
-
-fn whole_point((x, y): Point) -> bool {
-    x.fract() == 0. && y.fract() == 0.
-}
-
-fn after_warp(observed: f64, reported: f64) -> f64 {
-    if reported * observed > 0. && (observed.abs() - reported.abs() - 1.).abs() < f64::EPSILON {
-        observed
-    } else {
-        reported
     }
 }
 
