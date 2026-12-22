@@ -407,11 +407,12 @@ fn walk_rust_files(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<
 /// explicit areas (never silently falling back to `Everywhere`, which runs
 /// only the Core tier) and select the Full-tier e2e scripts that exercise them.
 const REVERSE_COVERAGE_CONTRACTS: &[(&str, &[&str])] = &[
-    // Handover & transit return paths -> endhandover.
+    // Handover & transit return paths -> endhandover, endpanel.
     (
         "apps/macos/src/core/handover.rs",
         &[
             "endhandover",
+            "endpanel",
             "handoverfront",
             "windowaccess",
             "transit",
@@ -423,6 +424,11 @@ const REVERSE_COVERAGE_CONTRACTS: &[(&str, &[&str])] = &[
         "apps/macos/src/core/handover/park.rs",
         &["endhandover", "transit", "windowaccess"],
     ),
+    (
+        "apps/macos/src/core/handover/panels.rs",
+        &["endhandover", "endpanel", "transit"],
+    ),
+    ("crates/model/src/hosted_panel.rs", &["endpanel"]),
     (
         "apps/macos/src/control/agent/access/handover.rs",
         &[

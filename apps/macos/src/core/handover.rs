@@ -1,11 +1,13 @@
+mod panels;
 mod park;
 pub(crate) mod transaction;
 
 pub(crate) use transaction::{CompatWindowEntry, EndSeed};
 
 use super::Core;
-use crate::model::{DisplayId, WindowId};
+use crate::model::{DisplayId, WindowId, WindowTarget};
 use crate::numbers::Sent;
+use agent_screen_model::hosted_panel::{self, HostedPanel};
 use agent_screen_model::request::{Answer, Effect, Kind, RequestId, Unanswered};
 use gpui::{AsyncApp, Context, Entity, WeakEntity};
 use rustc_hash::FxHashMap;
@@ -83,8 +85,7 @@ impl Core {
         }
         let pending: Vec<(DisplayId, u64, WindowId)> =
             self.deferred_end_handovers.iter().copied().collect();
-        let mut ready: FxHashMap<(DisplayId, u64), Vec<crate::model::WindowTarget>> =
-            FxHashMap::default();
+        let mut ready: FxHashMap<(DisplayId, u64), Vec<WindowTarget>> = FxHashMap::default();
         for (id, lt, w) in pending {
             let still_ended = self
                 .displays
@@ -211,10 +212,9 @@ impl Core {
         &mut self,
         id: DisplayId,
         from_lifetime: u64,
-        targets: Vec<crate::model::WindowTarget>,
+        targets: Vec<WindowTarget>,
         cx: &mut Context<Self>,
     ) {
-        use agent_screen_model::transit::{Dest, ReturnCause, dest};
         if targets.is_empty() {
             return;
         }
@@ -227,15 +227,6 @@ impl Core {
             );
             return;
         }
-        let wants_transit = self.displays.transit.enabled
-            && targets.iter().any(|t| {
-                let home = self
-                    .displays
-                    .get(id)
-                    .and_then(|d| d.records.get(&t.window_id))
-                    .and_then(|r| r.home.as_ref());
-                dest(true, ReturnCause::SessionStopped, home, true) == Dest::Transit
-            });
         let from_label = self
             .displays
             .get(id)
@@ -244,6 +235,16 @@ impl Core {
         // After this update: sending a window home updates Core too.
         cx.spawn(async move |this, cx| {
             let Some(core) = this.upgrade() else {
+                return;
+            };
+            let panels = panels::probe(id, &targets, cx).await;
+            // Before any window's return is confirmed, so the end stays
+            // `returning` until its panels have gone too (#700).
+            let Ok((targets, wants_transit)) = this.update(cx, |core, _| {
+                let targets = core.claim_hosted_panels(id, from_lifetime, &targets, &panels);
+                let wants = core.wants_transit(id, &targets, &panels);
+                (targets, wants)
+            }) else {
                 return;
             };
             let transit = if wants_transit {
@@ -256,11 +257,14 @@ impl Core {
                 lifetime: from_lifetime,
                 transit,
                 from_label,
+                panels,
             };
             for (idx, target) in targets.iter().copied().enumerate() {
-                if run_one_handover_return(&this, &core, &ctx, target, cx).await
-                    == TargetStep::RunnerUnavailable
-                {
+                let step = match ctx.panel(target) {
+                    Some(panel) => panels::run_one_return(&this, &core, &ctx, panel, cx).await,
+                    None => run_one_handover_return(&this, &core, &ctx, target, cx).await,
+                };
+                if step == TargetStep::RunnerUnavailable {
                     this.update(cx, |core, _| {
                         core.fail_end_handovers(
                             id,
@@ -575,11 +579,37 @@ struct ReturnCtx {
     lifetime: u64,
     transit: Option<DisplayId>,
     from_label: String,
+    /// The Open and Save panels that keep the returning apps from taking
+    /// input (#700).
+    panels: Vec<HostedPanel>,
 }
+
+impl ReturnCtx {
+    fn panel(&self, target: WindowTarget) -> Option<&HostedPanel> {
+        self.panels.iter().find(|p| p.target == target)
+    }
+
+    /// The Transit Display for `target`, unless its app waits on a panel:
+    /// out of sight there, the user couldn't answer it.
+    fn transit_for(&self, target: WindowTarget) -> Option<DisplayId> {
+        self.transit
+            .filter(|_| !panels::waits_on_panel(target.pid, &self.panels))
+    }
+
+    /// Why `target` stays when it can't leave the ended display.
+    fn stayed(&self, target: WindowTarget) -> String {
+        self.panel(target)
+            .map_or_else(|| STAYED.into(), |p| hosted_panel::stayed(&p.app))
+    }
+}
+
+const STAYED: &str = "window did not leave the ended display and stays there for review";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TargetStep {
     Done,
+    /// The window is still on the ended display.
+    Stayed,
     RunnerUnavailable,
 }
 
@@ -587,7 +617,7 @@ async fn run_one_handover_return(
     this: &WeakEntity<Core>,
     core: &Entity<Core>,
     ctx: &ReturnCtx,
-    target: crate::model::WindowTarget,
+    target: WindowTarget,
     cx: &mut AsyncApp,
 ) -> TargetStep {
     use agent_screen_model::transit::{Dest, ReturnCause, dest};
@@ -630,7 +660,7 @@ async fn run_one_handover_return(
     // Read again for each window: the user may turn the setting off while an
     // earlier one moves (rule 10).
     let enabled = core.read_with(cx, |c, _| c.displays.transit.enabled);
-    if let Some(to) = ctx.transit
+    if let Some(to) = ctx.transit_for(target)
         && dest(enabled, ReturnCause::SessionStopped, home.as_ref(), true) == Dest::Transit
     {
         match crate::transit::send(core, to, target, home, &ctx.from_label, cx).await {
@@ -693,21 +723,17 @@ async fn run_one_handover_return(
         if left {
             core.confirm_end_handover_returned(id, from_lifetime, window);
         } else {
-            core.fail_end_handover(
-                id,
-                from_lifetime,
-                window,
-                "window did not leave the ended display and stays there for review",
-            );
+            core.fail_end_handover(id, from_lifetime, window, ctx.stayed(target));
         }
     })
     .ok();
     if left {
         tracing::info!("display {id}: window {window} went back to the user as the display ended");
+        TargetStep::Done
     } else {
         tracing::warn!(
             "display {id}: window {window} didn't leave the ended display; it stays a Handover there"
         );
+        TargetStep::Stayed
     }
-    TargetStep::Done
 }

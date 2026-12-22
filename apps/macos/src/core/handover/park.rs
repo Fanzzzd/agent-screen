@@ -1,4 +1,4 @@
-use super::Core;
+use super::{Core, panels};
 use crate::core::{DisplayHandle, hooks};
 use crate::mac::{cg, claims, display, windows};
 use crate::model::{DisplayId, TransitCandidate, WindowTarget};
@@ -53,12 +53,16 @@ impl Core {
         self.transit_opening = reservation;
         let ids = self.virtual_ids();
         cx.spawn(async move |this, cx| {
-            let (layout, physical) = cx
+            let pids = panels::pids(&targets);
+            let (layout, physical, waits_on_panel) = cx
                 .background_executor()
                 .spawn(async move {
                     let layout = cg::display_change_state();
                     let physical = physical_windows(id, &ids);
-                    (layout, physical)
+                    // An app waiting on a panel goes home, where the user
+                    // can answer it (#700).
+                    let waits_on_panel = !windows::hosted_panels_on(id, &pids).is_empty();
+                    (layout, physical, waits_on_panel)
                 })
                 .await;
             this.update(cx, |core, cx| {
@@ -98,7 +102,8 @@ impl Core {
                     return;
                 }
                 let now = core.elapsed_ms();
-                if !layout.reconfiguring
+                if !waits_on_panel
+                    && !layout.reconfiguring
                     && core.can_park(id, lifetime)
                     && with_idle_windows(&targets, &mut || {
                         claims::with_settled(id, &targets, |after| {

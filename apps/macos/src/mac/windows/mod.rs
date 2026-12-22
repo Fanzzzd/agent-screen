@@ -22,8 +22,8 @@ pub(crate) use placement::{keep_inside, keep_inside_window_if, place_if, place_r
 pub(crate) use presence::physically_occupied_displays;
 pub(crate) use presence::{
     counts, counts_and_physical, filter_on_display, forget_seen, has_record_serial,
-    held_off_screen, menus_after_input, menus_on, on_display, on_user_display,
-    online_display_areas, physical_display_of, physically_on_display, presence,
+    held_off_screen, hosted_panels_on, left_display, menus_after_input, menus_on, on_display,
+    on_user_display, online_display_areas, physical_display_of, physically_on_display, presence,
     record_serials_handle, recorded_owner, recorded_owners_handle, recorded_owners_snapshot,
     seen_on, space_eligible_handle, space_eligible_owner, window_presence,
 };

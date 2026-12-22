@@ -530,12 +530,7 @@ impl Core {
             .get(id)
             .is_some_and(|d| d.lifetime == lifetime && d.records.contains_key(&window));
         if still_recorded {
-            self.fail_end_handover(
-                id,
-                lifetime,
-                window,
-                "window did not leave the ended display and stays there for review",
-            );
+            self.fail_end_handover(id, lifetime, window, super::STAYED);
         } else {
             self.reconcile_ineligible_end_handover(id, lifetime, window);
         }
@@ -632,7 +627,7 @@ pub(crate) fn can_sweep_ended_probe<H>(
         && !displays.turn_waits_on(probe.id)
 }
 
-fn log_transition<T>(
+pub(super) fn log_transition<T>(
     id: DisplayId,
     lifetime: u64,
     op: &'static str,

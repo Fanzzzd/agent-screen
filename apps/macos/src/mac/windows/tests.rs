@@ -1,6 +1,9 @@
 use super::lanes::{return_home, times_returned, write_frame_unless_returned};
-use super::presence::{counts_on, filter_on_display, window_belongs_on_display};
+use super::presence::{
+    counts_on, filter_on_display, is_off, panels_among, window_belongs_on_display,
+};
 use super::{Lanes, Window, away_by_app, physically_occupied_displays};
+use crate::mac::cg;
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::placement::PutAway;
 use serde_json::json;
@@ -312,4 +315,68 @@ fn a_display_missing_from_the_active_list_has_no_count() {
     assert_eq!(counts.get(&8), None);
     // The active list failed: nothing is known.
     assert!(counts_on(&[7, 8], &windows, &[], &BTreeMap::new()).is_empty());
+}
+
+#[test]
+fn panels_among_matches_views_in_global_points() {
+    let window = |pid, id, bounds, layer, off_display| Window {
+        target: WindowTarget { pid, window_id: id },
+        app: "Preview".into(),
+        title: String::new(),
+        bounds,
+        layer,
+        off_display,
+    };
+    let area = Rect::new(3000.0, 100.0, 1280.0, 800.0);
+    let local = Rect::new(240.0, 120.0, 800.0, 450.0);
+    let view = |bounds| cg::WindowInfo {
+        target: WindowTarget {
+            pid: 90,
+            window_id: 50,
+        },
+        owner_name: "Open and Save Panel Service".into(),
+        title: String::new(),
+        bounds,
+        layer: 8,
+    };
+    let shown = [
+        window(10, 2, local, 8, false),
+        window(10, 1, Rect::new(0.0, 40.0, 900.0, 700.0), 0, false),
+    ];
+    let drawn = [view(local.offset(area.x, area.y))];
+    let panels = panels_among(&shown, area, &drawn, &[10]);
+    assert_eq!(panels.len(), 1);
+    assert_eq!(panels[0].target.window_id, 2);
+    assert_eq!(panels[0].app, "Preview");
+    assert_eq!(panels[0].size, (800.0, 450.0));
+    // Another app's, one at the same place on another display, and one that
+    // already left the display.
+    assert!(panels_among(&shown, area, &drawn, &[11]).is_empty());
+    assert!(panels_among(&shown, area, &[view(local)], &[10]).is_empty());
+    let left = [window(10, 2, local, 8, true)];
+    assert!(panels_among(&left, area, &drawn, &[10]).is_empty());
+}
+
+#[test]
+fn a_window_is_off_a_display_only_on_evidence() {
+    let target = |window_id| WindowTarget { pid: 10, window_id };
+    let window = |id, x| Window {
+        target: target(id),
+        app: "Preview".into(),
+        title: String::new(),
+        bounds: Rect::new(x, 100.0, 400.0, 300.0),
+        layer: 0,
+        off_display: false,
+    };
+    let online = [
+        (1, Rect::new(0.0, 0.0, 1512.0, 982.0), false),
+        (7, Rect::new(3000.0, 0.0, 1280.0, 800.0), true),
+    ];
+    let windows = [window(1, 100.0), window(2, 3100.0)];
+    assert!(is_off(7, target(1), &windows, &online));
+    assert!(!is_off(7, target(2), &windows, &online));
+    // Closed or out of sight, unless the display or the list is missing.
+    assert!(is_off(7, target(3), &windows, &online));
+    assert!(!is_off(7, target(3), &windows, &online[..1]));
+    assert!(!is_off(7, target(3), &[], &online));
 }

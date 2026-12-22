@@ -391,10 +391,19 @@ pub(crate) fn end_transaction_reply(
         let mut emitted_returned = FxHashSet::default();
         let mut list = Vec::with_capacity(entries.len());
         for entry in entries {
-            if !entry.is_handover
-                || (returned.contains(&entry.window_id) && emitted_returned.insert(entry.window_id))
-            {
+            // A panel claimed after the end was its app's window until then.
+            let claimed = !entry.is_handover && tx.handovers.contains_key(&entry.window_id);
+            if !entry.is_handover && !claimed {
                 list.push(entry.json.clone());
+            } else if returned.contains(&entry.window_id)
+                && emitted_returned.insert(entry.window_id)
+            {
+                let mut json = entry.json.clone();
+                if claimed {
+                    json["origin"] = json!("handedOver");
+                    json["disposition"] = Value::Null;
+                }
+                list.push(json);
             }
         }
         for &wid in &summary.returned {
@@ -646,5 +655,63 @@ mod tests {
         );
         assert_eq!(compat[4]["windowId"], json!(12));
         assert_eq!(compat[4]["offScreen"], json!("minimized"));
+    }
+
+    #[test]
+    fn a_claimed_panel_is_listed_once_it_returned() {
+        let shown = vec![
+            win(20, 3, "Preview", "Photo", 0, false),
+            win(24, 3, "Preview", "Open", 8, false),
+        ];
+        let records = BTreeMap::from([(20, rec(20, 3, Origin::HandedOver, None))]);
+        let seed = build_end_seed(
+            &shown,
+            &[],
+            1.0,
+            &records,
+            &BTreeSet::new(),
+            &HashSet::new(),
+            &FxHashSet::default(),
+        );
+        let target = |window_id| WindowTarget { pid: 3, window_id };
+        let mut tx = EndDisplayTransaction::new(
+            7,
+            1,
+            EndReason::Finished,
+            None,
+            seed.review_windows,
+            [(target(20), Some("Preview".into()), false)],
+        );
+        tx.track_deferred_handover(target(24), Some("Preview".into()));
+        tx.confirm_returned(20).unwrap();
+
+        let ids = |reply: &Value| -> Vec<u64> {
+            reply["windows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|w| w["windowId"].as_u64())
+                .collect()
+        };
+        let returning = end_transaction_reply(&tx, Some(&seed.compat_windows));
+        assert_eq!(returning["review"], json!([]));
+        assert_eq!(returning["returning"], json!([24]));
+        assert_eq!(ids(&returning), vec![20]);
+
+        let mut stayed = tx.clone();
+        stayed.fail(24, "Preview is waiting").unwrap();
+        let failed = end_transaction_reply(&stayed, Some(&seed.compat_windows));
+        assert_eq!(
+            failed["failed"],
+            json!([{ "windowId": 24, "app": "Preview", "reason": "Preview is waiting" }])
+        );
+        assert_eq!(ids(&failed), vec![20]);
+
+        tx.confirm_returned(24).unwrap();
+        let returned = end_transaction_reply(&tx, Some(&seed.compat_windows));
+        assert_eq!(returned["state"], json!("returned"));
+        assert_eq!(ids(&returned), vec![20, 24]);
+        assert_eq!(returned["windows"][1]["title"], json!("Open"));
+        assert_eq!(returned["windows"][1]["origin"], json!("handedOver"));
     }
 }

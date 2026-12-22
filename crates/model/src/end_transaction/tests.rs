@@ -523,3 +523,75 @@ fn failure_note_is_location_neutral_for_removed_display_and_transit_failures() {
     );
     assert!(!partial_note.contains("on the display"), "{partial_note}");
 }
+
+fn bucket_ids(tx: &EndDisplayTransaction) -> (Vec<WindowId>, Vec<WindowId>) {
+    (
+        tx.review_windows.iter().map(|r| r.window_id).collect(),
+        tx.handovers.keys().copied().collect(),
+    )
+}
+
+#[test]
+fn a_tracked_handover_leaves_the_review_windows() {
+    let mut tx = EndDisplayTransaction::new(
+        7,
+        1,
+        EndReason::Finished,
+        Some("s1".into()),
+        vec![review(10, "Preview", None), review(11, "Login", None)],
+        [(target(1, 20), Some("Preview".into()), false)],
+    );
+    tx.track_deferred_handover(target(1, 10), Some("Preview".into()));
+    assert_eq!(bucket_ids(&tx), (vec![11], vec![10, 20]));
+
+    // Tracked again, returning or settled, the buckets stay apart.
+    tx.track_deferred_handover(target(1, 10), None);
+    tx.begin_returning(10).unwrap();
+    tx.confirm_returned(20).unwrap();
+    assert_eq!(tx.state(), EndDisplayState::Returning);
+    tx.fail(10, "the panel stayed").unwrap();
+    tx.track_deferred_handover(target(1, 10), None);
+    assert_eq!(bucket_ids(&tx), (vec![11], vec![10, 20]));
+    let summary = tx.summary();
+    assert_eq!(summary.state, EndDisplayState::Failed);
+    assert_eq!(summary.failed[0].app.as_deref(), Some("Preview"));
+    assert_eq!(
+        summary
+            .review
+            .iter()
+            .map(|r| r.window_id)
+            .collect::<Vec<_>>(),
+        vec![11]
+    );
+}
+
+#[test]
+fn a_returned_panel_leaves_no_window_in_review() {
+    let mut tx = EndDisplayTransaction::new(
+        7,
+        1,
+        EndReason::Finished,
+        None,
+        vec![review(10, "Preview", None)],
+        [(target(1, 20), Some("Preview".into()), false)],
+    );
+    tx.track_deferred_handover(target(1, 10), Some("Preview".into()));
+    tx.confirm_returned(20).unwrap();
+    tx.confirm_returned(10).unwrap();
+    assert_eq!(tx.state(), EndDisplayState::Returned);
+    assert_eq!(tx.returned_ids(), vec![10, 20]);
+}
+
+#[test]
+fn a_display_the_user_closed_keeps_its_review_windows() {
+    let mut tx = EndDisplayTransaction::new(
+        7,
+        1,
+        EndReason::ClosedByUser,
+        None,
+        vec![review(10, "Preview", None)],
+        Vec::new(),
+    );
+    tx.track_deferred_handover(target(1, 10), Some("Preview".into()));
+    assert_eq!(bucket_ids(&tx), (vec![10], vec![]));
+}

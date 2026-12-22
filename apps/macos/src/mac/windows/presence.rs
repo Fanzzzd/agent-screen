@@ -1,6 +1,7 @@
 use super::{Window, all, why_away_on};
 use crate::mac::cg;
 use crate::model::{DisplayId, Rect, WindowTarget};
+use agent_screen_model::hosted_panel::{self, HostedPanel, Listed};
 use agent_screen_model::presence::{ClosedMarks, Presence};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
@@ -291,6 +292,98 @@ pub(crate) fn physically_on_display(display: DisplayId, target: WindowTarget) ->
     filter_on_display(display, &windows, &online, &owners)
         .into_iter()
         .any(|w| w.target == target)
+}
+
+/// The Open and Save panels on `display` that keep one of the apps `pids`
+/// from taking input (`agent_screen_model::hosted_panel`): drawn by another
+/// process at the frame of a window Accessibility can't move. Blocking: two
+/// window lists, and with a candidate an Accessibility read of its app.
+pub(crate) fn hosted_panels_on(display: DisplayId, pids: &[i32]) -> Vec<HostedPanel> {
+    if pids.is_empty() {
+        return Vec::new();
+    }
+    let shown = on_display(display);
+    if !shown.iter().any(|w| pids.contains(&w.target.pid)) {
+        return Vec::new();
+    }
+    let area = cg::display_bounds(display);
+    let mut panels = panels_among(&shown, area, &cg::remote_panels(), pids);
+    let unmovable = crate::mac::input::unmovable_hosts(panels.iter().map(|p| p.target));
+    panels.retain(|p| unmovable.contains(&p.target.window_id));
+    panels
+}
+
+/// The windows of `shown`, as `on_display` lists a display covering `area`,
+/// that `views` draw for the apps `pids`.
+pub(super) fn panels_among(
+    shown: &[Window],
+    area: Rect,
+    views: &[cg::WindowInfo],
+    pids: &[i32],
+) -> Vec<HostedPanel> {
+    // Recorded here, but elsewhere by now: no panel left on the display.
+    let here: Vec<&Window> = shown.iter().filter(|w| !w.off_display).collect();
+    let listed: Vec<Listed> = here
+        .iter()
+        .map(|w| Listed {
+            target: w.target,
+            frame: w.bounds.offset(area.x, area.y),
+            layer: w.layer,
+        })
+        .collect();
+    let views: Vec<Listed> = views
+        .iter()
+        .map(|v| Listed {
+            target: v.target,
+            frame: v.bounds,
+            layer: v.layer,
+        })
+        .collect();
+    hosted_panel::pair(&listed, &views, pids)
+        .into_iter()
+        .map(|i| HostedPanel {
+            target: here[i].target,
+            app: here[i].app.clone(),
+            size: (here[i].bounds.width, here[i].bounds.height),
+        })
+        .collect()
+}
+
+/// Whether `target` left `display` with its app, waiting up to `within` for
+/// it: a sheet follows its window a moment later, and one `AeroSpace` just
+/// filed moves with its next refresh. Blocking.
+pub(crate) fn left_display(
+    display: DisplayId,
+    target: WindowTarget,
+    within: std::time::Duration,
+) -> bool {
+    let until = std::time::Instant::now() + within;
+    loop {
+        if is_off(display, target, &all(), &online_display_areas()) {
+            return true;
+        }
+        if std::time::Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Whether `target` is on screen off `display`, or on no screen while
+/// `display` is online: closed, or out of sight with its app's window, in
+/// the Dock or on another Space. Nothing listed says nothing.
+pub(super) fn is_off(
+    display: DisplayId,
+    target: WindowTarget,
+    windows: &[Window],
+    online: &[(DisplayId, Rect, bool)],
+) -> bool {
+    if windows.iter().any(|w| w.target == target) {
+        return !filter_on_display(display, windows, online, &BTreeMap::new())
+            .iter()
+            .any(|w| w.target == target);
+    }
+    !windows.is_empty() && online.iter().any(|&(id, _, _)| id == display)
 }
 
 /// Which virtual Agent Display `target` physically sits on right now, purely

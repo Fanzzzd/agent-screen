@@ -404,6 +404,10 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/glow.rs", &[InputQueue, InputMethod]),
     ("crates/model/src/held/**", &[WindowAccess, Windows]),
     ("crates/model/src/hidden.rs", &[Phones]),
+    (
+        "crates/model/src/hosted_panel.rs",
+        &[WindowAccess, Windows, Displays, Viewer],
+    ),
     ("crates/model/src/ime.rs", &[InputMethod]),
     ("crates/model/src/inventory.rs", &[Settings]),
     ("crates/model/src/input_front.rs", &[Windows, AgentInput]),

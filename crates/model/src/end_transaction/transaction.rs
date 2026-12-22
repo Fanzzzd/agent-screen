@@ -161,12 +161,15 @@ impl EndDisplayTransaction {
     }
 
     /// Track a Handover whose return was deferred by Window Turn (including a
-    /// window that rolled back or landed onto this ended display).
+    /// window that rolled back or landed onto this ended display), or a
+    /// window claimed as a Handover after the display ended (#700). Tracked,
+    /// it is no Review window: no window is in both.
     pub fn track_deferred_handover(&mut self, target: WindowTarget, app: Option<String>) {
         if !self.reason.returns_handovers() {
             return;
         }
         let w = target.window_id;
+        self.review_windows.retain(|r| r.window_id != w);
         if let Some(entry) = self.handovers.get_mut(&w) {
             if entry.state.is_returning() {
                 entry.state = HandoverReturnState::Returning {

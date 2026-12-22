@@ -110,6 +110,13 @@ fn register_layer_hooks() {
                 tracing::debug!("hand_over_with_seq skipped: {error}");
             }
         },
+        open_review_viewer: |id, cx| {
+            if let Some(shell) = ui::shell::current()
+                && let Err(error) = shell.update(cx, |shell, cx| shell.open_review_viewer(id, cx))
+            {
+                tracing::debug!("open_review_viewer skipped: {error}");
+            }
+        },
     });
 
     control::ui_bridge::set_ui_bridge(build_ui_bridge());
