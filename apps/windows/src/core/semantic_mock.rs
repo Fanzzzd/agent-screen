@@ -26,6 +26,7 @@ pub(crate) type SendScrollCall = (u64, u64, i32, i32, f64, f64, Vec<u16>);
 )]
 pub(crate) struct SemanticState {
     pub(crate) ccd_displays: Vec<ActiveDisplay>,
+    added: Vec<(WinGuid, u32)>,
     pub(crate) windows: Vec<WindowInfo>,
     pub(crate) next_target: u32,
     pub(crate) uia_trees: HashMap<u64, UiaNode>,
@@ -210,6 +211,7 @@ impl HostBackend for SemanticMockBackend {
         let mut st = self.state.lock();
         let target_id = st.next_target;
         st.next_target += 1;
+        st.added.push((params.monitor_guid, target_id));
         let luid = AdapterLuid {
             low_part: 2,
             high_part: 0,
@@ -231,14 +233,17 @@ impl HostBackend for SemanticMockBackend {
         })
     }
 
-    fn remove_display(&self, _monitor_guid: WinGuid) -> Result<(), SudoVdaError> {
+    fn remove_display(&self, monitor_guid: WinGuid) -> Result<(), SudoVdaError> {
         let mut st = self.state.lock();
         if st.fail_remove {
             return Err(SudoVdaError::DriverUnavailable);
         }
-        if let Some(pos) = st.ccd_displays.iter().rposition(|d| !d.primary) {
-            st.ccd_displays.remove(pos);
-        }
+        let removed: Vec<u32> = st
+            .added
+            .extract_if(.., |(guid, _)| *guid == monitor_guid)
+            .map(|(_, target)| target)
+            .collect();
+        st.ccd_displays.retain(|d| !removed.contains(&d.target_id));
         Ok(())
     }
 

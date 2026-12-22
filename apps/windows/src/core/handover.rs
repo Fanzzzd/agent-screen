@@ -1,5 +1,6 @@
 //! User-initiated, non-activating moves between the desktop and an Agent Display.
 use super::backend::HostBackend;
+use super::elements::ElementTable;
 use super::{
     CoreError, DisplayRegistry, ManagedDisplay, WindowsCore, ensure_isolated_virtual_display,
 };
@@ -129,11 +130,14 @@ impl WindowsCore {
                 centered(w.bounds, bounds)
             }
             Transfer::TakeBack if window_belongs_to_display(w.bounds, bounds) => {
-                return_target(&display, &w, &users)?
+                let reg = self.registry.lock();
+                let home = reg.displays.values().find_map(|d| d.handovers.get(&w.hwnd));
+                return_target(home, &w, &users)?
             }
             _ => return Err(CoreError::forbidden("display layout changed")),
         };
         *revision = revision.wrapping_add(1);
+        self.elements.lock().clear_windows([w.hwnd]);
         self.backend
             .place_window_no_activate(w.hwnd, target)
             .map_err(|e| CoreError::failed(e.to_string()))?;
@@ -182,24 +186,26 @@ impl WindowsCore {
             return Err(CoreError::failed("window rejected placement"));
         }
         let mut reg = self.registry.lock();
+        for d in reg.displays.values_mut() {
+            d.authorized_windows.remove(&w.hwnd);
+            if d.focused_window == Some(w.hwnd) {
+                d.focused_window = None;
+            }
+            // The window may have moved here from the display it was given to.
+            if direction == Transfer::TakeBack {
+                d.handovers.remove(&w.hwnd);
+            }
+        }
         let d = reg
             .displays
             .get_mut(&id)
             .ok_or_else(|| CoreError::not_found("display ended"))?;
-        d.authorized_windows.remove(&w.hwnd);
-        match direction {
-            Transfer::Give => d.focused_window = Some(w.hwnd),
-            Transfer::TakeBack => {
-                d.handovers.remove(&w.hwnd);
-                if d.focused_window == Some(w.hwnd) {
-                    d.focused_window = None;
-                }
-            }
+        if direction == Transfer::Give {
+            d.focused_window = Some(w.hwnd);
         }
         drop(reg);
         if direction == Transfer::TakeBack {
             self.revoke_display_input(id);
-            self.elements.lock().clear_display(id);
         }
         Ok(())
     }
@@ -220,7 +226,7 @@ impl WindowsCore {
             return Ok(());
         }
         self.stop_display_input(d.display_id);
-        return_windows(self.backend.as_ref(), &self.registry, d)
+        return_windows(self.backend.as_ref(), &self.registry, &self.elements, d)
     }
 
     pub(super) fn return_on_disconnect(&self, d: &ManagedDisplay) {
@@ -234,8 +240,10 @@ impl WindowsCore {
 pub(super) fn return_windows(
     backend: &dyn HostBackend,
     registry: &Mutex<DisplayRegistry>,
+    elements: &Mutex<ElementTable>,
     d: &ManagedDisplay,
 ) -> Result<(), CoreError> {
+    elements.lock().clear_windows(d.handovers.keys().copied());
     // The display itself may already be gone or mirrored; only where the windows are counts.
     let active = backend
         .query_active_displays()
@@ -256,7 +264,7 @@ pub(super) fn return_windows(
             settled.push(*hwnd);
             continue;
         };
-        let target = match return_target(d, &w, &users) {
+        let target = match return_target(Some(home), &w, &users) {
             Ok(target) => target,
             Err(err) => {
                 result = Err(err);
@@ -296,11 +304,11 @@ fn user_displays(
 }
 
 fn return_target(
-    d: &ManagedDisplay,
+    home: Option<&Home>,
     w: &WindowInfo,
     users: &[ActiveDisplay],
 ) -> Result<ScreenRect, CoreError> {
-    if let Some(home) = d.handovers.get(&w.hwnd).filter(|h| same_window(h, w))
+    if let Some(home) = home.filter(|h| same_window(h, w))
         && users
             .iter()
             .any(|s| window_belongs_to_display(home.bounds, s.bounds))

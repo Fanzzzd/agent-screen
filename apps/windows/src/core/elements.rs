@@ -33,6 +33,13 @@ impl ElementTable {
             .cloned()
     }
 
+    /// End the numbers of windows whose place changes, whichever display read them.
+    pub(super) fn clear_windows(&mut self, windows: impl IntoIterator<Item = u64>) {
+        for hwnd in windows {
+            self.tables.retain(|(_, w), _| *w != hwnd);
+        }
+    }
+
     pub(super) fn clear_display(&mut self, display_id: u64) {
         self.tables.retain(|(d, _), _| *d != display_id);
     }

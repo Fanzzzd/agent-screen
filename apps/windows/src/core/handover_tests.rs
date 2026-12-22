@@ -444,3 +444,29 @@ fn a_display_that_disappears_returns_its_window_from_a_sibling() {
     let displays: Vec<u64> = core.registry.lock().displays.keys().copied().collect();
     assert_eq!(displays, [other]);
 }
+
+#[test]
+fn take_back_from_a_sibling_display_returns_the_window_to_its_place() {
+    let (backend, core, id) = given_window();
+    let (other, inside) = second_display(&core);
+    backend.state.lock().windows[0].bounds = inside;
+    take_back(&core, other);
+    assert_eq!(backend.state.lock().windows[0].bounds, HOME);
+    assert!(core.registry.lock().displays[&id].handovers.is_empty());
+}
+
+#[test]
+fn a_window_returned_from_a_sibling_ends_its_element_numbers_there() {
+    let (backend, core, id) = given_window();
+    let (other, inside) = second_display(&core);
+    let hwnd = backend.state.lock().windows[0].hwnd;
+    backend.state.lock().windows[0].bounds = inside;
+    let window = map(json!({"displayId": other, "windowId": hwnd}));
+    let press = map(json!({"displayId": other, "windowId": hwnd, "element": 1, "action": "press"}));
+    core.dispatch(1, "windowState", &window).unwrap();
+    core.end_display_from_ui(id).unwrap();
+    give(&core, other).unwrap();
+    assert!(core.dispatch(1, "elementAction", &press).is_err());
+    core.dispatch(1, "windowState", &window).unwrap();
+    core.dispatch(1, "elementAction", &press).unwrap();
+}

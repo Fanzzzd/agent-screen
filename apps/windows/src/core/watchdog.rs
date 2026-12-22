@@ -245,7 +245,8 @@ pub(super) fn reconcile_displays_against_ccd(
                 let mut revision = placement.write();
                 *revision = revision.wrapping_add(1);
                 for (display_id, display) in &evicted {
-                    if let Err(err) = return_windows(backend.as_ref(), registry, display) {
+                    if let Err(err) = return_windows(backend.as_ref(), registry, elements, display)
+                    {
                         tracing::warn!(display_id, %err, "windows: could not return handed-over windows");
                     }
                 }
