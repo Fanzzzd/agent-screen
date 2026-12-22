@@ -65,11 +65,17 @@ fn no_menu_elsewhere(pid: i32, area: Rect) -> Result<(), &'static str> {
 
 /// Close the menu of `pid`'s menu bar open on the Agent Display, with
 /// accessibility: never a key. A menu on another display is the user's
-/// and stays open. Whether the app confirms that none is open there now.
-fn close_menu(pid: i32, area: Rect) -> bool {
+/// and stays open, so each try looks at where the Agent Display is then,
+/// and none is made once it is gone. Whether the app confirms that no menu
+/// is open there now.
+fn close_menu(pid: i32, area_now: &dyn Fn() -> Option<Rect>) -> bool {
     let mut asked = Instant::now();
     let mut cancelled = None;
     loop {
+        let Some(area) = area_now() else {
+            tracing::info!("input queue: no menu to close, the Agent Display is gone");
+            return false;
+        };
         match ax::open_menus(pid).on(area) {
             MenuState::Closed => {
                 if let Some(error) = cancelled {
@@ -78,7 +84,10 @@ fn close_menu(pid: i32, area: Rect) -> bool {
                 return true;
             }
             MenuState::Unknown if !crate::mac::app::is_pid_running(pid) => return true,
-            MenuState::Open(menu) if cancelled != Some(AXError::Success) => {
+            // The look can take a while: the display may have moved since.
+            MenuState::Open(menu)
+                if cancelled != Some(AXError::Success) && area_now() == Some(area) =>
+            {
                 if cancelled.is_none() {
                     asked = Instant::now();
                 }
@@ -491,10 +500,10 @@ impl Picker<'_> {
 /// Agent Screen's own windows or a Protected App. With no such point it
 /// goes to the app alone, when `can_post_to_target` allows, at a point off
 /// those menus, or not at all. `area_now` gives the Agent Display's bounds,
-/// empty once it is gone: a stop looks at where the display is by then.
+/// None once it is gone: a stop looks at where the display is by then.
 pub(crate) fn pick_menu_item(
     target: WindowTarget,
-    area_now: impl Fn() -> Rect,
+    area_now: impl Fn() -> Option<Rect>,
     path: &MenuPath,
     gate: crate::mac::armed_hold::LoanGate<'_>,
     guards: &Checks<
@@ -509,7 +518,9 @@ pub(crate) fn pick_menu_item(
         Err(out) => return out,
     };
     let pid = target.pid;
-    let area = area_now();
+    let Some(area) = area_now() else {
+        return Outcome::Refused("the Agent Display is gone");
+    };
     let check = |at| guards.target_ok(at);
     let target_ok = || check(area.mid());
     if let Err(why) = target_ok()
@@ -534,7 +545,7 @@ pub(crate) fn pick_menu_item(
         Err(why) => return Outcome::Refused(why),
     };
     let close = || {
-        let closed = close_menu(pid, area_now());
+        let closed = close_menu(pid, &area_now);
         let last_seen = picker.menu_at.get().filter(|_| !closed);
         drawn_menus(pid).chain(last_seen).collect()
     };
@@ -567,7 +578,7 @@ pub(crate) fn pick_menu_item(
         Ok(()) => Outcome::Done,
         Err(why) => {
             if pressed.get() {
-                close_menu(pid, area_now());
+                close_menu(pid, &area_now);
             }
             Outcome::fail(pressed.get(), why)
         }

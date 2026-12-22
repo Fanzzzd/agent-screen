@@ -206,7 +206,7 @@ pub(super) fn execute_menu_item(
     };
     real_input::pick_menu_item(
         item.target,
-        || cg::display_bounds(display),
+        || Some(cg::display_bounds(display)).filter(|now| now.width > 0.0 && now.height > 0.0),
         &item.path,
         auth,
         &real_input::Checks {

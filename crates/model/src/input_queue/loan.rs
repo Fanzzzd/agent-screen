@@ -95,7 +95,8 @@ impl Queue {
     /// `sent` says whether any of its input went out, None when its run
     /// can't tell. One still queued can only fail, with nothing sent: its
     /// run ended first, as when it lapsed or the window under its click
-    /// changed.
+    /// changed. One stopped while it ran, as when its owner left, stays
+    /// stopped for that reason, and its run still says what it sent.
     pub fn finish_front(
         &mut self,
         id: RequestId,
@@ -106,12 +107,19 @@ impl Queue {
         let Some(r) = self.requests.get_mut(&id) else {
             return false;
         };
+        if !r.front {
+            return false;
+        }
         let ends = match r.status {
             Status::Running => true,
             Status::Queued => !completed,
+            Status::Stopped(_) if r.sent.is_none() => {
+                r.sent = sent;
+                return sent.is_some();
+            }
             _ => false,
         };
-        if !r.front || !ends {
+        if !ends {
             return false;
         }
         r.sent = if r.status == Status::Queued {

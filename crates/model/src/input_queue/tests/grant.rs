@@ -133,6 +133,34 @@ fn a_front_request_whose_owner_leaves_sent_nothing_only_if_it_never_ran() {
 }
 
 #[test]
+fn a_front_run_that_outlives_its_owner_still_says_what_it_sent() {
+    for leave in LEAVE {
+        for (completed, sent) in [(true, true), (false, true), (false, false)] {
+            let mut q = queue();
+            let id = q
+                .enqueue_front(owner("a", 1), "key".into(), "Return in Dia".into(), 0)
+                .unwrap();
+            assert!(q.start_front(id, 1));
+            leave(&mut q);
+            let (status, ended) = {
+                let r = q.request(id).unwrap();
+                assert!(matches!(r.status, Status::Stopped(_)), "{r:?}");
+                assert_ne!(r.status, Status::Stopped(Stop::Failed));
+                (r.status, r.times.ended)
+            };
+            assert!(!q.finish_front(id, completed, None, 6));
+            assert_eq!(q.request(id).unwrap().sent, None);
+            assert!(q.finish_front(id, completed, Some(sent), 7));
+            // The first receipt counts.
+            assert!(!q.finish_front(id, completed, Some(!sent), 8));
+            let r = q.request(id).unwrap();
+            assert_eq!(r.sent, Some(sent));
+            assert_eq!((r.status, r.times.ended), (status, ended));
+        }
+    }
+}
+
+#[test]
 fn idle_grant_waits_thirty_seconds_and_late_arrivals_need_approval() {
     let mut q = queue();
     let a = add(&mut q, "a", 1, "drag", 0);
