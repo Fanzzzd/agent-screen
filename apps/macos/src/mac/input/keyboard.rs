@@ -6,11 +6,11 @@ pub(super) use super::routing::keys_on_display;
 use super::routing::{Hit, hits};
 #[cfg(test)]
 pub(super) use super::routing::{choose_for_keys, focused_hit};
-use super::stamping::{deliver, deliver_if};
+use super::stamping::{deliver, deliver_guarded};
 use super::worker::Worker;
 use super::{
-    Button, Refused, SSFocusWithoutRaiseForHost, activations, app_or_host_front, on_agent_display,
-    on_agent_display_at,
+    Button, Refused, SSFocusWithoutRaiseForHost, activations, app_or_host_front,
+    app_or_host_front_cached, app_or_host_front_live, on_agent_display, on_agent_display_at,
 };
 use crate::mac::cg;
 use crate::model::{Rect, WindowTarget};
@@ -527,16 +527,22 @@ impl Worker {
                 Some((moved, down, up))
             },
             |worker, (moved, down, up)| {
+                let fronted_cached = || app_or_host_front_cached(target, host);
+                let fronted_live = || app_or_host_front_live(target, host);
                 deliver_wake_click_with(
                     worker,
                     stopped,
-                    &fronted,
-                    |_, allowed| {
+                    &fronted_cached,
+                    &fronted_live,
+                    |_, wait_allowed, post_allowed| {
                         if let Some(ev) = moved {
-                            let _ = deliver_if(&ev, target.pid, false, allowed);
+                            let _ =
+                                deliver_guarded(&ev, target.pid, false, wait_allowed, post_allowed);
                         }
                     },
-                    |_, allowed| deliver_if(&down, target.pid, false, allowed),
+                    |_, wait_allowed, post_allowed| {
+                        deliver_guarded(&down, target.pid, false, wait_allowed, post_allowed)
+                    },
                     |worker| worker.woken = Some((target.window_id, activations())),
                     |_| {
                         // Once mouse-down has been posted, always pair it with

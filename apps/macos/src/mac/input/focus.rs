@@ -111,21 +111,25 @@ pub(super) fn run_background_wake_with<S, Click>(
     deliver_click(state, click)
 }
 
-/// Deliver the wake click (`moved`, guarded `down`, then paired `up`),
-/// rechecking `stopped` and `fronted` inside `deliver_moved` and `deliver_down`
-/// so host activation during an App Turn wait or WindowServer post preparation
-/// rejects mouse-down, skips marking woken, skips mouse-up, and returns
-/// `WakeOutcome::Regate` (#696).
+/// Deliver the wake click (`moved`, guarded `down`, then paired `up`).
+///
+/// Separates `fronted_cached` (fast local activation-cache check safe to run
+/// under the global App Turn mutex) from `fronted_live` (live WindowServer
+/// PSN-first check run after the App Turn mutex is released and after post
+/// preparation, immediately before posting the event). If either rejects
+/// mouse-down, the window is not marked woken, mouse-up is not sent, and
+/// `WakeOutcome::Regate` is returned (#696).
 #[expect(
     clippy::too_many_arguments,
-    reason = "injectable delivery callbacks for deterministic wake-click race testing"
+    reason = "injectable wait and pre-post guards for deterministic wake-click testing"
 )]
 pub(super) fn deliver_wake_click_with<S>(
     state: &mut S,
     stopped: &dyn Fn() -> bool,
-    fronted: &dyn Fn() -> bool,
-    deliver_moved: impl FnOnce(&mut S, &dyn Fn() -> bool),
-    deliver_down: impl FnOnce(&mut S, &dyn Fn() -> bool) -> bool,
+    fronted_cached: &dyn Fn() -> bool,
+    fronted_live: &dyn Fn() -> bool,
+    deliver_moved: impl FnOnce(&mut S, &dyn Fn() -> bool, &dyn Fn() -> bool),
+    deliver_down: impl FnOnce(&mut S, &dyn Fn() -> bool, &dyn Fn() -> bool) -> bool,
     mark_woken: impl FnOnce(&mut S),
     deliver_up: impl FnOnce(&mut S),
     settle: impl FnOnce(),
@@ -133,31 +137,44 @@ pub(super) fn deliver_wake_click_with<S>(
     if stopped() {
         return WakeOutcome::Stopped;
     }
-    if fronted() {
+    if fronted_cached() || fronted_live() {
         return WakeOutcome::Regate;
     }
     let rejected_by_front = std::cell::Cell::new(false);
-    let allowed = || {
+    // Fast local-only predicate safe while holding the App Turn mutex.
+    let wait_allowed = || {
         if stopped() {
             return false;
         }
-        if fronted() {
+        if fronted_cached() {
             rejected_by_front.set(true);
             return false;
         }
         true
     };
-    deliver_moved(state, &allowed);
+    // Live WindowServer pre-post guard run after the App Turn mutex is released
+    // and after `prepare_post`, immediately before posting the event.
+    let post_allowed = || {
+        if stopped() {
+            return false;
+        }
+        if fronted_cached() || fronted_live() {
+            rejected_by_front.set(true);
+            return false;
+        }
+        !stopped()
+    };
+    deliver_moved(state, &wait_allowed, &post_allowed);
     if stopped() {
         return WakeOutcome::Stopped;
     }
-    if rejected_by_front.get() || fronted() {
+    if rejected_by_front.get() || fronted_cached() || fronted_live() {
         return WakeOutcome::Regate;
     }
-    if !deliver_down(state, &allowed) {
+    if !deliver_down(state, &wait_allowed, &post_allowed) {
         return if stopped() {
             WakeOutcome::Stopped
-        } else if rejected_by_front.get() || fronted() {
+        } else if rejected_by_front.get() || fronted_cached() || fronted_live() {
             WakeOutcome::Regate
         } else {
             WakeOutcome::Stopped

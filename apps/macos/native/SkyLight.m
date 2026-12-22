@@ -231,6 +231,29 @@ bool SSFocusWithoutRaise(pid_t pid, CGWindowID windowID) {
     return SSFocusWithoutRaiseForHost(pid, pid, windowID);
 }
 
+bool SSIsFrontForHost(pid_t pid, pid_t hostPid, CGWindowID windowID) {
+    SSResolve();
+    if (SS.getFrontProcess == NULL) return false;
+
+    SSProcessSerialNumber target = {0, 0};
+    bool hasTarget = SSProcessForWindow(windowID, pid, &target);
+
+    SSProcessSerialNumber host = {0, 0};
+    bool hasHost = hostPid > 0 && hostPid != pid &&
+                   SS.getProcessForPID != NULL &&
+                   SS.getProcessForPID(hostPid, &host) == 0;
+    if (!hasTarget && !hasHost) return false;
+
+    // Read WindowServer's live front process after resolving target and host
+    // PSNs so host activation during PSN lookups cannot leave the check stale.
+    SSProcessSerialNumber front = {0, 0};
+    if (SS.getFrontProcess(&front) != 0) return false;
+
+    if (hasTarget && memcmp(&front, &target, sizeof(front)) == 0) return true;
+    if (hasHost && memcmp(&front, &host, sizeof(front)) == 0) return true;
+    return false;
+}
+
 bool SSAXWindowID(AXUIElementRef element, CGWindowID *outWindowID) {
     SSResolve();
     if (SS.axGetWindow == NULL) return false;

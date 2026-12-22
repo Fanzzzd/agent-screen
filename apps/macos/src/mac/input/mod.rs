@@ -46,6 +46,7 @@ unsafe extern "C" {
     fn SSEventSetWindowLocation(event: &CGEvent, point: CGPoint) -> bool;
     fn SSEventSetIntegerField(event: &CGEvent, field: u32, value: i64) -> bool;
     fn SSFocusWithoutRaiseForHost(pid: i32, host_pid: i32, window: u32) -> bool;
+    fn SSIsFrontForHost(pid: i32, host_pid: i32, window: u32) -> bool;
     fn SSFrontPid() -> i32;
     fn SSMakeSelfFront(window: u32) -> bool;
     fn SSSetFrontProcess(pid: i32, window: u32) -> bool;
@@ -362,14 +363,24 @@ pub(crate) fn is_front(pid: i32) -> bool {
     FRONT.load(Ordering::Acquire) == pid
 }
 
+/// Fast local activation-cache check for whether `target` or `host` is
+/// frontmost (zero WindowServer IPC; safe under the global App Turn mutex).
+pub(super) fn app_or_host_front_cached(target: WindowTarget, host: WindowTarget) -> bool {
+    is_front(target.pid) || (host.pid != target.pid && is_front(host.pid))
+}
+
+/// Live WindowServer PSN-first check for whether `target` or `host` is
+/// frontmost (must only run outside the global App Turn mutex, #696).
+pub(super) fn app_or_host_front_live(target: WindowTarget, host: WindowTarget) -> bool {
+    // SAFETY: plain integers in; the native side resolves target and host PSNs
+    // first, then reads WindowServer's front process and compares PSNs.
+    unsafe { SSIsFrontForHost(target.pid, host.pid, target.window_id) }
+}
+
 /// Whether `target`'s process or its hosting app (`host`) is frontmost
-/// according to either the activation cache or WindowServer's live front pid.
+/// according to either the activation cache or WindowServer's live front PSN.
 pub(super) fn app_or_host_front(target: WindowTarget, host: WindowTarget) -> bool {
-    if is_front(target.pid) || (host.pid != target.pid && is_front(host.pid)) {
-        return true;
-    }
-    let live = server_front();
-    live > 0 && (live == target.pid || (host.pid != target.pid && live == host.pid))
+    app_or_host_front_cached(target, host) || app_or_host_front_live(target, host)
 }
 
 /// The front app as the last activation named it, without asking.

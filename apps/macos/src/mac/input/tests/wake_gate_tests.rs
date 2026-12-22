@@ -145,7 +145,9 @@ fn host_becoming_frontmost_during_click_routing_suppresses_wake_click() {
 
 #[test]
 fn host_becoming_frontmost_during_wake_click_delivery_gate_rejects_down_and_skips_up_and_woken() {
-    let host_front = Cell::new(false);
+    let cached_front = Cell::new(false);
+    let live_front = Cell::new(false);
+    let live_checks = Cell::new(0usize);
     let mut log = WakeLog::default();
 
     let prep = prepare_wake_and_focus_with(
@@ -154,14 +156,14 @@ fn host_becoming_frontmost_during_wake_click_delivery_gate_rejects_down_and_skip
         true,
         Some(PostGate::Background),
         &|| false,
-        &|| host_front.get(),
+        &|| cached_front.get() || live_front.get(),
         |_, _| panic!("front remote check should not run on background gate"),
         |log| {
             run_background_wake_with(
                 log,
                 true,
                 &|| false,
-                &|| host_front.get(),
+                &|| cached_front.get() || live_front.get(),
                 || Some((2100.0, 120.0)),
                 |_| {},
                 |log| {
@@ -177,16 +179,38 @@ fn host_becoming_frontmost_during_wake_click_delivery_gate_rejects_down_and_skip
                     deliver_wake_click_with(
                         log,
                         &|| false,
-                        &|| host_front.get(),
-                        |log, allowed| {
-                            if allowed() {
+                        &|| cached_front.get(),
+                        &|| {
+                            live_checks.set(live_checks.get() + 1);
+                            live_front.get()
+                        },
+                        |log, wait_allowed, post_allowed| {
+                            let before_wait = live_checks.get();
+                            assert!(wait_allowed());
+                            assert_eq!(
+                                live_checks.get(),
+                                before_wait,
+                                "wait_allowed must not perform live WindowServer IPC"
+                            );
+                            if post_allowed() {
                                 log.0.push("moved");
                             }
                         },
-                        |log, allowed| {
-                            // Host activates while waiting for App Turn / post prep.
-                            host_front.set(true);
-                            if !allowed() {
+                        |log, wait_allowed, post_allowed| {
+                            // Under the App Turn mutex, only the fast local
+                            // wait predicate runs (zero live WindowServer IPC).
+                            let before_wait = live_checks.get();
+                            assert!(wait_allowed());
+                            assert_eq!(
+                                live_checks.get(),
+                                before_wait,
+                                "wait_allowed must stay local under the App Turn mutex"
+                            );
+                            // After the App Turn mutex is released and during
+                            // post preparation, the host activates on
+                            // WindowServer before the activation cache updates.
+                            live_front.set(true);
+                            if !post_allowed() {
                                 return false;
                             }
                             log.0.push("down");
@@ -211,6 +235,46 @@ fn host_becoming_frontmost_during_wake_click_delivery_gate_rejects_down_and_skip
 
     assert_eq!(prep, KeyPrep::Regate);
     assert_eq!(log.0, ["focus", "prepare_click", "moved"]);
+}
+
+#[test]
+fn takeover_during_live_pre_post_check_rejects_mouse_down_without_up_or_woken() {
+    let stopped = Cell::new(false);
+    let in_down = Cell::new(false);
+    let mut log = WakeLog::default();
+
+    let outcome = deliver_wake_click_with(
+        &mut log,
+        &|| stopped.get(),
+        &|| false,
+        &|| {
+            // Takeover fires during the live WindowServer PSN check for down.
+            if in_down.get() {
+                stopped.set(true);
+            }
+            false
+        },
+        |log, wait_allowed, post_allowed| {
+            assert!(wait_allowed());
+            assert!(post_allowed());
+            log.0.push("moved");
+        },
+        |log, wait_allowed, post_allowed| {
+            assert!(wait_allowed());
+            in_down.set(true);
+            if !post_allowed() {
+                return false;
+            }
+            log.0.push("down");
+            true
+        },
+        |log| log.0.push("woken"),
+        |log| log.0.push("up"),
+        || panic!("settle must not run after Takeover"),
+    );
+
+    assert_eq!(outcome, WakeOutcome::Stopped);
+    assert_eq!(log.0, ["moved"]);
 }
 
 #[test]
@@ -247,12 +311,15 @@ fn background_host_completes_wake_and_front_stream_regates_on_off_display_window
                         log,
                         &|| false,
                         &|| false,
-                        |log, allowed| {
-                            assert!(allowed());
+                        &|| false,
+                        |log, wait_allowed, post_allowed| {
+                            assert!(wait_allowed());
+                            assert!(post_allowed());
                             log.0.push("moved");
                         },
-                        |log, allowed| {
-                            assert!(allowed());
+                        |log, wait_allowed, post_allowed| {
+                            assert!(wait_allowed());
+                            assert!(post_allowed());
                             log.0.push("down");
                             true
                         },

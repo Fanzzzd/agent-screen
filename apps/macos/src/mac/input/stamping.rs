@@ -66,22 +66,37 @@ pub(super) fn deliver_if(
     authenticate: bool,
     allowed: impl Fn() -> bool,
 ) -> bool {
+    deliver_guarded(event, pid, authenticate, &allowed, &allowed)
+}
+
+/// Post an event to `pid` in this display's turn at it (ADR 0030) with
+/// separated wait and pre-post guards: `wait_allowed` runs under the global
+/// App Turn mutex and must only check fast local flags, while `post_allowed`
+/// runs after the mutex is released and after `prepare_post`, immediately
+/// before posting the event (#696).
+pub(super) fn deliver_guarded(
+    event: &CGEvent,
+    pid: i32,
+    authenticate: bool,
+    wait_allowed: impl Fn() -> bool,
+    post_allowed: impl FnOnce() -> bool,
+) -> bool {
     let kind = CGEvent::r#type(Some(event));
     let what = match kind {
         CGEventType::KeyDown | CGEventType::KeyUp | CGEventType::FlagsChanged => What::Keys,
         // A hover or a wheel tick moves no key focus: it only waits out
         // a loan, which moves the user's own pointer.
         CGEventType::MouseMoved | CGEventType::ScrollWheel => {
-            return crate::mac::app_turn::pass(pid, &allowed)
-                && post_now_if(event, pid, authenticate, allowed);
+            return crate::mac::app_turn::pass(pid, &wait_allowed)
+                && post_now_if(event, pid, authenticate, post_allowed);
         }
         _ => What::Pointer,
     };
-    if !crate::mac::app_turn::take_while(pid, what, &allowed) {
+    if !crate::mac::app_turn::take_while(pid, what, &wait_allowed) {
         tracing::debug!("input: no turn for pid {pid}, event dropped");
         return false;
     }
-    post_now_if(event, pid, authenticate, allowed)
+    post_now_if(event, pid, authenticate, post_allowed)
 }
 
 /// `deliver` with the process's turn already taken.
