@@ -2,8 +2,11 @@
 //! among them, takes no `AXValue`, and opening its menu would take the user's
 //! keyboard: its item is chosen by type-ahead into the closed control. A
 //! combo box takes `AXValue`, then `AXConfirm`, so the app commits the text.
-//! The route depends on the accessibility role alone: native and Chromium
-//! controls with the same role take the same route.
+//! A search field (`AXSearchField` role or subrole) writes `AXValue` without
+//! `AXConfirm` and attaches a note when non-empty, because native search
+//! fields may not start filtering until they receive keyboard input.
+//! The route depends on the accessibility role and subrole alone: native and
+//! Chromium controls with the same role and subrole take the same route.
 
 use crate::devtools::Engine;
 #[cfg(not(test))]
@@ -15,16 +18,37 @@ pub enum ValueRoute {
     PopupTypeAhead,
     /// Set `AXValue`, then `AXConfirm`.
     ComboConfirm,
+    /// Set `AXValue` without `AXConfirm`, attaching a note when non-empty.
+    SearchField,
     /// Set `AXValue`.
     Attribute,
 }
 
-pub fn value_route(role: Option<&str>) -> ValueRoute {
+/// Whether an Accessibility element is a search field: macOS `NSSearchField`
+/// exposes `AXTextField` with subrole `AXSearchField`, while other toolkits
+/// expose `AXSearchField` as the role directly.
+pub fn is_search_field(role: Option<&str>, subrole: Option<&str>) -> bool {
+    role == Some("AXSearchField") || subrole == Some("AXSearchField")
+}
+
+pub fn value_route(role: Option<&str>, subrole: Option<&str>) -> ValueRoute {
+    if is_search_field(role, subrole) {
+        return ValueRoute::SearchField;
+    }
     match role {
         Some("AXPopUpButton") => ValueRoute::PopupTypeAhead,
         Some("AXComboBox") => ValueRoute::ComboConfirm,
         _ => ValueRoute::Attribute,
     }
+}
+
+/// Note attached when `set_value` writes a non-empty query to a search field.
+/// Clearing with `""` stays quiet so workflows that reset a search box without
+/// starting a search (such as `WeCom`) do not receive a warning.
+pub fn search_field_set_value_note(value: &str) -> Option<&'static str> {
+    (!value.is_empty()).then_some(
+        "The value was written to the search field, but native search fields (such as macOS Open/Save panels) may not start filtering until they receive keyboard input. If results did not update, focus or click the field and type or press Return.",
+    )
 }
 
 /// Whether `title` can be typed into a closed pop-up button as type-ahead.
@@ -182,12 +206,52 @@ mod tests {
     #[test]
     fn the_role_picks_the_route() {
         assert_eq!(
-            value_route(Some("AXPopUpButton")),
+            value_route(Some("AXPopUpButton"), None),
             ValueRoute::PopupTypeAhead
         );
-        assert_eq!(value_route(Some("AXComboBox")), ValueRoute::ComboConfirm);
-        assert_eq!(value_route(Some("AXTextField")), ValueRoute::Attribute);
-        assert_eq!(value_route(None), ValueRoute::Attribute);
+        assert_eq!(
+            value_route(Some("AXComboBox"), None),
+            ValueRoute::ComboConfirm
+        );
+        assert_eq!(
+            value_route(Some("AXComboBox"), Some("AXSearchField")),
+            ValueRoute::SearchField
+        );
+        assert_eq!(
+            value_route(Some("AXTextField"), Some("AXSearchField")),
+            ValueRoute::SearchField
+        );
+        assert_eq!(
+            value_route(Some("AXSearchField"), None),
+            ValueRoute::SearchField
+        );
+        assert_eq!(
+            value_route(Some("AXTextField"), None),
+            ValueRoute::Attribute
+        );
+        assert_eq!(value_route(None, None), ValueRoute::Attribute);
+    }
+
+    #[test]
+    fn search_field_matches_role_or_subrole() {
+        assert!(is_search_field(Some("AXTextField"), Some("AXSearchField")));
+        assert!(is_search_field(Some("AXSearchField"), None));
+        assert!(is_search_field(None, Some("AXSearchField")));
+        assert!(!is_search_field(Some("AXTextField"), None));
+        assert!(!is_search_field(
+            Some("AXTextField"),
+            Some("AXSecureTextField")
+        ));
+        assert!(!is_search_field(None, None));
+    }
+
+    #[test]
+    fn search_field_note_warns_only_for_non_empty_values() {
+        assert_eq!(search_field_set_value_note(""), None);
+        let note = search_field_set_value_note("report")
+            .expect("non-empty search field write should emit a note");
+        assert!(note.contains("may not start filtering until they receive keyboard input"));
+        assert!(note.contains("Return"));
     }
 
     #[test]

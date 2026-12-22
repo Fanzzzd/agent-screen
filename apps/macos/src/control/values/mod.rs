@@ -1,8 +1,9 @@
-//! `set_value`'s steps, by the control's role (#79). A closed pop-up button
+//! `set_value`'s steps, by the control's role and subrole (#79). A closed pop-up button
 //! takes its item's title as type-ahead; a web page's select in a Chromium
 //! app with a DevTools pipe (ADR 0010) is chosen through the pipe instead,
 //! with no item in between, and one without the pipe takes type-ahead
 //! while posted keys reach the agent's window only. A combo box takes `AXValue`, then `AXConfirm`;
+//! a search field takes `AXValue` without `AXConfirm` and returns a note when non-empty;
 //! anything else takes `AXValue`. No step opens a menu: an open menu takes
 //! the user's keyboard (ADR 0001). Each step checks for a Takeover first,
 //! and so does the job that sends it, so nothing more goes out once the
@@ -13,7 +14,7 @@ use super::server::ControlError;
 use crate::mac::ax::StringRead;
 use crate::mac::devtools::SelectChoice;
 use agent_screen_model::devtools::Engine;
-use agent_screen_model::selection::{ValueRoute, value_route};
+use agent_screen_model::selection::{ValueRoute, search_field_set_value_note, value_route};
 use std::time::Duration;
 
 mod popup;
@@ -83,7 +84,7 @@ pub(super) struct PopupFacts {
 /// `confirm` and `choose_in_page` check `stopped` again just before they
 /// act.
 pub(super) trait ValueAccess {
-    async fn role(&mut self) -> Option<String>;
+    async fn role(&mut self) -> (Option<String>, Option<String>);
     fn stopped(&self) -> bool;
     async fn popup_facts(&mut self) -> PopupFacts;
     /// Choose the option of a Chromium page's select through the app's
@@ -438,14 +439,17 @@ pub(super) async fn set_value(
     value: &str,
 ) -> Result<Option<String>, ControlError> {
     check(access, display)?;
-    let role = access.role().await;
+    let (role, subrole) = access.role().await;
     check(access, display)?;
-    match value_route(role.as_deref()) {
+    match value_route(role.as_deref(), subrole.as_deref()) {
         ValueRoute::PopupTypeAhead => popup(access, display, value).await,
         ValueRoute::ComboConfirm => {
             attribute(access, display, value, true).await?;
             combo(access, display, value).await.map(|()| None)
         }
+        ValueRoute::SearchField => attribute(access, display, value, false)
+            .await
+            .map(|()| search_field_set_value_note(value).map(str::to_string)),
         ValueRoute::Attribute => attribute(access, display, value, false)
             .await
             .map(|()| None),
