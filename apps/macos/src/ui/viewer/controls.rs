@@ -152,6 +152,7 @@ pub(super) fn header(
     let menus = agent_screen_ui::transfer::controls(
         theme,
         t,
+        viewer::Frame::Floating,
         mode,
         move |direction, cx| {
             let menu = WindowMenu::from(direction);

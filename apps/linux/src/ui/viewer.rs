@@ -132,8 +132,8 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         self.peeking = false;
-        if let Some(size) = self.restore_size.take()
-            && resize::floating(window)
+        if resize::floating(window)
+            && let Some(size) = self.restore_size.take()
         {
             resize::restore(window, size);
         }
@@ -167,8 +167,8 @@ impl Viewer {
         });
         self.displays = displays;
         if self.displays.is_empty()
-            && let Some(size) = self.restore_size.take()
             && resize::floating(window)
+            && let Some(size) = self.restore_size.take()
         {
             resize::restore(window, size);
         }

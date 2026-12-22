@@ -190,3 +190,27 @@ fn an_unresponsive_window_does_not_keep_the_display_open() {
     backend.state.lock().unresponsive = Some(hwnd);
     core.end_display_from_ui(id).unwrap();
 }
+
+#[test]
+fn a_window_returned_to_another_agent_display_keeps_the_display_open() {
+    let (backend, core, id) = given_window();
+    let other = core
+        .dispatch(
+            1,
+            "createDisplay",
+            &map(json!({"client": "codex", "sessionKey": "s2", "title": "t", "width": 1280, "height": 720, "new": true})),
+        )
+        .unwrap()["displayId"]
+        .as_u64()
+        .unwrap();
+    let elsewhere = {
+        let reg = core.registry.lock();
+        let bounds = reg.displays[&other].bounds;
+        ScreenRect::new(bounds.x + 10, bounds.y + 10, 400, 300)
+    };
+    for stray in [elsewhere, ScreenRect::new(-30_000, -30_000, 400, 300)] {
+        backend.state.lock().redirect_placement = Some(stray);
+        assert!(core.end_display_from_ui(id).is_err());
+    }
+    assert!(core.registry.lock().displays.contains_key(&id));
+}

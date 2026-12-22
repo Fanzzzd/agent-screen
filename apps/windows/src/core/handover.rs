@@ -118,7 +118,7 @@ impl WindowsCore {
     ) -> Result<(), CoreError> {
         let mut revision = self.interrupt_input(|| {
             if direction == Transfer::TakeBack {
-                self.cancel_display_loan(id);
+                self.stop_display_input(id);
             }
         });
         let w = self
@@ -195,7 +195,7 @@ impl WindowsCore {
         }
         drop(reg);
         if direction == Transfer::TakeBack {
-            self.withdraw_display_requests(id);
+            self.revoke_display_input(id);
             self.elements.lock().clear_display(id);
         }
         Ok(())
@@ -216,27 +216,27 @@ impl WindowsCore {
         if d.handovers.is_empty() {
             return Ok(());
         }
-        self.cancel_display_loan(d.display_id);
-        let (bounds, users) = self.topology(d)?;
+        self.stop_display_input(d.display_id);
+        let (_, users) = self.topology(d)?;
         let mut result = Ok(());
         for (hwnd, home) in &d.handovers {
-            let Some(w) = self
-                .backend
-                .inspect_window(*hwnd)
-                .filter(|w| same_window(home, w) && window_belongs_to_display(w.bounds, bounds))
-            else {
+            let away = || {
+                self.backend.inspect_window(*hwnd).filter(|w| {
+                    let on_user_display = users
+                        .iter()
+                        .any(|s| window_belongs_to_display(w.bounds, s.bounds));
+                    same_window(home, w) && !on_user_display
+                })
+            };
+            let Some(w) = away() else {
                 continue;
             };
             let target = return_target(d, &w, &users)?;
             match self.backend.return_window(w.hwnd, target) {
                 Ok(Returned::Queued) => {}
+                Ok(Returned::Placed) if away().is_none() => {}
                 Ok(Returned::Placed) => {
-                    let stayed = self.backend.inspect_window(*hwnd).is_some_and(|w| {
-                        same_window(home, &w) && window_belongs_to_display(w.bounds, bounds)
-                    });
-                    if stayed {
-                        result = Err(CoreError::failed("window rejected placement"));
-                    }
+                    result = Err(CoreError::failed("window rejected placement"));
                 }
                 Err(err) => result = Err(CoreError::failed(err.to_string())),
             }

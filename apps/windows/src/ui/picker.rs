@@ -6,7 +6,7 @@ use crate::win::windows::WindowInfo;
 use agent_screen_ui::{
     Keyboard, Theme,
     transfer::{self, Direction},
-    viewer::{self, Mode},
+    viewer::{self, Frame, Mode},
 };
 use gpui::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Role,
@@ -25,6 +25,7 @@ impl WindowsShellView {
         transfer::controls(
             theme,
             t,
+            Frame::Window,
             Mode::ReadOnly,
             move |dir, cx| {
                 let direction = match dir {

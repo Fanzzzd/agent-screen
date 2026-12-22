@@ -1,6 +1,6 @@
 //! Desktop display sessions backed by CPU frames and a native host window.
 use crate::{
-    Theme, corner_mask, peek,
+    Keyboard as _, Theme, corner_mask, peek,
     viewer::{self, Action, Mode, Translate},
 };
 use gpui::{
@@ -94,6 +94,7 @@ impl Display<'_> {
             None,
             open,
         )
+        .focusable_button(theme)
     }
 
     pub fn viewer<S: IntoElement>(
@@ -165,22 +166,28 @@ pub fn confirmation(
                 .text_color(theme.label)
                 .child(t("End this display?", "结束此显示器？")),
         )
-        .child(viewer::button(
-            "cancel",
-            t("Cancel", "取消").into(),
-            None,
-            None,
-            theme,
-            move |cx| cancel(false, cx),
-        ))
-        .child(viewer::button(
-            "end",
-            t("End Display", "结束显示器").into(),
-            None,
-            Some(theme.red),
-            theme,
-            move |cx| answer(true, cx),
-        ))
+        .child(
+            viewer::button(
+                "cancel",
+                t("Cancel", "取消").into(),
+                None,
+                None,
+                theme,
+                move |cx| cancel(false, cx),
+            )
+            .focusable_button(theme),
+        )
+        .child(
+            viewer::button(
+                "end",
+                t("End Display", "结束显示器").into(),
+                None,
+                Some(theme.red),
+                theme,
+                move |cx| answer(true, cx),
+            )
+            .focusable_button(theme),
+        )
         .into_any_element()
 }
 #[must_use]
@@ -207,6 +214,7 @@ pub fn peek_tools(theme: &Theme, hide: &'static str) -> Div {
         .gap(px(8.))
         .child(
             viewer::circle("hide-panel", "icons/close.svg", hide, theme)
+                .focusable_button(theme)
                 .on_click(|_, window, _| window.remove_window()),
         )
         .child(viewer::draggable(div().w_full().h(px(38.))))

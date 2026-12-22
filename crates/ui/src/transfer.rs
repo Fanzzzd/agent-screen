@@ -1,7 +1,7 @@
 //! Give and Take Back controls for hosts that can move existing windows.
 use crate::{
-    ButtonSize, Theme,
-    viewer::{Mode, Translate},
+    ButtonSize, Keyboard as _, Theme,
+    viewer::{Frame, Mode, Translate},
 };
 use gpui::{
     App, Bounds, InteractiveElement, MouseButton, ParentElement, Pixels, Role,
@@ -17,6 +17,7 @@ pub enum Direction {
 pub fn controls(
     theme: &Theme,
     t: Translate,
+    frame: Frame,
     mode: Mode,
     open: impl Fn(Direction, &mut App) + Clone + 'static,
     measured: impl Fn(Direction, Bounds<Pixels>) + Copy + 'static,
@@ -30,6 +31,7 @@ pub fn controls(
         .bg(theme.control)
         .child(half(
             Direction::Give,
+            frame,
             if mode == Mode::Manual {
                 t("Move Here", "移到这里")
             } else {
@@ -43,6 +45,7 @@ pub fn controls(
         .child(div().w(px(1.)).my(px(6.)).bg(theme.secondary.opacity(0.25)))
         .child(half(
             Direction::TakeBack,
+            frame,
             t("Take Back", "取回"),
             true,
             theme,
@@ -52,6 +55,7 @@ pub fn controls(
 }
 fn half(
     menu: Direction,
+    frame: Frame,
     title: &'static str,
     enabled: bool,
     theme: &Theme,
@@ -88,6 +92,9 @@ fn half(
         .text_size(px(13.))
         .font_weight(gpui::FontWeight::NORMAL)
         .text_color(fg)
+        .when(enabled && frame == Frame::Window, |d| {
+            d.focusable_button(theme)
+        })
         .when(enabled, |d| {
             d.hover(|s| s.bg(theme.control_hover))
                 .active(|s| s.opacity(0.7))

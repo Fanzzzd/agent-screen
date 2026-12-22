@@ -4,7 +4,7 @@ use super::state::{UiTab, WindowsUiState};
 use crate::win::window_placement::{
     WindowRect, WorkArea, compute_main_window_rect, compute_popup_rect, primary_work_area,
 };
-use agent_screen_ui::{desktop, viewer};
+use agent_screen_ui::{Keyboard as _, desktop, viewer};
 use gpui::{Bounds, StatefulInteractiveElement, Window, point, size};
 
 pub(super) fn hide_button(theme: &agent_screen_ui::Theme) -> gpui::Stateful<gpui::Div> {
@@ -14,6 +14,7 @@ pub(super) fn hide_button(theme: &agent_screen_ui::Theme) -> gpui::Stateful<gpui
         crate::i18n::t("Hide to tray", "收起到托盘"),
         theme,
     )
+    .focusable_button(theme)
     .on_click(|_, window, _| window.remove_window())
 }
 

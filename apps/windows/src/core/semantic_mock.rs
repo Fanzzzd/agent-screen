@@ -47,6 +47,7 @@ pub(crate) struct SemanticState {
     pub(crate) send_keys: Vec<(u64, u64, KeyChord)>,
     pub(crate) send_hold_keys: Vec<(u64, u64, KeyChord, Duration)>,
     pub(crate) reject_placement: Option<u64>,
+    pub(crate) redirect_placement: Option<ScreenRect>,
     pub(crate) unresponsive: Option<u64>,
     pub(crate) fail_remove: bool,
     pub(crate) list_windows_hook: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -318,8 +319,9 @@ impl HostBackend for SemanticMockBackend {
         if st.reject_placement == Some(hwnd) {
             return Ok(Returned::Placed);
         }
+        let redirect = st.redirect_placement;
         let window = st.windows.iter_mut().find(|w| w.hwnd == hwnd);
-        window.ok_or(WindowError::InvalidHandle(hwnd))?.bounds = target;
+        window.ok_or(WindowError::InvalidHandle(hwnd))?.bounds = redirect.unwrap_or(target);
         Ok(Returned::Placed)
     }
 

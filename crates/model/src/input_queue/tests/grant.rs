@@ -458,3 +458,17 @@ fn a_failed_loan_is_stopped_not_completed_and_frees_the_slot() {
     assert_eq!(q.request(id).unwrap().status, Status::Stopped(Stop::Failed));
     assert!(q.active().is_none());
 }
+
+#[test]
+fn revoking_a_display_leaves_other_displays_input_running() {
+    let mut q = queue();
+    let a = add(&mut q, "a", 1, "drag", 0);
+    let b = add(&mut q, "b", 2, "drag", 0);
+    assert!(q.allow(q.approval(), 1));
+    assert_eq!(q.start(2), Some(a));
+    q.revoke_display(owner("b", 2).display, 3);
+    assert_eq!(q.request(b).unwrap().status, Status::Stopped(Stop::User));
+    assert!(q.may_send(a, &owner("a", 1)));
+    q.revoke_display(owner("a", 1).display, 4);
+    assert!(!q.may_send(a, &owner("a", 1)));
+}

@@ -30,6 +30,16 @@ pub enum Tone {
 /// A button the keyboard reaches: Tab stops on it, Return or Space
 /// presses it, and an outside ring shows it has keyboard focus.
 pub trait Keyboard: StatefulInteractiveElement + Styled + Sized {
+    /// Add the Tab stop and a focus ring inside the edge, which stays a ring under a
+    /// see-through fill. `on_click` handles Return and Space.
+    #[must_use]
+    fn focusable_button(self, theme: &Theme) -> Self {
+        let ring = theme.accent;
+        self.tab_index(0).focus_visible(move |s| {
+            s.shadow(vec![elevation::inset_ring(ring, elevation::FOCUS_RING)])
+        })
+    }
+
     #[must_use]
     fn keyboard(self, action: impl Fn(&mut App) + 'static, theme: &Theme) -> Self {
         let action = Rc::new(action);

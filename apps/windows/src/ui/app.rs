@@ -128,6 +128,11 @@ async fn open_main_window(
             let view = cx.new(|cx| {
                 cx.observe_window_appearance(window, |_, _, cx| cx.notify())
                     .detach();
+                cx.on_focus_lost(window, |view: &mut WindowsShellView, window, cx| {
+                    let focus = view.focus_handle(cx);
+                    window.focus(&focus, cx);
+                })
+                .detach();
                 WindowsShellView::new(core, initial_tab, cx)
             });
             let focus = view.read(cx).focus_handle(cx);

@@ -238,35 +238,29 @@ impl WindowsCore {
         reconcile_queue(&mut qs, now);
     }
 
-    pub(super) fn cancel_display_loan(&self, id: u64) {
-        let mut qs = self.queue_state.lock();
-        let display = to_model_display_id(id);
-        let now = qs.now_ms();
-        if qs
-            .queue
-            .owner(display)
-            .is_some_and(|owner| qs.queue.grant().is_some_and(|grant| grant.admits(owner)))
-        {
-            qs.queue.stop();
-            self.loan_cancel.trigger();
-        }
-        reconcile_queue(&mut qs, now);
+    /// Stop `id`'s running foreground input. Other displays keep theirs.
+    pub(super) fn stop_display_input(&self, id: u64) {
+        self.end_display_input(id, Queue::stop_display);
     }
 
-    pub(super) fn withdraw_display_requests(&self, id: u64) {
+    /// Stop `id`'s running and waiting foreground input and take it out of the grant.
+    pub(super) fn revoke_display_input(&self, id: u64) {
+        self.end_display_input(id, Queue::revoke_display);
+    }
+
+    fn end_display_input(&self, id: u64, end: fn(&mut Queue, DisplayId, u64)) {
         let mut qs = self.queue_state.lock();
         let display = to_model_display_id(id);
         let now = qs.now_ms();
-        let pending: Vec<_> = qs
+        let running = qs
             .queue
-            .waiting()
-            .filter(|request| request.owner.display == display)
-            .map(|request| (request.id, request.owner.clone()))
-            .collect();
-        for (request, owner) in pending {
-            qs.queue.withdraw(request, &owner, now);
-        }
+            .active()
+            .is_some_and(|request| request.owner.display == display);
+        end(&mut qs.queue, display, now);
         reconcile_queue(&mut qs, now);
+        if running {
+            self.loan_cancel.trigger();
+        }
     }
 
     #[cfg(test)]

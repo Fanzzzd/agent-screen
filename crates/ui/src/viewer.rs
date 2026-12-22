@@ -1,5 +1,5 @@
 //! Shared Agent Display Viewer. Platforms supply the frame, extra controls and native actions.
-use crate::{ButtonSize, Fill, Theme};
+use crate::{ButtonSize, Fill, Keyboard as _, Theme};
 use gpui::{
     AnyElement, App, Div, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, Role,
     SharedString, Stateful, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
@@ -157,6 +157,7 @@ pub fn header(
         let primary = dispatch.clone();
         header = header.child(
             capsule("primary", title, icon, color, theme)
+                .when(frame == Frame::Window, |b| b.focusable_button(theme))
                 .on_click(move |_, window, cx| primary(action, window, cx)),
         );
     }
@@ -170,6 +171,7 @@ pub fn header(
                 t("Close Display…", "关闭显示器…"),
                 theme,
             )
+            .when(frame == Frame::Window, |b| b.focusable_button(theme))
             .on_click(move |_, window, cx| close(Action::Close, window, cx)),
         )
         .child(
@@ -179,6 +181,7 @@ pub fn header(
                 t("Collapse Viewer", "收起 Viewer"),
                 theme,
             )
+            .when(frame == Frame::Window, |b| b.focusable_button(theme))
             .on_click(move |_, window, cx| dispatch(Action::Collapse, window, cx)),
         )
 }
@@ -279,7 +282,9 @@ pub fn icon_button(
     theme: &Theme,
     action: impl Fn(&mut App) + 'static,
 ) -> Stateful<Div> {
-    circle(id, icon, hint, theme).on_click(move |_, _, cx| action(cx))
+    circle(id, icon, hint, theme)
+        .focusable_button(theme)
+        .on_click(move |_, _, cx| action(cx))
 }
 
 pub fn circle(
