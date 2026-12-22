@@ -137,7 +137,7 @@ brew install --cask agent-screen
 
 - **拖拽与共享浏览器。** 跨窗口拖拽以及不受支持的网页拖拽会进入输入队列等待批准。如果你正在非 Chrome 浏览器里打字，冲突的后台点击和按键会延后到你切走后再发。
 
-- **调度中心、窗口管理器与异常修复。** 关闭“显示器具有单独的空间”后，切换桌面会把 agent 窗口带到当前空间。如果使用平铺窗口管理器，推荐搭配 [OmniWM](docs/omniwm.md) 或 [AeroSpace](docs/aerospace.md)（yabai 尚未测试）。OmniWM 官方版尚不支持 External Claims。在上游合并并发布 [OmniNull/OmniWM#1603](https://github.com/OmniNull/OmniWM/pull/1603) 前，请使用临时 fork 版 [Fanzzzd/OmniWM `v0.9.6-agent-screen-preview.1`](https://github.com/Fanzzzd/OmniWM/releases/tag/v0.9.6-agent-screen-preview.1)。详见 [OmniWM 设置指南](docs/omniwm.md)。显示器变动后若出现卡顿，可运行 `AgentScreen colorsync setup` 修复。更新后若遇权限报错，可运行 `AgentScreen permissions reset` 重置权限。
+- **调度中心、窗口管理器与异常修复。** 关闭“显示器具有单独的空间”后，切换桌面会把 agent 窗口带到当前空间。如果使用平铺窗口管理器，建议优先使用 [AeroSpace](docs/aerospace.md)，或等待 [OmniWM](docs/omniwm.md) 官方支持（yabai 尚未测试）。OmniWM 官方版尚不支持 External Claims。由于 OmniWM 维护者在 [OmniNull/OmniWM#1603](https://github.com/OmniNull/OmniWM/pull/1603#issuecomment-7935680097) 中指出该 PR 存在若干问题（包含一处“可能致命的崩溃”，原文“possibly critical crash”）并计划由其自行完成上游实现，我们已暂停推荐基于同一提交构建的临时 fork 预览版（`v0.9.6-agent-screen-preview.1`）。详情与回退到官方版的步骤见 [docs/omniwm.md](docs/omniwm.md)。显示器变动后若出现卡顿，可运行 `AgentScreen colorsync setup` 修复。更新后若遇权限报错，可运行 `AgentScreen permissions reset` 重置权限。
 
 ## 隐私
 
