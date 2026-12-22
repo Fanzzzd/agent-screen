@@ -303,18 +303,28 @@ fn rebuild_cases(harness: &Harness<'_>, log: &std::path::Path, ms: &str) -> Resu
     }
 
     harness.settle()?;
+    harness
+        .control
+        .call("debugMenuWait", json!({ "ms": 5000 }))?;
     let opener = std::process::Command::new(tool("probe")?)
-        .args(["openmenu", &harness.app, "Go", "20"])
+        .args([
+            "openmenu",
+            &harness.app,
+            "Go",
+            &harness.id.to_string(),
+            "20",
+        ])
         .stdout(std::process::Stdio::piped())
         .spawn()?;
     let (reply, got) = real("Previous view")?;
     let opened = opener.wait_with_output()?;
     check(
-        "a menu already open stays open for the click on its item",
-        opened.stdout.starts_with(b"opened")
-            && reply.is_ok()
-            && got == ["previous accelerator=false"],
-        format!("{got:?} {reply:?}"),
+        "a menu already open on the display stays open, never closed and opened again, until the click on its item",
+        opened.status.success() && reply.is_ok() && got == ["previous accelerator=false"],
+        format!(
+            "{got:?} {reply:?} probe: {}",
+            String::from_utf8_lossy(&opened.stdout)
+        ),
     );
     Ok(())
 }

@@ -103,7 +103,7 @@ fn title_of(id: u32) -> String {
 fn blocked(target: WindowTarget, why: String) -> ControlError {
     let app = windows::find(target.window_id).map_or_else(|| "the app".into(), |w| w.app);
     ControlError {
-        blocked: Some((target.pid, app)),
+        blocked: Some(Box::new((target.pid, app))),
         ..ControlError::front_blocked(why)
     }
 }
@@ -443,6 +443,7 @@ pub(crate) fn partial_click(count: i64) -> ControlError {
     ControlError::failed(format!(
         "only part of the {count}-press click went in: after the first press, the user's window of the app took focus or the element's window left the point, so the rest was held back. It will not be sent again. Take a screenshot to see what the first press did before you act again"
     ))
+    .with_sent(true)
 }
 
 /// `act_on_element`'s press on an element that lists no `AXPress`, in a window

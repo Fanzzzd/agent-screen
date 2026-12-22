@@ -93,28 +93,40 @@ impl Queue {
         true
     }
 
-    /// The front request `id` ran (`sent`) or could not. One still queued
-    /// can only fail: its run ended before sending, as when it lapsed or
-    /// the window under its click changed.
-    pub fn finish_front(&mut self, id: RequestId, sent: bool, now: u64) -> bool {
+    /// The front request `id` ran to its end (`completed`) or could not.
+    /// `sent` says whether any of its input went out, None when its run
+    /// can't tell. One still queued can only fail, with nothing sent: its
+    /// run ended first, as when it lapsed or the window under its click
+    /// changed.
+    pub fn finish_front(
+        &mut self,
+        id: RequestId,
+        completed: bool,
+        sent: Option<bool>,
+        now: u64,
+    ) -> bool {
         let Some(r) = self.requests.get_mut(&id) else {
             return false;
         };
         let ends = match r.status {
             Status::Running => true,
-            Status::Queued => !sent,
+            Status::Queued => !completed,
             _ => false,
         };
         if !r.front || !ends {
             return false;
         }
-        r.status = if sent {
+        r.sent = if r.status == Status::Queued {
+            Some(false)
+        } else {
+            sent
+        };
+        r.status = if completed {
             Status::Completed
         } else {
             Status::Stopped(Stop::Failed)
         };
         r.times.ended = Some(now);
-        r.sent = Some(sent);
         true
     }
 

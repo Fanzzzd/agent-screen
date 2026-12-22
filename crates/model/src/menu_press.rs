@@ -85,6 +85,52 @@ pub fn on_display(menu: Rect, display: Rect) -> bool {
         && menu.max_y() <= display.max_y() + 0.5
 }
 
+/// Whether a menu with this frame is on a screen. A closed menu has no
+/// size, except a closed submenu of an Electron app, which reports 10×10
+/// at the main screen's bottom left (#39).
+pub fn is_open(menu: Rect) -> bool {
+    menu.width > 10.0 && menu.height > 10.0
+}
+
+/// The open menus of an app's menu bar, from one look at all of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenMenus<M> {
+    pub open: Vec<M>,
+    /// The app gave no answer for part of its menu bar, so a menu that is
+    /// not in `open` may be open all the same.
+    pub unread: bool,
+}
+
+/// Whether an app has a menu open on one display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuState<M> {
+    Open(M),
+    Closed,
+    Unknown,
+}
+
+impl<M> OpenMenus<(M, Rect)> {
+    pub fn on(&self, display: Rect) -> MenuState<&M> {
+        let here = self
+            .open
+            .iter()
+            .find(|(_, frame)| on_display(*frame, display));
+        match here {
+            Some((menu, _)) => MenuState::Open(menu),
+            None if self.unread => MenuState::Unknown,
+            None => MenuState::Closed,
+        }
+    }
+
+    /// Whether a menu is open anywhere but on `display`, as one the user
+    /// opened on their own screen is.
+    pub fn any_off(&self, display: Rect) -> bool {
+        self.open
+            .iter()
+            .any(|(_, frame)| !on_display(*frame, display))
+    }
+}
+
 /// One level of a menu path: the item, among the titles its menu had when
 /// the agent chose it. An empty title is a separator or an untitled item.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -180,13 +226,19 @@ impl MenuPath {
     }
 
     /// Names the item across rebuilds of its menu: the same item pressed
-    /// again gives the same token, whatever came or went around it.
+    /// again gives the same token, whatever came or went around it. An item
+    /// that shares its title is found only in the menu it was listed in, so
+    /// its token holds for that menu alone. The other titles go in as a
+    /// hash: they can name the user's files.
     pub fn token(&self) -> String {
         let steps: Vec<String> = self
             .steps
             .iter()
             .map(|step| match step.twin() {
-                Some(nth) => format!("{:?}#{nth}", step.title()),
+                Some(nth) => {
+                    let menu = crate::direct_input::fnv1a64(step.siblings.join("\n").as_bytes());
+                    format!("{:?}#{nth}@{menu:016x}", step.title())
+                }
                 None => format!("{:?}", step.title()),
             })
             .collect();
@@ -342,11 +394,23 @@ mod tests {
         let twins = ["notes.txt", "todo.txt", "notes.txt"];
         let nth = |i| path(&[(&["File"], 0), (&twins, i)]).token();
         assert_ne!(nth(0), nth(2));
+        assert_eq!(nth(2), nth(2));
         let slashed = path(&[(&["File"], 0), (&["A/B", "A"], 0)]);
         let nested = path(&[(&["File"], 0), (&["A"], 0), (&["B"], 0)]);
         assert_ne!(slashed.token(), nested.token());
         let quoted = path(&[(&["File"], 0), (&["A\"/\"B"], 0)]);
         assert_ne!(quoted.token(), nested.token());
+    }
+
+    #[test]
+    fn a_twin_listed_after_its_menu_changed_is_a_new_request() {
+        let token = |titles: &[&str], i| path(&[(&["File"], 0), (titles, i)]).token();
+        let old = ["notes.txt", "todo.txt", "notes.txt"];
+        let new = ["new.txt", "notes.txt", "todo.txt", "notes.txt"];
+        assert_eq!(step(&old, 2).find(&menu(&new)), Err(Miss::Ambiguous));
+        assert_ne!(token(&old, 2), token(&new, 3));
+        assert!(!token(&old, 2).contains("todo"));
+        assert_eq!(token(&old, 1), token(&new, 2));
     }
 
     #[test]
@@ -447,7 +511,44 @@ mod tests {
         // What a closed submenu of an Electron app reports: 10×10 at the
         // main screen's bottom left (#39).
         let display = Rect::new(8288.0, -700.0, 1100.0, 700.0);
-        assert!(!on_display(Rect::new(0.0, 1117.0, 10.0, 10.0), display));
+        let closed = Rect::new(0.0, 1117.0, 10.0, 10.0);
+        assert!(!on_display(closed, display));
+        assert!(!is_open(closed));
+        assert!(!is_open(Rect::new(0.0, 1117.0, 0.0, 0.0)));
+        assert!(is_open(Rect::new(240.0, 24.0, 200.0, 28.0)));
+    }
+
+    const DISPLAY: Rect = Rect::new(3000.0, 0.0, 800.0, 600.0);
+    const HERE: (&str, Rect) = ("here", Rect::new(3240.0, 24.0, 200.0, 300.0));
+    const USERS: (&str, Rect) = ("the user's", Rect::new(240.0, 24.0, 200.0, 300.0));
+
+    fn look(open: &[(&'static str, Rect)], unread: bool) -> OpenMenus<(&'static str, Rect)> {
+        OpenMenus {
+            open: open.to_vec(),
+            unread,
+        }
+    }
+
+    #[test]
+    fn a_menu_the_app_does_not_answer_for_is_not_closed() {
+        let on = |open: &[_], unread| match look(open, unread).on(DISPLAY) {
+            MenuState::Open(menu) => MenuState::Open(*menu),
+            MenuState::Closed => MenuState::Closed,
+            MenuState::Unknown => MenuState::Unknown,
+        };
+        assert_eq!(on(&[], false), MenuState::Closed);
+        assert_eq!(on(&[], true), MenuState::Unknown);
+        assert_eq!(on(&[HERE], true), MenuState::Open("here"));
+        assert_eq!(on(&[USERS, HERE], false), MenuState::Open("here"));
+    }
+
+    #[test]
+    fn the_users_open_menu_is_off_the_display_and_never_the_loans() {
+        assert_eq!(look(&[USERS], false).on(DISPLAY), MenuState::Closed);
+        assert!(look(&[USERS], false).any_off(DISPLAY));
+        assert!(look(&[HERE, USERS], true).any_off(DISPLAY));
+        assert!(!look(&[HERE], false).any_off(DISPLAY));
+        assert!(!look(&[], true).any_off(DISPLAY));
     }
 
     #[test]

@@ -493,10 +493,12 @@ pub(super) struct Halt {
 }
 
 /// One click at `at`. The button goes up however this ends: at `at` when
-/// the point is still allowed after the hold, else as `abort` says.
+/// the point is still allowed and `still_there` finds the target under it
+/// after the hold, else as `abort` says.
 pub(super) fn click(
     poster: &Poster<'_>,
     at: (f64, f64),
+    still_there: &dyn Fn() -> Result<(), &'static str>,
     allowed: &dyn Fn((f64, f64)) -> Result<(), &'static str>,
     abort: &Abort,
 ) -> Result<(), Halt> {
@@ -523,7 +525,7 @@ pub(super) fn click(
     thread::sleep(Duration::from_millis(50));
     // The point may have gone under Agent Screen's own window or a
     // Protected App, or the approval ended, while the button was down.
-    if let Err(stopped) = allowed(at) {
+    if let Err(stopped) = still_there().and_then(|()| allowed(at)) {
         (abort.close)();
         let live_at = if touched() {
             cursor_location().unwrap_or(at)

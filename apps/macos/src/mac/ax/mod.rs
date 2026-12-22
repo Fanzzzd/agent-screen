@@ -31,8 +31,8 @@ pub(crate) use focus::{
 };
 pub(crate) use focus::{host_window_id, read_focused_window_id, strict_focused_window_or_sheet_id};
 pub(crate) use menu_path::{
-    MenuLookupError, MenuPlace, menu_bar, menu_child, menu_item_enabled, menu_item_shown_at,
-    menu_place, submenu,
+    MenuLookupError, MenuPlace, menu_bar, menu_child, menu_frame, menu_item_enabled,
+    menu_item_shown_at, menu_place, open_menus, submenu,
 };
 pub(crate) use menus::{Cancel, cancel_menu_until};
 pub(crate) use menus::{

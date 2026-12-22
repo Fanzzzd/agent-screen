@@ -39,6 +39,10 @@ pub(crate) fn is_bundle_pid_running(pid: i32, bundle: &Path) -> bool {
         && NSRunningApplication::runningApplicationWithProcessIdentifier(pid).is_some()
 }
 
+pub(crate) fn is_pid_running(pid: i32) -> bool {
+    NSRunningApplication::runningApplicationWithProcessIdentifier(pid).is_some()
+}
+
 fn pid_matches_executable(pid: i32, wanted: &[u8], buffer: &mut [u8]) -> bool {
     matches!(
         check_pid_executable(pid, wanted, buffer),

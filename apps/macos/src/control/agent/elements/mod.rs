@@ -460,6 +460,9 @@ impl MenuAsk<'_> {
         let (press, path, menu_button) = off(cx, move || {
             let e = item.get();
             let role = match ax::try_string_attribute(e, "AXRole") {
+                Ok(None) if real_input == Some(true) => {
+                    return Err(shared_app::MENU_UNANSWERED);
+                }
                 Err(why) if real_input == Some(true) => {
                     return Err(lost_menu_item(&ax::MenuPlace::unread(why)));
                 }

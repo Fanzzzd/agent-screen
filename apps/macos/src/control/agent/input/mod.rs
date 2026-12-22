@@ -56,20 +56,15 @@ pub(in crate::control) async fn replay(
             crate::mac::catch::agent_acted(id);
         }
     };
-    match method {
+    // An action that ends without an `Arm` ended before its input, unless
+    // its error says otherwise.
+    let arm = match method {
         // Boxed: a click with real_input waits in the Input Queue too.
-        FrontMethod::Click => finish_arm(
-            Box::pin(click_action(core, connection, p, cx)).await,
-            refresh,
-        ),
-        FrontMethod::Type => finish_arm(
-            Box::pin(type_action(core, connection, p, cx)).await,
-            refresh,
-        ),
-        FrontMethod::Key => {
-            finish_arm(Box::pin(key_action(core, connection, p, cx)).await, refresh)
-        }
-    }
+        FrontMethod::Click => Box::pin(click_action(core, connection, p, cx)).await,
+        FrontMethod::Type => Box::pin(type_action(core, connection, p, cx)).await,
+        FrontMethod::Key => Box::pin(key_action(core, connection, p, cx)).await,
+    };
+    finish_arm(arm.map_err(ControlError::before_input), refresh)
 }
 
 pub(super) fn finish_arm(arm: Result<Arm, ControlError>, on_finish: impl FnOnce()) -> Reply {
@@ -426,6 +421,7 @@ pub(super) fn stopped_input(id: DisplayId, what: &str, some: bool) -> ControlErr
     ControlError::takeover(format!(
         "the user took over display {id} {sent}, so the rest of {what} was not sent. Call wait_for_control to wait until they hand it back."
     ))
+    .with_sent(some)
 }
 
 /// Whether the user is operating display `id`.

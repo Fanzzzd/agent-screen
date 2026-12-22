@@ -4,9 +4,10 @@ use super::{Outcome, Poster, begin_poster};
 use crate::mac::ax::{self, MenuLookupError};
 use crate::mac::cg;
 use crate::model::{Rect, WindowTarget};
-use agent_screen_model::menu_press::{self, MenuPath, MenuStep, Miss};
+use agent_screen_model::menu_press::{self, MenuPath, MenuState, Miss};
 use objc2_core_graphics::{CGEventFlags, CGEventType};
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,66 +22,60 @@ const MENU_OPENS: Duration = Duration::from_millis(1000);
 /// How long the screen gets to show the item under the pointer.
 const ITEM_SHOWS: Duration = Duration::from_millis(200);
 
-/// How long a menu gets to go away after `AXCancel`.
+/// How long the app gets to say which menu is open, and the menu to go
+/// away after `AXCancel`.
 const MENU_CLOSES: Duration = Duration::from_millis(300);
 
 const UNANSWERED: &str = "the app did not answer Accessibility while reading its menu bar";
+const OPEN_ELSEWHERE: &str = "the app has a menu open outside the Agent Display, perhaps the user's, and a click would close it; wait until it closes";
 const TITLE_HIDDEN: &str = "the Agent Display's menu bar didn't show the app's menus, as when Displays have separate Spaces is off";
 
-/// The frame of an open menu. A closed one reports none, or no size.
-fn open_frame(menu: &ax::Element) -> Option<Rect> {
-    ax::frame(menu).filter(|f| f.width > 0.0 && f.height > 0.0)
+/// Test hook (`debugMenuWait`): how long the next pick waits, once its app
+/// is in front, for a script to open a menu on the Agent Display, in
+/// milliseconds.
+static OPEN_MENU_WAIT_MS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn set_menu_wait_for_tests(ms: u64) {
+    OPEN_MENU_WAIT_MS.store(ms, Ordering::Relaxed);
 }
 
-/// The frame of a menu open on the Agent Display. A closed submenu of an
-/// Electron app reports a 10×10 frame at the main screen's bottom left,
-/// so a size alone doesn't say it opened (#39).
-fn open_on(menu: &ax::Element, area: Rect) -> Option<Rect> {
-    open_frame(menu).filter(|f| menu_press::on_display(*f, area))
-}
-
-fn open_anywhere(menu: &ax::Element) -> bool {
-    open_frame(menu).is_some_and(|f| {
-        cg::active_displays()
-            .into_iter()
-            .any(|d| menu_press::on_display(f, cg::display_bounds(d)))
-    })
-}
-
-/// The menu of `pid`'s menu bar that is open on the Agent Display.
-fn menu_open_on(pid: i32, area: Rect) -> Option<ax::Element> {
-    let bar = ax::menu_bar(pid).ok()?;
-    ax::elements_attribute(&bar, "AXChildren")
-        .iter()
-        .filter_map(|title| ax::submenu(title).ok().flatten())
-        .find(|menu| open_on(menu, area).is_some())
-}
-
-/// `title`'s menu, open on another display than the agent's.
-fn menu_open_elsewhere(pid: i32, title: &MenuStep) -> Option<ax::Element> {
-    let bar = ax::menu_bar(pid).ok()?;
-    let title = ax::menu_child(&bar, title).ok()?.element;
-    ax::submenu(&title).ok()?.filter(open_anywhere)
-}
-
-/// Close whatever the loan opened, with accessibility: never a key.
-fn close_menu(pid: i32, area: Rect, title: &MenuStep) {
-    let Some(menu) = menu_open_on(pid, area).or_else(|| menu_open_elsewhere(pid, title)) else {
-        return;
-    };
-    let cancel = objc2_core_foundation::CFString::from_static_str("AXCancel");
-    // The loan holds the process's input gate, so this skips it.
-    // SAFETY: `menu` is a live AXUIElement, and `cancel` is a live CFString borrowed for the call.
-    let error = unsafe { menu.perform_action(&cancel) };
+fn wait_for_open_menu_in_tests(pid: i32, area: Rect) {
+    let wait = Duration::from_millis(OPEN_MENU_WAIT_MS.swap(0, Ordering::Relaxed));
     let asked = Instant::now();
-    while menu_open_on(pid, area).is_some() {
+    while asked.elapsed() < wait && !matches!(ax::open_menus(pid).on(area), MenuState::Open(_)) {
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Close the menu of `pid`'s menu bar open on the Agent Display, with
+/// accessibility: never a key. A menu on another display is the user's
+/// and stays open.
+fn close_menu(pid: i32, area: Rect) {
+    let mut asked = Instant::now();
+    let mut cancelled = None;
+    loop {
+        match ax::open_menus(pid).on(area) {
+            MenuState::Closed => {
+                if let Some(error) = cancelled {
+                    tracing::info!("input queue: closed the menu with AXCancel ({error:?})");
+                }
+                return;
+            }
+            MenuState::Open(menu) if cancelled.is_none() => {
+                let cancel = objc2_core_foundation::CFString::from_static_str("AXCancel");
+                // The loan holds the process's input gate, so this skips it.
+                // SAFETY: `menu` is a live AXUIElement, and `cancel` is a live CFString borrowed for the call.
+                cancelled = Some(unsafe { menu.perform_action(&cancel) });
+                asked = Instant::now();
+            }
+            MenuState::Open(_) | MenuState::Unknown => {}
+        }
         if asked.elapsed() > MENU_CLOSES {
-            tracing::warn!("input queue: a menu is still open after AXCancel ({error:?})");
+            tracing::warn!("input queue: a menu may still be open, after AXCancel {cancelled:?}");
             return;
         }
         thread::sleep(Duration::from_millis(20));
     }
-    tracing::info!("input queue: closed the menu with AXCancel ({error:?})");
 }
 
 /// Where the Agent Display's menu bar shows `title`, read from where
@@ -193,10 +188,10 @@ impl Picker<'_> {
             let opener = self.child(&menu, above)?;
             menu = ax::submenu(&opener)?.ok_or(Lost::NotOpen { elsewhere: false })?;
         }
-        match open_on(&menu, self.area) {
-            Some(frame) => Ok((menu, frame)),
-            None => Err(Lost::NotOpen {
-                elsewhere: open_anywhere(&menu),
+        match ax::menu_frame(&menu)?.filter(|frame| menu_press::is_open(*frame)) {
+            Some(frame) if menu_press::on_display(frame, self.area) => Ok((menu, frame)),
+            frame => Err(Lost::NotOpen {
+                elsewhere: frame.is_some(),
             }),
         }
     }
@@ -204,7 +199,7 @@ impl Picker<'_> {
     fn item(&self, depth: usize) -> Result<Spot, Lost> {
         let (menu, menu_frame) = self.menu(depth)?;
         let item = self.child(&menu, depth)?;
-        let frame = ax::frame(&item).ok_or(Lost::Unanswered)?;
+        let frame = ax::menu_frame(&item)?.ok_or(Lost::Unanswered)?;
         if !menu_press::shows_item(menu_frame, frame) {
             return Err(Lost::ScrolledAway);
         }
@@ -266,6 +261,8 @@ impl Picker<'_> {
     /// find it at the same point, and say whether its menu is open. The
     /// menu bar shows the app in front, may hide until the pointer reaches
     /// the top of the screen, and moves its titles when the app rebuilds it.
+    /// The pointer moves only once every menu is known not to be open on
+    /// another display, where a click would close the user's.
     fn wait_for_title(&self) -> Result<((f64, f64), bool), &'static str> {
         let name = self.path.steps()[0].title();
         let asked = Instant::now();
@@ -273,10 +270,18 @@ impl Picker<'_> {
         let mut seen = 0;
         loop {
             (self.allowed)(pointer.unwrap_or_else(|| self.area.mid()))?;
-            let mut spot = ax::menu_bar(self.pid)
-                .map_err(Lost::from)
-                .and_then(|bar| self.child(&bar, 0))
-                .map(|title| title_on_display(&title, self.area));
+            let menus = ax::open_menus(self.pid);
+            if menus.any_off(self.area) {
+                return Err(OPEN_ELSEWHERE);
+            }
+            let mut spot = if menus.unread {
+                Err(Lost::Unanswered)
+            } else {
+                ax::menu_bar(self.pid)
+                    .map_err(Lost::from)
+                    .and_then(|bar| self.child(&bar, 0))
+                    .map(|title| title_on_display(&title, self.area))
+            };
             if let Ok(Some(at)) = spot {
                 if pointer != Some(at) {
                     (self.allowed)(at)?;
@@ -390,11 +395,12 @@ impl Picker<'_> {
     }
 
     /// From the title at `at`, whose menu is open, go down to the path's
-    /// last item and choose it with `press`.
+    /// last item and choose it with `press`, which clicks at a point while
+    /// the check it is given still finds the item there.
     fn choose(
         &self,
         at: (f64, f64),
-        press: impl Fn((f64, f64)) -> Result<(), &'static str>,
+        press: impl Fn((f64, f64), &dyn Fn() -> Result<(), &'static str>) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
         let last = self.path.steps().len() - 1;
         let mut pointer = at;
@@ -406,16 +412,30 @@ impl Picker<'_> {
         }
         self.wait_for_item_under(last, pointer)?;
         self.on_item(last, pointer)?;
-        press(pointer)?;
-        // The chosen item blinks before its menu goes away.
+        press(pointer, &|| self.on_item(last, pointer))?;
+        self.wait_for_close()
+    }
+
+    /// The chosen item blinks before its menu goes away.
+    fn wait_for_close(&self) -> Result<(), &'static str> {
         let clicked = Instant::now();
-        while menu_open_on(self.pid, self.area).is_some() {
+        loop {
+            let still = match ax::open_menus(self.pid).on(self.area) {
+                MenuState::Closed => return Ok(()),
+                MenuState::Open(_) => {
+                    "the menu stayed open after the click, so the item didn't take it"
+                }
+                // Choosing Quit ends the app that would answer.
+                MenuState::Unknown if !crate::mac::app::is_pid_running(self.pid) => return Ok(()),
+                MenuState::Unknown => {
+                    "the item was clicked, but the app did not answer Accessibility afterwards, so whether the item took the click is not known"
+                }
+            };
             if clicked.elapsed() > MENU_OPENS {
-                return Err("the menu stayed open after the click, so the item didn't take it");
+                return Err(still);
             }
             thread::sleep(Duration::from_millis(30));
         }
-        Ok(())
     }
 }
 
@@ -424,8 +444,11 @@ impl Picker<'_> {
 /// the item in the menu that opens there. Electron then sees a mouse
 /// event, not a shortcut (#39). The target is checked before every event,
 /// with the user's touch, the app still in front and the menu still open.
-/// No key is ever sent; a menu left open on any stop closes with
-/// `AXCancel`. `Stopped` means a button went down, `Refused` that none did.
+/// No key is ever sent. Once this pressed a button, on the title or on an
+/// item of a menu that was open already, any stop closes the menu on the
+/// Agent Display with `AXCancel`; before that every menu stays as it was.
+/// One open on another display refuses the pick. `Stopped` means a button
+/// went down, `Refused` that none did.
 /// A press that has to stop while its button is down closes the menu
 /// first, so the release picks nothing, then goes up where
 /// `find_safe_release` says, never over Agent Screen's own windows or a
@@ -448,6 +471,9 @@ pub(crate) fn pick_menu_item(
         Err(out) => return out,
     };
     let pid = target.pid;
+    if ax::open_menus(pid).any_off(area) {
+        return Outcome::Refused(OPEN_ELSEWHERE);
+    }
     let check = |at| guards.target_ok(at);
     let target_ok = || check(area.mid());
     if let Err(why) =
@@ -455,6 +481,7 @@ pub(crate) fn pick_menu_item(
     {
         return Outcome::Refused(why);
     }
+    wait_for_open_menu_in_tests(pid, area);
     let allowed = |at| check(at).and_then(|()| check_front(pid));
     let picker = Picker {
         pid,
@@ -468,7 +495,7 @@ pub(crate) fn pick_menu_item(
         Ok(found) => found,
         Err(why) => return Outcome::Refused(why),
     };
-    let close = || close_menu(pid, area, &path.steps()[0]);
+    let close = || close_menu(pid, area);
     let abort = Abort {
         pid,
         close: &close,
@@ -476,22 +503,29 @@ pub(crate) fn pick_menu_item(
         can_post_to_target: &can_post_to_target,
     };
     let pressed = Cell::new(false);
-    let press = |at| match click(&poster, at, &allowed, &abort) {
-        Ok(()) => {
-            pressed.set(true);
-            Ok(())
-        }
-        Err(halt) => {
-            pressed.set(pressed.get() || halt.pressed);
-            Err(halt.why)
-        }
-    };
+    let press =
+        |at, still_there: &dyn Fn() -> _| match click(&poster, at, still_there, &allowed, &abort) {
+            Ok(()) => {
+                pressed.set(true);
+                Ok(())
+            }
+            Err(halt) => {
+                pressed.set(pressed.get() || halt.pressed);
+                Err(halt.why)
+            }
+        };
     // A click on the title of an open menu closes it.
-    let opened = if open { Ok(()) } else { press(title) };
+    let opened = if open {
+        Ok(())
+    } else {
+        press(title, &|| Ok(()))
+    };
     match opened.and_then(|()| picker.choose(title, press)) {
         Ok(()) => Outcome::Done,
         Err(why) => {
-            close();
+            if pressed.get() {
+                close();
+            }
             Outcome::fail(pressed.get(), why)
         }
     }

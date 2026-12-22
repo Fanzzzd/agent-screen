@@ -538,6 +538,6 @@ fn front_blocked_requests_appear_in_the_shared_queue() {
         Some("waiting_for_app")
     );
     assert!(q.start_front(front_id, 13_000));
-    q.finish_front(front_id, true, 14_000);
+    q.finish_front(front_id, true, Some(true), 14_000);
     assert!(!q.entries(14_000, peer).iter().any(|e| e.peer == "Peer-3"));
 }

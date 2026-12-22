@@ -2,7 +2,7 @@
 
 use super::displays::lifetime::ended_error;
 use super::elements::{format_read_text, read_element_text};
-use super::queue::{mode_note, submit_with_intent, wait_submitted_request};
+use super::queue::{mode_note, stopped_midway, submit_with_intent, wait_submitted_request};
 use super::{Args, reply};
 use crate::control::off;
 use crate::control::server::{ControlError, Reply};
@@ -479,7 +479,7 @@ pub(super) async fn queued_direct_input(
     let r = &state["requests"][0];
     let ran = match r["state"].as_str() {
         Some("completed") => true,
-        Some("stopped") if r["stopReason"] != "Replaced" && r["stopReason"] != "Withdrawn" => false,
+        _ if stopped_midway(r) => false,
         state_now => {
             let next = if state_now == Some("declined") {
                 "The user declined this input on their screen. Ask the user or call request_help."

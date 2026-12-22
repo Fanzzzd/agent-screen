@@ -3,7 +3,7 @@ use super::focus::{
     AttachedSheet, FocusedElementOwner, resolve_focused_window_or_sheet,
     strict_enclosing_window_id_walk,
 };
-use super::menu_path::{MenuPlace, MenuReads, place_item};
+use super::menu_path::{MenuPlace, MenuReads, names_item, place_item};
 use super::menus::{Cancel, cancel_walk, collect_new_window_entries, shortcut};
 use super::text::{SelectAllTarget, classify_select_all_focus, select_all_target};
 use super::window::collect_minimized_for;
@@ -509,4 +509,41 @@ fn a_failed_read_never_reads_as_elsewhere() {
     let unread = MenuPlace::unread;
     assert_eq!(unread(AXError::CannotComplete), MenuPlace::Unanswered);
     assert_eq!(unread(AXError::InvalidUIElement), MenuPlace::Stale);
+}
+
+#[test]
+fn a_missing_role_never_reads_as_elsewhere() {
+    for node in [SVG, 8, COPY_AS, 3, 2] {
+        let mut menus = edit_menus();
+        menus.nodes[node].0 = "";
+        let place = place_item(&menus, 7, SVG);
+        assert_eq!(place, Ok(MenuPlace::Unanswered), "node {node}");
+    }
+}
+
+#[test]
+fn only_the_apps_own_menu_under_the_point_shows_an_item() {
+    let mut menus = edit_menus();
+    let label = menus.nodes.len();
+    menus.nodes.push(("AXStaticText", "", Some(SVG)));
+    menus.nodes.push(("AXWindow", "SVG", None));
+    let shows = |menus: &FakeMenus, seen, inside| names_item(menus, 7, "SVG", seen, || inside);
+    let menu = 8;
+    for (seen, inside, want) in [
+        (Some((7, SVG)), None, true),
+        (Some((7, label)), None, true),
+        (Some((7, menu)), Some(SVG), true),
+        (Some((7, menu)), Some(menu), false),
+        (Some((7, menu)), None, false),
+        (Some((7, 4)), Some(SVG), false),
+        (None, Some(SVG), false),
+        (Some((9, SVG)), Some(SVG), false),
+        (Some((9, menu)), Some(SVG), false),
+        (Some((7, label + 1)), Some(SVG), false),
+        (Some((7, 0)), Some(SVG), false),
+    ] {
+        assert_eq!(shows(&menus, seen, inside), want, "{seen:?} {inside:?}");
+    }
+    menus.broken = Some((menu, AXError::CannotComplete));
+    assert!(!shows(&menus, Some((7, menu)), Some(SVG)));
 }

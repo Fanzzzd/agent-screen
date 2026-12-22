@@ -4,14 +4,18 @@
 use super::Element;
 use super::actions::{element_at_in, on_screen_at};
 use super::ffi::{
-    application, element_attribute, pid_of, same, string_attribute, try_attribute,
-    try_element_attribute, try_elements_attribute, try_string_attribute,
+    application, pid_of, same, try_attribute, try_element_attribute, try_elements_attribute,
+    try_string_attribute,
 };
-use agent_screen_model::menu_press::{MenuPath, MenuStep, MenuWalkStep, Miss, menu_item_walk_step};
+use super::window::try_frame;
+use crate::model::Rect;
+use agent_screen_model::menu_press::{
+    MenuPath, MenuStep, MenuWalkStep, Miss, OpenMenus, is_open, menu_item_walk_step,
+};
 use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::CFBoolean;
 
-/// Where a menu item sits.
+/// Where a menu item sits. Only a role the app named says `Elsewhere`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum MenuPlace {
     /// In the menu bar of the app with this pid.
@@ -39,6 +43,10 @@ impl MenuPlace {
 pub(super) trait MenuReads {
     type Node;
     fn text(&self, node: &Self::Node, name: &str) -> Result<Option<String>, AXError>;
+    /// The role, None when the app names none.
+    fn role(&self, node: &Self::Node) -> Result<Option<String>, AXError> {
+        Ok(self.text(node, "AXRole")?.filter(|role| !role.is_empty()))
+    }
     fn parent(&self, node: &Self::Node) -> Result<Option<Self::Node>, AXError>;
     fn children(&self, node: &Self::Node) -> Result<Vec<Self::Node>, AXError>;
     /// The app's `AXMenuBar` or `AXExtrasMenuBar` now.
@@ -92,10 +100,11 @@ pub(super) fn place_item<R: MenuReads>(
         if levels.len() == MAX_LEVELS {
             return Ok(MenuPlace::Stale);
         }
-        let title = match app.text(&node, "AXRole")?.as_deref() {
+        let title = match app.role(&node)?.as_deref() {
             Some("AXMenuItem") => false,
             Some("AXMenuBarItem") => true,
-            _ => return Ok(MenuPlace::Elsewhere),
+            Some(_) => return Ok(MenuPlace::Elsewhere),
+            None => return Ok(MenuPlace::Unanswered),
         };
         let Some(parent) = app.parent(&node)? else {
             return Ok(MenuPlace::Stale);
@@ -115,8 +124,10 @@ pub(super) fn place_item<R: MenuReads>(
             levels.push((parent, node));
             break;
         }
-        if app.text(&parent, "AXRole")?.as_deref() != Some("AXMenu") {
-            return Ok(MenuPlace::Elsewhere);
+        match app.role(&parent)?.as_deref() {
+            Some("AXMenu") => {}
+            Some(_) => return Ok(MenuPlace::Elsewhere),
+            None => return Ok(MenuPlace::Unanswered),
         }
         let Some(opener) = app.parent(&parent)? else {
             return Ok(MenuPlace::Stale);
@@ -191,14 +202,59 @@ pub(crate) fn menu_child(
     })
 }
 
-/// The menu a menu bar title or an item opens.
+/// The menu a menu bar title or an item opens. None for one that opens
+/// none.
 pub(crate) fn submenu(element: &AXUIElement) -> Result<Option<Element>, MenuLookupError> {
-    for child in try_elements_attribute(element, "AXChildren")? {
-        if try_string_attribute(&child, "AXRole")?.as_deref() == Some("AXMenu") {
-            return Ok(Some(child));
+    Ok(try_submenu(element)?)
+}
+
+fn try_submenu(element: &AXUIElement) -> Result<Option<Element>, AXError> {
+    let children = match try_elements_attribute(element, "AXChildren") {
+        Err(AXError::AttributeUnsupported) => return Ok(None),
+        children => children?,
+    };
+    for child in children {
+        match try_string_attribute(&child, "AXRole")?.as_deref() {
+            Some("AXMenu") => return Ok(Some(child)),
+            Some(_) => {}
+            None => return Err(AXError::NoValue),
         }
     }
     Ok(None)
+}
+
+/// The frame of a menu or menu item, None when it has none.
+pub(crate) fn menu_frame(element: &AXUIElement) -> Result<Option<Rect>, MenuLookupError> {
+    Ok(try_frame(element)?)
+}
+
+/// Every open menu of `pid`'s menu bar, whichever display it is on.
+pub(crate) fn open_menus(pid: i32) -> OpenMenus<(Element, Rect)> {
+    let mut open = Vec::new();
+    let read = read_open_menus(pid, &mut open);
+    OpenMenus {
+        open,
+        unread: read.is_err(),
+    }
+}
+
+fn read_open_menus(pid: i32, open: &mut Vec<(Element, Rect)>) -> Result<(), AXError> {
+    let bar = try_element_attribute(&application(pid), "AXMenuBar")?.ok_or(AXError::NoValue)?;
+    let mut read = Ok(());
+    for title in try_elements_attribute(&bar, "AXChildren")? {
+        let menu = try_submenu(&title).and_then(|menu| {
+            let Some(menu) = menu else { return Ok(None) };
+            Ok(try_frame(&menu)?.map(|frame| (menu, frame)))
+        });
+        match menu {
+            Ok(Some((menu, frame))) if is_open(frame) => open.push((menu, frame)),
+            Ok(_) => {}
+            // Each further read of an app that hangs waits out its own timeout.
+            Err(AXError::CannotComplete) => return Err(AXError::CannotComplete),
+            Err(error) => read = Err(error),
+        }
+    }
+    read
 }
 
 /// Whether a menu item can be chosen now. An item that doesn't say can.
@@ -209,29 +265,65 @@ pub(crate) fn menu_item_enabled(item: &AXUIElement) -> Result<bool, MenuLookupEr
 }
 
 /// Whether the screen shows `pid`'s menu item `title` at the global point
-/// `at`. The system-wide hit test names whatever covers the point. For a
-/// menu it can stop short of the item, so the app's own hit test then
-/// says which item is there.
+/// `at`.
 pub(crate) fn menu_item_shown_at(pid: i32, at: (f64, f64), title: &str) -> bool {
-    let seen = on_screen_at(at);
-    if seen.as_ref().is_some_and(|(owner, _)| *owner != pid) {
-        return false;
-    }
-    seen.and_then(|(_, hit)| enclosing_menu_item(hit))
-        .or_else(|| element_at_in(&application(pid), at).and_then(enclosing_menu_item))
-        .is_some_and(|item| string_attribute(&item, "AXTitle").as_deref() == Some(title))
+    names_item(&AppMenus(pid), pid, title, on_screen_at(at), || {
+        element_at_in(&application(pid), at)
+    })
 }
 
-/// The menu item `hit` is or is part of, as a label or checkmark is: at
-/// most two `AXParent` hops up.
-fn enclosing_menu_item(hit: Element) -> Option<Element> {
-    let mut el = hit;
+/// Whether the system-wide hit `seen` is `pid`'s menu item `title`. The
+/// system-wide hit test names whatever covers the point, so without one,
+/// or with another app's element, nothing is known to show the item. For a
+/// menu it can stop at the menu, and only then does `inside`, the app's
+/// own hit test, say which item is there.
+pub(super) fn names_item<R: MenuReads>(
+    app: &R,
+    pid: i32,
+    title: &str,
+    seen: Option<(i32, R::Node)>,
+    inside: impl FnOnce() -> Option<R::Node>,
+) -> bool {
+    let Some((owner, hit)) = seen else {
+        return false;
+    };
+    if owner != pid {
+        return false;
+    }
+    let item = match enclosing(app, hit) {
+        Enclosing::Item(item) => Some(item),
+        Enclosing::Menu => inside().and_then(|hit| match enclosing(app, hit) {
+            Enclosing::Item(item) => Some(item),
+            Enclosing::Menu | Enclosing::Neither => None,
+        }),
+        Enclosing::Neither => None,
+    };
+    item.is_some_and(|item| app.text(&item, "AXTitle").ok().flatten().as_deref() == Some(title))
+}
+
+enum Enclosing<N> {
+    Item(N),
+    Menu,
+    Neither,
+}
+
+/// The menu item or menu that `hit` is or is part of, as a label or
+/// checkmark is: at most two `AXParent` hops up.
+fn enclosing<R: MenuReads>(app: &R, hit: R::Node) -> Enclosing<R::Node> {
+    let mut node = hit;
     for _ in 0..3 {
-        match menu_item_walk_step(string_attribute(&el, "AXRole").as_deref()) {
-            MenuWalkStep::Press => return Some(el),
-            MenuWalkStep::Stop => return None,
-            MenuWalkStep::Up => el = element_attribute(&el, "AXParent")?,
+        let Ok(Some(role)) = app.role(&node) else {
+            return Enclosing::Neither;
+        };
+        match menu_item_walk_step(Some(&role)) {
+            MenuWalkStep::Press => return Enclosing::Item(node),
+            MenuWalkStep::Stop if role == "AXMenu" => return Enclosing::Menu,
+            MenuWalkStep::Stop => return Enclosing::Neither,
+            MenuWalkStep::Up => match app.parent(&node) {
+                Ok(Some(parent)) => node = parent,
+                _ => return Enclosing::Neither,
+            },
         }
     }
-    None
+    Enclosing::Neither
 }

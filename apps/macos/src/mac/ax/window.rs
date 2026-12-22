@@ -2,8 +2,8 @@ use super::actions::{Action, element_at_in, perform};
 use super::ffi::{
     BELONGS_NAMES, BELONGS_NAMES_ARRAY, application, attribute, element_attribute,
     elements_attribute, multiple_values_result, pid_of, set_attribute, set_attribute_if,
-    set_attribute_result_if, string_attribute, try_element_attribute, try_elements_attribute,
-    try_string_attribute, window_id,
+    set_attribute_result_if, string_attribute, try_attribute, try_element_attribute,
+    try_elements_attribute, try_string_attribute, window_id,
 };
 use super::placement::MoveError;
 use super::{Element, file_url_path};
@@ -119,6 +119,20 @@ pub(crate) fn frame(element: &AXUIElement) -> Option<Rect> {
     let position = attribute(element, "AXPosition")?;
     let size = attribute(element, "AXSize")?;
     frame_from(&position, &size)
+}
+
+/// The frame, None when the app says the element has none, the error when
+/// it gave no answer.
+pub(super) fn try_frame(element: &AXUIElement) -> Result<Option<Rect>, AXError> {
+    let (Some(position), Some(size)) = (
+        try_attribute(element, "AXPosition")?,
+        try_attribute(element, "AXSize")?,
+    ) else {
+        return Ok(None);
+    };
+    frame_from(&position, &size)
+        .map(Some)
+        .ok_or(AXError::Failure)
 }
 
 pub(super) fn ax_value<T>(kind: AXValueType, value: &T) -> Option<CFRetained<AXValue>> {

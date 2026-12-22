@@ -32,7 +32,7 @@ fn a_retry_joins_its_front_request_until_it_is_read_replaced_or_withdrawn() {
     assert_eq!(q.retry_of(&a, op, true), Some(id));
     assert!(q.start_front(id, 1));
     assert_eq!(q.retry_of(&a, op, true), Some(id));
-    assert!(q.finish_front(id, true, 2));
+    assert!(q.finish_front(id, true, Some(true), 2));
     assert_eq!(q.retry_of(&a, op, true), Some(id));
     // Another call, another owner or a loan request isn't the retry.
     assert_eq!(q.retry_of(&a, "elementAction {\"element\":5}", true), None);
@@ -65,7 +65,7 @@ fn a_front_request_runs_without_a_grant_and_never_asks() {
     assert!(q.requeue_front(id));
     assert_eq!(q.fronts().count(), 1);
     assert!(q.start_front(id, 2));
-    assert!(q.finish_front(id, true, 3));
+    assert!(q.finish_front(id, true, Some(true), 3));
     assert_eq!(q.request(id).unwrap().status, Status::Completed);
     assert!(q.fronts().next().is_none());
 }
@@ -89,7 +89,7 @@ fn a_front_request_waits_out_a_takeover_and_runs_once_detached() {
     q.detach(id, 6);
     // Its background run may send it with no call waiting.
     assert!(q.start_front(id, 7));
-    assert!(q.finish_front(id, false, 8));
+    assert!(q.finish_front(id, false, Some(false), 8));
     assert_eq!(q.request(id).unwrap().status, Status::Stopped(Stop::Failed));
 }
 
@@ -101,8 +101,8 @@ fn a_front_request_that_ends_before_it_starts_stops_and_leaves_the_line() {
         .unwrap();
     q.detach(id, 1);
     // It lapsed, or its click's window changed, while still queued.
-    assert!(!q.finish_front(id, true, 2));
-    assert!(q.finish_front(id, false, 2));
+    assert!(!q.finish_front(id, true, Some(true), 2));
+    assert!(q.finish_front(id, false, Some(false), 2));
     assert_eq!(q.request(id).unwrap().status, Status::Stopped(Stop::Failed));
     assert!(q.fronts().next().is_none());
     // Nothing sends it later.

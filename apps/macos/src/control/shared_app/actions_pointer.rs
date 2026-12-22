@@ -167,6 +167,7 @@ impl PointerClick<'_> {
             "the user took over display {} during the click, and nothing was sent. Call wait_for_control to wait until they hand it back.",
             self.id
         ))
+        .with_sent(false)
     }
 
     fn stopped_after(&self) -> ControlError {

@@ -405,7 +405,8 @@ impl ClickCall<'_> {
                 "nothing at ({}, {}): no window there to click",
                 crate::num::round_i64(x),
                 crate::num::round_i64(y)
-            )))
+            ))
+            .with_sent(false))
         }))
     }
 }

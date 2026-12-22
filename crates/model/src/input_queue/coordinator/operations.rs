@@ -312,14 +312,16 @@ impl InputQueue {
         Some(self.now().saturating_sub(asked))
     }
 
-    /// Front request `id` ran, or `failure` says why it could not.
-    pub fn finish_front(&mut self, id: RequestId, failure: Option<String>) {
+    /// Front request `id` ran, or `failure` says why it could not. `sent`
+    /// is what its run knows of the input that went out: text can stop
+    /// with some of it typed.
+    pub fn finish_front(&mut self, id: RequestId, failure: Option<String>, sent: Option<bool>) {
         let now = self.now();
-        let sent = failure.is_none();
+        let completed = failure.is_none();
         if let Some(why) = failure {
             self.failures.insert(id, why);
         }
-        self.queue.finish_front(id, sent, now);
+        self.queue.finish_front(id, completed, sent, now);
         self.tick();
     }
 

@@ -59,12 +59,13 @@ pub(super) fn execute_direct_element(
         return guard.click_element(element, click, NO_FRAME);
     }
     match action {
-        "scroll_into_view" => settled(
-            ax::try_action_if(element, "AXScrollToVisible", reverify_ax),
-            "the element cannot scroll into view",
-        ),
+        "scroll_into_view" => match ax::try_action_if(element, "AXScrollToVisible", reverify_ax) {
+            None => aborted(),
+            Some(true) => Outcome::Done,
+            Some(false) => Outcome::Refused("the element cannot scroll into view"),
+        },
         "focus" => settled(
-            ax::set_attribute_if(
+            ax::set_attribute_result_if(
                 element,
                 "AXFocused",
                 objc2_core_foundation::CFBoolean::new(true),
@@ -79,8 +80,8 @@ pub(super) fn execute_direct_element(
                 "AXDecrement"
             };
             settled(
-                ax::perform_if(element, ax_name, reverify_ax),
-                "Accessibility did not confirm the element action",
+                ax::action_result_if(element, ax_name, reverify_ax),
+                "the element does not take the action",
             )
         }
         "insert_text" => {
@@ -93,7 +94,7 @@ pub(super) fn execute_direct_element(
                 return Outcome::Refused(REFUSED);
             }
             settled(
-                ax::set_attribute_if(
+                ax::set_attribute_result_if(
                     element,
                     "AXSelectedText",
                     &objc2_core_foundation::CFString::from_str(text),
@@ -112,7 +113,7 @@ pub(super) fn execute_direct_element(
                 return Outcome::Refused(REFUSED);
             }
             settled(
-                ax::set_attribute_if(
+                ax::set_attribute_result_if(
                     element,
                     "AXValue",
                     &objc2_core_foundation::CFString::from_str(text),
@@ -143,19 +144,23 @@ pub(super) fn execute_direct_element(
     }
 }
 
-fn aborted() -> Outcome {
-    if real_input::touched() {
-        Outcome::Stopped("the user took the mouse or keyboard back")
+/// The loan stopped before the element action went out.
+pub(super) fn aborted() -> Outcome {
+    Outcome::Refused(if real_input::touched() {
+        "the user took the mouse or keyboard back"
     } else {
-        Outcome::Stopped("the approval ended or target changed before the element action")
-    }
+        "the approval ended or target changed before the element action"
+    })
 }
 
-fn settled(result: Option<bool>, refused: &'static str) -> Outcome {
+fn settled(result: Option<ax::Action>, refused: &'static str) -> Outcome {
     match result {
         None => aborted(),
-        Some(true) => Outcome::Done,
-        Some(false) => Outcome::Refused(refused),
+        Some(ax::Action::Done) => Outcome::Done,
+        Some(ax::Action::NotTaken) => Outcome::Refused(refused),
+        Some(ax::Action::Unsure(_)) => {
+            Outcome::Stopped("the app did not confirm the element action, so it may have run")
+        }
     }
 }
 
@@ -236,4 +241,14 @@ impl Guard<'_> {
             },
         )
     }
+}
+
+#[test]
+fn an_element_action_counts_as_sent_only_once_the_app_got_it() {
+    use objc2_application_services::AXError;
+    let sent = |result| settled(result, "refused").receipt().1;
+    assert!(!sent(None));
+    assert!(!sent(Some(ax::Action::NotTaken)));
+    assert!(sent(Some(ax::Action::Unsure(AXError::CannotComplete))));
+    assert!(sent(Some(ax::Action::Done)));
 }

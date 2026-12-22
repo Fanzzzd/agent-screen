@@ -400,7 +400,7 @@ fn a_front_request_runs_when_its_app_leaves_the_front_without_asking() {
     assert!(input.start_front(id));
     input.requeue_front(id);
     assert!(input.start_front(id));
-    input.finish_front(id, None);
+    input.finish_front(id, None, Some(true));
     assert_eq!(state(&input, &a, id), "completed");
     input.forget(id);
     assert!(input.front(id).is_none());
@@ -431,10 +431,32 @@ fn a_failed_front_request_says_why() {
     );
     let id = submit_front(&mut input, &a, "key cmd+l", "Keys in Dia", req);
     assert!(input.start_front(id));
-    input.finish_front(id, Some("the window left the display".into()));
+    input.finish_front(id, Some("the window left the display".into()), Some(false));
     let r = req_status(&input, &a, id);
     assert_eq!(r["state"], "stopped");
     assert_eq!(r["failure"], "the window left the display");
+}
+
+/// A front request can stop with part of its text typed, and its status
+/// says so; one that never started sent nothing, whatever its run says.
+#[test]
+fn a_stopped_front_request_says_what_its_run_knows_of_its_input() {
+    let (mut input, a) = one();
+    let mut end = |started: bool, sent: Option<bool>| {
+        let params = serde_json::json!({ "displayId": 1, "text": "hello" });
+        let req = front(FrontMethod::Type, params, 42, "Dia");
+        let id = submit_front(&mut input, &a, "type hello", "Text in Dia", req);
+        assert!(!started || input.start_front(id));
+        input.finish_front(id, Some("typed 3 of 5 characters".into()), sent);
+        let r = req_status(&input, &a, id);
+        assert_eq!(r["state"], "stopped");
+        input.forget(id);
+        r["sent"].clone()
+    };
+    assert_eq!(end(true, Some(true)), true);
+    assert_eq!(end(true, Some(false)), false);
+    assert!(end(true, None).is_null());
+    assert_eq!(end(false, None), false);
 }
 
 #[test]
@@ -453,7 +475,7 @@ fn a_background_run_keeps_its_outcome_for_the_next_call() {
     assert!(input.drive(id));
     assert!(!input.drive(id));
     assert!(input.start_front(id));
-    input.finish_front(id, None);
+    input.finish_front(id, None, Some(true));
     let mut answer = serde_json::Map::new();
     answer.insert("requestId".into(), serde_json::json!(id));
     input.keep_outcome(id, Ok(answer.clone()));
@@ -511,7 +533,7 @@ fn a_front_hold_counts_the_actions_on_its_app_and_stops_new_ones_as_it_ends() {
     input.end_hold();
     assert!(!input.may_start(1, 42));
     assert!(input.may_start(2, 43));
-    input.finish_front(on_dia, None);
+    input.finish_front(on_dia, None, Some(true));
     assert_eq!(input.running_on(1, 42), 0);
     assert_eq!(input.pending_on(1, 42), 0);
     input.clear_hold();

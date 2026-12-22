@@ -44,12 +44,15 @@ pub(crate) struct ControlError {
     pub message: String,
     /// For `front_blocked`: the app whose front state refused the action,
     /// its pid and name, for the queue (`super::front_queue`).
-    pub blocked: Option<(i32, String)>,
+    pub blocked: Option<Box<(i32, String)>>,
     /// For `input_pending`: structured shared Input Queue summary across sessions (#412).
     pub queue: Option<Vec<Value>>,
     /// The `turns` entries and their note the reply carries (ADR 0030), as
     /// on a result, so the MCP side hears an error's turn news too (#542).
     pub turns: Vec<agent_screen_model::window_turn::Entry>,
+    /// Whether any of the action's input went out before the error, for
+    /// the Input Queue's status. None when that is not known.
+    pub sent: Option<bool>,
 }
 
 impl ControlError {
@@ -90,7 +93,20 @@ impl ControlError {
             blocked: None,
             queue: None,
             turns: Vec::new(),
+            sent: None,
         }
+    }
+
+    pub(crate) fn with_sent(mut self, sent: bool) -> Self {
+        self.sent = Some(sent);
+        self
+    }
+
+    /// For an error on a path that ends before any input, unless it says
+    /// what went out itself.
+    pub(crate) fn before_input(mut self) -> Self {
+        self.sent.get_or_insert(false);
+        self
     }
 
     pub(crate) fn input_pending(m: impl Into<String>, queue: Option<Vec<Value>>) -> Self {
@@ -100,6 +116,7 @@ impl ControlError {
             blocked: None,
             queue,
             turns: Vec::new(),
+            sent: None,
         }
     }
 
@@ -128,7 +145,7 @@ impl ControlError {
     /// focus, before anything was sent: `front_queue` queues the action.
     /// Never sent to an agent with this code.
     pub(crate) fn front_blocked(m: impl Into<String>) -> Self {
-        Self::with_code("front_blocked", m)
+        Self::with_code("front_blocked", m).with_sent(false)
     }
     pub(crate) fn takeover(m: impl Into<String>) -> Self {
         Self::with_code("takeover", m)
@@ -136,7 +153,7 @@ impl ControlError {
     /// Another display's App Turn at the app kept the input out, and
     /// nothing was sent (ADR 0030).
     pub(crate) fn app_busy(m: impl Into<String>) -> Self {
-        Self::with_code("app_busy", m)
+        Self::with_code("app_busy", m).with_sent(false)
     }
     pub(crate) fn failed(m: impl Into<String>) -> Self {
         Self::with_code("failed", m)

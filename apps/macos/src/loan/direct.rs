@@ -513,7 +513,7 @@ impl Run<'_> {
             return refused;
         }
         if !self.contained(|| None) || real_input::touched() {
-            return Outcome::Stopped("the user took the mouse or keyboard back");
+            return element::aborted();
         }
         if ax::belongs(elem.get(), window, true) != Some(true) {
             return Outcome::Refused(
@@ -527,7 +527,7 @@ impl Run<'_> {
             return refused;
         }
         if !self.contained(|| None) || real_input::touched() {
-            return Outcome::Stopped("the user took the mouse or keyboard back");
+            return element::aborted();
         }
         execute_direct_element(
             self.display,
