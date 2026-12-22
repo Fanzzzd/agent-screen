@@ -176,6 +176,16 @@ pub(crate) fn direct_move(
     Outcome::Done
 }
 
+fn abort_release(
+    candidate: Option<(f64, f64)>,
+    verify: impl Fn((f64, f64)) -> bool,
+    move_to: impl FnOnce((f64, f64)),
+) -> Option<(f64, f64)> {
+    let at = candidate.filter(|&p| verify(p))?;
+    move_to(at);
+    verify(at).then_some(at)
+}
+
 /// Direct drag from `from` to `to` (global points) on a physical User Display.
 /// `go_at(point, phase)` re-verifies authorization and live hit-testing before
 /// moving/pressing at `from` (`DragPhase::Start`), before intermediate drag
@@ -262,22 +272,17 @@ pub(crate) fn direct_drag(
         } else {
             release.at
         };
-        if let Some(safe_at) = find_safe_release(live_at) {
-            if !touched() && safe_at != release.at {
-                let _ = Poster::send_abort(poster.mouse(dragged, safe_at, cg_button, 1));
+        let safe = abort_release(find_safe_release(live_at), verify_safe_release, |at| {
+            if !touched() && at != release.at {
+                let _ = Poster::send_abort(poster.mouse(dragged, at, cg_button, 1));
             }
-            if verify_safe_release(safe_at) {
-                release.at = safe_at;
-            } else {
-                release.pressed = false;
-                tracing::warn!(
-                    "input queue: direct drag abort target became unsafe before release; suppressing mouse-up"
-                );
-            }
+        });
+        if let Some(at) = safe {
+            release.at = at;
         } else {
             release.pressed = false;
             tracing::warn!(
-                "input queue: direct drag abort found no unprotected off-destination release point on any display; suppressing mouse-up"
+                "input queue: no safe direct drag release on the target display; suppressing mouse-up"
             );
         }
     }
@@ -469,5 +474,36 @@ pub(crate) fn direct_hold_key(
     match stopped {
         Some(why) => Outcome::Stopped(why),
         None => Outcome::Done,
+    }
+}
+
+#[cfg(test)]
+mod abort_tests {
+    use super::abort_release;
+    use std::cell::Cell;
+
+    #[test]
+    fn missing_or_stale_points_skip_both_drag_and_global_release() {
+        for candidate in [None, Some((50.0, 20.0))] {
+            let mut moved = false;
+            let release = abort_release(candidate, |_| candidate.is_none(), |_| moved = true);
+            assert!(!moved);
+            assert_eq!(release, None);
+        }
+    }
+
+    #[test]
+    fn a_point_must_stay_safe_through_the_abort_move() {
+        let at = (50.0, 20.0);
+        for stays_safe in [false, true] {
+            let moved = Cell::new(None);
+            let release = abort_release(
+                Some(at),
+                |_| moved.get().is_none() || stays_safe,
+                |p| moved.set(Some(p)),
+            );
+            assert_eq!(moved.get(), Some(at));
+            assert_eq!(release, stays_safe.then_some(at));
+        }
     }
 }
