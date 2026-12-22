@@ -59,6 +59,7 @@ fn swallows_in_lock_events_without_dirtying_user_buttons_or_seq() {
     ));
 
     let seq_before = real_input::user_input_seq();
+    let activity_before = real_input::activity_here();
     let click = CGEvent::new_mouse_event(
         None,
         CGEventType::LeftMouseDown,
@@ -73,6 +74,7 @@ fn swallows_in_lock_events_without_dirtying_user_buttons_or_seq() {
     assert!(handle_seen(CGEventType::KeyDown, &key));
     assert_eq!(held(), 2);
     assert_eq!(real_input::user_input_seq(), seq_before);
+    assert_eq!(real_input::activity_here(), activity_before + 2);
 
     let ours = CGEvent::new_mouse_event(
         None,
@@ -87,6 +89,7 @@ fn swallows_in_lock_events_without_dirtying_user_buttons_or_seq() {
         REAL_INPUT_TAG,
     );
     assert!(!handle_seen(CGEventType::LeftMouseDown, &ours));
+    assert_eq!(real_input::activity_here(), activity_before + 2);
 
     unlock_id(id);
     assert!(!locked());

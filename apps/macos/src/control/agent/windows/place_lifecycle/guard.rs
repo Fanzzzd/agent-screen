@@ -1,7 +1,7 @@
 //! Keeps a window on its Agent Display while other layouts settle, after a
 //! placement or a real input gesture.
 
-use super::gesture::{Gesture, Latest};
+use super::gesture::Gesture;
 use super::{MoveAuth, ReopenCheck, held, place_once_for_lifetime};
 use crate::control::agent::windows::reopen::{
     forget_reopened_for_pid, forget_reopened_if_token, keep_reopened_with_user,
@@ -9,9 +9,9 @@ use crate::control::agent::windows::reopen::{
 };
 use crate::control::off;
 use crate::core::Core;
-use crate::loan::Baseline;
+use crate::loan::{Baseline, Permit};
 use crate::mac::{cg, windows};
-use crate::model::{DisplayId, WindowTarget};
+use crate::model::{Display, DisplayId, DisplayKind, WindowTarget};
 use agent_screen_model::containment::{End, Policy, Sight, Step, Watch};
 use gpui::{App, AsyncApp, Entity};
 use std::time::{Duration, Instant};
@@ -68,44 +68,62 @@ pub(crate) fn guard_after_real_input(
     let Some(baseline) = baseline else {
         return;
     };
-    let (id, still) = (baseline.display, baseline.still);
-    for (target, before) in baseline.windows {
-        let Some((initial, expected_serial, recorded)) = core
-            .read(cx)
-            .displays
-            .get(id)
-            .filter(|d| d.is_live())
-            .map(|d| {
-                let window = target.window_id;
-                (
-                    (d.kind, d.lifetime),
-                    d.record_serial(window),
-                    d.records.contains_key(&window),
-                )
-            })
-        else {
-            return;
-        };
+    for window in baseline.windows {
+        let (target, permit) = (window.target, window.permit);
         let guard = Guard {
             core: core.clone(),
             target,
-            id,
-            move_auth: Some(MoveAuth::RealInput(still)),
+            id: baseline.display,
+            move_auth: Some(MoveAuth::RealInput(permit.clone())),
             request_seq: None,
             reopen_token: None,
-            initial,
-            expected_serial,
+            initial: baseline.lifetime,
+            expected_serial: window.record,
             gesture: Some(Gesture {
                 request,
-                before,
-                recorded,
-                latest: Latest::begin(target.window_id, request),
+                before: window.before,
+                recorded: window.record.is_some(),
+                permit,
                 since: Instant::now(),
             }),
         };
         cx.spawn(async move |cx: &mut AsyncApp| guard.watch(cx).await)
             .detach();
     }
+}
+
+/// Whether live display `d` still holds `window` as it did when the watch
+/// began: the same display lifetime and the same record, or still none for a
+/// window that was not `recorded`.
+fn same_holding<H>(
+    d: &Display<H>,
+    window: u32,
+    lifetime: (DisplayKind, u64),
+    serial: Option<u64>,
+    recorded: bool,
+) -> bool {
+    let has_record = d.records.contains_key(&window);
+    (d.kind, d.lifetime) == lifetime
+        && d.is_live()
+        && !d.is_handing_over(window)
+        && !d.returned.contains(&window)
+        && if recorded {
+            has_record && d.record_serial(window) == serial
+        } else {
+            !has_record
+        }
+}
+
+/// What a look finds before it looks for the window. After real input a
+/// Takeover counts even once it has ended: the user had the window.
+fn sight_unseen(permit: Option<&Permit>, displays_changing: bool) -> Option<Sight> {
+    if permit.is_some_and(Permit::taken_over) {
+        return Some(Sight::Takeover);
+    }
+    // While another display comes or goes, this one moves and its
+    // windows follow a moment apart: the window only seems to have
+    // left. Putting it back then would put it on another display.
+    displays_changing.then_some(Sight::DisplaysChanging)
 }
 
 struct Guard {
@@ -115,7 +133,7 @@ struct Guard {
     move_auth: Option<MoveAuth>,
     request_seq: Option<u64>,
     reopen_token: Option<u64>,
-    initial: (crate::model::DisplayKind, u64),
+    initial: (DisplayKind, u64),
     expected_serial: Option<u64>,
     /// The real input this watch follows. None after a placement.
     gesture: Option<Gesture>,
@@ -133,21 +151,19 @@ impl Guard {
         {
             return (false, false);
         }
-        let recorded = self.gesture.as_ref().is_none_or(|g| g.recorded);
-        if self.gesture.as_ref().is_some_and(|g| !g.latest.holds()) {
+        let gesture = self.gesture.as_ref();
+        if gesture.is_some_and(|g| g.permit.superseded()) {
             return (false, false);
         }
+        let taken_over = gesture.is_some_and(|g| g.permit.taken_over());
+        let recorded = gesture.is_none_or(|g| g.recorded);
+        let (window, serial) = (target.window_id, self.expected_serial);
         c.displays.get(id).map_or((false, false), |d| {
-            let live = (d.kind, d.lifetime) == self.initial
-                && d.is_live()
-                && !d.is_handing_over(target.window_id)
-                && d.records.contains_key(&target.window_id) == recorded
-                && d.record_serial(target.window_id) == self.expected_serial
-                && !d.returned.contains(&target.window_id)
+            let live = same_holding(d, window, self.initial, serial, recorded)
                 && self
                     .reopen_token
                     .is_none_or(|tok| reopened_can_return(target, tok));
-            (live, d.takeover)
+            (live, d.takeover || taken_over)
         })
     }
 
@@ -232,11 +248,10 @@ impl Guard {
     }
 
     async fn look(&self, cx: &mut AsyncApp) -> Sight {
-        // While another display comes or goes, this one moves and its
-        // windows follow a moment apart: the window only seems to have
-        // left. Putting it back then would put it on another display.
-        if cg::displays_changed_within(Duration::from_millis(1000)) {
-            return Sight::DisplaysChanging;
+        let permit = self.gesture.as_ref().map(|g| &g.permit);
+        let displays_changing = cg::displays_changed_within(Duration::from_millis(1000));
+        if let Some(sight) = sight_unseen(permit, displays_changing) {
+            return sight;
         }
         let (target, reopen_token) = (self.target, self.reopen_token);
         // Ended, replaced, taken back by the user, superseded by a newer
@@ -392,5 +407,124 @@ impl Guard {
             );
         }
         committed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mac::input::Forwarder;
+    use crate::model::{DEFAULT_SIZE, Displays, EndReason, Origin, Owner};
+    use agent_screen_model::takeover_end::Takeover;
+
+    const WINDOW: WindowTarget = WindowTarget {
+        pid: 40,
+        window_id: 701,
+    };
+
+    fn add(displays: &mut Displays<()>) {
+        let owner = Owner {
+            session_key: "session".into(),
+            client: "Codex".into(),
+            title: "Task".into(),
+            connection: 1,
+        };
+        displays.add(7, "Task".into(), DEFAULT_SIZE, Some(owner), ());
+    }
+
+    fn claim(displays: &mut Displays<()>) {
+        let d = displays.get_mut(7).unwrap();
+        d.claim(WINDOW, Origin::Launched, None);
+    }
+
+    /// Reads the window's holding as a baseline does, and returns whether a
+    /// later state of the display still has it.
+    fn holding(displays: &Displays<()>) -> (Option<u64>, impl Fn(&Displays<()>) -> bool + use<>) {
+        let d = displays.get(7).unwrap();
+        let lifetime = (d.kind, d.lifetime);
+        let serials = displays.recorded_serials();
+        let serial = windows::settled_serial(&serials, 7, d.lifetime, WINDOW.window_id);
+        let recorded = serial.is_some();
+        let same = move |now: &Displays<()>| {
+            now.get(7)
+                .is_some_and(|d| same_holding(d, WINDOW.window_id, lifetime, serial, recorded))
+        };
+        (serial, same)
+    }
+
+    #[test]
+    fn a_window_recorded_again_since_the_baseline_is_not_moved() {
+        let mut displays = Displays::default();
+        add(&mut displays);
+        claim(&mut displays);
+        let (serial, same) = holding(&displays);
+        assert!(serial.is_some());
+        assert!(same(&displays));
+        displays.get_mut(7).unwrap().forget(WINDOW.window_id);
+        assert!(!same(&displays));
+        claim(&mut displays);
+        assert!(!same(&displays), "a new record is another ownership");
+    }
+
+    #[test]
+    fn a_display_that_ended_since_the_baseline_takes_no_window_back() {
+        let mut displays = Displays::default();
+        add(&mut displays);
+        claim(&mut displays);
+        let (_, same) = holding(&displays);
+        assert!(displays.end(7, EndReason::Finished));
+        assert!(!same(&displays));
+        displays.remove(7);
+        add(&mut displays);
+        claim(&mut displays);
+        assert!(!same(&displays), "the display's number was used again");
+    }
+
+    #[test]
+    fn a_window_recorded_only_after_the_baseline_is_not_adopted() {
+        let mut displays = Displays::default();
+        add(&mut displays);
+        let (serial, same) = holding(&displays);
+        assert_eq!(serial, None);
+        assert!(same(&displays));
+        claim(&mut displays);
+        assert!(!same(&displays));
+    }
+
+    #[test]
+    fn a_window_forgotten_before_the_baseline_is_still_watched_for_the_log() {
+        let mut displays = Displays::default();
+        add(&mut displays);
+        claim(&mut displays);
+        displays.get_mut(7).unwrap().forget(WINDOW.window_id);
+        let (serial, same) = holding(&displays);
+        assert_eq!(serial, None);
+        assert!(same(&displays));
+    }
+
+    #[test]
+    fn a_takeover_between_two_looks_ends_the_watch() {
+        let forwarder = Forwarder::for_display(701);
+        let permit = Permit::for_test(forwarder.clone(), 701_101, 1);
+        assert_eq!(sight_unseen(Some(&permit), false), None);
+        forwarder.takeover(Takeover { on: true, epoch: 1 });
+        forwarder.takeover(Takeover {
+            on: false,
+            epoch: 2,
+        });
+        for displays_changing in [false, true] {
+            let sight = sight_unseen(Some(&permit), displays_changing);
+            assert_eq!(sight, Some(Sight::Takeover));
+            let mut watch = Watch::new(Policy::RealInput);
+            assert!(watch.next_look().is_some());
+            let step = watch.step(Sight::Takeover, true);
+            assert_eq!(step, Step::End(End::Takeover));
+        }
+    }
+
+    #[test]
+    fn a_placement_waits_out_changing_displays() {
+        assert_eq!(sight_unseen(None, false), None);
+        assert_eq!(sight_unseen(None, true), Some(Sight::DisplaysChanging));
     }
 }

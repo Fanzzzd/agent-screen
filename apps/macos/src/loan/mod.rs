@@ -7,8 +7,10 @@
 mod actions;
 mod baseline;
 mod direct;
+mod permit;
 
-pub(crate) use baseline::{Baseline, Location};
+pub(crate) use baseline::{Baseline, Location, Stage};
+pub(crate) use permit::Permit;
 
 use crate::mac::armed_hold::LoanGate;
 use crate::mac::real_input::{self, Outcome};

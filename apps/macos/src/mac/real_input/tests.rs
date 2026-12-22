@@ -1,7 +1,8 @@
 use super::buttons::{LEFT, OTHER, RIGHT, UserButtonState, event_button_slot};
 use super::observer::{
-    ObserverState, note_user_input, noted_here, now_us, observe_tap_event, observed_idle,
-    observer_token_with, user_input_seq, vouched_check,
+    ObserverState, activity_here, note_user_activity, note_user_input, noted_here, now_us,
+    observe_tap_event, observed_idle, observer_token_with, user_activity_seq, user_input_seq,
+    vouched_check,
 };
 use super::{ObserverToken, TAG, UserStill, observer_user_idle, user_event};
 use agent_screen_model::app_turn::What;
@@ -340,17 +341,46 @@ fn stillness_ends_with_input_an_outage_or_an_emergency_unlock() {
     let still = UserStill {
         token: Some(token),
         input_seq: 10,
+        activity_seq: 20,
         emergency_seq: 2,
     };
-    let holds = |token, input, emergency| still.holds_with(|| token, || input, || emergency);
-    assert!(holds(Some(token), 10, 2));
-    assert!(!holds(Some(token), 11, 2), "the user touched something");
+    let holds = |token, input, activity, emergency| {
+        still.holds_with(|| token, || input, || activity, || emergency)
+    };
+    assert!(holds(Some(token), 10, 20, 2));
+    assert!(!holds(Some(token), 11, 20, 2), "the user touched something");
     assert!(
-        !holds(Some(ObserverToken::for_test(5)), 10, 2),
+        !holds(Some(token), 10, 21, 2),
+        "an input lock swallowed the user's input"
+    );
+    assert!(
+        !holds(Some(ObserverToken::for_test(5)), 10, 20, 2),
         "the tap restarted"
     );
-    assert!(!holds(None, 10, 2), "the tap is down");
-    assert!(!holds(Some(token), 10, 3), "the user stopped the agent");
+    assert!(!holds(None, 10, 20, 2), "the tap is down");
+    assert!(!holds(Some(token), 10, 20, 3), "the user stopped the agent");
+}
+
+#[test]
+fn input_an_input_lock_swallowed_ends_stillness_and_not_a_loan() {
+    let noted = noted_here();
+    let token = Some(ObserverToken::for_test(3));
+    let still = UserStill {
+        token,
+        input_seq: 10,
+        activity_seq: user_activity_seq(),
+        emergency_seq: 2,
+    };
+    note_user_activity();
+    assert!(!still.holds_with(|| token, || 10, user_activity_seq, || 2));
+    assert_eq!(noted_here(), noted, "a loan reads only the unlocked input");
+}
+
+#[test]
+fn unlocked_input_counts_as_activity() {
+    let before = activity_here();
+    note_user_input();
+    assert_eq!(activity_here(), before + 1);
 }
 
 #[test]
@@ -358,10 +388,11 @@ fn stillness_never_holds_when_no_observer_watched_at_its_start() {
     let still = UserStill {
         token: None,
         input_seq: 10,
+        activity_seq: 20,
         emergency_seq: 2,
     };
-    assert!(!still.holds_with(|| None, || 10, || 2));
-    assert!(!still.holds_with(|| Some(ObserverToken::for_test(3)), || 10, || 2));
+    assert!(!still.holds_with(|| None, || 10, || 20, || 2));
+    assert!(!still.holds_with(|| Some(ObserverToken::for_test(3)), || 10, || 20, || 2));
 }
 
 #[test]
@@ -370,6 +401,7 @@ fn a_touch_during_the_live_tap_check_ends_stillness() {
     let still = UserStill {
         token: Some(token),
         input_seq: 10,
+        activity_seq: 20,
         emergency_seq: 2,
     };
     let input = std::cell::Cell::new(10);
@@ -377,7 +409,7 @@ fn a_touch_during_the_live_tap_check_ends_stillness() {
         input.set(11);
         Some(token)
     };
-    assert!(!still.holds_with(during_check, || input.get(), || 2));
+    assert!(!still.holds_with(during_check, || input.get(), || 20, || 2));
 }
 
 #[test]

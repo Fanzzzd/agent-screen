@@ -1,38 +1,76 @@
 //! Where a loan's windows are before its real input, so a window the input
 //! sends off its Agent Display can be put back and its escape explained.
 
+use super::Permit;
+use crate::mac::input::Forwarder;
 use crate::mac::real_input::UserStill;
 use crate::mac::{ax, cg, claims, windows};
-use crate::model::{DisplayId, Rect, WindowTarget};
+use crate::model::{DisplayId, DisplayKind, Rect, WindowTarget};
 use agent_screen_model::input_queue::Plan;
 use std::fmt;
 
+/// The live display a loan's real input goes to, and its Takeover then.
+pub(crate) struct Stage {
+    pub(super) display: DisplayId,
+    pub(super) lifetime: (DisplayKind, u64),
+    pub(super) forwarder: Forwarder,
+    pub(super) takeover_epoch: u64,
+}
+
+impl Stage {
+    pub(crate) fn new(
+        display: DisplayId,
+        lifetime: (DisplayKind, u64),
+        forwarder: Forwarder,
+    ) -> Self {
+        Self {
+            display,
+            lifetime,
+            takeover_epoch: forwarder.takeover_epoch(),
+            forwarder,
+        }
+    }
+}
+
 pub(crate) struct Baseline {
     pub(crate) display: DisplayId,
-    pub(crate) still: UserStill,
+    pub(crate) lifetime: (DisplayKind, u64),
     /// The loan's windows that were physically on `display`.
-    pub(crate) windows: Vec<(WindowTarget, Location)>,
+    pub(crate) windows: Vec<Watched>,
+}
+
+pub(crate) struct Watched {
+    pub(crate) target: WindowTarget,
+    pub(crate) before: Location,
+    /// The window's record on the display before the input. None for one the
+    /// display did not own, which is never moved.
+    pub(crate) record: Option<u64>,
+    pub(crate) permit: Permit,
 }
 
 impl Baseline {
     /// Read it before the first real input event. None for direct input,
-    /// which works on the user's own windows. Blocking.
-    pub(crate) fn read(display: DisplayId, plan: &Plan) -> Option<Self> {
+    /// which works on the user's own windows, and for a display that ended.
+    /// Blocking.
+    pub(crate) fn read(request: u64, stage: Option<&Stage>, plan: &Plan) -> Option<Self> {
+        let stage = stage?;
         let targets = gesture_windows(plan)?;
         let still = UserStill::capture();
-        let owners = windows::recorded_owners_snapshot();
-        let windows = watched(
-            &targets,
-            |target| owners.get(&target.window_id) == Some(&display),
-            ax::host_window_target,
-        )
-        .into_iter()
-        .filter(|&target| windows::physically_on_display(display, target))
-        .map(|target| (target, Location::read(target)))
-        .collect();
+        let (display, lifetime) = (stage.display, stage.lifetime);
+        let record = |t: WindowTarget| windows::record_serial(display, lifetime.1, t.window_id);
+        let windows = watched(&targets, |t| record(t).is_some(), ax::host_window_target)
+            .into_iter()
+            .filter(|&target| windows::physically_on_display(display, target))
+            .map(|target| Watched {
+                target,
+                before: Location::read(target),
+                record: record(target),
+                permit: Permit::begin(still, stage, target.window_id, request),
+            })
+            .collect();
         Some(Self {
             display,
-            still,
+            lifetime,
             windows,
         })
     }

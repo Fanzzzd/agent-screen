@@ -214,6 +214,9 @@ impl ObserverToken {
 /// How many of the user's events were noted. Strictly monotonic; never resets.
 static USER_INPUT_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Every event of the user's, those `USER_INPUT_SEQ` leaves out included.
+static USER_ACTIVITY_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Microseconds on a monotonic clock that starts at the first call, never 0.
 pub(super) fn now_us() -> u64 {
     static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -229,14 +232,18 @@ pub(super) fn now_us() -> u64 {
 
 /// Update idle timestamp without advancing `USER_INPUT_SEQ`, used while
 /// `armed_hold` is locked so Auto's idle clock sees attempted user input
-/// without aborting an active Keyboard Borrow or pointer return.
+/// without aborting an active Keyboard Borrow or pointer return. It ends
+/// `UserStill::holds`.
 pub(crate) fn note_user_activity() {
     OBSERVER.record_input(now_us());
+    USER_ACTIVITY_SEQ.fetch_add(1, Ordering::SeqCst);
+    #[cfg(test)]
+    ACTIVITY_HERE.with(|n| n.set(n.get() + 1));
 }
 
 /// Record a user input event and advance `USER_INPUT_SEQ`.
 pub(crate) fn note_user_input() {
-    OBSERVER.record_input(now_us());
+    note_user_activity();
     USER_INPUT_SEQ.fetch_add(1, Ordering::SeqCst);
     #[cfg(test)]
     NOTED_HERE.with(|n| n.set(n.get() + 1));
@@ -246,6 +253,7 @@ pub(crate) fn note_user_input() {
 thread_local! {
     /// Notes made on this thread: tests run side by side and share the count.
     static NOTED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ACTIVITY_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// How many events the calling test's thread noted.
@@ -254,11 +262,23 @@ pub(crate) fn noted_here() -> u64 {
     NOTED_HERE.with(std::cell::Cell::get)
 }
 
+/// How many events the calling test's thread noted, locked input included.
+#[cfg(test)]
+pub(crate) fn activity_here() -> u64 {
+    ACTIVITY_HERE.with(std::cell::Cell::get)
+}
+
 /// How many of the user's events were noted so far. A Keyboard Borrow
 /// compares two readings: any difference is the user's touch, whatever
 /// Agent Screen posted meanwhile.
 pub(crate) fn user_input_seq() -> u64 {
     USER_INPUT_SEQ.load(Ordering::SeqCst)
+}
+
+/// How many of the user's events came so far, counting those an input lock
+/// kept from their apps.
+pub(super) fn user_activity_seq() -> u64 {
+    USER_ACTIVITY_SEQ.load(Ordering::SeqCst)
 }
 
 /// The observer's current continuous-watching token, or None when it is not
@@ -284,6 +304,7 @@ pub(crate) fn observer_token() -> Option<ObserverToken> {
 pub(crate) struct UserStill {
     pub(super) token: Option<ObserverToken>,
     pub(super) input_seq: u64,
+    pub(super) activity_seq: u64,
     pub(super) emergency_seq: u64,
 }
 
@@ -292,23 +313,25 @@ impl UserStill {
     pub(crate) fn capture() -> Self {
         Self {
             input_seq: user_input_seq(),
+            activity_seq: user_activity_seq(),
             emergency_seq: crate::mac::armed_hold::emergency_seq(),
             token: observer_token(),
         }
     }
 
     /// Whether no input, observer outage or emergency unlock came since
-    /// `capture`. Makes a WindowServer call.
+    /// `capture`. Input an input lock swallowed counts. Makes a WindowServer call.
     pub(crate) fn holds(&self) -> bool {
         self.holds_with(
             observer_token,
             user_input_seq,
+            user_activity_seq,
             crate::mac::armed_hold::emergency_seq,
         )
     }
 
     /// Whether no input or observer outage came since `capture`, an
-    /// emergency unlock aside. Makes a WindowServer call.
+    /// emergency unlock and input during an input lock aside. Makes a WindowServer call.
     pub(super) fn untouched(&self) -> bool {
         self.untouched_with(observer_token, user_input_seq)
     }
@@ -317,9 +340,12 @@ impl UserStill {
         &self,
         token: impl FnOnce() -> Option<ObserverToken>,
         input_seq: impl FnOnce() -> u64,
+        activity_seq: impl FnOnce() -> u64,
         emergency_seq: impl FnOnce() -> u64,
     ) -> bool {
-        self.untouched_with(token, input_seq) && self.emergency_seq == emergency_seq()
+        self.untouched_with(token, input_seq)
+            && self.activity_seq == activity_seq()
+            && self.emergency_seq == emergency_seq()
     }
 
     fn untouched_with(

@@ -3,6 +3,13 @@ use crate::model::{DisplayId, EndReason};
 use gpui::Context;
 
 impl Core {
+    /// The live display a loan's real input is about to go to.
+    pub(crate) fn loan_stage(&mut self, id: DisplayId) -> Option<crate::loan::Stage> {
+        let d = self.displays.get(id).filter(|d| d.is_live())?;
+        let lifetime = (d.kind, d.lifetime);
+        Some(crate::loan::Stage::new(id, lifetime, self.forwarder(id)))
+    }
+
     /// The user picked an Autonomy Mode, in Settings or the menu: Ask or
     /// Auto at once, YOLO from the confirmation only (ADR 0025).
     pub(crate) fn choose_autonomy(

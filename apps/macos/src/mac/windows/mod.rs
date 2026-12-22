@@ -18,15 +18,15 @@ pub(crate) use lanes::{
     times_returned, try_in_window_lane, write_frame_unless_returned,
 };
 pub(crate) use placement::{keep_inside, keep_inside_window_if, place_if, place_returning};
-#[cfg(test)]
-pub(crate) use presence::physically_occupied_displays;
 pub(crate) use presence::{
     counts, counts_and_physical, filter_on_display, forget_seen, has_record_serial,
     held_off_screen, menus_after_input, menus_on, on_display, on_user_display,
-    online_display_areas, physical_display_of, physically_on_display, presence,
+    online_display_areas, physical_display_of, physically_on_display, presence, record_serial,
     record_serials_handle, recorded_owner, recorded_owners_handle, recorded_owners_snapshot,
     seen_on, space_eligible_handle, space_eligible_owner, window_presence,
 };
+#[cfg(test)]
+pub(crate) use presence::{physically_occupied_displays, settled_serial};
 pub(crate) use presence::{unheld_handle, unheld_lifetime};
 pub(crate) use recovery::{Recovered, app_state, recover_if};
 pub(crate) use restore::{PutBackError, put_back};

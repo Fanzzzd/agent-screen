@@ -589,13 +589,9 @@ impl Shell {
             _ => None,
         };
         // The user allowed this very request on its card (ADR 0032).
-        let user_allowed = self
-            .core
-            .read(cx)
-            .input_queue
-            .queue
-            .request(id)
-            .is_some_and(|r| r.each && r.approved);
+        let queue = &self.core.read(cx).input_queue.queue;
+        let user_allowed = queue.request(id).is_some_and(|r| r.each && r.approved);
+        let stage = self.core.update(cx, |core, _| core.loan_stage(display));
         cx.spawn(async move |this, cx| {
             let (outcome, popup, baseline) = cx
                 .background_executor()
@@ -614,7 +610,7 @@ impl Shell {
                         Ok(turns) => turns,
                         Err(outcome) => return (outcome, None, None),
                     };
-                    let baseline = crate::loan::Baseline::read(display, &plan);
+                    let baseline = crate::loan::Baseline::read(id, stage.as_ref(), &plan);
                     let run = || {
                         let before = clicks.map(|pid| (pid, crate::mac::popups::before()));
                         let outcome = crate::loan::execute(display, plan, auth, user_allowed);

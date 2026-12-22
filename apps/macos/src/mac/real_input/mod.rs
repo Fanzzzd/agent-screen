@@ -32,6 +32,8 @@ pub(crate) use direct::{
 };
 pub(crate) use gestures::{Checks, click_at, drag};
 #[cfg(test)]
+pub(crate) use observer::activity_here;
+#[cfg(test)]
 pub(crate) use observer::{observer_user_idle, user_event};
 pub(crate) use restore::{
     Saved, come_forward, cursor_location, debug_forward, restore, restore_by_mode, save,
