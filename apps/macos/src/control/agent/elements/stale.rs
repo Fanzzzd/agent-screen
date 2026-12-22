@@ -3,19 +3,13 @@
 use crate::control::off;
 use crate::control::server::ControlError;
 use crate::core::Core;
-use crate::mac::ax;
-use crate::model::{DisplayId, WindowId, WindowTarget};
-use crate::numbers::{Live, Numbers, Stale};
-use agent_screen_model::direct_input::element_operation_token;
-use agent_screen_model::real_click;
+use crate::mac::ax::{self, Unfit};
+use crate::mac::input::{Admit, Forwarder};
+use crate::model::{DisplayId, WindowTarget};
+use crate::numbers::{Delivery, Live, Numbers, Sent, Stale, Traffic};
 use gpui::{AsyncApp, Entity};
-
-/// An element the agent named, with how it looked when the call began.
-pub(in crate::control::agent) struct Numbered {
-    pub(in crate::control::agent) number: usize,
-    pub(in crate::control::agent) element: ax::Element,
-    pub(in crate::control::agent) live: Live,
-}
+use parking_lot::Mutex;
+use std::sync::Arc;
 
 const UNANSWERED: &str = "the app didn't answer accessibility in time; it may be busy. Nothing was done; try again shortly";
 
@@ -29,106 +23,206 @@ pub(in crate::control::agent) fn lookup_numbered<T: Clone + Eq + std::hash::Hash
     })
 }
 
-/// Whether the same call already waits in the Input Queue, or ran from it
-/// and nobody read how it ended. The call then answers for that request
-/// rather than act again, so what its own input changed doesn't refuse it.
-pub(super) fn asked_before(
-    core: &Core,
-    connection: u64,
-    id: DisplayId,
-    window: WindowId,
-    index: i64,
-    action: &str,
-    value: Option<&str>,
-) -> bool {
-    let Ok(owner) = core.input_queue.owner(id, connection) else {
-        return false;
-    };
-    let Ok(number) = usize::try_from(index) else {
-        return false;
-    };
-    let direct = element_operation_token(id, window, action, number as u64, value);
-    let right_click = (action == "right_click")
-        .then(|| core.elements.get(&(id, window))?.frame(number))
-        .flatten()
-        .map(|frame| real_click::operation(window, frame.mid(), RIGHT_CLICK, 0));
-    [Some(direct), right_click].into_iter().flatten().any(|op| {
-        core.input_queue
-            .queue
-            .retry_of(&owner, &op, false)
-            .is_some()
-    })
-}
-
-const RIGHT_CLICK: real_click::Click = real_click::Click {
-    button: real_click::Button::Right,
-    count: 1,
-};
-
 /// The element under a number, if it still is what the agent saw there.
-/// A call that `joins` its own earlier request takes the element as it is.
 pub(super) async fn numbered_element(
     core: &Entity<Core>,
     id: DisplayId,
     target: WindowTarget,
     index: i64,
-    joins: bool,
     cx: &mut AsyncApp,
-) -> Result<Numbered, ControlError> {
+) -> Result<ax::Named, ControlError> {
     let found = core.read_with(cx, |c, _| {
         c.elements
             .get(&(id, target.window_id))
             .filter(|n| n.issued(0))
-            .map(|n| lookup_numbered(n, index))
+            .map(|n| {
+                let (found, issued) = lookup_numbered(n, index);
+                let stamp = found.as_ref().and_then(|(n2, _)| n.stamp(*n2)).cloned();
+                (found, stamp, issued)
+            })
     });
-    let (number, element) = match found {
+    let (number, element, stamp) = match found {
         None => {
             return Err(ControlError::invalid(
                 "call get_window_state for this window first",
             ));
         }
-        Some((None, true)) => return Err(gone(index)),
-        Some((None, false)) => {
+        Some((None, _, true)) => return Err(gone(index)),
+        Some((None, _, false)) => {
             return Err(ControlError::not_found(format!(
                 "no element {index}; call get_window_state again"
             )));
         }
-        Some((Some(found), _)) => found,
+        Some((Some((number, _)), None, _)) => return Err(stale(number, Stale::Unseen)),
+        Some((Some((number, element)), Some(stamp), _)) => (number, element, stamp),
     };
-    let live = live_element(core, id, target, number, &element, joins, cx).await?;
-    Ok(Numbered {
-        number,
-        element,
-        live,
-    })
-}
-
-/// How a numbered element looks now, if it still is what the agent saw or
-/// the call `joins` its own earlier request.
-pub(super) async fn live_element(
-    core: &Entity<Core>,
-    id: DisplayId,
-    target: WindowTarget,
-    number: usize,
-    element: &ax::Element,
-    joins: bool,
-    cx: &mut AsyncApp,
-) -> Result<Live, ControlError> {
-    let item = ax::Sendable(element.clone());
-    let live = match off(cx, move || ax::belongs(item.get(), target, true)).await {
+    let named = ax::Named::new(number, element, target, stamp);
+    let asked = named.clone();
+    let live = match off(cx, move || ax::belongs(asked.element(), target, true)).await {
         ax::Belongs::Here(live) => live,
-        ax::Belongs::Gone => return Err(gone(number)),
-        ax::Belongs::Unanswered => return Err(ControlError::failed(UNANSWERED)),
+        found => {
+            return Err(named
+                .judge(found)
+                .map_or_else(|why| unfit(number, why), |_| gone(number)));
+        }
     };
-    if joins {
-        return Ok(live);
-    }
+    // Through the window's numbers, which learn its title from it.
     core.update(cx, |c, _| {
         c.numbers(id, target.window_id)
             .check(number, &live.face, live.title.as_deref())
     })
     .map_err(|why| stale(number, why))?;
-    Ok(live)
+    Ok(named)
+}
+
+/// The last look at a numbered element, taken where its action goes out:
+/// after every wait for a release, an App Turn or the user. It says no once
+/// the element may show another view, and once the user took over, even
+/// when they handed the display back since.
+#[derive(Clone)]
+pub(in crate::control::agent) struct Gate {
+    named: ax::Named,
+    /// Where a click goes out.
+    at: Option<(f64, f64)>,
+    display: DisplayId,
+    action: Arc<str>,
+    forwarder: Forwarder,
+    epoch: u64,
+    traffic: Traffic,
+    /// From the look that let navigating input out until the call is over.
+    going: Arc<Mutex<Option<Delivery>>>,
+    refused: Arc<Mutex<Option<ControlError>>>,
+}
+
+impl Gate {
+    /// `epoch` is the forwarder's Takeover epoch as the call began.
+    pub(in crate::control::agent) fn new(
+        named: ax::Named,
+        display: DisplayId,
+        action: &str,
+        forwarder: Forwarder,
+        epoch: u64,
+        traffic: Traffic,
+    ) -> Self {
+        Self {
+            named,
+            at: None,
+            display,
+            action: action.into(),
+            forwarder,
+            epoch,
+            traffic,
+            going: Arc::default(),
+            refused: Arc::default(),
+        }
+    }
+
+    pub(in crate::control::agent) fn forwarder(&self) -> &Forwarder {
+        &self.forwarder
+    }
+
+    pub(in crate::control::agent) fn named(&self) -> &ax::Named {
+        &self.named
+    }
+
+    /// The same gate for a click at `at`, which the element must still hold.
+    pub(in crate::control::agent) fn at(&self, at: (f64, f64)) -> Self {
+        Self {
+            at: Some(at),
+            ..self.clone()
+        }
+    }
+
+    /// Whether the action may go out now. Asks the app, off the main thread.
+    pub(in crate::control::agent) fn open(&self) -> bool {
+        self.open_if(|| self.named.look(self.at).map(|_| ()))
+    }
+
+    /// Whether the user took over since the call began, even when they
+    /// handed the display back since.
+    pub(in crate::control::agent) fn taken(&self) -> bool {
+        self.forwarder.agent_stopped() || self.forwarder.takeover_epoch() != self.epoch
+    }
+
+    fn navigates(&self) -> bool {
+        let face = self.named.stamp().face();
+        let sent = Sent::of_action(&self.action, face, None);
+        self.at.is_some() || sent == Some(Sent::Navigate)
+    }
+
+    fn open_if(&self, look: impl FnOnce() -> Result<(), Unfit>) -> bool {
+        self.going.lock().take();
+        let why = if self.taken() {
+            Some(self.taken_over())
+        } else {
+            match look() {
+                Err(why) => Some(unfit(self.named.number(), why)),
+                Ok(()) => self.taken().then(|| self.taken_over()),
+            }
+        };
+        let open = why.is_none();
+        if open && self.navigates() {
+            *self.going.lock() = Some(self.traffic.begin());
+        }
+        *self.refused.lock() = why;
+        open
+    }
+
+    /// Whether the edit that already went in may be confirmed: its own
+    /// change of the window's title doesn't count.
+    pub(in crate::control::agent) fn still_edits(&self) -> bool {
+        let looked = ax::belongs(self.named.element(), self.named.window(), true);
+        let ax::Belongs::Here(live) = looked else {
+            return false;
+        };
+        let live = Live {
+            title: None,
+            ..live
+        };
+        !self.taken() && self.named.judge(ax::Belongs::Here(live)).is_ok()
+    }
+
+    pub(in crate::control::agent) fn admit(&self) -> Admit {
+        let gate = self.clone();
+        Box::new(move || gate.open())
+    }
+
+    /// Why the last look held the action back, if it did: nothing went out.
+    pub(in crate::control::agent) fn refused(&self) -> Option<ControlError> {
+        self.refused.lock().clone()
+    }
+
+    pub(in crate::control::agent) fn check(&self) -> Result<(), ControlError> {
+        self.refused().map_or(Ok(()), Err)
+    }
+
+    fn taken_over(&self) -> ControlError {
+        ControlError::takeover(format!(
+            "the user took over display {} during {}, and nothing was sent. Call wait_for_control to wait until they hand it back.",
+            self.display, self.action
+        ))
+        .with_sent(false)
+    }
+}
+
+pub(in crate::control::agent) fn unfit(number: usize, why: Unfit) -> ControlError {
+    match why {
+        Unfit::Stale(why) => stale(number, why),
+        Unfit::Gone => gone(number).with_sent(false),
+        Unfit::Moved => ControlError::with_code(
+            "stale_element",
+            format!(
+                "element {number} moved away from the point while its click waited. Nothing was done. Call get_window_state again and use the numbers it gives."
+            ),
+        )
+        .with_sent(false),
+        Unfit::Unanswered => ControlError::failed(UNANSWERED).with_sent(false),
+    }
+}
+
+/// A loan refused an action because its element was stale: nothing was sent.
+pub(in crate::control::agent) fn stale_loan(message: impl Into<String>) -> ControlError {
+    ControlError::with_code("stale_element", message).with_sent(false)
 }
 
 fn gone(number: impl std::fmt::Display) -> ControlError {
@@ -137,7 +231,7 @@ fn gone(number: impl std::fmt::Display) -> ControlError {
     ))
 }
 
-fn stale(number: usize, why: Stale) -> ControlError {
+pub(in crate::control::agent) fn stale(number: usize, why: Stale) -> ControlError {
     ControlError::with_code(
         "stale_element",
         format!(
@@ -178,6 +272,21 @@ pub(super) async fn read_root(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_screen_model::takeover_end::Takeover;
+
+    fn gate(display: DisplayId, action: &str) -> (Numbers<&'static str>, Gate) {
+        let traffic = Traffic::default();
+        let (numbers, named) = ax::chat_field(&traffic);
+        let forwarder = Forwarder::for_display(display);
+        let epoch = forwarder.takeover_epoch();
+        let gate = Gate::new(named, display, action, forwarder, epoch, traffic);
+        (numbers, gate)
+    }
+
+    /// The app still shows the same field under the same title.
+    fn same_look(gate: &Gate) -> bool {
+        gate.open_if(|| gate.named.judge(ax::chat_field_here()).map(|_| ()))
+    }
 
     #[test]
     fn a_stale_element_says_nothing_was_sent() {
@@ -189,5 +298,78 @@ mod tests {
             assert!(error.message.contains(why.reason()));
             assert!(error.message.contains("get_window_state"));
         }
+        assert_eq!(unfit(4, Unfit::Moved).code, "stale_element");
+        for why in [Unfit::Gone, Unfit::Moved, Unfit::Unanswered] {
+            assert_eq!(unfit(4, why).sent, Some(false), "{why:?}");
+        }
+    }
+
+    #[test]
+    fn navigation_while_an_action_waits_holds_it_back() {
+        futures::executor::block_on(async {
+            let (mut numbers, gate) = gate(83, "set_value");
+            assert!(same_look(&gate));
+            let (resume, wait) = std::sync::mpsc::channel();
+            gate.forwarder.after(move || wait.recv().unwrap());
+            let mut action = std::pin::pin!(async {
+                gate.forwarder
+                    .prepare_click::<ControlError>(false)
+                    .await
+                    .ok();
+                same_look(&gate)
+            });
+            assert!(futures::poll!(&mut action).is_pending());
+            numbers.sent(Sent::Navigate);
+            resume.send(()).unwrap();
+            assert!(!action.await);
+            let error = gate.check().unwrap_err();
+            assert_eq!((error.code, error.sent), ("stale_element", Some(false)));
+        });
+    }
+
+    #[test]
+    fn a_handback_while_an_action_waits_does_not_let_it_go_on() {
+        let (_numbers, gate) = gate(84, "set_value");
+        let takeover = |on, epoch| gate.forwarder.takeover(Takeover { on, epoch });
+        takeover(true, 1);
+        assert!(!same_look(&gate));
+        assert_eq!(gate.check().unwrap_err().code, "takeover");
+        takeover(false, 2);
+        assert!(!same_look(&gate));
+        let error = gate.check().unwrap_err();
+        assert_eq!((error.code, error.sent), ("takeover", Some(false)));
+    }
+
+    #[test]
+    fn a_takeover_while_the_app_is_asked_holds_the_action_back() {
+        let (_numbers, gate) = gate(85, "set_value");
+        assert!(!gate.open_if(|| {
+            gate.forwarder.takeover(Takeover { on: true, epoch: 1 });
+            Ok(())
+        }));
+    }
+
+    #[test]
+    fn nothing_acts_on_the_view_an_admitted_press_may_leave() {
+        let (_numbers, press) = gate(87, "press");
+        let other = press.named.clone();
+        assert!(same_look(&press));
+        assert_eq!(other.stamp().still(), Err(Stale::Input));
+        // Its own delivery doesn't hold back the click that stands in for it.
+        assert!(press.at((1.0, 1.0)).open_if(|| {
+            let still = other.stamp().still();
+            still.map_err(Unfit::Stale)
+        }));
+        drop(press);
+        assert_eq!(other.stamp().still(), Ok(()));
+    }
+
+    #[test]
+    fn a_click_that_waited_needs_its_element_at_the_point() {
+        let (_numbers, gate) = gate(86, "set_value");
+        assert!(!gate.open_if(|| Err(Unfit::Moved)));
+        assert_eq!(gate.check().unwrap_err().code, "stale_element");
+        assert!(gate.open_if(|| Ok(())));
+        assert!(gate.check().is_ok());
     }
 }

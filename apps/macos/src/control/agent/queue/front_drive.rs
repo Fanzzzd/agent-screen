@@ -330,6 +330,20 @@ impl Drive<'_> {
         age: u64,
         cx: &mut AsyncApp,
     ) -> Step {
+        let named = match front.element.map(crate::loan::stashed_element) {
+            Some(None) => {
+                call_turn.end(self.core, cx);
+                let expired = ControlError::failed(crate::loan::EXPIRED_ELEMENT).with_sent(false);
+                return Step::Done(settle(
+                    self.core,
+                    self.request,
+                    self.background,
+                    Err(expired),
+                    cx,
+                ));
+            }
+            named => named.flatten(),
+        };
         let params = front.params.as_object().cloned().unwrap_or_default();
         // A posted click or key makes the agent's window the app's
         // key window. The user's window gets that back after, with
@@ -345,6 +359,7 @@ impl Drive<'_> {
             self.connection,
             front.method,
             &Args::new(&params),
+            named,
             cx,
         )
         .await;

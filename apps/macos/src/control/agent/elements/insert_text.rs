@@ -1,6 +1,7 @@
 //! `insert_text` on an element: a write to `AXSelectedText` confirmed by
 //! reading the value back.
 
+use super::stale::Gate;
 use crate::control::server::ControlError;
 use crate::mac::ax;
 use crate::model::DisplayId;
@@ -134,43 +135,40 @@ impl InFlightAxRead {
 }
 
 /// Writes `value` over the selection and reads it back, off the main thread.
-pub(super) fn attempt_insert(
-    e: &ax::Element,
-    stopped: &crate::mac::input::Forwarder,
-    value: &str,
-) -> InsertAttempt {
-    if stopped.agent_stopped() {
+pub(super) fn attempt_insert(gate: &Gate, value: &str) -> InsertAttempt {
+    let e = gate.named().element();
+    if gate.taken() {
         return InsertAttempt::StoppedBeforeWrite;
     }
     let mut reader = InFlightAxRead::new(e);
     let baseline_deadline = Instant::now() + Duration::from_millis(200);
     let (before, before_selection) =
-        reader.read_with_selection(baseline_deadline, true, &|| stopped.agent_stopped());
-    if stopped.agent_stopped() {
+        reader.read_with_selection(baseline_deadline, true, &|| gate.taken());
+    if gate.taken() {
         return InsertAttempt::StoppedBeforeWrite;
     }
     let secure = ax::is_secure_field(e);
     if !ax::settable(e, "AXSelectedText") {
         return InsertAttempt::Refused;
     }
-    if stopped.agent_stopped() {
+    if gate.taken() {
         return InsertAttempt::StoppedBeforeWrite;
     }
-    // Use `set_attribute_result_if` so Takeover during the App Turn
-    // wait aborts before touching Accessibility, while uncertain
+    // Use `set_attribute_result_if` so a Takeover or another view during
+    // the App Turn wait aborts before touching Accessibility, while uncertain
     // errors/timeouts still run readback and never report success
     // without positive text confirmation.
     let write_confirmed = match ax::set_attribute_result_if(
         e,
         "AXSelectedText",
         &objc2_core_foundation::CFString::from_str(value),
-        || !stopped.agent_stopped(),
+        || gate.open(),
     ) {
-        None if stopped.agent_stopped() => return InsertAttempt::StoppedBeforeWrite,
+        None if gate.taken() => return InsertAttempt::StoppedBeforeWrite,
         None | Some(ax::Action::NotTaken) => return InsertAttempt::Refused,
         Some(ax::Action::Done) => true,
         Some(ax::Action::Unsure(_)) => {
-            if stopped.agent_stopped() {
+            if gate.taken() {
                 return InsertAttempt::Polled(crate::control::values::InsertOutcome::Stopped);
             }
             false
@@ -187,10 +185,10 @@ pub(super) fn attempt_insert(
         value,
         secure,
         write_confirmed,
-        |_budget| reader.read(readback_deadline, &|| stopped.agent_stopped()),
+        |_budget| reader.read(readback_deadline, &|| gate.taken()),
         std::thread::sleep,
         || started.elapsed(),
-        || stopped.agent_stopped(),
+        || gate.taken(),
     );
     InsertAttempt::Polled(outcome)
 }
@@ -198,7 +196,7 @@ pub(super) fn attempt_insert(
 /// What a finished attempt means for the agent.
 pub(super) fn insert_verdict(
     attempt: &InsertAttempt,
-    forwarder: &crate::mac::input::Forwarder,
+    gate: &Gate,
     id: DisplayId,
 ) -> Result<(), ControlError> {
     use crate::control::values::InsertOutcome;
@@ -219,7 +217,7 @@ pub(super) fn insert_verdict(
             | InsertOutcome::ChangedOther
             | InsertOutcome::TimedOut
             | InsertOutcome::WriteUncertain,
-        ) if forwarder.agent_stopped() => return Err(stopped_after()),
+        ) if gate.taken() => return Err(stopped_after()),
         InsertAttempt::Polled(InsertOutcome::Applied) => {}
         InsertAttempt::Polled(InsertOutcome::ChangedOther) => {
             return Err(ControlError::failed(

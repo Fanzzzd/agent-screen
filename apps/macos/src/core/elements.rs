@@ -4,8 +4,8 @@ use super::Core;
 use crate::loan::Report;
 use crate::mac::ax;
 use crate::model::{DisplayId, WindowId};
-use crate::numbers::{Numbers, Sent};
-use agent_screen_model::input_queue::{Direct, DirectAction, Plan};
+use crate::numbers::{Delivery, Numbers, Sent, Traffic};
+use agent_screen_model::input_queue::Plan;
 use rustc_hash::FxHashMap;
 use std::hash::Hash;
 
@@ -13,7 +13,28 @@ type Windows<E> = FxHashMap<(DisplayId, WindowId), Numbers<E>>;
 
 impl Core {
     pub(crate) fn numbers(&mut self, id: DisplayId, window: WindowId) -> &mut Numbers<ax::Element> {
-        self.elements.entry((id, window)).or_default()
+        let traffic = self.traffic.entry(id).or_default();
+        self.elements
+            .entry((id, window))
+            .or_insert_with(|| Numbers::on(traffic))
+    }
+
+    /// Input that may show another view is about to go out to display `id`.
+    /// Until the delivery is dropped, after `note_sent`, no number read on
+    /// the display vouches for its view.
+    pub(crate) fn navigating(&mut self, id: DisplayId) -> Delivery {
+        self.traffic(id).begin()
+    }
+
+    /// As [`Self::navigating`], for a loan that runs `plan`. One on a named
+    /// element always holds a delivery, which its element allows for.
+    pub(crate) fn navigating_loan(&mut self, id: DisplayId, plan: &Plan) -> Option<Delivery> {
+        let navigates = !matches!(plan.sent(), None | Some(Sent::Scroll));
+        (navigates || plan.on_element()).then(|| self.navigating(id))
+    }
+
+    pub(crate) fn traffic(&mut self, id: DisplayId) -> Traffic {
+        self.traffic.entry(id).or_default().clone()
     }
 
     /// Input went out to display `id`, or may have. `hit` is the window a
@@ -22,8 +43,7 @@ impl Core {
         note_sent(&mut self.elements, id, what, hit);
     }
 
-    /// A loan is over, and `sent` says whether any input went out. An edit
-    /// that failed may still have changed the window's title.
+    /// A loan is over, and `sent` says whether any input went out.
     pub(crate) fn loan_reported(&mut self, id: DisplayId, report: Report, sent: bool) {
         if let Some(what) = report.sent.filter(|_| sent) {
             self.note_sent(id, what, report.hit);
@@ -31,33 +51,6 @@ impl Core {
         if let Some((window, title)) = report.edited {
             self.numbers(id, window).edited(title.as_deref());
         }
-    }
-
-    /// Whether a plan acts on an element that input since the agent asked
-    /// may have moved to another view.
-    pub(crate) fn stale_plan(&mut self, id: DisplayId, plan: &Plan) -> bool {
-        let Plan::Direct(Direct {
-            action:
-                DirectAction::Element {
-                    token,
-                    window,
-                    element,
-                    ..
-                },
-            ..
-        }) = plan
-        else {
-            return false;
-        };
-        // A token gone means the loan refuses it with its own reason.
-        let Some(face) = crate::loan::direct_element_face(*token) else {
-            return false;
-        };
-        usize::try_from(*element).is_ok_and(|n| {
-            self.numbers(id, window.window_id)
-                .check(n, &face, None)
-                .is_err()
-        })
     }
 
     /// `window` left display `id`, where the agent's numbers were read.

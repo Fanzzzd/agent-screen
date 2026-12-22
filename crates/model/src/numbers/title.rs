@@ -4,29 +4,59 @@
 use crate::prelude::*;
 
 /// `title` without unread badges, clocks, percentages, spinners and
-/// unsaved marks. Emoji stay: chats are named with them.
+/// unsaved marks. Every other symbol is part of a name.
 pub(super) fn plain(title: &str) -> String {
-    let words: String = title
-        .chars()
-        .filter(|c| !invisible(*c) && !glyph(*c))
-        .collect();
-    let mut words: Vec<&str> = words
-        .split_whitespace()
-        .filter(|w| !matches!(*w, "|" | "/" | "-" | "\\" | "*"))
-        .collect();
-    // A name made of symbols alone.
+    let title: String = title.chars().filter(|c| !invisible(*c)).collect();
+    let mut words: Vec<&str> = title.split_whitespace().collect();
+    let leading = words
+        .iter()
+        .take_while(|w| status(w) || unbadged(w).is_empty())
+        .count();
+    words.drain(..leading);
+    // A name made of such marks alone.
     if words.is_empty() {
         return title.trim().to_string();
     }
-    words.retain(|w| !meter(w));
-    if let Some(first) = words.first_mut() {
-        *first = unbadged(first.trim_start_matches(['*', '!']));
+    while words.len() > 1 && words.last().is_some_and(|w| unsaved(w)) {
+        words.pop();
     }
-    if let Some(last) = words.last_mut() {
-        *last = last.trim_end_matches('*');
+    // Before the app's name, as in "notes.txt * - Editor".
+    let mut kept: Vec<&str> = Vec::with_capacity(words.len());
+    for (n, word) in words.iter().enumerate() {
+        let marks = unsaved(word) && words.get(n + 1).is_some_and(|next| dash(next));
+        if !marks && !meter(word) {
+            kept.push(word);
+        }
     }
-    words.retain(|w| !w.is_empty());
-    words.join(" ")
+    if let Some(first) = kept.first_mut() {
+        *first = unbadged(first.trim_start_matches(UNSAVED));
+    }
+    if let Some(last) = kept.last_mut() {
+        *last = last.trim_end_matches(UNSAVED);
+    }
+    kept.retain(|w| !w.is_empty());
+    kept.join(" ")
+}
+
+/// The marks editors put on a title with unsaved changes.
+const UNSAVED: [char; 3] = ['*', '\u{25CF}', '\u{2022}'];
+
+fn unsaved(word: &str) -> bool {
+    word.chars().all(|c| UNSAVED.contains(&c))
+}
+
+fn dash(word: &str) -> bool {
+    matches!(word, "-" | "\u{2013}" | "\u{2014}")
+}
+
+/// A word that shows status only where it begins a title: an unsaved or
+/// attention mark, or a spinner's frame.
+fn status(word: &str) -> bool {
+    unsaved(word)
+        || matches!(word, "!" | "|" | "/" | "-" | "\\" | "\u{2733}")
+        || word.chars().all(|c| {
+            matches!(c, '\u{2800}'..='\u{28FF}' | '\u{25D0}'..='\u{25D3}' | '\u{25F4}'..='\u{25F7}')
+        })
 }
 
 /// Direction marks, joiners and variation selectors, which apps wrap
@@ -40,22 +70,6 @@ pub(super) fn invisible(c: char) -> bool {
             | '\u{FE0E}'
             | '\u{FE0F}'
             | '\u{FEFF}'
-    )
-}
-
-/// Bullets, arrows, dingbats, shapes and braille, which draw status and
-/// spinners.
-fn glyph(c: char) -> bool {
-    matches!(
-        c,
-        '\u{00B7}'
-            | '\u{2022}'
-            | '\u{2023}'
-            | '\u{2219}'
-            | '\u{2190}'..='\u{21FF}'
-            | '\u{2300}'..='\u{23FF}'
-            | '\u{2500}'..='\u{28FF}'
-            | '\u{2B00}'..='\u{2BFF}'
     )
 }
 
@@ -103,7 +117,12 @@ mod tests {
             ("notes.txt *", "notes.txt"),
             ("! Slack", "* Slack"),
             ("⠋ build", "⠙ build"),
-            ("✳ Claude", "✻ Claude"),
+            ("✳ Claude", "⠐ Claude"),
+            ("◐ build", "◓ build"),
+            ("main.rs • - Editor", "main.rs - Editor"),
+            ("notes.txt * — Kate", "notes.txt — Kate"),
+            ("●main.rs", "main.rs"),
+            ("✳\u{FE0F} Claude", "Claude"),
             ("| build", "\\ build"),
             ("Export 45%", "Export 46.5%"),
             ("Recording 0:59", "Recording 10:00"),
@@ -122,7 +141,20 @@ mod tests {
             ("report (1).pdf", "report (2).pdf"),
             ("Project (3)", "Project (4)"),
             ("Team 🎉", "Team 🚀"),
+            ("Team ❤️", "Team ⭐"),
             ("★", "☆"),
+            ("Team ★", "Team ☆"),
+            ("Team ★", "Team"),
+            ("★ Team", "☆ Team"),
+            ("Team ▲", "Team ▼"),
+            ("Team →", "Team ←"),
+            ("Team ✻", "Team ✽"),
+            ("Team ◐", "Team ◓"),
+            ("Team ○", "Team ●"),
+            ("Red ■ Team", "Red □ Team"),
+            ("Alice · Bob", "Alice Bob"),
+            ("Alice • Bob", "Alice Bob"),
+            ("C - Sharp", "C Sharp"),
             ("Room 101", "Room 102"),
             ("localhost:3000", "localhost:4000"),
             ("项目群", "测试群"),

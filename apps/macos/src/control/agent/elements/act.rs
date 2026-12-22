@@ -4,7 +4,7 @@ use super::super::input::keyboard::app_busy;
 use super::super::input::mouse::prepare_error;
 use super::super::input::{show_pointer, stopped_input};
 use super::insert_text;
-use super::stale::{Numbered, live_element};
+use super::stale::Gate;
 use super::values_adapter::AxValues;
 use super::{element_center, unreachable_center};
 use crate::control::server::ControlError;
@@ -97,22 +97,21 @@ pub(in crate::control::agent) async fn act(
     window: WindowTarget,
     action: &str,
     opens_menu: bool,
-    numbered: &Numbered,
+    gate: &Gate,
     value: Option<String>,
-    forwarder: Forwarder,
     cx: &mut AsyncApp,
 ) -> Result<Option<String>, ControlError> {
     let bounds = cg::display_bounds(id);
-    let element = &numbered.element;
+    let element = gate.named().element();
     let mut act = Act {
         core,
         id,
         window,
         action,
         opens_menu,
-        numbered,
+        gate,
         element,
-        forwarder,
+        forwarder: gate.forwarder().clone(),
         center: None,
     };
     if act.forwarder.agent_stopped() {
@@ -149,16 +148,20 @@ pub(in crate::control::agent) async fn act(
             let mut access = AxValues {
                 secure: false,
                 started: Instant::now(),
+                ran: false,
                 core,
                 element,
                 window,
+                gate,
                 forwarder: act.forwarder.clone(),
                 bounds,
                 id,
                 cx,
             };
             let set = crate::control::values::set_value(&mut access, id, &value).await;
-            act.edited(cx).await;
+            let ran = access.ran;
+            act.edited(ran, cx).await;
+            gate.check()?;
             note = set?;
         }
         "insert_text" => {
@@ -166,23 +169,22 @@ pub(in crate::control::agent) async fn act(
                 value.ok_or_else(|| ControlError::invalid("value is required for insert_text"))?;
             // Replacing the selection through accessibility is a paste that
             // needs no focus and no pasteboard.
-            let stopped = act.forwarder.clone();
-            let item = ax::Sendable(element.clone());
-            let attempt = off(cx, move || {
-                insert_text::attempt_insert(item.get(), &stopped, &value)
-            })
-            .await;
-            act.edited(cx).await;
-            insert_text::insert_verdict(&attempt, &act.forwarder, id)?;
+            let last_look = gate.clone();
+            let attempt = off(cx, move || insert_text::attempt_insert(&last_look, &value)).await;
+            let ran = matches!(attempt, insert_text::InsertAttempt::Polled(_));
+            act.edited(ran, cx).await;
+            gate.check()?;
+            insert_text::insert_verdict(&attempt, gate, id)?;
         }
         "increment" | "decrement" => {
-            let stepped = act.step(cx).await;
-            act.edited(cx).await;
-            stepped?;
+            act.step(cx).await?;
         }
         "scroll_into_view" => {
             let scrolled = act.perform("AXScrollToVisible", cx).await;
-            act.sent(cx);
+            gate.check()?;
+            if !matches!(scrolled, Ok(false)) {
+                act.sent(cx);
+            }
             if !scrolled? {
                 return Err(ControlError::failed("the element cannot scroll into view"));
             }
@@ -198,7 +200,8 @@ struct Act<'a> {
     window: WindowTarget,
     action: &'a str,
     opens_menu: bool,
-    numbered: &'a Numbered,
+    /// Asked as each input goes out.
+    gate: &'a Gate,
     element: &'a ax::Element,
     forwarder: Forwarder,
     /// The element's center, when it is on the display.
@@ -222,15 +225,18 @@ impl Act<'_> {
 
     /// The action went out through accessibility, or may have.
     fn sent(&self, cx: &mut AsyncApp) {
-        if let Some(what) = Sent::of_action(self.action, &self.numbered.live.face, None) {
+        if let Some(what) = Sent::of_action(self.action, self.gate.named().stamp().face(), None) {
             self.core
                 .update(cx, |c, _| c.note_sent(self.id, what, None));
         }
     }
 
-    /// An edit is over, and may have changed the window's title even where
-    /// it failed.
-    async fn edited(&self, cx: &mut AsyncApp) {
+    /// An edit is over, and changed the window's title only if it `ran`, or
+    /// may have: another title otherwise names another view.
+    async fn edited(&self, ran: bool, cx: &mut AsyncApp) {
+        if !ran {
+            return;
+        }
         let window = self.window;
         let title = off(cx, move || ax::window_title(window)).await;
         self.core.update(cx, |c, _| {
@@ -240,30 +246,32 @@ impl Act<'_> {
     }
 
     async fn perform(&self, name: &'static str, cx: &mut AsyncApp) -> Result<bool, ControlError> {
-        if self.forwarder.agent_stopped() {
+        if self.gate.taken() {
             return Err(self.stopped_before());
         }
         if let Some(c) = self.center {
             show_pointer(self.core, self.id, c, true, cx);
         }
-        let stop_check = self.forwarder.clone();
+        let gate = self.gate.clone();
         let pid = self.window.pid;
         let opens_menu = self.opens_menu;
         let item = ax::Sendable(self.element.clone());
         let done = off(cx, move || {
-            if stop_check.agent_stopped() {
+            if gate.taken() {
                 return false;
             }
             ax::try_action_if(item.get(), name, || {
-                if opens_menu && !stop_check.agent_stopped() {
+                let open = gate.open();
+                if opens_menu && open {
                     crate::mac::menu_guard::before_menu(pid);
                 }
-                !stop_check.agent_stopped()
+                open && !gate.taken()
             })
             .unwrap_or(false)
         })
         .await;
-        if self.forwarder.agent_stopped() {
+        self.gate.check()?;
+        if self.gate.taken() {
             return Err(if done {
                 self.stopped_after()
             } else {
@@ -280,14 +288,17 @@ impl Act<'_> {
         cx: &mut AsyncApp,
     ) -> Result<(), ControlError> {
         let (id, forwarder) = (self.id, &self.forwarder);
-        if forwarder.agent_stopped() {
+        if self.gate.taken() {
             return Err(stopped_input(id, "the click", false));
         }
-        let epoch = forwarder.takeover_epoch();
         let (c, own) = resolve_click(forwarder, async {
             let window = self.window;
-            let number = self.numbered.number;
-            live_element(self.core, id, window, number, self.element, false, cx).await?;
+            let gate = self.gate.clone();
+            off(cx, move || {
+                gate.open();
+                gate.check()
+            })
+            .await?;
             let item = ax::Sendable(self.element.clone());
             let frame = off(cx, move || ax::frame(item.get())).await;
             let bounds = cg::display_bounds(id);
@@ -298,7 +309,7 @@ impl Act<'_> {
         .await
         .map_err(|error| prepare_error(self.core, error, cx))?;
         shared_app::posted_press_allowed(c, "click", cx).await?;
-        if forwarder.agent_stopped() || forwarder.takeover_epoch() != epoch {
+        if self.gate.taken() {
             return Err(stopped_input(id, "the click", false));
         }
         show_pointer(self.core, id, c, true, cx);
@@ -311,6 +322,7 @@ impl Act<'_> {
                 Some(own),
                 true,
                 None,
+                Some(self.gate.at(c).admit()),
             )
             .await;
         if let Some(hit) = clicked.hit {
@@ -320,6 +332,9 @@ impl Act<'_> {
         }
         if clicked.stopped {
             return Err(stopped_input(id, "the click", clicked.hit.is_some()));
+        }
+        if clicked.hit.is_none() {
+            self.gate.check()?;
         }
         if clicked.hit.is_none()
             && let Some(busy) = app_busy(self.core, forwarder, cx).await
@@ -367,7 +382,9 @@ impl Act<'_> {
             ElementPress::Ax => {
                 // A press the app didn't confirm may have run too, but the
                 // click that stands in for it needs the element as it was.
-                let pressed = match self.perform("AXPress", cx).await {
+                let performed = self.perform("AXPress", cx).await;
+                self.gate.check()?;
+                let pressed = match performed {
                     Ok(false) => self.click(Button::Left, 1, cx).await,
                     pressed => pressed.map(|_| ()),
                 };
@@ -391,7 +408,8 @@ impl Act<'_> {
         answer: Option<ax::Action>,
         refused: impl FnOnce(&Option<ax::Action>) -> ControlError,
     ) -> Result<(), ControlError> {
-        let stopped = self.forwarder.agent_stopped();
+        self.gate.check()?;
+        let stopped = self.gate.taken();
         match answer {
             Some(ax::Action::Done) if !stopped => Ok(()),
             Some(ax::Action::Done) => Err(self.stopped_after()),
@@ -402,20 +420,20 @@ impl Act<'_> {
     }
 
     async fn focus(&self, cx: &mut AsyncApp) -> Result<(), ControlError> {
-        if self.forwarder.agent_stopped() {
+        if self.gate.taken() {
             return Err(self.stopped_before());
         }
-        let stop_check = self.forwarder.clone();
+        let gate = self.gate.clone();
         let item = ax::Sendable(self.element.clone());
         let focused = off(cx, move || {
-            if stop_check.agent_stopped() {
+            if gate.taken() {
                 return None;
             }
             ax::set_attribute_result_if(
                 item.get(),
                 "AXFocused",
                 objc2_core_foundation::CFBoolean::new(true),
-                || !stop_check.agent_stopped(),
+                || gate.open(),
             )
         })
         .await;
@@ -428,7 +446,7 @@ impl Act<'_> {
     }
 
     async fn step(&self, cx: &mut AsyncApp) -> Result<(), ControlError> {
-        if self.forwarder.agent_stopped() {
+        if self.gate.taken() {
             return Err(self.stopped_before());
         }
         let name = if self.action == "increment" {
@@ -436,15 +454,17 @@ impl Act<'_> {
         } else {
             "AXDecrement"
         };
-        let stop_check = self.forwarder.clone();
+        let gate = self.gate.clone();
         let item = ax::Sendable(self.element.clone());
         let answer = off(cx, move || {
-            if stop_check.agent_stopped() {
+            if gate.taken() {
                 return None;
             }
-            ax::action_result_if(item.get(), name, || !stop_check.agent_stopped())
+            ax::action_result_if(item.get(), name, || gate.open())
         })
         .await;
+        let ran = matches!(answer, Some(ax::Action::Done | ax::Action::Unsure(_)));
+        self.edited(ran, cx).await;
         self.written(answer, |_| {
             ControlError::failed(format!(
                 "Accessibility did not confirm {}. The control may not support it, or the app may have acted before its response timed out. Inspect the current value before retrying; no fallback click was sent.",

@@ -6,6 +6,7 @@ mod focus;
 mod guarded;
 mod menu_path;
 mod menus;
+mod named;
 mod placement;
 #[cfg(test)]
 mod tests;
@@ -39,6 +40,9 @@ pub(crate) use menus::{
     NewWindow, cancel_menu_at, dock_app_at, menu_items, press_menu_item_at, press_new_window_with,
     press_reopen_item,
 };
+pub(crate) use named::{Named, Unfit};
+#[cfg(test)]
+pub(crate) use named::{chat_field, chat_field_here};
 pub(crate) use placement::{
     MoveAllOutcome, MoveError, ReparkMoveError, element_return_size, lock_shield_error_message,
     move_all_into_if, move_element_into_if, move_into, move_into_if, move_selected_into_if,

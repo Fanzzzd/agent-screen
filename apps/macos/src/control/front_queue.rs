@@ -14,6 +14,7 @@ use super::agent::{Args, Drive, Step, display, own_windows, target, wire};
 use super::off;
 use super::server::{ControlError, Reply};
 use crate::core::Core;
+use crate::mac::ax;
 use crate::model::DisplayId;
 use agent_screen_mcp::protocol::ControlMethod;
 use agent_screen_model::input_queue::{Front, FrontMethod, Look};
@@ -87,14 +88,15 @@ pub(super) fn operation(method: ControlMethod, p: &Args<'_>) -> String {
 /// front app refused it before anything was sent, as it is. Else the
 /// action is queued, and this waits for it to run. `operation` names the
 /// call a retry repeats, when it isn't `method` with `p`, as for an
-/// element action that waits as a click (`rejoin`).
+/// element action that waits as a click (`rejoin`), and its element, which
+/// the click looks at again as it goes out.
 pub(super) async fn queue_if_blocked(
     core: &Entity<Core>,
     connection: u64,
     method: FrontMethod,
     p: &Args<'_>,
     first: Reply,
-    operation: Option<String>,
+    asked: Option<(String, ax::Named)>,
     cx: &mut AsyncApp,
 ) -> Reply {
     let control = ControlMethod::from_front_method(method);
@@ -135,18 +137,23 @@ pub(super) async fn queue_if_blocked(
         FrontMethod::Type | FrontMethod::Key => None,
     };
     let params = wire::front_queue_params(p);
-    let operation = operation.unwrap_or_else(|| self::operation(control, p));
     let (call_purpose, call_expect) = wire::turn_intent_arg(p)?;
+    let (operation, named) = match asked {
+        Some((operation, named)) => (operation, Some(named)),
+        None => (operation(control, p), None),
+    };
     let reason = format!(
         "{} in {app} once the user's window there no longer has focus",
         control.front_queue_verb()
     );
+    let element = named.map(crate::loan::stash_direct_element);
     let front = Front {
         method,
         params,
         pid,
         app,
         look,
+        element,
     };
     let request = core
         .update(cx, |c, cx| {
@@ -160,6 +167,11 @@ pub(super) async fn queue_if_blocked(
                     c.input_queue
                         .set_intent(&owner, req_id, purpose.as_deref(), expect_secs);
                 }
+            }
+            let unsent = element.filter(|_| result.is_err());
+            let retired = c.input_queue.drain_retired_element_tokens();
+            for token in retired.into_iter().chain(unsent) {
+                crate::loan::release_direct_element(token);
             }
             cx.notify();
             result

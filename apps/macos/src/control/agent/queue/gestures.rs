@@ -1,6 +1,7 @@
 //! Queues gestures that need the user’s pointer.
 
 use super::super::displays::lifetime::ended_during_lifetime_in;
+use super::super::elements::stale::{stale, stale_loan};
 use super::super::input::drag_route::modifier_bits;
 use super::super::input::popups::{Aimed, aimed_at, forget_shown, popup_closed};
 use super::super::input::show_pointer;
@@ -23,8 +24,9 @@ use crate::control::off;
 use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
 use crate::mac::input::Button;
-use crate::mac::{app, cg, windows};
+use crate::mac::{app, ax, cg, windows};
 use crate::model::{DEFAULT_SIZE, DisplayId, Rect, WindowTarget, shot_scale};
+use agent_screen_model::input_queue::{Owner, Plan, RequestId};
 use agent_screen_model::menu_press::MenuPath;
 use agent_screen_model::open_menu::{AIM_GONE, AIM_GONE_AFTER_PRESS};
 use agent_screen_model::real_click;
@@ -109,7 +111,7 @@ pub(in crate::control::agent) async fn queued_drag(
                 &owner,
                 operation,
                 reason,
-                plan.map(agent_screen_model::input_queue::Plan::Drag),
+                plan.map(Plan::Drag),
                 purpose.as_deref(),
                 expect_secs,
                 cx,
@@ -178,7 +180,9 @@ pub(in crate::control::agent) fn real_click_button(button: Button) -> real_click
 /// A click with the user's real pointer, once they allow it (ADR 0013,
 /// "Clicks"). The agent asks after a background click visibly had no
 /// effect; nothing goes out on the background route while the request is
-/// outstanding, so the click never runs twice.
+/// outstanding, so the click never runs twice. A click on a `named`
+/// element waits as that element's, and goes out only while it still is
+/// what the agent saw.
 #[expect(
     clippy::too_many_arguments,
     reason = "queued click threads display, session, window target, and click parameters"
@@ -192,6 +196,7 @@ pub(in crate::control::agent) async fn queued_click(
     click: real_click::Click,
     modifiers: crate::keychord::Modifiers,
     aim: Option<Aimed>,
+    named: Option<ax::Named>,
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Reply {
@@ -208,16 +213,19 @@ pub(in crate::control::agent) async fn queued_click(
             "the element's window is no longer at its center. Nothing was sent. Call get_window_state again",
         ));
     }
-    let area = plan.area;
-    let target = plan.target;
-    let (x, y) = real_click::display_point(at, area);
+    let (x, y) = real_click::display_point(at, plan.area);
     let verb = click_verb_label(click.verb());
     let reason = format!(
         "{verb} at ({x}, {y}) in {} with the user's pointer",
         plan.app
     );
-    let operation = real_click::operation(target.window_id, at, click, modifier_bits(modifiers));
-    let token = operation.clone();
+    let operation = match &named {
+        Some(named) => {
+            let element = u64::try_from(named.number()).unwrap_or(u64::MAX);
+            real_click::element_operation(id, named.window().window_id, element, click)
+        }
+        None => real_click::operation(plan.target.window_id, at, click, modifier_bits(modifiers)),
+    };
     let (purpose, expect_secs) = super::super::wire::turn_intent_arg(p)?;
     let (owner, request) = core.update(cx, |c, cx| {
         if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
@@ -227,8 +235,14 @@ pub(in crate::control::agent) async fn queued_click(
             .input_queue
             .owner(id, connection)
             .map_err(ControlError::invalid)?;
+        if let Some(named) = &named {
+            let still = named.stamp().still();
+            still.map_err(|why| stale(named.number(), why))?;
+        }
+        let token = named.map(crate::loan::stash_direct_element);
         let plan = agent_screen_model::input_queue::Click {
             asked_ms: c.input_queue.now(),
+            named: token,
             ..plan
         };
         let request = submit_with_intent(
@@ -237,32 +251,64 @@ pub(in crate::control::agent) async fn queued_click(
             &owner,
             operation,
             reason,
-            Some(agent_screen_model::input_queue::Plan::Click(plan)),
+            Some(Plan::Click(plan)),
             purpose.as_deref(),
             expect_secs,
             cx,
         )
+        .inspect_err(|_| {
+            if let Some(token) = token {
+                crate::loan::release_direct_element(token);
+            }
+        })
         .map_err(ControlError::invalid)?;
+        for retired in c.input_queue.drain_retired_element_tokens() {
+            crate::loan::release_direct_element(retired);
+        }
         Ok((owner, request))
     })?;
-    let state = wait_submitted_request(core, connection, id, &owner, request, cx).await?;
+    submitted_click(core, connection, id, (&owner, request), aim, p, cx).await
+}
+
+/// Waits for click `request` and says what came of it: of a new one, or of
+/// one the same call asked for before.
+pub(in crate::control::agent) async fn submitted_click(
+    core: &Entity<Core>,
+    connection: u64,
+    id: DisplayId,
+    (owner, request): (&Owner, RequestId),
+    aim: Option<Aimed>,
+    p: &Args<'_>,
+    cx: &mut AsyncApp,
+) -> Reply {
+    let (asked, operation) = core
+        .read_with(cx, |c, _| {
+            let Some(Plan::Click(click)) = c.input_queue.plan(request) else {
+                return None;
+            };
+            let operation = c.input_queue.queue.request(request)?.operation.clone();
+            Some((click.clone(), operation))
+        })
+        .ok_or_else(|| {
+            ControlError::failed("this click's request is over and cleared; take a screenshot to see whether it ran before you ask again")
+        })?;
+    let (at, click, target) = (asked.at, asked.click, asked.target);
+    let (x, y) = real_click::display_point(at, asked.area);
+    let verb = click_verb_label(click.verb());
+    let state = wait_submitted_request(core, connection, id, owner, request, cx).await?;
     let r = &state["requests"][0];
     let ran = click_ran(r, &state, verb, (x, y))?;
     // The session is done with the user's pointer unless it has more
     // waiting: the approval ends and their pointer and app come back.
     let changed = r["failure"].as_str() == Some(real_click::CONTENT_CHANGED);
     let (waited, refusals, popup) = core.update(cx, |c, cx| {
-        let asked = match c.input_queue.plan(request) {
-            Some(agent_screen_model::input_queue::Plan::Click(click)) => click.asked_ms,
-            _ => c.input_queue.now(),
-        };
-        let waited = real_click::waited_seconds(asked, c.input_queue.now());
+        let waited = real_click::waited_seconds(asked.asked_ms, c.input_queue.now());
         let refusals = c
             .input_queue
-            .content_changed(&owner, changed.then_some(token.as_str()));
+            .content_changed(owner, changed.then_some(operation.as_str()));
         // Read before the request is forgotten.
         let popup = c.input_queue.popup_of(request);
-        c.input_queue.loan_done(&owner, request);
+        c.input_queue.loan_done(owner, request);
         cx.notify();
         (waited, refusals, popup)
     });
@@ -295,6 +341,7 @@ pub(in crate::control::agent) async fn queued_click(
             return Err(popup_closed(id, p));
         }
         Some(AIM_GONE_AFTER_PRESS) => forget_shown(id),
+        Some(why @ crate::loan::STALE_ELEMENT) => return Err(stale_loan(why)),
         _ => {}
     }
     if changed {
@@ -386,10 +433,9 @@ async fn click_plan(
         // Chromium and Electron publish their pages' elements only once
         // asked.
         if hit.menu.is_none() {
-            crate::mac::ax::ensure_web_tree(target);
+            ax::ensure_web_tree(target);
         }
-        let (element, framed) =
-            crate::mac::ax::target_at(ax_pid, at, std::time::Duration::from_secs(1), true);
+        let (element, framed) = ax::target_at(ax_pid, at, std::time::Duration::from_secs(1), true);
         let region = real_click::look_region(at, area, hit_frame, framed);
         (region, crate::mac::screenshot::samples(id, region), element)
     })
@@ -423,6 +469,7 @@ async fn click_plan(
         region,
         look,
         element: element.map(Box::new),
+        named: None,
         asked_ms: 0,
         aim: aim.map(|aim| aim.window),
     })
@@ -530,7 +577,7 @@ pub(in crate::control::agent) async fn queued_menu_press(
                 &owner,
                 operation,
                 reason,
-                Some(agent_screen_model::input_queue::Plan::MenuItem(item)),
+                Some(Plan::MenuItem(item)),
                 purpose.as_deref(),
                 expect_secs,
                 cx,

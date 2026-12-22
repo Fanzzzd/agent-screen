@@ -1,6 +1,7 @@
 use super::focus_guard::{FocusGuard, check_around, check_focus};
 use super::{Beside, ControlError, PICKED, Picked, ax, beside, blocked, names, off, unverified};
 use crate::core::Core;
+use crate::mac::input::Admit;
 use crate::mac::shared_app::Hit;
 use crate::model::{DisplayId, DisplayKind, WindowTarget};
 use agent_screen_model::shared_app::{
@@ -28,6 +29,7 @@ pub(crate) async fn click(
     count: i64,
     modifiers: bool,
     forwarder: &crate::mac::input::Forwarder,
+    admit: Option<Admit>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let n = names(b);
@@ -54,6 +56,7 @@ pub(crate) async fn click(
         why,
         Some(b),
         forwarder,
+        admit,
         cx,
     )
     .await
@@ -77,6 +80,7 @@ pub(crate) async fn click_unverified(
     count: i64,
     modifiers: bool,
     forwarder: &crate::mac::input::Forwarder,
+    admit: Option<Admit>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let why = unverified(target, "click");
@@ -88,12 +92,16 @@ pub(crate) async fn click_unverified(
             ),
         ));
     }
-    press_at(core, id, initial, point, target, why, None, forwarder, cx).await
+    press_at(
+        core, id, initial, point, target, why, None, forwarder, admit, cx,
+    )
+    .await
 }
 
 /// A click at `point` in `target`'s window through accessibility: a press,
 /// or a field picked for type. `why` says why nothing is posted, `check`
-/// is the user's window to keep focused.
+/// is the user's window to keep focused. `admit` has the last word on the
+/// press.
 #[expect(
     clippy::too_many_arguments,
     reason = "press_at threads core, display, target, coordinates, and focus-guard state"
@@ -107,6 +115,7 @@ async fn press_at(
     why: String,
     check: Option<Beside>,
     forwarder: &crate::mac::input::Forwarder,
+    admit: Option<Admit>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let live_flag = core.update(cx, |c, _| {
@@ -135,7 +144,7 @@ async fn press_at(
         Picked1::Answer(answer) => return Ok(answer),
         Picked1::Press(label, element) => (label, element),
     };
-    click.press(&label, element, check, cx).await
+    click.press(&label, element, check, admit, cx).await
 }
 
 fn takeover_after(id: DisplayId) -> ControlError {
@@ -299,6 +308,7 @@ impl PointerClick<'_> {
         label: &str,
         element: ax::Sendable,
         check: Option<Beside>,
+        admit: Option<Admit>,
         cx: &mut AsyncApp,
     ) -> Result<Value, ControlError> {
         let (core, id, initial, target, why, forwarder) = (
@@ -345,6 +355,9 @@ impl PointerClick<'_> {
             let mut guard = None;
             let pressed = ax::action_result_if(element.get(), "AXPress", || {
                 if !live_check.load(Ordering::Acquire) || stop_check.agent_stopped() {
+                    return false;
+                }
+                if admit.is_some_and(|admit| !admit()) {
                     return false;
                 }
                 guard = check.map(FocusGuard::capture);

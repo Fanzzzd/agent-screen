@@ -174,7 +174,7 @@ A user window the user took back or answered Keep for. No Autonomy Mode takes it
 _Avoid_: excluded window, pinned, locked
 
 **Element Number**:
-The number `get_window_state` gives an element, never used again for another. It is stale once the element, its window's title or later input says the element may show another view, as when a chat app reuses one text field for every conversation. An agent acts only on what it saw, so a stale number is refused.
+The number `get_window_state` gives an element, never used again for another in the same window. It is stale once the element, its window's title or later input says the element may show another view, as when a chat app reuses one text field for every conversation. An agent acts only on what it saw, so a stale number is refused.
 _Avoid_: element id, index
 
 **App Note** (应用笔记):

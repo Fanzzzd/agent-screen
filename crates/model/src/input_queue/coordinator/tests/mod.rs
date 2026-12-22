@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering;
 
 mod app;
 mod approvals;
+mod elements;
 mod execution;
 mod protected_apps;
 mod sent;
@@ -206,6 +207,7 @@ fn front(method: FrontMethod, params: Value, pid: i32, app: &str) -> Front {
         pid,
         app: app.into(),
         look: None,
+        element: None,
     }
 }
 
@@ -243,6 +245,7 @@ fn click_plan(target: i32, menu: Option<i32>, ax_pid: i32, action: &str, app: &s
         region: Rect::new(0.0, 0.0, 4.0, 4.0),
         look: vec![0; 48],
         element: None,
+        named: None,
         asked_ms: 0,
         aim: None,
     })

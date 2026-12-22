@@ -18,7 +18,6 @@ use crate::mac::armed_hold::LoanGate;
 use crate::mac::real_input::{self, Outcome};
 use crate::mac::{app_turn, ax, cg, input};
 use crate::model::{DisplayId, Rect, WindowTarget};
-use crate::numbers::{Face, Live};
 use actions::{execute_click, execute_drag, execute_menu_item};
 use agent_screen_model::app_turn::What;
 use agent_screen_model::direct_input::EndpointPids;
@@ -28,31 +27,37 @@ use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-static DIRECT_ELEMENTS: Mutex<BTreeMap<u64, Stashed>> = Mutex::new(BTreeMap::new());
+static DIRECT_ELEMENTS: Mutex<BTreeMap<u64, ax::Named>> = Mutex::new(BTreeMap::new());
 static NEXT_DIRECT_ELEMENT: AtomicU64 = AtomicU64::new(1);
 
 /// Why a loan leaves an element alone that no longer is what the agent saw.
 pub(crate) const STALE_ELEMENT: &str = "the element or its window changed while the action waited, so it may belong to another view; call get_window_state again";
 
-/// An element waiting for its turn, with how it looked to the agent.
-struct Stashed {
-    element: ax::Sendable,
-    live: Live,
+pub(crate) const EXPIRED_ELEMENT: &str =
+    "the element reference expired while waiting; call get_window_state again";
+
+/// Why a loan leaves an element alone, for its receipt.
+fn unfit(why: ax::Unfit) -> &'static str {
+    match why {
+        ax::Unfit::Stale(_) | ax::Unfit::Moved => STALE_ELEMENT,
+        ax::Unfit::Gone => "the element is no longer in this window; call get_window_state again",
+        ax::Unfit::Unanswered => {
+            "the app didn't answer accessibility in time; it may be busy, so try again shortly"
+        }
+    }
 }
 
-/// Stash an AX element so an OS-free `DirectAction::Element` plan can carry
-/// its numeric token through `InputQueue` without linking macOS AX types.
-pub(crate) fn stash_direct_element(element: ax::Element, live: Live) -> u64 {
+/// Stash the element an agent named, so an OS-free request in the
+/// `InputQueue` can carry its numeric token.
+pub(crate) fn stash_direct_element(element: ax::Named) -> u64 {
     let token = NEXT_DIRECT_ELEMENT.fetch_add(1, Ordering::Relaxed);
-    let mut map = DIRECT_ELEMENTS.lock();
-    map.insert(
-        token,
-        Stashed {
-            element: ax::Sendable(element),
-            live,
-        },
-    );
+    DIRECT_ELEMENTS.lock().insert(token, element);
     token
+}
+
+/// The element of a request that may still wait after it.
+pub(crate) fn stashed_element(token: u64) -> Option<ax::Named> {
+    DIRECT_ELEMENTS.lock().get(&token).cloned()
 }
 
 /// Drop a stashed AX element when its queued request is retired or fails to
@@ -61,16 +66,9 @@ pub(crate) fn release_direct_element(token: u64) {
     DIRECT_ELEMENTS.lock().remove(&token);
 }
 
-/// How a stashed element looked to the agent.
-pub(crate) fn direct_element_face(token: u64) -> Option<Face> {
-    DIRECT_ELEMENTS
-        .lock()
-        .get(&token)
-        .map(|s| s.live.face.clone())
-}
-
-fn take_direct_element(token: u64) -> Option<Stashed> {
-    DIRECT_ELEMENTS.lock().remove(&token)
+fn take_direct_element(token: u64) -> Option<ax::Named> {
+    let named = DIRECT_ELEMENTS.lock().remove(&token);
+    named.map(ax::Named::delivering)
 }
 
 /// Resolve both process IDs (window host + optional hosted remote view panel)

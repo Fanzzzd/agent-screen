@@ -250,6 +250,66 @@ fn a_click_that_kept_a_field_during_a_walk_still_does() {
 }
 
 #[test]
+fn a_walk_from_before_a_return_borrows_nothing_from_a_newer_one() {
+    let mut numbers = chat();
+    let older = numbers.epoch();
+    numbers.sent(Sent::Navigate);
+    let newer = numbers.epoch();
+    numbers.saw(&shown(), Some("Alice"), newer);
+    assert_eq!(stale(&mut numbers, "Alice"), []);
+    // A click between the two ends keeps the field for the newer walk only.
+    for click in [false, true] {
+        if click {
+            numbers.saw(&shown(), Some("Alice"), newer);
+            numbers.sent(Sent::Click(FIELD.mid()));
+        }
+        numbers.saw(&shown(), Some("Alice"), older);
+        assert_eq!(
+            stale(&mut numbers, "Alice"),
+            all(&[SEND, LINK, MENU], Stale::Input),
+            "{click}"
+        );
+    }
+}
+
+#[test]
+fn two_clicks_that_kept_a_field_during_a_walk_still_do() {
+    let mut numbers = chat();
+    let at = numbers.epoch();
+    numbers.sent(Sent::Click(FIELD.mid()));
+    numbers.sent(Sent::Click(FIELD.mid()));
+    numbers.saw(&shown(), Some("Alice"), at);
+    assert_eq!(
+        stale(&mut numbers, "Alice"),
+        all(&[INPUT, SEND, LINK, MENU], Stale::Input)
+    );
+}
+
+#[test]
+fn nothing_vouches_for_a_view_while_navigating_input_goes_out() {
+    let traffic = Traffic::default();
+    let mut numbers = Numbers::on(&traffic);
+    read(&mut numbers, "Alice");
+    let asked = stamp(&numbers, INPUT);
+    let during = all(&[SEND, LINK, MENU], Stale::Input);
+    let (first, second) = (traffic.begin(), traffic.begin());
+    drop(second);
+    assert_eq!(stale(&mut numbers, "Alice"), during);
+    assert_eq!(asked.still(), Err(Stale::Input));
+    read(&mut numbers, "Alice");
+    assert_eq!(stale(&mut numbers, "Alice"), during);
+    // The action whose own delivery it is hears of any other one.
+    assert_eq!(asked.clone().delivering().still(), Ok(()));
+    let other = traffic.begin();
+    assert_eq!(asked.clone().delivering().still(), Err(Stale::Input));
+    drop(other);
+    // Refused before any of it went out, it changed nothing.
+    drop(first);
+    assert_eq!(stale(&mut numbers, "Alice"), []);
+    assert_eq!(asked.still(), Ok(()));
+}
+
+#[test]
 fn an_epoch_of_forgotten_numbers_is_not_the_future() {
     let mut old = chat();
     for _ in 0..5 {
@@ -335,18 +395,76 @@ fn a_press_navigates_unless_its_control_stays_in_the_view() {
     assert_eq!(tab.press(), Some(Sent::Navigate));
 }
 
+fn stamp(numbers: &Numbers<usize>, n: usize) -> Stamp {
+    numbers.stamp(n).expect("seen").clone()
+}
+
+fn live(n: usize, title: &str) -> Live {
+    Live {
+        face: shown()[n].1.clone(),
+        title: Some(title.into()),
+    }
+}
+
 #[test]
-fn a_queued_action_matches_its_element_and_title() {
-    let live = |role: &str, label: &str, title: Option<&str>| Live {
-        face: face(role, label),
-        title: title.map(Into::into),
+fn a_waiting_action_compares_its_element_and_title() {
+    let numbers = chat();
+    let asked = stamp(&numbers, INPUT);
+    assert_eq!(asked.check(&live(INPUT, "(1) Alice")), Ok(()));
+    assert_eq!(asked.check(&live(INPUT, "Bob")), Err(Stale::View));
+    let other = Live {
+        face: face("AXTextArea", "Search"),
+        title: Some("Alice".into()),
     };
-    let asked = live("AXTextArea", "Message", Some("Alice"));
-    assert!(asked.matches(&live("AXTextArea", "Message", Some("(1) Alice"))));
-    assert!(!asked.matches(&live("AXTextArea", "Message", Some("Bob"))));
-    assert!(!asked.matches(&live("AXTextArea", "Search", Some("Alice"))));
-    let menu = live("AXMenuItem", "Copy", Some("Alice"));
-    assert!(menu.matches(&live("AXMenuItem", "Copy", Some("Bob"))));
+    assert_eq!(asked.check(&other), Err(Stale::Face));
+    assert_eq!(stamp(&numbers, MENU).check(&live(MENU, "Bob")), Ok(()));
+}
+
+#[test]
+fn a_later_read_does_not_vouch_for_an_action_that_waits() {
+    let mut numbers = chat();
+    let asked = stamp(&numbers, INPUT);
+    let button = stamp(&numbers, SEND);
+    numbers.sent(Sent::Navigate);
+    read(&mut numbers, "Alice");
+    // The same text area with the same title and label, in another chat.
+    assert_eq!(numbers.check(INPUT, &live(INPUT, "").face, None), Ok(()));
+    assert_eq!(asked.check(&live(INPUT, "Alice")), Err(Stale::Input));
+    assert_eq!(asked.still(), Err(Stale::Input));
+    assert_eq!(button.check(&live(SEND, "Alice")), Ok(()));
+    assert_eq!(stamp(&numbers, INPUT).check(&live(INPUT, "Alice")), Ok(()));
+}
+
+#[test]
+fn a_waiting_action_hears_of_a_title_that_changed_back() {
+    let mut numbers = chat();
+    let asked = stamp(&numbers, INPUT);
+    read(&mut numbers, "Bob");
+    read(&mut numbers, "Alice");
+    assert_eq!(asked.check(&live(INPUT, "Alice")), Err(Stale::View));
+}
+
+#[test]
+fn a_waiting_action_is_stale_once_its_window_or_display_is_gone() {
+    let mut numbers = chat();
+    let asked = stamp(&numbers, SEND);
+    numbers.left();
+    read(&mut numbers, "Alice");
+    assert_eq!(asked.still(), Err(Stale::View));
+    let asked = stamp(&numbers, SEND);
+    assert_eq!(asked.still(), Ok(()));
+    drop(numbers);
+    assert_eq!(asked.still(), Err(Stale::View));
+}
+
+#[test]
+fn a_title_first_read_after_the_element_names_its_view() {
+    let mut numbers = Numbers::default();
+    let at = numbers.epoch();
+    numbers.refresh((0..CHAT.len()).collect(), true);
+    numbers.saw(&shown(), None, at);
+    assert_eq!(stale(&mut numbers, "Alice"), []);
+    assert_eq!(stale(&mut numbers, "Bob"), all(&[MENU], Stale::View));
 }
 
 #[test]

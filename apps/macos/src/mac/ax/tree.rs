@@ -161,8 +161,9 @@ pub(crate) fn page(target: WindowTarget) -> Page {
 pub(crate) struct Snapshot {
     pub tree: String,
     pub elements: Vec<Element>,
-    /// Each element's face and global frame.
-    pub faces: Vec<(Face, Option<Rect>)>,
+    /// Each element's face, None where the app failed to answer for it, and
+    /// global frame.
+    pub faces: Vec<(Option<Face>, Option<Rect>)>,
     /// The window's title as the walk began.
     pub title: Option<String>,
     pub completeness: Completeness,
@@ -179,7 +180,7 @@ impl Snapshot {
         numbers
             .iter()
             .zip(&self.faces)
-            .map(|(n, (face, frame))| (*n, face.clone(), *frame))
+            .filter_map(|(n, (face, frame))| Some((*n, face.clone()?, *frame)))
             .collect()
     }
 }
@@ -269,7 +270,7 @@ pub(crate) fn snapshot(
                 continue;
             }
         };
-        let Some(face) = face_from([&values[0], &values[1], &values[2], &values[3]]) else {
+        let Ok(Some(face)) = face_from([&values[0], &values[1], &values[2], &values[3]]) else {
             walker.partial_read = true;
             continue;
         };
@@ -284,7 +285,7 @@ pub(crate) fn snapshot(
             walker.elements.len()
         ));
         walker.elements.push(item);
-        walker.faces.push((face, None));
+        walker.faces.push((Some(face), None));
     }
     let mut truncation = read.truncation;
     if walker.partial_read {
@@ -325,7 +326,7 @@ struct TreeWalker {
     scale: f64,
     lines: Vec<String>,
     elements: Vec<Element>,
-    faces: Vec<(Face, Option<Rect>)>,
+    faces: Vec<(Option<Face>, Option<Rect>)>,
     partial_read: bool,
 }
 
@@ -421,7 +422,8 @@ impl TreeWalker {
                 // SAFETY: `element` is a live reference, so the pointer is non-null and valid; `retain` takes its own reference.
                 .push(unsafe { CFRetained::retain(NonNull::from(element)) });
             let face = face_from([&values[0], &values[1], &values[2], &values[3]]);
-            self.faces.push((face.unwrap_or_default(), frame));
+            self.partial_read |= face.is_err();
+            self.faces.push((face.ok().flatten(), frame));
         }
         Some(agent_screen_model::tree::Branch { named, children })
     }

@@ -1,7 +1,7 @@
 use super::status::peer_label;
 use super::{
-    Direct, DirectAction, Front, FrontMethod, InputQueue, OPERATION_CHARS, Outcome, Plan,
-    REASON_CHARS, WAITING_LINE_MS, compact_front_operation, compact_front_operation_owned,
+    Front, FrontMethod, InputQueue, OPERATION_CHARS, Outcome, Plan, REASON_CHARS, WAITING_LINE_MS,
+    compact_front_operation, compact_front_operation_owned,
 };
 use crate::front_hold;
 use crate::input_queue::{EnqueueError, Owner, RequestId, Status};
@@ -47,7 +47,7 @@ impl InputQueue {
         ok
     }
 
-    /// Drain `DirectAction::Element` stash tokens whose plans were retired
+    /// Drain the stash tokens of elements whose requests were retired
     /// so the macOS loan module can drop their `AXUIElement` references.
     pub fn drain_retired_element_tokens(&mut self) -> Vec<u64> {
         core::mem::take(&mut self.retired_element_tokens)
@@ -66,6 +66,15 @@ impl InputQueue {
             .filter(|owner| owner.connection == connection)
             .cloned()
             .ok_or_else(|| "this connection does not own the queue's display lifetime".into())
+    }
+
+    /// The request that `operation` of `owner` names, for the same call made
+    /// again (`Queue::retry_of`): the call waits on it, or reads how it
+    /// ended, without asking for anything new.
+    pub fn join(&mut self, owner: &Owner, operation: &str) -> Option<RequestId> {
+        let id = self.queue.retry_of(owner, operation, false)?;
+        self.attach(id);
+        Some(id)
     }
 
     pub fn submit(
@@ -127,18 +136,12 @@ impl InputQueue {
         // The caller waits for a request it can run. One without a plan
         // only asks, and must not hold a grant.
         match plan {
-            Some(plan) => match self.plans.entry(id) {
+            Some(mut plan) => match self.plans.entry(id) {
                 alloc::collections::btree_map::Entry::Vacant(e) => {
                     e.insert(plan);
                 }
                 alloc::collections::btree_map::Entry::Occupied(_) => {
-                    if let Plan::Direct(Direct {
-                        action: DirectAction::Element { token, .. },
-                        ..
-                    }) = plan
-                    {
-                        self.retired_element_tokens.push(token);
-                    }
+                    self.retired_element_tokens.extend(plan.take_element());
                 }
             },
             None if !self.plans.contains_key(&id) => self.queue.detach(id, now),
@@ -158,7 +161,7 @@ impl InputQueue {
         owner: Owner,
         operation: String,
         reason: String,
-        front: Front,
+        mut front: Front,
     ) -> Result<RequestId, String> {
         let mut reason = trim_owned(reason);
         if let Some((end, _)) = reason.char_indices().nth(REASON_CHARS) {
@@ -178,7 +181,14 @@ impl InputQueue {
                 }
                 .to_string()
             })?;
-        self.fronts.entry(id).or_insert(front);
+        match self.fronts.entry(id) {
+            alloc::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(front);
+            }
+            alloc::collections::btree_map::Entry::Occupied(_) => {
+                self.retired_element_tokens.extend(front.element.take());
+            }
+        }
         self.tick();
         Ok(id)
     }
@@ -370,6 +380,7 @@ impl InputQueue {
                 pid: 0,
                 app,
                 look: None,
+                element: None,
             },
         );
         let now = self.now();

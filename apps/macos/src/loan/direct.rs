@@ -1,8 +1,8 @@
 mod element;
 
 use super::{
-    LoanAuth, Reporting, STALE_ELEMENT, Stashed, check_containment, resolve_user_display_target,
-    take_direct_element,
+    EXPIRED_ELEMENT, LoanAuth, Reporting, check_containment, resolve_user_display_target,
+    take_direct_element, unfit,
 };
 use crate::mac::real_input::{self, Outcome};
 use crate::mac::{ax, cg, windows};
@@ -502,16 +502,10 @@ impl Run<'_> {
         action: &str,
         value: Option<&str>,
     ) -> Outcome {
-        let Some(Stashed {
-            element: elem,
-            live: seen,
-        }) = take_direct_element(token)
-        else {
-            return Outcome::Refused(
-                "the element reference expired while waiting; call get_window_state again",
-            );
+        let Some(named) = take_direct_element(token) else {
+            return Outcome::Refused(EXPIRED_ELEMENT);
         };
-        let secure_field = ax::is_secure_field(elem.get());
+        let secure_field = ax::is_secure_field(named.element());
         let expectation = || TargetExpectation::Element {
             expect_pid: window.pid,
             secure_field,
@@ -523,19 +517,9 @@ impl Run<'_> {
         if !self.contained(|| None) || real_input::touched() {
             return element::aborted();
         }
-        match ax::belongs(elem.get(), window, true) {
-            ax::Belongs::Here(now) if seen.matches(&now) => self.report.element(action, &now),
-            ax::Belongs::Here(_) => return Outcome::Refused(STALE_ELEMENT),
-            ax::Belongs::Gone => {
-                return Outcome::Refused(
-                    "the element is no longer in this window; call get_window_state again",
-                );
-            }
-            ax::Belongs::Unanswered => {
-                return Outcome::Refused(
-                    "the app didn't answer accessibility in time; it may be busy, so try again shortly",
-                );
-            }
+        match named.look(None) {
+            Ok(now) => self.report.element(action, &now),
+            Err(why) => return Outcome::Refused(unfit(why)),
         }
         // Re-verify live guards and cancellation right after blocking AX
         // verification and immediately before mutating UI state.
@@ -551,7 +535,7 @@ impl Run<'_> {
             self.area,
             self.direct_area,
             window,
-            elem.get(),
+            &named,
             action,
             value,
             secure_field,
@@ -559,7 +543,7 @@ impl Run<'_> {
             self.auth,
             self.report,
         );
-        self.report.finish(action, window);
+        self.report.finish(action, window, &outcome);
         outcome
     }
 }
@@ -590,6 +574,7 @@ pub(super) fn execute_direct(
                 objc2_core_graphics::CGEventFlags(flags),
                 auth,
                 step,
+                || report.lands(cg::user_display_hit_at(at).map(|hit| hit.target.window_id)),
             )
         }),
         DirectAction::Move { at, flags } => run.pointer(at, |step| {

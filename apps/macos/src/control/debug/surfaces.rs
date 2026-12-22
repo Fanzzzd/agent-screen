@@ -777,6 +777,7 @@ fn preview_click(
         region: area,
         look: Vec::new(),
         element: None,
+        named: None,
         asked_ms: now,
         aim: None,
     }

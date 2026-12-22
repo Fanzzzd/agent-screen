@@ -1,7 +1,7 @@
 //! Physical User Display attachment and authorization (ADR 0032).
 
 use super::displays::lifetime::ended_error;
-use super::elements::stale::Numbered;
+use super::elements::stale::stale_loan;
 use super::elements::{format_read_text, read_element_text};
 use super::queue::{
     ended_unrun, mode_note, stopped_midway, submit_with_intent, wait_submitted_request,
@@ -12,6 +12,7 @@ use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
 use crate::mac::{app, ax, cg, windows};
 use crate::model::{DEFAULT_SIZE, DisplayId, EndReason, Owner, WindowTarget, shot_scale};
+use agent_screen_model::input_queue::{Owner as QueueOwner, RequestId};
 use gpui::{AsyncApp, Entity};
 use objc2::MainThreadMarker;
 use serde_json::{Value, json};
@@ -478,11 +479,23 @@ pub(super) async fn queued_direct_input(
             return Err(err);
         }
     };
-    let state = wait_submitted_request(core, connection, id, &owner, request, cx).await?;
+    submitted_direct_input(core, connection, id, (&owner, request), cx).await
+}
+
+/// Waits for direct input `request` and says what came of it: of a new one,
+/// or of one the same call asked for before.
+pub(super) async fn submitted_direct_input(
+    core: &Entity<Core>,
+    connection: u64,
+    id: DisplayId,
+    (owner, request): (&QueueOwner, RequestId),
+    cx: &mut AsyncApp,
+) -> Reply {
+    let state = wait_submitted_request(core, connection, id, owner, request, cx).await?;
     let r = &state["requests"][0];
     let ran = direct_input_ran(r, &state)?;
     core.update(cx, |c, cx| {
-        c.input_queue.loan_done(&owner, request);
+        c.input_queue.loan_done(owner, request);
         cx.notify();
     });
     if ran {
@@ -492,12 +505,14 @@ pub(super) async fn queued_direct_input(
             "timing": r["timing"],
         }));
     }
-    let code = if r["failure"].as_str() == Some(crate::loan::STALE_ELEMENT) {
-        "stale_element"
-    } else {
-        "failed"
-    };
-    Err(ControlError::with_code(code, direct_input_stopped(r)))
+    let why = direct_input_stopped(r);
+    Err(
+        if r["failure"].as_str() == Some(crate::loan::STALE_ELEMENT) {
+            stale_loan(why)
+        } else {
+            ControlError::failed(why)
+        },
+    )
 }
 
 /// Whether the input ran to its end; the error while it waits or when it
@@ -584,7 +599,7 @@ pub(super) async fn user_element_action(
     p: &Args<'_>,
     window: WindowTarget,
     action: &str,
-    numbered: &Numbered,
+    named: &ax::Named,
     value: Option<String>,
     cx: &mut AsyncApp,
 ) -> Reply {
@@ -593,8 +608,8 @@ pub(super) async fn user_element_action(
     };
 
     let id = binding.id;
-    let element = &numbered.element;
-    let element_num = u64::try_from(numbered.number).unwrap_or(u64::MAX);
+    let element = named.element();
+    let element_num = u64::try_from(named.number()).unwrap_or(u64::MAX);
     let Some(kind) = classify_element_action(action) else {
         return Err(ControlError::invalid(format!("unknown action {action}")));
     };
@@ -619,7 +634,7 @@ pub(super) async fn user_element_action(
             "value is required for {action}"
         )));
     }
-    let token = crate::loan::stash_direct_element(element.clone(), numbered.live.clone());
+    let token = crate::loan::stash_direct_element(named.clone());
     let op = element_operation_token(id, window.window_id, action, element_num, value.as_deref());
     queued_direct_input(
         core,

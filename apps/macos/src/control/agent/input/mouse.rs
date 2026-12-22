@@ -11,7 +11,7 @@ use super::drag_route::{modifier_bits, pipe_drag, unmapped, web_route};
 use super::keyboard::{app_busy, busy_error, forwarder_stopped};
 use super::popups::{Aimed, aimed_at, aimed_popup, forget_shown, pointer_point, popup_closed};
 use super::{
-    Arm, GRAB, HOLDS, check_pointer_bounds, drag_to, ensure_still_acting, global_in,
+    Arm, GRAB, HOLDS, check_pointer_bounds, drag_to, ensure_still_acting, global_in, going_out,
     guard_agent_point, live_generation, note_sent, outside_menu_bar, show_pointer, stopped_input,
     title_bar_for,
 };
@@ -237,6 +237,8 @@ impl DragCall<'_> {
         let refused = match web_route(from, cx).await {
             Route::Pipe(page) => {
                 aimed_at(id, p, aim, from, cx).await?;
+                let navigates = Some(numbers::Sent::Navigate);
+                let _going = going_out(core, id, navigates, cx);
                 let dragged = pipe_drag(core, id, page, from, to, modifiers, cx).await;
                 note_sent(core, id, &dragged, Some(numbers::Sent::Navigate), None, cx);
                 return Ok(Some(Arm::Early(dragged)));
@@ -250,6 +252,7 @@ impl DragCall<'_> {
             aimed_at(id, p, aim, from, cx).await?;
             let forwarder = core.update(cx, |c, _| c.forwarder(id));
             let guard = forwarder.clone();
+            let _going = going_out(core, id, Some(numbers::Sent::Navigate), cx);
             let changed = off(cx, move || {
                 ax::drag_slider(target, from, to, || {
                     !guard.agent_stopped()
@@ -289,6 +292,7 @@ impl DragCall<'_> {
         );
         shared_app::posted_press_allowed(from, "drag", cx).await?;
         let forwarder = show_pointer(core, id, from, true, cx);
+        let _going = going_out(core, id, Some(numbers::Sent::Navigate), cx);
         let Ok(dragged) = forwarder
             .drag(from, to, modifiers, aim.map(|aim| aim.window))
             .await
@@ -420,6 +424,8 @@ pub(in crate::control::agent) async fn mouse_button_action(
         }
     }
     let forwarder = show_pointer(core, id, point, down, cx);
+    let what = Some(numbers::Sent::Click(point));
+    let _going = going_out(core, id, what, cx);
     let Ok((hit, busy)) = forwarder
         .button(point, down, modifiers, aim.map(|aim| aim.window))
         .await
@@ -428,7 +434,6 @@ pub(in crate::control::agent) async fn mouse_button_action(
         return Err(popup_closed(id, p));
     };
     if let Some(window) = hit {
-        let what = Some(numbers::Sent::Click(point));
         note_sent(core, id, &Ok(()), what, Some(window.window_id), cx);
     }
     if hit.is_none()
@@ -457,10 +462,11 @@ async fn release_pipe(
 ) -> Result<Arm, ControlError> {
     show_pointer(core, id, point, false, cx);
     let window = drag.window();
+    let what = Some(numbers::Sent::Click(point));
+    let _going = going_out(core, id, what, cx);
     let released = off(cx, move || drag.release(point))
         .await
         .map_err(|e| ControlError::failed(format!("the release didn't reach the page: {e}")));
-    let what = Some(numbers::Sent::Click(point));
     note_sent(core, id, &released, what, Some(window), cx);
     released?;
     Ok(Arm::Early(reply(json!({ "windowId": window }))))
@@ -499,12 +505,13 @@ impl PipePress<'_> {
                 ensure_still_acting(core, id, generation, "before the press was sent", cx)?;
                 let window = window.window_id;
                 let bits = modifier_bits(modifiers);
+                let what = Some(numbers::Sent::Click(point));
+                let _going = going_out(core, id, what, cx);
                 let drag = off(cx, move || devtools::Drag::press(page, point, bits))
                     .await
                     .map_err(|e| {
                         ControlError::failed(format!("the press didn't reach the page: {e}"))
                     });
-                let what = Some(numbers::Sent::Click(point));
                 note_sent(core, id, &drag, what, Some(window), cx);
                 let drag = drag?;
                 if let Err(err) = ensure_still_acting(

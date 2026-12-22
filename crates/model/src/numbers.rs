@@ -15,7 +15,9 @@ mod title;
 use crate::model::Rect;
 #[cfg(not(test))]
 use crate::prelude::*;
+use alloc::sync::Arc;
 use core::hash::Hash;
+use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use rustc_hash::FxHashMap;
 
 /// What tells an element apart from another view's element in the same
@@ -109,18 +111,6 @@ pub struct Live {
     pub title: Option<String>,
 }
 
-impl Live {
-    /// Whether `now` still shows the element in the same view.
-    pub fn matches(&self, now: &Self) -> bool {
-        self.face.matches(&now.face)
-            && (self.face.in_menu()
-                || match (&self.title, &now.title) {
-                    (Some(before), Some(now)) => title::plain(before) == title::plain(now),
-                    _ => true,
-                })
-    }
-}
-
 /// Input that went out to a display.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Sent {
@@ -189,16 +179,118 @@ impl Stale {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Epoch(u64);
 
-/// An element in a tree the agent got.
+/// Navigating input on its way to a display: from before it can go out
+/// until [`Numbers::sent`] counted it, nothing vouches for the view.
+#[derive(Clone, Debug, Default)]
+pub struct Traffic(Arc<AtomicU64>);
+
+impl Traffic {
+    pub fn begin(&self) -> Delivery {
+        self.0.fetch_add(1, SeqCst);
+        Delivery(self.0.clone())
+    }
+
+    /// Whether any delivery but `own` ones goes out.
+    fn navigating(&self, own: u64) -> bool {
+        self.0.load(SeqCst) > own
+    }
+}
+
+/// One delivery of navigating input, over once dropped.
+#[derive(Debug)]
+#[must_use]
+pub struct Delivery(Arc<AtomicU64>);
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, SeqCst);
+    }
+}
+
+/// What happened to a window's view. Each [`Stamp`] reads it from any
+/// thread, for as long as its action waits.
+#[derive(Debug, Default)]
+struct Clock {
+    /// Counts the input and departures below.
+    now: AtomicU64,
+    navigated: AtomicU64,
+    scrolled: AtomicU64,
+    left: AtomicU64,
+    /// Counts the titles the window had, for as many views.
+    view: AtomicU64,
+    traffic: Traffic,
+}
+
+impl Clock {
+    fn tick(&self) -> u64 {
+        self.now.fetch_add(1, SeqCst) + 1
+    }
+}
+
+/// What the agent saw under a number. An action keeps the stamp it was
+/// asked with, so a later read of the same number can't vouch for it.
 #[derive(Clone, Debug)]
-struct Seen {
+pub struct Stamp {
     face: Face,
     frame: Option<Rect>,
     /// The window's plain title then.
     title: Option<String>,
-    /// The title changed since.
-    retitled: bool,
+    view: u64,
     at: u64,
+    kept: Option<Kept>,
+    /// Deliveries that are the action's own.
+    own: u64,
+    clock: Arc<Clock>,
+}
+
+/// A click in the text field itself, which kept it: whatever read the field
+/// from `since` on, before the click at `at`, still names it.
+#[derive(Clone, Copy, Debug)]
+struct Kept {
+    since: u64,
+    at: u64,
+}
+
+impl Stamp {
+    pub fn face(&self) -> &Face {
+        &self.face
+    }
+
+    /// For an action that runs within a [`Delivery`] of its own.
+    #[must_use]
+    pub fn delivering(self) -> Self {
+        Self { own: 1, ..self }
+    }
+
+    /// Whether `now` still is what the agent saw, with no input since that
+    /// may have changed the view.
+    pub fn check(&self, now: &Live) -> Result<(), Stale> {
+        self.compare(&now.face, now.title.as_deref())
+    }
+
+    /// As [`Self::check`], for a caller that can't ask the app again.
+    pub fn still(&self) -> Result<(), Stale> {
+        self.compare(&self.face, None)
+    }
+
+    fn compare(&self, face: &Face, title: Option<&str>) -> Result<(), Stale> {
+        let retitled = self.view != self.clock.view.load(SeqCst)
+            || matches!((&self.title, title), (Some(seen), Some(now)) if *seen != title::plain(now));
+        if self.at < self.clock.left.load(SeqCst) || (retitled && !self.face.in_menu()) {
+            return Err(Stale::View);
+        }
+        if !self.face.matches(face) {
+            return Err(Stale::Face);
+        }
+        let navigated = (self.clock.traffic.navigating(self.own)
+            || self.at < self.clock.navigated.load(SeqCst))
+            && !self.face.named_control();
+        let scrolled = self.at < self.clock.scrolled.load(SeqCst) && self.face.recycled();
+        if navigated || scrolled {
+            return Err(Stale::Input);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -206,14 +298,17 @@ pub struct Numbers<E> {
     known: FxHashMap<E, usize>,
     elements: FxHashMap<usize, E>,
     next: usize,
-    seen: FxHashMap<usize, Seen>,
+    seen: FxHashMap<usize, Stamp>,
     /// The window's plain title, as last read.
     title: Option<String>,
-    /// Counts the input and departures below.
-    clock: u64,
-    navigated: u64,
-    scrolled: u64,
-    left: u64,
+    clock: Arc<Clock>,
+}
+
+/// Stamps outlive the numbers of a display that ended.
+impl<E> Drop for Numbers<E> {
+    fn drop(&mut self) {
+        self.clock.left.store(u64::MAX, SeqCst);
+    }
 }
 
 impl<E> Default for Numbers<E> {
@@ -224,15 +319,22 @@ impl<E> Default for Numbers<E> {
             next: 0,
             seen: FxHashMap::default(),
             title: None,
-            clock: 0,
-            navigated: 0,
-            scrolled: 0,
-            left: 0,
+            clock: Arc::default(),
         }
     }
 }
 
 impl<E: Hash + Eq + Clone> Numbers<E> {
+    /// Numbers of a window on the display `traffic` goes to.
+    pub fn on(traffic: &Traffic) -> Self {
+        let mut numbers = Self::default();
+        numbers.clock = Arc::new(Clock {
+            traffic: traffic.clone(),
+            ..Clock::default()
+        });
+        numbers
+    }
+
     /// Number a new snapshot of the whole window, in walk order. Elements
     /// no longer in the window lose their numbers for good.
     pub fn renumber(&mut self, snapshot: Vec<E>) -> Vec<usize> {
@@ -290,7 +392,7 @@ impl<E: Hash + Eq + Clone> Numbers<E> {
     }
 
     pub fn epoch(&self) -> Epoch {
-        Epoch(self.clock)
+        Epoch(self.clock.now.load(SeqCst))
     }
 
     /// The agent got a tree with these numbers, each with its element's face
@@ -298,56 +400,72 @@ impl<E: Hash + Eq + Clone> Numbers<E> {
     /// `title`.
     pub fn saw(&mut self, shown: &[(usize, Face, Option<Rect>)], title: Option<&str>, at: Epoch) {
         self.retitle(title);
-        let at = at.0.min(self.clock);
+        let at = at.0.min(self.epoch().0);
+        let view = self.clock.view.load(SeqCst);
         for (n, face, frame) in shown {
             if !self.elements.contains_key(n) {
                 continue;
             }
             // A click during the walk that kept this element still does.
-            let at = match self.seen.get(n) {
-                Some(before) if !before.retitled && before.face == *face => at.max(before.at),
-                _ => at,
-            };
+            let kept = self
+                .seen
+                .get(n)
+                .filter(|before| before.view == view && before.face == *face)
+                .and_then(|before| before.kept)
+                .filter(|kept| kept.since <= at && at < kept.at);
             self.seen.insert(
                 *n,
-                Seen {
+                Stamp {
                     face: face.clone(),
                     frame: *frame,
                     title: self.title.clone(),
-                    retitled: false,
-                    at,
+                    view,
+                    at: kept.map_or(at, |kept| kept.at),
+                    kept,
+                    own: 0,
+                    clock: self.clock.clone(),
                 },
             );
         }
     }
 
+    /// What the agent saw under number `n`, for an action to keep.
+    pub fn stamp(&self, n: usize) -> Option<&Stamp> {
+        self.seen.get(&n)
+    }
+
     /// Input went out to the window's display. A click in a text field
     /// keeps that field.
     pub fn sent(&mut self, what: Sent) {
-        self.clock += 1;
+        let (navigated, left) = (&self.clock.navigated, &self.clock.left);
+        let now = self.clock.tick();
         match what {
             Sent::Click(point) => {
+                let since = navigated.load(SeqCst).max(left.load(SeqCst));
                 for seen in self.seen.values_mut() {
                     if seen.face.takes_text()
-                        && seen.at >= self.navigated
-                        && seen.at >= self.left
+                        && seen.at >= since
                         && seen.frame.is_some_and(|f| f.contains(point))
                     {
-                        seen.at = self.clock;
+                        let before = seen.kept.filter(|kept| kept.at == seen.at);
+                        seen.kept = Some(Kept {
+                            since: before.map_or(since, |kept| kept.since),
+                            at: now,
+                        });
+                        seen.at = now;
                     }
                 }
-                self.navigated = self.clock;
+                navigated.store(now, SeqCst);
             }
-            Sent::Navigate => self.navigated = self.clock,
-            Sent::Scroll => self.scrolled = self.clock,
+            Sent::Navigate => navigated.store(now, SeqCst),
+            Sent::Scroll => self.clock.scrolled.store(now, SeqCst),
         }
     }
 
     /// The window left the display, so anyone may have used it. Its numbers
     /// stay used up.
     pub fn left(&mut self) {
-        self.clock += 1;
-        self.left = self.clock;
+        self.clock.left.store(self.clock.tick(), SeqCst);
     }
 
     /// Whether number `n` still names what the agent saw, given the element
@@ -355,18 +473,7 @@ impl<E: Hash + Eq + Clone> Numbers<E> {
     pub fn check(&mut self, n: usize, live: &Face, title: Option<&str>) -> Result<(), Stale> {
         self.retitle(title);
         let seen = self.seen.get(&n).ok_or(Stale::Unseen)?;
-        if seen.at < self.left || (seen.retitled && !seen.face.in_menu()) {
-            return Err(Stale::View);
-        }
-        if !seen.face.matches(live) {
-            return Err(Stale::Face);
-        }
-        let navigated = seen.at < self.navigated && !seen.face.named_control();
-        let scrolled = seen.at < self.scrolled && seen.face.recycled();
-        if navigated || scrolled {
-            return Err(Stale::Input);
-        }
-        Ok(())
+        seen.compare(live, title)
     }
 
     /// The agent edited an element, which may have changed the title its
@@ -375,17 +482,11 @@ impl<E: Hash + Eq + Clone> Numbers<E> {
         let Some(title) = title.map(title::plain) else {
             return;
         };
-        for seen in self.seen.values_mut() {
-            if !seen.retitled && seen.title == self.title {
-                seen.title = Some(title.clone());
-            }
+        let view = self.clock.view.load(SeqCst);
+        for seen in self.seen.values_mut().filter(|seen| seen.view == view) {
+            seen.title = Some(title.clone());
         }
         self.title = Some(title);
-    }
-
-    /// The global frame number `n` had when the agent saw it.
-    pub fn frame(&self, n: usize) -> Option<Rect> {
-        self.seen.get(&n)?.frame
     }
 
     /// A title that changes back still showed another view in between.
@@ -396,8 +497,9 @@ impl<E: Hash + Eq + Clone> Numbers<E> {
         if self.title.as_ref() == Some(&title) {
             return;
         }
-        for seen in self.seen.values_mut() {
-            seen.retitled |= seen.title.as_ref().is_some_and(|t| *t != title);
+        // The first title read names the view already seen.
+        if self.title.is_some() {
+            self.clock.view.fetch_add(1, SeqCst);
         }
         self.title = Some(title);
     }

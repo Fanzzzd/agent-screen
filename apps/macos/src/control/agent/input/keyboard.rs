@@ -7,7 +7,7 @@ use super::super::user_display::{
     queued_direct_input,
 };
 use super::keyboard_borrow::through_input_method;
-use super::{Arm, note_sent, stopped_input};
+use super::{Arm, going_out, note_sent, stopped_input};
 use crate::control::server::ControlError;
 use crate::control::server::cast;
 use crate::control::shared_app::Beside;
@@ -70,6 +70,7 @@ pub(in crate::control::agent) async fn type_action(
             ))
         })?;
         let what = keys_send(&keys);
+        let _going = going_out(core, id, what, cx);
         let typed = through_input_method(core, id, keys, input_source, cx).await;
         note_sent(core, id, &typed, what, None, cx);
         return Ok(Arm::Early(typed));
@@ -89,6 +90,8 @@ async fn type_on_agent_display(
     let total = chars.len();
     let partial = |done: usize, e: ControlError| typed_partly(done, total, e);
     let _turns = keys_turns(core, id, &forwarder, bounds, "the text", cx).await?;
+    let what = text_navigates(text).then_some(numbers::Sent::Navigate);
+    let _going = going_out(core, id, what, cx);
     let typed = async {
         let mut done = 0;
         let mut zero_fronts = 0u8;
@@ -176,7 +179,6 @@ async fn type_on_agent_display(
     }
     .await;
     forwarder.keys_done().await;
-    let what = text_navigates(text).then_some(numbers::Sent::Navigate);
     note_sent(core, id, &typed, what, None, cx);
     Ok(Arm::Finish(typed))
 }
@@ -215,6 +217,7 @@ pub(in crate::control::agent) async fn key_action(
     } = params;
     if via_input_method {
         let what = keys_send(&chords);
+        let _going = going_out(core, id, what, cx);
         let pressed = through_input_method(core, id, chords, input_source, cx).await;
         note_sent(core, id, &pressed, what, None, cx);
         return Ok(Arm::Early(pressed));
@@ -231,6 +234,7 @@ pub(in crate::control::agent) async fn key_action(
     };
     let _turns = keys_turns(core, id, &forwarder, bounds, "the keys", cx).await?;
     let what = keys_send(&chords);
+    let _going = going_out(core, id, what, cx);
     let pressed = async {
         let mut notes = Vec::new();
         // Whether anything changed after the last key that pressed.

@@ -90,12 +90,14 @@ pub(super) fn direct_button(
 /// Direct click at global point `at` on a physical User Display without
 /// requiring a single target window to come forward first (so system dialogs,
 /// menu bar items, Dock icons and normal windows all receive the click).
+/// `pressing` runs right before the first press.
 pub(crate) fn direct_click(
     at: (f64, f64),
     click: real_click::Click,
     flags: CGEventFlags,
     gate: LoanGate<'_>,
     go: impl Fn() -> bool,
+    pressing: impl FnOnce(),
 ) -> Outcome {
     let (_session, poster) = match begin_poster(None, flags, gate) {
         Ok(v) => v,
@@ -108,6 +110,7 @@ pub(crate) fn direct_click(
     let (button, bit, down, up, _) = direct_button(click.button);
     let mut release: Option<Release> = None;
     let mut pressed = false;
+    let mut pressing = Some(pressing);
     for event in click.events() {
         if !allowed() {
             drop(release.take());
@@ -133,6 +136,9 @@ pub(crate) fn direct_click(
                     pressed: false,
                     button: bit,
                 });
+                if let Some(pressing) = pressing.take() {
+                    pressing();
+                }
                 if let Err(err) = poster.send_gated(poster.mouse(down, at, button, state)) {
                     return err.outcome(pressed, "the press could not be created");
                 }

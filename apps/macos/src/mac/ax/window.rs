@@ -2,8 +2,8 @@ use super::actions::{Action, element_at_in, perform};
 use super::ffi::{
     BELONGS_NAMES, BELONGS_NAMES_ARRAY, application, attribute, element_attribute,
     elements_attribute, face_from, multiple_values_result, pid_of, set_attribute, set_attribute_if,
-    set_attribute_result_if, string_attribute, try_attribute, try_element_attribute,
-    try_elements_attribute, try_string_attribute, window_id,
+    set_attribute_result_if, string_attribute, string_from_slot, try_attribute,
+    try_element_attribute, try_elements_attribute, try_string_attribute, window_id,
 };
 use super::placement::MoveError;
 use super::{Element, file_url_path};
@@ -351,7 +351,7 @@ pub(crate) enum Belongs {
     Here(Live),
     Gone,
     /// The app didn't answer within the messaging timeout, as a busy app
-    /// doesn't.
+    /// doesn't, or failed to say how the element looks.
     Unanswered,
 }
 
@@ -368,10 +368,14 @@ pub(crate) fn belongs(element: &AXUIElement, target: WindowTarget, allow_menu: b
         Ok(None) => return Belongs::Gone,
         Err(_) => return Belongs::Unanswered,
     };
+    let Ok(face) = face else {
+        return Belongs::Unanswered;
+    };
     let title = match window.map(|w| try_string_attribute(&w, "AXTitle")) {
         Some(Ok(title)) => title,
-        Some(Err(AXError::CannotComplete)) => return Belongs::Unanswered,
-        Some(Err(_)) | None => None,
+        Some(Err(AXError::InvalidUIElement)) => return Belongs::Gone,
+        Some(Err(_)) => return Belongs::Unanswered,
+        None => None,
     };
     Belongs::Here(Live { face, title })
 }
@@ -381,13 +385,17 @@ pub(crate) fn window_title(target: WindowTarget) -> Option<String> {
     string_attribute(&*window_or_sheet(target)?, "AXTitle")
 }
 
-/// The element's face with the window it is in, which a menu's element
-/// lacks. The error is an app that didn't answer in time.
+/// See [`place_in`].
+type Place = (Result<Face, AXError>, Option<Element>);
+
+/// The element's face, if the app answered for all of it, with the window
+/// it is in, which a menu's element lacks. The error is an app that didn't
+/// answer.
 fn place_in(
     element: &AXUIElement,
     target: WindowTarget,
     allow_menu: bool,
-) -> Result<Option<(Face, Option<Element>)>, AXError> {
+) -> Result<Option<Place>, AXError> {
     let mut pid = 0;
     // SAFETY: `pid` is a live local, so the out-pointer is valid; AX writes it only on success.
     if unsafe { element.pid(NonNull::from(&mut pid)) } != AXError::Success
@@ -400,15 +408,14 @@ fn place_in(
         Err(why @ AXError::CannotComplete) => return Err(why),
         Err(_) => return Ok(None),
     };
-    let Some(face) = face_from([&values[0], &values[1], &values[2], &values[3]]) else {
+    let Some(role) = string_from_slot(&values[0])? else {
         return Ok(None);
     };
+    let face = face_from([&values[0], &values[1], &values[2], &values[3]])
+        .and_then(|face| face.ok_or(AXError::NoValue));
     if allow_menu
         && pid == target.pid
-        && matches!(
-            face.role.as_str(),
-            "AXMenuBarItem" | "AXMenuItem" | "AXMenu"
-        )
+        && matches!(role.as_str(), "AXMenuBarItem" | "AXMenuItem" | "AXMenu")
     {
         return Ok(Some((face, None)));
     }

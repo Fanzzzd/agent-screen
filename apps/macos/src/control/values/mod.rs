@@ -44,6 +44,8 @@ pub(super) enum Confirm {
     Refused,
     Done,
     Stopped,
+    /// The value went in, and the combo box may show another view since.
+    OtherView,
 }
 
 /// How far typing a title into a closed pop-up button went.
@@ -580,6 +582,13 @@ async fn combo(
             return Err(ControlError::takeover(format!(
                 "the user took over display {display} during set_value, after the combo box took its value and before it was confirmed. Call wait_for_control to wait until they hand it back."
             )));
+        }
+        Confirm::OtherView => {
+            return Err(ControlError::with_code(
+                "stale_element",
+                "the combo box took its value, but it may show another view since, so its value was not confirmed. Call get_window_state again and inspect it before retrying",
+            )
+            .with_sent(true));
         }
         Confirm::Refused => {
             return Err(ControlError::failed(

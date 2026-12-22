@@ -2,6 +2,7 @@
 
 use super::super::input::keyboard::app_busy;
 use super::act::popup_window;
+use super::stale::Gate;
 use crate::control::server::ControlError;
 use crate::control::{off, shared_app};
 use crate::core::Core;
@@ -18,9 +19,12 @@ pub(in crate::control::agent) struct AxValues<'a> {
     /// `role` ran.
     pub(super) secure: bool,
     pub(super) started: Instant,
+    /// Whether any of the edit reached the app, or may have.
+    pub(super) ran: bool,
     pub(super) core: &'a Entity<Core>,
     pub(super) element: &'a ax::Element,
     pub(super) window: WindowTarget,
+    pub(super) gate: &'a Gate,
     pub(super) forwarder: crate::mac::input::Forwarder,
     pub(super) bounds: Rect,
     pub(super) id: DisplayId,
@@ -53,7 +57,7 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
     }
 
     fn stopped(&self) -> bool {
-        self.forwarder.agent_stopped()
+        self.gate.taken()
     }
 
     async fn popup_facts(&mut self) -> crate::control::values::PopupFacts {
@@ -104,9 +108,9 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
         let fallback = self.window;
         let title = title.to_owned();
         let shown = shown.to_owned();
-        let forwarder = self.forwarder.clone();
+        let gate = self.gate.clone();
         let within = self.bounds;
-        off(self.cx, move || {
+        let chosen = off(self.cx, move || {
             let Some(target) = popup_window(item.get(), fallback) else {
                 return SelectChoice::Unpiped;
             };
@@ -119,11 +123,11 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
             if !within.contains(at) {
                 return SelectChoice::Unpiped;
             }
-            devtools::choose_option(target, bounds, at, &title, &shown, || {
-                forwarder.agent_stopped()
-            })
+            devtools::choose_option(target, bounds, at, &title, &shown, || !gate.at(at).open())
         })
-        .await
+        .await;
+        self.ran |= matches!(chosen, SelectChoice::Chosen | SelectChoice::Unknown(_));
+        chosen
     }
 
     async fn type_popup(&mut self, keys: &str) -> crate::control::values::Typed {
@@ -144,8 +148,22 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
                 ax::Sendable(self.element.clone()),
                 keys.to_owned(),
                 self.bounds,
+                self.gate.admit(),
             )
             .await;
+        self.ran |= match &typed {
+            PopupTyped::Typed => true,
+            PopupTyped::Stopped(done)
+            | PopupTyped::Interrupted(done)
+            | PopupTyped::Regate(done)
+            | PopupTyped::Unbuilt(done)
+            | PopupTyped::Slow(done) => *done > 0,
+            PopupTyped::Gone
+            | PopupTyped::Unfocused
+            | PopupTyped::Spaced
+            | PopupTyped::Busy
+            | PopupTyped::Refused => false,
+        };
         match typed {
             PopupTyped::Typed => Typed::All,
             PopupTyped::Stopped(done) => Typed::Stopped(done),
@@ -190,10 +208,9 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
         use crate::control::values::Set;
         let item = ax::Sendable(self.element.clone());
         let value = value.to_owned();
-        let forwarder = self.forwarder.clone();
-        off(self.cx, move || {
-            let stopped = || forwarder.agent_stopped();
-            if stopped() {
+        let gate = self.gate.clone();
+        let set = off(self.cx, move || {
+            if gate.taken() {
                 return Set::Stopped;
             }
             if !ax::settable(item.get(), "AXValue") {
@@ -203,16 +220,17 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
                 item.get(),
                 "AXValue",
                 &objc2_core_foundation::CFString::from_str(&value),
-                || !stopped(),
+                || gate.open(),
             ) {
                 Some(ax::Action::Done) => Set::Sent,
                 Some(ax::Action::NotTaken) => Set::Refused,
                 Some(ax::Action::Unsure(_)) => Set::Uncertain,
-                None if stopped() => Set::Stopped,
-                None => Set::Refused,
+                None => Set::Stopped,
             }
         })
-        .await
+        .await;
+        self.ran |= matches!(set, Set::Sent | Set::Uncertain);
+        set
     }
 
     async fn read(&mut self) -> Option<String> {
@@ -265,19 +283,19 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
     async fn confirm(&mut self) -> crate::control::values::Confirm {
         use crate::control::values::Confirm;
         let item = ax::Sendable(self.element.clone());
-        let forwarder = self.forwarder.clone();
+        let gate = self.gate.clone();
         off(self.cx, move || {
-            if forwarder.agent_stopped() {
+            if gate.taken() {
                 return Confirm::Stopped;
             }
             if !ax::actions(item.get()).iter().any(|a| a == "AXConfirm") {
                 return Confirm::Unsupported;
             }
-            match ax::try_action_if(item.get(), "AXConfirm", || !forwarder.agent_stopped()) {
+            match ax::try_action_if(item.get(), "AXConfirm", || gate.still_edits()) {
                 Some(true) => Confirm::Done,
                 Some(false) => Confirm::Refused,
-                None if forwarder.agent_stopped() => Confirm::Stopped,
-                None => Confirm::Refused,
+                None if gate.taken() => Confirm::Stopped,
+                None => Confirm::OtherView,
             }
         })
         .await

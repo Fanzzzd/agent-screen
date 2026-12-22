@@ -1,33 +1,31 @@
 //! What a loan did to the view the agent read, for its element numbers.
 
-use crate::mac::{ax, cg};
+use crate::mac::ax;
+use crate::mac::real_input::Outcome;
 use crate::model::{WindowId, WindowTarget};
 use crate::numbers::{self, Live, Sent};
-use agent_screen_model::input_queue::{DirectAction, Plan};
+use agent_screen_model::input_queue::Plan;
 use std::cell::RefCell;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Report {
     /// What it sends once any of it goes out.
     pub sent: Option<Sent>,
-    /// The window its click lands in.
+    /// The window its click landed in.
     pub hit: Option<WindowId>,
-    /// The window whose element it edited, with the title it has after.
+    /// The window whose element it edited, or may have, with the title it
+    /// has after.
     pub edited: Option<(WindowId, Option<String>)>,
 }
 
 impl Report {
-    /// Read before the loan runs: a click may close the window it lands in.
+    /// Before the loan runs. It presses in the request's own window or not
+    /// at all, but a click on the user's screen in whatever is there then
+    /// ([`Reporting::lands`]).
     pub(super) fn of(plan: &Plan) -> Self {
         let hit = match plan {
             Plan::Click(click) => Some(click.menu.map_or(click.target, |(menu, _)| menu).window_id),
-            Plan::Direct(direct) => match direct.action {
-                DirectAction::Click { at, .. } => {
-                    cg::user_display_hit_at(at).map(|hit| hit.target.window_id)
-                }
-                _ => None,
-            },
-            Plan::Drag(_) | Plan::MenuItem(_) => None,
+            Plan::Direct(_) | Plan::Drag(_) | Plan::MenuItem(_) => None,
         };
         Self {
             sent: plan.sent(),
@@ -51,6 +49,11 @@ impl Reporting {
         self.0.borrow_mut().sent = Sent::of_action(action, &live.face, None);
     }
 
+    /// A click is about to press in `window`, which it may close.
+    pub(super) fn lands(&self, window: Option<WindowId>) {
+        self.0.borrow_mut().hit = window;
+    }
+
     /// A click stands in for an element's action.
     pub(super) fn clicks(&self, at: (f64, f64), window: WindowId) {
         let mut report = self.0.borrow_mut();
@@ -58,9 +61,10 @@ impl Reporting {
         report.hit = Some(window);
     }
 
-    /// An element's action is over.
-    pub(super) fn finish(&self, action: &str, window: WindowTarget) {
-        if numbers::edits(action) {
+    /// An element's action is over. One that never reached the app edited
+    /// nothing, so a title that changed names another view.
+    pub(super) fn finish(&self, action: &str, window: WindowTarget, outcome: &Outcome) {
+        if numbers::edits(action) && outcome.receipt().1 {
             self.0.borrow_mut().edited = Some((window.window_id, ax::window_title(window)));
         }
     }
@@ -88,4 +92,30 @@ fn a_click_that_stands_in_for_a_press_is_reported_as_one() {
     let reporting = Reporting::default();
     reporting.element("press", &live("AXRow"));
     assert_eq!(reporting.take().sent, Some(Sent::Navigate));
+}
+
+#[test]
+fn only_an_edit_that_may_have_run_adopts_the_windows_title() {
+    let edited = |action, outcome| {
+        let window = WindowTarget {
+            pid: 0,
+            window_id: 7,
+        };
+        let reporting = Reporting::default();
+        reporting.finish(action, window, &outcome);
+        reporting.take().edited.map(|(window, _)| window)
+    };
+    assert_eq!(edited("set_value", Outcome::Done), Some(7));
+    assert_eq!(edited("set_value", Outcome::Stopped("unsure")), Some(7));
+    assert_eq!(edited("set_value", Outcome::Refused("not settable")), None);
+    assert_eq!(edited("press", Outcome::Done), None);
+}
+
+#[test]
+fn a_direct_click_is_reported_in_the_window_it_pressed() {
+    let reporting = Reporting::default();
+    reporting.lands(Some(7));
+    // The window that hid under it a moment before the press.
+    reporting.lands(Some(8));
+    assert_eq!(reporting.take().hit, Some(8));
 }

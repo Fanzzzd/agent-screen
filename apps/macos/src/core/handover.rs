@@ -533,12 +533,14 @@ impl Core {
                 Effect::Takeover { display, takeover } => {
                     let on = takeover.on;
                     self.input_queue.takeover(display, on);
+                    if !on {
+                        // The user may have gone anywhere in its windows.
+                        // Said before the agent's input goes on.
+                        self.note_sent(display, Sent::Navigate, None);
+                    }
                     self.stop_agent_input(display, takeover);
                     if on {
                         self.note_launch_takeover(display);
-                    } else {
-                        // The user may have gone anywhere in its windows.
-                        self.note_sent(display, Sent::Navigate, None);
                     }
                     // A window that left the display meanwhile for no
                     // display at all goes back (#319). The Shell moves

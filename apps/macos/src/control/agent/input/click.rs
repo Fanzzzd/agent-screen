@@ -1,6 +1,7 @@
 //! The `click` action.
 
 use super::super::displays::lifetime::ended_during_lifetime_in;
+use super::super::elements::stale::Gate;
 use super::super::queue::gestures::{queued_click, real_click_button};
 use super::super::user_display::{
     DisplayBinding, display_binding, hit_user_display_at, live_user_display_guard,
@@ -12,15 +13,16 @@ use super::drag_route::modifier_bits;
 use super::keyboard::app_busy;
 use super::popups::{Aimed, aimed_at, aimed_popup, forget_shown, popup_closed};
 use super::{
-    Arm, check_pointer_bounds, foreign_point_error, guard_agent_point, guard_prompt_point,
-    note_sent, outside_menu_bar, show_pointer, stopped_input, target_with_bounds,
+    Arm, check_pointer_bounds, foreign_point_error, going_out, guard_agent_point,
+    guard_prompt_point, note_sent, outside_menu_bar, show_pointer, stopped_input,
+    target_with_bounds,
 };
 use crate::control::server::ControlError;
 use crate::control::shared_app::Beside;
 use crate::control::{off, shared_app};
 use crate::core::Core;
-use crate::mac::cg;
-use crate::mac::input::{AgentClickRoute, Button};
+use crate::mac::input::{Admit, AgentClickRoute, Button};
+use crate::mac::{ax, cg};
 use crate::numbers::Sent;
 use agent_screen_model::real_click;
 use agent_screen_model::shared_app::{ClickEnd, Front, bound_click_reaches};
@@ -31,6 +33,7 @@ pub(in crate::control::agent) async fn click_action(
     core: &Entity<Core>,
     connection: u64,
     p: &Args<'_>,
+    named: Option<ax::Named>,
     cx: &mut AsyncApp,
 ) -> Result<Arm, ControlError> {
     let (id, point, bounds) = target_with_bounds(core, p, cx).await?;
@@ -53,6 +56,7 @@ pub(in crate::control::agent) async fn click_action(
         modifiers,
         initial,
         forwarder: None,
+        gate: None,
     };
     if binding.kind == crate::model::DisplayKind::User {
         return call.on_user_display(&binding, cx).await;
@@ -60,7 +64,12 @@ pub(in crate::control::agent) async fn click_action(
     outside_menu_bar(id, point)?;
     // A User Display's click goes through the Input Queue: only an Agent
     // Display's needs the forwarder and its threads.
-    call.forwarder = Some(core.update(cx, |c, _| c.forwarder(id)));
+    let (forwarder, traffic) = core.update(cx, |c, _| (c.forwarder(id), c.traffic(id)));
+    call.gate = named.map(|named| {
+        let epoch = forwarder.takeover_epoch();
+        Gate::new(named, id, "the click", forwarder.clone(), epoch, traffic).at(point)
+    });
+    call.forwarder = Some(forwarder);
     let forwarder = call.forwarder()?;
     let route = forwarder
         .prepare_click(real_input)
@@ -110,6 +119,18 @@ pub(in crate::control::agent) async fn click_action(
         }
         bound_to = host;
     }
+    // The routes below may pick a field or press before the posted click's
+    // own last look.
+    let _going = if let Some(gate) = call.gate.clone() {
+        off(cx, move || {
+            gate.open();
+            gate.check()
+        })
+        .await?;
+        None
+    } else {
+        going_out(core, id, Some(Sent::Click(point)), cx)
+    };
     // A bound click is checked against the user's focus by its host
     // window, so a hosted panel waits beside the user's window too.
     let front_target = match own {
@@ -138,6 +159,8 @@ struct ClickCall<'a> {
     initial: Option<(crate::model::DisplayKind, u64)>,
     /// Set once the click is known to post on an Agent Display.
     forwarder: Option<crate::mac::input::Forwarder>,
+    /// For a click an element action waits as: asked as it goes out.
+    gate: Option<Gate>,
 }
 
 impl ClickCall<'_> {
@@ -156,6 +179,15 @@ impl ClickCall<'_> {
         self.forwarder
             .as_ref()
             .ok_or_else(|| ControlError::failed("the click has no input route on this display"))
+    }
+
+    fn admit(&self) -> Option<Admit> {
+        self.gate.as_ref().map(Gate::admit)
+    }
+
+    /// The error of a click its element's last look held back.
+    fn admitted(&self) -> Result<(), ControlError> {
+        self.gate.as_ref().map_or(Ok(()), Gate::check)
     }
 
     fn still_acting(&self, cx: &AsyncApp) -> Result<(), ControlError> {
@@ -236,6 +268,7 @@ impl ClickCall<'_> {
                 click,
                 modifiers,
                 aim,
+                None,
                 self.p,
                 cx,
             )
@@ -287,9 +320,11 @@ impl ClickCall<'_> {
                     count,
                     !plain,
                     forwarder,
+                    self.admit(),
                     cx,
                 )
                 .await;
+                self.admitted()?;
                 self.landed_in(target, &clicked, cx);
                 Ok(Some(Arm::Early(clicked.and_then(reply))))
             }
@@ -308,9 +343,11 @@ impl ClickCall<'_> {
                     count,
                     !plain,
                     forwarder,
+                    self.admit(),
                     cx,
                 )
                 .await;
+                self.admitted()?;
                 self.landed_in(target, &clicked, cx);
                 Ok(Some(Arm::Early(clicked.and_then(reply))))
             }
@@ -351,6 +388,7 @@ impl ClickCall<'_> {
                 own,
                 check_front,
                 aim.map(|aim| aim.window),
+                self.admit(),
             )
             .await;
         let (hit, stopped) = (clicked.hit, clicked.stopped);
@@ -363,6 +401,9 @@ impl ClickCall<'_> {
             } else {
                 watching.forget();
             }
+        }
+        if hit.is_none() && !stopped {
+            self.admitted()?;
         }
         if hit.is_none()
             && !stopped

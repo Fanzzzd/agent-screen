@@ -25,7 +25,7 @@ use crate::mac::devtools::Route;
 use crate::mac::windows::Grab;
 use crate::mac::{cg, devtools};
 use crate::model::{DEFAULT_SIZE, DisplayId, Rect, WindowId, WindowTarget, shot_scale};
-use crate::numbers::Sent;
+use crate::numbers::{Delivery, Sent};
 use agent_screen_model::{held, real_click};
 use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
@@ -43,12 +43,14 @@ pub(super) enum Arm {
     Early(Reply),
 }
 
-/// Run a queued click, key or type call again (`front_queue`).
+/// Run a queued click, key or type call again (`front_queue`): a click for
+/// an element action only while `named` still is what the agent saw.
 pub(in crate::control) async fn replay(
     core: &Entity<Core>,
     connection: u64,
     method: agent_screen_model::input_queue::FrontMethod,
     p: &Args<'_>,
+    named: Option<crate::mac::ax::Named>,
     cx: &mut AsyncApp,
 ) -> Reply {
     use agent_screen_model::input_queue::FrontMethod;
@@ -62,7 +64,7 @@ pub(in crate::control) async fn replay(
     // its error says otherwise.
     let arm = match method {
         // Boxed: a click with real_input waits in the Input Queue too.
-        FrontMethod::Click => Box::pin(click_action(core, connection, p, cx)).await,
+        FrontMethod::Click => Box::pin(click_action(core, connection, p, named, cx)).await,
         FrontMethod::Type => Box::pin(type_action(core, connection, p, cx)).await,
         FrontMethod::Key => Box::pin(key_action(core, connection, p, cx)).await,
     };
@@ -629,6 +631,18 @@ pub(super) fn note_sent<T>(
     }
 }
 
+/// Held while input that sends `what` goes out, until `note_sent`: nothing
+/// acts on the view it may leave in between.
+pub(super) fn going_out(
+    core: &Entity<Core>,
+    id: DisplayId,
+    what: Option<Sent>,
+    cx: &mut AsyncApp,
+) -> Option<Delivery> {
+    what.filter(|what| *what != Sent::Scroll)
+        .map(|_| core.update(cx, |c, _| c.navigating(id)))
+}
+
 fn went_out<T>(ended: &Result<T, ControlError>) -> bool {
     !matches!(ended, Err(e) if e.sent == Some(false))
 }
@@ -686,7 +700,8 @@ pub(super) async fn scroll(
         .wheel(point, delta, modifiers)
         .await
         .map_err(|stopped| stopped_input(id, "the scroll", stopped.sent));
-    note_sent(core, id, &scrolled, Some(Sent::Scroll), None, cx);
+    let what = (!matches!(scrolled, Ok(false))).then_some(Sent::Scroll);
+    note_sent(core, id, &scrolled, what, None, cx);
     scrolled?;
     if let Some(busy) = app_busy(core, &forwarder, cx).await {
         return Err(busy);

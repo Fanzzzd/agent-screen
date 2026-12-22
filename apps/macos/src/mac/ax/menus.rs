@@ -270,7 +270,7 @@ pub(super) const MENU_NAMES: [&str; 9] = [
 struct Listed {
     lines: Vec<String>,
     elements: Vec<Element>,
-    faces: Vec<(Face, Option<Rect>)>,
+    faces: Vec<(Option<Face>, Option<Rect>)>,
 }
 
 fn list_menu(
@@ -315,7 +315,7 @@ fn list_menu(
             }
             continue;
         }
-        let Some(face) = face_from([&values[6], &values[7], &values[0], &values[8]]) else {
+        let Ok(Some(face)) = face_from([&values[6], &values[7], &values[0], &values[8]]) else {
             *truncation |= TruncationReasons::PARTIAL_READ;
             continue;
         };
@@ -350,7 +350,7 @@ fn list_menu(
         }
         listed.lines.push(line);
         listed.elements.push(element);
-        listed.faces.push((face, None));
+        listed.faces.push((Some(face), None));
     }
 }
 

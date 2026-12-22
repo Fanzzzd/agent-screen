@@ -601,18 +601,15 @@ impl Shell {
         // The user allowed this very request on its card (ADR 0032).
         let queue = &self.core.read(cx).input_queue.queue;
         let user_allowed = queue.request(id).is_some_and(|r| r.each && r.approved);
-        let (stage, stale) = self.core.update(cx, |core, _| {
-            (core.loan_stage(display), core.stale_plan(display, &plan))
+        let (stage, going) = self.core.update(cx, |core, _| {
+            let going = core.navigating_loan(display, &plan);
+            (core.loan_stage(display), going)
         });
         cx.spawn(async move |this, cx| {
             let (outcome, popup, watched, report) = cx
                 .background_executor()
                 .spawn(async move {
                     let _unbind = Unbind(lock_id);
-                    if stale {
-                        let why = Outcome::Refused(crate::loan::STALE_ELEMENT);
-                        return (why, None, None, Report::default());
-                    }
                     let auth = crate::loan::LoanAuth { ok: &ok, lock_id };
                     // The App Turn comes first (ADR 0030): the user's mouse
                     // is never detached while the loan waits for one.
@@ -671,6 +668,7 @@ impl Shell {
                             core.input_queue.popup_opened(id, *pid, *popup)
                         });
                     core.loan_reported(display, report, sent);
+                    drop(going);
                     core.input_queue
                         .finish_loan(id, failure.map(ToString::to_string), sent);
                     cx.notify();

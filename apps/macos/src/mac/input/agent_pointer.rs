@@ -2,7 +2,7 @@ use super::forwarder::Forwarder;
 use super::mouse::PointerSource;
 use super::stamping::WHEEL_GAP;
 use super::worker::{Press, Worker};
-use super::{Button, Clicked, PRESS_DELAY_MS, PopupClosed, Sent, flags};
+use super::{Admit, Button, Clicked, PRESS_DELAY_MS, PopupClosed, Sent, flags};
 use crate::keychord::Modifiers;
 use crate::mac::app_turn::Busy;
 use crate::model::WindowTarget;
@@ -48,7 +48,8 @@ impl Forwarder {
     /// the hit is None. When `aim` names the pop-up the agent's screenshot
     /// showed at `at`, each press goes out only if it hits that window
     /// (`open_menu::press_reaches`): one that closed since gets nothing,
-    /// and neither does the window under it (#348).
+    /// and neither does the window under it (#348). `admit` has the last
+    /// word on the first press.
     #[expect(
         clippy::too_many_arguments,
         reason = "click_in forwards target, coordinates, button, click count, and modifier flags"
@@ -62,12 +63,14 @@ impl Forwarder {
         own: Option<Vec<u32>>,
         check_front: bool,
         aim: Option<u32>,
+        admit: Option<Admit>,
     ) -> Clicked {
         let stopped = self.stopped.clone();
         self.run(move |w| {
             w.expect = own;
             w.check_front = check_front;
             w.aim = aim;
+            w.admit = admit;
             w.front_took = None;
             w.moved = false;
             w.closed = false;
@@ -93,6 +96,8 @@ impl Forwarder {
                     break;
                 };
                 hit.get_or_insert(down);
+                // The first press may change the view itself.
+                w.admit = None;
                 thread::sleep(Duration::from_millis(30));
                 w.mouse_up(at, button, index, flags(m));
                 if index < count {
@@ -102,6 +107,7 @@ impl Forwarder {
             w.expect = None;
             w.check_front = false;
             w.aim = None;
+            w.admit = None;
             Clicked {
                 hit,
                 stopped: stopped_now,
@@ -319,13 +325,14 @@ impl Forwarder {
 
     /// Wheel clicks as a wheel sends them: a few lines per event, a frame
     /// apart. Chrome scrolls at most a page for one event, so 800 clicks in
-    /// one event moved a long list no further than 3 (#104).
+    /// one event moved a long list no further than 3 (#104). Whether any
+    /// went out: none does where no window is.
     pub(crate) async fn wheel(
         &self,
         at: (f64, f64),
         delta: (f64, f64),
         m: Modifiers,
-    ) -> Result<(), Interrupted> {
+    ) -> Result<bool, Interrupted> {
         let stopped = self.stopped.clone();
         self.run(move |w| {
             let source = PointerSource(&stopped);
@@ -343,9 +350,19 @@ impl Forwarder {
                 }
                 sent |= posted;
             }
-            Ok(())
+            Ok(sent)
         })
         .await
-        .unwrap_or(Ok(()))
+        .unwrap_or(Ok(false))
     }
+}
+
+#[test]
+fn a_scroll_where_no_window_is_sends_nothing() {
+    futures::executor::block_on(async {
+        let nowhere = (-1.0e6, -1.0e6);
+        let forwarder = Forwarder::for_display(88);
+        let scrolled = forwarder.wheel(nowhere, (0.0, 3.0), Modifiers::default());
+        assert_eq!(scrolled.await.ok(), Some(false));
+    });
 }

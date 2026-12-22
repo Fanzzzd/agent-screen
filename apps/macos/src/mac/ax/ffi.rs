@@ -173,15 +173,50 @@ pub(super) fn string_from_slot(value: &CFType) -> Result<Option<String>, AXError
 }
 
 /// An element's face from its `FACE_NAMES` values, in that order: None where
-/// the app gives no role.
-pub(super) fn face_from(values: [&CFType; 4]) -> Option<Face> {
-    let [role, subrole, title, description] = values.map(|v| string_from_slot(v).ok().flatten());
-    Some(Face::new(
-        role?,
-        subrole,
-        title.as_deref(),
-        description.as_deref(),
-    ))
+/// the app gives no role. An attribute the app has not, or has as another
+/// type, leaves its part out; one the app failed to answer is the error, as
+/// the face without it could be another element's.
+pub(super) fn face_from(values: [&CFType; 4]) -> Result<Option<Face>, AXError> {
+    let text = |value: &CFType| match ax_value_error(value) {
+        None | Some(AXError::AttributeUnsupported | AXError::NoValue) => {
+            Ok(value.downcast_ref::<CFString>().map(ToString::to_string))
+        }
+        Some(why) => Err(why),
+    };
+    let [role, subrole, title, description] = values.map(text);
+    let (subrole, title, description) = (subrole?, title?, description?);
+    Ok(role?.map(|role| Face::new(role, subrole, title.as_deref(), description.as_deref())))
+}
+
+#[test]
+fn a_failed_read_gives_no_face_and_a_missing_attribute_a_smaller_one() {
+    let error = |mut why: AXError| {
+        // SAFETY: `why` is a live `AXError`, the type `AXValueType::AXError` names.
+        unsafe {
+            AXValue::new(
+                AXValueType::AXError,
+                NonNull::from(&mut why).cast::<c_void>(),
+            )
+        }
+        .expect("an AXValue of an error")
+    };
+    let (role, title) = (CFString::from_str("AXButton"), CFString::from_str("Send"));
+    let absent = error(AXError::NoValue);
+    let unsupported = error(AXError::AttributeUnsupported);
+    let failed = error(AXError::CannotComplete);
+    assert_eq!(
+        face_from([&role, &unsupported, &title, &absent]),
+        Ok(Some(Face::new("AXButton", None, Some("Send"), None)))
+    );
+    assert_eq!(face_from([&absent, &absent, &title, &absent]), Ok(None));
+    for values in [
+        [&*role as &CFType, &absent, &failed, &absent],
+        [&role, &failed, &title, &absent],
+        [&role, &absent, &title, &failed],
+        [&failed, &absent, &title, &absent],
+    ] {
+        assert_eq!(face_from(values), Err(AXError::CannotComplete));
+    }
 }
 
 pub(crate) fn string_attribute(element: &AXUIElement, name: &str) -> Option<String> {
