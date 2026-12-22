@@ -74,6 +74,10 @@ pub enum Status {
 }
 
 impl Request {
+    fn counts_waiter(&self) -> bool {
+        self.front || !self.status.terminal()
+    }
+
     /// Whether any of the agent's calls waits to perform it now.
     pub fn attached(&self) -> bool {
         self.waiters.current() > 0

@@ -213,7 +213,7 @@ pub(super) async fn wait_for_control(
     }
     let wait = super::next_wait_id();
     let reply = control
-        .call_cancellable_wait(
+        .call_with_cancel_method(
             ControlMethod::WaitForControl,
             &WaitForControlRequest {
                 display_id: display,

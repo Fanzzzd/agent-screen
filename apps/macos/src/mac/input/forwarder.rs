@@ -25,7 +25,7 @@ pub(crate) struct AgentStop {
     since: Option<u64>,
     /// Set for good once the queued action this input runs for may send no
     /// more.
-    run: Option<Arc<AtomicBool>>,
+    run: Option<RunStop>,
 }
 
 /// What stops one run of a queued action, for good.
@@ -34,8 +34,20 @@ pub(crate) struct RunStop {
     /// `InputQueue::claim_front`'s flag: also a withdrawal or the session's
     /// end sets it.
     pub(crate) ended: Arc<AtomicBool>,
+    cancel: tokio_util::sync::CancellationToken,
     /// The display's Takeover epoch as the run began.
     epoch: u64,
+}
+
+impl RunStop {
+    pub(crate) fn with_cancellation(mut self, cancel: tokio_util::sync::CancellationToken) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    fn stopped(&self) -> bool {
+        self.ended.load(Ordering::Acquire) || self.cancel.is_cancelled()
+    }
 }
 
 impl AgentStop {
@@ -44,10 +56,7 @@ impl AgentStop {
             || self
                 .since
                 .is_some_and(|since| self.epoch.load(Ordering::Acquire) != since)
-            || self
-                .run
-                .as_ref()
-                .is_some_and(|run| run.load(Ordering::Acquire))
+            || self.run.as_ref().is_some_and(RunStop::stopped)
     }
 
     /// The same stop, which a Takeover from now on sets for good.
@@ -159,6 +168,7 @@ impl Forwarder {
         RunStop {
             ended,
             epoch: self.takeover_epoch(),
+            cancel: tokio_util::sync::CancellationToken::new(),
         }
     }
 
@@ -166,7 +176,7 @@ impl Forwarder {
     /// `stop` stops for good. None leaves it as it is.
     pub(crate) fn for_run(mut self, stop: Option<&RunStop>) -> Self {
         if let Some(stop) = stop {
-            self.stopped.run = Some(stop.ended.clone());
+            self.stopped.run = Some(stop.clone());
             self.stopped.since = Some(stop.epoch);
         }
         self

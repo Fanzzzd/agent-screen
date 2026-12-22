@@ -1,5 +1,5 @@
 use super::{HeldPopup, InputQueue, Plan};
-use crate::input_queue::{GrantEnd, Owner, RequestId, Status};
+use crate::input_queue::{GrantEnd, Owner, RequestId, Status, Stop};
 use crate::model::DisplayId;
 use crate::popup_hold::{self, Transient};
 #[cfg(not(test))]
@@ -100,7 +100,30 @@ impl InputQueue {
             // End/disconnect retained the active record only until release.
             self.queue.forget(id);
         }
+        self.finish_unattended_loan(id);
         self.tick();
+    }
+
+    /// Capture the submission's popup before the last reader retires its loan.
+    pub fn read_submission(&mut self, id: RequestId) -> Option<(Transient, bool)> {
+        let popup = self.popup_of(id);
+        self.finish_unattended_loan(id);
+        popup
+    }
+
+    pub(super) fn finish_unattended_loan(&mut self, id: RequestId) {
+        if let Some(r) = self.queue.request(id)
+            && !r.attached()
+            && (r.times.started.is_some() || r.status == Status::Stopped(Stop::Failed))
+            && r.status.terminal()
+            && matches!(
+                self.plans.get(&id),
+                Some(Plan::Click(_) | Plan::MenuItem(_) | Plan::Direct(_))
+            )
+        {
+            let owner = r.owner.clone();
+            self.loan_done(&owner, id);
+        }
     }
 
     /// The running real click `id` opened `popup` of app `pid`: in a grant

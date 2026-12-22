@@ -91,7 +91,7 @@ pub(super) async fn wait_for_change(
     };
     // The client cancelled the call: stop the app's reads too.
     let mut reply = match control
-        .call_cancellable_wait(
+        .call_with_cancel_method(
             ControlMethod::WaitForChange,
             &wait_request,
             ControlMethod::CancelWaitForChange,
@@ -189,7 +189,7 @@ pub(super) async fn act_on_element(
     }
     let expect_seconds = parse_expect_seconds(p.expect_seconds.map(|v| v.0))?;
     let reply = match control
-        .call_cancellable(
+        .call_cancellable_wait(
             ControlMethod::ElementAction,
             &ElementActionRequest {
                 display_id: display,

@@ -11,7 +11,7 @@ use crate::prelude::*;
 use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 use core::sync::atomic::AtomicBool;
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn trim_owned(mut text: String) -> String {
     text.truncate(text.trim_end().len());
@@ -499,16 +499,9 @@ impl InputQueue {
         self.plans.get(&id)
     }
 
-    /// The agent's call waits for `id` again, if it can run. Its place among
-    /// the request's waiters, when it now counts as one: the request has a
-    /// plan to run and is still queued, or it is a front request, whose
-    /// every call reads how it ended.
+    /// Join a loan through cleanup, or a front request until its result is read.
     pub fn attach(&mut self, id: RequestId) -> Option<Seat> {
-        let queued = self
-            .queue
-            .request(id)
-            .is_some_and(|r| r.status == Status::Queued);
-        if !(self.fronts.contains_key(&id) || (queued && self.plans.contains_key(&id))) {
+        if !self.fronts.contains_key(&id) && !self.plans.contains_key(&id) {
             return None;
         }
         let now = self.now();
@@ -517,13 +510,13 @@ impl InputQueue {
         seat
     }
 
-    /// The place of the call that just submitted request `id`, when the
-    /// request counts it as a waiter: one with a plan, still queued, or a
-    /// front request.
+    /// The seat counted by submission or retry, including during cleanup.
     pub fn submitter_seat(&self, id: RequestId) -> Option<Seat> {
-        let r = self.queue.request(id).filter(|r| r.attached())?;
-        let waits = self.fronts.contains_key(&id)
-            || (r.status == Status::Queued && self.plans.contains_key(&id));
+        let r = self
+            .queue
+            .request(id)
+            .filter(|r| r.attached() && r.counts_waiter())?;
+        let waits = r.front || self.plans.contains_key(&id);
         waits.then(|| self.queue.seat(id)).flatten()
     }
 
@@ -573,11 +566,32 @@ impl InputQueue {
         keep
     }
 
+    /// Return the last observer's answer before retiring a one-shot loan.
+    pub fn read_wait_result<H>(
+        &mut self,
+        displays: &Displays<H>,
+        owner: &Owner,
+        id: RequestId,
+        paused: bool,
+    ) -> Value {
+        let state = self.status_with_queue(displays, owner, Some(id), paused);
+        if self.request_for(owner, id).is_ok() {
+            self.finish_unattended_loan(id);
+        }
+        state
+    }
+
     /// The agent's call gave up waiting; the request keeps its place.
     pub fn detach(&mut self, id: RequestId, seat: Seat) {
         let now = self.now();
         self.queue.detach(id, seat, now);
         self.tick();
+    }
+
+    /// Release a cancelled call's seat before the next loan can start.
+    pub fn cancel_wait(&mut self, id: RequestId, seat: Seat) {
+        self.detach(id, seat);
+        self.finish_unattended_loan(id);
     }
 
     fn leave(&mut self, id: RequestId, seat: &mut Option<Seat>) {

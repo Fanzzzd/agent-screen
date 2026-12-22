@@ -162,12 +162,17 @@ impl ControlError {
 
 pub(crate) type Reply = Result<Map<String, Value>, ControlError>;
 
+tokio::task_local! {
+    pub(crate) static INPUT_WAIT: CancellationToken;
+}
+
 pub(crate) enum Event {
     Request {
         connection: u64,
         method: String,
         params: Map<String, Value>,
         reply: oneshot::Sender<Reply>,
+        input_wait: CancellationToken,
     },
     Closed {
         connection: u64,
@@ -549,7 +554,7 @@ async fn accept(stream: tokio::net::UnixStream, connection: u64, shared: Arc<Sha
                     Some(first),
                     connection,
                     &shared.events,
-                    None,
+                    StreamLifetime::Socket,
                     ended,
                 )
                 .await;
@@ -563,12 +568,19 @@ async fn accept(stream: tokio::net::UnixStream, connection: u64, shared: Arc<Sha
 /// handler over in-process streams, which closes when the host lets it go
 /// or when `closed` is cancelled.
 fn in_process(shared: Arc<Shared>, closed: CancellationToken) -> AppLink {
-    AppLink::InProcess(Arc::new(move || {
+    let current = AtomicU64::new(0);
+    AppLink::Session(Arc::new(move |input_wait| {
+        let connection = if input_wait.is_some() {
+            current.load(Ordering::Acquire)
+        } else {
+            let connection = shared.connection();
+            current.store(connection, Ordering::Release);
+            connection
+        };
         // One stream each way, so dropping the host's writer is an EOF here
         // and the app's closing is one there.
         let (host_writes, app_reads) = tokio::io::duplex(1 << 20);
         let (app_writes, host_reads) = tokio::io::duplex(1 << 20);
-        let connection = shared.connection();
         let shared = shared.clone();
         let closed = closed.clone();
         tokio::spawn(async move {
@@ -578,7 +590,7 @@ fn in_process(shared: Arc<Shared>, closed: CancellationToken) -> AppLink {
                 None,
                 connection,
                 &shared.events,
-                Some(closed),
+                StreamLifetime::Host { closed, input_wait },
                 || {},
             )
             .await;
@@ -588,6 +600,14 @@ fn in_process(shared: Arc<Shared>, closed: CancellationToken) -> AppLink {
             Box::new(host_writes) as agent_screen_mcp::endpoint::Writer,
         )
     }))
+}
+
+enum StreamLifetime {
+    Socket,
+    Host {
+        closed: CancellationToken,
+        input_wait: Option<CancellationToken>,
+    },
 }
 
 /// A v1 connection: app-level NDJSON requests, from a v1 MCP process or an
@@ -600,12 +620,18 @@ async fn serve<R, W>(
     first: Option<String>,
     connection: u64,
     events: &mpsc::UnboundedSender<Event>,
-    closed: Option<CancellationToken>,
+    lifetime: StreamLifetime,
     ended: impl FnOnce(),
 ) where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    let (closed, input_wait) = match lifetime {
+        StreamLifetime::Socket => (None, None),
+        StreamLifetime::Host { closed, input_wait } => (Some(closed), input_wait),
+    };
+    let disposable = input_wait.is_some();
+    let wait = input_wait.unwrap_or_default();
     // Replies are written in the order they finish, from one task.
     let (lines, mut outgoing) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let mut write_task = AbortOnDrop(tokio::spawn(async move {
@@ -685,6 +711,9 @@ async fn serve<R, W>(
             Value::Object(params) => params,
             _ => Map::new(),
         };
+        if disposable && wait.is_cancelled() {
+            break;
+        }
         let span = tracing::debug_span!(
             "control.request",
             connection,
@@ -697,6 +726,7 @@ async fn serve<R, W>(
                 method,
                 params,
                 reply,
+                input_wait: wait.clone(),
             })
             .is_err()
         {
@@ -715,12 +745,15 @@ async fn serve<R, W>(
     }
     ended();
     // The app side is gone at shutdown.
-    events.unbounded_send(Event::Closed { connection }).ok();
+    wait.cancel();
+    if !disposable {
+        events.unbounded_send(Event::Closed { connection }).ok();
+    }
     drop(lines);
     // Release the read half before draining pending responders so a
     // disconnected client's socket FD is not pinned by a slow reply.
     drop(reader);
-    if closed.as_ref().is_some_and(CancellationToken::is_cancelled) {
+    if disposable || closed.as_ref().is_some_and(CancellationToken::is_cancelled) {
         // Its MCP host is gone: nobody reads the replies still pending.
         responders.abort_all();
         write_task.0.abort();

@@ -3,6 +3,97 @@ use super::*;
 use crate::input_queue::Status;
 use crate::popup_hold::Next;
 
+fn stopping_click() -> (InputQueue, Owner, RequestId) {
+    let (mut input, owner) = one();
+    let click = click_plan(1, None, 1, "left_click", "Editor");
+    let id = submit(&mut input, &owner, "click", "Click", Some(click));
+    let primary = input.submitter_seat(id).unwrap();
+    approve(&mut input);
+    assert_eq!(start_id(&mut input), Some(id));
+    input.cancel_wait(id, primary);
+    assert_eq!(state(&input, &owner, id), "stopping");
+    assert_eq!(input.queue.request(id).unwrap().waiters.count(), 0);
+    (input, owner, id)
+}
+
+#[test]
+fn a_wait_joining_during_cleanup_reads_the_withdrawn_click() {
+    let (mut input, owner, id) = stopping_click();
+    let mut observer = input.attach(id);
+    assert!(observer.is_some());
+    assert_eq!(input.queue.request(id).unwrap().waiters.count(), 1);
+    assert!(input.wait_look(Some(id), true, &mut observer, true, false));
+    assert!(!input.loan_ok.load(Ordering::Relaxed));
+    input.finish_loan(id, None, true);
+    assert!(input.ending().is_none());
+    assert!(!input.wait_look(Some(id), true, &mut observer, true, false));
+    assert!(observer.is_none());
+    let result = input.read_wait_result(&displays(&[owner.display]), &owner, id, false);
+    let request = &result["requests"][0];
+    assert_eq!(request["state"], "stopped");
+    assert_eq!(request["stopReason"], "Withdrawn");
+    assert_eq!(request["sent"], true);
+    assert!(input.queue.request(id).is_none());
+    input.ended(input.ending().unwrap());
+    assert!(input.ending().is_none());
+}
+
+#[test]
+fn a_retry_during_cleanup_gets_one_seat_and_retires_the_unsent_click() {
+    for with_observer in [false, true] {
+        let (mut input, owner, id) = stopping_click();
+        let click = click_plan(1, None, 1, "left_click", "Editor");
+        assert_eq!(
+            submit(&mut input, &owner, "click", "Click", Some(click)),
+            id
+        );
+        let mut retry = input.submitter_seat(id);
+        assert!(retry.is_some());
+        assert_eq!(input.queue.request(id).unwrap().waiters.count(), 1);
+        let mut observer = with_observer.then(|| input.attach(id).unwrap());
+        assert!(input.wait_look(Some(id), true, &mut retry, true, false));
+        assert!(!input.loan_ok.load(Ordering::Relaxed));
+        input.finish_loan(id, None, false);
+        assert!(!input.wait_look(Some(id), true, &mut retry, true, false));
+        assert!(retry.is_none());
+        assert_eq!(
+            input.queue.request(id).unwrap().waiters.count(),
+            u32::from(with_observer)
+        );
+        let result = req_status(&input, &owner, id);
+        assert_eq!(result["stopReason"], "Withdrawn");
+        assert_eq!(result["sent"], false);
+        input.read_submission(id);
+        if with_observer {
+            assert!(input.ending().is_none());
+            assert!(!input.wait_look(Some(id), true, &mut observer, true, false));
+            let reply = input.read_wait_result(&displays(&[owner.display]), &owner, id, false);
+            assert_eq!(reply["requests"][0]["stopReason"], "Withdrawn");
+        }
+        assert!(input.queue.request(id).is_none());
+        input.ended(input.ending().unwrap());
+        assert!(input.ending().is_none());
+    }
+}
+
+#[test]
+fn a_terminal_retry_reads_the_decline_without_adding_a_waiter() {
+    let (mut input, owner) = one();
+    let click = click_plan(1, None, 1, "left_click", "Editor");
+    let id = submit(&mut input, &owner, "click", "Click", Some(click.clone()));
+    let mut primary = input.submitter_seat(id);
+    input.decline(input.queue.approval());
+    assert_eq!(
+        submit(&mut input, &owner, "click", "Click", Some(click)),
+        id
+    );
+    assert!(input.submitter_seat(id).is_none());
+    assert_eq!(input.queue.request(id).unwrap().waiters.count(), 1);
+    assert!(!input.wait_look(Some(id), true, &mut primary, false, false));
+    assert_eq!(input.queue.request(id).unwrap().waiters.count(), 0);
+    assert_eq!(state(&input, &owner, id), "declined");
+}
+
 fn drag(x: f64) -> Plan {
     drag_plan(1, x)
 }
@@ -201,6 +292,7 @@ fn allow_before_or_after_a_real_right_click_queues_never_runs_it() {
     set_mode(Mode::Auto);
     let (mut input, owner) = one();
     let open = submit(&mut input, &owner, "open", "Menu", Some(right_click()));
+    let mut seat = input.submitter_seat(open);
     approve(&mut input);
     let next = input.submit(
         owner.clone(),
@@ -215,7 +307,8 @@ fn allow_before_or_after_a_real_right_click_queues_never_runs_it() {
         req_status(&input, &owner, open)["failure"],
         crate::real_click::NO_MENU_CLICK
     );
-    input.loan_done(&owner, open);
+    assert!(!input.wait_look(Some(open), true, &mut seat, false, false));
+    input.read_submission(open);
     let end = input.ending().expect("no other request needs the grant");
     assert!(!end.restore, "a refused right click never took the pointer");
     assert!(!end.loaned);

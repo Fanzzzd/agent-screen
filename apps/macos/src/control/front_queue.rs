@@ -346,6 +346,7 @@ async fn run(
         until: Instant::now() + limit,
     };
     loop {
+        waiter.check_cancelled()?;
         let pass = core.update(cx, |c, cx| {
             let pass = run.look(c, &mut waiter);
             if matches!(pass, Pass::Pending(_) | Pass::Done(_)) {
@@ -367,9 +368,9 @@ async fn run(
                 Step::Wait => {}
             }
         }
-        cx.background_executor()
-            .timer(Duration::from_millis(100))
-            .await;
+        waiter
+            .until(cx.background_executor().timer(Duration::from_millis(100)))
+            .await?;
     }
 }
 

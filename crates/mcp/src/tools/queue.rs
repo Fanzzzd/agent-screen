@@ -100,23 +100,33 @@ pub(super) async fn input_queue(
             "timeout_seconds must be between 0 and 60",
         ));
     }
-    let result = control
-        .call_cancellable(
-            ControlMethod::InputQueue,
-            &InputQueueRequest {
-                display_id: p.display_id.0,
-                action: p.action.as_ref().to_string(),
-                request_id: p.request_id,
-                operation: p.operation,
-                reason: p.reason,
-                timeout,
-                after: p.after,
-                purpose,
-                expect_seconds,
-            },
-            cancel,
-        )
-        .await?;
+    let request = InputQueueRequest {
+        display_id: p.display_id.0,
+        action: p.action.as_ref().to_string(),
+        request_id: p.request_id,
+        operation: p.operation,
+        reason: p.reason,
+        timeout,
+        after: p.after,
+        purpose,
+        expect_seconds,
+    };
+    let result = match p.action {
+        InputQueueActionParam::Request
+        | InputQueueActionParam::Wait
+        | InputQueueActionParam::Withdraw => {
+            control
+                .call_cancellable_wait(ControlMethod::InputQueue, &request, cancel)
+                .await?
+        }
+        InputQueueActionParam::Status
+        | InputQueueActionParam::Done
+        | InputQueueActionParam::Defer => {
+            control
+                .call_cancellable(ControlMethod::InputQueue, &request, cancel)
+                .await?
+        }
+    };
     Ok(Output::Object(Value::Object(result)))
 }
 

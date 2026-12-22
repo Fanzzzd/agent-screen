@@ -58,6 +58,11 @@ pub(super) fn submit_with_intent(
     Ok(req)
 }
 
+pub(super) struct Submission {
+    pub(super) state: Value,
+    popup: Option<(agent_screen_model::popup_hold::Transient, bool)>,
+}
+
 /// Wait on an already-submitted request whose own submit counted it as a waiter.
 pub(super) async fn wait_submitted_request(
     core: &Entity<Core>,
@@ -66,20 +71,26 @@ pub(super) async fn wait_submitted_request(
     owner: &Owner,
     request: RequestId,
     cx: &mut AsyncApp,
-) -> Result<Value, ControlError> {
+) -> Result<Submission, ControlError> {
     let seat = core.read_with(cx, |c, _| c.input_queue.submitter_seat(request));
-    wait_for_queue_request(
+    let state = wait_for_queue_request(
         core,
         connection,
         id,
         owner,
         Some(request),
-        true,
+        QueueCall::Submit,
         seat,
         60.0,
         cx,
     )
-    .await
+    .await?;
+    let popup = core.update(cx, |c, cx| {
+        let popup = c.input_queue.read_submission(request);
+        cx.notify();
+        popup
+    });
+    Ok(Submission { state, popup })
 }
 
 pub(super) async fn input_queue_action(
@@ -142,14 +153,18 @@ pub(super) async fn input_queue_action(
         }
         _ => None,
     };
-    let waits = matches!(action, Action::Request | Action::Wait(_)) || withdrawn.is_some();
+    let call = if matches!(action, Action::Request | Action::Wait(_)) || withdrawn.is_some() {
+        QueueCall::Observe
+    } else {
+        QueueCall::Inspect
+    };
     let state = wait_for_queue_request(
         core,
         connection,
         id,
         &owner,
         wait_for,
-        waits,
+        call,
         seat,
         params.timeout,
         cx,
@@ -233,6 +248,13 @@ fn apply_action(
     })
 }
 
+#[derive(Clone, Copy)]
+enum QueueCall {
+    Submit,
+    Observe,
+    Inspect,
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "polls one Input Queue request until terminal or deadline"
@@ -243,15 +265,18 @@ async fn wait_for_queue_request(
     id: DisplayId,
     owner: &Owner,
     wait_for: Option<RequestId>,
-    waits: bool,
+    call: QueueCall,
     seat: Option<Seat>,
     timeout: f64,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
+    let observer = matches!(call, QueueCall::Observe) && seat.is_some();
+    let waits = !matches!(call, QueueCall::Inspect);
     let mut waiter = Waiter::new(core, wait_for.zip(seat), cx);
     let until = Instant::now() + Duration::from_secs_f64(timeout);
     let initial = core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime)));
     loop {
+        waiter.check_cancelled()?;
         let state = core.update(cx, |c, cx| -> Result<(Value, bool), ControlError> {
             if !initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime)) {
                 return Err(ended_during_lifetime_in(c, id, initial));
@@ -275,6 +300,11 @@ async fn wait_for_queue_request(
                 queue.wait_look(wait_for, waits, seat, expired, paused)
             });
             // After a detach, so a call that leaves reads what it left.
+            if observer && !keep && let Some(request) = wait_for {
+                let state = c.input_queue.read_wait_result(&c.displays, owner, request, paused);
+                cx.notify();
+                return Ok((state, false));
+            }
             let state = c
                 .input_queue
                 .status_with_queue(&c.displays, owner, wait_for, paused);
@@ -287,9 +317,9 @@ async fn wait_for_queue_request(
         if !waiting {
             return Ok(state);
         }
-        cx.background_executor()
-            .timer(Duration::from_millis(250))
-            .await;
+        waiter
+            .until(cx.background_executor().timer(Duration::from_millis(250)))
+            .await?;
     }
 }
 
@@ -301,6 +331,7 @@ pub(in crate::control) struct Waiter {
     core: WeakEntity<Core>,
     cx: AsyncApp,
     place: Option<(RequestId, Seat)>,
+    cancel: tokio_util::sync::CancellationToken,
 }
 
 impl Waiter {
@@ -314,7 +345,38 @@ impl Waiter {
             core: core.downgrade(),
             cx: cx.clone(),
             place,
+            cancel: crate::control::server::INPUT_WAIT
+                .try_with(Clone::clone)
+                .unwrap_or_default(),
         }
+    }
+
+    pub(super) fn cancellation(&self) -> tokio_util::sync::CancellationToken {
+        self.cancel.clone()
+    }
+
+    pub(in crate::control) fn check_cancelled(&mut self) -> Result<(), ControlError> {
+        if self.cancel.is_cancelled() {
+            if let Some((request, seat)) = self.place.take() {
+                self.core
+                    .update(&mut self.cx, |c, cx| {
+                        c.input_queue.cancel_wait(request, seat);
+                        cx.notify();
+                    })
+                    .ok();
+            }
+            return Err(ControlError::failed("the input wait was cancelled"));
+        }
+        Ok(())
+    }
+
+    pub(in crate::control) async fn until<F: Future>(
+        &mut self,
+        work: F,
+    ) -> Result<F::Output, ControlError> {
+        let result = self.cancel.run_until_cancelled(work).await;
+        self.check_cancelled()?;
+        result.ok_or_else(|| ControlError::failed("the input wait was cancelled"))
     }
 
     /// One step on the queue that may take the call off the request's
@@ -341,7 +403,7 @@ impl Drop for Waiter {
             .spawn(async move |cx| {
                 // The app is shutting down when the context is gone.
                 core.update(cx, |c, cx| {
-                    c.input_queue.detach(request, seat);
+                    c.input_queue.cancel_wait(request, seat);
                     cx.notify();
                 })
                 .ok();

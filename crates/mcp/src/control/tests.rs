@@ -16,6 +16,7 @@ fn a_call_after_the_connection_ended_does_not_wait_forever() {
             let open = Arc::new(AtomicBool::new(true));
             let connection = Connection {
                 writer: Mutex::new(Box::new(writer)),
+                shutdown: CancellationToken::new(),
                 pending: pending.clone(),
                 open: open.clone(),
                 _receive_task: None,
@@ -308,6 +309,190 @@ fn linux_app_only_launches_when_socket_is_absent_or_stale() {
 
     let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access denied");
     assert!(!launch::should_launch_linux_app(&denied));
+}
+
+#[tokio::test]
+async fn input_cancellation_before_connect_and_during_a_partial_write() {
+    use tokio::io::AsyncReadExt;
+    let (tx, mut streams) = tokio::sync::mpsc::unbounded_channel();
+    let control = Control::new(
+        AppLink::InProcess(Arc::new(move || {
+            let (host, app) = tokio::io::duplex(16);
+            tx.send(app).unwrap();
+            let (reader, writer) = tokio::io::split(host);
+            (Box::new(reader), Box::new(writer))
+        })),
+        Arc::default(),
+    );
+    let params = json!({"text":"x".repeat(4096)});
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    assert!(
+        control
+            .call_cancellable_wait(ControlMethod::Type, &params, &cancel)
+            .await
+            .is_err()
+    );
+    assert!(streams.try_recv().is_err());
+
+    let cancel = CancellationToken::new();
+    let driver = async {
+        let mut app = streams.recv().await.unwrap();
+        let mut bytes = vec![app.read_u8().await.unwrap()];
+        cancel.cancel();
+        app.read_to_end(&mut bytes).await.unwrap();
+        assert!(!bytes.contains(&b'\n'));
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        let (reply, ()) = tokio::join!(
+            control.call_cancellable_wait(ControlMethod::Type, &params, &cancel),
+            driver
+        );
+        assert!(reply.unwrap_err().message.contains("cancelled"));
+        assert!(control.connection.lock().await.is_none());
+    })
+    .await
+    .expect("partial input frame must close promptly");
+}
+
+#[tokio::test]
+async fn shutdown_publishes_closure_before_waking_writers() {
+    use std::task::{Context, Wake, Waker};
+
+    struct WriterWake {
+        open: Arc<AtomicBool>,
+        woke_closed: AtomicBool,
+    }
+    impl Wake for WriterWake {
+        fn wake(self: Arc<Self>) {
+            self.woke_closed
+                .store(!self.open.load(Ordering::Acquire), Ordering::Release);
+        }
+    }
+
+    let (_app, host) = tokio::io::duplex(128);
+    let (reader, writer) = tokio::io::split(host);
+    let connection = attach(Box::new(reader), Box::new(writer));
+    let writer = Arc::new(WriterWake {
+        open: connection.open.clone(),
+        woke_closed: AtomicBool::new(false),
+    });
+    let waker = Waker::from(writer.clone());
+    let mut shutdown = std::pin::pin!(connection.shutdown.cancelled());
+    assert!(
+        shutdown
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    invalidate(&connection, "cancelled input");
+    assert!(writer.woke_closed.load(Ordering::Acquire));
+}
+
+#[tokio::test]
+async fn legacy_input_cancel_interrupts_a_blocked_write_and_retry_uses_a_fresh_stream() {
+    use tokio::io::AsyncReadExt;
+    let (tx, mut streams) = tokio::sync::mpsc::unbounded_channel();
+    let control = Control::new(
+        AppLink::InProcess(Arc::new(move || {
+            let (host, app) = tokio::io::duplex(128);
+            tx.send(app).unwrap();
+            let (reader, writer) = tokio::io::split(host);
+            (Box::new(reader), Box::new(writer))
+        })),
+        Arc::default(),
+    );
+    let cancel = CancellationToken::new();
+    let args = json!({});
+    let driver = async {
+        let mut app = BufReader::new(streams.recv().await.unwrap());
+        let mut line = String::new();
+        app.read_line(&mut line).await.unwrap();
+        let large = json!({"text": "x".repeat(4096)});
+        let blocked = control.call(ControlMethod::Type, &large);
+        let stop = async {
+            assert_eq!(app.read_u8().await.unwrap(), b'{');
+            cancel.cancel();
+        };
+        let (result, ()) = tokio::join!(blocked, stop);
+        assert!(result.is_err());
+        let retry = control.call(ControlMethod::ListWindows, &args);
+        let serve = async {
+            let mut fresh = BufReader::new(streams.recv().await.unwrap());
+            line.clear();
+            fresh.read_line(&mut line).await.unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], "listWindows");
+            let reply = json!({"id":request["id"],"result":{"fresh":true}});
+            fresh
+                .get_mut()
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        };
+        let (reply, ()) = tokio::join!(retry, serve);
+        assert_eq!(reply.unwrap()["fresh"], true);
+        let mut tail = Vec::new();
+        app.read_to_end(&mut tail).await.unwrap();
+        assert!(!tail.contains(&b'\n'));
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        let (reply, ()) = tokio::join!(
+            control.call_cancellable_wait(ControlMethod::Key, &args, &cancel),
+            driver
+        );
+        assert!(reply.unwrap_err().message.contains("cancelled"));
+    })
+    .await
+    .expect("a stalled sibling must not pin the socket");
+}
+
+#[tokio::test]
+async fn input_cancellation_preserves_a_concurrent_session_call() {
+    let (tx, mut streams) = tokio::sync::mpsc::unbounded_channel();
+    let control = Control::new(
+        AppLink::Session(Arc::new(move |token| {
+            let (host, app) = tokio::io::duplex(4096);
+            tx.send((token, BufReader::new(app).lines())).unwrap();
+            let (reader, writer) = tokio::io::split(host);
+            (Box::new(reader), Box::new(writer))
+        })),
+        Arc::default(),
+    );
+    let cancel = CancellationToken::new();
+    let args = json!({});
+    let driver = async {
+        let (None, mut session) = streams.recv().await.unwrap() else {
+            panic!("session")
+        };
+        let (Some(wait), mut input) = streams.recv().await.unwrap() else {
+            panic!("input")
+        };
+        let request: Value =
+            serde_json::from_str(&session.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(input.next_line().await.unwrap().is_some());
+        cancel.cancel();
+        wait.cancelled().await;
+        assert!(input.next_line().await.unwrap().is_none());
+        let reply = json!({"id":request["id"], "result":{"ok":true}});
+        session
+            .get_mut()
+            .get_mut()
+            .write_all(format!("{reply}\n").as_bytes())
+            .await
+            .unwrap();
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        let (input, other, ()) = tokio::join!(
+            control.call_cancellable_wait(ControlMethod::Key, &args, &cancel),
+            control.call(ControlMethod::ListWindows, &args),
+            driver
+        );
+        assert!(input.unwrap_err().message.contains("cancelled"));
+        assert_eq!(other.unwrap()["ok"], true);
+    })
+    .await
+    .expect("only the input stream should close");
 }
 
 #[tokio::test]

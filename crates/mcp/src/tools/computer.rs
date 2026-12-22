@@ -146,7 +146,7 @@ impl<'a> Request<'a> {
         };
         let result = self
             .control
-            .call_cancellable(
+            .call_cancellable_wait(
                 ControlMethod::Click,
                 &ClickRequest {
                     display_id: self.display(),
@@ -169,7 +169,7 @@ impl<'a> Request<'a> {
         let (x, y) = require_coordinate(self.p.coordinate, self.p.action.as_ref())?;
         let result = self
             .control
-            .call_cancellable(
+            .call_cancellable_wait(
                 ControlMethod::Move,
                 &MoveRequest {
                     display_id: self.display(),
@@ -191,7 +191,7 @@ impl<'a> Request<'a> {
         let (to_x, to_y) = require_coordinate(self.p.coordinate, self.p.action.as_ref())?;
         let result = self
             .control
-            .call_cancellable(
+            .call_cancellable_wait(
                 ControlMethod::Drag,
                 &DragRequest {
                     display_id: self.display(),
@@ -224,7 +224,7 @@ impl<'a> Request<'a> {
             None => (None, None),
         };
         self.control
-            .call_cancellable(
+            .call_cancellable_wait(
                 method,
                 &MouseButtonRequest {
                     display_id: self.display(),
@@ -243,7 +243,7 @@ impl<'a> Request<'a> {
 
     async fn hold_key(&self) -> Result<Step, ControlError> {
         self.control
-            .call_cancellable(
+            .call_cancellable_wait(
                 ControlMethod::HoldKey,
                 &HoldKeyRequest {
                     display_id: self.display(),
@@ -329,7 +329,7 @@ impl<'a> Request<'a> {
             ScrollDirectionParam::Left => (amount, 0.0),
         };
         self.control
-            .call_cancellable(
+            .call_cancellable_wait(
                 ControlMethod::Scroll,
                 &ScrollRequest {
                     display_id: self.display(),
@@ -353,7 +353,7 @@ impl<'a> Request<'a> {
         let reply = match method {
             ControlMethod::Key => {
                 self.control
-                    .call_cancellable(
+                    .call_cancellable_wait(
                         ControlMethod::Key,
                         &KeyRequest {
                             display_id: self.display(),
@@ -369,7 +369,7 @@ impl<'a> Request<'a> {
             }
             _ => {
                 self.control
-                    .call_cancellable(
+                    .call_cancellable_wait(
                         ControlMethod::Type,
                         &TypeRequest {
                             display_id: self.display(),
