@@ -164,10 +164,13 @@ impl Forwarder {
             let Some(target) = w.focused.target() else {
                 return Sent::Nowhere;
             };
+            let host_pid = w.focused.host().map_or(target.pid, |h| h.pid);
+            let app_is_front =
+                || is_front(target.pid) || (host_pid != target.pid && is_front(host_pid));
             // The caller checked where keys go with the app in the
             // background. Brought to the front since, it sends keys to its
             // focused window, maybe the user's: stop before the next key.
-            let front_at_start = is_front(target.pid);
+            let front_at_start = app_is_front();
             let text = typed_text(&text);
             // Right after another call, the first key waits, so a page
             // that drops keys coming too fast gets it (#369). Before the
@@ -192,7 +195,7 @@ impl Forwarder {
                 if stopped.load(std::sync::atomic::Ordering::Relaxed) {
                     return Sent::Typed(typed);
                 }
-                if !front_at_start && is_front(target.pid) {
+                if !front_at_start && app_is_front() {
                     return Sent::Fronted(typed);
                 }
                 w.character(target, character);
@@ -570,15 +573,18 @@ impl Forwarder {
             if is_stopped() {
                 return None;
             }
-            let pid = w.focused.target()?.pid;
-            let front_at_start = is_front(pid);
+            let target = w.focused.target()?;
+            let host_pid = w.focused.host().map_or(target.pid, |h| h.pid);
+            let app_is_front =
+                || is_front(target.pid) || (host_pid != target.pid && is_front(host_pid));
+            let front_at_start = app_is_front();
             for pressed in 0..count.max(1) {
                 // A takeover stops the presses still to go, the first
                 // included (#287). The caller reads `agent_stopped`.
                 if stopped.load(std::sync::atomic::Ordering::Relaxed) {
                     return Some(pressed);
                 }
-                if !front_at_start && is_front(pid) {
+                if !front_at_start && app_is_front() {
                     return Some(pressed);
                 }
                 w.key(chord.code, true, flags(chord.modifiers), true);

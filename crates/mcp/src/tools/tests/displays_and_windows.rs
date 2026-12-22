@@ -292,12 +292,72 @@ fn launch_output_does_not_loop_to_place_window_when_only_hosted_panel_exists() {
     assert_eq!(away["windowsOn"], on);
     let note = away["note"].as_str().unwrap();
     assert!(
-        note.contains("open or save panel hosted out of process"),
+        note.contains("only open or save panels hosted out of process"),
         "{note}"
     );
     assert!(note.contains("Agent Screen 1"), "{note}");
-    assert!(note.contains("dismiss"), "{note}");
+    assert!(
+        note.contains("review and dismiss them on that display"),
+        "{note}"
+    );
     assert!(!note.contains("Call place_window"), "{note}");
+}
+
+#[test]
+fn launch_output_hosted_panels_note_handles_plural_and_foreign_holders() {
+    let note_for = |on: Value| {
+        launch_output(&json!({ "wasRunning": true, "reason": "no_new_window", "windowsOn": on }))
+            ["note"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    // Multiple displays use plural wording ("those displays").
+    let note = note_for(json!([
+        { "display": "Agent Screen 1", "holder": "review", "hostedPanelsOnly": true },
+        { "display": "Agent Screen 2", "holder": "unheld", "hostedPanelsOnly": true }
+    ]));
+    assert!(
+        note.contains("Agent Screen 1")
+            && note.contains("Agent Screen 2")
+            && note.contains("those displays")
+            && !note.contains("that display")
+            && !note.contains("Call place_window"),
+        "{note}"
+    );
+
+    // Foreign session's display never tells the agent to dismiss it.
+    let foreign = note_for(json!([
+        { "display": "Agent Screen 2", "holder": "otherSession", "hostedPanelsOnly": true }
+    ]));
+    assert!(
+        foreign.contains("wait for the other agent session")
+            && !foreign.contains("dismiss")
+            && !foreign.contains("Call place_window"),
+        "{foreign}"
+    );
+
+    // Mixed foreign + review waits on the foreign session and scopes dismissal.
+    let mixed = note_for(json!([
+        { "display": "Agent Screen 1", "holder": "review", "hostedPanelsOnly": true },
+        { "display": "Agent Screen 2", "holder": "otherSession", "hostedPanelsOnly": true }
+    ]));
+    assert!(
+        mixed.contains("wait for the other agent session")
+            && mixed.contains("only on your or ended displays")
+            && !mixed.contains("Call place_window"),
+        "{mixed}"
+    );
+
+    // Unmanaged display notes that Agent Screen doesn't manage it.
+    let unmanaged = note_for(json!([
+        { "display": "Built-in Retina Display", "holder": "other", "hostedPanelsOnly": true }
+    ]));
+    assert!(
+        unmanaged.contains("doesn't manage") && !unmanaged.contains("Call place_window"),
+        "{unmanaged}"
+    );
 }
 
 #[test]

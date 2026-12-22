@@ -1,5 +1,6 @@
 use super::super::{
-    Beside, FocusGuard, WindowTarget, advance_last_read_started, resolve_capture_live,
+    AgentDisplayPreWrite, Beside, FocusGuard, LiveFocusKind, WindowTarget,
+    advance_last_read_started, resolve_agent_display_live, resolve_capture_live,
 };
 use super::{
     AgentDisplay, History, RestoreCase, USER_DIALOG, USER_STD, USER_UNKNOWN, Unlisted, sample,
@@ -206,4 +207,146 @@ fn kept_check_with_input_does_not_advance_the_read_start() {
         .run_in(&mut history, &[sample(Some(99), true, false)]);
     assert_eq!(res2.out, unknown(10));
     assert!(res2.raised.is_empty());
+}
+
+#[test]
+fn agent_display_prewrite_revalidates_calm_switched_and_ambiguous_focus() {
+    // Calm Agent Display focus stays unguarded (no false ambiguity blaming the
+    // Agent Display sheet as the user's window).
+    assert_eq!(
+        resolve_agent_display_live((LiveFocusKind::AgentDisplay(49301), false), None),
+        AgentDisplayPreWrite::StillOnAgentDisplay
+    );
+    // Input overlapping first read, then calm retry on Agent Display -> still safe.
+    assert_eq!(
+        resolve_agent_display_live(
+            (LiveFocusKind::AgentDisplay(49301), true),
+            Some((LiveFocusKind::AgentDisplay(49301), false)),
+        ),
+        AgentDisplayPreWrite::StillOnAgentDisplay
+    );
+
+    // User switched to their window (10) during async resolve or between writes:
+    // immediately engage FocusGuard targeting window 10.
+    assert_eq!(
+        resolve_agent_display_live((LiveFocusKind::UserWindow(10), false), None),
+        AgentDisplayPreWrite::GuardUserWindow {
+            user_window: 10,
+            capture_ambiguous: false,
+        }
+    );
+    assert_eq!(
+        resolve_agent_display_live(
+            (LiveFocusKind::AgentDisplay(49301), true),
+            Some((LiveFocusKind::UserWindow(10), false)),
+        ),
+        AgentDisplayPreWrite::GuardUserWindow {
+            user_window: 10,
+            capture_ambiguous: false,
+        }
+    );
+    assert_eq!(
+        resolve_agent_display_live(
+            (LiveFocusKind::UserWindow(10), true),
+            Some((LiveFocusKind::UserWindow(10), true)),
+        ),
+        AgentDisplayPreWrite::GuardUserWindow {
+            user_window: 10,
+            capture_ambiguous: true,
+        }
+    );
+
+    // Unreadable/unlisted focus or overlapping input on retry fails closed with
+    // an ambiguous guard instead of skipping verification.
+    assert_eq!(
+        resolve_agent_display_live((LiveFocusKind::Unverified, false), None),
+        AgentDisplayPreWrite::GuardAmbiguous
+    );
+    assert_eq!(
+        resolve_agent_display_live(
+            (LiveFocusKind::AgentDisplay(49301), true),
+            Some((LiveFocusKind::AgentDisplay(49301), true)),
+        ),
+        AgentDisplayPreWrite::GuardAmbiguous
+    );
+    assert_eq!(
+        resolve_agent_display_live(
+            (LiveFocusKind::UserWindow(10), true),
+            Some((LiveFocusKind::Unverified, false)),
+        ),
+        AgentDisplayPreWrite::GuardAmbiguous
+    );
+}
+
+#[test]
+fn agent_display_guard_construction_and_preservation_across_writes() {
+    let target = WindowTarget {
+        pid: 1,
+        window_id: 99,
+    };
+    let t0 = Instant::now();
+
+    assert!(
+        FocusGuard::guard_for_agent_display_prewrite(
+            target,
+            None,
+            vec![10],
+            t0,
+            AgentDisplayPreWrite::StillOnAgentDisplay,
+        )
+        .is_none()
+    );
+
+    // Switching to user window 10 creates a normal FocusGuard for window 10
+    // and preserves it on subsequent refreshes within the same action.
+    let mut slot = FocusGuard::guard_for_agent_display_prewrite(
+        target,
+        None,
+        vec![10, 20],
+        t0,
+        AgentDisplayPreWrite::GuardUserWindow {
+            user_window: 10,
+            capture_ambiguous: false,
+        },
+    );
+    let g = slot.as_ref().expect("user switch engages FocusGuard");
+    assert!(!g.beside.on_agent_display);
+    assert_eq!(g.beside.focused, 10);
+    assert!(!g.capture_ambiguous);
+    FocusGuard::refresh(&mut slot, Beside::agent_display(target, 49301));
+    assert_eq!(slot.as_ref().unwrap().beside.focused, 10);
+
+    // Ambiguous pre-write with a known user window attaches capture_ambiguous
+    // to that real user window rather than the Agent Display sheet.
+    let amb = FocusGuard::guard_for_agent_display_prewrite(
+        target,
+        None,
+        vec![10],
+        t0,
+        AgentDisplayPreWrite::GuardAmbiguous,
+    )
+    .expect("ambiguous focus engages FocusGuard");
+    assert!(!amb.beside.on_agent_display);
+    assert_eq!(amb.beside.focused, 10);
+    assert!(amb.capture_ambiguous);
+
+    // Ambiguous pre-write with no listed user window uses sentinel 0 so an
+    // Agent Display window (49301) is never treated as `Kept` post-write.
+    let amb_empty = FocusGuard::guard_for_agent_display_prewrite(
+        target,
+        None,
+        Vec::new(),
+        t0,
+        AgentDisplayPreWrite::GuardAmbiguous,
+    )
+    .expect("ambiguous focus engages FocusGuard even with empty user list");
+    assert!(amb_empty.beside.on_agent_display);
+    assert_eq!(amb_empty.beside.focused, 0);
+    assert!(amb_empty.capture_ambiguous);
+    let post = RestoreCase::new(0, 99, &[])
+        .ambiguous(true)
+        .placement(AgentDisplay)
+        .run(&[sample(Some(49301), false, false)]);
+    assert_eq!(post.out, unknown(0));
+    assert!(post.raised.is_empty());
 }

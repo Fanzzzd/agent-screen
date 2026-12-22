@@ -68,6 +68,20 @@ pub(in crate::control::agent) fn normalize_no_such_window(err: ControlError) -> 
     }
 }
 
+/// Whether a `NO_SUCH_WINDOW` move failure may fall back to another candidate
+/// window or to held/put-away windows (#694).
+///
+/// Never falls back when the caller pinned a `window_id` or passed
+/// `user_instruction` (`has_user_words`), because ADR 0011 binds one-time user
+/// consent to the single selected window.
+pub(in crate::control::agent) fn can_fallback_after_no_such_window(
+    err: &ControlError,
+    has_user_words: bool,
+    wanted: Option<i64>,
+) -> bool {
+    err.code == NO_SUCH_WINDOW && !has_user_words && wanted.is_none()
+}
+
 /// Collect movable windows of the app on the user's screen, spares, Transit
 /// Display, or unheld Agent Displays, skipping out-of-process hosted panels
 /// (#694). Blocking.
@@ -222,5 +236,25 @@ mod tests {
         let external = normalize_no_such_window(internal);
         assert_eq!(external.code, "failed");
         assert_eq!(external.message, "could not move: no such window");
+    }
+
+    #[test]
+    fn no_such_window_fallback_respects_user_words_and_wanted_id() {
+        let no_window = ControlError::with_code(NO_SUCH_WINDOW, "could not move: no such window");
+        let declined = ControlError::failed("the user declined");
+
+        assert!(can_fallback_after_no_such_window(&no_window, false, None));
+        assert!(!can_fallback_after_no_such_window(&no_window, true, None));
+        assert!(!can_fallback_after_no_such_window(
+            &no_window,
+            false,
+            Some(47463)
+        ));
+        assert!(!can_fallback_after_no_such_window(
+            &no_window,
+            true,
+            Some(47463)
+        ));
+        assert!(!can_fallback_after_no_such_window(&declined, false, None));
     }
 }

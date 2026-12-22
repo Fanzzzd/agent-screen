@@ -43,6 +43,13 @@ impl Focus {
         }
     }
 
+    pub fn host(&self) -> Option<WindowTarget> {
+        match self {
+            Self::Window(w) => Some(w.host),
+            Self::Never | Self::Lost(_) => None,
+        }
+    }
+
     pub fn forget_target(&mut self, target: WindowTarget) {
         if let Self::Window(w) = self
             && (w.host == target || w.target == target)
@@ -227,11 +234,11 @@ impl RefusedWindow {
 
 /// Where keys posted to an out-of-process remote view go (#696).
 ///
-/// Checks the host app's focused window first so a host app focused on the
-/// user's screen (or on another Agent Session's display) always fails closed,
-/// then resolves the remote service's focused window against paired remote
-/// views (such as a Go-to-Folder sub-sheet on the same Agent Display) and the
-/// host app's on-screen windows.
+/// Verifies the target panel's own host location first (failing closed when
+/// missing), then checks the host app's focused window (failing closed when
+/// unknown while any host window sits off this Agent Display or the host list
+/// is empty), and finally resolves the remote service's focused window against
+/// paired remote views and the host app's on-screen windows.
 pub fn remote_key_window(
     target_remote_id: u32,
     host_window_id: u32,
@@ -240,28 +247,8 @@ pub fn remote_key_window(
     host_windows: &[AppWindow],
     remote_views: &[RemoteWindow],
 ) -> KeyWindow {
-    // 1. Host app focus check: fail closed if the host app focused a window on
-    // another session's display, off Agent Displays, or unlisted.
-    let host_confirmed_on_this_display = match host_focused {
-        Some(hid) => {
-            if let Some(w) = host_windows.iter().find(|w| w.id == hid) {
-                if w.on_other_display {
-                    return KeyWindow::OtherSession(hid);
-                }
-                if !w.on_agent_display {
-                    return KeyWindow::Elsewhere(Some(hid));
-                }
-                true
-            } else if hid == host_window_id {
-                true
-            } else {
-                return KeyWindow::Elsewhere(Some(hid));
-            }
-        }
-        None => false,
-    };
-
-    // Helper: check where the target panel's own host proxy sits.
+    // 1. Target host location check: a vanished or unlisted target host fails
+    // closed instead of being trusted as on this Agent Display.
     let target_host_location = host_windows
         .iter()
         .find(|w| w.id == host_window_id)
@@ -269,17 +256,42 @@ pub fn remote_key_window(
         .or_else(|| {
             remote_views
                 .iter()
-                .find(|r| r.remote_id == target_remote_id || r.host_id == host_window_id)
+                .find(|r| r.remote_id == target_remote_id && r.host_id == host_window_id)
                 .map(|r| (r.on_agent_display, r.on_other_display))
         });
+    match target_host_location {
+        Some((_, true)) => return KeyWindow::OtherSession(host_window_id),
+        Some((false, _)) | None => return KeyWindow::Elsewhere(Some(host_window_id)),
+        Some((true, false)) => {}
+    }
 
-    // 2. Remote view focus check.
+    // 2. Host app focus check: fail closed if the host app focused a window on
+    // another session's display, off Agent Displays, or unlisted. When host
+    // focus is unknown (`None`), fail closed unless every listed host window is
+    // confirmed on this Agent Display (and the list is non-empty).
+    if let Some(hid) = host_focused {
+        if let Some(w) = host_windows.iter().find(|w| w.id == hid) {
+            if w.on_other_display {
+                return KeyWindow::OtherSession(hid);
+            }
+            if !w.on_agent_display {
+                return KeyWindow::Elsewhere(Some(hid));
+            }
+        } else if hid != host_window_id {
+            return KeyWindow::Elsewhere(Some(hid));
+        }
+    } else {
+        if host_windows.is_empty() || host_windows.iter().any(|w| !w.on_agent_display) {
+            return KeyWindow::Elsewhere(None);
+        }
+        if let Some(other) = host_windows.iter().find(|w| w.on_other_display) {
+            return KeyWindow::OtherSession(other.id);
+        }
+    }
+
+    // 3. Remote view focus check.
     match remote_focused {
-        Some(rid) if rid == target_remote_id => match target_host_location {
-            Some((_, true)) => KeyWindow::OtherSession(host_window_id),
-            Some((false, _)) => KeyWindow::Elsewhere(Some(host_window_id)),
-            Some((true, false)) | None => KeyWindow::Target,
-        },
+        Some(rid) if rid == target_remote_id => KeyWindow::Target,
         Some(rid) => {
             if let Some(view) = remote_views.iter().find(|r| r.remote_id == rid) {
                 if view.on_other_display {
@@ -302,19 +314,12 @@ pub fn remote_key_window(
             }
         }
         None => {
-            let all_remote_on_this_display = !remote_views.is_empty()
-                && remote_views
-                    .iter()
-                    .all(|r| r.on_agent_display && !r.on_other_display);
-            let all_host_on_this_display = host_windows
-                .iter()
-                .all(|w| w.on_agent_display && !w.on_other_display);
-            if (host_confirmed_on_this_display || all_host_on_this_display)
-                && all_remote_on_this_display
-            {
-                KeyWindow::AgentDisplay
-            } else {
+            if remote_views.is_empty() || remote_views.iter().any(|r| !r.on_agent_display) {
                 KeyWindow::Elsewhere(None)
+            } else if let Some(other) = remote_views.iter().find(|r| r.on_other_display) {
+                KeyWindow::OtherSession(other.host_id)
+            } else {
+                KeyWindow::AgentDisplay
             }
         }
     }
@@ -565,5 +570,98 @@ mod tests {
             ),
             KeyWindow::AgentDisplay
         );
+    }
+
+    #[test]
+    fn remote_panel_refuses_unknown_host_focus_when_user_window_exists() {
+        let host_on_this = AppWindow {
+            id: 49295,
+            on_agent_display: true,
+            on_other_display: false,
+        };
+        let sheet_on_this = AppWindow {
+            id: 49301,
+            on_agent_display: true,
+            on_other_display: false,
+        };
+        let remote_on_this = RemoteWindow {
+            remote_id: 8440,
+            host_id: 49295,
+            on_agent_display: true,
+            on_other_display: false,
+        };
+        let subsheet_on_this = RemoteWindow {
+            remote_id: 8441,
+            host_id: 49301,
+            on_agent_display: true,
+            on_other_display: false,
+        };
+
+        // Even when the remote XPC process reports the target panel or its
+        // sub-sheet as focused, unknown host focus fails closed while the host
+        // app has a user window off Agent Displays.
+        let reach_target = remote_key_window(
+            8440,
+            49295,
+            Some(8440),
+            None,
+            &[host_on_this, USER],
+            &[remote_on_this],
+        );
+        assert_eq!(reach_target, KeyWindow::Elsewhere(None));
+        assert!(!reach_target.safe());
+
+        let reach_subsheet = remote_key_window(
+            8440,
+            49295,
+            Some(8441),
+            None,
+            &[host_on_this, sheet_on_this, USER],
+            &[remote_on_this, subsheet_on_this],
+        );
+        assert_eq!(reach_subsheet, KeyWindow::Elsewhere(None));
+        assert!(!reach_subsheet.safe());
+
+        // Empty host window list with unknown host focus also fails closed.
+        assert_eq!(
+            remote_key_window(8440, 49295, Some(8440), None, &[], &[remote_on_this]),
+            KeyWindow::Elsewhere(None)
+        );
+
+        // Unknown host focus is only safe when every listed host window sits on
+        // this Agent Display.
+        assert_eq!(
+            remote_key_window(
+                8440,
+                49295,
+                Some(8440),
+                None,
+                &[host_on_this],
+                &[remote_on_this],
+            ),
+            KeyWindow::Target
+        );
+    }
+
+    #[test]
+    fn remote_panel_refuses_missing_target_location() {
+        let sheet_on_this = AppWindow {
+            id: 49301,
+            on_agent_display: true,
+            on_other_display: false,
+        };
+
+        // Missing target host location fails closed even when both remote and
+        // host report matching IDs.
+        let reach_empty = remote_key_window(8440, 49295, Some(8440), Some(49295), &[], &[]);
+        assert_eq!(reach_empty, KeyWindow::Elsewhere(Some(49295)));
+        assert!(!reach_empty.safe());
+
+        // Another host window on this display does not authorize a vanished
+        // target host.
+        let reach_missing =
+            remote_key_window(8440, 49295, Some(8440), Some(49301), &[sheet_on_this], &[]);
+        assert_eq!(reach_missing, KeyWindow::Elsewhere(Some(49295)));
+        assert!(!reach_missing.safe());
     }
 }

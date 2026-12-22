@@ -114,20 +114,13 @@ pub(crate) async fn type_text(
             &typed,
             last.as_ref(),
             &is_stopped,
+            || FocusGuard::refresh(&mut guard.borrow_mut(), b),
             || {
-                if !b.on_agent_display {
-                    FocusGuard::refresh(&mut guard.borrow_mut(), b);
+                if let Some(g) = guard.borrow().as_ref() {
+                    g.check_sync("The text", &is_stopped, &stopped_err_worker)
+                } else {
+                    Ok(())
                 }
-            },
-            || {
-                if b.on_agent_display {
-                    return Ok(());
-                }
-                guard
-                    .borrow()
-                    .as_ref()
-                    .expect("before_write captures FocusGuard before check_focus")
-                    .check_sync("The text", &is_stopped, &stopped_err_worker)
             },
         );
         (outcome, field, label)

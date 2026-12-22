@@ -163,6 +163,106 @@ fn resolve_capture_live(
     }
 }
 
+/// Classification of a live focused window read before an AX write while
+/// `Beside::on_agent_display` is true.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiveFocusKind {
+    /// Focused window is confirmed on an Agent Display (or is the agent's
+    /// target window or its host).
+    AgentDisplay(u32),
+    /// Focused window is confirmed as a user window off Agent Displays.
+    UserWindow(u32),
+    /// Focus could not be read or belongs to an unlisted window.
+    Unverified,
+}
+
+/// Pre-write decision when an action entered with `Front::AgentDisplayFocused`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgentDisplayPreWrite {
+    /// Calm read confirmed focus is still on an Agent Display with no
+    /// overlapping user input, so no user window currently holds focus.
+    StillOnAgentDisplay,
+    /// Focus moved to a user window before this write: engage `FocusGuard` for
+    /// that window.
+    GuardUserWindow {
+        user_window: u32,
+        capture_ambiguous: bool,
+    },
+    /// Focus became unreadable, unlisted, or overlapped user input without
+    /// calmly confirming an Agent Display window: engage an ambiguous guard so
+    /// post-write verification cannot be skipped unchecked.
+    GuardAmbiguous,
+}
+
+/// Decide before an AX write whether `Front::AgentDisplayFocused` is still
+/// calmly on an Agent Display or must engage a `FocusGuard`.
+fn resolve_agent_display_live(
+    first: (LiveFocusKind, bool),
+    retry: Option<(LiveFocusKind, bool)>,
+) -> AgentDisplayPreWrite {
+    if first.1 {
+        match retry {
+            Some((LiveFocusKind::AgentDisplay(_), false)) => {
+                AgentDisplayPreWrite::StillOnAgentDisplay
+            }
+            Some((LiveFocusKind::UserWindow(w), false)) => AgentDisplayPreWrite::GuardUserWindow {
+                user_window: w,
+                capture_ambiguous: false,
+            },
+            Some((LiveFocusKind::UserWindow(w), true)) => AgentDisplayPreWrite::GuardUserWindow {
+                user_window: w,
+                capture_ambiguous: true,
+            },
+            Some((LiveFocusKind::AgentDisplay(_), true) | (LiveFocusKind::Unverified, _))
+            | None => AgentDisplayPreWrite::GuardAmbiguous,
+        }
+    } else {
+        match first.0 {
+            LiveFocusKind::AgentDisplay(_) => AgentDisplayPreWrite::StillOnAgentDisplay,
+            LiveFocusKind::UserWindow(w) => AgentDisplayPreWrite::GuardUserWindow {
+                user_window: w,
+                capture_ambiguous: false,
+            },
+            LiveFocusKind::Unverified => AgentDisplayPreWrite::GuardAmbiguous,
+        }
+    }
+}
+
+/// Snapshot existing off-Agent-Display windows of `pid`, excluding the agent's
+/// target window and its host.
+fn snapshot_user_windows(target: WindowTarget, agent_host: Option<u32>) -> Vec<u32> {
+    crate::mac::cg::windows_of(target.pid)
+        .into_iter()
+        .filter(|w| {
+            w.target.window_id != target.window_id
+                && agent_host != Some(w.target.window_id)
+                && !crate::mac::input::on_agent_display_at(w.bounds)
+        })
+        .map(|w| w.target.window_id)
+        .collect()
+}
+
+fn is_agent_display_window(target: WindowTarget, agent_host: Option<u32>, w: u32) -> bool {
+    w == target.window_id
+        || agent_host == Some(w)
+        || crate::mac::input::on_agent_display(w)
+        || crate::mac::cg::window_bounds(w).is_some_and(crate::mac::input::on_agent_display_at)
+}
+
+fn is_user_window(
+    target: WindowTarget,
+    agent_host: Option<u32>,
+    user_windows_before: &[u32],
+    w: u32,
+) -> bool {
+    w != target.window_id
+        && agent_host != Some(w)
+        && (user_windows_before.contains(&w)
+            || (!crate::mac::input::on_agent_display(w)
+                && crate::mac::cg::window_bounds(w)
+                    .is_some_and(|bounds| !crate::mac::input::on_agent_display_at(bounds))))
+}
+
 impl FocusGuard {
     /// Ensure a guard has been captured for this action before its first AX
     /// write. Subsequent writes in the same action (such as the trailing
@@ -171,9 +271,116 @@ impl FocusGuard {
     /// baseline, `user_windows_before` snapshot, `last_read_started`,
     /// `current_user_window`, and theft/ambiguity history are never discarded
     /// or polluted by a delayed window that appeared between writes.
+    ///
+    /// When `b.on_agent_display` is true, revalidates live focus before each
+    /// write while `slot` is `None` so a user switching to their own window
+    /// across awaits or between writes immediately engages `FocusGuard`.
     pub(super) fn refresh(slot: &mut Option<Self>, b: Beside) {
         if slot.is_none() {
-            *slot = Some(Self::capture(b));
+            *slot = if b.on_agent_display {
+                Self::capture_if_needed(b)
+            } else {
+                Some(Self::capture(b))
+            };
+        }
+    }
+
+    fn from_parts(
+        beside: Beside,
+        agent_host: Option<u32>,
+        mut user_windows_before: Vec<u32>,
+        captured_at: Instant,
+        capture_ambiguous: bool,
+    ) -> Self {
+        let live_user = beside.focused;
+        if live_user != 0
+            && live_user != beside.target.window_id
+            && agent_host != Some(live_user)
+            && !user_windows_before.contains(&live_user)
+        {
+            user_windows_before.push(live_user);
+        }
+        Self {
+            beside,
+            current_user_window: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(live_user)),
+            agent_host,
+            user_windows_before,
+            activity_since: captured_at,
+            last_read_started: std::sync::Arc::new(parking_lot::Mutex::new(captured_at)),
+            capture_ambiguous,
+            known_stolen_new: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
+            known_ambiguous_new: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Revalidate live focus right before an AX write that entered on
+    /// `Front::AgentDisplayFocused`: stay unguarded only when a calm live read
+    /// confirms focus is still on an Agent Display, and engage `FocusGuard` if
+    /// focus moved to a user window or became ambiguous/unreadable.
+    fn capture_if_needed(b: Beside) -> Option<Self> {
+        let agent_host = ax::host_window_id(b.target);
+        let captured_at = Instant::now();
+        let user_windows_before = snapshot_user_windows(b.target, agent_host);
+        let read_live = || {
+            let read_started = Instant::now();
+            let kind = match ax::strict_focused_window_or_sheet_id(b.target.pid) {
+                Some(w) if is_agent_display_window(b.target, agent_host, w) => {
+                    LiveFocusKind::AgentDisplay(w)
+                }
+                Some(w) if is_user_window(b.target, agent_host, &user_windows_before, w) => {
+                    LiveFocusKind::UserWindow(w)
+                }
+                _ => LiveFocusKind::Unverified,
+            };
+            let acted = user_key_or_click_since(read_started);
+            (kind, acted)
+        };
+        let first = read_live();
+        let retry = first.1.then(read_live);
+        Self::guard_for_agent_display_prewrite(
+            b.target,
+            agent_host,
+            user_windows_before,
+            captured_at,
+            resolve_agent_display_live(first, retry),
+        )
+    }
+
+    fn guard_for_agent_display_prewrite(
+        target: WindowTarget,
+        agent_host: Option<u32>,
+        user_windows_before: Vec<u32>,
+        captured_at: Instant,
+        decision: AgentDisplayPreWrite,
+    ) -> Option<Self> {
+        match decision {
+            AgentDisplayPreWrite::StillOnAgentDisplay => None,
+            AgentDisplayPreWrite::GuardUserWindow {
+                user_window,
+                capture_ambiguous,
+            } => Some(Self::from_parts(
+                Beside::users_window(target, user_window),
+                agent_host,
+                user_windows_before,
+                captured_at,
+                capture_ambiguous,
+            )),
+            AgentDisplayPreWrite::GuardAmbiguous => {
+                // Sentinel `0` never matches a real CGWindowID so post-write
+                // checks cannot treat an Agent Display window as `Kept`, and
+                // `on_agent_display: true` keeps the error message honest.
+                let beside = user_windows_before.first().copied().map_or_else(
+                    || Beside::agent_display(target, 0),
+                    |user_window| Beside::users_window(target, user_window),
+                );
+                Some(Self::from_parts(
+                    beside,
+                    agent_host,
+                    user_windows_before,
+                    captured_at,
+                    true,
+                ))
+            }
         }
     }
 
@@ -187,31 +394,15 @@ impl FocusGuard {
         // other-Space, small, and non-layer-0 utility windows via
         // `cg::windows_of`), excluding only the agent's window, its host, and
         // windows currently on an Agent Display.
-        let mut user_windows_before: Vec<u32> = crate::mac::cg::windows_of(b.target.pid)
-            .into_iter()
-            .filter(|w| {
-                w.target.window_id != b.target.window_id
-                    && agent_host != Some(w.target.window_id)
-                    && !crate::mac::input::on_agent_display_at(w.bounds)
-            })
-            .map(|w| w.target.window_id)
-            .collect();
+        let user_windows_before = snapshot_user_windows(b.target, agent_host);
         // Refresh the user's live focused window right before the AX action
         // (after App Turn acquisition and all pre-action reads). Re-read once
         // if user input landed during the AX parent walk so a switch A -> B
         // during capture is adopted rather than keeping stale A.
-        let is_user_window = |w: u32| {
-            w != b.target.window_id
-                && agent_host != Some(w)
-                && (user_windows_before.contains(&w)
-                    || (!crate::mac::input::on_agent_display(w)
-                        && crate::mac::cg::window_bounds(w)
-                            .is_some_and(|bounds| !crate::mac::input::on_agent_display_at(bounds))))
-        };
         let read_live = || {
             let read_started = Instant::now();
-            let focused =
-                ax::strict_focused_window_or_sheet_id(b.target.pid).filter(|&w| is_user_window(w));
+            let focused = ax::strict_focused_window_or_sheet_id(b.target.pid)
+                .filter(|&w| is_user_window(b.target, agent_host, &user_windows_before, w));
             let acted = user_key_or_click_since(read_started);
             (focused, acted, read_started)
         };
@@ -220,26 +411,16 @@ impl FocusGuard {
         let retry = retry_full.map(|(w, a, _)| (w, a));
         let (live_user, capture_ambiguous) =
             resolve_capture_live((first_win, first_acted), retry, b.focused);
-        if live_user != b.target.window_id
-            && agent_host != Some(live_user)
-            && !user_windows_before.contains(&live_user)
-        {
-            user_windows_before.push(live_user);
-        }
-        Self {
-            beside: Beside {
+        Self::from_parts(
+            Beside {
                 focused: live_user,
                 ..b
             },
-            current_user_window: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(live_user)),
             agent_host,
             user_windows_before,
-            activity_since: captured_at,
-            last_read_started: std::sync::Arc::new(parking_lot::Mutex::new(captured_at)),
+            captured_at,
             capture_ambiguous,
-            known_stolen_new: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
-            known_ambiguous_new: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
-        }
+        )
     }
 
     fn remember(&self, known_stolen: Vec<u32>, known_ambiguous: Vec<u32>) {
@@ -346,9 +527,15 @@ impl FocusGuard {
                     "shared app: {what} finished in {} but Accessibility could not verify focused window",
                     n.app
                 );
-                Err(ControlError::failed(focus_unknown_message(
-                    what, &n.app, &n.user,
-                )))
+                let message = if self.beside.on_agent_display && reported_user == 0 {
+                    format!(
+                        "{what} went in, but Accessibility could not verify which window of {} holds focus. Take a screenshot before you go on.",
+                        n.app
+                    )
+                } else {
+                    focus_unknown_message(what, &n.app, &n.user)
+                };
+                Err(ControlError::failed(message))
             }
         }
     }

@@ -1,6 +1,6 @@
 //! Routes a Placement to an owned window, a stray, recovery, or a Window Request.
 
-use super::super::access::handover::{NO_SUCH_WINDOW, hand_over};
+use super::super::access::handover::hand_over;
 use super::super::access::held::{held_window, take_held};
 use super::super::access::request::{ByMode, by_mode, request_window, same_lifetime_in};
 use super::super::displays::lifetime::{
@@ -9,8 +9,8 @@ use super::super::displays::lifetime::{
 use super::super::displays::sync_user_made;
 use super::super::wire::{self, PlaceConsentParams, PlaceTargetParams};
 use super::hosted_panel::{
-    collect_candidates, collect_own_display_windows, normalize_no_such_window,
-    own_movable_on_display, pick_movable_stray,
+    can_fallback_after_no_such_window, collect_candidates, collect_own_display_windows,
+    normalize_no_such_window, own_movable_on_display, pick_movable_stray,
 };
 use super::place_lifecycle::{ReopenCheck, place_and_hold_for_lifetime_with};
 use super::recovery::{
@@ -338,11 +338,12 @@ impl Place<'_> {
         // Any other window is the user's until they hand it over.
         let candidates = self.candidates(cx).await;
         let mut fallback_err = None;
+        let has_words = consent.words.is_some();
         if !candidates.is_empty() {
             self.ensure_same_live(cx)?;
             match self.hand_over_one(candidates, consent, cx).await {
                 Ok(reply) => return Ok(reply),
-                Err(err) if err.code == NO_SUCH_WINDOW && self.wanted.is_none() => {
+                Err(err) if can_fallback_after_no_such_window(&err, has_words, self.wanted) => {
                     fallback_err = Some(normalize_no_such_window(err));
                 }
                 Err(err) => return Err(normalize_no_such_window(err)),
@@ -493,6 +494,13 @@ impl Place<'_> {
                         return self.framed_into(reply, target, cx).await;
                     }
                     ByMode::NoWindow { index, error } => {
+                        if !can_fallback_after_no_such_window(
+                            &error,
+                            consent.words.is_some(),
+                            self.wanted,
+                        ) {
+                            return Err(error);
+                        }
                         let dropped = candidates.remove(index).0;
                         tracing::info!(
                             "display {id}: skipping window {} ({}) after Accessibility no_such_window",
@@ -524,7 +532,13 @@ impl Place<'_> {
             match self.handed_over(theirs, bundle_id, ask, consent, cx).await {
                 Ok(Handed::Window(reply)) => return self.framed_into(reply, target, cx).await,
                 Ok(Handed::Final(reply)) => return Ok(reply),
-                Err(err) if err.code == NO_SUCH_WINDOW => {
+                Err(err)
+                    if can_fallback_after_no_such_window(
+                        &err,
+                        consent.words.is_some(),
+                        self.wanted,
+                    ) =>
+                {
                     tracing::info!(
                         "display {id}: skipping window {} ({app_name}) after Accessibility no_such_window",
                         target.window_id
